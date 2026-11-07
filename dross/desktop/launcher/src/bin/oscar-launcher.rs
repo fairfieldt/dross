@@ -233,10 +233,18 @@ impl Desktop<'_> {
                 Err(_) if *service == SOURCE.1 => broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until),
                 Err(error) => Err(error),
             };
-            let connection = connection.map_err(|error| {
-                println!("launcher: {service}: {error:?}");
-                Error::NoResources
-            })?;
+            let connection = match connection {
+                Ok(connection) => connection,
+                // No disk here yet: these programs run without files, and can't save.
+                Err(error) if *protocol == PROTOCOL_FILES => {
+                    println!("launcher: {service}: {error:?}");
+                    continue;
+                }
+                Err(error) => {
+                    println!("launcher: {service}: {error:?}");
+                    return Err(Error::NoResources);
+                }
+            };
             boot = boot.handle(name, connection.endpoint.into_raw());
         }
         Ok(boot)

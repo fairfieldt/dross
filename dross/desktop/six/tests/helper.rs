@@ -212,3 +212,56 @@ fn a_long_file_goes_to_the_server_when_its_saved() {
     assert!(said.iter().any(|text| text.contains("textDocument/didChange")), "the text");
     assert!(said.last().unwrap().contains("textDocument/didSave"), "and then that it's saved");
 }
+
+#[test]
+fn what_isnt_installed_is_said_plainly_and_nothing_waits() {
+    // A build: the shell says there's no such program, and so does the status row.
+    let mut world = World::new();
+    world.open("main.rs", "fn main() {}\n");
+    world.keys(":make<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Output { process, error: false, bytes: b"sh: cargo: not found\r\n".to_vec() });
+    told(&mut world, Tell::Exit { process, code: 127 });
+    assert!(world.status_says("That program isn't installed here."));
+    // Git.
+    world.keys(":Git<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Failed { process, errno: 2 });
+    assert!(world.status_says("Git isn't available here."));
+    assert!(world.ui.dialog_window().is_none());
+    // Problems, before asking for a language server and after there isn't one.
+    world.keys(":Problems<CR>");
+    assert!(world.status_says("rust-analyzer isn't running. Use :set lsp."));
+    assert!(world.ui.find(Role::List, "Results").is_none());
+    world.keys(":set lsp<CR>x");
+    let (process, _, _, argv) = started(&world).unwrap();
+    assert_eq!(argv, ["rust-analyzer"]);
+    told(&mut world, Tell::Failed { process, errno: 2 });
+    assert!(world.status_says("rust-analyzer isn't available here."));
+    let before = world.asked.len();
+    world.keys("x");
+    assert_eq!(world.asked.len(), before, "it doesn't keep trying");
+    world.keys(":Problems<CR>");
+    assert!(world.status_says("rust-analyzer isn't available here."));
+    // Editing and saving go on.
+    world.keys("ix<Esc>:w<CR>");
+    assert_eq!(world.disk["main.rs"], b"x main() {}\n");
+    assert!(world.status_says("Saved main.rs"));
+    assert!(world.ui.dialog_window().is_none());
+    assert!(world.app.take_log().iter().any(|said| said == "Saved main.rs"));
+}
+
+#[test]
+fn with_no_helper_it_all_says_so_and_editing_goes_on() {
+    let mut world = World::new();
+    world.open("main.rs", "fn main() {}\n");
+    world.keys(":make<CR>");
+    world.app.helper_missing(&mut world.ui);
+    world.settle();
+    assert!(world.status_says("Linux programs aren't available here."));
+    assert!(world.ui.dialog_window().is_none());
+    world.keys(":Problems<CR>");
+    assert!(world.status_says("rust-analyzer isn't available here."));
+    world.keys("ix<Esc>:w<CR>");
+    assert_eq!(world.disk["main.rs"], b"xfn main() {}\n");
+}

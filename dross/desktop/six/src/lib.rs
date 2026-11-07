@@ -184,6 +184,9 @@ pub struct Six {
     file_index: Option<Vec<String>>,
     /// What the panel's rows open: a path, and a place in it.
     keys_go_to: Option<usize>,
+    /// What the status row last said, and what the driver has yet to put in the log.
+    logged: Option<String>,
+    to_log: Vec<String>,
     panel_rows: Vec<(String, usize, usize)>,
     panel_selected: usize,
     /// Where going through search hits with `:cn` has got to.
@@ -361,6 +364,8 @@ impl Six {
             panel: None,
             file_index: None,
             keys_go_to: None,
+            logged: None,
+            to_log: Vec::new(),
             panel_rows: Vec::new(),
             panel_selected: 0,
             hit_at: 0,
@@ -767,7 +772,7 @@ impl Six {
                 }
             }
             GIT_STATUS => self.git_status(),
-            PROBLEMS => self.show_problems(ui),
+            PROBLEMS => self.ask_problems(ui),
             _ => {}
         }
     }
@@ -1042,6 +1047,10 @@ impl Six {
         self.build_process = None;
         self.language_gone = true;
         self.language = None;
+        // A terminal with nothing to come in it is no use.
+        if self.panel == Some(Panel::Output) {
+            self.close_panel(ui);
+        }
         self.vim.note = Some(m::no_helper());
         self.vim.note_is_error = true;
         self.update_status(ui);
@@ -1087,6 +1096,11 @@ impl Six {
         if self.language.as_ref().is_some_and(|(language, _)| *language == process) {
             self.language = None;
             self.language_gone = true;
+            // What it last said may no longer be so.
+            self.problems.clear();
+            self.mark_problems();
+            self.vim.note = Some(if code.is_none() { m::language_missing() } else { m::language_stopped() });
+            self.vim.note_is_error = true;
         }
         let Some(at) = self.jobs.iter().position(|(number, _)| *number == process) else { return };
         let (_, job) = self.jobs.remove(at);
@@ -1103,6 +1117,8 @@ impl Six {
                 self.hit_at = usize::MAX;
                 let note = match code {
                     Some(0) => m::build_ok(),
+                    // What a shell says when there's no such program, and it's said that already.
+                    Some(127) => m::not_installed(),
                     Some(code) => m::build_failed(format!("{code}")),
                     None => m::cant_run(),
                 };
@@ -1118,6 +1134,10 @@ impl Six {
             }
             Job::Git { text } => match code {
                 Some(0) => self.show_git_status(ui, &text),
+                None => {
+                    self.vim.note = Some(m::git_missing());
+                    self.vim.note_is_error = true;
+                }
                 _ => {
                     self.vim.note = Some(m::git_failed());
                     self.vim.note_is_error = true;
@@ -1256,6 +1276,16 @@ impl Six {
         });
     }
 
+    /// The list, if there's a language server to fill it.
+    fn ask_problems<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if self.language.is_some() {
+            self.show_problems(ui);
+        } else {
+            self.vim.note = Some(if self.language_gone { m::language_missing() } else { m::language_off() });
+            self.vim.note_is_error = true;
+        }
+    }
+
     fn show_problems<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.show_panel(ui, Panel::Problems, m::problems(), "");
         let mut rows = Vec::new();
@@ -1268,6 +1298,11 @@ impl Six {
             }
         }
         self.fill_panel(ui, rows);
+    }
+
+    /// What the status row has said since the last time this was asked, for a log. A test with no way to read the screen reads this.
+    pub fn take_log(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.to_log)
     }
 
     /// Where the directory it was given is on the Linux side.
@@ -1621,7 +1656,7 @@ impl Six {
                 Effect::ToggleTree => self.toggle_tree(ui),
                 Effect::Run(command) => self.run_in_terminal(ui, &command),
                 Effect::GitStatus => self.git_status(),
-                Effect::Problems => self.show_problems(ui),
+                Effect::Problems => self.ask_problems(ui),
                 Effect::ClosePanel => self.close_panel(ui),
             }
         }
@@ -1685,6 +1720,15 @@ impl Six {
                 Mode::CmdLine => m::mode_command(),
             };
             ui.update(self.mode, |label, _| label.set_message(text));
+        }
+        if let Some(note) = &self.vim.note {
+            let said = ui.intl().format(note).replace(['\u{2068}', '\u{2069}'], "");
+            if self.logged.as_deref() != Some(said.as_str()) {
+                self.logged = Some(said.clone());
+                self.to_log.push(said);
+            }
+        } else {
+            self.logged = None;
         }
         let message = match &self.vim.note {
             Some(note) => ui.intl().format(note),

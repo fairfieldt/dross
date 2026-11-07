@@ -50,7 +50,11 @@ fn soon() -> Deadline {
     Deadline::from_now(Duration::from_secs(60))
 }
 
-fn failure(intl: &Intl, error: FileError) -> Failure {
+/// `has_files` says whether there are any: a machine with no disk has none to refuse.
+fn failure(intl: &Intl, error: FileError, has_files: bool) -> Failure {
+    if !has_files {
+        return Failure::Other(intl.format(&m::no_files()));
+    }
     Failure::Other(match error {
         FileError::NotFound => intl.format(&m::not_found()),
         FileError::Denied => intl.format(&m::not_allowed()),
@@ -266,13 +270,22 @@ impl Helper {
         self.channel = Some(ours);
         true
     }
-    /// Everything it has said, for each thing the program is to hear.
-    fn read(&mut self, mut heard: impl FnMut(Tell)) {
-        let Some(channel) = self.channel else { return };
+    /// Everything it has said, for each thing the program is to hear. False if it's gone, so that what it was doing won't end.
+    fn read(&mut self, mut heard: impl FnMut(Tell)) -> bool {
+        let Some(channel) = self.channel else { return false };
         let mut bytes = alloc::vec![0u8; 64 << 10];
-        while let Ok((length, _)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
-            if let Some(tell) = Tell::decode(&bytes[..length]) {
-                heard(tell);
+        loop {
+            match sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                Ok((length, _)) => {
+                    if let Some(tell) = Tell::decode(&bytes[..length]) {
+                        heard(tell);
+                    }
+                }
+                Err(dross_rt::Error::PeerClosed) => {
+                    self.waiting.clear();
+                    return false;
+                }
+                Err(_) => return true,
             }
         }
     }
@@ -353,6 +366,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     // SAFETY: the launcher gave this one handle to this program.
     let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
+    let has_files = files.is_some();
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
@@ -464,6 +478,9 @@ fn main(bootstrap: Handle) -> i32 {
         if app.closed {
             return 0;
         }
+        for said in app.take_log() {
+            println!("{said}");
+        }
         // Soon, if the helper hasn't taken everything yet.
         let deadline = if helper.waiting.is_empty() { u64::MAX } else { sys::clock() + HELPER_RETRY };
         let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
@@ -489,19 +506,23 @@ fn main(bootstrap: Handle) -> i32 {
                     && source == helper.source
                 {
                     let mut told = Vec::new();
-                    helper.read(|tell| told.push(tell));
+                    let alive = helper.read(|tell| told.push(tell));
                     for tell in told {
                         app.helper_told(&mut ui, tell);
+                    }
+                    if !alive {
+                        println!("the helper has gone");
+                        app.helper_missing(&mut ui);
                     }
                 } else if event == Event::Woken {
                     for item in arrivals.try_iter() {
                         match item {
                             News::Read { buffer, path, result } => {
-                                let result = result.map_err(|error| failure(ui.intl(), error));
+                                let result = result.map_err(|error| failure(ui.intl(), error, has_files));
                                 app.read_done(&mut ui, buffer, &path, result);
                             }
                             News::Written { buffer, path, result, after } => {
-                                let result = result.map_err(|error| failure(ui.intl(), error));
+                                let result = result.map_err(|error| failure(ui.intl(), error, has_files));
                                 app.write_done(&mut ui, buffer, &path, result, after);
                             }
                             News::Listed { folder, entries } => {

@@ -99,7 +99,7 @@ impl Default for Options {
             tildeop: false,
             scrolloff: 0,
             makeprg: String::from("cargo build"),
-            rundir: String::from("/home"),
+            rundir: String::from("/"),
             rootdir: String::from("/home"),
             lsp: false,
         }

@@ -6,6 +6,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod test_disk;
+
 use alloc::{format, vec};
 use dross_abi::{rights, vm};
 use dross_rt::{
@@ -666,9 +668,12 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, netw
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
-        } else if name.starts_with("module/oscar-") && name != "module/oscar-launcher" {
+        } else if (name.starts_with("module/oscar-") && name != "module/oscar-launcher") || name == "module/six-run" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
         }
+    }
+    if let Some(files) = test_disk::start(b) {
+        seed = seed.handle("grant/oscar-six/files", files);
     }
     bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher")
 }
