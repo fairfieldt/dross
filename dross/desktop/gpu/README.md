@@ -113,9 +113,12 @@ remain unmeasured. These checks do not establish a speedup or general recovery.
 ## Lifetime and bounded waits
 
 Rendering recording is bounded to 3 Mi words and 8192 draws per frame. A rendering
-submission has a 500 ms fence deadline and never waits on a client-owned GPU
-event. A failed fence poisons the renderer; it retains Vulkan objects and their
-dynamic library until process exit.
+submission never waits on a client-owned GPU event. The window server waits for a
+frame for 20 ms per turn of its loop. A frame that isn't done then is late: it stays
+in flight with everything the GPU may touch, nothing new is submitted, and the
+server goes back to its clients and input. Only a stalled GPU ends the server: gpud
+fails waits on a ring with no progress for 10 s, Vulkan reports that, and the renderer
+is poisoned. It retains Vulkan objects and their dynamic library until process exit.
 
 The updated gpud retirement path fixes the earlier unsafe `bo_free` behavior:
 a 500 ms timeout returns an error without freeing the BO, recycling its file
