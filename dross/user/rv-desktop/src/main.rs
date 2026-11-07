@@ -1,7 +1,8 @@
 //! Native RV64 desktop supervisor. The compositor receives a framebuffer and
 //! channels; clients receive window channels, with no PCI or interrupt authority. Booted from a module bundle with
 //! `oscar-terminal`, `unixd`, `unix-netd`, `unix-terminal-bridge` and `rootfs.tar`, its terminal is a shell on the Unix server;
-//! with `oscar-launcher`, the other `oscar-*` modules and `*.ttf` fonts, it can start them.
+//! with `oscar-launcher`, the other `oscar-*` modules and `*.ttf` fonts, it can start them. With `rv-net`, the board's
+//! Ethernet has a DHCP lease; `serviced` and `dns-server`, a text file naming a DNS server, reach native programs too.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -393,8 +394,17 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         .value("width", &format!("{width}"))
         .value("height", &format!("{height}"));
     let mut bridge = None;
+    let mut network = None;
     let client = if resources.platform.handle("module/oscar-terminal").is_some() {
         start_unix(resources.platform, resources.system);
+        network = Some(start_network(resources));
+        if headless {
+            // Later checks need the link: it has no DHCP to wait for.
+            let net = network.as_mut().unwrap();
+            let mut bytes = [0; 16];
+            sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).expect("network ready");
+            net.report = Handle(0);
+        }
         let (client, shell) = start_terminal(resources.platform, account, setup, width, height);
         bridge = Some(shell);
         client
@@ -414,7 +424,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some()));
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some(), network.as_mut()));
     let launched = launcher.is_some();
     let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
     if headless && bridge.is_some() && seat_lines.is_none() {
@@ -450,7 +460,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             sys::process_terminate(client, 1).unwrap();
             assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
             println!("rv-desktop: terminal failed, desktop up");
-            for program in ["terminal", "doom"] {
+            for program in ["chat", "terminal", "doom"] {
                 press_ascii(input, b' ', LEFT_GUI);
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
                 type_text(input, program);
@@ -486,6 +496,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         let mut soak_finished = false;
         let mut soak = usb.as_mut().zip(cycles).map(|(usb, cycles)| rv_gpu::hotplug::Soak::new(usb, cycles));
         loop {
+            if let Some(network) = &mut network {
+                network.poll_ready();
+            }
             if let Some(usb) = &mut usb {
                 usb.poll();
                 if let Some(passed) = soak.as_mut().and_then(|soak| soak.tick(usb)) {
@@ -553,6 +566,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
     }
     sys::close(account).unwrap();
+    if let Some(network) = network {
+        network.stop();
+    }
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     0
 }
@@ -665,8 +681,16 @@ fn click(input: Handle, x: i32, y: i32) {
     }
 }
 /// The launcher, with the bundle's programs and fonts.
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool) -> Handle {
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> Handle {
     let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    if let Some(network) = network {
+        if let Some(services) = network.services.take() {
+            seed = seed.handle("services", services);
+        }
+        if let Some(resolver) = network.resolver.take() {
+            seed = seed.handle("grant/oscar-webb3/resolver", resolver);
+        }
+    }
     let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
     // What a program on OpenGL needs: gpud on the board, and Mesa's software rasterizer where there's no GPU.
     let graphics: &[(&str, &str)] = if gpu {
@@ -697,8 +721,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     }
     bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher")
 }
-/// Starts the Unix server, as `unix/init` does, once: gpud, the GL compositor and the shell all need it. With
-/// `unix-netd` in the bundle, Netstack3 on a loopback link until the board's Ethernet joins it.
+/// Starts the Unix server, as `unix/init` does, once: gpud, the GL compositor and the shell all need it.
 fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
     static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -717,27 +740,111 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
     sys::close(unixd).unwrap();
     sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
         .expect("register Unix server");
-    let Some(netd_image) = b.handle("module/unix-netd") else { return };
+}
+/// Netstack3 for the Unix server and for native programs: on the board's Ethernet through rv-net, leased by DHCP; without
+/// GEM, as on QEMU, on a link that goes nowhere, so that loopback works.
+fn start_network(resources: rv_gpu::BootResources) -> Network {
+    let b = resources.platform;
+    let system = resources.system;
     let (daemon, netd) = sys::channel_create().unwrap();
     sys::unix_net_register(system, daemon).expect("register network service");
     let (link, ethernet) = sys::channel_create().unwrap();
-    // OETH information from the link's driver: no driver yet, and loopback never leaves Netstack3.
-    let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
-    // This end stays open: closing a link stops netd.
-    sys::channel_write(link, &info, &[]).unwrap();
     let (report, ready) = sys::channel_create().unwrap();
-    let net = bootstrap::spawn(
-        netd_image,
-        "netd",
-        Builder::default().handle("ethernet", ethernet).handle("service", netd).handle("ready", ready),
-        u64::MAX,
-    )
-    .expect("start network service");
-    sys::close(net).unwrap();
-    let mut bytes = [0; 64];
-    sys::channel_read(report, &mut bytes, &mut [], sys::after_ms(10000)).expect("network ready");
-    sys::close(report).unwrap();
-    println!("rv-desktop: Unix server and loopback network started");
+    let mut setup = Builder::default().handle("ethernet", ethernet).handle("service", netd).handle("ready", ready);
+    let driver = b.handle("module/rv-net").filter(|_| b.handle("resource/gem").is_some()).map(|image| {
+        let mut driver = Builder::default().handle("ethernet", link);
+        for name in ["resource/gem", "resource/gem-mgmt", "resource/gem-dma", "resource/gem-irq"] {
+            let grant = sys::dup(b.handle(name).expect("GEM grant"), rights::READ | rights::WRITE | rights::TRANSFER).unwrap();
+            driver = driver.handle(name, grant);
+        }
+        for key in ["gem", "gem-mgmt", "gem-pclk-hz", "gem-dma-coherent", "gem-irq"] {
+            driver = driver.value(key, b.value(key).expect("GEM value"));
+        }
+        if let Some(mac) = b.value("mac") {
+            driver = driver.value("mac", mac);
+        }
+        bootstrap::spawn(image, "rv-net", driver, u64::MAX).expect("start GEM driver")
+    });
+    if driver.is_some() {
+        setup = setup.value("dhcp", "1");
+    } else {
+        // OETH information from the link's driver. This end stays open: closing a link stops netd.
+        let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
+        sys::channel_write(link, &info, &[]).unwrap();
+    }
+    // Native programs' connections, through a broker, as `unix/init` has them. A lease hands out no DNS server that's used yet.
+    let mut services = None;
+    let mut resolver = None;
+    let mut files = None;
+    if let (Some(broker), Some(dns)) = (b.handle("module/serviced"), b.handle("module/dns-server").map(module_text)) {
+        use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
+        let (admin, admin_broker) = dross_rt::owned::Channel::pair().unwrap();
+        let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
+        let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
+        let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
+        let rules = [
+            rule("net/connect", schema::PROTOCOL_NETWORK),
+            rule("files", schema::PROTOCOL_FILES),
+            rule("programs", schema::PROTOCOL_FILES),
+        ];
+        let mut seed = Seed::new();
+        seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
+        seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
+        seed.try_handle("view/desktop", schema::PROTOCOL_DIRECTORY, view_broker.into_untyped()).ok().unwrap();
+        seed.try_value("rules/desktop", &directory::encode_rules(&rules).unwrap()).unwrap();
+        let image = unsafe { dross_rt::owned::OwnedHandle::from_raw(sys::dup(broker, rights::READ).unwrap()) }.try_into_memory().ok().unwrap();
+        core::mem::forget(dross_rt::launch::spawn(image.as_handle(), "serviced", seed.build().ok().unwrap(), Default::default()).ok().unwrap());
+        let (factory, client) = sys::channel_create().unwrap();
+        setup = setup
+            .handle("services", admin.into_raw())
+            .handle("native/resolver", factory)
+            .value("dns-server", dns.trim_end_matches('\0').trim());
+        services = Some(view.into_raw());
+        files = Some(files_admin.into_raw());
+        resolver = Some(client);
+    }
+    let netd = bootstrap::spawn(b.handle("module/unix-netd").expect("network service"), "netd", setup, u64::MAX)
+        .expect("start network service");
+    println!("rv-desktop: Unix server started");
+    Network { netd, driver, report, services, resolver, _files: files }
+}
+/// A boot module's bytes as text, up to the end of its last page.
+fn module_text(module: Handle) -> alloc::string::String {
+    let len = sys::mem_size(module).unwrap();
+    let at = sys::vm_map(module, 0, len, 0, vm::READ).unwrap();
+    let text = alloc::string::String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) }).into_owned();
+    sys::vm_unmap(at, len).unwrap();
+    text
+}
+struct Network {
+    netd: Handle,
+    driver: Option<Handle>,
+    report: Handle,
+    /// A view of the service broker, for the launcher, and a resolver, for the first program that asks.
+    services: Option<Handle>,
+    resolver: Option<Handle>,
+    /// The broker's side for fsd to register `files` and `programs` with, held open until something does.
+    _files: Option<Handle>,
+}
+impl Network {
+    /// Says so when netd is up: with DHCP, after its first lease, or after 15 s without one.
+    fn poll_ready(&mut self) {
+        let mut bytes = [0; 16];
+        if self.report != Handle(0) && sys::channel_read(self.report, &mut bytes, &mut [], 0).is_ok() {
+            sys::close(self.report).unwrap();
+            self.report = Handle(0);
+            println!("rv-desktop: network ready");
+        }
+    }
+    /// netd gone closes the link, on which the driver halts GEM and reclaims its DMA.
+    fn stop(self) {
+        sys::process_terminate(self.netd, 0).unwrap();
+        sys::close(self.netd).unwrap();
+        if let Some(driver) = self.driver {
+            println!("rv-desktop: GEM driver ended {:?}", sys::process_wait(driver, sys::after_ms(5000)));
+            sys::close(driver).unwrap();
+        }
+    }
 }
 /// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat
 /// sends. `d USAGE` presses a key by USB usage, in hex, and `u USAGE` lets go; `h` is the launcher's hot key; `t TEXT` types;
