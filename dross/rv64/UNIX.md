@@ -102,3 +102,12 @@ test and signature, CPython's 14 core modules have 30 failures alike and one of 
 that has been mapped can't grow, as its mappings hold its memory. x86's baseline is on a disk root. `test_socket`,
 `test_epoll` and `test_asyncio` have 138 alike and none of RV64's own. `results/rv64-linuxprog-20261106/qemu4/`,
 `results/rv64-linuxprog-20261106/x86-baseline/`.
+
+On the Unmatched, from `9a3f93f5` on, each cohort booted over the network: the same counts. 100 Unix checks with Dropbear on
+Netstack3 loopback, using keys made on the board; `posixtest` 28 of 28; the personality test; Doom on a framebuffer in RAM; and
+CPython with the same one failure of RV64's own and 138 and 30 failures alike. `results/rv64-linuxprog-20261106/board3/`
+
+`py-epoll` and `py-asyncio-0` each went silent once, with no panic, in `board3`, and then passed 3 of 3 under
+`results/rv64-linuxprog-20261106/hunt/hunt-cohort.py`. The cause is unknown.
+
+Not run on the board: anything over its physical Ethernet or disks, or host OpenSSH.
