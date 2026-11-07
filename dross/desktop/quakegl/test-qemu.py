@@ -289,6 +289,9 @@ def apps(boot, results):
     for command, program in [('notepad', 'oscar-notepad'), ('scrawl', 'oscar-scrawl'), ('oscar chat', 'oscar-chat-gui'), ('webb3', 'oscar-webb3'),
                              ('python', 'oscar-python'), ('controls', 'oscar-controls'), ('doom', 'oscar-doom')]:
         launch(command, program)
+        # Doom's window takes a while to show its first frame.
+        if program == 'oscar-doom':
+            c.sleep(30)
         after = c.shot(program)
         if different(before, after) < 100:
             raise SystemExit(f'{program} changed nothing on scanout')
