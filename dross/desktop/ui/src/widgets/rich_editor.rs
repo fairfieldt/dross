@@ -17,6 +17,9 @@ use oscar_text::{Align, Bounds, Caret, Family, RichLayout, Span, Style, TextLayo
 
 const PAD: u32 = 6;
 const BLINK: u64 = 530_000_000;
+/// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
+/// on other desktops. A window left alone with a caret in it then does no work.
+const BLINKS: u32 = 19;
 const SQUIGGLE: u32 = 0xd01818;
 const GUIDE: u32 = 0xb4b4ae;
 const BREAK: u32 = 0x8a8a84;
@@ -212,6 +215,8 @@ pub struct RichEditor {
     /// Where each page after the first starts, as heights in this control.
     breaks: Vec<u32>,
     caret_on: bool,
+    /// How many more times it turns on or off.
+    blinks: u32,
     selecting: bool,
     /// The pointer is beside the sheet of paper, with no text there.
     off_sheet: bool,
@@ -242,6 +247,7 @@ impl RichEditor {
             height: 0,
             breaks: Vec::new(),
             caret_on: true,
+            blinks: BLINKS,
             selecting: false,
             off_sheet: false,
             scale: 1,
@@ -443,8 +449,7 @@ impl RichEditor {
         if let Some(slot) = self.slots.get_mut(block) {
             slot.layout = None;
         }
-        self.caret_on = true;
-        cx.set_timer(BLINK);
+        self.show_caret(cx);
         cx.relayout();
         cx.repaint();
     }
@@ -644,15 +649,19 @@ impl RichEditor {
     fn edit(&mut self, cx: &mut Cx, edit: RichEdit) {
         self.edits.push(edit);
         self.goal = None;
-        self.caret_on = true;
-        cx.set_timer(BLINK);
+        self.show_caret(cx);
         let id = cx.id();
         cx.emit(Event::Changed(id));
     }
+    /// Shows the caret, and starts blinking it again.
+    fn show_caret(&mut self, cx: &mut Cx) {
+        self.caret_on = true;
+        self.blinks = BLINKS;
+        cx.set_timer(BLINK);
+    }
     /// The caret moved: shows it and tells the program.
     fn moved(&mut self, cx: &mut Cx) {
-        self.caret_on = true;
-        cx.set_timer(BLINK);
+        self.show_caret(cx);
         self.reveal(cx);
         let id = cx.id();
         cx.emit(Event::Selected(id));
@@ -1196,8 +1205,7 @@ impl Widget for RichEditor {
             }
             InputEvent::Key { key, mods } => self.key(cx, key, mods),
             InputEvent::FocusIn => {
-                self.caret_on = true;
-                cx.set_timer(BLINK);
+                self.show_caret(cx);
                 cx.repaint();
                 Handled::Yes
             }
@@ -1224,8 +1232,11 @@ impl Widget for RichEditor {
     }
     fn timer(&mut self, cx: &mut Cx) {
         if cx.is_focused() && cx.window_focused() {
-            self.caret_on = !self.caret_on;
-            cx.set_timer(BLINK);
+            self.blinks = self.blinks.saturating_sub(1);
+            self.caret_on = self.blinks == 0 || !self.caret_on;
+            if self.blinks != 0 {
+                cx.set_timer(BLINK);
+            }
             if let Some(rect) = self.caret_rect() {
                 let width = self.colors.map_or(1, |c| c.caret_width);
                 cx.repaint_rect(Rect::new(rect.x - 1, rect.y, width + 2, rect.h));
