@@ -54,9 +54,10 @@ impl Surface {
         )?;
         Ok((surface, client))
     }
-    /// Snapshots what the client wrote, never scene data or addresses.
-    fn read(&self, pixels: &mut [u32]) {
+    /// Snapshots what the client wrote from the pixel numbered `at`, never scene data or addresses.
+    fn read(&self, at: usize, pixels: &mut [u32]) {
         for (j, pixel) in pixels.iter_mut().enumerate() {
+            let j = at + j;
             if j as u64 * 4 >= self.size {
                 break;
             }
@@ -800,7 +801,7 @@ fn run_common(
                             };
                             let surfaces = &mut connections[i].surfaces;
                             let out = match p.message {
-                                Message::PresentShared => {
+                                Message::PresentShared { damage } => {
                                     // The oldest, as a newer one waits for the client to take it.
                                     let result = surfaces
                                         .iter()
@@ -808,11 +809,12 @@ fn run_common(
                                         .min_by_key(|s| s.generation)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_shared(
+                                            server.present_damage(
                                                 id,
                                                 p.window,
                                                 p.serial,
-                                                |pixels| surface.read(pixels),
+                                                &damage,
+                                                |at, pixels| surface.read(at, pixels),
                                             )
                                         });
                                     match result {
@@ -833,7 +835,7 @@ fn run_common(
                                                 p.window,
                                                 p.serial,
                                                 generation,
-                                                |pixels| surface.read(pixels),
+                                                |pixels| surface.read(0, pixels),
                                             )
                                         });
                                     match result {
@@ -1001,6 +1003,9 @@ fn run_common(
 #[path = "windowd_pending_tests.rs"]
 mod pending_tests;
 
+#[path = "windowd_cost.rs"]
+pub mod cost;
+
 #[cfg(test)]
 mod seat_tests {
     use super::*;
@@ -1044,6 +1049,27 @@ mod seat_tests {
         }
         assert_eq!(requests.iter().filter(|delivery|
             matches!(delivery.packet.message, Message::CloseRequested)).count(), 1);
+    }
+
+    #[test]
+    fn a_surface_is_only_read_inside_its_mapping() {
+        let client: Vec<u32> = (0..8).collect();
+        let surface = core::mem::ManuallyDrop::new(Surface {
+            window: 1,
+            generation: 0,
+            memory: Handle(0),
+            at: client.as_ptr() as u64,
+            size: 32,
+        });
+        let mut pixels = [99; 4];
+        surface.read(2, &mut pixels);
+        assert_eq!(pixels, [2, 3, 4, 5]);
+        let mut pixels = [99; 4];
+        surface.read(6, &mut pixels);
+        assert_eq!(pixels, [6, 7, 99, 99], "what's past the end stays as it was");
+        let mut pixels = [99; 2];
+        surface.read(8, &mut pixels);
+        assert_eq!(pixels, [99, 99]);
     }
 
     #[test]

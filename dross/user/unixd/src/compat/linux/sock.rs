@@ -213,6 +213,11 @@ impl Endpoint {
         self.pipe
     }
 
+    /// Whether this end's queue has ended, for a FIFO, whose ends outlive those who have them open.
+    pub fn set_closed(&self, closed: bool) {
+        self.rx.update(|rx| rx.closed = closed);
+    }
+
     pub fn pipe_capacity(&self) -> usize {
         self.capacity.load(Ordering::Relaxed)
     }

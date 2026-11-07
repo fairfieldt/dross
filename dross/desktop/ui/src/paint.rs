@@ -74,6 +74,13 @@ impl PaintCx<'_> {
         let bottom = (self.clip.y + self.clip.h as i32 - self.origin.1 + scale - 1).div_euclid(scale);
         top..bottom
     }
+    /// The same for widths.
+    pub fn visible_widths(&self) -> core::ops::Range<i32> {
+        let scale = self.scale as i32;
+        let left = (self.clip.x - self.origin.0).div_euclid(scale);
+        let right = (self.clip.x + self.clip.w as i32 - self.origin.0 + scale - 1).div_euclid(scale);
+        left..right
+    }
     /// Calls the control's `timer` after this many nanoseconds, for something that moves. Asking from
     /// here means only what's being drawn asks, so what's hidden or scrolled away stops by itself and
     /// starts again when it's next drawn.

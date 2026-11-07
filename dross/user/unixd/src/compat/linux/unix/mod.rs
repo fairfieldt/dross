@@ -2,6 +2,7 @@
 pub mod channel;
 pub mod entropy;
 pub mod epoll;
+pub mod fifo;
 pub mod files;
 pub mod locks;
 pub mod mount;
@@ -34,6 +35,10 @@ pub struct State {
     pub credentials: Mutex<Credentials>,
     pub parent: Mutex<Weak<Process>>,
     pub children: WaitCell<Vec<Arc<Process>>>,
+    /// CPU time of the children waited for, and theirs.
+    pub children_cpu: AtomicU64,
+    /// Where private copies of files are mapped, by address and length. `madvise` leaves them.
+    pub file_copies: Mutex<alloc::collections::BTreeMap<u64, u64>>,
     pub pgid: AtomicU32,
     pub sid: AtomicU32,
     pub pending: AtomicU64,
@@ -67,6 +72,8 @@ impl State {
             }),
             parent: Mutex::new(Weak::new()),
             children: WaitCell::new(Vec::new()),
+            children_cpu: AtomicU64::new(0),
+            file_copies: Mutex::new(alloc::collections::BTreeMap::new()),
             pgid: AtomicU32::new(0),
             sid: AtomicU32::new(0),
             pending: AtomicU64::new(0),
@@ -86,7 +93,7 @@ pub fn state(p: &Process) -> &State {
 }
 pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
     processes::track(p);
-    if !state(p).vfork_ending.load(Ordering::Acquire) && state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 56..=58) {
+    if !state(p).vfork_ending.load(Ordering::Acquire) && state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 28 | 56..=58) {
         return Some(Err(ENOSYS));
     }
     if let Some(result) = processes::dispatch(p, frame, n, a) {

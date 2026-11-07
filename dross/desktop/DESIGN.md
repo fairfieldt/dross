@@ -199,7 +199,9 @@ an actual process/PTY service rather than intercepting the kernel log.
 
 The optional OSCR extension adds opcodes 13 `CreateShared` (same fields as
 Create), 14 `CreatedShared` (same geometry as Created, accompanied by exactly one
-server-created memory handle), 15 `PresentShared` (empty), and 16 trusted
+server-created memory handle), 15 `PresentShared` (what changed, as up to
+`MAX_PRESENT_DAMAGE` rectangles of `i32` x and y and `u32` width and height, or empty for
+the whole window), and 16 trusted
 `KeyboardState` (modifier byte followed by six USB HID keyboard usage bytes).
 Unsupported servers reject these requests; legacy copied-pixel clients are
 unchanged. This extension is implementation work, not a frozen public API.
@@ -208,9 +210,10 @@ The shared surface is tightly packed XRGB8888 with page-rounded backing. Its
 client handle carries READ/WRITE/MAP/TRANSFER, without DUPLICATE. The server
 allocates and bounds its geometry, retains a read mapping, and never accepts a
 client-supplied address, size or scene object. A client may write only before
-PresentShared and after the matching FrameDone. Windowd snapshots pixels into
+PresentShared and after the matching FrameDone. Windowd snapshots the pixels it
+names, clipped to the window, into
 server-owned front storage before acknowledging reuse. A misbehaving client can
-tear its own submitted image but cannot change retained scene memory or make the
+tear its own submitted image or leave stale pixels of its own window, but cannot change retained scene memory or make the
 compositor follow arbitrary pointers. A GPU application can import this native
 Memory as its Vulkan transfer destination through gpud, avoiding a CPU output
 copy; the compositor still snapshots the submitted window. This is not an
@@ -229,7 +232,7 @@ supply it; normal clients cannot inject input. USB retains/coalesces the latest
 complete keyboard state and retries under channel backpressure, so a dropped
 release cannot strand a held key. Clients clear held state on loss of focus.
 
-The CPU server tracks damage: a change repaints and copies only what it touched. On the Mac
+The CPU server tracks damage: a change repaints and copies only what it touched, and for a client's frame, what the client named. On the Mac
 Pro the firmware framebuffer is uncachable (an MTRR covers it), so the copy dominates: with Doom
 running, a full-screen frame took 134 ms, 133 of it copying. Pointer motion now averages 11 ms a
 frame and dragging Doom 40 ms. Seat pointer motion between button changes merges into its newest

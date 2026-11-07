@@ -305,6 +305,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09b7b72dee69e4110d1b91fb8d497c1b74a54082da5738dff84136142c4f767b"
 
 [[package]]
+name = "nvmed"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-desktop"
 version = "0.1.0"
 dependencies = [
@@ -482,6 +490,17 @@ dependencies = [
  "dross-rt",
  "oscar-ethernet",
  "rv-net",
+]
+
+[[package]]
+name = "rv-nvme"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "nvmed",
+ "pcid",
+ "rv-storage",
 ]
 
 [[package]]

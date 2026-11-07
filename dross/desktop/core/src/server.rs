@@ -5,8 +5,8 @@ use crate::{
     composer::{Composed, TestComposer},
     keyboard::Keyboard,
     protocol::{
-        self, ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, Message, Mods, Packet, Preedit,
-        TextState,
+        self, ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, MAX_PRESENT_DAMAGE, Message, Mods, Packet,
+        Preedit, TextState,
     },
     theme::{Theme, bevel},
 };
@@ -78,6 +78,8 @@ struct Window {
     x: i32,
     y: i32,
     front: Canvas,
+    /// Its client has given it a frame. Until then `front` isn't anything the client wrote, so the first is read whole.
+    presented: bool,
     pending: Option<Canvas>,
     /// The smallest size the user may choose, for a window that can be resized.
     min_size: Option<(u32, u32)>,
@@ -96,6 +98,25 @@ struct Window {
     modal: bool,
 }
 impl Window {
+    /// Takes these rectangles of a client's frame into this window's pixels. They're inside the window, with something
+    /// in each. `read(at, pixels)` copies what the client's surface holds from the pixel numbered `at`.
+    fn read_frame(&mut self, rects: impl Iterator<Item = Rect>, read: &mut impl FnMut(usize, &mut [u32])) {
+        let width = self.front.width() as usize;
+        let front = self.front.pixels_mut();
+        for rect in rects {
+            // A rectangle as wide as the window is one run of pixels, so a whole frame is one read.
+            let (runs, length) = if rect.w as usize == width {
+                (1, width * rect.h as usize)
+            } else {
+                (rect.h as usize, rect.w as usize)
+            };
+            for run in 0..runs {
+                let at = (rect.y as usize + run) * width + rect.x as usize;
+                let pixels = &mut front[at..at + length];
+                read(at, pixels);
+            }
+        }
+    }
     /// The pixels this window may hold, counting a surface it's been offered.
     fn charged(&self) -> u64 {
         let offered = self.offered.map_or(0, |(_, w, h)| w as u64 * h as u64);
@@ -754,6 +775,7 @@ impl Server {
             x: placed.x,
             y: placed.y,
             front,
+            presented: false,
             pending: None,
             min_size: None,
             generation: 0,
@@ -942,6 +964,7 @@ impl Server {
                 x,
                 y,
                 front,
+                presented: false,
                 pending,
                 min_size: None,
                 generation: 0,
@@ -1111,7 +1134,7 @@ impl Server {
             &[]
         }
     }
-    /// Adapter-only shared-buffer snapshot: `read` copies the client's surface into the window.
+    /// Adapter-only shared-buffer snapshot of a whole frame: `read` copies the client's surface into the window.
     /// The transport owns and validates the fixed-size mapping; client writes cannot affect memory
     /// outside its window.
     pub fn present_shared(
@@ -1119,7 +1142,23 @@ impl Server {
         client: Client,
         window: u32,
         serial: u32,
-        read: impl FnOnce(&mut [u32]),
+        mut read: impl FnMut(&mut [u32]),
+    ) -> Result<Delivery, Fault> {
+        self.present_damage(client, window, serial, &[], |_, pixels| read(pixels))
+    }
+    /// Like `present_shared` for a frame that differs from the last only in `damage`: `read(at, pixels)` copies into
+    /// `pixels` what the client's surface holds from the pixel numbered `at`, counting across its rows, one row of a
+    /// rectangle at a time. The rectangles are the client's, in its window's coordinates, so each is clipped to the
+    /// window, and nothing past the window is read or drawn. A client that writes outside them only goes on showing
+    /// what its window showed. Its first frame is read whole, as is a list that's empty, too long, or names as many
+    /// pixels as the window has, however they overlap, so that a present never reads more than a whole frame.
+    pub fn present_damage(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        damage: &[Rect],
+        mut read: impl FnMut(usize, &mut [u32]),
     ) -> Result<Delivery, Fault> {
         let w = self
             .windows
@@ -1129,10 +1168,30 @@ impl Server {
         if w.pending.is_some() {
             return Err(Fault::Geometry);
         }
-        read(w.front.pixels_mut());
+        let bounds = w.front.bounds();
+        let named: u64 = damage
+            .iter()
+            .map(|rect| rect.intersect(bounds))
+            .map(|rect| rect.w as u64 * rect.h as u64)
+            .sum();
+        let whole = !w.presented
+            || damage.is_empty()
+            || damage.len() > MAX_PRESENT_DAMAGE
+            || named >= w.front.pixels().len() as u64;
+        w.presented = true;
+        let everything = [bounds];
+        let rects = if whole { &everything[..] } else { damage };
+        // Clipped, a rectangle with nothing in it can still have any position, so it goes no further.
+        let clipped = rects
+            .iter()
+            .map(|rect| rect.intersect(bounds))
+            .filter(|rect| rect.w != 0 && rect.h != 0);
+        w.read_frame(clipped.clone(), &mut read);
         let delivery = Self::delivery(w, serial, Message::FrameDone);
         let content = w.content();
-        self.add_damage(content);
+        for rect in clipped {
+            self.add_damage(Rect::new(content.x + rect.x, content.y + rect.y, rect.w, rect.h));
+        }
         Ok(delivery)
     }
     /// Like `present_shared` for a client's first frame of an offered size, which the window takes
@@ -1158,6 +1217,7 @@ impl Server {
         read(front.pixels_mut());
         let before = w.area();
         w.front = front;
+        w.presented = true;
         w.offered = None;
         if let Some(edge) = w.right_edge {
             w.x = edge - w.frame().w as i32;

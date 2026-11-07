@@ -116,7 +116,7 @@ its look and its windowing.
 | Open a window | `Ui::open(backend, UiOptions { width, height, scale, text, intl })` |
 | Add a control | `ui.add(parent, Button::new(m::save()).default())` gives an `Id<Button>`; `ui.root()` is the first parent |
 | Share room | `ui.set_flex(id, 1)`, `ui.set_min_size(id, width, height)`, `Row::new().gap(4).at_end()` |
-| Read or change one | `ui.get(id)`, `ui.update(id, \|widget, cx\| widget.set_text(cx, "..."))` |
+| Read or change one | `ui.get(id)`, `ui.update(id, \|widget, cx\| widget.set_text(cx, "..."))`; `ui.update_in_place` for a change that keeps its size and asks for what to redraw |
 | Stop or hide one | `ui.set_enabled(id, false)`, `ui.set_visible(id, false)`, `ui.remove(id)` |
 | Move the keyboard | `ui.focus(id)`, `ui.report_focus(id)` for `Event::FocusChanged` |
 | Hear what happens | `ui.wait(deadline)` gives an `Event`; several windows go through `AnyWindow::wait` |
@@ -205,8 +205,12 @@ display. Hinting is vertical-only, so baselines and x-heights sit on pixel rows 
 glyphs keep quarter-pixel horizontal positions. A bounded LRU glyph cache holds them,
 keyed on font, glyph, size and position.
 
-Damage rectangles start inside the client. Passing them to windowd is added only if an
-end-to-end measurement shows the server's full repaint is the bottleneck.
+Damage rectangles start inside the client and go all the way to the screen. A present names them, and the CPU server
+reads, masks, repaints and stages only those. On a U74, with the server treating every present as the whole window, it
+spent 96 of a keypress's 130 ms reading, repainting and staging (`results/rv64-gpu-20261106/lat-tk2-1.log`). The GPU
+server reads and masks only those too, and draws each frame whole: every frame is a flip to a VRAM surface of its own, and what's left
+of a frame's cost on the CPU that follows a window's size, recording and uploading it, is about 70 us at 800x500 on the
+host (`results/present-damage-20261106/`). A program that names none is read whole, as Doom and Quake are.
 
 ### Semantics
 
@@ -627,6 +631,7 @@ backend trait, so controls stay independent of that.
 | Clipboard | Text controls | Done. See below |
 | Scale, direction | Layout, mirroring | Direction done: `SetDirection`, which `Ui::open` sends in a right-to-left language. `Configure` is to carry `scale` |
 | Budgets | Large windows | Done. The only limit on a window's pixels is its server's total, 8 Mi on either server. Surfaces are `Memory` outside the native 16 MiB heap; charging them to the client's account can follow |
+| Damage | Anything that changes a little at a time | Done. `PresentShared { damage }` carries at most `MAX_PRESENT_DAMAGE` rectangles in the window's pixels, and none means all of it. The server clips each to the window, and reads and repaints only those. It reads the whole window for a window's first frame, and for rectangles that together name as many pixels as it has, however they overlap, so a present never reads more than a whole frame. A client writing outside its rectangles keeps showing its old pixels, in its own window. More than the bound is `Malformed`, so `Window` names none instead. `PresentConfigured` is always whole: its surface is new. Popups the same |
 | Connections | Launching apps | Done. A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
 **Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout

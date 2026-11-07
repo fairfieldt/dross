@@ -10,6 +10,17 @@ struct Owner {
     _config: Mapping,
 }
 static OWNER: Mutex<Option<Weak<Owner>>> = Mutex::new(None);
+/// Assign what firmware left unassigned, before any driver reads a BAR.
+pub(super) fn assign_windows(boot: &Bootstrap, host: &mut Host) {
+    let windows: Vec<(u64, u64)> = (0..boot.value_u64("windows").unwrap())
+        .map(|i| (boot.value_u64(&format!("bus-window/{i}")).unwrap(), pair(boot, &format!("window/{i}")).1))
+        .collect();
+    match pcid::assign::assign_missing(host, &windows) {
+        Ok(true) => println!("rv-gpu: firmware PCI assignment incomplete; assigned natively"),
+        Ok(false) => println!("rv-gpu: firmware PCI assignment complete"),
+        Err(error) => panic!("PCI memory assignment: {error:?}"),
+    }
+}
 #[derive(Clone)]
 pub struct PciBroker(Arc<Owner>);
 impl PciBroker {
@@ -47,7 +58,8 @@ impl PciBroker {
             config_len,
             true,
         );
-        let host = unsafe { Host::claim(dbi.base, config.base, config_phys) }.unwrap();
+        let mut host = unsafe { Host::claim(dbi.base, config.base, config_phys) }.unwrap();
+        assign_windows(boot, &mut host);
         let owner = Arc::new(Owner {
             host: Mutex::new(host),
             dbi,

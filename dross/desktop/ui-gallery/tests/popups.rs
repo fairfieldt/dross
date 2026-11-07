@@ -866,7 +866,19 @@ struct Served {
     title: Option<String>,
     in_flight: bool,
     popups: PopupClient,
+    surface: Vec<u32>,
     popup_pixels: Vec<u32>,
+    /// Says every frame is all of the window, as a program that doesn't keep track does.
+    whole: bool,
+}
+/// What `Window` does with a frame: only what's said to be damaged reaches the surface, so a wrong list shows on the screen.
+fn copy_to_surface(surface: &mut [u32], pixels: &[u32], width: u32, damage: &[Rect]) {
+    for rect in damage {
+        for y in rect.y..rect.y + rect.h as i32 {
+            let start = y as usize * width as usize + rect.x as usize;
+            surface[start..start + rect.w as usize].copy_from_slice(&pixels[start..start + rect.w as usize]);
+        }
+    }
 }
 impl Served {
     fn open(desktop: &Rc<RefCell<Desktop>>, client: u32, size: (u32, u32), title: &str) -> Self {
@@ -885,11 +897,25 @@ impl Served {
             title: Some(title.into()),
             in_flight: false,
             popups: PopupClient::default(),
+            surface: Vec::new(),
             popup_pixels: Vec::new(),
+            whole: false,
         }
     }
     fn send(&self, id: u32, message: Message) {
         self.desktop.borrow_mut().request(self.client, Packet::new(1, id, message));
+    }
+    /// What `windowd` does with a present, across the wire.
+    fn show(desktop: &Rc<RefCell<Desktop>>, client: u32, id: u32, surface: &[u32], damage: Vec<Rect>) {
+        let wire = Packet::new(1, id, Message::PresentShared { damage }).encode().expect("a present encodes");
+        let Message::PresentShared { damage } = Packet::decode(&wire).unwrap().message else {
+            unreachable!()
+        };
+        let mut desktop = desktop.borrow_mut();
+        let frame = desktop.server.present_damage(client, id, 1, &damage, |at, to| {
+            to.copy_from_slice(&surface[at..at + to.len()]);
+        });
+        desktop.post(vec![frame.unwrap()]);
     }
 }
 impl Backend for Served {
@@ -941,10 +967,11 @@ impl Backend for Served {
     fn can_present(&self) -> bool {
         !self.in_flight
     }
-    fn present(&mut self, pixels: &[u32], _: u32, _: &[Rect]) -> Result<(), BackendError> {
-        let mut desktop = self.desktop.borrow_mut();
-        let frame = desktop.server.present_shared(self.client, self.id, 1, |to| to.copy_from_slice(pixels)).unwrap();
-        desktop.post(vec![frame]);
+    fn present(&mut self, pixels: &[u32], width: u32, damage: &[Rect]) -> Result<(), BackendError> {
+        self.surface.resize(pixels.len(), 0);
+        copy_to_surface(&mut self.surface, pixels, width, damage);
+        let damage = if self.whole { Vec::new() } else { damage.to_vec() };
+        Self::show(&self.desktop, self.client, self.id, &self.surface, damage);
         self.in_flight = true;
         Ok(())
     }
@@ -997,17 +1024,9 @@ impl Backend for Served {
     }
     fn present_popup(&mut self, pixels: &[u32], width: u32, damage: &[Rect]) -> Result<(), BackendError> {
         let id = self.popups.open().unwrap();
-        // Only what's said to be damaged arrives, so a wrong list shows on the screen.
-        for rect in damage {
-            for y in rect.y..rect.y + rect.h as i32 {
-                let start = y as usize * width as usize + rect.x as usize;
-                self.popup_pixels[start..start + rect.w as usize].copy_from_slice(&pixels[start..start + rect.w as usize]);
-            }
-        }
-        let mut desktop = self.desktop.borrow_mut();
-        let surface = &self.popup_pixels;
-        let frame = desktop.server.present_shared(self.client, id, 1, |to| to.copy_from_slice(surface)).unwrap();
-        desktop.post(vec![frame]);
+        copy_to_surface(&mut self.popup_pixels, pixels, width, damage);
+        let damage = if self.whole { Vec::new() } else { damage.to_vec() };
+        Self::show(&self.desktop, self.client, id, &self.popup_pixels, damage);
         self.popups.presented();
         Ok(())
     }
@@ -1041,6 +1060,98 @@ mod on_a_real_window_server {
     }
     fn at(pixels: &[u32], x: i32, y: i32) -> u32 {
         pixels[y as usize * 1280 + x as usize]
+    }
+
+    /// What a window with a menu and some buttons shows after each of these, saying what changed or that all of it did.
+    fn screens_of_a_session(whole: bool) -> Vec<Vec<u32>> {
+        let desktop = Desktop::new(1280, 800);
+        let mut other = window(&desktop, 2, "en", "Other");
+        let root = other.root();
+        other.add(root, Button::new(m::save()));
+        drain(&mut other);
+        let mut served = Served::open(&desktop, 1, (W, H), "Small");
+        served.whole = whole;
+        let mut ui = open(served, "en");
+        let root = ui.root();
+        ui.add(root, MenuBar::new().menu(m::file(), lines(20)));
+        ui.add(root, Button::new(m::save()));
+        ui.add(root, Button::new(m::cancel()));
+        drain(&mut ui);
+        let (x, y) = content(&ui);
+        let save = ui.find(Role::Button, "Save").unwrap().rect;
+        let (bx, by) = (x + save.x + 3, y + save.y + 3);
+        let mut screens = vec![screen(&desktop)];
+        let mut step = |ui: &mut Ui<Served>, input: Input| {
+            desktop.borrow_mut().seat(input);
+            drain(ui);
+            // A frame at a time: what's shown has to be right between them too.
+            screens.push(screen(&desktop));
+        };
+        let at = |down| Input::Pointer { x: bx, y: by, down };
+        step(&mut ui, at(false));
+        step(&mut ui, at(true));
+        step(&mut ui, at(false));
+        // A menu on its own surface, hovered down its lines.
+        let on_menu = |down| Input::Pointer { x: x + 12, y: y + 8, down };
+        step(&mut ui, on_menu(false));
+        step(&mut ui, on_menu(true));
+        step(&mut ui, on_menu(false));
+        let rect = open_menu(&mut ui).unwrap().rect;
+        for line in 0..6 {
+            let (lx, ly) = (x + rect.x + 8, y + rect.y + 8 + line * 16);
+            step(&mut ui, Input::Pointer { x: lx, y: ly, down: false });
+        }
+        // Closed by a press on the button, then the window dragged across the other, and raised.
+        step(&mut ui, at(true));
+        step(&mut ui, at(false));
+        let (fx, fy, ..) = desktop.borrow().server.window_rect(ui.backend().id).unwrap();
+        step(&mut ui, Input::Pointer { x: fx + 40, y: fy + 8, down: true });
+        step(&mut ui, Input::Pointer { x: fx + 240, y: fy + 48, down: true });
+        step(&mut ui, Input::Pointer { x: fx + 240, y: fy + 48, down: false });
+        let (fx, fy, ..) = desktop.borrow().server.window_rect(ui.backend().id).unwrap();
+        // Now over the other, its buttons still change.
+        let save = ui.find(Role::Button, "Save").unwrap().rect;
+        step(&mut ui, Input::Pointer { x: fx + 3 + save.x + 3, y: fy + 24 + save.y + 3, down: false });
+        step(&mut ui, Input::press(Key::Tab, Mods(Mods::ALT)));
+        drain(&mut other);
+        screens
+    }
+
+    #[test]
+    fn what_a_window_says_changed_shows_exactly_what_whole_frames_show() {
+        let told = screens_of_a_session(false);
+        let whole = screens_of_a_session(true);
+        assert!(told.windows(2).any(|pair| pair[0] != pair[1]), "something happened");
+        assert_eq!(told.len(), whole.len());
+        for (step, (told, whole)) in told.iter().zip(&whole).enumerate() {
+            if let Some(at) = told.iter().zip(whole).position(|(a, b)| a != b) {
+                panic!("after step {step}, at {},{}", at % 1280, at / 1280);
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_that_changes_repaints_only_itself_on_the_window_server() {
+        let desktop = Desktop::new(1280, 800);
+        let mut ui = window(&desktop, 1, "en", "Small");
+        let root = ui.root();
+        ui.add(root, MenuBar::new().menu(m::file(), lines(3)));
+        ui.add(root, Button::new(m::save()));
+        drain(&mut ui);
+        let (x, y) = content(&ui);
+        let save = ui.find(Role::Button, "Save").unwrap().rect;
+        let spot = (x + save.x + 3, y + save.y + 3);
+        // A press also raises the window, so what's measured is letting go.
+        desktop.borrow_mut().seat(Input::Pointer { x: spot.0, y: spot.1, down: true });
+        drain(&mut ui);
+        desktop.borrow_mut().server.render();
+        desktop.borrow_mut().seat(Input::Pointer { x: spot.0, y: spot.1, down: false });
+        drain(&mut ui);
+        let mut desktop = desktop.borrow_mut();
+        let (_, damage) = desktop.server.render_damage();
+        let area: u64 = damage.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        assert!(area > 0, "letting go shows");
+        assert!(area <= save.w as u64 * save.h as u64, "{damage:?} for {save:?}");
     }
 
     #[test]
