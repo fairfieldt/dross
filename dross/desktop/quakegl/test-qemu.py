@@ -62,12 +62,15 @@ class Board(Qemu):
     pace = 0.1
 
     def __init__(self, results, image, bundle, runner):
-        rv64 = runner.parent
-        sys.path.insert(0, str(rv64))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'rv64'))
         import netboot
         self.results = results
-        subprocess.run([sys.executable, str(runner), str(image), '--initrd', str(bundle), '--port', PORT,
-                        '--log', str(results / 'boot.log'), '--expect', 'native terminal ready', '--timeout', '120', '--live'], check=True)
+        if runner.name == 'stall-watch.py':
+            subprocess.run([sys.executable, str(runner), str(image), '--initrd', str(bundle), '--port', PORT, '--expect', 'native terminal ready',
+                            '--name', 'boot', '--results', str(results), '--seconds', '120'], check=True)
+        else:
+            subprocess.run([sys.executable, str(runner), str(image), '--initrd', str(bundle), '--port', PORT,
+                            '--log', str(results / 'boot.log'), '--expect', 'native terminal ready', '--timeout', '120', '--live'], check=True)
         self.log = (results / 'play.log').open('wb')
         self.console = netboot.Console(PORT, self.log)
         self.text = (results / 'boot.log').read_text(errors='replace')
@@ -249,7 +252,7 @@ def play(boot, results, renderer, timedemo_seconds, width):
     boot.send('w 1')
     c.wait_for('wheelturned', 120)
     print('both mouse buttons and the wheel reach the engine', flush=True)
-    c.shot('played')
+    played = c.shot('played')
     closed = close_box(width)
     boot.send(f'p {closed[0]} {closed[1]} 0')
     c.sleep(5)
@@ -257,7 +260,7 @@ def play(boot, results, renderer, timedemo_seconds, width):
     c.sleep(2)
     boot.send(f'p {closed[0]} {closed[1]} 0')
     c.sleep(30)
-    if different(c.shot('played'), c.shot('closed')) < 100:
+    if different(played, c.shot('closed')) < 100:
         raise SystemExit('closing the window left scanout as it was')
     print('closing the window takes it away', flush=True)
     # Ctrl-D: Quake, the desktop and on the board gpud stop, and everything they held comes back.
