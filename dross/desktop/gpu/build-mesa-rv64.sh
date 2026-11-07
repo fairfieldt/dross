@@ -87,6 +87,7 @@ DESTDIR=$work/stage meson install -C build-mesa --no-rebuild
 rm -rf "$dest/usr"
 mkdir -p "$dest/usr"
 cp -R stage/usr/lib "$dest/usr/lib"
+cp -R stage/usr/include "$dest/usr/include"
 rm -rf "$dest/usr/lib/pkgconfig"
 find "$dest/usr/lib" -type f -name '*.so*' -exec llvm-strip --strip-unneeded {} \;
 {
