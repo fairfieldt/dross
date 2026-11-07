@@ -27,20 +27,30 @@ without PAN that needs its data cache cleaned for instruction fetch, which an M3
 Build in a clean checkout with the prerequisites above, then copy the output directory to an ARM64 machine with QEMU:
 
 ```sh
+DROSS_LINUX_ARCH=aarch64 sh desktop/gpu/build-mesa-rv64.sh /path/to/mesa
+export MESA=/path/to/mesa QUAKE_DATA=/path/to/id1
 python3 aarch64/build-desktop.py --out /path/to/desktop --source-sha "$(git rev-parse HEAD)"
 python3 aarch64/run-desktop.py /path/to/desktop
 ```
 
+`QUAKE_DATA` holds your existing `pak0.pak`. The builder fetches the pinned Freedoom data itself. Mesa's cross-build
+also needs Ninja, flex, bison, llvm-strip and Python venv support, as its script documents.
+
 The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
 data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
-Notepad, Scrawl, Six and Every Control. On macOS, Option is the guest's Super key: Option-Space opens the launcher
+Notepad, Scrawl, Six, Every Control, webb3, Doom and Quake. On macOS, Option is the guest's Super key: Option-Space opens the launcher
 and Option-S saves. Ctrl-Option-G grabs or releases input. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
 before closing QEMU. The root archive is temporary; keep your files on `/disk`.
 
 Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
-the software compositor, without the physical machines' Radeon acceleration; Six's compiler and language-server
+the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. Six's compiler and language-server
 tools are not included. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
 `serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
+
+File access goes through the service broker, giving each app start a fresh connection. Webb3 opens its Settings
+without a device key; add your server and key there. Its preferences and drafts use the persistent data disk.
+
+### ABI checks
 
 For the ABI checks, build the fixtures with `linux/a64-signal-test.sh` and `linux/unix-regression-tests.sh`, then:
 
