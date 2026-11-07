@@ -66,7 +66,7 @@ because blenders round differently; anything else prints `MISMATCH`.
 
 The window server records a frame and goes on; a thread holds the GL context, replays the frame, waits for
 the GPU and flips. A window's pixels are a texture updated only where a present changed them. A client hears
-FrameDone when its pixels are on screen. A thread reads the seat and writes the pointer to Cedar's hardware
+FrameDone when the render thread takes its frame, so it can draw the next one during the composite. A thread reads the seat and writes the pointer to Cedar's hardware
 cursor, so a window presenting whole frames can't delay it: at 10 whole 1000x700 frames a second, a cursor
 write took 4.5 ms at worst with this thread and 15 ms without (`results/rv64-gpu-20261106/batch/w*.log`).
 
