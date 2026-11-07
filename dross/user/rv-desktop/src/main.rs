@@ -8,7 +8,7 @@
 extern crate alloc;
 mod test_disk;
 
-use alloc::{format, vec};
+use alloc::{format, string::String, vec};
 use dross_abi::{rights, vm};
 use dross_rt::{
     Error, Handle,
@@ -155,9 +155,11 @@ impl Display {
                 g.pitch,
             )
         } else {
-            let len = 800 * 600 * 4;
+            // A check of the launcher's programs needs room for the largest: its window and frame.
+            let (width, height) = if boot.handle("module/seat-test").is_some() { (1280, 800) } else { (800, 600) };
+            let len = (width * height * 4) as u64;
             let len = (len + 4095) & !4095;
-            (sys::mem_create(len, 0).unwrap(), len, 800, 600, 800)
+            (sys::mem_create(len, 0).unwrap(), len, width, height, width)
         };
         let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).unwrap();
         // The GL compositor flips between this surface and the next.
@@ -211,6 +213,28 @@ impl Display {
         let found = on(self.at) || self.second.is_some_and(on);
         dross_rt::io::device_fence();
         found
+    }
+    /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks a picture.
+    fn print_shot(&self) {
+        let step = if self.physical { 6 } else { 3 };
+        // The surface on screen: the GL compositor flips between two.
+        let base = match (&self._gpu, self.second) {
+            (Some(gpu), Some(second)) if gpu.showing_second_surface() => second,
+            _ => self.at,
+        };
+        dross_rt::io::device_fence();
+        println!("shot {} {}", self.width / step, self.height / step);
+        for y in (0..self.height / step).map(|row| row * step) {
+            let mut line = String::with_capacity(self.width as usize / 2 + 8);
+            for x in (0..self.width / step).map(|column| column * step) {
+                let pixel = unsafe { ((base + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32).read_volatile() };
+                for digit in [pixel >> 20 & 15, pixel >> 12 & 15, pixel >> 4 & 15] {
+                    line.push(char::from_digit(digit, 16).unwrap());
+                }
+            }
+            println!("row {line}");
+        }
+        dross_rt::io::device_fence();
     }
     fn wait_color(&self, color: u32) {
         let end = sys::after_ms(FRAME_BOUND_MS);
@@ -380,7 +404,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             // Later checks need the link: it has no DHCP to wait for.
             if let Some(net) = network.as_mut() {
                 let mut bytes = [0; 16];
-                sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(10000)).expect("network ready");
+                sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).expect("network ready");
                 net.report = Handle(0);
             }
         }
@@ -396,15 +420,17 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     };
     let mut response = [0; 16];
     assert_eq!(
-        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(10000)).unwrap(),
+        // Softpipe's first frame can take much longer than the GPU's, on a machine that's itself emulated.
+        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).unwrap(),
         (5, 0)
     );
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, network.as_mut()));
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some(), network.as_mut()));
     let launched = launcher.is_some();
-    if headless && bridge.is_some() {
+    let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
+    if headless && bridge.is_some() && seat_lines.is_none() {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
@@ -453,11 +479,11 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     // Native USB and the granted UART both feed the existing seat channel.
     // Ctrl-D exits the supervisor; other ASCII input presses the key that types it. A terminal that closes ends only itself.
-    if !headless {
+    if !headless || seat_lines.is_some() {
         let mut uart = Uart::new(resources);
         // DROSS_RV_USB_DISK at build time: disks attach too, to measure input during that under the desktop.
         let start = if option_env!("DROSS_RV_USB_DISK").is_some() { rv_gpu::UsbHost::start_storage_on } else { rv_gpu::UsbHost::start_on };
-        let mut usb = resources.dma.map(|_| {
+        let mut usb = resources.dma.filter(|_| !headless).map(|_| {
             start(
                 resources.platform,
                 display.pci.clone().expect("display PCI broker"),
@@ -496,6 +522,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 if byte == 4 {
                     stop = true;
                     break;
+                }
+                if let Some(lines) = &mut seat_lines {
+                    lines.byte(byte, input, &display);
+                    continue;
                 }
                 press_ascii(input, byte, 0);
             }
@@ -654,7 +684,7 @@ fn click(input: Handle, x: i32, y: i32) {
     }
 }
 /// The launcher, with the bundle's programs and fonts.
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, network: Option<&mut Network>) -> Handle {
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> Handle {
     let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
@@ -665,8 +695,28 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, netw
         }
     }
     let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+    // What a program on OpenGL needs: gpud on the board, and Mesa's software rasterizer where there's no GPU.
+    let graphics: &[(&str, &str)] = if gpu {
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LD_PRELOAD", "/usr/lib/libgpud_drm.so"), ("GPUD_SOCKET", "/run/gpud/cedar.sock"), ("EGL_PLATFORM", "surfaceless")]
+    } else {
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LIBGL_ALWAYS_SOFTWARE", "1"), ("GALLIUM_DRIVER", "softpipe"), ("EGL_PLATFORM", "surfaceless")]
+    };
+    for (key, value) in graphics {
+        seed = seed.value(key, value);
+    }
+    // webb3's device key, from the bundle, and the certificates it trusts for the real server (desktop/README.md).
+    if let Some(key) = b.handle("module/webb3-key") {
+        seed = seed
+            .handle("grant/oscar-webb3/key", sys::dup(key, delegated).unwrap())
+            .value("webb3", "webb3.tdf.sh:8789")
+            .value("webb3-at", "192.168.0.199:8789")
+            .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+        if let Some(ca) = b.handle("module/webb3-ca") {
+            seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
+        }
+    }
     for (name, handle) in &b.handles {
-        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
+        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf") || *n == "en-words.txt") {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
         } else if (name.starts_with("module/oscar-") && name != "module/oscar-launcher") || name == "module/six-run" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
@@ -798,6 +848,56 @@ impl Network {
         if let Some(driver) = self.driver {
             println!("rv-desktop: GEM driver ended {:?}", sys::process_wait(driver, sys::after_ms(5000)));
             sys::close(driver).unwrap();
+        }
+    }
+}
+/// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat
+/// sends. `d USAGE` presses a key by USB usage, in hex, and `u USAGE` lets go; `h` is the launcher's hot key; `t TEXT` types;
+/// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout.
+struct SeatLines(String);
+impl SeatLines {
+    /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
+    fn key(input: Handle, usage: u8, down: bool) {
+        let state = if down { KeyState::Press } else { KeyState::Release };
+        send_input(input, Input::SeatKey { usage, state, modifiers: 0 });
+        send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] });
+    }
+    fn byte(&mut self, byte: u8, input: Handle, display: &Display) {
+        if byte != b'\n' && byte != b'\r' {
+            self.0.push(byte as char);
+            return;
+        }
+        let line = core::mem::take(&mut self.0);
+        println!("seat {line}");
+        let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
+        let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
+        match command {
+            "d" => Self::key(input, usage, true),
+            "u" => Self::key(input, usage, false),
+            "h" => {
+                for state in [KeyState::Press, KeyState::Release] {
+                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
+                }
+            }
+            "t" => type_text(input, rest),
+            "n" => {
+                Self::key(input, 0x28, true);
+                Self::key(input, 0x28, false);
+            }
+            "p" => {
+                if let (Some(x), Some(y), Some(down)) = (numbers.next(), numbers.next(), numbers.next()) {
+                    send_input(input, Input::Pointer { x, y, down: down != 0 });
+                }
+            }
+            "r" => send_input(input, Input::SecondaryPress { x: 0, y: 0 }),
+            "w" => {
+                if let Some(delta) = numbers.next() {
+                    send_input(input, Input::Wheel { x: 0, y: 0, delta });
+                }
+            }
+            "s" => display.print_shot(),
+            _ => {}
         }
     }
 }

@@ -125,6 +125,17 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
     },
+    // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
+    // desktop/quakegl/README.md.
+    Entry {
+        command: "quake",
+        module: "module/oscar-quakegl",
+        name: m::quake,
+        size: (640, 400),
+        environment: Environment::Linux,
+        services: &[],
+        helper: None,
+    },
     Entry {
         command: "webb3",
         module: "module/oscar-webb3",
@@ -141,6 +152,15 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
+    },
+    Entry {
+        command: "controls",
+        module: "module/oscar-controls",
+        name: m::controls,
+        size: (640, 520),
+        environment: Environment::Native,
+        services: &[],
         helper: None,
     },
 ];
@@ -478,7 +498,7 @@ impl Desktop<'_> {
 
 /// What a program that draws with Mesa needs, as the session gives its GPU window server.
 fn graphics_environment(b: &Bootstrap) -> Vec<String> {
-    let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET"]
+    let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET", "EGL_PLATFORM", "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER"]
         .iter()
         .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
         .collect();

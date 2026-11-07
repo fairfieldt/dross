@@ -612,6 +612,10 @@ impl Framebuffer {
         audio.status(&mut hardware)
     }
     pub fn clock_sampler(&self)->ClockSampler {self.clocks.clone()}
+    /// Whether scanout is on the second surface, for a check reading what's on screen.
+    pub fn showing_second_surface(&self)->bool {
+        self.acceleration.mmio().read(0x6810)==(self.gpu_base+(32<<20)+self.bytes()) as u32
+    }
     /// A CPU view of the surface after this one, which the driver flips to.
     pub fn second_surface(&self)->Handle {
         sys::mem_physical(self.vram_resource,self.vram_cpu+(32<<20)+self.bytes(),self.bytes()).expect("second scanout surface")
