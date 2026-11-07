@@ -1088,7 +1088,7 @@ impl Six {
                 }
                 let mut places = project::places_in_output(&text);
                 for hit in &mut places {
-                    hit.path = self.from_rundir(&hit.path);
+                    hit.path = self.path_in_project(&hit.path);
                 }
                 self.hits = places;
                 self.hit_at = usize::MAX;
@@ -1119,7 +1119,7 @@ impl Six {
     }
 
     /// A path a Linux program gave, as this program's own directory knows it: programs run in `rundir`, which can be further down.
-    fn from_rundir(&self, path: &str) -> String {
+    fn path_in_project(&self, path: &str) -> String {
         let root = self.vim.options.rootdir.trim_end_matches('/');
         let run = self.vim.options.rundir.trim_end_matches('/');
         if let Some(inside) = path.strip_prefix('/') {
@@ -1145,7 +1145,7 @@ impl Six {
             // What's been renamed goes by its new name.
             let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
             rows.push(ListRow::item(String::from(path), format!("{} {}", state.trim(), clean::identifier(path))));
-            let place = self.from_rundir(path);
+            let place = self.path_in_project(path);
             self.panel_rows.push((place, 0, 0));
         }
         self.fill_panel(ui, rows);
@@ -1189,6 +1189,19 @@ impl Six {
         match told {
             Some(at) => self.told_language[at].1 = version,
             None => self.told_language.push((path, version)),
+        }
+    }
+
+    fn tell_language_saved(&mut self, path: &str) {
+        let uri = format!("file://{}/{path}", self.vim.options.rootdir);
+        if self.told_language.iter().any(|(file, _)| file == path)
+            && let Some((process, client)) = &mut self.language
+        {
+            let bytes = client.saved(&uri);
+            let process = *process;
+            if !bytes.is_empty() {
+                self.requests.push(Request::Helper(Ask::Input { process, bytes }));
+            }
         }
     }
 
@@ -1524,6 +1537,7 @@ impl Six {
                 self.vim.note = Some(m::saved(String::from(path)));
                 self.vim.note_is_error = false;
                 self.vim.file_written(buffer, path, after);
+                self.tell_language_saved(path);
             }
             Err(failure) => {
                 let why = Self::why(&failure, ui);

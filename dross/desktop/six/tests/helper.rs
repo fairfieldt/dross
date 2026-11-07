@@ -163,6 +163,22 @@ fn a_language_server_hears_the_file_and_what_it_says_marks_it() {
     world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
     world.settle();
     assert_eq!(world.cursor(), (1, 4));
+    // Once it's answered, a save is what starts its slower check, and what it asks gets an answer.
+    let body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    let mut bytes = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    bytes.extend_from_slice(body);
+    let body = b"{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"client/registerCapability\",\"params\":{}}";
+    bytes.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    bytes.extend_from_slice(body);
+    told(&mut world, Tell::Output { process, error: false, bytes });
+    let answered = world.asked.iter().any(|ask| matches!(ask, Ask::Input { bytes, .. } if String::from_utf8_lossy(bytes).contains("\"id\":\"a\",\"result\":null")));
+    assert!(answered);
+    world.keys(":w<CR>");
+    let said = world.asked.iter().rev().find_map(|ask| match ask {
+        Ask::Input { process: to, bytes } if *to == process => Some(String::from_utf8_lossy(bytes).into_owned()),
+        _ => None,
+    });
+    assert!(said.unwrap().contains("\"method\":\"textDocument/didSave\""));
     // When it goes away nothing more is asked of it.
     told(&mut world, Tell::Exit { process, code: 1 });
     let before = world.asked.len();

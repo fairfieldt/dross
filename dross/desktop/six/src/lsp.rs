@@ -271,6 +271,17 @@ impl Client {
         }
     }
 
+    /// Says a file was saved, which is what sets rust-analyzer running `cargo check`. Held until the server is ready.
+    pub fn saved(&mut self, uri: &str) -> Vec<u8> {
+        let framed = frame(&format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}", quoted(uri)));
+        if self.ready {
+            framed
+        } else {
+            self.held.push(framed);
+            Vec::new()
+        }
+    }
+
     /// Bytes from the server. Returns what they amount to, and what to send in reply.
     pub fn feed(&mut self, bytes: &[u8]) -> (Vec<Heard>, Vec<u8>) {
         self.incoming.extend_from_slice(bytes);
@@ -285,6 +296,18 @@ impl Client {
                     reply.extend_from_slice(&held);
                 }
                 heard.push(Heard::Ready);
+                continue;
+            }
+            // A server asking for something it doesn't need an answer to go on: each gets one, of nothing.
+            if message.get("method").is_some()
+                && let Some(id) = message.get("id")
+            {
+                let id = match (id.number(), id.text()) {
+                    (Some(number), _) => format!("{number}"),
+                    (_, Some(text)) => quoted(text),
+                    _ => String::from("null"),
+                };
+                reply.extend_from_slice(&frame(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}")));
                 continue;
             }
             if message.get("method").and_then(Json::text) == Some("textDocument/publishDiagnostics")
