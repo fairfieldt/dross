@@ -1,0 +1,16 @@
+[package]
+name = "oscar-windowd-gl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Oscar's compositor painting through OpenGL ES on Mesa, for GPUs without Vulkan"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+oscar-desktop = { path = "../core" }
+oscar-desktop-native = { path = "../native" }
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-abi = { path = "../../abi" }
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
