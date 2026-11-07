@@ -505,9 +505,6 @@ impl<H: Hardware> Gem<H> {
     pub fn running(&self) -> bool {
         self.running
     }
-    pub fn tx_positions(&self) -> (usize, usize, usize) {
-        (self.tx_head, self.tx_tail, self.tx_count)
-    }
     pub fn pending_transmit(&self) -> usize {
         self.tx_count
     }

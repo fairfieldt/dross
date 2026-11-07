@@ -94,7 +94,7 @@ Both patches are checked before application and on repeated runs.
 
 The service admits at most 32 sockets, including reserved passive backlog slots
 and closing connections. A listener reserves one to four backlog slots. TCP
-buffers hold 32 KiB in each direction. Closing a pending connection aborts it;
+buffers hold 128 KiB in each direction. Closing a pending connection aborts it;
 an established connection may drain for at most five seconds after its last
 control endpoint closes. Loopback aliases, frame queues, timer dispatch batches,
 deferred work and connection tracking are bounded. The connection-tracking

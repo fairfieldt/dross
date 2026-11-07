@@ -33,7 +33,9 @@ use packet::Buf;
 
 pub const MAX_SOCKETS: usize = 1024;
 pub const MAX_BACKLOG: usize = 128;
-pub const BUFFER_BYTES: usize = 32 * 1024;
+/// 32 KiB held a one-way transfer on the Unmatched to 147 Mb/s up and 124 down, against 172 and 139 with this:
+/// results/rv64-net-20261106/logs/s3-up.log, s3-down.log, cpu-up.log and cpu-down.log.
+pub const BUFFER_BYTES: usize = 128 * 1024;
 /// How long a closed socket waits for its peer to take more of its data, or to finish. Giving up sends a reset, which
 /// loses what is undelivered, and shows a reader that hasn't reached the end yet an error instead.
 const ABANDON_NS: u64 = 30_000_000_000;

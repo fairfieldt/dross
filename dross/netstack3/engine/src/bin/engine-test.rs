@@ -203,7 +203,7 @@ fn wire(drop_syn: bool, drop_data: bool) {
         lab.receive(1, server, &large[offset..offset + n]);
         offset += n;
     }
-    // A second large response crosses the 32 KiB ring boundary as well.
+    // A second large response crosses the ring boundary as well.
     let mut offset = 0;
     while offset < large.len() {
         lab.until(|lab| lab.engines[1].readiness(server).unwrap().writable);
