@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import base64, hashlib, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
@@ -10,8 +10,12 @@ dross = desktop.parent
 out = desktop / 'target/ui-qemu'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
          'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf']
+# Where Notepad's frame is, cascaded from the terminal's, on the screen in --apps.
+NOTEPAD = (104, 68)
 # Focus starts on the newest window, the form. Alt-Tab goes on to Trash, then to the chat window.
 KEYS = ['tab', 'h', 'i', 'alt-tab', 'alt-tab', 'o', 'k', 'ret']
+# The middle of Trash's Help tile on the screen, for the first window with the pointer moved one for one.
+HELP_TILE = (112, 203)
 
 
 def run(*args, **kwargs):
@@ -32,10 +36,16 @@ def build_chat():
         '--bin', 'oscar-chat-gui', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
 
 
+def build_trash():
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-trash', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+
+
 def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     run(desktop / 'fonts/fetch.sh')
     if chat_gui:
         build_chat()
+    build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-ui-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
@@ -54,7 +64,7 @@ def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
         modules.append(('oscar-doom', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-doom'))
     if chat_gui:
         modules.append(('oscar-chat-gui', native / 'oscar-chat-gui'))
-    modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf'))
+    modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf'))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     modules += list(extra)
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', init_conf, '--rootfs', rootfs,
@@ -84,6 +94,35 @@ def to_png(ppm, png):
                     + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
 
 
+def changed_pixels(before, after, box):
+    """How many pixels of this box, left, top, right and bottom, differ between two screen dumps."""
+    def read(name):
+        data = (out / f'{name}.ppm').read_bytes()
+        _, size, _, pixels = data.split(b'\n', 3)
+        return int(size.split()[0]), pixels
+    (width, a), (_, b) = read(before), read(after)
+    left, top, right, bottom = box
+    return sum(a[(y * width + x) * 3:(y * width + x) * 3 + 3] != b[(y * width + x) * 3:(y * width + x) * 3 + 3]
+               for y in range(top, bottom) for x in range(left, right))
+
+
+def color_pixels(name, box, color):
+    """How many pixels of this box, left, top, right and bottom, have this color in a screen dump."""
+    data = (out / f'{name}.ppm').read_bytes()
+    _, size, _, pixels = data.split(b'\n', 3)
+    width = int(size.split()[0])
+    left, top, right, bottom = box
+    return sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == color for y in range(top, bottom) for x in range(left, right))
+
+
+def check_past_edge(before, shown, after, box):
+    """A popup showed in this box, outside its window, and left nothing behind."""
+    showing, left = changed_pixels(before, shown, box), changed_pixels(before, after, box)
+    print(f'popup past the edge: {showing} pixels changed outside the window, {left} left behind')
+    if showing < (box[2] - box[0]) * (box[3] - box[1]) // 4 or left:
+        raise SystemExit(f'no popup past the edge of its window, or it stayed: {showing} changed, {left} left, in {box}')
+
+
 def driver(log, monitor, mark, keys):
     """Types once the windows are up, and photographs the screen before and after."""
     for _ in range(9000):
@@ -111,7 +150,11 @@ def driver(log, monitor, mark, keys):
                 send(f'sendkey {key}')
             time.sleep(0.8)
         time.sleep(1.5)
-        send(f'screendump {out}/typed.ppm')
+        # What was typed may have ended the machine.
+        try:
+            send(f'screendump {out}/typed.ppm')
+        except BrokenPipeError:
+            return
         time.sleep(1)
 
 
@@ -183,12 +226,20 @@ def apps():
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
     keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
     keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret', 'pause', 'pause', 'shot-saved']
+    # Losing changes needs an answer, in an alert over the window: Enter there keeps them, and typing goes on where it was.
+    keys += list('kept') + ['meta_l-n', 'pause', 'pause', 'shot-unsaved', 'ret', 'pause', 'pause'] + list('x') + ['meta_l-s', 'pause', 'pause', 'shot-kept']
     # Text copied in Notepad goes to the terminal's shell through the window server. The wheel over
     # the terminal then shows its history and comes back.
     keys += list('echo') + ['spc', 'p', 'a', 's', 't', 'e', 'd', 'meta_l-a', 'meta_l-c', 'pause']
     keys += ['alt-tab', 'pause', 'meta_l-v', 'pause', 'ret', 'pause', 'shot-pasted']
     keys += list('seq') + ['spc', '9', '9', 'ret', 'pause', 'shot-history']
     keys += ['wheel1', 'wheel1', 'wheel1', 'pause', 'shot-wheel-back', 'wheel-1', 'wheel-1', 'wheel-1', 'pause', 'shot-wheel']
+    # Notepad, made as small as it goes by dragging its bottom edge. The Edit menu goes past that edge, and Select All, its
+    # last line, works from out there: all of the text is copied, and pasted after itself.
+    keys += ['alt-tab', 'pause', 'move-3000,-3000', f'move{NOTEPAD[0] + 280},{NOTEPAD[1] + 445}', 'button1', 'move0,-300', 'button0', 'pause', 'pause', 'shot-small-notepad']
+    keys += ['move-3000,-3000', f'move{NOTEPAD[0] + 60},{NOTEPAD[1] + 36}', 'button1', 'button0', 'pause', 'pause', 'shot-small-menu']
+    keys += ['move-3000,-3000', f'move{NOTEPAD[0] + 70},{NOTEPAD[1] + 190}', 'pause', 'button1', 'button0', 'pause', 'pause', 'move800,600', 'pause', 'shot-small-after']
+    keys += ['meta_l-c', 'ctrl-end', 'meta_l-v', 'pause', 'meta_l-s', 'pause', 'pause', 'shot-doubled']
     global out
     out = destination
     threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
@@ -208,7 +259,7 @@ def apps():
     listing = subprocess.run([debugfs, '-R', 'ls -l /home', str(disk)], capture_output=True, text=True).stdout
     print('saved', repr(saved))
     print(listing)
-    for name in ['windows', 'saved', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
+    for name in ['windows', 'saved', 'unsaved', 'kept', 'typed', 'pasted', 'history', 'wheel-back', 'wheel', 'small-notepad', 'small-menu', 'small-after', 'doubled']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -216,8 +267,9 @@ def apps():
         if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'saved' not in saved:
+    if b'saved' not in saved or saved.count(b'keptx') != 2:
         raise SystemExit(f'Notepad saved {saved!r}; see {log}')
+    check_past_edge('small-notepad', 'small-menu', 'small-after', (NOTEPAD[0] + 60, NOTEPAD[1] + 160, NOTEPAD[0] + 120, NOTEPAD[1] + 200))
 
 
 def boot_and_type(destination, disk, keys, ready='input ready'):
@@ -237,15 +289,100 @@ def boot_and_type(destination, disk, keys, ready='input ready'):
     threading.Thread(target=driver, args=(log, monitor, ready, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
+            ['timeout', os.getenv('TIMEOUT', '260'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
-             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick',
+             *(['-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick'] if disk else []),
              '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
             stdout=stream, stderr=subprocess.STDOUT).returncode
     return log, status
+
+
+def trash():
+    """Trash under the CPU window server, on its own: its commands, a file it was given, its controls from the keyboard
+    and the mouse, and its history. Typing exit ends it, which only the shell can do, and that ends the check."""
+    destination = desktop / 'target/ui-trash'
+    destination.mkdir(parents=True, exist_ok=True)
+    notes = destination / 'notes.txt'
+    notes.write_text('hello from a file\n')
+    image(here / 'qemu-trash-init.conf', destination, extra=[('notes.txt', notes)])
+    keys = ['pause', 'shot-prompt'] + typed_keys('cat notes.txt\nls\n') + ['pause', 'shot-commands']
+    # From the keyboard: to the controls, to Files, and back to the terminal by using it.
+    keys += ['ctrl-tab', 'pause', 'shot-controls', 'tab', 'ret', 'pause', 'shot-files']
+    # On to Clear, and the same again.
+    keys += ['ctrl-tab'] + ['tab'] * 3 + ['ret', 'pause', 'shot-cleared']
+    # With the mouse: the Help tile, from the screen's corner, then the history in half pages.
+    keys += ['move-2000,-2000', 'pause', f'move{HELP_TILE[0]},{HELP_TILE[1]}', 'pause', 'button1', 'button0', 'pause', 'shot-help']
+    keys += typed_keys('help\n') * 8 + ['pause', 'shot-end', 'pgup', 'pause', 'shot-older', 'pgdn', 'pause', 'shot-newer']
+    keys += typed_keys('exit\n')
+    # The check starts after the self-test, so the keyboard is ready long before the window.
+    log, status = boot_and_type(destination, None, keys, ready='display: taken')
+    shots = {}
+    for name in ['windows', 'prompt', 'commands', 'controls', 'files', 'cleared', 'help', 'end', 'older', 'newer', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+            shots[name] = (destination / f'{name}.ppm').read_bytes()
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'trash' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+            print(line[:170])
+    print('status', status)
+    if status != 33 or 'init: all checks passed' not in text or 'panic' in text:
+        raise SystemExit(f'trash failed: QEMU status {status}; see {log}')
+    different = [('prompt', 'commands'), ('commands', 'controls'), ('controls', 'files'), ('files', 'cleared'), ('cleared', 'help'), ('end', 'older')]
+    wrong = [pair for pair in different if shots[pair[0]] == shots[pair[1]]]
+    if wrong or shots['end'] != shots['newer']:
+        raise SystemExit(f'trash failed: nothing changed between {wrong}, or the history did not come back; see {destination}')
+    print('trash: ok')
+
+
+def controls():
+    """The window with every control in a language that reads each way, used from the keyboard: each kind of control, its
+    menus past the edge of the window, alerts, a form and the file window, each page, and the menu that ends it."""
+    native = desktop / 'target/x86_64-unknown-none/release'
+    for locale, forward in [('en', 'right'), ('ar-XB', 'left')]:
+        destination = desktop / f'target/ui-controls/{locale}'
+        destination.mkdir(parents=True, exist_ok=True)
+        conf = destination / 'init.conf'
+        conf.write_text((here / 'qemu-controls-init.conf').read_text().replace('LOCALE', locale))
+        image(conf, destination, extra=[('oscar-controls', native / 'oscar-controls')])
+        keys = ['pause', 'shot-choices'] + typed_keys('hi') + ['tab'] + typed_keys('x') + ['tab', 'up']
+        # A select's list, with the first line. Then the slider, as the window reads, the checkboxes and the radio buttons.
+        keys += ['tab', 'down', 'pause', 'shot-select', 'down', 'ret', 'pause', 'tab', forward, forward, 'tab', 'spc', 'tab', 'spc', 'tab', 'down', 'pause', 'shot-marked']
+        # An alert, and a question that Enter says no to, on its buttons. A form takes what's typed in it.
+        keys += ['tab', 'ret', 'pause', 'pause', 'shot-alert', 'ret', 'pause', 'tab', 'ret', 'pause', 'pause', 'shot-question', 'ret', 'pause']
+        keys += ['tab', 'ret', 'pause', 'pause'] + typed_keys('fd') + ['pause', 'shot-form', 'ret', 'pause']
+        # Menus, a line with a mark in one, and another menu to the side of it.
+        keys += ['alt-v', 'pause', 'shot-menu', 'w', 'pause', 'alt-v', 'z', 'pause', 'pause', 'shot-submenu', 'l', 'pause']
+        keys += ['alt-f', 'o', 'pause', 'pause', 'shot-files'] + typed_keys('report.txt\n') + ['pause', 'pause']
+        # The other pages, with something done on each.
+        keys += ['ctrl-pgdn', 'pause', 'shot-text'] + typed_keys('n') + ['ctrl-pgdn', 'pause', 'shot-lists', 'down', 'pause']
+        keys += ['ctrl-pgdn', 'pause', 'shot-paper'] + typed_keys('q') + ['pause', 'ctrl-pgdn', 'pause', 'shot-pictures', 'alt-f', 'q']
+        log, status = boot_and_type(destination, None, keys, ready='controls: open')
+        shots = {}
+        names = ['windows', 'choices', 'select', 'marked', 'alert', 'question', 'form', 'menu', 'submenu', 'files', 'text', 'lists', 'paper', 'pictures']
+        for name in names:
+            if (destination / f'{name}.ppm').exists():
+                to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+                shots[name] = (destination / f'{name}.ppm').read_bytes()
+        text = log.read_text(errors='replace')
+        for line in text.splitlines():
+            if 'controls:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+                print(line[:170])
+        print('status', status)
+        if status != 33 or 'init: all checks passed' not in text or 'controls: closed' not in text or 'panic' in text:
+            raise SystemExit(f'controls failed in {locale}: QEMU status {status}; see {log}')
+        # In a pseudo-locale, what it said reads backwards and these only hold the values.
+        wanted = ['File name: hi', 'Copies: 2', 'Size: Small', 'Volume: 32', 'Read only: on', 'Size: Large', "Can't Save", 'report.txt', 'fd', 'Command 10', 'Command 14', 'Opened report.txt', 'Used Text', 'Used Pictures']
+        missing = missing_any(text, wanted) if locale == 'en' else [value for value in ['hi', '32', 'fd', 'report.txt'] if value not in text]
+        if missing:
+            raise SystemExit(f'controls in {locale} never said {missing}; see {log}')
+        same = [pair for pair in zip(names[1:], names[2:]) if shots.get(pair[0]) == shots.get(pair[1])]
+        if same or len(shots) != len(names):
+            raise SystemExit(f'controls in {locale}: nothing changed between {same}, or a picture is missing; see {destination}')
+    print('controls: ok')
 
 
 def disk_desktop():
@@ -317,7 +454,8 @@ native {bin}/oscar-launcher @launch=windowd @services=services {grants} @/oscar/
 
 
 def scrawl():
-    """Scrawl under the CPU window server: types a letter, formats it, uses the menus and saves it."""
+    """Scrawl under the CPU window server: types a letter, formats it, uses the menus and saves it, with one line of a menu
+    past the bottom of the window."""
     destination = desktop / 'target/ui-scrawl'
     destination.mkdir(parents=True, exist_ok=True)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-scrawl', '--features', 'app',
@@ -361,14 +499,29 @@ def scrawl():
     # The Tools menu's windows. The spelling window takes its first suggestion for the word typed here.
     keys += ['ctrl-end', 'ret'] + typed('teh') + ['pause', 'alt-t', 'pause', 'shot-tools', 'w', 'pause', 'pause', 'shot-word-count', 'esc', 'pause']
     keys += ['alt-t', 'pause', 's', 'pause', 'pause', 'shot-spelling-window', 'ret', 'pause', 'pause', 'esc', 'pause', 'pause']
+    # A context menu low on the page goes past the window's bottom edge, and Paste, out there, doubles the text.
+    keys += ['meta_l-a', 'meta_l-c', 'ctrl-end', 'move-3000,-3000', 'move400,630', 'pause', 'shot-before-past', 'button2', 'button0', 'pause', 'shot-past']
+    keys += ['move0,62', 'pause', 'button1', 'button0', 'pause', 'pause', 'move-3000,-3000', 'move700,420', 'pause', 'shot-after-past']
     keys += ['meta_l-s', 'pause', 'pause', 'shot-save-as'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
     # The saved file is in the list, on top of the page, and opens by name.
     keys += ['meta_l-o', 'pause', 'pause', 'shot-open'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-reopened']
+    # Saving over another file asks, in an alert over the file window. Enter there cancels, and going to Replace replaces.
+    keys += typed('zz') + ['meta_l-shift-s', 'pause', 'pause'] + list('other') + ['ret', 'pause', 'pause', 'shot-saved-other']
+    keys += typed('y') + ['meta_l-shift-s', 'pause', 'pause'] + list('letter') + ['ret', 'pause', 'pause', 'shot-replace']
+    keys += ['ret', 'pause', 'pause', 'shot-not-replaced', 'ret', 'pause', 'pause', 'tab', 'ret', 'pause', 'pause', 'shot-replaced']
+    # While an alert asks about unsaved changes, a press on the page only brings it forward and typing goes to it. After it, the caret's where it was.
+    keys += typed('q') + ['meta_l-n', 'pause', 'pause', 'shot-unsaved', 'button1', 'button0', 'pause', 'shot-press-refused', 'w', 'pause', 'esc', 'pause', 'pause', 'shot-kept']
+    keys += typed('e') + ['meta_l-s', 'pause', 'pause']
+    # Word count stays above the page when the page is pressed, and the page takes typing.
+    keys += ['alt-t', 'pause', 'w', 'pause', 'pause', 'button1', 'button0', 'pause', 'shot-count-above'] + typed('r') + ['pause', 'shot-count-follows', 'alt-tab', 'pause', 'esc', 'pause']
+    keys += ['meta_l-s', 'pause', 'pause', 'shot-end']
     log, status = boot_and_type(destination, disk, keys)
     debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
     saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
+    other = subprocess.run([debugfs, '-R', 'cat /home/other.md', str(disk)], capture_output=True).stdout
     print('saved', repr(saved))
-    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'typed']:
+    print('other', repr(other))
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'before-past', 'past', 'after-past', 'save-as', 'saved', 'open', 'reopened', 'saved-other', 'replace', 'not-replaced', 'replaced', 'unsaved', 'press-refused', 'kept', 'count-above', 'count-follows', 'end', 'typed']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -376,8 +529,14 @@ def scrawl():
         if 'launcher:' in line or 'oscar-scrawl' in line or 'panic' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'receive' not in saved or b'*' not in saved or b'the' not in saved:
+    if b'receive' not in saved or b'*' not in saved or b'the' not in saved or saved.count(b'second line') != 2:
         raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
+    # The window's frame ends at 42 + 24 + 600 + 3.
+    check_past_edge('before-past', 'past', 'after-past', (410, 672, 460, 700))
+    # Typing went on where it was through each question: the press and the letter at the alert went nowhere. The press with
+    # only word count open reached the page, whose last line it put the caret on.
+    if b'zzyqe' not in saved or b'ther' not in saved or b'zz' not in other or b'zzy' in other:
+        raise SystemExit(f'Scrawl saved {saved!r} and {other!r}; see {log}')
 
 
 class NetworkedMachine:
@@ -444,11 +603,12 @@ def certificates(destination, name):
     return trusted, certificate, key, other
 
 
-def webb3(tls=None):
+def webb3(tls=None, switch=False):
     """Native webb3 under the CPU window server, against a fake server on this machine that it finds by name, through
     the e1000 and Netstack3. It has its network and key by grant. Lists its tasks, opens one with its pictures and
-    sends it a message. With `tls` 'good' it does so over TLS; with 'other', the server's certificate is from an
-    authority it doesn't trust, so nothing may be sent."""
+    sends it a message, which the task answers as it writes it, and then asks something. With `tls` 'good' it does so
+    over TLS; with 'other', the server's certificate is from an authority it doesn't trust, so nothing may be sent. With
+    `switch`, a key typed into Settings > Servers takes the window to a second server instead."""
     sys.path.insert(0, str(here))
     import fake_webb3
     destination = desktop / 'target/ui-webb3'
@@ -475,7 +635,7 @@ def webb3(tls=None):
         trusted, certificate, private, other = certificates(destination, fake_webb3.NAME)
         modules.append(('webb3-ca', trusted if tls == 'good' else other))
         # With TLS, the task opens by its number; without, from the keyboard.
-        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %open=1'
+        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch' + ('' if switch else ' %open=1')
         served = {'certificate': certificate, 'key': private}
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
@@ -510,9 +670,42 @@ def webb3(tls=None):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(monitor))
         shot(connection, 'lists')
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        if switch:
+            other = fake_webb3.Server(**served)
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            typed = {':': 'shift-semicolon', '/': 'slash', '.': 'dot', '-': 'minus'}
+            # Past the sidebar's bar, the search field and its sections to Settings, whose one row Up chooses, and which opens on
+            # Machines. Past the list's bar to the list, and up one row to Servers. Then to the address, the key and the button.
+            press(connection, 'tab', 'tab', 'tab', 'tab', 'up')
+            time.sleep(1)
+            press(connection, 'tab', 'tab', 'up')
+            time.sleep(1)
+            shot(connection, 'servers')
+            press(connection, 'tab')
+            press(connection, *[typed.get(c, c) for c in f'https://{fake_webb3.NAME}:{other.port}'])
+            press(connection, 'tab')
+            press(connection, *[typed.get(c, c) for c in fake_webb3.KEY])
+            press(connection, 'tab')
+            shot(connection, 'typed')
+            press(connection, 'ret')
+            until('the second server', lambda: all(other.seen('GET', path) for path in
+                                                   ['/api/sessions?', '/api/machines', '/api/events?list=1']))
+            time.sleep(3)
+            shot(connection, 'switched')
+            connection.sendall(b'quit\n')
+            machine.qemu.wait(timeout=30)
+            server.done.set()
+            other.done.set()
+            server.shutdown()
+            other.shutdown()
+            panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
+            if not all(r[3] for r in other.requests) or panicked:
+                raise SystemExit(f'webb3 failed: an unauthorized request to the second server, or a panic; see {log}')
+            print('webb3: switched to a second server with a typed key')
+            return
+        # J goes to the first task in the list, and Enter from there to its message box.
         if not tls:
-            press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+            press(connection, 'j', 'ret')
         until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
         until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
         until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
@@ -522,18 +715,410 @@ def webb3(tls=None):
         press(connection, *'hi')
         press(connection, 'ret')
         until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
-        time.sleep(1)
         shot(connection, 'sent')
+        # What it writes shows as it's written: the screen changes between pictures, with the reply not yet in.
+        until('the reply to begin', server.writing.is_set)
+        time.sleep(2)
+        shot(connection, 'writing')
+        time.sleep(1)
+        shot(connection, 'writing-more')
+        until('the reply', server.written.is_set)
+        # The reply counts as seen only when it's on screen, and it's the client that says so.
+        until('the reply to be seen', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/reviewed'))
+        shot(connection, 'answered')
+        # A question shows in the conversation, once the list has heard of it.
+        server.ask()
+        until('the question', lambda: len(server.seen('GET', '/api/inbox')) > 1)
+        time.sleep(2)
+        shot(connection, 'asked')
+        # The window's keys, from the message box. Search finds a message, and the keyboard goes on to what it found.
+        press(connection, 'ctrl-k', *'fuses')
+        until('the search', lambda: server.seen('GET', '/api/search?q=fuses'))
+        time.sleep(1)
+        shot(connection, 'found')
+        press(connection, 'ret', 'down')
+        until('a result opened', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items?tail=60&item=i1'))
+        time.sleep(1)
+        shot(connection, 'found-open')
+        press(connection, 'alt-left')
+        time.sleep(1)
+        shot(connection, 'back')
+        # F5 asks for the lists again.
+        lists = len(server.seen('GET', '/api/sessions?'))
+        press(connection, 'f5')
+        until('a refresh', lambda: len(server.seen('GET', '/api/sessions?')) > lists)
+        # In the Inbox the question is on screen, and the server hears that, a second later. The Menu key finds its row's menu.
+        press(connection, 'ctrl-1')
+        until('the question to be reported', lambda: any('inbox:q1' in json.loads(r[2])['items'] for r in server.seen('PUT', '/api/presence')))
+        press(connection, 'ret', 'compose')
+        time.sleep(1)
+        shot(connection, 'row-menu')
+        press(connection, 'esc')
+        # Closed elsewhere while it's open, the page stays, and asks how it ended.
+        server.inbox = []
+        server.say('inbox', {'id': fake_webb3.QUESTION['id'], 'sessionId': fake_webb3.TASK}, lists=True)
+        until('it to ask how the question ended', lambda: server.seen('GET', f"/api/inbox/{fake_webb3.QUESTION['id']}"))
+        time.sleep(1)
+        shot(connection, 'closed-here')
+        # Files, turned away as nginx does on the LAN. It says so, and Try again asks again, which is let through.
+        server.turning_away = '/api/files'
+        press(connection, 'ctrl-4')
+        until('Files to be turned away', lambda: server.seen('GET', '/api/files'))
+        time.sleep(1)
+        shot(connection, 'files-refused')
+        server.turning_away = None
+        press(connection, 'down', 'ret')
+        until('Try again to ask again', lambda: len(server.seen('GET', '/api/files')) > 1)
+        time.sleep(1)
+        shot(connection, 'files-again')
+        # And closing says so.
+        press(connection, 'ctrl-q')
+        until('the window to say it has closed', lambda: any(json.loads(r[2])['state'] == 'closing' for r in server.seen('PUT', '/api/presence')))
         connection.sendall(b'quit\n')
     machine.qemu.wait(timeout=30)
     server.done.set()
     server.shutdown()
+    reports = [json.loads(r[2]) for r in server.seen('PUT', '/api/presence')]
+    if len({report['conn'] for report in reports}) != 1 or reports[0]['state'] != 'foreground':
+        raise SystemExit(f'webb3 failed: reported {reports}; see {log}')
     sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
     # The selftest's budget check ends a child with a panic on purpose.
     panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
     if sent['payload']['content'][0]['text'] != 'hi' or not all(r[3] for r in server.requests) or panicked:
         raise SystemExit(f'webb3 failed: sent {sent}, or an unauthorized request, or a panic; see {log}')
+    reviewed = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/reviewed')[0][2])
+    pictures = [(destination / f'{name}.ppm').read_bytes() for name in ['sent', 'writing', 'writing-more', 'answered', 'asked', 'closed-here', 'files-refused', 'files-again']]
+    if reviewed['itemId'] != server.session['finalItemId'] or len(set(pictures)) != len(pictures):
+        raise SystemExit(f'webb3 failed: reviewed {reviewed}, or the screen stayed the same between pictures; see {destination}')
     print('webb3: ok')
+
+
+def webb3_disk():
+    """webb3 with both files and the network through the broker, as a line of the list on the disk says. A draft typed into
+    a task reaches the disk, and after a reboot it's back in the task's message box, from where it's sent. A file on the disk
+    is then chosen in the file window and goes up with a message."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / 'target/ui-webb3-disk'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher', 'oscar-webb3']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    device_key = destination / 'webb3-key'
+    device_key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', device_key))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'home/note.txt').write_text('from the disk')
+        (Path(tree) / 'oscar/bin' / version).mkdir(parents=True)
+        (Path(tree) / 'oscar/apps.conf').write_text('webb3 oscar-webb3 native 800x640 files,network webb3\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    server = fake_webb3.Server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-webb3-disk-init.conf').read_text().replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    devices = ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+               '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick']
+    folder = f'/home/.webb3/10.0.2.2-{server.port}'
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
+    on_disk = lambda *command: subprocess.run([sbin / 'debugfs', '-R', ' '.join(command), disk], capture_output=True, text=True).stdout
+
+    def boot_to_task(name):
+        machine = NetworkedMachine(destination, devices)
+        # The program's own word for it, as the server has seen the lists of any boot before this one.
+        machine.until('the lists', lambda: all(server.seen('GET', path) for path in ['/api/sessions?', '/api/machines', '/api/events?list=1']) and
+                      'webb3: 1 tasks' in machine.log.read_text(errors='replace'))
+        machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
+        time.sleep(3)
+        connection = socket.socket(socket.AF_UNIX)
+        connection.connect(str(machine.monitor))
+        opened = len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
+        # J goes to the first task in the list, and Enter from there to its message box.
+        machine.press(connection, 'j', 'ret')
+        machine.until('the task', lambda: len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items')) > opened)
+        time.sleep(2)
+        machine.shot(connection, name)
+        return machine, connection
+
+    def end(machine, connection):
+        connection.sendall(b'quit\n')
+        connection.close()
+        machine.qemu.wait(timeout=30)
+        shutil.copy2(machine.log, destination / f'qemu-{time.monotonic_ns()}.log')
+
+    machine, connection = boot_to_task('typed')
+    machine.press(connection, *'hi')
+    # Past the moment it waits to save, and the disk's own commit.
+    time.sleep(7)
+    machine.shot(connection, 'draft')
+    end(machine, connection)
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    drafts = json.loads(on_disk('cat', f'{folder}/drafts.json') or 'null')
+    if not drafts or drafts['drafts'][fake_webb3.TASK]['text'] != 'hi':
+        raise SystemExit(f'webb3-disk failed: the draft on the disk is {drafts}; see {machine.log}')
+    # A name with no inode is what a rename left behind in the directory: nothing's there.
+    if any('.saving' in line and line.split()[0] != '0' for line in on_disk('ls -l', folder).splitlines()):
+        raise SystemExit(f'webb3-disk failed: left a file half-saved; see {machine.log}')
+
+    machine, connection = boot_to_task('restored')
+    machine.press(connection, 'ret')
+    machine.until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
+    time.sleep(7)
+    machine.shot(connection, 'sent')
+    # From the message box to Attach, then a file's name in its window, then on to Send.
+    machine.press(connection, 'tab', 'ret')
+    time.sleep(3)
+    machine.shot(connection, 'file-window')
+    machine.press(connection, *'note', 'dot', *'txt', 'ret')
+    time.sleep(3)
+    machine.shot(connection, 'attached')
+    machine.press(connection, 'tab', 'ret')
+    machine.until('the file', lambda: server.seen('POST', '/api/blobs'))
+    machine.until('the message with it', lambda: len(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')) > 1)
+    time.sleep(7)
+    machine.shot(connection, 'sent-file')
+    end(machine, connection)
+    server.done.set()
+    server.shutdown()
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    sends = server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')
+    sent = json.loads(sends[0][2])
+    if sent['payload']['content'][0]['text'] != 'hi':
+        raise SystemExit(f'webb3-disk failed: sent {sent}; see {machine.log}')
+    uploaded = json.loads(server.seen('POST', '/api/blobs')[0][2])
+    if uploaded != {'mediaType': 'text/plain', 'data': base64.b64encode(b'from the disk').decode()}:
+        raise SystemExit(f'webb3-disk failed: uploaded {uploaded}; see {machine.log}')
+    sent = json.loads(sends[1][2])
+    if sent['payload']['content'] != [{'type': 'file', 'blob': 'feed', 'mediaType': 'text/plain', 'name': 'note.txt'}]:
+        raise SystemExit(f'webb3-disk failed: sent {sent}; see {machine.log}')
+    left = json.loads(on_disk('cat', f'{folder}/drafts.json') or 'null')
+    if left != {'drafts': {}}:
+        raise SystemExit(f'webb3-disk failed: once sent, the draft on the disk is {left}; see {machine.log}')
+    parts = json.loads(on_disk('cat', f'{folder}/draft-parts.json') or 'null')
+    if parts != {}:
+        raise SystemExit(f'webb3-disk failed: once sent, what the draft had on the disk is {parts}; see {machine.log}')
+    print('webb3-disk: ok')
+
+
+def webb3_files(tls=False):
+    """Saving shared files to a real disk, through everything real: a file larger than the guest's memory goes to the disk
+    whole, with its hash right, while the rest of the client answers. Then a disk that fills up, a connection that's cut, a
+    refusal, a hash that's wrong and a cancel each say so and leave nothing behind. Also shows a text file and a picture.
+    With `tls`, it all goes over TLS, as it does to a real server."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / ('target/ui-webb3-files-tls' if tls else 'target/ui-webb3-files')
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher', 'oscar-webb3']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    device_key = destination / 'webb3-key'
+    device_key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', device_key))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    # Past the guest's 2 GiB, so that a file held in memory couldn't work.
+    large = int(os.getenv('WEBB3_FILE_MIB', '2200')) << 20
+    disk_mib = (large >> 20) + 300
+    disk = destination / 'disk.img'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'oscar/bin' / version).mkdir(parents=True)
+        (Path(tree) / 'oscar/apps.conf').write_text('webb3 oscar-webb3 native 800x640 files,network webb3\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, disk_mib, tree, stdout=subprocess.DEVNULL)
+    served = {}
+    if tls:
+        trusted, certificate, private, _ = certificates(destination, fake_webb3.NAME)
+        modules.append(('webb3-ca', trusted))
+        served = {'certificate': certificate, 'key': private}
+    server = fake_webb3.Server(**served)
+    # The list is newest first, and J goes down it.
+    wrong = fake_webb3.PATTERN[:4096]
+    server.files = [
+        fake_webb3.shared('text', 'fuses.txt', len(fake_webb3.TEXT), kind='text', media='text/plain', note='The readings'),
+        fake_webb3.shared('notes', 'fuses.md', len(fake_webb3.MARKDOWN), kind='text', media='text/markdown'),
+        fake_webb3.shared('picture', 'panel.png', len(fake_webb3.PICTURE), kind='image', media='image/png'),
+        fake_webb3.shared('large', 'large.bin', large, fake_webb3.pattern_hash(large)),
+        fake_webb3.shared('huge', 'huge.bin', 512 << 20),
+        fake_webb3.shared('full', 'full.bin', (disk_mib + 100) << 20),
+        fake_webb3.shared('cut', 'cut.bin', 64 << 20),
+        fake_webb3.shared('refused', 'refused.bin', 4096),
+        fake_webb3.shared('wrong', 'wrong.bin', len(wrong), 'ab' * 32),
+    ]
+    server.file_behavior = {'text': fake_webb3.TEXT, 'notes': fake_webb3.MARKDOWN, 'picture': fake_webb3.PICTURE, 'cut': 'cut', 'refused': 'refuse', 'wrong': wrong, 'huge': 'slow'}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    where = f'%webb3=10.0.2.2:{server.port}'
+    if tls:
+        where = f'@module/webb3-ca=grant/oscar-webb3/ca %webb3={fake_webb3.NAME}:{server.port} %webb3-at=10.0.2.2:{server.port}'
+    conf.write_text((here / 'qemu-webb3-disk-init.conf').read_text().replace('%webb3=10.0.2.2:PORT', where))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    devices = ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+               '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick']
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
+    on_disk = lambda *command: subprocess.run([sbin / 'debugfs', '-R', ' '.join(command), disk], capture_output=True, text=True).stdout
+    machine = NetworkedMachine(destination, devices)
+    machine.end = time.monotonic() + int(os.getenv('TIMEOUT', '900'))
+    logged = lambda words: words in machine.log.read_text(errors='replace')
+    machine.until('the lists', lambda: logged('webb3: 1 tasks'))
+    machine.until('the keyboard', lambda: logged('input ready'))
+    time.sleep(3)
+    connection = socket.socket(socket.AF_UNIX)
+    connection.connect(str(machine.monitor))
+
+    def next_file(wanted):
+        # J goes down the list, and opens each file.
+        machine.press(connection, 'j')
+        machine.until(f'{wanted}\'s details', lambda: server.seen('GET', f'/api/files/{wanted}'))
+        time.sleep(1)
+
+    def download():
+        # Download is second on the row's menu, and Enter takes the name it suggests.
+        machine.press(connection, 'shift-f10', 'down', 'ret')
+        time.sleep(2)
+        machine.press(connection, 'ret')
+
+    machine.press(connection, 'ctrl-4')
+    machine.until('the files', lambda: server.seen('GET', '/api/files'))
+    time.sleep(1)
+    machine.shot(connection, 'list')
+    next_file('text')
+    machine.until('its text', lambda: server.seen('GET', '/api/files/text/content'))
+    time.sleep(1)
+    machine.shot(connection, 'text')
+    download()
+    machine.until('it to be saved', lambda: logged('webb3: saved file 1'))
+    # Saving it again asks, and Enter on the question is No, so that it takes Tab to say Yes.
+    newer = fake_webb3.TEXT.replace(b'fine', b'good')
+    server.file_behavior['text'] = newer
+    download()
+    time.sleep(2)
+    machine.shot(connection, 'replacing')
+    machine.press(connection, 'tab', 'ret')
+    machine.until('it to be replaced', lambda: logged('webb3: saved file 2'))
+    next_file('notes')
+    machine.until('its text', lambda: server.seen('GET', '/api/files/notes/content'))
+    time.sleep(1)
+    machine.shot(connection, 'markdown')
+    next_file('picture')
+    machine.until('the picture', lambda: server.seen('GET', '/api/files/picture/content'))
+    time.sleep(1)
+    machine.shot(connection, 'picture')
+
+    next_file('large')
+    machine.shot(connection, 'large')
+    download()
+    machine.until('the download', lambda: server.seen('GET', '/api/files/large/content'))
+    started = time.monotonic()
+    machine.until('it to get going', lambda: server.sent.get('large', 0) > large // 8)
+    machine.shot(connection, 'saving')
+    # The rest of the client goes on: an event brings a request, while the file is coming as fast as it can.
+    answers = []
+    for _ in range(5):
+        asked = time.monotonic()
+        with server.lock:
+            count = sum(1 for request in server.requests if request[1] == '/api/files')
+        server.say('file', {}, lists=True)
+        while sum(1 for request in server.requests if request[1] == '/api/files') == count:
+            if time.monotonic() - asked > 30:
+                raise SystemExit(f'webb3-files failed: an event brought no request during a download; see {machine.log}')
+            time.sleep(0.002)
+        answers.append(time.monotonic() - asked)
+        time.sleep(1)
+    print(f'webb3-files: during the download an event brought a request in {[round(a, 3) for a in answers]} s')
+    during = server.sent.get('large', 0)
+    machine.until('it to be saved', lambda: logged('webb3: saved file 3'))
+    elapsed = time.monotonic() - started
+    print(f'webb3-files: {large >> 20} MiB saved in {elapsed:.1f} s, {(large >> 20) / elapsed:.1f} MiB/s')
+    if during >= large:
+        print('webb3-files: note: the file had all been sent before the last event')
+    machine.shot(connection, 'saved')
+    if max(answers) > 2:
+        raise SystemExit(f'webb3-files failed: the client took {answers} s to answer during a download; see {machine.log}')
+
+    # Once the line for that has gone by itself.
+    time.sleep(7)
+    next_file('huge')
+    download()
+    machine.until('it to get going', lambda: server.sent.get('huge', 0) > 8 << 20)
+    machine.shot(connection, 'canceling')
+    # From the list past Previous, Next, Copy link, Download and the task's link to the line's Cancel.
+    machine.press(connection, 'tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'ret')
+    machine.until('it to stop', lambda: 'huge' in server.closed_early)
+    time.sleep(2)
+    machine.shot(connection, 'canceled')
+
+    expected = [('full', 5, 'NoSpace'), ('cut', 6, 'Network'), ('refused', 7, 'Refused'), ('wrong', 8, 'Mismatch')]
+    for wanted, id, problem in expected:
+        next_file(wanted)
+        download()
+        machine.until(f'{wanted} to fail', lambda: logged(f"webb3: didn't save file {id}: {problem}"))
+        time.sleep(1)
+        machine.shot(connection, wanted)
+    time.sleep(6)
+    connection.sendall(b'quit\n')
+    connection.close()
+    machine.qemu.wait(timeout=30)
+    server.done.set()
+    server.shutdown()
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    text = machine.log.read_text(errors='replace')
+    if any('webb3' in line and 'panic' in line for line in text.splitlines()):
+        raise SystemExit(f'webb3-files failed: a panic; see {machine.log}')
+    if 'large.bin' not in on_disk('ls -l', '/home'):
+        raise SystemExit(f'webb3-files failed: large.bin isn\'t there: {on_disk("ls -l", "/home")}')
+    if on_disk('cat', '/home/fuses.txt').encode() != newer:
+        raise SystemExit(f'webb3-files failed: fuses.txt holds {on_disk("cat", "/home/fuses.txt")}; see {machine.log}')
+    saved = destination / 'large.saved'
+    on_disk('dump', '/home/large.bin', str(saved))
+    digest = hashlib.sha256()
+    with saved.open('rb') as stream:
+        while piece := stream.read(1 << 20):
+            digest.update(piece)
+    saved_size = saved.stat().st_size
+    saved.unlink()
+    if saved_size != large or digest.hexdigest() != server.files[3]['sha256']:
+        raise SystemExit(f'webb3-files failed: {saved_size} bytes on the disk with hash {digest.hexdigest()}; see {machine.log}')
+    # A name with no inode is what a rename left behind in the directory: nothing's there.
+    listing = on_disk('ls -l', '/home').splitlines()
+    left = [line for line in listing if line.split() and line.split()[0] != '0' and any(name in line for name in ['.partial', 'huge', 'full', 'cut', 'refused', 'wrong'])]
+    if left:
+        raise SystemExit(f'webb3-files failed: left {left} on the disk; see {machine.log}')
+    print('webb3-files: ok')
 
 
 def webb3_net(tls=False):
@@ -692,6 +1277,7 @@ def services():
     destination.mkdir(parents=True, exist_ok=True)
     build_chat()
     run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     for package in ['oscar-desktop-native', 'oscar-launcher']:
@@ -915,6 +1501,7 @@ def python():
     destination = desktop / 'target/ui-python'
     destination.mkdir(parents=True, exist_ok=True)
     run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -991,7 +1578,67 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
     print('python: ok')
 
 
+def keyboard():
+    """Typing through the USB seat on each layout, into the form's name field: Arabic with lam and alef from one key and a
+    shortcut by where its Latin letter is, US dead keys with right Alt, the test composer, and a held key repeating."""
+    base = (here / 'qemu-init.conf').read_text()
+    out.mkdir(parents=True, exist_ok=True)
+    arabic = ['tab', 's', 'b', 'meta_l-a', 'meta_l-c', 'end', 'meta_l-v', 'meta_l-shift-spc', 's']
+    dead = ['tab', 'apostrophe', 'e', 'apostrophe', 'b', 'shift-apostrophe', 'a', 'alt_r-o']
+    composed = ['tab', 'k', 'a', 'n', 'a', 'shot-composing', 'spc', 'h', 'o', 'esc', 'n', 'o', 'ret']
+    cases = [
+        ('ar,us', arabic, lambda name: name == 'سلاسلاs'),
+        ('us-intl', dead, lambda name: name == "é'bäó"),
+        ('test-composer', composed, lambda name: name == 'かなの'),
+        ('us', ['tab', 'a 1000'], lambda name: name.startswith('aaaaa') and set(name) == {'a'}),
+    ]
+    failures = []
+    for layout, keys, wanted in cases:
+        destination = desktop / f'target/ui-keyboard-{layout.replace(",", "-")}'
+        destination.mkdir(parents=True, exist_ok=True)
+        conf = destination / 'init.conf'
+        conf.write_text(base.replace('native oscar-session ', f'native oscar-session %layout={layout} '))
+        loader = image(conf, destination)
+        esp = destination / 'esp'
+        shutil.rmtree(esp, ignore_errors=True)
+        (esp / 'EFI/BOOT').mkdir(parents=True)
+        shutil.copy2(loader, esp / 'EFI/BOOT/BOOTX64.EFI')
+        code, variables = firmware()
+        shutil.copy2(variables, destination / 'vars.fd')
+        log = destination / 'qemu.log'
+        monitor = destination / 'monitor.sock'
+        monitor.unlink(missing_ok=True)
+        log.write_text('')
+        threading.Thread(target=driver, args=(log, monitor, 'uicheck: windows open', keys), daemon=True).start()
+        with log.open('w') as stream:
+            status = subprocess.run(
+                ['timeout', os.getenv('TIMEOUT', '200'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
+                 '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+                 '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+                 '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+                 '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+                 '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
+                stdout=stream, stderr=subprocess.STDOUT).returncode
+        text = log.read_bytes().decode(errors='replace')
+        found = re.search(r'uicheck: form name Some\("(.*)"\)', text)
+        name = found.group(1) if found else None
+        print(f'keyboard {layout}: name {name!r}, QEMU status {status}')
+        if status != 33 or 'panic' in text or name is None or not wanted(name):
+            failures.append(layout)
+    for name in ['composing', 'typed']:
+        path = out / f'{name}.ppm'
+        if path.exists():
+            to_png(path, out / f'{name}.png')
+    if failures:
+        raise SystemExit(f'keyboard failed on {failures}; see {desktop}/target/ui-keyboard-*/qemu.log')
+    print('keyboard: ok')
+
+
 def main():
+    if '--keyboard' in sys.argv:
+        return keyboard()
+    if '--trash' in sys.argv:
+        return trash()
     if '--python' in sys.argv:
         return python()
     if '--disk-desktop' in sys.argv:
@@ -1008,12 +1655,22 @@ def main():
         return apps()
     if '--scrawl' in sys.argv:
         return scrawl()
+    if '--webb3-files' in sys.argv:
+        return webb3_files()
+    if '--webb3-files-tls' in sys.argv:
+        return webb3_files(tls=True)
+    if '--controls' in sys.argv:
+        return controls()
     if '--webb3' in sys.argv:
         return webb3()
     if '--webb3-tls' in sys.argv:
         return webb3('good')
     if '--webb3-untrusted' in sys.argv:
         return webb3('other')
+    if '--webb3-servers' in sys.argv:
+        return webb3('good', switch=True)
+    if '--webb3-disk' in sys.argv:
+        return webb3_disk()
     if '--webb3-net' in sys.argv:
         return webb3_net()
     if '--webb3-net-tls' in sys.argv:
@@ -1067,6 +1724,12 @@ def main():
     missing = missing_any(text, wanted)
     if status != 33 or missing:
         raise SystemExit(f'toolkit check failed: QEMU status {status}, missing {missing}; see {log}')
+    # The form is in Arabic, on top: its yellow title tab is at the right of its title bar, and none is on the left.
+    tab = bytes.fromhex('f3c54d')
+    bar = 94 + 3, 94 + 21
+    right, left = color_pixels('windows', (528, bar[0], 612, bar[1]), tab), color_pixels('windows', (150, bar[0], 500, bar[1]), tab)
+    if right < 300 or left:
+        raise SystemExit(f'the form title bar is not mirrored: {right} tab pixels on the right, {left} on the left; see {out}/windows.png')
 
 
 if __name__ == '__main__':

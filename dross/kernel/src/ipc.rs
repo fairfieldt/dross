@@ -132,6 +132,8 @@ static PAIRS: Mutex<Vec<Weak<Pair>>> = Mutex::new(Vec::new());
 
 struct Side {
     queue: VecDeque<Message>,
+    /// Messages taken from `queue`, ever, wrapping.
+    read: u32,
     bound: Option<(Arc<Notification>, u64)>,
 }
 
@@ -169,7 +171,7 @@ impl ChannelEnd {
         let charge = account.reserve(1024)?;
         // Reserve both receive wait lists before publishing either endpoint or
         // changing the registry. Failure releases the first list and the charge.
-        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), bound: None });
+        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), read: 0, bound: None });
         let sides = [side()?, side()?];
         let _graph = GRAPH.lock();
         let mut registry = PAIRS.lock();
@@ -207,7 +209,7 @@ impl ChannelEnd {
         caller: Arc<crate::process::Process>,
     ) -> Result<(Arc<ChannelEnd>, Arc<ChannelEnd>), Error> {
         let charge = account.reserve(1024)?;
-        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), bound: None });
+        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), read: 0, bound: None });
         let pair = Arc::new(Pair {
             ends: Mutex::new([Weak::new(), Weak::new()]),
             _charge: charge,
@@ -252,6 +254,10 @@ impl ChannelEnd {
         }
         self.pair.signals[self.peer()].set(mask, bits);
         Ok(())
+    }
+    /// How many messages the other end has read, ever, and how many this end has written that it hasn't.
+    pub fn progress(&self) -> (u32, usize) {
+        self.pair.sides[self.peer()].update_one(|s| (s.read, s.queue.len()))
     }
     pub fn signals(&self) -> Arc<crate::events::Signals> {
         self.pair.signals[self.side].clone()
@@ -321,6 +327,7 @@ impl ChannelEnd {
             }
             Some(_) => {
                 let message = s.queue.pop_front().unwrap();
+                s.read = s.read.wrapping_add(1);
                 if s.queue.is_empty() {
                     s.queue = VecDeque::new();
                     self.pair.signals[self.side].set(dross_abi::event::READABLE, 0);

@@ -15,4 +15,13 @@ fn main() {
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name);
         fs::write(out, bytes).expect("embed native desktop ELF");
     }
+    // The terminal's fonts.
+    for name in ["DROSS_RV_FONT_SANS", "DROSS_RV_FONT_MONO"] {
+        println!("cargo:rerun-if-env-changed={name}");
+        let file = env::var(name)
+            .unwrap_or_else(|_| panic!("use rv64/build.sh rv-desktop to provision {name}"));
+        println!("cargo:rerun-if-changed={file}");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name);
+        fs::write(out, fs::read(&file).expect("desktop font")).expect("embed desktop font");
+    }
 }

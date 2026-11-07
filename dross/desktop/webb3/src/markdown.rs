@@ -414,6 +414,35 @@ pub fn blocks_with(source: &str, files: Option<Files>) -> Vec<Block> {
     b.out
 }
 
+/// A Markdown text's lines with no marks, as a list row reads them: each with its spaces closed up, and none empty. Links
+/// and pictures are their words, and code is its text. A soft break ends a line, as in the text as it was written.
+pub fn plain_lines(source: &str) -> Vec<String> {
+    fn flush(line: &mut String, lines: &mut Vec<String>) {
+        for part in line.split('\n') {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            if !words.is_empty() {
+                lines.push(words.join(" "));
+            }
+        }
+        line.clear();
+    }
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let (mut line, mut lines) = (String::new(), Vec::new());
+    for event in Parser::new_ext(source, options) {
+        match event {
+            Event::Text(text) | Event::Code(text) => line.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => line.push('\n'),
+            // What's inside a sentence isn't the end of a line. Anything else is.
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image) => {}
+            Event::Start(_) | Event::End(_) => flush(&mut line, &mut lines),
+            _ => {}
+        }
+    }
+    flush(&mut line, &mut lines);
+    lines
+}
+
 /// A Markdown text as one plain line, for titles.
 pub fn plain_text(source: &str) -> String {
     let blocks = blocks(source);

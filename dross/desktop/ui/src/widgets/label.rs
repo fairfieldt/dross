@@ -3,14 +3,42 @@ use alloc::string::String;
 use oscar_text::{Align as TextAlign, TextLayout, Truncate, clean};
 
 /// Text for display: the program's own words, or content from elsewhere.
+#[derive(Clone)]
 pub enum Text {
     Message(Msg),
     Plain(String),
+}
+impl From<Msg> for Text {
+    fn from(message: Msg) -> Self {
+        Self::Message(message)
+    }
+}
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::Plain(text)
+    }
+}
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::Plain(String::from(text))
+    }
+}
+
+impl Text {
+    /// What it says in this window.
+    pub(super) fn words(&self, cx: &Cx) -> String {
+        match self {
+            Self::Message(message) => cx.format(message),
+            Self::Plain(text) => String::from(clean::display(text)),
+        }
+    }
 }
 
 /// Text that wraps, or truncates on one line.
 pub struct Label {
     source: Text,
+    tip: Option<Text>,
+    tip_words: String,
     size: Option<u32>,
     color: Option<u32>,
     truncate: Option<Truncate>,
@@ -33,6 +61,8 @@ impl Label {
     fn with(source: Text) -> Self {
         Self {
             source,
+            tip: None,
+            tip_words: String::new(),
             size: None,
             color: None,
             truncate: None,
@@ -70,10 +100,24 @@ impl Label {
         self.align = TextAlign::End;
         self
     }
+    /// Says more when the pointer rests on it, as a full date on an age does.
+    pub fn tooltip(mut self, tip: impl Into<Text>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+    /// Changes what it says then. Call through `Ui::update`.
+    pub fn set_tooltip(&mut self, tip: impl Into<Text>) {
+        self.tip = Some(tip.into());
+        self.tip_words.clear();
+    }
     /// Replaces the text. Call through `Ui::update`.
     pub fn set_message(&mut self, message: Msg) {
         self.source = Text::Message(message);
         self.invalidate();
+    }
+    /// Changes its color. Call through `Ui::update`.
+    pub fn set_color(&mut self, color: u32) {
+        self.color = Some(color);
     }
     /// Replaces the content. Call through `Ui::update`.
     pub fn set_plain(&mut self, text: impl Into<String>) {
@@ -105,31 +149,24 @@ impl Label {
         if self.layout.is_some() && self.laid_out_width == physical {
             return;
         }
-        let language = String::from(cx.intl().language());
-        let base = match self.source {
-            Text::Message(_) => cx.interface_style(size),
-            Text::Plain(_) => cx.content_style(size),
+        let (text, base) = match self.source {
+            Text::Message(_) => cx.interface_text(size),
+            Text::Plain(_) => cx.content_text(size),
         };
         let style = oscar_text::Style {
-            size: base.size,
             family: self.family,
-            direction: base.direction,
-            locale: Some(&language),
             align: self.align,
+            ..base
         };
         let (resolved, truncate) = (self.resolved.as_deref().unwrap_or(""), self.truncate);
         match (truncate, physical) {
             (Some(mode), Some(limit)) => {
-                self.layout = Some(
-                    cx.text_system()
-                        .layout_truncated(resolved, &style, limit, mode)
-                        .0,
-                );
+                self.layout = Some(text.layout_truncated(resolved, &style, limit, mode).0);
             }
             _ => match &mut self.layout {
                 // Rewrapping keeps the shaping, which is the expensive part.
                 Some(layout) if truncate.is_none() => layout.rewrap(physical),
-                _ => self.layout = Some(cx.text_system().layout(resolved, &style, physical)),
+                _ => self.layout = Some(text.layout(resolved, &style, physical)),
             },
         }
         self.laid_out_width = physical;
@@ -138,6 +175,9 @@ impl Label {
 impl Widget for Label {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.lay_out(cx, proposal.width);
+        if let (Some(tip), true) = (&self.tip, self.tip_words.is_empty()) {
+            self.tip_words = tip.words(cx);
+        }
         let layout = self.layout.as_ref().unwrap();
         Size {
             width: cx.to_logical(layout.width()),
@@ -154,14 +194,18 @@ impl Widget for Label {
             cx.text(layout, 0, 0, color);
         }
     }
-    fn baseline(&self) -> Option<i32> {
-        self.layout.as_ref().map(|l| l.baseline())
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        self.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32))
+    }
+    fn tooltip(&self) -> Option<&str> {
+        (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
     fn semantics(&self) -> Semantics {
         Semantics {
             role: Role::Label,
             name: self.resolved.clone().unwrap_or_default(),
             value: String::new(),
+            ..Semantics::default()
         }
     }
 }

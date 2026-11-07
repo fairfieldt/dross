@@ -17,6 +17,8 @@ pub struct PaintCx<'a> {
     pub(crate) focused: bool,
     pub(crate) window_focused: bool,
     pub(crate) enabled: bool,
+    /// When this control wants its `timer` called, in nanoseconds from now.
+    pub(crate) timer: Option<u64>,
 }
 impl PaintCx<'_> {
     pub fn theme(&self) -> &Theme {
@@ -72,6 +74,19 @@ impl PaintCx<'_> {
         let bottom = (self.clip.y + self.clip.h as i32 - self.origin.1 + scale - 1).div_euclid(scale);
         top..bottom
     }
+    /// The same for widths.
+    pub fn visible_widths(&self) -> core::ops::Range<i32> {
+        let scale = self.scale as i32;
+        let left = (self.clip.x - self.origin.0).div_euclid(scale);
+        let right = (self.clip.x + self.clip.w as i32 - self.origin.0 + scale - 1).div_euclid(scale);
+        left..right
+    }
+    /// Calls the control's `timer` after this many nanoseconds, for something that moves. Asking from
+    /// here means only what's being drawn asks, so what's hidden or scrolled away stops by itself and
+    /// starts again when it's next drawn.
+    pub fn call_timer_after(&mut self, after: u64) {
+        self.timer = Some(after);
+    }
     pub fn fill(&mut self, rect: Rect, color: u32) {
         let visible = self.physical(rect).intersect(self.clip);
         self.canvas.fill(visible, color);
@@ -109,7 +124,10 @@ impl PaintCx<'_> {
             self.fill(Rect::new(x, rect.y, 1, 1), ink);
             self.fill(Rect::new(x, bottom, 1, 1), ink);
         }
-        for y in (rect.y..=bottom).step_by(2) {
+        // Only what's being drawn, since a long list's ring is far taller than its view.
+        let shown = self.visible_heights();
+        let first = rect.y + (shown.start - rect.y).max(0) / 2 * 2;
+        for y in (first..=bottom.min(shown.end)).step_by(2) {
             self.fill(Rect::new(rect.x, y, 1, 1), ink);
             self.fill(Rect::new(right, y, 1, 1), ink);
         }
@@ -170,6 +188,22 @@ impl PaintCx<'_> {
                 own.filter(|_| !forced).unwrap_or(color),
             ),
         });
+    }
+    /// Draws only inside this logical rectangle until `clip_end` with what this returned.
+    pub(crate) fn clip_to(&mut self, rect: Rect) -> Rect {
+        let outer = self.clip;
+        self.clip = outer.intersect(self.physical(rect));
+        outer
+    }
+    pub(crate) fn clip_end(&mut self, outer: Rect) {
+        self.clip = outer;
+    }
+    /// Like `rich_text`, showing only what falls inside this logical rectangle.
+    pub fn rich_text_within(&mut self, layout: &RichLayout, x: i32, y: i32, color: u32, lines: Option<usize>, rect: Rect) {
+        let outer = self.clip;
+        self.clip = outer.intersect(self.physical(rect));
+        self.rich_text(layout, x, y, color, lines, None);
+        self.clip = outer;
     }
     /// Like `text`, showing only what falls inside this logical rectangle.
     pub fn text_clipped(&mut self, layout: &TextLayout, x: i32, y: i32, color: u32, rect: Rect) {

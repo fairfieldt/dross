@@ -12,13 +12,25 @@ use dross_rt::{
     bootstrap::{self, Builder},
     println, sys,
 };
-use oscar_desktop::protocol::{Input, Key, Message, Mods, Packet};
+use oscar_desktop::{
+    keyboard::ascii_key,
+    protocol::{Input, KeyState, Message, Packet},
+};
 use oscar_desktop_native::window::Window;
 dross_rt::main!(main);
 const WINDOWD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_WINDOWD"));
 const TRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_TRASH"));
+const SANS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FONT_SANS"));
+const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FONT_MONO"));
 fn main(boot: Handle) -> i32 {
     rv_gpu::run(boot, desktop)
+}
+/// A font for a client, which gets the only handle, and that one read-only.
+fn font(bytes: &[u8]) -> Handle {
+    let memory = image(bytes);
+    let read = sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).expect("font handle");
+    sys::close(memory).unwrap();
+    read
 }
 fn image(bytes: &[u8]) -> Handle {
     let len = (bytes.len() as u64 + 4095) & !4095;
@@ -138,6 +150,18 @@ impl Drop for Display {
         sys::close(self.memory).unwrap();
     }
 }
+const LEFT_GUI: u8 = 0x08;
+
+/// Presses and releases the key that types `byte`, with `extra` HID modifiers held.
+fn press_ascii(channel: Handle, byte: u8, extra: u8) {
+    if let Some((usage, shift)) = ascii_key(byte) {
+        let modifiers = extra | if shift { 0x02 } else { 0 };
+        for state in [KeyState::Press, KeyState::Release] {
+            send_input(channel, Input::SeatKey { usage, state, modifiers });
+        }
+    }
+}
+
 fn send_input(channel: Handle, input: Input) {
     let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
     sys::channel_write(channel, &bytes, &[]).expect("trusted seat input");
@@ -212,6 +236,8 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     let setup = Builder::default()
         .handle("window", app)
         .handle("ready", ready_child)
+        .handle("file/NotoSans-Regular.ttf", font(SANS))
+        .handle("file/NotoSansMono-Regular.ttf", font(MONO))
         .value("width", &format!("{width}"))
         .value("height", &format!("{height}"));
     let mut bridge = None;
@@ -242,8 +268,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         // ash discards what's typed before its first prompt.
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
         for c in "uname -m > /dev/console\r".chars() {
-            let key = if c == '\r' { Key::Enter } else { Key::Character(c) };
-            send_input(input, Input::Key { key, mods: Mods(0) });
+            press_ascii(input, c as u8, 0);
         }
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
         if launched {
@@ -272,17 +297,16 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
             println!("rv-desktop: terminal failed, desktop up");
             for program in ["terminal", "doom"] {
-                send_input(input, Input::Key { key: Key::Character(' '), mods: Mods(Mods::SUPER) });
+                press_ascii(input, b' ', LEFT_GUI);
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
                 for c in program.chars() {
-                    send_input(input, Input::Key { key: Key::Character(c), mods: Mods(0) });
+                    press_ascii(input, c as u8, 0);
                 }
-                send_input(input, Input::Key { key: Key::Enter, mods: Mods(0) });
+                press_ascii(input, b'\r', 0);
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
                 if program == "terminal" {
                     for c in "uname -n > /dev/console\r".chars() {
-                        let key = if c == '\r' { Key::Enter } else { Key::Character(c) };
-                        send_input(input, Input::Key { key, mods: Mods(0) });
+                        press_ascii(input, c as u8, 0);
                     }
                     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
                 }
@@ -291,7 +315,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(40000));
     }
     // Native USB and the granted UART both feed the existing seat channel.
-    // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI. A terminal that closes ends only itself.
+    // Ctrl-D exits the supervisor; other ASCII input presses the key that types it. A terminal that closes ends only itself.
     if !headless {
         let mut uart = Uart::new(resources);
         let mut usb = resources.dma.map(|_| {
@@ -321,16 +345,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     stop = true;
                     break;
                 }
-                if let Some(key) = match byte {
-                    b'\r' | b'\n' => Some(Key::Enter),
-                    8 | 127 => Some(Key::Backspace),
-                    b'\t' => Some(Key::Tab),
-                    27 => Some(Key::Escape),
-                    32..=126 => Some(Key::Character(byte as char)),
-                    _ => None,
-                } {
-                    send_input(input, Input::Key { key, mods: Mods(0) });
-                }
+                press_ascii(input, byte, 0);
             }
             if bits != 0 {
                 sys::irq_ack(uart.irq).unwrap();

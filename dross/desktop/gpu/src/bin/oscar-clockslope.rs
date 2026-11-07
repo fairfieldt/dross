@@ -507,7 +507,7 @@ fn analyze(samples: &[Observation]) -> Result<(Line, Vec<(f64, f64)>)> {
         "incomplete slope sample set"
     );
     let mut points = Vec::new();
-    for slot in 0..4 {
+    for (slot, iterations) in ITERATIONS.iter().enumerate() {
         let rows: Vec<_> = samples.iter().filter(|s| s.slot == slot).collect();
         ensure!(rows.len() == 8, "fixed-work count has incomplete samples");
         let x = median(rows.iter().map(|s| s.cycles).collect());
@@ -524,8 +524,7 @@ fn analyze(samples: &[Observation]) -> Result<(Line, Vec<(f64, f64)>)> {
             - rows.iter().map(|s| s.ticks).fold(f64::INFINITY, f64::min);
         ensure!(
             x_span <= (x * 0.01).max(16.0) && y_span <= (y * 0.05).max(8.0),
-            "unstable fixed-work samples at {} iterations: cycle_span={x_span}, RTC_span={y_span}",
-            ITERATIONS[slot]
+            "unstable fixed-work samples at {iterations} iterations: cycle_span={x_span}, RTC_span={y_span}",
         );
         points.push((x, y));
     }

@@ -9,6 +9,22 @@ pub fn char_w() -> i32 {
     get_raster_width(FontWeight::Regular, RasterHeight::Size16) as i32
 }
 
+/// What the bitmap font shows for a letter it doesn't have, as any other font's `.notdef` is: a box in the letter's place.
+pub fn notdef_box(painter: &mut impl Painter, x: i32, y: i32, color: u32, clip: Rect) {
+    let (width, height) = (char_w() as u32 - 2, 12);
+    let (left, top) = (x.saturating_add(1), y.saturating_add(2));
+    let (right, bottom) = (left.saturating_add(width as i32 - 1), top.saturating_add(height as i32 - 1));
+    let edges = [
+        Rect::new(left, top, width, 1),
+        Rect::new(left, bottom, width, 1),
+        Rect::new(left, top, 1, height),
+        Rect::new(right, top, 1, height),
+    ];
+    for edge in edges {
+        painter.fill(edge.intersect(clip), color);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -47,6 +63,18 @@ pub trait Painter {
     fn fill(&mut self, rect: Rect, color: u32);
     fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect);
     fn blit(&mut self, source: &Canvas, x: i32, y: i32);
+    /// Blends `color` through 8-bit coverage, `width * height` bytes, top row first, within `clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    );
     fn pixel(&mut self, x: i32, y: i32, color: u32) {
         self.fill(Rect::new(x, y, 1, 1), color);
     }
@@ -63,9 +91,41 @@ pub trait Painter {
 pub struct Canvas {
     width: u32,
     height: u32,
-    pixels: Vec<u32>,
+    pixels: Pixels,
+}
+/// A canvas's memory: its own, or memory it was given to draw in directly.
+enum Pixels {
+    Owned(Vec<u32>),
+    Given(&'static mut [u32]),
+}
+impl core::ops::Deref for Pixels {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Pixels::Owned(pixels) => pixels,
+            Pixels::Given(pixels) => pixels,
+        }
+    }
+}
+impl core::ops::DerefMut for Pixels {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        match self {
+            Pixels::Owned(pixels) => pixels,
+            Pixels::Given(pixels) => pixels,
+        }
+    }
 }
 impl Canvas {
+    /// A canvas drawing directly in `pixels`.
+    /// # Safety
+    /// `pixels` holds `width * height` words, stays mapped for the life of the program, and only this canvas
+    /// writes it. Reading it must be ordinary cached memory to be any faster than a copy.
+    pub unsafe fn in_memory(width: u32, height: u32, pixels: *mut u32) -> Self {
+        let len = width as usize * height as usize;
+        // SAFETY: as the caller promises.
+        let pixels = Pixels::Given(unsafe { core::slice::from_raw_parts_mut(pixels, len) });
+        Self { width, height, pixels }
+    }
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(Fault::Geometry);
@@ -78,7 +138,7 @@ impl Canvas {
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: Pixels::Owned(pixels),
         })
     }
     pub fn width(&self) -> u32 {
@@ -118,9 +178,7 @@ impl Canvas {
             if cx as i64 >= clip.x as i64 + clip.w as i64 {
                 break;
             }
-            if let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-            {
+            if let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
                 for (dy, row) in raster.rows().enumerate() {
                     for (dx, &alpha) in row.iter().enumerate() {
                         let px = cx.saturating_add(dx as i32);
@@ -131,6 +189,8 @@ impl Canvas {
                         }
                     }
                 }
+            } else {
+                notdef_box(self, cx, y, color, clip);
             }
             cx = cx.saturating_add(char_w());
         }
@@ -212,6 +272,18 @@ impl Painter for Clipped<'_> {
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         self.canvas.blit_clipped(source, x, y, self.clip);
     }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        self.canvas.mask(x, y, width, height, coverage, color, clip.intersect(self.clip));
+    }
     fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if self.clip.contains(x, y) {
             self.canvas.pixel(x, y, color);
@@ -250,5 +322,17 @@ impl Painter for Canvas {
     }
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         self.blit(source, x, y);
+    }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        self.mask(x, y, width, height, coverage, color, clip);
     }
 }

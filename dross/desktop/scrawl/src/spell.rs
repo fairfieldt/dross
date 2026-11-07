@@ -14,6 +14,8 @@ pub struct Dictionary {
     ignored: BTreeSet<String>,
 }
 
+/// The word list is in one language whatever the user's, so its case is that language's, not `Intl`'s: Turkish `ı`
+/// would never be found in an English list.
 fn folded(word: &str) -> String {
     word.chars()
         .map(|c| if c == '\u{2019}' { '\'' } else { c })

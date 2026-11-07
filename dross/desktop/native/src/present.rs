@@ -105,7 +105,7 @@ pub fn encode(request: &Request, out: &mut [u8]) -> Result<usize, Error> {
     }
     out[..4].copy_from_slice(&MAGIC.to_le_bytes());
     out[4..8].copy_from_slice(&count.to_le_bytes());
-    for (chunk, r) in out[8..len].chunks_exact_mut(8).zip(ranges) {
+    for (chunk, r) in out[8..len].as_chunks_mut::<8>().0.iter_mut().zip(ranges) {
         chunk[..4].copy_from_slice(&r.page.to_le_bytes());
         chunk[4..].copy_from_slice(&r.pages.to_le_bytes());
     }
@@ -127,7 +127,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, Error> {
         return Err(Error::InvalidArgs);
     }
     let mut ranges = Vec::new();
-    for c in bytes[8..].chunks_exact(8) {
+    for c in bytes[8..].as_chunks::<8>().0 {
         let page = u32::from_le_bytes(c[..4].try_into().unwrap());
         let pages = u32::from_le_bytes(c[4..].try_into().unwrap());
         if pages == 0 || page.checked_add(pages).is_none() {

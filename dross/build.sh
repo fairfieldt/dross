@@ -17,6 +17,7 @@ cargo build -p init -p selftest -p pcid -p edutest -p usbd -p fsd -p dross-servi
 OUT="$PWD/target/c-api-test" ./user/c-api-test/build.sh >&2
 # Oscar's desktop (desktop/README.md): its own workspace.
 cargo build --manifest-path desktop/Cargo.toml -p oscar-desktop-native --features native --bins --target x86_64-unknown-none $flag
+cargo build --manifest-path desktop/Cargo.toml -p oscar-trash --features app --bins --target x86_64-unknown-none $flag
 cargo build --manifest-path desktop/Cargo.toml -p oscar-chat --no-default-features --features gui --bin oscar-chat-gui --target x86_64-unknown-none $flag
 esp=target/esp
 rm -rf "$esp"

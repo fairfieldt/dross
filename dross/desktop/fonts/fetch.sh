@@ -1,8 +1,8 @@
 #!/bin/sh
-# Downloads the CJK fonts tests and full images use. They are too large to track.
+# Downloads the CJK fonts tests and full images use to fonts/cjk. They are too large to track.
 set -eu
-mkdir -p "$(dirname "$0")/../target/fonts"
-cd "$(dirname "$0")/../target/fonts"
+mkdir -p "$(dirname "$0")/cjk"
+cd "$(dirname "$0")/cjk"
 base=https://cdn.jsdelivr.net/gh/notofonts/noto-cjk/Sans/OTF
 fetch() {
     [ -f "$2" ] || curl -fsSL -o "$2" "$base/$1/$2"

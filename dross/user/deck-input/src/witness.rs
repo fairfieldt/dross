@@ -264,7 +264,7 @@ impl Witness {
                 self.keyboard_packets += 1;
                 Ok(Change::Other)
             }
-            Message::Input(Input::Key { .. }) => {
+            Message::Input(Input::Key { .. } | Input::SeatKey { .. }) => {
                 self.key_packets += 1;
                 Ok(Change::Other)
             }

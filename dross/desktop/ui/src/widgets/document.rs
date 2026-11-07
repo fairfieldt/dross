@@ -2,8 +2,8 @@
 //! that a selection can cross them. All of it is shaped once and only what shows is drawn, the
 //! way a list works; a block that didn't change keeps its shaping, and a new width only rewraps.
 use crate::{
-    Action, Anchor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics,
-    Size, Widget,
+    Action, Anchor, Cursor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role,
+    Semantics, Size, Widget,
 };
 use super::Picture;
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -81,6 +81,10 @@ pub struct Block {
     pub cell: Option<Cell>,
     /// Shows this instead of the text, which stays what's named and copied.
     pub image: Option<Arc<Picture>>,
+    /// What [`Activated::Image`] reports when the picture is clicked. Without it, a click just selects.
+    pub image_key: Option<String>,
+    /// What to say when the pointer rests on it.
+    pub tip: Option<String>,
 }
 impl Block {
     pub fn plain(text: impl Into<String>) -> Self {
@@ -104,6 +108,15 @@ pub struct Section {
 pub enum Activated {
     Row(String),
     Link(String),
+    Image(String),
+}
+
+/// What's at the top of the view, for coming back to it: a section's key, and how far down in that
+/// section the top of the view is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentPlace {
+    pub key: String,
+    pub offset: u32,
 }
 
 struct Laid {
@@ -164,6 +177,13 @@ enum Control {
     Row(usize, usize),
     Link(usize, usize, usize),
     Copy(usize, usize),
+    Image(usize, usize),
+}
+
+/// Where to scroll to once things have their places.
+enum ScrollTarget {
+    Section { key: String, center: bool },
+    Place(DocumentPlace),
 }
 
 struct Press {
@@ -182,7 +202,12 @@ pub struct Document {
     next_id: u64,
     width: u32,
     height: u32,
+    /// How far in from each side the text is, as of the last layout.
     padding: u32,
+    /// How far in from the top and bottom, which is the least for the sides.
+    margin: u32,
+    /// The longest a line gets. In a wider view, the text keeps to the middle.
+    most_width: Option<u32>,
     anchor: Option<Pos>,
     focus: Option<Pos>,
     press: Option<Press>,
@@ -197,6 +222,13 @@ pub struct Document {
     scale: u32,
     /// The section under the pointer, whose Copy buttons show.
     hover: Option<usize>,
+    /// What's under the pointer, for what it should look like.
+    pointer_shape: Cursor,
+    /// How far down the top of the view is, as of the last layout.
+    view_top: u32,
+    scroll_target: Option<ScrollTarget>,
+    /// How many blocks have been shaped, to show what a long document costs.
+    shaped: u64,
 }
 
 impl Document {
@@ -207,6 +239,8 @@ impl Document {
             width: 0,
             height: 0,
             padding: 6,
+            margin: 6,
+            most_width: None,
             anchor: None,
             focus: None,
             press: None,
@@ -220,10 +254,20 @@ impl Document {
             autoscrolling: false,
             scale: 1,
             hover: None,
+            pointer_shape: Cursor::Arrow,
+            view_top: 0,
+            scroll_target: None,
+            shaped: 0,
         }
     }
     pub fn padding(mut self, padding: u32) -> Self {
         self.padding = padding;
+        self.margin = padding;
+        self
+    }
+    /// Keeps lines to this length, as a long line is hard to read: in a wider view, the text keeps to the middle.
+    pub fn most_width(mut self, width: u32) -> Self {
+        self.most_width = Some(width);
         self
     }
 
@@ -334,6 +378,52 @@ impl Document {
         }
     }
 
+    /// Puts this section before another, or at the end if there's no such other, or replaces the one with its key where
+    /// that is. What's shaped of the others stays. Call through `Ui::update`.
+    pub fn insert_section(&mut self, section: Section, before: &str) {
+        if self.sections.iter().any(|s| s.key == section.key) {
+            return self.set_section(section);
+        }
+        let at = self.sections.iter().position(|s| s.key == before).unwrap_or(self.sections.len());
+        let laid = self.laid_section(section);
+        self.sections.insert(at, laid);
+        self.shift_from(at, 1);
+    }
+
+    /// Takes away the section with this key, if there is one. Call through `Ui::update`.
+    pub fn remove_section(&mut self, key: &str) {
+        let Some(at) = self.sections.iter().position(|s| s.key == key) else {
+            return;
+        };
+        self.sections.remove(at);
+        if [self.anchor, self.focus].iter().flatten().any(|p| p.section == at) {
+            self.anchor = None;
+            self.focus = None;
+        }
+        self.shift_from(at, -1);
+    }
+
+    /// The section with this key is known by another from now on, keeping its place and what's shaped. Call through
+    /// `Ui::update`.
+    pub fn rename_section(&mut self, from: &str, to: &str) {
+        if let Some(section) = self.sections.iter_mut().find(|s| s.key == from) {
+            section.key = String::from(to);
+        }
+    }
+
+    /// Sections from this one on have moved by this much. What holds a section's place follows it, and what's pressed or
+    /// shown for a moment is let go.
+    fn shift_from(&mut self, at: usize, by: isize) {
+        for pos in [&mut self.anchor, &mut self.focus].into_iter().flatten() {
+            if pos.section >= at {
+                pos.section = pos.section.saturating_add_signed(by);
+            }
+        }
+        self.active = None;
+        self.copied = None;
+        self.hover = None;
+    }
+
     pub fn clear(&mut self) {
         self.sections.clear();
         self.anchor = None;
@@ -347,6 +437,46 @@ impl Document {
     /// What was just used. Call through `Ui::update` after [`Event::Activated`].
     pub fn take_activated(&mut self) -> Option<Activated> {
         self.activated.take()
+    }
+
+    /// Where a section is, in the document's own heights.
+    pub fn section_rect(&self, key: &str) -> Option<Rect> {
+        let section = self.sections.iter().find(|s| s.key == key)?;
+        Some(Rect::new(0, section.y as i32, self.width, section.height))
+    }
+
+    /// The section at this height, as `Event::ContextMenu` reports one, if there is one there.
+    pub fn section_at(&self, y: i32) -> Option<&str> {
+        let y = u32::try_from(y).ok()?;
+        let section = self.sections.iter().find(|s| y >= s.y && y < s.y + s.height)?;
+        Some(&section.key)
+    }
+
+    /// What's at the top of the view, as of the last layout, or the first section after a gap there.
+    pub fn first_visible(&self) -> Option<DocumentPlace> {
+        let top = self.view_top;
+        let at = self.sections.partition_point(|s| s.y + s.height <= top);
+        let section = self.sections.get(at)?;
+        Some(DocumentPlace { key: section.key.clone(), offset: top.saturating_sub(section.y) })
+    }
+
+    /// Scrolls the nearest `Scroll` to a section, once it's laid out: its top to the top of the view,
+    /// or its middle to the middle. Call through `Ui::update`.
+    pub fn scroll_to_section(&mut self, cx: &mut Cx, key: &str, center: bool) {
+        self.scroll_target = Some(ScrollTarget::Section { key: String::from(key), center });
+        cx.relayout();
+    }
+
+    /// Scrolls back to what [`Document::first_visible`] found, if its section is still here. Call
+    /// through `Ui::update`.
+    pub fn scroll_to_place(&mut self, cx: &mut Cx, place: &DocumentPlace) {
+        self.scroll_target = Some(ScrollTarget::Place(place.clone()));
+        cx.relayout();
+    }
+
+    /// How many blocks have been shaped, from the first: to show what a change costs.
+    pub fn shaped(&self) -> u64 {
+        self.shaped
     }
 
     /// The selected text, with paragraphs apart and tight lines together.
@@ -392,6 +522,7 @@ impl Document {
                     block.text.get(block.links[l].0.clone()).unwrap_or("").into()
                 }
                 Control::Copy(..) => self.copy_name.clone(),
+                Control::Image(s, b) => self.sections[s].blocks[b].block.text.clone(),
             })
             .collect()
     }
@@ -407,14 +538,21 @@ impl Document {
         let mut out = Vec::new();
         for (s, section) in self.sections.iter().enumerate() {
             for (b, laid) in section.blocks.iter().enumerate() {
-                if let Some(canvas) = &laid.scaled {
-                    let scale = self.scale.max(1);
-                    let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
-                    out.push((laid.block.text.clone(), Rect::new(self.picture_x(laid, w), self.top_of(s, b) + 1, w, h)));
+                if let Some(rect) = self.picture_rect(s, b) {
+                    out.push((laid.block.text.clone(), rect));
                 }
             }
         }
         out
+    }
+
+    /// Where a block's picture is, if it has one showing.
+    fn picture_rect(&self, s: usize, b: usize) -> Option<Rect> {
+        let laid = &self.sections[s].blocks[b];
+        let canvas = laid.scaled.as_ref()?;
+        let scale = self.scale.max(1);
+        let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+        Some(Rect::new(self.picture_x(laid, w), self.top_of(s, b) + 1, w, h))
     }
 
     fn picture_x(&self, laid: &Laid, width: u32) -> i32 {
@@ -454,6 +592,9 @@ impl Document {
                 if laid.block.row.is_some() {
                     out.push(Control::Row(s, b));
                 }
+                if laid.block.image_key.is_some() && laid.scaled.is_some() {
+                    out.push(Control::Image(s, b));
+                }
                 for l in 0..laid.block.links.len() {
                     out.push(Control::Link(s, b, l));
                 }
@@ -486,6 +627,7 @@ impl Document {
                     .map_or(Rect::new(0, top, 0, 0), |r| self.logical(laid.text_x, top, r))
             }
             Control::Copy(s, b) => self.copy_rect(s, b),
+            Control::Image(s, b) => self.picture_rect(s, b).unwrap_or_default(),
         }
     }
 
@@ -549,25 +691,21 @@ impl Document {
         let size = cx.theme().text_size;
         let scale = cx.scale();
         self.scale = scale;
-        let language = String::from(cx.intl().language());
         if self.copy_label.is_none() {
-            let small = Style {
-                size: size.saturating_sub(1).saturating_mul(scale),
-                ..cx.interface_style(size)
-            };
-            let small = Style { locale: Some(&language), ..small };
             let (copy, copied) = (cx.format(&crate::m::copy()), cx.format(&crate::m::copied()));
-            let text = cx.shared_text();
+            let (text, small) = cx.interface_text(size.saturating_sub(1));
             self.copy_label = Some(text.layout(&copy, &small, None));
             self.copied_label = Some(text.layout(&copied, &small, None));
-            self.ellipsis = Some(text.layout("…", &Style { size: size * scale, locale: Some(&language), ..Style::default() }, None));
+            let (text, style) = cx.content_text(size);
+            self.ellipsis = Some(text.layout("…", &style, None));
             self.copy_name = copy;
         }
         let (copy_w, copy_h) = self.copy_size();
         let ellipsis = self.ellipsis.as_ref().map_or(0, |e| cx.to_logical(e.width()));
+        self.padding = self.most_width.map_or(self.margin, |most| self.margin.max(width.saturating_sub(most) / 2));
         let padding = self.padding;
         let mirrored = cx.direction() == Dir::Rtl;
-        let mut y = padding;
+        let mut y = self.margin;
         for section in &mut self.sections {
             section.y = y;
             let mut inner = 0;
@@ -605,12 +743,13 @@ impl Document {
                     room = w.saturating_sub(CELL_PAD_X * 2 + 1).max(8);
                 }
                 let physical = room.saturating_mul(scale);
-                let style = Self::style(block, scale, size, &language);
+                let style = Self::style(block, scale, size, &cx.shared.language);
                 let text = &mut cx.shared.text;
                 match &mut laid.layout {
                     Some(layout) if rewrap || laid.room != room => layout.rewrap(Some(physical)),
                     Some(_) => {}
                     None => {
+                        self.shaped += 1;
                         laid.layout = Some(text.layout_rich(&block.text, &style, &block.spans, Some(physical)));
                         laid.marker = (!block.marker.is_empty()).then(|| text.layout(&block.marker, &style, None));
                     }
@@ -658,7 +797,7 @@ impl Document {
             y += inner;
             y += SECTION_GAP;
         }
-        self.height = y.saturating_sub(SECTION_GAP).saturating_add(padding);
+        self.height = y.saturating_sub(SECTION_GAP).saturating_add(self.margin);
     }
 
     /// The block at a point, and the point in the terms of its text.
@@ -710,6 +849,18 @@ impl Document {
         })
     }
 
+    /// What the pointer looks like at a point: a hand on a link, and an I-beam on text that selects.
+    fn shape_at(&self, x: i32, y: i32) -> Cursor {
+        match self.control_at(x, y) {
+            Some(Control::Link(..)) => Cursor::Hand,
+            Some(_) => Cursor::Arrow,
+            None => match self.block_at(x, y) {
+                Some((s, b, ..)) if self.sections[s].blocks[b].layout.is_some() => Cursor::IBeam,
+                _ => Cursor::Arrow,
+            },
+        }
+    }
+
     /// What can be used at a point, if anything.
     fn control_at(&self, x: i32, y: i32) -> Option<Control> {
         let (s, b, lx, ly) = self.block_at(x, y)?;
@@ -720,6 +871,9 @@ impl Document {
         }
         if laid.block.copy.is_some() && self.copy_rect(s, b).contains(x, y) {
             return Some(Control::Copy(s, b));
+        }
+        if laid.block.image_key.is_some() && self.picture_rect(s, b).is_some_and(|r| r.contains(x, y)) {
+            return Some(Control::Image(s, b));
         }
         if let Some(layout) = &laid.layout {
             for (l, (range, _)) in laid.block.links.iter().enumerate() {
@@ -760,6 +914,32 @@ impl Document {
                     cx.repaint_rect(self.copy_rect(s, b));
                 }
             }
+            Control::Image(s, b) => {
+                if let Some(key) = &self.sections[s].blocks[b].block.image_key {
+                    self.activated = Some(Activated::Image(key.clone()));
+                    cx.emit(Event::Activated(id));
+                }
+            }
+        }
+    }
+
+    /// Moves the view to where the program asked, now that everything has its place.
+    fn go_to_target(&mut self, cx: &mut Cx) {
+        let Some(target) = self.scroll_target.take() else {
+            return;
+        };
+        let Some(view) = cx.view_rect() else {
+            return;
+        };
+        let top = match target {
+            ScrollTarget::Section { key, center } => self.section_rect(&key).map(|rect| {
+                let middle = (rect.y + rect.h as i32 / 2 - view.h as i32 / 2).max(0);
+                if center { middle } else { rect.y }
+            }),
+            ScrollTarget::Place(place) => self.section_rect(&place.key).map(|rect| rect.y + place.offset as i32),
+        };
+        if let Some(top) = top {
+            cx.scroll_by(top - view.y);
         }
     }
 
@@ -884,7 +1064,8 @@ impl Document {
         if let Some(open) = block.row.as_ref().and_then(|r| r.open) {
             let at = if rtl { x + laid.room as i32 + 3 } else { x - CHEVRON as i32 + 2 };
             let line = layout.height_of(1).div_ceil(scale) as i32;
-            chevron(cx, at, y + line / 2, open, rtl);
+            let ink = cx.theme().disabled_ink;
+            chevron(cx, at, y + line / 2, open, rtl, ink);
         }
         if let Some(canvas) = &laid.scaled {
             let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
@@ -964,20 +1145,17 @@ fn scaled_canvas(picture: &Picture, width: u32, height: u32) -> Option<Canvas> {
     Some(canvas)
 }
 
-/// Keeps what was shaped for the blocks at the start that didn't change, as text that's still
-/// arriving only changes at its end.
+/// Keeps what was shaped for the blocks that didn't change and are where they were.
 fn reuse(previous: Laidout, into: &mut Laidout) {
     for (laid, was) in into.blocks.iter_mut().zip(previous.blocks) {
-        if was.block != laid.block {
-            break;
+        if was.block == laid.block {
+            *laid = was;
         }
-        *laid = was;
     }
 }
 
 /// A small triangle, pointing along the line or, open, down.
-fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool) {
-    let ink = cx.theme().disabled_ink;
+pub(super) fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool, ink: u32) {
     for i in 0..5i32 {
         let rect = if open {
             Rect::new(x + i, middle - 2 + i, (9 - i * 2) as u32, 1)
@@ -1010,6 +1188,10 @@ impl Widget for Document {
             self.lay_out(cx, size.width);
         }
     }
+    fn laid_out(&mut self, cx: &mut Cx) {
+        self.view_top = cx.view_rect().map_or(0, |view| view.y.max(0) as u32);
+        self.go_to_target(cx);
+    }
     fn paint(&self, cx: &mut PaintCx) {
         let list = self.active.filter(|_| cx.focused()).and_then(|at| {
             self.control_list().get(at).map(|c| self.rect_of(c))
@@ -1031,6 +1213,9 @@ impl Widget for Document {
         if let Some(rect) = list {
             cx.focus_ring(rect);
         }
+    }
+    fn cursor(&self) -> Cursor {
+        self.pointer_shape
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         match *event {
@@ -1061,8 +1246,15 @@ impl Widget for Document {
                 self.repaint_between(cx, self.anchor, self.focus);
                 Handled::Yes
             }
+            // The selection stays, for a menu to offer copying it.
+            InputEvent::SecondaryPress { x, y } => {
+                let id = cx.id();
+                cx.emit(Event::ContextMenu { id, row: None, x, y });
+                Handled::Yes
+            }
             InputEvent::PointerMove { x, y } => {
                 let Some(press) = &mut self.press else {
+                    self.pointer_shape = self.shape_at(x, y);
                     let over = self.block_at(x, y).map(|(s, ..)| s);
                     if over != self.hover {
                         self.repaint_section(cx, self.hover);
@@ -1080,6 +1272,7 @@ impl Widget for Document {
                     return Handled::Yes;
                 }
                 press.control = None;
+                self.pointer_shape = Cursor::IBeam;
                 let view = cx.view_rect();
                 if let Some(view) = view {
                     press.view_y = y - view.y;
@@ -1115,6 +1308,8 @@ impl Widget for Document {
             InputEvent::Key { key, mods } => match key {
                 Key::Down => self.step_active(cx, true),
                 Key::Up => self.step_active(cx, false),
+                // Held down, it activates once.
+                Key::Enter if cx.key_repeat() => Handled::Yes,
                 Key::Enter => {
                     let list = self.control_list();
                     match self.active.and_then(|at| list.get(at)) {
@@ -1177,6 +1372,13 @@ impl Widget for Document {
     fn focusable(&self) -> bool {
         true
     }
+    fn tooltip_at(&self, x: i32, y: i32) -> Option<(&str, Rect)> {
+        let (s, b, ..) = self.block_at(x, y)?;
+        let laid = &self.sections[s].blocks[b];
+        let top = self.top_of(s, b);
+        let tip = laid.block.tip.as_deref().filter(|_| y >= top && y < top + laid.height as i32)?;
+        Some((tip, Rect::new(0, top, self.width, laid.height)))
+    }
     fn action(&mut self, cx: &mut Cx, action: &Action) {
         if let Action::Choose(at) = *action
             && let Some(control) = self.control_list().get(at).cloned()
@@ -1227,6 +1429,7 @@ impl Widget for Document {
             role: Role::Document,
             name: String::new(),
             value,
+            ..Semantics::default()
         }
     }
 }

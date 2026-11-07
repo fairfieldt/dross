@@ -1,9 +1,9 @@
 //! What a control is, and what it may ask of the toolkit.
-use crate::{AnyId, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree, widgets::Scroll};
+use crate::{AnyId, ContentType, Cursor, Event, Key, Mods, PaintCx, Preedit, Rect, Theme, tree::Tree, widgets::Scroll};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
-use oscar_text::{Direction, Style, TextLayout, TextSystem};
+use oscar_text::{Direction, Style, TextSystem};
 
 /// The most room a parent offers, in logical pixels. `None` is unconstrained.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,6 +22,14 @@ pub struct Size {
 pub enum Handled {
     Yes,
     No,
+}
+
+/// What a control that takes typed text tells the input method while it has focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextInput {
+    pub content_type: ContentType,
+    /// Where the caret is, in the control.
+    pub caret: Rect,
 }
 
 /// Input as a control sees it, with coordinates relative to its own corner.
@@ -49,8 +57,13 @@ pub enum InputEvent<'a> {
         key: Key,
         mods: Mods,
     },
-    /// Text from the keyboard.
+    /// Text from the keyboard. Replaces what's being composed, if anything is.
     Text(&'a str),
+    /// What the user is composing is now this, shown at the caret and not yet part of the text. Empty if it was
+    /// cancelled. Only a control with a [`Widget::text_input`] gets it.
+    Preedit(&'a Preedit),
+    /// Keep what's being composed as typed text, as a popup is taking the keyboard.
+    EndComposition,
     /// What the user pasted, after this control's `Cx::request_paste`.
     Paste(&'a str),
     /// The wheel turned, `delta` notches away from the user if positive, over this control.
@@ -62,12 +75,14 @@ pub enum InputEvent<'a> {
 }
 
 /// A control's role for tests and, later, for assistive technology.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Role {
+    #[default]
     Group,
     Label,
     Button,
     Tab,
+    MenuBar,
     Menu,
     MenuItem,
     Terminal,
@@ -75,22 +90,69 @@ pub enum Role {
     ScrollArea,
     Image,
     Document,
+    Select,
+    List,
+    /// A list of a window's parts, to go between them.
+    Navigation,
+    /// A list's row that can be selected.
+    ListItem,
+    /// A list's row that names those below it.
+    Heading,
+    /// A list's row that opens and closes those below it. `State::expanded` says which it is.
+    Disclosure,
+    Checkbox,
+    Radio,
+    RadioGroup,
+    Slider,
+    ProgressBar,
+    Splitter,
+    NumberField,
+}
+
+/// What's true of a control or a part of it just now. Whether a control is enabled comes from the
+/// tree, as `Info::enabled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub checked: bool,
+    /// Neither checked nor unchecked, as when some of what it stands for is and some isn't.
+    pub mixed: bool,
+    pub selected: bool,
+    pub expanded: bool,
+}
+
+/// A part of a control that isn't a control itself, such as a radio button or a menu's line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Item {
+    pub role: Role,
+    pub name: String,
+    pub value: String,
+    pub state: State,
+    pub enabled: bool,
+    /// Relative to the control in `Semantics`, and in window coordinates in `Info`.
+    pub rect: Rect,
 }
 
 /// What a control reports about itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Semantics {
     pub role: Role,
     pub name: String,
     pub value: String,
+    pub state: State,
+    /// Its parts, in order, for those who'd otherwise have to look at pixels.
+    pub items: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Activate,
     SetValue(String),
-    /// Chooses a row of a list.
+    /// Chooses a row of a list, as a click does.
     Choose(usize),
+    /// Uses a row of a list, as Enter does.
+    ActivateRow(usize),
+    /// Opens or closes a list's disclosure row.
+    ToggleRow(usize),
 }
 
 /// A place in long content that stays the same place when the content rewraps or grows above it.
@@ -107,6 +169,9 @@ pub trait Widget: Any {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
     /// Takes the final size and places children. Children are relative to this control.
     fn arrange(&mut self, _cx: &mut Cx, _size: Size) {}
+    /// Everything has its place. For what depends on what shows, with [`Cx::view_rect`]: a change of
+    /// size here, with [`Cx::relayout`], is laid out again before anything's drawn.
+    fn laid_out(&mut self, _cx: &mut Cx) {}
     /// Draws the control. Children paint themselves afterward, clipped to this control.
     fn paint(&self, _cx: &mut PaintCx) {}
     fn event(&mut self, _cx: &mut Cx, _event: &InputEvent) -> Handled {
@@ -116,22 +181,28 @@ pub trait Widget: Any {
     fn focusable(&self) -> bool {
         false
     }
-    /// Whether Tab goes to this control rather than moving focus, as in a terminal.
+    /// Says it takes typed text, as a field does rather than a terminal, with what the input method should know.
+    fn text_input(&self) -> Option<TextInput> {
+        None
+    }
+    /// Whether focus comes here only by Tab, so that a press leaves it where it was, as on the bar of a
+    /// split: dragging that shouldn't take the keyboard from what's being typed in.
+    fn tab_only(&self) -> bool {
+        false
+    }
+    /// Whether Tab goes to this control rather than moving focus, as in a terminal. Ctrl-Tab still does.
     fn wants_tab(&self) -> bool {
         false
     }
-    /// The first text baseline from the control's top, for aligning along a row.
-    fn baseline(&self) -> Option<i32> {
+    /// The first text baseline from the control's top, in logical pixels, for aligning along a row. Text measures
+    /// itself in physical pixels, `scale` of them to a logical one: a logical pixel is all a row can move a control.
+    fn baseline(&self, _scale: u32) -> Option<i32> {
         None
     }
     /// A timer set with [`Cx::set_timer`] expired.
     fn timer(&mut self, _cx: &mut Cx) {}
     fn semantics(&self) -> Semantics {
-        Semantics {
-            role: Role::Group,
-            name: String::new(),
-            value: String::new(),
-        }
+        Semantics::default()
     }
     fn action(&mut self, _cx: &mut Cx, _action: &Action) {}
     /// The place at this height, for content a `Scroll` should hold still when it changes.
@@ -150,9 +221,19 @@ pub trait Widget: Any {
     fn tooltip(&self) -> Option<&str> {
         None
     }
+    /// For a control whose parts say different things: what to say about the part at this point, and
+    /// the part, relative to this control.
+    fn tooltip_at(&self, _x: i32, _y: i32) -> Option<(&str, Rect)> {
+        None
+    }
     /// Alt and this lowercase letter were pressed. Yes if it's this control's access letter.
     fn access_key(&mut self, _cx: &mut Cx, _letter: char) -> Handled {
         Handled::No
+    }
+    /// What the pointer should look like over this control. One that depends on where the pointer is
+    /// follows it through `InputEvent::PointerMove`, which comes first.
+    fn cursor(&self) -> Cursor {
+        Cursor::Arrow
     }
 }
 
@@ -163,6 +244,8 @@ pub enum DefaultRole {
     Default,
     /// Escape activates it.
     Cancel,
+    /// Enter and Escape both do, for a button that's the only choice or the safe one.
+    Both,
 }
 
 /// A control that can hold others, so `Ui::add` can check its parent at compile time.
@@ -190,7 +273,13 @@ pub(crate) struct Shared {
     /// The control waiting for what's copied, and whether the backend has been asked.
     pub(crate) paste_for: Option<AnyId>,
     pub(crate) paste_asked: bool,
+    /// The key being handled is still held from before.
+    pub key_repeat: bool,
+    /// A control finished what was being composed by itself, so the input method should forget it.
+    pub composition_ended: bool,
     pub overlay: Option<u32>,
+    /// Where a popup on a surface of its own can go, in window coordinates, once a window server has said.
+    pub popup_room: Option<Rect>,
     pub open_overlay: Option<(alloc::boxed::Box<dyn Widget>, Rect)>,
     pub close_overlay: bool,
 }
@@ -201,19 +290,21 @@ const MAX_DAMAGE: usize = 8;
 impl Shared {
     /// Adds a rectangle, in logical window coordinates, to what must be redrawn.
     pub fn add_damage(&mut self, rect: Rect) {
-        if rect.w == 0 || rect.h == 0 {
-            return;
-        }
-        if self.damage.iter().any(|d| contains(*d, rect)) {
-            return;
-        }
-        self.damage.retain(|d| !contains(rect, *d));
-        self.damage.push(rect);
-        if self.damage.len() > MAX_DAMAGE {
-            let all = self.damage.iter().copied().reduce(union).unwrap();
-            self.damage.clear();
-            self.damage.push(all);
-        }
+        merge_damage(&mut self.damage, rect);
+    }
+}
+
+/// Adds a rectangle to a list of what must be redrawn. An empty one adds nothing.
+pub(crate) fn merge_damage(list: &mut Vec<Rect>, rect: Rect) {
+    if rect.w == 0 || rect.h == 0 || list.iter().any(|d| contains(*d, rect)) {
+        return;
+    }
+    list.retain(|d| !contains(rect, *d));
+    list.push(rect);
+    if list.len() > MAX_DAMAGE {
+        let all = list.iter().copied().reduce(union).unwrap_or(rect);
+        list.clear();
+        list.push(all);
     }
 }
 
@@ -251,40 +342,34 @@ impl Cx<'_> {
     pub fn text_system(&mut self) -> &mut TextSystem {
         &mut self.shared.text
     }
-    /// The text system, when a style borrowed from this context is in hand.
-    pub fn shared_text(&mut self) -> &mut TextSystem {
-        &mut self.shared.text
-    }
     pub fn intl(&self) -> &Intl {
         &self.shared.intl
     }
     pub fn format(&self, message: &Msg) -> String {
         self.shared.intl.format(message)
     }
-    /// The style of the program's own words at this size: its language and reading direction.
-    pub fn interface_style(&self, size: u32) -> Style<'_> {
-        Style {
-            size: size.saturating_mul(self.shared.scale),
-            locale: Some(&self.shared.language),
-            direction: match self.direction() {
-                Dir::Ltr => Direction::Ltr,
-                Dir::Rtl => Direction::Rtl,
-            },
-            ..Style::default()
-        }
+    /// The text system and the style of the program's own words at this logical size: its language
+    /// and reading direction. Change the style with `Style { family, ..style }`.
+    pub fn interface_text(&mut self, size: u32) -> (&mut TextSystem, Style<'_>) {
+        let direction = match self.direction() {
+            Dir::Ltr => Direction::Ltr,
+            Dir::Rtl => Direction::Rtl,
+        };
+        self.text_styled(size, direction)
     }
-    /// The style of content that isn't the program's: direction from the content itself.
-    pub fn content_style(&self, size: u32) -> Style<'_> {
-        Style {
-            size: size.saturating_mul(self.shared.scale),
-            locale: Some(&self.shared.language),
-            direction: Direction::Auto,
-            ..Style::default()
-        }
+    /// The same for content that isn't the program's: its direction comes from the content itself.
+    pub fn content_text(&mut self, size: u32) -> (&mut TextSystem, Style<'_>) {
+        self.text_styled(size, Direction::Auto)
     }
-    /// Lays out text with the shared text system.
-    pub fn layout_text(&mut self, text: &str, style: &Style, width: Option<u32>) -> TextLayout {
-        self.shared.text.layout(text, style, width)
+    fn text_styled(&mut self, size: u32, direction: Direction) -> (&mut TextSystem, Style<'_>) {
+        let shared = &mut *self.shared;
+        let style = Style {
+            size: size.saturating_mul(shared.scale),
+            locale: Some(&shared.language),
+            direction,
+            ..Style::default()
+        };
+        (&mut shared.text, style)
     }
     /// Physical pixels to logical, rounding up so that contents always fit.
     pub fn to_logical(&self, physical: u32) -> u32 {
@@ -297,6 +382,12 @@ impl Cx<'_> {
     pub fn children(&self) -> &[u32] {
         &self.tree.nodes[self.node as usize].children
     }
+    /// The children that take room, leaving out those hidden with `Ui::set_visible`. A container
+    /// that puts space between its children counts these.
+    pub fn shown_children(&self) -> Vec<u32> {
+        let children = self.children().iter().copied();
+        children.filter(|child| self.tree.nodes[*child as usize].visible).collect()
+    }
     pub fn measure_child(&mut self, child: u32, proposal: Proposal) -> Size {
         crate::ui::measure_node(self.tree, self.shared, child, proposal)
     }
@@ -304,11 +395,15 @@ impl Cx<'_> {
     pub fn place_child(&mut self, child: u32, rect: Rect) {
         crate::ui::arrange_node(self.tree, self.shared, child, rect);
     }
+    /// What's at this height of a child. A child that can't say leaves it to its own first child, at the top of it,
+    /// as a column under a document does.
     pub(crate) fn child_anchor_at(&self, child: u32, y: u32) -> Option<Anchor> {
-        self.tree.nodes[child as usize].widget.as_ref()?.anchor_at(y)
+        let node = &self.tree.nodes[child as usize];
+        node.widget.as_ref()?.anchor_at(y).or_else(|| self.child_anchor_at(*node.children.first()?, y))
     }
     pub(crate) fn child_anchor_y(&self, child: u32, anchor: &Anchor) -> Option<u32> {
-        self.tree.nodes[child as usize].widget.as_ref()?.anchor_y(anchor)
+        let node = &self.tree.nodes[child as usize];
+        node.widget.as_ref()?.anchor_y(anchor).or_else(|| self.child_anchor_y(*node.children.first()?, anchor))
     }
     /// The nearest `Scroll` around this control.
     fn scroll_ancestor(&self) -> Option<u32> {
@@ -350,6 +445,14 @@ impl Cx<'_> {
         }
         self.tree.nodes[index as usize].widget = Some(widget);
     }
+    /// Whether this control and everything around it have room.
+    pub(crate) fn shown(&self) -> bool {
+        crate::ui::shown_all_around(self.tree, self.node)
+    }
+    /// Keeps this place at the top of the nearest `Scroll`'s view through the next layout.
+    pub(crate) fn hold_scroll(&mut self, anchor: Anchor) {
+        self.with_scroll(|scroll, _| scroll.hold_at(anchor));
+    }
     /// Moves the nearest `Scroll`'s view by this many logical pixels.
     pub fn scroll_by(&mut self, delta: i32) {
         self.with_scroll(|scroll, cx| {
@@ -357,10 +460,11 @@ impl Cx<'_> {
             scroll.scroll_to(cx, offset);
         });
     }
-    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows.
-    pub fn scroll_to_show(&mut self, rect: Rect) {
+    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows. True if
+    /// that moved it.
+    pub fn scroll_to_show(&mut self, rect: Rect) -> bool {
         let Some(view) = self.view_rect() else {
-            return;
+            return false;
         };
         let delta = if rect.y < view.y {
             rect.y - view.y
@@ -369,9 +473,16 @@ impl Cx<'_> {
         } else {
             0
         };
+        let mut moved = false;
         if delta != 0 {
-            self.scroll_by(delta);
+            self.with_scroll(|scroll, cx| {
+                let before = scroll.offset();
+                let offset = (before as i64 + delta as i64).max(0) as u32;
+                scroll.scroll_to(cx, offset);
+                moved = scroll.offset() != before;
+            });
         }
+        moved
     }
     pub fn child_flex(&self, child: u32) -> u16 {
         self.tree.nodes[child as usize].params.flex
@@ -385,7 +496,7 @@ impl Cx<'_> {
         self.tree.nodes[child as usize]
             .widget
             .as_ref()
-            .and_then(|w| w.baseline())
+            .and_then(|w| w.baseline(self.shared.scale))
     }
     /// Moves a child without remeasuring it, as scrolling does.
     pub fn move_child(&mut self, child: u32, x: i32, y: i32) {
@@ -439,8 +550,8 @@ impl Cx<'_> {
             self.shared.capture = None;
         }
     }
-    /// Shows a popup under `anchor`, relative to this control. It closes on a press outside it,
-    /// on Escape, or when it asks to.
+    /// Shows a popup under `anchor`, relative to this control, past the window's edges if the window server
+    /// allows, and inside the window if not. It closes on a press outside it, on Escape, or when it asks to.
     pub fn open_popup(&mut self, widget: impl Widget, anchor: Rect) {
         let (x, y) = self.tree.origin(self.node);
         let anchor = Rect::new(
@@ -454,6 +565,10 @@ impl Cx<'_> {
     /// Like `open_popup`, with `anchor` in window coordinates.
     pub(crate) fn open_popup_at(&mut self, widget: impl Widget, anchor: Rect) {
         self.shared.open_overlay = Some((alloc::boxed::Box::new(widget), anchor));
+    }
+    /// Where a popup with a surface of its own can go, relative to the window, if a window server has said.
+    pub(crate) fn popup_room(&self) -> Option<Rect> {
+        self.shared.popup_room
     }
     pub fn close_popup(&mut self) {
         self.shared.close_overlay = true;
@@ -476,6 +591,15 @@ impl Cx<'_> {
         if self.shared.system_clipboard {
             self.shared.copied = Some(String::from(text));
         }
+    }
+    /// Whether the key being handled is a repeat of one held down, so that a held key doesn't do twice what it should
+    /// do once, such as sending a message.
+    pub fn key_repeat(&self) -> bool {
+        self.shared.key_repeat
+    }
+    /// Says this control has dealt with what was being composed by itself, as when focus leaves it.
+    pub fn end_composition(&mut self) {
+        self.shared.composition_ended = true;
     }
     pub fn request_focus(&mut self) {
         crate::ui::set_focus(self.tree, self.shared, Some(self.node));

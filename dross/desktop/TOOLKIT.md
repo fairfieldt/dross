@@ -1,9 +1,8 @@
 # Oscar GUI toolkit design
 
-Status: design agreed 2026-11-03. Phases 1 and 2 are done (`text/`, `intl/`, `msgc/`, `ui/`); the rest is not implemented. It replaces the
-small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional window
-protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is
-unchanged.
+Status: design agreed 2026-11-03. Phases 1 and 2 are done, and phases 3 to 6 in part, for hardware or translations: the
+[plan](#plan) says which parts. It replaced the small immediate-mode toolkit Trash began with and extends the provisional
+window protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is unchanged.
 
 ## Goals
 
@@ -24,14 +23,14 @@ Japanese or Chinese input method. The design leaves room for each of these.
 
 | Area | Today | Needed |
 |---|---|---|
-| Fonts | One 16 px Basic Latin bitmap, fixed width, `?` for anything else | Proportional fonts, shaping, fallback, sizes |
-| Text widths | `chars().count() * char_w()` | Measured layout |
-| Controls | Button, scrollbar, row | The set below |
-| Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
-| Pointer | Left button, the wheel where a mouse's report format has one | More buttons, more cursor shapes |
-| Windows | Resizable by the user if the program says so; 8 Mi pixels in total on the GPU server, 512 Ki on the CPU one; no popups | Popups, programs asking for a size |
+| Fonts | Proportional, shaped, with fallback across scripts, through `oscar-text` | More regional CJK faces |
+| Text widths | Measured layout | |
+| Controls | All of the baseline: see [Controls](#controls). `ui-gallery/src/controls.rs` has a window with every one | What's next there |
+| Keyboard | Seats report physical keys; layouts, dead keys, composition and multi-scalar text in the window server | A real input method, Apple keyboards behind a hub |
+| Pointer | Both buttons and the wheel; touch arrives as the pointer; controls and popups name the cursor | Enter and leave, gestures |
+| Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`, and related and modal ones through `Ui::open_child`; popups past the window, or drawn inside it where they can't be | Programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | None | Locale preferences, catalogs, formatting |
+| Locale | Preferences, catalogs, plurals, numbers, dates, sorting, case mapping and pseudo-locales; controls and the window's title bar mirror | Real translations, of which the form window's Arabic and Japanese are the only ones |
 
 ## Architecture
 
@@ -54,19 +53,28 @@ The toolkit keeps a retained tree of controls, and the application pulls events 
 it in a loop. It does not use callbacks.
 
 ```rust
-let mut ui = Ui::open(backend, WindowOptions::new(m::save_title()))?;
+let options = UiOptions { width, height, scale: 1, text, intl };
+let mut ui = Ui::open(backend, options)?;
 
-let form = ui.add(ui.root(), Grid::new(2));
+let root = ui.root();
+let form = ui.add(root, Row::new());
 ui.add(form, Label::new(m::file_name()));
-let name = ui.add(form, TextField::new());
+let name = ui.add(form, TextArea::field().label(m::file_name()));
+ui.set_flex(name, 1);
 
-let row = ui.add(ui.root(), Row::new().align(Align::End));
+let row = ui.add(root, Row::new().at_end());
 let cancel = ui.add(row, Button::new(m::cancel()).cancel());
 let save = ui.add(row, Button::new(m::save()).default());
+ui.focus(name);
 
 loop {
-    match ui.wait(Deadline::INFINITE)? {
-        Event::Activated(id) if id == save => { store(ui.text(name)); break; }
+    match ui.wait(u64::MAX)? {
+        Event::Activated(id) if id == save => {
+            if let Some(field) = ui.get(name) {
+                store(field.text());
+            }
+            break;
+        }
         Event::Activated(id) if id == cancel => break,
         Event::CloseRequested => break,
         Event::Ready(source) => service_network(source),
@@ -75,7 +83,7 @@ loop {
 }
 ```
 
-Why retained, when the current toolkit is immediate mode:
+Why retained, rather than immediate mode:
 
 - A text field holds real state: its buffer, selection, composition, undo history and
   shaped layout. Measurements below show that shaping should not be repeated each
@@ -101,6 +109,25 @@ to the baseline. Also rejected: adopting an existing Rust toolkit whole, because
 one brings its own renderer, platform layer or DSL and we would still need to replace
 its look and its windowing.
 
+### API at a glance
+
+| To | Call |
+|---|---|
+| Open a window | `Ui::open(backend, UiOptions { width, height, scale, text, intl })` |
+| Add a control | `ui.add(parent, Button::new(m::save()).default())` gives an `Id<Button>`; `ui.root()` is the first parent |
+| Share room | `ui.set_flex(id, 1)`, `ui.set_min_size(id, width, height)`, `Row::new().gap(4).at_end()` |
+| Read or change one | `ui.get(id)`, `ui.update(id, \|widget, cx\| widget.set_text(cx, "..."))`; `ui.update_in_place` for a change that keeps its size and asks for what to redraw |
+| Stop or hide one | `ui.set_enabled(id, false)`, `ui.set_visible(id, false)`, `ui.remove(id)` |
+| Move the keyboard | `ui.focus(id)`, `ui.report_focus(id)` for `Event::FocusChanged` |
+| Hear what happens | `ui.wait(deadline)` gives an `Event`; several windows go through `AnyWindow::wait` |
+| Set the title or allow resizing | `ui.set_title(&text)`, `ui.set_resizable(min_width, min_height)` |
+| Ask something | `Alert::new(title, message).confirm(label).open(&mut ui)`, `Dialog::new(&ui, title)`; `OpenDialog::handle` says the answer |
+| Choose a file | `ui.open_child(width, height, &title, Relation::Modal)`, then `FileDialog::open` or `FileDialog::save` in that window |
+| Open another window | `ui.open_child(width, height, &title, Relation::Child)` |
+| Add a menu | `MenuBar::new().menu(m::file(), entries)`, `MenuButton`, `open_context_menu`; `Event::Command` says what was chosen |
+| Make a control | `impl Widget`, with `cx.repaint()`, `cx.relayout()`, `cx.set_timer(after)`, `cx.emit(event)` and `cx.open_popup(widget, anchor)` |
+| Test | `Headless`; `ui.find(role, name)`, `ui.describe()`, `ui.invoke(id, action)`, `ui.input(input)`, `ui.type_text(text)`, `ui.dialog_window()` |
+
 Rules:
 
 - `Id<T>` is a typed, generational handle. A stale ID is ignored and getters return
@@ -108,20 +135,30 @@ Rules:
 - All UI work happens on one thread. Other threads get a `Waker`, and
   `Event::Woken` wakes the loop. `oscar-chat-gui` already works this way through
   `notify_signal`.
-- `ui.watch(&channel)` adds an application channel to the wait, reported as
-  `Event::Ready`.
+- `WindowBackend::watch(channel)` adds an application channel to the wait, reported as `Event::Ready`.
+- `AnyWindow` waits on several windows of one program, taking turns. `Ui::open_child` opens one related to this window, on
+  the same fonts and languages. A dialog or alert needs neither: see [Dialogs](#dialogs).
 - Widgets are `Box<dyn Widget>` inside the process. Applications can add their own,
   which is how the terminal and chat transcript stay custom.
 
 ```rust
-trait Widget {
-    fn measure(&mut self, cx: &mut MeasureCx, proposal: Proposal) -> Size;
-    fn arrange(&mut self, cx: &mut ArrangeCx, bounds: Rect);
-    fn paint(&self, cx: &mut PaintCx);
-    fn event(&mut self, cx: &mut EventCx, event: &InputEvent) -> Handled;
-    fn semantics(&self, cx: &mut SemanticsCx);
+trait Widget: Any {
+    fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
+    fn arrange(&mut self, cx: &mut Cx, size: Size) {}
+    fn paint(&self, cx: &mut PaintCx) {}
+    fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
+    fn semantics(&self) -> Semantics { .. }
+    // And laid_out, focusable, tab_only, wants_tab, text_input, baseline(scale), timer, action, anchor_at, anchor_y,
+    // default_role, tooltip, tooltip_at, access_key and cursor, each with a default.
 }
 ```
+
+A control that's hidden, or inside something hidden, takes no input: no focus, no default action
+and no access letter. A stack's other pages are hidden by having no room. `Ui::set_visible` hides
+any control: it isn't measured, what's beside it closes up with its gap, and it keeps its state,
+such as its text and where it's scrolled to. The same goes for a
+disabled control and everything inside it, which also draws disabled. When what has focus becomes
+either, focus goes to the first control that can take it in what's nearest around it.
 
 ### Frame cycle
 
@@ -132,7 +169,8 @@ trait Widget {
 4. Present once the previous `FrameDone` has arrived. Further changes coalesce, which
    keeps today's one-frame-in-flight rule.
 5. Wait until the next event or timer. Caret blink and key-repeat-like timers are
-   deadlines on this wait, and an idle window does no work.
+   deadlines on this wait, and an idle window does no work. Something that moves asks for
+   its timer while it's painted, so it stops by itself once it isn't drawn.
 
 ### Layout
 
@@ -140,17 +178,21 @@ trait Widget {
   a future high-density mode needs no API change. Vector text scales directly, and
   bitmaps supply 1x and 2x masks.
 - A parent proposes a size, the child returns one, and the parent places it. The
-  containers are `Row`, `Column`, `Grid`, `Scroll`, `Split`, `Tabs` and `Group`.
+  containers are `Row`, `Column` (`most_width` keeps its children to a line length, in the middle), `Grid`, `Scroll`, `Split`,
+  `Tabs` and `Group`.
 - Directions are `Start` and `End`, not left and right. The tree mirrors as a whole
   for right-to-left locales.
 - Rows align on text baselines. Different scripts have very different metrics, so
-  centering boxes doesn't line text up.
+  centering boxes doesn't line text up. A control says its baseline in logical pixels, whatever the scale.
 - Controls size to their content. The API has no fixed-width label. Application code
   sets minimum widths and flex weights, relative to the font size where possible
   (`.min_em(20)`).
-- Line height comes from a strut covering the fonts for the locale's scripts, so a
+- Line height comes from a strut covering the fonts for the scripts it may hold, so a
   field doesn't jump when the first Arabic letter appears in it. Text taller than the
-  strut grows the line rather than clipping it.
+  strut grows the line rather than clipping it. A text field's strut covers every script that has a font, as anyone can
+  type anything, and only its first line holds it, so that `TextArea::lines(2, 3)` is that many lines of what it holds.
+  A list's rows cover the scripts of the user's language: Latin text in English is as compact as it can be, and every
+  row in an Arabic window is one height.
 
 ### Painting
 
@@ -163,17 +205,23 @@ display. Hinting is vertical-only, so baselines and x-heights sit on pixel rows 
 glyphs keep quarter-pixel horizontal positions. A bounded LRU glyph cache holds them,
 keyed on font, glyph, size and position.
 
-Damage rectangles start inside the client. Passing them to windowd is added only if an
-end-to-end measurement shows the server's full repaint is the bottleneck.
+Damage rectangles start inside the client and go all the way to the screen. A present names them, and the CPU server
+reads, masks, repaints and stages only those. On a U74, with the server treating every present as the whole window, it
+spent 96 of a keypress's 130 ms reading, repainting and staging (`results/rv64-gpu-20261106/lat-tk2-1.log`). The GPU
+server reads and masks only those too, and draws each frame whole: every frame is a flip to a VRAM surface of its own, and what's left
+of a frame's cost on the CPU that follows a window's size, recording and uploading it, is about 70 us at 800x500 on the
+host (`results/present-damage-20261106/`). A program that names none is read whole, as Doom and Quake are.
 
 ### Semantics
 
-Every control reports a role, name, value, state and available actions. There is no
-screen reader yet, so the first consumer is the test suite:
+Every control reports a role, name, value, state and available actions, and the parts of it that
+aren't controls themselves, such as a menu's lines, as items. There is no screen reader yet, so
+the first consumer is the test suite:
 
 ```rust
-ui.find(Role::Button, "Save").activate();
-assert_eq!(ui.find(Role::TextField, "File name").value(), "report.txt");
+let save = ui.find(Role::Button, "Save").unwrap();
+ui.invoke(save.id, Action::Activate);
+assert_eq!(ui.find(Role::TextField, "File name").unwrap().value, "report.txt");
 ```
 
 This keeps tests independent of pixels and of layout, and means a screen reader can
@@ -189,29 +237,76 @@ and semantics.
 | Control | Notes |
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
-| `Image`, `Icon` | Masks in theme colors; `mirrors` flag for directional icons |
-| `Button` | Default and cancel roles; Enter and Escape in dialogs |
-| `Checkbox` | Includes the mixed state |
-| `RadioGroup` | Arrow keys move within the group |
-| `TextField` | Single line; content type; secret variant |
-| `TextArea` | Multi-line; per-paragraph layout |
-| `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
-| `Select` | Closed list in a popup; type-ahead uses the collator |
-| `Slider` | Value goes with reading direction |
-| `ProgressBar` | Determinate and indeterminate |
-| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
-| `List` | Virtualized; single and multiple selection; type-ahead |
-| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
-| `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
+| `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
+| `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the link color, with the same keys. Offered less room than its label takes, it's cut at the end, and a link says the rest in a tooltip |
+| `Checkbox` | Includes the mixed state; a detail line beneath the label |
+| `RadioGroup` | Arrow keys move within the group; each option can have a quieter line beneath it |
+| `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
+| `TextArea` | Multi-line; per-paragraph layout. Placeholder; read-only; `paste_to_program` raises `Event::Pasted` instead of inserting; `selection` and `replace`, one step to undo, in bytes |
+| `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string; reads as the window does |
+| `Select` | Closed list in a popup; type-ahead, folding case as the user's language does. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
+| `Slider` | A whole number; value goes with reading direction |
+| `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
+| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side. `at_most` takes only the height its child needs up to a limit, with a bar only past that. `report_scrolling` raises `Event::Scrolled` |
+| `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead, folding case as the user's language does. Multiple selection isn't built |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. Sections can go in anywhere, come out and be renamed. A change to one section shapes only what changed. A block can have a tooltip. `most_width` keeps long lines to the middle of a wide view |
+| `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled, checked or one of several, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens, folding case as the user's language does |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
-| `Ruler` | Inches over a page, with margin markers to drag |
-| `Tabs`, `Group`, `Split`, `Separator` | Containers |
-| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
+| `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
+| `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline. A row hidden with `set_visible` takes no room |
+| `Tabs`, `Group`, `Split`, `Separator` | Containers. A `TabBar` has close boxes unless it's `fixed`. `Frame` is sunken or raised. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, the program can read and set where it is, and with either child hidden the other has all the room |
+| `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
+| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
-| `Dialog`, `Alert` | Modal to their parent window; standard button order |
+| `Dialog`, `Alert` | Modal to their parent window; standard button order. See [Dialogs](#dialogs) |
 
-`Select` and `Split` exist. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
-`Row` with a rule above it.
+`TextArea` covers `TextField`
+and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
+`Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
+everything on it must also be in a menu.
+
+### Dialogs
+
+Nothing waits for the user and nothing calls back. A dialog's window belongs to the window it's over, whose `Ui::wait` runs it
+while the program's loop goes on serving whatever else it does. The program takes each event to `OpenDialog::handle`, which
+says which button was used, if one was.
+
+```rust
+self.replacing = Alert::new(m::replace_title(), m::replace_prompt(name))
+    .destructive(m::replace())
+    .open(ui)
+    .ok();
+
+// With each event from `ui.wait`.
+if let Some(alert) = &self.replacing
+    && let Some(answer) = alert.handle(&event)
+{
+    self.replacing = None;
+    if answer == Answer::Confirm {
+        self.write(ui);
+    }
+}
+```
+
+An `Alert` says a message and an optional detail, in a window sized to them that wraps long text, and closes when answered. A
+`Dialog` is a form: the program fills `form.window()` at `form.body()` with any controls, then opens it, sized to what's in it up
+to `max_size`. It stays until `OpenDialog::close`, so that the program can read what's in it and refuse it. Its controls' events
+come from the window it's over, like that window's own, and `get`, `update`, `set_enabled` and `focus` reach its controls from
+there, since a handle from one window never means anything in another.
+
+`Answer` is `Confirm`, `Cancel` or `Other(n)`. Buttons follow reading direction, ending with the one that goes ahead:
+
+| Asked for | Buttons | Enter | Escape, close box |
+|---|---|---|---|
+| Nothing, or `dismiss(label)` | OK, or the label | `Confirm` | `Confirm` |
+| `confirm(label)` | Cancel, label | `Confirm` | `Cancel` |
+| `destructive(label)`, for what can't be undone | Cancel, label | `Cancel` | `Cancel` |
+| `other(label)`, as well | label before the rest | | |
+
+A control that has focus takes Enter first, so Tab to a button and Enter uses that button. Focus stays inside, and goes back to
+the control it was on in the window underneath. What doesn't fit the limit or the screen scrolls, with the buttons still showing.
+`open` fails if the window server has no room, and then nothing has been asked: don't take that for a yes. It takes a round trip
+to the window server, as any window does, and no waiting on the user.
 
 **Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
 date and time fields, and an editable `Select`.
@@ -281,14 +376,15 @@ Consequences:
   spec and nightly `build-std`.
 - **Cache layouts and lay out by paragraph.** Rewrapping costs about a twentieth of a
   full layout, and a keystroke in a long document should reshape only its paragraph.
-- **One 16 MiB heap arena is sufficient** for typical windows. Rust allocation failure aborts
-  the process, so `TextArea` has a size limit that the application can adjust.
+- **A program's heap grows by 16 MiB arenas**, up to its memory account, and these numbers fit in
+  one. Rust allocation failure aborts the process, so `TextArea` has a size limit that the
+  application can adjust.
 
 ### Rules
 
-These apply to `oscar-ui` and to anything built on it. Clippy `disallowed-methods`
-enforces the mechanical ones in toolkit crates (`str::chars`, `str::to_uppercase`,
-`str::to_lowercase`).
+These apply to `oscar-ui` and to anything built on it. Clippy `disallowed-methods`, in
+`ui/clippy.toml`, enforces the mechanical ones in `oscar-ui` (`str::chars`, `str::to_uppercase`,
+`str::to_lowercase`). An exception says why it's right.
 
 **Encoding and offsets**
 
@@ -423,7 +519,7 @@ delete_files = .input {$count :number}
 ui.add(row, Label::new(m::delete_files(count)));
 ```
 
-- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`,
+- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`, `:datetime`
   and `.match` over plural and select values. Translators and tools then use a
   standard format.
 - `msgc`, a host build tool, checks catalogs and compiles each one into a flat binary
@@ -451,10 +547,19 @@ mapping. Sizes with all locales' compiled data on the native target:
 |---|---|
 | Plurals, numbers and case mapping, each | about 0.05 MiB |
 | Collator | 1.15 MiB |
-| Dates, one format set | 0.82 MiB |
-| Plurals, numbers, case mapping, collator, one date set | 1.97 MiB |
+| Dates and times, medium length, Gregorian calendar | 0.33 MiB |
+| Plurals, numbers, case mapping, collator, those dates | 1.48 MiB |
 
-Each program pays only for what it calls. With text, a full-featured program is about
+A message shows a moment with `{$x :date}` or `{$x :datetime}`, given an `oscar_intl::Moment` made from
+Unix time and the user's offset from UTC, which nothing on dross knows yet. Only the Gregorian calendar is
+built in: all of them cost 0.88 MiB. How long ago something happened needs no data, being a plural message:
+`{$minutes} minutes ago`.
+
+Each program pays only for what it calls. `Intl::compare` took Scrawl, the one program that sorts,
+through `FileDialog`, up by 1.15 MiB to 7.3 MiB. Other toolkit programs hold none of the collator's
+code or data, but grew 10 to 13 KiB of 5.2 to 7.3 MiB because Cargo unifies features: `icu_collator`
+turns on smallvec's `union`, which alone accounts for the growth. Programs without the toolkit didn't
+change. Menus and lists fold case with `Intl::lowercase`, which took Notepad up by 38 KiB of 5.4 MiB. With text, a full-featured program is about
 7 MiB before the toolkit's own code. The `complex-scripts` dictionaries, at 2.9 MiB of that, are the obvious
 data to move into a shared `Memory` object if per-program size becomes a problem.
 
@@ -462,9 +567,11 @@ data to move into a shared `Memory` object if per-program size becomes a problem
 
 - The window's layout direction comes from the locale, and `Row`, `Grid`, `Tabs`, `Menu`
   and `Scroll` mirror.
-- Icons mirror only if flagged: arrows yes, a checkmark or a clock no.
-- `Slider` and `ProgressBar` follow reading direction.
-- Windowd needs a per-window flag to mirror the title tab and close box.
+- Icons mirror only if flagged: arrows yes, a checkmark or a clock no. `ToolButton::mirrors` does it.
+- `Ruler` doesn't mirror, because a sheet of paper's margins are physical.
+- `Slider` and `ProgressBar` follow reading direction, and a `NumberField` stands where the window reads from.
+- A per-window flag, set from `Intl::direction`, mirrors the title tab and close box, and a popup hangs from
+  its anchor's far edge.
 - Custom widgets get `cx.direction()` and logical rectangles.
 
 ### Keyboard and input methods
@@ -475,6 +582,15 @@ controls and a test composer are, so one can be added without changing applicati
 Until then a Japanese interface displays fully, but typing Japanese needs an input method
 that doesn't exist yet.
 
+The composer runs in the window server, after the layout, and only while the focused window's
+`TextState` says its control takes composition. `core/src/composer.rs` is the test one: it turns a
+few romaji syllables into kana, with Space or Enter committing and Escape cancelling. While composing,
+a `TextArea` or `RichEditor` shows the text at the caret, each segment underlined, and its own text
+hasn't changed: there's no `Event::Changed` and nothing to undo until the commit, which arrives as
+`Text`, as typing does. A composition over a selection gives the selection back if it's cancelled.
+A press in the control or focus leaving keeps what's composed, and tells the server through
+`TextState`; so does a popup opening. The window losing focus commits from the server's side.
+
 ### Testing without translators
 
 `msgc` generates two pseudo-locales from English:
@@ -484,46 +600,86 @@ that doesn't exist yet.
 - `ar-XB` wraps strings in right-to-left marks with mirrored text, showing layout that
   doesn't mirror.
 
-Every control's golden images are captured in `en`, `en-XA`, `ar-XB` and real samples,
-so this stays tested while few real translations exist.
+A value keeps its own direction and plural and select structure stays, and so does `&`: an access
+letter isn't accented, so a key still types it. They ship in every build, so that any program can be
+run in one on dross: measured on the native target, they cost Scrawl and webb3, with the largest
+catalogs, 9 and 8 KiB of 6.2 and 7.3 MiB, and the other toolkit programs 1 to 3 KiB. `Intl::new(&["en-XA"])`
+selects one.
+
+Every control's golden images are captured in `en`, `en-XA` and `ar-XB`, and the form window's in
+real Arabic and Japanese, so this stays tested while few real translations exist.
 
 ## Window protocol changes
 
-The toolkit needs a v2 of OSCR. It's a good point to move onto the shared schema and
-the 32-byte framing, as `API-DESIGN.md` plans, and to add the protocol to the
-registry with Rust and C bindings. Each item below is needed by a specific control, and
-the toolkit reaches windowd only through its backend trait, so controls stay
-independent of the transition.
+The toolkit needed a v2 of OSCR, which is `VERSION` now. It still has its own framing: moving onto the shared schema
+and the 32-byte framing, as `API-DESIGN.md` plans, and adding the protocol to the registry with Rust and C bindings
+are still to come. Each item below is needed by a specific control, and the toolkit reaches windowd only through its
+backend trait, so controls stay independent of that.
 
 | Change | Needed by | Detail |
 |---|---|---|
 | Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
-| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another`. Windows aren't related to one another yet, so one doesn't stay over another once the other is clicked |
-| Popups | `Menu`, `Select` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
-| Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
-| Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
-| Composition | `TextField`, `TextArea` | `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`. Password and number types are hints to the input method |
-| Pointer | `List`, `Scroll`, context menus | The other button done: usbd sends `SecondaryPress` on its press, and it goes to the window under the pointer, raising it, then to the control there and what's around it. Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Enter and leave to come |
-| Cursor | `TextField`, `Split` | Client sets a named shape: arrow, I-beam, resize |
-| Titles | All windows | See below |
-| Clipboard | Text controls | See below |
-| Scale, direction | Layout, mirroring | `Configure` carries `scale`; `Create` carries a direction flag |
-| Budgets | Large windows | The only limit on a window's pixels is its server's total: 8 Mi on the GPU server, which uploads every window with each frame, and 512 Ki on the CPU server, whose canvases share the native 16 MiB heap. Surfaces are `Memory` outside that heap; charging them to the client's account can follow |
-| Connections | Launching apps | A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
+| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another` |
+| Related windows | `Dialog`, `Alert`, `FileDialog`, tools | Done. `Message::ConnectChild { modal, over }`, with a channel, makes a new connection whose windows are children of the window it names. The server checks that the sender owns that window, and no other message makes a relation, so a client can't relate another's windows, and a child is always newer than its parent, so there's no cycle. A child stays above its parent, the family comes forward together, and a child closes with its parent, or the parent's client. With a modal child the parent hears no input: a press on it brings the child forward. A press under way when one opens still finishes. Children open centered over the parent unless `over` is false, on the screen, and one too large for the screen is made smaller. `Relation` in the toolkit |
+| Popups | `Menu`, `Select` | Done. See below |
+| Keys | All text input, shortcuts | Done. `Key { usage, logical, state: press/repeat/release, mods }`, with Super, Caps Lock, Insert, the menu key, F1 to F24, the keypad and the mouse's back and forward buttons. A seat sends `SeatKey { usage, state, modifiers }` and the window server makes it into `Key`. A control or a program hears a press or a repeat, `Cx::key_repeat` or `Ui::key_repeat` says which, and nothing hears a release yet, so nothing fires twice. Keys no control wants, shortcuts and function keys included, reach `Event::UnhandledKey`, past a `TextArea` too |
+| Text | All text input | Done. `Text { utf8 }` commits, right after the `Key` that typed it. One key can produce several scalars, or none. A plain character's `Key` goes no further than a popup or the access letters, and a popup that took it eats its text |
+| Composition | `TextField`, `TextArea` | Done. `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`, physical pixels on the window, through `Widget::text_input`. Password and number types are hints to the input method, and the test composer doesn't compose them |
+| Pointer | `List`, `Scroll`, context menus | Part done. The other button: usbd sends `SecondaryPress` on its press, and it goes to the window under the pointer, raising it, then to the control there and what's around it. Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Enter and leave are to come |
+| Cursor | `TextField`, `Split` | Done. `SetCursor` names a shape, arrow, I-beam, hand or a resize, and the server draws it over that window's content, a popup's surface as much as a window. `Widget::cursor` says which, and `Ui` follows the pointer and sends changes |
+| Titles | All windows | Done. See below |
+| Clipboard | Text controls | Done. See below |
+| Scale, direction | Layout, mirroring | Direction done: `SetDirection`, which `Ui::open` sends in a right-to-left language. `Configure` is to carry `scale` |
+| Budgets | Large windows | Done. The only limit on a window's pixels is its server's total, 8 Mi on either server. Surfaces are `Memory` outside the native 16 MiB heap; charging them to the client's account can follow |
+| Damage | Anything that changes a little at a time | Done. `PresentShared { damage }` carries at most `MAX_PRESENT_DAMAGE` rectangles in the window's pixels, and none means all of it. The server clips each to the window, and reads and repaints only those. It reads the whole window for a window's first frame, and for rectangles that together name as many pixels as it has, however they overlap, so a present never reads more than a whole frame. A client writing outside its rectangles keeps showing its old pixels, in its own window. More than the bound is `Malformed`, so `Window` names none instead. `PresentConfigured` is always whole: its surface is new. Popups the same |
+| Connections | Launching apps | Done. A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
 **Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout
-tables by modifier level, and dead-key sequences. usbd reports physical usages only and
-stops holding the US table. Shortcuts match the logical key, then fall back to the
+tables by modifier level, and dead-key sequences, in `core/src/keyboard.rs` and `layouts.rs`. Adding
+a layout means adding a table there. Every seat reports physical usages only: usbd, virtiod, the
+serial seat, and the host. The `layout` bootstrap value names the session's layouts, separated by
+commas: `us` by default, `us-intl`, `ar` and `test-composer`. Super-Shift-Space goes on to the next.
+Caps Lock and Num Lock live here, so their lights on the keyboard don't follow them yet.
+Shortcuts match the logical key, then fall back to the
 Latin layer of the same physical key, so Super-C still works on a Russian layout.
 
 **Titles.** Windowd draws decorations, but it shouldn't contain the text stack: it has no
 automatic restart, so a shaper panic there would end the session, and it would add
-several MiB to the most privileged GUI process. Instead the client renders its title
-with the toolkit and sends an A8 mask, along with the UTF-8 string, which the server
+several MiB to the most privileged GUI process. Instead `Ui::set_title` renders the title
+and sends an A8 mask of at most 2048x19, along with the UTF-8 string, which the server
 uses for window lists and tests. The server only blits the mask. A client that sends no
-mask, like Doom, gets the bitmap font with `.notdef` boxes for what it doesn't cover.
-The mask could say anything, but so can a title today. The title limit rises from 80
-to 256 bytes, since 80 bytes is only about 26 CJK characters.
+mask, like Doom, gets the bitmap font with a `.notdef` box for what it doesn't cover.
+The mask could say anything, but so can a title. The title limit is 256
+bytes, since 80 bytes is only about 26 CJK characters. Only the toolkit can draw a title, so
+`WindowBackend` opens its window with none and `Ui::open` sends it, and the window never shows a wrong one.
+Any text will do: isolation marks stay out of the string, and what's too long is cut between graphemes.
+
+**Popups.** A popup is a window of its own for the server, on its parent's connection. That keeps its input in
+order with the window's, ends it with the program, and costs no connection. For the program it's one more control in
+the same tree, in one of two places:
+
+- With a surface of its own, it's painted there, against the face color. Its rectangle is where the server put it
+  relative to the window, which may be outside it, so its damage and input are in window coordinates like any
+  control's: `popup::PopupClient` adds the placement to what the server sends.
+- With none, it's painted into the window, as it is for a backend with no popups (`Headless`, by default), and for
+  one the server refused: the answer comes back as `PopupRefused`, and nothing else changes for controls.
+
+The client asks with the size it wants, and the server answers with the placement, so a menu opens after one round
+trip, during which the keyboard already works it. The server flips and clamps it to the screen, and cuts it down if it
+must, leaving 16 pixels across and down. A menu scrolls what's cut, and asks once more, without new input, to
+have room for its scrollbar.
+
+A menu opening another reopens as one popup covering them both, through the same path: the placement says where a popup
+can go, so that it opens a submenu on the screen, and the new popup shows the old one's pixels until its first frame.
+What it leaves out of its rectangle shows the window as it is under there, and past the window's edge the face color.
+
+The rules are in `core/src/server.rs`. A popup opens only on a focused window that has had a key or a press on its content
+since it last opened one, and it may only replace itself otherwise, so a program can't put one up by itself or from the
+background. Its anchor is kept inside the parent, so it can't appear anywhere else. There's at most one on the screen. It
+never has focus, so the keyboard stays with its parent, it takes nothing from another program, and it hears the
+pointer only over it or while it holds a press. A press outside closes it and on its parent goes no further; anywhere else it
+also does what it would have. It closes when focus moves, and with its parent or program. A popup is a child of its window for the family's sake, and works on a modal dialog as on any window. A window under a modal child never has focus, so it can't open one, and a modal child opening closes any there is. It's charged as a
+window is, and over budget it's refused. A press that closed it allows no new one, so the user always wins.
 
 **Clipboard.** Windowd holds what was last copied. Copy sends the text as `Memory`, which
 windowd copies, so the sender can't change it later. A paste answers only the focused
@@ -539,16 +695,18 @@ OS. It leaves Ctrl for the terminal, which must pass Ctrl-C through, and Alt for
 that use it as a level modifier. It also means one shortcut set works in the terminal
 and everywhere else. Text controls also accept Ctrl-C, Ctrl-V, Ctrl-X, Ctrl-A and
 Ctrl-Z, because this is what PC keyboards teach, except where the widget is a terminal.
+Ctrl moves the caret by words. Alt with an arrow, Home or End is left for the program, as Back and
+Forward are in a browser.
 
 ## Testing
 
 | Layer | Method |
 |---|---|
 | Logic | Headless backend with a fixed clock and fonts, driving controls through semantics |
-| Rendering | Golden images on the host, per control, state, scale and locale, compared by hash and with a diff on failure |
+| Rendering | Golden images on the host, per control, with its states side by side, at each scale and in each locale, compared by hash; an alert or a dialog in its own window. `ui-gallery/tests/golden.rs` says how to add a control, and `UPDATE_GOLDENS=1 cargo test -p oscar-ui-gallery --test golden` accepts a change. Every run leaves its pictures in `target/ui-actual` to compare |
 | Text corpus | Scripts above plus Unicode's own samples: bidi, combining, ZWJ, stacked marks, long runs |
 | Robustness | Fuzz the editor and layout with random scalars and edits: no panic, offsets valid, cost bounded. Add to `stability/run.py` next to the planned terminal fuzzing |
-| Protocol | Malformed v2 packets, Rust-to-C and C-to-Rust exchanges, per `API-DESIGN.md` |
+| Protocol | Malformed v2 packets, in `core/tests/desktop.rs`; Rust-to-C and C-to-Rust exchanges, per `API-DESIGN.md`, once there are C bindings |
 | Hardware | Same golden corpus in QEMU and on a Mac Pro; keystroke-to-present latency and sustained CPU use, recorded with source and clocks per `gpu/HARDWARE.md` |
 
 Performance options need an end-to-end measurement before they're kept, as for the rest
@@ -562,10 +720,10 @@ Each phase ends in something usable and removes what it replaces.
 |---|---|---|
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
-| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
-| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | `Menu`, `Select`, `Split` and a resizable window work on hardware |
-| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | All controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
-| 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
+| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Done on the host and in QEMU through the USB seat (`ui-gallery/tests/input.rs`, `ui-native/test-qemu.py --keyboard`), except that Apple keyboards work only once the hub work is done, and that it hasn't been on hardware |
+| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Built, with related and modal windows, and tested in QEMU on the CPU server. Done when popups, cursors and title masks work on hardware |
+| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, dates, sorting, case mapping, pseudo-locales, goldens of the controls that exist in `en-XA` and `ar-XB`, their mirroring and the direction flag. Done when there are Arabic and Japanese catalogs, and the chat window is localized in both |
+| 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | Part done: the baseline's controls are built, Trash and the terminal chrome are on the toolkit (`trash/`), and `ui.rs` is gone. One program uses every control (`oscar-controls`, from `ui-gallery/src/controls.rs`), driven by tests on the host (`ui-gallery/tests/every_control.rs`) and in QEMU (`ui-native/test-qemu.py --controls`). Done when that's run on hardware |
 
 From phase 2 on, toolkit and ported applications take strings only through the catalog
 mechanism, even before translations exist. Phase 5 adds formats and locales, not a

@@ -162,6 +162,20 @@ impl Scanout {
     }
 }
 
+impl Drop for Scanout {
+    fn drop(&mut self) {
+        // A timed-out request is still in flight. Keep its endpoint and staging
+        // mapping live; a release retry consumes that request's acknowledgement
+        // instead of sending another request and poisoning the next lease.
+        if self.release().is_err() {
+            return;
+        }
+        let _ = sys::close(self.channel);
+        let _ = sys::vm_unmap(self.at, self.bytes);
+        let _ = sys::close(self.memory);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,18 +236,5 @@ mod tests {
         );
         assert!(released);
         assert_eq!(sends.get(), 2);
-    }
-}
-impl Drop for Scanout {
-    fn drop(&mut self) {
-        // A timed-out request is still in flight. Keep its endpoint and staging
-        // mapping live; a release retry consumes that request's acknowledgement
-        // instead of sending another request and poisoning the next lease.
-        if self.release().is_err() {
-            return;
-        }
-        let _ = sys::close(self.channel);
-        let _ = sys::vm_unmap(self.at, self.bytes);
-        let _ = sys::close(self.memory);
     }
 }

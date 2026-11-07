@@ -21,16 +21,19 @@ cargo run -p oscar-desktop-host -- --headless target/desktop.ppm help "echo 'Osc
 
 Drag the title bar to move a window. Click its close box to close it. Click the
 terminal to type. Ctrl-Tab moves between the terminal and the controls; Tab and
-Shift-Tab move between controls, and Enter activates a button. Alt-Tab cycles
-windows when more than one connection is provisioned. Page Up/Down, the Older/Newer
-buttons, and the scrollbar move through terminal history.
+Shift-Tab move between controls and on to the terminal, and Enter or Space activates a
+button. Alt-Tab cycles windows when more than one connection is provisioned. Page
+Up/Down, the Older/Newer buttons, the wheel and the scrollbar move through terminal
+history. `%layout=` on `oscar-session` names the keyboard layouts (`us`, `us-intl`, `ar`), separated by
+commas, and Super-Shift-Space goes to the next.
 
 Trash supports `help`, `echo`, `clear`, `history`, `pwd`, `cd`, `ls`, `cat`, and
 `exit`, single and double quotes, backslash escaping, cursor editing, and 64 commands
 of history. Ctrl-C cancels input; Ctrl-L clears the screen; Ctrl-A/E move to the
 start/end; Ctrl-U erases the prefix; Ctrl-D exits an empty prompt. The host backend
 reads the actual filesystem with the launching user's privileges. The native
-backend exposes only the read-only `file/*` capabilities in its bootstrap message.
+backend exposes only the read-only `file/*` capabilities in its bootstrap message,
+other than its fonts.
 There are no invented filesystem entries. Pipes, redirection, expansion, and
 external commands are not part of Trash's initial command language. Use `--exec`
 for an existing shell and its normal process semantics.
@@ -49,30 +52,32 @@ session supervisor
 
 | Component | Responsibility |
 | --- | --- |
-| `core/src/protocol.rs` | Versioned packets, exact length checking, bounded uploads and typed input |
+| `core/src/protocol.rs` | Versioned packets, exact length checking, bounded uploads, what a frame changed and typed input |
 | `core/src/canvas.rs` | Clipped XRGB8888 surfaces, text rasterization, blitting |
-| `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
+| `core/src/server.rs` | Window ownership, quotas, staging/presentation of what a client says changed, focus, stacking, related and modal windows, decoration, drag, input capture and composition |
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
-| `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
-| `core/src/ui.rs` | The immediate-mode toolkit Trash and the terminal still use; `ui/` replaces it |
+| `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts to `fonts/cjk`, as they are too large to track |
+| `core/src/theme.rs` | The desktop's colors and bevel, for the window server's frames on either renderer and for `ui/`'s theme |
 | `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
-| `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
-| `ui-gallery/` | A form in every language, for tests |
+| `ui-native/` | The toolkit on the window server; `test-qemu.py`, `oscar-uicheck`, `oscar-uidemo`, and `oscar-controls`, a window with every control |
+| `ui-gallery/` | For tests and those programs: a form in every language, and the window with every control, with goldens of each control |
 | `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
 | `chat-window/` | The chat window |
 | `http/` | HTTP/1.1 over any byte stream, on either network |
 | `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
-| `term/` | A terminal with tabs |
+| `term/` | A terminal with tabs, and the terminal control the next row uses |
+| `trash/` | Trash's window: dock, front panel, scrollbar and terminal, with the shell (`trash`) or a byte stream (`oscar-terminal`); a window on a window server in the same process, for the host and tests |
 | `notepad/` | A basic text editor; native, in the directory it is given as `files` |
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
-| `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
+| `chat/` | The chat command and window's program, on the chat window and `http/`. See [Oscar chat](#oscar-chat) |
+| `oscar/`, `tools/` | What's on the root disk and how it starts for each machine, and `ship.py` to put it there. See [Shipping a program](#shipping-a-program) |
+| `webb3/` | A webb3 client: a sidebar of sections, search, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts, shared files, the board; native program with TLS or plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
-| `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
+| `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
-| `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
 | `host/` | Host display/input, real PTYs, filesystem, headless PPM output |
 | `native/` | Dross channel/display adapters and opt-in process launcher |
 
@@ -109,7 +114,8 @@ native oscar-launcher ... @services=services
 A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
 fsd registers `files` and `files-read`, reaching `files-root`, and with `%programs-root`, `programs`, read-only, reaching that.
 
-webb3 takes `network` and `resolver` from netd, `key` (a memory object holding its device key), and a `webb3` value
+webb3 takes `network` and `resolver` from netd, `files` (where it saves and attaches files, keeps drafts and preferences, under `.webb3/SERVER`, and keys pasted
+into Settings, as plain text in `.webb3/servers.json`; without it they last as long as the program, and files can't be saved), `key` (a memory object holding its device key), and a `webb3` value
 (HOST:PORT):
 
 ```
@@ -162,7 +168,7 @@ script to run, whose exit code is the program's:
 channel term
 channel files
 native fsd @disk=block @files=files %writable=1 %files-root=/home
-native oscar-session ... @module/oscar-terminal=module/oscar-terminal @term=terminal %app=terminal
+native oscar-session ... @module/oscar-terminal=module/oscar-terminal @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @module/NotoSansMono-Regular.ttf=file/NotoSansMono-Regular.ttf @term=terminal %app=terminal
 native oscar-python @term=console @files=files
 ```
 
@@ -175,15 +181,23 @@ fonts/fetch.sh
 cargo test --workspace
 text-native/test-qemu.py
 ui-native/test-qemu.py
+ui-native/test-qemu.py --keyboard  # types through the USB seat on each layout, with the test composer
 ui-native/test-qemu.py --chat
+ui-native/test-qemu.py --trash  # Trash's commands, controls and history, then exit
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves
+ui-native/test-qemu.py --controls  # the window with every control, from the keyboard, reading each way
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --selfhost  # Builds Notepad in the terminal on dross and opens what it built; see linux/selfhost
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
-ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boot image, the rest from the root disk
+ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes, then search and the window's keys; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
+ui-native/test-qemu.py --webb3-servers  # a key typed into Settings takes it to a second server, over TLS; also needs openssl
+ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs
+ui-native/test-qemu.py --webb3-files  # saves a file larger than memory to a disk and shows text and pictures, and each way a save fails; also needs debugfs
+ui-native/test-qemu.py --webb3-files-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --webb3-net  # its network thread against a server that fails each way it can; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-net-tls  # the same over TLS; also needs openssl
@@ -192,16 +206,18 @@ ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p oscar-desktop-native --features native --bins --target x86_64-unknown-none
 cargo clippy -p oscar-desktop-native --features native --bins --target x86_64-unknown-none -- -D warnings
+cargo build -p oscar-trash --features app --bins --target x86_64-unknown-none
 ```
 
-The native build produces `oscar-windowd`, `trash`, `oscar-terminal` and
-`oscar-session` in this workspace's target directory. It does not copy them into
-an ESP. See [DESIGN.md](DESIGN.md) for the protocol, resource model, bootstrap
+The native builds produce `oscar-windowd` and `oscar-session`, and `trash` and
+`oscar-terminal`, in this workspace's target directory. They don't copy them into
+an ESP. `trash` and `oscar-terminal` need `file/NotoSans-Regular.ttf` and
+`file/NotoSansMono-Regular.ttf`. See [DESIGN.md](DESIGN.md) for the protocol, resource model, bootstrap
 contracts, integration boundary and current limits, and [TOOLKIT.md](TOOLKIT.md) for
-the planned GUI toolkit.
+the GUI toolkit.
 
 Tests cover malformed/truncated wire data, ownership and input injection,
-presentation atomicity, quotas and stale IDs, dragging/focus/capture, clipping,
+presentation atomicity, hostile present rectangles, quotas and stale IDs, dragging/focus/capture, clipping,
 widget activation, streaming UTF-8/ANSI, history limits, alternate screens,
 shell quoting/editing, a complete serialized desktop session, and a real PTY
 round trip. Host rendering and native cross-compilation have been checked, and the desktop runs on dross: in QEMU and on a
@@ -246,7 +262,8 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud`, `/usr/lib/libgpud-new.so` | Handed out when the desktop starts | Reboot |
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
-A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. A change to the window protocol
+A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. Its line says what it reaches
+through the broker: `files`, `network`, both as `files,network`, or `-`. A change to the window protocol
 changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
 
 A root with Rust on it (`../linux/selfhost`) can build a program on the machine, in the terminal, and ship it to itself:

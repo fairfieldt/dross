@@ -18,11 +18,12 @@ PROGRAMS = {
     'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
     'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
     'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
+    'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
     'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
     'oscar-doom': (None, musl),
     'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
     'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
-    'oscar-terminal': (DESKTOP, native),
+    'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
 }
 # The desktop itself: a new one runs after a reboot.
 CORE = {
@@ -31,7 +32,7 @@ CORE = {
     'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
 }
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
-         desktop / 'target/fonts/NotoSansCJKjp-Regular.otf']
+         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem'}
 KEY = Path.home() / '.config/oscar-webb3/key'
 
@@ -78,6 +79,16 @@ def put(host, path, content, keep=False, mode=None):
     chmod = f'chmod {mode} {new} && ' if mode else ''
     remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
     return True
+
+
+def ship_launcher_for_apps(host):
+    """A launcher leaves out what it can't read in the list of programs, and only one from since `files,network` can read
+    that. Sends the new one along. It runs after a reboot, so until then those programs aren't listed."""
+    lines = (desktop / 'oscar/apps.conf').read_text().splitlines()
+    fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
+    if not any(',' in words[4] for words in fields):
+        return False
+    return put(host, f'/oscar/bin/{protocol_version()}/oscar-launcher', built('oscar-launcher', *CORE['oscar-launcher']), keep=True)
 
 
 def gpud_client():
@@ -138,8 +149,11 @@ def main():
         ship_system(args.host, args.system)
         return
     if args.apps:
+        reboot = ship_launcher_for_apps(args.host)
         put(args.host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
         print('The list of programs is shipped. The launcher shows it when it next opens.')
+        if reboot:
+            print('A new launcher went with it, as the list needs one. Reboot to use it.')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'

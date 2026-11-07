@@ -135,6 +135,9 @@ impl Model {
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
     pub fn undo(&mut self) -> Option<Selection> {
         let change = self.undo.pop()?;
         self.source.replace_range(change.at..change.at + change.inserted.len(), &change.removed);

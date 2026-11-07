@@ -88,9 +88,14 @@ case "$program" in
         image=target/dross-rv64-rv-desktop.Image
         cargo build --manifest-path desktop/Cargo.toml --release \
             --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
-            -p oscar-desktop-native --features native --bin oscar-windowd --bin trash --bin oscar-terminal
+            -p oscar-desktop-native --features native --bin oscar-windowd
+        cargo build --manifest-path desktop/Cargo.toml --release \
+            --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
+            -p oscar-trash --features app --bin trash --bin oscar-terminal
         export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
         export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
+        export DROSS_RV_FONT_SANS="$PWD/desktop/fonts/NotoSans-Regular.ttf"
+        export DROSS_RV_FONT_MONO="$PWD/desktop/fonts/NotoSansMono-Regular.ttf"
         ;;
     *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-sd-dump|rv-sd-bench|rv-sd-fs|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack|rv-nvme|rv-plain]' >&2; exit 2 ;;
 esac

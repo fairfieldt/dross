@@ -16,7 +16,7 @@ mod truncate;
 use alloc::{string::String, vec::Vec};
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, GlyphRun,
-    Layout, LayoutContext, PositionedLayoutItem, StyleProperty, style::Brush,
+    Layout, LayoutContext, OverflowWrap, PositionedLayoutItem, StyleProperty, style::Brush,
     fontique::{Blob, Collection, CollectionOptions, Language, Script, SourceCache},
 };
 
@@ -221,6 +221,8 @@ pub struct TextSystem {
     raster: Rasterizer,
     cache: GlyphCache,
     families: Vec<String>,
+    /// What's registered, for another system over the same fonts.
+    fonts_registered: Vec<&'static [u8]>,
 }
 impl TextSystem {
     /// `cache_bytes` bounds the glyph cache. Every program can afford a few MiB.
@@ -238,7 +240,17 @@ impl TextSystem {
             raster: Rasterizer::default(),
             cache: GlyphCache::new(cache_bytes),
             families: Vec::new(),
+            fonts_registered: Vec::new(),
         }
+    }
+
+    /// A new system over the same fonts, for another window of the program. The bytes are shared.
+    pub fn another(&self, cache_bytes: usize) -> Self {
+        let mut system = Self::new(cache_bytes);
+        for bytes in &self.fonts_registered {
+            system.register(bytes);
+        }
+        system
     }
 
     /// Adds every face in a font file. The bytes must not change while mapped: nothing may
@@ -258,6 +270,9 @@ impl TextSystem {
             }));
         }
         self.configure_fallback();
+        if !ids.is_empty() {
+            self.fonts_registered.push(bytes);
+        }
         ids
     }
 
@@ -298,6 +313,8 @@ impl TextSystem {
             .ranged_builder(&mut self.fonts, text, 1.0, true);
         builder.push_default(StyleProperty::FontFamily(style.family.font()));
         builder.push_default(StyleProperty::FontSize(style.size.clamp(1, MAX_SIZE) as f32));
+        // A long file name can't push the rest of what's said out of sight.
+        builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
         if let Some(locale) = style.locale.and_then(|l| Language::parse(l).ok()) {
             builder.push_default(StyleProperty::Locale(Some(locale)));
         }

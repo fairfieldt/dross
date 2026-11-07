@@ -11,7 +11,7 @@ use oscar_desktop::{
 };
 use oscar_text::{Family, Style, TextLayout};
 use oscar_ui::{
-    Backend, Cx, Event, Handled, Id, Input, InputEvent, PaintCx, Proposal, Rect, Role, Semantics,
+    Backend, Cx, Event, Handled, Id, InputEvent, PaintCx, Proposal, Rect, Role, Semantics,
     Size, Ui, Widget,
     widgets::{Stack, TabBar},
 };
@@ -25,17 +25,39 @@ const PAD: u32 = 2;
 const SIZE: u32 = 13;
 // One layout per different character seen, which is few. Past this, start over.
 const MAX_GLYPHS: usize = 4096;
+// Past this many separate runs of rows, redrawing all of it took less time than what `Ui` merges them into, which
+// is nearly all of it anyway: results/term-damage.
+const MAX_RUNS: usize = 8;
 const CURSOR: u32 = 0xf3c54d;
 const CURSOR_INK: u32 = 0x101010;
 const SCROLL_LINES: i32 = 10;
 const WHEEL_LINES: i32 = 3;
 
-/// A terminal screen. Bytes from the shell go in with `feed`; what the keyboard produced comes
-/// out of `take_output`.
+/// What `paint` draws, as of the last `show_changes`.
+#[derive(Default)]
+struct Shown {
+    cells: Vec<Cell>,
+    cols: usize,
+    cursor: Option<(usize, usize)>,
+}
+
+/// How far past their cells the glyphs shaped so far draw, in physical pixels.
+#[derive(Clone, Copy, Default)]
+struct Reach {
+    left: i32,
+    right: i32,
+    up: i32,
+    down: i32,
+}
+
+/// A terminal screen. Bytes from the shell go in with `feed`, followed by `show_changes`; what the
+/// keyboard produced comes out of `take_output`.
 pub struct TerminalView {
     model: Option<Terminal>,
     cell: (u32, u32),
     glyphs: BTreeMap<char, TextLayout>,
+    reach: Reach,
+    shown: Shown,
     output: Vec<u8>,
     pending: Vec<u8>,
     /// The grid changed since `take_resized`.
@@ -47,6 +69,8 @@ impl TerminalView {
             model: None,
             cell: (8, 16),
             glyphs: BTreeMap::new(),
+            reach: Reach::default(),
+            shown: Shown::default(),
             output: Vec::new(),
             pending: Vec::new(),
             resized: false,
@@ -55,6 +79,14 @@ impl TerminalView {
     /// Columns and rows, once laid out.
     pub fn grid(&self) -> Option<(usize, usize)> {
         self.model.as_ref().map(|m| (m.cols(), m.rows()))
+    }
+    /// The terminal itself, once laid out, for a window that does more with it than carry bytes.
+    pub fn model(&self) -> Option<&Terminal> {
+        self.model.as_ref()
+    }
+    /// The same, to change. Call through `Ui::update_in_place`, then `show_changes`.
+    pub fn model_mut(&mut self) -> Option<&mut Terminal> {
+        self.model.as_mut()
     }
     /// Sends what's copied to the shell. Call through `Ui::update`.
     pub fn paste(&mut self, cx: &mut Cx) {
@@ -70,7 +102,7 @@ impl TerminalView {
             None
         }
     }
-    /// Bytes from the shell. Call through `Ui::update`.
+    /// Bytes from the shell. Call through `Ui::update_in_place`, then `show_changes`.
     pub fn feed(&mut self, bytes: &[u8]) {
         match &mut self.model {
             Some(model) => model.feed(bytes),
@@ -105,34 +137,112 @@ impl TerminalView {
             && model.view_offset() != 0
         {
             model.scroll_view(i32::MIN / 2);
-            cx.repaint();
+            self.show_changes(cx);
         }
     }
-    fn scroll(&mut self, cx: &mut Cx, lines: i32) -> Handled {
+    /// Moves the view through the history, older if `lines` is positive.
+    pub fn scroll(&mut self, cx: &mut Cx, lines: i32) -> Handled {
         if let Some(model) = &mut self.model {
             model.scroll_view(lines);
-            cx.repaint();
         }
-        self.prepare_glyphs(cx);
+        self.show_changes(cx);
         Handled::Yes
     }
-    /// The characters on screen, shaped once each, so that a repaint is only glyph copies.
-    fn prepare_glyphs(&mut self, cx: &mut Cx) {
+    /// Call after the model changes. Redraws the cells that differ from what's painted, and where the cursor was and
+    /// is, in a rectangle for each run of rows that changed. Comparing costs far less than painting, needs nothing from
+    /// the model, and leaves a program rewriting a screen with the same text nothing to redraw.
+    pub fn show_changes(&mut self, cx: &mut Cx) {
         let Some(model) = &self.model else {
             return;
         };
-        let style = self.style(cx);
+        let cols = model.cols();
+        let cells = model.visible();
+        let cursor = (model.view_offset() == 0 && model.cursor_visible()).then(|| model.cursor());
         if self.glyphs.len() > MAX_GLYPHS {
             self.glyphs.clear();
-        }
-        let mut buffer = [0u8; 4];
-        for cell in model.visible() {
-            if cell.ch != ' ' && !self.glyphs.contains_key(&cell.ch) {
-                let text: &str = cell.ch.encode_utf8(&mut buffer);
-                let layout = cx.layout_text(text, &style, None);
-                self.glyphs.insert(cell.ch, layout);
+            for cell in &cells {
+                self.shape(cx, cell.ch);
             }
         }
+        let shown = core::mem::take(&mut self.shown);
+        if cols != shown.cols || cells.len() != shown.cells.len() {
+            for cell in &cells {
+                self.shape(cx, cell.ch);
+            }
+            cx.repaint();
+        } else {
+            let moved = cursor != shown.cursor;
+            let mut runs: Vec<((usize, usize), (usize, usize))> = Vec::new();
+            let mut run: Option<((usize, usize), usize)> = None;
+            for (row, (old, new)) in shown.cells.chunks(cols).zip(cells.chunks(cols)).enumerate() {
+                let mut changed: Option<(usize, usize)> = None;
+                let mut include = |column| {
+                    changed = Some(changed.map_or((column, column), |(a, b)| (a.min(column), b.max(column))));
+                };
+                for column in 0..cols {
+                    if old[column] != new[column] {
+                        self.shape(cx, new[column].ch);
+                        include(column);
+                    }
+                }
+                if moved {
+                    for (column, _) in [shown.cursor, cursor].into_iter().flatten().filter(|at| at.1 == row) {
+                        include(column);
+                    }
+                }
+                run = match (run, changed) {
+                    (Some(((a, b), top)), Some((c, d))) => Some(((a.min(c), b.max(d)), top)),
+                    (None, Some(columns)) => Some((columns, row)),
+                    (Some((columns, top)), None) => {
+                        runs.push((columns, (top, row - 1)));
+                        None
+                    }
+                    (None, None) => None,
+                };
+            }
+            if let Some((columns, top)) = run {
+                runs.push((columns, (top, cells.len() / cols - 1)));
+            }
+            if runs.len() > MAX_RUNS {
+                cx.repaint();
+            } else {
+                for (columns, rows) in runs {
+                    self.repaint_cells(cx, columns, rows);
+                }
+            }
+        }
+        self.shown = Shown { cells, cols, cursor };
+    }
+    /// Shapes a character the first time it's seen, so that a repaint is only glyph copies, and notes how far it draws.
+    fn shape(&mut self, cx: &mut Cx, ch: char) {
+        if ch == ' ' || self.glyphs.contains_key(&ch) {
+            return;
+        }
+        let style = self.style(cx);
+        let layout = cx.text_system().layout(ch.encode_utf8(&mut [0; 4]), &style, None);
+        let (cell_w, cell_h) = (self.cell.0 as i32, self.cell.1 as i32);
+        let reach = &mut self.reach;
+        cx.text_system().paint(&layout, 0, 0, |mask| {
+            reach.left = reach.left.max(-mask.x);
+            reach.up = reach.up.max(-mask.y);
+            reach.right = reach.right.max(mask.x + mask.width as i32 - cell_w);
+            reach.down = reach.down.max(mask.y + mask.height as i32 - cell_h);
+        });
+        self.glyphs.insert(ch, layout);
+    }
+    /// The logical rectangle these cells can draw on, with what their glyphs reach. Both pairs are first and last.
+    fn area(&self, scale: u32, columns: (usize, usize), rows: (usize, usize)) -> Rect {
+        let (cell_w, cell_h) = (self.cell.0 as i32, self.cell.1 as i32);
+        let (scale, reach, pad) = (scale as i32, self.reach, PAD as i32);
+        let left = (columns.0 as i32 * cell_w - reach.left).div_euclid(scale);
+        let top = (rows.0 as i32 * cell_h - reach.up).div_euclid(scale);
+        let right = ((columns.1 as i32 + 1) * cell_w + reach.right + scale - 1).div_euclid(scale);
+        let bottom = ((rows.1 as i32 + 1) * cell_h + reach.down + scale - 1).div_euclid(scale);
+        Rect::new(pad + left, pad + top, (right - left) as u32, (bottom - top) as u32)
+    }
+    fn repaint_cells(&self, cx: &mut Cx, columns: (usize, usize), rows: (usize, usize)) {
+        let size = cx.size();
+        cx.repaint_rect(self.area(cx.scale(), columns, rows).intersect(Rect::new(0, 0, size.width, size.height)));
     }
 }
 impl Default for TerminalView {
@@ -143,7 +253,7 @@ impl Default for TerminalView {
 impl Widget for TerminalView {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let style = self.style(cx);
-        let probe = cx.layout_text("M", &style, None);
+        let probe = cx.text_system().layout("M", &style, None);
         self.cell = (probe.width().max(1), probe.height().max(1));
         Size {
             width: proposal
@@ -180,20 +290,30 @@ impl Widget for TerminalView {
                 }
             }
         }
+        self.show_changes(cx);
     }
     fn paint(&self, cx: &mut PaintCx) {
-        let Some(model) = &self.model else {
+        let Shown { cells, cols, cursor } = &self.shown;
+        let cols = *cols;
+        if cols == 0 {
             return;
-        };
+        }
         let (w, h) = (cx.width(), cx.height());
         let background = Cell::default().bg;
         cx.fill(Rect::new(0, 0, w, h), background);
         let scale = cx.scale();
         let (cell_w, cell_h) = self.cell;
         let (left, top) = (PAD as i32, PAD as i32);
-        let cells = model.visible();
-        let cols = model.cols();
-        for (row, line) in cells.chunks(cols).enumerate() {
+        // Only the cells that can draw on what's being drawn.
+        let reach = self.reach;
+        let cells_at = |shown: core::ops::Range<i32>, start: i32, size: u32, before: i32, after: i32| {
+            let (from, to) = ((shown.start - start) * scale as i32, (shown.end - start) * scale as i32);
+            let first = (from - after).div_euclid(size as i32).max(0) as usize;
+            (first, ((to + before - 1).div_euclid(size as i32) + 1).max(0) as usize)
+        };
+        let (first_row, end_row) = cells_at(cx.visible_heights(), top, cell_h, reach.up, reach.down);
+        let (first_column, end_column) = cells_at(cx.visible_widths(), left, cell_w, reach.left, reach.right);
+        for (row, line) in cells.chunks(cols).enumerate().take(end_row).skip(first_row) {
             let y = row as u32 * cell_h;
             let mut column = 0;
             // Runs of one background fill together.
@@ -213,15 +333,16 @@ impl Widget for TerminalView {
                     cx.fill_physical(left, top, rect, bg);
                 }
             }
-            for (column, cell) in line.iter().enumerate() {
-                if let Some(layout) = self.glyphs.get(&cell.ch) {
+            for (column, cell) in line.iter().enumerate().take(end_column).skip(first_column) {
+                if cell.ch != ' '
+                    && let Some(layout) = self.glyphs.get(&cell.ch)
+                {
                     let x = left + (column as u32 * cell_w / scale) as i32;
                     cx.text(layout, x, top + (y / scale) as i32, cell.fg);
                 }
             }
         }
-        if model.view_offset() == 0 && model.cursor_visible() {
-            let (column, row) = model.cursor();
+        if let Some((column, row)) = *cursor {
             let bounds = oscar_text::Bounds {
                 x: column as i32 * cell_w as i32,
                 y: row as i32 * cell_h as i32,
@@ -291,8 +412,12 @@ impl Widget for TerminalView {
                 key: Key::PageUp | Key::PageDown,
                 mods,
             } if mods.has(Mods::CTRL) => Handled::No,
+            // A key that means nothing to a terminal goes on to the program.
             InputEvent::Key { key, mods } => {
                 let bytes = encode_key(key, mods);
+                if bytes.is_empty() {
+                    return Handled::No;
+                }
                 self.send(cx, &bytes);
                 Handled::Yes
             }
@@ -302,8 +427,11 @@ impl Widget for TerminalView {
             }
             InputEvent::Wheel { delta } => self.scroll(cx, delta.saturating_mul(WHEEL_LINES)),
             InputEvent::PointerDown { .. } => Handled::Yes,
+            // Only the cursor looks different.
             InputEvent::FocusIn | InputEvent::FocusOut => {
-                cx.repaint();
+                if let Some((column, row)) = self.shown.cursor {
+                    self.repaint_cells(cx, (column, column), (row, row));
+                }
                 Handled::Yes
             }
             _ => Handled::No,
@@ -328,13 +456,9 @@ impl Widget for TerminalView {
             role: Role::Terminal,
             name: String::new(),
             value: String::from(value.trim_end()),
+            ..Semantics::default()
         }
     }
-}
-
-/// Glyphs must be shaped before painting, which has no access to shaping.
-pub fn prepare<B: Backend>(ui: &mut Ui<B>, view: Id<TerminalView>) {
-    ui.update(view, |view, cx| view.prepare_glyphs(cx));
 }
 
 /// What the window wants from its driver.
@@ -440,10 +564,10 @@ impl Tabs {
                     .find(|p| id == p.view)
                     .map(|p| (p.id, p.view));
                 if let Some((number, view)) = page {
-                    if let Some(Some((cols, rows))) = ui.update(view, |v, _| v.take_resized()) {
+                    if let Some(Some((cols, rows))) = ui.update_in_place(view, |v, _| v.take_resized()) {
                         self.requests.push(Request::Resize(number, cols, rows));
                     }
-                    let bytes = ui.update(view, |v, _| v.take_output()).unwrap_or_default();
+                    let bytes = ui.update_in_place(view, |v, _| v.take_output()).unwrap_or_default();
                     if !bytes.is_empty() {
                         self.requests.push(Request::Write(number, bytes));
                     }
@@ -485,13 +609,12 @@ impl Tabs {
             }
             // Typing on the tab bar goes to the shell.
             Event::UnhandledKey {
-                key: key @ Key::Character(_),
-                mods,
+                key: Key::Character(_),
+                ..
             } => {
                 let at = self.showing(ui);
                 if let Some(view) = self.pages.get(at).map(|p| p.view) {
-                    ui.focus(view);
-                    ui.input(Input::Key { key, mods });
+                    ui.retype_in(view);
                 }
             }
             Event::CloseRequested => self.closed = true,
@@ -501,9 +624,9 @@ impl Tabs {
     /// Bytes from a tab's shell.
     pub fn output<B: Backend>(&mut self, ui: &mut Ui<B>, number: u32, bytes: &[u8]) {
         if let Some(view) = self.pages.iter().find(|p| p.id == number).map(|p| p.view) {
-            ui.update(view, |v, cx| {
+            ui.update_in_place(view, |v, cx| {
                 v.feed(bytes);
-                v.prepare_glyphs(cx);
+                v.show_changes(cx);
             });
         }
     }

@@ -2,7 +2,10 @@
 //! nothing instead of the wrong control.
 use crate::{Rect, Size, Widget, widget::Proposal};
 use alloc::{boxed::Box, vec::Vec};
-use core::marker::PhantomData;
+use core::{
+    marker::PhantomData,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 /// A typed handle. Copy it freely; it stops working when the control is removed.
 pub struct Id<T: ?Sized> {
@@ -81,22 +84,36 @@ pub(crate) struct Node {
     pub measures: [Option<(Proposal, Size)>; 2],
     pub needs_arrange: bool,
     pub enabled: bool,
+    /// False if the program hid it: no room, no input, and its state kept.
+    pub visible: bool,
+    /// Whether the program wants to hear when focus comes and goes.
+    pub reports_focus: bool,
     pub timer: Option<u64>,
     pub live: bool,
 }
 
-#[derive(Default)]
+/// Tells windows apart in generations, so that a handle from one window is never one in another.
+static WINDOWS: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) struct Tree {
     pub nodes: Vec<Node>,
     free: Vec<u32>,
+    first_generation: u32,
 }
 impl Tree {
+    pub fn for_a_window() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            first_generation: WINDOWS.fetch_add(1, Ordering::Relaxed) << 16,
+        }
+    }
     pub fn insert(&mut self, widget: Box<dyn Widget>, parent: Option<u32>) -> (u32, u32) {
         let index = match self.free.pop() {
             Some(index) => index,
             None => {
                 self.nodes.push(Node {
-                    generation: 0,
+                    generation: self.first_generation,
                     widget: None,
                     parent: None,
                     children: Vec::new(),
@@ -105,6 +122,8 @@ impl Tree {
                     measures: [None, None],
                     needs_arrange: true,
                     enabled: true,
+                    visible: true,
+                    reports_focus: false,
                     timer: None,
                     live: false,
                 });
@@ -121,6 +140,8 @@ impl Tree {
         node.measures = [None, None];
         node.needs_arrange = true;
         node.enabled = true;
+        node.visible = true;
+        node.reports_focus = false;
         node.timer = None;
         node.live = true;
         let generation = node.generation;

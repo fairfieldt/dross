@@ -13,7 +13,10 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use oscar_desktop::protocol::{Input, Key, MAX_PACKET, Message, Mods, Packet};
+use oscar_desktop::{
+    keyboard::ascii_key,
+    protocol::{Input, KeyState, MAX_PACKET, Message, Packet},
+};
 use oscar_desktop_native::session_check::{self as proof, Check};
 use session_diagnostic::{Diagnostic, Site, Snapshot};
 dross_rt::main!(main);
@@ -64,18 +67,16 @@ fn read(channel: Handle, bytes: &mut [u8]) -> Result<usize, Error> {
 }
 fn keys(queue: &mut Queue, bytes: &[u8]) -> Result<(), Error> {
     for &byte in bytes {
-        let key = if byte == b'\r' {
-            Key::Enter
-        } else if byte.is_ascii() {
-            Key::Character(byte as char)
-        } else {
-            return Err(Error::InvalidArgs);
-        };
-        queue.push(
-            Packet::new(0, 0, Message::Input(Input::Key { key, mods: Mods(0) }))
-                .encode()
-                .map_err(|_| Error::InvalidArgs)?,
-        )?;
+        let (usage, shift) = ascii_key(byte).ok_or(Error::InvalidArgs)?;
+        let modifiers = if shift { 0x02 } else { 0 };
+        for state in [KeyState::Press, KeyState::Release] {
+            let input = Input::SeatKey { usage, state, modifiers };
+            queue.push(
+                Packet::new(0, 0, Message::Input(input))
+                    .encode()
+                    .map_err(|_| Error::InvalidArgs)?,
+            )?;
+        }
     }
     Ok(())
 }
@@ -191,8 +192,8 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
     let bridge_child = unsafe { OwnedHandle::from_raw(bridge_child) };
     let builder = Builder::default()
         .handle("terminal", bridge_child.as_handle().as_raw())
-        .value("columns", "100")
-        .value("rows", "27");
+        .value("columns", "87")
+        .value("rows", "24");
     owner.diagnostic.at(Site::BridgeImage, 0);
     let image = required(b, "terminal-bridge")?;
     owner.diagnostic.trace.bridge.image = image.0;
@@ -232,6 +233,12 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
         .value("app", "terminal")
         .value("client-width", "800")
         .value("client-height", "500");
+    // The terminal's fonts, as the session passes them on.
+    for (name, handle) in &b.handles {
+        if name.starts_with("file/") {
+            builder = builder.handle(name, *handle);
+        }
+    }
     for key in [
         "width",
         "height",
@@ -447,20 +454,20 @@ fn main(handle: Handle) -> i32 {
         owner.diagnostic.trace.pci_close_status = sys::close(pci).err().map_or(0, |e| e as i64);
     }
     let result = start(&b, &mut owner).and_then(|()| interaction(&b, &mut owner));
-    if let Err(error) = result {
-        if let Some(frame) = owner.diagnostic.fail(error as i64) {
+    if let Err(error) = result
+        && let Some(frame) = owner.diagnostic.fail(error as i64)
+    {
+        println!(
+            "sessioncheck: FIRST_ERROR before cleanup propagated={error:?} source={:?} context={frame:?}",
+            Error::from_status(frame.source)
+        );
+        if frame.site.bridge_transport()
+            && let Some(process) = owner.pty
+        {
             println!(
-                "sessioncheck: FIRST_ERROR before cleanup propagated={error:?} source={:?} context={frame:?}",
-                Error::from_status(frame.source)
+                "sessioncheck: bridge-origin process {process:?} pre-cleanup status {:?}",
+                sys::process_wait(process, 0)
             );
-            if frame.site.bridge_transport() {
-                if let Some(process) = owner.pty {
-                    println!(
-                        "sessioncheck: bridge-origin process {process:?} pre-cleanup status {:?}",
-                        sys::process_wait(process, 0)
-                    );
-                }
-            }
         }
     }
     let cleanup = owner.cleanup();

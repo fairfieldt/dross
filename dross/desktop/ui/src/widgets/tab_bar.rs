@@ -1,6 +1,6 @@
 use crate::{
-    Cx, Dir, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
-    Widget,
+    Action, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    State, Widget,
 };
 use alloc::{string::String, vec::Vec};
 use oscar_text::{TextLayout, Truncate, clean};
@@ -42,6 +42,11 @@ impl TabBar {
             slots: Vec::new(),
             new_slot: Rect::default(),
         }
+    }
+    /// With no close boxes, for pages that are always there, as a window's settings are.
+    pub fn fixed(mut self) -> Self {
+        self.closable = false;
+        self
     }
     /// Shows a new-tab button, described by `label` for tests and assistive technology.
     pub fn with_new_button(mut self, label: Msg) -> Self {
@@ -104,22 +109,11 @@ impl TabBar {
         let count = self.tabs.len().max(1) as u32;
         let share = (width.saturating_sub(reserve) / count).clamp(MIN_TAB, MAX_TAB);
         let label_room = share.saturating_sub(PAD * 2 + if self.closable { CLOSE + 2 } else { 0 });
-        let language = String::from(cx.intl().language());
-        let base = cx.content_style(size);
-        let style = oscar_text::Style {
-            size: base.size,
-            family: base.family,
-            direction: base.direction,
-            align: base.align,
-            locale: Some(&language),
-        };
         let limit = cx.to_physical(label_room);
+        let (text, style) = cx.content_text(size);
         for tab in &mut self.tabs {
             if tab.layout.is_none() || tab.width != share {
-                let (layout, _) =
-                    cx.shared
-                        .text
-                        .layout_truncated(&tab.label, &style, limit, Truncate::End);
+                let (layout, _) = text.layout_truncated(&tab.label, &style, limit, Truncate::End);
                 tab.layout = Some(layout);
                 tab.width = share;
             }
@@ -285,6 +279,14 @@ impl Widget for TabBar {
         !self.tabs.is_empty()
     }
     fn semantics(&self) -> Semantics {
+        let items = self.tabs.iter().zip(&self.slots).enumerate().map(|(index, (tab, slot))| Item {
+            role: Role::Tab,
+            name: tab.label.clone(),
+            state: State { selected: index == self.active, ..State::default() },
+            enabled: true,
+            rect: *slot,
+            ..Item::default()
+        });
         Semantics {
             role: Role::Tab,
             name: self
@@ -293,6 +295,19 @@ impl Widget for TabBar {
                 .map(|t| t.label.clone())
                 .unwrap_or_default(),
             value: alloc::format!("{}/{}", self.active + 1, self.tabs.len()),
+            items: items.collect(),
+            ..Semantics::default()
+        }
+    }
+    fn action(&mut self, cx: &mut Cx, action: &Action) {
+        if let Action::Choose(index) = *action
+            && index < self.tabs.len()
+            && index != self.active
+        {
+            self.active = index;
+            let id = cx.id();
+            cx.emit(Event::TabSelected(id, index));
+            cx.repaint();
         }
     }
 }

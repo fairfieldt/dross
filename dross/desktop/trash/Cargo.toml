@@ -1,0 +1,39 @@
+[package]
+name = "oscar-trash"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The Trash shell in a window, and the same window as a terminal for a byte stream"
+
+[features]
+# The programs themselves: native on dross.
+app = ["dep:dross-rt", "dep:dross-abi", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native", "dep:oscar-desktop-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-desktop = { path = "../core" }
+oscar-term = { path = "../term" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+oscar-desktop-native = { path = "../native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "trash"
+path = "src/bin/trash.rs"
+required-features = ["app"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-terminal"
+path = "src/bin/oscar-terminal.rs"
+required-features = ["app"]
+test = false
+bench = false

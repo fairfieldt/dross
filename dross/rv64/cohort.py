@@ -219,7 +219,10 @@ def build():
                     '--config', 'profile.release.debug=0', '-p', 'oscar-launcher', '--features', 'native', '--bin', 'oscar-launcher'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
                     '--config', 'profile.release.debug=0', '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-windowd',
-                    '--bin', 'oscar-terminal', '--bin', 'oscar-desktop-test-init'], cwd=ROOT, check=True)
+                    '--bin', 'oscar-desktop-test-init'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
+                    '--config', 'profile.release.debug=0', '-p', 'oscar-trash', '--features', 'app', '--bin', 'oscar-terminal'],
+                   cwd=ROOT, check=True)
 
 
 def sha(path):

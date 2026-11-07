@@ -23,11 +23,11 @@ use doc::{Alignment, Attr, Block, Kind, Length, Marker, Page, Style};
 use model::{Level, Model, Selection};
 use oscar_text::{Align as TextAlign, Span, Truncate, clean};
 use oscar_ui::{
-    Backend, Event, FileDialog, Id, Key, Mods, Msg, Ui,
+    Alert, Answer, Backend, Event, FileDialog, Id, Key, Mods, Msg, OpenDialog, Ui,
     widgets::{
         Align, Button, Column, Frame, Icon, Label, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock,
         RichColors, RichContent, RichEdit, RichEditor, Row, Ruler, Scroll, Select, Separator, Sheet,
-        Split, Stack, TextArea, ToolButton, open_context_menu,
+        Split, Stack, TextArea, ToolButton, open_context_menu, primary_shift_shortcut, primary_shortcut,
     },
 };
 use spell::Dictionary;
@@ -97,6 +97,10 @@ const ADD_WORD: u32 = 27;
 const IGNORE_WORD: u32 = 28;
 const WORD_COUNT: u32 = 29;
 const SPELLING: u32 = 30;
+/// A style's, a font's and a size's command in the Format menu are these plus which it is.
+const STYLE_FIRST: u32 = 40;
+const FONT_FIRST: u32 = 50;
+const SIZE_FIRST: u32 = 70;
 /// A suggested spelling's command is this plus which it is.
 const SUGGESTION: u32 = 100;
 
@@ -104,7 +108,7 @@ const SUGGESTION: u32 = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Open(String),
-    /// Opens this window, closing any other tool's, and answers with `tool_opened` or `tool_refused`.
+    /// Closes any tool's window, and opens this one with `open_tool`.
     OpenTool(ToolKind),
     /// Lists this directory, "" being the top, and answers with `files_listed`.
     ListFiles(String),
@@ -178,8 +182,14 @@ enum Prompt {
 
 const STATUS_PAGE: usize = 0;
 const PROMPT_PAGE: usize = 1;
-const CONFIRM_PAGE: usize = 2;
-const RESTORE_PAGE: usize = 3;
+
+/// What an open alert is asking about.
+enum Question {
+    /// Losing unsaved changes, for this.
+    Discard(After),
+    /// Taking this text, autosaved last time, into the document.
+    Restore(String),
+}
 
 /// The toolbar's buttons and what each does.
 struct Tool {
@@ -212,6 +222,7 @@ fn pts(points: u32) -> u32 {
 }
 
 pub struct Scrawl {
+    bar: Id<MenuBar>,
     model: Model,
     page: Id<RichEditor>,
     pane: Id<RichEditor>,
@@ -231,17 +242,11 @@ pub struct Scrawl {
     prompt_field: Id<TextArea>,
     prompt_ok: Id<Button>,
     prompt_cancel: Id<Button>,
-    discard: Id<Button>,
-    keep: Id<Button>,
-    restore: Id<Button>,
-    start_over: Id<Button>,
     prompt: Option<Prompt>,
-    after: Option<After>,
+    asking: Option<(OpenDialog, Question)>,
     path: Option<String>,
     /// The text as last opened or saved.
     saved: String,
-    /// Autosaved text waiting for the user's answer.
-    waiting_restore: Option<String>,
     changed: bool,
     requests: Vec<Request>,
     pub closed: bool,
@@ -274,31 +279,38 @@ pub struct Scrawl {
     reveal: bool,
 }
 
-fn item(label: Msg, shortcut: &'static str, command: u32) -> MenuEntry {
-    MenuEntry::Item(MenuItem {
-        label,
-        shortcut,
-        command,
-    })
+/// An item whose shortcut is the primary modifier and this key, if it has one.
+fn item(label: Msg, key: &str, command: u32) -> MenuEntry {
+    let item = MenuItem::new(label, command);
+    MenuEntry::Item(if key.is_empty() { item } else { item.shortcut(primary_shortcut(key)) })
+}
+
+/// An item that's one choice among several, whose menu shows which.
+fn choice(label: impl Into<oscar_ui::widgets::Text>, command: u32) -> MenuEntry {
+    MenuEntry::Item(MenuItem::new(label, command).radio())
 }
 
 fn tool<B: Backend>(ui: &mut Ui<B>, row: Id<Row>, icon: Icon, label: Msg, command: u32, tools: &mut Vec<Tool>) {
-    let shortcut = match command {
-        NEW => "Cmd+N",
-        OPEN => "Cmd+O",
-        SAVE => "Cmd+S",
-        UNDO => "Cmd+Z",
-        REDO => "Cmd+Y",
-        CUT => "Cmd+X",
-        COPY => "Cmd+C",
-        PASTE => "Cmd+V",
-        SHOW_MARKDOWN => "Cmd+M",
-        BOLD => "Cmd+B",
-        ITALIC => "Cmd+I",
-        UNDERLINE => "Cmd+U",
+    let key = match command {
+        NEW => "N",
+        OPEN => "O",
+        SAVE => "S",
+        UNDO => "Z",
+        REDO => "Y",
+        CUT => "X",
+        COPY => "C",
+        PASTE => "V",
+        SHOW_MARKDOWN => "M",
+        BOLD => "B",
+        ITALIC => "I",
+        UNDERLINE => "U",
         _ => "",
     };
-    let id = ui.add(row, ToolButton::new(icon, label).shortcut(shortcut));
+    let button = ToolButton::new(icon, label);
+    let button = if key.is_empty() { button } else { button.shortcut(primary_shortcut(key)) };
+    // These two point the way time runs, which is the way the language reads.
+    let button = if matches!(command, UNDO | REDO) { button.mirrors() } else { button };
+    let id = ui.add(row, button);
     tools.push(Tool { id, command });
 }
 
@@ -310,15 +322,19 @@ fn status_cell<B: Backend>(ui: &mut Ui<B>, row: Id<Row>, width: u32) -> Id<Label
     ui.add(cell, Label::plain(""))
 }
 
-fn menus() -> MenuBar {
+fn menus(fonts: &[String]) -> MenuBar {
+    let styles = [m::body(), m::heading_1(), m::heading_2(), m::heading_3()];
+    let styles = styles.into_iter().enumerate().map(|(at, name)| choice(name, STYLE_FIRST + at as u32)).collect();
+    let fonts = fonts.iter().enumerate().map(|(at, name)| choice(name.as_str(), FONT_FIRST + at as u32)).collect();
+    let sizes = SIZES.iter().enumerate().map(|(at, size)| choice(size.to_string(), SIZE_FIRST + at as u32)).collect();
     MenuBar::new()
         .menu(
             m::file(),
             vec![
-                item(m::new(), "Cmd+N", NEW),
-                item(m::open(), "Cmd+O", OPEN),
-                item(m::save(), "Cmd+S", SAVE),
-                item(m::save_as(), "Cmd+Shift+S", SAVE_AS),
+                item(m::new(), "N", NEW),
+                item(m::open(), "O", OPEN),
+                item(m::save(), "S", SAVE),
+                MenuEntry::Item(MenuItem::new(m::save_as(), SAVE_AS).shortcut(primary_shift_shortcut("S"))),
                 MenuEntry::Separator,
                 item(m::quit(), "", QUIT),
             ],
@@ -326,17 +342,17 @@ fn menus() -> MenuBar {
         .menu(
             m::edit(),
             vec![
-                item(m::undo(), "Cmd+Z", UNDO),
-                item(m::redo(), "Cmd+Y", REDO),
+                item(m::undo(), "Z", UNDO),
+                item(m::redo(), "Y", REDO),
                 MenuEntry::Separator,
-                item(m::cut(), "Cmd+X", CUT),
-                item(m::copy(), "Cmd+C", COPY),
-                item(m::paste(), "Cmd+V", PASTE),
+                item(m::cut(), "X", CUT),
+                item(m::copy(), "C", COPY),
+                item(m::paste(), "V", PASTE),
                 MenuEntry::Separator,
-                item(m::select_all(), "Cmd+A", SELECT_ALL),
+                item(m::select_all(), "A", SELECT_ALL),
             ],
         )
-        .menu(m::view(), vec![item(m::show_markdown(), "Cmd+M", SHOW_MARKDOWN)])
+        .menu(m::view(), vec![item(m::show_markdown(), "M", SHOW_MARKDOWN)])
         .menu(
             m::insert(),
             vec![
@@ -348,17 +364,21 @@ fn menus() -> MenuBar {
         .menu(
             m::format(),
             vec![
-                item(m::bold(), "Cmd+B", BOLD),
-                item(m::italic(), "Cmd+I", ITALIC),
-                item(m::underline(), "Cmd+U", UNDERLINE),
+                MenuEntry::Item(MenuItem::new(m::style_menu(), STYLE_FIRST - 1).submenu(styles)),
+                MenuEntry::Item(MenuItem::new(m::font_menu(), FONT_FIRST - 1).submenu(fonts)),
+                MenuEntry::Item(MenuItem::new(m::size_menu(), SIZE_FIRST - 1).submenu(sizes)),
+                MenuEntry::Separator,
+                item(m::bold(), "B", BOLD),
+                item(m::italic(), "I", ITALIC),
+                item(m::underline(), "U", UNDERLINE),
                 item(m::strikethrough(), "", STRIKE),
                 MenuEntry::Separator,
                 item(m::bullets(), "", BULLETS),
                 item(m::numbers(), "", NUMBERS),
                 MenuEntry::Separator,
-                item(m::align_left(), "", ALIGN_LEFT),
-                item(m::align_center(), "", ALIGN_CENTER),
-                item(m::align_right(), "", ALIGN_RIGHT),
+                choice(m::align_left(), ALIGN_LEFT),
+                choice(m::align_center(), ALIGN_CENTER),
+                choice(m::align_right(), ALIGN_RIGHT),
                 MenuEntry::Separator,
                 item(m::default_font(), "", DEFAULT_FONT),
             ],
@@ -368,7 +388,7 @@ fn menus() -> MenuBar {
             vec![
                 item(m::word_count(), "", WORD_COUNT),
                 item(m::spelling(), "", SPELLING),
-                item(m::next_misspelling(), "Cmd+;", NEXT_MISSPELLING),
+                item(m::next_misspelling(), ";", NEXT_MISSPELLING),
             ],
         )
 }
@@ -377,7 +397,15 @@ impl Scrawl {
     pub fn build<B: Backend>(ui: &mut Ui<B>, dictionary: Dictionary) -> Self {
         let root = ui.add(ui.root(), Column::new().gap(0));
         ui.set_flex(root, 1);
-        ui.add(root, menus());
+        let fonts: Vec<String> = {
+            let known = ui.text_system().families().to_vec();
+            FONTS
+                .iter()
+                .filter(|font| known.iter().any(|k| k == *font))
+                .map(|font| String::from(*font))
+                .collect()
+        };
+        let bar = ui.add(root, menus(&fonts));
 
         let mut tools = Vec::new();
         let row = ui.add(root, Row::new().padding(3).gap(3).align(Align::Center).rule_bottom());
@@ -399,14 +427,6 @@ impl Scrawl {
         tool(ui, row, icons::FOOTNOTE, m::tip_footnote(), FOOTNOTE, &mut tools);
         tool(ui, row, icons::MARKDOWN, m::tip_markdown(), SHOW_MARKDOWN, &mut tools);
 
-        let fonts: Vec<String> = {
-            let known = ui.text_system().families().to_vec();
-            FONTS
-                .iter()
-                .filter(|font| known.iter().any(|k| k == *font))
-                .map(|font| String::from(*font))
-                .collect()
-        };
         let row = ui.add(root, Row::new().padding(3).gap(3).align(Align::Center).rule_bottom());
         let names = [m::body(), m::heading_1(), m::heading_2(), m::heading_3()];
         let levels = names.iter().map(|name| ui.intl().format(name)).collect();
@@ -461,19 +481,8 @@ impl Scrawl {
         let prompt_cancel = ui.add(prompt_row, Button::new(m::cancel()).cancel());
         let prompt_ok = ui.add(prompt_row, Button::new(m::ok()));
 
-        let confirm = ui.add(foot, Row::new().padding(4).gap(6).align(Align::Center).rule_top());
-        let question = ui.add(confirm, Label::new(m::unsaved()));
-        ui.set_flex(question, 1);
-        let keep = ui.add(confirm, Button::new(m::cancel()));
-        let discard = ui.add(confirm, Button::new(m::discard()));
-
-        let restoring = ui.add(foot, Row::new().padding(4).gap(6).align(Align::Center).rule_top());
-        let question = ui.add(restoring, Label::new(m::restore_prompt()));
-        ui.set_flex(question, 1);
-        let start_over = ui.add(restoring, Button::new(m::dont_restore()));
-        let restore = ui.add(restoring, Button::new(m::restore()));
-
         let mut app = Self {
+            bar,
             model: Model::new(""),
             page,
             pane,
@@ -493,15 +502,10 @@ impl Scrawl {
             prompt_field,
             prompt_ok,
             prompt_cancel,
-            discard,
-            keep,
-            restore,
-            start_over,
             prompt: None,
-            after: None,
+            asking: None,
             path: None,
             saved: String::new(),
-            waiting_restore: None,
             changed: false,
             requests: Vec::new(),
             closed: false,
@@ -872,6 +876,35 @@ impl Scrawl {
                 ui.update(id, |t, _| t.set_on(on));
             }
         }
+        let target = if self.in_pane { self.pane } else { self.page };
+        let selecting = ui.get(target).map(RichEditor::ordered).is_some_and(|(from, to)| from != to);
+        let enabled = [
+            (UNDO, self.model.can_undo()),
+            (REDO, self.model.can_redo()),
+            (CUT, selecting),
+            (COPY, selecting),
+        ];
+        let mut checked = vec![
+            (BOLD, style.bold),
+            (ITALIC, style.italic),
+            (UNDERLINE, style.underline),
+            (STRIKE, style.strike),
+            (BULLETS, matches!(marker, Some(Marker::Bullet))),
+            (NUMBERS, matches!(marker, Some(Marker::Number(_)))),
+            (ALIGN_LEFT, align == Alignment::Left),
+            (ALIGN_CENTER, align == Alignment::Center),
+            (ALIGN_RIGHT, align == Alignment::Right),
+            (SHOW_MARKDOWN, self.pane_shown),
+        ];
+        checked.extend((0..4).map(|at| (STYLE_FIRST + at as u32, level == at)));
+        checked.extend((0..self.fonts.len()).map(|at| (FONT_FIRST + at as u32, font == Some(at))));
+        checked.extend((0..SIZES.len()).map(|at| (SIZE_FIRST + at as u32, size == Some(at))));
+        self.sync_menus(ui, &enabled, &checked);
+        for tool in &self.tools {
+            if let Some((_, can)) = enabled.iter().find(|(command, _)| *command == tool.command) {
+                ui.set_enabled(tool.id, *can);
+            }
+        }
         let (page, pages, line, selected) = ui.get(self.page).map_or((0, 1, 0, String::new()), |editor| {
             let text = if from == to { String::new() } else { editor.selected_text() };
             (editor.caret_page(), editor.pages(), editor.caret_line(), text)
@@ -890,6 +923,29 @@ impl Scrawl {
         ui.update(self.page_cell, |label, _| label.set_plain(page));
         ui.update(self.line_cell, |label, _| label.set_plain(line));
         ui.update(self.words_cell, |label, _| label.set_plain(counted));
+    }
+    /// Makes the menus say what can be done now and what's on, touching only what's changed.
+    fn sync_menus<B: Backend>(&self, ui: &mut Ui<B>, enabled: &[(u32, bool)], checked: &[(u32, bool)]) {
+        let Some(bar) = ui.get(self.bar) else {
+            return;
+        };
+        let differs = |command: u32, wanted: bool, of: fn(&MenuItem) -> bool| {
+            bar.item(command).is_some_and(|item| of(item) != wanted)
+        };
+        let enabled: Vec<(u32, bool)> =
+            enabled.iter().copied().filter(|(c, on)| differs(*c, *on, |item| item.enabled)).collect();
+        let checked: Vec<(u32, bool)> =
+            checked.iter().copied().filter(|(c, on)| differs(*c, *on, |item| item.checked)).collect();
+        if !enabled.is_empty() || !checked.is_empty() {
+            ui.update(self.bar, |bar, cx| {
+                for (command, on) in enabled {
+                    bar.set_enabled(cx, command, on);
+                }
+                for (command, on) in checked {
+                    bar.set_checked(cx, command, on);
+                }
+            });
+        }
     }
     /// After the text changed: show it, put the selection where it belongs and keep it in view.
     fn changed_text<B: Backend>(&mut self, ui: &mut Ui<B>, selection: Selection) {
@@ -1112,15 +1168,17 @@ impl Scrawl {
                 entries.push(MenuEntry::Plain(choice.clone(), SUGGESTION + index as u32));
             }
             if offered.is_empty() {
-                entries.push(MenuEntry::Plain(ui.intl().format(&m::no_suggestions()), SUGGESTION + 99));
+                entries.push(MenuEntry::Item(MenuItem::new(m::no_suggestions(), SUGGESTION + 99).enabled(false)));
             }
             entries.push(MenuEntry::Separator);
             entries.push(item(m::add_word(), "", ADD_WORD));
             entries.push(item(m::ignore_word(), "", IGNORE_WORD));
             entries.push(MenuEntry::Separator);
         }
-        entries.push(item(m::cut(), "", CUT));
-        entries.push(item(m::copy(), "", COPY));
+        let (start, end) = self.page_selection(ui);
+        let selecting = start != end;
+        entries.push(MenuEntry::Item(MenuItem::new(m::cut(), CUT).enabled(selecting)));
+        entries.push(MenuEntry::Item(MenuItem::new(m::copy(), COPY).enabled(selecting)));
         entries.push(item(m::paste(), "", PASTE));
         self.context = wrong.then_some((from, to, word, offered));
         ui.update(self.page, |page, cx| {
@@ -1181,7 +1239,6 @@ impl Scrawl {
     }
     fn back_to_document<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.prompt = None;
-        self.after = None;
         self.show_foot(ui, STATUS_PAGE);
         ui.focus(if self.in_pane { self.pane } else { self.page });
     }
@@ -1212,13 +1269,15 @@ impl Scrawl {
     }
     /// Runs `after` now, or asks first if that would lose unsaved changes.
     fn guarded<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        if self.changed {
-            self.after = Some(after);
-            self.show_foot(ui, CONFIRM_PAGE);
-            ui.frame().ok();
-            ui.focus(self.keep);
-        } else {
+        if !self.changed {
             self.proceed(ui, after);
+        } else if self.asking.is_none() {
+            let question = Alert::new(m::unsaved_title(), m::unsaved()).destructive(m::discard());
+            match question.open(ui) {
+                Ok(alert) => self.asking = Some((alert, Question::Discard(after))),
+                // Nothing's lost without asking.
+                Err(_) => self.say(ui, Some(m::no_room())),
+            }
         }
     }
     fn drop_autosave(&mut self) {
@@ -1227,7 +1286,6 @@ impl Scrawl {
         self.requests.push(Request::DropAutosave(autosave_path(self.path.as_deref())));
     }
     fn proceed<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        self.after = None;
         match after {
             After::New => {
                 self.drop_autosave();
@@ -1381,6 +1439,9 @@ impl Scrawl {
             SPELLING => self.ask_for_tool(ToolKind::Spelling),
             ADD_WORD | IGNORE_WORD => self.spelling_command(ui, command),
             command if command >= SUGGESTION => self.spelling_command(ui, command),
+            command if command >= SIZE_FIRST => self.chose(ui, self.size.into(), (command - SIZE_FIRST) as usize),
+            command if command >= FONT_FIRST => self.chose(ui, self.font.into(), (command - FONT_FIRST) as usize),
+            command if command >= STYLE_FIRST => self.chose(ui, self.style.into(), (command - STYLE_FIRST) as usize),
             _ => {}
         }
     }
@@ -1430,6 +1491,13 @@ impl Scrawl {
     }
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         let before = (self.changed, self.path.clone());
+        if let Some((alert, _)) = &self.asking
+            && let Some(answer) = alert.handle(&event)
+            && let Some((_, question)) = self.asking.take()
+        {
+            self.answered(ui, question, answer);
+            return before != (self.changed, self.path.clone());
+        }
         match event {
             Event::Command(command) => self.command(ui, command),
             Event::Changed(id) if id == self.page => self.apply_page_edits(ui),
@@ -1453,23 +1521,15 @@ impl Scrawl {
                 self.sync_selection(ui);
                 self.sync_status(ui);
             }
-            Event::ContextMenu { id, x, y } if id == self.page => self.context_menu(ui, x, y),
+            Event::ContextMenu { id, x, y, .. } if id == self.page => self.context_menu(ui, x, y),
             Event::RowChosen(id, index) => self.chose(ui, id, index),
             Event::Activated(id) => {
                 if let Some(command) = self.tools.iter().find(|t| id == t.id).map(|t| t.command) {
                     self.command(ui, command);
                 } else if id == self.prompt_ok {
                     self.submit_prompt(ui);
-                } else if id == self.prompt_cancel || id == self.keep {
+                } else if id == self.prompt_cancel {
                     self.back_to_document(ui);
-                } else if id == self.discard {
-                    if let Some(after) = self.after {
-                        self.proceed(ui, after);
-                    }
-                } else if id == self.restore {
-                    self.answer_restore(ui, true);
-                } else if id == self.start_over {
-                    self.answer_restore(ui, false);
                 }
             }
             Event::Submitted(id) if id == self.prompt_field => self.submit_prompt(ui),
@@ -1479,7 +1539,7 @@ impl Scrawl {
             } if mods.shortcut() => self.shortcut(ui, c, mods.has(Mods::SHIFT)),
             Event::UnhandledKey {
                 key: Key::Escape, ..
-            } if self.prompt.is_some() || self.after.is_some() => self.back_to_document(ui),
+            } if self.prompt.is_some() => self.back_to_document(ui),
             Event::Resized { .. } => {
                 let _ = ui.frame();
                 self.refresh(ui);
@@ -1520,23 +1580,25 @@ impl Scrawl {
         let Some(text) = autosave.filter(|text| *text != self.saved) else {
             return;
         };
-        self.waiting_restore = Some(text);
-        self.show_foot(ui, RESTORE_PAGE);
-        ui.frame().ok();
-        ui.focus(self.restore);
+        let question = Alert::new(m::restore_title(), m::restore_prompt()).confirm(m::restore()).other(m::dont_restore());
+        match question.open(ui) {
+            Ok(alert) => self.asking = Some((alert, Question::Restore(text))),
+            // The autosave file stays for next time.
+            Err(_) => self.say(ui, Some(m::no_room())),
+        }
     }
-    fn answer_restore<B: Backend>(&mut self, ui: &mut Ui<B>, restore: bool) {
-        let text = self.waiting_restore.take();
-        self.show_foot(ui, STATUS_PAGE);
-        ui.focus(self.page);
-        match text.filter(|_| restore) {
-            Some(text) => {
+    fn answered<B: Backend>(&mut self, ui: &mut Ui<B>, question: Question, answer: Answer) {
+        match (question, answer) {
+            (Question::Discard(after), Answer::Confirm) => self.proceed(ui, after),
+            (Question::Restore(text), Answer::Confirm) => {
                 let everything = self.model.source().len();
                 let start = Place::default();
                 self.model.edit_source(0..everything, &text, (start, start));
                 self.changed_text(ui, (start, start));
             }
-            None => self.drop_autosave(),
+            // Don't Restore gives it up. Just cancelling leaves the autosave file for next time.
+            (Question::Restore(_), Answer::Other(_)) => self.drop_autosave(),
+            _ => {}
         }
     }
     /// The driver wrote a file.

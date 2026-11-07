@@ -1,5 +1,5 @@
 //! What things look like, by purpose. One theme for now.
-use oscar_desktop::ui::Theme as Desktop;
+use oscar_desktop::theme::Theme as Desktop;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -8,6 +8,8 @@ pub struct Theme {
     pub shadow: u32,
     pub ink: u32,
     pub disabled_ink: u32,
+    /// Words that say more about a control that can be used: quieter than `ink`, and not to be taken for disabled.
+    pub detail_ink: u32,
     pub paper: u32,
     pub panel: u32,
     pub selection: u32,
@@ -22,6 +24,8 @@ pub struct Theme {
     pub terminal: u32,
     pub terminal_ink: u32,
     pub accent: u32,
+    /// Text that goes somewhere when used. It has to read on the face and on paper, which the accent doesn't.
+    pub link: u32,
     pub tooltip: u32,
 }
 impl Default for Theme {
@@ -32,6 +36,7 @@ impl Default for Theme {
             shadow: Desktop::SHADOW,
             ink: Desktop::INK,
             disabled_ink: 0x6e6e6e,
+            detail_ink: 0x383838,
             paper: Desktop::PAPER,
             panel: Desktop::PANEL,
             selection: 0x2b3a55,
@@ -43,6 +48,7 @@ impl Default for Theme {
             terminal: Desktop::TERMINAL,
             terminal_ink: Desktop::TERMINAL_TEXT,
             accent: Desktop::TAB,
+            link: 0x1a3f8f,
             tooltip: 0xf7e9b0,
         }
     }

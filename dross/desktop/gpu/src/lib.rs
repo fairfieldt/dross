@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
-use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w};
+use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
 use oscar_desktop::server::Server;
 use std::{ffi::CStr, path::Path, time::Instant};
 
@@ -13,7 +13,7 @@ pub mod power_protocol;
 
 /// Every window is uploaded with each frame, so the window server's budget sets the storage.
 pub use oscar_desktop::server::TOTAL_PIXELS;
-/// Window pixels, then the title bars' glyphs.
+/// Window pixels, then the title bars' glyphs or masks: at most 16 windows of about 40 Ki words.
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const WAIT_NS: u64 = 500_000_000;
@@ -131,15 +131,32 @@ impl Painter for Frame {
             );
         }
     }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        let n = width as usize * height as usize;
+        if coverage.len() < n {
+            return;
+        }
+        let words = coverage[..n].iter().map(|&a| (color & 0xffffff) | ((a as u32) << 24));
+        if let Some(offset) = self.upload(words, n) {
+            self.draw(Rect::new(x, y, width, height), clip, 0, 2, offset, width);
+        }
+    }
     fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
         let mut x = x;
         for ch in text.chars() {
             if x as i64 >= clip.x as i64 + clip.w as i64 {
                 break;
             }
-            if let Some(glyph) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-            {
+            if let Some(glyph) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
                 let n = glyph.width() * glyph.height();
                 let words = glyph
                     .rows()
@@ -154,6 +171,8 @@ impl Painter for Frame {
                         glyph.width() as u32,
                     );
                 }
+            } else {
+                notdef_box(self, x, y, color, clip);
             }
             x = x.saturating_add(char_w());
         }
@@ -1186,5 +1205,211 @@ impl Drop for Renderer {
             self.instance.destroy_instance(None);
         }
         let _ = &self.entry;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oscar_desktop::{
+        protocol::{Cursor, Input, MAX_TITLE_MASK_HEIGHT, MAX_TITLE_MASK_WIDTH, Message, Packet},
+        server::{MAX_WINDOWS, Server},
+    };
+
+    /// What the shaders do with a frame's recorded draws, as the CPU would do it. This needs no device, and it shows the
+    /// draws have the right place, clip, words and mode. The real pipeline is tested by `oscar-vkcheck`, on a GPU.
+    fn replay(frame: &Frame) -> Canvas {
+        let mut out = Canvas::new(frame.width, frame.height).unwrap();
+        for draw in &frame.draws {
+            let [x, y, _, _, _, _, color, mode, offset, stride, ..] = draw.push;
+            let (x, y) = (x as i32, y as i32);
+            for py in draw.clip.y..draw.clip.y + draw.clip.h as i32 {
+                for px in draw.clip.x..draw.clip.x + draw.clip.w as i32 {
+                    let (sx, sy) = ((px - x) as usize, (py - y) as usize);
+                    let word = match mode {
+                        1 | 2 => frame.words[offset as usize + sy * stride as usize + sx],
+                        3 if py % 4 == 0 && px % 4 == py % 8 / 4 * 2 => 0x555d61,
+                        _ => color,
+                    };
+                    let alpha = if mode == 2 { word >> 24 } else { 255 };
+                    let at = py as usize * frame.width as usize + px as usize;
+                    let pixel = &mut out.pixels_mut()[at];
+                    let channel = |shift: u32| {
+                        (((*pixel >> shift) & 255) * (255 - alpha) + ((word >> shift) & 255) * alpha) / 255
+                    };
+                    *pixel = channel(0) | channel(8) << 8 | channel(16) << 16;
+                }
+            }
+        }
+        out
+    }
+
+    fn matches_the_cpu(server: &mut Server, what: &str) {
+        let (width, height) = server.dimensions();
+        let mut frame = Frame::new(width, height).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
+        let mut cpu = Canvas::new(width, height).unwrap();
+        server.paint_reference(&mut cpu);
+        let drawn = replay(&frame);
+        if let Some(at) = drawn.pixels().iter().zip(cpu.pixels()).position(|(a, b)| a != b) {
+            panic!(
+                "{what}: at {},{} the GPU's draws give {:06x} and the CPU {:06x}",
+                at as u32 % width,
+                at as u32 / width,
+                drawn.pixels()[at],
+                cpu.pixels()[at],
+            );
+        }
+    }
+
+    fn window(server: &mut Server, client: u32, title: &str) -> u32 {
+        let message = Message::CreateShared { width: 400, height: 200, title: title.into() };
+        server.request(client, Packet::new(1, 0, message))[0].packet.window
+    }
+
+    #[test]
+    fn title_masks_and_bitmap_titles_draw_as_on_the_cpu() {
+        let mut server = Server::new(1280, 800).unwrap();
+        let doom = window(&mut server, 1, "Doom");
+        let id = window(&mut server, 2, "");
+        matches_the_cpu(&mut server, "no mask");
+        // Coverage of every value, clipped to the tab, on an active window and then an inactive one.
+        let (width, height) = (300, 19);
+        let mask = (0..width * height).map(|i| i as u8).collect();
+        let set = Message::SetTitleMask { title: "Mask".into(), width, height, mask };
+        assert!(server.request(2, Packet::new(2, id, set)).is_empty());
+        matches_the_cpu(&mut server, "a mask");
+        let (width, height) = (20, 5);
+        let mask = vec![200; 100];
+        let set = Message::SetTitleMask { title: "Small".into(), width, height, mask };
+        assert!(server.request(2, Packet::new(2, id, set)).is_empty());
+        matches_the_cpu(&mut server, "a small mask");
+        assert!(server.request(2, Packet::new(2, id, Message::SetDirection { rtl: true })).is_empty());
+        matches_the_cpu(&mut server, "a mirrored mask");
+        assert!(server.request(1, Packet::new(2, doom, Message::SetDirection { rtl: true })).is_empty());
+        matches_the_cpu(&mut server, "a mirrored bitmap title");
+        server.request(1, Packet::new(2, doom, Message::Close));
+        matches_the_cpu(&mut server, "after another window went");
+    }
+
+    #[test]
+    fn every_cursor_draws_as_on_the_cpu_even_off_the_screen() {
+        let mut server = Server::new(800, 600).unwrap();
+        let id = window(&mut server, 1, "Cursors");
+        server.present_shared(1, id, 1, |pixels| pixels.fill(0x808080)).unwrap();
+        let (x, y, ..) = server.window_rect(id).unwrap();
+        for (px, py) in [(x + 50, y + 80), (x + 3, y + 24), (0, 0), (799, 599)] {
+            server.input(Input::Pointer { x: px, y: py, down: false });
+            for cursor in [Cursor::Arrow, Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical] {
+                assert!(server.request(1, Packet::new(2, id, Message::SetCursor(cursor))).is_empty());
+                matches_the_cpu(&mut server, "a cursor");
+            }
+        }
+    }
+
+    #[test]
+    fn popups_draw_as_on_the_cpu_and_their_words_stay_in_bounds() {
+        let mut server = Server::new(1280, 800).unwrap();
+        let id = window(&mut server, 1, "Parent");
+        let (x, y, ..) = server.window_rect(id).unwrap();
+        server.input(Input::Pointer { x: x + 20, y: y + 50, down: true });
+        server.input(Input::Pointer { x: x + 20, y: y + 50, down: false });
+        let message = Message::CreatePopup {
+            anchor_x: 10,
+            anchor_y: 190,
+            anchor_width: 40,
+            anchor_height: 10,
+            width: 300,
+            height: 400,
+        };
+        let out = server.request(1, Packet::new(5, id, message));
+        let popup = out[0].packet.window;
+        server.present_shared(1, popup, 1, |pixels| pixels.fill(0x336699)).unwrap();
+        matches_the_cpu(&mut server, "a popup past its window");
+    }
+
+    /// What the GPU's draws show for this server's scene.
+    fn drawn(server: &mut Server) -> Canvas {
+        let (width, height) = server.dimensions();
+        let mut frame = Frame::new(width, height).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
+        replay(&frame)
+    }
+
+    #[test]
+    fn frames_of_a_few_rectangles_draw_as_whole_frames_would_and_as_on_the_cpu() {
+        // The same on both: a window, a child across it and a popup past them, each with a first frame.
+        let scene = || {
+            let mut server = Server::new(1280, 800).unwrap();
+            let id = window(&mut server, 1, "Parent");
+            assert!(server.open_child(1, id, 2, false, true));
+            let child = window(&mut server, 2, "Child");
+            let (x, y, ..) = server.window_rect(child).unwrap();
+            server.input(Input::Pointer { x: x + 20, y: y + 50, down: true });
+            server.input(Input::Pointer { x: x + 20, y: y + 50, down: false });
+            let message = Message::CreatePopup {
+                anchor_x: 10,
+                anchor_y: 190,
+                anchor_width: 40,
+                anchor_height: 10,
+                width: 300,
+                height: 100,
+            };
+            let popup = server.request(2, Packet::new(5, child, message))[0].packet.window;
+            let targets = [(1, id, 400), (2, child, 400), (2, popup, 300)];
+            for (client, id, _) in targets {
+                server.present_shared(client, id, 1, |pixels| pixels.fill(0x101010 * client)).unwrap();
+            }
+            (server, targets)
+        };
+        let (mut told, targets) = scene();
+        let (mut whole, _) = scene();
+        assert_eq!(drawn(&mut told).pixels(), drawn(&mut whole).pixels());
+        let damage = [
+            Rect::new(-4, -4, 20, 20),
+            Rect::new(100, 30, 8, 16),
+            Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+            Rect::new(100, 30, 8, 16),
+        ];
+        for (round, (client, id, width)) in targets.into_iter().enumerate() {
+            // A surface that holds the last frame, and in these rectangles the new one.
+            let height = if width == 300 { 100 } else { 200 };
+            let bounds = Rect::new(0, 0, width, height);
+            let mut surface = vec![0x101010 * client; (width * height) as usize];
+            for rect in damage.map(|rect| rect.intersect(bounds)).into_iter().filter(|rect| rect.w != 0 && rect.h != 0) {
+                for row in rect.y..rect.y + rect.h as i32 {
+                    let start = (row as u32 * width) as usize + rect.x as usize;
+                    surface[start..start + rect.w as usize].fill(0xc08040 + round as u32);
+                }
+            }
+            told.present_damage(client, id, 2, &damage, |at, pixels| {
+                pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+            })
+            .unwrap();
+            whole.present_shared(client, id, 2, |pixels| pixels.copy_from_slice(&surface)).unwrap();
+            matches_the_cpu(&mut told, "rectangles");
+            assert!(drawn(&mut told).pixels() == drawn(&mut whole).pixels(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn sixteen_windows_with_the_largest_masks_fit_the_recording_storage() {
+        let mut server = Server::new(4096, 2048).unwrap();
+        for client in 0..MAX_WINDOWS as u32 {
+            let id = window(&mut server, client, "x");
+            let (width, height) = (MAX_TITLE_MASK_WIDTH, MAX_TITLE_MASK_HEIGHT);
+            let set = Message::SetTitleMask {
+                title: "x".into(),
+                width,
+                height,
+                mask: vec![255; (width * height) as usize],
+            };
+            assert!(server.request(client, Packet::new(2, id, set)).is_empty());
+        }
+        let mut frame = Frame::new(4096, 2048).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
     }
 }

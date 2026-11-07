@@ -234,11 +234,11 @@ userland (`unix/stage-hw.py`), the terminal runs BusyBox's shell on a PTY throug
 channel seat
 channel term
 native usbd @seat=seat %width=$display-width %height=$display-height
-start unix-terminal-bridge @term=terminal %columns=94 %rows=27
-native oscar-session @module/oscar-windowd=module/oscar-windowd @module/oscar-terminal=module/oscar-terminal @display=display @seat=input @term=terminal %app=terminal %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
+start unix-terminal-bridge @term=terminal %columns=82 %rows=24
+native oscar-session @module/oscar-windowd=module/oscar-windowd @module/oscar-terminal=module/oscar-terminal @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @module/NotoSansMono-Regular.ttf=file/NotoSansMono-Regular.ttf @display=display @seat=input @term=terminal %app=terminal %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
 ```
 
-(94 by 27 cells is the terminal's default 760 by 500 window.) On the Mac Pro it draws on the 1600 by 1200
+(82 by 24 cells is the terminal's default 760 by 500 window.) On the Mac Pro it draws on the 1600 by 1200
 framebuffer, and a keyboard and mouse on the rear ports work. usbd used to switch a port's power off when it
 reset it (its mask of the port bits to keep lacked port power; QEMU's controller ignores that bit).
 

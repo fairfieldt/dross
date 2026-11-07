@@ -1,21 +1,29 @@
-//! Host seat/display adapter. Protocol serialization is used even in this process.
-use minifb::{
-    InputCallback, Key as HostKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions,
-};
+//! Host seat/display adapter. Protocol serialization is used even in this process, through
+//! `oscar_trash::local`.
+use minifb::{Key as HostKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use oscar_desktop::{
-    app::{HEIGHT, Trash, WIDTH},
     canvas::Canvas,
-    protocol::{Input, Key, Mods, Packet},
-    server::{Delivery, Server},
+    protocol::{Input, KeyState},
+    server::Server,
     shell::Environment,
 };
+use oscar_intl::Intl;
+use oscar_text::TextSystem;
+use oscar_trash::{HEIGHT, Trash, WIDTH, local::LocalWindow};
+use oscar_ui::{Event, Ui, UiOptions};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver},
+    time::Instant,
 };
+
+const FONTS: [&[u8]; 2] = [
+    include_bytes!("../../fonts/NotoSans-Regular.ttf"),
+    include_bytes!("../../fonts/NotoSansMono-Regular.ttf"),
+];
 
 struct Files {
     cwd: PathBuf,
@@ -72,28 +80,15 @@ impl Environment for Files {
     }
 }
 
-fn dispatch(server: &mut Server, app: &mut Trash, env: &mut Files, packet: Packet) {
-    let bytes = packet.encode().expect("encode client packet");
-    let out = server.request(1, Packet::decode(&bytes).expect("decode client packet"));
-    deliver(app, env, out);
-}
-fn deliver(app: &mut Trash, env: &mut Files, out: Vec<Delivery>) {
-    for delivery in out {
-        assert_eq!(delivery.client, 1);
-        let bytes = delivery.packet.encode().expect("encode server packet");
-        app.receive(Packet::decode(&bytes).expect("decode server packet"), env)
-            .expect("server response");
+/// Answers everything that's waiting, and paints.
+fn settle(ui: &mut Ui<LocalWindow>, app: &mut Trash, env: &mut Files) {
+    loop {
+        let now = ui.backend().clock;
+        match ui.wait(now).expect("window") {
+            Event::Timeout => return,
+            event => app.handle(ui, event, env),
+        }
     }
-}
-fn frame(server: &mut Server, app: &mut Trash, env: &mut Files) {
-    let mut replies = Vec::new();
-    app.frame(env, |packet| {
-        let wire = packet.encode()?;
-        replies.extend(server.request(1, Packet::decode(&wire)?));
-        Ok(())
-    })
-    .expect("upload frame");
-    deliver(app, env, replies);
 }
 fn ppm(canvas: &Canvas, path: &str) -> std::io::Result<()> {
     let mut file = std::io::BufWriter::new(fs::File::create(path)?);
@@ -103,15 +98,6 @@ fn ppm(canvas: &Canvas, path: &str) -> std::io::Result<()> {
     }
     file.flush()
 }
-struct TextInput(SyncSender<char>);
-impl InputCallback for TextInput {
-    fn add_char(&mut self, c: u32) {
-        if let Some(c) = char::from_u32(c).filter(|c| !c.is_control()) {
-            let _ = self.0.try_send(c);
-        }
-    }
-}
-
 struct Pty {
     input: Box<dyn Write + Send>,
     output: Receiver<Vec<u8>>,
@@ -167,6 +153,32 @@ impl Drop for Pty {
     }
 }
 
+/// Trash's window on a window server of its own, as a terminal if `external`.
+fn open(external: bool) -> (Ui<LocalWindow>, Trash) {
+    let mut text = TextSystem::new(4 << 20);
+    for font in FONTS {
+        text.register(font);
+    }
+    let intl = Intl::new(&["en"]);
+    let title = intl.format(&Trash::title(external));
+    let server = Server::new(1024, 768).unwrap();
+    let backend = LocalWindow::open(server, WIDTH, HEIGHT, &title).expect("open window");
+    let options = UiOptions {
+        width: WIDTH,
+        height: HEIGHT,
+        scale: 1,
+        text,
+        intl,
+    };
+    let mut ui = Ui::open(backend, options).expect("open window");
+    let app = if external {
+        Trash::terminal(&mut ui)
+    } else {
+        Trash::shell(&mut ui)
+    };
+    (ui, app)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|s| s == "--help") {
@@ -181,13 +193,10 @@ fn main() {
         eprintln!("missing output path or program; use --help");
         std::process::exit(2);
     }
-    let mut server = Server::new(1024, 768).unwrap();
-    let mut app = Trash::new(WIDTH, HEIGHT).unwrap();
+    let (mut ui, mut app) = open(external);
     let mut env = Files {
         cwd: std::env::current_dir().unwrap(),
     };
-    let create = app.create();
-    dispatch(&mut server, &mut app, &mut env, create);
     if headless {
         let defaults = ["help".to_string(), "echo 'Oscar'".to_string()];
         let commands = if args.len() > 2 {
@@ -196,40 +205,46 @@ fn main() {
             &defaults
         };
         for command in commands {
-            app.command(command, &mut env);
+            app.command(&mut ui, command, &mut env);
         }
-        frame(&mut server, &mut app, &mut env);
-        ppm(server.render(), &args[1]).expect("write snapshot");
-        for row in 0..app.terminal.rows() {
-            println!("{}", app.terminal.line(row).trim_end());
+        settle(&mut ui, &mut app, &mut env);
+        ppm(ui.backend_mut().server.render(), &args[1]).expect("write snapshot");
+        let (_, rows) = app.grid(&ui).expect("grid");
+        for row in 0..rows {
+            println!("{}", app.line(&ui, row).trim_end());
         }
         return;
     }
     let mut pty = if external {
-        app.use_byte_stream();
-        Some(Pty::spawn(
-            &args[1..],
-            app.terminal.cols(),
-            app.terminal.rows(),
-        ))
+        let (cols, rows) = app.grid(&ui).expect("grid");
+        Some(Pty::spawn(&args[1..], cols, rows))
     } else {
         None
     };
     let mut window =
         Window::new("Oscar", 1024, 768, WindowOptions::default()).expect("open display");
     window.set_target_fps(60);
-    let (tx, chars) = mpsc::sync_channel(256);
-    window.set_input_callback(Box::new(TextInput(tx)));
     let mut last_pointer = (-1, -1, false);
+    let started = Instant::now();
     while window.is_open() && !app.closed {
-        let mut mods = Mods::default();
-        for (left, right, flag) in [
-            (HostKey::LeftShift, HostKey::RightShift, Mods::SHIFT),
-            (HostKey::LeftCtrl, HostKey::RightCtrl, Mods::CTRL),
-            (HostKey::LeftAlt, HostKey::RightAlt, Mods::ALT),
-        ] {
-            if window.is_key_down(left) || window.is_key_down(right) {
-                mods.0 |= flag;
+        ui.backend_mut().clock = started.elapsed().as_nanos() as u64;
+        // A keyboard report's modifier byte.
+        let mut modifiers = 0;
+        for (bit, key) in [
+            HostKey::LeftCtrl,
+            HostKey::LeftShift,
+            HostKey::LeftAlt,
+            HostKey::LeftSuper,
+            HostKey::RightCtrl,
+            HostKey::RightShift,
+            HostKey::RightAlt,
+            HostKey::RightSuper,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if window.is_key_down(key) {
+                modifiers |= 1 << bit;
             }
         }
         let mut inputs = Vec::new();
@@ -244,43 +259,25 @@ fn main() {
                 last_pointer = p;
             }
         }
-        for c in chars.try_iter().take(256) {
-            if !mods.has(Mods::CTRL) {
-                inputs.push(Input::Key {
-                    key: Key::Character(c),
-                    mods,
-                });
-            }
-        }
-        for key in window.get_keys_pressed(KeyRepeat::Yes) {
-            let key = match key {
-                HostKey::Enter => Some(Key::Enter),
-                HostKey::Backspace => Some(Key::Backspace),
-                HostKey::Delete => Some(Key::Delete),
-                HostKey::Left => Some(Key::Left),
-                HostKey::Right => Some(Key::Right),
-                HostKey::Up => Some(Key::Up),
-                HostKey::Down => Some(Key::Down),
-                HostKey::Home => Some(Key::Home),
-                HostKey::End => Some(Key::End),
-                HostKey::Tab => Some(Key::Tab),
-                HostKey::Escape => Some(Key::Escape),
-                HostKey::PageUp => Some(Key::PageUp),
-                HostKey::PageDown => Some(Key::PageDown),
-                k if mods.has(Mods::CTRL) => ctrl_character(k).map(Key::Character),
-                _ => None,
-            };
-            if let Some(key) = key {
-                inputs.push(Input::Key { key, mods });
+        // Like any seat, this says which keys moved, and the window server's layout says what they mean.
+        let pressed = window.get_keys_pressed(KeyRepeat::No);
+        let held = window.get_keys_pressed(KeyRepeat::Yes);
+        let released = window.get_keys_released();
+        let moved = pressed.iter().map(|key| (*key, KeyState::Press))
+            .chain(held.iter().filter(|key| !pressed.contains(key)).map(|key| (*key, KeyState::Repeat)))
+            .chain(released.iter().map(|key| (*key, KeyState::Release)));
+        for (key, state) in moved {
+            if let Some(usage) = usage(key) {
+                inputs.push(Input::SeatKey { usage, state, modifiers });
             }
         }
         for input in inputs {
-            let out = server.input(input);
-            deliver(&mut app, &mut env, out);
+            ui.backend_mut().input(input).expect("window");
         }
+        settle(&mut ui, &mut app, &mut env);
         if let Some(pty) = pty.as_mut() {
             for bytes in pty.output.try_iter().take(16) {
-                app.feed(&bytes);
+                app.feed(&mut ui, &bytes);
             }
             let input = app.take_input();
             if !input.is_empty() && pty.input.write_all(&input).is_err() {
@@ -295,45 +292,73 @@ fn main() {
                 app.closed = true;
             }
         }
-        frame(&mut server, &mut app, &mut env);
+        settle(&mut ui, &mut app, &mut env);
         window
-            .update_with_buffer(server.render().pixels(), 1024, 768)
+            .update_with_buffer(ui.backend_mut().server.render().pixels(), 1024, 768)
             .expect("present display");
     }
-    let close = app.close_packet();
-    dispatch(&mut server, &mut app, &mut env, close);
+    ui.backend_mut().close().expect("close window");
 }
-fn ctrl_character(key: HostKey) -> Option<char> {
-    // minifb reports control keys separately from its text callback.
-    Some(match key {
-        HostKey::A => 'a',
-        HostKey::B => 'b',
-        HostKey::C => 'c',
-        HostKey::D => 'd',
-        HostKey::E => 'e',
-        HostKey::F => 'f',
-        HostKey::G => 'g',
-        HostKey::H => 'h',
-        HostKey::I => 'i',
-        HostKey::J => 'j',
-        HostKey::K => 'k',
-        HostKey::L => 'l',
-        HostKey::M => 'm',
-        HostKey::N => 'n',
-        HostKey::O => 'o',
-        HostKey::P => 'p',
-        HostKey::Q => 'q',
-        HostKey::R => 'r',
-        HostKey::S => 's',
-        HostKey::T => 't',
-        HostKey::U => 'u',
-        HostKey::V => 'v',
-        HostKey::W => 'w',
-        HostKey::X => 'x',
-        HostKey::Y => 'y',
-        HostKey::Z => 'z',
-        _ => return None,
-    })
+/// A host key as a USB HID keyboard usage.
+fn usage(key: HostKey) -> Option<u8> {
+    use HostKey::*;
+    const LETTERS: [HostKey; 26] = [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z];
+    const DIGITS: [HostKey; 10] = [Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0];
+    const PAD: [HostKey; 10] = [NumPad1, NumPad2, NumPad3, NumPad4, NumPad5, NumPad6, NumPad7, NumPad8, NumPad9, NumPad0];
+    const FUNCTION: [HostKey; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    let within = |keys: &[HostKey], first: u8| keys.iter().position(|k| *k == key).map(|at| first + at as u8);
+    within(&LETTERS, 0x04)
+        .or_else(|| within(&DIGITS, 0x1e))
+        .or_else(|| within(&PAD, 0x59))
+        .or_else(|| within(&FUNCTION, 0x3a))
+        .or(Some(match key {
+            Enter => 0x28,
+            Escape => 0x29,
+            Backspace => 0x2a,
+            Tab => 0x2b,
+            Space => 0x2c,
+            Minus => 0x2d,
+            Equal => 0x2e,
+            LeftBracket => 0x2f,
+            RightBracket => 0x30,
+            Backslash => 0x31,
+            Semicolon => 0x33,
+            Apostrophe => 0x34,
+            Backquote => 0x35,
+            Comma => 0x36,
+            Period => 0x37,
+            Slash => 0x38,
+            CapsLock => 0x39,
+            ScrollLock => 0x47,
+            Pause => 0x48,
+            Insert => 0x49,
+            Home => 0x4a,
+            PageUp => 0x4b,
+            Delete => 0x4c,
+            End => 0x4d,
+            PageDown => 0x4e,
+            Right => 0x4f,
+            Left => 0x50,
+            Down => 0x51,
+            Up => 0x52,
+            NumLock => 0x53,
+            NumPadSlash => 0x54,
+            NumPadAsterisk => 0x55,
+            NumPadMinus => 0x56,
+            NumPadPlus => 0x57,
+            NumPadEnter => 0x58,
+            NumPadDot => 0x63,
+            Menu => 0x65,
+            LeftCtrl => 0xe0,
+            LeftShift => 0xe1,
+            LeftAlt => 0xe2,
+            LeftSuper => 0xe3,
+            RightCtrl => 0xe4,
+            RightShift => 0xe5,
+            RightAlt => 0xe6,
+            RightSuper => 0xe7,
+            _ => return None,
+        }))
 }
 
 #[cfg(test)]
@@ -362,5 +387,56 @@ mod tests {
         let mut terminal = oscar_desktop::terminal::Terminal::new(80, 24).unwrap();
         terminal.feed(&bytes);
         assert!((0..24).any(|row| terminal.line(row).contains("reply:oscar")));
+    }
+    #[test]
+    fn the_terminal_window_runs_a_real_shell_on_a_pty() {
+        let (mut ui, mut app) = open(true);
+        let mut env = Files {
+            cwd: std::env::current_dir().unwrap(),
+        };
+        let (cols, rows) = app.grid(&ui).unwrap();
+        let argv = ["/bin/sh".into()];
+        let mut pty = Pty::spawn(&argv, cols, rows);
+        // As a seat presses them, on the US layout.
+        for byte in "echo $((6 * 7))x\n".bytes() {
+            let (usage, shift) = oscar_desktop::keyboard::ascii_key(byte).unwrap();
+            let modifiers = if shift { 0x02 } else { 0 };
+            for state in [KeyState::Press, KeyState::Release] {
+                ui.backend_mut().input(Input::SeatKey { usage, state, modifiers }).unwrap();
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            settle(&mut ui, &mut app, &mut env);
+            let input = app.take_input();
+            if !input.is_empty() {
+                pty.input.write_all(&input).unwrap();
+            }
+            for bytes in pty.output.try_iter() {
+                app.feed(&mut ui, &bytes);
+            }
+            if (0..rows).any(|row| app.line(&ui, row).trim_end() == "42x") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer from the shell");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        settle(&mut ui, &mut app, &mut env);
+        assert!(ui.backend_mut().server.render().pixels().contains(&0xf3c54d));
+    }
+    #[test]
+    fn headless_commands_reach_the_screen_through_the_window_server() {
+        let (mut ui, mut app) = open(false);
+        let mut env = Files {
+            cwd: std::env::current_dir().unwrap(),
+        };
+        app.command(&mut ui, "echo 'Oscar'", &mut env);
+        settle(&mut ui, &mut app, &mut env);
+        assert_eq!(app.line(&ui, 1).trim_end(), "Oscar");
+        // The toolkit's terminal background is on the screen, inside a window with focus.
+        let pixels = ui.backend_mut().server.render().pixels();
+        assert!(pixels.contains(&oscar_desktop::theme::Theme::TERMINAL));
+        ui.backend_mut().close().unwrap();
+        assert_eq!(ui.backend().server.window_count(), 0);
     }
 }
