@@ -208,6 +208,10 @@ impl<C: ConfigSpace> Broker<C> {
     pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
         Self { config, bdf, class, info, resource, interrupts: None }
     }
+    pub fn stop(&mut self) -> Result<(), Error> {
+        stop_function(&mut self.config, self.bdf);
+        self.disable_irqs().map(|_| ())
+    }
     fn disable_irqs(&mut self) -> Result<u64, Error> {
         if let Some(enabled) = self.interrupts.take() {
             if let Err(enabled) = enabled.disable(&mut self.config, self.bdf) {
@@ -281,8 +285,7 @@ impl<C: ConfigSpace> Broker<C> {
 
 impl<C: ConfigSpace> Drop for Broker<C> {
     fn drop(&mut self) {
-        stop_function(&mut self.config, self.bdf);
-        if self.disable_irqs().is_err() {
+        if self.stop().is_err() {
             if let Some(enabled) = self.interrupts.take() { core::mem::forget(enabled); }
         }
     }

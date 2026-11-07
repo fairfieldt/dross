@@ -229,7 +229,8 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
     }
     // Whatever happened to nvmed, nothing masters the bus once this is done.
     let master_was_on = broker.config.read32(bdf, COMMAND) & COMMAND_MASTER != 0;
-    stop_function(&mut broker.config, bdf);
+    let irq_restored = broker.stop().is_ok();
+    println!("rv-nvme: IRQ routes restored {irq_restored}");
     let master_off = broker.config.read32(bdf, COMMAND) & COMMAND_MASTER == 0;
     // A filesystem that can't write may not mount, and a stuck controller can't stop cleanly: nvme-check judges those.
     let may_fail = |child: &Child| child.name == "fsd" && MODE == "files-fail" || child.name == "nvmed" && MODE == "hang";
@@ -248,7 +249,7 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
         }
         let _ = sys::notify_wait(wake, sys::after_ms(5));
     };
-    let passed = exits_good && master_off && !master_was_on && charge == 0;
+    let passed = exits_good && master_off && !master_was_on && irq_restored && charge == 0;
     println!(
         "rv-nvme: {MODE}: programs {}, bus master {}, child account charge {charge} {}",
         if exits_good { "exited well" } else { "failed" },

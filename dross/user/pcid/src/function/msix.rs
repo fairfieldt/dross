@@ -42,6 +42,10 @@ fn memory_for_restore(config: &mut impl ConfigSpace, bdf: u16) -> Result<u16, Er
     Ok(command)
 }
 
+fn disabled_readback(header: u32) -> bool {
+    header & 0xff == 0x11 && header >> 16 & 0xc000 == 0x4000
+}
+
 impl Enabled {
     pub(super) fn enable(config: &mut impl ConfigSpace, info: &Info, resource: Handle,
         notification: Handle, bits: u64, index: u64) -> Result<(Self, Handle), Error> {
@@ -106,13 +110,12 @@ impl Enabled {
         // still issue DMA/MSI. A failed stop retains the route and notification.
         let command = match memory_for_restore(config, bdf) { Ok(command) => command, Err(_) => return Err(self) };
         config.write16(bdf, self.cap + 2, (self.control | (1 << 14)) & !(1 << 15));
-        let _ = config.read32(bdf, self.cap);
-        for entry in 0..self.saved.len() {
-            unsafe { ((self.table + entry as u64 * 16 + 12) as *mut u32).write_volatile(1); }
+        if !disabled_readback(config.read32(bdf, self.cap)) {
+            config.write16(bdf, COMMAND, command);
+            return Err(self);
         }
-        designware::fence();
-        config.release_msi();
-        let _ = sys::close(self.notification);
+        // Keep the route and notification until both table and configuration
+        // restoration are verified. Errors can then retry without stale handles.
         for (entry, old) in self.saved.iter().enumerate() {
             let p = (self.table + entry as u64 * 16) as *mut u32;
             for (word, value) in old.iter().enumerate() {
@@ -120,10 +123,25 @@ impl Enabled {
             }
         }
         designware::fence();
+        for (entry, old) in self.saved.iter().enumerate() {
+            let p = (self.table + entry as u64 * 16) as *const u32;
+            for (word, value) in old.iter().enumerate() {
+                if unsafe { p.add(word).read_volatile() } != *value {
+                    config.write16(bdf, COMMAND, command);
+                    return Err(self);
+                }
+            }
+        }
         config.write16(bdf, self.cap + 2, self.control);
-        let _ = config.read32(bdf, self.cap);
+        let header = config.read32(bdf, self.cap);
+        if header & 0xff != 0x11 || (header >> 16) as u16 != self.control {
+            config.write16(bdf, COMMAND, command);
+            return Err(self);
+        }
         config.write16(bdf, COMMAND, command);
-        let _ = config.read32(bdf, COMMAND);
+        if config.read32(bdf, COMMAND) as u16 != command { return Err(self); }
+        config.release_msi();
+        let _ = sys::close(self.notification);
         // Mapping stays alive through restoration, then Drop unmaps it.
         drop(self);
         Ok(())
@@ -181,6 +199,14 @@ mod tests {
         c.0[1] |= COMMAND_MASTER;
         assert_eq!(memory_for_restore(&mut c, 0x600), Err(Error::Busy));
         assert_eq!(c.0[1] & 0xffff, 6);
+    }
+
+    #[test]
+    fn a_failed_or_stale_disable_readback_cannot_release_the_route() {
+        assert!(disabled_readback(0x400f0011));
+        for header in [u32::MAX, 0x800f0011, 0xc00f0011, 0x000f0011, 0x400f0005] {
+            assert!(!disabled_readback(header));
+        }
     }
 
 }

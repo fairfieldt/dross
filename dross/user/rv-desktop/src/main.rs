@@ -844,7 +844,7 @@ fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, adm
             let _ = sys::notify_wait(wake, sys::after_ms(100));
         }
         // Whatever happened to nvmed, nothing masters the bus once this is done.
-        stop_function(&mut broker.config, bdf);
+        println!("rv-desktop: NVMe PCI stop {:?}", broker.stop());
         let _ = sys::close(pci_ours);
         let _ = sys::close(wake);
     })
