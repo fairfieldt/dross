@@ -1631,6 +1631,112 @@ def six():
     print('six: ok')
 
 
+def six_linux():
+    """Six's helper on dross: a command in the terminal under the code and a place in its output, then Git and a language server,
+    both small scripts in a Unix environment that say what the real ones would. Edits made by going where they point go to the disk."""
+    destination = desktop / 'target/ui-six-linux'
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'six-run', '--features', 'app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    musl = desktop / 'target/x86_64-unknown-linux-musl/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('six-run', musl / 'six-run'))
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    # The Unix environment, with two programs of ours in it.
+    rootfs = destination / 'rootfs.tar'
+    shutil.copy(unix / 'rootfs.tar', rootfs)
+    git = '#!/bin/sh\nprintf " M two.txt\\n?? three.txt\\n"\n'
+    # Answers `initialize`, says what's wrong with main.rs, then waits for the pipe to close.
+    body_ready = '{"jsonrpc":"2.0","id":1,"result":{}}'
+    body_problem = ('{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///home/main.rs","diagnostics":'
+                    '[{"range":{"start":{"line":2,"character":4},"end":{"line":2,"character":5}},"severity":1,"message":"this is wrong"}]}}')
+    language = ('#!/bin/sh\n'
+                f"printf 'Content-Length: {len(body_ready)}\\r\\n\\r\\n%s' '{body_ready}'\n"
+                f"printf 'Content-Length: {len(body_problem)}\\r\\n\\r\\n%s' '{body_problem}'\n"
+                'cat > /dev/null\n')
+    with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as tar:
+        for name, text in [('usr/local/bin/git', git), ('usr/local/bin/rust-analyzer', language)]:
+            info = tarfile.TarInfo(name)
+            info.size = len(text)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(text.encode()))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        (tree / 'home').mkdir()
+        (tree / 'home/main.rs').write_bytes(b'fn main() {\n    let x = 1;\n    bad line;\n}\n')
+        (tree / 'home/two.txt').write_bytes(b'two\n')
+        (tree / 'home/three.txt').write_bytes(b'three\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-linux-init.conf', '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    keys = ['pause', 'pause'] + typed_keys(':e main.rs\n') + ['pause', 'pause']
+    # Runs in the terminal, and the place it prints is where `:cn` goes: the 2 in column 9 of line 2 stands for a build's error.
+    keys += typed_keys(":!echo 'error: oh'; echo '--> main.rs:2:9'\n") + ['pause', 'pause', 'pause', 'pause', 'shot-output']
+    keys += ['ctrl-tab', 'pause'] + typed_keys(':cn\n') + ['pause', 'pause'] + typed_keys('r2') + typed_keys(':w\n') + ['pause', 'pause', 'shot-placed']
+    # A Git status names what changed, and Enter on one opens it.
+    keys += typed_keys(':Git\n') + ['pause', 'pause', 'pause', 'pause', 'shot-git', 'ret', 'pause', 'pause', 'shot-git-open'] + typed_keys('Atwo') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause']
+    # With the language server on, what it says shows at the line and in its list.
+    keys += typed_keys(':tabnew main.rs\n') + ['pause', 'pause'] + typed_keys(':set lsp\n') + typed_keys('ggx') + ['pause', 'pause', 'pause', 'pause', 'pause', 'shot-marked']
+    keys += typed_keys(':Problems\n') + ['pause', 'pause', 'shot-problems', 'ret', 'pause', 'pause'] + typed_keys('x') + typed_keys(':w\n') + ['pause', 'pause', 'shot-end']
+    log, status = boot_and_type(destination, disk, keys, ready='started oscar-six')
+    for name in ['windows', 'output', 'placed', 'git', 'git-open', 'marked', 'problems', 'end', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-six' in line or 'six-run' in line or 'panic' in line:
+            print(line[:170])
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    cat = lambda name: subprocess.run([debugfs, '-R', f'cat /home/{name}', str(disk)], capture_output=True).stdout
+    print('main.rs', repr(cat('main.rs')))
+    print('two.txt', repr(cat('two.txt')))
+    wanted = b'n main() {\n    let x = 2;\n    ad line;\n}\n'
+    if cat('main.rs') != wanted:
+        raise SystemExit(f'main.rs holds {cat("main.rs")!r}, not {wanted!r}; see {log}')
+    if cat('two.txt') != b'twotwo\n':
+        raise SystemExit(f'two.txt holds {cat("two.txt")!r}; see {log}')
+    if 'panic' in text:
+        raise SystemExit(f'a panic; see {log}')
+    print('six and its helper: ok')
+
+
+def six_cost():
+    """What a key costs in Six, in its native build: oscar-six-cost prints it. Compare with the host's `six_cost` example."""
+    destination = desktop / 'target/ui-six-cost'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    fonts = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+    conf = destination / 'init.conf'
+    conf.write_text('native-check oscar-six-cost 0 ' + ' '.join(f'@module/{n}=file/{n}' for n in fonts) + '\nreboot\n')
+    modules = [('oscar-six-cost', native / 'oscar-six-cost')] + [(n, desktop / 'fonts' / n) for n in fonts]
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', '', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    log, status = boot_and_type(destination, None, [], ready='never')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'oscar-six-cost' in line or 'all checks' in line or 'panic' in line:
+            print(line[:170])
+    if 'init: all checks passed' not in text:
+        raise SystemExit(f'failed: QEMU status {status}; see {log}')
+
+
 def keyboard():
     """Typing through the USB seat on each layout, into the form's name field: Arabic with lam and alef from one key and a
     shortcut by where its Latin letter is, US dead keys with right Alt, the test composer, and a held key repeating."""
@@ -1692,6 +1798,10 @@ def main():
         return keyboard()
     if '--six' in sys.argv:
         return six()
+    if '--six-cost' in sys.argv:
+        return six_cost()
+    if '--six-linux' in sys.argv:
+        return six_linux()
     if '--trash' in sys.argv:
         return trash()
     if '--python' in sys.argv:

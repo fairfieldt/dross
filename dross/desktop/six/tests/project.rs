@@ -64,7 +64,7 @@ fn search_finds_a_line_once_and_skips_binary() {
 
 #[test]
 fn configuration_lines_become_option_words() {
-    let (words, bad) = parse_config("# comment\n[editor]\nnumber = true\nai = false\nts = 4 # four\nnot a line\nname = \"text\"\n");
-    assert_eq!(words, ["number", "noai", "ts=4"]);
-    assert_eq!(bad, [5, 6]);
+    let (words, bad) = parse_config("# comment\n[editor]\nnumber = true\nai = false\nts = 4 # four\nnot a line\nmakeprg = \"cargo check\"\nname = what\n");
+    assert_eq!(words, ["number", "noai", "ts=4", "makeprg=cargo check"]);
+    assert_eq!(bad, [5, 7]);
 }

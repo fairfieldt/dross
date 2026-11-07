@@ -282,6 +282,52 @@ pub fn search_bytes(pattern: &Pattern, path: &str, bytes: &[u8], limit: usize) -
     hits
 }
 
+/// Finds the places a compiler's output points at: `--> path:line:col` from Rust, and `path:line:col: message` from C compilers.
+/// Terminal colors are taken out first.
+pub fn places_in_output(output: &str) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let mut last_message = String::new();
+    for line in output.lines() {
+        let clean = strip_colors(line);
+        let text = clean.trim_end_matches('\r');
+        if let Some(rest) = text.trim_start().strip_prefix("--> ") {
+            if let Some((path, line_no, col)) = place(rest) {
+                hits.push(Hit { path: String::from(path), line: line_no, col, text: last_message.clone() });
+            }
+        } else if text.contains(": error") || text.contains(": warning") {
+            if let Some((path, line_no, col)) = text.split(": ").next().and_then(place) {
+                hits.push(Hit { path: String::from(path), line: line_no, col, text: String::from(text) });
+            }
+        } else if text.starts_with("error") || text.starts_with("warning") {
+            last_message = String::from(text);
+        }
+    }
+    hits
+}
+
+// `path:line:col`, both numbers from one, as places from zero.
+fn place(text: &str) -> Option<(&str, usize, usize)> {
+    let (rest, col) = text.trim().rsplit_once(':')?;
+    let (path, line) = rest.rsplit_once(':')?;
+    let (line, col) = (line.parse::<usize>().ok()?, col.parse::<usize>().ok()?);
+    (!path.is_empty() && !path.contains(' ')).then(|| (path, line.saturating_sub(1), col.saturating_sub(1)))
+}
+
+fn strip_colors(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(body) = rest.strip_prefix('[') {
+            let end = body.find(|c: char| c.is_ascii_alphabetic()).map_or(body.len(), |end| end + 1);
+            rest = &body[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Reads this editor's configuration: `name = value` lines under any section, each value an option `:set` knows. Returns the `:set`
 /// words, in order, and any line that isn't one.
 pub fn parse_config(text: &str) -> (Vec<String>, Vec<usize>) {
@@ -305,6 +351,9 @@ pub fn parse_config(text: &str) -> (Vec<String>, Vec<usize>) {
             "true" => words.push(String::from(name)),
             "false" => words.push(alloc::format!("no{name}")),
             value if value.parse::<usize>().is_ok() => words.push(alloc::format!("{name}={value}")),
+            value if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') => {
+                words.push(alloc::format!("{name}={}", &value[1..value.len() - 1]));
+            }
             _ => bad.push(number),
         }
     }

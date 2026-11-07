@@ -106,6 +106,10 @@ pub struct Buffer {
     pub visual: Option<(Pos, Pos, u8)>,
     /// `g;` and `g,`.
     pub change_list: Vec<Pos>,
+    /// Lines the gutter marks, in order, with how bad it is: 1 is an error.
+    pub marked_lines: Vec<(usize, u8)>,
+    /// Those changed since a view last looked.
+    pub marks_changed: bool,
     /// Where the cursor goes once the file is read, for what opened it to a place.
     pub wanted_cursor: Option<Pos>,
     /// The file has been read, if there's a file.
@@ -150,6 +154,8 @@ impl Buffer {
             last_cursor: Pos::default(),
             visual: None,
             change_list: Vec::new(),
+            marked_lines: Vec::new(),
+            marks_changed: false,
             wanted_cursor: None,
             loaded: false,
             saved_line: None,

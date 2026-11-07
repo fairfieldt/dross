@@ -7,7 +7,10 @@ extern crate alloc;
 
 pub mod buffer;
 pub mod chars;
+#[doc(hidden)]
+pub mod cost;
 pub mod lex;
+pub mod lsp;
 pub mod project;
 pub mod view;
 pub mod vim;
@@ -22,7 +25,9 @@ use oscar_ui::{
         primary_shortcut,
     },
 };
+use oscar_term::TerminalView;
 use project::Hit;
+use six_run::{Ask, Tell};
 use view::{CodeEditor, Ruler, ViewInput};
 use vim::{After, Effect, Key, Layout, Mode, Vim, VisualKind};
 
@@ -58,6 +63,10 @@ const GO_TO_LINE: u32 = 19;
 const FIND_FILE: u32 = 20;
 const FIND_IN_PROJECT: u32 = 21;
 const FILES_PANE: u32 = 22;
+const BUILD: u32 = 23;
+const GIT_STATUS: u32 = 24;
+const PROBLEMS: u32 = 25;
+const STOP: u32 = 26;
 
 /// Most rows the panel lists. Past this, a better query is what's wanted.
 const MOST_FOUND: usize = 200;
@@ -84,6 +93,9 @@ pub enum Request {
     FindFiles,
     /// Look for a pattern in those files, giving what's found to `hits_found` and the end to `search_done`. A new one replaces it.
     SearchFiles(String),
+    /// Send this to the helper that runs Linux programs, starting it if need be, and give what comes back to `helper_told`. If there's
+    /// no helper, say so with `helper_missing`.
+    Helper(Ask),
 }
 
 /// Why a file operation failed: the system's words, or one of these.
@@ -113,6 +125,17 @@ enum AfterAsk {
 enum Panel {
     Finder,
     Search,
+    Git,
+    Problems,
+    Output,
+}
+
+/// What a program the helper's running is for.
+enum Job {
+    /// Its output goes to the terminal in the panel, and is kept to look for places in.
+    Build { text: String },
+    Git { text: String },
+    Language,
 }
 
 /// One tab's controls.
@@ -171,6 +194,19 @@ pub struct Six {
     /// Folders the file pane has shown open, and what's in those it's read.
     tree_folders: Vec<String>,
     tree_listings: Vec<(String, Vec<FileEntry>)>,
+    panel_stack: Id<Stack>,
+    terminal: Id<TerminalView>,
+    next_process: u32,
+    jobs: Vec<(u32, Job)>,
+    /// The program running in the terminal.
+    build_process: Option<u32>,
+    language: Option<(u32, lsp::Client)>,
+    /// The language server couldn't start or has gone, so it isn't tried again.
+    language_gone: bool,
+    /// Files it's been told about, and the text's version each time.
+    told_language: Vec<(String, u64)>,
+    /// What it says is wrong, by path.
+    problems: Vec<(String, Vec<lsp::Diagnostic>)>,
     width: u32,
     height: u32,
     pub closed: bool,
@@ -239,6 +275,16 @@ impl Six {
                         item(m::find_file(), "P", FIND_FILE),
                         plain_item(m::go_to_line(), GO_TO_LINE),
                     ],
+                )
+                .menu(
+                    m::tools(),
+                    vec![
+                        MenuEntry::Item(MenuItem::new(m::build(), BUILD).shortcut(primary_shift_shortcut("B"))),
+                        plain_item(m::stop(), STOP),
+                        MenuEntry::Separator,
+                        plain_item(m::git_status(), GIT_STATUS),
+                        plain_item(m::problems(), PROBLEMS),
+                    ],
                 ),
         );
         let tab_bar = ui.add(root, TabBar::new().with_new_button(m::new_tab()));
@@ -256,7 +302,9 @@ impl Six {
         ui.set_flex(middle, 1);
         let stack = ui.add(middle, Stack::new());
         ui.set_flex(stack, 1);
-        let panel_box = ui.add(middle, Column::new().gap(0));
+        let panel_stack = ui.add(middle, Stack::new());
+        ui.set_flex(panel_stack, 1);
+        let panel_box = ui.add(panel_stack, Column::new().gap(0));
         ui.set_flex(panel_box, 1);
         let panel_row = ui.add(panel_box, Row::new().padding(3).gap(4));
         let panel_prompt = ui.add(panel_row, Label::new(m::find_file()));
@@ -266,7 +314,8 @@ impl Six {
         ui.set_flex(panel_frame, 1);
         let panel_scroll = ui.add(panel_frame, Scroll::new());
         let panel_list = ui.add(panel_scroll, List::new().label(m::panel()).without_type_ahead());
-        ui.set_visible(panel_box, false);
+        let terminal = ui.add(panel_stack, TerminalView::new());
+        ui.set_visible(panel_stack, false);
         let foot = ui.add(root, Stack::new());
         let status = ui.add(foot, Row::new().padding(3).gap(8).rule_top());
         let mode = ui.add(status, Label::new(m::mode_normal()));
@@ -321,6 +370,15 @@ impl Six {
             tree_open: false,
             tree_folders: Vec::new(),
             tree_listings: Vec::new(),
+            panel_stack,
+            terminal,
+            next_process: 1,
+            jobs: Vec::new(),
+            build_process: None,
+            language: None,
+            language_gone: false,
+            told_language: Vec::new(),
+            problems: Vec::new(),
             width,
             height,
             closed: false,
@@ -564,6 +622,7 @@ impl Six {
         match event {
             Event::Changed(id) if id == self.field => self.field_changed(ui),
             Event::Changed(id) if id == self.panel_field => self.panel_changed(ui),
+            Event::Changed(id) if id == self.terminal => self.terminal_changed(ui),
             Event::Submitted(id) if id == self.panel_field => self.panel_submit(ui),
             Event::RowChosen(id, row) if id == self.panel_list => self.panel_selected = row,
             Event::RowActivated(id, row) if id == self.panel_list => self.panel_open_row(ui, row),
@@ -653,6 +712,7 @@ impl Six {
                     'f' => self.vim.feed(Key::Char('/')),
                     'g' => self.vim.feed(Key::Char('n')),
                     'p' => self.open_finder(ui),
+                    'b' if shift => self.vim.run_ex("make"),
                     'b' => self.toggle_tree(ui),
                     _ => {}
                 }
@@ -695,6 +755,14 @@ impl Six {
             FIND_FILE => self.open_finder(ui),
             FIND_IN_PROJECT => self.open_search(ui, ""),
             FILES_PANE => self.toggle_tree(ui),
+            BUILD => self.vim.run_ex("make"),
+            STOP => {
+                if let Some(process) = self.build_process {
+                    self.requests.push(Request::Helper(Ask::Signal { process, signal: 15 }));
+                }
+            }
+            GIT_STATUS => self.git_status(),
+            PROBLEMS => self.show_problems(ui),
             _ => {}
         }
     }
@@ -789,14 +857,15 @@ impl Six {
         ui.update(self.panel_prompt, |label, _| label.set_message(prompt));
         ui.update(self.panel_list, |list, cx| list.set_rows(cx, Vec::new()));
         ui.update(self.panel_field, |field, cx| field.set_text(cx, text));
-        ui.set_visible(self.panel_box, true);
+        ui.update(self.panel_stack, |stack, _| stack.show(0));
+        ui.set_visible(self.panel_stack, true);
         ui.frame().ok();
         ui.focus(self.panel_field);
     }
 
     fn close_panel<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.panel = None;
-        ui.set_visible(self.panel_box, false);
+        ui.set_visible(self.panel_stack, false);
         self.focus_current(ui);
     }
 
@@ -858,6 +927,10 @@ impl Six {
                 let row = self.panel_selected;
                 self.panel_open_row(ui, row);
             }
+            Some(Panel::Git | Panel::Problems | Panel::Output) => {
+                let row = self.panel_selected;
+                self.panel_open_row(ui, row);
+            }
             Some(Panel::Search) => {
                 let query = ui.get(self.panel_field).map_or(String::new(), |field| field.text());
                 if query.trim().is_empty() {
@@ -884,6 +957,240 @@ impl Six {
             self.after_vim(ui);
             self.focus_current(ui);
         }
+    }
+
+    // Programs on the Linux side.
+
+    fn helper_start(&mut self, terminal: Option<(u16, u16)>, argv: Vec<String>, job: Job) -> u32 {
+        let process = self.next_process;
+        self.next_process += 1;
+        let directory = self.vim.options.rundir.clone();
+        self.jobs.push((process, job));
+        self.requests.push(Request::Helper(Ask::Start { process, terminal, directory, argv }));
+        process
+    }
+
+    /// Runs a shell command in the terminal under the code.
+    fn run_in_terminal<B: Backend>(&mut self, ui: &mut Ui<B>, command: &str) {
+        if let Some(process) = self.build_process.take() {
+            self.requests.push(Request::Helper(Ask::Signal { process, signal: 15 }));
+        }
+        self.hits.clear();
+        self.hit_at = 0;
+        self.panel = Some(Panel::Output);
+        ui.update(self.panel_stack, |stack, _| stack.show(1));
+        ui.set_visible(self.panel_stack, true);
+        ui.frame().ok();
+        // Clears what the last one left, and says what this is.
+        let heading = format!("\x1b[2J\x1b[H\x1b[1m{}\x1b[0m\r\n", clean::display(command));
+        ui.update_in_place(self.terminal, |view, cx| {
+            view.feed(heading.as_bytes());
+            view.show_changes(cx);
+        });
+        let (cols, rows) = ui.get(self.terminal).and_then(|view| view.grid()).unwrap_or((80, 24));
+        let argv = vec![String::from("/bin/sh"), String::from("-c"), String::from(command)];
+        let process = self.helper_start(Some((cols as u16, rows as u16)), argv, Job::Build { text: String::new() });
+        self.build_process = Some(process);
+    }
+
+    fn terminal_changed<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some((input, size)) = ui.update_in_place(self.terminal, |view, _| (view.take_output(), view.take_resized())) else { return };
+        let Some(process) = self.build_process else { return };
+        if !input.is_empty() {
+            self.requests.push(Request::Helper(Ask::Input { process, bytes: input }));
+        }
+        if let Some((cols, rows)) = size {
+            self.requests.push(Request::Helper(Ask::Resize { process, cols: cols as u16, rows: rows as u16 }));
+        }
+    }
+
+    /// There's no helper to run anything with, as the launcher gave this program none.
+    pub fn helper_missing(&mut self) {
+        self.jobs.clear();
+        self.build_process = None;
+        self.language_gone = true;
+        self.language = None;
+        self.vim.note = Some(m::no_helper());
+        self.vim.note_is_error = true;
+    }
+
+    /// The helper said something.
+    pub fn helper_told<B: Backend>(&mut self, ui: &mut Ui<B>, tell: Tell) {
+        match tell {
+            Tell::Output { process, error: _, bytes } => {
+                if self.language.as_ref().is_some_and(|(language, _)| *language == process) {
+                    self.language_heard(ui, process, &bytes);
+                } else if let Some((_, job)) = self.jobs.iter_mut().find(|(number, _)| *number == process) {
+                    match job {
+                        Job::Build { text } => {
+                            // Enough to find where errors are, whatever else a build goes on to say.
+                            if text.len() < 4 << 20 {
+                                text.push_str(&String::from_utf8_lossy(&bytes));
+                            }
+                            ui.update_in_place(self.terminal, |view, cx| {
+                                view.feed(&bytes);
+                                view.show_changes(cx);
+                            });
+                        }
+                        Job::Git { text } => text.push_str(&String::from_utf8_lossy(&bytes)),
+                        Job::Language => {}
+                    }
+                }
+            }
+            Tell::Exit { process, code } => self.job_ended(ui, process, Some(code)),
+            Tell::Failed { process, errno: _ } => self.job_ended(ui, process, None),
+        }
+        self.after_vim(ui);
+    }
+
+    fn job_ended<B: Backend>(&mut self, ui: &mut Ui<B>, process: u32, code: Option<i32>) {
+        if self.language.as_ref().is_some_and(|(language, _)| *language == process) {
+            self.language = None;
+            self.language_gone = true;
+        }
+        let Some(at) = self.jobs.iter().position(|(number, _)| *number == process) else { return };
+        let (_, job) = self.jobs.remove(at);
+        match job {
+            Job::Build { text } => {
+                if self.build_process == Some(process) {
+                    self.build_process = None;
+                }
+                self.hits = project::places_in_output(&text);
+                self.hit_at = usize::MAX;
+                let note = match code {
+                    Some(0) => m::build_ok(),
+                    Some(code) => m::build_failed(format!("{code}")),
+                    None => m::cant_run(),
+                };
+                let line = ui.intl().format(&note);
+                let bytes = format!("\r\n{line}\r\n");
+                ui.update_in_place(self.terminal, |view, cx| {
+                    view.feed(bytes.as_bytes());
+                    view.show_changes(cx);
+                });
+                self.vim.note = Some(note);
+                self.vim.note_is_error = code != Some(0);
+            }
+            Job::Git { text } => match code {
+                Some(0) => self.show_git_status(ui, &text),
+                _ => {
+                    self.vim.note = Some(m::git_failed());
+                    self.vim.note_is_error = true;
+                }
+            },
+            Job::Language => {}
+        }
+    }
+
+    fn git_status(&mut self) {
+        let argv = ["git", "status", "--porcelain"].map(String::from).to_vec();
+        self.helper_start(None, argv, Job::Git { text: String::new() });
+    }
+
+    fn show_git_status<B: Backend>(&mut self, ui: &mut Ui<B>, porcelain: &str) {
+        self.show_panel(ui, Panel::Git, m::git_status(), "");
+        let mut rows = Vec::new();
+        self.panel_rows.clear();
+        for line in porcelain.lines() {
+            let Some((state, path)) = line.split_at_checked(3) else { continue };
+            // What's been renamed goes by its new name.
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
+            rows.push(ListRow::item(String::from(path), format!("{} {}", state.trim_end(), clean::identifier(path))));
+            self.panel_rows.push((String::from(path), 0, 0));
+        }
+        ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
+        if self.panel_rows.is_empty() {
+            self.vim.note = Some(m::git_clean());
+            self.vim.note_is_error = false;
+        }
+    }
+
+    // The language server.
+
+    /// Tells the language server what's in the Rust file that's showing, if that's changed since it last heard.
+    fn tell_language(&mut self) {
+        let buffer = self.vim.buffer();
+        if self.language_gone || buffer.language != lex::Language::Rust || !self.vim.options.lsp {
+            return;
+        }
+        let Some(path) = buffer.path.clone() else { return };
+        let version = buffer.generation;
+        let told = self.told_language.iter().position(|(file, _)| *file == path);
+        if told.is_some_and(|at| self.told_language[at].1 == version) {
+            return;
+        }
+        let root = self.vim.options.rootdir.clone();
+        if self.language.is_none() {
+            let process = self.helper_start(None, vec![String::from("rust-analyzer")], Job::Language);
+            let mut client = lsp::Client::new();
+            let bytes = client.initialize(&self.vim.options.rundir);
+            self.requests.push(Request::Helper(Ask::Input { process, bytes }));
+            self.language = Some((process, client));
+        }
+        let text = self.vim.buffer().text();
+        let uri = format!("file://{root}/{path}");
+        if let Some((process, client)) = &mut self.language {
+            let bytes = client.document(&uri, version, &text, told.is_none());
+            let process = *process;
+            if !bytes.is_empty() {
+                self.requests.push(Request::Helper(Ask::Input { process, bytes }));
+            }
+        }
+        match told {
+            Some(at) => self.told_language[at].1 = version,
+            None => self.told_language.push((path, version)),
+        }
+    }
+
+    fn language_heard<B: Backend>(&mut self, ui: &mut Ui<B>, process: u32, bytes: &[u8]) {
+        let Some((_, client)) = &mut self.language else { return };
+        let (heard, reply) = client.feed(bytes);
+        if !reply.is_empty() {
+            self.requests.push(Request::Helper(Ask::Input { process, bytes: reply }));
+        }
+        let root = format!("file://{}/", self.vim.options.rootdir);
+        let mut changed = false;
+        for each in heard {
+            if let lsp::Heard::Diagnostics { uri, diagnostics } = each
+                && let Some(path) = uri.strip_prefix(&root)
+            {
+                self.problems.retain(|(file, _)| file != path);
+                if !diagnostics.is_empty() {
+                    self.problems.push((String::from(path), diagnostics));
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_problems();
+            if self.panel == Some(Panel::Problems) {
+                self.show_problems(ui);
+            }
+        }
+    }
+
+    /// Hands each open buffer the lines its gutter marks.
+    fn mark_problems(&mut self) {
+        let problems = &self.problems;
+        self.vim.set_diagnostics(&mut |path| {
+            problems.iter().find(|(file, _)| file == path).map_or(Vec::new(), |(_, list)| {
+                list.iter().map(|problem| (problem.line, problem.severity)).collect()
+            })
+        });
+    }
+
+    fn show_problems<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.show_panel(ui, Panel::Problems, m::problems(), "");
+        let mut rows = Vec::new();
+        self.panel_rows.clear();
+        for (path, list) in &self.problems {
+            for problem in list {
+                let first = problem.message.lines().next().unwrap_or("");
+                rows.push(ListRow::item(format!("{path}:{}:{}", problem.line, problem.col), format!("{}:{}: {}", clean::identifier(path), problem.line + 1, clean::block(first))));
+                self.panel_rows.push((path.clone(), problem.line, problem.col));
+            }
+        }
+        ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
     }
 
     /// The driver found every file.
@@ -1145,6 +1452,12 @@ impl Six {
         self.after_vim(ui);
     }
 
+    /// A file's text, already read and made into a buffer.
+    pub fn read_done_buffer<B: Backend>(&mut self, ui: &mut Ui<B>, buffer: usize, read: Buffer) {
+        self.vim.file_arrived(buffer, read);
+        self.after_vim(ui);
+    }
+
     /// The driver wrote a file.
     pub fn write_done<B: Backend>(&mut self, ui: &mut Ui<B>, buffer: usize, path: &str, result: Result<(), Failure>, after: After) {
         match result {
@@ -1219,6 +1532,10 @@ impl Six {
                 }
                 Effect::StepHit { forward } => self.step_hit(ui, forward),
                 Effect::ToggleTree => self.toggle_tree(ui),
+                Effect::Run(command) => self.run_in_terminal(ui, &command),
+                Effect::GitStatus => self.git_status(),
+                Effect::Problems => self.show_problems(ui),
+                Effect::ClosePanel => self.close_panel(ui),
             }
         }
         if self.closed {
@@ -1229,6 +1546,7 @@ impl Six {
         } else {
             self.update_tab_bar(ui);
         }
+        self.tell_language();
         // The panes that show.
         let current = self.vim.tabs[self.vim.tab].id;
         let showing: Vec<Id<CodeEditor>> = self
@@ -1276,8 +1594,11 @@ impl Six {
             Some(note) => ui.intl().format(note),
             None => {
                 let pending = self.vim.pending_keys();
+                let problem = self.problem_here();
                 if !pending.is_empty() {
                     pending
+                } else if let Some(problem) = problem {
+                    problem
                 } else if let Some(register) = self.vim.recording() {
                     ui.intl().format(&m::recording(String::from(register)))
                 } else {
@@ -1296,6 +1617,15 @@ impl Six {
             self.shown_title = title.clone();
             let _ = ui.set_title(&title);
         }
+    }
+
+    /// What the language server says about the cursor's line, if anything.
+    fn problem_here(&self) -> Option<String> {
+        let path = self.vim.buffer().path.as_deref()?;
+        let line = self.vim.cursor().line;
+        let list = &self.problems.iter().find(|(file, _)| file == path)?.1;
+        let problem = list.iter().find(|problem| problem.line == line)?;
+        Some(String::from(problem.message.lines().next().unwrap_or("")))
     }
 
     /// The text of the current buffer, for tests.

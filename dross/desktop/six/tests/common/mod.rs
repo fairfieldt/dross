@@ -38,6 +38,8 @@ pub struct World {
     pub disk: BTreeMap<String, Vec<u8>>,
     /// Paths that are directories.
     pub folders: Vec<String>,
+    /// What's been asked of the helper that runs Linux programs.
+    pub asked: Vec<six_run::Ask>,
 }
 
 impl World {
@@ -49,7 +51,7 @@ impl World {
         let options = UiOptions { width, height, scale: 1, text: text_system(), intl: Intl::new(&[language]) };
         let mut ui = Ui::open(Headless::default(), options).unwrap();
         let app = Six::build(&mut ui, width, height);
-        let mut world = Self { ui, app, dialog: None, disk: BTreeMap::new(), folders: Vec::new() };
+        let mut world = Self { ui, app, dialog: None, disk: BTreeMap::new(), folders: Vec::new(), asked: Vec::new() };
         world.settle();
         world
     }
@@ -111,6 +113,7 @@ impl World {
                     self.dialog = self.app.open_file_window(&mut self.ui);
                 }
                 Request::CloseFileWindow => self.dialog = None,
+                Request::Helper(ask) => self.asked.push(ask),
                 Request::ListTree(folder) => {
                     let entries = self.listing(&folder);
                     self.app.tree_listed(&mut self.ui, &folder, entries);

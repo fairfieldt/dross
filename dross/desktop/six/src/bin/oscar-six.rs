@@ -25,6 +25,7 @@ use oscar_six::{
     project::{Hit, Ignore, IgnoreStack, search_bytes},
     vim::{After, Pattern},
 };
+use six_run::{Ask, Tell};
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
@@ -81,7 +82,6 @@ enum Job {
     List(String),
     ListTree(String),
     FindFiles,
-    SearchFiles(String),
     Config,
 }
 
@@ -213,6 +213,50 @@ fn list_files(files: &mut Directory, folder: &str) -> Result<Vec<FileEntry>, Fil
     }
 }
 
+/// The Linux helper, once it's been asked for.
+struct Helper {
+    image: Option<Handle>,
+    channel: Option<Handle>,
+    source: u32,
+}
+impl Helper {
+    /// Sends it something, starting it first if need be. False if there's no helper to start.
+    fn send(&mut self, ui: &mut Ui<WindowBackend>, ask: &Ask) -> bool {
+        if self.channel.is_none() && !self.start(ui) {
+            return false;
+        }
+        let Some(channel) = self.channel else { return false };
+        sys::channel_write(channel, &ask.encode(), &[]).is_ok()
+    }
+    fn start(&mut self, ui: &mut Ui<WindowBackend>) -> bool {
+        let Some(image) = self.image else { return false };
+        let Ok((ours, theirs)) = sys::channel_create() else { return false };
+        let boot = dross_rt::bootstrap::Builder::default().handle("control", theirs);
+        let started = boot.send().and_then(|boot| sys::spawn_linux(image, &["six-run"], &["HOME=/root"], Some(boot)));
+        if let Err(e) = started {
+            println!("can't start six-run: {e:?}");
+            let _ = sys::close(ours);
+            return false;
+        }
+        match ui.backend_mut().watch(ours) {
+            Ok(source) => self.source = source,
+            Err(_) => return false,
+        }
+        self.channel = Some(ours);
+        true
+    }
+    /// Everything it has said, for each thing the program is to hear.
+    fn read(&mut self, mut heard: impl FnMut(Tell)) {
+        let Some(channel) = self.channel else { return };
+        let mut bytes = alloc::vec![0u8; 64 << 10];
+        while let Ok((length, _)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+            if let Some(tell) = Tell::decode(&bytes[..length]) {
+                heard(tell);
+            }
+        }
+    }
+}
+
 /// The threads that look for text: one that walks the tree and those that read what it finds. A search with a newer generation
 /// than theirs takes over from one under way. Case follows what's typed.
 fn start_search(mut directories: Vec<Directory>, work: dross_rt::sync::Receiver<(u64, String)>, generation: Arc<AtomicU64>, news: dross_rt::sync::Sender<News>, waker: oscar_ui_native::Waker) {
@@ -340,7 +384,7 @@ fn main(bootstrap: Handle) -> i32 {
                     Job::List(folder) => tell(News::Listed { folder, entries: Vec::new() }),
                     Job::ListTree(folder) => tell(News::TreeListed { folder, entries: Vec::new() }),
                     Job::FindFiles => tell(News::Files(Vec::new())),
-                    Job::SearchFiles(_) | Job::Config => {}
+                    Job::Config => {}
                 }
                 continue;
             };
@@ -377,8 +421,6 @@ fn main(bootstrap: Handle) -> i32 {
                         tell(News::Config(text));
                     }
                 }
-                // These go to their own thread, by the loop below.
-                Job::SearchFiles(_) => {}
             }
         }
     });
@@ -393,6 +435,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     let mut dialog: Option<Ui<WindowBackend>> = None;
     let mut waiter = AnyWindow::new();
+    let mut helper = Helper { image: b.handle("helper"), channel: None, source: 0 };
     loop {
         if app.closed {
             return 0;
@@ -413,7 +456,15 @@ fn main(bootstrap: Handle) -> i32 {
         match (from, &mut dialog) {
             (1, Some(window)) => app.dialog_event(window, event),
             _ => {
-                if event == Event::Woken {
+                if let Event::Ready(source) = event
+                    && source == helper.source
+                {
+                    let mut told = Vec::new();
+                    helper.read(|tell| told.push(tell));
+                    for tell in told {
+                        app.helper_told(&mut ui, tell);
+                    }
+                } else if event == Event::Woken {
                     for item in arrivals.try_iter() {
                         match item {
                             News::Read { buffer, path, result } => {
@@ -457,6 +508,12 @@ fn main(bootstrap: Handle) -> i32 {
                     Request::SearchFiles(pattern) => {
                         let number = generation.fetch_add(1, Ordering::Relaxed) + 1;
                         let _ = search_jobs.send((number, pattern));
+                        Ok(())
+                    }
+                    Request::Helper(ask) => {
+                        if !helper.send(&mut ui, &ask) {
+                            app.helper_missing();
+                        }
                         Ok(())
                     }
                     Request::ShowFileWindow => {

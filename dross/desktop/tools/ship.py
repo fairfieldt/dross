@@ -17,6 +17,7 @@ PROGRAMS = {
     'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
     'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
     'oscar-six': (('-p', 'oscar-six', '--features', 'app', '--bins', *NONE), native),
+    'six-run': (('-p', 'six-run', '--features', 'app', *MUSL), musl),
     'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
     'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
     'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),

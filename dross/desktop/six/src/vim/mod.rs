@@ -69,6 +69,13 @@ pub struct Options {
     pub joinspaces: bool,
     pub tildeop: bool,
     pub scrolloff: usize,
+    /// What `:make` runs, and where Linux programs run.
+    pub makeprg: String,
+    pub rundir: String,
+    /// The Linux path of the directory this program's files are relative to.
+    pub rootdir: String,
+    /// Whether to start a language server for Rust.
+    pub lsp: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -91,6 +98,10 @@ impl Default for Options {
             joinspaces: false,
             tildeop: false,
             scrolloff: 0,
+            makeprg: String::from("cargo build"),
+            rundir: String::from("/home"),
+            rootdir: String::from("/home"),
+            lsp: false,
         }
     }
 }
@@ -120,6 +131,12 @@ pub enum Effect {
     StepHit { forward: bool },
     /// Show or hide the file pane.
     ToggleTree,
+    /// Run this shell command in the terminal under the code.
+    Run(String),
+    GitStatus,
+    /// List what the language server says is wrong.
+    Problems,
+    ClosePanel,
 }
 
 /// What to do once a write has worked.
@@ -1075,6 +1092,17 @@ impl Vim {
     pub fn cmdline_set_field(&mut self, text: &str) {
         self.cmdline.text = String::from(text);
         self.cmdline.cursor = text.len();
+    }
+
+    /// Tells each buffer which of its lines have something said about them.
+    pub fn set_diagnostics(&mut self, by_path: &mut dyn FnMut(&str) -> Vec<(usize, u8)>) {
+        for buffer in self.buffers.iter_mut().flatten() {
+            let marks = buffer.path.as_deref().map_or(Vec::new(), &mut *by_path);
+            if marks != buffer.marked_lines {
+                buffer.marked_lines = marks;
+                buffer.marks_changed = true;
+            }
+        }
     }
 
     /// The width in cells of one grapheme at this place, for a block cursor and tests.

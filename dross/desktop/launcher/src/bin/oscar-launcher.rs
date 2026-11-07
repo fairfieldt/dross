@@ -48,6 +48,8 @@ struct Entry {
     environment: Environment,
     /// What it reaches through the broker: bootstrap name, service, protocol.
     services: &'static [(&'static str, &'static str, u32)],
+    /// The Linux helper it starts programs through, by the module it's in.
+    helper: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
@@ -66,6 +68,7 @@ const ENTRIES: &[Entry] = &[
         size: (760, 500),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     Entry {
         command: "notepad",
@@ -74,6 +77,7 @@ const ENTRIES: &[Entry] = &[
         size: (560, 420),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
     },
     Entry {
         command: "six",
@@ -82,6 +86,7 @@ const ENTRIES: &[Entry] = &[
         size: (900, 640),
         environment: Environment::Native,
         services: &[FILES],
+        helper: Some("six-run"),
     },
     Entry {
         command: "scrawl",
@@ -90,6 +95,7 @@ const ENTRIES: &[Entry] = &[
         size: (800, 600),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
     },
     Entry {
         command: "oscar chat",
@@ -98,6 +104,7 @@ const ENTRIES: &[Entry] = &[
         size: (520, 400),
         environment: Environment::Native,
         services: &[NETWORK],
+        helper: None,
     },
     Entry {
         command: "doom",
@@ -106,6 +113,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     Entry {
         command: "quake",
@@ -114,6 +122,7 @@ const ENTRIES: &[Entry] = &[
         size: (960, 600),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     Entry {
         command: "webb3",
@@ -122,6 +131,7 @@ const ENTRIES: &[Entry] = &[
         size: (800, 640),
         environment: Environment::Native,
         services: &[FILES, NETWORK],
+        helper: None,
     },
     Entry {
         command: "python",
@@ -130,6 +140,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
     },
 ];
 /// A program that can be started, from either list.
@@ -141,6 +152,7 @@ struct App {
     size: (u32, u32),
     environment: Environment,
     services: Vec<(&'static str, &'static str, u32)>,
+    helper: Option<&'static str>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -151,9 +163,12 @@ impl App {
             size: entry.size,
             environment: entry.environment,
             services: entry.services.to_vec(),
+            helper: entry.helper,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
+        // One program has a helper so far, and it's named after it.
+        let helper = line.reach.contains(&Reach::Linux).then_some("six-run");
         Self {
             command: line.command,
             program: line.program,
@@ -163,11 +178,13 @@ impl App {
             services: line
                 .reach
                 .iter()
-                .map(|reach| match reach {
-                    Reach::Files => FILES,
-                    Reach::Network => NETWORK,
+                .filter_map(|reach| match reach {
+                    Reach::Files => Some(FILES),
+                    Reach::Network => Some(NETWORK),
+                    Reach::Linux => None,
                 })
                 .collect(),
+            helper,
         }
     }
 }
@@ -300,6 +317,17 @@ impl Desktop<'_> {
         }
         for at in used.into_iter().rev() {
             self.grants.remove(at);
+        }
+        // A helper's image goes with it, which it starts by itself and can read but not change.
+        if let Some(helper) = entry.helper {
+            let shipped_helper = self.shipped(helper);
+            let image = shipped_helper.or(self.b.handle(&format!("module/{helper}")));
+            if let Some(image) = image {
+                boot = boot.handle("helper", sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?);
+            }
+            if let Some(memory) = shipped_helper {
+                let _ = sys::close(memory);
+            }
         }
         let program = entry.program.as_str();
         let shipped = self.shipped(program);

@@ -34,6 +34,8 @@ const ATTRIBUTE: u32 = 0x6f5300;
 const SPECIAL: u32 = 0xa02020;
 const MATCH: u32 = 0xf7e9b0;
 const GUTTER: u32 = 0xdcdcd6;
+const MARK_ERROR: u32 = 0xc03030;
+const MARK_OTHER: u32 = 0xc09030;
 
 const PLAIN_INK: u8 = 0;
 const SPECIAL_INK: u8 = 9;
@@ -226,7 +228,8 @@ struct Row {
     composing: Option<(u32, u32)>,
     /// What's selected, where it's shaped.
     selected_rects: Vec<Bounds>,
-    number: usize,
+    /// The gutter marks this line, with how bad it is.
+    mark: Option<u8>,
     /// Needs making again.
     stale: bool,
 }
@@ -706,7 +709,18 @@ impl CodeEditor {
         }
         drop(old);
         self.rows = rows;
+        if let Some(buffer) = vim.buffer_at_mut(buffer_id)
+            && core::mem::take(&mut buffer.marks_changed)
+        {
+            whole = true;
+        }
         let buffer_ref = vim.buffer_at(buffer_id);
+        if let Some(buffer) = buffer_ref {
+            for row in self.rows.iter_mut() {
+                let found = buffer.marked_lines.binary_search_by_key(&row.line, |(line, _)| *line);
+                row.mark = found.ok().map(|at| buffer.marked_lines[at].1);
+            }
+        }
         // What's selected.
         let mut newly_selected: Vec<usize> = Vec::new();
         if let Some(buffer) = buffer_ref {
@@ -949,6 +963,10 @@ impl CodeEditor {
                 row.line + 1
             };
             let top = at as i32 * line_height;
+            if let Some(severity) = row.mark {
+                let color = if severity == 1 { MARK_ERROR } else { MARK_OTHER };
+                cx.fill_physical(0, 0, Bounds { x: 0, y: top, width: 3 * scale as u32, height: line_height as u32 }, color);
+            }
             let mut cell = self.gutter_cells.saturating_sub(2);
             loop {
                 let digit = b'0' + (number % 10) as u8;

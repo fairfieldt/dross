@@ -13,6 +13,8 @@ app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:osc
 oscar-ui = { path = "../ui" }
 oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
+oscar-term = { path = "../term" }
+six-run = { path = "../six-run" }
 ropey = { path = "../vendor/ropey", default-features = false }
 memchr = { version = "2", default-features = false, features = ["alloc"] }
 regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "perf-literal", "unicode-perl", "unicode-case", "unicode-word-boundary"] }
@@ -31,6 +33,13 @@ oscar-msgc = { path = "../msgc" }
 [[bin]]
 name = "oscar-six"
 path = "src/bin/oscar-six.rs"
+required-features = ["app"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-six-cost"
+path = "src/bin/oscar-six-cost.rs"
 required-features = ["app"]
 test = false
 bench = false

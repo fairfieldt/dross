@@ -189,13 +189,13 @@ impl Vim {
         };
         // `:s/` and `:g/`, with what looks like a name stopping at their delimiter.
         for short in ["s", "g", "v", "k"] {
-            if name.starts_with(short) && !is_known_name(name) && !matches!(name, "grep") {
+            if name.starts_with(short) && !is_known_name(name) && !matches!(name, "grep" | "Grep") {
                 name = &rest[..short.len()];
                 args = &rest[short.len()..];
                 break;
             }
         }
-        let bang = args.starts_with('!');
+        let bang = args.starts_with('!') && name != "!";
         if bang {
             args = &args[1..];
         }
@@ -221,6 +221,31 @@ impl Vim {
             }
             "cp" | "cprevious" => {
                 self.effects.push(Effect::StepHit { forward: false });
+                return;
+            }
+            "make" | "mak" => {
+                let mut command = self.options.makeprg.clone();
+                if !args.is_empty() {
+                    command.push(' ');
+                    command.push_str(args);
+                }
+                self.effects.push(Effect::Run(command));
+                return;
+            }
+            "!" => {
+                self.effects.push(Effect::Run(String::from(args)));
+                return;
+            }
+            "Git" => {
+                self.effects.push(Effect::GitStatus);
+                return;
+            }
+            "Problems" => {
+                self.effects.push(Effect::Problems);
+                return;
+            }
+            "cclose" | "ccl" => {
+                self.effects.push(Effect::ClosePanel);
                 return;
             }
             _ => {}
@@ -676,10 +701,26 @@ impl Vim {
     // Options.
 
     fn ex_set(&mut self, args: &str) {
-        for word in args.split_ascii_whitespace() {
-            if !self.set_option(word) {
-                self.fail_note(m::unknown_option(String::from(word)));
-                return;
+        // A backslash keeps a space in a word.
+        let mut word = String::new();
+        let mut chars = args.chars().peekable();
+        loop {
+            match chars.next() {
+                Some('\\') if chars.peek() == Some(&' ') => {
+                    word.push_str("\\ ");
+                    chars.next();
+                }
+                Some(' ') | None => {
+                    if !word.is_empty() && !self.set_option(&word) {
+                        self.fail_note(m::unknown_option(word));
+                        return;
+                    }
+                    word.clear();
+                    if chars.peek().is_none() {
+                        return;
+                    }
+                }
+                Some(c) => word.push(c),
             }
         }
     }
@@ -687,6 +728,21 @@ impl Vim {
     /// One `:set` word: `number`, `nonumber`, `invnumber`, `ts=4`. False if it's unknown.
     pub fn set_option(&mut self, word: &str) -> bool {
         if let Some((name, value)) = word.split_once('=') {
+            match name {
+                "makeprg" | "mp" => {
+                    self.options.makeprg = value.replace("\\ ", " ");
+                    return true;
+                }
+                "rundir" => {
+                    self.options.rundir = String::from(value);
+                    return true;
+                }
+                "rootdir" => {
+                    self.options.rootdir = String::from(value.trim_end_matches('/'));
+                    return true;
+                }
+                _ => {}
+            }
             let Ok(number) = value.parse::<usize>() else { return false };
             let o = &mut self.options;
             match name {
@@ -724,6 +780,7 @@ impl Vim {
             "gdefault" | "gd" => &mut o.gdefault,
             "joinspaces" | "js" => &mut o.joinspaces,
             "tildeop" | "top" => &mut o.tildeop,
+            "lsp" => &mut o.lsp,
             _ => return false,
         };
         *flag = value.unwrap_or(!*flag);
