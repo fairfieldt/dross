@@ -253,6 +253,7 @@ pub fn start(
         let c = i * 1023 / 255;
         mmio.write(0x69f0, (c << 20) | (c << 10) | c);
     }
+    program_bandwidth(mmio, mode.width as u32, mode.width as u32 + mode.hblank as u32, mode.clock_10khz as u32 * 10);
     p = [0; 16];
     p[0] = 0x100;
     call!(35, p);
@@ -269,4 +270,39 @@ pub fn start(
     assert_ne!(mmio.read(0x6e70) & 1, 0, "CRTC master enable");
     assert_ne!(initial, position, "CRTC running counter");
     println!("rv-gpu: Cedar native scanout programmed PASS");
+}
+
+/// Linux's `evergreen_bandwidth_update` for CRTC0 alone, whole line buffer, at the clocks this board runs at. A candidate, not for main yet.
+fn program_bandwidth(mmio: &Mapping, width: u32, h_total: u32, clock_khz: u32) {
+    const ENGINE_KHZ: u64 = 649_890;
+    const MEMORY_KHZ: u64 = 499_500;
+    let channels = match (mmio.read(0x2004) >> 12) & 3 {
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => 1,
+    };
+    let (width, h_total, clock) = (width as u64, h_total as u64, clock_khz as u64);
+    let active = width * 1_000_000 / clock;
+    let line = (h_total * 1_000_000 / clock).min(65535);
+    // In MB/s.
+    let dram = channels * 4 * MEMORY_KHZ * 7 / 10_000;
+    let available = dram.min(32 * ENGINE_KHZ * 8 / 10_000).min(32 * clock * 8 / 10_000);
+    let worst_chunk = 512 * 8 * 1000 / available;
+    let cursor_pair = 128 * 4 * 1000 / available;
+    let latency = 2000 + 2 * worst_chunk + cursor_pair + 40_000_000 / clock;
+    let fill = available.min(clock * 4 / 1000);
+    let line_fill = 2 * width * 4 * 1000 / fill;
+    let watermark = (latency + line_fill.saturating_sub(active)).min(65535);
+    let mark = (watermark * clock / 1000 / 1000 / 16) as u32 & 0x7fff;
+    println!("rv-gpu: display bandwidth: {channels} channels, {available} MB/s, watermark {watermark} ns, line {line} ns, mark {mark}");
+    mmio.write(0x6b0c, 2); // DC_LB_MEMORY_SPLIT: the whole line buffer; CRTC1 is off.
+    let selected = mmio.read(0xbf0);
+    for set in [1, 2] {
+        mmio.write(0xbf0, (selected & !(3 << 16)) | (set << 16));
+        mmio.write(0xbf4, watermark as u32 | (line as u32) << 16);
+    }
+    mmio.write(0xbf0, selected);
+    mmio.write(0x6b18, mark);
+    mmio.write(0x6b1c, mark);
 }
