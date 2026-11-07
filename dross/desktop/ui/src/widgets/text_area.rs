@@ -8,6 +8,9 @@ use oscar_text::{EditOp, Editor, TextLayout, clean};
 
 const PAD: u32 = 4;
 const BLINK: u64 = 530_000_000;
+/// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
+/// on other desktops. A window left alone with a caret in it then does no work.
+const BLINKS: u32 = 19;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 // Latin, Arabic, Devanagari and Han reach different heights. Only registered fonts count.
 const STRUT: &str = "Mgمन日";
@@ -53,6 +56,8 @@ pub struct TextArea {
     /// Scroll position of the text inside the control, in physical pixels.
     scroll_y: i32,
     caret_on: bool,
+    /// How many more times it turns on or off.
+    blinks: u32,
     selecting: bool,
     /// Height and baseline of one line tall enough for every script, in physical pixels, so
     /// that the control and its text don't jump when a taller script is typed.
@@ -105,6 +110,7 @@ impl TextArea {
             max_bytes: DEFAULT_MAX_BYTES,
             scroll_y: 0,
             caret_on: true,
+            blinks: BLINKS,
             selecting: false,
             line_height: 16,
             strut_baseline: 0,
@@ -555,9 +561,15 @@ impl TextArea {
         }
     }
 
-    fn edited(&mut self, cx: &mut Cx, changed: bool) {
+    /// Shows the caret, and starts blinking it again.
+    fn show_caret(&mut self, cx: &mut Cx) {
         self.caret_on = true;
+        self.blinks = BLINKS;
         cx.set_timer(BLINK);
+    }
+
+    fn edited(&mut self, cx: &mut Cx, changed: bool) {
+        self.show_caret(cx);
         if let Some(editor) = &mut self.editor {
             editor.refresh(cx.text_system());
         }
@@ -1151,8 +1163,7 @@ impl Widget for TextArea {
             }
             InputEvent::Key { key, mods } => self.key(cx, key, mods),
             InputEvent::FocusIn => {
-                self.caret_on = true;
-                cx.set_timer(BLINK);
+                self.show_caret(cx);
                 cx.repaint();
                 Handled::Yes
             }
@@ -1191,8 +1202,11 @@ impl Widget for TextArea {
     }
     fn timer(&mut self, cx: &mut Cx) {
         if cx.is_focused() && cx.window_focused() {
-            self.caret_on = !self.caret_on;
-            cx.set_timer(BLINK);
+            self.blinks = self.blinks.saturating_sub(1);
+            self.caret_on = self.blinks == 0 || !self.caret_on;
+            if self.blinks != 0 {
+                cx.set_timer(BLINK);
+            }
             if let Some(caret) = self.editor.as_ref().and_then(|e| e.caret()) {
                 let scale = cx.scale() as i32;
                 let y = PAD as i32 + (caret.y + self.text_shift()) / scale;
