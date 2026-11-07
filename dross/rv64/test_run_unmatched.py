@@ -223,6 +223,11 @@ class BootHandoffTests(unittest.TestCase):
         self.assertFalse(RUN.netboot.readback_matches(b'rng-seed = <' + cells + b'>', bytes(32)))
         self.assertFalse(RUN.netboot.readback_matches(b'not found', seed))
 
+    def test_only_a_source_that_wont_last_needs_a_copy(self):
+        self.assertTrue(RUN.lasts(Path('/Users/me/results/topic/boot.Image')))
+        self.assertFalse(RUN.lasts(Path('/tmp/boot.Image')))
+        self.assertFalse(RUN.lasts(Path('/Users/me/dross/target/dross-rv64.Image')))
+
     def test_main_rejects_seeded_bundle_and_existing_snapshot_before_hardware(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
