@@ -62,7 +62,8 @@ Pictures stay supported: decoded images stay within the program's memory account
 fail by showing the picture's name. `webb3/tests/image_memory.rs` holds the limits.
 
 webb3 uses TLS when it has a `ca` grant, and sends its device key in cleartext
-without one. TLS trusts only the granted roots and fails with no clock.
+without one. TLS trusts only the granted roots and fails with no clock. With a `proxy` value its connections go
+through that SOCKS5 proxy, `tailscaled`'s on a tailnet.
 
 A network or file grant serves one client, so a program's second start has neither
 until the services can make new connections to a capability. webb3's key comes from a

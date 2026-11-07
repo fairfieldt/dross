@@ -1,7 +1,7 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
 //! `files` (a directory to save and attach files from, and to keep drafts and preferences under, in `.webb3/SERVER`, and pasted
 //! keys in `.webb3/servers.json`; without it they last as long as the program, and nothing can be saved), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
-//! `file/NAME`, values `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
+//! `file/NAME`, values `proxy` (HOST:PORT of a SOCKS5 proxy to connect through), `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
 //! still prove it is HOST), `epoch` (the time at boot, for checking certificates and saying how old things are), `open` (a
 //! task's number, to open once the list comes), `width`, `height`, `locale`.
 #![no_std]
@@ -25,7 +25,7 @@ use dross_rt::{
     sys,
     thread::{Options, spawn_with},
 };
-use oscar_http::native::NativeNetwork;
+use oscar_http::{native::NativeNetwork, socks::Socks5};
 use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
@@ -298,8 +298,8 @@ fn boot_connection(b: &Bootstrap) -> Option<Connection> {
 }
 
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
-fn connector(b: &Bootstrap, network: &NativeNetwork, connection: &Connection) -> Result<MaybeTls<NativeNetwork>, String> {
-    let inner = network.clone();
+fn connector(b: &Bootstrap, network: &NativeNetwork, connection: &Connection) -> Result<MaybeTls<Socks5<NativeNetwork>>, String> {
+    let inner = Socks5 { inner: network.clone(), proxy: b.value("proxy").map(String::from) };
     let Some(ca) = b.handle("ca") else {
         if connection.tls_only {
             return Err(String::from("no certificates"));

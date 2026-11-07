@@ -434,6 +434,74 @@ class Server(ThreadingHTTPServer):
             return [r for r in self.requests if r[0] == method and r[1].startswith(path)]
 
 
+class Socks5Proxy:
+    """As tailscaled's proxy behaves: takes a name, says how connecting went, then passes bytes each way and each end's
+    closing on. Names that end in .test are this machine, but for the ones netcheck expects to have no address."""
+
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen(64)
+        self.port = self.listener.getsockname()[1]
+        self.connections = 0
+
+    def serve_forever(self):
+        while True:
+            client, _ = self.listener.accept()
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def exactly(stream, count):
+        got = b''
+        while len(got) < count:
+            piece = stream.recv(count - len(got))
+            if not piece:
+                raise EOFError
+            got += piece
+        return got
+
+    def serve(self, client):
+        try:
+            self.exactly(client, 3)
+            client.sendall(b'\x05\x00')
+            _, _, _, _, length = self.exactly(client, 5)
+            name = self.exactly(client, length)
+            port = struct.unpack('>H', self.exactly(client, 2))[0]
+            if name in (b'nosuch.test', b'silent.test'):
+                client.sendall(b'\x05\x04\x00\x01' + bytes(6))
+                client.close()
+                return
+            try:
+                far = socket.create_connection(('127.0.0.1', port), timeout=10)
+                far.settimeout(None)
+            except OSError:
+                client.sendall(b'\x05\x05\x00\x01' + bytes(6))
+                client.close()
+                return
+            client.sendall(b'\x05\x00\x00\x01' + bytes(6))
+        except (EOFError, OSError):
+            client.close()
+            return
+        threading.Thread(target=self.pass_on, args=(client, far), daemon=True).start()
+        self.pass_on(far, client)
+
+    @staticmethod
+    def pass_on(source, sink):
+        try:
+            while piece := source.recv(65536):
+                sink.sendall(piece)
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            # Either end has gone hard: so does the other, as a reset.
+            for stream in (source, sink):
+                try:
+                    stream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    stream.close()
+                except OSError:
+                    pass
+
+
 class FaultServer(Server):
     def __init__(self, certificate=None, key=None):
         super().__init__(certificate, key)

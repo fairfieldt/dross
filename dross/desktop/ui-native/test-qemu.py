@@ -1121,7 +1121,7 @@ def webb3_files(tls=False):
     print('webb3-files: ok')
 
 
-def webb3_net(tls=False):
+def webb3_net(tls=False, proxy=False):
     """webb3's network thread against a server that fails each way it can: `oscar-webb3-netcheck`, with no window. What
     the program can't see, this checks at the server's end."""
     sys.path.insert(0, str(here))
@@ -1149,6 +1149,11 @@ def webb3_net(tls=False):
         pass
     server = fake_webb3.FaultServer(**served)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    socks = ''
+    if proxy:
+        relay = fake_webb3.Socks5Proxy()
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        socks = f'%proxy=10.0.2.2:{relay.port}'
     # On loopback, as the server is: QEMU's user network connects from this machine for the guest's 10.0.2.2.
     with socket.socket() as closed:
         closed.bind(('127.0.0.1', 0))
@@ -1157,7 +1162,7 @@ def webb3_net(tls=False):
     silent.bind(('127.0.0.1', 0))
     silent.listen(16)
     conf = destination / 'init.conf'
-    conf.write_text((here / 'qemu-webb3-net-init.conf').read_text().replace('TLS', grant).replace('DNSPORT', str(server.dns.port))
+    conf.write_text((here / 'qemu-webb3-net-init.conf').read_text().replace('TLS', grant).replace('SOCKS', socks).replace('DNSPORT', str(server.dns.port))
                     .replace('PORT', str(server.port)).replace('CLOSED', str(closed_port)).replace('SILENT', str(silent.getsockname()[1])))
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
@@ -1194,6 +1199,8 @@ def webb3_net(tls=False):
             wrong.append(f'{name} was not closed when it should be: {closed_at} after dropping at {dropping}, finishing at {finished}')
     if server.seen('GET', '/api/machines/queued/'):
         wrong.append('it asked for what was only queued')
+    if proxy and relay.connections == 0:
+        wrong.append('nothing went through the proxy')
     if wrong:
         raise SystemExit(f'webb3-net failed: {wrong}; see {log}')
     print('webb3-net: ok')
@@ -1675,6 +1682,8 @@ def main():
         return webb3_net()
     if '--webb3-net-tls' in sys.argv:
         return webb3_net(tls=True)
+    if '--webb3-net-proxy' in sys.argv:
+        return webb3_net(tls=True, proxy=True)
     # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
     # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv

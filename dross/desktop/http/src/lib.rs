@@ -11,6 +11,7 @@ use core::{fmt, time::Duration};
 pub mod native;
 #[cfg(feature = "std")]
 pub mod host;
+pub mod socks;
 
 const MAX_HEAD_LINE: usize = 64 << 10;
 const MAX_HEADERS: usize = 256;
