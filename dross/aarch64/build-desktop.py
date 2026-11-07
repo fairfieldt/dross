@@ -33,6 +33,10 @@ def main():
                              ('oscar-scrawl', 'app'), ('oscar-six', 'app'), ('oscar-ui-native', 'native')]:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', package, '--features', feature, '--bins'])
+    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
+         '--target', 'aarch64-unknown-none', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'],
+        env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
+                 AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
     environment = dict(os.environ, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld',
                        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C link-self-contained=yes -C target-feature=+crt-static')
     for package in ['oscar-term', 'six-run']:
@@ -46,7 +50,7 @@ def main():
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@module/{p.name}=file/{p.name}' for p in fonts)
-    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'six-run']
+    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'six-run']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     conf = f'''channel disk
 channel seat
@@ -56,15 +60,16 @@ channel services
 channel fsready
 channel ethernet
 channel netready
+channel netadmin
 mount root /disk
 netservice netservice
-broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,source:files
+broker @fsadmin=admin/files @netadmin=admin/net @services=view/desktop %rules/desktop=files:files,source:files,net/connect:network
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %source-root=/home %epoch=$boot-epoch
-native unix-netd @ethernet=ethernet @netservice=service @netready=ready
+native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready
 require fsready 60000 7265616479
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt %start=terminal %source-path=/disk/home %epoch=$boot-epoch
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca %start=terminal %source-path=/disk/home %epoch=$boot-epoch
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
@@ -73,11 +78,12 @@ reboot
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
-                                          'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls']]
+                                          'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3']]
     modules += [(n, musl / n) for n in ['oscar-term', 'six-run']]
     modules += [('unix-netd', unix / 'unix-netd')]
     modules += [('rootfs.tar', unix / 'rootfs.tar'), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
+    modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
     modules += [(p.name, p) for p in fonts]
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
