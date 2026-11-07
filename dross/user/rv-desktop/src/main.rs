@@ -241,6 +241,23 @@ impl Drop for Display {
 /// A present can wait out the frame in progress and then its own. On Mesa's software
 /// rasterizer under QEMU each takes seconds: results/rv64-gpu-20261106/glq-q*.log.
 const FRAME_BOUND_MS: u64 = 30_000;
+const LEFT_GUI: u8 = 0x08;
+
+/// Presses and releases the key that types `byte`, with `extra` HID modifiers held.
+fn press_ascii(channel: Handle, byte: u8, extra: u8) {
+    if let Some((usage, shift)) = ascii_key(byte) {
+        let modifiers = extra | if shift { 0x02 } else { 0 };
+        for state in [KeyState::Press, KeyState::Release] {
+            send_input(channel, Input::SeatKey { usage, state, modifiers });
+        }
+    }
+}
+fn type_text(input: Handle, text: &str) {
+    for byte in text.bytes() {
+        press_ascii(input, byte, 0);
+    }
+}
+
 fn send_input(channel: Handle, input: Input) {
     let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
     sys::channel_write(channel, &bytes, &[]).expect("trusted seat input");
@@ -254,6 +271,7 @@ fn frame(window: &mut Window, color: u32) {
     }
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
+    println!("rv-desktop: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     dma_checks(resources);
     let display = Display::new(gpu, resources.dma, resources.platform, resources.system);
     let headless = !display.physical;
@@ -407,9 +425,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
             println!("rv-desktop: terminal failed, desktop up");
             for program in ["terminal", "doom"] {
-                for state in [KeyState::Press, KeyState::Release] {
-                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
-                }
+                press_ascii(input, b' ', LEFT_GUI);
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
                 type_text(input, program);
                 type_text(input, "\r");
@@ -454,12 +470,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     stop = true;
                     break;
                 }
-                if let Some((usage, shift)) = ascii_key(byte) {
-                    let modifiers = if shift { 0x02 } else { 0 };
-                    for state in [KeyState::Press, KeyState::Release] {
-                        send_input(input, Input::SeatKey { usage, state, modifiers });
-                    }
-                }
+                press_ascii(input, byte, 0);
             }
             if bits != 0 {
                 sys::irq_ack(uart.irq).unwrap();
@@ -605,15 +616,6 @@ fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, wid
     )
     .expect("spawn terminal");
     (client, bridge)
-}
-fn type_text(input: Handle, text: &str) {
-    for byte in text.bytes() {
-        if let Some((usage, shift)) = ascii_key(byte) {
-            for state in [KeyState::Press, KeyState::Release] {
-                send_input(input, Input::SeatKey { usage, state, modifiers: if shift { 0x02 } else { 0 } });
-            }
-        }
-    }
 }
 fn click(input: Handle, x: i32, y: i32) {
     for down in [false, true, false] {
