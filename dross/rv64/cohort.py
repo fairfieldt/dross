@@ -198,7 +198,7 @@ QEMU_LINES = {'desktop': ['console: riscv64', 'Quit closed a terminal, desktop u
 BATCH = ['probes', 'desktop', 'unix', 'posix', 'personality', 'doom', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE if m != 'test_subprocess'),
          *(f'py-subprocess-{i}' for i in range(len(SUBPROCESS))),
          'py-socket', 'py-epoll', *(f'py-asyncio-{i}' for i in range(len(ASYNCIO)))]
-TYPED = {'desktop': ['for i in 1 2 3 4 5 6 7 8; do wget -q -O - http://example.com/ > /dev/console && break; sleep 3; done=>Example Domain',
+TYPED = {'desktop': ['sleep 8; wget -O - http://example.com/ > /dev/console 2>&1; echo fetched-$? > /dev/console=>fetched-0',
                      'uname -m > /dev/console=>riscv64', '/usr/bin/dyntest > /dev/console 2>&1; echo dyn-$? > /dev/console=>dyn-0']}
 COHORTS = {
     'unix': unix, 'probes': probes, 'posix': posix, 'personality': personality, 'doom': doom, 'desktop': desktop,
