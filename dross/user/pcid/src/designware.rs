@@ -1,7 +1,7 @@
 //! Exclusive config access to a firmware-initialized FU740 DesignWare host.
 //! This is not ECAM: a single aperture is retargeted through outbound iATU.
 //! Region 1 is borrowed for one transaction and restored before returning,
-//! preserving firmware's memory/I/O windows. No BAR assignment or DMA setup.
+//! preserving firmware's memory/I/O windows. No DMA setup.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

@@ -3,6 +3,17 @@
 use super::*;
 use atom::display::{Connector, Timing, integer_pixel_pll};
 
+/// Whether this path can drive the mode: within its link and surface limits,
+/// with an exact pixel PLL solution.
+pub fn supports(image: &atom::Image<'_>, mode: Timing) -> bool {
+    mode.clock_10khz <= 16500
+        && mode.width >= 64
+        && mode.width <= 1920
+        && mode.height >= 64
+        && mode.height <= 1200
+        && integer_pixel_pll(image, mode.clock_10khz).is_ok()
+}
+
 pub fn start(
     image: &atom::Image<'_>,
     card: &mut AtomCard<'_>,
@@ -29,14 +40,7 @@ pub fn start(
     // separate; the Unmatched card's UNIPHY1 link B requires DIG3.
     let dig = transmitter * 2 + link;
     let source = [3, 9, 10, 11, 12, 13][dig as usize];
-    assert!(
-        connector.hdmi()
-            && mode.clock_10khz <= 16500
-            && mode.width >= 64
-            && mode.width <= 1920
-            && mode.height >= 64
-            && mode.height <= 1200
-    );
+    assert!(connector.hdmi() && supports(image, mode));
     let pll = integer_pixel_pll(image, mode.clock_10khz).expect("pixel PLL within ROM limits");
     let expected = [
         (4, 1, 2),
@@ -63,7 +67,7 @@ pub fn start(
         plans.push((index, plan));
     }
     let mmio = card.mmio;
-    let mut call = |index: usize, mut params: [u32; 16]| {
+    let mut attempt = |index: usize, mut params: [u32; 16]| {
         println!("rv-gpu: display command {index}");
         let result = plans
             .iter()
@@ -73,12 +77,17 @@ pub fn start(
             .execute(card, &mut params);
         if let Err(e) = &result {
             println!(
-                "rv-gpu: display failed in table {} at {:#x}: {e}",
-                card.table, card.offset
+                "rv-gpu: display failed in table {} at {:#x}: {e}, register 0x420 {:#x}",
+                card.table, card.offset, card.mmio.read(0x420)
             );
         }
-        result.expect("ATOM display command");
+        result.map(|_| ())
     };
+    macro_rules! call {
+        ($index:expr, $params:expr) => {
+            attempt($index, $params).expect("ATOM display command")
+        };
+    }
     println!(
         "rv-gpu: scanout {}x{} at {} kHz, PLL ref {}, feedback {}, post {}, UNIPHY{} link {}",
         mode.width,
@@ -117,14 +126,14 @@ pub fn start(
     println!("rv-gpu: scanout pixels written in local VRAM");
     let mut p = [0; 16];
     p[0] = 0x100;
-    call(34, p); // blank
-    call(35, [0; 16]); // CRTC off
+    call!(34, p); // blank
+    call!(35, [0; 16]); // CRTC off
     let config = (transmitter << 6) | (link << 2) | ((dig & 1) << 3) | 2;
     p = [0; 16];
     p[0] = config << 16;
-    call(76, p); // transmitter off
+    call!(76, p); // transmitter off
     p[0] = (connector.object as u32 & 255) | (config << 16) | (7 << 24);
-    call(76, p); // init
+    call!(76, p); // init
     let firmware = image.data(4).unwrap().unwrap();
     let dispclk = u32::from_le_bytes(firmware.bytes[0x28..0x2c].try_into().unwrap());
     assert!(
@@ -134,13 +143,19 @@ pub fn start(
     p = [0; 16];
     p[0] = 255 | (dispclk << 16);
     p[2] = 2;
-    call(12, p); // DCPLL
+    // This table's lock poll timed out on 1 of 52 boots of the same image
+    // (results/rv64-usb-hotplug-20261106/session-1b.log). The cause is unknown.
+    if attempt(12, p).is_err() {
+        println!("rv-gpu: DCPLL did not lock; programming it once more");
+        call!(12, p);
+        println!("rv-gpu: DCPLL locked on the second attempt");
+    }
     p = [0; 16];
     p[0] = (mode.clock_10khz as u32) << 16;
     p[1] = pll.feedback as u32 | ((pll.post as u32) << 16) | ((pll.reference as u32) << 24);
     p[2] = ((connector.encoder as u32 & 255) << 8) | (2 << 16);
-    call(12, p); // PPLL1, DVI
-    call(49, mode.dtd_parameters());
+    call!(12, p); // PPLL1, DVI
+    call!(49, mode.dtd_parameters());
     // Cedar byte offsets; local GPU address, never the CPU/PCI BAR address.
     for (reg, value) in [
         (0x330, 0),
@@ -168,19 +183,19 @@ pub fn start(
     ] {
         mmio.write(reg, value);
     }
-    call(40, [0; 16]); // no overscan
-    call(33, [0; 16]); // scaler disabled
+    call!(40, [0; 16]); // no overscan
+    call!(33, [0; 16]); // scaler disabled
     p = [0; 16];
     p[0] = (source << 8) | (2 << 16);
-    call(42, p); // CRTC0 -> physical DIG, DVI
+    call!(42, p); // CRTC0 -> physical DIG, DVI
     p = [0; 16];
     p[0] = mode.clock_10khz as u32 | (dig << 20) | (15 << 24);
     p[1] = 2 | (4 << 8) | (2 << 16);
-    call(4, p);
+    call!(4, p);
     p = [0; 16];
     p[0] = mode.clock_10khz as u32 | (config << 16) | (1 << 24);
     p[1] = 4;
-    call(76, p);
+    call!(76, p);
     // Identity LUT, explicitly installed instead of relying on firmware state.
     for (reg, value) in [
         (0x6a00, 0),
@@ -202,9 +217,9 @@ pub fn start(
     }
     p = [0; 16];
     p[0] = 0x100;
-    call(35, p);
-    call(6, p); // CRTC and memory requests
-    call(34, [0; 16]); // unblank
+    call!(35, p);
+    call!(6, p); // CRTC and memory requests
+    call!(34, [0; 16]); // unblank
     let initial = mmio.read(0x6ea0);
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(50_000_000));
     let position = mmio.read(0x6ea0);

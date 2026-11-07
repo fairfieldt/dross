@@ -126,7 +126,7 @@ def monitor_load_script(path, address, verify=False):
             "if {$failed} {error $message}; if {$resume_failed} {error $resume_message}; shutdown")
 
 
-def run_jtag(config, debug, script, timeout=120, resume_on_failure=False):
+def run_jtag(config, debug, script, timeout=240, resume_on_failure=False):
     debug.write(("\nCOMMAND: " + script + "\n").encode()); debug.flush()
     try:
         subprocess.run(["openocd", "-f", str(config), "-c", script],
@@ -226,7 +226,7 @@ def main():
                 write(text.encode("ascii") + b"\r")
                 return until(b"=> ", 30)
 
-            def jtag(script, timeout=120, resume_on_failure=False):
+            def jtag(script, timeout=240, resume_on_failure=False):
                 run_jtag(config, debug, script, timeout, resume_on_failure)
 
             print("Resetting through JTAG; waiting for U-Boot.", flush=True)
@@ -239,11 +239,13 @@ def main():
             # access. Resume it on normal and handled load-error paths.
             script = monitor_load_script(snapshot, IMAGE_LOAD)
             # Upload evidence: results/rv64/cedar-20261105/native-usb-hid-1.openocd.log.
-            # Budget conservatively for larger embedded native modules.
-            jtag(script, 30 + len(payload) / 16384, resume_on_failure=True)
+            # Budget conservatively for larger embedded native modules, and for
+            # USB round trips on a heavily loaded host (64 s failed at load 188:
+            # results/rv64-pci-assign-20261106/gpu-assign-a-run.log).
+            jtag(script, 120 + len(payload) / 2048, resume_on_failure=True)
             if initrd_snapshot is not None:
                 jtag(monitor_load_script(initrd_snapshot, INITRD_LOAD, verify=True),
-                     30 + 2 * len(bundle) / 16384, resume_on_failure=True)
+                     120 + len(bundle) / 2048, resume_on_failure=True)
                 print(f"RAM initrd verified; SHA256 {hashlib.sha256(bundle).hexdigest()}", flush=True)
             write(b"\r"); until(b"=> ", 5)
             command("pci enum")

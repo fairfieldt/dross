@@ -121,7 +121,9 @@ For this card, HDMI `310c` uses encoder `2220` (UNIPHY1 link B), DDC `91`,
 and HPD GPIO 2. Two bounded ProcessI2cChannelTransaction calls set the EDID
 address to zero and read its 128-byte base block into private CPU scratch.
 Signature, checksum and the first detailed timing are checked. Extension
-blocks, hotplug and other output types are not implemented.
+blocks, hotplug and other output types are not implemented. A failed read
+selects 1024×768 at 60 Hz, so `rv-gpu`'s final marker no longer shows that a
+monitor answered; `rv-gpu: native HDMI EDID read PASS` does.
 
 The first scanout supports progressive separate-sync timings up to 1920×1200
 and a 165 MHz pixel clock, with an exact integer PLL solution inside the
