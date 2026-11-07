@@ -34,10 +34,14 @@ fn capability(config: &mut impl ConfigSpace, bdf: u16) -> Option<u16> {
 /// it off. Never enable bus mastering while temporarily restoring decoding.
 fn memory_for_restore(config: &mut impl ConfigSpace, bdf: u16) -> Result<u16, Error> {
     let command = config.read32(bdf, COMMAND) as u16;
+    if command == u16::MAX { return Err(Error::NoResources); }
     if command as u32 & COMMAND_MASTER != 0 { return Err(Error::Busy); }
     if command & 2 == 0 {
         config.write16(bdf, COMMAND, command | 2);
-        if config.read32(bdf, COMMAND) & 2 == 0 { return Err(Error::NoResources); }
+        if config.read32(bdf, COMMAND) as u16 != command | 2 {
+            config.write16(bdf, COMMAND, command);
+            return Err(Error::NoResources);
+        }
     }
     Ok(command)
 }
@@ -63,7 +67,9 @@ impl Enabled {
         let bar = info.bars[0];
         if offset.checked_add(count * 16).is_none_or(|end| end > bar.size)
             || bar.phys & 4095 != 0 || bar.size < 4096 { return Err(Error::OutOfRange); }
-        if config.read32(bdf, COMMAND) & 2 == 0 { return Err(Error::Busy); }
+        let command = config.read32(bdf, COMMAND) as u16;
+        if command == u16::MAX { return Err(Error::NoResources); }
+        if command & 2 == 0 { return Err(Error::Busy); }
         let len = bar.size.next_multiple_of(4096);
         let memory = sys::mem_physical(resource, bar.phys, len)?;
         let base = match sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE) {
@@ -207,6 +213,33 @@ mod tests {
         for header in [u32::MAX, 0x800f0011, 0xc00f0011, 0x000f0011, 0x400f0005] {
             assert!(!disabled_readback(header));
         }
+    }
+
+    #[test]
+    fn temporary_decoding_rejects_gone_stale_and_bus_master_readback() {
+        struct Readback { after: u32, reads: usize, writes: Vec<u16> }
+        impl ConfigSpace for Readback {
+            fn read32(&mut self, _: u16, at: u16) -> u32 {
+                assert_eq!(at, COMMAND);
+                self.reads += 1;
+                if self.reads == 1 { 0 } else { self.after }
+            }
+            fn write16(&mut self, _: u16, at: u16, value: u16) {
+                assert_eq!(at, COMMAND);
+                self.writes.push(value);
+            }
+            fn write32(&mut self, _: u16, _: u16, _: u32) { unreachable!() }
+        }
+        for after in [0, 6, u32::MAX, 0x102] {
+            let mut c = Readback { after, reads: 0, writes: Vec::new() };
+            assert_eq!(memory_for_restore(&mut c, 0x600), Err(Error::NoResources));
+            assert_eq!(c.writes, [2, 0], "restore the original command on mismatch");
+        }
+        let mut c = Readback { after: 2, reads: 0, writes: Vec::new() };
+        assert_eq!(memory_for_restore(&mut c, 0x600), Ok(0));
+        assert_eq!(c.writes, [2]);
+        let mut c = config(); c.0[1] = u32::MAX;
+        assert_eq!(memory_for_restore(&mut c, 0x600), Err(Error::NoResources));
     }
 
 }

@@ -217,6 +217,10 @@ impl<C: ConfigSpace> Broker<C> {
             if let Err(enabled) = enabled.disable(&mut self.config, self.bdf) {
                 self.interrupts = Some(enabled); return Err(Error::Busy);
             }
+        } else {
+            // Setup can fail after the shared receiver has acquired resources
+            // but before an Enabled exists. Its quarantine must still surface.
+            self.config.release_msi()?;
         }
         Ok(0)
     }
@@ -288,5 +292,35 @@ impl<C: ConfigSpace> Drop for Broker<C> {
         if self.stop().is_err() {
             if let Some(enabled) = self.interrupts.take() { core::mem::forget(enabled); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_setup_quarantine_is_checked_without_an_enabled_route_and_on_retry() {
+        struct FailedSetup { command: u16, releases: usize }
+        impl ConfigSpace for FailedSetup {
+            fn read32(&mut self, _: u16, at: u16) -> u32 {
+                assert_eq!(at, COMMAND); self.command as u32
+            }
+            fn write16(&mut self, _: u16, at: u16, value: u16) {
+                assert_eq!(at, COMMAND); self.command = value;
+            }
+            fn write32(&mut self, _: u16, _: u16, _: u32) { unreachable!() }
+            fn release_msi(&mut self) -> Result<(), Error> {
+                self.releases += 1;
+                Err(Error::NoResources)
+            }
+        }
+        let config = FailedSetup { command: COMMAND_DRIVER_BITS as u16, releases: 0 };
+        let info = Info { bdf: 0x600, vendor: 0x8086, device: 0xf1a5, class: 0x010802, bars: Default::default() };
+        let mut broker = Broker::new(config, 0x600, 0x010802, info, Handle(0));
+        assert_eq!(broker.stop(), Err(Error::NoResources));
+        assert_eq!(broker.config.command as u32 & COMMAND_DRIVER_BITS, 0);
+        assert_eq!(broker.stop(), Err(Error::NoResources));
+        assert_eq!(broker.config.releases, 2);
+        assert!(broker.interrupts.is_none());
     }
 }
