@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 use dross_rt::{deadline::Duration, println, sys, thread, Error, Handle};
 use rv_audio::service::{Service, StartError};
 dross_rt::main!(main);
