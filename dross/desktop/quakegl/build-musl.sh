@@ -19,11 +19,13 @@ tools="$PWD/target/$directory/tools"
 mkdir -p "$tools" "target/$directory/bin"
 
 # Rust links through this one: the shared musl, for dlopen, as in gpu/build-musl.sh.
+# The AArch64 build is for the Apple-silicon HVF desktop. Zig 0.14 does not
+# accept Rust's default Cortex-A53 erratum flag; this host is not a Cortex-A53.
 cat > "$tools/link-cc" <<'LINK'
 #!/bin/sh
 for arg in "$@"; do
     shift
-    case "$arg" in -lc|-ldl|-lgcc_s) ;; *) set -- "$@" "$arg" ;; esac
+    case "$arg" in -lc|-ldl|-lgcc_s|-Wl,--fix-cortex-a53-843419) ;; *) set -- "$@" "$arg" ;; esac
 done
 exec zig cc -target "$OSCAR_QUAKE_ARCH-linux-musl" -dynamic "$@" "$OSCAR_MUSL_UNWIND" -L"$MESA/usr/lib" -lEGL "$MUSL" "-Wl,--dynamic-linker=/lib/ld-musl-$OSCAR_QUAKE_ARCH.so.1"
 LINK
