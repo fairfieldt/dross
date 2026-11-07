@@ -28,6 +28,7 @@ def main():
     if not args.unix_ready:
         run([sys.executable, 'unix/build.py', '--arch', 'aarch64'])
     run(['sh', 'aarch64/build.sh', 'virtio'])
+    run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none', '-p', 'dross-serviced'])
     for package, feature in [('oscar-launcher', 'native'), ('oscar-notepad', 'app'),
                              ('oscar-scrawl', 'app'), ('oscar-six', 'app'), ('oscar-ui-native', 'native')]:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
@@ -50,23 +51,27 @@ def main():
     conf = f'''channel disk
 channel seat
 channel launch
-channel files 3
+channel fsadmin
+channel services
+channel fsready
 channel ethernet
 channel netready
 mount root /disk
 netservice netservice
+broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,source:files
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
+native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %source-root=/home %epoch=$boot-epoch
 native unix-netd @ethernet=ethernet @netservice=service @netready=ready
+require fsready 60000
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd {grants} @files=grant/oscar-notepad/files @files=grant/oscar-scrawl/files @files=grant/oscar-six/source {font_args} @module/en-words.txt=file/en-words.txt %start=terminal
-native fsd @disk=block @root=service @files=files %writable=1 %files-root=/home %epoch=$boot-epoch
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt %start=terminal %source-path=/disk/home %epoch=$boot-epoch
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
 reboot
 '''
     (out / 'init.conf').write_text(conf)
-    modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd']]
+    modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
                                           'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls']]
     modules += [(n, musl / n) for n in ['oscar-term', 'six-run']]
