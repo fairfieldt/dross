@@ -18,7 +18,7 @@ use dross_rt::{
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 const RING_OFFSET: u64 = 16 << 20;
@@ -201,6 +201,8 @@ pub struct Device {
     ib_gpu: u64,
     info: cedar_engine::Info,
     submitted: Mutex<[u32; 2]>,
+    /// A ring has gone without progress for longer than any job should run.
+    stalled: AtomicBool,
     sclk_khz: u32,
     /// Only the compositor, given this by the supervisor, may draw on the screen.
     scanout_token: u64,
@@ -222,7 +224,8 @@ impl Device {
         (0..2).all(|ring| (self.completed(ring).wrapping_sub(busy[ring]) as i32) >= 0)
     }
     /// Wait within the bound. Interrupts wake this; a lost one costs one poll
-    /// interval, and a fence that misses the bound stops the rings for everyone.
+    /// interval. Missing the bound only means not yet: ETIMEDOUT, and nothing changes.
+    /// ECANCELED means a ring has stopped for good, and the rings stop for everyone.
     fn wait(&self, busy: [u32; 2]) -> std::result::Result<(), i32> {
         let deadline = Instant::now() + FENCE_BOUND;
         let mut woken = self.woken.lock().unwrap();
@@ -233,12 +236,24 @@ impl Device {
             let now = Instant::now();
             if now >= deadline {
                 drop(woken);
-                eprintln!("[cedar] fence {busy:?} missed its bound at {:?}", [self.completed(GFX), self.completed(DMA)]);
+                if !self.stalled.load(Ordering::Acquire) {
+                    return Err(libc::ETIMEDOUT);
+                }
+                eprintln!("[cedar] GPU stalled: fence {busy:?} at {:?}", [self.completed(GFX), self.completed(DMA)]);
                 self.engine.lock().unwrap().poison();
-                return Err(libc::ETIMEDOUT);
+                return Err(libc::ECANCELED);
             }
             let wait = (deadline - now).min(Duration::from_millis(10));
             woken = self.wake.wait_timeout(woken, wait).unwrap().0;
+        }
+    }
+    /// Wait for as long as the GPU keeps working.
+    fn wait_out(&self, busy: [u32; 2]) -> std::result::Result<(), i32> {
+        loop {
+            match self.wait(busy) {
+                Err(libc::ETIMEDOUT) => {}
+                other => return other,
+            }
         }
     }
     fn reap(&self, pools: &mut Pools) {
@@ -376,7 +391,7 @@ impl Device {
             pools.next_ib = (slot + 1) % (IB_POOL_BYTES / IB_SLOT_BYTES);
             let busy = pools.ib_busy[slot as usize];
             drop(pools);
-            self.wait(busy)?;
+            self.wait_out(busy)?;
             slot
         };
         let out_ptr = (self.ib_memory + slot * IB_SLOT_BYTES) as *mut u32;
@@ -478,7 +493,8 @@ impl Client {
             R_GEM_WAIT => {
                 let request = proto::read::<HandleMsg>(payload, 0).ok_or(libc::EINVAL)?;
                 let busy = self.bos.get(&request.handle).ok_or(libc::ENOENT)?.busy;
-                device.wait(busy)?;
+                // Mesa asks again on EBUSY.
+                device.wait(busy).map_err(|errno| if errno == libc::ETIMEDOUT { libc::EBUSY } else { errno })?;
                 Ok((Vec::new(), None))
             }
             R_GEM_TILING => {
@@ -579,6 +595,7 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
             }
             Ok(Request::Flip { buffer }) => {
                 match device.scanout_offsets.get(buffer as usize) {
+                    Some(_) if device.stalled.load(Ordering::Acquire) => -libc::ECANCELED,
                     Some(&offset) => flip(&device, device.vram_gpu + offset),
                     None => -22,
                 }
@@ -607,7 +624,7 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
                     }
                     if let (0, Some(seq)) = (status, last) {
                         let gfx = device.completed(GFX);
-                        if let Err(errno) = device.wait([gfx, seq]) { status = -errno; }
+                        if let Err(errno) = device.wait_out([gfx, seq]) { status = -errno; }
                     }
                     status
                 }
@@ -768,6 +785,7 @@ pub fn run(socket: &str) -> Result<()> {
         ib_gpu: gtt_gpu + ((ib_page as u64) << 12),
         info,
         submitted: Mutex::new([0; 2]),
+        stalled: AtomicBool::new(false),
         sclk_khz: value("sclk-khz")? as u32,
         scanout_token: value("scanout-token")?,
         scanout_offsets: [scanout_offset, scanout_offset + scanout_bytes],
@@ -775,11 +793,24 @@ pub fn run(socket: &str) -> Result<()> {
     });
     {
         let device = device.clone();
-        std::thread::spawn(move || loop {
-            let _ = sys::notify_wait(interrupt, sys::after_ms(100));
-            device.engine.lock().unwrap().process_interrupts();
-            *device.woken.lock().unwrap() += 1;
-            device.wake.notify_all();
+        std::thread::spawn(move || {
+            let (start, mut watch) = (Instant::now(), crate::stall::Watch::default());
+            loop {
+                let _ = sys::notify_wait(interrupt, sys::after_ms(100));
+                device.engine.lock().unwrap().process_interrupts();
+                *device.woken.lock().unwrap() += 1;
+                device.wake.notify_all();
+                let submitted = *device.submitted.lock().unwrap();
+                let now = start.elapsed().as_millis() as u64;
+                for ring in [GFX, DMA] {
+                    match watch.observe(ring as i32, now, device.completed(ring), submitted[ring]) {
+                        Some(crate::stall::Note::Stalled(ms)) => eprintln!("[cedar] ring {ring}: no progress for {ms} ms"),
+                        Some(crate::stall::Note::Advanced(ms)) => eprintln!("[cedar] ring {ring}: progress again after {ms} ms"),
+                        None => {}
+                    }
+                }
+                device.stalled.store([GFX, DMA].iter().any(|&ring| watch.stalled(ring as i32)), Ordering::Release);
+            }
         });
     }
     let listener = listen(socket)?;
