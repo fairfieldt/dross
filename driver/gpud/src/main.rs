@@ -4,6 +4,8 @@
 // Off Linux only the tests use the probe.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[cfg(target_os = "linux")]
+mod cedar;
 mod dma_smoke;
 #[cfg(target_os = "linux")]
 mod hw;
@@ -90,6 +92,11 @@ enum Command {
         address: String,
     },
     /// Bring the GPU up and serve clients (RADV through libgpud_drm.so) on a Unix socket.
+    /// Serve Cedar's Radeon interface. The display supervisor starts this.
+    Cedar {
+        #[arg(long, default_value = "/run/gpud/cedar.sock")]
+        socket: String,
+    },
     Serve {
         /// PCI address, e.g. 0000:02:00.0
         address: String,
@@ -174,6 +181,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Init { address, firmware_dir, discovery } => run_init(&address, &firmware_dir, discovery.as_deref()),
+        #[cfg(target_os = "linux")]
+        Command::Cedar { socket } => cedar::run(&socket),
+        #[cfg(not(target_os = "linux"))]
+        Command::Cedar { .. } => anyhow::bail!("needs dross"),
         Command::Serve { address, firmware_dir, socket, discovery, display_core } => {
             let socket = socket.unwrap_or_else(|| format!("/run/gpud/{address}.sock"));
             #[cfg(target_os = "linux")]

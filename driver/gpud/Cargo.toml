@@ -13,6 +13,9 @@ gpud-platform = { path = "../platform", features = ["dross"] }
 libc = "0.2"
 dross-rt = {path="../../dross/user/rt",default-features=false}
 dross-abi = {path="../../dross/abi"}
+cedar-engine = {path="../cedar"}
+oscar-desktop = {path="../../dross/desktop/core"}
+oscar-desktop-native = {path="../../dross/desktop/native"}
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
