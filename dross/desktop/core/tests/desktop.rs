@@ -3604,6 +3604,9 @@ fn damage_repaints_match_a_full_repaint_exactly() {
     };
     let (mut damaged, ids) = build();
     let (mut full, _) = build();
+    // Composing in memory it was given must give the same as in its own.
+    let given: &'static mut [u32] = vec![0; 640 * 480].leak();
+    unsafe { damaged.compose_in(given.as_mut_ptr()) };
     damaged.render_damage();
     for n in 0..4000 {
         step(&mut damaged, &ids, n);

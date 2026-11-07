@@ -1600,6 +1600,14 @@ impl Server {
         self.render_damage();
         &self.screen
     }
+    /// Composes directly in `pixels` from now on, instead of in memory of its own that would then be copied there.
+    /// # Safety
+    /// As `Canvas::in_memory`, for the screen's size.
+    pub unsafe fn compose_in(&mut self, pixels: *mut u32) {
+        // SAFETY: as the caller promises.
+        self.screen = unsafe { Canvas::in_memory(self.screen.width(), self.screen.height(), pixels) };
+        self.screen_valid = false;
+    }
     /// Repaints what changed. Returns the screen and the rectangles that now differ.
     pub fn render_damage(&mut self) -> (&Canvas, Vec<Rect>) {
         if !self.screen_valid {

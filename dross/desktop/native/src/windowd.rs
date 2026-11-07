@@ -410,6 +410,11 @@ pub struct Display {
     height: u32,
 }
 impl Display {
+    /// Where a compositor can draw directly: an uploaded staging surface, which is cached memory. A real
+    /// framebuffer is uncached, so reading it to blend would cost more than the copy this saves.
+    pub fn compose_memory(&self) -> Option<*mut u32> {
+        (self.present.is_some() && !self.rgb && self.stride == self.width as usize).then_some(self.at)
+    }
     pub fn present(&mut self, canvas: &Canvas) {
         self.present_pixels(canvas.pixels(), canvas.width());
     }
@@ -418,7 +423,9 @@ impl Display {
         let width = canvas.width() as usize;
         let pixels = canvas.pixels();
         dross_rt::io::device_fence();
-        for rect in damage {
+        // Composed in place (`compose_memory`): nothing to copy.
+        let composed = pixels.as_ptr() == self.at as *const u32;
+        for rect in damage.iter().filter(|_| !composed) {
             let rect = rect.intersect(canvas.bounds());
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
                 let start = y * width + rect.x as usize;
@@ -616,6 +623,11 @@ fn run_common(
         width,
         height,
     };
+    if let Some(memory) = display.compose_memory() && (logical_width, logical_height) == (width, height) {
+        // SAFETY: main validated stride, height and the mapping, which lasts as long as this program, and
+        // the display writes it only through this canvas from here on.
+        unsafe { server.compose_in(memory) };
+    }
     let notify = sys::notify_create().expect("seat notification");
     let input = b.handle("input").expect("trusted seat channel");
     sys::channel_bind(input, notify, 1).expect("bind seat");
