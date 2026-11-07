@@ -400,7 +400,7 @@ impl Desktop<'_> {
             let shipped = self.shipped("oscar-terminal");
             let terminal = shipped.or(self.b.handle(TERMINAL)).ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
-            let window = boot.handle("terminal", stream).send()?;
+            let window = boot.handle("terminal", stream).value("title", &entry.name).send()?;
             let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
