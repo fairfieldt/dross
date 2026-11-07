@@ -155,6 +155,20 @@ subprocess.run([str(p/'adapter-test'),str(image),'integrity'],check=True)
 assert before==hashlib.sha256(image.read_bytes()).digest(), 'corrupted read-only image was written'
 PYCORRUPT
 
+# A new block's rest isn't the file's: nothing a freed block held may stay past a short file's end, even on the raw disk.
+"$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/slack.img" 64M
+"$d/adapter-test" "$d/slack.img" slack
+python3 - "$d/slack.img" <<'PYSLACK'
+import sys
+data = open(sys.argv[1], 'rb').read()
+short = [off // 4096 for off in range(0, len(data), 4096) if data[off:off + 5] == b'plain']
+assert len(short) >= 300, f'only {len(short)} short blocks: the workload missed'
+left = [block for block in short if b'SLACK-MARKER' in data[block * 4096:block * 4096 + 4096]]
+assert not left, f'a freed block\'s bytes past the end of {len(left)} files, first {left[:8]}'
+print('nothing past the end of short files')
+PYSLACK
+"$fsck" -fn "$d/slack.img" > "$d/slack.log" 2>&1 || { cat "$d/slack.log"; echo "slack: e2fsck"; exit 1; }
+
 # Last-close reclamation must survive a crash without clean unmount, and a
 # later writable service mount must not be allowed to repair the test first.
 for block in 1024 2048 4096; do

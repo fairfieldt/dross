@@ -71,6 +71,19 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity")));
     if(!strcmp(argv[2],"integrity")){if(!e){char data[16];size_t n;assert(oscar_read("/many/file-0",0,data,sizeof data,&n)==EIO);}else assert(e==EIO);assert(oscar_error()==EIO);puts("detected metadata checksum failure: EIO");return 0;}
+    if(!strcmp(argv[2],"slack")){
+        /* Blocks freed holding a marker, then short files on them: nothing of it may stay past their ends, even on the raw disk. */
+        ok(e);static unsigned char mark[64<<10];for(size_t i=0;i<sizeof mark;i+=16)memcpy(mark+i,"SLACK-MARKER-000",16);
+        size_t n;uint64_t end;char path[64];int fd;
+        for(int i=0;i<40;i++){snprintf(path,sizeof path,"/mark-%d",i);ok(oscar_create(path,0100644,0,0));ok(oscar_open(path,2,&fd));ok(oscar_fd_write(fd,0,mark,sizeof mark,&n,&end));ok(oscar_close(fd));ok(oscar_maintain());}
+        ok(oscar_sync());
+        for(int i=0;i<40;i++){snprintf(path,sizeof path,"/mark-%d",i);ok(oscar_remove(path,0));ok(oscar_maintain());}
+        ok(oscar_sync());
+        for(int i=0;i<300;i++){snprintf(path,sizeof path,"/short-%d",i);ok(oscar_create(path,0100644,0,0));ok(oscar_open(path,2,&fd));ok(oscar_fd_write(fd,0,"plain",5,&n,&end));ok(oscar_close(fd));ok(oscar_maintain());}
+        /* A short end after whole blocks too. */
+        static unsigned char more[4096+5];memcpy(more,"plain",5);ok(oscar_create("/long",0100644,0,0));ok(oscar_open("/long",2,&fd));ok(oscar_fd_write(fd,0,more,sizeof more,&n,&end));ok(oscar_close(fd));
+        ok(oscar_unmount());puts("slack workload: written");fflush(stdout);return 0;
+    }
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}

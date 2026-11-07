@@ -1970,10 +1970,23 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 				goto out_fsize;
 		}
 
-		off = fblk * block_size;
-		ext4_read_is_data = true;
-		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, size);
-		ext4_read_is_data = false;
+		if (iblk_idx >= ifile_blocks) {
+			/* A new block: the rest of it isn't the file's, so it goes to the disk as zeroes, not as what the block held
+			 * when something else had it. */
+			uint8_t *whole = ext4_calloc(1, block_size);
+			if (!whole) {
+				r = ENOMEM;
+				goto out_fsize;
+			}
+			memcpy(whole, u8_buf, size);
+			r = ext4_blocks_set_direct(file->mp->fs.bdev, whole, fblk, 1);
+			ext4_free(whole);
+		} else {
+			off = fblk * block_size;
+			ext4_read_is_data = true;
+			r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, size);
+			ext4_read_is_data = false;
+		}
 		if (r != EOK)
 			goto Finish;
 
