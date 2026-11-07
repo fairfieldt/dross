@@ -82,6 +82,30 @@ impl WindowBackend {
 }
 
 impl Backend for WindowBackend {
+    fn show_input_panel(&mut self, visible: bool) -> Result<(), BackendError> {
+        self.window
+            .send_message(oscar_desktop::protocol::Message::PanelVisible(visible))
+            .map_err(disconnected)
+    }
+    fn dimensions(&self) -> Option<(u32, u32)> {
+        Some(self.window.dimensions())
+    }
+    fn set_text_input(
+        &mut self,
+        state: Option<oscar_desktop::input::TextState>,
+    ) -> Result<(), BackendError> {
+        self.window
+            .send_message(oscar_desktop::protocol::Message::TextState(state))
+            .map_err(disconnected)
+    }
+    fn reply_text_input(
+        &mut self,
+        reply: oscar_desktop::input::TextReply,
+    ) -> Result<(), BackendError> {
+        self.window
+            .send_message(oscar_desktop::protocol::Message::TextReply(reply))
+            .map_err(disconnected)
+    }
     fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError> {
         if self.bits & WAKE_BIT != 0 {
             self.bits &= !WAKE_BIT;
@@ -97,6 +121,12 @@ impl Backend for WindowBackend {
         loop {
             match self.window.poll(0) {
                 Ok(None) => continue,
+                Ok(Some(WindowEvent::TextEdit(edit))) => {
+                    return Ok(Some(BackendEvent::TextEdit(edit)));
+                }
+                Ok(Some(WindowEvent::InputContext { .. } | WindowEvent::TextReply(_))) => {
+                    return Err(BackendError::Protocol);
+                }
                 Ok(Some(WindowEvent::Input(input))) => return Ok(Some(BackendEvent::Input(input))),
                 Ok(Some(WindowEvent::Focus(focused))) => {
                     return Ok(Some(BackendEvent::Focus(focused)));

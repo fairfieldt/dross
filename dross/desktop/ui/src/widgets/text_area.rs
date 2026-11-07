@@ -5,6 +5,8 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use oscar_text::{Direction, EditOp, Editor};
 
+#[path = "text_area_input.rs"]
+mod input;
 const PAD: u32 = 4;
 const BLINK: u64 = 530_000_000;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
@@ -31,6 +33,9 @@ enum Run {
 
 /// Editable text. Single-line unless given `lines`.
 pub struct TextArea {
+    input_options: Option<oscar_desktop::input::InputOptions>,
+    compose_saved: Option<Snapshot>,
+    input_scale: u32,
     label: Option<Msg>,
     name: String,
     initial: String,
@@ -66,6 +71,9 @@ impl TextArea {
     /// One line.
     pub fn field() -> Self {
         Self {
+            input_options: None,
+            compose_saved: None,
+            input_scale: 1,
             label: None,
             name: String::new(),
             initial: String::new(),
@@ -124,6 +132,9 @@ impl TextArea {
     }
     /// The committed text.
     pub fn text(&self) -> String {
+        if let Some(saved) = &self.compose_saved {
+            return saved.text.clone();
+        }
         match &self.editor {
             Some(editor) => editor.text(),
             None => self.initial.clone(),
@@ -131,6 +142,7 @@ impl TextArea {
     }
     /// Replaces the text. Call through `Ui::update`.
     pub fn set_text(&mut self, cx: &mut Cx, text: &str) {
+        self.compose_saved = None;
         let text = fit(text, self.max_bytes, self.multi_line);
         match &mut self.editor {
             Some(editor) => {
@@ -152,12 +164,18 @@ impl TextArea {
     }
     /// Copies the selection. Call through `Ui::update`.
     pub fn copy(&mut self, cx: &mut Cx) {
+        if self.options().privacy == oscar_desktop::input::Privacy::Secret {
+            return;
+        }
         if let Some(text) = self.editor.as_ref().and_then(|e| e.selected_text()) {
             cx.set_clipboard(text);
         }
     }
     /// Copies the selection and removes it. Call through `Ui::update`.
     pub fn cut(&mut self, cx: &mut Cx) {
+        if self.options().privacy == oscar_desktop::input::Privacy::Secret {
+            return;
+        }
         if self
             .editor
             .as_ref()
@@ -214,11 +232,11 @@ impl TextArea {
 
     fn snapshot(&self) -> Option<Snapshot> {
         let editor = self.editor.as_ref()?;
-        let selection = editor.selection();
+        let (start, end) = editor.selection_ends();
         Some(Snapshot {
             text: String::from(editor.raw_text()),
-            start: selection.start,
-            end: selection.end,
+            start,
+            end,
         })
     }
 
@@ -296,6 +314,7 @@ impl TextArea {
     }
 
     fn ensure_editor(&mut self, cx: &mut Cx) {
+        self.input_scale = cx.scale();
         if self.editor.is_some() {
             return;
         }
@@ -542,6 +561,9 @@ fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str>
 }
 
 impl Widget for TextArea {
+    fn text_input(&self) -> Option<oscar_desktop::input::TextState> {
+        self.input_snapshot()
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.ensure_editor(cx);
         self.rtl = cx.direction() == crate::Dir::Rtl;
@@ -597,6 +619,10 @@ impl Widget for TextArea {
         let Some(editor) = &self.editor else {
             return;
         };
+        if self.options().privacy == oscar_desktop::input::Privacy::Secret {
+            self.paint_secret(cx);
+            return;
+        }
         // Text geometry is physical; shift by whole logical pixels plus the physical remainder.
         let scale = cx.scale() as i32;
         let (x, y) = (
@@ -649,6 +675,9 @@ impl Widget for TextArea {
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         self.ensure_editor(cx);
+        if matches!(event, InputEvent::PointerDown { .. } | InputEvent::Paste(_)) {
+            self.finish_preedit(cx);
+        }
         match *event {
             InputEvent::PointerDown { x, y, .. } if self.on_bar(cx, x) => {
                 let height = cx.size().height;
@@ -677,7 +706,7 @@ impl Widget for TextArea {
                 cx.repaint();
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } if self.drag.is_some() => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel if self.drag.is_some() => {
                 self.drag = None;
                 cx.release_pointer();
                 Handled::Yes
@@ -711,12 +740,14 @@ impl Widget for TextArea {
                 );
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
                 self.selecting = false;
                 cx.release_pointer();
                 Handled::Yes
             }
+            InputEvent::TextEdit(command) => self.input_command(cx, command),
             InputEvent::Text(text) => {
+                self.finish_preedit(cx);
                 self.insert(cx, text);
                 Handled::Yes
             }
@@ -736,7 +767,13 @@ impl Widget for TextArea {
                 cx.repaint();
                 Handled::Yes
             }
-            InputEvent::Key { key, mods } => self.key(cx, key, mods),
+            InputEvent::Key { key, mods } => {
+                if key == Key::Escape && self.compose_saved.is_some() {
+                    return self.input_command(cx, &oscar_desktop::input::EditCommand::Cancel);
+                }
+                self.finish_preedit(cx);
+                self.key(cx, key, mods)
+            }
             InputEvent::FocusIn => {
                 self.caret_on = true;
                 cx.set_timer(BLINK);
@@ -744,6 +781,7 @@ impl Widget for TextArea {
                 Handled::Yes
             }
             InputEvent::FocusOut => {
+                self.finish_preedit(cx);
                 cx.cancel_timer();
                 cx.repaint();
                 Handled::Yes
@@ -776,7 +814,11 @@ impl Widget for TextArea {
         Semantics {
             role: Role::TextField,
             name: self.name.clone(),
-            value: self.text(),
+            value: if self.options().privacy == oscar_desktop::input::Privacy::Secret {
+                String::new()
+            } else {
+                self.text()
+            },
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

@@ -87,6 +87,8 @@ dock), 30% CDE (inset front panel, slate surfaces, grouped controls), 10% System
 tabs). These are toolkit theme constants and rendering primitives, not image
 assets. Controls have concrete actions; the UI carries no infrastructure labels.
 
+[Touch shell and keyboard design](TOUCH.md) covers phone and Deck presentation, the shared launcher and the implemented text-input API. The [6T QEMU layout emulator](../aarch64/PHONE.md) runs real apps and the system keyboard at native 6T/Deck resolutions in both orientations.
+
 ## Launching
 
 `launcher/` starts each program in its environment: native or Linux. A handle it was given as `grant/PROGRAM/NAME`

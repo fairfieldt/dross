@@ -142,6 +142,8 @@ def main():
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-launcher',
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
+    run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
+         '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     stage(args, mesa, target)
 
 
@@ -167,6 +169,7 @@ def stage(args, mesa, target):
         files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
     else:
         files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
+        files['oscar-keyboard'] = (desktop / 'target/x86_64-unknown-none/release/oscar-keyboard').read_bytes()
         files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
         for name in LAUNCHER_FONTS:
             files[name] = (desktop / 'fonts' / name).read_bytes()
@@ -251,10 +254,13 @@ def stage(args, mesa, target):
         conf += ['native deck-watchdog @watchdog=resource/physical',
                  'start unix-terminal-bridge @terminal=terminal %columns=100 %rows=27',
                  'channel launch',
+                 'channel keyboard',
                  'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal @launch=launcher '
+                 '@keyboard=client/keyboard %mobile=1 '
                  '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                  '@module/oscar-terminal=module/oscar-terminal %app=terminal '
                  f'%client-width=800 %client-height=500 {geometry} {values}',
+                 'native oscar-keyboard @keyboard=window %width=1280 %screen-height=800',
                  launcher_line(args, values)]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})

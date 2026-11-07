@@ -255,6 +255,7 @@ fn main(h: Handle) -> i32 {
         }
     }
     let mut touch = deck_input::Touch::default();
+    let mut previous_contacts = [None::<deck_input::Contact>; 16];
     let mut packet = [0u8; 128];
     let mut report_ids = [0u64; 256];
     let mut contacts = 0u64;
@@ -322,23 +323,43 @@ fn main(h: Handle) -> i32 {
                                 &packet[..n]
                             );
                         }
-                        if let Some(p) = touch.report(&packet[2..n]) {
+                        let _ = touch.report(&packet[2..n]);
+                        if let Some(frame) = touch.take_frame() {
+                            let releases = previous_contacts
+                                .iter()
+                                .flatten()
+                                .any(|old| !frame.iter().flatten().any(|p| p.id == old.id));
+                            previous_contacts = frame;
                             contacts += 1;
                             if contacts == 1 {
                                 println!(
-                                    "touch: first decoded contact {p:?}; ID1 reports={}",
+                                    "touch: first complete contact frame; ID1 reports={}",
                                     report_ids[1]
                                 );
                             }
                             if let Some(seat) = b.handle("seat") {
-                                let input = Input::Pointer {
+                                let mut points =
+                                    [oscar_desktop::protocol::TouchPoint::default(); 16];
+                                let mut count = 0;
+                                for p in frame.into_iter().flatten() {
+                                    points[count] = oscar_desktop::protocol::TouchPoint {
+                                        id: p.id as u32,
                                     x: p.x as i32,
                                     y: p.y as i32,
-                                    down: p.down,
+                                    };
+                                    count += 1;
+                                }
+                                let input = Input::TouchFrame {
+                                    device: 1,
+                                    time: sys::clock(),
+                                    count: count as u8,
+                                    contacts: points,
+                                    cancel: false,
                                 };
                                 if let Ok(bytes) = Packet::new(0, 0, Message::Input(input)).encode()
                                 {
                                     pending = Some((seat, bytes));
+                                    release_barrier = releases;
                                 }
                             }
                         }

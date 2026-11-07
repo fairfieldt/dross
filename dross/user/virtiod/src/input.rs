@@ -2,7 +2,11 @@
 use crate::{device::{Device, Dma}, seat::Seat};
 use alloc::vec::Vec;
 use dross_rt::{Handle, sys};
-use virtiod::{keys::{self, Report}, queue::{Queue, Segment}};
+use oscar_desktop::protocol::{Input, TouchPoint};
+use virtiod::{
+    keys::{self, Report},
+    queue::{Queue, Segment},
+};
 
 const EVENTS: u16 = 64;
 const EVENT_BYTES: u64 = 8;
@@ -42,6 +46,11 @@ struct Source {
     dy: i32,
     wheel: i32,
     moved: bool,
+    mt: bool,
+    slot: usize,
+    active: [bool; 16],
+    touches: [TouchPoint; 16],
+    device_id: u32,
 }
 impl Source {
     fn new(device: Device, notification: Handle, bit: u64, width: u32, height: u32) -> Source {
@@ -57,7 +66,14 @@ impl Source {
         };
         device.set_config8(SELECT, SELECT_EVENT_BITS);
         device.set_config8(SUBSELECT, ABS as u8);
-        let range = if device.config8(SIZE) != 0 { (maximum(0), maximum(1)) } else { (0, 0) };
+        let mt = maximum(0x35) > 0;
+        let range = if mt {
+            (maximum(0x35), maximum(0x36))
+        } else if maximum(0) > 0 {
+            (maximum(0), maximum(1))
+        } else {
+            (0, 0)
+        };
         device.start();
         let mut source = Source {
             device,
@@ -71,6 +87,11 @@ impl Source {
             dy: 0,
             wheel: 0,
             moved: false,
+            mt,
+            slot: 0,
+            active: [false; 16],
+            touches: [TouchPoint::default(); 16],
+            device_id: bit.trailing_zeros() + 1,
         };
         for slot in 0..EVENTS {
             source.offer(slot);
@@ -138,9 +159,33 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                         REL_WHEEL => (source.wheel, source.moved) = (source.wheel + value, true),
                         _ => {}
                     },
+                    ABS if source.mt => match code {
+                        0x2f => source.slot = (value as usize).min(16),
+                        0x39 if source.slot < 16 => {
+                            source.active[source.slot] = value >= 0;
+                            source.touches[source.slot].id = value as u32;
+                        }
+                        0x35 | 0x36 if source.slot < 16 => {
+                            let (range, size) = if code == 0x35 {
+                                (source.pointer.range.0, width)
+                            } else {
+                                (source.pointer.range.1, height)
+                            };
+                            let position =
+                                (value as i64 * (size as i64 - 1) / range.max(1) as i64) as i32;
+                            if code == 0x35 {
+                                source.touches[source.slot].x = position
+                            } else {
+                                source.touches[source.slot].y = position
+                            }
+                        }
+                        _ => {}
+                    },
                     ABS => {
                         let pointer = &mut source.pointer;
-                        let scale = |value: i32, range: i32, size: u32| (value as i64 * (size as i64 - 1) / range.max(1) as i64) as i32;
+                        let scale = |value: i32, range: i32, size: u32| {
+                            (value as i64 * (size as i64 - 1) / range.max(1) as i64) as i32
+                        };
                         if code == ABS_X {
                             let x = scale(value, pointer.range.0, width);
                             source.dx += x - pointer.x;
@@ -151,6 +196,29 @@ pub fn run(devices: Vec<Device>, channel: Handle, width: u32, height: u32) {
                             source.dy += y - pointer.y;
                             pointer.y = y;
                             source.moved = true;
+                        }
+                    }
+                    SYN if source.mt => {
+                        if code == 0 || code == 3 {
+                            let mut contacts = [TouchPoint::default(); 16];
+                            let mut count = 0;
+                            if code == 3 {
+                                source.active.fill(false);
+                            } else {
+                                for (active, point) in source.active.iter().zip(source.touches) {
+                                    if *active {
+                                        contacts[count] = point;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            seat.touch_frame(Input::TouchFrame {
+                                device: source.device_id,
+                                time: sys::clock(),
+                                contacts,
+                                count: count as u8,
+                                cancel: code == 3,
+                            });
                         }
                     }
                     SYN => {

@@ -1,5 +1,7 @@
 //! Single-owner compositor and window manager. A connection ID is assigned by the
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
+#[path = "server_input.rs"]
+mod text_input;
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     protocol::{Fault, Input, Key, MAX_DIMENSION, Message, Mods, Packet},
@@ -269,6 +271,7 @@ fn union(a: Rect, b: Rect) -> Rect {
 }
 
 pub struct Server {
+    text_seat: text_input::TextSeat,
     screen: Canvas,
     windows: Vec<Window>,
     next_id: u32,
@@ -306,6 +309,7 @@ impl Server {
             return Err(Fault::Geometry);
         }
         Ok(Self {
+            text_seat: text_input::TextSeat::default(),
             screen: Canvas::new(width, height)?,
             windows: Vec::new(),
             next_id: 1,
@@ -410,6 +414,10 @@ impl Server {
         self.damage_window(self.focus);
         self.damage_window(id);
         self.focus = id;
+        if id.is_some() {
+            self.text_seat.home = false;
+        }
+        self.text_focus_changed(out);
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == id) {
             out.push(Self::delivery(w, 0, Message::Focus(true)));
             if self.keyboard != (0, [0; 6]) {
@@ -438,6 +446,12 @@ impl Server {
         out
     }
     fn apply(&mut self, client: Client, p: Packet, out: &mut Vec<Delivery>) -> Result<(), Fault> {
+        if self.text_seat.client == Some(client) {
+            return self.panel_request(client, p, out);
+        }
+        if self.text_request(client, &p, out)? {
+            return Ok(());
+        }
         let shared = matches!(p.message, Message::CreateShared { .. });
         if let Message::Create {
             width,
@@ -450,6 +464,11 @@ impl Server {
             title,
         } = p.message
         {
+            let (width, height) = if self.text_seat.mobile && shared {
+                self.work_size()
+            } else {
+                (width, height)
+            };
             if p.window != 0
                 || title.len() > crate::protocol::MAX_TITLE
                 || title.chars().any(char::is_control)
@@ -519,8 +538,8 @@ impl Server {
                 id,
                 owner: client,
                 title,
-                x,
-                y,
+                x: if self.text_seat.mobile { 0 } else { x },
+                y: if self.text_seat.mobile { 0 } else { y },
                 front,
                 pending,
                 min_size: None,
@@ -547,6 +566,7 @@ impl Server {
             .iter()
             .position(|w| w.id == p.window && w.owner == client)
             .ok_or(Fault::Ownership)?;
+        let mobile = self.text_seat.mobile;
         let w = &mut self.windows[index];
         match p.message {
             Message::Upload { offset, pixels } => {
@@ -585,8 +605,7 @@ impl Server {
                 }
                 if min_width < 120
                     || min_height < 80
-                    || min_width > w.front.width()
-                    || min_height > w.front.height()
+                    || (!mobile && (min_width > w.front.width() || min_height > w.front.height()))
                 {
                     return Err(Fault::Geometry);
                 }
@@ -639,6 +658,9 @@ impl Server {
         serial: u32,
         read: impl FnOnce(&mut [u32]),
     ) -> Result<Delivery, Fault> {
+        if self.text_seat.client == Some(client) {
+            return self.panel_present(window, serial, read);
+        }
         let w = self
             .windows
             .iter_mut()
@@ -755,8 +777,10 @@ impl Server {
         }
     }
     pub fn disconnect(&mut self, client: Client) -> Vec<Delivery> {
+        let mut input_out = Vec::new();
+        self.text_disconnect(client, &mut input_out);
         self.over.retain(|(c, _)| *c != client);
-        let mut out = Vec::new();
+        let mut out = input_out;
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
             self.remove(i, &mut out);
         }
@@ -765,6 +789,15 @@ impl Server {
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
+        if self.touch_frame(input, &mut out) {
+            return out;
+        }
+        if self.panel_input(input, &mut out) {
+            return out;
+        }
+        if let Some(events) = self.touch_pointer(input) {
+            return events;
+        }
         if let Input::KeyboardState { modifiers, keys } = input {
             self.keyboard = (modifiers, keys);
         }
@@ -799,6 +832,7 @@ impl Server {
             } if mods.has(Mods::SUPER) && self.launcher => {
                 self.launcher_wanted = true;
             }
+            Input::Touch { .. } | Input::TouchFrame { .. } => {}
             Input::Key { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {
                 if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                     out.push(Self::delivery(w, 0, Message::Input(input)));
@@ -808,7 +842,10 @@ impl Server {
             // To whatever the pointer is over, focused or not.
             Input::Wheel { delta, .. } => {
                 let (x, y) = self.pointer;
-                if let Some(w) = self.windows.iter().rfind(|w| w.content().contains(x, y)) {
+                if let Some(w) = self.windows.iter().rfind(|w| {
+                    (!self.text_seat.mobile || Some(w.id) == self.focus)
+                        && w.content().contains(x, y)
+                }) {
                     let content = w.content();
                     out.push(Self::delivery(
                         w,
@@ -824,7 +861,10 @@ impl Server {
             // Raises what the pointer is over, as a press does. The title and edges do nothing with it.
             Input::SecondaryPress { .. } => {
                 let (x, y) = self.pointer;
-                if let Some(i) = self.windows.iter().rposition(|w| w.content().contains(x, y)) {
+                if let Some(i) = self.windows.iter().rposition(|w| {
+                    (!self.text_seat.mobile || Some(w.id) == self.focus)
+                        && w.content().contains(x, y)
+                }) {
                     let w = self.windows.remove(i);
                     let id = w.id;
                     self.windows.push(w);
@@ -852,11 +892,10 @@ impl Server {
                 self.pointer = (x, y);
                 let pressed = down && !self.down;
                 if pressed {
-                    if let Some(i) = self
-                        .windows
-                        .iter()
-                        .rposition(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
-                    {
+                    if let Some(i) = self.windows.iter().rposition(|w| {
+                        (!self.text_seat.mobile || Some(w.id) == self.focus)
+                            && (w.frame().contains(x, y) || w.edges_at(x, y).is_some())
+                    }) {
                         let w = self.windows.remove(i);
                         let id = w.id;
                         self.windows.push(w);
@@ -866,7 +905,9 @@ impl Server {
                         let w = self.windows.last_mut().unwrap();
                         if w.close().contains(x, y) {
                             out.push(Self::delivery(w, 0, Message::CloseRequested));
-                        } else if let Some(edges) = w.edges_at(x, y) {
+                        } else if let Some(edges) =
+                            w.edges_at(x, y).filter(|_| !self.text_seat.mobile)
+                        {
                             let frame = w.frame();
                             w.right_edge = edges.left.then_some(frame.x + frame.w as i32);
                             self.resize = Some(Resize {
@@ -875,10 +916,10 @@ impl Server {
                                 pointer: (x, y),
                                 size: (w.front.width(), w.front.height()),
                             });
-                        } else if y < w.content().y {
+                        } else if y < w.content().y && !self.text_seat.mobile {
                             w.right_edge = None;
                             self.drag = Some((id, x - w.x, y - w.y));
-                        } else {
+                        } else if w.content().contains(x, y) {
                             self.capture = Some(id);
                         }
                     } else {
@@ -904,7 +945,10 @@ impl Server {
                 let target = self.capture.or_else(|| {
                     self.windows
                         .iter()
-                        .rfind(|w| w.content().contains(x, y))
+                        .rfind(|w| {
+                            (!self.text_seat.mobile || Some(w.id) == self.focus)
+                                && w.content().contains(x, y)
+                        })
                         .map(|w| w.id)
                 });
                 if self.drag.is_none()
@@ -948,7 +992,14 @@ impl Server {
     }
     /// Paints the whole scene into `target` without disturbing this server's state.
     pub fn paint_reference(&self, target: &mut Canvas) {
-        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, target);
+        Self::paint_scene(
+            &self.windows,
+            self.focus,
+            self.pointer,
+            self.cursor,
+            &self.text_seat,
+            target,
+        );
     }
     pub fn render(&mut self) -> &Canvas {
         self.render_damage();
@@ -968,7 +1019,14 @@ impl Server {
                 canvas: &mut self.screen,
                 clip: *rect,
             };
-            Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, &mut clipped);
+            Self::paint_scene(
+                &self.windows,
+                self.focus,
+                self.pointer,
+                self.cursor,
+                &self.text_seat,
+                &mut clipped,
+            );
         }
         (&self.screen, damage)
     }
@@ -979,7 +1037,14 @@ impl Server {
         if painter.bounds() != self.screen.bounds() {
             return Err(Fault::Geometry);
         }
-        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, painter);
+        Self::paint_scene(
+            &self.windows,
+            self.focus,
+            self.pointer,
+            self.cursor,
+            &self.text_seat,
+            painter,
+        );
         self.first_frame = false;
         self.screen_valid = false;
         self.damage.clear();
@@ -991,10 +1056,14 @@ impl Server {
         focus: Option<u32>,
         pointer: (i32, i32),
         cursor: Cursor,
+        seat: &text_input::TextSeat,
         c: &mut impl Painter,
     ) {
         c.desktop(Theme::DESKTOP);
         for w in windows {
+            if seat.mobile && (seat.home || Some(w.id) != focus) {
+                continue;
+            }
             c.fill(
                 Rect::new(
                     w.x + SHADOW as i32,
@@ -1030,7 +1099,7 @@ impl Server {
                 tab,
             );
             // Notches in the border mark where the corners of a resizable window begin.
-            if w.min_size.is_some() {
+            if w.min_size.is_some() && !seat.mobile {
                 let frame = w.frame();
                 let (right, bottom) = (frame.x + frame.w as i32, frame.y + frame.h as i32);
                 for notch in [
@@ -1046,12 +1115,19 @@ impl Server {
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }
+        text_input::paint_shell(seat, windows, c);
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let (hot_x, hot_y, rows, mirrored) = cursor.shape();
         let (x, y) = (pointer.0 - hot_x, pointer.1 - hot_y);
         for (dy, row) in rows.iter().enumerate() {
             let row = row.as_bytes();
-            let pixel = |at: usize| if mirrored { row[row.len() - 1 - at] } else { row[at] };
+            let pixel = |at: usize| {
+                if mirrored {
+                    row[row.len() - 1 - at]
+                } else {
+                    row[at]
+                }
+            };
             let mut dx = 0;
             while dx < row.len() {
                 let start = dx;

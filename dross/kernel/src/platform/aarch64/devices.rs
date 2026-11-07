@@ -32,8 +32,8 @@ pub fn interrupt_of(node: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
     Some(source)
 }
 
-/// What a QEMU virtio GPU shows by default.
-const DISPLAY: (u32, u32) = (1280, 800);
+#[path = "display.rs"]
+mod display;
 const GPU_DEVICE: u32 = 16;
 
 /// The transports as one range of each resource, the DMA grant, and, if there's a GPU to show it, a framebuffer in
@@ -41,8 +41,13 @@ const GPU_DEVICE: u32 = 16;
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     let mut transports: Vec<(u64, u32)> = Vec::new();
-    for node in fdt.all_nodes().filter(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "virtio,mmio"))) {
-        let (Some(reg), Some(source)) = (node.reg().and_then(|mut r| r.next()), interrupt_of(&node)) else {
+    for node in fdt.all_nodes().filter(|n| {
+        n.compatible()
+            .is_some_and(|c| c.all().any(|s| s == "virtio,mmio"))
+    }) {
+        let (Some(reg), Some(source)) =
+            (node.reg().and_then(|mut r| r.next()), interrupt_of(&node))
+        else {
             continue;
         };
         transports.push((reg.starting_address as u64, source));
@@ -80,7 +85,8 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         COHERENT_DMA.store(true, Ordering::Release);
     }
     if (0..count).any(|index| device(index) == Some(GPU_DEVICE)) {
-        let (width, height) = DISPLAY;
+        let (width, height) =
+            display::geometry(fdt.chosen().bootargs().unwrap_or("")).unwrap_or(display::DEFAULT);
         // As in a firmware framebuffer's description, the stride counts pixels.
         let stride = width;
         let size = (stride * height) as u64 * 4;

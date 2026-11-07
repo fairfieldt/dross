@@ -36,6 +36,8 @@ pub enum InputEvent<'a> {
         x: i32,
         y: i32,
     },
+    /// Contact was revoked; release capture without activating the control.
+    PointerCancel,
     PointerMove {
         x: i32,
         y: i32,
@@ -51,6 +53,7 @@ pub enum InputEvent<'a> {
     },
     /// Text from the keyboard.
     Text(&'a str),
+    TextEdit(&'a oscar_desktop::input::EditCommand),
     /// What the user pasted, after this control's `Cx::request_paste`.
     Paste(&'a str),
     /// The wheel turned, `delta` notches away from the user if positive, over this control.
@@ -103,6 +106,15 @@ pub struct Anchor {
 
 /// A control. Coordinates are logical; `measure` and `arrange` may recurse through `Cx`.
 pub trait Widget: Any {
+    /// State of this editor, relative to this control; Ui supplies widget identity and revision.
+    fn text_input(&self) -> Option<oscar_desktop::input::TextState> {
+        None
+    }
+    fn reveal_input(&mut self, cx: &mut Cx) {
+        if let Some(state) = self.text_input() {
+            cx.scroll_to_show(state.caret);
+        }
+    }
     /// The size wanted within `proposal`. Must be a pure result of the state and proposal.
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
     /// Takes the final size and places children. Children are relative to this control.

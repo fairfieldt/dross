@@ -8,6 +8,7 @@
 #![no_std]
 
 extern crate alloc;
+pub use oscar_desktop::input;
 
 pub mod backend;
 mod file_dialog;

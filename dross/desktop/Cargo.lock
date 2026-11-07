@@ -901,6 +901,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-keyboard"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+]
+
+[[package]]
 name = "oscar-launcher"
 version = "0.1.0"
 dependencies = [

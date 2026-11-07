@@ -9,6 +9,12 @@ const OPEN_TIMEOUT_MS: u64 = 30_000;
 
 pub enum Event {
     Input(Input),
+    TextEdit(oscar_desktop::input::TextEdit),
+    InputContext {
+        session: u64,
+        state: Option<oscar_desktop::input::TextState>,
+    },
+    TextReply(oscar_desktop::input::TextReply),
     Focus(bool),
     Close,
     /// The user chose this size. The next frame must cover all of it.
@@ -97,13 +103,16 @@ impl Window {
         // A GPU window server loads its graphics stack before it answers.
         let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(OPEN_TIMEOUT_MS))?;
         let decoded = Packet::decode(&bytes[..n]);
-        let valid = matches!(&decoded,Ok(Packet {serial:1,window,message:Message::CreatedShared{width:w,height:h}}) if *window!=0 && *w==width && *h==height);
+        let valid = matches!(&decoded,Ok(Packet {serial:1,window,message:Message::CreatedShared{width:w,height:h}}) if *window!=0 && *w>=120 && *h>=80 && *w<=MAX_DIMENSION && *h<=MAX_DIMENSION);
         if !valid || nh != 1 {
             for &h in &handles[..nh] {
                 let _ = sys::close(h);
             }
             return Err(Error::InvalidArgs);
         }
+        let Message::CreatedShared { width, height } = decoded.as_ref().unwrap().message else {
+            unreachable!()
+        };
         let memory = handles[0];
         let (at, size) = map_surface(memory, width, height)?;
         Ok(Self {
@@ -119,6 +128,12 @@ impl Window {
             configured: None,
             bytes,
         })
+    }
+    pub fn send_message(&self, message: Message) -> Result<(), Error> {
+        let packet = Packet::new(0, self.id, message)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -313,6 +328,11 @@ impl Window {
                 self.in_flight = false;
                 None
             }
+            Message::TextEdit(edit) => Some(Event::TextEdit(edit)),
+            Message::InputContext { session, state } => {
+                Some(Event::InputContext { session, state })
+            }
+            Message::TextReply(reply) => Some(Event::TextReply(reply)),
             Message::Input(input) => Some(Event::Input(input)),
             Message::Focus(f) => Some(Event::Focus(f)),
             Message::CloseRequested | Message::Closed => Some(Event::Close),

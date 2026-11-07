@@ -1,11 +1,11 @@
 //! A long read-only text, such as a transcript: sections of styled blocks in one control, so
 //! that a selection can cross them. All of it is shaped once and only what shows is drawn, the
 //! way a list works; a block that didn't change keeps its shaping, and a new width only rewraps.
+use super::Picture;
 use crate::{
     Action, Anchor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics,
     Size, Widget,
 };
-use super::Picture;
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Range;
 use oscar_desktop::canvas::Canvas;
@@ -247,7 +247,11 @@ impl Document {
             .map(Some)
             .collect();
         let selection = self.anchor.zip(self.focus).map(|(a, f)| {
-            let key = |p: Pos| old.get(p.section).and_then(|s| s.as_ref()).map(|s| s.key.clone());
+            let key = |p: Pos| {
+                old.get(p.section)
+                    .and_then(|s| s.as_ref())
+                    .map(|s| s.key.clone())
+            };
             let text = |p: Pos| {
                 old.get(p.section)
                     .and_then(|s| s.as_ref())
@@ -308,9 +312,7 @@ impl Document {
                     block: first_change,
                     byte: 0,
                 };
-                let touches = |p: Option<Pos>| {
-                    p.is_some_and(|p| p.section == at && p >= changed)
-                };
+                let touches = |p: Option<Pos>| p.is_some_and(|p| p.section == at && p >= changed);
                 if touches(self.anchor) || touches(self.focus) {
                     self.anchor = None;
                     self.focus = None;
@@ -483,7 +485,9 @@ impl Document {
                 laid.layout
                     .as_ref()
                     .and_then(|layout| layout.rects(range).into_iter().next())
-                    .map_or(Rect::new(0, top, 0, 0), |r| self.logical(laid.text_x, top, r))
+                    .map_or(Rect::new(0, top, 0, 0), |r| {
+                        self.logical(laid.text_x, top, r)
+                    })
             }
             Control::Copy(s, b) => self.copy_rect(s, b),
         }
@@ -1011,9 +1015,10 @@ impl Widget for Document {
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
-        let list = self.active.filter(|_| cx.focused()).and_then(|at| {
-            self.control_list().get(at).map(|c| self.rect_of(c))
-        });
+        let list = self
+            .active
+            .filter(|_| cx.focused())
+            .and_then(|at| self.control_list().get(at).map(|c| self.rect_of(c)));
         let width = self.width;
         for (s, section) in self.sections.iter().enumerate() {
             if !cx.visible(Rect::new(0, section.y as i32, width, section.height)) {
@@ -1045,7 +1050,13 @@ impl Widget for Document {
                     match (clicks, self.block_at(x, y)) {
                         (2 | 3, Some((section, block, lx, ly))) => {
                             let layout = self.sections[section].blocks[block].layout.as_ref();
-                            let range = layout.map(|l| if clicks == 2 { l.word_at(lx, ly.max(0)) } else { l.line_at(lx, ly.max(0)) });
+                            let range = layout.map(|l| {
+                                if clicks == 2 {
+                                    l.word_at(lx, ly.max(0))
+                                } else {
+                                    l.line_at(lx, ly.max(0))
+                                }
+                            });
                             if let Some(range) = range {
                                 self.anchor = Some(Pos { section, block, byte: range.start });
                                 self.focus = Some(Pos { section, block, byte: range.end });
@@ -1092,6 +1103,13 @@ impl Widget for Document {
                     self.autoscrolling = outside;
                 }
                 self.extend_to(cx, x, y);
+                Handled::Yes
+            }
+            InputEvent::PointerCancel => {
+                self.press = None;
+                self.autoscrolling = false;
+                cx.cancel_timer();
+                cx.release_pointer();
                 Handled::Yes
             }
             InputEvent::PointerUp { .. } => {

@@ -209,7 +209,7 @@ impl Widget for Scroll {
                 self.scroll_to(cx, (top * self.max_offset() as i64 / travel) as u32);
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } if self.drag.is_some() => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel if self.drag.is_some() => {
                 self.drag = None;
                 cx.release_pointer();
                 Handled::Yes

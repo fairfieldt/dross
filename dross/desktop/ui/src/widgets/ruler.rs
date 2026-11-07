@@ -171,7 +171,7 @@ impl Widget for Ruler {
                 }
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } if self.drag.is_some() => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel if self.drag.is_some() => {
                 self.drag = None;
                 cx.release_pointer();
                 Handled::Yes

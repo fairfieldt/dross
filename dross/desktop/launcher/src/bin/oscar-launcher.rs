@@ -17,18 +17,18 @@ use dross_rt::{
     Error, Handle,
     bootstrap::{Bootstrap, Builder},
     deadline::{Deadline, Duration},
+    owned::OwnedHandle,
     println,
+    protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
         schema::{PROTOCOL_FILES, PROTOCOL_NETWORK},
     },
-    owned::OwnedHandle,
-    protocol::filesystem::{Directory, FileError, open_flags},
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_CONNECT, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -164,6 +164,7 @@ impl App {
 const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
+    pending_hot_key: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
@@ -176,6 +177,20 @@ struct Desktop<'a> {
     running: Vec<Handle>,
 }
 impl Desktop<'_> {
+    /// Initial content bounds supplied by the shell on a small display, in compositor coordinates.
+    fn fit(&self, (width, height): (u32, u32)) -> (u32, u32) {
+        let limit = |name: &str, requested: u32, minimum: u32| {
+            self.b
+                .value_u64(name)
+                .and_then(|n| u32::try_from(n).ok())
+                .map_or(requested, |n| requested.min(n.max(minimum)))
+        };
+        (
+            limit("max-width", width, 120),
+            limit("max-height", height, 80),
+        )
+    }
+
     fn text(&self) -> TextSystem {
         let mut system = TextSystem::new(1 << 20);
         for font in &self.font_bytes {
@@ -186,7 +201,9 @@ impl Desktop<'_> {
 
     /// A new connection for this start of the program, for each service its entry names.
     fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
-        let Some(broker) = &mut self.services else { return Ok(boot) };
+        let Some(broker) = &mut self.services else {
+            return Ok(boot);
+        };
         for (name, service, protocol) in entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
             let connection = broker.connect(service, *protocol, ENDPOINT_RIGHTS, until).map_err(|error| {
@@ -248,13 +265,38 @@ impl Desktop<'_> {
     }
 
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let mut request = LAUNCHER_ACTIVATE.to_vec();
+        request.extend_from_slice(entry.program.as_bytes());
+        sys::channel_write(self.windowd, &request, &[])?;
+        let until = sys::after_ms(2000);
+        let mut reply = [0; 16];
+        loop {
+            let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
+            if nh != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            if &reply[..n] == LAUNCHER_HOT_KEY {
+                self.pending_hot_key = true;
+                continue;
+            }
+            if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
+                return Err(Error::InvalidArgs);
+            }
+            if reply[4] != 0 {
+                println!("launcher: activated {}", entry.program);
+                return Ok(());
+            }
+            break;
+        }
         let (ours, theirs) = sys::channel_create()?;
-        if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_CONNECT, &[theirs]) {
+        let mut request = LAUNCHER_CONNECT_APP.to_vec();
+        request.extend_from_slice(entry.program.as_bytes());
+        if let Err(error) = sys::channel_write(self.windowd, &request, &[theirs]) {
             let _ = sys::close(ours);
             let _ = sys::close(theirs);
             return Err(error);
         }
-        let (width, height) = entry.size;
+        let (width, height) = self.fit(entry.size);
         let mut boot = Builder::default()
             .handle("window", ours)
             .value("width", &format!("{width}"))
@@ -375,11 +417,12 @@ impl Desktop<'_> {
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let title = intl.format(&m::title());
-        let backend = WindowBackend::open_shared(ours, WIDTH, HEIGHT, &title, notify)
+        let (width, height) = self.fit((WIDTH, HEIGHT));
+        let backend = WindowBackend::open_shared(ours, width, height, &title, notify)
             .map_err(|_| BackendError::Disconnected)?;
         let options = UiOptions {
-            width: WIDTH,
-            height: HEIGHT,
+            width,
+            height,
             scale: 1,
             text: self.text(),
             intl,
@@ -405,7 +448,7 @@ impl Desktop<'_> {
 
     fn hot_key_pressed(&mut self) -> bool {
         let mut bytes = [0u8; 16];
-        let mut pressed = false;
+        let mut pressed = core::mem::take(&mut self.pending_hot_key);
         while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
             pressed |= &bytes[..n] == LAUNCHER_HOT_KEY;
         }
@@ -444,6 +487,7 @@ fn main(bootstrap: Handle) -> i32 {
         .map(|(name, handle)| (name.clone(), *handle))
         .collect();
     let mut desktop = Desktop {
+        pending_hot_key: false,
         b: &b,
         grants,
         // SAFETY: the bootstrap's handle, which only this uses.

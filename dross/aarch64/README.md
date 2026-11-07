@@ -5,6 +5,8 @@ input through `virtiod`. QEMU loads the kernel directly, with no firmware. There
 
 ## Build and run
 
+For phone UI layout testing, use the [OnePlus 6T layout emulator](PHONE.md): native portrait or landscape resolution with 3x UI scaling, launcher and Notepad.
+
 Needs Rust's `aarch64-unknown-none`, `aarch64-unknown-none-softfloat` and `aarch64-unknown-linux-musl` targets,
 `aarch64-unknown-none` on the toolchain in `netstack3/rust-toolchain.toml`, Zig, QEMU, and e2fsprogs for disk images.
 
@@ -89,7 +91,7 @@ qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 2
 
 - QEMU `virt` only. Up to 32 CPUs, and RAM within its window below 256 GiB.
 - virtio-mmio only: no virtio-pci, no MSI, no pcid. One disk and one network device are served; more are ignored.
-- The display is 1280x800, QEMU's default, copied to the device at 30 Hz, however little changed.
+- The display defaults to 1280x800; `dross.display=WIDTHxHEIGHT` in the kernel command line selects a bounded framebuffer geometry. It is copied to the device at 30 Hz, however little changed.
 - `AT_HWCAP` reports FP and ASIMD only. No SVE or SME state is saved, and neither is enabled.
 - Zig 0.14.1's `__clear_cache` omits the barrier after `ic ivau`, and on an M3 under HVF that runs stale code. Programs that
   generate code should use the full sequence: see `linux/a64-signal-test.c`.

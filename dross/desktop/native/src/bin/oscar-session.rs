@@ -23,7 +23,9 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(scanout) = b.handle("scanout") {
         wb = wb.handle("scanout", scanout);
     }
-    for name in ["width", "height", "stride", "format", "offset", "gpu-bus", "rotation"] {
+    for name in [
+        "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "scale", "mobile",
+    ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);
         }

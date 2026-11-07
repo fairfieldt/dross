@@ -15,6 +15,8 @@ use core::ops::Range;
 use oscar_desktop::canvas::Canvas;
 use oscar_text::{Align, Bounds, Caret, Family, RichLayout, Span, Style, TextLayout, clean};
 
+#[path = "rich_editor_input.rs"]
+mod input;
 const PAD: u32 = 6;
 const BLINK: u64 = 530_000_000;
 const SQUIGGLE: u32 = 0xd01818;
@@ -188,6 +190,8 @@ impl Slot {
 /// for [`RichEditor::take_edits`]; `Event::Selected` when the caret moves; `Event::ContextMenu` for
 /// the mouse's other button. Other keys, such as shortcuts, go on to the program.
 pub struct RichEditor {
+    preedit: Option<(String, u32)>,
+    preedit_layout: Option<TextLayout>,
     label: Msg,
     name: String,
     slots: Vec<Slot>,
@@ -217,6 +221,8 @@ impl RichEditor {
     /// `label` names it for tests and assistive technology.
     pub fn new(label: Msg) -> Self {
         Self {
+            preedit: None,
+            preedit_layout: None,
             label,
             name: String::new(),
             slots: Vec::new(),
@@ -256,12 +262,15 @@ impl RichEditor {
     }
     /// Where the sheet's left edge is, from the control's corner.
     pub fn sheet_left(&self) -> i32 {
-        self.sheet
-            .map_or(0, |sheet| (self.width.saturating_sub(sheet.width) / 2) as i32)
+        self.sheet.map_or(0, |sheet| {
+            (self.width.saturating_sub(sheet.width) / 2) as i32
+        })
     }
     /// Replaces the text, keeping the layouts of blocks that didn't change, and keeping the selection
     /// where it is if it's still in the text. Call through `Ui::update`.
     pub fn set_blocks(&mut self, blocks: Vec<RichBlock>) {
+        self.preedit = None;
+        self.preedit_layout = None;
         let same_start = self
             .slots
             .iter()
@@ -852,6 +861,9 @@ impl Slot {
     }
 }
 impl Widget for RichEditor {
+    fn text_input(&self) -> Option<oscar_desktop::input::TextState> {
+        Some(self.input_snapshot())
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         if self.name.is_empty() {
             self.name = cx.format(&self.label);
@@ -874,6 +886,7 @@ impl Widget for RichEditor {
         }
         self.scale = cx.scale();
         self.lay_out(cx);
+        self.layout_preedit(cx);
         Size {
             width,
             height: self.height,
@@ -975,6 +988,9 @@ impl Widget for RichEditor {
                 }
             }
         }
+        if focused {
+            self.paint_preedit(cx);
+        }
         if focused && self.caret_on && from == to {
             let slot = self.slots.get(self.focus.block);
             match slot.and_then(|slot| slot.layout.as_ref().map(|layout| (slot, layout))) {
@@ -1000,6 +1016,7 @@ impl Widget for RichEditor {
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         match *event {
             InputEvent::PointerDown { x, y, clicks } => {
+                self.finish_preedit(cx);
                 let (place, upstream) = self.hit(x, y);
                 self.goal = None;
                 let range = match clicks {
@@ -1031,7 +1048,7 @@ impl Widget for RichEditor {
                 }
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
                 self.selecting = false;
                 cx.release_pointer();
                 Handled::Yes
@@ -1049,17 +1066,48 @@ impl Widget for RichEditor {
                 cx.emit(Event::ContextMenu { id, x, y });
                 Handled::Yes
             }
+            InputEvent::TextEdit(command) => self.input_command(cx, command),
             InputEvent::Text(text) => {
+                let mut committed = self.preedit.take().map(|p| p.0).unwrap_or_default();
+                committed.push_str(text);
+                self.preedit_layout = None;
                 let (from, to) = self.ordered();
-                let text = String::from(text);
+                let text = committed;
                 self.edit(cx, RichEdit::Replace { from, to, text });
                 Handled::Yes
             }
             InputEvent::Paste(text) => {
+                if let Some((mut committed, _)) = self.preedit.take() {
+                    committed.push_str(text);
+                    self.preedit_layout = None;
+                    let (from, to) = self.ordered();
+                    self.edit(
+                        cx,
+                        RichEdit::Replace {
+                            from,
+                            to,
+                            text: committed,
+                        },
+                    );
+                } else {
                 self.pasted(cx, text);
+                }
                 Handled::Yes
             }
-            InputEvent::Key { key, mods } => self.key(cx, key, mods),
+            InputEvent::Key { key, mods } => {
+                if key == Key::Escape && self.preedit.is_some() {
+                    self.preedit = None;
+                    self.preedit_layout = None;
+                    cx.repaint();
+                    return Handled::Yes;
+                }
+                if self.preedit.is_some() {
+                    self.finish_preedit(cx);
+                    Handled::Yes
+                } else {
+                    self.key(cx, key, mods)
+                }
+            }
             InputEvent::FocusIn => {
                 self.caret_on = true;
                 cx.set_timer(BLINK);
@@ -1067,6 +1115,7 @@ impl Widget for RichEditor {
                 Handled::Yes
             }
             InputEvent::FocusOut => {
+                self.finish_preedit(cx);
                 cx.cancel_timer();
                 cx.repaint();
                 Handled::Yes

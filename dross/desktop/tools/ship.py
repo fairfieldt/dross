@@ -27,6 +27,7 @@ PROGRAMS = {
 # The desktop itself: a new one runs after a reboot.
 CORE = {
     'oscar-session': (DESKTOP, native),
+    'oscar-keyboard': (('-p', 'oscar-keyboard', '--features', 'native', '--bins', *NONE), native),
     'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
     'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
 }

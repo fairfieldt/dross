@@ -101,7 +101,7 @@ fn wire_round_trips_and_rejects_all_truncations() {
 #[test]
 fn wire_rejects_versions_scalars_flags_and_oversize() {
     let mut bytes = Packet::new(1, 1, Message::Present).encode().unwrap();
-    bytes[4] = 2;
+    bytes[4] = 0;
     assert_eq!(Packet::decode(&bytes), Err(Fault::Version));
     let mut bytes = Packet::new(
         1,
@@ -1578,7 +1578,7 @@ fn only_the_focused_window_after_input_can_paste() {
 
 #[test]
 fn captured_lcd_deck_mouse_preserves_buttons_motion_and_wheel() {
-    use oscar_desktop::hid::{parse_mouse, MouseReport};
+    use oscar_desktop::hid::{MouseReport, parse_mouse};
     let format = parse_mouse(include_bytes!("data/steamdeck-mouse.hid")).unwrap();
     assert!(format.has_wheel());
     assert_eq!(format.read(&[3, 0xf9, 12, 0xff, 0]),

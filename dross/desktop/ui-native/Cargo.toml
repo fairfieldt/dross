@@ -31,3 +31,9 @@ name = "oscar-uidemo"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-inputcheck"
+required-features = ["native"]
+test = false
+bench = false

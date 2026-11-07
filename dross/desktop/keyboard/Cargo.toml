@@ -1,0 +1,19 @@
+[package]
+name = "oscar-keyboard"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dep:dross-rt", "dross-rt/runtime", "dep:oscar-desktop-native"]
+
+[dependencies]
+oscar-desktop = { path = "../core" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-desktop-native = { path = "../native", optional = true }
+
+[[bin]]
+name = "oscar-keyboard"
+required-features = ["native"]
+test = false
+bench = false

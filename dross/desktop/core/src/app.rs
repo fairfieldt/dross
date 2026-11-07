@@ -77,6 +77,75 @@ impl Trash {
         self.terminal.feed(bytes);
         self.dirty = true;
     }
+    /// The legacy byte-stream terminal participates in the same focused input protocol as SDK widgets.
+    pub fn text_input(&self) -> Option<crate::input::TextState> {
+        if !self.focused || !self.terminal_focus {
+            return None;
+        }
+        let (x, y) = self.terminal.cursor();
+        let area = Self::terminal_area(self.surface.width(), self.surface.height());
+        Some(crate::input::TextState {
+            widget: 1,
+            revision: 0,
+            options: crate::input::InputOptions {
+                purpose: crate::input::Purpose::Terminal,
+                action: crate::input::EnterAction::Newline,
+                multiline: true,
+                literal: true,
+                ..Default::default()
+            },
+            context: alloc::string::String::new(),
+            anchor: 0,
+            focus: 0,
+            complete: false,
+            caret: Rect::new(
+                area.x + x as i32 * char_w(),
+                area.y + y as i32 * CHAR_H,
+                1,
+                CHAR_H as u32,
+            ),
+        })
+    }
+    pub fn edit_text_input(
+        &mut self,
+        command: &crate::input::EditCommand,
+        env: &mut impl Environment,
+    ) -> bool {
+        use crate::input::EditCommand;
+        if self.text_input().is_none() {
+            return false;
+        }
+        match command {
+            EditCommand::Commit(text) => {
+                for c in text.chars() {
+                    self.input(
+                        Input::Key {
+                            key: Key::Character(c),
+                            mods: Mods::default(),
+                        },
+                        env,
+                    )
+                }
+            }
+            EditCommand::Key { key, mods } => self.input(
+                Input::Key {
+                    key: *key,
+                    mods: *mods,
+                },
+                env,
+            ),
+            EditCommand::Action => self.input(
+                Input::Key {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                },
+                env,
+            ),
+            EditCommand::Finish | EditCommand::Cancel => {}
+            _ => return false,
+        }
+        true
+    }
     fn terminal_area(w: u32, h: u32) -> Rect {
         Rect::new(68, 10, w - 98, h - 64)
     }

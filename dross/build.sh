@@ -17,6 +17,7 @@ cargo build -p init -p selftest -p pcid -p edutest -p usbd -p fsd -p dross-servi
 OUT="$PWD/target/c-api-test" ./user/c-api-test/build.sh >&2
 # Oscar's desktop (desktop/README.md): its own workspace.
 cargo build --manifest-path desktop/Cargo.toml -p oscar-desktop-native --features native --bins --target x86_64-unknown-none $flag
+cargo build --manifest-path desktop/Cargo.toml -p oscar-keyboard --features native --bins --target x86_64-unknown-none $flag
 cargo build --manifest-path desktop/Cargo.toml -p oscar-chat --no-default-features --features gui --bin oscar-chat-gui --target x86_64-unknown-none $flag
 esp=target/esp
 rm -rf "$esp"
@@ -30,7 +31,7 @@ done
 cp target/c-api-test/c-api-test "$esp/modules/c-api-test"
 # linux/rwfs/native-files-test.py's program, which it builds.
 [ -n "${FILETEST:-}" ] && cp "target/x86_64-unknown-none/$PROFILE/filetest" "$esp/modules/filetest"
-for m in oscar-session oscar-windowd oscar-terminal trash oscar-chat-gui; do
+for m in oscar-session oscar-windowd oscar-terminal trash oscar-chat-gui oscar-keyboard; do
     cp "desktop/target/x86_64-unknown-none/$PROFILE/$m" "$esp/modules/$m"
 done
 # The toolkit's fonts, read-only memory objects programs get as file/NAME.

@@ -2,8 +2,8 @@
 //! this crate neither enumerates devices nor alters the boot supervisor.
 #![no_std]
 extern crate alloc;
-pub mod scanout;
 pub mod present;
+pub mod scanout;
 pub mod session_check;
 pub mod session_finish;
 pub mod window;
@@ -126,13 +126,47 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
     send(window, &app.create()).expect("create window");
     let mut bytes = vec![0; MAX_PACKET];
     let mut pending = Vec::new();
+    let mut text_state = None::<oscar_desktop::input::TextState>;
+    let mut text_revision = 0u64;
     loop {
         // Bounded work per source, so an output flood cannot starve keyboard or paint.
         for _ in 0..8 {
             match read(window, &mut bytes, 0) {
                 Ok(n) => {
                     let packet = Packet::decode(&bytes[..n]).expect("window packet");
-                    let frame_done = matches!(packet.message, oscar_desktop::protocol::Message::FrameDone);
+                    if let oscar_desktop::protocol::Message::TextEdit(edit) = &packet.message {
+                        let accepted = text_state.as_ref().is_some_and(|s| {
+                            s.widget == edit.widget && s.revision == edit.revision
+                        }) && app.edit_text_input(&edit.command, &mut env);
+                        if accepted {
+                            text_revision = text_revision.wrapping_add(1).max(1);
+                        }
+                        text_state = app.text_input().map(|mut s| {
+                            s.revision = text_revision;
+                            s
+                        });
+                        let reply = oscar_desktop::input::TextReply {
+                            session: edit.session,
+                            sequence: edit.sequence,
+                            accepted,
+                            state: text_state.clone(),
+                        };
+                        if send(
+                            window,
+                            &Packet::new(
+                                0,
+                                app.window,
+                                oscar_desktop::protocol::Message::TextReply(reply),
+                            ),
+                        )
+                        .is_err()
+                        {
+                            return 1;
+                        }
+                        continue;
+                    }
+                    let frame_done =
+                        matches!(packet.message, oscar_desktop::protocol::Message::FrameDone);
                     app.receive(packet, &mut env).expect("window response");
                     if frame_done {
                         if let Some(channel) = ready.take() {
@@ -174,6 +208,30 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
             let _ = send(window, &app.close_packet());
             let _ = sys::close(window);
             return 0;
+        }
+        let next = app.text_input();
+        let mut previous = text_state.clone();
+        if let Some(s) = &mut previous {
+            s.revision = 0;
+        }
+        if next != previous {
+            text_revision = text_revision.wrapping_add(1).max(1);
+            text_state = next.map(|mut s| {
+                s.revision = text_revision;
+                s
+            });
+            if send(
+                window,
+                &Packet::new(
+                    0,
+                    app.window,
+                    oscar_desktop::protocol::Message::TextState(text_state.clone()),
+                ),
+            )
+            .is_err()
+            {
+                return 1;
+            }
         }
         // At most 36 packets per frame, below CHANNEL_DEPTH=256. If the server is
         // stalled, abandon this connection instead of blocking or queueing frames.

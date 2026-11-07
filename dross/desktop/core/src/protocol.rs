@@ -3,7 +3,7 @@ use alloc::{string::String, vec::Vec};
 
 /// Change this with any change to the messages. Programs and the window server must have the same one, and shipped
 /// programs are kept by it, so that a window server only finds those made for it.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_PACKET: usize = 60 * 1024;
 pub const HEADER: usize = 20;
 pub const MAX_TITLE: usize = 80;
@@ -59,8 +59,38 @@ impl Mods {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
+    /// Complete contact frame from one device. Cancel invalidates all its contacts without activating keys.
+    TouchFrame {
+        device: u32,
+        time: u64,
+        count: u8,
+        contacts: [TouchPoint; 16],
+        cancel: bool,
+    },
+    Touch {
+        device: u32,
+        id: u32,
+        x: i32,
+        y: i32,
+        phase: TouchPhase,
+        time: u64,
+    },
     Pointer {
         x: i32,
         y: i32,
@@ -163,6 +193,14 @@ pub enum Message {
     Focus(bool),
     Input(Input),
     Error(Fault),
+    TextState(Option<crate::input::TextState>),
+    InputContext {
+        session: u64,
+        state: Option<crate::input::TextState>,
+    },
+    TextEdit(crate::input::TextEdit),
+    TextReply(crate::input::TextReply),
+    PanelVisible(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +370,68 @@ impl Packet {
                 p.extend_from_slice(keys);
                 16
             }
+            Message::Input(Input::TouchFrame {
+                device,
+                time,
+                count,
+                contacts,
+                cancel,
+            }) => {
+                if *count > 16 || (*cancel && *count != 0) {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *device);
+                p.extend_from_slice(&time.to_le_bytes());
+                p.extend_from_slice(&[*count, u8::from(*cancel)]);
+                for (i, c) in contacts[..*count as usize].iter().enumerate() {
+                    if contacts[..i].iter().any(|a| a.id == c.id) {
+                        return Err(Fault::Malformed);
+                    }
+                    put(&mut p, c.id);
+                    put(&mut p, c.x as u32);
+                    put(&mut p, c.y as u32);
+                }
+                105
+            }
+            Message::Input(Input::Touch {
+                device,
+                id,
+                x,
+                y,
+                phase,
+                time,
+            }) => {
+                for n in [*device, *id, *x as u32, *y as u32] {
+                    put(&mut p, n)
+                }
+                p.push(*phase as u8);
+                p.extend_from_slice(&time.to_le_bytes());
+                106
+            }
+            Message::TextState(state) => {
+                crate::input::put_state(&mut p, state)?;
+                100
+            }
+            Message::InputContext { session, state } => {
+                p.extend_from_slice(&session.to_le_bytes());
+                crate::input::put_state(&mut p, state)?;
+                101
+            }
+            Message::TextEdit(edit) => {
+                crate::input::put_edit(&mut p, edit)?;
+                102
+            }
+            Message::TextReply(reply) => {
+                p.extend_from_slice(&reply.session.to_le_bytes());
+                put(&mut p, reply.sequence);
+                p.push(u8::from(reply.accepted));
+                crate::input::put_state(&mut p, &reply.state)?;
+                103
+            }
+            Message::PanelVisible(visible) => {
+                p.push(u8::from(*visible));
+                104
+            }
             Message::Error(e) => {
                 put(&mut p, *e as u32);
                 12
@@ -383,6 +483,59 @@ impl Packet {
                     }
                 }
             }
+            (105, n) if n >= 14 && p[12] <= 16 && n == 14 + p[12] as usize * 12 => {
+                let count = p[12];
+                let cancel = boolean(p[13])?;
+                if cancel && count != 0 {
+                    return Err(Fault::Malformed);
+                }
+                let mut contacts = [TouchPoint::default(); 16];
+                for i in 0..count as usize {
+                    let at = 14 + i * 12;
+                    let c = TouchPoint {
+                        id: get(p, at)?,
+                        x: get(p, at + 4)? as i32,
+                        y: get(p, at + 8)? as i32,
+                    };
+                    if contacts[..i].iter().any(|a| a.id == c.id) {
+                        return Err(Fault::Malformed);
+                    }
+                    contacts[i] = c;
+                }
+                Message::Input(Input::TouchFrame {
+                    device: get(p, 0)?,
+                    time: crate::input::u64_at(p, 4)?,
+                    count,
+                    contacts,
+                    cancel,
+                })
+            }
+            (106, 25) if p[16] <= 3 => Message::Input(Input::Touch {
+                device: get(p, 0)?,
+                id: get(p, 4)?,
+                x: get(p, 8)? as i32,
+                y: get(p, 12)? as i32,
+                phase: match p[16] {
+                    0 => TouchPhase::Down,
+                    1 => TouchPhase::Move,
+                    2 => TouchPhase::Up,
+                    _ => TouchPhase::Cancel,
+                },
+                time: crate::input::u64_at(p, 17)?,
+            }),
+            (100, _) => Message::TextState(crate::input::read_state(p)?),
+            (101, n) if n >= 8 => Message::InputContext {
+                session: crate::input::u64_at(p, 0)?,
+                state: crate::input::read_state(&p[8..])?,
+            },
+            (102, _) => Message::TextEdit(crate::input::read_edit(p)?),
+            (103, n) if n >= 14 => Message::TextReply(crate::input::TextReply {
+                session: crate::input::u64_at(p, 0)?,
+                sequence: get(p, 8)?,
+                accepted: boolean(p[12])?,
+                state: crate::input::read_state(&p[13..])?,
+            }),
+            (104, 1) => Message::PanelVisible(boolean(p[0])?),
             (2, 8) => Message::Created {
                 width: get(p, 0)?,
                 height: get(p, 4)?,
@@ -427,10 +580,10 @@ impl Packet {
                 len: get(p, 0)?,
             },
             (23, 0) => Message::ClipboardRequest,
-            (26, 1) => Message::Connect { over: boolean(p[0])? },
-            (24, 4) => Message::ClipboardData {
-                len: get(p, 0)?,
+            (26, 1) => Message::Connect {
+                over: boolean(p[0])?,
             },
+            (24, 4) => Message::ClipboardData { len: get(p, 0)? },
             (25, 16) => {
                 let buttons=get(p,0)?;
                 let axes=core::array::from_fn(|i|i16::from_le_bytes([p[4+i*2],p[5+i*2]]));
@@ -486,7 +639,7 @@ impl Packet {
     }
 }
 
-fn key_code(key: Key) -> u32 {
+pub(crate) fn key_code(key: Key) -> u32 {
     match key {
         Key::Character(c) => c as u32,
         Key::Enter => 0x110000,
@@ -504,7 +657,7 @@ fn key_code(key: Key) -> u32 {
         Key::PageDown => 0x11000c,
     }
 }
-fn decode_key(n: u32) -> Result<Key, Fault> {
+pub(crate) fn decode_key(n: u32) -> Result<Key, Fault> {
     Ok(match n {
         0x110000 => Key::Enter,
         0x110001 => Key::Backspace,
