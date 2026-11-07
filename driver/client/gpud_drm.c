@@ -1232,8 +1232,15 @@ static int radeon_ioctl(struct gdev *g, unsigned long req, void *arg)
 	switch (nr) {
 	case 0x00: /* VERSION */
 		return radeon_version(arg);
-	case 0x0c: /* GET_CAP */
-		return -EINVAL;
+	case 0x0c: { /* GET_CAP */
+		struct drm_get_cap *c = arg;
+
+		/* Mesa only tries a dma-buf import if this says it can. */
+		if (c->capability != DRM_CAP_PRIME)
+			return -EINVAL;
+		c->value = DRM_PRIME_CAP_IMPORT;
+		return 0;
+	}
 	case 0x0d: /* SET_CLIENT_CAP */
 		return -EINVAL;
 	case 0x2e: /* PRIME_FD_TO_HANDLE */
