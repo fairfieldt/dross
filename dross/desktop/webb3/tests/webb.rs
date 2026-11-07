@@ -1278,13 +1278,30 @@ fn a_link_to_a_scout_waits_to_hear_who_the_scouts_are() {
 }
 
 #[test]
-fn a_scout_that_has_gone_says_so_and_is_forgotten() {
+fn a_scout_gone_while_its_task_is_being_written_to_stays_on_the_task() {
+    let (mut ui, mut app) = scouts_open(json!([builds()]));
+    app.news(&mut ui, News::Answer(Answer::Session(scout_row("s1", 12, "idle", json!({"control": {"can": {"send": true}}})))));
+    app.go(&mut ui, Route::Scouts(Some("builds".into())));
+    pump(&mut ui, &mut app);
+    let field = ui.find(Role::TextField, "Message").unwrap().id;
+    ui.focus(field);
+    type_text(&mut ui, "half a thought");
+    pump(&mut ui, &mut app);
+    status(&mut ui, &mut app, json!({"configured": true, "online": true, "session": THREAD, "scouts": []}));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::task("s1"), "it's still a task");
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "half a thought");
+    assert_eq!(ui.describe().into_iter().find(|info| info.focused).map(|info| info.id), Some(field));
+}
+
+#[test]
+fn a_scout_that_has_gone_says_so_and_its_task_stays_on_show() {
     let (mut ui, mut app) = scouts_open(json!([builds()]));
     pump(&mut ui, &mut app);
     choose(&mut ui, &mut app, "Nightly builds");
     status(&mut ui, &mut app, json!({"configured": true, "online": true, "scouts": []}));
     pump(&mut ui, &mut app);
-    assert_eq!(app.route(), &Route::Scouts(None));
+    assert_eq!(app.route(), &Route::task("s1"));
     assert!(has_label(&mut ui, "No Scout builds."));
 }
 

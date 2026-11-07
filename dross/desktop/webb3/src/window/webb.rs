@@ -248,7 +248,7 @@ impl Webb {
         self.failed = None;
         self.starting = self.starting && self.look_at.is_some();
         let before = self.showing.as_ref().and_then(|route| self.task_of(route)).map(str::to_string);
-        let gone = self.scouts.status_came(ui, shared, &status, self.showing.as_ref());
+        let gone = self.scouts.status_came(ui, shared, &status, self.showing.as_ref(), before.as_deref());
         self.status = Some(status);
         if core::mem::take(&mut self.again) {
             self.look(shared);
