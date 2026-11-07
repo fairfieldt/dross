@@ -525,16 +525,17 @@ At that clock the bus carries at most 1984 KiB/s before framing.
 - Filesystem through fsd (`fs-boot1-2.log`, `fs-boot2-1.log`): installed a 16 MiB ext4 in a range past
   partition 4, wrote and synced `/boots.txt` and a 4 MiB file, and fsd unmounted and exited 0. A separate
   boot after a JTAG reset found the count and verified the file, uncached. The count kept advancing over
-  four more boots. No cold power cycle has been tried.
-- Firmware afterwards (`fwcrc-after-1.log`, `fwcrc-final-1.log`): all 136 CRC ranges identical.
+  six more boots. No cold power cycle has been tried.
+- Firmware afterwards (`fwcrc-after-1.log`, `fwcrc-final-1.log`, `fwcrc-main-1.log`): all 136 CRC ranges
+  identical, after writes by JTAG-loaded and network-booted kernels.
 
 Rates, on the same source with and without the commit that adds multiblock and FIFO transfers
 (`fs-pre-*`, `fs-new-*`, `bench-*`). Raw figures are two runs each. The fsd figures are one run each, a 4 MiB file:
 
 | Path | Before, KiB/s | After, KiB/s |
 | --- | --- | --- |
-| fsd write and sync | 116 | 1462, 1524 on the earlier base |
-| fsd read, uncached | 158 | 1699, 1721 on the earlier base |
+| fsd write and sync | 116 | 1462; 1422, network booted on a later main; 1524 on an earlier main |
+| fsd read, uncached | 158 | 1699; 1684, network booted on a later main; 1721 on an earlier main |
 | Raw 64 MiB, 64 KiB requests, write | | 1690, 1695 |
 | Raw 64 MiB, 64 KiB requests, read | | 1777, 1778 |
 | Raw single blocks, write | 124, 125 | 354, 360 |
