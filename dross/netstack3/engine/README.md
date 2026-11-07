@@ -97,7 +97,7 @@ NoRoute, while local streams and listeners remain available.
   closing objects, across both families and TCP/UDP. A closed socket stays until its
   peer finishes, or until 30 s after its peer last took any of its data. Closing with
   unread data, or receiving data after closing, sends a reset, as Linux does. Backlogs are clamped to
-  1–128. Both TCP directions use fixed 32 KiB rings. UDP receive queues retain
+  1–128. Both TCP directions use fixed 128 KiB rings. UDP receive queues retain
   at most 16 packets and 32 KiB payload each, including a packet slot for empty
   datagrams; overflow drops the new packet. The combined admitted payload
   allowance is at most 64 MiB (all TCP). Small queue metadata allocations and
