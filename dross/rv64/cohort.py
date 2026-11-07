@@ -296,7 +296,8 @@ def qemu(name, results, kernel, timeout):
             if any(mark in line for mark in done):
                 break
         child.terminate()
-    subprocess.run(['ssh', PEER_HOST, f"pkill -f 'qemu-system-riscv64.*{scratch}/Image-{name} '; sleep 1; rm -f {scratch}/Image-{name} {scratch}/modules-{name}; rmdir {scratch}"])
+    # The bracket: pkill -f would otherwise match this very command's shell, and end it before the cleanup.
+    subprocess.run(['ssh', PEER_HOST, f"pkill -f '[q]emu-system-riscv64.*{scratch}/Image-{name} '; sleep 1; rm -f {scratch}/Image-{name} {scratch}/modules-{name}; rmdir {scratch}"])
     text = (directory / 'uart.log').read_bytes()
     required = [MARKERS.get(name, 'all checks passed'), *QEMU_LINES.get(name, [])]
     passed = all(line.encode() in text for line in required) and b'panic on cpu' not in text and b'init: panic' not in text

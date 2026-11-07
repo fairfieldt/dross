@@ -1,0 +1,13 @@
+[package]
+name = "oscar-glwindow"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "An Oscar shared window for C programs that run as Linux processes on dross"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+oscar-desktop-native = { path = "../native" }
+dross-rt = { path = "../../user/rt", default-features = false }

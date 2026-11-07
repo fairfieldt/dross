@@ -87,6 +87,8 @@ case "$program" in
 
     rv-desktop)
         image=target/dross-rv64-rv-desktop.Image
+        # Printed at boot, so a log says what ran. An export of the tree names its own.
+        export DROSS_BUILD_SHA="${DROSS_BUILD_SHA:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
         cargo build --manifest-path desktop/Cargo.toml --release \
             --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
             -p oscar-desktop-native --features native --bin oscar-windowd
