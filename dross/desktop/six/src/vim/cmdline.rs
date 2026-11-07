@@ -220,6 +220,7 @@ impl Vim {
     }
 
     fn cmdline_cancel(&mut self) {
+        self.preview_end();
         self.mode = Mode::Normal;
         self.cmdline.text.clear();
         self.cmdline.pending = None;
@@ -228,6 +229,7 @@ impl Vim {
     }
 
     fn cmdline_run(&mut self) {
+        self.preview_end();
         let text = core::mem::take(&mut self.cmdline.text);
         self.mode = Mode::Normal;
         let kind = self.cmdline.kind;

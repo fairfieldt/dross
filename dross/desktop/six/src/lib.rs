@@ -823,7 +823,16 @@ impl Six {
 
     // The command line.
 
-    fn field_changed<B: Backend>(&mut self, _ui: &mut Ui<B>) {}
+    /// While a search is being typed, shows where it would land.
+    fn field_changed<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let kind = self.vim.cmdline.kind;
+        if !self.field_open || !self.vim.options.incsearch || !matches!(kind, '/' | '?') {
+            return;
+        }
+        let text = ui.get(self.field).map_or(String::new(), |field| field.text());
+        self.vim.preview_search(&text, kind == '?');
+        self.after_vim(ui);
+    }
 
     fn field_done<B: Backend>(&mut self, ui: &mut Ui<B>, run: bool) {
         if !self.field_open {
@@ -1241,11 +1250,14 @@ impl Six {
             self.vim.note_is_error = true;
             return;
         }
-        self.hit_at = if forward { (self.hit_at + 1).min(self.hits.len() - 1) } else { self.hit_at.saturating_sub(1) };
+        // After a build there's no place yet, and the first step goes to its first one.
+        let last = self.hits.len() - 1;
+        self.hit_at = if forward { self.hit_at.wrapping_add(1).min(last) } else { self.hit_at.saturating_sub(1).min(last) };
         let hit = &self.hits[self.hit_at];
         let (path, line, col) = (hit.path.clone(), hit.line, hit.col);
         self.vim.open_at(&path, line, col);
-        if self.panel.is_some() {
+        // A build's places aren't in the list: the panel is showing its terminal.
+        if self.hit_at < self.panel_rows.len() {
             self.panel_selected = self.hit_at;
             let key = self.panel_key(self.hit_at);
             ui.update(self.panel_list, |list, cx| {
@@ -1559,6 +1571,7 @@ impl Six {
             ui.update_in_place(pane, |pane, cx| {
                 if let Some(rows) = pane.take_resized() {
                     vim.set_rows(pane.window, rows);
+                    vim.set_cols(pane.window, pane.cols());
                 }
                 pane.sync(cx, vim);
             });

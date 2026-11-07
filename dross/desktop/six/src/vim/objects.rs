@@ -619,6 +619,11 @@ impl Vim {
             }
         }
         if visual {
+            // Nothing inside brackets leaves the selection alone.
+            if start > self.cursor() {
+                self.set_cursor(old_pos);
+                return None;
+            }
             if sol && self.char_at(self.cursor()) != '\0' {
                 self.inc_cursor();
             }

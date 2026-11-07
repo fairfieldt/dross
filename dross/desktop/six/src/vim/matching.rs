@@ -16,6 +16,15 @@ fn partner(c: u8) -> Option<(u8, bool)> {
     None
 }
 
+/// The same, with `<` and `>`, which only a text object looks for: `%` doesn't pair them, as `matchpairs` leaves them out.
+fn asked_partner(c: u8) -> Option<(u8, bool)> {
+    match c {
+        b'<' => Some((b'>', false)),
+        b'>' => Some((b'<', true)),
+        _ => partner(c),
+    }
+}
+
 fn backslashes_before(line: &[u8], col: usize) -> usize {
     line[..col].iter().rev().take_while(|b| **b == b'\\').count()
 }
@@ -53,7 +62,7 @@ impl Vim {
 
     /// The next `open` after the cursor, for a text object with nothing around the cursor. Quotes don't count.
     pub(super) fn find_forward(&self, open: char) -> Option<Pos> {
-        let close = partner(open as u8)?.0;
+        let close = asked_partner(open as u8)?.0;
         let buffer = self.buffer();
         let cursor = self.cursor();
         let mut line_no = cursor.line;
@@ -95,7 +104,7 @@ impl Vim {
         let mut comment = 0i32;
         match which {
             Some(c) => {
-                let (other, goes_back) = partner(c as u8)?;
+                let (other, goes_back) = asked_partner(c as u8)?;
                 // `[(` looks back for `(` and counts `)`. `])` looks on for `)` and counts `(`.
                 init = other;
                 find = c as u8;

@@ -35,6 +35,8 @@ pub struct InsertState {
     pub did_ai: bool,
     /// An arrow key moved the cursor: the next typed key starts a new undo step.
     pub arrow_used: bool,
+    typed_space: bool,
+    typed_space_next: bool,
     /// `Ctrl-O`: Insert mode comes back after one command.
     pub restart: bool,
     /// What Replace mode wrote over, to give back with Backspace. `None` where it went past the line's end.
@@ -112,8 +114,10 @@ impl Vim {
     fn open_line(&mut self, above: bool) {
         let cursor = self.cursor();
         let line = self.line(cursor.line);
+        // As wide as this line's, in tabs or spaces as the options say rather than as this line has it.
         let indent = if self.options.autoindent {
-            String::from(&line[..line.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count()])
+            let white = line.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            self.indent_text(vcol_of(&line, white, self.options.tabstop))
         } else {
             String::new()
         };
@@ -132,7 +136,7 @@ impl Vim {
         self.edit(at, at, &text);
         let line_no = if above { cursor.line } else { cursor.line + 1 };
         self.set_cursor(Pos::new(line_no, indent.len()));
-        self.ins.did_ai = !indent.is_empty();
+        self.ins.did_ai = self.options.autoindent;
         self.want_curswant();
     }
 
@@ -144,6 +148,8 @@ impl Vim {
                 building.keys.push(key);
             }
         }
+        // Whether the key before this one typed a space.
+        self.ins.typed_space = core::mem::take(&mut self.ins.typed_space_next);
         if let Some(mut gathered) = self.ins.literal.take() {
             self.literal_key(key, &mut gathered);
             return;
@@ -182,6 +188,7 @@ impl Vim {
     }
 
     fn insert_char(&mut self, c: char) {
+        self.ins.typed_space_next = c == ' ';
         self.clear_ai_if_typing(c);
         let mut one = [0; 4];
         let text: &str = c.encode_utf8(&mut one);
@@ -237,9 +244,9 @@ impl Vim {
                 from += 1;
             }
         }
-        let indent = if autoindent { &line[..indent_len.min(cursor.col)] } else { "" };
+        let indent = if autoindent { self.indent_text(vcol_of(&line, indent_len.min(cursor.col), self.options.tabstop)) } else { String::new() };
         let mut text = String::from("\n");
-        text.push_str(indent);
+        text.push_str(&indent);
         // A line that was only an indent we made loses it.
         let start_of_gap = if autoindent && was_ai && cursor.col == indent_len { 0 } else { cursor.col };
         if self.mode == Mode::Replace {
@@ -248,7 +255,7 @@ impl Vim {
         }
         self.edit(Pos::new(cursor.line, start_of_gap), Pos::new(cursor.line, from), &text);
         self.set_cursor(Pos::new(cursor.line + 1, indent.len()));
-        self.ins.did_ai = autoindent && !indent.is_empty();
+        self.ins.did_ai = autoindent;
         self.want_curswant();
     }
 
@@ -302,7 +309,7 @@ impl Vim {
     fn insert_backspace(&mut self, erase: Erase) {
         let cursor = self.cursor();
         if self.mode == Mode::Replace {
-            self.replace_backspace();
+            self.replace_erase(erase);
             return;
         }
         let start = self.ins.start;
@@ -336,7 +343,7 @@ impl Vim {
             Erase::Char => {
                 // Backspace over a soft tab's worth of spaces.
                 let soft = self.options.softtabstop;
-                if soft > 0 && bytes[cursor.col - 1] == b' ' {
+                if soft > 0 && bytes[cursor.col - 1] == b' ' && !self.ins.typed_space {
                     let tabstop = self.options.tabstop;
                     let vcol = vcol_of(&line, cursor.col, tabstop);
                     let want = (vcol - 1) / soft * soft;
@@ -386,6 +393,39 @@ impl Vim {
         self.ins.did_ai = false;
         for _ in 0..line[col..cursor.col].chars().count() {
             self.ins.inserted.pop();
+        }
+    }
+
+    /// Replace mode's Ctrl-W and Ctrl-U go back as many characters as Insert mode's would, stopping once at where it began.
+    fn replace_erase(&mut self, erase: Erase) {
+        if erase == Erase::Char || self.cursor().col == 0 {
+            self.replace_backspace();
+            return;
+        }
+        let start = self.ins.start;
+        let mut word = None;
+        loop {
+            let cursor = self.cursor();
+            let line = self.line(cursor.line);
+            let before = prev_grapheme(&line, cursor.col);
+            let c = line[before..].chars().next().unwrap_or(' ');
+            drop(line);
+            if erase == Erase::Word {
+                match word {
+                    None if !matches!(c, ' ' | '\t') => word = Some(class(c)),
+                    Some(kind) if class(c) != kind => break,
+                    _ => {}
+                }
+            }
+            self.replace_backspace();
+            let cursor = self.cursor();
+            if cursor.col == 0 || (cursor.line == start.line && cursor.col == start.col) {
+                break;
+            }
+        }
+        let cursor = self.cursor();
+        if cursor.line == start.line && cursor.col < start.col {
+            self.ins.start = cursor;
         }
     }
 
@@ -509,6 +549,7 @@ impl Vim {
         self.ins.restart = true;
         self.pending_insert_return = true;
         self.ins.arrow_used = true;
+        self.ins.count = 1;
         let _ = line_len;
     }
 
@@ -530,7 +571,7 @@ impl Vim {
             vim.ins.inserted.push(c);
         };
         match key {
-            Key::Char(c @ '0'..='9') if gathered.len() < 3 => {
+            Key::Char(c @ '0'..='9') if gathered.len() < 3 && !gathered.starts_with(['u', 'U', 'x', 'X']) => {
                 gathered.push(c);
                 if gathered.len() == 3 {
                     let code = gathered.parse::<u32>().unwrap_or(0).min(255);
@@ -578,8 +619,8 @@ impl Vim {
     fn insert_from_line(&mut self, below: bool) {
         let cursor = self.cursor();
         let lines = self.line_count();
+        // Nothing to take from isn't an error that stops what's coming.
         if (below && cursor.line + 1 >= lines) || (!below && cursor.line == 0) {
-            self.fail();
             return;
         }
         let other = if below { cursor.line + 1 } else { cursor.line - 1 };
@@ -588,8 +629,6 @@ impl Vim {
         let line = self.line(other);
         let col = col_at_vcol(&line, vcol, tabstop);
         if col >= line.len() {
-            drop(line);
-            self.fail();
             return;
         }
         let end = next_grapheme(&line, col);
@@ -598,6 +637,13 @@ impl Vim {
         self.ins.did_ai = false;
         self.insert_text_at_cursor(&text);
         self.ins.inserted.push_str(&text);
+        // A repeat types the letter it was, rather than taking another from what's now there.
+        self.ins.typed.pop();
+        self.ins.typed.extend(text.chars().map(Key::Char));
+        if let Some(building) = &mut self.building {
+            building.keys.pop();
+            building.keys.extend(text.chars().map(Key::Char));
+        }
     }
 
     fn insert_last_inserted(&mut self, leave: bool) {
@@ -610,10 +656,25 @@ impl Vim {
     }
 
     fn insert_arrow(&mut self, key: Key) {
-        // What's been typed stops being what `.` repeats. Typing goes on as a new insert.
+        // An arrow that can't go anywhere doesn't end anything.
+        let cursor = self.cursor();
+        let stuck = match key {
+            Key::Left => cursor.col == 0,
+            Key::Right => cursor.col >= self.buffer().line_len(cursor.line),
+            Key::Up => cursor.line == 0,
+            Key::Down => cursor.line + 1 >= self.line_count(),
+            _ => false,
+        };
+        if stuck {
+            self.ins.typed.pop();
+            if let Some(building) = &mut self.building {
+                building.keys.pop();
+            }
+            return;
+        }
+        // What's been typed stops being what `.` repeats, and what a count repeats. Typing goes on as a new insert.
         self.end_typed_text();
         self.ins.typed.clear();
-        self.ins.count = 1;
         self.ins.did_ai = false;
         self.ins.arrow_used = true;
         self.ins.command = 'i';
@@ -695,7 +756,8 @@ impl Vim {
 
     /// What's been inserted so far goes in the `.` register.
     fn end_typed_text(&mut self) {
-        if !self.ins.inserted.is_empty() {
+        // Nothing typed still counts, unless an arrow or Ctrl-O has already said where this insert stopped.
+        if !self.ins.inserted.is_empty() || !self.ins.arrow_used {
             let text = core::mem::take(&mut self.ins.inserted);
             self.regs.inserted = super::Register::char(&text);
         }
@@ -829,6 +891,7 @@ impl Vim {
     }
 }
 
+#[derive(PartialEq)]
 enum Erase {
     Char,
     Word,

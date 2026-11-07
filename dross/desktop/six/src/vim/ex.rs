@@ -1108,7 +1108,12 @@ impl Vim {
             self.failed = false;
             self.track_lines(buffer, &mut pending);
         }
-        self.begin_line(true, true);
+        // What `:normal` left stays. `:s`, `:d` and the like go to the line's start.
+        if command.trim_start().starts_with("norm") {
+            self.fix_cursor();
+        } else {
+            self.begin_line(true, true);
+        }
     }
 
     // `:s`.

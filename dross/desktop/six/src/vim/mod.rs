@@ -158,6 +158,8 @@ pub struct Window {
     /// The line at the top of the pane, and how many lines fit.
     pub top: usize,
     pub rows: usize,
+    /// How many cells wide it is, which `gm` goes by.
+    pub cols: usize,
     /// Where `` ` `` goes back to: the `'` mark.
     pub previous: Pos,
     /// What that was, until the command that changed it has finished.
@@ -252,6 +254,10 @@ pub struct SearchState {
 }
 
 pub struct Vim {
+    /// Where a search that's being typed started.
+    preview_home: Option<(Pos, usize)>,
+    /// Where the cursor was when the last operator began, where `gw` puts it back.
+    op_cursor: Pos,
     buffers: Vec<Option<Buffer>>,
     windows: Vec<Option<Window>>,
     pub tabs: Vec<Tab>,
@@ -339,6 +345,8 @@ impl Vim {
             ins: insert::InsertState::default(),
             cmdline: cmdline::CmdLine::default(),
             effects: Vec::new(),
+            preview_home: None,
+            op_cursor: Pos::default(),
             note: None,
             note_is_error: false,
             waiting_clipboard: Vec::new(),
@@ -451,7 +459,6 @@ impl Vim {
         let id = self.buffer_id();
         self.file_arrived(id, read);
         self.set_cursor(Pos::default());
-        self.set_previous_mark();
     }
 
     // Keys.
@@ -550,6 +557,11 @@ impl Vim {
                 }
                 for change in &changes {
                     window.previous = shifted(window.previous, change);
+                    for (held, place) in &mut window.jumps {
+                        if *held == buffer {
+                            *place = shifted(*place, change);
+                        }
+                    }
                 }
                 if id != current {
                     for change in &changes {
@@ -692,10 +704,13 @@ impl Vim {
     fn edit(&mut self, start: Pos, end: Pos, text: &str) {
         let cursor = self.cursor();
         // What `U` goes back to, if this is the first change to this line.
-        if start.line == end.line
-            && !text.contains('\n')
-            && self.buffer().saved_line.as_ref().is_none_or(|(line, _, _)| *line != start.line)
-        {
+        let saved = self.buffer().saved_line.as_ref().map(|(line, _, _)| *line);
+        if start.line != end.line || text.contains('\n') {
+            // Lines coming or going move what `U` would go back to, so it goes back to nothing.
+            if saved.is_some_and(|line| line >= start.line) {
+                self.buffer_mut().saved_line = None;
+            }
+        } else if saved != Some(start.line) {
             let old = self.line(start.line).into_owned();
             let col = if cursor.line == start.line { cursor.col } else { 0 };
             self.buffer_mut().saved_line = Some((start.line, old, col));
@@ -821,6 +836,12 @@ impl Vim {
     pub fn set_rows(&mut self, window: usize, rows: usize) {
         if let Some(window) = self.window_at_mut(window) {
             window.rows = rows.max(1);
+        }
+    }
+
+    pub fn set_cols(&mut self, window: usize, cols: usize) {
+        if let Some(window) = self.window_at_mut(window) {
+            window.cols = cols.max(1);
         }
     }
 
@@ -1123,6 +1144,7 @@ impl Window {
             set_curswant: true,
             top: 0,
             rows: 24,
+            cols: 80,
             previous: Pos::default(),
             before_previous: None,
             jumps: Vec::new(),

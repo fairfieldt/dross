@@ -461,6 +461,7 @@ pub struct CodeEditor {
     fit: usize,
     /// Physical pixels from the corner to where text begins.
     gutter: i32,
+    scale: u32,
     gutter_cells: usize,
     /// How far along the lines the view is, in physical pixels.
     left: i32,
@@ -495,6 +496,7 @@ impl CodeEditor {
             rows: Vec::new(),
             fit: 0,
             gutter: 0,
+            scale: 1,
             gutter_cells: 0,
             left: 0,
             top: 0,
@@ -527,6 +529,12 @@ impl CodeEditor {
     /// How many lines fit, if that's changed since this was last asked.
     pub fn take_resized(&mut self) -> Option<usize> {
         core::mem::take(&mut self.resized).then_some(self.fit)
+    }
+
+    /// How many cells fit across, past the gutter.
+    pub fn cols(&self) -> usize {
+        let across = (self.width as i32 * self.scale as i32 - self.gutter).max(0) as u64;
+        (across * 1024 / self.painter.advance.max(1) as u64) as usize
     }
 
     /// What's being composed goes in as typed.
@@ -865,8 +873,10 @@ impl CodeEditor {
         let scale = cx.scale();
         self.painter.measure(cx.text_system(), scale);
         let fit = (size.height as i32 * scale as i32 / self.painter.line_height.max(1)).max(0) as usize;
+        let wider = size.width != self.width;
         self.width = size.width;
-        if fit != self.fit {
+        self.scale = scale;
+        if fit != self.fit || wider {
             self.fit = fit;
             self.resized = true;
             self.stale = true;

@@ -110,6 +110,7 @@ impl Vim {
             return;
         }
         let start = self.cursor();
+        self.op_cursor = start;
         let count1 = count.max(1);
         let cx = Context {
             count0: count,
@@ -316,6 +317,7 @@ impl Vim {
         let visual_start = self.visual_start;
         let curswant_end = self.window().curswant == usize::MAX && !self.window().set_curswant;
         self.buffer_mut().visual = Some((visual_start, cursor, super::normal::kind_number(kind)));
+        self.op_cursor = cursor;
         let (first, last) = if visual_start < cursor { (visual_start, cursor) } else { (cursor, visual_start) };
         let kind = if whole_lines { VisualKind::Line } else { kind };
         let line_kind = kind == VisualKind::Line;
@@ -767,6 +769,11 @@ impl Vim {
     fn op_change(&mut self, region: &mut Region, register: Option<char>) {
         let wanted_col = if region.linewise { 0 } else { region.start.col };
         if !self.buffer().no_lines {
+            // Vim saves the lines below first, from the one below, and `u` comes back there.
+            if region.linewise && region.line_count > 1 {
+                let cursor = self.cursor();
+                self.buffer_mut().begin_step(Pos::new(cursor.line + 1, cursor.col));
+            }
             self.ins.restart = true;
             self.op_delete(region, register);
             self.ins.restart = false;
@@ -797,17 +804,22 @@ impl Vim {
         let visual_start = self.visual_start;
         if kind != VisualKind::Block {
             // On a selection that isn't a block, these only start typing at one of its ends.
-            let (first, last) = if visual_start < cursor { (visual_start, cursor) } else { (cursor, visual_start) };
+            // Vim makes these line-wise first, which takes where the selection began to its line's start.
+            let begun = Pos::new(visual_start.line, 0);
+            let (first, last) = if begun < cursor { (begun, cursor) } else { (cursor, begun) };
             self.buffer_mut().visual = Some((visual_start, cursor, super::normal::kind_number(kind)));
             self.mode = Mode::Normal;
             if append {
+                let tabstop = self.options.tabstop;
                 let line = self.line(last.line);
                 let col = if last.col >= line.len() { prev_grapheme(&line, line.len()) } else { last.col };
-                let col = if col > 0 { next_grapheme(&line, col) } else { col };
+                let next = next_grapheme(&line, col);
+                // After the end, unless what's there is one cell at the line's very start.
+                let col = if vcol_of(&line, next, tabstop) > 1 { next } else { col };
                 drop(line);
                 self.set_cursor(Pos::new(last.line, col));
             } else {
-                self.set_cursor(Pos::new(first.line, 0));
+                self.set_cursor(first);
             }
             self.start_insert_here(count);
             return;
@@ -1209,6 +1221,10 @@ impl Vim {
         }
         if changed {
             self.note_change(region.start);
+        } else {
+            // Vim has saved the lines by now, so even this takes a `u`.
+            let cursor = self.cursor();
+            self.buffer_mut().empty_step(cursor);
         }
         let buffer = self.buffer_mut();
         buffer.change_start = if region.linewise { Pos::new(region.start.line, 0) } else { region.start };
@@ -1252,6 +1268,8 @@ impl Vim {
         if new != line[cursor.col..col] {
             self.edit(cursor, Pos::new(cursor.line, col), &new);
             self.note_change(cursor);
+        } else {
+            self.buffer_mut().empty_step(cursor);
         }
         let new_col = cursor.col + new.len();
         self.set_cursor(Pos::new(cursor.line, new_col));
@@ -1317,7 +1335,7 @@ impl Vim {
             if spaces {
                 let starts = rest.as_bytes().first().copied();
                 if starts.is_some() && starts != Some(b')') && sum != 0 {
-                    if end1 == Some(' ') {
+                    if matches!(end1, Some(' ' | '\t')) {
                         end1 = end2;
                     } else {
                         gap += 1;
@@ -1374,6 +1392,7 @@ impl Vim {
         self.buffer_mut().change_end = cursor;
         let Some(value) = self.register_for_put(register) else {
             self.building = None;
+            self.buffer_mut().empty_step(cursor);
             self.fail_note(m::register_empty());
             return;
         };
@@ -1480,7 +1499,6 @@ impl Vim {
         let at = Pos::new(cursor.line, col);
         let piece = lines.join("\n");
         let text = piece.repeat(count);
-        self.set_cursor(at);
         self.edit(at, at, &text);
         let added = text.bytes().filter(|b| *b == b'\n').count();
         let last_len = lines[lines.len() - 1].len();
@@ -1508,7 +1526,6 @@ impl Vim {
         }
         let added = lines.len() * count;
         let at = Pos::new(insert_line, 0);
-        self.set_cursor(Pos::new(insert_line.min(self.line_count() - 1), cursor.col));
         if insert_line >= self.line_count() {
             // After the last line, the rope's last line feed already ends what's there.
             let last = self.line_count() - 1;
@@ -1695,7 +1712,11 @@ impl Vim {
                 self.buffer_mut().change_end = Pos::new(cursor.line, last);
                 true
             }
-            None => false,
+            None => {
+                // Vim has saved the line by now, so even this takes a `u`.
+                self.buffer_mut().empty_step(cursor);
+                false
+            }
         }
     }
 
@@ -1741,70 +1762,107 @@ impl Vim {
     }
 
     /// `gq` and `gw`: fills lines to the text width, which for this editor is 79 columns.
+    /// `gq` and `gw`: joins each paragraph's lines and breaks them where they're too long, leaving the spacing inside a line alone.
     fn op_format(&mut self, region: &Region, keep_cursor: bool) {
-        let saved = self.cursor();
+        let saved = self.op_cursor;
         let width = 79usize;
         let tabstop = self.options.tabstop;
-        let mut out = String::new();
-        let mut line_no = region.start.line;
+        let first_line = region.start.line;
         let last = region.end.line;
-        let mut new_lines = 0;
+        let mut out: Vec<String> = Vec::new();
+        let mut saved_after = None;
+        let mut line_no = first_line;
         while line_no <= last {
             let text = self.line(line_no).into_owned();
             if text.trim().is_empty() {
-                out.push_str(&text);
-                out.push('\n');
-                new_lines += 1;
+                if line_no == saved.line {
+                    saved_after = Some(Pos::new(out.len(), saved.col.min(text.len())));
+                }
+                out.push(text);
                 line_no += 1;
                 continue;
             }
-            let indent_len = text.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
-            let indent = String::from(&text[..indent_len]);
-            let indent_cells = vcol_of(&text, indent_len, tabstop);
-            let mut words: Vec<String> = Vec::new();
+            // One line, with how far each source line's first kept byte is along it.
+            let mut joined = text;
+            let mut saved_at = (line_no == saved.line).then_some(saved.col);
+            line_no += 1;
             while line_no <= last {
                 let piece = self.line(line_no);
                 if piece.trim().is_empty() {
                     break;
                 }
-                words.extend(piece.split_ascii_whitespace().map(String::from));
+                let rest = piece.trim_start_matches([' ', '\t']);
+                let skipped = piece.len() - rest.len();
+                if line_no == saved.line {
+                    saved_at = Some(joined.len() + saved.col.saturating_sub(skipped));
+                }
+                if !joined.ends_with([' ', '\t']) {
+                    joined.push(' ');
+                }
+                joined.push_str(rest);
+                drop(piece);
                 line_no += 1;
             }
-            let mut current = indent.clone();
-            let mut cells_used = indent_cells;
-            let mut empty = true;
-            for word in words {
-                let word_cells: usize = word.chars().map(cells).sum();
-                if !empty && cells_used + 1 + word_cells > width {
-                    out.push_str(&current);
-                    out.push('\n');
-                    new_lines += 1;
-                    current = indent.clone();
-                    cells_used = indent_cells;
-                    empty = true;
+            // Breaking at the last white that keeps the line in width, or else at the first there is.
+            let indent = if self.options.autoindent {
+                let white = joined.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+                self.indent_text(vcol_of(&joined, white, tabstop))
+            } else {
+                String::new()
+            };
+            let mut consumed = 0;
+            let mut current = joined;
+            loop {
+                let lead = current.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+                let (mut fit, mut cells_used, mut any) = (None, 0, None);
+                for (at, c) in current.char_indices() {
+                    cells_used += if c == '\t' { tabstop - cells_used % tabstop } else { cells(c) };
+                    if at >= lead && matches!(c, ' ' | '\t') {
+                        if any.is_none() {
+                            any = Some(at);
+                        }
+                        if cells_used <= width + 1 {
+                            fit = Some(at);
+                        }
+                    }
+                    if cells_used > width && any.is_some() {
+                        break;
+                    }
                 }
-                if !empty {
-                    current.push(' ');
-                    cells_used += 1;
+                let too_wide = cells_used > width;
+                let Some(at) = fit.or(any).filter(|_| too_wide) else {
+                    if let Some(place) = saved_at.filter(|_| saved_after.is_none()) {
+                        saved_after = Some(Pos::new(out.len(), place.saturating_sub(consumed).min(current.len())));
+                    }
+                    out.push(current);
+                    break;
+                };
+                let kept = current[..at].trim_end_matches([' ', '\t']).len();
+                let rest = current[at..].trim_start_matches([' ', '\t']);
+                let next_start = current.len() - rest.len();
+                if let Some(place) = saved_at.filter(|place| saved_after.is_none() && *place < consumed + next_start) {
+                    saved_after = Some(Pos::new(out.len(), place.saturating_sub(consumed).min(kept)));
                 }
-                current.push_str(&word);
-                cells_used += word_cells;
-                empty = false;
+                out.push(String::from(&current[..kept]));
+                consumed += next_start;
+                consumed = consumed.saturating_sub(indent.len());
+                current = alloc::format!("{indent}{rest}");
             }
-            out.push_str(&current);
-            out.push('\n');
-            new_lines += 1;
         }
-        let end_line = last;
-        let start = Pos::new(region.start.line, 0);
-        let old_end = Pos::new(end_line, self.buffer().line_len(end_line));
-        let text = out.strip_suffix('\n').unwrap_or(&out);
-        self.set_cursor(start);
-        self.edit(start, old_end, text);
+        let start = Pos::new(first_line, 0);
+        let old_end = Pos::new(last, self.buffer().line_len(last));
+        let new_lines = out.len();
+        let text = out.join("\n");
+        self.edit(start, old_end, &text);
         if keep_cursor {
-            self.set_cursor(saved);
+            let place = match saved_after {
+                Some(place) => Pos::new(first_line + place.line, place.col),
+                None => saved,
+            };
+            self.set_cursor(Pos::new(place.line.min(self.line_count() - 1), place.col));
+            self.fix_cursor();
         } else {
-            let line = (region.start.line + new_lines).saturating_sub(1).min(self.line_count() - 1);
+            let line = (first_line + new_lines).saturating_sub(1).min(self.line_count() - 1);
             self.set_cursor(Pos::new(line, 0));
             self.begin_line(true, true);
         }

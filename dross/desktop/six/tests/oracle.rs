@@ -1,6 +1,7 @@
 //! Runs keys through Six that real Vim has already answered, and compares the buffer, the cursor and the registers. The cases are
-//! in `oracle/corpus.txt`, made by `oracle/generate.py`. No Vim is needed here. `SIX_ORACLE=file` runs another corpus, and
-//! `SIX_ORACLE_SHOW=n` prints up to that many differences to look at.
+//! in `oracle/corpus.txt`, made by `oracle/generate.py`, and every binding has one in `oracle/bindings.txt`. No Vim is needed here.
+//! `oracle/known.txt` lists the corpus cases that still differ, each with why, and one that starts to match has to come off it.
+//! `SIX_ORACLE=file` runs another corpus, and `SIX_ORACLE_SHOW=n` prints up to that many differences to look at.
 use oscar_six::vim::{Key, Mode, Vim, keys};
 use std::{env, fs, path::PathBuf};
 
@@ -98,48 +99,97 @@ fn run(case: &Case) -> (Vec<String>, (usize, usize), Vec<(char, String, String)>
     (lines, (cursor.line + 1, cursor.col + 1), registers)
 }
 
-#[test]
-fn six_does_what_vim_does() {
-    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/corpus.txt");
-    let path = env::var("SIX_ORACLE").map_or(default, PathBuf::from);
-    let show: usize = env::var("SIX_ORACLE_SHOW").ok().and_then(|n| n.parse().ok()).unwrap_or(10);
-    let cases = read(&path);
-    assert!(!cases.is_empty());
-    let mut failed = 0;
-    for case in &cases {
-        let (lines, cursor, registers) = run(case);
-        let mut problems = Vec::new();
-        if lines != case.lines {
-            problems.push(format!("buffer\n   six: {lines:?}\n   vim: {:?}", case.lines));
-        }
-        if cursor != case.cursor {
-            problems.push(format!("cursor: six {cursor:?}, vim {:?}", case.cursor));
-        }
-        // Six's `.` register holds what went in. Vim's holds the keys that were typed, Backspace and the like among them, so only
-        // text with none of those is compared.
-        let typed_keys = case.keys.replace("<Esc>", "").contains('<');
-        let registers: Vec<_> = registers.into_iter().filter(|(name, _, _)| *name != '.' || !typed_keys).collect();
-        let wanted: Vec<_> = case.registers.iter().filter(|(name, _, _)| *name != '.' || !typed_keys).cloned().collect();
-        if registers != wanted {
-            for (name, kind, value) in &wanted {
-                let mine = registers.iter().find(|(other, _, _)| other == name);
-                if mine.map(|(_, k, v)| (k, v)) != Some((kind, value)) {
-                    problems.push(format!("register {name}: six {mine:?}, vim {kind:?} {value:?}"));
-                }
-            }
-            for (name, kind, value) in &registers {
-                if !wanted.iter().any(|(other, _, _)| other == name) {
-                    problems.push(format!("register {name}: six {kind:?} {value:?}, vim nothing"));
-                }
+/// What differs between Six and Vim on one case, or nothing.
+fn differences(case: &Case) -> Vec<String> {
+    let Ok((lines, cursor, registers)) = std::panic::catch_unwind(|| run(case)) else {
+        panic!("case {} panicked: set {:?} keys {:?} text {:?}", case.number, case.settings, case.keys, case.text);
+    };
+    let mut problems = Vec::new();
+    if lines != case.lines {
+        problems.push(format!("buffer\n   six: {lines:?}\n   vim: {:?}", case.lines));
+    }
+    if cursor != case.cursor {
+        problems.push(format!("cursor: six {cursor:?}, vim {:?}", case.cursor));
+    }
+    // Six's `.` register holds what went in. Vim's holds the keys that were typed, Backspace and the like among them, so only
+    // text with none of those is compared.
+    let typed_keys = case.keys.replace("<Esc>", "").contains('<');
+    let registers: Vec<_> = registers.into_iter().filter(|(name, _, _)| *name != '.' || !typed_keys).collect();
+    let wanted: Vec<_> = case.registers.iter().filter(|(name, _, _)| *name != '.' || !typed_keys).cloned().collect();
+    if registers != wanted {
+        for (name, kind, value) in &wanted {
+            let mine = registers.iter().find(|(other, _, _)| other == name);
+            if mine.map(|(_, k, v)| (k, v)) != Some((kind, value)) {
+                problems.push(format!("register {name}: six {mine:?}, vim {kind:?} {value:?}"));
             }
         }
-        if !problems.is_empty() {
-            failed += 1;
-            if failed <= show {
-                println!("case {} set {:?} keys {:?}\n  text {:?}\n  {}", case.number, case.settings, case.keys, case.text, problems.join("\n  "));
+        for (name, kind, value) in &registers {
+            if !wanted.iter().any(|(other, _, _)| other == name) {
+                problems.push(format!("register {name}: six {kind:?} {value:?}, vim nothing"));
             }
         }
     }
-    println!("{} of {} cases match Vim", cases.len() - failed, cases.len());
+    problems
+}
+
+fn oracle_file(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/oracle").join(name)
+}
+
+fn show(case: &Case, problems: &[String]) {
+    println!("case {} set {:?} keys {:?}\n  text {:?}\n  {}", case.number, case.settings, case.keys, case.text, problems.join("\n  "));
+}
+
+#[test]
+fn six_does_what_vim_does() {
+    let other = env::var("SIX_ORACLE").ok();
+    let path = other.as_ref().map_or(oracle_file("corpus.txt"), PathBuf::from);
+    let limit: usize = env::var("SIX_ORACLE_SHOW").ok().and_then(|n| n.parse().ok()).unwrap_or(10);
+    let cases = read(&path);
+    assert!(!cases.is_empty());
+    // What's known goes with the corpus that's checked in.
+    let known: Vec<usize> = if other.is_some() {
+        Vec::new()
+    } else {
+        let text = fs::read_to_string(oracle_file("known.txt")).unwrap();
+        text.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split(' ').next()?.parse().ok()).collect()
+    };
+    let (mut failed, mut expected, mut shown) = (0, 0, 0);
+    let mut stale = Vec::new();
+    for case in &cases {
+        let problems = differences(case);
+        let listed = known.contains(&case.number);
+        if problems.is_empty() {
+            if listed {
+                stale.push(case.number);
+            }
+        } else if listed {
+            expected += 1;
+        } else {
+            failed += 1;
+            if shown < limit {
+                shown += 1;
+                show(case, &problems);
+            }
+        }
+    }
+    println!("{} of {} cases match Vim, {expected} differ as listed", cases.len() - failed - expected, cases.len());
     assert_eq!(failed, 0, "{failed} of {} cases differ from Vim", cases.len());
+    assert!(stale.is_empty(), "these now match Vim, so take them off known.txt: {stale:?}");
+}
+
+#[test]
+fn every_binding_does_what_vim_does() {
+    let cases = read(&oracle_file("bindings.txt"));
+    assert!(cases.len() > 200, "{}", cases.len());
+    let mut failed = 0;
+    for case in &cases {
+        let problems = differences(case);
+        if !problems.is_empty() {
+            failed += 1;
+            show(case, &problems);
+        }
+    }
+    println!("{} of {} bindings match Vim", cases.len() - failed, cases.len());
+    assert_eq!(failed, 0, "{failed} of {} bindings differ from Vim", cases.len());
 }

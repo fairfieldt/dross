@@ -1238,6 +1238,8 @@ impl Vim {
             self.fail();
             return;
         };
+        // It's what `n` goes on looking for.
+        self.search.text = alloc::format!("\\V\\<{}\\>", word.replace('\\', "\\\\"));
         // From the file's start for a global name, from the block's for a local one.
         let cursor = self.cursor();
         let start = if global {

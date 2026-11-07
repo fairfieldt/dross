@@ -763,14 +763,25 @@ impl Vim {
         let offset = parse_offset(&offset_text);
         let mut pos = self.cursor();
         // With a character offset, the search starts where the match would be, so that `n` moves on.
+        let mut from_top = false;
         if !offset.line && offset.off != 0 {
             let steps = offset.off.unsigned_abs() as usize;
             for _ in 0..steps {
+                if offset.off > 0 && pos == Pos::default() {
+                    // Before the file's start, where a match at its very first character counts.
+                    from_top = !backward;
+                    break;
+                }
                 pos = if offset.off > 0 { self.decl_pos(pos).0 } else { self.incl_pos(pos).0 };
             }
         }
-        for _ in 0..count {
-            match self.search_from(&pattern, pos, backward, offset.end) {
+        for round in 0..count {
+            let found = if round == 0 && from_top && !offset.end {
+                self.first_match_from(&pattern, Pos::default())
+            } else {
+                self.search_from(&pattern, pos, backward, offset.end)
+            };
+            match found {
                 Some(found) => pos = found,
                 None => {
                     self.fail_note(m::pattern_not_found(text));
@@ -878,9 +889,23 @@ impl Vim {
         self.search_from(&pattern, self.cursor(), backward, false)
     }
 
-    /// The word under the cursor, as a walk would see it.
-    pub(super) fn _walker(&self) -> Walker<'_> {
-        Walker::new(self.buffer(), self.cursor())
+    /// Moves to where a search being typed would land, for `incsearch`, from wherever it started.
+    pub fn preview_search(&mut self, typed: &str, backward: bool) {
+        let home = *self.preview_home.get_or_insert((self.cursor(), self.window().top));
+        self.preview_end();
+        self.preview_home = Some(home);
+        if let Some(found) = self.search_preview(typed, backward) {
+            self.set_cursor(found);
+            self.scroll_to_cursor();
+        }
+    }
+
+    /// Back to where it started, so that the search itself goes from there.
+    pub(super) fn preview_end(&mut self) {
+        if let Some((cursor, top)) = self.preview_home.take() {
+            self.set_cursor(cursor);
+            self.window_mut().top = top;
+        }
     }
 }
 

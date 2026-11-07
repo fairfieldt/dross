@@ -255,11 +255,14 @@ impl Buffer {
 
     pub fn offset(&self, pos: Pos) -> usize {
         let line = pos.line.min(self.line_count());
-        self.rope.line_to_byte(line) + pos.col.min(self.line_len(line))
+        let at = self.rope.line_to_byte(line) + pos.col.min(self.line_len(line));
+        // `go` counts bytes, so a place can land inside a character. The whole character is what it means.
+        self.rope.char_to_byte(self.rope.byte_to_char(at))
     }
 
     pub fn pos_at(&self, offset: usize) -> Pos {
         let offset = offset.min(self.rope.len_bytes());
+        let offset = self.rope.char_to_byte(self.rope.byte_to_char(offset));
         let line = self.rope.byte_to_line(offset).min(self.line_count() - 1);
         Pos::new(line, offset - self.rope.line_to_byte(line))
     }
@@ -330,7 +333,14 @@ impl Buffer {
         self.no_lines = true;
     }
 
-    fn begin_step(&mut self, cursor: Pos) {
+    /// An undo step that changes nothing.
+    pub fn empty_step(&mut self, cursor: Pos) {
+        self.sync();
+        self.begin_step(cursor);
+        self.sync();
+    }
+
+    pub fn begin_step(&mut self, cursor: Pos) {
         if self.open_step {
             return;
         }
@@ -358,7 +368,7 @@ impl Buffer {
         self.generation += 1;
         self.adjust_marks(first, col, removed_breaks, added_breaks, new.len());
         // Lines from `first` were replaced. An edit ending in a line feed at a line's start touches no line after it.
-        let whole = col == 0 && old.ends_with('\n') && (new.is_empty() || new.ends_with('\n'));
+        let whole = col == 0 && (old.is_empty() || old.ends_with('\n')) && (new.is_empty() || new.ends_with('\n'));
         let removed = removed_breaks + usize::from(!whole);
         let added = added_breaks + usize::from(!whole);
         let recolored = self.relex_after(first, removed, added);

@@ -1,0 +1,4912 @@
+case 0
+text one two.three  four\n  five six\n\nseven eight\n
+keys h
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 1
+text one two.three  four\n  five six\n\nseven eight\n
+keys lh
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 2
+text one two.three  four\n  five six\n\nseven eight\n
+keys l
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 3
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2l
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+end
+case 4
+text one two.three  four\n  five six\n\nseven eight\n
+keys j
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+end
+case 5
+text one two.three  four\n  five six\n\nseven eight\n
+keys k
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 6
+text one two.three  four\n  five six\n\nseven eight\n
+keys jk
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 7
+text one two.three  four\n  five six\n\nseven eight\n
+keys <Left>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 8
+text one two.three  four\n  five six\n\nseven eight\n
+keys l<Left>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 9
+text one two.three  four\n  five six\n\nseven eight\n
+keys <Right>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 10
+text one two.three  four\n  five six\n\nseven eight\n
+keys <Up>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 11
+text one two.three  four\n  five six\n\nseven eight\n
+keys j<Up>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 12
+text one two.three  four\n  five six\n\nseven eight\n
+keys <Down>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+end
+case 13
+text one two.three  four\n  five six\n\nseven eight\n
+keys <Space>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 14
+text one two.three  four\n  five six\n\nseven eight\n
+keys l<BS>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 15
+text one two.three  four\n  five six\n\nseven eight\n
+keys w
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 16
+text one two.three  four\n  five six\n\nseven eight\n
+keys W
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 17
+text one two.three  four\n  five six\n\nseven eight\n
+keys b
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 18
+text one two.three  four\n  five six\n\nseven eight\n
+keys wb
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 19
+text one two.three  four\n  five six\n\nseven eight\n
+keys wwB
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 20
+text one two.three  four\n  five six\n\nseven eight\n
+keys e
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+end
+case 21
+text one two.three  four\n  five six\n\nseven eight\n
+keys E
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+end
+case 22
+text one two.three  four\n  five six\n\nseven eight\n
+keys ge
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 23
+text one two.three  four\n  five six\n\nseven eight\n
+keys wwge
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 7
+end
+case 24
+text one two.three  four\n  five six\n\nseven eight\n
+keys wwgE
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+end
+case 25
+text one two.three  four\n  five six\n\nseven eight\n
+keys $0
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 26
+text one two.three  four\n  five six\n\nseven eight\n
+keys j^
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+end
+case 27
+text one two.three  four\n  five six\n\nseven eight\n
+keys $
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 19
+end
+case 28
+text one two.three  four\n  five six\n\nseven eight\n
+keys g_
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 19
+end
+case 29
+text one two.three  four\n  five six\n\nseven eight\n
+keys 3|
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+end
+case 30
+text one two.three  four\n  five six\n\nseven eight\n
+keys fw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 6
+end
+case 31
+text one two.three  four\n  five six\n\nseven eight\n
+keys Fo
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 32
+text one two.three  four\n  five six\n\nseven eight\n
+keys $Fo
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 17
+end
+case 33
+text one two.three  four\n  five six\n\nseven eight\n
+keys tw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 34
+text one two.three  four\n  five six\n\nseven eight\n
+keys lTo
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 35
+text one two.three  four\n  five six\n\nseven eight\n
+keys fo;
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 17
+end
+case 36
+text one two.three  four\n  five six\n\nseven eight\n
+keys fo;,
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 7
+end
+case 37
+text one two.three  four\n  five six\n\nseven eight\n
+keys G
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 4 1
+end
+case 38
+text one two.three  four\n  five six\n\nseven eight\n
+keys Ggg
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 39
+text one two.three  four\n  five six\n\nseven eight\n
+keys 3G
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 3 1
+end
+case 40
+text one two.three  four\n  five six\n\nseven eight\n
+keys 5go
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 41
+text one two.three  four\n  five six\n\nseven eight\n
+keys 50%
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+end
+case 42
+text one two.three  four\n  five six\n\nseven eight\n
+keys +
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+end
+case 43
+text one two.three  four\n  five six\n\nseven eight\n
+keys j-
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 44
+text one two.three  four\n  five six\n\nseven eight\n
+keys j_
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+end
+case 45
+text one two.three  four\n  five six\n\nseven eight\n
+keys <CR>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+end
+case 46
+text one two.three  four\n  five six\n\nseven eight\n
+keys gj
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+end
+case 47
+text one two.three  four\n  five six\n\nseven eight\n
+keys jgk
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 48
+text one two.three  four\n  five six\n\nseven eight\n
+keys lllg0
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 49
+text one two.three  four\n  five six\n\nseven eight\n
+keys jg^
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+end
+case 50
+text one two.three  four\n  five six\n\nseven eight\n
+keys g$
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 19
+end
+case 51
+text one two.three  four\n  five six\n\nseven eight\n
+keys gm
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 19
+end
+case 52
+text one two.three  four\n  five six\n\nseven eight\n
+keys n
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 53
+text one two.three  four\n  five six\n\nseven eight\n
+keys N
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 54
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys {
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+end
+case 55
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys }
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 2 1
+end
+case 56
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys }{
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+end
+case 57
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys (
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+end
+case 58
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys )
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 8
+end
+case 59
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys ))(
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 8
+end
+case 60
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys [[
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 1
+end
+case 61
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys ]]
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 4 1
+end
+case 62
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys []
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 1
+end
+case 63
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys ][
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 4 1
+end
+case 64
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(%
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 13
+end
+case 65
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys $%
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 4 1
+end
+case 66
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jf(l[(
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 2 6
+end
+case 67
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jf(])
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 2 8
+end
+case 68
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jll[{
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 15
+end
+case 69
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys ]}
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 1
+end
+case 70
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(l])
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 13
+end
+case 71
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jf<%
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 2 16
+end
+case 72
+text foo bar foo\nbaz foo\n\nbar\n
+keys *
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 9
+reg / v \\<foo\\>
+end
+case 73
+text foo bar foo\nbaz foo\n\nbar\n
+keys #
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 2 5
+reg / v \\<foo\\>
+end
+case 74
+text foo bar foo\nbaz foo\n\nbar\n
+keys g*
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 9
+reg / v foo
+end
+case 75
+text foo bar foo\nbaz foo\n\nbar\n
+keys g#
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 2 5
+reg / v foo
+end
+case 76
+text foo bar foo\nbaz foo\n\nbar\n
+keys /bar<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v bar
+end
+case 77
+text foo bar foo\nbaz foo\n\nbar\n
+keys ?baz<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 2 1
+reg / v baz
+end
+case 78
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo<CR>n
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 2 5
+reg / v foo
+end
+case 79
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo<CR>N
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 80
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo/e<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 3
+reg / v foo
+end
+case 81
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo/e+1<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 4
+reg / v foo
+end
+case 82
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo/s+1<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 2
+reg / v foo
+end
+case 83
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo/b+1<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 2
+reg / v foo
+end
+case 84
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo/+1<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 2 1
+reg / v foo
+end
+case 85
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 9
+reg / v foo
+end
+case 86
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\vb(a)r<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v \\vb(a)r
+end
+case 87
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\Vbar<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v \\Vbar
+end
+case 88
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\cBAR<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v \\cBAR
+end
+case 89
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\<foo\\><CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 9
+reg / v \\<foo\\>
+end
+case 90
+text foo bar foo\nbaz foo\n\nbar\n
+keys /o\\+<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 2
+reg / v o\\+
+end
+case 91
+text foo bar foo\nbaz foo\n\nbar\n
+keys /ba\\=r<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v ba\\=r
+end
+case 92
+text foo bar foo\nbaz foo\n\nbar\n
+keys /o\\{2}<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 2
+reg / v o\\{2}
+end
+case 93
+text foo bar foo\nbaz foo\n\nbar\n
+keys /o\\{-1,}<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 2
+reg / v o\\{-1,}
+end
+case 94
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\(bar\\|baz\\)<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v \\(bar\\|baz\\)
+end
+case 95
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\%(bar\\)<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v \\%(bar\\)
+end
+case 96
+text foo bar foo\nbaz foo\n\nbar\n
+keys /^baz<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 2 1
+reg / v ^baz
+end
+case 97
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo$<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 9
+reg / v foo$
+end
+case 98
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo\\zs bar<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 4
+reg / v foo\\zs bar
+end
+case 99
+text foo bar foo\nbaz foo\n\nbar\n
+keys /foo\\ze bar<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo\\ze bar
+end
+case 100
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\d<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v \\d
+end
+case 101
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\s<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 4
+reg / v \\s
+end
+case 102
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\S\\s<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 3
+reg / v \\S\\s
+end
+case 103
+text foo bar foo\nbaz foo\n\nbar\n
+keys /[fb]oo<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 9
+reg / v [fb]oo
+end
+case 104
+text foo bar foo\nbaz foo\n\nbar\n
+keys /[[:alpha:]]<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 2
+reg / v [[:alpha:]]
+end
+case 105
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\n<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 11
+reg / v \\n
+end
+case 106
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\%x62<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 5
+reg / v \\%x62
+end
+case 107
+text foo bar foo\nbaz foo\n\nbar\n
+keys /\\_s<CR>
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 4
+reg / v \\_s
+end
+case 108
+text one two.three  four\n  five six\n\nseven eight\n
+keys dw
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one 
+reg - v one 
+end
+case 109
+text one two.three  four\n  five six\n\nseven eight\n
+keys d2w
+line .three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two
+reg - v one two
+end
+case 110
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2dw
+line .three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two
+reg - v one two
+end
+case 111
+text one two.three  four\n  five six\n\nseven eight\n
+keys dd
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 112
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2dd
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 1 V one two.three  four\n  five six
+end
+case 113
+text one two.three  four\n  five six\n\nseven eight\n
+keys d$
+line 
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two.three  four
+reg - v one two.three  four
+end
+case 114
+text one two.three  four\n  five six\n\nseven eight\n
+keys de
+line  two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one
+reg - v one
+end
+case 115
+text one two.three  four\n  five six\n\nseven eight\n
+keys db
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 116
+text one two.three  four\n  five six\n\nseven eight\n
+keys wdb
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one 
+reg - v one 
+end
+case 117
+text one two.three  four\n  five six\n\nseven eight\n
+keys dfw
+line o.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one tw
+reg - v one tw
+end
+case 118
+text one two.three  four\n  five six\n\nseven eight\n
+keys dtw
+line wo.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one t
+reg - v one t
+end
+case 119
+text one two.three  four\n  five six\n\nseven eight\n
+keys dj
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 1 V one two.three  four\n  five six
+end
+case 120
+text one two.three  four\n  five six\n\nseven eight\n
+keys dk
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 121
+text one two.three  four\n  five six\n\nseven eight\n
+keys jdk
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 1 V one two.three  four\n  five six
+end
+case 122
+text one two.three  four\n  five six\n\nseven eight\n
+keys dG
+line 
+cursor 1 1
+reg " V one two.three  four\n  five six\n\nseven eight
+reg 1 V one two.three  four\n  five six\n\nseven eight
+end
+case 123
+text one two.three  four\n  five six\n\nseven eight\n
+keys dgg
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 124
+text one two.three  four\n  five six\n\nseven eight\n
+keys cwx<Esc>
+line x two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one
+reg - v one
+reg . v x
+end
+case 125
+text one two.three  four\n  five six\n\nseven eight\n
+keys ccx<Esc>
+line x
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg . v x
+reg 1 V one two.three  four
+end
+case 126
+text one two.three  four\n  five six\n\nseven eight\n
+keys cc<Esc>
+line 
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 127
+text one two.three  four\n  five six\n\nseven eight\n
+keys yw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one 
+reg 0 v one 
+end
+case 128
+text one two.three  four\n  five six\n\nseven eight\n
+keys yy
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 129
+text one two.three  four\n  five six\n\nseven eight\n
+keys y$
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two.three  four
+reg 0 v one two.three  four
+end
+case 130
+text one two.three  four\n  five six\n\nseven eight\n
+keys ywP
+line one one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v one 
+reg 0 v one 
+end
+case 131
+text one two.three  four\n  five six\n\nseven eight\n
+keys >>
+line \tone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 132
+text one two.three  four\n  five six\n\nseven eight\n
+keys <<
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 133
+text one two.three  four\n  five six\n\nseven eight\n
+keys j<<
+line one two.three  four
+line five six
+line 
+line seven eight
+cursor 2 1
+end
+case 134
+text one two.three  four\n  five six\n\nseven eight\n
+keys >j
+line \tone two.three  four
+line \t  five six
+line 
+line seven eight
+cursor 1 2
+end
+case 135
+text one two.three  four\n  five six\n\nseven eight\n
+keys <j
+line one two.three  four
+line five six
+line 
+line seven eight
+cursor 1 1
+end
+case 136
+text one two.three  four\n  five six\n\nseven eight\n
+keys ==
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 137
+text one two.three  four\n  five six\n\nseven eight\n
+keys j==
+line one two.three  four
+line five six
+line 
+line seven eight
+cursor 2 1
+end
+case 138
+text one two.three  four\n  five six\n\nseven eight\n
+keys =j
+line one two.three  four
+line five six
+line 
+line seven eight
+cursor 1 1
+end
+case 139
+text one two.three  four\n  five six\n\nseven eight\n
+keys g~w
+line ONE two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 140
+text one two.three  four\n  five six\n\nseven eight\n
+keys g~~
+line ONE TWO.THREE  FOUR
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 141
+text one two.three  four\n  five six\n\nseven eight\n
+keys g~g~
+line ONE TWO.THREE  FOUR
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 142
+text one two.three  four\n  five six\n\nseven eight\n
+keys guw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 143
+text one two.three  four\n  five six\n\nseven eight\n
+keys guu
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 144
+text one two.three  four\n  five six\n\nseven eight\n
+keys gugu
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 145
+text one two.three  four\n  five six\n\nseven eight\n
+keys gUw
+line ONE two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 146
+text one two.three  four\n  five six\n\nseven eight\n
+keys gUU
+line ONE TWO.THREE  FOUR
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 147
+text one two.three  four\n  five six\n\nseven eight\n
+keys gUgU
+line ONE TWO.THREE  FOUR
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 148
+text one two.three  four\n  five six\n\nseven eight\n
+keys g?w
+line bar two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 149
+text one two.three  four\n  five six\n\nseven eight\n
+keys g??
+line bar gjb.guerr  sbhe
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 150
+text one two.three  four\n  five six\n\nseven eight\n
+keys g?g?
+line bar gjb.guerr  sbhe
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 151
+text one two.three  four\n  five six\n\nseven eight\n
+keys dvj
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 152
+text one two.three  four\n  five six\n\nseven eight\n
+keys dve
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+end
+case 153
+text one two.three  four\n  five six\n\nseven eight\n
+keys dVw
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 154
+text one two.three  four\n  five six\n\nseven eight\n
+keys d<C-v>j
+line ne two.three  four
+line  five six
+line 
+line seven eight
+cursor 1 1
+reg " \x161 o\n 
+reg 1 \x161 o\n 
+end
+case 155
+text one two.three  four\n  five six\n\nseven eight\n
+keys yvj
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 156
+text one two.three  four\n  five six\n\nseven eight\n
+keys gqq
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 157
+text one two.three  four\n  five six\n\nseven eight\n
+keys gqj
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 1
+end
+case 158
+text one two.three  four\n  five six\n\nseven eight\n
+keys gww
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 159
+text one two.three  four\n  five six\n\nseven eight\n
+keys gwj
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 1
+end
+case 160
+text one two.three  four\n  five six\n\nseven eight\n
+keys diw
+line  two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one
+reg - v one
+end
+case 161
+text one two.three  four\n  five six\n\nseven eight\n
+keys daw
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one 
+reg - v one 
+end
+case 162
+text one two.three  four\n  five six\n\nseven eight\n
+keys wdiw
+line one .three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+reg " v two
+reg - v two
+end
+case 163
+text one two.three  four\n  five six\n\nseven eight\n
+keys wdaw
+line one.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v  two
+reg - v  two
+end
+case 164
+text one two.three  four\n  five six\n\nseven eight\n
+keys diW
+line  two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one
+reg - v one
+end
+case 165
+text one two.three  four\n  five six\n\nseven eight\n
+keys daW
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one 
+reg - v one 
+end
+case 166
+text one two.three  four\n  five six\n\nseven eight\n
+keys d2aw
+line .three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two
+reg - v one two
+end
+case 167
+text one two.three  four\n  five six\n\nseven eight\n
+keys viw<Esc>x
+line on two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v e
+reg - v e
+end
+case 168
+text one two.three  four\n  five six\n\nseven eight\n
+keys vaw<Esc>x
+line onetwo.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v  
+reg - v  
+end
+case 169
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys dis
+line  Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+reg " v First.
+reg - v First.
+end
+case 170
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys das
+line Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+reg " v First. 
+reg - v First. 
+end
+case 171
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys dip
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+reg " V First. Second one! Third?
+reg 1 V First. Second one! Third?
+end
+case 172
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys dap
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+reg " V First. Second one! Third?\n
+reg 1 V First. Second one! Third?\n
+end
+case 173
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys jjdip
+line First. Second one! Third?
+line 
+line 
+line last
+cursor 3 1
+reg " V Next one here.\nmore
+reg 1 V Next one here.\nmore
+end
+case 174
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys jjdap
+line First. Second one! Third?
+line 
+line last
+cursor 3 1
+reg " V Next one here.\nmore\n
+reg 1 V Next one here.\nmore\n
+end
+case 175
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys vip<Esc>x
+line irst. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 1 1
+reg " v F
+reg - v F
+end
+case 176
+text First. Second one! Third?\n\nNext one here.\nmore\n\nlast\n
+keys vap<Esc>x
+line First. Second one! Third?
+line 
+line Next one here.
+line more
+line 
+line last
+cursor 2 1
+end
+case 177
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(ldi(
+line fn f() {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 6
+reg " v a, b[1]
+reg - v a, b[1]
+end
+case 178
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(lda(
+line fn f {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 5
+reg " v (a, b[1])
+reg - v (a, b[1])
+end
+case 179
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(ldib
+line fn f() {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 6
+reg " v a, b[1]
+reg - v a, b[1]
+end
+case 180
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(ldab
+line fn f {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 5
+reg " v (a, b[1])
+reg - v (a, b[1])
+end
+case 181
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(ldi)
+line fn f() {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 6
+reg " v a, b[1]
+reg - v a, b[1]
+end
+case 182
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f[ldi[
+line fn f(a, b[]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 11
+reg " v 1
+reg - v 1
+end
+case 183
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f[lda[
+line fn f(a, b) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 10
+reg " v [1]
+reg - v [1]
+end
+case 184
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f[ldi]
+line fn f(a, b[]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 11
+reg " v 1
+reg - v 1
+end
+case 185
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys fadi{
+line fn f(a, b[1]) {
+line }
+cursor 2 1
+reg " V     g(a) <x> {y}\n    "q r" 's t' `u v`
+reg 1 V     g(a) <x> {y}\n    "q r" 's t' `u v`
+end
+case 186
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys fada{
+line fn f(a, b[1]) 
+cursor 1 14
+reg " v {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}
+reg 1 v {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}
+end
+case 187
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jdiB
+line fn f(a, b[1]) {
+line }
+cursor 2 1
+reg " V     g(a) <x> {y}\n    "q r" 's t' `u v`
+reg 1 V     g(a) <x> {y}\n    "q r" 's t' `u v`
+end
+case 188
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jdaB
+line fn f(a, b[1]) 
+cursor 1 14
+reg " v {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}
+reg 1 v {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}
+end
+case 189
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jfydi}
+line fn f(a, b[1]) {
+line     g(a) <x> {}
+line     "q r" 's t' `u v`
+line }
+cursor 2 15
+reg " v y
+reg - v y
+end
+case 190
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jfxdi<
+line fn f(a, b[1]) {
+line     g(a) <> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 2 11
+reg " v x
+reg - v x
+end
+case 191
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jfxda<
+line fn f(a, b[1]) {
+line     g(a)  {y}
+line     "q r" 's t' `u v`
+line }
+cursor 2 10
+reg " v <x>
+reg - v <x>
+end
+case 192
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jfxdi>
+line fn f(a, b[1]) {
+line     g(a) <> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 2 11
+reg " v x
+reg - v x
+end
+case 193
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jjf"ldi"
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "" 's t' `u v`
+line }
+cursor 3 6
+reg " v q r
+reg - v q r
+end
+case 194
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jjf"lda"
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     's t' `u v`
+line }
+cursor 3 5
+reg " v "q r" 
+reg - v "q r" 
+end
+case 195
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jjf'ldi'
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" '' `u v`
+line }
+cursor 3 12
+reg " v s t
+reg - v s t
+end
+case 196
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jjf'lda'
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" `u v`
+line }
+cursor 3 11
+reg " v 's t' 
+reg - v 's t' 
+end
+case 197
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jjf`ldi`
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' ``
+line }
+cursor 3 18
+reg " v u v
+reg - v u v
+end
+case 198
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jjf`lda`
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t'
+line }
+cursor 3 15
+reg " v  `u v`
+reg - v  `u v`
+end
+case 199
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(lvi(<Esc>x
+line fn f(a, b[1) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 12
+reg " v ]
+reg - v ]
+end
+case 200
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys f(lva(<Esc>x
+line fn f(a, b[1] {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 13
+reg " v )
+reg - v )
+end
+case 201
+text <a><b>text</b></a>\n
+keys fxdit
+line <a><b></b></a>
+cursor 1 7
+reg " v text
+reg - v text
+end
+case 202
+text <a><b>text</b></a>\n
+keys fxdat
+line <a></a>
+cursor 1 4
+reg " v <b>text</b>
+reg - v <b>text</b>
+end
+case 203
+text <a><b>text</b></a>\n
+keys fxvit<Esc>x
+line <a><b>tex</b></a>
+cursor 1 10
+reg " v t
+reg - v t
+end
+case 204
+text <a><b>text</b></a>\n
+keys fxvat<Esc>x
+line <a><b>text</b</a>
+cursor 1 14
+reg " v >
+reg - v >
+end
+case 205
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Esc>
+line xone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 206
+text one two.three  four\n  five six\n\nseven eight\n
+keys ax<Esc>
+line oxne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+reg . v x
+end
+case 207
+text one two.three  four\n  five six\n\nseven eight\n
+keys Ix<Esc>
+line xone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 208
+text one two.three  four\n  five six\n\nseven eight\n
+keys Ax<Esc>
+line one two.three  fourx
+line   five six
+line 
+line seven eight
+cursor 1 20
+reg . v x
+end
+case 209
+text one two.three  four\n  five six\n\nseven eight\n
+keys wix<Esc>jgix<Esc>
+line one xxtwo.three  four
+line   five six
+line 
+line seven eight
+cursor 1 6
+reg . v x
+end
+case 210
+text one two.three  four\n  five six\n\nseven eight\n
+keys jgIx<Esc>
+line one two.three  four
+line x  five six
+line 
+line seven eight
+cursor 2 1
+reg . v x
+end
+case 211
+text one two.three  four\n  five six\n\nseven eight\n
+keys ox<Esc>
+line one two.three  four
+line x
+line   five six
+line 
+line seven eight
+cursor 2 1
+reg . v x
+end
+case 212
+text one two.three  four\n  five six\n\nseven eight\n
+keys Ox<Esc>
+line x
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 213
+text one two.three  four\n  five six\n\nseven eight\n
+keys Rxy<Esc>
+line xye two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+reg . v xy
+end
+case 214
+text one two.three  four\n  five six\n\nseven eight\n
+keys 3ix<Esc>
+line xxxone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg . v x
+end
+case 215
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2ox<Esc>
+line one two.three  four
+line x
+line x
+line   five six
+line 
+line seven eight
+cursor 3 1
+reg . v x
+end
+case 216
+text one two.three  four\n  five six\n\nseven eight\n
+keys x
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+end
+case 217
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2x
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+end
+case 218
+text one two.three  four\n  five six\n\nseven eight\n
+keys $X
+line one two.three  for
+line   five six
+line 
+line seven eight
+cursor 1 18
+reg " v u
+reg - v u
+end
+case 219
+text one two.three  four\n  five six\n\nseven eight\n
+keys wX
+line onetwo.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v  
+reg - v  
+end
+case 220
+text one two.three  four\n  five six\n\nseven eight\n
+keys D
+line 
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two.three  four
+reg - v one two.three  four
+end
+case 221
+text one two.three  four\n  five six\n\nseven eight\n
+keys wD
+line one 
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v two.three  four
+reg - v two.three  four
+end
+case 222
+text one two.three  four\n  five six\n\nseven eight\n
+keys Cx<Esc>
+line x
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two.three  four
+reg - v one two.three  four
+reg . v x
+end
+case 223
+text one two.three  four\n  five six\n\nseven eight\n
+keys sx<Esc>
+line xne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+reg . v x
+end
+case 224
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2sx<Esc>
+line xe two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+reg . v x
+end
+case 225
+text one two.three  four\n  five six\n\nseven eight\n
+keys Sx<Esc>
+line x
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg . v x
+reg 1 V one two.three  four
+end
+case 226
+text one two.three  four\n  five six\n\nseven eight\n
+keys Y
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 227
+text one two.three  four\n  five six\n\nseven eight\n
+keys rx
+line xne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 228
+text one two.three  four\n  five six\n\nseven eight\n
+keys 3rx
+line xxx two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg . v x
+end
+case 229
+text one two.three  four\n  five six\n\nseven eight\n
+keys r<CR>
+line 
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+end
+case 230
+text one two.three  four\n  five six\n\nseven eight\n
+keys J
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 20
+end
+case 231
+text one two.three  four\n  five six\n\nseven eight\n
+keys gJ
+line one two.three  four  five six
+line 
+line seven eight
+cursor 1 20
+end
+case 232
+text one two.three  four\n  five six\n\nseven eight\n
+keys 3J
+line one two.three  four five six
+line seven eight
+cursor 1 28
+end
+case 233
+text one two.three  four\n  five six\n\nseven eight\n
+keys ~
+line One two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 234
+text one two.three  four\n  five six\n\nseven eight\n
+keys 3~
+line ONE two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+end
+case 235
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwP
+line oneone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v one
+reg 0 v one
+end
+case 236
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwp
+line oonene two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v one
+reg 0 v one
+end
+case 237
+text one two.three  four\n  five six\n\nseven eight\n
+keys yyp
+line one two.three  four
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 238
+text one two.three  four\n  five six\n\nseven eight\n
+keys yyP
+line one two.three  four
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 239
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwgp
+line oonene two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+reg " v one
+reg 0 v one
+end
+case 240
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwgP
+line oneone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v one
+reg 0 v one
+end
+case 241
+text one two.three  four\n  five six\n\nseven eight\n
+keys yygp
+line one two.three  four
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 3 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 242
+text one two.three  four\n  five six\n\nseven eight\n
+keys yygP
+line one two.three  four
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 243
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiw3p
+line ooneoneonene two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 10
+reg " v one
+reg 0 v one
+end
+case 244
+text one two.three  four\n  five six\n\nseven eight\n
+keys xu
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+end
+case 245
+text one two.three  four\n  five six\n\nseven eight\n
+keys xu<C-r>
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+end
+case 246
+text one two.three  four\n  five six\n\nseven eight\n
+keys xxU
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v n
+reg - v n
+end
+case 247
+text one two.three  four\n  five six\n\nseven eight\n
+keys xxUU
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v n
+reg - v n
+end
+case 248
+text one two.three  four\n  five six\n\nseven eight\n
+keys xxg-
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v n
+reg - v n
+end
+case 249
+text one two.three  four\n  five six\n\nseven eight\n
+keys xxg-g+
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v n
+reg - v n
+end
+case 250
+text one two.three  four\n  five six\n\nseven eight\n
+keys x.
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v n
+reg - v n
+end
+case 251
+text one two.three  four\n  five six\n\nseven eight\n
+keys 2x.
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v e 
+reg - v e 
+end
+case 252
+text one two.three  four\n  five six\n\nseven eight\n
+keys dw.
+line .three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v two
+reg - v two
+end
+case 253
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Esc>.
+line xxone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 254
+text one two.three  four\n  five six\n\nseven eight\n
+keys cwx<Esc>w.
+line x x.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v two
+reg - v two
+reg . v x
+end
+case 255
+text one two.three  four\n  five six\n\nseven eight\n
+keys qaxq@a
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg a v x
+reg " v n
+reg - v n
+end
+case 256
+text one two.three  four\n  five six\n\nseven eight\n
+keys qaxq@a@@
+line  two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg a v x
+reg " v e
+reg - v e
+end
+case 257
+text one two.three  four\n  five six\n\nseven eight\n
+keys qaxq2@a
+line  two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg a v x
+reg " v e
+reg - v e
+end
+case 258
+text one two.three  four\n  five six\n\nseven eight\n
+keys :s/o/0/<CR>j@:
+line 0ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 1
+reg / v o
+end
+case 259
+text one two.three  four\n  five six\n\nseven eight\n
+keys qaxqqAxq@a
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg a v xx
+reg " v  
+reg - v  
+end
+case 260
+text one two.three  four\n  five six\n\nseven eight\n
+keys majx`a
+line one two.three  four
+line  five six
+line 
+line seven eight
+cursor 1 1
+reg " v  
+reg - v  
+end
+case 261
+text one two.three  four\n  five six\n\nseven eight\n
+keys wmajx'a
+line one two.three  four
+line   fie six
+line 
+line seven eight
+cursor 1 1
+reg " v v
+reg - v v
+end
+case 262
+text one two.three  four\n  five six\n\nseven eight\n
+keys mAjx`A
+line one two.three  four
+line  five six
+line 
+line seven eight
+cursor 1 1
+reg " v  
+reg - v  
+end
+case 263
+text one two.three  four\n  five six\n\nseven eight\n
+keys v<Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 264
+text one two.three  four\n  five six\n\nseven eight\n
+keys V<Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 265
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v><Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 266
+text one two.three  four\n  five six\n\nseven eight\n
+keys vl<Esc>lgvd
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+end
+case 267
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vjdu<C-r>
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 1 V one two.three  four\n  five six
+end
+case 268
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vj<Esc>ggjgvy
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 0 V one two.three  four\n  five six
+end
+case 269
+text x 7 0x1f -3 foo\n8\n9\n
+keys <C-a>
+line x 8 0x1f -3 foo
+line 8
+line 9
+cursor 1 3
+end
+case 270
+text x 7 0x1f -3 foo\n8\n9\n
+keys <C-x>
+line x 6 0x1f -3 foo
+line 8
+line 9
+cursor 1 3
+end
+case 271
+text x 7 0x1f -3 foo\n8\n9\n
+keys 5<C-a>
+line x 12 0x1f -3 foo
+line 8
+line 9
+cursor 1 4
+end
+case 272
+text x 7 0x1f -3 foo\n8\n9\n
+keys w<C-a>
+line x 8 0x1f -3 foo
+line 8
+line 9
+cursor 1 3
+end
+case 273
+text x 7 0x1f -3 foo\n8\n9\n
+keys ww<C-a>
+line x 7 0x20 -3 foo
+line 8
+line 9
+cursor 1 8
+end
+case 274
+text x 7 0x1f -3 foo\n8\n9\n
+keys www<C-x>
+line x 7 0x1f -4 foo
+line 8
+line 9
+cursor 1 11
+end
+case 275
+text x 7 0x1f -3 foo\n8\n9\n
+keys vj<C-a>
+line x 8 0x1f -3 foo
+line 9
+line 9
+cursor 1 1
+end
+case 276
+text x 7 0x1f -3 foo\n8\n9\n
+keys vj<C-x>
+line x 6 0x1f -3 foo
+line 7
+line 9
+cursor 1 1
+end
+case 277
+text x 7 0x1f -3 foo\n8\n9\n
+keys jVjg<C-a>
+line x 7 0x1f -3 foo
+line 9
+line 11
+cursor 2 1
+end
+case 278
+text x 7 0x1f -3 foo\n8\n9\n
+keys jVjg<C-x>
+line x 7 0x1f -3 foo
+line 7
+line 7
+cursor 2 1
+end
+case 279
+text x 7 0x1f -3 foo\n8\n9\n
+keys jVj2g<C-a>
+line x 7 0x1f -3 foo
+line 10
+line 13
+cursor 2 1
+end
+case 280
+text one two.three  four\n  five six\n\nseven eight\n
+keys vld
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+end
+case 281
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlcx<Esc>
+line xe two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+reg . v x
+end
+case 282
+text one two.three  four\n  five six\n\nseven eight\n
+keys vly
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg 0 v on
+end
+case 283
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlx
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+end
+case 284
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlX
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 285
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlD
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 286
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlCx<Esc>
+line x
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg . v x
+reg 1 V one two.three  four
+end
+case 287
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlSx<Esc>
+line x
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg . v x
+reg 1 V one two.three  four
+end
+case 288
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlY
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg 0 V one two.three  four
+end
+case 289
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlRx<Esc>
+line x
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four
+reg . v x
+reg 1 V one two.three  four
+end
+case 290
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlsx<Esc>
+line xe two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+reg . v x
+end
+case 291
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlr-
+line --e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 292
+text one two.three  four\n  five six\n\nseven eight\n
+keys vl~
+line ONe two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 293
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlu
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 294
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlU
+line ONe two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 295
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlJ
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 20
+end
+case 296
+text one two.three  four\n  five six\n\nseven eight\n
+keys vjJ
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 20
+end
+case 297
+text one two.three  four\n  five six\n\nseven eight\n
+keys vjgJ
+line one two.three  four  five six
+line 
+line seven eight
+cursor 1 20
+end
+case 298
+text one two.three  four\n  five six\n\nseven eight\n
+keys vl>
+line \tone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 299
+text one two.three  four\n  five six\n\nseven eight\n
+keys vl<
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 300
+text one two.three  four\n  five six\n\nseven eight\n
+keys vl=
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 301
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlg?
+line bae two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 302
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlog
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 303
+text one two.three  four\n  five six\n\nseven eight\n
+keys lvhod
+line e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v on
+reg - v on
+end
+case 304
+text one two.three  four\n  five six\n\nseven eight\n
+keys vjoOd
+line  five six
+line 
+line seven eight
+cursor 1 1
+reg " v one two.three  four\n 
+reg 1 v one two.three  four\n 
+end
+case 305
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jld
+line e two.three  four
+line five six
+line 
+line seven eight
+cursor 1 1
+reg " \x162 on\n  
+reg 1 \x162 on\n  
+end
+case 306
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jlcx<Esc>
+line xe two.three  four
+line xfive six
+line 
+line seven eight
+cursor 1 1
+reg " \x162 on\n  
+reg . v x
+reg 1 \x162 on\n  
+end
+case 307
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jly
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " \x162 on\n  
+reg 0 \x162 on\n  
+end
+case 308
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jIx<Esc>
+line xone two.three  four
+line x  five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 309
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jAx<Esc>
+line oxne two.three  four
+line  x five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 310
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>j$Ax<Esc>
+line one two.three  fourx
+line   five sixx
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 311
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jrx
+line xne two.three  four
+line x five six
+line 
+line seven eight
+cursor 1 1
+end
+case 312
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jloOd
+line e two.three  four
+line five six
+line 
+line seven eight
+cursor 1 1
+reg " \x162 on\n  
+reg 1 \x162 on\n  
+end
+case 313
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>j$d
+line 
+line 
+line 
+line seven eight
+cursor 1 1
+reg " \x1619 one two.three  four\n  five six
+reg 1 \x1619 one two.three  four\n  five six
+end
+case 314
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jD
+line 
+line 
+line 
+line seven eight
+cursor 1 1
+reg " \x1619 one two.three  four\n  five six
+reg 1 \x1619 one two.three  four\n  five six
+end
+case 315
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jCx<Esc>
+line x
+line x
+line 
+line seven eight
+cursor 1 1
+reg " \x1619 one two.three  four\n  five six
+reg . v x
+reg 1 \x1619 one two.three  four\n  five six
+end
+case 316
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jJ
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 20
+end
+case 317
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-v>jldp
+line eon two.three  four
+line f  ive six
+line 
+line seven eight
+cursor 1 2
+reg " \x162 on\n  
+reg 1 \x162 on\n  
+end
+case 318
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwvp
+line onene two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v o
+reg - v o
+reg 0 v one
+end
+case 319
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwvP
+line onene two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v one
+reg 0 v one
+end
+case 320
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vjd
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 1 V one two.three  four\n  five six
+end
+case 321
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vjy
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg 0 V one two.three  four\n  five six
+end
+case 322
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vjcx<Esc>
+line x
+line 
+line seven eight
+cursor 1 1
+reg " V one two.three  four\n  five six
+reg . v x
+reg 1 V one two.three  four\n  five six
+end
+case 323
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vj>
+line \tone two.three  four
+line \t  five six
+line 
+line seven eight
+cursor 1 2
+end
+case 324
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vj<
+line one two.three  four
+line five six
+line 
+line seven eight
+cursor 1 1
+end
+case 325
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vjgq
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 1
+end
+case 326
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vjgw
+line one two.three  four five six
+line 
+line seven eight
+cursor 1 20
+end
+case 327
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlv
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 328
+text one two.three  four\n  five six\n\nseven eight\n
+keys vlV<Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 329
+text one two.three  four\n  five six\n\nseven eight\n
+keys Vv<Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 330
+text one two.three  four\n  five six\n\nseven eight\n
+keys v<C-v><Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 331
+text one two.three  four\n  five six\n\nseven eight\n
+keys vl"ay"ap
+line oonne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg a v on
+reg " v on
+end
+case 332
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/<CR>j&
+line X bar foo
+line baz X
+line 
+line bar
+cursor 2 1
+reg / v foo
+end
+case 333
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/<CR>g&
+line X bar X
+line baz X
+line 
+line bar
+cursor 2 1
+reg / v foo
+end
+case 334
+text foo bar foo\nbaz foo\n\nbar\n
+keys :%s/foo/X/<CR>u
+line foo bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 335
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/g<CR>
+line X bar X
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 336
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/<CR>:&<CR>
+line X bar X
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 337
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/<CR>:&&<CR>
+line X bar X
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 338
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/<CR>j/bar<CR>:~<CR>
+line X bar foo
+line baz foo
+line 
+line X
+cursor 4 1
+reg / v bar
+end
+case 339
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/\\(foo\\) \\(bar\\)/\\2 \\1/<CR>
+line bar foo foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v \\(foo\\) \\(bar\\)
+end
+case 340
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/\\U&/<CR>
+line FOO bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 341
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/bar/x\\ty/<CR>
+line foo x\ty foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v bar
+end
+case 342
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/ /\\r/<CR>
+line foo
+line bar foo
+line baz foo
+line 
+line bar
+cursor 2 1
+reg / v  
+end
+case 343
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/foo/X/i<CR>
+line X bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v foo
+end
+case 344
+text foo bar foo\nbaz foo\n\nbar\n
+keys :s/FOO/X/i<CR>
+line X bar foo
+line baz foo
+line 
+line bar
+cursor 1 1
+reg / v FOO
+end
+case 345
+text foo bar foo\nbaz foo\n\nbar\n
+keys :%s/foo/X/gI<CR>
+line X bar X
+line baz X
+line 
+line bar
+cursor 2 1
+reg / v foo
+end
+case 346
+text one two.three  four\n  five six\n\nseven eight\n
+keys <C-g>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 347
+text one two.three  four\n  five six\n\nseven eight\n
+keys wjG<C-o>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 5
+end
+case 348
+text one two.three  four\n  five six\n\nseven eight\n
+keys wjG<C-o><C-o>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 5
+end
+case 349
+text one two.three  four\n  five six\n\nseven eight\n
+keys G<C-o><Tab>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 4 1
+end
+case 350
+text one two.three  four\n  five six\n\nseven eight\n
+keys jwyiw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 2 3
+reg " v five
+reg 0 v five
+end
+case 351
+text one two.three  four\n  five six\n\nseven eight\n
+keys G''
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 352
+text one two.three  four\n  five six\n\nseven eight\n
+keys G``
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 353
+text one two.three  four\n  five six\n\nseven eight\n
+keys wv<Esc>G`<
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 354
+text one two.three  four\n  five six\n\nseven eight\n
+keys wvl<Esc>G`>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 6
+end
+case 355
+text one two.three  four\n  five six\n\nseven eight\n
+keys wyiw$`[
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+reg " v two
+reg 0 v two
+end
+case 356
+text one two.three  four\n  five six\n\nseven eight\n
+keys wyiw$`]
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 7
+reg " v two
+reg 0 v two
+end
+case 357
+text one two.three  four\n  five six\n\nseven eight\n
+keys x`^
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+end
+case 358
+text one two.three  four\n  five six\n\nseven eight\n
+keys x
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+end
+case 359
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jfagd
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 6
+reg / v \\V\\<a\\>
+end
+case 360
+text fn f(a, b[1]) {\n    g(a) <x> {y}\n    "q r" 's t' `u v`\n}\n
+keys jfagD
+line fn f(a, b[1]) {
+line     g(a) <x> {y}
+line     "q r" 's t' `u v`
+line }
+cursor 1 6
+reg / v \\V\\<a\\>
+end
+case 361
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<BS>y<Esc>
+line yone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 362
+text one two.three  four\n  five six\n\nseven eight\n
+keys Ax<Del><Esc>
+line one two.three  fourx  five six
+line 
+line seven eight
+cursor 1 20
+end
+case 363
+text one two.three  four\n  five six\n\nseven eight\n
+keys x<Esc>
+line ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg " v o
+reg - v o
+end
+case 364
+text one two.three  four\n  five six\n\nseven eight\n
+keys ione two<C-w>x<Esc>
+line one xone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 5
+end
+case 365
+text one two.three  four\n  five six\n\nseven eight\n
+keys ione two<C-u>x<Esc>
+line xone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 366
+text one two.three  four\n  five six\n\nseven eight\n
+keys jix<C-t><Esc>
+line one two.three  four
+line \tx  five six
+line 
+line seven eight
+cursor 2 2
+end
+case 367
+text one two.three  four\n  five six\n\nseven eight\n
+keys jix<C-d><Esc>
+line one two.three  four
+line x  five six
+line 
+line seven eight
+cursor 2 1
+end
+case 368
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwi<C-r>"<Esc>
+line oneone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v one
+reg . v one
+reg 0 v one
+end
+case 369
+text one two.three  four\n  five six\n\nseven eight\n
+keys yiwi<C-r>0<Esc>
+line oneone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg " v one
+reg . v one
+reg 0 v one
+end
+case 370
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<C-o>$y<Esc>
+line xone two.three  foury
+line   five six
+line 
+line seven eight
+cursor 1 21
+reg . v y
+end
+case 371
+text one two.three  four\n  five six\n\nseven eight\n
+keys i<C-v>065<Esc>
+line Aone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 372
+text one two.three  four\n  five six\n\nseven eight\n
+keys i<C-v>u00e9<Esc>
+line éone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 373
+text one two.three  four\n  five six\n\nseven eight\n
+keys j<Esc>i<C-y><Esc>
+line one two.three  four
+line o  five six
+line 
+line seven eight
+cursor 2 1
+reg . v o
+end
+case 374
+text one two.three  four\n  five six\n\nseven eight\n
+keys i<C-e><Esc>
+line  one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 375
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Esc>i<C-a><Esc>
+line xxone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v x
+end
+case 376
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Esc>o<C-@>
+line xone two.three  four
+line x
+line   five six
+line 
+line seven eight
+cursor 2 1
+reg . v x
+end
+case 377
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Left>y<Esc>
+line yxone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg . v y
+end
+case 378
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Right>y<Esc>
+line xoyne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 3
+reg . v y
+end
+case 379
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Up>y<Esc>
+line xyone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+reg . v xy
+end
+case 380
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Down>y<Esc>
+line xone two.three  four
+line  y five six
+line 
+line seven eight
+cursor 2 2
+reg . v y
+end
+case 381
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Insert>y<Esc>
+line xyne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 382
+text one two.three  four\n  five six\n\nseven eight\n
+keys Rx<Insert>y<Esc>
+line xyne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 383
+text one two.three  four\n  five six\n\nseven eight\n
+keys Rxy<BS><BS><Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 384
+text one two.three  four\n  five six\n\nseven eight\n
+keys Rxy<C-u><Esc>
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 385
+text one two.three  four\n  five six\n\nseven eight\n
+keys Rx y<C-w><Esc>
+line x e two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+end
+case 386
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys gqq
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv
+line   indented  twice spaced
+line 
+line next
+cursor 2 1
+end
+case 387
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys gqj
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv indented  twice spaced
+line 
+line next
+cursor 2 1
+end
+case 388
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys gww
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv
+line   indented  twice spaced
+line 
+line next
+cursor 1 1
+end
+case 389
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys gwj
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv indented  twice spaced
+line 
+line next
+cursor 1 1
+end
+case 390
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys Vjgq
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv indented  twice spaced
+line 
+line next
+cursor 2 1
+end
+case 391
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys Vjgw
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv indented  twice spaced
+line 
+line next
+cursor 2 30
+end
+case 392
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys jgqq
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv
+line   indented  twice spaced
+line 
+line next
+cursor 2 3
+end
+case 393
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys gqG
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv indented  twice spaced
+line 
+line next
+cursor 4 1
+end
+case 394
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys gwG
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv indented  twice spaced
+line 
+line next
+cursor 1 1
+end
+case 395
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys ljgww
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv
+line   indented  twice spaced
+line 
+line next
+cursor 2 2
+end
+case 396
+text aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp qqqq rrrr ssss tttt uuuu vvvv\n  indented  twice spaced\n\nnext\n
+keys lllgww
+line aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp
+line qqqq rrrr ssss tttt uuuu vvvv
+line   indented  twice spaced
+line 
+line next
+cursor 1 4
+end
+case 397
+text one two.three  four\n  five six\n\nseven eight\n
+keys "ayiw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg a v one
+reg " v one
+end
+case 398
+text one two.three  four\n  five six\n\nseven eight\n
+keys "ayiw"Ayw
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+reg a v oneone 
+reg " v oneone 
+end
+case 399
+text one two.three  four\n  five six\n\nseven eight\n
+keys "ayiwj"ap
+line one two.three  four
+line  one five six
+line 
+line seven eight
+cursor 2 4
+reg a v one
+reg " v one
+end
+case 400
+text one two.three  four\n  five six\n\nseven eight\n
+keys "_dw
+line two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 1
+end
+case 401
+text one two.three  four\n  five six\n\nseven eight\n
+keys dd"1p
+line   five six
+line one two.three  four
+line 
+line seven eight
+cursor 2 1
+reg " V one two.three  four
+reg 1 V one two.three  four
+end
+case 402
+text one two.three  four\n  five six\n\nseven eight\n
+keys dddd"2p
+line 
+line one two.three  four
+line seven eight
+cursor 2 1
+reg " V   five six
+reg 1 V   five six
+reg 2 V one two.three  four
+end
+case 403
+text one two.three  four\n  five six\n\nseven eight\n
+keys dw"-P
+line one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v one 
+reg - v one 
+end
+case 404
+text one two.three  four\n  five six\n\nseven eight\n
+keys x""p
+line noe two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+reg " v o
+reg - v o
+end
+case 405
+text one two.three  four\n  five six\n\nseven eight\n
+keys yw"0P
+line one one two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 4
+reg " v one 
+reg 0 v one 
+end
+case 406
+text one two.three  four\n  five six\n\nseven eight\n
+keys :s/o/0/<CR>":p
+line 0s/o/0/ne two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 7
+reg / v o
+end
+case 407
+text one two.three  four\n  five six\n\nseven eight\n
+keys /two<CR>"/P
+line one twotwo.three  four
+line   five six
+line 
+line seven eight
+cursor 1 7
+reg / v two
+end
+case 408
+text one two.three  four\n  five six\n\nseven eight\n
+keys ix<Esc>".p
+line xxone two.three  four
+line   five six
+line 
+line seven eight
+cursor 1 2
+reg . v x
+end
+case 409
+text one two.three  four\n  five six\n\nseven eight\n
+keys "_dd
+line   five six
+line 
+line seven eight
+cursor 1 3
+end
+case 410
+text a\nb\nc\nd\ne\n
+keys :2<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 2 1
+end
+case 411
+text a\nb\nc\nd\ne\n
+keys :$<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 5 1
+end
+case 412
+text a\nb\nc\nd\ne\n
+keys :2d<CR>
+line a
+line c
+line d
+line e
+cursor 2 1
+reg " V b
+reg 1 V b
+end
+case 413
+text a\nb\nc\nd\ne\n
+keys :2,3d<CR>
+line a
+line d
+line e
+cursor 2 1
+reg " V b\nc
+reg 1 V b\nc
+end
+case 414
+text a\nb\nc\nd\ne\n
+keys :%d<CR>
+line 
+cursor 1 1
+reg " V a\nb\nc\nd\ne
+reg 1 V a\nb\nc\nd\ne
+end
+case 415
+text a\nb\nc\nd\ne\n
+keys :.d<CR>
+line b
+line c
+line d
+line e
+cursor 1 1
+reg " V a
+reg 1 V a
+end
+case 416
+text a\nb\nc\nd\ne\n
+keys :$d<CR>
+line a
+line b
+line c
+line d
+cursor 4 1
+reg " V e
+reg 1 V e
+end
+case 417
+text a\nb\nc\nd\ne\n
+keys :+1d<CR>
+line a
+line c
+line d
+line e
+cursor 2 1
+reg " V b
+reg 1 V b
+end
+case 418
+text a\nb\nc\nd\ne\n
+keys jj:-1d<CR>
+line a
+line c
+line d
+line e
+cursor 2 1
+reg " V b
+reg 1 V b
+end
+case 419
+text a\nb\nc\nd\ne\n
+keys jmaG:'ad<CR>
+line a
+line c
+line d
+line e
+cursor 2 1
+reg " V b
+reg 1 V b
+end
+case 420
+text a\nb\nc\nd\ne\n
+keys :/c/d<CR>
+line a
+line b
+line d
+line e
+cursor 3 1
+reg " V c
+reg / v c
+reg 1 V c
+end
+case 421
+text a\nb\nc\nd\ne\n
+keys G:?b?d<CR>
+line a
+line c
+line d
+line e
+cursor 2 1
+reg " V b
+reg / v b
+reg 1 V b
+end
+case 422
+text a\nb\nc\nd\ne\n
+keys :2,3y<CR>Gp
+line a
+line b
+line c
+line d
+line e
+line b
+line c
+cursor 6 1
+reg " V b\nc
+reg 0 V b\nc
+end
+case 423
+text a\nb\nc\nd\ne\n
+keys :2y a<CR>G"ap
+line a
+line b
+line c
+line d
+line e
+line b
+cursor 6 1
+reg a V b
+reg " V b
+end
+case 424
+text a\nb\nc\nd\ne\n
+keys :1,2j<CR>
+line a b
+line c
+line d
+line e
+cursor 1 1
+end
+case 425
+text a\nb\nc\nd\ne\n
+keys :j<CR>
+line a b
+line c
+line d
+line e
+cursor 1 1
+end
+case 426
+text a\nb\nc\nd\ne\n
+keys :j!<CR>
+line ab
+line c
+line d
+line e
+cursor 1 1
+end
+case 427
+text a\nb\nc\nd\ne\n
+keys :2><CR>
+line a
+line \tb
+line c
+line d
+line e
+cursor 2 2
+end
+case 428
+text a\nb\nc\nd\ne\n
+keys :2<<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 2 1
+end
+case 429
+text a\nb\nc\nd\ne\n
+keys :1,2><CR>
+line \ta
+line \tb
+line c
+line d
+line e
+cursor 2 2
+end
+case 430
+text a\nb\nc\nd\ne\n
+keys :1m$<CR>
+line b
+line c
+line d
+line e
+line a
+cursor 5 1
+end
+case 431
+text a\nb\nc\nd\ne\n
+keys :5m0<CR>
+line e
+line a
+line b
+line c
+line d
+cursor 1 1
+end
+case 432
+text a\nb\nc\nd\ne\n
+keys :2m4<CR>
+line a
+line c
+line d
+line b
+line e
+cursor 4 1
+end
+case 433
+text a\nb\nc\nd\ne\n
+keys :1t$<CR>
+line a
+line b
+line c
+line d
+line e
+line a
+cursor 6 1
+end
+case 434
+text a\nb\nc\nd\ne\n
+keys :2co0<CR>
+line b
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+end
+case 435
+text a\nb\nc\nd\ne\n
+keys :2t.<CR>
+line a
+line b
+line b
+line c
+line d
+line e
+cursor 2 1
+end
+case 436
+text a\nb\nc\nd\ne\n
+keys yy:pu<CR>
+line a
+line a
+line b
+line c
+line d
+line e
+cursor 2 1
+reg " V a
+reg 0 V a
+end
+case 437
+text a\nb\nc\nd\ne\n
+keys yy:pu!<CR>
+line a
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+reg " V a
+reg 0 V a
+end
+case 438
+text a\nb\nc\nd\ne\n
+keys yy:3pu<CR>
+line a
+line b
+line c
+line a
+line d
+line e
+cursor 4 1
+reg " V a
+reg 0 V a
+end
+case 439
+text a\nb\nc\nd\ne\n
+keys x:u<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+reg " v a
+reg - v a
+end
+case 440
+text a\nb\nc\nd\ne\n
+keys x:u<CR>:redo<CR>
+line 
+line b
+line c
+line d
+line e
+cursor 1 1
+reg " v a
+reg - v a
+end
+case 441
+text a\nb\nc\nd\ne\n
+keys :g/b/d<CR>
+line a
+line c
+line d
+line e
+cursor 2 1
+reg " V b
+reg / v b
+reg 1 V b
+end
+case 442
+text a\nb\nc\nd\ne\n
+keys :v/b/d<CR>
+line b
+cursor 1 1
+reg " V e
+reg / v b
+reg 1 V e
+reg 2 V d
+reg 3 V c
+reg 4 V a
+end
+case 443
+text a\nb\nc\nd\ne\n
+keys :g/[bc]/s/$/!/<CR>
+line a
+line b!
+line c!
+line d
+line e
+cursor 3 1
+reg / v $
+end
+case 444
+text a\nb\nc\nd\ne\n
+keys :g/b/normal Ax<CR>
+line a
+line bx
+line c
+line d
+line e
+cursor 2 2
+reg . v x
+reg / v b
+end
+case 445
+text a\nb\nc\nd\ne\n
+keys :%normal Ax<CR>
+line ax
+line bx
+line cx
+line dx
+line ex
+cursor 5 2
+reg . v x
+end
+case 446
+text a\nb\nc\nd\ne\n
+keys :2,3normal Ax<CR>
+line a
+line bx
+line cx
+line d
+line e
+cursor 3 2
+reg . v x
+end
+case 447
+text a\nb\nc\nd\ne\n
+keys :normal x<CR>
+line 
+line b
+line c
+line d
+line e
+cursor 1 1
+reg " v a
+reg - v a
+end
+case 448
+text a\nb\nc\nd\ne\n
+keys :2k a<CR>G`a
+line a
+line b
+line c
+line d
+line e
+cursor 2 1
+end
+case 449
+text a\nb\nc\nd\ne\n
+keys :2ma a<CR>G`a
+line a
+line b
+line c
+line d
+line e
+cursor 2 1
+end
+case 450
+text a\nb\nc\nd\ne\n
+keys :%sort!<CR>
+line e
+line d
+line c
+line b
+line a
+cursor 1 1
+end
+case 451
+text a\nb\nc\nd\ne\n
+keys :%sort<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+end
+case 452
+text a\nb\nc\nd\ne\n
+keys :noh<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+end
+case 453
+text a\nb\nc\nd\ne\n
+keys :set sw=3<CR>>>
+line    a
+line b
+line c
+line d
+line e
+cursor 1 4
+end
+case 454
+text a\nb\nc\nd\ne\n
+keys :set et sw=2<CR>>>
+line   a
+line b
+line c
+line d
+line e
+cursor 1 3
+end
+case 455
+text a\nb\nc\nd\ne\n
+keys :set noet<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+end
+case 456
+text a\nb\nc\nd\ne\n
+keys :set nu<CR>
+line a
+line b
+line c
+line d
+line e
+cursor 1 1
+end
+case 457
+text café 日本語 x\nüber naïve\n
+keys w
+line café 日本語 x
+line über naïve
+cursor 1 7
+end
+case 458
+text café 日本語 x\nüber naïve\n
+keys e
+line café 日本語 x
+line über naïve
+cursor 1 4
+end
+case 459
+text café 日本語 x\nüber naïve\n
+keys b
+line café 日本語 x
+line über naïve
+cursor 1 1
+end
+case 460
+text café 日本語 x\nüber naïve\n
+keys $
+line café 日本語 x
+line über naïve
+cursor 1 17
+end
+case 461
+text café 日本語 x\nüber naïve\n
+keys x
+line afé 日本語 x
+line über naïve
+cursor 1 1
+reg " v c
+reg - v c
+end
+case 462
+text café 日本語 x\nüber naïve\n
+keys l
+line café 日本語 x
+line über naïve
+cursor 1 2
+end
+case 463
+text café 日本語 x\nüber naïve\n
+keys lllllx
+line café 本語 x
+line über naïve
+cursor 1 7
+reg " v 日
+reg - v 日
+end
+case 464
+text café 日本語 x\nüber naïve\n
+keys $x
+line café 日本語 
+line über naïve
+cursor 1 16
+reg " v x
+reg - v x
+end
+case 465
+text café 日本語 x\nüber naïve\n
+keys ww
+line café 日本語 x
+line über naïve
+cursor 1 17
+end
+case 466
+text café 日本語 x\nüber naïve\n
+keys wx
+line café 本語 x
+line über naïve
+cursor 1 7
+reg " v 日
+reg - v 日
+end
+case 467
+text café 日本語 x\nüber naïve\n
+keys j
+line café 日本語 x
+line über naïve
+cursor 2 1
+end
+case 468
+text café 日本語 x\nüber naïve\n
+keys jx
+line café 日本語 x
+line ber naïve
+cursor 2 1
+reg " v ü
+reg - v ü
+end
+case 469
+text café 日本語 x\nüber naïve\n
+keys jlx
+line café 日本語 x
+line üer naïve
+cursor 2 3
+reg " v b
+reg - v b
+end
+case 470
+text café 日本語 x\nüber naïve\n
+keys rx
+line xafé 日本語 x
+line über naïve
+cursor 1 1
+reg . v x
+end
+case 471
+text café 日本語 x\nüber naïve\n
+keys fé
+line café 日本語 x
+line über naïve
+cursor 1 4
+end
+case 472
+text café 日本語 x\nüber naïve\n
+keys f日
+line café 日本語 x
+line über naïve
+cursor 1 7
+end
+case 473
+text café 日本語 x\nüber naïve\n
+keys wyw$p
+line café 日本語 x日本語 
+line über naïve
+cursor 1 27
+reg " v 日本語 
+reg 0 v 日本語 
+end
+case 474
+text café 日本語 x\nüber naïve\n
+keys g~~
+line CAFÉ 日本語 X
+line über naïve
+cursor 1 1
+end
+case 475
+text café 日本語 x\nüber naïve\n
+keys guu
+line café 日本語 x
+line über naïve
+cursor 1 1
+end
+case 476
+text café 日本語 x\nüber naïve\n
+keys gUU
+line CAFÉ 日本語 X
+line über naïve
+cursor 1 1
+end
+case 477
+text café 日本語 x\nüber naïve\n
+keys yy
+line café 日本語 x
+line über naïve
+cursor 1 1
+reg " V café 日本語 x
+reg 0 V café 日本語 x
+end
+case 478
+text café 日本語 x\nüber naïve\n
+keys ~
+line Café 日本語 x
+line über naïve
+cursor 1 2
+end
+case 479
+text café 日本語 x\nüber naïve\n
+keys <C-v>jld
+line fé 日本語 x
+line er naïve
+cursor 1 1
+reg " \x162 ca\nüb
+reg 1 \x162 ca\nüb
+end
+case 480
+text café 日本語 x\nüber naïve\n
+keys vjd
+line ber naïve
+cursor 1 1
+reg " v café 日本語 x\nü
+reg 1 v café 日本語 x\nü
+end
+case 481
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys ^
+line \tone
+line   two
+line three
+cursor 1 2
+end
+case 482
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys _
+line \tone
+line   two
+line three
+cursor 1 2
+end
+case 483
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys >>
+line           one
+line   two
+line three
+cursor 1 11
+end
+case 484
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys <<
+line       one
+line   two
+line three
+cursor 1 7
+end
+case 485
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys jx
+line \tone
+line   tw
+line three
+cursor 2 4
+reg " v o
+reg - v o
+end
+case 486
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys j>>
+line \tone
+line     two
+line three
+cursor 2 5
+end
+case 487
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys j<<
+line \tone
+line two
+line three
+cursor 2 1
+end
+case 488
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys jj>>
+line \tone
+line   two
+line   three
+cursor 3 3
+end
+case 489
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys ox<Esc>
+line \tone
+line         x
+line   two
+line three
+cursor 2 9
+reg . v x
+end
+case 490
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys jjI<Tab><Esc>
+line \tone
+line   two
+line         three
+cursor 3 8
+reg . v \t
+end
+case 491
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys $a<Tab>x<Esc>
+line \tone     x
+line   two
+line three
+cursor 1 10
+reg . v \tx
+end
+case 492
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys j^i<BS><Esc>
+line \tone
+line  two
+line three
+cursor 2 1
+end
+case 493
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys :%><CR>
+line           one
+line     two
+line   three
+cursor 3 3
+end
+case 494
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys :%<<CR>
+line       one
+line two
+line three
+cursor 3 1
+end
+case 495
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys =j
+line one
+line two
+line three
+cursor 1 1
+end
+case 496
+set ai sw=2 et
+text \tone\n  two\nthree\n
+keys j=j
+line \tone
+line         two
+line         three
+cursor 2 9
+end

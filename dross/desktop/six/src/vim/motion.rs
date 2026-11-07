@@ -108,6 +108,8 @@ pub struct Context {
 impl Vim {
     fn cursor_down(&mut self, count: usize, pending: bool) -> bool {
         let _ = pending;
+        // From the line it's on, whose columns are the ones that count.
+        self.update_curswant();
         let cursor = self.cursor();
         let lines = self.line_count();
         if count > 0 {
@@ -116,13 +118,13 @@ impl Vim {
             }
             self.window_mut().cursor.line = (cursor.line + count).min(lines - 1);
         }
-        self.update_curswant();
         let want = self.window().curswant;
         self.col_advance(want);
         true
     }
 
     fn cursor_up(&mut self, count: usize) -> bool {
+        self.update_curswant();
         let cursor = self.cursor();
         if count > 0 {
             if cursor.line == 0 {
@@ -130,7 +132,6 @@ impl Vim {
             }
             self.window_mut().cursor.line = cursor.line.saturating_sub(count);
         }
-        self.update_curswant();
         let want = self.window().curswant;
         self.col_advance(want);
         true
@@ -438,9 +439,7 @@ impl Vim {
                 self.cursor_down(count1 - 1, pending).then_some(Moved::char(true))
             }
             Motion::ScreenMiddle => {
-                let line = self.cursor_line();
-                let vcol = vcol_of(&line, line.len(), self.options.tabstop) / 2;
-                drop(line);
+                let vcol = self.window().cols / 2;
                 self.col_advance(vcol);
                 self.want_curswant();
                 Some(Moved::char(false))
@@ -855,19 +854,28 @@ impl Vim {
         let mut start = at;
         let mut end = at;
         if keyword {
+            // One class only: `日本` and a Latin letter after it are two words.
+            let word = |at: usize| line[at..].chars().next().map_or(0, crate::chars::class);
+            let kind = word(at);
             while start > 0 {
                 let before = prev_grapheme(&line, start);
-                if !is_word(before) {
+                if word(before) != kind {
                     break;
                 }
                 start = before;
             }
-            while end < bytes.len() && is_word(end) {
+            while end < bytes.len() && word(end) == kind {
                 end = next_grapheme(&line, end);
             }
         } else {
-            while start > 0 && !matches!(bytes[start - 1], b' ' | b'\t') {
-                start = prev_grapheme(&line, start);
+            // Back only over its own kind: on the `.` of `end.`, it's the `.`.
+            let kind = line[at..].chars().next().map_or(0, crate::chars::class);
+            while start > 0 {
+                let before = prev_grapheme(&line, start);
+                if line[before..].chars().next().map_or(0, crate::chars::class) != kind {
+                    break;
+                }
+                start = before;
             }
             while end < bytes.len() && !matches!(bytes[end], b' ' | b'\t') {
                 end = next_grapheme(&line, end);
