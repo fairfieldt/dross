@@ -222,7 +222,7 @@ impl Display {
         found
     }
     fn wait_color(&self, color: u32) {
-        let end = sys::after_ms(5000);
+        let end = sys::after_ms(FRAME_BOUND_MS);
         while !self.contains(color) {
             assert!(
                 sys::clock() < end,
@@ -250,6 +250,9 @@ impl Drop for Display {
         sys::close(self.memory).unwrap();
     }
 }
+/// A present can wait out the frame in progress and then its own. On Mesa's software
+/// rasterizer under QEMU each takes seconds: results/rv64-gpu-20261106/glq-q*.log.
+const FRAME_BOUND_MS: u64 = 30_000;
 fn send_input(channel: Handle, input: Input) {
     let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
     sys::channel_write(channel, &bytes, &[]).expect("trusted seat input");
@@ -257,7 +260,7 @@ fn send_input(channel: Handle, input: Input) {
 fn frame(window: &mut Window, color: u32) {
     let (w, h) = window.dimensions();
     window.present(&vec![color; (w * h) as usize]).unwrap();
-    let end = sys::after_ms(5000);
+    let end = sys::after_ms(FRAME_BOUND_MS);
     while !window.can_present() {
         window.poll(end).expect("shared frame acknowledgement");
     }
