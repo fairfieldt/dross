@@ -68,8 +68,8 @@ the public gpud render socket has no display operations. Windowd imports the
 server’s staging Memory into Vulkan. A completed graphics fence precedes the
 SDMA copy into alternating VRAM surfaces. Each flip clears the old page-flip
 status, then must observe a fresh DCE6 page-flip event, the requested primary address, a cleared update-pending bit
-and an advancing CRTC frame counter before success. This observes vblank-latched completion; it is not a kernel
-interrupt subscription. Owner close restores the firmware plane before freeing surfaces.
+and an advancing CRTC frame counter before success. It looks once a millisecond, sleeping between. This observes
+vblank-latched completion; it is not a kernel interrupt subscription. Owner close restores the firmware plane before freeing surfaces.
 The original framebuffer stays reserved throughout. A kernel panic still draws
 into that original framebuffer; while another plane is scanned out, serial or
 network logs are needed until firmware ownership is restored or the machine
