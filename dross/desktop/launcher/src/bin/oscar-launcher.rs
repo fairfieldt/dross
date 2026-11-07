@@ -107,6 +107,16 @@ const ENTRIES: &[Entry] = &[
         environment: Environment::Linux,
         services: &[],
     },
+    // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
+    // desktop/quakegl/README.md.
+    Entry {
+        command: "quake",
+        module: "module/oscar-quakegl",
+        name: m::quake,
+        size: (640, 400),
+        environment: Environment::Linux,
+        services: &[],
+    },
     Entry {
         command: "webb3",
         module: "module/oscar-webb3",
@@ -122,6 +132,14 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Native,
         services: &[FILES],
+    },
+    Entry {
+        command: "controls",
+        module: "module/oscar-controls",
+        name: m::controls,
+        size: (640, 520),
+        environment: Environment::Native,
+        services: &[],
     },
 ];
 /// A program that can be started, from either list.
@@ -192,10 +210,18 @@ impl Desktop<'_> {
         let Some(broker) = &mut self.services else { return Ok(boot) };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
-            let connection = broker.connect(service, *protocol, ENDPOINT_RIGHTS, until).map_err(|error| {
-                println!("launcher: {service}: {error:?}");
-                Error::NoResources
-            })?;
+            let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
+                Ok(connection) => connection,
+                // No disk here yet: these programs run without files, and can't save.
+                Err(error) if *protocol == PROTOCOL_FILES => {
+                    println!("launcher: {service}: {error:?}");
+                    continue;
+                }
+                Err(error) => {
+                    println!("launcher: {service}: {error:?}");
+                    return Err(Error::NoResources);
+                }
+            };
             boot = boot.handle(name, connection.endpoint.into_raw());
         }
         Ok(boot)
@@ -418,7 +444,7 @@ impl Desktop<'_> {
 
 /// What a program that draws with Mesa needs, as the session gives its GPU window server.
 fn graphics_environment(b: &Bootstrap) -> Vec<String> {
-    let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET"]
+    let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET", "EGL_PLATFORM", "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER"]
         .iter()
         .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
         .collect();

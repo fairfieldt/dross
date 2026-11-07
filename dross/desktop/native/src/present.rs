@@ -14,6 +14,8 @@ pub struct Range {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Present(Vec<Range>),
+    /// Show this scanout surface from the next vblank, and return once it is showing.
+    Flip { buffer: u32 },
     Stop,
 }
 
@@ -89,9 +91,36 @@ pub fn damage_ranges(
     }
     Ok(merged)
 }
+const STOP: u32 = u32::MAX;
+const FLIP: u32 = u32::MAX - 2;
+/// A one-way message on the cursor channel: a hardware cursor shape (below
+/// `oscar_desktop::server::CURSOR_SHAPES`) and hot-spot position.
+pub const CURSOR_MESSAGE: usize = 12;
+pub fn encode_cursor(shape: u32, x: i32, y: i32) -> [u8; CURSOR_MESSAGE] {
+    let mut out = [0; CURSOR_MESSAGE];
+    out[..4].copy_from_slice(&shape.to_le_bytes());
+    out[4..8].copy_from_slice(&x.to_le_bytes());
+    out[8..].copy_from_slice(&y.to_le_bytes());
+    out
+}
+pub fn decode_cursor(bytes: &[u8]) -> Option<(u32, i32, i32)> {
+    let bytes: &[u8; CURSOR_MESSAGE] = bytes.try_into().ok()?;
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    Some((word(0), word(4) as i32, word(8) as i32))
+}
 pub fn encode(request: &Request, out: &mut [u8]) -> Result<usize, Error> {
+    if let Request::Flip { buffer } = request {
+        if out.len() < 12 {
+            return Err(Error::InvalidArgs);
+        }
+        out[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&FLIP.to_le_bytes());
+        out[8..12].copy_from_slice(&buffer.to_le_bytes());
+        return Ok(12);
+    }
     let (count, ranges) = match request {
-        Request::Stop => (u32::MAX, &[][..]),
+        Request::Stop => (STOP, &[][..]),
+        Request::Flip { .. } => unreachable!(),
         Request::Present(ranges) => {
             if ranges.len() > MAX_RANGES {
                 return Err(Error::InvalidArgs);
@@ -116,7 +145,14 @@ pub fn decode(bytes: &[u8]) -> Result<Request, Error> {
         return Err(Error::InvalidArgs);
     }
     let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if count == u32::MAX {
+    if count == FLIP {
+        return if bytes.len() == 12 {
+            Ok(Request::Flip { buffer: u32::from_le_bytes(bytes[8..12].try_into().unwrap()) })
+        } else {
+            Err(Error::InvalidArgs)
+        };
+    }
+    if count == STOP {
         return if bytes.len() == 8 {
             Ok(Request::Stop)
         } else {
@@ -167,6 +203,20 @@ mod tests {
         let mut out = [0; MAX_REQUEST];
         let n = encode(&Request::Present(r.clone()), &mut out).unwrap();
         assert_eq!(decode(&out[..n]).unwrap(), Request::Present(r));
+    }
+    #[test]
+    fn flip_request_round_trips_and_rejects_truncation() {
+        let mut out = [0; MAX_REQUEST];
+        let request = Request::Flip { buffer: 1 };
+        let n = encode(&request, &mut out).unwrap();
+        assert_eq!(decode(&out[..n]).unwrap(), request);
+        assert!(decode(&out[..n - 1]).is_err());
+    }
+    #[test]
+    fn cursor_message_round_trips_and_rejects_truncation() {
+        let bytes = encode_cursor(2, -3, 1199);
+        assert_eq!(decode_cursor(&bytes), Some((2, -3, 1199)));
+        assert_eq!(decode_cursor(&bytes[..11]), None);
     }
     #[test]
     fn rejects_overflow_truncation_and_zero_pages() {

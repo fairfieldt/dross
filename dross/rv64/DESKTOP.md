@@ -38,9 +38,55 @@ which starts them, such as `oscar-term` for another terminal and `oscar-doom`. `
 
 A terminal that closes or fails ends only itself. Ctrl-D on the UART stops the system.
 
-Netstack3 has only loopback here for now. Without a physical GPU the supervisor checks itself on QEMU: keys through the seat
+With `rv-net` in the bundle, Linux programs and, through the launcher's broker, native ones reach the board's Ethernet. netd
+leases its address by DHCP; the DNS server is set by hand, in `etc/resolv.conf` and the `dns-server` module, as netd doesn't yet
+use the lease's. On the board, `wget http://example.com/` in the terminal's shell fetched the page, with DNS, through the LAN's
+router, on the OpenGL desktop too: `results/rv64-linuxnet-20261106/gl-board/gl2.log`. Without GEM, as on QEMU, Netstack3 has loopback only. Without a physical GPU the supervisor checks itself on QEMU: keys through the seat
 run a command in the shell, one terminal closes by Quit, one by its close box and one by failing, and the launcher opens
 another terminal and Doom. `results/rv64-linuxprog-20261106/qemu4/desktop-qemu/uart.log`
+
+## OpenGL compositor
+
+With gpud and Mesa in a module bundle, the compositor runs on the GPU instead. `rv64/build-gl.sh`
+builds the bundle; `MESA` names Mesa's install root and `ROOTFS` a RISC-V musl root.
+
+```sh
+MESA=... ROOTFS=... ./rv64/build-gl.sh
+python3 rv64/run-unmatched.py target/dross-rv64-rv-desktop.Image --initrd target/rv64-gl/bundle \
+    --port /dev/cu.usbserial-211201 --log ../results/TOPIC/boot.log \
+    --live --expect 'rv-desktop: native terminal ready'
+python3 rv64/run.py --program rv-desktop --no-build --machine virt --cpus 4 --memory 2G \
+    --initrd target/rv64-gl/bundle --require 'rv-desktop: compositing through OpenGL'
+```
+
+`rv-desktop` prints `compositing through OpenGL`, or says why not and falls back to the CPU compositor.
+Under QEMU there is no GPU driver, so `oscar-windowd-gl` runs on Mesa's software rasterizer, copies each
+frame to display memory and compares every frame with the CPU renderer. Blended pixels may differ by 1,
+because blenders round differently; anything else prints `MISMATCH`.
+
+The window server records a frame and goes on; a thread holds the GL context, replays the frame, waits for
+the GPU and flips. A window's pixels are a texture updated only where a present changed them. A client hears
+FrameDone when its pixels are on screen. A thread reads the seat and writes the pointer to Cedar's hardware
+cursor, so a window presenting whole frames can't delay it: at 10 whole 1000x700 frames a second, a cursor
+write took 4.5 ms at worst with this thread and 15 ms without (`results/rv64-gpu-20261106/batch/w*.log`).
+
+Unmatched, 7 boots with injected input, clocks 649.89 MHz engine and 499.50 MHz memory: keypress to flip
+p50 17 to 34 ms, was 130; window drag 35 to 56 updates per second, was 7.5
+(`results/rv64-gpu-20261106/batch/{t1,t2,t3,vseat1,vseat3,wseat1,wseat3}.log`).
+
+A GPU job over the 1.5 s bound means only `frame late`, then `frame done after N ms`. Ten seconds with no ring
+progress is `GPU stalled`, which ends the compositor. There is no reset, and `rv-desktop` doesn't recover.
+
+Known limits:
+
+- Some frames take 100 ms or more with no upload to account for them, and which GL call is slow varies.
+  gpud's and the preload's call times don't explain them (`batch/w*.log`). They show as the drag rate's spread.
+- A hart's store in fresh memory has stopped for seconds until something woke an idle hart, which stalled
+  gpud's startup on about a third of boots. The cause is unknown. Idle harts now wake every 10 ms as a workaround:
+  none in 15 boots against 4 in 11 (`results/rv64-gpu-20261106/stall2/`). The cost in idle power is not measured.
+- The display mode is read from EDID once, at boot. With the monitor unplugged from a splitter, it follows
+  whatever else answers, and a later monitor may show out of range until the next boot.
+- No Vulkan: Mesa has no Vulkan driver for this GPU.
 
 ## Authority and lifetime
 
@@ -89,6 +135,21 @@ framebuffer handle; its failed transcript and remaining UART output are kept.
 Both four-hart QEMU desktop suites passed, along with 13 desktop-native host
 tests and the x86 native desktop binaries' cross-check. These are functional
 acceptance results, not GPU acceleration or throughput measurements.
+
+## HDMI audio service
+
+`rv_audio::service` owns the Cedar HDMI audio function for the desktop's whole
+life. It starts after GPU staging and only when the display's CTA block advertises
+stereo 48 kHz PCM. Any failure leaves the display running without audio. Clients
+get an endpoint from `Service::connect` and send audiod's PLAY/INFO/CLOSE messages.
+PLAY moves a Memory handle holding at most one second of stereo 16-bit PCM, with a
+deadline at most 2 s away that covers the clip and its drain. One clip plays at a
+time, and RUN stops at the end of each, so a stalled owner cannot loop audio.
+
+Ctrl-D stops USB, then audio, then the GPU owner, which restores AFMT and DVI mode.
+If HDA stop cannot be proved, the display and DMA backing are retained and the
+system halts with failure. UART Ctrl-G plays one 500 ms check clip: 440 Hz left,
+660 Hz right, peak at most 256/32768.
 
 ## USB boundary
 

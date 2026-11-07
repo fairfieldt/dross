@@ -287,7 +287,7 @@ impl Device {
     pub fn enable_vector(&self, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         let n = sys::dup(notification, dross_abi::rights::ALL)?;
         let (_, hs) = self.pci.call(Request { op: op::MSI, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
-        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, #[cfg(target_arch="riscv64")] wired: false, #[cfg(target_arch="riscv64")] msi_status: None })
+        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, #[cfg(target_arch="riscv64")] wired: false })
     }
 
     /// Turns MSI and MSI-X off; the vectors are freed.
@@ -518,24 +518,19 @@ pub struct IrqEvent {
     pub irq: Handle,
     #[cfg(target_arch="riscv64")]
     wired: bool,
-    #[cfg(target_arch="riscv64")]
-    msi_status: Option<u64>,
 }
 
 impl IrqEvent {
-    /// # Safety
-    /// status is the live, exclusively owned DesignWare MSI status mapping.
-    /// Vector zero is cleared after the driver drains the device and before
-    /// the masked PLIC claim is acknowledged.
+    /// A vector the platform's MSI receiver demultiplexes onto `notification`.
+    /// The receiver owns completion, so waiting only drains this notification.
     #[cfg(target_arch="riscv64")]
-    pub unsafe fn designware_msi(resource:Handle,source:u32,notification:Handle,status:u64)->sys::Result<Self> {
-        let mut irq=Self::wired(resource,source,notification,1,0)?;
-        irq.msi_status=Some(status);Ok(irq)
+    pub fn demultiplexed(notification:Handle,bits:u64)->sys::Result<Self> {
+        Ok(Self {irq:sys::dup(notification,dross_abi::rights::WAIT)?,notification,bits,wired:false})
     }
 
     #[cfg(target_arch="riscv64")]
     pub fn wired(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->sys::Result<Self> {
-        Ok(Self {irq:sys::irq_bind(resource,source,notification,bits,cpu)?,notification,bits,wired:true,msi_status:None})
+        Ok(Self {irq:sys::irq_bind(resource,source,notification,bits,cpu)?,notification,bits,wired:true})
     }
 
     /// Waits for this interrupt (other bits that arrive meanwhile are returned too).
@@ -544,10 +539,6 @@ impl IrqEvent {
         // waiting. Complete the masked PLIC claim only after that deassertion.
         #[cfg(target_arch="riscv64")]
         if self.wired {
-            if let Some(status)=self.msi_status {
-                crate::io::device_fence();unsafe{(status as *mut u32).write_volatile(1);}
-                crate::io::device_fence();
-            }
             sys::irq_ack(self.irq)?;
         }
         sys::notify_wait(self.notification, deadline)

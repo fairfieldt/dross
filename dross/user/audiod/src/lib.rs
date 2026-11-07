@@ -60,6 +60,28 @@ impl Request {
     }
 }
 
+/// Validate one service message before touching hardware. Deadlines are at most
+/// 2 s away, and PLAY's must allow for the clip itself plus its silent drain.
+pub fn check_request(bytes: &[u8], handles: usize, now: u64) -> Result<Request, dross_abi::Error> {
+    use dross_abi::Error;
+    let request = Request::decode(bytes).ok_or(Error::InvalidArgs)?;
+    if handles != (request.op == PLAY) as usize {
+        return Err(Error::InvalidArgs);
+    }
+    if request.deadline <= now {
+        return Err(Error::TimedOut);
+    }
+    if request.deadline > now.saturating_add(2_000_000_000) {
+        return Err(Error::OutOfRange);
+    }
+    let length = request.frames as u64 * 1_000_000_000 / RATE as u64;
+    let drain = pcm::DRAIN_BYTES as u64 * 1_000_000_000 / (RATE * FRAME_BYTES) as u64;
+    if request.op == PLAY && request.deadline - now < length + drain {
+        return Err(Error::TimedOut);
+    }
+    Ok(request)
+}
+
 /// Reply: version:u32, status:i32 (native Error or0), request id:u64,
 /// played frames:u32, sample rate:u32, channels:u32, sample bits:u32.
 pub fn reply(id: u64, status: i32, frames: u32) -> [u8; MESSAGE_BYTES] {
@@ -134,6 +156,23 @@ mod tests {
             None
         );
         assert_eq!(Request::decode(&Request { frames: 0, ..r }.encode()), None);
+    }
+    #[test]
+    fn service_requests_are_checked_before_hardware() {
+        use dross_abi::Error;
+        const NOW: u64 = 1_000_000_000;
+        let play = |deadline, frames| Request { op: PLAY, id: 1, deadline, frames }.encode();
+        assert!(check_request(&play(NOW + 1_000_000_000, 12000), 1, NOW).is_ok());
+        assert_eq!(check_request(&play(NOW + 1_000_000_000, 12000), 0, NOW), Err(Error::InvalidArgs));
+        assert_eq!(check_request(&play(NOW + 1_000_000_000, 48000), 1, NOW), Err(Error::TimedOut));
+        assert_eq!(check_request(&play(NOW, 12000), 1, NOW), Err(Error::TimedOut));
+        assert_eq!(check_request(&play(NOW + 2_000_000_001, 12000), 1, NOW), Err(Error::OutOfRange));
+        for op in [INFO, CLOSE] {
+            let m = Request { op, id: 2, deadline: NOW + 1, frames: 0 }.encode();
+            assert!(check_request(&m, 0, NOW).is_ok());
+            assert_eq!(check_request(&m, 1, NOW), Err(Error::InvalidArgs));
+        }
+        assert_eq!(check_request(&[0; 3], 0, NOW), Err(Error::InvalidArgs));
     }
     #[test]
     fn connection_ranges_and_bad_tables() {

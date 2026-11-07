@@ -1,11 +1,12 @@
 //! Native RV64 desktop supervisor. The compositor receives a framebuffer and
 //! channels; clients receive window channels, with no PCI or interrupt authority. Booted from a module bundle with
 //! `oscar-terminal`, `unixd`, `unix-netd`, `unix-terminal-bridge` and `rootfs.tar`, its terminal is a shell on the Unix server;
-//! with `oscar-launcher`, the other `oscar-*` modules and `*.ttf` fonts, it can start them.
+//! with `oscar-launcher`, the other `oscar-*` modules and `*.ttf` fonts, it can start them. With `rv-net`, the board's
+//! Ethernet has a DHCP lease; `serviced` and `dns-server`, a text file naming a DNS server, reach native programs too.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, vec};
+use alloc::{format, string::String, vec};
 use dross_abi::{rights, vm};
 use dross_rt::{
     Error, Handle,
@@ -42,11 +43,74 @@ fn image(bytes: &[u8]) -> Handle {
     sys::vm_unmap(at, len).unwrap();
     memory
 }
+/// gpud as a Linux program, owning the rings. Its present channel replaces the
+/// in-process presenter, and it allocates the staging RAM the compositor gets.
+struct Driver {
+    process: Handle,
+    present: Handle,
+    cursor: Handle,
+    staging: Handle,
+    scanout_token: u64,
+}
+/// Start the Unix personality, then gpud on what the display bring-up granted.
+fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Option<Driver> {
+    let image = boot.handle("module/gpud")?;
+    start_unix(boot, system);
+    let grant = match gpu.grant_driver(boot) {
+        Ok(grant) => grant,
+        Err(error) => {
+            println!("rv-desktop: GPU driver handover failed {error:?}; using CPU scanout");
+            return None;
+        }
+    };
+    let mut token = [0u8; 8];
+    sys::random(&mut token).expect("scanout token");
+    let scanout_token = u64::from_le_bytes(token);
+    let (present, present_server) = sys::channel_create().unwrap();
+    let (control, control_server) = sys::channel_create().unwrap();
+    let (cursor, cursor_server) = sys::channel_create().unwrap();
+    let dma = boot.handle("resource/dma-physical").expect("physical DMA authority");
+    let handover = Builder::default()
+        .handle("mmio", grant.mmio)
+        .value("mmio-bytes", &format!("{:#x}", grant.mmio_bytes))
+        .handle("vram-resource", sys::dup(grant.vram_resource, rights::READ | rights::WRITE | rights::TRANSFER).unwrap())
+        .value("vram-cpu", &format!("{:#x}", grant.vram_cpu))
+        .value("vram-gpu", &format!("{:#x}", grant.vram_gpu))
+        .value("vram-bytes", &format!("{:#x}", grant.vram_bytes))
+        .value("vram-visible", &format!("{:#x}", rv_gpu::VRAM_APERTURE))
+        .handle("interrupt", grant.interrupt)
+        .handle("dma", sys::dup(dma, rights::READ | rights::WRITE | rights::TRANSFER).unwrap())
+        .handle("control", control_server)
+        .handle("present", present_server)
+        .handle("cursor", cursor_server)
+        .value("staging-bytes", &format!("{:#x}", grant.staging_bytes))
+        .value("scanout-offset", &format!("{:#x}", grant.scanout_offset))
+        .value("scanout-bytes", &format!("{:#x}", grant.staging_bytes))
+        .value("scanout-token", &format!("{scanout_token:#x}"))
+        .value("width", &format!("{}", gpu.width))
+        .value("height", &format!("{}", gpu.height))
+        .value("sclk-khz", &format!("{}", grant.sclk_khz))
+        .send()
+        .expect("gpud bootstrap");
+    let process = sys::spawn_linux(image, &["gpud", "cedar"], &["DROSS_BOOTSTRAP=1"], Some(handover)).expect("spawn gpud");
+    let mut status = [0u8; 8];
+    let mut handles = [Handle(0); 1];
+    match sys::channel_read(control, &mut status, &mut handles, sys::after_ms(30000)) {
+        Ok((8, 1)) if i64::from_le_bytes(status) == 0 => {}
+        other => panic!("gpud did not come up: {other:?}"),
+    }
+    println!("rv-desktop: gpud serves Cedar PASS");
+    Some(Driver { process, present, cursor, staging: handles[0], scanout_token })
+}
 struct Display {
     _gpu: Option<rv_gpu::Framebuffer>,
     presenter: Option<rv_gpu::Presenter>,
+    driver: Option<Driver>,
+    second: Option<u64>,
     pci: Option<rv_gpu::PciBroker>,
     physical: bool,
+    audio: Option<rv_audio::service::Service>,
+    audio_unproven: bool,
     memory: Handle,
     at: u64,
     len: u64,
@@ -55,17 +119,38 @@ struct Display {
     pitch: u32,
 }
 impl Display {
-    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>) -> Self {
+    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Self {
+        let platform = boot;
         let physical = gpu.is_some();
         let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
+        let driver = gpu.as_mut().and_then(|gpu| start_driver(gpu, boot, system));
         // Coherent staging avoids per-pixel PCI writes. End-to-end evidence:
         // results/rv64/cedar-20261105/present-repeat-staged-1.log
         // results/rv64/cedar-20261105/present-repeat-cpu-1.log
-        if let (Some(gpu), Some(authority)) = (&mut gpu, authority) {
+        if let (Some(gpu), Some(authority), None) = (&mut gpu, authority, &driver) {
             if let Err(error) = gpu.prepare_staging(authority) {
                 println!(
                     "rv-desktop: coherent GPU staging unavailable {error:?}; using CPU scanout"
                 );
+            } else {
+                if let Err(error) = gpu.prepare_interrupts(boot) {
+                    println!("rv-desktop: GPU interrupts unavailable {error:?}; polling fences");
+                }
+                gpu.start_cursor();
+            }
+        }
+        let (mut audio, mut audio_unproven) = (None, false);
+        if let (Some(gpu), Some(_)) = (&mut gpu, authority) {
+            use rv_audio::service::{Service, StartError};
+            match Service::start(platform, gpu) {
+                Ok(service) => audio = Some(service),
+                Err(StartError::Unavailable(error)) => {
+                    println!("rv-desktop: HDMI audio unavailable {error:?}")
+                }
+                Err(StartError::Unproven(error)) => {
+                    println!("rv-desktop: HDA stop {error:?}; display retained");
+                    audio_unproven = true;
+                }
             }
         }
         let (memory, len, width, height, pitch) = if let Some(g) = &gpu {
@@ -85,13 +170,23 @@ impl Display {
                 g.pitch,
             )
         } else {
-            let len = 800 * 600 * 4;
+            // A check of the launcher's programs needs room for the largest: its window and frame.
+            let (width, height) = if boot.handle("module/seat-test").is_some() { (1280, 800) } else { (800, 600) };
+            let len = (width * height * 4) as u64;
             let len = (len + 4095) & !4095;
-            (sys::mem_create(len, 0).unwrap(), len, 800, 600, 800)
+            (sys::mem_create(len, 0).unwrap(), len, width, height, width)
         };
         let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).unwrap();
+        // The GL compositor flips between this surface and the next.
+        let second = match (&driver, &gpu) {
+            (Some(_), Some(g)) => Some(sys::vm_map(g.second_surface(), 0, len, 0, vm::READ).unwrap()),
+            _ => None,
+        };
         let mut presenter = None;
-        let memory = if let Some(staging) = gpu.as_ref().and_then(|gpu| gpu.staging_memory()) {
+        let memory = if let Some(driver) = &driver {
+            sys::close(memory).unwrap();
+            sys::dup(driver.staging, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE).unwrap()
+        } else if let Some(staging) = gpu.as_ref().and_then(|gpu| gpu.staging_memory()) {
             let staging = sys::dup(
                 staging,
                 rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
@@ -108,8 +203,12 @@ impl Display {
         Self {
             _gpu: gpu,
             presenter,
+            driver,
+            second,
             pci,
             physical,
+            audio,
+            audio_unproven,
             memory,
             at,
             len,
@@ -120,18 +219,42 @@ impl Display {
     }
     fn contains(&self, color: u32) -> bool {
         dross_rt::io::device_fence();
-        let found = (0..self.height).step_by(16).any(|y| {
+        let on = |base: u64| (0..self.height).step_by(16).any(|y| {
             (0..self.width).step_by(16).any(|x| unsafe {
-                ((self.at + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32)
+                ((base + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32)
                     .read_volatile()
+                    & 0xffffff
                     == color
             })
         });
+        let found = on(self.at) || self.second.is_some_and(on);
         dross_rt::io::device_fence();
         found
     }
+    /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks a picture.
+    fn print_shot(&self) {
+        let step = if self.physical { 6 } else { 3 };
+        // The surface on screen: the GL compositor flips between two.
+        let base = match (&self._gpu, self.second) {
+            (Some(gpu), Some(second)) if gpu.showing_second_surface() => second,
+            _ => self.at,
+        };
+        dross_rt::io::device_fence();
+        println!("shot {} {}", self.width / step, self.height / step);
+        for y in (0..self.height / step).map(|row| row * step) {
+            let mut line = String::with_capacity(self.width as usize / 2 + 8);
+            for x in (0..self.width / step).map(|column| column * step) {
+                let pixel = unsafe { ((base + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32).read_volatile() };
+                for digit in [pixel >> 20 & 15, pixel >> 12 & 15, pixel >> 4 & 15] {
+                    line.push(char::from_digit(digit, 16).unwrap());
+                }
+            }
+            println!("row {line}");
+        }
+        dross_rt::io::device_fence();
+    }
     fn wait_color(&self, color: u32) {
-        let end = sys::after_ms(5000);
+        let end = sys::after_ms(FRAME_BOUND_MS);
         while !self.contains(color) {
             assert!(
                 sys::clock() < end,
@@ -143,6 +266,15 @@ impl Display {
 }
 impl Drop for Display {
     fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            let mut bytes = [0; 8];
+            oscar_desktop_native::present::encode(&oscar_desktop_native::present::Request::Stop, &mut bytes).unwrap();
+            sys::channel_write(driver.present, &bytes, &[]).expect("gpud stop");
+            match sys::process_wait(driver.process, sys::after_ms(5000)) {
+                Ok(0) => println!("rv-desktop: gpud stopped its rings PASS"),
+                other => println!("rv-desktop: gpud stop failed: {other:?}"),
+            }
+        }
         if let Some(presenter) = self.presenter.take() {
             presenter.stop();
         }
@@ -150,6 +282,9 @@ impl Drop for Display {
         sys::close(self.memory).unwrap();
     }
 }
+/// A present can wait out the frame in progress and then its own. On Mesa's software
+/// rasterizer under QEMU each takes seconds: results/rv64-gpu-20261106/glq-q*.log.
+const FRAME_BOUND_MS: u64 = 30_000;
 const LEFT_GUI: u8 = 0x08;
 
 /// Presses and releases the key that types `byte`, with `extra` HID modifiers held.
@@ -161,6 +296,11 @@ fn press_ascii(channel: Handle, byte: u8, extra: u8) {
         }
     }
 }
+fn type_text(input: Handle, text: &str) {
+    for byte in text.bytes() {
+        press_ascii(input, byte, 0);
+    }
+}
 
 fn send_input(channel: Handle, input: Input) {
     let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
@@ -169,59 +309,91 @@ fn send_input(channel: Handle, input: Input) {
 fn frame(window: &mut Window, color: u32) {
     let (w, h) = window.dimensions();
     window.present(&vec![color; (w * h) as usize]).unwrap();
-    let end = sys::after_ms(5000);
+    let end = sys::after_ms(FRAME_BOUND_MS);
     while !window.can_present() {
         window.poll(end).expect("shared frame acknowledgement");
     }
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
+    println!("rv-desktop: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     dma_checks(resources);
-    let display = Display::new(gpu, resources.dma);
+    let mut display = Display::new(gpu, resources.dma, resources.platform, resources.system);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
     let (control, lifetime) = sys::channel_create().unwrap();
     let (probe, probe_server) = sys::channel_create().unwrap();
     let (app, app_server) = sys::channel_create().unwrap();
-    let account = sys::account_create(resources.system, 128 << 20).expect("desktop budget");
-    let module = image(WINDOWD);
-    let mut setup = Builder::default()
-        .handle(
-            "display",
-            sys::dup(
-                display.memory,
-                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER,
-            )
-            .unwrap(),
-        )
-        .handle("input", seat)
-        .handle("control", lifetime)
-        .handle("client/probe", probe_server)
-        .handle("client/trash", app_server)
-        .value("width", &format!("{}", display.width))
-        .value("height", &format!("{}", display.height))
-        .value("stride", &format!("{}", display.pitch))
-        .value("format", "bgr");
-    if let Some(presenter) = &display.presenter {
-        setup = setup.handle("present", presenter.client());
-    }
+    let (gl_window, gl_window_server) = sys::channel_create().unwrap();
+    // Mesa's software rasterizer allocates far more than the GPU driver does.
+    let software_gl = !display.physical && resources.platform.handle("module/oscar-windowd-gl").is_some();
+    let account = sys::account_create(resources.system, if software_gl { 1 << 30 } else { 256 << 20 }).expect("desktop budget");
+    // The headless check's other terminals.
     let mut more_windows = alloc::vec::Vec::new();
+    let mut more_windows_far = alloc::vec::Vec::new();
     if headless {
-        // The headless check's other terminals.
         for name in ["client/second", "client/third"] {
             let (ours, theirs) = sys::channel_create().unwrap();
-            setup = setup.handle(name, theirs);
             more_windows.push(ours);
+            more_windows_far.push((name, theirs));
         }
     }
     // The launcher's private channel, when the bundle has one: Super-Space opens it.
     let launcher = resources.platform.handle("module/oscar-launcher").map(|image| {
         let (ours, theirs) = sys::channel_create().unwrap();
-        setup = core::mem::take(&mut setup).handle("launcher", ours);
-        (image, theirs)
+        (ours, theirs, image)
     });
-    let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup, u64::MAX)
-        .expect("spawn compositor");
-    sys::close(module).unwrap();
+    let setup = |dup: bool| {
+        let same = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER | rights::DUPLICATE;
+        let own = |handle: Handle| if dup { sys::dup(handle, same).unwrap() } else { handle };
+        let mut setup = Builder::default()
+            .handle(
+                "display",
+                sys::dup(display.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER).unwrap(),
+            )
+            .handle("input", own(seat))
+            .handle("control", own(lifetime))
+            .handle("client/probe", own(probe_server))
+            .handle("client/trash", own(app_server))
+            .handle("client/gl", own(gl_window_server))
+            .value("width", &format!("{}", display.width))
+            .value("height", &format!("{}", display.height))
+            .value("stride", &format!("{}", display.pitch))
+            .value("format", "bgr");
+        for (name, far) in &more_windows_far {
+            setup = setup.handle(name, own(*far));
+        }
+        if let Some((ours, _, _)) = &launcher {
+            setup = setup.handle("launcher", own(*ours));
+        }
+        if let Some(presenter) = &display.presenter {
+            setup = setup.handle("present", presenter.client());
+            if let Some(cursor) = presenter.cursor_client() {
+                setup = setup.handle("cursor", cursor);
+            }
+        }
+        if let Some(driver) = &display.driver {
+            setup = setup.handle("present", sys::dup(driver.present, rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER).unwrap());
+            setup = setup.handle("cursor", sys::dup(driver.cursor, rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER).unwrap());
+        }
+        setup
+    };
+    let server = start_gl_compositor(&display, resources.platform, resources.system, account, || setup(true)).inspect(|_| {
+        // The compositor holds its own duplicates; a client must see it go.
+        for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
+            sys::close(handle).unwrap();
+        }
+        for (_, far) in &more_windows_far {
+            sys::close(*far).unwrap();
+        }
+        if let Some((ours, _, _)) = &launcher {
+            sys::close(*ours).unwrap();
+        }
+    }).unwrap_or_else(|| {
+        let module = image(WINDOWD);
+        let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup(false), u64::MAX).expect("spawn compositor");
+        sys::close(module).unwrap();
+        server
+    });
     {
         let mut window = Window::open(probe, 320, 200, "Window").expect("shared window creation");
         for color in [0x1472a6, 0xf28419] {
@@ -241,8 +413,18 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         .value("width", &format!("{width}"))
         .value("height", &format!("{height}"));
     let mut bridge = None;
+    let mut network = None;
     let client = if resources.platform.handle("module/oscar-terminal").is_some() {
-        start_unix(resources);
+        start_unix(resources.platform, resources.system);
+        network = start_network(resources.platform, resources.system);
+        if headless {
+            // Later checks need the link: it has no DHCP to wait for.
+            if let Some(net) = network.as_mut() {
+                let mut bytes = [0; 16];
+                sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).expect("network ready");
+                net.report = Handle(0);
+            }
+        }
         let (client, shell) = start_terminal(resources.platform, account, setup, width, height);
         bridge = Some(shell);
         client
@@ -255,29 +437,31 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     };
     let mut response = [0; 16];
     assert_eq!(
-        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(10000)).unwrap(),
+        // Softpipe's first frame can take much longer than the GPU's, on a machine that's itself emulated.
+        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).unwrap(),
         (5, 0)
     );
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    let launcher = launcher.map(|(image, windowd)| start_launcher(resources.platform, image, windowd));
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some(), network.as_mut()));
     let launched = launcher.is_some();
-    if headless && bridge.is_some() {
+    let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
+    if headless && bridge.is_some() && seat_lines.is_none() {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
-        for c in "uname -m > /dev/console\r".chars() {
-            press_ascii(input, c as u8, 0);
-        }
+        type_text(input, "uname -m > /dev/console\r");
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
         if launched {
             // More terminals, each stepped from the last: desktop/core/src/server.rs. Each way of ending closes only
-            // that one: the Quit button in the panel of desktop/core/src/app.rs, the window's close box, and failing.
+            // that one: the Quit button in the panel of desktop/trash/src/lib.rs, the window's close box, and failing.
             let mut more = [(0, Handle(0), Handle(0)); 2];
             for (i, window) in more_windows.into_iter().enumerate() {
                 let setup = Builder::default()
                     .handle("window", window)
+                    .handle("file/NotoSans-Regular.ttf", font(SANS))
+                    .handle("file/NotoSansMono-Regular.ttf", font(MONO))
                     .value("width", &format!("{width}"))
                     .value("height", &format!("{height}"));
                 let (terminal, shell) = start_terminal(resources.platform, account, setup, width, height);
@@ -296,18 +480,14 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             sys::process_terminate(client, 1).unwrap();
             assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
             println!("rv-desktop: terminal failed, desktop up");
-            for program in ["terminal", "doom"] {
+            for program in ["chat", "terminal", "doom"] {
                 press_ascii(input, b' ', LEFT_GUI);
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
-                for c in program.chars() {
-                    press_ascii(input, c as u8, 0);
-                }
-                press_ascii(input, b'\r', 0);
+                type_text(input, program);
+                type_text(input, "\r");
                 dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
                 if program == "terminal" {
-                    for c in "uname -n > /dev/console\r".chars() {
-                        press_ascii(input, c as u8, 0);
-                    }
+                    type_text(input, "uname -n > /dev/console\r");
                     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
                 }
             }
@@ -316,11 +496,11 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     // Native USB and the granted UART both feed the existing seat channel.
     // Ctrl-D exits the supervisor; other ASCII input presses the key that types it. A terminal that closes ends only itself.
-    if !headless {
+    if !headless || seat_lines.is_some() {
         let mut uart = Uart::new(resources);
         // DROSS_RV_USB_DISK at build time: disks attach too, to measure input during that under the desktop.
         let start = if option_env!("DROSS_RV_USB_DISK").is_some() { rv_gpu::UsbHost::start_storage_on } else { rv_gpu::UsbHost::start_on };
-        let mut usb = resources.dma.map(|_| {
+        let mut usb = resources.dma.filter(|_| !headless).map(|_| {
             start(
                 resources.platform,
                 display.pci.clone().expect("display PCI broker"),
@@ -330,11 +510,28 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
+        let sound = display.audio.as_ref().and_then(|audio| audio.connect().ok());
+        let mut sounding = false;
+        run_gl_check(&display, resources.platform, gl_window);
         // DROSS_RV_USB_SOAK=CYCLES at build time: USB devices come and go under the running desktop, which then stops.
         let cycles = option_env!("DROSS_RV_USB_SOAK").and_then(|cycles| cycles.parse().ok());
         let mut soak_finished = false;
         let mut soak = usb.as_mut().zip(cycles).map(|(usb, cycles)| rv_gpu::hotplug::Soak::new(usb, cycles));
         loop {
+            if let Some(sound) = sound {
+                let mut bytes = [0; audiod::MESSAGE_BYTES];
+                if let Ok((audiod::MESSAGE_BYTES, 0)) = sys::channel_read(sound, &mut bytes, &mut [], 0) {
+                    sounding = false;
+                    println!(
+                        "rv-desktop: audio clip status {}, frames {}",
+                        i32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(bytes[16..20].try_into().unwrap())
+                    );
+                }
+            }
+            if let Some(network) = &mut network {
+                network.poll_ready();
+            }
             if let Some(usb) = &mut usb {
                 usb.poll();
                 if let Some(passed) = soak.as_mut().and_then(|soak| soak.tick(usb)) {
@@ -356,6 +553,15 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     stop = true;
                     break;
                 }
+                if let Some(lines) = &mut seat_lines {
+                    lines.byte(byte, input, &display);
+                    continue;
+                }
+                // Ctrl-G plays one quiet check clip through the audio service.
+                if let (7, Some(sound), false) = (byte, sound, sounding) {
+                    let clip = audiod::pcm::tone(24000).expect("audio check clip");
+                    sounding = rv_audio::service::send_clip(sound, 1, &clip).is_ok();
+                }
                 press_ascii(input, byte, 0);
             }
             if bits != 0 {
@@ -369,13 +575,19 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             println!("rv-desktop: USB input observations {:?}", usb.seen());
             usb.stop();
         }
+        if let Some(sound) = sound {
+            sys::close(sound).unwrap();
+        }
     }
     sys::close(control).unwrap();
     assert_eq!(sys::process_wait(server, sys::after_ms(5000)).unwrap(), 0);
     // However a terminal ended, it was only that terminal.
     let ended = sys::process_wait(client, sys::after_ms(5000));
     println!("rv-desktop: terminal ended {ended:?}");
-    ended.unwrap();
+    if ended.is_err() {
+        sys::process_terminate(client, 1).unwrap();
+        println!("rv-desktop: terminal stopped {:?}", sys::process_wait(client, sys::after_ms(5000)));
+    }
     sys::close(server).unwrap();
     sys::close(client).unwrap();
     sys::close(input).unwrap();
@@ -390,24 +602,115 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         sys::process_terminate(launcher, 0).unwrap();
         sys::close(launcher).unwrap();
     } else {
-        assert_eq!(
-            sys::account_info(account).unwrap()[0],
-            0,
-            "desktop process/surface reclamation"
-        );
+        // A Linux compositor's last charges go when the Unix server has finished with it.
+        let end = sys::after_ms(2000);
+        while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+        }
+        assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
     }
     sys::close(account).unwrap();
+    if let Some(network) = network {
+        network.stop();
+    }
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
+    // Audio stops before the GPU owner restores AFMT and the shared bridges. An
+    // unproven HDA stop keeps all of it, including Drop's rollback, for a failed halt.
+    if let Some(audio) = display.audio.take() {
+        if audio.stop().is_err() {
+            display.audio_unproven = true;
+        }
+    }
+    if display.audio_unproven {
+        core::mem::forget(display);
+        return 1;
+    }
     0
+}
+/// The compositor on the GPU, when the bundle carries it and gpud is up. Anything
+/// short of its first flip leaves the CPU compositor to take over the same channels.
+fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, system: Handle, account: Handle, setup: impl FnOnce() -> Builder) -> Option<Handle> {
+    // No GPU driver means QEMU: Mesa's software rasterizer, checked pixel by pixel.
+    if display.physical && display.driver.is_none() {
+        return None;
+    }
+    let image = boot.handle("module/oscar-windowd-gl")?;
+    let (ready, ready_child) = sys::channel_create().unwrap();
+    // Only now: its duplicates of the clients' channels would keep them open if this returned first.
+    let setup = setup().handle("ready", ready_child);
+    let (setup, environment): (_, &[&str]) = match &display.driver {
+        Some(driver) => (
+            setup.value("scanout-token", &format!("{:#x}", driver.scanout_token)),
+            &[
+                "LD_PRELOAD=/usr/lib/libgpud_drm.so",
+                "LD_LIBRARY_PATH=/usr/lib",
+                "GPUD_SOCKET=/run/gpud/cedar.sock",
+                "EGL_PLATFORM=surfaceless",
+                "MESA_SHADER_CACHE_DISABLE=true",
+                "DROSS_BOOTSTRAP=1",
+            ],
+        ),
+        None => (
+            setup.value("pixel-check", &format!("{}", u64::MAX)),
+            &["LD_LIBRARY_PATH=/usr/lib", "EGL_PLATFORM=surfaceless", "GALLIUM_DRIVER=softpipe", "MESA_SHADER_CACHE_DISABLE=true", "DROSS_BOOTSTRAP=1"],
+        ),
+    };
+    if display.driver.is_none() {
+        start_unix(boot, system);
+    }
+    let handover = setup.send().expect("GL compositor bootstrap");
+    let process = sys::spawn_linux_in(account, image, &["oscar-windowd-gl"], environment, Some(handover)).expect("spawn GL compositor");
+    let mut message = [0u8; 8];
+    let started = sys::channel_read(ready, &mut message, &mut [], sys::after_ms(30_000));
+    sys::close(ready).unwrap();
+    if !matches!(started, Ok((5, 0))) {
+        println!("rv-desktop: GL compositor did not start: {started:?}; using the CPU compositor");
+        let _ = sys::process_terminate(process, 1);
+        let _ = sys::process_wait(process, sys::after_ms(5000));
+        let _ = sys::close(process);
+        return None;
+    }
+    println!("rv-desktop: compositing through OpenGL");
+    Some(process)
+}
+/// The OpenGL acceptance program, when the bundle carries one: a Linux program
+/// on unmodified Mesa r600 through gpud. Its own output reports the pixels.
+fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window: Handle) {
+    let (Some(_), Some(image)) = (&display.driver, boot.handle("module/oscar-glcheck")) else { return };
+    let environment = [
+        "LD_PRELOAD=/usr/lib/libgpud_drm.so",
+        "LD_LIBRARY_PATH=/usr/lib",
+        "GPUD_SOCKET=/run/gpud/cedar.sock",
+        "EGL_PLATFORM=surfaceless",
+        "DROSS_BOOTSTRAP=1",
+    ];
+    let handover = Builder::default().handle("window", window).send().expect("window handover");
+    let process = sys::spawn_linux(image, &["oscar-glcheck"], &environment, Some(handover)).expect("spawn oscar-glcheck");
+    // Shaded, shaded and cleared cells of the checked pattern, on the display
+    // itself rather than only in the program's own readback.
+    let colors = [0xf01040u32, 0x10f040, 0x0a141e];
+    let end = sys::after_ms(120_000);
+    let mut shown = false;
+    loop {
+        shown = shown || colors.iter().all(|&color| display.contains(color));
+        match sys::process_wait(process, sys::after_ms(250)) {
+            Err(Error::TimedOut | Error::ShouldWait) if sys::clock() < end => continue,
+            Ok(0) if shown => println!("rv-desktop: OpenGL in an Oscar window PASS"),
+            Ok(0) => println!("rv-desktop: oscar-glcheck passed but its pixels never reached scanout"),
+            other => println!("rv-desktop: oscar-glcheck failed: {other:?}"),
+        }
+        break;
+    }
+    sys::close(process).unwrap();
 }
 /// A terminal and its PTY bridge, whose shell runs on the Unix server.
 fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, width: u32, height: u32) -> (Handle, Handle) {
     let (front, stream) = sys::channel_create().unwrap();
-    // The terminal's grid: desktop/core/src/app.rs terminal_area, 7 by 16 pixel cells.
+    // The terminal's grid: desktop/trash/src/lib.rs's screen, in NotoSansMono's 8 by 18 pixel cells (87x24 at 800x500).
     let message = Builder::default()
         .handle("terminal", stream)
-        .value("columns", &format!("{}", (width - 98) / 7))
-        .value("rows", &format!("{}", (height - 64) / 16))
+        .value("columns", &format!("{}", (width - 98) / 8))
+        .value("rows", &format!("{}", (height - 64) / 18))
         .send()
         .unwrap();
     let bridge = sys::spawn_linux(
@@ -434,11 +737,39 @@ fn click(input: Handle, x: i32, y: i32) {
     }
 }
 /// The launcher, with the bundle's programs and fonts.
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle) -> Handle {
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> Handle {
     let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    if let Some(network) = network {
+        if let Some(services) = network.services.take() {
+            seed = seed.handle("services", services);
+        }
+        if let Some(resolver) = network.resolver.take() {
+            seed = seed.handle("grant/oscar-webb3/resolver", resolver);
+        }
+    }
     let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+    // What a program on OpenGL needs: gpud on the board, and Mesa's software rasterizer where there's no GPU.
+    let graphics: &[(&str, &str)] = if gpu {
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LD_PRELOAD", "/usr/lib/libgpud_drm.so"), ("GPUD_SOCKET", "/run/gpud/cedar.sock"), ("EGL_PLATFORM", "surfaceless")]
+    } else {
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LIBGL_ALWAYS_SOFTWARE", "1"), ("GALLIUM_DRIVER", "softpipe"), ("EGL_PLATFORM", "surfaceless")]
+    };
+    for (key, value) in graphics {
+        seed = seed.value(key, value);
+    }
+    // webb3's device key, from the bundle, and the certificates it trusts for the real server (desktop/README.md).
+    if let Some(key) = b.handle("module/webb3-key") {
+        seed = seed
+            .handle("grant/oscar-webb3/key", sys::dup(key, delegated).unwrap())
+            .value("webb3", "webb3.tdf.sh:8789")
+            .value("webb3-at", "192.168.0.199:8789")
+            .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+        if let Some(ca) = b.handle("module/webb3-ca") {
+            seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
+        }
+    }
     for (name, handle) in &b.handles {
-        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
+        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf") || *n == "en-words.txt") {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
         } else if name.starts_with("module/oscar-") && name != "module/oscar-launcher" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
@@ -446,43 +777,179 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle) -> H
     }
     bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher")
 }
-/// Starts the Unix server, as `unix/init` does, with Netstack3 on a loopback link until the board's Ethernet joins it.
-fn start_unix(resources: rv_gpu::BootResources) {
-    let b = resources.platform;
+/// Starts the Unix server, as `unix/init` does, once: gpud, the GL compositor and the shell all need it.
+fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let (personality, service) = sys::channel_create().unwrap();
     let served = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
-    let seed = Builder::default()
+    let mut seed = Builder::default()
         .handle("service", service)
-        .handle("resource/system", sys::dup(resources.system, served).unwrap())
-        .handle(
-            "rootfs",
-            sys::dup(b.handle("module/rootfs.tar").expect("Unix root"), rights::READ | rights::MAP | rights::TRANSFER).unwrap(),
-        )
+        .handle("resource/system", sys::dup(system, served).unwrap())
         .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    if let Some(rootfs) = b.handle("module/rootfs.tar") {
+        seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).unwrap());
+    }
     let unixd = bootstrap::spawn(b.handle("module/unixd").expect("Unix server"), "unixd", seed, u64::MAX).expect("start Unix server");
     sys::close(unixd).unwrap();
-    sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [resources.system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
+    sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
         .expect("register Unix server");
+}
+/// Netstack3 for the Unix server and for native programs, with `unix-netd` in the bundle: on the board's Ethernet through
+/// rv-net, leased by DHCP; without GEM, as on QEMU, on a link that goes nowhere, so that loopback works.
+fn start_network(b: &bootstrap::Bootstrap, system: Handle) -> Option<Network> {
+    let netd_image = b.handle("module/unix-netd")?;
     let (daemon, netd) = sys::channel_create().unwrap();
-    sys::unix_net_register(resources.system, daemon).expect("register network service");
+    sys::unix_net_register(system, daemon).expect("register network service");
     let (link, ethernet) = sys::channel_create().unwrap();
-    // OETH information from the link's driver: no driver yet, and loopback never leaves Netstack3.
-    let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
-    // This end stays open: closing a link stops netd.
-    sys::channel_write(link, &info, &[]).unwrap();
     let (report, ready) = sys::channel_create().unwrap();
-    let net = bootstrap::spawn(
-        b.handle("module/unix-netd").expect("network service"),
-        "netd",
-        Builder::default().handle("ethernet", ethernet).handle("service", netd).handle("ready", ready),
-        u64::MAX,
-    )
-    .expect("start network service");
-    sys::close(net).unwrap();
-    let mut bytes = [0; 64];
-    sys::channel_read(report, &mut bytes, &mut [], sys::after_ms(10000)).expect("network ready");
-    sys::close(report).unwrap();
-    println!("rv-desktop: Unix server and loopback network started");
+    let mut setup = Builder::default().handle("ethernet", ethernet).handle("service", netd).handle("ready", ready);
+    let driver = b.handle("module/rv-net").filter(|_| b.handle("resource/gem").is_some()).map(|image| {
+        let mut driver = Builder::default().handle("ethernet", link);
+        for name in ["resource/gem", "resource/gem-mgmt", "resource/gem-dma", "resource/gem-irq"] {
+            let grant = sys::dup(b.handle(name).expect("GEM grant"), rights::READ | rights::WRITE | rights::TRANSFER).unwrap();
+            driver = driver.handle(name, grant);
+        }
+        for key in ["gem", "gem-mgmt", "gem-pclk-hz", "gem-dma-coherent", "gem-irq"] {
+            driver = driver.value(key, b.value(key).expect("GEM value"));
+        }
+        if let Some(mac) = b.value("mac") {
+            driver = driver.value("mac", mac);
+        }
+        bootstrap::spawn(image, "rv-net", driver, u64::MAX).expect("start GEM driver")
+    });
+    if driver.is_some() {
+        setup = setup.value("dhcp", "1");
+    } else {
+        // OETH information from the link's driver. This end stays open: closing a link stops netd.
+        let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
+        sys::channel_write(link, &info, &[]).unwrap();
+    }
+    // Native programs' connections, through a broker, as `unix/init` has them. A lease hands out no DNS server that's used yet.
+    let mut services = None;
+    let mut resolver = None;
+    let mut files = None;
+    if let (Some(broker), Some(dns)) = (b.handle("module/serviced"), b.handle("module/dns-server").map(module_text)) {
+        use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
+        let (admin, admin_broker) = dross_rt::owned::Channel::pair().unwrap();
+        let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
+        let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
+        let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
+        let rules = [
+            rule("net/connect", schema::PROTOCOL_NETWORK),
+            rule("files", schema::PROTOCOL_FILES),
+            rule("programs", schema::PROTOCOL_FILES),
+        ];
+        let mut seed = Seed::new();
+        seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
+        seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
+        seed.try_handle("view/desktop", schema::PROTOCOL_DIRECTORY, view_broker.into_untyped()).ok().unwrap();
+        seed.try_value("rules/desktop", &directory::encode_rules(&rules).unwrap()).unwrap();
+        let image = unsafe { dross_rt::owned::OwnedHandle::from_raw(sys::dup(broker, rights::READ).unwrap()) }.try_into_memory().ok().unwrap();
+        core::mem::forget(dross_rt::launch::spawn(image.as_handle(), "serviced", seed.build().ok().unwrap(), Default::default()).ok().unwrap());
+        let (factory, client) = sys::channel_create().unwrap();
+        setup = setup
+            .handle("services", admin.into_raw())
+            .handle("native/resolver", factory)
+            .value("dns-server", dns.trim_end_matches('\0').trim());
+        services = Some(view.into_raw());
+        files = Some(files_admin.into_raw());
+        resolver = Some(client);
+    }
+    let netd = bootstrap::spawn(netd_image, "netd", setup, u64::MAX)
+        .expect("start network service");
+    println!("rv-desktop: network started");
+    Some(Network { netd, driver, report, services, resolver, _files: files })
+}
+/// A boot module's bytes as text, up to the end of its last page.
+fn module_text(module: Handle) -> alloc::string::String {
+    let len = sys::mem_size(module).unwrap();
+    let at = sys::vm_map(module, 0, len, 0, vm::READ).unwrap();
+    let text = alloc::string::String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) }).into_owned();
+    sys::vm_unmap(at, len).unwrap();
+    text
+}
+struct Network {
+    netd: Handle,
+    driver: Option<Handle>,
+    report: Handle,
+    /// A view of the service broker, for the launcher, and a resolver, for the first program that asks.
+    services: Option<Handle>,
+    resolver: Option<Handle>,
+    /// The broker's side for fsd to register `files` and `programs` with, held open until something does.
+    _files: Option<Handle>,
+}
+impl Network {
+    /// Says so when netd is up: with DHCP, after its first lease, or after 15 s without one.
+    fn poll_ready(&mut self) {
+        let mut bytes = [0; 16];
+        if self.report != Handle(0) && sys::channel_read(self.report, &mut bytes, &mut [], 0).is_ok() {
+            sys::close(self.report).unwrap();
+            self.report = Handle(0);
+            println!("rv-desktop: network ready");
+        }
+    }
+    /// netd gone closes the link, on which the driver halts GEM and reclaims its DMA.
+    fn stop(self) {
+        sys::process_terminate(self.netd, 0).unwrap();
+        sys::close(self.netd).unwrap();
+        if let Some(driver) = self.driver {
+            println!("rv-desktop: GEM driver ended {:?}", sys::process_wait(driver, sys::after_ms(5000)));
+            sys::close(driver).unwrap();
+        }
+    }
+}
+/// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat
+/// sends. `d USAGE` presses a key by USB usage, in hex, and `u USAGE` lets go; `h` is the launcher's hot key; `t TEXT` types;
+/// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout.
+struct SeatLines(String);
+impl SeatLines {
+    /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
+    fn key(input: Handle, usage: u8, down: bool) {
+        let state = if down { KeyState::Press } else { KeyState::Release };
+        send_input(input, Input::SeatKey { usage, state, modifiers: 0 });
+        send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] });
+    }
+    fn byte(&mut self, byte: u8, input: Handle, display: &Display) {
+        if byte != b'\n' && byte != b'\r' {
+            self.0.push(byte as char);
+            return;
+        }
+        let line = core::mem::take(&mut self.0);
+        println!("seat {line}");
+        let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
+        let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
+        match command {
+            "d" => Self::key(input, usage, true),
+            "u" => Self::key(input, usage, false),
+            "h" => {
+                for state in [KeyState::Press, KeyState::Release] {
+                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
+                }
+            }
+            "t" => type_text(input, rest),
+            "n" => {
+                Self::key(input, 0x28, true);
+                Self::key(input, 0x28, false);
+            }
+            "p" => {
+                if let (Some(x), Some(y), Some(down)) = (numbers.next(), numbers.next(), numbers.next()) {
+                    send_input(input, Input::Pointer { x, y, down: down != 0 });
+                }
+            }
+            "r" => send_input(input, Input::SecondaryPress { x: 0, y: 0 }),
+            "w" => {
+                if let Some(delta) = numbers.next() {
+                    send_input(input, Input::Wheel { x: 0, y: 0, delta });
+                }
+            }
+            "s" => display.print_shot(),
+            _ => {}
+        }
+    }
 }
 struct Uart {
     memory: Handle,

@@ -1,10 +1,11 @@
 //! Opaque CPU surfaces. All drawing clips; coordinates are signed, sizes are bounded.
 use crate::protocol::Fault;
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
 pub const CHAR_H: i32 = 16;
-const STIPPLE: u32 = 0x555d61;
+pub const STIPPLE: u32 = 0x555d61;
 pub fn char_w() -> i32 {
     get_raster_width(FontWeight::Regular, RasterHeight::Size16) as i32
 }
@@ -88,14 +89,23 @@ pub trait Painter {
     }
 }
 
+static NEXT_CANVAS: AtomicU64 = AtomicU64::new(0);
+
 pub struct Canvas {
     width: u32,
     height: u32,
     pixels: Pixels,
+    id: u64,
+    generation: u64,
+    /// One list of rectangles for each generation after `changes_from`.
+    changes: Vec<Vec<Rect>>,
+    changes_from: u64,
 }
-/// A canvas's memory: its own, or memory it was given to draw in directly.
+/// How many generations of changes a canvas remembers for a renderer that's behind.
+const MAX_CHANGES: usize = 16;
+/// A canvas's memory: its own, which a renderer may share, or memory it was given to draw in directly.
 enum Pixels {
-    Owned(Vec<u32>),
+    Owned(Arc<Vec<u32>>),
     Given(&'static mut [u32]),
 }
 impl core::ops::Deref for Pixels {
@@ -110,7 +120,7 @@ impl core::ops::Deref for Pixels {
 impl core::ops::DerefMut for Pixels {
     fn deref_mut(&mut self) -> &mut [u32] {
         match self {
-            Pixels::Owned(pixels) => pixels,
+            Pixels::Owned(pixels) => Arc::make_mut(pixels).as_mut_slice(),
             Pixels::Given(pixels) => pixels,
         }
     }
@@ -124,7 +134,7 @@ impl Canvas {
         let len = width as usize * height as usize;
         // SAFETY: as the caller promises.
         let pixels = Pixels::Given(unsafe { core::slice::from_raw_parts_mut(pixels, len) });
-        Self { width, height, pixels }
+        Self { width, height, pixels, id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed), generation: 0, changes: Vec::new(), changes_from: 0 }
     }
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
@@ -138,7 +148,11 @@ impl Canvas {
         Ok(Self {
             width,
             height,
-            pixels: Pixels::Owned(pixels),
+            pixels: Pixels::Owned(Arc::new(pixels)),
+            id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
+            changes: Vec::new(),
+            changes_from: 0,
         })
     }
     pub fn width(&self) -> u32 {
@@ -154,21 +168,68 @@ impl Canvas {
         &self.pixels
     }
     pub fn pixels_mut(&mut self) -> &mut [u32] {
+        self.generation = self.generation.wrapping_add(1);
+        self.changes.clear();
+        self.changes_from = self.generation;
         &mut self.pixels
+    }
+    /// For a writer that keeps to `rects`, so a renderer can update only those.
+    pub fn pixels_mut_in(&mut self, rects: &[Rect]) -> &mut [u32] {
+        let since = self.generation;
+        self.generation = self.generation.wrapping_add(1);
+        if since == self.changes_from.wrapping_add(self.changes.len() as u64) && self.changes.len() < MAX_CHANGES {
+            self.changes.push(rects.to_vec());
+        } else {
+            self.changes.clear();
+            self.changes_from = self.generation;
+        }
+        &mut self.pixels
+    }
+    /// What has changed since `generation`, if this canvas still knows.
+    pub fn changes_since(&self, generation: u64) -> Option<impl Iterator<Item = &Rect>> {
+        let skip = generation.wrapping_sub(self.changes_from);
+        (skip <= self.changes.len() as u64).then(|| self.changes[skip as usize..].iter().flatten())
+    }
+    /// The same pixels for a renderer on another thread. Later writes here leave these as they are.
+    pub fn share(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            pixels: match &self.pixels {
+                Pixels::Owned(pixels) => Pixels::Owned(pixels.clone()),
+                Pixels::Given(pixels) => Pixels::Owned(Arc::new(pixels.to_vec())),
+            },
+            id: self.id,
+            generation: self.generation,
+            changes: self.changes.clone(),
+            changes_from: self.changes_from,
+        }
+    }
+    /// Stays with this canvas for life, so a GPU renderer can key its texture on it.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// Changes whenever the pixels may have, so a GPU renderer can keep them as a
+    /// texture between frames instead of uploading them each time.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
     pub fn fill(&mut self, rect: Rect, color: u32) {
         let r = self.bounds().intersect(rect);
         if r.w == 0 || r.h == 0 {
             return;
         }
+        let width = self.width as usize;
+        let pixels = &mut *self.pixels;
         for y in r.y..r.y + r.h as i32 {
-            let start = y as usize * self.width as usize + r.x as usize;
-            self.pixels[start..start + r.w as usize].fill(color & 0xffffff);
+            let start = y as usize * width + r.x as usize;
+            pixels[start..start + r.w as usize].fill(color & 0xffffff);
         }
     }
     pub fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if self.bounds().contains(x, y) {
-            self.pixels[y as usize * self.width as usize + x as usize] = color & 0xffffff;
+            let at = y as usize * self.width as usize + x as usize;
+            self.pixels[at] = color & 0xffffff;
         }
     }
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
@@ -185,7 +246,8 @@ impl Canvas {
                         let py = y.saturating_add(dy as i32);
                         if alpha != 0 && clip.contains(px, py) {
                             let idx = py as usize * self.width as usize + px as usize;
-                            self.pixels[idx] = blend(self.pixels[idx], color, alpha as u32);
+                            let pixels = &mut *self.pixels;
+                            pixels[idx] = blend(pixels[idx], color, alpha as u32);
                         }
                     }
                 }
@@ -211,13 +273,15 @@ impl Canvas {
         if area.w == 0 || area.h == 0 || coverage.len() < width as usize * height as usize {
             return;
         }
+        let canvas_width = self.width as usize;
+        let pixels = &mut *self.pixels;
         for py in area.y..area.y + area.h as i32 {
             let row = (py - y) as usize * width as usize;
-            let line = py as usize * self.width as usize;
+            let line = py as usize * canvas_width;
             for px in area.x..area.x + area.w as i32 {
                 let alpha = coverage[row + (px - x) as usize] as u32;
                 if alpha != 0 {
-                    let pixel = &mut self.pixels[line + px as usize];
+                    let pixel = &mut pixels[line + px as usize];
                     *pixel = blend(*pixel, color, alpha);
                 }
             }
@@ -234,10 +298,12 @@ impl Canvas {
         if visible.w == 0 || visible.h == 0 {
             return;
         }
+        let width = self.width as usize;
+        let pixels = &mut *self.pixels;
         for dy in visible.y..visible.y + visible.h as i32 {
-            let dst = dy as usize * self.width as usize + visible.x as usize;
+            let dst = dy as usize * width + visible.x as usize;
             let src = (dy - y) as usize * source.width as usize + (visible.x - x) as usize;
-            self.pixels[dst..dst + visible.w as usize]
+            pixels[dst..dst + visible.w as usize]
                 .copy_from_slice(&source.pixels[src..src + visible.w as usize]);
         }
     }
@@ -335,4 +401,23 @@ impl Painter for Canvas {
     ) {
         self.mask(x, y, width, height, coverage, color, clip);
     }
+}
+
+#[test]
+fn a_renderer_behind_gets_every_change_or_a_whole_update() {
+    let mut canvas = Canvas::new(8, 8).unwrap();
+    let rect = |x| Rect::new(x, 0, 1, 1);
+    let seen = canvas.generation();
+    canvas.pixels_mut_in(&[rect(1)]);
+    canvas.pixels_mut_in(&[rect(2)]);
+    assert_eq!(canvas.changes_since(seen).unwrap().copied().collect::<Vec<_>>(), [rect(1), rect(2)]);
+    assert_eq!(canvas.changes_since(canvas.generation()).unwrap().count(), 0);
+    let shared = canvas.share();
+    canvas.pixels_mut()[0] = 7;
+    assert!(canvas.changes_since(seen).is_none());
+    assert_eq!(shared.pixels()[0], 0);
+    for _ in 0..=MAX_CHANGES {
+        canvas.pixels_mut_in(&[rect(3)]);
+    }
+    assert!(canvas.changes_since(seen).is_none());
 }

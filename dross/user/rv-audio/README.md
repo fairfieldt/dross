@@ -133,3 +133,34 @@ rollback and Framebuffer Drop; failed HDMI setup gates packets but retains its
 snapshot until HDA quiescence/BME-off permits rollback. Host tests cover these
 failure contracts. This documentation update does not claim a new hardware
 execution of those corrected failure paths.
+
+
+## Persistent service acceptance
+
+`rv-audio::service::Service` owns HDA on one native worker and supplies audiod's
+INFO/PLAY/CLOSE channel protocol. The native display owner configures and retains
+AFMT until HDA stops. This uses the existing native HDA implementation and shared
+PCI broker: the Unix gpud process does not currently own the native HDA resources
+or the AFMT restoration lifetime. No ALSA device or Linux application audio bridge
+is supplied by this change.
+
+Build `rv64/build.sh rv-audio-service-check` for a finite protocol check. It sends
+INFO and two separate 24,000-frame 440/660 Hz clips, verifies their replies, stops
+the worker, reclaims HDA DMA and restores the display before successful halt.
+Client requests are serviced one per session per turn so a busy client cannot
+starve STOP. Shutdown waits at most 20 seconds; failure retains display ownership.
+
+Clean source `40ba3db7` passed this check on the Unmatched. The exact-name USB3
+Digital Audio recorder captured 432,640 frames without sample-time gaps. A 100 ms
+signal window fitted 440.00/660.00 Hz, peaks -42.1733/-42.1735 dBFS, with
+99.69% of AC variance explained. These are measured capture values, not a
+bit-perfect transmission or precision clock claim. The standalone tone check on
+`ceeffc19` independently fitted 440.00/660.00 Hz at about -42.17 dBFS.
+Evidence: `results/rv64-followup-1881/` outside Git, including source/build logs,
+verified image hashes, UART logs, float32 recordings and offline analysis.
+
+`rv64/capture-usb3.m` resolves only this adapter's saved UID, verifies its exact
+name, checks recording authorization and starts a device-specific IOProc. It
+never enumerates inputs or opens a default device and fails if the adapter is
+absent. The user allowed the macOS permission prompt during this check. Earlier
+all-zero recordings cannot be assigned a cause without their authorization state.

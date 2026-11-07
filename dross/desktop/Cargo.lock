@@ -1030,6 +1030,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-glwindow"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop-native",
+]
+
+[[package]]
 name = "oscar-http"
 version = "0.1.0"
 dependencies = [
@@ -1106,6 +1114,17 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "oscar-desktop",
  "oscar-desktop-native",
+]
+
+[[package]]
+name = "oscar-quakegl"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-quake",
 ]
 
 [[package]]
@@ -1247,6 +1266,17 @@ dependencies = [
  "pulldown-cmark",
  "ring",
  "serde_json",
+]
+
+[[package]]
+name = "oscar-windowd-gl"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "noto-sans-mono-bitmap",
+ "oscar-desktop",
+ "oscar-desktop-native",
 ]
 
 [[package]]

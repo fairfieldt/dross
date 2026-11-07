@@ -136,6 +136,10 @@ def doom():
             'oscar-doom': check / 'oscar-doom', 'oscar-windowcheck': check / 'oscar-windowcheck', 'rootfs.tar': root}, None
 
 
+# The LAN's router. netd doesn't yet use what its DHCP lease says.
+DNS_SERVER = '192.168.0.1'
+
+
 def desktop_root():
     root = ROOT / 'target/rv64-cohort/desktop-root.tar'
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -144,6 +148,10 @@ def desktop_root():
             for member in source:
                 if keyless(member):
                     tar.addfile(member, source.extractfile(member) if member.isfile() else None)
+        resolv = f'nameserver {DNS_SERVER}\n'.encode()
+        info = tarfile.TarInfo('etc/resolv.conf')
+        info.size = len(resolv)
+        tar.addfile(info, io.BytesIO(resolv))
         tar.add(ROOT / 'desktop/target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
         tar.add(ROOT / 'desktop/target/freedoom/COPYING.txt', arcname='usr/share/licenses/freedoom/COPYING.txt')
     return root
@@ -154,9 +162,15 @@ def desktop():
     linux = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release'
     native = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release'
     fonts = {name: ROOT / 'desktop/fonts' / name for name in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']}
+    dns = ROOT / 'target/rv64-cohort/dns-server'
+    dns.parent.mkdir(parents=True, exist_ok=True)
+    dns.write_text(DNS_SERVER + '\n')
     return {'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd',
+            'serviced': STAGE / 'serviced', 'dns-server': dns,
+            'rv-net': ROOT / 'target/riscv64gc-unknown-none-elf/release/rv-net',
             'unix-terminal-bridge': STAGE / 'unix-terminal-bridge', 'rootfs.tar': desktop_root(),
             'oscar-terminal': native / 'oscar-terminal', 'oscar-launcher': native / 'oscar-launcher',
+            'oscar-chat-gui': native / 'oscar-chat-gui',
             'oscar-term': linux / 'oscar-term', 'oscar-doom': linux / 'oscar-doom', **fonts}, None
 
 
@@ -177,14 +191,15 @@ ASYNCIO = [
 ]
 MARKERS = {'doom': 'desktop test: ok', 'desktop': 'rv-desktop: native terminal first frame acknowledged PASS'}
 # What the headless desktop's check must print, from rv-desktop: first terminal, its close, the launcher's terminal and Doom. Doom's log is buffered, so its window is the doom cohort's to prove.
-QEMU_LINES = {'desktop': ['console: riscv64', 'Quit closed a terminal, desktop up', 'terminal closed, desktop up', 'terminal failed, desktop up', 'terminal ended Ok(1)', 'launcher: started oscar-term', 'console: dross',
+QEMU_LINES = {'desktop': ['console: riscv64', 'Quit closed a terminal, desktop up', 'terminal closed, desktop up', 'terminal failed, desktop up', 'terminal ended Ok(1)', 'launcher: started oscar-chat-gui', 'launcher: started oscar-term', 'console: dross',
                           'launcher: started oscar-doom', 'adding /freedoom1.wad']}
 # What a cohort types at the terminal through the UART, and what each must print.
 # The cohorts for one pass over the board, each within its time limit, those that show a basic problem first.
 BATCH = ['probes', 'desktop', 'unix', 'posix', 'personality', 'doom', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE if m != 'test_subprocess'),
          *(f'py-subprocess-{i}' for i in range(len(SUBPROCESS))),
          'py-socket', 'py-epoll', *(f'py-asyncio-{i}' for i in range(len(ASYNCIO)))]
-TYPED = {'desktop': ['uname -m > /dev/console=>riscv64', '/usr/bin/dyntest > /dev/console 2>&1; echo dyn-$? > /dev/console=>dyn-0']}
+TYPED = {'desktop': ['sleep 8; wget -O - http://example.com/ > /dev/console 2>&1; echo fetched-$? > /dev/console=>fetched-0',
+                     'uname -m > /dev/console=>riscv64', '/usr/bin/dyntest > /dev/console 2>&1; echo dyn-$? > /dev/console=>dyn-0']}
 COHORTS = {
     'unix': unix, 'probes': probes, 'posix': posix, 'personality': personality, 'doom': doom, 'desktop': desktop,
     # The probe's one failure is a large sparse file past the RAM root's 8 MiB limit: linux/ramfs-sparse-issue.md.
@@ -206,6 +221,11 @@ def build():
     environment[f'CARGO_TARGET_{key}_LINKER'] = 'rust-lld'
     environment[f'CARGO_TARGET_{key}_RUSTFLAGS'] = '-C link-self-contained=yes -C target-feature=+crt-static'
     subprocess.run(['cargo', 'build', '--release', '--target', target], cwd=ROOT / 'linux/posixtest', env=environment, check=True)
+    build_desktop()
+
+
+def build_desktop():
+    target = 'riscv64gc-unknown-linux-musl'
     subprocess.run(['sh', 'desktop/doom/build-musl.sh'], cwd=ROOT, check=True,
                    env=dict(os.environ, DROSS_LINUX_ARCH='riscv64', DOOM_FEATURES='acceptance', CARGO_TARGET_DIR=str(ROOT / 'desktop/target/rv64-doom-check')))
     subprocess.run(['sh', 'desktop/doom/build-musl.sh'], cwd=ROOT, check=True,
@@ -215,6 +235,11 @@ def build():
                     '--features', 'app', '--bin', 'oscar-term'], cwd=ROOT, check=True,
                    env=dict(os.environ, CARGO_TARGET_DIR=str(ROOT / 'desktop/target/rv64-linux'), **{f'{key}_LINKER': 'rust-lld',
                             f'{key}_RUSTFLAGS': '-C link-self-contained=yes -C target-feature=+crt-static'}))
+    subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
+                    '--config', 'profile.release.debug=0', '-p', 'oscar-chat', '--no-default-features', '--features', 'gui',
+                    '--bin', 'oscar-chat-gui'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--release', '--target', 'riscv64gc-unknown-none-elf', '--config', 'profile.release.debug=0',
+                    '-p', 'rv-net', '--features', 'native', '--bin', 'rv-net'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
                     '--config', 'profile.release.debug=0', '-p', 'oscar-launcher', '--features', 'native', '--bin', 'oscar-launcher'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
@@ -296,7 +321,8 @@ def qemu(name, results, kernel, timeout):
             if any(mark in line for mark in done):
                 break
         child.terminate()
-    subprocess.run(['ssh', PEER_HOST, f"pkill -f 'qemu-system-riscv64.*{scratch}/Image-{name} '; sleep 1; rm -f {scratch}/Image-{name} {scratch}/modules-{name}; rmdir {scratch}"])
+    # The bracket: pkill -f would otherwise match this very command's shell, and end it before the cleanup.
+    subprocess.run(['ssh', PEER_HOST, f"pkill -f '[q]emu-system-riscv64.*{scratch}/Image-{name} '; sleep 1; rm -f {scratch}/Image-{name} {scratch}/modules-{name}; rmdir {scratch}"])
     text = (directory / 'uart.log').read_bytes()
     required = [MARKERS.get(name, 'all checks passed'), *QEMU_LINES.get(name, [])]
     passed = all(line.encode() in text for line in required) and b'panic on cpu' not in text and b'init: panic' not in text

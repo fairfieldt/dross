@@ -453,10 +453,12 @@ dependencies = [
 name = "rv-desktop"
 version = "0.1.0"
 dependencies = [
+ "audiod",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+ "rv-audio",
  "rv-gpu",
 ]
 
@@ -468,6 +470,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "gpud-platform",
+ "oscar-desktop",
  "oscar-desktop-native",
  "pcid",
  "usbd",

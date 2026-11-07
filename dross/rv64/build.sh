@@ -35,6 +35,7 @@ case "$program" in
     rv-board) image=target/dross-rv64-rv-board.Image ;;
     rv-audio) image=target/dross-rv64-rv-audio.Image ;;
     rv-audio-tone) image=target/dross-rv64-rv-audio-tone.Image ;;
+    rv-audio-service-check) image=target/dross-rv64-rv-audio-service-check.Image ;;
     rv-usb-fs)
         image=target/dross-rv64-rv-usb-fs.Image
         cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
@@ -87,6 +88,8 @@ case "$program" in
 
     rv-desktop)
         image=target/dross-rv64-rv-desktop.Image
+        # Printed at boot, so a log says what ran. An export of the tree names its own.
+        export DROSS_BUILD_SHA="${DROSS_BUILD_SHA:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
         cargo build --manifest-path desktop/Cargo.toml --release \
             --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
             -p oscar-desktop-native --features native --bin oscar-windowd
@@ -98,10 +101,10 @@ case "$program" in
         export DROSS_RV_FONT_SANS="$PWD/desktop/fonts/NotoSans-Regular.ttf"
         export DROSS_RV_FONT_MONO="$PWD/desktop/fonts/NotoSansMono-Regular.ttf"
         ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-usb-hotplug|rv-net|rv-storage|rv-sd-dump|rv-sd-bench|rv-sd-fs|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack|rv-nvme|rv-plain]' >&2; exit 2 ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-usb-hotplug|rv-net|rv-storage|rv-sd-dump|rv-sd-bench|rv-sd-fs|rv-board|rv-audio|rv-audio-tone|rv-audio-service-check|rv-usb-fs|rv-net-stack|rv-nvme|rv-plain]' >&2; exit 2 ;;
 esac
 package=$program
-case "$program" in rv-usb|rv-usb-storage|rv-usb-hotplug) package=rv-gpu ;; rv-audio-tone) package=rv-audio ;; rv-sd-dump|rv-sd-bench) package=rv-storage ;; esac
+case "$program" in rv-usb|rv-usb-storage|rv-usb-hotplug) package=rv-gpu ;; rv-audio-tone|rv-audio-service-check) package=rv-audio ;; rv-sd-dump|rv-sd-bench) package=rv-storage ;; esac
 features=""
 case "$program" in rv-net) features="--features native" ;; rv-net-stack) features="--features supervisor" ;; esac
 cargo build --release --target riscv64gc-unknown-none-elf -p "$package" --bin "$program" $features
