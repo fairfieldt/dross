@@ -761,12 +761,12 @@ def webb3(tls=None, switch=False):
         time.sleep(1)
         shot(connection, 'closed-here')
         # Files, turned away as nginx does on the LAN. It says so, and Try again asks again, which is let through.
-        server.listener = True
+        server.turning_away = '/api/files'
         press(connection, 'ctrl-4')
         until('Files to be turned away', lambda: server.seen('GET', '/api/files'))
         time.sleep(1)
         shot(connection, 'files-refused')
-        server.listener = False
+        server.turning_away = None
         press(connection, 'down', 'ret')
         until('Try again to ask again', lambda: len(server.seen('GET', '/api/files')) > 1)
         time.sleep(1)
