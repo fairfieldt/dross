@@ -1596,6 +1596,19 @@ fn the_section_in_three_languages() {
         let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
         app.go(&mut ui, Route::Files(None));
         pump(&mut ui, &mut app);
+        app.news(&mut ui, list_refused());
+        pump(&mut ui, &mut app);
+        write_png(&ui, &format!("{locale}-refused"));
+        app.news(&mut ui, News::ApiFailed { call: Api::Files { query: String::new(), kind: String::new(), before: None, limit: None }, status: None, why: "can't connect to webb3.tdf.sh:8789: timed out".into() });
+        pump(&mut ui, &mut app);
+        write_png(&ui, &format!("{locale}-offline"));
+        app.go(&mut ui, Route::Files(Some("f9".into())));
+        pump(&mut ui, &mut app);
+        app.news(&mut ui, News::ApiFailed { call: Api::File("f9".into()), status: Some(404), why: String::new() });
+        pump(&mut ui, &mut app);
+        write_png(&ui, &format!("{locale}-file-refused"));
+        app.go(&mut ui, Route::Files(None));
+        pump(&mut ui, &mut app);
         app.news(&mut ui, listed(vec![], false, true));
         pump(&mut ui, &mut app);
         write_png(&ui, &format!("{locale}-empty"));
@@ -1699,4 +1712,19 @@ fn a_file_gone_from_the_list_stays_open() {
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Files(Some("f1".into())));
     assert!(labeled(&mut ui, "report.pdf"));
+}
+
+#[test]
+fn trying_again_answers_the_keyboard() {
+    let (mut ui, mut app) = opened();
+    press_with(&mut ui, Key::Character('4'), Mods::CTRL);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, list_refused());
+    pump(&mut ui, &mut app);
+    ui.focus(app.list());
+    press(&mut ui, Key::Down);
+    press(&mut ui, Key::Enter);
+    let asked = pump(&mut ui, &mut app);
+    assert!(asks(&asked, |call| matches!(call, Api::Files { before: None, .. })), "{asked:?}");
+    assert_eq!(titles(&mut ui, &app), ["Loading…"]);
 }

@@ -1581,7 +1581,7 @@ fn webb_refused_says_why_and_trying_again_shows_loading() {
     assert!(has_label(&mut ui, REFUSED));
     click(&mut ui, "Try again");
     let asked = pump(&mut ui, &mut app);
-    assert!(asked.iter().any(|request| *request == Request::Api(Api::Webb)), "{asked:?}");
+    assert!(asked.contains(&Request::Api(Api::Webb)), "{asked:?}");
     assert!(has_label(&mut ui, "Loading…"));
     assert!(ui.find(Role::Button, "Try again").is_none());
 }

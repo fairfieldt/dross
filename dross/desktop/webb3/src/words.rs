@@ -67,7 +67,7 @@ pub fn no_reason(status: u16) -> Msg {
 
 /// Whether a status with no words is a refusal by what's in front of the server. Its own always come with words.
 pub fn refused_in_front(status: u16) -> bool {
-    matches!(status, 403 | 404 | 405)
+    matches!(status, 403..=405)
 }
 
 /// How large a file is.

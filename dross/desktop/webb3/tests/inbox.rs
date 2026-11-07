@@ -2630,7 +2630,52 @@ fn colored_picture(width: u32, height: u32) -> Arc<Picture> {
     Arc::new(Picture::new(width, height, pixels.collect()).unwrap())
 }
 
+/// What a page looks like once what's open on it has closed elsewhere, with something being written.
+fn closed_scenes(locale: &str) {
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    let items = |inbox: Vec<Value>, permissions: Vec<Value>| lists_with(vec![their_task()], inbox, permissions, vec![]);
+    app.news(&mut ui, items(vec![question()], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("q".into())));
+    pump(&mut ui, &mut app);
+    let fields: Vec<_> = ui.describe().into_iter().filter(|info| info.role == Role::TextField && info.shown).collect();
+    ui.focus(fields.last().unwrap().id);
+    type_text(&mut ui, "Because of the weather");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-question");
+
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    app.news(&mut ui, items(vec![need()], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("need".into())));
+    pump(&mut ui, &mut app);
+    let fields: Vec<_> = ui.describe().into_iter().filter(|info| info.role == Role::TextField && info.shown).collect();
+    ui.focus(fields.last().unwrap().id);
+    type_text(&mut ui, "Left, I think");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-need");
+
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    app.news(&mut ui, items(vec![], vec![permission()]));
+    app.go(&mut ui, Route::Permission("perm".into()));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-permission");
+
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    app.news(&mut ui, items(vec![notification()], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("n".into())));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-notification");
+}
+
 fn scenes(locale: &str) {
+    closed_scenes(locale);
     let open = || opened_in(locale, WIDTH, HEIGHT);
     let every = vec![with(message(), json!({"seenAt": null})), notification(), need(), question(), approval(), proposal(), secret()];
     let sessions = vec![task("t1", 12, "Ship the release")];
