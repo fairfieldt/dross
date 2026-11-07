@@ -436,6 +436,15 @@ impl Disk {
         let got = self.io(1, 0, most);
         let same = self.window[..first.len()] == first[..];
         self.check("read a whole window from block 0", got == 0 && same, got);
+        let started = sys::clock();
+        let mut completed = 0u64;
+        for index in 0..512u64 {
+            let lba = index * most as u64 % (self.blocks - most as u64 + 1);
+            let status = self.io(1, lba, most);
+            if status != 0 { self.expect("sequential read", status, 0); break; }
+            completed += most as u64 * self.block_bytes as u64;
+        }
+        println!("read-only throughput: {completed} bytes in {} us", (sys::clock() - started) / 1000);
         let got = self.io(1, self.blocks - 1, 1);
         self.expect("read the last block", got, 0);
         let got = self.io(2, 0, 1);

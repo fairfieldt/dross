@@ -114,3 +114,45 @@ impl Enabled {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Config([u32; 64]);
+    impl ConfigSpace for Config {
+        fn read32(&mut self, _: u16, at: u16) -> u32 { self.0[at as usize / 4] }
+        fn write32(&mut self, _: u16, _: u16, _: u32) { panic!("unexpected config write") }
+        fn write16(&mut self, _: u16, _: u16, _: u16) { panic!("unexpected config write") }
+    }
+    fn config() -> Config {
+        let mut c = Config([0; 64]);
+        c.0[1] = 1 << 20;
+        c.0[0x34 / 4] = 0x40;
+        c.0[0x40 / 4] = (15 << 16) | 0x11;
+        c.0[0x44 / 4] = 0x2000;
+        c
+    }
+    fn info() -> Info {
+        let mut info = Info { bdf: 0x600, vendor: 0x8086, device: 0xf1a5, class: 0x010802, bars: Default::default() };
+        info.bars[0] = Bar { phys: 0x50000000, size: 0x2000, flags: 0 };
+        info
+    }
+    #[test]
+    fn capability_walk_rejects_cycles_and_unaligned_links() {
+        let mut c = config();
+        assert_eq!(capability(&mut c, 0x600), Some(0x40));
+        c.0[0x40 / 4] = 0x4001;
+        assert_eq!(capability(&mut c, 0x600), None);
+        c.0[0x40 / 4] = 0x4301;
+        assert_eq!(capability(&mut c, 0x600), None);
+    }
+    #[test]
+    fn invalid_requests_and_tables_fail_before_mapping_or_route_allocation() {
+        for (bits, index, wanted) in [(0, 0, Error::InvalidArgs), (1, 1, Error::InvalidArgs), (1, 0, Error::OutOfRange)] {
+            let result = Enabled::enable(&mut config(), &info(), Handle(0), Handle(0), bits, index);
+            assert!(matches!(result, Err(error) if error == wanted));
+        }
+        let mut c = config(); c.0[0x44 / 4] |= 1;
+        assert!(matches!(Enabled::enable(&mut c, &info(), Handle(0), Handle(0), 1, 0), Err(Error::NotFound)));
+    }
+}
