@@ -987,9 +987,7 @@ impl Server {
                     .pixels_mut()
                     .get_mut(start..end)
                     .ok_or(Fault::Geometry)?;
-                for (d, s) in dest.iter_mut().zip(pixels) {
-                    *d = s & 0xffffff;
-                }
+                dest.copy_from_slice(&pixels);
             }
             Message::Present => {
                 w.front
@@ -1113,9 +1111,6 @@ impl Server {
             return Err(Fault::Geometry);
         }
         read(w.front.pixels_mut());
-        for pixel in w.front.pixels_mut() {
-            *pixel &= 0xffffff;
-        }
         let delivery = Self::delivery(w, serial, Message::FrameDone);
         let content = w.content();
         self.add_damage(content);
@@ -1142,9 +1137,6 @@ impl Server {
             .ok_or(Fault::Unknown)?;
         let mut front = Canvas::new(width, height)?;
         read(front.pixels_mut());
-        for pixel in front.pixels_mut() {
-            *pixel &= 0xffffff;
-        }
         let before = w.area();
         w.front = front;
         w.offered = None;
