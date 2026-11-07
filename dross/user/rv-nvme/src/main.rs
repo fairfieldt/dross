@@ -99,7 +99,7 @@ fn account(system: Handle) -> Result<OwnedHandle, Error> {
 }
 
 /// Starts the programs for `MODE`. The PCI end this keeps, and what to wait for.
-fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHandle, Vec<Child>), Error> {
+fn launch(boot: &Bootstrap, account: Handle, writable: bool, system: Handle) -> Result<(OwnedHandle, Vec<Child>), Error> {
     let (pci_ours, pci_theirs) = pair()?;
     let (block_driver, block_client) = pair()?;
     let (report, done) = pair()?;
@@ -193,7 +193,7 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
     let started = sys::clock();
     let before_cpu = cpu_busy(system);
     let account_raw = raw(&account);
-    let (pci_channel, mut children) = match launch(boot, account_raw, writable) {
+    let (pci_channel, mut children) = match launch(boot, account_raw, writable, system) {
         Ok(launched) => launched,
         Err(error) => {
             println!("rv-nvme: starting programs: {error:?} FAIL");
