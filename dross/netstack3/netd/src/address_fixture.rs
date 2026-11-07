@@ -6,7 +6,7 @@ use dross_rt::{
     Error,
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
-    protocol::network::{Endpoint, Network, NetworkError, stream_rights as sr},
+    protocol::network::{Address, Endpoint, Network, NetworkError, stream_rights as sr},
     sys,
 };
 const SERVER: [u8; 4] = [192, 0, 2, 1];
@@ -258,13 +258,22 @@ pub fn run(seed: &mut super::seed::Seed) -> Result<(), Failure> {
     }, "DAD for a SLAAC address")?;
     check(dad[22..38] == [0; 16], "DAD is from the unspecified address")?;
     let ours: [u8; 16] = dad[62..78].try_into().unwrap();
-    dross_rt::thread::sleep(Duration::from_millis(2000));
     let end = Deadline::from_now(Duration::from_secs(5));
+    // While it's tentative it can't be used, and a program connecting then gets link-local, the only address there is
+    // (RFC 6724 rule 2 prefers a wider scope, among addresses that exist). That reaches this link only.
+    let mut early = network.begin_connect(Endpoint::v6(on_link, 0, 9), sr::ALL, end)?;
+    let source = early.info(end)?.local.map(|local| local.address);
+    check(
+        matches!(source, Some(Address::V6 { octets, .. }) if octets[0] == 0xfe && octets[1] == 0x80),
+        "a connection during DAD uses link-local",
+    )?;
+    drop(early);
+    dross_rt::thread::sleep(Duration::from_millis(2000));
     let held = network.begin_connect(Endpoint::v6(on_link, 0, 9), sr::ALL, end)?;
     let frame = link.wait(5, &mut |f| solicitation(f, &on_link).is_some(), "on-link neighbor")?;
     link.neighbor_advertisement(&frame, &on_link)?;
     let syn = link.wait(5, &mut |f| {
-        f.len() >= 74 && f[12..14] == [0x86, 0xdd] && f[20] == 6 && f[38..54] == on_link
+        f.len() >= 74 && f[12..14] == [0x86, 0xdd] && f[20] == 6 && f[38..54] == on_link && f[22] != 0xfe
     }, "on-link SYN")?;
     check(syn[22..38] == ours, "on-link traffic comes from the SLAAC address")?;
     drop(held);

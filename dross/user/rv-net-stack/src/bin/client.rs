@@ -10,7 +10,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
-    protocol::network::{Endpoint, Network, NetworkError, ReadResult, TcpStream, stream_rights as sr},
+    protocol::network::{Address, Endpoint, Network, NetworkError, ReadResult, TcpStream, stream_rights as sr},
     sys, thread,
 };
 dross_rt::main!(main);
@@ -80,9 +80,40 @@ fn connect(network: &mut Network, peer: Endpoint, end: Deadline) -> Result<TcpSt
         }
     }
 }
+/// The address a connection to `peer` would use now. The connection goes no further than asking.
+fn source(network: &mut Network, peer: Endpoint, end: Deadline) -> Result<Option<[u8; 16]>, Failure> {
+    let mut tcp = network.begin_connect(peer, RIGHTS, end)?;
+    Ok(match tcp.info(end)?.local.map(|local| local.address) {
+        Some(Address::V6 { octets, .. }) => Some(octets),
+        _ => None,
+    })
+}
+fn link_local(address: [u8; 16]) -> bool {
+    address[0] == 0xfe && address[1] & 0xc0 == 0x80
+}
+/// Until SLAAC has finished DAD, the only address there is to use is link-local: asks by way of a port nothing
+/// listens on, so that the peer sees only the connection that counts.
+fn wait_for_global_source(network: &mut Network, address: [u8; 16], port: u16) -> Result<(), Failure> {
+    let end = Deadline::from_now(Duration::from_secs(20));
+    let probe = Endpoint::v6(address, 0, port.wrapping_add(1).max(1));
+    loop {
+        match source(network, probe, end) {
+            Ok(Some(ours)) if !link_local(ours) && ours != [0; 16] => return Ok(()),
+            Ok(_) | Err(Failure::Network(NetworkError::Unreachable | NetworkError::Unavailable)) => {}
+            Err(error) => return Err(error),
+        }
+        if end.has_elapsed() {
+            return Err(Failure::Check("no global IPv6 source address"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 fn echo(network: &mut Network, peer: Endpoint) -> Result<(), Failure> {
     let end = Deadline::from_now(Duration::from_secs(30));
     let mut tcp = connect(network, peer, end)?;
+    if let Some(Address::V6 { octets, .. }) = tcp.info(end)?.local.map(|local| local.address) {
+        println!("rv-net-client: IPv6 source {}", core::net::Ipv6Addr::from(octets));
+    }
     tcp.write_all(&header(b'E', 0), end).map_err(|e| e.error)?;
     let payload: Vec<u8> = (0..ECHO_BYTES)
         .map(|i| (i.wrapping_mul(73) ^ (i >> 8)) as u8)
@@ -271,6 +302,9 @@ fn run(boot: Handle) -> Result<(), Failure> {
         if let Some(text) = seed.value(key) {
             let address = ipv6(text).ok_or(Failure::Check("peer IPv6"))?;
             let scope = u32::from(key == "peer-ipv6-link");
+            if key == "peer-ipv6" {
+                wait_for_global_source(&mut network, address, port)?;
+            }
             echo(&mut network, Endpoint::v6(address, scope, port))?;
             println!("rv-net-client: IPv6 {key} {text} echo PASS");
         }
