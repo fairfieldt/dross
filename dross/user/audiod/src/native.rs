@@ -165,6 +165,12 @@ impl Controller {
     /// # Safety
     /// The display-side conditions of prepare_pcm remain valid and unchanged.
     pub unsafe fn play_prepared(&mut self,deadline:u64)->sys::Result<u32>{
+        unsafe{self.play_observed(deadline,|_,_,_|{})}
+    }
+    /// play_prepared, reporting (clock ns, LPIB, SDSTS) at each poll.
+    /// # Safety
+    /// Same contract as play_prepared.
+    pub unsafe fn play_observed(&mut self,deadline:u64,mut observe:impl FnMut(u64,u32,u8))->sys::Result<u32>{
         let Some(p)=self.prepared.take() else{return Err(Error::InvalidArgs);};
         let now=sys::clock();
         let result=(||{
@@ -175,6 +181,7 @@ impl Controller {
             dross_rt::io::dma_release();self.stream_running=true;write8(&self.mmio,p.stream,2);
             loop{
                 let status=self.mmio.read8(p.stream+3);let position=self.mmio.read32(p.stream+4);let now=sys::clock();
+                observe(now,position,status);
                 if status&0x18!=0 || position>p.layout.cycle_bytes{return Err(Error::NoResources);}
                 if now>=deadline{return Err(Error::TimedOut);}
                 if position>=p.layout.drain_end{return Ok(p.frames);}

@@ -591,6 +591,7 @@ pub struct Framebuffer {
     pub pitch: u32,
 }
 impl Framebuffer {
+    pub fn audio_sink(&self) -> bool { self.audio.is_some() }
     /// Start only after the HDA owner is ready; serialize all display MMIO.
     pub fn audio_start(&mut self) -> gpud_platform::Result<[u8; 128]> {
         let audio = self.audio.as_mut().ok_or_else(|| gpud_platform::Error::Unsupported("HDMI audio sink".into()))?;

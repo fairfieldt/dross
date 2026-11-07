@@ -122,6 +122,9 @@ impl AudioHost{
     /// # Safety
     /// Display ownership and AFMT state still satisfy prepare_pcm's contract.
     pub unsafe fn play_prepared(&mut self,deadline:u64)->sys::Result<u32>{unsafe{self.controller.as_mut().ok_or(Error::NotFound)?.play_prepared(deadline)}}
+    /// # Safety
+    /// Display ownership and AFMT state still satisfy prepare_pcm's contract.
+    pub unsafe fn play_observed(&mut self,deadline:u64,observe:impl FnMut(u64,u32,u8))->sys::Result<u32>{unsafe{self.controller.as_mut().ok_or(Error::NotFound)?.play_observed(deadline,observe)}}
     pub fn stop(mut self)->sys::Result<()>{self.stop_inner()}
     fn stop_inner(&mut self)->sys::Result<()>{
         if let Some(mut controller)=self.controller.take(){let function=&self.function;controller.stop(||function.disable())}else{Ok(())}
