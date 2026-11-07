@@ -2844,3 +2844,29 @@ fn clearing_what_was_typed_for_something_closed_lets_it_go() {
     app.finish();
     assert!(!stored(&files).contains("inbox:need"), "{}", stored(&files));
 }
+
+#[test]
+fn what_was_sent_to_the_task_goes_from_the_draft_even_if_the_user_has_left() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened();
+    app.attach_store(&mut ui, Store::open(Box::new(files.clone())));
+    app.news(&mut ui, lists_with(vec![their_task()], vec![need()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(None));
+    app.open_inbox_item(&mut ui, "need");
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your reply", "Left, I");
+    app.news(&mut ui, lists_with(vec![their_task()], vec![], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Send to task");
+    let requests = pump(&mut ui, &mut app);
+    let client_id = requests.iter().find_map(|request| match request {
+        Request::Send { client_id, .. } => Some(client_id.clone()),
+        _ => None,
+    }).unwrap();
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Sent { session: "t1".into(), client_id });
+    pump(&mut ui, &mut app);
+    app.finish();
+    assert!(!stored(&files).contains("Left, I"), "{}", stored(&files));
+}

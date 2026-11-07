@@ -86,6 +86,13 @@ fn draft_key(id: &str) -> String {
     format!("inbox:{id}")
 }
 
+/// A send of what was typed for an item to its task.
+struct SentToTask {
+    client_id: String,
+    item: String,
+    text: String,
+}
+
 /// What's on screen for answering a need.
 struct Need {
     group: Id<Column>,
@@ -152,8 +159,8 @@ pub(super) struct Inbox {
     answered_here: Option<String>,
     /// The button that sends what's typed to the task, once the item can't take it.
     to_task: Option<Id<Button>>,
-    /// A send to the task, by its id, and what it said, so that a send that may have gone goes again as the same one.
-    sent_to_task: Option<(String, String)>,
+    /// What was last sent to the task, so that one that may have gone goes again as the same send.
+    sent_to_task: Option<SentToTask>,
     sending_to_task: bool,
 
     /// What was last open and has been dealt with, which going to the Inbox replaces with the newest need.
@@ -790,9 +797,11 @@ impl Inbox {
 
     fn send_to_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         let Some((session, text)) = self.to_task_words(ui, shared).filter(|_| !self.sending_to_task) else { return };
+        let Some(item) = self.open_id().map(String::from) else { return };
         // One that may have gone goes again as the same one, which can't arrive twice.
-        let client_id = self.sent_to_task.as_ref().filter(|(_, sent)| *sent == text).map_or_else(|| shared.new_id(), |(id, _)| id.clone());
-        self.sent_to_task = Some((client_id.clone(), text.clone()));
+        let sent = self.sent_to_task.as_ref().filter(|sent| sent.item == item && sent.text == text);
+        let client_id = sent.map_or_else(|| shared.new_id(), |sent| sent.client_id.clone());
+        self.sent_to_task = Some(SentToTask { client_id: client_id.clone(), item, text: text.clone() });
         self.sending_to_task = true;
         self.say(ui, "");
         shared.ask(Request::Send { session, text, client_id });
@@ -847,8 +856,6 @@ impl Inbox {
         }
         self.closed_here = false;
         self.answered_here = None;
-        self.sent_to_task = None;
-        self.sending_to_task = false;
         self.form.clear(ui);
         ui.update(self.words, |document, _| document.clear());
         ui.update(self.when, |when, _| when.set_plain(""));
@@ -1165,24 +1172,28 @@ impl Inbox {
                     }
                 }
             }
-            News::Sent { client_id, .. } if self.sent_to_task.as_ref().is_some_and(|(id, _)| id == client_id) => {
-                self.sent_to_task = None;
+            News::Sent { client_id, .. } if self.sent_to_task.as_ref().is_some_and(|sent| sent.client_id == *client_id) => {
                 self.sending_to_task = false;
-                self.form.clear_typed(ui);
-                if let Some(need) = &self.need {
-                    ui.update(need.field, |field, cx| field.set_text(cx, ""));
+                let item = self.sent_to_task.take().map_or(String::new(), |sent| sent.item);
+                self.forget_draft(shared, &item);
+                if self.open_id() == Some(item.as_str()) {
+                    self.form.clear_typed(ui);
+                    if let Some(need) = &self.need {
+                        ui.update(need.field, |field, cx| field.set_text(cx, ""));
+                    }
+                    self.offer_to_task(ui, shared);
+                    let words = ui.intl().format(&m::inbox_sent_to_task());
+                    self.say(ui, &words);
                 }
-                if let Some(id) = self.open_id().map(String::from) {
-                    self.forget_draft(shared, &id);
-                }
-                self.offer_to_task(ui, shared);
-                let words = ui.intl().format(&m::inbox_sent_to_task());
-                self.say(ui, &words);
             }
-            News::SendFailed { client_id, why, .. } | News::SendRefused { client_id, why, .. } if self.sent_to_task.as_ref().is_some_and(|(id, _)| id == client_id) => {
+            News::SendFailed { client_id, why, .. } | News::SendRefused { client_id, why, .. } if self.sent_to_task.as_ref().is_some_and(|sent| sent.client_id == *client_id) => {
                 self.sending_to_task = false;
-                self.offer_to_task(ui, shared);
-                self.say(ui, why);
+                if self.sent_to_task.as_ref().is_some_and(|sent| self.open_id() == Some(sent.item.as_str())) {
+                    self.offer_to_task(ui, shared);
+                    self.say(ui, why);
+                } else {
+                    shared.say_plain(ui, why);
+                }
             }
             News::AnswerFailed { id, status, why } => self.answer_failed(ui, shared, id, *status, why),
             News::Answer(Answer::InboxItem(item)) => self.item_answered(ui, shared, item),
