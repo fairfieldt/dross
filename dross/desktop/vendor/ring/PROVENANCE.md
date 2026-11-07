@@ -18,3 +18,7 @@ Why this is sound in a native program, though upstream doesn't support the targe
   no `extern` function in ring takes or returns a vector or float by value.
 
 Native programs call `dross_rt::sys::random` for entropy through ring's `less-safe-getrandom-custom-or-rdrand` feature.
+
+Native AArch64 programs also select the existing `linux64` ELF assembly for the `none` target. They use AAPCS64;
+the dross kernel saves FP/SIMD state across user-thread switches. `desktop/tools/cc-native-aarch64` supplies the
+freestanding C compiler. This target selection fixes missing ring assembly symbols when linking the AArch64 webb3 client.

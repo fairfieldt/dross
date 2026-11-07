@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'rv64'))
@@ -42,6 +43,7 @@ def main():
     for package in ['oscar-term', 'six-run']:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-linux-musl', '-p', package, '--features', 'app', '--bins'], env=environment)
+    run(['sh', 'desktop/doom/build-musl.sh'], env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'))
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
@@ -50,7 +52,7 @@ def main():
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@module/{p.name}=file/{p.name}' for p in fonts)
-    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'six-run']
+    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-doom', 'six-run']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     conf = f'''channel disk
 channel seat
@@ -69,7 +71,7 @@ native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=
 native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready
 require fsready 60000 7265616479
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca %start=terminal %source-path=/disk/home %epoch=$boot-epoch
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca %start=terminal %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
@@ -79,9 +81,17 @@ reboot
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
                                           'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3']]
-    modules += [(n, musl / n) for n in ['oscar-term', 'six-run']]
+    modules += [(n, musl / n) for n in ['oscar-term', 'six-run', 'oscar-doom']]
     modules += [('unix-netd', unix / 'unix-netd')]
-    modules += [('rootfs.tar', unix / 'rootfs.tar'), ('init.conf', out / 'init.conf'),
+    rootfs = out / 'rootfs.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
+        with tarfile.open(unix / 'rootfs.tar') as base:
+            for member in base:
+                archive.addfile(member, base.extractfile(member) if member.isfile() else None)
+        for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
+            archive.add(ROOT / 'desktop/target/freedoom' / name,
+                        arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
+    modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
     modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
     modules += [(p.name, p) for p in fonts]
