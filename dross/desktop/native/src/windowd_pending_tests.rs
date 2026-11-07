@@ -6,8 +6,9 @@ fn connection(id: Client) -> Connection {
         id,
         channel: Handle(0),
         pending: VecDeque::new(),
-        motion: Vec::new(),
+        held: Vec::new(),
         pointer_down: false,
+        dropped: 0,
         surfaces: Vec::new(),
         dead: false,
         fault: None,
@@ -19,10 +20,7 @@ fn input(client: Client, sequence: u32) -> Delivery {
         packet: Packet::new(
             sequence,
             client,
-            Message::Input(Input::Gamepad {
-                buttons: sequence & 1,
-                axes: [sequence as i16, 0, 0, 0, 0, 0],
-            }),
+            Message::Input(Input::Wheel { x: 0, y: 0, delta: sequence as i32 }),
         ),
     }
 }
@@ -127,10 +125,11 @@ fn real_slow_peer_remains_bounded_and_does_not_block_other_client() {
     }
     flush_with(&mut clients[1], &mut send);
     drop(send);
-    assert!(clients[0].dead);
+    // The 33rd is dropped; the client keeps its windows.
+    assert!(!clients[0].dead);
     assert_eq!(clients[0].pending.len(), 32);
+    assert_eq!(clients[0].dropped, 1);
     assert_eq!(slow_attempts, 1);
-    assert_eq!(clients[0].fault, Some(CloseReason::PendingLimit("gamepad")));
     assert!(!clients[1].dead);
     assert_eq!(healthy, (0..33).collect::<Vec<_>>());
 }
@@ -184,18 +183,6 @@ fn mixed_input_edges_and_control_replies_preserve_full_fifo_semantics() {
     use oscar_desktop::protocol::{Key, Mods};
     let messages = [
         Message::Input(Input::press(Key::Character('x'), Mods(0))),
-        Message::Input(Input::KeyboardState {
-            modifiers: 0,
-            keys: [0; 6],
-        }),
-        Message::Input(Input::Gamepad {
-            buttons: 1,
-            axes: [1, 2, 3, 4, 5, 6],
-        }),
-        Message::Input(Input::Gamepad {
-            buttons: 0,
-            axes: [0; 6],
-        }),
         Message::Input(Input::Pointer {
             x: 4,
             y: 5,
@@ -212,8 +199,6 @@ fn mixed_input_edges_and_control_replies_preserve_full_fifo_semantics() {
             delta: 1,
         }),
         Message::FrameDone,
-        Message::Focus(false),
-        Message::Focus(true),
     ];
     let expected = (0..80)
         .map(|serial| {
@@ -265,12 +250,12 @@ fn a_slow_client_holds_only_the_latest_position_and_stays_connected() {
     // Far more than the client queue and the channel hold together.
     for x in 0..2000 {
         queue_with(&mut clients, vec![pointer(1, 7, x, false)], &mut send);
-        release_motion(&mut clients[0], &mut |_| 1, &mut send);
+        release_held(&mut clients[0], &mut |_| 1, &mut send);
     }
     assert!(!clients[0].dead);
-    assert_eq!(clients[0].motion.len(), 1);
-    release_motion(&mut clients[0], &mut |_| 0, &mut send);
-    assert!(clients[0].motion.is_empty());
+    assert_eq!(clients[0].held.len(), 1);
+    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    assert!(clients[0].held.is_empty());
     assert_eq!(sent, [Input::Pointer { x: 1999, y: 0, down: false }]);
 }
 #[test]
@@ -281,20 +266,20 @@ fn presses_and_other_input_keep_their_order_past_held_motion() {
         sent.push(sent_input(bytes));
         Ok(())
     };
-    // Any input that isn't the pointer: this one's shape doesn't change with the keyboard's.
-    let other = Input::Gamepad { buttons: 1, axes: [0; 6] };
+    // Queued input that isn't the pointer: this one's shape doesn't change with the keyboard's.
+    let other = Input::Wheel { x: 0, y: 0, delta: 1 };
     let key = Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(other)) };
     queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 7, 2, false)], &mut send);
     queue_with(&mut clients, vec![pointer(1, 7, 3, true), key, pointer(1, 7, 4, true), pointer(1, 7, 5, false)], &mut send);
     flush_with(&mut clients[0], &mut send);
-    release_motion(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| 0, &mut send);
     // The press and release carry their positions; motion before each of them has nothing left to say.
     assert_eq!(sent, [
         Input::Pointer { x: 3, y: 0, down: true },
         other,
         Input::Pointer { x: 5, y: 0, down: false },
     ]);
-    assert!(clients[0].motion.is_empty());
+    assert!(clients[0].held.is_empty());
 }
 #[test]
 fn each_window_of_a_client_keeps_its_own_latest_position() {
@@ -305,7 +290,47 @@ fn each_window_of_a_client_keeps_its_own_latest_position() {
         Ok(())
     };
     queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 8, 2, false), pointer(1, 7, 3, false)], &mut send);
-    release_motion(&mut clients[0], &mut |_| 0, &mut send);
-    release_motion(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| 0, &mut send);
     assert_eq!(sent, [Input::Pointer { x: 3, y: 0, down: false }, Input::Pointer { x: 2, y: 0, down: false }]);
+}
+#[test]
+fn gamepad_keyboard_state_and_focus_keep_only_their_latest() {
+    let mut clients = vec![connection(1)];
+    let mut sent = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        sent.push(Packet::decode(bytes).unwrap().message);
+        Ok(())
+    };
+    let mut out = Vec::new();
+    for n in 0..1000 {
+        out.push(Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(Input::Gamepad { buttons: n, axes: [0; 6] })) });
+        out.push(Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(Input::KeyboardState { modifiers: n as u8, keys: [0; 6] })) });
+        out.push(Delivery { client: 1, packet: Packet::new(0, 7, Message::Focus(n % 2 == 0)) });
+    }
+    queue_with(&mut clients, out, &mut send);
+    assert!(!clients[0].dead);
+    assert!(clients[0].pending.is_empty());
+    release_held(&mut clients[0], &mut |_| 1, &mut send);
+    assert_eq!(clients[0].held.len(), 3);
+    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    drop(send);
+    assert_eq!(sent, [
+        Message::Input(Input::Gamepad { buttons: 999, axes: [0; 6] }),
+        Message::Input(Input::KeyboardState { modifiers: (999 % 256) as u8, keys: [0; 6] }),
+        Message::Focus(false),
+    ]);
+}
+#[test]
+fn past_the_limit_input_is_dropped_but_a_protocol_reply_ends_the_connection() {
+    let mut clients = vec![connection(1)];
+    let mut send = |_: Handle, _: &[u8], _: &[Handle]| Err(Error::ShouldWait);
+    for sequence in 0..100 {
+        queue_with(&mut clients, vec![input(1, sequence)], &mut send);
+    }
+    assert!(!clients[0].dead);
+    assert_eq!(clients[0].dropped, 68);
+    let reply = Delivery { client: 1, packet: Packet::new(0, 1, Message::FrameDone) };
+    queue_with(&mut clients, vec![reply], &mut send);
+    assert_eq!(clients[0].fault, Some(CloseReason::PendingLimit("frame-done")));
 }
