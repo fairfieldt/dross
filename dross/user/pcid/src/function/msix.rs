@@ -11,7 +11,7 @@ impl Drop for Mapping {
     }
 }
 pub(super) struct Enabled {
-    mapping: Mapping,
+    _mapping: Mapping,
     table: u64,
     saved: Vec<[u32; 4]>,
     cap: u16,
@@ -30,6 +30,18 @@ fn capability(config: &mut impl ConfigSpace, bdf: u16) -> Option<u16> {
     }
     None
 }
+/// Table restoration still needs MMIO decoding when the driver already turned
+/// it off. Never enable bus mastering while temporarily restoring decoding.
+fn memory_for_restore(config: &mut impl ConfigSpace, bdf: u16) -> Result<u16, Error> {
+    let command = config.read32(bdf, COMMAND) as u16;
+    if command as u32 & COMMAND_MASTER != 0 { return Err(Error::Busy); }
+    if command & 2 == 0 {
+        config.write16(bdf, COMMAND, command | 2);
+        if config.read32(bdf, COMMAND) & 2 == 0 { return Err(Error::NoResources); }
+    }
+    Ok(command)
+}
+
 impl Enabled {
     pub(super) fn enable(config: &mut impl ConfigSpace, info: &Info, resource: Handle,
         notification: Handle, bits: u64, index: u64) -> Result<(Self, Handle), Error> {
@@ -47,6 +59,7 @@ impl Enabled {
         let bar = info.bars[0];
         if offset.checked_add(count * 16).is_none_or(|end| end > bar.size)
             || bar.phys & 4095 != 0 || bar.size < 4096 { return Err(Error::OutOfRange); }
+        if config.read32(bdf, COMMAND) & 2 == 0 { return Err(Error::Busy); }
         let len = bar.size.next_multiple_of(4096);
         let memory = sys::mem_physical(resource, bar.phys, len)?;
         let base = match sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE) {
@@ -86,12 +99,12 @@ impl Enabled {
         config.write16(bdf, cap + 2, (control | (1 << 15)) & !(1 << 14));
         let _ = config.read32(bdf, cap); // Complete posted configuration writes.
         println!("pci-function: {:04x} MSI-X entry0 address={address:#x} data={data}", bdf);
-        Ok((Self { mapping, table, saved, cap, control, notification }, token))
+        Ok((Self { _mapping: mapping, table, saved, cap, control, notification }, token))
     }
     pub(super) fn disable(self, config: &mut impl ConfigSpace, bdf: u16) -> Result<(), Self> {
         // The shared receiver must not reuse a route while this function can
         // still issue DMA/MSI. A failed stop retains the route and notification.
-        if config.read32(bdf, COMMAND) & COMMAND_MASTER != 0 { return Err(self); }
+        let command = match memory_for_restore(config, bdf) { Ok(command) => command, Err(_) => return Err(self) };
         config.write16(bdf, self.cap + 2, (self.control | (1 << 14)) & !(1 << 15));
         let _ = config.read32(bdf, self.cap);
         for entry in 0..self.saved.len() {
@@ -109,7 +122,9 @@ impl Enabled {
         designware::fence();
         config.write16(bdf, self.cap + 2, self.control);
         let _ = config.read32(bdf, self.cap);
-        // mapping stays alive through restoration, then Drop unmaps it.
+        config.write16(bdf, COMMAND, command);
+        let _ = config.read32(bdf, COMMAND);
+        // Mapping stays alive through restoration, then Drop unmaps it.
         drop(self);
         Ok(())
     }
@@ -122,7 +137,9 @@ mod tests {
     impl ConfigSpace for Config {
         fn read32(&mut self, _: u16, at: u16) -> u32 { self.0[at as usize / 4] }
         fn write32(&mut self, _: u16, _: u16, _: u32) { panic!("unexpected config write") }
-        fn write16(&mut self, _: u16, _: u16, _: u16) { panic!("unexpected config write") }
+        fn write16(&mut self, _: u16, at: u16, value: u16) {
+            assert_eq!(at, COMMAND); self.0[1] = self.0[1] & 0xffff0000 | value as u32;
+        }
     }
     fn config() -> Config {
         let mut c = Config([0; 64]);
@@ -155,4 +172,15 @@ mod tests {
         let mut c = config(); c.0[0x44 / 4] |= 1;
         assert!(matches!(Enabled::enable(&mut c, &info(), Handle(0), Handle(0), 1, 0), Err(Error::NotFound)));
     }
+    #[test]
+    fn restoration_can_enable_memory_decoding_but_never_bus_mastering() {
+        let mut c = config();
+        assert_eq!(memory_for_restore(&mut c, 0x600), Ok(0));
+        assert_eq!(c.0[1] & 0xffff, 2);
+        assert_eq!(memory_for_restore(&mut c, 0x600), Ok(2));
+        c.0[1] |= COMMAND_MASTER;
+        assert_eq!(memory_for_restore(&mut c, 0x600), Err(Error::Busy));
+        assert_eq!(c.0[1] & 0xffff, 6);
+    }
+
 }
