@@ -580,6 +580,17 @@ impl Server {
             self.damage.push(all);
         }
     }
+    /// A window that moved a little is one nearly identical rectangle twice: paint their union once.
+    fn add_moved_damage(&mut self, before: Rect, after: Rect) {
+        let joined = union(before, after);
+        let area = |r: Rect| r.w as u64 * r.h as u64;
+        if area(joined) <= area(before) + area(after) {
+            self.add_damage(joined);
+        } else {
+            self.add_damage(before);
+            self.add_damage(after);
+        }
+    }
     fn damage_window(&mut self, id: Option<u32>) {
         if let Some(area) = self
             .windows
@@ -1148,8 +1159,7 @@ impl Server {
         if let Some(size) = w.wanted.take() {
             w.request_size(size, &mut out);
         }
-        self.add_damage(before);
-        self.add_damage(after);
+        self.add_moved_damage(before, after);
         Ok(out)
     }
     /// Follows the pointer during a resize. A size over the budget keeps the last one that fit.
@@ -1533,8 +1543,7 @@ impl Server {
                     w.y = (y - dy).clamp(0, self.screen.height() as i32 - w.frame().h as i32);
                     let after = w.area();
                     if before != after {
-                        self.add_damage(before);
-                        self.add_damage(after);
+                        self.add_moved_damage(before, after);
                     }
                 }
                 if down && let Some(resize) = self.resize {
