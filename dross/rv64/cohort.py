@@ -277,13 +277,15 @@ def qemu(name, results, kernel, timeout):
         items['init.conf'] = directory / 'init.conf'
     bundle = directory / 'modules'
     pack(bundle, list(items.items()))
-    scratch = '/storage/work/rv64-linuxprog/qemu'
+    # This run's own folder, so no two runs share one and nothing else's scratch is written into. It holds only copies of what's in
+    # results, and goes when the run ends: the log is in results.
+    scratch = f'/storage/work/rv64-cohort/{name}-{os.getpid()}-{int(time.time())}'
     subprocess.run(['ssh', PEER_HOST, f'mkdir -p {scratch}'], check=True)
     subprocess.run(['rsync', '-a', str(bundle), f'{PEER_HOST}:{scratch}/modules-{name}'], check=True)
     subprocess.run(['rsync', '-a', str(kernel), f'{PEER_HOST}:{scratch}/Image-{name}'], check=True)
     bundle.unlink()
-    command = (f'cd {scratch} && timeout {int(timeout)} nice /storage/work/dross-aarch64/bin/qemu-system-riscv64 -machine virt -cpu sifive-u54 '
-               f'-smp 4 -m 16G -kernel Image-{name} -initrd modules-{name} -nographic -monitor none -no-reboot -nic none </dev/null')
+    command = (f'timeout {int(timeout)} nice /storage/work/dross-aarch64/bin/qemu-system-riscv64 -machine virt -cpu sifive-u54 '
+               f'-smp 4 -m 16G -kernel {scratch}/Image-{name} -initrd {scratch}/modules-{name} -nographic -monitor none -no-reboot -nic none </dev/null')
     done = [b'rv64: shutdown unavailable; halted', b'system: exit requested', b'panic on cpu', b'init: panic']
     with (directory / 'uart.log').open('wb') as log, subprocess.Popen(['ssh', '-T', PEER_HOST, command], stdout=subprocess.PIPE) as child:
         tail = b''
@@ -294,7 +296,7 @@ def qemu(name, results, kernel, timeout):
             if any(mark in line for mark in done):
                 break
         child.terminate()
-    subprocess.run(['ssh', PEER_HOST, f"pkill -f 'qemu-system-riscv64.*Image-{name} '"])
+    subprocess.run(['ssh', PEER_HOST, f"pkill -f 'qemu-system-riscv64.*{scratch}/Image-{name} '; sleep 1; rm -f {scratch}/Image-{name} {scratch}/modules-{name}; rmdir {scratch}"])
     text = (directory / 'uart.log').read_bytes()
     required = [MARKERS.get(name, 'all checks passed'), *QEMU_LINES.get(name, [])]
     passed = all(line.encode() in text for line in required) and b'panic on cpu' not in text and b'init: panic' not in text
