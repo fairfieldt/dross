@@ -15,7 +15,6 @@ use dross_rt::{
     println, sys,
 };
 use nvmed::controller::CLASS;
-use pcid::designware::Host;
 use pcid::function::{Broker, COMMAND, COMMAND_MASTER, ConfigSpace, Ecam, claim_ecam, descriptor, enumerate, map, register_bar, stop_function, windows};
 use rv_storage::probe::{pair, raw, spawn_image};
 dross_rt::main!(main);
@@ -34,14 +33,14 @@ const RUN_MS: u64 = 900_000;
 const RECLAIM_MS: u64 = 5_000;
 enum Config {
     Ecam(Ecam),
-    Bridge(Host),
+    Bridge(rv_gpu::MsiConfig),
 }
 
 impl ConfigSpace for Config {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
         match self {
             Config::Ecam(ecam) => ecam.read32(bdf, offset),
-            Config::Bridge(host) => host.read32(bdf, offset & !3).unwrap_or(u32::MAX),
+            Config::Bridge(host) => host.read32(bdf, offset & !3),
         }
     }
     fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
@@ -60,6 +59,10 @@ impl ConfigSpace for Config {
             }
         }
     }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
+        match self { Self::Bridge(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
+    }
+    fn release_msi(&mut self) { if let Self::Bridge(host) = self { host.release_msi(); } }
     fn unassigned(&self) -> bool {
         matches!(self, Config::Ecam(_))
     }
@@ -68,15 +71,7 @@ impl ConfigSpace for Config {
 fn claim(boot: &Bootstrap) -> Result<(&'static str, Config), &'static str> {
     match boot.value("platform") {
         Some("pci-ecam") => Ok(("pci-ecam", Config::Ecam(claim_ecam(boot).ok_or("no ECAM")?))),
-        Some("fu740-pcie") => {
-            let (dbi, dbi_bytes) = descriptor(boot, "dbi").ok_or("no DBI")?;
-            let (config, config_bytes) = descriptor(boot, "config").ok_or("no config")?;
-            let dbi = map(boot.handle("resource/dbi").ok_or("no DBI")?, dbi, dbi_bytes).map_err(|_| "mapping DBI")?;
-            let mapped = map(boot.handle("resource/config").ok_or("no config")?, config, config_bytes).map_err(|_| "mapping config")?;
-            // SAFETY: these mappings live until the system exits, and this is the only program using them.
-            let host = unsafe { Host::claim(dbi, mapped, config) }.map_err(|_| "PCIe link down: run pci enum in U-Boot before booting")?;
-            Ok(("fu740-pcie", Config::Bridge(host)))
-        }
+        Some("fu740-pcie") => Ok(("fu740-pcie", Config::Bridge(rv_gpu::MsiConfig::claim(boot)))),
         _ => Err("no PCIe host"),
     }
 }
@@ -135,6 +130,7 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
 }
 
 fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
+    println!("rv-nvme: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     let (platform, mut config) = match claim(boot) {
         Ok(claimed) => claimed,
         Err(why) => {
@@ -175,7 +171,7 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
     println!("rv-nvme: NVMe endpoint {:02x}:{:02x}.{} registers {:#x}, {} KiB", bdf >> 8, bdf >> 3 & 31, bdf & 7, bar.phys, bar.size >> 10);
     let mut info = Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class: CLASS, bars: Default::default() };
     info.bars[0] = bar;
-    let mut broker = Broker { config, bdf, class: CLASS, info, resource };
+    let mut broker = Broker::new(config, bdf, CLASS, info, resource);
     let Ok(account) = account(system) else {
         println!("rv-nvme: account FAIL");
         return 1;

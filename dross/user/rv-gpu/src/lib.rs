@@ -12,7 +12,7 @@ mod presenter;
 mod pci_broker;
 mod clocks;
 pub use clocks::ClockSampler;
-pub use pci_broker::PciBroker;
+pub use pci_broker::{PciBroker, MsiConfig};
 pub use presenter::Presenter;
 mod usb;
 mod usb_host;

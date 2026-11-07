@@ -210,3 +210,30 @@ fn demultiplex(
         }
     }
 }
+
+/// A function broker's configuration and one shared inbound MSI route.
+/// The borrowed bootstrap handles remain owned by the supervisor until halt.
+pub struct MsiConfig {
+    broker: PciBroker,
+    boot: Bootstrap,
+    vector: Option<MsiVector>,
+}
+impl MsiConfig {
+    pub fn new(broker: PciBroker, boot: &Bootstrap) -> Self {
+        Self { broker, boot: Bootstrap { handles: boot.handles.clone(), values: boot.values.clone() }, vector: None }
+    }
+    pub fn claim(boot: &Bootstrap) -> Self { Self::new(PciBroker::claim(boot), boot) }
+}
+impl pcid::function::ConfigSpace for MsiConfig {
+    fn read32(&mut self, bdf: u16, at: u16) -> u32 { self.broker.lock().read32(bdf, at).unwrap_or(u32::MAX) }
+    fn write32(&mut self, bdf: u16, at: u16, value: u32) { let _ = self.broker.lock().write32(bdf, at, value); }
+    fn write16(&mut self, bdf: u16, at: u16, value: u16) { let _ = self.broker.lock().write16(bdf, at, value); }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> sys::Result<(u64, u16)> {
+        if self.vector.is_some() { return Err(dross_rt::Error::Busy); }
+        let vector = self.broker.msi_vector(&self.boot, notification, bits)?;
+        let route = (vector.address, vector.data);
+        self.vector = Some(vector);
+        Ok(route)
+    }
+    fn release_msi(&mut self) { if let Some(vector) = self.vector.take() { vector.release(); } }
+}

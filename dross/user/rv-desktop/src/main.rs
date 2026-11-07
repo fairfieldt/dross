@@ -729,20 +729,20 @@ const NVME: u32 = 0x01_08_02;
 
 /// PCI configuration as this program can reach it: through the display's owner of the bus, or QEMU's ECAM.
 enum Bus {
-    Display(rv_gpu::PciBroker),
+    Display(rv_gpu::MsiConfig),
     Ecam(pcid::function::Ecam),
 }
 impl pcid::function::ConfigSpace for Bus {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
         match self {
-            Bus::Display(broker) => broker.lock().read32(bdf, offset & !3).unwrap_or(u32::MAX),
+            Bus::Display(broker) => broker.read32(bdf, offset & !3),
             Bus::Ecam(ecam) => ecam.read32(bdf, offset),
         }
     }
     fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
         match self {
             Bus::Display(broker) => {
-                let _ = broker.lock().write32(bdf, offset, value);
+                let _ = broker.write32(bdf, offset, value);
             }
             Bus::Ecam(ecam) => ecam.write32(bdf, offset, value),
         }
@@ -750,11 +750,16 @@ impl pcid::function::ConfigSpace for Bus {
     fn write16(&mut self, bdf: u16, offset: u16, value: u16) {
         match self {
             Bus::Display(broker) => {
-                let _ = broker.lock().write16(bdf, offset, value);
+                let _ = broker.write16(bdf, offset, value);
             }
             Bus::Ecam(ecam) => ecam.write16(bdf, offset, value),
         }
     }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
+        match self { Self::Display(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
+    }
+    fn release_msi(&mut self) { if let Self::Display(host) = self { host.release_msi(); } }
+
     fn unassigned(&self) -> bool {
         matches!(self, Bus::Ecam(_))
     }
@@ -777,7 +782,7 @@ fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, adm
     let (driver, server) = (b.handle("module/nvmed")?, b.handle("module/fsd")?);
     let authority = b.handle("resource/dma-physical")?;
     let mut bus = match display {
-        Some(broker) => Bus::Display(broker),
+        Some(broker) => Bus::Display(rv_gpu::MsiConfig::new(broker, b)),
         None => Bus::Ecam(claim_ecam(b)?),
     };
     let Some(bdf) = enumerate(&mut bus, NVME, "rv-desktop") else {
@@ -832,7 +837,7 @@ fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, adm
     )
     .ok()?;
     let pci = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
-        let mut broker = Broker { config: bus, bdf, class: NVME, info, resource };
+        let mut broker = Broker::new(bus, bdf, NVME, info, resource);
         let wake = sys::notify_create().expect("PCI notification");
         sys::channel_bind(pci_ours, wake, 1).expect("PCI channel");
         while broker.serve(pci_ours) {

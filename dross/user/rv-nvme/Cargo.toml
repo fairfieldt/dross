@@ -16,3 +16,5 @@ dross-abi = { path = "../../abi" }
 pcid = { path = "../pcid" }
 rv-storage = { path = "../rv-storage" }
 nvmed = { path = "../nvmed" }
+
+rv-gpu = { path = "../rv-gpu" }

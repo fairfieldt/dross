@@ -34,6 +34,7 @@ struct Function {
     bar: Mmio,
     irq: Option<IrqEvent>,
     quiet: Handle,
+    irq_events: u64,
 }
 
 impl Hw for Function {
@@ -52,7 +53,7 @@ impl Hw for Function {
     fn pause(&mut self, waited_ms: u64, _until_ms: u64) {
         // A lost interrupt costs 10 ms rather than the command.
         if let Some(irq) = &self.irq {
-            let _ = irq.wait(sys::after_ms(10));
+            if irq.wait(sys::after_ms(10)).is_ok_and(|bits| bits & 1 != 0) { self.irq_events += 1; }
         } else if waited_ms < SPIN_MS {
             sys::yield_now();
         } else {
@@ -158,7 +159,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     }
     let irq = device.enable_msi(quiet, 1).ok();
     let writable = boot.value("writable") == Some("1");
-    let function = Function { device, bar, irq, quiet };
+    let function = Function { device, bar, irq, quiet, irq_events: 0 };
     // SAFETY: both buffers stay mapped until `reclaim`, which follows a quiescent stop.
     let mut controller = unsafe { Controller::new(function, memory(&control), memory(&window)) };
     let started = controller.start();
@@ -183,6 +184,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
         serve(&mut controller, block, wake, window.mem, writable);
     }
     let stopped = controller.stop();
+    println!("nvmed: completion IRQ events {}", controller.hw.irq_events);
     if controller.hw.irq.is_some() {
         let _ = controller.hw.device.disable_irqs();
     }

@@ -7,6 +7,8 @@ use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{self, Bar, Info, Request, op};
 use dross_rt::{Handle, println, sys};
 
+mod msix;
+
 pub const COMMAND: u16 = 4;
 /// Memory, bus master and INTx disable: all a driver may change in the command register.
 pub const COMMAND_DRIVER_BITS: u32 = 1 << 1 | 1 << 2 | 1 << 10;
@@ -16,6 +18,9 @@ pub trait ConfigSpace {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32;
     fn write32(&mut self, bdf: u16, offset: u16, value: u32);
     fn write16(&mut self, bdf: u16, offset: u16, value: u16);
+    fn allocate_msi(&mut self, _notification: Handle, _bits: u64) -> Result<(u64, u16), Error> { Err(Error::NotFound) }
+    /// Called only after MSI-X and bus mastering have been disabled.
+    fn release_msi(&mut self) {}
     /// Whether nothing else has placed BARs on this host: QEMU's.
     fn unassigned(&self) -> bool {
         false
@@ -196,9 +201,21 @@ pub struct Broker<C: ConfigSpace> {
     pub class: u32,
     pub info: Info,
     pub resource: Handle,
+    interrupts: Option<msix::Enabled>,
 }
 
 impl<C: ConfigSpace> Broker<C> {
+    pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
+        Self { config, bdf, class, info, resource, interrupts: None }
+    }
+    fn disable_irqs(&mut self) -> Result<u64, Error> {
+        if let Some(enabled) = self.interrupts.take() {
+            if let Err(enabled) = enabled.disable(&mut self.config, self.bdf) {
+                self.interrupts = Some(enabled); return Err(Error::Busy);
+            }
+        }
+        Ok(0)
+    }
     fn answer(&mut self, request: Request) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
         let own = request.bdf == self.bdf as u32;
         let width = request.b;
@@ -223,7 +240,8 @@ impl<C: ConfigSpace> Broker<C> {
                 Err(error) => (Err(error), Vec::new(), None),
             },
             // No IOMMU domain and no vector: the driver goes on with explicit physical DMA and polling.
-            op::DOMAIN | op::MSI | op::DISABLE_IRQS if own => (Err(Error::NotFound), Vec::new(), None),
+            op::DISABLE_IRQS if own => (self.disable_irqs(), Vec::new(), None),
+            op::DOMAIN | op::MSI if own => (Err(Error::NotFound), Vec::new(), None),
             _ => (Err(Error::AccessDenied), Vec::new(), None),
         }
     }
@@ -238,17 +256,34 @@ impl<C: ConfigSpace> Broker<C> {
                 Err(Error::ShouldWait | Error::TimedOut) => return true,
                 Err(_) => return false,
             };
-            for &handle in &handles[..attached] {
-                let _ = sys::close(handle);
-            }
             let Some(request) = Request::decode(&bytes[..length]) else {
+                for &handle in &handles[..attached] { let _ = sys::close(handle); }
                 return false;
             };
-            let (status, payload, handle) = self.answer(request);
+            let (status, payload, handle) = if request.op == op::MSI && request.bdf == self.bdf as u32
+                && attached == 1 && self.interrupts.is_none() {
+                match msix::Enabled::enable(&mut self.config, &self.info, self.resource, handles[0], request.a, request.c) {
+                    Ok((enabled, token)) => { self.interrupts = Some(enabled); (Ok(0), Vec::new(), Some(token)) },
+                    Err(error) => { let _ = sys::close(handles[0]); (Err(error), Vec::new(), None) }
+                }
+            } else {
+                for &handle in &handles[..attached] { let _ = sys::close(handle); }
+                self.answer(request)
+            };
             let reply = pci::reply(status, &payload);
             if sys::channel_write(channel, &reply, handle.as_slice()).is_err() {
+                if let Some(handle) = handle { let _ = sys::close(handle); }
                 return false;
             }
+        }
+    }
+}
+
+impl<C: ConfigSpace> Drop for Broker<C> {
+    fn drop(&mut self) {
+        stop_function(&mut self.config, self.bdf);
+        if self.disable_irqs().is_err() {
+            if let Some(enabled) = self.interrupts.take() { core::mem::forget(enabled); }
         }
     }
 }

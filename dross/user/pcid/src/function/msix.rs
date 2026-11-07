@@ -1,0 +1,116 @@
+//! One MSI-X entry using a platform-provided inbound route.
+use super::*;
+use alloc::vec::Vec;
+use dross_abi::{rights, vm};
+
+struct Mapping { memory: Handle, base: u64, len: u64 }
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = sys::vm_unmap(self.base, self.len);
+        let _ = sys::close(self.memory);
+    }
+}
+pub(super) struct Enabled {
+    mapping: Mapping,
+    table: u64,
+    saved: Vec<[u32; 4]>,
+    cap: u16,
+    control: u16,
+    notification: Handle,
+}
+fn capability(config: &mut impl ConfigSpace, bdf: u16) -> Option<u16> {
+    if config.read32(bdf, 4) & (1 << 20) == 0 { return None; }
+    let mut at = config.read32(bdf, 0x34) & 0xff;
+    let mut visited = [false; 256];
+    while (0x40..=0xfc).contains(&at) && at & 3 == 0 && !visited[at as usize] {
+        visited[at as usize] = true;
+        let header = config.read32(bdf, at as u16);
+        if header & 0xff == 0x11 { return Some(at as u16); }
+        at = header >> 8 & 0xff;
+    }
+    None
+}
+impl Enabled {
+    pub(super) fn enable(config: &mut impl ConfigSpace, info: &Info, resource: Handle,
+        notification: Handle, bits: u64, index: u64) -> Result<(Self, Handle), Error> {
+        // nvmed uses one vector shared by its admin and I/O completion queues.
+        if index != 0 || bits == 0 { return Err(Error::InvalidArgs); }
+        let bdf = info.bdf;
+        let cap = capability(config, bdf).ok_or(Error::NotFound)?;
+        let control = (config.read32(bdf, cap) >> 16) as u16;
+        if control & (1 << 15) != 0 { return Err(Error::Busy); }
+        let location = config.read32(bdf, cap + 4);
+        let count = (control & 0x7ff) as u64 + 1;
+        // This broker delegates only BAR0. Refuse other table BARs.
+        if location & 7 != 0 { return Err(Error::NotFound); }
+        let offset = (location & !7) as u64;
+        let bar = info.bars[0];
+        if offset.checked_add(count * 16).is_none_or(|end| end > bar.size)
+            || bar.phys & 4095 != 0 || bar.size < 4096 { return Err(Error::OutOfRange); }
+        let len = bar.size.next_multiple_of(4096);
+        let memory = sys::mem_physical(resource, bar.phys, len)?;
+        let base = match sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE) {
+            Ok(base) => base,
+            Err(error) => { let _ = sys::close(memory); return Err(error); }
+        };
+        let mapping = Mapping { memory, base, len };
+        let table = base + offset;
+        let mut saved = Vec::new();
+        saved.try_reserve_exact(count as usize).map_err(|_| Error::NoMemory)?;
+        designware::fence();
+        for entry in 0..count {
+            let p = (table + entry * 16) as *const u32;
+            // SAFETY: the validated table lies within the mapped BAR.
+            saved.push(unsafe { [p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile(), p.add(3).read_volatile()] });
+        }
+        let token = sys::dup(notification, rights::ALL)?;
+        let (address, data) = match config.allocate_msi(notification, bits) {
+            Ok(route) => route,
+            Err(error) => { let _ = sys::close(token); return Err(error); }
+        };
+        // Mask the whole function before enabling it. Mask every other entry
+        // too, so stale firmware entries cannot route unexpected messages.
+        config.write16(bdf, cap + 2, control | (1 << 14));
+        for entry in 0..count {
+            unsafe { ((table + entry * 16 + 12) as *mut u32).write_volatile(1); }
+        }
+        let p = table as *mut u32;
+        unsafe {
+            p.write_volatile(address as u32);
+            p.add(1).write_volatile((address >> 32) as u32);
+            p.add(2).write_volatile(data as u32);
+        }
+        designware::fence();
+        unsafe { p.add(3).write_volatile(0); }
+        designware::fence();
+        config.write16(bdf, cap + 2, (control | (1 << 15)) & !(1 << 14));
+        let _ = config.read32(bdf, cap); // Complete posted configuration writes.
+        println!("pci-function: {:04x} MSI-X entry0 address={address:#x} data={data}", bdf);
+        Ok((Self { mapping, table, saved, cap, control, notification }, token))
+    }
+    pub(super) fn disable(self, config: &mut impl ConfigSpace, bdf: u16) -> Result<(), Self> {
+        // The shared receiver must not reuse a route while this function can
+        // still issue DMA/MSI. A failed stop retains the route and notification.
+        if config.read32(bdf, COMMAND) & COMMAND_MASTER != 0 { return Err(self); }
+        config.write16(bdf, self.cap + 2, (self.control | (1 << 14)) & !(1 << 15));
+        let _ = config.read32(bdf, self.cap);
+        for entry in 0..self.saved.len() {
+            unsafe { ((self.table + entry as u64 * 16 + 12) as *mut u32).write_volatile(1); }
+        }
+        designware::fence();
+        config.release_msi();
+        let _ = sys::close(self.notification);
+        for (entry, old) in self.saved.iter().enumerate() {
+            let p = (self.table + entry as u64 * 16) as *mut u32;
+            for (word, value) in old.iter().enumerate() {
+                unsafe { p.add(word).write_volatile(*value); }
+            }
+        }
+        designware::fence();
+        config.write16(bdf, self.cap + 2, self.control);
+        let _ = config.read32(bdf, self.cap);
+        // mapping stays alive through restoration, then Drop unmaps it.
+        drop(self);
+        Ok(())
+    }
+}
