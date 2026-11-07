@@ -1806,7 +1806,7 @@ def six_real():
         for words in (['init', '-q', '.'], ['add', '.'], ['-c', 'user.name=six', '-c', 'user.email=six@example.com', 'commit', '-qm', 'first']):
             run('git', *words, cwd=project)
         (project / 'src/main.rs').write_bytes(source)
-        (project / 'src/big.rs').write_text(''.join(f'fn function_{n}() {{}}\n' for n in range(20_000)) + 'fn broken( {\n')
+        (project / 'src/other.rs').write_text('fn broken( {\n')
         (project / 'new.txt').write_text('new\n')
         run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '8192'), unix / 'rootfs.tar',
             selfhosted / 'rust.tar', selfhosted / 'alpine-cc.tar', tree, stdout=subprocess.DEVNULL)
@@ -1881,16 +1881,25 @@ def six_real():
             # A mistake only rustc can see, using what's moved: on a save, rust-analyzer runs `cargo check`, and what it says marks the line.
             type_in(':cclose\nOlet s = String::new(); drop(s); drop(s);')
             machine.press(connection, 'esc')
+            # Clear first, as it's only half typed that its own parsing minds, so that a mark after this is from the check.
+            time.sleep(5)
+            until_marks('unchecked', False)
             type_in(':w\n')
             until_marks('checked', True)
             type_in('dd:w\n')
             until_marks('clear', False)
-            # Far more than a pipe holds, with the mistake at its very end: all of it has to reach the server, in order.
-            type_in(':e hello/src/big.rs\n')
-            time.sleep(4)
-            type_in('G')
+            # Far more than a pipe holds, with the mistake at its very end: all of it has to reach the server, in order. Not saved.
+            type_in('Gofn f() {}')
+            machine.press(connection, 'esc')
+            type_in('yy30000pGofn broken( {')
+            machine.press(connection, 'esc')
             machine.shot(connection, 'big')
             until_marks('big-marked', True)
+            # A file that's in no crate: says what rust-analyzer does with one, and nothing depends on it.
+            type_in(':e! hello/src/main.rs\n:e hello/src/other.rs\n')
+            time.sleep(30)
+            machine.shot(connection, 'other')
+            print('a file in no crate: marks', marks('other'), flush=True)
             connection.sendall(b'quit\n')
         machine.qemu.wait(timeout=30)
     finally:
