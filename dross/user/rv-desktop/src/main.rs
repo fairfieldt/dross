@@ -40,9 +40,84 @@ fn image(bytes: &[u8]) -> Handle {
     sys::vm_unmap(at, len).unwrap();
     memory
 }
+/// gpud as a Linux program, owning the rings. Its present channel replaces the
+/// in-process presenter, and it allocates the staging RAM the compositor gets.
+struct Driver {
+    process: Handle,
+    present: Handle,
+    cursor: Handle,
+    staging: Handle,
+    scanout_token: u64,
+}
+/// Start the Unix personality, then gpud on what the display bring-up granted.
+/// Mesa and gpud are Linux programs, so they need the Unix personality.
+fn start_unix(boot: &dross_rt::bootstrap::Bootstrap, system: Handle) {
+    let unixd = boot.handle("module/unixd").expect("the Unix personality");
+    let (client, server) = sys::channel_create().expect("personality channel");
+    let mut seed = Builder::default()
+        .handle("service", server)
+        .handle("resource/system", sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system"))
+        .value("boot-epoch", boot.value("boot-epoch").unwrap_or("0"));
+    if let Some(rootfs) = boot.handle("module/rootfs.tar") {
+        seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs"));
+    }
+    bootstrap::spawn(unixd, "unixd", seed, u64::MAX).expect("start unixd");
+    sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, client.0 as u64, 0, 0, 0, 0]).expect("register unixd");
+}
+fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Option<Driver> {
+    let image = boot.handle("module/gpud")?;
+    start_unix(boot, system);
+    let grant = match gpu.grant_driver(boot) {
+        Ok(grant) => grant,
+        Err(error) => {
+            println!("rv-desktop: GPU driver handover failed {error:?}; using CPU scanout");
+            return None;
+        }
+    };
+    let mut token = [0u8; 8];
+    sys::random(&mut token).expect("scanout token");
+    let scanout_token = u64::from_le_bytes(token);
+    let (present, present_server) = sys::channel_create().unwrap();
+    let (control, control_server) = sys::channel_create().unwrap();
+    let (cursor, cursor_server) = sys::channel_create().unwrap();
+    let dma = boot.handle("resource/dma-physical").expect("physical DMA authority");
+    let handover = Builder::default()
+        .handle("mmio", grant.mmio)
+        .value("mmio-bytes", &format!("{:#x}", grant.mmio_bytes))
+        .handle("vram-resource", sys::dup(grant.vram_resource, rights::READ | rights::WRITE | rights::TRANSFER).unwrap())
+        .value("vram-cpu", &format!("{:#x}", grant.vram_cpu))
+        .value("vram-gpu", &format!("{:#x}", grant.vram_gpu))
+        .value("vram-bytes", &format!("{:#x}", grant.vram_bytes))
+        .value("vram-visible", &format!("{:#x}", rv_gpu::VRAM_APERTURE))
+        .handle("interrupt", grant.interrupt)
+        .handle("dma", sys::dup(dma, rights::READ | rights::WRITE | rights::TRANSFER).unwrap())
+        .handle("control", control_server)
+        .handle("present", present_server)
+        .handle("cursor", cursor_server)
+        .value("staging-bytes", &format!("{:#x}", grant.staging_bytes))
+        .value("scanout-offset", &format!("{:#x}", grant.scanout_offset))
+        .value("scanout-bytes", &format!("{:#x}", grant.staging_bytes))
+        .value("scanout-token", &format!("{scanout_token:#x}"))
+        .value("width", &format!("{}", gpu.width))
+        .value("height", &format!("{}", gpu.height))
+        .value("sclk-khz", &format!("{}", grant.sclk_khz))
+        .send()
+        .expect("gpud bootstrap");
+    let process = sys::spawn_linux(image, &["gpud", "cedar"], &["DROSS_BOOTSTRAP=1"], Some(handover)).expect("spawn gpud");
+    let mut status = [0u8; 8];
+    let mut handles = [Handle(0); 1];
+    match sys::channel_read(control, &mut status, &mut handles, sys::after_ms(30000)) {
+        Ok((8, 1)) if i64::from_le_bytes(status) == 0 => {}
+        other => panic!("gpud did not come up: {other:?}"),
+    }
+    println!("rv-desktop: gpud serves Cedar PASS");
+    Some(Driver { process, present, cursor, staging: handles[0], scanout_token })
+}
 struct Display {
     _gpu: Option<rv_gpu::Framebuffer>,
     presenter: Option<rv_gpu::Presenter>,
+    driver: Option<Driver>,
+    second: Option<u64>,
     pci: Option<rv_gpu::PciBroker>,
     physical: bool,
     memory: Handle,
@@ -53,17 +128,23 @@ struct Display {
     pitch: u32,
 }
 impl Display {
-    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>) -> Self {
+    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Self {
         let physical = gpu.is_some();
         let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
+        let driver = gpu.as_mut().and_then(|gpu| start_driver(gpu, boot, system));
         // Coherent staging avoids per-pixel PCI writes. End-to-end evidence:
         // results/rv64/cedar-20261105/present-repeat-staged-1.log
         // results/rv64/cedar-20261105/present-repeat-cpu-1.log
-        if let (Some(gpu), Some(authority)) = (&mut gpu, authority) {
+        if let (Some(gpu), Some(authority), None) = (&mut gpu, authority, &driver) {
             if let Err(error) = gpu.prepare_staging(authority) {
                 println!(
                     "rv-desktop: coherent GPU staging unavailable {error:?}; using CPU scanout"
                 );
+            } else {
+                if let Err(error) = gpu.prepare_interrupts(boot) {
+                    println!("rv-desktop: GPU interrupts unavailable {error:?}; polling fences");
+                }
+                gpu.start_cursor();
             }
         }
         let (memory, len, width, height, pitch) = if let Some(g) = &gpu {
@@ -88,8 +169,16 @@ impl Display {
             (sys::mem_create(len, 0).unwrap(), len, 800, 600, 800)
         };
         let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).unwrap();
+        // The GL compositor flips between this surface and the next.
+        let second = match (&driver, &gpu) {
+            (Some(_), Some(g)) => Some(sys::vm_map(g.second_surface(), 0, len, 0, vm::READ).unwrap()),
+            _ => None,
+        };
         let mut presenter = None;
-        let memory = if let Some(staging) = gpu.as_ref().and_then(|gpu| gpu.staging_memory()) {
+        let memory = if let Some(driver) = &driver {
+            sys::close(memory).unwrap();
+            sys::dup(driver.staging, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE).unwrap()
+        } else if let Some(staging) = gpu.as_ref().and_then(|gpu| gpu.staging_memory()) {
             let staging = sys::dup(
                 staging,
                 rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
@@ -106,6 +195,8 @@ impl Display {
         Self {
             _gpu: gpu,
             presenter,
+            driver,
+            second,
             pci,
             physical,
             memory,
@@ -118,13 +209,15 @@ impl Display {
     }
     fn contains(&self, color: u32) -> bool {
         dross_rt::io::device_fence();
-        let found = (0..self.height).step_by(16).any(|y| {
+        let on = |base: u64| (0..self.height).step_by(16).any(|y| {
             (0..self.width).step_by(16).any(|x| unsafe {
-                ((self.at + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32)
+                ((base + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32)
                     .read_volatile()
+                    & 0xffffff
                     == color
             })
         });
+        let found = on(self.at) || self.second.is_some_and(on);
         dross_rt::io::device_fence();
         found
     }
@@ -141,6 +234,15 @@ impl Display {
 }
 impl Drop for Display {
     fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            let mut bytes = [0; 8];
+            oscar_desktop_native::present::encode(&oscar_desktop_native::present::Request::Stop, &mut bytes).unwrap();
+            sys::channel_write(driver.present, &bytes, &[]).expect("gpud stop");
+            match sys::process_wait(driver.process, sys::after_ms(5000)) {
+                Ok(0) => println!("rv-desktop: gpud stopped its rings PASS"),
+                other => println!("rv-desktop: gpud stop failed: {other:?}"),
+            }
+        }
         if let Some(presenter) = self.presenter.take() {
             presenter.stop();
         }
@@ -162,37 +264,56 @@ fn frame(window: &mut Window, color: u32) {
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
     dma_checks(resources);
-    let display = Display::new(gpu, resources.dma);
+    let display = Display::new(gpu, resources.dma, resources.platform, resources.system);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
     let (control, lifetime) = sys::channel_create().unwrap();
     let (probe, probe_server) = sys::channel_create().unwrap();
     let (app, app_server) = sys::channel_create().unwrap();
-    let account = sys::account_create(resources.system, 128 << 20).expect("desktop budget");
-    let module = image(WINDOWD);
-    let mut setup = Builder::default()
-        .handle(
-            "display",
-            sys::dup(
-                display.memory,
-                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER,
+    let (gl_window, gl_window_server) = sys::channel_create().unwrap();
+    // Mesa's software rasterizer allocates far more than the GPU driver does.
+    let software_gl = !display.physical && resources.platform.handle("module/oscar-windowd-gl").is_some();
+    let account = sys::account_create(resources.system, if software_gl { 1 << 30 } else { 256 << 20 }).expect("desktop budget");
+    let setup = |dup: bool| {
+        let same = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER | rights::DUPLICATE;
+        let own = |handle: Handle| if dup { sys::dup(handle, same).unwrap() } else { handle };
+        let mut setup = Builder::default()
+            .handle(
+                "display",
+                sys::dup(display.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER).unwrap(),
             )
-            .unwrap(),
-        )
-        .handle("input", seat)
-        .handle("control", lifetime)
-        .handle("client/probe", probe_server)
-        .handle("client/trash", app_server)
-        .value("width", &format!("{}", display.width))
-        .value("height", &format!("{}", display.height))
-        .value("stride", &format!("{}", display.pitch))
-        .value("format", "bgr");
-    if let Some(presenter) = &display.presenter {
-        setup = setup.handle("present", presenter.client());
-    }
-    let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup, u64::MAX)
-        .expect("spawn compositor");
-    sys::close(module).unwrap();
+            .handle("input", own(seat))
+            .handle("control", own(lifetime))
+            .handle("client/probe", own(probe_server))
+            .handle("client/trash", own(app_server))
+            .handle("client/gl", own(gl_window_server))
+            .value("width", &format!("{}", display.width))
+            .value("height", &format!("{}", display.height))
+            .value("stride", &format!("{}", display.pitch))
+            .value("format", "bgr");
+        if let Some(presenter) = &display.presenter {
+            setup = setup.handle("present", presenter.client());
+            if let Some(cursor) = presenter.cursor_client() {
+                setup = setup.handle("cursor", cursor);
+            }
+        }
+        if let Some(driver) = &display.driver {
+            setup = setup.handle("present", sys::dup(driver.present, rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER).unwrap());
+            setup = setup.handle("cursor", sys::dup(driver.cursor, rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER).unwrap());
+        }
+        setup
+    };
+    let server = start_gl_compositor(&display, resources.platform, resources.system, account, setup(true)).inspect(|_| {
+        // The compositor holds its own duplicates; a client must see it go.
+        for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
+            sys::close(handle).unwrap();
+        }
+    }).unwrap_or_else(|| {
+        let module = image(WINDOWD);
+        let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup(false), u64::MAX).expect("spawn compositor");
+        sys::close(module).unwrap();
+        server
+    });
     {
         let mut window = Window::open(probe, 320, 200, "Window").expect("shared window creation");
         for color in [0x1472a6, 0xf28419] {
@@ -240,6 +361,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
+        run_gl_check(&display, resources.platform, gl_window);
         loop {
             if let Some(usb) = &mut usb {
                 usb.poll();
@@ -287,14 +409,90 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(server).unwrap();
     sys::close(client).unwrap();
     sys::close(input).unwrap();
-    assert_eq!(
-        sys::account_info(account).unwrap()[0],
-        0,
-        "desktop process/surface reclamation"
-    );
+    // A Linux compositor's last charges go when the Unix server has finished with it.
+    let end = sys::after_ms(2000);
+    while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+    }
+    assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
     sys::close(account).unwrap();
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     0
+}
+/// The compositor on the GPU, when the bundle carries it and gpud is up. Anything
+/// short of its first flip leaves the CPU compositor to take over the same channels.
+fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, system: Handle, account: Handle, setup: Builder) -> Option<Handle> {
+    // No GPU driver means QEMU: Mesa's software rasterizer, checked pixel by pixel.
+    if display.physical && display.driver.is_none() {
+        return None;
+    }
+    let image = boot.handle("module/oscar-windowd-gl")?;
+    let (ready, ready_child) = sys::channel_create().unwrap();
+    let setup = setup.handle("ready", ready_child);
+    let (setup, environment): (_, &[&str]) = match &display.driver {
+        Some(driver) => (
+            setup.value("scanout-token", &format!("{:#x}", driver.scanout_token)),
+            &[
+                "LD_PRELOAD=/usr/lib/libgpud_drm.so",
+                "LD_LIBRARY_PATH=/usr/lib",
+                "GPUD_SOCKET=/run/gpud/cedar.sock",
+                "EGL_PLATFORM=surfaceless",
+                "MESA_SHADER_CACHE_DISABLE=true",
+                "DROSS_BOOTSTRAP=1",
+            ],
+        ),
+        None => (
+            setup.value("pixel-check", &format!("{}", u64::MAX)),
+            &["LD_LIBRARY_PATH=/usr/lib", "EGL_PLATFORM=surfaceless", "GALLIUM_DRIVER=softpipe", "MESA_SHADER_CACHE_DISABLE=true", "DROSS_BOOTSTRAP=1"],
+        ),
+    };
+    if display.driver.is_none() {
+        start_unix(boot, system);
+    }
+    let handover = setup.send().expect("GL compositor bootstrap");
+    let process = sys::spawn_linux_in(account, image, &["oscar-windowd-gl"], environment, Some(handover)).expect("spawn GL compositor");
+    let mut message = [0u8; 8];
+    let started = sys::channel_read(ready, &mut message, &mut [], sys::after_ms(30_000));
+    sys::close(ready).unwrap();
+    if !matches!(started, Ok((5, 0))) {
+        println!("rv-desktop: GL compositor did not start: {started:?}; using the CPU compositor");
+        let _ = sys::process_terminate(process, 1);
+        let _ = sys::process_wait(process, sys::after_ms(5000));
+        let _ = sys::close(process);
+        return None;
+    }
+    println!("rv-desktop: compositing through OpenGL");
+    Some(process)
+}
+/// The OpenGL acceptance program, when the bundle carries one: a Linux program
+/// on unmodified Mesa r600 through gpud. Its own output reports the pixels.
+fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window: Handle) {
+    let (Some(_), Some(image)) = (&display.driver, boot.handle("module/oscar-glcheck")) else { return };
+    let environment = [
+        "LD_PRELOAD=/usr/lib/libgpud_drm.so",
+        "LD_LIBRARY_PATH=/usr/lib",
+        "GPUD_SOCKET=/run/gpud/cedar.sock",
+        "EGL_PLATFORM=surfaceless",
+        "DROSS_BOOTSTRAP=1",
+    ];
+    let handover = Builder::default().handle("window", window).send().expect("window handover");
+    let process = sys::spawn_linux(image, &["oscar-glcheck"], &environment, Some(handover)).expect("spawn oscar-glcheck");
+    // Shaded, shaded and cleared cells of the checked pattern, on the display
+    // itself rather than only in the program's own readback.
+    let colors = [0xf01040u32, 0x10f040, 0x0a141e];
+    let end = sys::after_ms(120_000);
+    let mut shown = false;
+    loop {
+        shown = shown || colors.iter().all(|&color| display.contains(color));
+        match sys::process_wait(process, sys::after_ms(250)) {
+            Err(Error::TimedOut | Error::ShouldWait) if sys::clock() < end => continue,
+            Ok(0) if shown => println!("rv-desktop: OpenGL in an Oscar window PASS"),
+            Ok(0) => println!("rv-desktop: oscar-glcheck passed but its pixels never reached scanout"),
+            other => println!("rv-desktop: oscar-glcheck failed: {other:?}"),
+        }
+        break;
+    }
+    sys::close(process).unwrap();
 }
 struct Uart {
     memory: Handle,

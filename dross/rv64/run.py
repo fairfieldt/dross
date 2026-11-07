@@ -15,14 +15,19 @@ p.add_argument('--cpus', type=int, choices=range(1, 5), default=4, help='applica
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
+p.add_argument('--initrd', type=Path, help='module bundle, for rv-desktop with Mesa')
+p.add_argument('--memory', default='256M')
+p.add_argument('--require', action='append', default=[], help='another line the log must contain')
 p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
 a = p.parse_args()
 if not a.no_build:
     subprocess.run([str(ROOT / 'rv64/build.sh'), a.program], cwd=ROOT, check=True)
 cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',
-       '-smp', str(a.cpus + (a.machine == 'sifive_u')), '-m', '256M',
+       '-smp', str(a.cpus + (a.machine == 'sifive_u')), '-m', a.memory,
        '-kernel', str(ROOT / ('target/dross-rv64-rv-desktop.Image' if a.program == 'rv-desktop' else 'target/dross-rv64.Image')),
        '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
+if a.initrd is not None:
+    cmd += ['-initrd', str(a.initrd.resolve())]
 if a.dtb is not None:
     cmd += ['-dtb', str(a.dtb.resolve())]
 a.log.parent.mkdir(parents=True, exist_ok=True)
@@ -39,6 +44,7 @@ if a.program == 'rv-desktop':
                 b'rv-desktop: native terminal first frame acknowledged PASS',
                 b'rv-desktop: compositor, terminal and surface reclamation PASS']
 required.append(b'physical DMA pin, rollback and quiescent reclamation passed')
+required += [line.encode() for line in a.require]
 with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector()
