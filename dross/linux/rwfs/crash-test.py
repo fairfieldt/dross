@@ -3,9 +3,11 @@
 (nbddisk.py), runs crash-workload on it, kills QEMU at a random moment, and makes the disk what a power cut could leave:
 everything flushed, plus none, all or a random subset of the writes since. Then, on a copy, Linux's e2fsck replays the journal
 and must find nothing to repair, and everything the guest reported durable must be there. Then it boots the crashed
-image, fsd recovers it, and the guest checks every file and carries on. Each run's log also gives crash points in
-between, checked without booting. usage: crash-test.py OUT [--iterations N] [--workers N] [--samples N] [--mmap]"""
-import argparse, json, os, random, shutil, signal, struct, subprocess, sys, tempfile, threading, time
+image, fsd recovers it, and the guest checks every file and carries on. Extra sampled points check complete-tree
+integrity and consistency with one nondecreasing guest transcript prefix. Asynchronous serial receipt cannot establish
+the true acknowledgement time at those points; the post-kill check uses every drained acknowledgement strictly.
+usage: crash-test.py OUT [--iterations N] [--workers N] [--samples N] [--mmap]"""
+import argparse, bisect, json, os, random, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time, traceback
 from pathlib import Path
 here = Path(__file__).resolve().parent
 dross = here.parent.parent
@@ -17,7 +19,6 @@ BAD = ['Fix?', 'Clear?', 'Salvage?', 'count wrong', 'bitmap differences', 'has z
 MAGIC = 0x31574353
 ROT = [bytes((base + i) & 255 for i in range(4096)) for base in range(256)]
 SECTOR_FILE = 64 << 10
-LOG_LAG = 400
 
 
 def expected(off, n, seed):
@@ -46,6 +47,11 @@ class Model:
         if 'CW ' not in line:
             return
         w = line[line.index('CW '):].split()
+        arity = {'intent': 4, 'ack': 4, 'logack': 4, 'sector': 5, 'have': 5, 'synced': 2, 'done': 2}
+        if len(w) < 2 or w[1] not in arity or len(w) != arity[w[1]]:
+            raise ValueError(f'invalid workload line: {line!r}')
+        if any(not 0 <= int(value) < 1 << 64 for value in w[3:]):
+            raise ValueError(f'invalid workload number: {line!r}')
         if w[1] == 'intent':
             self.allowed.setdefault(w[2], {0}).add(int(w[3]))
         elif w[1] == 'ack':
@@ -67,16 +73,84 @@ class Model:
         for name, seed in list(self.allowed.items()):
             self.allowed[name] = {tree.get(name, 0)}
 
+    def problems(self, tree):
+        bad = []
+        for name in sorted(self.allowed.keys() | tree.seeds.keys()):
+            allowed = self.allowed.get(name, {0})
+            seed = tree.seeds.get(name, 0)
+            if seed not in allowed or (seed == 0 and name in tree.seeds):
+                bad.append(f'{name}: seed {seed}, allowed {sorted(allowed)[:6]}')
+        for name, length in self.logs.items():
+            if tree.logs.get(name, -1) < length:
+                bad.append(f'{name}: {tree.logs.get(name, "missing")} < durable {length}')
+        for (name, sector), counter in self.sectors.items():
+            got = tree.sectors.get((name, sector), 0)
+            if got < counter or name not in tree.logs:
+                bad.append(f'{name}: sector {sector} counter {got} < durable {counter}')
+        return bad
 
-def check_tree(root, model):
-    """Bad things found under a dumped tree; and each f-file's seed."""
-    bad, seeds = [], {}
+
+class Tree:
+    def __init__(self):
+        self.seeds, self.logs, self.sectors = {}, {}, {}
+
+
+class PrefixChecker:
+    """One complete guest prefix for each host record, advancing monotonically.
+
+    Serial receipt is a lower bound on the guest's progress, not its true time.
+    A later-received ack may already have happened at the sampled disk point.
+    Thus this checks transcript consistency, not actual acknowledgement timing.
+    The live harness supplies the baseline, including prior sector guarantees.
+    """
+    def __init__(self, baseline, lines):
+        self.records, self.models = [], [baseline.copy()]
+        self.last = 0
+        self.last_record = -1
+        self.selected = []
+        for record, line in lines:
+            if (self.records and record <= self.records[-1]) or 'CW ' not in line:
+                raise ValueError('expected strictly ordered workload lines')
+            self.records.append(record)
+            m = self.models[-1].copy()
+            m.line(line)
+            self.models.append(m)
+
+    def check(self, record, trees):
+        """Check all observations at this record together; return diagnostics."""
+        if record <= self.last_record:
+            raise ValueError('group observations at equal records; visit records in increasing order')
+        self.last_record = record
+        lower = max(self.last, bisect.bisect_right(self.records, record))
+        best = None
+        for prefix in range(lower, len(self.models)):
+            bad = [b for tree in trees for b in self.models[prefix].problems(tree)]
+            if not bad:
+                self.last = prefix
+                self.selected.append((record, prefix, self.records[prefix - 1] if prefix else -1))
+                return []
+            if best is None or len(bad) < len(best[1]):
+                best = (prefix, bad)
+        return [f'no complete nondecreasing guest prefix at record {record}; received/previous lower bound {lower}; closest prefix {best[0]}', *best[1]]
+
+
+def inspect_tree(root):
+    """Validate every dumped regular file independently of transcript timing."""
+    bad, tree = [], Tree()
     for path in sorted(root.rglob('*')):
-        if path.is_symlink() or not path.is_file():
-            continue
         name = str(path.relative_to(root))
+        if path.is_symlink():
+            if not path.name.startswith('s') or os.readlink(path) != 'f1':
+                bad.append(f'{name}: unsupported symlink target {os.readlink(path)!r}')
+            continue
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            bad.append(f'{name}: unsupported entry type')
+            continue
         data = path.read_bytes()
         base = path.name
+        tree.logs[name] = len(data)
         if base[0] == 'l':
             if data != expected(0, len(data), 7):
                 bad.append(f'{name}: log content')
@@ -85,6 +159,7 @@ def check_tree(root, model):
                 bad.append(f'{name}: size {len(data)}')
             for i in range(0, len(data) - 511, 512):
                 counter, sector = struct.unpack_from('<QQ', data, i)
+                tree.sectors[(name, i // 512)] = counter
                 if counter == 0 and sector == 0:
                     if any(data[i:i + 512]):
                         bad.append(f'{name}: sector {i // 512} neither zero nor a record')
@@ -102,33 +177,21 @@ def check_tree(root, model):
                 bad.append(f'{name}: header {data[:8].hex()}')
                 continue
             if base[0] == 'f':
-                seeds[name] = seed
+                tree.seeds[name] = seed
                 if size != len(data):
                     bad.append(f'{name}: {len(data)} bytes, header says {size}')
             want = expected(24, len(data) - 24, seed)
             if data[24:] != want:
                 at = next(i for i in range(len(want)) if data[24 + i] != want[i]) + 24
                 bad.append(f'{name}: content differs at {at} of {len(data)}, seed {seed}, got {data[at:at + 16].hex()} want {expected(at, 16, seed).hex()}')
-    for name, allowed in model.allowed.items():
-        here_seed = seeds.get(name, 0)
-        if here_seed not in allowed:
-            bad.append(f'{name}: seed {here_seed}, allowed {sorted(allowed)[:6]}')
-    for name, length in model.logs.items():
-        p = root / name
-        if not p.exists() or p.stat().st_size < length:
-            bad.append(f'{name}: {p.stat().st_size if p.exists() else "missing"} < durable {length}')
-    for (name, sector), counter in model.sectors.items():
-        p = root / name
-        if not p.exists():
-            bad.append(f'{name}: missing')
-            continue
-        with open(p, 'rb') as f:
-            f.seek(sector * 512)
-            head = f.read(16)
-        got = struct.unpack('<QQ', head)[0] if len(head) == 16 else 0
-        if got < counter:
-            bad.append(f'{name}: sector {sector} counter {got} < durable {counter}')
-    return bad, seeds
+        else:
+            bad.append(f'{name}: unsupported regular file')
+    return bad, tree
+
+
+def check_tree(root, model):
+    bad, tree = inspect_tree(root)
+    return bad + model.problems(tree), tree.seeds
 
 
 def fsck(image):
@@ -146,20 +209,34 @@ def fsck(image):
     return None
 
 
-def check_image(image, model, work, subdir='w'):
-    """Checks a crashed image in place (a copy: this replays its journal). Returns (problems, seeds)."""
+def inspect_image(image, work, subdir='w', allow_missing=False):
+    """Replay a disposable image copy, check structure, then inspect all content."""
     problem = fsck(image)
     if problem:
-        return [problem], {}
+        return [problem], Tree()
     dump = Path(tempfile.mkdtemp(dir=work))
     try:
         r = subprocess.run([sbin / 'debugfs', '-R', f'rdump /{subdir} {dump}', str(image)], text=True, errors='replace', capture_output=True)
         root = dump / subdir
-        if not root.exists():
-            root.mkdir()
-        return check_tree(root, model)
+        # Unprivileged rdump cannot chown root-owned files; this does not
+        # prevent extraction. No other diagnostic is silently discarded.
+        ownership = re.compile(r'(?:dump_file|rdump): Operation not permitted while changing ownership of ' + re.escape(str(root)) + r'(?:/.*)?$')
+        errors = '\n'.join(s for s in r.stderr.splitlines() if not s.startswith('debugfs ') and not ownership.fullmatch(s))
+        # Before the first mkdir, /w legitimately does not exist. Do not turn
+        # arbitrary extraction failures into an empty, apparently valid tree.
+        if allow_missing and not r.returncode and not r.stdout.strip() and not root.exists() and errors == f'/{subdir}: File not found by ext2_lookup ':
+            return [], Tree()
+        if r.returncode or errors or r.stdout.strip() or not root.is_dir() or root.is_symlink():
+            return [f'debugfs extraction failed ({r.returncode}): {r.stdout}{r.stderr}'], Tree()
+        return inspect_tree(root)
     finally:
         shutil.rmtree(dump, ignore_errors=True)
+
+
+def check_image(image, model, work, subdir='w'):
+    """Strict post-kill check against every drained acknowledgement."""
+    bad, tree = inspect_image(image, work, subdir)
+    return bad + model.problems(tree), tree.seeds
 
 
 def clone(source, dest):
@@ -187,75 +264,96 @@ def transactions_to_replay(image):
     return r.stdout.count('(commit block)')
 
 
-def sample_log(log_path, base, model, work, rng, samples, report, tail=0):
+def sample_log(log_path, base, model, work, rng, samples, report, tail=0, trace=None, stop=None):
     """Rebuilds the disk along a run's log and checks random moments with random unflushed subsets."""
     records = 0
     for _ in nbddisk.read_log(log_path):
         records += 1
     if not records:
-        return 0
+        return 0, False
     points = sorted(rng.randrange(max(0, records - tail) if tail and i % 2 else 0, records) for i in range(samples))
     # Half of them just after a commit block: a queue's commit blocks land one at a time, and each is a different filesystem.
     commits = [i for i, (kind, _, data) in enumerate(nbddisk.read_log(log_path)) if kind == nbddisk.LOG_WRITE and data[:8] == b'\xc0\x3b\x39\x98\x00\x00\x00\x02']
     if commits:
         points = sorted(points[:len(points) // 2] + [rng.choice(commits) for _ in range(samples - len(points) // 2)])
-    # A guest's line reaches this log later than the writes after it, so a rename may be on disk before its intent shows.
-    intents = []
+    # Receipt order across the serial reader and NBD threads is not guest order.
+    # Search all complete guest prefixes, retaining every intervening guarantee.
+    lines = []
     for i, (kind, _, data) in enumerate(nbddisk.read_log(log_path)):
-        if kind == nbddisk.LOG_LINE and b'CW intent' in data:
-            intents.append((i, data.decode(errors='replace')))
+        if kind == nbddisk.LOG_LINE:
+            lines.append((i, data.decode(errors='strict')))
+    checker = PrefixChecker(model, lines)
     live = work / 'sample-live.img'
     clone(base, live)
     fd = os.open(live, os.O_RDWR)
-    m = model.copy()
     pending = []
     checked = 0
     try:
         for i, (kind, offset, data) in enumerate(nbddisk.read_log(log_path)):
+            if stop and stop.is_set():
+                break
             if kind == nbddisk.LOG_WRITE:
                 pending.append((offset, data))
             elif kind == nbddisk.LOG_FLUSH:
                 for off, d in pending:
                     os.pwrite(fd, d, off)
                 pending = []
-            else:
-                m.line(data.decode(errors='replace'))
+            group = []
             while points and points[0] == i:
                 points.pop(0)
-                state = work / 'sample.img'
+                state = work / f'sample-{len(group)}.img'
                 clone(live, state)
                 mode = rng.choice(['none', 'all', 'random', 'random', 'prefix'])
                 sfd = os.open(state, os.O_RDWR)
                 for off, d in subset(rng, pending, mode):
                     os.pwrite(sfd, d, off)
                 os.close(sfd)
-                unreplayed = work / 'sample-unreplayed.img'
+                unreplayed = work / f'sample-{len(group)}-unreplayed.img'
                 clone(state, unreplayed)
-                n = transactions_to_replay(unreplayed)
-                n = '10+' if n >= 10 else '2-9' if n >= 2 else str(n)
-                REPLAYS[n] = REPLAYS.get(n, 0) + 1
-                ahead = m.copy()
-                for at, line in intents:
-                    if i < at <= i + LOG_LAG:
-                        ahead.line(line)
-                bad, _ = check_image(state, ahead, work)
+                try:
+                    n = transactions_to_replay(unreplayed)
+                    n = '10+' if n >= 10 else '2-9' if n >= 2 else str(n)
+                    REPLAYS[n] = REPLAYS.get(n, 0) + 1
+                    bad, tree = inspect_image(state, work, allow_missing=True)
+                except Exception:
+                    # Keep this checkpoint, rather than reporting the final
+                    # post-kill disk as though it were the failed sample.
+                    bad, tree = ['sample inspection failed: ' + traceback.format_exc()], Tree()
                 checked += 1
-                if bad:
+                group.append((state, unreplayed, mode, bad, tree))
+            if not group:
+                continue
+            prefix_bad = checker.check(i, [entry[4] for entry in group]) if not any(entry[3] for entry in group) else []
+            failed = bool(prefix_bad) or any(entry[3] for entry in group)
+            for state, unreplayed, mode, bad, tree in group:
+                if bad or prefix_bad:
+                    bad = bad + prefix_bad
                     keep = report(f'sample at record {i}/{records} mode {mode}, {len(pending)} writes unflushed', bad)
                     if keep:
                         shutil.copy(unreplayed, keep)
-                        if keep.name == 'fail-1.img':
-                            shutil.copy(log_path, str(keep) + '.nbdlog')
+                        shutil.copy(log_path, str(keep) + '.nbdlog')
+                        (Path(str(keep) + '.model.json')).write_text(json.dumps(model_dict(model), indent=1))
                 state.unlink()
                 unreplayed.unlink()
+            if failed:
+                return checked, True
     finally:
         os.close(fd)
         live.unlink()
-    return checked
+        if trace:
+            Path(trace).write_text(json.dumps({'oracle': 'guest-prefix-consistency',
+                'limit': 'Asynchronous serial receipt does not establish actual acknowledgement timing.',
+                'baseline': model_dict(model), 'checked': checked, 'selected': checker.selected}, indent=1))
+    return checked, False
+
+
+def model_dict(model):
+    return {'allowed': {k: sorted(v) for k, v in model.allowed.items()},
+            'logs': model.logs, 'sectors': [[n, s, c] for (n, s), c in model.sectors.items()]}
 
 
 class Worker:
-    def __init__(self, index, args, esp, firmware, out, seed):
+    def __init__(self, index, args, esp, firmware, out, seed, stop):
         self.index, self.args, self.firmware, self.out = index, args, firmware, out / f'w{index}'
         self.out.mkdir(parents=True, exist_ok=True)
         self.rng = random.Random(seed)
@@ -267,13 +365,18 @@ class Worker:
         self.failures = []
         self.iterations = self.samples = 0
         self.kills = {}
+        self.stop = stop
+        self.current_log = None
 
     def report(self, what, bad):
         text = f'worker {self.index} iteration {self.iterations}: {what}\n' + '\n'.join(str(b) for b in bad[:20])
         print('FAIL', text, flush=True)
         self.failures.append(text)
+        self.stop.set()
         keep = self.out / f'fail-{len(self.failures)}.img'
         (self.out / f'fail-{len(self.failures)}.txt').write_text(text + '\n')
+        if self.current_log and self.current_log.exists():
+            shutil.copy(self.current_log, str(keep) + '.nbdlog')
         return keep
 
     def boot(self, log):
@@ -294,6 +397,7 @@ class Worker:
         base = self.work / 'base.img'
         clone(self.image, base)
         log_path = self.work / 'run.log'
+        self.current_log = log_path
         log = nbddisk.Log(log_path)
         disk, qemu = self.boot(log)
         console = self.out / 'last-console.log'
@@ -322,7 +426,7 @@ class Worker:
             with disk.lock:
                 clone(self.image, recovered_copy)
 
-        def reader():
+        def read_console():
             with open(console, 'w') as f:
                 for line in qemu.stdout:
                     f.write(line)
@@ -347,6 +451,11 @@ class Worker:
                             state['live'].line(line)
                     elif 'panic' in line or 'checks FAILED' in line:
                         problems.append(line)
+        def reader():
+            try:
+                read_console()
+            except Exception:
+                problems.append('serial reader failed: ' + traceback.format_exc())
         thread = threading.Thread(target=reader, daemon=True)
         thread.start()
         deadline = time.time() + self.args.boot_timeout
@@ -390,6 +499,7 @@ class Worker:
             problem = fsck(recovered_copy)
             if problem:
                 keep = self.report('after fsd recovered', [problem])
+                shutil.copy(recovered_copy, keep)
                 shutil.copy(base, str(keep) + '.before-boot')
                 shutil.copy(console, str(keep) + '.console')
                 return False
@@ -422,7 +532,11 @@ class Worker:
             return False
         copy.unlink()
         if self.args.samples:
-            self.samples += sample_log(log_path, base, run_model, self.work, self.rng, self.args.samples, self.report, 60 if self.args.clean_ops else 0)
+            checked, failed = sample_log(log_path, base, run_model, self.work, self.rng, self.args.samples, self.report, 60 if self.args.clean_ops else 0, self.out / f'prefix-{i}.json', self.stop)
+            self.samples += checked
+            if failed:
+                base.unlink()
+                return False
         base.unlink()
         for name in live_model.allowed:
             model.allowed[name] = live_model.allowed[name]
@@ -436,9 +550,10 @@ class Worker:
     def run(self):
         try:
             self.run_iterations()
-        except Exception as e:
-            # A harness that stopped has tested nothing: it mustn't look like a run with no failures.
-            self.report('the harness stopped', [repr(e)])
+        except Exception:
+            keep = self.report('harness exception', [traceback.format_exc()])
+            if self.image.exists():
+                shutil.copy(self.image, keep)
 
     def run_iterations(self):
         subprocess.run([sbin / 'mkfs.ext4', '-q', '-b', '4096', '-O', self.args.features, '-L', 'crash', str(self.image), f'{self.args.image_mib}M'], check=True)
@@ -454,7 +569,7 @@ class Worker:
             subprocess.run([sbin / 'tune2fs', '-O', self.args.tune, str(self.image)], check=True, capture_output=True)
         model = Model()
         fails = 0
-        while self.iterations < self.args.iterations and fails == 0:
+        while self.iterations < self.args.iterations and fails == 0 and not self.stop.is_set():
             if not self.iteration(model):
                 fails += 1
         shutil.rmtree(self.work, ignore_errors=True)
@@ -522,14 +637,20 @@ def main():
     ap.add_argument('--clean-ops', type=int, default=0, help='instead of a kill, run this many operations and reboot cleanly; samples crash points during the unmount')
     ap.add_argument('--scratch', default=None)
     ap.add_argument('--seed', type=int, default=None)
+    ap.add_argument('--esp', type=Path, help='reuse a retained ESP directory instead of building')
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     seed = args.seed if args.seed is not None else random.randrange(1 << 32)
     print('seed', seed, flush=True)
-    esp = build_esp(out, args.mmap, args.root, args.clean_ops)
+    esp = args.esp.resolve() if args.esp else build_esp(out, args.mmap, args.root, args.clean_ops)
+    if args.esp:
+        want = f"check crash-workload 0 {'/w' if args.root else '/disk/w'} {'mmap' if args.mmap else ''} {f'ops={args.clean_ops}' if args.clean_ops else ''}"
+        if want.split() not in [line.split() for line in (esp / 'modules/init.conf').read_text().splitlines()]:
+            ap.error('--esp workload arguments do not match --root/--mmap/--clean-ops')
     t0 = time.time()
-    workers = [Worker(i, args, esp, firmware(), out, seed + i) for i in range(args.workers)]
+    stop = threading.Event()
+    workers = [Worker(i, args, esp, firmware(), out, seed + i, stop) for i in range(args.workers)]
     threads = [threading.Thread(target=w.run, daemon=True) for w in workers]
     for t in threads:
         t.start()
@@ -538,6 +659,7 @@ def main():
         done = sum(w.iterations for w in workers)
         print(f'{time.time() - t0:.0f} s: {done} kills, {sum(w.samples for w in workers)} samples, {sum(len(w.failures) for w in workers)} failures', flush=True)
     total = {'seed': seed, 'kills': sum(w.iterations for w in workers), 'samples': sum(w.samples for w in workers), 'failures': sum(len(w.failures) for w in workers), 'seconds': time.time() - t0,
+             'sample oracle': 'complete nondecreasing guest-prefix consistency; actual acknowledgement timing is not established',
              'modes': {m: sum(w.kills.get(m, 0) for w in workers) for m in ['none', 'all', 'random', 'prefix']}, 'transactions to replay': REPLAYS}
     (out / 'result.json').write_text(json.dumps(total, indent=1))
     print(json.dumps(total))

@@ -35,12 +35,16 @@ def read_log(path):
     with open(path, 'rb') as f:
         while True:
             head = f.read(13)
-            if len(head) < 13:
+            if not head:
                 return
+            if len(head) < 13:
+                raise ValueError('truncated NBD log header')
             kind, offset, length = struct.unpack('<BQI', head)
             data = f.read(length)
             if len(data) < length:
-                return
+                raise ValueError('truncated NBD log payload')
+            if kind not in (LOG_WRITE, LOG_FLUSH, LOG_LINE) or (kind == LOG_FLUSH and (offset or length)):
+                raise ValueError(f'invalid NBD log record kind {kind}')
             yield kind, offset, data
 
 

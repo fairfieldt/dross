@@ -1,5 +1,5 @@
 //! Embeds the programs this supervisor starts, and which check it runs.
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, io::Read, path::PathBuf};
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -16,18 +16,24 @@ fn main() {
     // Only `install` carries the filesystem it installs: the blocks that aren't zero, each as index then bytes.
     println!("cargo:rerun-if-env-changed=DROSS_RV_NVME_FIXTURE");
     let mut sparse = Vec::new();
-    let mut logical = 0;
+    let mut logical = 0u64;
     if mode == "install" {
         let path = env::var_os("DROSS_RV_NVME_FIXTURE").expect("set DROSS_RV_NVME_FIXTURE to an ext4 image with 4 KiB blocks");
         println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
-        let image = fs::read(path).unwrap();
-        assert!(image.len().is_multiple_of(4096) && image[1080..1082] == [0x53, 0xef], "an ext4 image is required");
-        logical = image.len();
-        for (index, block) in image.chunks_exact(4096).enumerate() {
-            if block.iter().any(|&byte| byte != 0) {
-                sparse.extend_from_slice(&(index as u32).to_le_bytes());
-                sparse.extend_from_slice(block);
+        // A block at a time, as the image can be far larger than memory.
+        let mut image = fs::File::open(path).unwrap();
+        let mut block = [0u8; 4096];
+        let mut index = 0u32;
+        while image.read_exact(&mut block).is_ok() {
+            if index == 0 {
+                assert!(block[1080..1082] == [0x53, 0xef], "an ext4 image is required");
             }
+            if block.iter().any(|&byte| byte != 0) {
+                sparse.extend_from_slice(&index.to_le_bytes());
+                sparse.extend_from_slice(&block);
+            }
+            index += 1;
+            logical += 4096;
         }
     }
     fs::write(out.join("fixture.bin"), sparse).unwrap();
