@@ -58,11 +58,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--port", required=True)
+    parser.add_argument("--lba", type=int, default=netboot.CARD_LBA)
     parser.add_argument("--evidence", type=Path, required=True, help="new directory for the transcript and saved blocks")
     args = parser.parse_args()
     image = args.image.read_bytes()
     count = blocks_for(len(image))
-    lba = netboot.CARD_LBA
+    lba = args.lba
     check_range(lba, count)
     args.evidence.mkdir(parents=True)
     config = Path(__file__).resolve().parent.parent / "unmatched.cfg"

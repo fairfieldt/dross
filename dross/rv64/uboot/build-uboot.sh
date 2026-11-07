@@ -13,7 +13,8 @@ src=$work/src/u-boot
 [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "unexpected U-Boot commit" >&2; exit 1; }
 # The board selects its SPI flash environment; this stage keeps it in RAM only.
 # Binman packs SPL's FIT, which this stage doesn't have.
-git -C "$src" checkout -q -- board/sifive/unmatched/Kconfig
+git -C "$src" checkout -q -- board/sifive/unmatched/Kconfig drivers/net/macb.c
+git -C "$src" apply "$here/keep-link.patch"
 sed -i -e '/select ENV_IS_IN_SPI_FLASH/d' -e '/select BINMAN/d' "$src/board/sifive/unmatched/Kconfig"
 export PATH="$work/tools/gcc-14.2.0-nolibc/riscv64-linux/bin:$work/tools/root/usr/bin:$PATH"
 export BISON_PKGDATADIR="$work/tools/root/usr/share/bison" M4=/usr/bin/m4
