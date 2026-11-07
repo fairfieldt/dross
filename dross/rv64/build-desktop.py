@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The Unmatched's whole desktop as one bundle: the OpenGL compositor, gpud and Mesa r600, the shell in a terminal, and the launcher with
-its programs, Doom and Quake. Needs `python3 unix/build.py --arch riscv64` first. MESA names `desktop/gpu/build-mesa-rv64.sh`'s install root,
+"""The Unmatched's whole desktop as one bundle: the OpenGL compositor, gpud and Mesa r600, the shell in a terminal with CPython, and the
+launcher with what `desktop/oscar/apps.conf` lists, with `oscar-quakegl` for Quake. Needs `python3 unix/build.py --arch riscv64` and
+`python3 linux/python/fetch-alpine.py --arch riscv64` first. MESA names `desktop/gpu/build-mesa-rv64.sh`'s install root,
 with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. Writes target/rv64-gl/desktop-bundle, which holds that data,
 and with --test what `desktop/quakegl/test-qemu.py` boots, target/rv64-gl/desktop-test-bundle and desktop-board-test-bundle: the same, with a
 seat on the serial console."""
@@ -14,16 +15,42 @@ ROOT = cohort.ROOT
 OUTPUT = ROOT / 'target/rv64-gl'
 
 
+# The native programs in apps.conf, as desktop/tools/ship.py builds them.
+NATIVE = {
+    'oscar-scrawl': ('-p', 'oscar-scrawl', '--features', 'app', '--bins'),
+    'oscar-notepad': ('-p', 'oscar-notepad', '--features', 'app', '--bins'),
+    'oscar-webb3': ('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'),
+    'oscar-chat-gui': ('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins'),
+    'oscar-controls': ('-p', 'oscar-ui-native', '--features', 'native', '--bins'),
+}
+
+
 def root(data):
+    """Later sources give way to earlier ones. CPython without bytecode, to fit the RAM root's node limit, as cohort.python_root, and
+    without its own tests, whose certificates include private keys."""
     path = OUTPUT / 'desktop-root.tar'
-    with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as tar:
-        with tarfile.open(cohort.desktop_root()) as source:
-            for member in source:
-                tar.addfile(member, source.extractfile(member) if member.isfile() else None)
-        # Mesa, what reaches gpud, and the directory for gpud's socket.
-        tar.add(OUTPUT / 'root/usr/lib', arcname='usr/lib')
-        tar.add(OUTPUT / 'root/run', arcname='run')
-        tar.add(data, arcname='root/quake/id1')
+    seen = set()
+    def keep(name):
+        name = name.removeprefix('./').rstrip('/')
+        if name in seen:
+            return False
+        seen.add(name)
+        return True
+    with tarfile.open(path, 'w', format=tarfile.PAX_FORMAT) as tar:
+        # Mesa, what reaches gpud, the directory for gpud's socket, and the player's data.
+        for local, inside in [(OUTPUT / 'root/usr/lib', 'usr/lib'), (OUTPUT / 'root/run', 'run'), (Path(data), 'root/quake/id1')]:
+            for file in [Path(local), *sorted(Path(local).rglob('*'))]:
+                name = str(Path(inside) / file.relative_to(local))
+                if keep(name):
+                    tar.add(file, arcname=name, recursive=False)
+        for source in [cohort.PYTHON / 'alpine-python.tar', cohort.desktop_root()]:
+            with tarfile.open(source) as members:
+                for member in members:
+                    parts = member.name.removeprefix('./').split('/')
+                    if '__pycache__' in parts or member.name.endswith('.pyc') or parts[:2] == ['usr', 'lib'] and 'test' in parts[3:4]:
+                        continue
+                    if keep(member.name):
+                        tar.addfile(member, members.extractfile(member) if member.isfile() else None)
     return path
 
 
@@ -36,6 +63,12 @@ def main():
     environment = dict(os.environ, MESA=mesa, ROOTFS=str(cohort.STAGE / 'rootfs.tar'))
     subprocess.run(['sh', 'rv64/build-gl.sh'], cwd=ROOT, check=True, env=environment)
     cohort.build_desktop()
+    tools = ROOT / 'desktop/tools'
+    native = dict(os.environ, CC_riscv64gc_unknown_none_elf=str(tools / 'cc-native-rv64'), AR_riscv64gc_unknown_none_elf=str(tools / 'ar-native'))
+    for arguments in NATIVE.values():
+        subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
+                        '--config', 'profile.release.debug=0', *arguments], cwd=ROOT, check=True, env=native)
+    subprocess.run(['python3', 'user/python/build.py', 'riscv64'], cwd=ROOT, check=True)
     subprocess.run(['sh', 'desktop/quakegl/build-musl.sh'], cwd=ROOT, check=True,
                    env=dict(environment, MUSL=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1')))
     modules, _ = cohort.desktop()
@@ -43,6 +76,9 @@ def main():
     modules['rootfs.tar'] = root(data)
     modules['oscar-windowd-gl'] = OUTPUT / 'oscar-windowd-gl'
     modules['oscar-quakegl'] = ROOT / 'desktop/target/quakegl-musl/bin/oscar-quakegl'
+    for name in NATIVE:
+        modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
+    modules['oscar-python'] = ROOT / 'target/micropython/cargo/riscv64gc-unknown-none-elf/release/oscar-python'
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if args.test:
         marker = OUTPUT / 'seat-test'

@@ -1,0 +1,7 @@
+#!/bin/sh
+# cc-native's counterpart for RISC-V native programs.
+for a in "$@"; do
+    shift
+    case "$a" in --target=*) ;; *) set -- "$@" "$a" ;; esac
+done
+exec zig cc -target riscv64-linux-musl -ffreestanding -fno-stack-protector -fno-pic -mcmodel=medany -fno-sanitize=undefined -DNDEBUG "$@"
