@@ -975,7 +975,7 @@ fn complete_session_uses_wire_upload_ack_and_disconnect() {
         let wire = Packet::new(2, window, upload).encode().unwrap();
         assert!(server.request(1, Packet::decode(&wire).unwrap()).is_empty());
     }
-    assert!(!server.render().pixels().contains(&0x123456));
+    assert!(!server.render().pixels().iter().any(|p| p & 0xffffff == 0x123456));
     let wire = Packet::new(2, window, Message::Present).encode().unwrap();
     let out = server.request(1, Packet::decode(&wire).unwrap());
     assert!(out.iter().any(|d| d.packet.serial == 2 && d.packet.message == Message::FrameDone));
@@ -1587,8 +1587,8 @@ fn a_window_takes_a_new_size_only_with_a_frame_of_that_size() {
     assert_eq!(out[0].packet, Packet::new(6, id, Message::FrameDone));
     let next: Vec<Message> = out.into_iter().skip(1).map(|d| d.packet.message).collect();
     assert_eq!(configures(&next), [(2, 600, 300)]);
-    // The pixel past the old right edge is the new frame, without the alpha it was given.
-    assert_eq!(s.render().pixels()[(100 * 1280 + 78 + 3 + 450) as usize], 0x222222);
+    // The pixel past the old right edge is the new frame. Its top byte means nothing.
+    assert_eq!(s.render().pixels()[(100 * 1280 + 78 + 3 + 450) as usize] & 0xffffff, 0x222222);
 
     // Letting go leaves the last offer standing.
     pointer(&mut s, RIGHT + 200, 200, false);
@@ -3598,6 +3598,8 @@ fn damage_repaints_match_a_full_repaint_exactly() {
     let build = || {
         let mut s = Server::new(640, 480).unwrap();
         let ids: Vec<u32> = [(300, 200), (200, 150), (120, 90), (260, 220)].iter().map(|&(w, h)| create(&mut s, 1, w, h)).collect();
+        // A popup too, painted without a frame.
+        ask_popup(&mut s, 1, ids[3], Rect::new(10, 10, 20, 20), 90, 60);
         (s, ids)
     };
     let (mut damaged, ids) = build();

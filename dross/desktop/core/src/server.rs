@@ -1610,17 +1610,38 @@ impl Server {
         self.first_frame = false;
         let damage = core::mem::take(&mut self.damage);
         for rect in &damage {
-            let mut clipped = Clipped {
-                canvas: &mut self.screen,
-                clip: *rect,
-            };
-            // Windows are opaque: nothing under the topmost one covering this rectangle can show.
-            match self.windows.iter().rposition(|w| covers(w.opaque(), *rect)) {
-                Some(top) => Self::paint_windows(&self.windows[top..], self.focus, self.pointer, self.cursor, &mut clipped),
-                None => Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, &mut clipped),
-            }
+            Self::paint_visible(&self.windows, self.focus, self.pointer, self.cursor, &mut self.screen, *rect, 3);
         }
         (&self.screen, damage)
+    }
+
+    /// Windows are opaque: what lies under the topmost one showing in part of `rect` can't show there. That part
+    /// starts at that window; the rest of `rect`, up to four rectangles, goes around again, `depth` more times.
+    fn paint_visible(windows: &[Window], focus: Option<u32>, pointer: (i32, i32), cursor: Cursor, screen: &mut Canvas, rect: Rect, depth: u32) {
+        let top = windows.iter().rposition(|w| {
+            let part = w.opaque().intersect(rect);
+            part.w != 0 && part.h != 0
+        });
+        let Some(top) = top.filter(|_| depth != 0) else {
+            let mut clipped = Clipped { canvas: screen, clip: rect };
+            Self::paint_scene(windows, focus, pointer, cursor, &mut clipped);
+            return;
+        };
+        let inside = windows[top].opaque().intersect(rect);
+        let mut clipped = Clipped { canvas: screen, clip: inside };
+        Self::paint_windows(&windows[top..], focus, pointer, cursor, &mut clipped);
+        let (right, bottom) = (rect.x + rect.w as i32, rect.y + rect.h as i32);
+        let (in_right, in_bottom) = (inside.x + inside.w as i32, inside.y + inside.h as i32);
+        for rest in [
+            Rect::new(rect.x, rect.y, rect.w, (inside.y - rect.y) as u32),
+            Rect::new(rect.x, in_bottom, rect.w, (bottom - in_bottom) as u32),
+            Rect::new(rect.x, inside.y, (inside.x - rect.x) as u32, inside.h),
+            Rect::new(in_right, inside.y, (right - in_right) as u32, inside.h),
+        ] {
+            if rest.w != 0 && rest.h != 0 {
+                Self::paint_visible(windows, focus, pointer, cursor, screen, rest, depth - 1);
+            }
+        }
     }
 
     /// Paints the same scene through a renderer without exposing window ownership.
