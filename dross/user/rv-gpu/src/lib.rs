@@ -111,24 +111,6 @@ impl cedar::RomAccess for Rom<'_> {
         self.rom.byte(offset)
     }
 }
-fn dump_rom(bytes: &[u8]) {
-    let crc = atom::crc32(bytes);
-    println!("rv-gpu: ROM BEGIN {} {crc:08x}", bytes.len());
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (i, chunk) in bytes.chunks(32).enumerate() {
-        let mut hex = [0u8; 64];
-        for (at, &byte) in chunk.iter().enumerate() {
-            hex[at * 2] = HEX[(byte >> 4) as usize];
-            hex[at * 2 + 1] = HEX[(byte & 15) as usize];
-        }
-        println!(
-            "rv-gpu: ROM {:06x} {}",
-            i * 32,
-            core::str::from_utf8(&hex[..chunk.len() * 2]).unwrap()
-        );
-    }
-    println!("rv-gpu: ROM END {crc:08x}");
-}
 struct AtomCard<'a> {
     mmio: &'a Mapping,
     table: usize,
@@ -349,7 +331,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         state,
         "GPU probe state restoration"
     );
-    dump_rom(&rom_bytes);
+    println!("rv-gpu: ROM {} bytes, CRC32 {:08x}", rom_bytes.len(), atom::crc32(&rom_bytes));
     let image = atom::Image::parse(&rom_bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
     let info = gpud_platform::vbios::atom_info(image.bytes()).unwrap();
     println!("rv-gpu: ATOM BIOS {}", info.part_number);
