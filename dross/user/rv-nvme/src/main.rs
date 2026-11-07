@@ -121,6 +121,8 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
         children.push(Child { name: "nvme-check", process: spawn_image(account, CHECK, "nvme-check", handles, &mode)?, exit: None });
     } else {
         let mut handles = vec![("block", block_client), ("done", done)];
+        let counters = unsafe { OwnedHandle::from_raw(sys::dup(system, rights::READ | rights::TRANSFER)?) };
+        handles.push(("resource/system", counters));
         if MODE == "install" {
             handles.push(("fixture", fixture_memory()?));
         }
