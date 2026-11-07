@@ -30,7 +30,8 @@ fn run(boot: &Bootstrap, system: Handle) -> i32 {
     if INSTALL.is_some() && install(&mut card, start, count).is_err() { return 1; }
     let mut info = [0u64; 4];
     let epoch = sys::raw(dross_abi::sys::SYSTEM_INFO, [system.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0]).map_or(0, |_| info[3]);
-    let Ok(account) = sys::account_create(system, 128 << 20) else { return 1; };
+    // Room for fsd's caches at their size on this board: 1/32 of its 16 GiB, plus block cache and write queue.
+    let Ok(account) = sys::account_create(system, 1 << 30) else { return 1; };
     let account: OwnedHandle = unsafe { OwnedHandle::from_raw(account) };
     let raw = account.as_handle().as_raw();
     let mut ok = false;
