@@ -89,8 +89,7 @@ impl Service{
     pub fn connect(&self)->sys::Result<Handle>{
         let(client,server)=sys::channel_create()?;
         let result=sys::channel_write(self.control.0,&[CONNECT],&[server]);
-        let _=sys::close(server);
-        if let Err(error)=result{let _=sys::close(client);return Err(error);}
+        if let Err(error)=result{let _=sys::close(server);let _=sys::close(client);return Err(error);}
         Ok(client)
     }
     /// Stop the worker; every playback is deadline-bounded, so this is too.
@@ -191,5 +190,8 @@ pub fn send_clip(client:Handle,id:u64,data:&[u8])->sys::Result<()>{
     unsafe{core::ptr::copy_nonoverlapping(data.as_ptr(),at as *mut u8,data.len());}
     sys::vm_unmap(at,len)?;
     let request=Request{op:PLAY,id,deadline:sys::after_ms(2000),frames};
-    sys::channel_write(client,&request.encode(),&[memory.0])
+    sys::channel_write(client,&request.encode(),&[memory.0])?;
+    // A successful channel write moves the attached handle out of this table.
+    core::mem::forget(memory);
+    Ok(())
 }
