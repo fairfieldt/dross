@@ -148,7 +148,8 @@ time, and RUN stops at the end of each, so a stalled owner cannot loop audio.
 
 Ctrl-D stops USB, then audio, then the GPU owner, which restores AFMT and DVI mode.
 If HDA stop cannot be proved, the display and DMA backing are retained and the
-system halts with failure. UART Ctrl-G plays one 500 ms check clip, peak 128/32768.
+system halts with failure. UART Ctrl-G plays one 500 ms check clip: 440 Hz left,
+660 Hz right, peak at most 256/32768.
 
 ## USB boundary
 
