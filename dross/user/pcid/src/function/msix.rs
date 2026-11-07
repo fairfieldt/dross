@@ -140,7 +140,7 @@ impl Enabled {
         }
         config.write16(bdf, COMMAND, command);
         if config.read32(bdf, COMMAND) as u16 != command { return Err(self); }
-        config.release_msi();
+        if config.release_msi().is_err() { return Err(self); }
         let _ = sys::close(self.notification);
         // Mapping stays alive through restoration, then Drop unmaps it.
         drop(self);

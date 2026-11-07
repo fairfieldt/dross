@@ -20,7 +20,7 @@ pub trait ConfigSpace {
     fn write16(&mut self, bdf: u16, offset: u16, value: u16);
     fn allocate_msi(&mut self, _notification: Handle, _bits: u64) -> Result<(u64, u16), Error> { Err(Error::NotFound) }
     /// Called only after MSI-X and bus mastering have been disabled.
-    fn release_msi(&mut self) {}
+    fn release_msi(&mut self) -> Result<(), Error> { Ok(()) }
     /// Whether nothing else has placed BARs on this host: QEMU's.
     fn unassigned(&self) -> bool {
         false

@@ -62,7 +62,9 @@ impl ConfigSpace for Config {
     fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
         match self { Self::Bridge(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
     }
-    fn release_msi(&mut self) { if let Self::Bridge(host) = self { host.release_msi(); } }
+    fn release_msi(&mut self) -> Result<(), Error> {
+        if let Self::Bridge(host) = self { host.release_msi() } else { Ok(()) }
+    }
     fn unassigned(&self) -> bool {
         matches!(self, Config::Ecam(_))
     }

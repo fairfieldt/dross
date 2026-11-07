@@ -235,5 +235,8 @@ impl pcid::function::ConfigSpace for MsiConfig {
         self.vector = Some(vector);
         Ok(route)
     }
-    fn release_msi(&mut self) { if let Some(vector) = self.vector.take() { vector.release(); } }
+    fn release_msi(&mut self) -> sys::Result<()> {
+        if let Some(vector) = self.vector.take() { vector.release(); }
+        Ok(())
+    }
 }
