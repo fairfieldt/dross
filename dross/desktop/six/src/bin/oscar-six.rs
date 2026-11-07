@@ -512,7 +512,7 @@ fn main(bootstrap: Handle) -> i32 {
                     }
                     Request::Helper(ask) => {
                         if !helper.send(&mut ui, &ask) {
-                            app.helper_missing();
+                            app.helper_missing(&mut ui);
                         }
                         Ok(())
                     }

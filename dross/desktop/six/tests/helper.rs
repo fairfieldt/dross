@@ -1,0 +1,141 @@
+//! What's said to the Linux helper and what's made of its answers, with a stand-in for it.
+mod common;
+use common::World;
+use oscar_ui::Role;
+use six_run::{Ask, Tell};
+
+fn started(world: &World) -> Option<(u32, Option<(u16, u16)>, String, Vec<String>)> {
+    world.asked.iter().rev().find_map(|ask| match ask {
+        Ask::Start { process, terminal, directory, argv } => Some((*process, *terminal, directory.clone(), argv.clone())),
+        _ => None,
+    })
+}
+
+fn told(world: &mut World, tell: Tell) {
+    world.app.helper_told(&mut world.ui, tell);
+    world.settle();
+}
+
+#[test]
+fn a_build_runs_in_the_terminal_and_its_places_go_where_they_say() {
+    let mut world = World::new();
+    world.disk.insert(String::from("src/a.rs"), b"one\ntwo\nthree\n".to_vec());
+    world.keys(":set makeprg=cargo\\ test<CR>:set rundir=/src<CR>:make<CR>");
+    let (process, terminal, directory, argv) = started(&world).expect("it asks");
+    assert!(terminal.is_some(), "on a terminal");
+    assert_eq!(directory, "/src");
+    assert_eq!(argv, ["/bin/sh", "-c", "cargo test"]);
+    told(&mut world, Tell::Output { process, error: false, bytes: b"error: oh\n --> src/a.rs:2:2\n".to_vec() });
+    told(&mut world, Tell::Exit { process, code: 101 });
+    assert!(world.status_says("Stopped with exit code 101"));
+    // This stepped past the end of a list that only searches fill.
+    world.keys(":cn<CR>");
+    assert_eq!(world.app.vim.buffer().path.as_deref(), Some("src/a.rs"));
+    assert_eq!(world.cursor(), (1, 1));
+    world.keys(":cp<CR>");
+    assert_eq!(world.cursor(), (1, 1));
+}
+
+#[test]
+fn a_program_that_cant_start_says_so() {
+    let mut world = World::new();
+    world.keys(":!nothing<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Failed { process, errno: 2 });
+    assert!(world.status_says("Can't run that."));
+}
+
+#[test]
+fn starting_a_second_command_stops_the_first() {
+    let mut world = World::new();
+    world.keys(":!one<CR>");
+    let (first, ..) = started(&world).unwrap();
+    world.keys(":!two<CR>");
+    assert!(world.asked.iter().any(|ask| matches!(ask, Ask::Signal { process, signal: 15 } if *process == first)));
+    // What the first still says is dropped, and it ending doesn't say the second did.
+    let (second, ..) = started(&world).unwrap();
+    assert_ne!(first, second);
+    told(&mut world, Tell::Exit { process: first, code: 0 });
+    told(&mut world, Tell::Exit { process: second, code: 3 });
+    assert!(world.status_says("Stopped with exit code 3"));
+}
+
+#[test]
+fn what_it_hears_about_nothing_it_started_is_ignored() {
+    let mut world = World::new();
+    told(&mut world, Tell::Output { process: 99, error: false, bytes: b"x".to_vec() });
+    told(&mut world, Tell::Exit { process: 99, code: 1 });
+    told(&mut world, Tell::Failed { process: 99, errno: 1 });
+    world.ui.frame().unwrap();
+}
+
+#[test]
+fn git_lists_what_changed_and_enter_opens_it() {
+    let mut world = World::new();
+    world.disk.insert(String::from("a.txt"), b"A\n".to_vec());
+    world.keys(":Git<CR>");
+    let (process, terminal, _, argv) = started(&world).unwrap();
+    assert_eq!(terminal, None);
+    assert_eq!(argv, ["git", "status", "--porcelain"]);
+    told(&mut world, Tell::Output { process, error: false, bytes: b" M a.txt\nR  b.txt -> \"new name.txt\"\n?? ".to_vec() });
+    told(&mut world, Tell::Output { process, error: false, bytes: b"c.txt\n".to_vec() });
+    told(&mut world, Tell::Exit { process, code: 0 });
+    let list = world.ui.find(Role::List, "Results").unwrap();
+    assert_eq!(list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["M a.txt", "R new name.txt", "?? c.txt"]);
+    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
+    world.settle();
+    assert_eq!(world.lines(), ["A"]);
+}
+
+#[test]
+fn git_failing_or_having_nothing_says_so() {
+    let mut world = World::new();
+    world.keys(":Git<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Exit { process, code: 128 });
+    assert!(world.status_says("Git didn't run here."));
+    world.keys(":Git<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Exit { process, code: 0 });
+    assert!(world.status_says("No changes."));
+}
+
+#[test]
+fn no_helper_is_said_plainly() {
+    let mut world = World::new();
+    world.keys(":!x<CR>");
+    world.app.helper_missing(&mut world.ui);
+    world.settle();
+    assert!(world.status_says("Linux programs aren't available here."));
+}
+
+#[test]
+fn a_language_server_hears_the_file_and_what_it_says_marks_it() {
+    let mut world = World::new();
+    world.open("main.rs", "fn main() {\n    bad;\n}\n");
+    world.keys(":set rootdir=/home<CR>:set rundir=/home<CR>:set lsp<CR>x");
+    let (process, _, _, argv) = started(&world).expect("it starts one");
+    assert_eq!(argv, ["rust-analyzer"]);
+    let said: Vec<u8> = world.asked.iter().flat_map(|ask| match ask {
+        Ask::Input { process: to, bytes } if *to == process => bytes.clone(),
+        _ => Vec::new(),
+    }).collect();
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("\"method\":\"initialize\""));
+    let body = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///home/main.rs\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":7}},\"severity\":1,\"message\":\"this is wrong\"}]}}";
+    let mut bytes = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    bytes.extend_from_slice(body);
+    told(&mut world, Tell::Output { process, error: false, bytes });
+    assert_eq!(world.app.vim.buffer().marked_lines, [(1, 1)]);
+    world.keys(":Problems<CR>");
+    let list = world.ui.find(Role::List, "Results").unwrap();
+    assert_eq!(list.items.len(), 1);
+    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
+    world.settle();
+    assert_eq!(world.cursor(), (1, 4));
+    // When it goes away nothing more is asked of it.
+    told(&mut world, Tell::Exit { process, code: 1 });
+    let before = world.asked.len();
+    world.keys("x");
+    assert!(world.asked[before..].is_empty());
+}

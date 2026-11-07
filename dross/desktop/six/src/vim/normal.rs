@@ -1186,17 +1186,31 @@ impl Vim {
         let current = self.window_id();
         let at = panes.iter().position(|p| *p == current).unwrap_or(0);
         let total = panes.len();
+        let tab = &self.tabs[self.tab];
         let target = match c {
-            'w' if count > 0 => (count - 1).min(total - 1),
-            'w' | 'j' | 'l' => (at + 1) % total,
-            'W' | 'p' | 'k' | 'h' => (at + total - 1) % total,
-            't' => 0,
-            _ => total - 1,
+            'w' if count > 0 => panes[(count - 1).min(total - 1)],
+            'w' => panes[(at + 1) % total],
+            'W' => panes[(at + total - 1) % total],
+            'p' => tab.previous.filter(|pane| panes.contains(pane)).unwrap_or(current),
+            't' => panes[0],
+            'b' => panes[total - 1],
+            _ => {
+                let (across, forward) = (matches!(c, 'h' | 'l'), matches!(c, 'j' | 'l'));
+                let mut place = current;
+                for _ in 0..count.max(1) {
+                    match tab.layout.beside(place, across, forward) {
+                        Some(next) => place = next,
+                        None => break,
+                    }
+                }
+                place
+            }
         };
-        let target = panes[target];
         if target != current {
             self.leave_modes();
-            self.tabs[self.tab].current = target;
+            let tab = &mut self.tabs[self.tab];
+            tab.previous = Some(current);
+            tab.current = target;
         }
     }
 
@@ -1214,7 +1228,7 @@ impl Vim {
             if self.tabs.is_empty() {
                 self.effects.push(Effect::Quit);
                 let number = self.new_tab_id();
-                self.tabs.push(super::Tab { id: number, layout: Layout::Pane(id), current: id });
+                self.tabs.push(super::Tab { id: number, layout: Layout::Pane(id), current: id, previous: None });
                 return;
             }
             self.tab = tab.min(self.tabs.len() - 1);

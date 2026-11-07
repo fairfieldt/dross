@@ -537,7 +537,7 @@ impl Vim {
         self.windows.push(Some(window));
         let id = self.windows.len() - 1;
         let number = self.new_tab_id();
-        self.tabs.insert(self.tab + 1, Tab { id: number, layout: Layout::Pane(id), current: id });
+        self.tabs.insert(self.tab + 1, Tab { id: number, layout: Layout::Pane(id), current: id, previous: None });
         self.tab += 1;
         self.effects.push(Effect::Layout);
     }

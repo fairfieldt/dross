@@ -188,6 +188,32 @@ impl Layout {
             }
         }
     }
+    fn holds(&self, window: usize) -> bool {
+        match self {
+            Layout::Pane(here) => *here == window,
+            Layout::Split { first, second, .. } => first.holds(window) || second.holds(window),
+        }
+    }
+    /// The pane reached coming in from one end: the nearest along this way, and the first across it.
+    fn edge(&self, across: bool, forward: bool) -> usize {
+        match self {
+            Layout::Pane(here) => *here,
+            Layout::Split { side_by_side, first, second } => (if *side_by_side != across || forward { first } else { second }).edge(across, forward),
+        }
+    }
+    /// The pane next to this one: across a split the right way round, going on or going back.
+    pub(crate) fn beside(&self, window: usize, across: bool, forward: bool) -> Option<usize> {
+        let Layout::Split { side_by_side, first, second } = self else { return None };
+        let (near, far) = if first.holds(window) { (first, second) } else { (second, first) };
+        if !near.holds(window) {
+            return None;
+        }
+        near.beside(window, across, forward).or_else(|| {
+            // Only out of the side that faces the way it's going.
+            let leaving = forward == first.holds(window);
+            (*side_by_side == across && leaving).then(|| far.edge(across, forward))
+        })
+    }
     fn split(&mut self, window: usize, new: usize, side_by_side: bool) -> bool {
         match self {
             Layout::Pane(here) if *here == window => {
@@ -224,6 +250,8 @@ pub struct Tab {
     pub id: u64,
     pub layout: Layout,
     pub current: usize,
+    /// The pane that was current before, for `Ctrl-W p`.
+    pub previous: Option<usize>,
 }
 
 /// The part of a command worth doing again with `.`.
@@ -324,7 +352,7 @@ impl Vim {
         let mut vim = Self {
             buffers: vec![Some(Buffer::new())],
             windows: vec![Some(window)],
-            tabs: vec![Tab { id: 0, layout: Layout::Pane(0), current: 0 }],
+            tabs: vec![Tab { id: 0, layout: Layout::Pane(0), current: 0, previous: None }],
             next_tab: 1,
             tab: 0,
             options: Options::default(),

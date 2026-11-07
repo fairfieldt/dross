@@ -183,6 +183,7 @@ pub struct Six {
     /// Every file, once it's been asked for.
     file_index: Option<Vec<String>>,
     /// What the panel's rows open: a path, and a place in it.
+    keys_go_to: Option<usize>,
     panel_rows: Vec<(String, usize, usize)>,
     panel_selected: usize,
     /// Where going through search hits with `:cn` has got to.
@@ -361,6 +362,7 @@ impl Six {
             panel_scroll,
             panel: None,
             file_index: None,
+            keys_go_to: None,
             panel_rows: Vec::new(),
             panel_selected: 0,
             hit_at: 0,
@@ -420,6 +422,11 @@ impl Six {
         let window = tab.current;
         let page = self.pages.iter().find(|page| page.tab == tab.id)?;
         page.panes.iter().find(|(id, _)| *id == window).map(|(_, id)| *id)
+    }
+
+    /// The text on the screen for a line of the current pane, for tests.
+    pub fn shown_line<B: Backend>(&self, ui: &mut Ui<B>, line: usize) -> Option<String> {
+        ui.get(self.current_pane()?)?.shown_text(line).map(String::from)
     }
 
     fn focus_current<B: Backend>(&self, ui: &mut Ui<B>) {
@@ -1014,13 +1021,14 @@ impl Six {
     }
 
     /// There's no helper to run anything with, as the launcher gave this program none.
-    pub fn helper_missing(&mut self) {
+    pub fn helper_missing<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.jobs.clear();
         self.build_process = None;
         self.language_gone = true;
         self.language = None;
         self.vim.note = Some(m::no_helper());
         self.vim.note_is_error = true;
+        self.update_status(ui);
     }
 
     /// The helper said something.
@@ -1104,7 +1112,7 @@ impl Six {
             let Some((state, path)) = line.split_at_checked(3) else { continue };
             // What's been renamed goes by its new name.
             let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
-            rows.push(ListRow::item(String::from(path), format!("{} {}", state.trim_end(), clean::identifier(path))));
+            rows.push(ListRow::item(String::from(path), format!("{} {}", state.trim(), clean::identifier(path))));
             self.panel_rows.push((String::from(path), 0, 0));
         }
         ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
@@ -1575,6 +1583,14 @@ impl Six {
                 }
                 pane.sync(cx, vim);
             });
+        }
+        // The keyboard goes with the current pane, however it got to be current.
+        let window = self.vim.window_id();
+        if self.keys_go_to != Some(window) {
+            self.keys_go_to = Some(window);
+            if !self.field_open && self.panel.is_none() {
+                self.focus_current(ui);
+            }
         }
         if self.vim.mode == Mode::CmdLine {
             if !self.field_open {

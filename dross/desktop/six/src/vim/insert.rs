@@ -381,7 +381,11 @@ impl Vim {
                 if cursor.col > indent && self.options.autoindent && indent > stop { indent } else { stop }
             }
         };
-        let col = if col == cursor.col { prev_grapheme(&line, cursor.col) } else { col };
+        let mut col = if col == cursor.col { prev_grapheme(&line, cursor.col) } else { col };
+        // Where insert began can be inside a character that's since been joined up.
+        while !line.is_char_boundary(col) {
+            col -= 1;
+        }
         // Taking text before where insert began moves that place, so Ctrl-U can go on.
         if in_start_line && col < start.col {
             self.ins.start = Pos::new(cursor.line, col);
