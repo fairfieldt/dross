@@ -37,6 +37,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
             let bytes = (framebuffer.len() as u64 * 4).next_multiple_of(4096);
             let mut display = Display {
                 notify: Handle(0),
+                frames: HeldFrames::default(),
                 present: None,
                 offset: 0,
                 bytes,

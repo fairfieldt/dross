@@ -53,14 +53,16 @@ fn main() {
     // Windows are textures here, not the native runtime's fixed heap.
     let mut turns = Turns::default();
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
-        turns.run(&mut renderer, &mut frame, server, |pixels| {
+        let turn = turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
                 output.present_ready()?;
             } else {
                 display.present_pixels(pixels, width);
             }
             Ok(())
-        })
+        })?;
+        turn.tell(display);
+        Ok(())
     });
     if let Some(output) = &scanout {
         eprintln!(
