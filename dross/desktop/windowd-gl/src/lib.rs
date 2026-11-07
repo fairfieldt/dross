@@ -4,6 +4,8 @@
 //! vblank. Window pixels are textures, uploaded only when a window changes.
 //! The window server records each frame and moves on; a thread of its own holds
 //! the GL context, replays the frame, waits for the GPU and waits for the vblank.
+//! Without a scanout token it draws off screen on Mesa's software rasterizer and
+//! copies each frame to the display memory, so QEMU can run all of this.
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, STIPPLE};
@@ -107,6 +109,8 @@ unsafe extern "C" {
     fn glClear(mask: GlEnum);
     fn glFlush();
     fn glFinish();
+    fn glRenderbufferStorage(target: GlEnum, format: GlEnum, width: i32, height: i32);
+    fn glReadPixels(x: i32, y: i32, width: i32, height: i32, format: GlEnum, kind: GlEnum, out: *mut c_void);
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
@@ -196,8 +200,10 @@ pub struct Surface {
     pub fd: c_int,
     pub pitch_bytes: u32,
 }
+const GL_RGBA: GlEnum = 0x1908;
+const GL_RGBA8: GlEnum = 0x8058;
 impl Renderer {
-    pub fn new(width: u32, height: u32, surfaces: [Surface; 2]) -> Result<Self, String> {
+    pub fn new(width: u32, height: u32, surfaces: Option<[Surface; 2]>) -> Result<Self, String> {
         // SAFETY: EGL and GL entry points used as specified, all from this thread.
         unsafe {
             type GetDisplay = unsafe extern "C" fn(GlEnum, *mut c_void, *const i32) -> EglDisplay;
@@ -227,24 +233,29 @@ impl Renderer {
             }
             let renderer = CStr::from_ptr(glGetString(GL_RENDERER)).to_string_lossy();
             eprintln!("windowd graphics: {renderer}");
-            if !renderer.contains("CEDAR") {
+            if surfaces.is_some() && !renderer.contains("CEDAR") {
                 return Err(format!("not the GPU: {renderer}"));
             }
             let mut framebuffers = [0; 2];
-            for (surface, framebuffer) in surfaces.iter().zip(&mut framebuffers) {
-                let attributes = [
-                    EGL_WIDTH, width as i32, EGL_HEIGHT, height as i32, EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_XRGB8888,
-                    EGL_DMA_BUF_PLANE0_FD_EXT, surface.fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
-                    EGL_DMA_BUF_PLANE0_PITCH_EXT, surface.pitch_bytes as i32, EGL_NONE,
-                ];
-                let image = create_image(display, std::ptr::null_mut(), EGL_LINUX_DMA_BUF_EXT, std::ptr::null_mut(), attributes.as_ptr());
-                if image.is_null() {
-                    return Err(format!("scanout import: {:#x}", eglGetError()));
-                }
+            for (index, framebuffer) in framebuffers.iter_mut().enumerate() {
                 let mut renderbuffer = 0;
                 glGenRenderbuffers(1, &mut renderbuffer);
                 glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
-                target(GL_RENDERBUFFER, image);
+                if let Some(surfaces) = &surfaces {
+                    let surface = &surfaces[index];
+                    let attributes = [
+                        EGL_WIDTH, width as i32, EGL_HEIGHT, height as i32, EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_XRGB8888,
+                        EGL_DMA_BUF_PLANE0_FD_EXT, surface.fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                        EGL_DMA_BUF_PLANE0_PITCH_EXT, surface.pitch_bytes as i32, EGL_NONE,
+                    ];
+                    let image = create_image(display, std::ptr::null_mut(), EGL_LINUX_DMA_BUF_EXT, std::ptr::null_mut(), attributes.as_ptr());
+                    if image.is_null() {
+                        return Err(format!("scanout import: {:#x}", eglGetError()));
+                    }
+                    target(GL_RENDERBUFFER, image);
+                } else {
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width as i32, height as i32);
+                }
                 glGenFramebuffers(1, framebuffer);
                 glBindFramebuffer(GL_FRAMEBUFFER, *framebuffer);
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
@@ -282,6 +293,19 @@ impl Renderer {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             Ok(Self { width, height, framebuffers, back: 1, texture, glyphs, stippled, atlas, cell, textures: HashMap::new() })
         }
+    }
+    /// A finished surface as 0xRRGGBB pixels, top row first.
+    fn read(&self, surface: usize) -> Vec<u32> {
+        let mut pixels = vec![0u32; self.width as usize * self.height as usize];
+        // SAFETY: a framebuffer made above, and room for what is asked; a context is current.
+        unsafe {
+            glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffers[surface]);
+            glReadPixels(0, 0, self.width as i32, self.height as i32, GL_RGBA, GL_UNSIGNED_BYTE, pixels.as_mut_ptr().cast());
+        }
+        for pixel in &mut pixels {
+            *pixel = (*pixel & 0xff) << 16 | (*pixel & 0xff00) | (*pixel >> 16 & 0xff);
+        }
+        pixels
     }
     /// Begin the scene on the surface not on screen.
     pub fn begin(&mut self) {
@@ -487,9 +511,27 @@ impl Painter for Recorder {
 struct Frame {
     commands: Vec<Command>,
     flipper: Flipper,
+    /// The CPU renderer's answer for the same scene, to compare against.
+    reference: Option<Canvas>,
 }
-fn render_frames(mut renderer: Renderer, frames: Receiver<Frame>, done: Sender<()>, mut ready: Option<Handle>) {
-    for Frame { commands, flipper } in frames {
+/// Display memory to copy finished frames to, when nothing scans them out.
+struct Memory {
+    at: *mut u32,
+    stride: usize,
+}
+// SAFETY: only the render thread uses the mapping, which lasts for the process.
+unsafe impl Send for Memory {}
+fn compare(frame: u64, shown: &[u32], reference: &Canvas) {
+    let mut wrong = shown.iter().zip(reference.pixels()).enumerate().filter(|(_, (a, b))| **a != **b);
+    let Some((first, (a, b))) = wrong.next() else {
+        eprintln!("windowd graphics: frame {frame}: all pixels match");
+        return;
+    };
+    let (x, y) = (first % reference.width() as usize, first / reference.width() as usize);
+    eprintln!("windowd graphics: frame {frame}: {} pixels differ; first at {x},{y}: {a:#08x}, CPU {b:#08x}", wrong.count() + 1);
+}
+fn render_frames(mut renderer: Renderer, frames: Receiver<Frame>, done: Sender<()>, mut ready: Option<Handle>, memory: Option<Memory>) {
+    for (count, Frame { commands, flipper, reference }) in frames.into_iter().enumerate() {
         renderer.begin();
         for command in commands {
             match command {
@@ -501,6 +543,18 @@ fn render_frames(mut renderer: Renderer, frames: Receiver<Frame>, done: Sender<(
             }
         }
         let shown = renderer.finish();
+        if memory.is_some() || reference.is_some() {
+            let pixels = renderer.read(shown);
+            if let Some(reference) = &reference {
+                compare(count as u64, &pixels, reference);
+            }
+            if let Some(memory) = &memory {
+                for (y, row) in pixels.chunks(renderer.width as usize).enumerate() {
+                    // SAFETY: the display memory holds `stride` pixels for each of these rows.
+                    unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), memory.at.add(y * memory.stride), row.len()) };
+                }
+            }
+        }
         flipper.flip(shown as u32);
         if let Some(channel) = ready.take() {
             let _ = sys::channel_write(channel, b"ready", &[]);
@@ -516,7 +570,16 @@ fn run() -> Result<i32, String> {
     let _ = sys::close(Handle(1));
     let value = |key: &str| b.value_u64(key).ok_or_else(|| format!("bootstrap value {key}"));
     let (width, height, stride) = (value("width")? as u32, value("height")? as u32, value("stride")? as u32);
-    let token = value("scanout-token")?;
+    let token = b.value_u64("scanout-token");
+    let mut checks_left = b.value_u64("pixel-check").unwrap_or(0);
+    let memory = if token.is_none() {
+        let display = b.handle("display").ok_or("bootstrap handle display")?;
+        let len = sys::mem_size(display).map_err(|e| format!("display size: {e:?}"))?;
+        let at = sys::vm_map(display, 0, len, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).map_err(|e| format!("display map: {e:?}"))?;
+        Some(Memory { at: at as *mut u32, stride: stride as usize })
+    } else {
+        None
+    };
     let ready = b.handle("ready");
     let (send_frame, frames) = channel();
     let (send_done, done) = channel();
@@ -524,16 +587,19 @@ fn run() -> Result<i32, String> {
     // The context belongs to this thread, and so does everything that talks to gpud.
     std::thread::spawn(move || {
         let renderer = (|| {
-            let surfaces = [
-                Surface { fd: scanout_fd(0, token)?, pitch_bytes: stride * 4 },
-                Surface { fd: scanout_fd(1, token)?, pitch_bytes: stride * 4 },
-            ];
+            let surfaces = match token {
+                Some(token) => Some([
+                    Surface { fd: scanout_fd(0, token)?, pitch_bytes: stride * 4 },
+                    Surface { fd: scanout_fd(1, token)?, pitch_bytes: stride * 4 },
+                ]),
+                None => None,
+            };
             Renderer::new(width, height, surfaces)
         })();
         match renderer {
             Ok(renderer) => {
                 let _ = send_started.send(Ok(()));
-                render_frames(renderer, frames, send_done, ready);
+                render_frames(renderer, frames, send_done, ready, memory);
             }
             Err(error) => {
                 let _ = send_started.send(Err(error));
@@ -562,7 +628,15 @@ fn run() -> Result<i32, String> {
         }
         let mut recorder = Recorder { bounds, commands: Vec::new() };
         server.paint(&mut recorder).map_err(|_| Error::InvalidArgs)?;
-        send_frame.send(Frame { commands: recorder.commands, flipper: display.flipper() }).map_err(|_| Error::PeerClosed)?;
+        let reference = if checks_left > 0 {
+            checks_left -= 1;
+            let mut canvas = Canvas::new(width, height).map_err(|_| Error::NoResources)?;
+            server.paint_reference(&mut canvas);
+            Some(canvas)
+        } else {
+            None
+        };
+        send_frame.send(Frame { commands: recorder.commands, flipper: display.flipper(), reference }).map_err(|_| Error::PeerClosed)?;
         display.scene_taken();
         rendering = true;
         Ok(())

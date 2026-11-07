@@ -256,7 +256,8 @@ impl Canvas {
 fn blend(bg: u32, fg: u32, a: u32) -> u32 {
     let mut out = 0;
     for shift in [0, 8, 16] {
-        out |= ((((bg >> shift) & 255) * (255 - a) + ((fg >> shift) & 255) * a) / 255) << shift;
+        // Rounded, as a GPU's blender does, so that both renderers give the same pixels.
+        out |= ((((bg >> shift) & 255) * (255 - a) + ((fg >> shift) & 255) * a + 127) / 255) << shift;
     }
     out
 }

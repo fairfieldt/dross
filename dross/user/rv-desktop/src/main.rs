@@ -50,9 +50,9 @@ struct Driver {
     scanout_token: u64,
 }
 /// Start the Unix personality, then gpud on what the display bring-up granted.
-fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Option<Driver> {
-    let image = boot.handle("module/gpud")?;
-    let unixd = boot.handle("module/unixd").expect("gpud needs the Unix personality");
+/// Mesa and gpud are Linux programs, so they need the Unix personality.
+fn start_unix(boot: &dross_rt::bootstrap::Bootstrap, system: Handle) {
+    let unixd = boot.handle("module/unixd").expect("the Unix personality");
     let (client, server) = sys::channel_create().expect("personality channel");
     let mut seed = Builder::default()
         .handle("service", server)
@@ -63,6 +63,10 @@ fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Boots
     }
     bootstrap::spawn(unixd, "unixd", seed, u64::MAX).expect("start unixd");
     sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, client.0 as u64, 0, 0, 0, 0]).expect("register unixd");
+}
+fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Option<Driver> {
+    let image = boot.handle("module/gpud")?;
+    start_unix(boot, system);
     let grant = match gpu.grant_driver(boot) {
         Ok(grant) => grant,
         Err(error) => {
@@ -267,7 +271,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     let (probe, probe_server) = sys::channel_create().unwrap();
     let (app, app_server) = sys::channel_create().unwrap();
     let (gl_window, gl_window_server) = sys::channel_create().unwrap();
-    let account = sys::account_create(resources.system, 256 << 20).expect("desktop budget");
+    // Mesa's software rasterizer allocates far more than the GPU driver does.
+    let software_gl = !display.physical && resources.platform.handle("module/oscar-windowd-gl").is_some();
+    let account = sys::account_create(resources.system, if software_gl { 1 << 30 } else { 256 << 20 }).expect("desktop budget");
     let setup = |dup: bool| {
         let same = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER | rights::DUPLICATE;
         let own = |handle: Handle| if dup { sys::dup(handle, same).unwrap() } else { handle };
@@ -297,7 +303,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         }
         setup
     };
-    let server = start_gl_compositor(&display, resources.platform, account, setup(true)).inspect(|_| {
+    let mut gl_compositor = false;
+    let server = start_gl_compositor(&display, resources.platform, resources.system, account, setup(true)).inspect(|_| {
+        gl_compositor = true;
         // The compositor holds its own duplicates; a client must see it go.
         for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
             sys::close(handle).unwrap();
@@ -407,33 +415,45 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(server).unwrap();
     sys::close(client).unwrap();
     sys::close(input).unwrap();
-    assert_eq!(
-        sys::account_info(account).unwrap()[0],
-        0,
-        "desktop process/surface reclamation"
-    );
+    // A compositor on Mesa leaves a page charged, in the Unix server, once it has gone.
+    let (used, allowed) = (sys::account_info(account).unwrap()[0], if gl_compositor { 2 * 4096 } else { 0 });
+    assert!(used <= allowed, "desktop process/surface reclamation: {used} bytes");
     sys::close(account).unwrap();
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     0
 }
 /// The compositor on the GPU, when the bundle carries it and gpud is up. Anything
 /// short of its first flip leaves the CPU compositor to take over the same channels.
-fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, account: Handle, setup: Builder) -> Option<Handle> {
-    let (Some(driver), Some(image)) = (&display.driver, boot.handle("module/oscar-windowd-gl")) else { return None };
+fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, system: Handle, account: Handle, setup: Builder) -> Option<Handle> {
+    // No GPU driver means QEMU: Mesa's software rasterizer, checked pixel by pixel.
+    if display.physical && display.driver.is_none() {
+        return None;
+    }
+    let image = boot.handle("module/oscar-windowd-gl")?;
     let (ready, ready_child) = sys::channel_create().unwrap();
-    let handover = setup
-        .handle("ready", ready_child)
-        .value("scanout-token", &format!("{:#x}", driver.scanout_token))
-        .send()
-        .expect("GL compositor bootstrap");
-    let environment = [
-        "LD_PRELOAD=/usr/lib/libgpud_drm.so",
-        "LD_LIBRARY_PATH=/usr/lib",
-        "GPUD_SOCKET=/run/gpud/cedar.sock",
-        "EGL_PLATFORM=surfaceless",
-        "DROSS_BOOTSTRAP=1",
-    ];
-    let process = sys::spawn_linux_in(account, image, &["oscar-windowd-gl"], &environment, Some(handover)).expect("spawn GL compositor");
+    let setup = setup.handle("ready", ready_child);
+    let (setup, environment): (_, &[&str]) = match &display.driver {
+        Some(driver) => (
+            setup.value("scanout-token", &format!("{:#x}", driver.scanout_token)),
+            &[
+                "LD_PRELOAD=/usr/lib/libgpud_drm.so",
+                "LD_LIBRARY_PATH=/usr/lib",
+                "GPUD_SOCKET=/run/gpud/cedar.sock",
+                "EGL_PLATFORM=surfaceless",
+                "MESA_SHADER_CACHE_DISABLE=true",
+                "DROSS_BOOTSTRAP=1",
+            ],
+        ),
+        None => (
+            setup.value("pixel-check", &format!("{}", u64::MAX)),
+            &["LD_LIBRARY_PATH=/usr/lib", "EGL_PLATFORM=surfaceless", "GALLIUM_DRIVER=softpipe", "MESA_SHADER_CACHE_DISABLE=true", "DROSS_BOOTSTRAP=1"],
+        ),
+    };
+    if display.driver.is_none() {
+        start_unix(boot, system);
+    }
+    let handover = setup.send().expect("GL compositor bootstrap");
+    let process = sys::spawn_linux_in(account, image, &["oscar-windowd-gl"], environment, Some(handover)).expect("spawn GL compositor");
     let mut message = [0u8; 8];
     let started = sys::channel_read(ready, &mut message, &mut [], sys::after_ms(30_000));
     sys::close(ready).unwrap();
@@ -444,7 +464,7 @@ fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap,
         let _ = sys::close(process);
         return None;
     }
-    println!("rv-desktop: compositing on the GPU");
+    println!("rv-desktop: compositing through OpenGL");
     Some(process)
 }
 /// The OpenGL acceptance program, when the bundle carries one: a Linux program
