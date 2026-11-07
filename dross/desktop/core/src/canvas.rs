@@ -94,11 +94,43 @@ static NEXT_CANVAS: AtomicU64 = AtomicU64::new(0);
 pub struct Canvas {
     width: u32,
     height: u32,
-    pixels: Arc<Vec<u32>>,
+    pixels: Pixels,
     id: u64,
     generation: u64,
 }
+/// A canvas's memory: its own, which a renderer may share, or memory it was given to draw in directly.
+enum Pixels {
+    Owned(Arc<Vec<u32>>),
+    Given(&'static mut [u32]),
+}
+impl core::ops::Deref for Pixels {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Pixels::Owned(pixels) => pixels,
+            Pixels::Given(pixels) => pixels,
+        }
+    }
+}
+impl core::ops::DerefMut for Pixels {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        match self {
+            Pixels::Owned(pixels) => Arc::make_mut(pixels).as_mut_slice(),
+            Pixels::Given(pixels) => pixels,
+        }
+    }
+}
 impl Canvas {
+    /// A canvas drawing directly in `pixels`.
+    /// # Safety
+    /// `pixels` holds `width * height` words, stays mapped for the life of the program, and only this canvas
+    /// writes it. Reading it must be ordinary cached memory to be any faster than a copy.
+    pub unsafe fn in_memory(width: u32, height: u32, pixels: *mut u32) -> Self {
+        let len = width as usize * height as usize;
+        // SAFETY: as the caller promises.
+        let pixels = Pixels::Given(unsafe { core::slice::from_raw_parts_mut(pixels, len) });
+        Self { width, height, pixels, id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed), generation: 0 }
+    }
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(Fault::Geometry);
@@ -111,7 +143,7 @@ impl Canvas {
         Ok(Self {
             width,
             height,
-            pixels: Arc::new(pixels),
+            pixels: Pixels::Owned(Arc::new(pixels)),
             id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed),
             generation: 0,
         })
@@ -130,13 +162,15 @@ impl Canvas {
     }
     pub fn pixels_mut(&mut self) -> &mut [u32] {
         self.generation = self.generation.wrapping_add(1);
-        Arc::make_mut(&mut self.pixels).as_mut_slice()
+        &mut self.pixels
     }
     /// For a writer about to replace every pixel: if a renderer still holds these,
     /// it keeps them and this canvas moves to a new buffer without copying them.
     pub fn pixels_replaced(&mut self) -> &mut [u32] {
-        if Arc::get_mut(&mut self.pixels).is_none() {
-            self.pixels = Arc::new(alloc::vec![0; self.pixels.len()]);
+        if let Pixels::Owned(pixels) = &mut self.pixels
+            && Arc::get_mut(pixels).is_none()
+        {
+            *pixels = Arc::new(alloc::vec![0; pixels.len()]);
         }
         self.pixels_mut()
     }
@@ -145,7 +179,10 @@ impl Canvas {
         Self {
             width: self.width,
             height: self.height,
-            pixels: self.pixels.clone(),
+            pixels: match &self.pixels {
+                Pixels::Owned(pixels) => Pixels::Owned(pixels.clone()),
+                Pixels::Given(pixels) => Pixels::Owned(Arc::new(pixels.to_vec())),
+            },
             id: self.id,
             generation: self.generation,
         }
@@ -165,7 +202,7 @@ impl Canvas {
             return;
         }
         let width = self.width as usize;
-        let pixels = Arc::make_mut(&mut self.pixels);
+        let pixels = &mut *self.pixels;
         for y in r.y..r.y + r.h as i32 {
             let start = y as usize * width + r.x as usize;
             pixels[start..start + r.w as usize].fill(color & 0xffffff);
@@ -174,7 +211,7 @@ impl Canvas {
     pub fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if self.bounds().contains(x, y) {
             let at = y as usize * self.width as usize + x as usize;
-            Arc::make_mut(&mut self.pixels)[at] = color & 0xffffff;
+            self.pixels[at] = color & 0xffffff;
         }
     }
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
@@ -191,7 +228,7 @@ impl Canvas {
                         let py = y.saturating_add(dy as i32);
                         if alpha != 0 && clip.contains(px, py) {
                             let idx = py as usize * self.width as usize + px as usize;
-                            let pixels = Arc::make_mut(&mut self.pixels);
+                            let pixels = &mut *self.pixels;
                             pixels[idx] = blend(pixels[idx], color, alpha as u32);
                         }
                     }
@@ -219,7 +256,7 @@ impl Canvas {
             return;
         }
         let canvas_width = self.width as usize;
-        let pixels = Arc::make_mut(&mut self.pixels);
+        let pixels = &mut *self.pixels;
         for py in area.y..area.y + area.h as i32 {
             let row = (py - y) as usize * width as usize;
             let line = py as usize * canvas_width;
@@ -244,7 +281,7 @@ impl Canvas {
             return;
         }
         let width = self.width as usize;
-        let pixels = Arc::make_mut(&mut self.pixels);
+        let pixels = &mut *self.pixels;
         for dy in visible.y..visible.y + visible.h as i32 {
             let dst = dy as usize * width + visible.x as usize;
             let src = (dy - y) as usize * source.width as usize + (visible.x - x) as usize;

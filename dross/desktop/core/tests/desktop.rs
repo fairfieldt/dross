@@ -975,7 +975,7 @@ fn complete_session_uses_wire_upload_ack_and_disconnect() {
         let wire = Packet::new(2, window, upload).encode().unwrap();
         assert!(server.request(1, Packet::decode(&wire).unwrap()).is_empty());
     }
-    assert!(!server.render().pixels().contains(&0x123456));
+    assert!(!server.render().pixels().iter().any(|p| p & 0xffffff == 0x123456));
     let wire = Packet::new(2, window, Message::Present).encode().unwrap();
     let out = server.request(1, Packet::decode(&wire).unwrap());
     assert!(out.iter().any(|d| d.packet.serial == 2 && d.packet.message == Message::FrameDone));
@@ -1032,7 +1032,7 @@ fn shared_surface_snapshot_checks_owner_size_and_legacy_mixing() {
         .present_shared(7, id, 3, |pixels| pixels.fill(0xff123456))
         .unwrap();
     assert_eq!(done.packet, Packet::new(3, id, Message::FrameDone));
-    assert!(server.render().pixels().contains(&0x123456));
+    assert!(server.render().pixels().iter().any(|p| p & 0xffffff == 0x123456));
     server.disconnect(7);
     assert!(server.present_shared(7, id, 4, |_| {}).is_err());
 }
@@ -1587,8 +1587,8 @@ fn a_window_takes_a_new_size_only_with_a_frame_of_that_size() {
     assert_eq!(out[0].packet, Packet::new(6, id, Message::FrameDone));
     let next: Vec<Message> = out.into_iter().skip(1).map(|d| d.packet.message).collect();
     assert_eq!(configures(&next), [(2, 600, 300)]);
-    // The pixel past the old right edge is the new frame, without the alpha it was given.
-    assert_eq!(s.render().pixels()[(100 * 1280 + 78 + 3 + 450) as usize], 0x222222);
+    // The pixel past the old right edge is the new frame. Its top byte means nothing.
+    assert_eq!(s.render().pixels()[(100 * 1280 + 78 + 3 + 450) as usize] & 0xffffff, 0x222222);
 
     // Letting go leaves the last offer standing.
     pointer(&mut s, RIGHT + 200, 200, false);
@@ -3563,4 +3563,57 @@ fn every_renderer_gets_the_same_masks_and_cursors() {
     s.paint(&mut painter).unwrap();
     assert_eq!(painter.masks, [(30, 10, 300, Theme::INK)]);
     assert!(painter.fills > 0);
+}
+/// Damage repaints skip what's covered and join what moved: they must still give exactly what a full repaint does.
+#[test]
+fn damage_repaints_match_a_full_repaint_exactly() {
+    fn step(s: &mut Server, ids: &[u32], n: u32) {
+        // A small generator: the sequence only has to reach overlaps, moves and presents, the same in both servers.
+        let r = n.wrapping_mul(2654435761) >> 7;
+        let id = ids[r as usize % ids.len()];
+        match n % 6 {
+            0 | 1 => {
+                let color = 0xff00_0000 | r & 0xff_ffff;
+                reply(s, 1, id, Message::Upload { offset: r % 400, pixels: vec![color; 300] });
+                reply(s, 1, id, Message::Present);
+            }
+            2 => {
+                let at = (r as i32 % 620, (r >> 9) as i32 % 460);
+                s.input(Input::Pointer { x: at.0, y: at.1, down: false });
+            }
+            3 => {
+                // Press whatever is there, title bars included, so windows raise and drags start.
+                let at = (r as i32 % 620, (r >> 9) as i32 % 460);
+                s.input(Input::Pointer { x: at.0, y: at.1, down: true });
+            }
+            4 => {
+                let at = ((r >> 3) as i32 % 620, (r >> 11) as i32 % 460);
+                s.input(Input::Pointer { x: at.0, y: at.1, down: true });
+            }
+            _ => {
+                s.input(Input::Pointer { x: (r >> 5) as i32 % 620, y: (r >> 13) as i32 % 460, down: false });
+            }
+        }
+    }
+    let build = || {
+        let mut s = Server::new(640, 480).unwrap();
+        let ids: Vec<u32> = [(300, 200), (200, 150), (120, 90), (260, 220)].iter().map(|&(w, h)| create(&mut s, 1, w, h)).collect();
+        // A popup too, painted without a frame.
+        ask_popup(&mut s, 1, ids[3], Rect::new(10, 10, 20, 20), 90, 60);
+        (s, ids)
+    };
+    let (mut damaged, ids) = build();
+    let (mut full, _) = build();
+    // Composing in memory it was given must give the same as in its own.
+    let given: &'static mut [u32] = vec![0; 640 * 480].leak();
+    unsafe { damaged.compose_in(given.as_mut_ptr()) };
+    damaged.render_damage();
+    for n in 0..4000 {
+        step(&mut damaged, &ids, n);
+        step(&mut full, &ids, n);
+        let (screen, _) = damaged.render_damage();
+        let mut whole = oscar_desktop::canvas::Canvas::new(640, 480).unwrap();
+        full.paint(&mut whole).unwrap();
+        assert!(screen.pixels() == whole.pixels(), "step {n} differs from a full repaint");
+    }
 }

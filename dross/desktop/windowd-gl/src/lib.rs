@@ -522,7 +522,7 @@ struct Memory {
 // SAFETY: only the render thread uses the mapping, which lasts for the process.
 unsafe impl Send for Memory {}
 fn compare(frame: u64, shown: &[u32], reference: &Canvas) {
-    let mut wrong = shown.iter().zip(reference.pixels()).enumerate().filter(|(_, (a, b))| **a != **b);
+    let mut wrong = shown.iter().zip(reference.pixels()).enumerate().filter(|(_, (a, b))| **a != **b & 0xffffff);
     let Some((first, (a, b))) = wrong.next() else {
         eprintln!("windowd graphics: frame {frame}: all pixels match");
         return;
