@@ -402,7 +402,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             // Later checks need the link: it has no DHCP to wait for.
             if let Some(net) = network.as_mut() {
                 let mut bytes = [0; 16];
-                sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(10000)).expect("network ready");
+                sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).expect("network ready");
                 net.report = Handle(0);
             }
         }
