@@ -264,6 +264,10 @@ impl Control {
             }
             display.scene_taken();
             display.scene_shown();
+        } else if self.machine.state() != State::Running {
+            // Nothing reaches the screen while paused, and clients keep running: see POWER.md.
+            display.scene_taken();
+            display.scene_shown();
         }
         Ok(())
     }
