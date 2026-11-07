@@ -1147,6 +1147,7 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+ "png",
  "regex-automata",
  "ropey",
 ]
