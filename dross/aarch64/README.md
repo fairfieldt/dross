@@ -22,6 +22,26 @@ python3 aarch64/python.py probe.py         # CPython, on a root on the virtio di
 The runners use HVF on a Mac and KVM on an arm64 Linux host. `aarch64/run.py --accel tcg --cpu cortex-a72` covers a CPU
 without PAN that needs its data cache cleaned for instruction fetch, which an M3 doesn't.
 
+### Interactive desktop
+
+Build in a clean checkout with the prerequisites above, then copy the output directory to an ARM64 machine with QEMU:
+
+```sh
+python3 aarch64/build-desktop.py --out /path/to/desktop --source-sha "$(git rev-parse HEAD)"
+python3 aarch64/run-desktop.py /path/to/desktop
+```
+
+The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
+data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
+Notepad, Scrawl, Six and Every Control. On macOS, grab the keyboard with Ctrl-Option-G to pass Command shortcuts;
+the same shortcut releases it. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
+before closing QEMU. The root archive is temporary; keep your files on `/disk`.
+
+Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
+the software compositor, without the physical machines' Radeon acceleration; Six's compiler and language-server
+tools are not included. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
+`serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
+
 For the ABI checks, build the fixtures with `linux/a64-signal-test.sh` and `linux/unix-regression-tests.sh`, then:
 
 ```sh

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the desktop bundle in a local QEMU window, using hardware virtualization."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import platform
@@ -18,7 +19,13 @@ if platform.machine().lower() not in ('arm64', 'aarch64'):
 for name in ['kernel.Image', 'desktop.bundle', 'data.img', 'manifest.json']:
     if not (directory / name).is_file():
         sys.exit(f'Missing {directory / name}')
-print('SOURCE_SHA=' + json.loads((directory / 'manifest.json').read_text())['source_sha'], flush=True)
+manifest = json.loads((directory / 'manifest.json').read_text())
+for name, expected in manifest['files'].items():
+    with (directory / name).open('rb') as source:
+        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+    if digest != expected['sha256']:
+        sys.exit(f'Artifact hash mismatch: {name}')
+print('SOURCE_SHA=' + manifest['source_sha'], flush=True)
 qemu = shutil.which('qemu-system-aarch64')
 if not qemu:
     sys.exit('Install qemu-system-aarch64 and add it to PATH.')
