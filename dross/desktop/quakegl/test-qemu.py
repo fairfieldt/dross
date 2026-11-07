@@ -11,7 +11,7 @@ SCRATCH = '/storage/work/rv64-quake'
 HOST = 'voyage.tdf.sh'
 PORT = '/dev/cu.usbserial-211201'
 # USB HID usages.
-GRAVE, UP = 0x35, 0x52
+GRAVE, ENTER, UP = 0x35, 0x28, 0x52
 
 
 def png(path, width, rows):
@@ -129,8 +129,8 @@ class Checks:
         """A console command, taken by the engine a frame at a time."""
         self.play.send(f't {text}')
         self.sleep(3)
-        self.play.send('n')
-        self.sleep(2)
+        # Held across frames: the window server keeps only the newest keyboard state, so a press and release together are neither.
+        self.key(ENTER, 2)
 
     def shot(self, name):
         """Scanout: saved as a picture, and returned as its rows."""
