@@ -25,7 +25,7 @@ STAGE = ROOT / 'unix/target/riscv64/esp/modules'
 ABI = ROOT / 'target/linux-abi'
 PYTHON = ROOT / 'target/python/riscv64'
 LINK = ROOT / 'target/python-link/riscv64gc-unknown-none-elf/release/python-link'
-UART = '/dev/cu.usbserial-201201'
+UART = '/dev/cu.usbserial-211201'
 BOARD_NAME = '#1858'
 PEER_HOST = 'voyage.tdf.sh'
 RUNNER = ROOT / 'rv64/run-unmatched.py'
@@ -88,6 +88,7 @@ def python(script, code=0):
         conf = ('check-timeout 3200000\nchannel ethernet\nchannel netready\nnetservice net\n'
                 'native python-link @ethernet=ethernet\n'
                 'native unix-netd @ethernet=ethernet @net=service @netready=ready\nwait netready 60000\n'
+                'start /bin/busybox sh /etc/heartbeat\n'
                 f'check /usr/bin/python3 {code} -B /test/{script}\nreboot\n')
         return shared_init(conf, {'unix-netd': STAGE / 'unix-netd', 'python-link': LINK, 'rootfs.tar': python_root()})
     return cohort
@@ -111,7 +112,9 @@ def python_root():
                     packed.addfile(member, source.extractfile(member) if member.isfile() else None)
         for path in inputs[2:]:
             packed.add(path, arcname='test/' + path.name)
-        names = {'etc/hosts': b'127.0.0.1 localhost\n::1 localhost\n', 'etc/resolv.conf': b'nameserver 127.0.0.1\n'}
+        # The heartbeat tells a stuck test from a stopped system: py-epoll and py-asyncio-0 went silent in board3.
+        names = {'etc/hosts': b'127.0.0.1 localhost\n::1 localhost\n', 'etc/resolv.conf': b'nameserver 127.0.0.1\n',
+                 'etc/heartbeat': b'while sleep 20; do echo heartbeat > /dev/console; done\n'}
         for name, data in names.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -159,6 +162,8 @@ def desktop():
 
 CORE = ['test_threading', 'test_thread', 'test_mmap', 'test_fork1', 'test_select', 'test_selectors', 'test_tempfile',
         'test_fcntl', 'test_pty', 'test_time', 'test_subprocess', 'test_signal', 'test_shutil', 'test_os']
+# test_subprocess by class: whole, it outlasted the board's limit in results/rv64-linuxprog-20261106/board3/py-subprocess-1/.
+SUBPROCESS = ['-m *.ProcessTestCase.*', '-m *.ProcessTestCaseNoPoll.*', '-i *.ProcessTestCase.* -i *.ProcessTestCaseNoPoll.*']
 # test_asyncio's modules, grouped by their time under QEMU to fit the board's limit: results/rv64-linuxprog-20261106/qemu3/.
 ASYNCIO = [
     'test_asyncio.test_base_events test_asyncio.test_buffered_proto test_asyncio.test_context test_asyncio.test_eager_task_factory',
@@ -176,7 +181,8 @@ QEMU_LINES = {'desktop': ['console: riscv64', 'Quit closed a terminal, desktop u
                           'launcher: started oscar-doom', 'adding /freedoom1.wad']}
 # What a cohort types at the terminal through the UART, and what each must print.
 # The cohorts for one pass over the board, each within its time limit, those that show a basic problem first.
-BATCH = ['probes', 'desktop', 'unix', 'posix', 'personality', 'doom', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE),
+BATCH = ['probes', 'desktop', 'unix', 'posix', 'personality', 'doom', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE if m != 'test_subprocess'),
+         *(f'py-subprocess-{i}' for i in range(len(SUBPROCESS))),
          'py-socket', 'py-epoll', *(f'py-asyncio-{i}' for i in range(len(ASYNCIO)))]
 TYPED = {'desktop': ['uname -m > /dev/console=>riscv64', '/usr/bin/dyntest > /dev/console 2>&1; echo dyn-$? > /dev/console=>dyn-0']}
 COHORTS = {
@@ -186,6 +192,7 @@ COHORTS = {
     'py-socket': python('regr.py -v test_socket'), 'py-epoll': python('regr.py -v test_epoll'),
     'py-asyncio': python('regr.py -v test_asyncio'),
     **{f'py-asyncio-{i}': python(f'regr.py -v {group}') for i, group in enumerate(ASYNCIO)},
+    **{f'py-subprocess-{i}': python(f'regr.py -v test_subprocess {matching}') for i, matching in enumerate(SUBPROCESS)},
     **{f'py-{module[5:]}': python(f'regr.py -v {module}') for module in CORE},
 }
 
