@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md."""
-import argparse, hashlib, os, re, subprocess, sys, tempfile
+import argparse, hashlib, os, re, subprocess, sys, tarfile, tempfile, urllib.request
 from pathlib import Path
 
 desktop = Path(__file__).resolve().parents[1]
@@ -35,6 +35,9 @@ FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts')
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem'}
 KEY = Path.home() / '.config/oscar-webb3/key'
+# What linux/tailnet/run.sh tested. Its published checksum: https://pkgs.tailscale.com/stable/tailscale_1.104.5_amd64.tgz.sha256
+TAILSCALE_VERSION = '1.104.5'
+TAILSCALE_SHA256 = '720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7'
 
 
 def protocol_version():
@@ -107,6 +110,26 @@ def boot_lines(machine):
     return template.replace(' \\\n', ' ').replace('  ', ' ').replace('@VERSION@', protocol_version())
 
 
+def tailscale_binaries():
+    """The stock tailscaled and CLI, checked against the pinned hash. Nothing here runs them."""
+    folder = desktop / f'target/tailscale-{TAILSCALE_VERSION}'
+    archive = folder / f'tailscale_{TAILSCALE_VERSION}_amd64.tgz'
+    if not archive.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(f'https://pkgs.tailscale.com/stable/{archive.name}', timeout=600) as response:
+            data = response.read()
+        partial = archive.with_suffix('.part')
+        partial.write_bytes(data)
+        partial.replace(archive)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if digest != TAILSCALE_SHA256:
+        sys.exit(f'{archive} has SHA-256 {digest}, not {TAILSCALE_SHA256}')
+    with tarfile.open(archive) as tar:
+        for name in ('tailscaled', 'tailscale'):
+            member = tar.extractfile(f'tailscale_{TAILSCALE_VERSION}_amd64/{name}')
+            yield name, member.read()
+
+
 def ship_system(host, machine):
     version = protocol_version()
     missing = [str(path) for path in [*FONTS, *DATA.values(), KEY] if not path.exists()]
@@ -124,6 +147,9 @@ def ship_system(host, machine):
     changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
     changed += put(host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
     changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
+    for name, content in tailscale_binaries():
+        changed += put(host, f'/oscar/bin/{name}', content, keep=True, mode='755')
+    changed += put(host, '/etc/tailscale.sh', (desktop / 'oscar/tailscale.sh').read_bytes(), mode='755')
     print(f'{changed} files changed. Reboot to use them.')
 
 

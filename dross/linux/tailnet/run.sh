@@ -1,0 +1,150 @@
+#!/bin/bash
+# Stock tailscaled on dross against a private tailnet: linux/tailnet/run.sh [direct|derp] [dross|linux]
+#
+# Two guests under KVM, joined only by a QEMU socket link on this machine's loopback, with no other network. The Linux guest
+# runs Tailscale's testcontrol, a DERP relay, STUN and a peer. The other guest is dross, or Linux as the baseline. tailscale and
+# tailscaled run only in those guests, and nothing can reach a real control server, relay or tailnet. `derp` makes both ends
+# relay everything. On dross it then kills tailscaled, reboots, and fetches over TLS from a native program through the proxy.
+# Needs a Linux machine with KVM, cpio, its own /boot kernel and e1000 module, and what build-linux.sh and unix/build.sh leave.
+# Logs: target/tailnet/MODE-CLIENT-{peer,client,reboot}.log. Exits 0 if all held.
+set -u
+mode=${1:-direct}; client=${2:-dross}
+cd "$(dirname "$0")/../.."
+dross=$PWD
+d=$dross/target/tailnet
+mkdir -p "$d/keys" "$d/bin"
+version=1.104.5
+tarball=tailscale_${version}_amd64.tgz
+sha=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7
+[ -f "$d/$tarball" ] || curl -fsSL -o "$d/$tarball" "https://pkgs.tailscale.com/stable/$tarball"
+echo "$sha  $d/$tarball" | sha256sum -c --quiet - || exit 1
+tar -xzf "$d/$tarball" -C "$d"
+tailscale=$d/tailscale_${version}_amd64
+export GOROOT=$dross/unix/target/go-1.27.3/go GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH=$d/gopath GOCACHE=$d/gocache GOFLAGS=-trimpath
+go=$GOROOT/bin/go
+for program in ctrl sbx linuxinit; do
+    (cd linux/tailnet && "$go" build -o "$d/bin/$program" "./$program") || exit 1
+done
+unset GOROOT GOOS GOARCH CGO_ENABLED GOTOOLCHAIN GOPATH GOCACHE GOFLAGS
+keys=$d/keys
+[ -f "$keys/authkey" ] || head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$keys/authkey"
+[ -f "$keys/ca.pem" ] || "$d/bin/sbx" mkcert "$keys" webb3.tdf.sh
+for name in client host; do
+    [ -f "$keys/$name" ] || ssh-keygen -q -t ed25519 -N '' -C test-only -f "$keys/$name"
+done
+python3 unix/stage-hw.py --host-key "$keys/host" --authorized-keys "$keys/client.pub" > /dev/null || exit 1
+environment() {
+    cat <<ENV
+export TS_CONTROL_IS_PLAINTEXT_HTTP=1 TS_PANIC_IF_HIT_MAIN_CONTROL=1 TS_DISABLE_PORTMAPPER=1 TS_ASSUME_NETWORK_UP_FOR_TEST=1
+export TS_NETCHECK_GENERATE_204_URL=http://10.0.2.2:8080/generate_204 TS_DEBUG_PERMIT_HTTP_C2N=1 TS_LOGS_DIR=/tmp
+ENV
+    [ "$mode" != derp ] || echo 'export TS_DEBUG_ALWAYS_USE_DERP=true'
+}
+common_files() { # DIR
+    mkdir -p "$1/oscar/bin" "$1/test" "$1/etc" "$1/var/lib/tailscale" "$1/root"
+    cp "$tailscale/tailscaled" "$tailscale/tailscale" "$1/oscar/bin/"
+    cp linux/tailnet/guest/*.sh "$1/test/"
+    cp desktop/oscar/tailscale.sh "$1/etc/tailscale.sh"
+    environment > "$1/etc/tailscale.env"
+    cp "$keys/authkey" "$1/etc/tailnet-authkey"
+    mkdir -p "$1/usr/local/bin"
+    cp "$d/bin/sbx" "$1/usr/local/bin/"
+    printf '127.0.0.1 localhost\n' > "$1/etc/hosts"
+}
+kernel_release=$(uname -r)
+linux_root() { # DIR ADDRESS SCRIPT
+    local r=$1
+    rm -rf "$r"; mkdir -p "$r/run" "$r/tmp"
+    tar -xf target/linux/rootfs.tar -C "$r"
+    common_files "$r"
+    cp "$d/bin/ctrl" "$r/usr/local/bin/"
+    cp "$d/bin/linuxinit" "$r/init"
+    xz -dc "/lib/modules/$kernel_release/kernel/drivers/net/ethernet/intel/e1000/e1000.ko.xz" > "$r/e1000.ko"
+    echo "$2" > "$r/etc/tailnet-ip"
+    cp "$keys/client" "$r/etc/tailnet-client-key"; cp "$keys/host.pub" "$r/etc/tailnet-host-pub"
+    cp "$keys/leaf.pem" "$keys/leaf.key" "$r/etc/" ; mv "$r/etc/leaf.pem" "$r/etc/tailnet-leaf.pem"; mv "$r/etc/leaf.key" "$r/etc/tailnet-leaf.key"
+    [ -e "$r/bin/sh" ] || ln -s busybox "$r/bin/sh"
+    cp "linux/tailnet/guest/$3" "$r/test/suite.sh"
+    chmod 600 "$r/etc/tailnet-client-key" "$r/etc/hostkey.pem" "$r/root/.ssh/authorized_keys"
+    chmod 700 "$r/root" "$r/root/.ssh"
+    (cd "$r" && find . | cpio -o -H newc --quiet --owner=0:0 | gzip -1)
+}
+linux_guest() { # IMAGE SMP MEMORY NETDEV [MAC]
+    local mac=${5:+,mac=$5}
+    qemu-system-x86_64 -machine q35 -accel kvm -cpu IvyBridge,+x2apic -smp "$2",sockets=1,threads=2 -m "$3" \
+        -kernel "/boot/vmlinuz-$kernel_release" -initrd "$1" -append 'console=ttyS0 panic=-1 quiet' \
+        -serial stdio -display none -no-reboot -netdev "socket,id=net0,$4" -device "e1000,netdev=net0$mac"
+}
+tag=$mode-$client
+started=$(date +%s)
+port=$((47200 + RANDOM % 500))
+linux_root "$d/root-peer" 10.0.2.2 peer.sh > "$d/root-peer.cpio.gz"
+timeout 900 bash -c "$(declare -f linux_guest); kernel_release=$kernel_release; linux_guest '$d/root-peer.cpio.gz' 8 3G listen=127.0.0.1:$port 52:54:00:12:34:57" > "$d/$tag-peer.log" 2>&1 &
+peer=$!
+sleep 2
+if [ "$client" = linux ]; then
+    linux_root "$d/root-client" 10.0.2.15 client.sh > /dev/null
+    sed -i '1a sh /etc/rc >/tmp/rc.log 2>\&1 \&\nsh /etc/tailscale.sh 2>\&1 \&' "$d/root-client/test/suite.sh"
+    (cd "$d/root-client" && find . | cpio -o -H newc --quiet --owner=0:0 | gzip -1) > "$d/root-client.cpio.gz"
+    timeout 600 bash -c "$(declare -f linux_guest); kernel_release=$kernel_release; linux_guest '$d/root-client.cpio.gz' 12 4G connect=127.0.0.1:$port" > "$d/$tag-client.log" 2>&1
+else
+    source_root=$d/extra
+    rm -rf "$source_root"; common_files "$source_root"
+    python3 linux/mkroot.py "$d/root.img" 2048 target/linux/rootfs.tar "$source_root" > /dev/null
+    (cd desktop && cargo build -p oscar-webb3 --no-default-features --features app --bin oscar-webb3-netcheck --release --target x86_64-unknown-none) > "$d/$tag-netcheck-build.log" 2>&1 || exit 1
+    cp desktop/target/x86_64-unknown-none/release/oscar-webb3-netcheck target/linux/
+    cp "$keys/ca.pem" target/linux/tailnet-ca
+    cp unix/target/native/x86_64-unknown-none/release/unix-nic unix/target/native/x86_64-unknown-none/release/unix-netd target/linux/
+    cat > "$d/init.conf" <<CONF
+check-timeout 580000
+channel disk
+channel rootup
+channel ethernet
+channel netready
+channel tailnetfetch
+netservice net
+native unix-nic @ethernet=ethernet
+native unix-netd @ethernet=ethernet @net=service @netready=ready @tailnetfetch=native/connect
+native usbd @disk=block
+native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=\$boot-epoch
+root rootfs rootup 60000
+wait netready 60000
+start /bin/busybox sh /etc/rc
+$(grep -F 'etc/tailscale.sh' desktop/oscar/boot-indite.conf)
+check /bin/sh 0 /test/client.sh
+native-check oscar-webb3-netcheck 0 @tailnetfetch=network @module/tailnet-ca=ca %epoch=\$boot-epoch %proxy=127.0.0.1:1055 %webb3=webb3.tdf.sh:8443 %webb3-at=sbx-peer.sandbox.ts.net:8443 %fetch=/big
+reboot
+CONF
+    export KERNEL_FEATURES=unix PROFILE=release INIT_CONF=$d/init.conf
+    BUILD_ONLY=1 ./run-qemu.sh > "$d/$tag-build.log" 2>&1 || exit 1
+    disk=(-drive "if=none,id=stick,format=raw,file=$d/root.img" -device usb-storage,bus=xhci.0,drive=stick -netdev "socket,id=net0,connect=127.0.0.1:$port" -device e1000,netdev=net0)
+    PREBUILT=1 SMP=${SMP:-12} MEM=${MEM:-4G} TIMEOUT=600 ./run-qemu.sh "${disk[@]}" > "$d/$tag-client.log" 2>&1
+    PREBUILT=1 SMP=${SMP:-12} MEM=${MEM:-4G} TIMEOUT=300 ./run-qemu.sh "${disk[@]}" > "$d/$tag-reboot.log" 2>&1
+fi
+took=$(( $(date +%s) - started ))
+kill "$peer" 2>/dev/null; wait "$peer" 2>/dev/null
+cd "$d"
+failed=0
+held() { # NAME FILE PATTERN
+    line=$(grep -a -m1 -E "$3" "$2" 2>/dev/null | sed -E 's/^\[ *[0-9.]+\] unixd: [a-z]+: //' | cut -c1-150)
+    if [ -n "$line" ]; then echo "PASS $1: $line"; else echo "FAIL $1: nothing like /$3/ in $2"; failed=$((failed+1)); fi
+}
+c=$tag-client.log p=$tag-peer.log
+held login "$c" 'control: RegisterReq: got response; nodeKeyExpired=false, machineAuthorized=true'
+held map "$c" 'TAILNET-CLIENT-SEES-PEER'
+held DERP "$c" 'magicsock: derp-1 connected|via DERP\(sandbox\)'
+if [ "$mode" = derp ]; then held "relayed" "$c" 'pong from sbx-peer .* via DERP\(sandbox\)'; else held "WireGuard, direct" "$c" 'pong from sbx-peer .* via 10\.0\.2\.2:41641'; fi
+held "active path" "$c" 'sbx-peer .*active; (direct|relay)'
+held "SOCKS5 to a peer" "$c" 'SBX RESULT socks-echo'
+held "inbound SSH" "$p" 'SBX ssh authenticated to indite-oscar:22'
+held "command over SSH" "$p" 'SBX ssh exec err=<nil>'
+held "restart" "$c" 'TAILNET-RESTART same node, running'
+if [ "$client" = dross ]; then
+    held "reboot, no auth key" "$tag-reboot.log" 'TAILNET-REBOOT running with no auth key'
+    held "reboot, same node" "$tag-reboot.log" 'TAILNET-REBOOT same node'
+    held "native fetch through the proxy" "$c" 'netcheck: fetched 200 1048576 bytes'
+    held "native fetch after a reboot" "$tag-reboot.log" 'netcheck: fetched 200 1048576 bytes'
+fi
+grep -a -h -E 'SBX RESULT' "$c" "$p" | sed -E 's/^.*SBX RESULT/RESULT/' | cut -c1-140
+echo "$tag: $failed failed in ${took}s"
+exit "$failed"
