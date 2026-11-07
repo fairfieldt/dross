@@ -993,24 +993,31 @@ pub(super) fn open_path(path: &str, flags: u32) -> Result<Arc<File>, Errno> {
     Ok(File::new(kind, flags & !O_CLOEXEC))
 }
 
-/// Replaces a memfd's memory with `size` bytes holding the same contents, if it is smaller. Zeroing gigabytes takes a
-/// while: outside the lock, and with interrupts. A size set meanwhile by another thread wins if it is at least this large.
+/// Extend a memfd with shared backing: existing mappings must retain the same prefix pages.
+/// Geometric capacity bounds the number of pieces and avoids reallocating for each small growth.
+/// Quake lifetime and alias/footprint checks: results/continuing-work-20261107/memfd-shared-growth/.
 fn grow_memfd(m: &Mutex<Option<Arc<Memory>>>, size: u64) -> Result<(), Errno> {
-    if size <= m.lock().as_ref().map_or(0, |m| m.size()) {
+    loop {
+        let before = m.lock().as_ref().map_or(0, |m| m.size());
+        if size <= before {
+            return Ok(());
+        }
+        let capacity = size.checked_next_power_of_two().ok_or(ENOMEM)?.max(4096);
+        // Allocate and zero outside the lock so other file operations can continue.
+        let tail = Arc::new(
+            Memory::anonymous_preemptible(capacity - before, false, false, crate::account::current())
+                .map_err(|_| ENOMEM)?,
+        );
+        let mut g = m.lock();
+        if g.as_ref().map_or(0, |m| m.size()) != before {
+            continue;
+        }
+        *g = Some(match g.as_ref() {
+            Some(prefix) => Arc::new(Memory::append_shared(prefix.clone(), tail).map_err(|_| ENOMEM)?),
+            None => tail,
+        });
         return Ok(());
     }
-    let new = Arc::new(
-        Memory::anonymous_preemptible(size.max(4096), false, false, crate::account::current())
-            .map_err(|_| ENOMEM)?,
-    );
-    let mut g = m.lock();
-    if g.as_ref().map_or(0, |m| m.size()) < size {
-        if let Some(old) = g.as_ref() {
-            new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
-        }
-        *g = Some(new);
-    }
-    Ok(())
 }
 
 fn path_at(p: &Process, dirfd: i32, ptr: u64) -> Result<String, Errno> {

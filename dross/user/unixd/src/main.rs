@@ -1,8 +1,12 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 use dross_rt::{Handle, bootstrap::Bootstrap};
 dross_rt::main!(main);
 fn main(boot: Handle) -> i32 {
+    if let Some(source) = option_env!("DROSS_BUILD_SHA") {
+        dross_rt::println!("build {}", source);
+    }
     let b = Bootstrap::read(boot).expect("unixd bootstrap");
     let service = b.handle("service").expect("unixd service");
     let mut environment =
