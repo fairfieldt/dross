@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ def main():
     parser.add_argument('--source-sha', required=True)
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
     args = parser.parse_args()
+    if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
+        parser.error('--source-sha must be a full lowercase Git SHA')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
