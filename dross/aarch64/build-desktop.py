@@ -48,7 +48,6 @@ def main():
     app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'six-run']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     conf = f'''channel disk
-channel root
 channel seat
 channel launch
 channel files 3
@@ -57,10 +56,10 @@ channel netready
 mount root /disk
 netservice netservice
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
-native fsd @disk=block @root=service @files=files %writable=1 %files-root=/home %epoch=$boot-epoch
 native unix-netd @ethernet=ethernet @netservice=service @netready=ready
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
 native oscar-launcher @launch=windowd {grants} @files=grant/oscar-notepad/files @files=grant/oscar-scrawl/files @files=grant/oscar-six/source {font_args} @module/en-words.txt=file/en-words.txt %start=terminal
+native fsd @disk=block @root=service @files=files %writable=1 %files-root=/home %epoch=$boot-epoch
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
