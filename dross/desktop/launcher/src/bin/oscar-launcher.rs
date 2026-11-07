@@ -133,6 +133,14 @@ const ENTRIES: &[Entry] = &[
         environment: Environment::Native,
         services: &[FILES],
     },
+    Entry {
+        command: "controls",
+        module: "module/oscar-controls",
+        name: m::controls,
+        size: (640, 520),
+        environment: Environment::Native,
+        services: &[],
+    },
 ];
 /// A program that can be started, from either list.
 #[derive(Clone)]

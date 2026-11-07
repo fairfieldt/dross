@@ -153,9 +153,11 @@ impl Display {
                 g.pitch,
             )
         } else {
-            let len = 800 * 600 * 4;
+            // A check of the launcher's programs needs room for the largest: its window and frame.
+            let (width, height) = if boot.handle("module/seat-test").is_some() { (1280, 800) } else { (800, 600) };
+            let len = (width * height * 4) as u64;
             let len = (len + 4095) & !4095;
-            (sys::mem_create(len, 0).unwrap(), len, 800, 600, 800)
+            (sys::mem_create(len, 0).unwrap(), len, width, height, width)
         };
         let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).unwrap();
         // The GL compositor flips between this surface and the next.
