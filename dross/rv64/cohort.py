@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -174,8 +175,8 @@ MARKERS = {'doom': 'desktop test: ok', 'desktop': 'rv-desktop: native terminal f
 QEMU_LINES = {'desktop': ['console: riscv64', 'Quit closed a terminal, desktop up', 'terminal closed, desktop up', 'terminal failed, desktop up', 'terminal ended Ok(1)', 'launcher: started oscar-term', 'console: dross',
                           'launcher: started oscar-doom', 'adding /freedoom1.wad']}
 # What a cohort types at the terminal through the UART, and what each must print.
-# The cohorts for one pass over the board, each within its time limit.
-BATCH = ['unix', 'probes', 'posix', 'personality', 'doom', 'desktop', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE),
+# The cohorts for one pass over the board, each within its time limit, those that show a basic problem first.
+BATCH = ['probes', 'desktop', 'unix', 'posix', 'personality', 'doom', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE),
          'py-socket', 'py-epoll', *(f'py-asyncio-{i}' for i in range(len(ASYNCIO)))]
 TYPED = {'desktop': ['uname -m > /dev/console=>riscv64', '/usr/bin/dyntest > /dev/console 2>&1; echo dyn-$? > /dev/console=>dyn-0']}
 COHORTS = {
@@ -291,6 +292,55 @@ def qemu(name, results, kernel, timeout):
     return 0 if passed else 1
 
 
+def failure(directory):
+    """What a failed run's logs say, without what differs between runs."""
+    text = (directory / 'runner.log').read_text(errors='replace').splitlines()
+    return re.sub(r'0x[0-9a-f]+|\d+', '#', text[-1] if text else 'no output')[:100]
+
+
+def batch(results, kernel, timeout):
+    """One pass in BATCH's order; run again to go on from where it stopped. Stops on a kernel panic or on three failures alike."""
+    results.mkdir(parents=True, exist_ok=True)
+    state = results / 'batch.log'
+    finished = {line.split()[0] for line in state.read_text().splitlines()} if state.exists() else set()
+    alike, last = 0, None
+    for name in BATCH:
+        if name in finished:
+            continue
+        retried = False
+        while True:
+            attempt = 1 + sum(1 for path in results.glob(f'{name}-*') if path.is_dir())
+            code = run(name, results, kernel, timeout, attempt)
+            directory = results / f'{name}-{attempt}'
+            if code == 75:
+                # This name already has a run waiting.
+                time.sleep(30)
+                continue
+            log = (directory / 'uart.log').read_text(errors='replace') if (directory / 'uart.log').exists() else ''
+            if name == 'desktop' and 'gpud did not come up' in log and not retried:
+                print(f'{name}: gpud missed its deadline; once more', flush=True)
+                with state.open('a') as out:
+                    out.write(f'# {name}-{attempt} gpud did not come up\n')
+                retried = True
+                continue
+            break
+        with state.open('a') as out:
+            out.write(f'{name} {attempt} exit {code}\n')
+        if 'panic on cpu' in log:
+            print(f'STOP {name}: kernel panic; {directory}', flush=True)
+            return 2
+        if code:
+            signature = failure(directory)
+            alike = alike + 1 if signature == last else 1
+            last = signature
+            if alike == 3:
+                print(f'STOP {name}: three failures alike: {signature}', flush=True)
+                return 2
+        else:
+            alike, last = 0, None
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cohorts', nargs='*', help=' '.join(COHORTS) + ' batch')
@@ -306,7 +356,7 @@ def main():
     if args.qemu:
         raise SystemExit(1 if [name for name in args.cohorts if qemu(name, args.results, args.kernel, args.timeout)] else 0)
     if args.cohorts == ['batch']:
-        args.cohorts = BATCH
+        raise SystemExit(batch(args.results, args.kernel, min(args.timeout, RUN_LIMIT)))
     failed = [name for name in args.cohorts if run(name, args.results, args.kernel, min(args.timeout, RUN_LIMIT), args.repeat)]
     raise SystemExit(1 if failed else 0)
 
