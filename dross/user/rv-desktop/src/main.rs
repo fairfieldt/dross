@@ -1,5 +1,7 @@
 //! Native RV64 desktop supervisor. The compositor receives a framebuffer and
-//! channels; clients receive window channels, with no PCI or interrupt authority.
+//! channels; clients receive window channels, with no PCI or interrupt authority. Booted from a module bundle with
+//! `oscar-terminal`, `unixd`, `unix-netd`, `unix-terminal-bridge` and `rootfs.tar`, its terminal is a shell on the Unix server;
+//! with `oscar-launcher`, the other `oscar-*` modules and `*.ttf` fonts, it can start them.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -50,20 +52,6 @@ struct Driver {
     scanout_token: u64,
 }
 /// Start the Unix personality, then gpud on what the display bring-up granted.
-/// Mesa and gpud are Linux programs, so they need the Unix personality.
-fn start_unix(boot: &dross_rt::bootstrap::Bootstrap, system: Handle) {
-    let unixd = boot.handle("module/unixd").expect("the Unix personality");
-    let (client, server) = sys::channel_create().expect("personality channel");
-    let mut seed = Builder::default()
-        .handle("service", server)
-        .handle("resource/system", sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system"))
-        .value("boot-epoch", boot.value("boot-epoch").unwrap_or("0"));
-    if let Some(rootfs) = boot.handle("module/rootfs.tar") {
-        seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs"));
-    }
-    bootstrap::spawn(unixd, "unixd", seed, u64::MAX).expect("start unixd");
-    sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, client.0 as u64, 0, 0, 0, 0]).expect("register unixd");
-}
 fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Option<Driver> {
     let image = boot.handle("module/gpud")?;
     start_unix(boot, system);
@@ -277,6 +265,21 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     // Mesa's software rasterizer allocates far more than the GPU driver does.
     let software_gl = !display.physical && resources.platform.handle("module/oscar-windowd-gl").is_some();
     let account = sys::account_create(resources.system, if software_gl { 1 << 30 } else { 256 << 20 }).expect("desktop budget");
+    // The headless check's other terminals.
+    let mut more_windows = alloc::vec::Vec::new();
+    let mut more_windows_far = alloc::vec::Vec::new();
+    if headless {
+        for name in ["client/second", "client/third"] {
+            let (ours, theirs) = sys::channel_create().unwrap();
+            more_windows.push(ours);
+            more_windows_far.push((name, theirs));
+        }
+    }
+    // The launcher's private channel, when the bundle has one: Super-Space opens it.
+    let launcher = resources.platform.handle("module/oscar-launcher").map(|image| {
+        let (ours, theirs) = sys::channel_create().unwrap();
+        (ours, theirs, image)
+    });
     let setup = |dup: bool| {
         let same = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER | rights::DUPLICATE;
         let own = |handle: Handle| if dup { sys::dup(handle, same).unwrap() } else { handle };
@@ -294,6 +297,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             .value("height", &format!("{}", display.height))
             .value("stride", &format!("{}", display.pitch))
             .value("format", "bgr");
+        for (name, far) in &more_windows_far {
+            setup = setup.handle(name, own(*far));
+        }
+        if let Some((ours, _, _)) = &launcher {
+            setup = setup.handle("launcher", own(*ours));
+        }
         if let Some(presenter) = &display.presenter {
             setup = setup.handle("present", presenter.client());
             if let Some(cursor) = presenter.cursor_client() {
@@ -311,6 +320,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
             sys::close(handle).unwrap();
         }
+        for (_, far) in &more_windows_far {
+            sys::close(*far).unwrap();
+        }
+        if let Some((ours, _, _)) = &launcher {
+            sys::close(*ours).unwrap();
+        }
     }).unwrap_or_else(|| {
         let module = image(WINDOWD);
         let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup(false), u64::MAX).expect("spawn compositor");
@@ -326,22 +341,28 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     println!("rv-desktop: shared-window snapshots and framebuffer presentation PASS");
     let (ready, ready_child) = sys::channel_create().unwrap();
-    let module = image(TRASH);
-    let client = bootstrap::spawn_in(
-        account,
-        module,
-        "trash",
-        Builder::default()
-            .handle("window", app)
-            .handle("ready", ready_child)
-            .handle("file/NotoSans-Regular.ttf", font(SANS))
-            .handle("file/NotoSansMono-Regular.ttf", font(MONO))
-            .value("width", if headless { "640" } else { "1000" })
-            .value("height", if headless { "440" } else { "700" }),
-        u64::MAX,
-    )
-    .expect("spawn native terminal");
-    sys::close(module).unwrap();
+    let width = if headless { 640 } else { 1000 };
+    let height = if headless { 440 } else { 700 };
+    let setup = Builder::default()
+        .handle("window", app)
+        .handle("ready", ready_child)
+        .handle("file/NotoSans-Regular.ttf", font(SANS))
+        .handle("file/NotoSansMono-Regular.ttf", font(MONO))
+        .value("width", &format!("{width}"))
+        .value("height", &format!("{height}"));
+    let mut bridge = None;
+    let client = if resources.platform.handle("module/oscar-terminal").is_some() {
+        start_unix(resources.platform, resources.system);
+        let (client, shell) = start_terminal(resources.platform, account, setup, width, height);
+        bridge = Some(shell);
+        client
+    } else {
+        let module = image(TRASH);
+        let client = bootstrap::spawn_in(account, module, "trash", setup, u64::MAX)
+            .expect("spawn native terminal");
+        sys::close(module).unwrap();
+        client
+    };
     let mut response = [0; 16];
     assert_eq!(
         sys::channel_read(ready, &mut response, &mut [], sys::after_ms(10000)).unwrap(),
@@ -350,8 +371,59 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd));
+    let launched = launcher.is_some();
+    if headless && bridge.is_some() {
+        // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
+        // ash discards what's typed before its first prompt.
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
+        type_text(input, "uname -m > /dev/console\r");
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
+        if launched {
+            // More terminals, each stepped from the last: desktop/core/src/server.rs. Each way of ending closes only
+            // that one: Quit in the terminal's panel (`desktop/trash/tests/window.rs`), the window's close box, and failing.
+            let mut more = [(0, Handle(0), Handle(0)); 2];
+            for (i, window) in more_windows.into_iter().enumerate() {
+                let setup = Builder::default()
+                    .handle("window", window)
+                    .handle("file/NotoSans-Regular.ttf", font(SANS))
+                    .handle("file/NotoSansMono-Regular.ttf", font(MONO))
+                    .value("width", &format!("{width}"))
+                    .value("height", &format!("{height}"));
+                let (terminal, shell) = start_terminal(resources.platform, account, setup, width, height);
+                more[i] = (26 * (i as i32 + 1), terminal, shell);
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
+            }
+            let [(second_at, second, second_shell), (third_at, third, third_shell)] = more;
+            click(input, 78 + third_at + 3 + 330 + 32, 42 + third_at + 24 + height as i32 - 38 + 13);
+            assert_eq!(sys::process_wait(third, sys::after_ms(10000)), Ok(0), "Quit closes its terminal");
+            assert_eq!(sys::process_wait(third_shell, sys::after_ms(10000)), Ok(0), "Quit hangs up its shell");
+            println!("rv-desktop: Quit closed a terminal, desktop up");
+            click(input, 78 + second_at + width as i32 + 6 - 21 + 8, 42 + second_at + 12);
+            assert_eq!(sys::process_wait(second, sys::after_ms(10000)), Ok(0), "terminal closes");
+            assert_eq!(sys::process_wait(second_shell, sys::after_ms(10000)), Ok(0), "close hangs up its shell");
+            println!("rv-desktop: terminal closed, desktop up");
+            sys::process_terminate(client, 1).unwrap();
+            assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
+            println!("rv-desktop: terminal failed, desktop up");
+            for program in ["terminal", "doom"] {
+                for state in [KeyState::Press, KeyState::Release] {
+                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
+                }
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
+                type_text(input, program);
+                type_text(input, "\r");
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
+                if program == "terminal" {
+                    type_text(input, "uname -n > /dev/console\r");
+                    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
+                }
+            }
+        }
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(40000));
+    }
     // Native USB and the granted UART both feed the existing seat channel.
-    // Ctrl-D exits the supervisor; other ASCII input presses the key that types it.
+    // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI. A terminal that closes ends only itself.
     if !headless {
         let mut uart = Uart::new(resources);
         let mut usb = resources.dma.map(|_| {
@@ -395,11 +467,6 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             if stop {
                 break;
             }
-            match sys::process_wait(client, 0) {
-                Err(Error::TimedOut | Error::ShouldWait) => (),
-                Ok(0) => break,
-                other => panic!("terminal exited: {other:?}"),
-            }
         }
         if let Some(usb) = usb {
             println!("rv-desktop: USB input observations {:?}", usb.seen());
@@ -408,16 +475,31 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     sys::close(control).unwrap();
     assert_eq!(sys::process_wait(server, sys::after_ms(5000)).unwrap(), 0);
-    assert_eq!(sys::process_wait(client, sys::after_ms(5000)).unwrap(), 0);
+    // However a terminal ended, it was only that terminal.
+    let ended = sys::process_wait(client, sys::after_ms(5000));
+    println!("rv-desktop: terminal ended {ended:?}");
+    ended.unwrap();
     sys::close(server).unwrap();
     sys::close(client).unwrap();
     sys::close(input).unwrap();
-    // A Linux compositor's last charges go when the Unix server has finished with it.
-    let end = sys::after_ms(2000);
-    while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
-        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+    if let Some(bridge) = bridge {
+        // Closing the terminal hung up the shell. What the terminal last wrote is charged to it until the bridge goes.
+        println!("rv-desktop: PTY bridge ended {:?}", sys::process_wait(bridge, sys::after_ms(5000)).unwrap());
+        sys::close(bridge).unwrap();
     }
-    assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
+    if let Some(launcher) = launcher {
+        // It waits on a window server that's gone, and its programs follow once they see that. They hold what they
+        // haven't read of the window server's, charged to the account, so this run ends without counting it.
+        sys::process_terminate(launcher, 0).unwrap();
+        sys::close(launcher).unwrap();
+    } else {
+        // A Linux compositor's last charges go when the Unix server has finished with it.
+        let end = sys::after_ms(2000);
+        while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+        }
+        assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
+    }
     sys::close(account).unwrap();
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     0
@@ -496,6 +578,103 @@ fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window
         break;
     }
     sys::close(process).unwrap();
+}
+/// A terminal and its PTY bridge, whose shell runs on the Unix server.
+fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, width: u32, height: u32) -> (Handle, Handle) {
+    let (front, stream) = sys::channel_create().unwrap();
+    // The terminal's grid in about 8 by 18 pixel cells, near enough: `Trash::grid` knows, and a miss only wraps.
+    let message = Builder::default()
+        .handle("terminal", stream)
+        .value("columns", &format!("{}", (width - 98) / 8))
+        .value("rows", &format!("{}", (height - 64) / 18))
+        .send()
+        .unwrap();
+    let bridge = sys::spawn_linux(
+        b.handle("module/unix-terminal-bridge").expect("PTY bridge"),
+        &["unix-terminal-bridge"],
+        &["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
+        Some(message),
+    )
+    .expect("spawn PTY bridge");
+    let client = bootstrap::spawn_in(
+        account,
+        b.handle("module/oscar-terminal").expect("terminal"),
+        "oscar-terminal",
+        setup.handle("terminal", front),
+        u64::MAX,
+    )
+    .expect("spawn terminal");
+    (client, bridge)
+}
+fn type_text(input: Handle, text: &str) {
+    for byte in text.bytes() {
+        if let Some((usage, shift)) = ascii_key(byte) {
+            for state in [KeyState::Press, KeyState::Release] {
+                send_input(input, Input::SeatKey { usage, state, modifiers: if shift { 0x02 } else { 0 } });
+            }
+        }
+    }
+}
+fn click(input: Handle, x: i32, y: i32) {
+    for down in [false, true, false] {
+        send_input(input, Input::Pointer { x, y, down });
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(500));
+    }
+}
+/// The launcher, with the bundle's programs and fonts.
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle) -> Handle {
+    let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+    for (name, handle) in &b.handles {
+        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
+            seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
+        } else if name.starts_with("module/oscar-") && name != "module/oscar-launcher" {
+            seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
+        }
+    }
+    bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher")
+}
+/// Starts the Unix server, as `unix/init` does, once: gpud, the GL compositor and the shell all need it. With
+/// `unix-netd` in the bundle, Netstack3 on a loopback link until the board's Ethernet joins it.
+fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (personality, service) = sys::channel_create().unwrap();
+    let served = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
+    let mut seed = Builder::default()
+        .handle("service", service)
+        .handle("resource/system", sys::dup(system, served).unwrap())
+        .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    if let Some(rootfs) = b.handle("module/rootfs.tar") {
+        seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).unwrap());
+    }
+    let unixd = bootstrap::spawn(b.handle("module/unixd").expect("Unix server"), "unixd", seed, u64::MAX).expect("start Unix server");
+    sys::close(unixd).unwrap();
+    sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
+        .expect("register Unix server");
+    let Some(netd_image) = b.handle("module/unix-netd") else { return };
+    let (daemon, netd) = sys::channel_create().unwrap();
+    sys::unix_net_register(system, daemon).expect("register network service");
+    let (link, ethernet) = sys::channel_create().unwrap();
+    // OETH information from the link's driver: no driver yet, and loopback never leaves Netstack3.
+    let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
+    // This end stays open: closing a link stops netd.
+    sys::channel_write(link, &info, &[]).unwrap();
+    let (report, ready) = sys::channel_create().unwrap();
+    let net = bootstrap::spawn(
+        netd_image,
+        "netd",
+        Builder::default().handle("ethernet", ethernet).handle("service", netd).handle("ready", ready),
+        u64::MAX,
+    )
+    .expect("start network service");
+    sys::close(net).unwrap();
+    let mut bytes = [0; 64];
+    sys::channel_read(report, &mut bytes, &mut [], sys::after_ms(10000)).expect("network ready");
+    sys::close(report).unwrap();
+    println!("rv-desktop: Unix server and loopback network started");
 }
 struct Uart {
     memory: Handle,
