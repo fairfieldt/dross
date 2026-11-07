@@ -282,7 +282,7 @@ fn pending_room_with(
     if connection.pending.len() >= MAX_PENDING {
         // A program that stopped reading loses input, not its windows. Protocol replies can't be dropped.
         if matches!(kind, "key" | "text" | "preedit" | "pointer" | "wheel") {
-            if connection.dropped % 256 == 0 {
+            if connection.dropped.is_multiple_of(256) {
                 dross_rt::println!("windowd: client {} isn't reading; dropping input ({kind}), {} so far", connection.id, connection.dropped + 1);
             }
             connection.dropped += 1;
@@ -462,7 +462,7 @@ impl Display {
         let pixels = canvas.pixels();
         dross_rt::io::device_fence();
         // Composed in place (`compose_memory`): nothing to copy.
-        let composed = pixels.as_ptr() == self.at as *const u32;
+        let composed = core::ptr::eq(pixels.as_ptr(), self.at as *const u32);
         for rect in damage.iter().filter(|_| !composed) {
             let rect = rect.intersect(canvas.bounds());
             for y in rect.y as usize..rect.y as usize + rect.h as usize {

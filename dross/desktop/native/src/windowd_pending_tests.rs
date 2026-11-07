@@ -400,11 +400,11 @@ fn a_release_past_the_limit_leaves_no_button_or_key_down() {
 #[test]
 fn a_button_still_down_past_the_limit_is_seen_down() {
     let state = stalled_then_resumed(vec![], vec![pointer(1, 7, 1, true), pointer(1, 7, 2, true)]);
-    assert_eq!(state.0, true);
+    assert!(state.0);
     // Up, then down again and still held: the last word is down.
     let state = stalled_then_resumed(vec![pointer(1, 7, 1, true)], vec![
         pointer(1, 7, 2, false),
         pointer(1, 7, 3, true),
     ]);
-    assert_eq!(state.0, true);
+    assert!(state.0);
 }

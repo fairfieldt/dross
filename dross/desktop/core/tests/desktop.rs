@@ -3578,7 +3578,7 @@ fn damage_repaints_match_a_full_repaint_exactly() {
                 // A present of part of the window, or with no rectangles, of all of it.
                 let color = 0xff00_0000 | r & 0xff_ffff;
                 let part = Rect::new((r % 90) as i32, ((r >> 6) % 60) as i32, 1 + (r >> 3) % 30, 1 + (r >> 9) % 20);
-                let rects = if n % 12 == 0 { vec![] } else { vec![part, Rect::new(part.x + 40, part.y + 3, 7, 7)] };
+                let rects = if n.is_multiple_of(12) { vec![] } else { vec![part, Rect::new(part.x + 40, part.y + 3, 7, 7)] };
                 s.present_damage(1, id, n, &rects, |_, pixels| pixels.fill(color)).unwrap();
             }
             2 => {
