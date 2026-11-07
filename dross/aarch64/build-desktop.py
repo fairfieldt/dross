@@ -51,7 +51,7 @@ def main():
 channel root
 channel seat
 channel launch
-channel files
+channel files 3
 channel ethernet
 channel netready
 mount root /disk
