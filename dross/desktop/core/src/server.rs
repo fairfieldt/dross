@@ -102,7 +102,8 @@ impl Window {
     /// in each. `read(at, pixels)` copies what the client's surface holds from the pixel numbered `at`.
     fn read_frame(&mut self, rects: impl Iterator<Item = Rect>, read: &mut impl FnMut(usize, &mut [u32])) {
         let width = self.front.width() as usize;
-        let front = self.front.pixels_mut();
+        let rects: Vec<Rect> = rects.collect();
+        let front = self.front.pixels_mut_in(&rects);
         for rect in rects {
             // A rectangle as wide as the window is one run of pixels, so a whole frame is one read.
             let (runs, length) = if rect.w as usize == width {
@@ -352,6 +353,7 @@ enum Cursor {
     Hand,
 }
 impl Cursor {
+    const ALL: [Self; 7] = [Self::Arrow, Self::EastWest, Self::NorthSouth, Self::Falling, Self::Rising, Self::IBeam, Self::Hand];
     /// The hot spot, the rows, and whether they're mirrored.
     fn shape(self) -> (i32, i32, &'static [&'static str], bool) {
         match self {
@@ -386,6 +388,27 @@ impl Cursor {
 /// Whether a control with this state takes composition. A password or a number is typed as it is.
 fn composes(state: TextState) -> bool {
     state.enabled && state.content_type == ContentType::Text
+}
+
+/// Hardware cursor shapes are numbered below this.
+pub const CURSOR_SHAPES: u32 = Cursor::ALL.len() as u32;
+/// Writes shape `index` as opaque-or-clear ARGB into a `side`-square image and
+/// returns its hot spot. Pixels match what the compositor would have drawn.
+pub fn cursor_image(index: u32, side: usize, image: &mut [u32]) -> (i32, i32) {
+    let (hot_x, hot_y, rows, mirrored) = Cursor::ALL[index as usize].shape();
+    image[..side * side].fill(0);
+    for (dy, row) in rows.iter().enumerate() {
+        let row = row.as_bytes();
+        for at in 0..row.len() {
+            let pixel = if mirrored { row[row.len() - 1 - at] } else { row[at] };
+            image[dy * side + at] = match pixel {
+                b'#' => 0xff10_1010,
+                b'.' => 0xffff_ffff,
+                _ => 0,
+            };
+        }
+    }
+    (hot_x, hot_y)
 }
 
 /// What this pointer shape touches at this position.
@@ -461,6 +484,7 @@ pub struct Server {
     drag: Option<(u32, i32, i32)>,
     resize: Option<Resize>,
     cursor: Cursor,
+    hardware_cursor: bool,
     capture: Option<u32>,
     /// A launcher listens for its hot key.
     launcher: bool,
@@ -508,6 +532,7 @@ impl Server {
             drag: None,
             resize: None,
             cursor: Cursor::Arrow,
+            hardware_cursor: false,
             capture: None,
             launcher: false,
             launcher_wanted: false,
@@ -1534,7 +1559,7 @@ impl Server {
             Input::Pointer { x, y, down } => {
                 let x = x.clamp(0, self.screen.width() as i32 - 1);
                 let y = y.clamp(0, self.screen.height() as i32 - 1);
-                if self.pointer != (x, y) {
+                if self.pointer != (x, y) && !self.hardware_cursor {
                     self.add_damage(pointer_area(self.pointer, self.cursor));
                     self.add_damage(pointer_area((x, y), self.cursor));
                 }
@@ -1652,9 +1677,22 @@ impl Server {
         }
         out
     }
+    fn painted_cursor(&self) -> Option<Cursor> {
+        (!self.hardware_cursor).then_some(self.cursor)
+    }
+    /// Stop painting the pointer: the display shows `cursor_state` instead.
+    pub fn use_hardware_cursor(&mut self) {
+        self.hardware_cursor = true;
+        self.screen_valid = false;
+    }
+    /// The shape number and hot-spot position for a hardware cursor.
+    pub fn cursor_state(&self) -> (u32, i32, i32) {
+        let index = Cursor::ALL.iter().position(|c| *c == self.cursor).unwrap() as u32;
+        (index, self.pointer.0, self.pointer.1)
+    }
     /// Paints the whole scene into `target` without disturbing this server's state.
     pub fn paint_reference(&self, target: &mut Canvas) {
-        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, target);
+        Self::paint_scene(&self.windows, self.focus, self.pointer, self.painted_cursor(), target);
     }
     pub fn render(&mut self) -> &Canvas {
         self.render_damage();
@@ -1678,14 +1716,15 @@ impl Server {
         self.first_frame = false;
         let damage = core::mem::take(&mut self.damage);
         for rect in &damage {
-            Self::paint_visible(&self.windows, self.focus, self.pointer, self.cursor, &mut self.screen, *rect, 3);
+            let cursor = (!self.hardware_cursor).then_some(self.cursor);
+            Self::paint_visible(&self.windows, self.focus, self.pointer, cursor, &mut self.screen, *rect, 3);
         }
         (&self.screen, damage)
     }
 
     /// Windows are opaque: what lies under the topmost one showing in part of `rect` can't show there. That part
     /// starts at that window; the rest of `rect`, up to four rectangles, goes around again, `depth` more times.
-    fn paint_visible(windows: &[Window], focus: Option<u32>, pointer: (i32, i32), cursor: Cursor, screen: &mut Canvas, rect: Rect, depth: u32) {
+    fn paint_visible(windows: &[Window], focus: Option<u32>, pointer: (i32, i32), cursor: Option<Cursor>, screen: &mut Canvas, rect: Rect, depth: u32) {
         let top = windows.iter().rposition(|w| {
             let part = w.opaque().intersect(rect);
             part.w != 0 && part.h != 0
@@ -1718,7 +1757,7 @@ impl Server {
         if painter.bounds() != self.screen.bounds() {
             return Err(Fault::Geometry);
         }
-        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, painter);
+        Self::paint_scene(&self.windows, self.focus, self.pointer, self.painted_cursor(), painter);
         self.first_frame = false;
         self.screen_valid = false;
         self.damage.clear();
@@ -1729,7 +1768,7 @@ impl Server {
         windows: &[Window],
         focus: Option<u32>,
         pointer: (i32, i32),
-        cursor: Cursor,
+        cursor: Option<Cursor>,
         c: &mut impl Painter,
     ) {
         c.desktop(Theme::DESKTOP);
@@ -1740,7 +1779,7 @@ impl Server {
         windows: &[Window],
         focus: Option<u32>,
         pointer: (i32, i32),
-        cursor: Cursor,
+        cursor: Option<Cursor>,
         c: &mut impl Painter,
     ) {
         for w in windows {
@@ -1806,6 +1845,7 @@ impl Server {
             c.blit(&w.front, w.content().x, w.content().y);
         }
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
+        let Some(cursor) = cursor else { return };
         let (hot_x, hot_y, rows, mirrored) = cursor.shape();
         let (x, y) = (pointer.0 - hot_x, pointer.1 - hot_y);
         for (dy, row) in rows.iter().enumerate() {
