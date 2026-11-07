@@ -1117,6 +1117,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-quakegl"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-quake",
+]
+
+[[package]]
 name = "oscar-scrawl"
 version = "0.1.0"
 dependencies = [
