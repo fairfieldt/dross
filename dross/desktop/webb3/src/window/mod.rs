@@ -354,7 +354,9 @@ fn with_reason<B: Backend>(ui: &Ui<B>, news: News) -> News {
     match news {
         News::ApiFailed { call, status: Some(status), why } if why.is_empty() => {
             let why = ui.intl().format(&crate::words::no_reason(status));
-            News::ApiFailed { call, status: Some(status).filter(|status| !crate::words::refused_in_front(*status)), why }
+            // Auth keys say a 404 is that there are none on this server, as is so.
+            let keeps = matches!(call, Api::AuthKeys | Api::SaveAuthKey { .. } | Api::RemoveAuthKey { .. });
+            News::ApiFailed { call, status: Some(status).filter(|status| keeps || !crate::words::refused_in_front(*status)), why }
         }
         News::AnswerFailed { id, status: Some(status), why } if why.is_empty() => {
             let why = ui.intl().format(&crate::words::no_reason(status));

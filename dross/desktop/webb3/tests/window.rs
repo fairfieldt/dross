@@ -1601,3 +1601,22 @@ fn a_task_that_cant_be_archived_says_why() {
     app.news(&mut ui, refused(Api::Archive { session: "a".into(), archived: true }));
     assert!(has_label(&mut ui, &format!("Couldn't archive the task. {REFUSED}")));
 }
+
+#[test]
+fn auth_keys_refused_say_they_arent_available_here() {
+    let (mut ui, mut app) = opened();
+    app.set_origin("https://webb.example".into());
+    app.go(&mut ui, Route::Settings(Some("auth-keys".into())));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::AuthKeys));
+    assert!(has_label(&mut ui, "Auth keys aren't available on this server."));
+}
+
+#[test]
+fn machines_refused_say_what_couldnt_be_had() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Machines);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::MachineRequests));
+    assert!(has_label(&mut ui, &format!("Couldn't load machines asking to be added. {REFUSED}")));
+}

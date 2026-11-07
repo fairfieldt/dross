@@ -371,6 +371,7 @@ settings_machines_none_reported = {{None reported}}
 settings_machines_daemon = {{daemon {$version}}}
 settings_machines_vm = {{Task VM · {$state}}}
 settings_machines_hide = {{Hide by default}}
+settings_machines_requests_failed = {{Couldn't load machines asking to be added.}}
 settings_machines_hide_failed = {{Couldn't save visibility. Try again.}}
 settings_machines_wants = {{{$name} wants to be added}}
 settings_machines_replaces = {{Replaces the one below}}

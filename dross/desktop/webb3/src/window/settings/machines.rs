@@ -502,7 +502,10 @@ impl Machines {
                     self.show_requests(ui);
                 }
             }
-            News::ApiFailed { call: Api::MachineRequests, why, .. } => self.page.say_plain(ui, why),
+            News::ApiFailed { call: Api::MachineRequests, why, .. } => {
+                let words = failed_words(ui, m::settings_machines_requests_failed(), why);
+                self.page.say_plain(ui, &words);
+            }
             News::Answer(Answer::Done(Api::MachineVisibility { machine, default_hidden })) => {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.id == *machine) {
                     row.saving = false;
