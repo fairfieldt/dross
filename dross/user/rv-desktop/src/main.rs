@@ -648,6 +648,7 @@ fn click(input: Handle, x: i32, y: i32) {
 /// The launcher, with the bundle's programs and fonts.
 fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool) -> Handle {
     let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
     // What a program on OpenGL needs: gpud on the board, and Mesa's software rasterizer where there's no GPU.
     let graphics: &[(&str, &str)] = if gpu {
         &[("LD_LIBRARY_PATH", "/usr/lib"), ("LD_PRELOAD", "/usr/lib/libgpud_drm.so"), ("GPUD_SOCKET", "/run/gpud/cedar.sock"), ("EGL_PLATFORM", "surfaceless")]
@@ -657,7 +658,17 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     for (key, value) in graphics {
         seed = seed.value(key, value);
     }
-    let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+    // webb3's device key, from the bundle, and the certificates it trusts for the real server (desktop/README.md).
+    if let Some(key) = b.handle("module/webb3-key") {
+        seed = seed
+            .handle("grant/oscar-webb3/key", sys::dup(key, delegated).unwrap())
+            .value("webb3", "webb3.tdf.sh:8789")
+            .value("webb3-at", "192.168.0.199:8789")
+            .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+        if let Some(ca) = b.handle("module/webb3-ca") {
+            seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
+        }
+    }
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
