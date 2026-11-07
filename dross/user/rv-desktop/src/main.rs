@@ -377,7 +377,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         }
         setup
     };
-    let server = start_gl_compositor(&display, resources.platform, resources.system, account, setup(true)).inspect(|_| {
+    let server = start_gl_compositor(&display, resources.platform, resources.system, account, || setup(true)).inspect(|_| {
         // The compositor holds its own duplicates; a client must see it go.
         for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
             sys::close(handle).unwrap();
@@ -584,7 +584,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     // However a terminal ended, it was only that terminal.
     let ended = sys::process_wait(client, sys::after_ms(5000));
     println!("rv-desktop: terminal ended {ended:?}");
-    ended.unwrap();
+    if ended.is_err() {
+        sys::process_terminate(client, 1).unwrap();
+        println!("rv-desktop: terminal stopped {:?}", sys::process_wait(client, sys::after_ms(5000)));
+    }
     sys::close(server).unwrap();
     sys::close(client).unwrap();
     sys::close(input).unwrap();
@@ -626,14 +629,15 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
 }
 /// The compositor on the GPU, when the bundle carries it and gpud is up. Anything
 /// short of its first flip leaves the CPU compositor to take over the same channels.
-fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, system: Handle, account: Handle, setup: Builder) -> Option<Handle> {
+fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, system: Handle, account: Handle, setup: impl FnOnce() -> Builder) -> Option<Handle> {
     // No GPU driver means QEMU: Mesa's software rasterizer, checked pixel by pixel.
     if display.physical && display.driver.is_none() {
         return None;
     }
     let image = boot.handle("module/oscar-windowd-gl")?;
     let (ready, ready_child) = sys::channel_create().unwrap();
-    let setup = setup.handle("ready", ready_child);
+    // Only now: its duplicates of the clients' channels would keep them open if this returned first.
+    let setup = setup().handle("ready", ready_child);
     let (setup, environment): (_, &[&str]) = match &display.driver {
         Some(driver) => (
             setup.value("scanout-token", &format!("{:#x}", driver.scanout_token)),
