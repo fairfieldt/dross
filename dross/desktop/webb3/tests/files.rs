@@ -1402,14 +1402,17 @@ fn busy_while_saving(disk: &MemoryDisk, server: &Server) -> (Duration, Duration,
     });
     server.route("GET /api/notes", |_, socket| answer_with(socket, 200, br#"{"notes":[]}"#));
     net.request(download(1, "/api/files/f1/content", "b.bin", Some(size), None, false));
-    let (mut last, mut gap, mut answer) = (Instant::now(), Duration::ZERO, Duration::ZERO);
+    let (mut last, mut gap, mut answer) = (None::<Instant>, Duration::ZERO, Duration::ZERO);
     let mut asked = None;
     let mut pieces = 0;
     loop {
         match news.recv_timeout(LONG).expect("news") {
+            // From the first event on: how long the stream takes to start isn't what's being asked.
             News::Post(_) => {
-                gap = gap.max(last.elapsed());
-                last = Instant::now();
+                if let Some(last) = last {
+                    gap = gap.max(last.elapsed());
+                }
+                last = Some(Instant::now());
             }
             News::Downloading { done, .. } => {
                 pieces = done;
