@@ -7,7 +7,9 @@ existing `amdgpu_device` ABI. D700 and Van Gogh engine code is unchanged.
 
 The port runs upstream R600-style DMA ring setup, pointers and ring test,
 Evergreen copy/fence emission and GART/TLB setup, and rs600 PTE helpers (also
-used by Evergreen in Linux). The adapter owns one synchronous queue. Each
+used by Evergreen in Linux). `gpud cedar` also runs the CP, GFX ring, IH ring
+and evergreen_cs checker from this crate for Mesa r600; see `rv64/DESKTOP.md`.
+The adapter owns one synchronous queue. Each
 submission is at most 1 MiB and polls a fence/read pointer within 100 ms;
 timeouts disable and poison the ring. It does not load firmware, tune clocks,
 use GPU interrupts, or wait on host events. The native owner enables PCI bus
