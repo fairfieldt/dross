@@ -273,11 +273,13 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5000));
         if launched {
             // More terminals, each stepped from the last: desktop/core/src/server.rs. Each way of ending closes only
-            // that one: the Quit button in the panel of desktop/core/src/app.rs, the window's close box, and failing.
+            // that one: the Quit button in the panel of desktop/trash/src/lib.rs, the window's close box, and failing.
             let mut more = [(0, Handle(0), Handle(0)); 2];
             for (i, window) in more_windows.into_iter().enumerate() {
                 let setup = Builder::default()
                     .handle("window", window)
+                    .handle("file/NotoSans-Regular.ttf", font(SANS))
+                    .handle("file/NotoSansMono-Regular.ttf", font(MONO))
                     .value("width", &format!("{width}"))
                     .value("height", &format!("{height}"));
                 let (terminal, shell) = start_terminal(resources.platform, account, setup, width, height);
@@ -392,11 +394,11 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
 /// A terminal and its PTY bridge, whose shell runs on the Unix server.
 fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, width: u32, height: u32) -> (Handle, Handle) {
     let (front, stream) = sys::channel_create().unwrap();
-    // The terminal's grid: desktop/core/src/app.rs terminal_area, 7 by 16 pixel cells.
+    // The terminal's grid: desktop/trash/src/lib.rs's screen, in NotoSansMono's 8 by 18 pixel cells (87x24 at 800x500).
     let message = Builder::default()
         .handle("terminal", stream)
-        .value("columns", &format!("{}", (width - 98) / 7))
-        .value("rows", &format!("{}", (height - 64) / 16))
+        .value("columns", &format!("{}", (width - 98) / 8))
+        .value("rows", &format!("{}", (height - 64) / 18))
         .send()
         .unwrap();
     let bridge = sys::spawn_linux(
