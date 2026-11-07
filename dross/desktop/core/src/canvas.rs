@@ -1,6 +1,7 @@
 //! Opaque CPU surfaces. All drawing clips; coordinates are signed, sizes are bounded.
 use crate::protocol::Fault;
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
 pub const CHAR_H: i32 = 16;
@@ -88,10 +89,13 @@ pub trait Painter {
     }
 }
 
+static NEXT_CANVAS: AtomicU64 = AtomicU64::new(0);
+
 pub struct Canvas {
     width: u32,
     height: u32,
-    pixels: Vec<u32>,
+    pixels: Arc<Vec<u32>>,
+    id: u64,
     generation: u64,
 }
 impl Canvas {
@@ -107,7 +111,8 @@ impl Canvas {
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: Arc::new(pixels),
+            id: NEXT_CANVAS.fetch_add(1, Ordering::Relaxed),
             generation: 0,
         })
     }
@@ -125,7 +130,29 @@ impl Canvas {
     }
     pub fn pixels_mut(&mut self) -> &mut [u32] {
         self.generation = self.generation.wrapping_add(1);
-        &mut self.pixels
+        Arc::make_mut(&mut self.pixels).as_mut_slice()
+    }
+    /// For a writer about to replace every pixel: if a renderer still holds these,
+    /// it keeps them and this canvas moves to a new buffer without copying them.
+    pub fn pixels_replaced(&mut self) -> &mut [u32] {
+        if Arc::get_mut(&mut self.pixels).is_none() {
+            self.pixels = Arc::new(alloc::vec![0; self.pixels.len()]);
+        }
+        self.pixels_mut()
+    }
+    /// The same pixels for a renderer on another thread. Later writes here leave these as they are.
+    pub fn share(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels.clone(),
+            id: self.id,
+            generation: self.generation,
+        }
+    }
+    /// Stays with this canvas for life, so a GPU renderer can key its texture on it.
+    pub fn id(&self) -> u64 {
+        self.id
     }
     /// Changes whenever the pixels may have, so a GPU renderer can keep them as a
     /// texture between frames instead of uploading them each time.
@@ -137,14 +164,17 @@ impl Canvas {
         if r.w == 0 || r.h == 0 {
             return;
         }
+        let width = self.width as usize;
+        let pixels = Arc::make_mut(&mut self.pixels);
         for y in r.y..r.y + r.h as i32 {
-            let start = y as usize * self.width as usize + r.x as usize;
-            self.pixels[start..start + r.w as usize].fill(color & 0xffffff);
+            let start = y as usize * width + r.x as usize;
+            pixels[start..start + r.w as usize].fill(color & 0xffffff);
         }
     }
     pub fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if self.bounds().contains(x, y) {
-            self.pixels[y as usize * self.width as usize + x as usize] = color & 0xffffff;
+            let at = y as usize * self.width as usize + x as usize;
+            Arc::make_mut(&mut self.pixels)[at] = color & 0xffffff;
         }
     }
     pub fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
@@ -161,7 +191,8 @@ impl Canvas {
                         let py = y.saturating_add(dy as i32);
                         if alpha != 0 && clip.contains(px, py) {
                             let idx = py as usize * self.width as usize + px as usize;
-                            self.pixels[idx] = blend(self.pixels[idx], color, alpha as u32);
+                            let pixels = Arc::make_mut(&mut self.pixels);
+                            pixels[idx] = blend(pixels[idx], color, alpha as u32);
                         }
                     }
                 }
@@ -187,13 +218,15 @@ impl Canvas {
         if area.w == 0 || area.h == 0 || coverage.len() < width as usize * height as usize {
             return;
         }
+        let canvas_width = self.width as usize;
+        let pixels = Arc::make_mut(&mut self.pixels);
         for py in area.y..area.y + area.h as i32 {
             let row = (py - y) as usize * width as usize;
-            let line = py as usize * self.width as usize;
+            let line = py as usize * canvas_width;
             for px in area.x..area.x + area.w as i32 {
                 let alpha = coverage[row + (px - x) as usize] as u32;
                 if alpha != 0 {
-                    let pixel = &mut self.pixels[line + px as usize];
+                    let pixel = &mut pixels[line + px as usize];
                     *pixel = blend(*pixel, color, alpha);
                 }
             }
@@ -210,10 +243,12 @@ impl Canvas {
         if visible.w == 0 || visible.h == 0 {
             return;
         }
+        let width = self.width as usize;
+        let pixels = Arc::make_mut(&mut self.pixels);
         for dy in visible.y..visible.y + visible.h as i32 {
-            let dst = dy as usize * self.width as usize + visible.x as usize;
+            let dst = dy as usize * width + visible.x as usize;
             let src = (dy - y) as usize * source.width as usize + (visible.x - x) as usize;
-            self.pixels[dst..dst + visible.w as usize]
+            pixels[dst..dst + visible.w as usize]
                 .copy_from_slice(&source.pixels[src..src + visible.w as usize]);
         }
     }

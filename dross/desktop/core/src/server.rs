@@ -1136,7 +1136,7 @@ impl Server {
         if w.pending.is_some() {
             return Err(Fault::Geometry);
         }
-        read(w.front.pixels_mut());
+        read(w.front.pixels_replaced());
         for pixel in w.front.pixels_mut() {
             *pixel &= 0xffffff;
         }

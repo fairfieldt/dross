@@ -389,8 +389,48 @@ fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
     }
 }
 
+/// A renderer thread's way to the display.
+#[derive(Clone, Copy)]
+pub struct Flipper {
+    present: Option<Handle>,
+    notify: Handle,
+}
+impl Flipper {
+    /// Show a scanout surface the renderer finished. Returns at the vblank.
+    pub fn flip(&self, buffer: u32) {
+        request_present(self.present, &crate::present::Request::Flip { buffer });
+    }
+    /// Wake the main loop, which may have a frame waiting for the renderer.
+    pub fn wake(&self) {
+        let _ = sys::notify_signal(self.notify, 1);
+    }
+}
+fn request_present(present: Option<Handle>, request: &crate::present::Request) {
+    let Some(channel) = present else {
+        return;
+    };
+    let mut request_bytes = [0; crate::present::MAX_REQUEST];
+    let n = crate::present::encode(request, &mut request_bytes)
+        .unwrap();
+    sys::channel_write(channel, &request_bytes[..n], &[]).expect("present request");
+    let mut response = [0; 8];
+    let (n, handles) = sys::channel_read(channel, &mut response, &mut [], sys::after_ms(2000))
+        .expect("bounded present completion");
+    assert_eq!((n, handles), (8, 0));
+    assert_eq!(
+        u32::from_le_bytes(response[..4].try_into().unwrap()),
+        crate::present::MAGIC
+    );
+    assert_eq!(
+        i32::from_le_bytes(response[4..].try_into().unwrap()),
+        0,
+        "GPU present completion"
+    );
+}
+
 pub struct Display {
     present: Option<Handle>,
+    notify: Handle,
     offset: u64,
     bytes: u64,
     at: *mut u32,
@@ -442,9 +482,9 @@ impl Display {
             self.submit(ranges);
         }
     }
-    /// Show a scanout surface the renderer finished. Returns at the vblank.
-    pub fn flip(&self, buffer: u32) {
-        self.request(&crate::present::Request::Flip { buffer });
+    /// What a renderer on its own thread needs to show its surfaces.
+    pub fn flipper(&self) -> Flipper {
+        Flipper { present: self.present, notify: self.notify }
     }
     fn submit(&self, ranges: Vec<crate::present::Range>) {
         if !ranges.is_empty() {
@@ -452,26 +492,7 @@ impl Display {
         }
     }
     fn request(&self, request: &crate::present::Request) {
-        let Some(channel) = self.present else {
-            return;
-        };
-        let mut request_bytes = [0; crate::present::MAX_REQUEST];
-        let n = crate::present::encode(request, &mut request_bytes)
-            .unwrap();
-        sys::channel_write(channel, &request_bytes[..n], &[]).expect("present request");
-        let mut response = [0; 8];
-        let (n, handles) = sys::channel_read(channel, &mut response, &mut [], sys::after_ms(2000))
-            .expect("bounded present completion");
-        assert_eq!((n, handles), (8, 0));
-        assert_eq!(
-            u32::from_le_bytes(response[..4].try_into().unwrap()),
-            crate::present::MAGIC
-        );
-        assert_eq!(
-            i32::from_le_bytes(response[4..].try_into().unwrap()),
-            0,
-            "GPU present completion"
-        );
+        request_present(self.present, request);
     }
     pub fn present_pixels(&mut self, pixels: &[u32], width: u32) {
         assert_eq!(width, self.width);
@@ -602,8 +623,10 @@ fn run_common(
         dross_abi::vm::READ | dross_abi::vm::WRITE,
     )
     .expect("map framebuffer");
+    let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
         present: b.handle("present"),
+        notify,
         offset,
         bytes: len,
         at: (at + offset) as *mut u32,
@@ -612,7 +635,6 @@ fn run_common(
         width,
         height,
     };
-    let notify = sys::notify_create().expect("seat notification");
     let input = b.handle("input").expect("trusted seat channel");
     let seat_thread = b.handle("cursor").map(|cursor| {
         server.use_hardware_cursor();

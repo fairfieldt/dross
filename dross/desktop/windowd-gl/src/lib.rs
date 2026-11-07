@@ -2,11 +2,15 @@
 //! `canvas::Painter` calls as every other renderer. It draws straight into two
 //! VRAM scanout surfaces that gpud shares by dma-buf, and each frame flips at
 //! vblank. Window pixels are textures, uploaded only when a window changes.
+//! The window server records each frame and moves on; a thread of its own holds
+//! the GL context, replays the frame, waits for the GPU and waits for the vblank.
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, STIPPLE};
+use oscar_desktop_native::windowd::Flipper;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 type EglDisplay = *mut c_void;
 type GlEnum = c_uint;
@@ -186,7 +190,7 @@ pub struct Renderer {
     stippled: Program,
     atlas: c_uint,
     cell: (u32, u32),
-    textures: HashMap<(usize, u32, u32), Texture>,
+    textures: HashMap<u64, Texture>,
 }
 pub struct Surface {
     pub fd: c_int,
@@ -357,7 +361,7 @@ impl Painter for Renderer {
         self.quad(self.bounds(), None);
     }
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
-        let key = (source.pixels().as_ptr() as usize, source.width(), source.height());
+        let key = source.id();
         let generation = source.generation();
         // SAFETY: the pixels are the size just named; a context is current.
         unsafe {
@@ -447,28 +451,113 @@ fn scanout_fd(index: u32, token: u64) -> Result<c_int, String> {
     let fd = unsafe { call(index, token) };
     if fd < 0 { Err(format!("scanout surface {index}: {fd}")) } else { Ok(fd) }
 }
+/// One frame's `Painter` calls, for the render thread. A blit holds the window's
+/// pixels, so a client presenting meanwhile gets a new buffer and waits for nothing.
+enum Command {
+    Desktop(u32),
+    Fill(Rect, u32),
+    Blit(Canvas, i32, i32),
+    Mask { x: i32, y: i32, width: u32, height: u32, coverage: Vec<u8>, color: u32, clip: Rect },
+    Text { x: i32, y: i32, text: String, color: u32, clip: Rect },
+}
+struct Recorder {
+    bounds: Rect,
+    commands: Vec<Command>,
+}
+impl Painter for Recorder {
+    fn bounds(&self) -> Rect {
+        self.bounds
+    }
+    fn fill(&mut self, rect: Rect, color: u32) {
+        self.commands.push(Command::Fill(rect, color));
+    }
+    fn desktop(&mut self, color: u32) {
+        self.commands.push(Command::Desktop(color));
+    }
+    fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
+        self.commands.push(Command::Blit(source.share(), x, y));
+    }
+    fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32, clip: Rect) {
+        self.commands.push(Command::Mask { x, y, width, height, coverage: coverage.to_vec(), color, clip });
+    }
+    fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
+        self.commands.push(Command::Text { x, y, text: text.to_owned(), color, clip });
+    }
+}
+struct Frame {
+    commands: Vec<Command>,
+    flipper: Flipper,
+}
+fn render_frames(mut renderer: Renderer, frames: Receiver<Frame>, done: Sender<()>, mut ready: Option<Handle>) {
+    for Frame { commands, flipper } in frames {
+        renderer.begin();
+        for command in commands {
+            match command {
+                Command::Desktop(color) => renderer.desktop(color),
+                Command::Fill(rect, color) => renderer.fill(rect, color),
+                Command::Blit(source, x, y) => renderer.blit(&source, x, y),
+                Command::Mask { x, y, width, height, coverage, color, clip } => renderer.mask(x, y, width, height, &coverage, color, clip),
+                Command::Text { x, y, text, color, clip } => renderer.text(x, y, &text, color, clip),
+            }
+        }
+        let shown = renderer.finish();
+        flipper.flip(shown as u32);
+        if let Some(channel) = ready.take() {
+            let _ = sys::channel_write(channel, b"ready", &[]);
+        }
+        if done.send(()).is_err() {
+            return;
+        }
+        flipper.wake();
+    }
+}
 fn run() -> Result<i32, String> {
     let b = Bootstrap::read(Handle(1)).map_err(|e| format!("bootstrap: {e:?}"))?;
     let _ = sys::close(Handle(1));
     let value = |key: &str| b.value_u64(key).ok_or_else(|| format!("bootstrap value {key}"));
     let (width, height, stride) = (value("width")? as u32, value("height")? as u32, value("stride")? as u32);
     let token = value("scanout-token")?;
-    let surfaces = [
-        Surface { fd: scanout_fd(0, token)?, pitch_bytes: stride * 4 },
-        Surface { fd: scanout_fd(1, token)?, pitch_bytes: stride * 4 },
-    ];
-    let mut renderer = Renderer::new(width, height, surfaces)?;
-    let mut ready = b.handle("ready");
+    let ready = b.handle("ready");
+    let (send_frame, frames) = channel();
+    let (send_done, done) = channel();
+    let (send_started, started) = channel();
+    // The context belongs to this thread, and so does everything that talks to gpud.
+    std::thread::spawn(move || {
+        let renderer = (|| {
+            let surfaces = [
+                Surface { fd: scanout_fd(0, token)?, pitch_bytes: stride * 4 },
+                Surface { fd: scanout_fd(1, token)?, pitch_bytes: stride * 4 },
+            ];
+            Renderer::new(width, height, surfaces)
+        })();
+        match renderer {
+            Ok(renderer) => {
+                let _ = send_started.send(Ok(()));
+                render_frames(renderer, frames, send_done, ready);
+            }
+            Err(error) => {
+                let _ = send_started.send(Err(error));
+            }
+        }
+    });
+    started.recv().map_err(|_| "render thread failed to start".to_owned())??;
     let spawn: fn(Box<dyn FnOnce() + Send>) = |work| { std::thread::spawn(work); };
     oscar_desktop_native::windowd::SPAWN_THREAD.store(spawn as usize, std::sync::atomic::Ordering::Relaxed);
+    let bounds = Rect::new(0, 0, width, height);
+    let mut rendering = false;
     Ok(oscar_desktop_native::windowd::run_with(b, oscar_desktop::server::TOTAL_PIXELS, |server, display| {
-        renderer.begin();
-        server.paint(&mut renderer).map_err(|_| Error::InvalidArgs)?;
-        let shown = renderer.finish();
-        display.flip(shown as u32);
-        if let Some(channel) = ready.take() {
-            let _ = sys::channel_write(channel, b"ready", &[]);
+        // One frame at a time. New damage waits here and joins the next one.
+        if rendering {
+            match done.try_recv() {
+                Ok(()) => rendering = false,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err(Error::PeerClosed),
+            }
         }
+        let mut recorder = Recorder { bounds, commands: Vec::new() };
+        server.paint(&mut recorder).map_err(|_| Error::InvalidArgs)?;
+        send_frame.send(Frame { commands: recorder.commands, flipper: display.flipper() }).map_err(|_| Error::PeerClosed)?;
+        rendering = true;
         Ok(())
     }))
 }
