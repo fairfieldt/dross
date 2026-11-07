@@ -184,9 +184,9 @@ pub mod sys {
     /// (channel, mask, bits): sets `event::USER` bits on the other end, where it can see them with no message.
     /// A service publishes its state this way; PeerClosed if there's no one there.
     pub const CHANNEL_SIGNAL_PEER: u64 = 63;
-    /// (channel): how many messages wait for the other end to read them, so that a writer can hold back
-    /// what would only go stale in the queue.
-    pub const CHANNEL_QUEUED: u64 = 112;
+    /// (channel): how many messages the other end has read, ever, in the high 32 bits, wrapping, and how many of
+    /// this end's wait for it, in the low 32. A writer can then hold back what would only go stale in the queue.
+    pub const CHANNEL_PROGRESS: u64 = 112;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
     pub const IRQ_BIND: u64 = 102;
     /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
