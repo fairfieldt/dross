@@ -105,8 +105,8 @@ fn uart_receive_interrupt(mapped: u64, _sifive: bool, on: bool) {
     dross_abi::io::device_fence();
 }
 #[cfg(target_arch = "aarch64")]
-fn uart_read(mapped: u64, _sifive: bool) -> u8 {
-    dross_abi::io::read32(mapped) as u8
+fn uart_read(mapped: u64, _sifive: bool) -> Option<u8> {
+    (dross_abi::io::read32(mapped + 0x18) & (1 << 4) == 0).then(|| dross_abi::io::read32(mapped) as u8)
 }
 #[cfg(not(target_arch = "aarch64"))]
 fn uart_receive_interrupt(mapped: u64, sifive: bool, on: bool) {
@@ -123,14 +123,17 @@ fn uart_receive_interrupt(mapped: u64, sifive: bool, on: bool) {
     dross_abi::io::device_fence();
 }
 #[cfg(not(target_arch = "aarch64"))]
-fn uart_read(mapped: u64, sifive: bool) -> u8 {
+fn uart_read(mapped: u64, sifive: bool) -> Option<u8> {
     unsafe {
         if sifive {
-            ((mapped + 4) as *const u32).read_volatile() as u8
+            let value = ((mapped + 4) as *const u32).read_volatile();
+            (value & 0x8000_0000 == 0).then_some(value as u8)
+        } else if ((mapped + 5) as *const u8).read_volatile() & 1 == 0 {
+            None
         } else {
             let value = (mapped as *const u8).read_volatile();
             ((mapped + 2) as *const u8).read_volatile();
-            value
+            Some(value)
         }
     }
 }
@@ -308,14 +311,21 @@ fn main(boot: Handle) -> i32 {
     uart_receive_interrupt(mapped, sifive, true);
     sys::log("rv-smoke: UART RX ready");
     for _ in 0..2 {
-        assert_eq!(
-            sys::notify_wait(notification, sys::after_ms(10000)).unwrap(),
-            1
-        );
-        assert_eq!(uart_read(mapped, sifive), b'Z');
-        // Disable RX IRQ while draining, then re-enable source and controller.
-        dross_abi::io::device_fence();
-        sys::irq_ack(irq).unwrap();
+        // A wakeup needn't mean data: QEMU's 16550 can leave the PLIC a second interrupt for a byte
+        // already read (results/rv64-virt-uart-20261106). The deadline still needs the byte itself.
+        let end = sys::after_ms(10000);
+        let byte = loop {
+            assert_eq!(sys::notify_wait(notification, end).unwrap(), 1);
+            let byte = uart_read(mapped, sifive);
+            // Disable RX IRQ while draining, then re-enable source and controller.
+            dross_abi::io::device_fence();
+            sys::irq_ack(irq).unwrap();
+            if let Some(byte) = byte {
+                break byte;
+            }
+            sys::log("rv-smoke: UART interrupt without data");
+        };
+        assert_eq!(byte, b'Z');
         sys::log("rv-smoke: UART RX received");
     }
     uart_receive_interrupt(mapped, sifive, false);
