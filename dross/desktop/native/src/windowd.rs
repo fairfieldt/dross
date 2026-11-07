@@ -3,7 +3,7 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
-    protocol::{Fault, Input, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
+    protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server},
 };
 
@@ -139,6 +139,41 @@ fn hold_latest(connection: &mut Connection, packet: &Packet) -> bool {
     }
     true
 }
+/// Past the limit input gets dropped, but a client must still end up with the true state: no button or key left down
+/// because its release was lost. So a button change or key release waits with what's held, sent after the client has
+/// read everything before it. A window can hear a release with no press before it. Returns whether it's held.
+fn hold_past_limit(
+    connection: &mut Connection,
+    packet: &Packet,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+) -> bool {
+    let key = match packet.message {
+        Message::Input(Input::Pointer { .. }) => None,
+        Message::Input(Input::Key { usage, logical, state, .. }) => Some((usage, logical, state)),
+        _ => return false,
+    };
+    let same_key = |m: &Packet, usage: u8, logical: Key| {
+        m.window == packet.window
+            && matches!(m.message, Message::Input(Input::Key { usage: u, logical: l, .. }) if u == usage && l == logical)
+    };
+    if let Some((usage, logical, KeyState::Press)) = key {
+        // Pressed again: whatever comes next says what's true, and the old release would arrive after this.
+        connection.held.retain(|m| !same_key(m, usage, logical));
+    }
+    if connection.pending.len() >= MAX_PENDING {
+        flush_with(connection, send);
+    }
+    if connection.dead || connection.pending.len() < MAX_PENDING {
+        return false;
+    }
+    match key {
+        Some((usage, logical, KeyState::Release)) => connection.held.retain(|m| !same_key(m, usage, logical)),
+        Some(_) => return false,
+        None => {}
+    }
+    connection.held.push(packet.clone());
+    true
+}
 /// Sends what's held to a client that has caught up.
 fn release_held(
     connection: &mut Connection,
@@ -178,6 +213,7 @@ fn queue_with(
             .iter_mut()
             .find(|c| c.id == delivery.client && !c.dead)
             && !hold_latest(c, &delivery.packet)
+            && !hold_past_limit(c, &delivery.packet, send)
             && pending_room_with(c, send, delivery_kind(&delivery.packet.message))
         {
             let shape = match delivery.packet.message {
@@ -223,6 +259,7 @@ fn delivery_kind(message: &Message) -> &'static str {
         Message::Preedit(_) => "preedit",
         Message::Input(Input::Pointer { .. }) => "pointer",
         Message::Input(Input::Wheel { .. }) => "wheel",
+        Message::Input(Input::SecondaryPress { .. }) => "wheel",
         Message::FrameDone => "frame-done",
         Message::Focus(_) => "focus",
         _ => "protocol",
