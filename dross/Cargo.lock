@@ -468,6 +468,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "gpud-platform",
+ "oscar-desktop",
  "oscar-desktop-native",
  "pcid",
  "usbd",
