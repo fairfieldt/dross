@@ -3,7 +3,7 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
-    protocol::{Fault, Input, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
+    protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server},
 };
 
@@ -54,9 +54,10 @@ impl Surface {
         )?;
         Ok((surface, client))
     }
-    /// Snapshots what the client wrote, never scene data or addresses.
-    fn read(&self, pixels: &mut [u32]) {
+    /// Snapshots what the client wrote from the pixel numbered `at`, never scene data or addresses.
+    fn read(&self, at: usize, pixels: &mut [u32]) {
         for (j, pixel) in pixels.iter_mut().enumerate() {
+            let j = at + j;
             if j as u64 * 4 >= self.size {
                 break;
             }
@@ -87,6 +88,11 @@ struct Connection {
     id: Client,
     channel: Handle,
     pending: VecDeque<Pending>,
+    /// Input where only the latest matters, not yet sent, one per window and kind. See `hold_latest`.
+    held: Vec<Packet>,
+    pointer_down: bool,
+    /// Input dropped because this client stopped reading.
+    dropped: u64,
     surfaces: Vec<Surface>,
     dead: bool,
     fault: Option<CloseReason>,
@@ -104,6 +110,97 @@ impl Drop for Connection {
         }
     }
 }
+/// A client slower than its input would get a backlog of states already past, then lose its connection for it.
+/// Pointer motion, gamepad state, keyboard state and focus wait here instead, each new one replacing the last, until
+/// the client has read everything sent to it (`release_held`). A press or release carries its own position and goes
+/// through the queue in order. Returns whether `packet` is held, and so dealt with.
+fn hold_latest(connection: &mut Connection, packet: &Packet) -> bool {
+    match packet.message {
+        Message::Input(Input::Pointer { down, .. }) if down != connection.pointer_down => {
+            connection.pointer_down = down;
+            // This one says where the pointer is now, for this window.
+            let same = |m: &Packet| m.window == packet.window && matches!(m.message, Message::Input(Input::Pointer { .. }));
+            connection.held.retain(|m| !same(m));
+            return false;
+        }
+        Message::Input(Input::Pointer { .. } | Input::Gamepad { .. } | Input::KeyboardState { .. }) | Message::Focus(_) => {}
+        _ => return false,
+    }
+    let kind = core::mem::discriminant(&packet.message);
+    let input = |m: &Message| match m {
+        Message::Input(input) => Some(core::mem::discriminant(input)),
+        _ => None,
+    };
+    let held = connection.held.iter_mut().find(|m| {
+        m.window == packet.window && core::mem::discriminant(&m.message) == kind && input(&m.message) == input(&packet.message)
+    });
+    match held {
+        Some(held) => *held = packet.clone(),
+        None => connection.held.push(packet.clone()),
+    }
+    true
+}
+/// Past the limit input gets dropped, but a client must still end up with the true state: no button or key left down
+/// because its release was lost. So a button change or key release waits with what's held, sent after the client has
+/// read everything before it. A window can hear a release with no press before it. Returns whether it's held.
+fn hold_past_limit(
+    connection: &mut Connection,
+    packet: &Packet,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+) -> bool {
+    let key = match packet.message {
+        Message::Input(Input::Pointer { .. }) => None,
+        Message::Input(Input::Key { usage, logical, state, .. }) => Some((usage, logical, state)),
+        _ => return false,
+    };
+    let same_key = |m: &Packet, usage: u8, logical: Key| {
+        m.window == packet.window
+            && matches!(m.message, Message::Input(Input::Key { usage: u, logical: l, .. }) if u == usage && l == logical)
+    };
+    if let Some((usage, logical, KeyState::Press)) = key {
+        // Pressed again: whatever comes next says what's true, and the old release would arrive after this.
+        connection.held.retain(|m| !same_key(m, usage, logical));
+    }
+    if connection.pending.len() >= MAX_PENDING {
+        flush_with(connection, send);
+    }
+    if connection.dead || connection.pending.len() < MAX_PENDING {
+        return false;
+    }
+    match key {
+        Some((usage, logical, KeyState::Release)) => connection.held.retain(|m| !same_key(m, usage, logical)),
+        Some(_) => return false,
+        None => {}
+    }
+    connection.held.push(packet.clone());
+    true
+}
+/// Sends what's held to a client that has caught up.
+fn release_held(
+    connection: &mut Connection,
+    queued: &mut impl FnMut(Handle) -> usize,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+) {
+    if connection.dead || connection.held.is_empty() || !connection.pending.is_empty() || queued(connection.channel) != 0 {
+        return;
+    }
+    while let Some(packet) = connection.held.first() {
+        let Ok(encoded) = packet.encode() else {
+            mark_dead(connection, CloseReason::Encode);
+            return;
+        };
+        match send(connection.channel, &encoded, &[]) {
+            Ok(()) => {
+                connection.held.remove(0);
+            }
+            Err(Error::ShouldWait) => return,
+            Err(error) => {
+                mark_dead(connection, CloseReason::Send(error));
+                return;
+            }
+        }
+    }
+}
 fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
     queue_with(connections, out, &mut sys::channel_write);
 }
@@ -116,6 +213,8 @@ fn queue_with(
         if let Some(c) = connections
             .iter_mut()
             .find(|c| c.id == delivery.client && !c.dead)
+            && !hold_latest(c, &delivery.packet)
+            && !hold_past_limit(c, &delivery.packet, send)
             && pending_room_with(c, send, delivery_kind(&delivery.packet.message))
         {
             let shape = match delivery.packet.message {
@@ -161,6 +260,7 @@ fn delivery_kind(message: &Message) -> &'static str {
         Message::Preedit(_) => "preedit",
         Message::Input(Input::Pointer { .. }) => "pointer",
         Message::Input(Input::Wheel { .. }) => "wheel",
+        Message::Input(Input::SecondaryPress { .. }) => "wheel",
         Message::FrameDone => "frame-done",
         Message::Focus(_) => "focus",
         _ => "protocol",
@@ -180,7 +280,15 @@ fn pending_room_with(
         return false;
     }
     if connection.pending.len() >= MAX_PENDING {
-        mark_dead(connection, CloseReason::PendingLimit(kind));
+        // A program that stopped reading loses input, not its windows. Protocol replies can't be dropped.
+        if matches!(kind, "key" | "text" | "preedit" | "pointer" | "wheel") {
+            if connection.dropped.is_multiple_of(256) {
+                dross_rt::println!("windowd: client {} isn't reading; dropping input ({kind}), {} so far", connection.id, connection.dropped + 1);
+            }
+            connection.dropped += 1;
+        } else {
+            mark_dead(connection, CloseReason::PendingLimit(kind));
+        }
         return false;
     }
     true
@@ -288,6 +396,9 @@ fn connect(
         id,
         channel,
         pending: VecDeque::new(),
+        held: Vec::new(),
+        pointer_down: false,
+        dropped: 0,
         surfaces: Vec::new(),
         dead: false,
         fault: None,
@@ -337,6 +448,11 @@ pub struct Display {
     height: u32,
 }
 impl Display {
+    /// Where a compositor can draw directly: an uploaded staging surface, which is cached memory. A real
+    /// framebuffer is uncached, so reading it to blend would cost more than the copy this saves.
+    pub fn compose_memory(&self) -> Option<*mut u32> {
+        (self.present.is_some() && !self.rgb && self.stride == self.width as usize).then_some(self.at)
+    }
     pub fn present(&mut self, canvas: &Canvas) {
         self.present_pixels(canvas.pixels(), canvas.width());
     }
@@ -345,7 +461,9 @@ impl Display {
         let width = canvas.width() as usize;
         let pixels = canvas.pixels();
         dross_rt::io::device_fence();
-        for rect in damage {
+        // Composed in place (`compose_memory`): nothing to copy.
+        let composed = core::ptr::eq(pixels.as_ptr(), self.at as *const u32);
+        for rect in damage.iter().filter(|_| !composed) {
             let rect = rect.intersect(canvas.bounds());
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
                 let start = y * width + rect.x as usize;
@@ -543,6 +661,11 @@ fn run_common(
         width,
         height,
     };
+    if let Some(memory) = display.compose_memory() && (logical_width, logical_height) == (width, height) {
+        // SAFETY: main validated stride, height and the mapping, which lasts as long as this program, and
+        // the display writes it only through this canvas from here on.
+        unsafe { server.compose_in(memory) };
+    }
     let notify = sys::notify_create().expect("seat notification");
     let input = b.handle("input").expect("trusted seat channel");
     sys::channel_bind(input, notify, 1).expect("bind seat");
@@ -560,6 +683,9 @@ fn run_common(
                 id,
                 channel: *h,
                 pending: VecDeque::new(),
+                held: Vec::new(),
+                pointer_down: false,
+                dropped: 0,
                 surfaces: Vec::new(),
                 dead: false,
                 fault: None,
@@ -675,7 +801,7 @@ fn run_common(
                             };
                             let surfaces = &mut connections[i].surfaces;
                             let out = match p.message {
-                                Message::PresentShared => {
+                                Message::PresentShared { damage } => {
                                     // The oldest, as a newer one waits for the client to take it.
                                     let result = surfaces
                                         .iter()
@@ -683,11 +809,12 @@ fn run_common(
                                         .min_by_key(|s| s.generation)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_shared(
+                                            server.present_damage(
                                                 id,
                                                 p.window,
                                                 p.serial,
-                                                |pixels| surface.read(pixels),
+                                                &damage,
+                                                |at, pixels| surface.read(at, pixels),
                                             )
                                         });
                                     match result {
@@ -708,7 +835,7 @@ fn run_common(
                                                 p.window,
                                                 p.serial,
                                                 generation,
-                                                |pixels| surface.read(pixels),
+                                                |pixels| surface.read(0, pixels),
                                             )
                                         });
                                     match result {
@@ -854,6 +981,9 @@ fn run_common(
                 connections[i].surfaces.clear();
             }
         }
+        for connection in &mut connections {
+            release_held(connection, &mut |channel| sys::channel_queued(channel).unwrap_or(0), &mut sys::channel_write);
+        }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
         if render(&mut server, &mut display).is_err() {
@@ -872,6 +1002,9 @@ fn run_common(
 #[cfg(test)]
 #[path = "windowd_pending_tests.rs"]
 mod pending_tests;
+
+#[path = "windowd_cost.rs"]
+pub mod cost;
 
 #[cfg(test)]
 mod seat_tests {
@@ -916,6 +1049,27 @@ mod seat_tests {
         }
         assert_eq!(requests.iter().filter(|delivery|
             matches!(delivery.packet.message, Message::CloseRequested)).count(), 1);
+    }
+
+    #[test]
+    fn a_surface_is_only_read_inside_its_mapping() {
+        let client: Vec<u32> = (0..8).collect();
+        let surface = core::mem::ManuallyDrop::new(Surface {
+            window: 1,
+            generation: 0,
+            memory: Handle(0),
+            at: client.as_ptr() as u64,
+            size: 32,
+        });
+        let mut pixels = [99; 4];
+        surface.read(2, &mut pixels);
+        assert_eq!(pixels, [2, 3, 4, 5]);
+        let mut pixels = [99; 4];
+        surface.read(6, &mut pixels);
+        assert_eq!(pixels, [6, 7, 99, 99], "what's past the end stays as it was");
+        let mut pixels = [99; 2];
+        surface.read(8, &mut pixels);
+        assert_eq!(pixels, [99, 99]);
     }
 
     #[test]

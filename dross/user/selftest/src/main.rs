@@ -97,7 +97,8 @@ fn main(boot: Handle) -> i32 {
 
 /// One-way latencies (ns, sorted) of 1000 messages from cpu 0 to a thread on cpu 1 that waits for each blocked
 /// in the kernel or spinning on non-blocking reads, of its replies (cpu 0 always blocks), and the round trips;
-/// `pause`: 50 us between messages, so both sides have settled. The TSCs agree to well under a microsecond.
+/// `pause`: 50 us between messages, so both sides have settled. The TSCs agree to well under a microsecond, not always
+/// to less than a message takes, under a loaded host.
 fn one_way(blocking: bool, pause: bool) -> (alloc::vec::Vec<u64>, alloc::vec::Vec<u64>, alloc::vec::Vec<u64>) {
     let (p, q) = sys::channel_create().unwrap();
     let out = Arc::new(dross_rt::Lock::new(alloc::vec::Vec::new()));
@@ -110,7 +111,7 @@ fn one_way(blocking: bool, pause: bool) -> (alloc::vec::Vec<u64>, alloc::vec::Ve
             let now = sys::clock();
             match r {
                 Ok(_) => {
-                    o.with(|v| v.push(now - u64::from_le_bytes(b)));
+                    o.with(|v| v.push(now.saturating_sub(u64::from_le_bytes(b))));
                     if sys::channel_write(q, &sys::clock().to_le_bytes(), &[]).is_err() {
                         break;
                     }
@@ -134,7 +135,7 @@ fn one_way(blocking: bool, pause: bool) -> (alloc::vec::Vec<u64>, alloc::vec::Ve
         sys::channel_write(p, &t0.to_le_bytes(), &[]).unwrap();
         sys::channel_read(p, &mut b, &mut h, FOREVER).unwrap();
         let now = sys::clock();
-        back.push(now - u64::from_le_bytes(b));
+        back.push(now.saturating_sub(u64::from_le_bytes(b)));
         rt.push(now - t0);
     }
     sys::close(p).unwrap();

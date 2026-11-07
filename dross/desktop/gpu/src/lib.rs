@@ -1251,6 +1251,71 @@ mod tests {
         matches_the_cpu(&mut server, "a popup past its window");
     }
 
+    /// What the GPU's draws show for this server's scene.
+    fn drawn(server: &mut Server) -> Canvas {
+        let (width, height) = server.dimensions();
+        let mut frame = Frame::new(width, height).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
+        replay(&frame)
+    }
+
+    #[test]
+    fn frames_of_a_few_rectangles_draw_as_whole_frames_would_and_as_on_the_cpu() {
+        // The same on both: a window, a child across it and a popup past them, each with a first frame.
+        let scene = || {
+            let mut server = Server::new(1280, 800).unwrap();
+            let id = window(&mut server, 1, "Parent");
+            assert!(server.open_child(1, id, 2, false, true));
+            let child = window(&mut server, 2, "Child");
+            let (x, y, ..) = server.window_rect(child).unwrap();
+            server.input(Input::Pointer { x: x + 20, y: y + 50, down: true });
+            server.input(Input::Pointer { x: x + 20, y: y + 50, down: false });
+            let message = Message::CreatePopup {
+                anchor_x: 10,
+                anchor_y: 190,
+                anchor_width: 40,
+                anchor_height: 10,
+                width: 300,
+                height: 100,
+            };
+            let popup = server.request(2, Packet::new(5, child, message))[0].packet.window;
+            let targets = [(1, id, 400), (2, child, 400), (2, popup, 300)];
+            for (client, id, _) in targets {
+                server.present_shared(client, id, 1, |pixels| pixels.fill(0x101010 * client)).unwrap();
+            }
+            (server, targets)
+        };
+        let (mut told, targets) = scene();
+        let (mut whole, _) = scene();
+        assert_eq!(drawn(&mut told).pixels(), drawn(&mut whole).pixels());
+        let damage = [
+            Rect::new(-4, -4, 20, 20),
+            Rect::new(100, 30, 8, 16),
+            Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+            Rect::new(100, 30, 8, 16),
+        ];
+        for (round, (client, id, width)) in targets.into_iter().enumerate() {
+            // A surface that holds the last frame, and in these rectangles the new one.
+            let height = if width == 300 { 100 } else { 200 };
+            let bounds = Rect::new(0, 0, width, height);
+            let mut surface = vec![0x101010 * client; (width * height) as usize];
+            for rect in damage.map(|rect| rect.intersect(bounds)).into_iter().filter(|rect| rect.w != 0 && rect.h != 0) {
+                for row in rect.y..rect.y + rect.h as i32 {
+                    let start = (row as u32 * width) as usize + rect.x as usize;
+                    surface[start..start + rect.w as usize].fill(0xc08040 + round as u32);
+                }
+            }
+            told.present_damage(client, id, 2, &damage, |at, pixels| {
+                pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+            })
+            .unwrap();
+            whole.present_shared(client, id, 2, |pixels| pixels.copy_from_slice(&surface)).unwrap();
+            matches_the_cpu(&mut told, "rectangles");
+            assert!(drawn(&mut told).pixels() == drawn(&mut whole).pixels(), "round {round}");
+        }
+    }
+
     #[test]
     fn sixteen_windows_with_the_largest_masks_fit_the_recording_storage() {
         let mut server = Server::new(4096, 2048).unwrap();

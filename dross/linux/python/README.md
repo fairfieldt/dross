@@ -31,8 +31,8 @@ ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh
 | `test_threading`, `test_thread`, `test_mmap`, `test_fork1`, `test_select`, `test_selectors`, `test_tempfile`, `test_fcntl`, `test_pty`, `test_time` | pass | |
 | `test_subprocess` | 1 failure | Writes 4 MiB + 1 to overflow any pipe; ours hold 8 MiB |
 | `test_signal` | 4 errors | `ITIMER_VIRTUAL`, `ITIMER_PROF` |
-| `test_shutil` | 8 errors | `copy_file_range`, `mkfifo` |
-| `test_os` | 29 errors, 2 failures | timerfd, `sendfile`, `mkfifo`, non-UTF-8 file names, priorities, `sched_setaffinity` |
+| `test_shutil` | 5 errors | `copy_file_range` |
+| `test_os` | 21 errors, 2 failures | timerfd, `sendfile`, non-UTF-8 file names, priorities, `sched_setaffinity` |
 
 `test_socket` runs separately, 749 tests in 1 min 51 s: 401 ok, 322 skipped, 17 errors, 13 failures. What's left is
 `sendfile`, netlink, `/etc/services` (the root has none), `sethostname`, `SO_REUSEPORT`, `TCP_QUICKACK`, abstract socket

@@ -19,8 +19,6 @@ python3 rv64/upload.py /dev/cu.usbserial-201201 \
     target/dross-rv64-rv-gpu.Image \
     --log ../results/rv64/cedar-20261105/native-probe-next.log \
     --expect 'rv-gpu: Cedar native scanout programmed PASS'
-python3 rv64/rom.py ../results/rv64/cedar-20261105/native-probe-next.log \
-    ../results/rv64/cedar-20261105/cedar.rom
 ```
 
 For a board that is already powered on, the tested onboard JTAG path also
@@ -47,12 +45,9 @@ from microSD partition 3, transfers the image to RAM using XMODEM-CRC at
 It refuses to overwrite an existing transcript. No storage or persistent
 firmware settings are written. The image normally takes about three minutes
 to upload at this baud rate. The stock microSD firmware and DTB are required.
-The ROM stage passed on the board and captured its own 64 KiB image,
-`113-R81KD-X10`, CRC32 `341b3eef`. Wait for
-the ROM success marker, rather than the earlier register-probe marker, so the
-whole capture is logged. Extraction checks sequential offsets and CRC32 and
-refuses to overwrite an existing image. Keep this card's ROM in `results/`;
-do not substitute firmware from a different board.
+The driver reads the card's own 64 KiB image, `113-R81KD-X10`, CRC32 `341b3eef`, and
+logs its size and CRC32. A saved copy is `results/rv64/cedar-20261105/cedar.rom`, for
+inspecting it offline; do not substitute firmware from a different board.
 
 `./rv64/build.sh` still builds `rv-smoke` and `target/dross-rv64.Image` for the
 native acceptance runner. The GPU image has its own filename; the generic
@@ -121,7 +116,9 @@ For this card, HDMI `310c` uses encoder `2220` (UNIPHY1 link B), DDC `91`,
 and HPD GPIO 2. Two bounded ProcessI2cChannelTransaction calls set the EDID
 address to zero and read its 128-byte base block into private CPU scratch.
 Signature, checksum and the first detailed timing are checked. Extension
-blocks, hotplug and other output types are not implemented.
+blocks, hotplug and other output types are not implemented. A failed read
+selects 1024×768 at 60 Hz, so `rv-gpu`'s final marker no longer shows that a
+monitor answered; `rv-gpu: native HDMI EDID read PASS` does.
 
 The first scanout supports progressive separate-sync timings up to 1920×1200
 and a 165 MHz pixel clock, with an exact integer PLL solution inside the
@@ -169,7 +166,8 @@ two drivers claiming the same PLIC source independently.
 | ASMedia `1b21:1142` xHCI | Native DMA/MSI, hubs, keyboard/mouse, USB block writes and ext4 marker-file read validated; shared PCI broker | Hotplug and wider device coverage |
 | GEM Ethernet and PHY | Native 1 Gb/s full duplex, DHCP and external binary TCP echo through Netstack3 validated; clean DMA/account teardown | DHCP renewal, physical IPv6 and sustained throughput |
 | microSD over SiFive SPI | Native capacity and block-zero read; SPI state restoration validated | Filesystem/write integration; preserve boot firmware during development |
-| NVMe / M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
+| NVMe, Intel 600p in the M.2 slot (06:00.0) | Native polled `nvmed` on physical DMA: reads, writes, ext4 through fsd across a warm reset, clean stop and DMA reclaim. See `user/nvmed/README.md` | Not in the desktop image; MSI |
+| M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
 | Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data | Capture timing/quality audit and persistent audio-service integration |
 | I²C, TMP451, DA9063 PMIC/RTC | Native identity, temperature and RTC reads with state restoration validated | RTC time setting and power/reset transitions |
 | GPIO, PWM | Firmware nodes present | No native consumer tested |

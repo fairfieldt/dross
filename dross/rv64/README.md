@@ -54,8 +54,9 @@ physical U74 core acceptance result.
 Validated on the original HiFive Unmatched A00, PCB revision 3, with 16 GiB
 RAM, four U74 application harts, and the stock 2021-04-07 U-Boot 2021.01.
 The acceptance suite passed on hardware, including repeated PLIC/UART delivery.
-Current development boots use JTAG RAM uploads and the stock microSD firmware
-and DTB. Earlier USB boot files are no longer a supported boot source: the
+Current development boots fetch the image over the network through a U-Boot
+stored on the microSD, and use the stock firmware and DTB. See
+[uboot/README.md](uboot/README.md). Earlier USB boot files are no longer a supported boot source: the
 disposable USB stick now holds native storage acceptance data.
 
 ### Repeat the physical checks
@@ -84,12 +85,13 @@ python3 rv64/run-unmatched.py target/dross-rv64.Image \
   --expect 'rv-smoke: PASS'
 ```
 
-The runner resets through JTAG, interrupts U-Boot, loads the Image into RAM
-at `0x84000000`, reads the stock DTB from microSD `mmc 0:3`, installs fresh
-private entropy, verifies the Image CRC, and boots at `0x80200000`. It injects
-the two UART `Z` bytes automatically. It preserves `.Image`/`.openocd.log`
-evidence and refuses overwrite. The seeded DTB and entropy are not archived.
-No flash, `saveenv`, SD writes or GPIO operation is involved.
+The runner resets through JTAG, interrupts U-Boot, chains to the stored U-Boot,
+fetches the Image into RAM at `0x84000000`, verifies its SHA-256, reads the stock
+DTB from microSD `mmc 0:3`, installs fresh private entropy, and boots at
+`0x80200000`. It injects the two UART `Z` bytes automatically. It preserves
+`.Image`/`.openocd.log`/`.server.log` evidence and refuses overwrite. The seeded
+DTB and entropy are not archived. No flash, `saveenv`, SD writes or GPIO operation
+is involved. With `--jtag-upload` it loads the files over JTAG instead.
 
 Use the same runner with these additional images and required markers:
 
@@ -100,6 +102,7 @@ Use the same runner with these additional images and required markers:
 | `rv-net-stack` | `dross-rv64-rv-net-stack.Image` | `rv-net-stack: physical GEM, OETH, Netstack3, external TCP client and account/DMA reclamation PASS` |
 | `rv-storage` | `dross-rv64-rv-storage.Image` | `rv-storage: SPI stopped PASS` |
 | `rv-board` | `dross-rv64-rv-board.Image` | `rv-board: I2C stopped and restored PASS` |
+| `rv-nvme` | `dross-rv64-rv-nvme.Image` | `rv-nvme: read-only: programs exited well, bus master off, child account charge 0 PASS` |
 
 `rv-gpu` is silent: it does not start HDMI audio. Avoid `rv-audio-tone` during
 routine regressions; its explicitly selected acceptance clip is still only
@@ -133,7 +136,7 @@ strict interface checking rejected equivalent LAN ingress to its tailnet IP.
 See [`rv-net-stack`](../user/rv-net-stack/README.md) for configuration syntax.
 
 The finite Unix/controller path also accepts a **seedless** DROSSRV1 bundle:
-`run-unmatched.py IMAGE --initrd BUNDLE ...`. It loads the bundle at
+`run-unmatched.py IMAGE --initrd BUNDLE ...`, up to 1 GiB. It loads the bundle at
 `0x90000000`, verifies it, and passes raw initrd size to U-Boot using RAM-only
 `initrd_high`. Rebuild kernel and modules from the source being tested; use
 `rv64/pack.py --external-entropy` for a reusable bundle. Never reuse an archived
@@ -233,6 +236,7 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   temperature/RTC reads and Cedar GPU copies have passed physical acceptance.
   GEM and HDMI audio have separate bounded acceptance programs. See
   [GRAPHICS.md](GRAPHICS.md) and `user/rv-*/README.md`. No virtio drivers
-  were added; NVMe has no installed endpoint on the tested board.
+  were added. NVMe runs from the standalone `rv-nvme` image: see
+  [`user/nvmed`](../user/nvmed/README.md).
 
 See `VALIDATION.md` for commands and recorded results.

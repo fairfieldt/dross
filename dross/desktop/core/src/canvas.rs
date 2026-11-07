@@ -91,9 +91,41 @@ pub trait Painter {
 pub struct Canvas {
     width: u32,
     height: u32,
-    pixels: Vec<u32>,
+    pixels: Pixels,
+}
+/// A canvas's memory: its own, or memory it was given to draw in directly.
+enum Pixels {
+    Owned(Vec<u32>),
+    Given(&'static mut [u32]),
+}
+impl core::ops::Deref for Pixels {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self {
+            Pixels::Owned(pixels) => pixels,
+            Pixels::Given(pixels) => pixels,
+        }
+    }
+}
+impl core::ops::DerefMut for Pixels {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        match self {
+            Pixels::Owned(pixels) => pixels,
+            Pixels::Given(pixels) => pixels,
+        }
+    }
 }
 impl Canvas {
+    /// A canvas drawing directly in `pixels`.
+    /// # Safety
+    /// `pixels` holds `width * height` words, stays mapped for the life of the program, and only this canvas
+    /// writes it. Reading it must be ordinary cached memory to be any faster than a copy.
+    pub unsafe fn in_memory(width: u32, height: u32, pixels: *mut u32) -> Self {
+        let len = width as usize * height as usize;
+        // SAFETY: as the caller promises.
+        let pixels = Pixels::Given(unsafe { core::slice::from_raw_parts_mut(pixels, len) });
+        Self { width, height, pixels }
+    }
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
         if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(Fault::Geometry);
@@ -106,7 +138,7 @@ impl Canvas {
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: Pixels::Owned(pixels),
         })
     }
     pub fn width(&self) -> u32 {

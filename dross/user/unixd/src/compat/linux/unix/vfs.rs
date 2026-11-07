@@ -7,6 +7,7 @@ use alloc::collections::BTreeMap;
 pub const REG: u32 = 0o100000;
 pub const DIR: u32 = 0o040000;
 pub const LINK: u32 = 0o120000;
+pub const FIFO: u32 = 0o010000;
 use core::sync::atomic::AtomicUsize;
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 const MAX_FILE: usize = 8 << 20;
@@ -44,6 +45,8 @@ pub struct Remote {
     links: AtomicU64,
     /// A directory whose entries are in the tree.
     listed: core::sync::atomic::AtomicBool,
+    /// The server's count of native programs' changes when it was listed.
+    listed_at: AtomicU64,
     /// The mount's count of changes when this was last asked about.
     asked: AtomicU64,
     /// Active users retain backing; the node alone must not pin the file in RAM.
@@ -159,6 +162,7 @@ impl Node {
             inode: AtomicU64::new(r.inode.load(Ordering::Acquire)),
             links: AtomicU64::new(r.links.load(Ordering::Acquire)),
             listed: false.into(),
+            listed_at: AtomicU64::new(0),
             content: Mutex::new(Weak::new()),
             asked: AtomicU64::new(u64::MAX),
         });
@@ -602,6 +606,7 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         inode: AtomicU64::new(2),
         links: AtomicU64::new(2),
         listed: false.into(),
+            listed_at: AtomicU64::new(0),
         content: Mutex::new(Weak::new()),
         asked: AtomicU64::new(u64::MAX),
     };
@@ -804,6 +809,7 @@ pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         inode: AtomicU64::new(2),
         links: AtomicU64::new(2),
         listed: false.into(),
+            listed_at: AtomicU64::new(0),
         content: Mutex::new(Weak::new()),
         asked: AtomicU64::new(u64::MAX),
     };
@@ -823,18 +829,49 @@ pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     tree.nodes.insert(path, node);
     Ok(())
 }
-/// Brings a mounted directory's entries into the tree, once.
+/// Whether a directory's entries are in the tree, and nothing a native program did since could have changed them.
+fn listed(r: &Remote) -> bool {
+    r.listed.load(Ordering::Acquire) && r.listed_at.load(Ordering::Acquire) == r.mount.native_changes()
+}
+/// Brings a mounted directory's entries into the tree, and takes out what a native program removed.
 fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
-    let Some(r) = dir
-        .remote
-        .as_ref()
-        .filter(|r| !r.listed.load(Ordering::Acquire))
-    else {
+    let Some(r) = dir.remote.as_ref().filter(|r| !listed(r)) else {
         return Ok(());
     };
+    let again = r.listed.load(Ordering::Acquire);
+    let native = r.mount.native_changes();
+    let changes = r.mount.changes();
     let path = r.path.lock().clone();
     let entries = r.mount.list(&path)?;
     let mut tree = TREE.lock();
+    let prefix = if at == "/" { String::from("/") } else { alloc::format!("{at}/") };
+    // Only if nothing here changed during the question, or a file created since would look removed; next time, if so.
+    let current = r.mount.changes() == changes;
+    if again && current {
+        let gone: Vec<String> = tree
+            .nodes
+            .range(prefix.clone()..)
+            .take_while(|(name, _)| name.starts_with(&prefix))
+            .filter(|(name, node)| {
+                let leaf = &name[prefix.len()..];
+                !leaf.is_empty()
+                    && !leaf.contains('/')
+                    && node.remote.as_ref().is_some_and(|c| Arc::ptr_eq(&c.mount, &r.mount))
+                    && !entries.iter().any(|e| e.name == leaf && e.inode == node.inode())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            let below = alloc::format!("{name}/");
+            let inside: Vec<String> = tree.nodes.range(below.clone()..).take_while(|(n, _)| n.starts_with(&below)).map(|(n, _)| n.clone()).collect();
+            for name in inside {
+                tree.nodes.remove(&name);
+            }
+            if let Some(node) = tree.nodes.remove(&name) {
+                node.forget_content();
+            }
+        }
+    }
     for e in entries {
         let path = if at == "/" {
             alloc::format!("/{}", e.name)
@@ -857,6 +894,7 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
             inode: AtomicU64::new(e.inode),
             links: AtomicU64::new(1),
             listed: false.into(),
+            listed_at: AtomicU64::new(0),
             content: Mutex::new(Weak::new()),
             asked: AtomicU64::new(u64::MAX),
         };
@@ -870,6 +908,9 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
         };
         let node = new_node(&mut tree, attr, e.target, Some(remote));
         tree.nodes.insert(path, node);
+    }
+    if current {
+        r.listed_at.store(native, Ordering::Release);
     }
     r.listed.store(true, Ordering::Release);
     Ok(())
@@ -1034,9 +1075,7 @@ fn lookup_listing(
 fn missing(tree: &Tree, path: &str) -> Miss {
     let dir = parent(path);
     match tree.nodes.get(dir).filter(|d| {
-        d.remote
-            .as_ref()
-            .is_some_and(|r| !r.listed.load(Ordering::Acquire))
+        d.remote.as_ref().is_some_and(|r| !listed(r))
     }) {
         Some(d) => Miss::List(d.clone(), String::from(dir)),
         None => Miss::Error(ENOENT),
@@ -1171,6 +1210,7 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
             inode: AtomicU64::new(0),
             links: AtomicU64::new(1),
             listed: false.into(),
+            listed_at: AtomicU64::new(0),
             content: Mutex::new(Weak::new()),
             asked: AtomicU64::new(u64::MAX),
         };
@@ -1333,7 +1373,8 @@ pub fn entries(path: &str) -> Vec<(String, Arc<Node>)> {
     };
     TREE.lock()
         .nodes
-        .iter()
+        .range(prefix.clone()..)
+        .take_while(|(name, _)| name.starts_with(&prefix))
         .filter_map(|(name, node)| {
             name.strip_prefix(&prefix)
                 .filter(|name| !name.is_empty() && !name.contains('/'))
@@ -1495,6 +1536,7 @@ pub fn link(p: &Process, old: &str, new: &str, follow: bool) -> R {
                 inode: AtomicU64::new(source.inode()),
                 links: AtomicU64::new(source.links() + 1),
                 listed: false.into(),
+            listed_at: AtomicU64::new(0),
                 content: Mutex::new(Weak::new()),
                 asked: AtomicU64::new(u64::MAX),
             };
