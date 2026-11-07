@@ -33,8 +33,8 @@ python3 aarch64/run-desktop.py /path/to/desktop
 
 The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
 data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
-Notepad, Scrawl, Six and Every Control. On macOS, grab the keyboard with Ctrl-Option-G to pass Command shortcuts;
-the same shortcut releases it. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
+Notepad, Scrawl, Six and Every Control. On macOS, Option is the guest's Super key: Option-Space opens the launcher
+and Option-S saves. Ctrl-Option-G grabs or releases input. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
 before closing QEMU. The root archive is temporary; keep your files on `/disk`.
 
 Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is

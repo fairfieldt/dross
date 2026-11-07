@@ -42,5 +42,5 @@ command = [qemu, '-name', 'Dross — AArch64', '-machine', 'virt,gic-version=3',
            '-serial', f'file:{directory}/serial.log',
            '-qmp', f'unix:{directory}/qmp.sock,server=on,wait=off',
            '-monitor', f'unix:{directory}/monitor.sock,server=on,wait=off',
-           '-display', 'none' if args.headless else ('cocoa,full-grab=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot']
+           '-display', 'none' if args.headless else ('cocoa,swap-opt-cmd=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot']
 sys.exit(subprocess.run(command).returncode)
