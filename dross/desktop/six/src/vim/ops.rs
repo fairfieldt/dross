@@ -69,6 +69,9 @@ pub(super) struct Region {
     pub forced: bool,
     pub line_count: usize,
     pub to_end: bool,
+    /// `I` and `A` in a block see its lines differently.
+    pub inserting: bool,
+    pub appending: bool,
 }
 
 /// One line of a block: where the block falls in it. See Vim's `block_prep`.
@@ -204,6 +207,8 @@ impl Vim {
             forced: force.is_some(),
             line_count: last.line - first.line + 1,
             to_end: false,
+            inserting: false,
+            appending: false,
         }
     }
 
@@ -312,13 +317,10 @@ impl Vim {
         let curswant_end = self.window().curswant == usize::MAX && !self.window().set_curswant;
         self.buffer_mut().visual = Some((visual_start, cursor, super::normal::kind_number(kind)));
         let (first, last) = if visual_start < cursor { (visual_start, cursor) } else { (cursor, visual_start) };
-        let kind = if whole_lines && kind != VisualKind::Line && !(kind == VisualKind::Block && matches!(op, Op::Delete | Op::Change)) {
-            VisualKind::Line
-        } else {
-            kind
-        };
+        let kind = if whole_lines { VisualKind::Line } else { kind };
         let line_kind = kind == VisualKind::Line;
         let block = kind == VisualKind::Block;
+        let first = if line_kind { Pos::new(first.line, 0) } else { first };
         let mut region = Region {
             op,
             start: first,
@@ -335,6 +337,8 @@ impl Vim {
             forced: false,
             line_count: last.line - first.line + 1,
             to_end: to_end || (block && curswant_end),
+            inserting: false,
+            appending: false,
         };
         if block {
             let saved = self.mode;
@@ -356,7 +360,7 @@ impl Vim {
             }
         }
         self.mode = Mode::Normal;
-        self.fix_cursor_for_op(first);
+        self.fix_cursor_for_op(if line_kind { Pos::new(first.line, 0) } else { first });
         match op {
             Op::Replace => {
                 if let Some(c) = replace {
@@ -397,10 +401,7 @@ impl Vim {
             let mut most = a_last;
             for line_no in region.start.line..=region.end.line {
                 let line = self.line(line_no);
-                let vcol = vcol_of(&line, line.len(), tabstop);
-                if vcol > 0 {
-                    most = most.max(vcol - 1);
-                }
+                most = most.max(vcol_of(&line, line.len(), tabstop));
             }
             region.end_vcol = most;
         }
@@ -448,7 +449,7 @@ impl Vim {
         if bd.start_vcol < region.start_vcol {
             bd.end_vcol = bd.start_vcol;
             bd.is_short = true;
-            if !is_del {
+            if !is_del || region.appending {
                 bd.endspaces = region.end_vcol - region.start_vcol + 1;
             }
         } else {
@@ -459,10 +460,17 @@ impl Vim {
             let mut pend = pstart;
             bd.end_vcol = bd.start_vcol;
             if bd.end_vcol > region.end_vcol {
-                bd.startspaces = region.end_vcol - region.start_vcol + 1;
-                if is_del {
-                    bd.startspaces = bd.start_char_vcols - (bd.start_vcol - region.start_vcol);
-                    bd.endspaces = bd.end_vcol - region.end_vcol - 1;
+                if region.appending {
+                    bd.startspaces += region.end_vcol - region.start_vcol + 1;
+                    bd.endspaces = bd.start_char_vcols.saturating_sub(bd.startspaces);
+                } else if region.inserting {
+                    bd.endspaces = bd.start_char_vcols.saturating_sub(bd.startspaces);
+                } else {
+                    bd.startspaces = region.end_vcol - region.start_vcol + 1;
+                    if is_del && region.op != Op::ShiftLeft {
+                        bd.startspaces = bd.start_char_vcols - (bd.start_vcol - region.start_vcol);
+                        bd.endspaces = bd.end_vcol - region.end_vcol - 1;
+                    }
                 }
             } else {
                 let mut prev_end = pend;
@@ -474,9 +482,9 @@ impl Vim {
                     pend = next_grapheme(line, pend);
                 }
                 bd.end_vcol = at;
-                if bd.end_vcol <= region.end_vcol && !is_del {
+                if bd.end_vcol <= region.end_vcol && (!is_del || region.appending || region.op == Op::Replace) {
                     bd.is_short = true;
-                    bd.endspaces = 0;
+                    bd.endspaces = if region.appending { region.end_vcol - bd.end_vcol + 1 } else { 0 };
                 } else if bd.end_vcol > region.end_vcol {
                     bd.endspaces = bd.end_vcol - region.end_vcol - 1;
                     if !is_del && bd.endspaces > 0 {
@@ -519,6 +527,8 @@ impl Vim {
             forced: false,
             line_count: last.line - first.line + 1,
             to_end: false,
+            inserting: false,
+            appending: false,
         };
         (first.line..=last.line)
             .map(|line_no| {
@@ -644,11 +654,12 @@ impl Vim {
         if register != Some('_') {
             let value = self.region_register(region);
             let big = region.linewise || region.line_count > 1 || region.big_delete;
+            let within_line = !region.linewise && region.line_count == 1;
             if matches!(register, Some('+' | '*')) {
                 self.effects.push(super::Effect::Copy(value.text()));
-                self.regs.deleted(None, value, big);
+                self.regs.deleted(None, value, big, within_line);
             } else {
-                self.regs.deleted(register, value, big);
+                self.regs.deleted(register, value, big, within_line);
             }
         }
         if region.block {
@@ -659,6 +670,7 @@ impl Vim {
             } else {
                 self.delete_lines(region.start.line, region.line_count);
                 self.begin_line(true, true);
+                self.buffer_mut().saved_line = None;
             }
         } else {
             let end = self.inclusive_end(region);
@@ -780,9 +792,26 @@ impl Vim {
 
     /// `I` and `A` in a block.
     pub(super) fn block_insert_start(&mut self, append: bool, count: usize) {
-        let Mode::Visual(_) = self.mode else { return };
+        let Mode::Visual(kind) = self.mode else { return };
         let cursor = self.cursor();
         let visual_start = self.visual_start;
+        if kind != VisualKind::Block {
+            // On a selection that isn't a block, these only start typing at one of its ends.
+            let (first, last) = if visual_start < cursor { (visual_start, cursor) } else { (cursor, visual_start) };
+            self.buffer_mut().visual = Some((visual_start, cursor, super::normal::kind_number(kind)));
+            self.mode = Mode::Normal;
+            if append {
+                let line = self.line(last.line);
+                let col = if last.col >= line.len() { prev_grapheme(&line, line.len()) } else { last.col };
+                let col = if col > 0 { next_grapheme(&line, col) } else { col };
+                drop(line);
+                self.set_cursor(Pos::new(last.line, col));
+            } else {
+                self.set_cursor(Pos::new(first.line, 0));
+            }
+            self.start_insert_here(count);
+            return;
+        }
         let to_end = self.window().curswant == usize::MAX && !self.window().set_curswant;
         let (first, last) = if visual_start < cursor { (visual_start, cursor) } else { (cursor, visual_start) };
         let mut region = Region {
@@ -801,6 +830,8 @@ impl Vim {
             forced: false,
             line_count: last.line - first.line + 1,
             to_end,
+            inserting: !append,
+            appending: append,
         };
         self.block_columns_visual(&mut region, visual_start, cursor);
         self.buffer_mut().visual = Some((visual_start, cursor, 2));
@@ -811,23 +842,14 @@ impl Vim {
             let line = self.line(region.start.line);
             let len = line.len();
             drop(line);
-            let mut col = (bd.textcol + bd.textlen).min(len);
-            if to_end {
-                col = len;
-            }
+            // To the character right of the block. A line that's too short is made long enough.
+            let col = (bd.textcol + bd.textlen).min(len);
             self.set_cursor(Pos::new(region.start.line, col));
-            if bd.is_short && !to_end {
-                // The first line is too short: it's made long enough.
-                let wanted = region.end_vcol + 1;
-                let line = self.line(region.start.line);
-                let have = vcol_of(&line, line.len(), self.options.tabstop);
-                drop(line);
-                if wanted > have {
-                    let spaces = " ".repeat(wanted - have);
-                    let at = Pos::new(region.start.line, len);
-                    self.edit(at, at, &spaces);
-                    self.set_cursor(Pos::new(region.start.line, len + spaces.len()));
-                }
+            if bd.is_short && !to_end && bd.endspaces > 0 {
+                let spaces = " ".repeat(bd.endspaces);
+                let at = Pos::new(region.start.line, col);
+                self.edit(at, at, &spaces);
+                self.set_cursor(Pos::new(region.start.line, col + spaces.len()));
             }
         } else {
             self.set_cursor(Pos::new(region.start.line, bd.textcol));
@@ -843,64 +865,52 @@ impl Vim {
         self.start_insert_here(count);
     }
 
-    /// Copies what was typed in a block's first line to its others, once Insert mode ends.
+    /// Copies what was typed in a block's first line to its others, once Insert mode ends: Vim's `block_insert`.
     pub(super) fn finish_block_insert(&mut self, edit: super::insert::BlockEdit, inserted: &str) {
         let region = edit.region;
         for line_no in region.start.line + 1..=region.end.line {
-            if edit.append {
-                let bd = self.block_prep(&region, line_no, true);
-                let line = self.line(line_no);
-                let len = line.len();
-                drop(line);
-                if region.to_end {
-                    let at = Pos::new(line_no, len);
-                    self.edit(at, at, inserted);
-                    continue;
-                }
-                if bd.is_short || bd.textcol + bd.textlen >= len {
-                    let line = self.line(line_no);
-                    let have = vcol_of(&line, line.len(), self.options.tabstop);
-                    drop(line);
-                    let want = region.end_vcol + 1;
-                    let mut text = " ".repeat(want.saturating_sub(have));
-                    text.push_str(inserted);
-                    let at = Pos::new(line_no, len);
-                    self.edit(at, at, &text);
-                } else if bd.endspaces > 0 {
-                    // Cutting a tab in two.
-                    let spaces = bd.end_char_vcols - bd.endspaces;
-                    let col = bd.textcol + bd.textlen - 1;
-                    let mut text = " ".repeat(spaces);
-                    text.push_str(inserted);
-                    text.push_str(&" ".repeat(bd.end_char_vcols - spaces));
-                    self.edit(Pos::new(line_no, col), Pos::new(line_no, col + 1), &text);
-                } else {
-                    let at = Pos::new(line_no, bd.textcol + bd.textlen);
-                    self.edit(at, at, inserted);
-                }
+            let bd = self.block_prep(&region, line_no, true);
+            if bd.is_short && !edit.append {
+                continue;
+            }
+            let line = self.line(line_no).into_owned();
+            let (ts_val, spaces, mut count, mut offset);
+            if !edit.append {
+                ts_val = bd.start_char_vcols;
+                spaces = bd.startspaces;
+                count = if spaces != 0 { ts_val.saturating_sub(1) } else { 0 };
+                offset = bd.textcol;
+            } else if !bd.is_short {
+                ts_val = bd.end_char_vcols;
+                spaces = if bd.endspaces != 0 { ts_val.saturating_sub(bd.endspaces) } else { 0 };
+                count = if spaces != 0 { ts_val.saturating_sub(1) } else { 0 };
+                offset = bd.textcol + bd.textlen - usize::from(spaces != 0);
             } else {
-                let bd = self.block_prep(&region, line_no, true);
-                if bd.is_short {
-                    continue;
-                }
-                if bd.startspaces > 0 {
-                    let col = bd.textcol;
-                    let is_tab = self.line(line_no).as_bytes().get(col) == Some(&b'\t');
-                    if is_tab {
-                        let mut text = " ".repeat(bd.startspaces);
-                        text.push_str(inserted);
-                        text.push_str(&" ".repeat(bd.start_char_vcols - bd.startspaces));
-                        self.edit(Pos::new(line_no, col), Pos::new(line_no, col + 1), &text);
-                    } else {
-                        let mut text = " ".repeat(bd.startspaces);
-                        text.push_str(inserted);
-                        self.edit(Pos::new(line_no, col), Pos::new(line_no, col), &text);
-                    }
+                ts_val = bd.end_char_vcols;
+                // With `$`, just to the end of the line.
+                spaces = if region.to_end { 0 } else { (region.end_vcol + 1).saturating_sub(bd.end_vcol) };
+                count = spaces;
+                offset = bd.textcol + bd.textlen;
+            }
+            if spaces > 0 && !line.is_char_boundary(offset) {
+                offset = crate::chars::grapheme_start(&line, offset);
+            }
+            let offset_start = offset.min(line.len());
+            let mut text = " ".repeat(spaces);
+            text.push_str(inserted);
+            let mut removed = 0;
+            if spaces > 0 && !bd.is_short {
+                if line.as_bytes().get(offset_start) == Some(&b'\t') {
+                    // A tab is cut in two.
+                    text.push_str(&" ".repeat(ts_val.saturating_sub(spaces)));
+                    removed = 1;
+                    count += 1;
                 } else {
-                    let at = Pos::new(line_no, bd.textcol);
-                    self.edit(at, at, inserted);
+                    count = spaces;
                 }
             }
+            let _ = count;
+            self.edit(Pos::new(line_no, offset_start), Pos::new(line_no, offset_start + removed), &text);
         }
         self.set_cursor(Pos::new(region.start.line, region.start.col.min(self.buffer().line_len(region.start.line))));
     }
@@ -1177,11 +1187,23 @@ impl Vim {
                 self.set_cursor(Pos::new(region.start.line, 0));
             }
         } else {
-            let end = self.inclusive_end(region);
-            for line_no in region.start.line..=end.line {
-                let from = if line_no == region.start.line { region.start.col } else { 0 };
-                let to = if line_no == end.line { end.col } else { self.buffer().line_len(line_no) };
-                changed |= self.case_range(region.op, Pos::new(line_no, from), Pos::new(line_no, to));
+            // As Vim's: an exclusive end steps back a character first, which on nothing at all has these effects.
+            let last = if region.inclusive { region.end } else { self.decl_step(region.end) };
+            if last < region.start {
+                if last.line < region.start.line {
+                    let len = self.buffer().line_len(region.start.line);
+                    changed |= self.case_range(region.op, region.start, Pos::new(region.start.line, len));
+                }
+            } else {
+                let line = self.line(last.line);
+                let past = next_grapheme(&line, last.col);
+                drop(line);
+                let end = Pos::new(last.line, past);
+                for line_no in region.start.line..=end.line {
+                    let from = if line_no == region.start.line { region.start.col } else { 0 };
+                    let to = if line_no == end.line { end.col } else { self.buffer().line_len(line_no) };
+                    changed |= self.case_range(region.op, Pos::new(line_no, from), Pos::new(line_no, to));
+                }
             }
             self.set_cursor(region.start);
         }
@@ -1191,6 +1213,13 @@ impl Vim {
         let buffer = self.buffer_mut();
         buffer.change_start = if region.linewise { Pos::new(region.start.line, 0) } else { region.start };
         buffer.change_end = region.end;
+    }
+
+    /// One step back, as `dec` does, or the same place at the start of the file.
+    fn decl_step(&self, pos: Pos) -> Pos {
+        let mut walker = super::walk::Walker::new(self.buffer(), pos);
+        walker.dec();
+        walker.pos
     }
 
     fn case_range(&mut self, op: Op, start: Pos, end: Pos) -> bool {
@@ -1260,6 +1289,8 @@ impl Vim {
         self.buffer_mut().change_start = cursor;
         self.buffer_mut().change_end = Pos::new(cursor.line, col);
         self.note_change(Pos::new(cursor.line, col));
+        let mut one = [0; 4];
+        self.regs.inserted = Register::char(c.encode_utf8(&mut one));
     }
 
     /// Joins lines from the cursor's. With `spaces`, a space goes where one's wanted and the next line's indent goes.
@@ -1321,7 +1352,8 @@ impl Vim {
         self.want_curswant();
         self.buffer_mut().change_start = start;
         self.buffer_mut().change_end = Pos::new(first, sum.saturating_sub(1));
-        self.note_change(Pos::new(first, col_result));
+        // The last thing a join does is take the lines away, so that's where the change is said to be.
+        self.note_change(Pos::new(first + 1, 0));
     }
 
     /// `p`, by way of the system clipboard if that's the register.
@@ -1337,6 +1369,9 @@ impl Vim {
             self.wait_for_clipboard(keys);
             return;
         }
+        let cursor = self.cursor();
+        self.buffer_mut().change_start = cursor;
+        self.buffer_mut().change_end = cursor;
         let Some(value) = self.register_for_put(register) else {
             self.building = None;
             self.fail_note(m::register_empty());
@@ -1597,11 +1632,8 @@ impl Vim {
             self.wait_for_clipboard(keys);
             return;
         }
-        let Some(value) = self.register_for_put(register) else {
-            self.stop_visual();
-            self.fail_note(m::register_empty());
-            return;
-        };
+        // What's put is read first, as the delete could write to it. Nothing there, and the delete still happens.
+        let value = self.register_for_put(register);
         let visual = self.redo_visual_info();
         let redo = Redo { register, count, keys: body.to_vec(), visual };
         let saved = self.regs.get('"').cloned();
@@ -1610,6 +1642,10 @@ impl Vim {
         let keep = before;
         self.run_visual_operator(Op::Delete, if keep { Some('_') } else { None }, 0, false, false, None, &[Key::Char('d')]);
         self.building = None;
+        let Some(value) = value else {
+            self.fail_note(m::register_empty());
+            return;
+        };
         let was_empty = self.buffer().no_lines;
         let start = self.buffer().change_start;
         let cursor = self.cursor();
@@ -1700,7 +1736,7 @@ impl Vim {
                 }
             }
         }
-        self.set_cursor(first);
+        self.set_cursor(if kind == VisualKind::Line { Pos::new(first.line, 0) } else { first });
         self.want_curswant();
     }
 
@@ -1927,7 +1963,7 @@ fn adjust_number(line: &str, col: usize, limit: usize, delta: i64, may_look_back
     let value: i128 = line[at..end].parse::<u64>().map(i128::from).unwrap_or(u64::MAX as i128);
     let value = if negative { -value } else { value };
     let new = value + i128::from(delta);
-    let new = new.clamp(i128::from(i64::MIN), i128::from(u64::MAX as i64));
+    let new = new.clamp(i128::from(i64::MIN), i128::from(i64::MAX));
     Some((start, end, format!("{new}")))
 }
 

@@ -736,11 +736,12 @@ impl Vim {
     fn ex_delete(&mut self, range: Range, args: &str) {
         let (range, register) = self.apply_count_range(range, args);
         let register = register.chars().next();
+        self.set_previous_mark();
         let (first, last) = (range.first.max(1) - 1, range.last.max(1) - 1);
         let lines = (first..=last).map(|line| self.line(line).into_owned()).collect();
         let value = Register { lines, kind: RegKind::Line };
         if register != Some('_') {
-            self.regs.deleted(register, value, true);
+            self.regs.deleted(register, value, true, false);
         }
         self.delete_lines(first, last - first + 1);
         self.begin_line(true, true);
@@ -770,9 +771,11 @@ impl Vim {
         }
         self.window_mut().cursor.line = first;
         self.join_lines(last - first + 1, spaces);
+        self.begin_line(true, true);
     }
 
     fn ex_shift(&mut self, range: Range, left: bool, args: &str) {
+        self.set_previous_mark();
         let extra = args.bytes().take_while(|b| *b == if left { b'<' } else { b'>' }).count();
         let amount = extra + 1;
         let (first, last) = (range.first.max(1) - 1, range.last.max(1) - 1);
@@ -817,10 +820,10 @@ impl Vim {
         // Put first, then take away, so the file is never empty in between.
         self.window_mut().cursor.line = target.saturating_sub(1).min(self.line_count() - 1);
         self.do_put(&lines, target == 0, 1, false, Default::default());
-        let (first_now, target_after) = if target <= first { (first + count, target + count) } else { (first, target) };
+        let first_now = if target <= first { first + count } else { first };
         self.delete_lines(first_now, count);
         let lines_now = self.line_count();
-        let end = if target <= first { target_after } else { target_after - count };
+        let end = if target <= first { target + count } else { target };
         self.window_mut().cursor.line = end.saturating_sub(1).min(lines_now - 1);
         self.begin_line(true, true);
         self.note_change(self.cursor());
@@ -848,13 +851,19 @@ impl Vim {
             None => self.regs.get('"').cloned(),
             Some(c) => self.read_special_register(c),
         };
+        // `:0put` is `:1put!`. It goes there whether or not there's anything to put.
+        let above = above || range.last == 0;
+        self.window_mut().cursor.line = range.last.max(1) - 1;
+        self.fix_cursor();
+        let cursor = self.cursor();
+        self.buffer_mut().change_start = cursor;
+        self.buffer_mut().change_end = cursor;
         let Some(mut value) = value.filter(|value| !value.lines.is_empty()) else {
             self.fail_note(m::register_empty());
             return;
         };
         value.kind = RegKind::Line;
         let count = value.lines.len();
-        self.window_mut().cursor.line = range.last.max(1) - 1;
         self.do_put(&value, above, 1, false, Default::default());
         // The cursor goes to the last line put.
         let first_new = self.cursor().line;
@@ -1005,6 +1014,7 @@ impl Vim {
             return;
         }
         pending.reverse();
+        self.set_previous_mark();
         let command = if command.trim().is_empty() { String::from("p") } else { command };
         let buffer = self.buffer_id();
         // What it ran on last: the cursor stays there.
@@ -1043,6 +1053,10 @@ impl Vim {
             None => (String::new(), ""),
         };
         let pattern = if pattern.is_empty() { self.search.text.clone() } else { pattern };
+        if pattern.is_empty() {
+            self.fail_note(m::no_previous_search());
+            return;
+        }
         // `~` in a replacement is the one before.
         let replacement = expand_tilde(&replacement, self.last_substitute.as_ref().map_or("", |sub| sub.replacement.as_str()));
         self.search.text = pattern.clone();
@@ -1145,6 +1159,9 @@ impl Vim {
                 line_no += 1;
                 continue;
             };
+            if !any && !only_count {
+                self.set_previous_mark();
+            }
             any = true;
             replaced += count;
             let breaks = new.bytes().filter(|b| *b == b'\n').count();
@@ -1168,16 +1185,12 @@ impl Vim {
             return;
         }
         if let Some(line) = last_changed {
-            self.set_previous_mark_for_sub();
             self.window_mut().cursor.line = line.min(self.line_count() - 1);
             self.begin_line(true, true);
             self.note_change(Pos::new(line.min(self.line_count() - 1), 0));
         }
     }
 
-    fn set_previous_mark_for_sub(&mut self) {
-        let _ = self.buffer();
-    }
 }
 
 type VecDequeKeys = alloc::collections::VecDeque<Key>;

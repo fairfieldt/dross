@@ -53,11 +53,13 @@ impl Vim {
 
     /// The next `open` after the cursor, for a text object with nothing around the cursor. Quotes don't count.
     pub(super) fn find_forward(&self, open: char) -> Option<Pos> {
+        let close = partner(open as u8)?.0;
         let buffer = self.buffer();
         let cursor = self.cursor();
         let mut line_no = cursor.line;
         let mut line = buffer.line(line_no);
         let mut col = cursor.col;
+        let mut closes = 0usize;
         loop {
             if col >= line.len() {
                 if line_no + 1 >= buffer.line_count() {
@@ -69,8 +71,14 @@ impl Vim {
             } else {
                 col += 1;
             }
-            if line.as_bytes().get(col) == Some(&(open as u8)) {
-                return Some(Pos::new(line_no, col));
+            let c = line.as_bytes().get(col).copied().unwrap_or(0);
+            if c == close {
+                closes += 1;
+            } else if c == open as u8 {
+                if closes == 0 {
+                    return Some(Pos::new(line_no, col));
+                }
+                closes -= 1;
             }
         }
     }

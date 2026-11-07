@@ -115,15 +115,20 @@ fn six_does_what_vim_does() {
         if cursor != case.cursor {
             problems.push(format!("cursor: six {cursor:?}, vim {:?}", case.cursor));
         }
-        if registers != case.registers {
-            for (name, kind, value) in &case.registers {
+        // Six's `.` register holds what went in. Vim's holds the keys that were typed, Backspace and the like among them, so only
+        // text with none of those is compared.
+        let typed_keys = case.keys.replace("<Esc>", "").contains('<');
+        let registers: Vec<_> = registers.into_iter().filter(|(name, _, _)| *name != '.' || !typed_keys).collect();
+        let wanted: Vec<_> = case.registers.iter().filter(|(name, _, _)| *name != '.' || !typed_keys).cloned().collect();
+        if registers != wanted {
+            for (name, kind, value) in &wanted {
                 let mine = registers.iter().find(|(other, _, _)| other == name);
                 if mine.map(|(_, k, v)| (k, v)) != Some((kind, value)) {
                     problems.push(format!("register {name}: six {mine:?}, vim {kind:?} {value:?}"));
                 }
             }
             for (name, kind, value) in &registers {
-                if !case.registers.iter().any(|(other, _, _)| other == name) {
+                if !wanted.iter().any(|(other, _, _)| other == name) {
                     problems.push(format!("register {name}: six {kind:?} {value:?}, vim nothing"));
                 }
             }

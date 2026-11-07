@@ -15,7 +15,7 @@ oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 ropey = { path = "../vendor/ropey", default-features = false }
 memchr = { version = "2", default-features = false, features = ["alloc"] }
-regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "perf-literal", "unicode-perl", "unicode-case"] }
+regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "perf-literal", "unicode-perl", "unicode-case", "unicode-word-boundary"] }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }

@@ -158,6 +158,7 @@ impl Vim {
         let buffer = self.buffer_id();
         let cursor = self.cursor();
         let window = self.window_mut();
+        window.before_previous = Some(window.previous);
         window.previous = cursor;
         window.jumps.retain(|(b, p)| *b != buffer || p.line != cursor.line);
         window.jumps.push((buffer, cursor));
@@ -165,6 +166,17 @@ impl Vim {
             window.jumps.remove(0);
         }
         window.jump_at = window.jumps.len();
+    }
+
+    /// A command that said it was going somewhere and didn't leaves the place to come back to as it was.
+    pub(super) fn check_previous_mark(&mut self) {
+        let cursor = self.cursor();
+        let window = self.window_mut();
+        if let Some(before) = window.before_previous.take()
+            && window.previous == cursor
+        {
+            window.previous = before;
+        }
     }
 
     /// Runs a motion. `None` if it couldn't go, which ends a macro and an operator. The cursor may have moved by then, as it

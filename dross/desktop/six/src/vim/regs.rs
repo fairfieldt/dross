@@ -34,7 +34,7 @@ impl Register {
         match self.kind {
             RegKind::Char => String::from("v"),
             RegKind::Line => String::from("V"),
-            RegKind::Block(width) => format!("\u{16}{width}"),
+            RegKind::Block(width) => format!("\u{16}{}", width + 1),
         }
     }
     /// A register as text to put in a command or a macro.
@@ -106,13 +106,15 @@ impl Registers {
         }
     }
 
-    /// A delete. `big` is one with a line break in it, or from a motion Vi treats as big. Named, it goes there as well.
-    pub fn deleted(&mut self, name: Option<char>, value: Register, big: bool) {
+    /// A delete. `big` is one with a line break in it, or from a motion Vi treats as big, and `within_line` is one that stays on
+    /// one line. Named, it goes there as well.
+    pub fn deleted(&mut self, name: Option<char>, value: Register, big: bool, within_line: bool) {
         let upper = name.is_some_and(|name| name.is_ascii_uppercase());
         if let Some(name) = name {
             self.write(name, value.clone());
         }
-        if big {
+        // Vim's own docs say otherwise, but a delete into a named register does this too.
+        if big || name.is_some() {
             for at in (1..9).rev() {
                 self.numbered[at + 1] = core::mem::take(&mut self.numbered[at]);
             }
@@ -121,7 +123,7 @@ impl Registers {
                 self.unnamed = Some('1');
             }
         }
-        if name.is_none() && !big {
+        if name.is_none() && within_line {
             self.write('-', value);
         }
     }

@@ -106,6 +106,8 @@ pub struct Buffer {
     pub visual: Option<(Pos, Pos, u8)>,
     /// `g;` and `g,`.
     pub change_list: Vec<Pos>,
+    /// What `U` puts back: a line as it was before the latest run of changes to it, and where the cursor was.
+    pub saved_line: Option<(usize, String, usize)>,
     pub language: Language,
     /// The lexer's state at the start of each line, right as far as `lexed`.
     states: Vec<u16>,
@@ -144,6 +146,7 @@ impl Buffer {
             last_cursor: Pos::default(),
             visual: None,
             change_list: Vec::new(),
+            saved_line: None,
             language: Language::Plain,
             states,
             lexed: 0,
@@ -546,6 +549,8 @@ impl Buffer {
         self.states.resize(self.rope.len_lines() + 1, 0);
         self.lexed = 0;
         self.generation += 1;
+        self.change_start = Pos::default();
+        self.change_end = Pos::new(self.line_count() - 1, 0);
         self.changes.push(LineChange { first: 0, removed: usize::MAX, added: usize::MAX, recolored: usize::MAX });
     }
 

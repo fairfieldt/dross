@@ -171,7 +171,7 @@ def keys_to_vim(keys):
     return out
 
 
-SCRIPT = r'''set nocompatible backspace=indent,eol,start nowrap noswapfile viminfo= nomodeline nrformats=bin,hex nostartofline
+SCRIPT = r'''set nocompatible backspace=indent,eol,start nowrap noswapfile viminfo= nomodeline nrformats=bin,hex nostartofline nojoinspaces
 set startofline
 {settings}
 edit {path}
@@ -239,7 +239,7 @@ def write_case(number, case, stream):
     print(f"cursor {case['cursor'][0]} {case['cursor'][1]}", file=stream)
     for name, (lines, kind) in case['regs'].items():
         # What's typed with an arrow or a Backspace in it is Vim's own key codes, which mean nothing outside it.
-        if name == '.' and any('\ufffd' in line for line in lines):
+        if name == '.' and any('\ufffd' in line or any(ord(c) < 0x20 and c != '\t' for c in line) for line in lines):
             continue
         if lines and lines != ['']:
             print(f'reg {name} {escape(kind)} ' + escape('\n'.join(lines)), file=stream)

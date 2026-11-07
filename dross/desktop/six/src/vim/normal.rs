@@ -420,8 +420,10 @@ impl Vim {
             Some(Parsed::Command(Command { register, count, body: rest[..used].to_vec(), action }))
         };
         let op = |op: Op| done(Action::VisualOperator { op, whole_lines: false, to_end: false, replace: None }, 1);
-        let whole = |op: Op| done(Action::VisualOperator { op, whole_lines: true, to_end: false, replace: None }, 1);
         let is_block = self.mode == Mode::Visual(VisualKind::Block);
+        // Capitals take whole lines, except in a block.
+        let whole = |op: Op| done(Action::VisualOperator { op, whole_lines: !is_block, to_end: false, replace: None }, 1);
+        let lines = |op: Op| done(Action::VisualOperator { op, whole_lines: true, to_end: false, replace: None }, 1);
         let first = rest[0];
         match first {
             Key::Char('d' | 'x') | Key::Delete => op(Op::Delete),
@@ -450,7 +452,7 @@ impl Vim {
                     whole(Op::Change)
                 }
             }
-            Key::Char('S' | 'R') => whole(Op::Change),
+            Key::Char('S' | 'R') => lines(Op::Change),
             Key::Char('r') => match rest.get(1) {
                 None => Some(Parsed::Need),
                 Some(Key::Char(c)) => done(Action::VisualOperator { op: Op::Replace, whole_lines: false, to_end: false, replace: Some(*c) }, 2),
@@ -460,9 +462,8 @@ impl Vim {
             },
             Key::Char('o') => done(Action::VisualOther { same_line: false }, 1),
             Key::Char('O') => done(Action::VisualOther { same_line: true }, 1),
-            Key::Char('I') if is_block => done(Action::VisualBlockInsert { append: false }, 1),
-            Key::Char('A') if is_block => done(Action::VisualBlockInsert { append: true }, 1),
-            Key::Char('I' | 'A') => None,
+            Key::Char('I') => done(Action::VisualBlockInsert { append: false }, 1),
+            Key::Char('A') => done(Action::VisualBlockInsert { append: true }, 1),
             Key::Char('i' | 'a') => match parse_object(rest) {
                 P::Need => Some(Parsed::Need),
                 P::Bad => Some(Parsed::Bad),
@@ -581,6 +582,8 @@ impl Vim {
         let Command { register, count, body, action } = command;
         let count1 = count.max(1);
         let visual = matches!(self.mode, Mode::Visual(_));
+        // What it's translated to is the command that counts, for going back to Insert mode after Ctrl-O.
+        let translated = matches!(action, Action::Translate(_));
         match action {
             Action::Move(motion) => {
                 let cx = Context { count0: count, count1, pending: false, delete_or_change: false, change: false };
@@ -631,10 +634,13 @@ impl Vim {
             Action::Join { spaces } => {
                 self.building = Some(Redo { register, count, keys: body, visual: None });
                 let lines = count1.max(2);
-                if self.cursor().line + lines > self.line_count() {
+                let room = self.line_count() - self.cursor().line;
+                // More than there are takes what there is, if there's more than one.
+                if lines > room && lines <= 2 || room < 2 {
+                    self.building = None;
                     self.fail();
                 } else {
-                    self.join_lines(lines, spaces);
+                    self.join_lines(lines.min(room), spaces);
                 }
             }
             Action::Put { before, cursor_after } => {
@@ -655,9 +661,7 @@ impl Vim {
                     self.fail();
                 }
             }
-            Action::UndoLine => {
-                self.say(m::not_supported());
-            }
+            Action::UndoLine => self.undo_line(),
             Action::UndoTime { back } => {
                 for _ in 0..count1 {
                     let cursor = self.cursor();
@@ -723,7 +727,8 @@ impl Vim {
             }
         }
         self.finish_redo();
-        if self.pending_insert_return && matches!(self.mode, Mode::Normal) && !self.has_pending_command() {
+        self.check_previous_mark();
+        if self.pending_insert_return && !translated && matches!(self.mode, Mode::Normal) && !self.has_pending_command() {
             self.return_to_insert();
         }
     }
@@ -1094,24 +1099,30 @@ impl Vim {
 
     fn change_list(&mut self, older: bool, count: usize) {
         let list_len = self.buffer().change_list.len();
-        let at = self.window().change_at.min(list_len);
-        let new = if older {
-            if at < count {
-                self.fail();
-                return;
-            }
-            at - count
-        } else {
-            if at + count >= list_len {
-                self.fail();
-                return;
-            }
-            at + count
-        };
         if list_len == 0 {
             self.fail();
             return;
         }
+        let at = self.window().change_at.min(list_len);
+        // Past either end it stops at that end, unless it's there already.
+        let new = if older {
+            match at.checked_sub(count) {
+                Some(new) => new,
+                None if at == 0 => {
+                    self.fail();
+                    return;
+                }
+                None => 0,
+            }
+        } else if at + count >= list_len {
+            if at == list_len - 1 {
+                self.fail();
+                return;
+            }
+            list_len - 1
+        } else {
+            at + count
+        };
         let place = self.buffer().change_list[new];
         let window = self.window_mut();
         window.change_at = new;

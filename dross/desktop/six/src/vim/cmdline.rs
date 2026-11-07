@@ -273,6 +273,7 @@ impl Vim {
 
     fn after_cmdline(&mut self) {
         self.finish_redo();
+        self.check_previous_mark();
         if self.pending_insert_return && matches!(self.mode, Mode::Normal) {
             self.return_to_insert();
         }

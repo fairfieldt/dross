@@ -235,6 +235,18 @@ impl Vim {
                     } else {
                         self.one_left();
                     }
+                } else if self.class_here(big) == 0 {
+                    // White space is an object of its own, up to the next word or the end of its line.
+                    loop {
+                        let here = self.cursor();
+                        let line = self.line(here.line);
+                        let next = next_grapheme(&line, here.col);
+                        if next >= line.len() || !line[next..].starts_with([' ', '\t']) {
+                            break;
+                        }
+                        drop(line);
+                        self.set_cursor(Pos::new(here.line, next));
+                    }
                 } else if !self.walk_end_word(big, true, true) {
                     return None;
                 }

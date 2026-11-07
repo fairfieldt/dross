@@ -133,8 +133,10 @@ pub struct Window {
     /// The line at the top of the pane, and how many lines fit.
     pub top: usize,
     pub rows: usize,
-    /// Where `g`` goes: the `'` mark.
+    /// Where `` ` `` goes back to: the `'` mark.
     pub previous: Pos,
+    /// What that was, until the command that changed it has finished.
+    before_previous: Option<Pos>,
     jumps: Vec<(usize, Pos)>,
     jump_at: usize,
     /// Lines changed since the view last looked.
@@ -416,6 +418,7 @@ impl Vim {
         let id = self.buffer_id();
         self.file_arrived(id, read);
         self.set_cursor(Pos::default());
+        self.set_previous_mark();
     }
 
     // Keys.
@@ -427,7 +430,7 @@ impl Vim {
         self.note_is_error = false;
         self.running_keys = 0;
         // Each typed key outside Insert mode and the command line ends an undo step.
-        if !matches!(self.mode, Mode::Insert | Mode::Replace | Mode::CmdLine) || self.ins.arrow_used {
+        if !matches!(self.mode, Mode::Insert | Mode::Replace | Mode::CmdLine) || core::mem::take(&mut self.ins.arrow_used) {
             self.buffer_mut().sync();
         }
         if let Some((_, keys)) = &mut self.recording {
@@ -511,6 +514,9 @@ impl Vim {
                 let Some(window) = self.windows[id].as_mut() else { continue };
                 if window.buffer != buffer {
                     continue;
+                }
+                for change in &changes {
+                    window.previous = shifted(window.previous, change);
                 }
                 if id != current {
                     for change in &changes {
@@ -652,7 +658,36 @@ impl Vim {
     /// Edits the text with the cursor as an undo step would remember it, and notes the place as the last change.
     fn edit(&mut self, start: Pos, end: Pos, text: &str) {
         let cursor = self.cursor();
+        // What `U` goes back to, if this is the first change to this line.
+        if start.line == end.line
+            && !text.contains('\n')
+            && self.buffer().saved_line.as_ref().is_none_or(|(line, _, _)| *line != start.line)
+        {
+            let old = self.line(start.line).into_owned();
+            let col = if cursor.line == start.line { cursor.col } else { 0 };
+            self.buffer_mut().saved_line = Some((start.line, old, col));
+        }
         self.buffer_mut().replace(start, end, text, cursor);
+    }
+
+    /// `U`: the line as it was, which itself can be undone, or undone with `U` again.
+    fn undo_line(&mut self) {
+        let Some((line, old, col)) = self.buffer_mut().saved_line.take() else {
+            self.fail();
+            return;
+        };
+        if line >= self.line_count() {
+            self.fail();
+            return;
+        }
+        let cursor = self.cursor();
+        let now = self.line(line).into_owned();
+        let saved_col = if cursor.line == line { cursor.col } else { col };
+        self.buffer_mut().replace(Pos::new(line, 0), Pos::new(line, now.len()), &old, cursor);
+        self.buffer_mut().saved_line = Some((line, now, saved_col));
+        self.set_cursor(Pos::new(line, col));
+        self.fix_cursor();
+        self.want_curswant();
     }
 
     /// Notes where the last change was: the `.` mark and the change list.
@@ -1023,6 +1058,7 @@ impl Window {
             top: 0,
             rows: 24,
             previous: Pos::default(),
+            before_previous: None,
             jumps: Vec::new(),
             jump_at: 0,
             changes: Vec::new(),

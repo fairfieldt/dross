@@ -186,7 +186,9 @@ impl Vim {
         let mut one = [0; 4];
         let text: &str = c.encode_utf8(&mut one);
         self.insert_text_at_cursor(text);
-        self.ins.inserted.push(c);
+        if !self.ins.repeating {
+            self.ins.inserted.push(c);
+        }
     }
 
     /// Typed text goes in at the cursor. In Replace mode it writes over what's there, and a composing scalar goes with what's before.
@@ -224,7 +226,9 @@ impl Vim {
         let autoindent = self.options.autoindent;
         let was_ai = self.ins.did_ai;
         self.ins.did_ai = false;
-        self.ins.inserted.push('\n');
+        if !self.ins.repeating {
+            self.ins.inserted.push('\n');
+        }
         // What's after the cursor moves down; with an indent, it loses its white.
         let mut from = cursor.col;
         if autoindent {
@@ -251,7 +255,9 @@ impl Vim {
     fn insert_tab(&mut self) {
         self.ins.did_ai = false;
         let (expand, soft, tabstop) = (self.options.expandtab, self.options.softtabstop, self.options.tabstop);
-        self.ins.inserted.push('\t');
+        if !self.ins.repeating {
+            self.ins.inserted.push('\t');
+        }
         if !expand && soft == 0 {
             self.insert_text_at_cursor("\t");
             return;
@@ -302,6 +308,10 @@ impl Vim {
         let start = self.ins.start;
         if cursor.col == 0 {
             if cursor.line == 0 {
+                self.ins.typed.pop();
+                if let Some(building) = &mut self.building {
+                    building.keys.pop();
+                }
                 return;
             }
             // Over the line break.
@@ -716,6 +726,7 @@ impl Vim {
             }
             return;
         }
+        self.ins.repeating = false;
         // An indent nothing went after goes away.
         let cursor = self.cursor();
         if self.ins.did_ai {
@@ -770,13 +781,7 @@ impl Vim {
     }
 
     fn note_change_if_edited(&mut self, cursor: Pos) {
-        let buffer = self.buffer_mut();
-        buffer.last_change = Some(cursor);
-        if buffer.change_list.last().is_none_or(|last| last.line != cursor.line) {
-            buffer.change_list.push(cursor);
-        }
-        let at = buffer.change_list.len();
-        self.window_mut().change_at = at;
+        self.note_change(cursor);
     }
 
     pub(super) fn leave_insert_for_pointer(&mut self) {
