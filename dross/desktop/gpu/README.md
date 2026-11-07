@@ -16,6 +16,8 @@ is a small GPU-drawn application using the native shared-window API. It imports
 that window’s native Memory as the Vulkan transfer destination; it does not copy
 the frame through a CPU pixel buffer. `oscar-vkshare` checks 32 exact frames in an
 imported native Memory object before that path is used for presentation.
+`oscar-raycheck` builds a scene of two instances and traces three rays through it, on the Deck on every boot. On RADV it
+first refuses buffers outside the high address range, where a ray would stop the GPU's waves for good.
 
 `oscar-clockcheck` and `oscar-clockslope` are bounded Van Gogh shader-clock
 diagnostics. Their GLSL is compiled into Cargo's output directory with the

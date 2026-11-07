@@ -39,7 +39,6 @@ Left out:
   screen, and not motion. Use the arrow keys or a stick to keep turning.
 - Resizing and fullscreen: the window stays the size the launcher asks for, 960x600.
 - Network play, music, key repeat for keys that don't type, and the clipboard.
-- Ray-traced shadows: the engine isn't told about ray queries, as they need high GPU addresses, which gpud doesn't offer (below).
 
 ## How it fits together
 
@@ -68,13 +67,13 @@ It checks the missing-data message, a frame reaching the window, a typed command
 the program ends and the desktop stays. With `QUAKE_DATA`, it also checks the demo being drawn, loading the map named `start`,
 walking with a held key, turning with the mouse, both mouse buttons and the wheel.
 
-On 2026-11-05 all of these passed on voyage under KVM (8 vCPUs, QEMU 10.0) with the made-up pak and with the shareware 1.06
-`pak0.pak`. These are correctness checks on the CPU, and say nothing of the frame rate.
+On 2026-11-06 all of these passed on voyage under KVM (8 vCPUs, QEMU 10.0) with the made-up pak and with the shareware 1.06
+`pak0.pak`, with lavapipe's ray queries in use. These are correctness checks on the CPU, and say nothing of the frame rate.
 
 `oscar-vkcheck` now checks what this needs of gpud's DRM adapter on every boot of the Deck's image: empty submits, waiting for
 idle and semaphores. `driver/client/test_sync_file.c` tests the adapter's sync files on a host.
 
-On the Deck, on RADV, the shareware demo played on for at least three minutes with ray queries hidden from the engine, which is
-how it runs. With them, the graphics ring hung within seconds: RADV's traversal rebuilds BVH addresses in the high half of the
-address space, gpud gives clients only the low half, and the load stops the waves with a memory violation:
-`results/deck-20261105-power/quake-f` and `quake-i`. gpud reports a ring that stops making progress.
+The engine uses ray queries where the driver offers them, with `r_rtshadows` at its default of 2. On the Deck they hung the
+graphics ring within seconds while gpud gave clients only the low half of the address space, as RADV's traversal rebuilds BVH
+addresses in the high half: `results/deck-20261105-power/quake-f` and `quake-i`. gpud now has the high range, and
+`oscar-raycheck` tests a ray query on every boot of the Deck's image. gpud reports a ring that stops making progress.

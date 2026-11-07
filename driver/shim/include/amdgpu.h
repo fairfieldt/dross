@@ -78,6 +78,10 @@ extern int amdgpu_lockup_timeout;
 #define AMDGPU_REGS_NO_KIQ (1 << 1)
 #define AMDGPU_REGS_RLC (1 << 2)
 #define AMDGPU_VA_RESERVED_BOTTOM (1ULL << 16)
+/* GFX9 and later translate 48 bits, and addresses are sign-extended from there (Linux amdgpu_gmc.h). */
+#define AMDGPU_GMC_HOLE_START 0x0000800000000000ULL
+#define AMDGPU_GMC_HOLE_END 0xffff800000000000ULL
+#define AMDGPU_GMC_HOLE_MASK 0x0000ffffffffffffULL
 #define AMD_IS_MOBILITY (1UL << 16)
 #define AMD_IS_APU (1UL << 17)
 #define AMDGPU_HAVE_CTX_SWITCH (1 << 0)
