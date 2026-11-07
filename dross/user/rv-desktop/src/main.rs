@@ -738,6 +738,12 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
 /// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout.
 struct SeatLines(String);
 impl SeatLines {
+    /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
+    fn key(input: Handle, usage: u8, down: bool) {
+        let state = if down { KeyState::Press } else { KeyState::Release };
+        send_input(input, Input::SeatKey { usage, state, modifiers: 0 });
+        send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] });
+    }
     fn byte(&mut self, byte: u8, input: Handle, display: &Display) {
         if byte != b'\n' && byte != b'\r' {
             self.0.push(byte as char);
@@ -749,15 +755,18 @@ impl SeatLines {
         let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
         let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
         match command {
-            "d" => send_input(input, Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }),
-            "u" => send_input(input, Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 }),
+            "d" => Self::key(input, usage, true),
+            "u" => Self::key(input, usage, false),
             "h" => {
                 for state in [KeyState::Press, KeyState::Release] {
                     send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
                 }
             }
             "t" => type_text(input, rest),
-            "n" => type_text(input, "\r"),
+            "n" => {
+                Self::key(input, 0x28, true);
+                Self::key(input, 0x28, false);
+            }
             "p" => {
                 if let (Some(x), Some(y), Some(down)) = (numbers.next(), numbers.next(), numbers.next()) {
                     send_input(input, Input::Pointer { x, y, down: down != 0 });
