@@ -23,9 +23,13 @@ Everything under a `target/` directory may be deleted at any time, so keep there
 `~/.config/dross/`; fixtures, images under test and anything to read later go in `results/`. Don't make a script read another
 checkout's `target/`.
 
-When a branch is merged or dropped, remove its worktree with `git worktree remove`, and delete your scratch trees on other machines
-when you finish with them. `scripts/clean-builds.py` deletes any `target/` in this repo's worktrees that has been idle for 3 days, and
-runs daily on pinkerton. To keep a build longer, copy what matters to `results/`.
+When a branch is merged or dropped, remove its worktree with `git worktree remove`. `scripts/clean-builds.py` deletes any `target/` in
+this repo's worktrees that has been idle for 3 days, and runs daily on pinkerton. To keep a build longer, copy what matters to `results/`.
+
+Retire a scratch tree on another machine with `scripts/retire-scratch.py`, never with `rm -rf`, and only when you finish with it. Name
+each folder a build can regenerate with `--drop`; run it without `--delete` first. Logs, and whatever you didn't name, go to `results/`
+with a record of what was dropped. A merge, a passing summary or a request to clean up doesn't make a log disposable: another task may
+need it later, to compare a run or to explain a failure. To remove a log, ask the user.
 
 # Repository layout and handoff
 
