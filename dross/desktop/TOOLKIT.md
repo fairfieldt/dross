@@ -116,7 +116,7 @@ its look and its windowing.
 | Open a window | `Ui::open(backend, UiOptions { width, height, scale, text, intl })` |
 | Add a control | `ui.add(parent, Button::new(m::save()).default())` gives an `Id<Button>`; `ui.root()` is the first parent |
 | Share room | `ui.set_flex(id, 1)`, `ui.set_min_size(id, width, height)`, `Row::new().gap(4).at_end()` |
-| Read or change one | `ui.get(id)`, `ui.update(id, \|widget, cx\| widget.set_text(cx, "..."))` |
+| Read or change one | `ui.get(id)`, `ui.update(id, \|widget, cx\| widget.set_text(cx, "..."))`; `ui.update_in_place` for a change that keeps its size and asks for what to redraw |
 | Stop or hide one | `ui.set_enabled(id, false)`, `ui.set_visible(id, false)`, `ui.remove(id)` |
 | Move the keyboard | `ui.focus(id)`, `ui.report_focus(id)` for `Event::FocusChanged` |
 | Hear what happens | `ui.wait(deadline)` gives an `Event`; several windows go through `AnyWindow::wait` |

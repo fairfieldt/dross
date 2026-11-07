@@ -1096,6 +1096,29 @@ fn events(ui: &mut Ui<Headless>) -> Vec<Event> {
 }
 
 #[test]
+fn an_update_in_place_draws_only_what_the_control_asks_for() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let label = ui.add(root, Label::plain("Some text"));
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|info| info.id == label).unwrap().rect;
+    let frames = ui.backend().frames;
+    ui.update_in_place(label, |_, _| {});
+    assert!(ui.is_clean(), "nothing measured or drawn");
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().frames, frames);
+
+    ui.update_in_place(label, |_, cx| cx.repaint_rect(oscar_ui::Rect::new(1, 2, 3, 4)));
+    assert!(!ui.is_clean());
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().last_damage, [oscar_ui::Rect::new(rect.x + 1, rect.y + 2, 3, 4)]);
+
+    ui.update(label, |_, _| {});
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().last_damage, [rect], "an update draws all of it");
+}
+
+#[test]
 fn a_resize_lays_out_again_and_repaints_all_of_it() {
     let mut ui = open("en");
     let root = ui.root();
