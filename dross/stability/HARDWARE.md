@@ -11,6 +11,7 @@ release the lease between hardware runs.
 | --- | --- | --- |
 | indite.tdf.sh | `Quadra Power Off`, `Quadra Power On` | These control indite's Home plug named espresso; they do not control incite. Wired Oscar address is 192.168.0.66. |
 | enlight.tdf.sh | `computer1poweroff`, `computer1poweron` | Wired Oscar address is 192.168.0.252. The user corrected the original typo and confirmed both shortcuts use computer1*. |
+| HiFive Unmatched A00 | `computer3poweroff`, `computer3poweron` | AC restoration does **not** start this revision. It also requires its power-button contact; the remote Uno/relay is not wired. See [board recovery](../rv64/README.md#repeat-the-physical-checks). |
 
 Sources: task 1750's indite power-cycle history and local
 `~/.claude/projects/-Users-fairfieldt-dev-trashcan/memory/indite-smart-plug.md`;
@@ -19,6 +20,13 @@ and [the user's explicit correction, task 1761 item 1792](https://webb3.tdf.sh/#
 `shortcuts list` was checked on 2026-11-03.
 Always check current leases and the machine's actual state; history is not a
 reservation. Do not change an active desktop or another agent's selected image.
+
+Before cutting AC on the Unmatched A00, account for its separate power-button
+requirement. The smart plug alone cannot recover it. The user confirmed on
+2026-11-07 that the Uno/relay is not wired; do not use or modify the unfinished
+controller. In `results/rv64-followup-1881/physical-power-20261107-002141/`,
+`computer3poweron` returned success but JTAG still read all ones after AC
+restoration. That run has not yet verified its stored filesystem marker.
 
 Explicit STOP/recovery pilots passed on both Macs:
 `results/stability/indite-stop-pilot-20261103/` and
