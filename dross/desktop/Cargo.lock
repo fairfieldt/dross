@@ -1030,6 +1030,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-glwindow"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop-native",
+]
+
+[[package]]
 name = "oscar-http"
 version = "0.1.0"
 dependencies = [
@@ -1247,6 +1255,17 @@ dependencies = [
  "pulldown-cmark",
  "ring",
  "serde_json",
+]
+
+[[package]]
+name = "oscar-windowd-gl"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "noto-sans-mono-bitmap",
+ "oscar-desktop",
+ "oscar-desktop-native",
 ]
 
 [[package]]
