@@ -40,7 +40,8 @@ A terminal that closes or fails ends only itself. Ctrl-D on the UART stops the s
 
 With `rv-net` in the bundle, Linux programs and, through the launcher's broker, native ones reach the board's Ethernet. netd
 leases its address by DHCP; the DNS server is set by hand, in `etc/resolv.conf` and the `dns-server` module, as netd doesn't yet
-use the lease's. Without GEM, as on QEMU, Netstack3 has loopback only. Without a physical GPU the supervisor checks itself on QEMU: keys through the seat
+use the lease's. On the board, `wget http://example.com/` in the terminal's shell fetched the page, with DNS, through the LAN's
+router, on the OpenGL desktop too: `results/rv64-linuxnet-20261106/gl-board/gl2.log`. Without GEM, as on QEMU, Netstack3 has loopback only. Without a physical GPU the supervisor checks itself on QEMU: keys through the seat
 run a command in the shell, one terminal closes by Quit, one by its close box and one by failing, and the launcher opens
 another terminal and Doom. `results/rv64-linuxprog-20261106/qemu4/desktop-qemu/uart.log`
 
