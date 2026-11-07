@@ -163,6 +163,14 @@ impl Window {
         };
         Rect::new(x, y, self.front.width(), self.front.height())
     }
+    /// What this window's own pixels fully cover.
+    fn opaque(&self) -> Rect {
+        if self.popup {
+            Rect::new(self.x, self.y, self.front.width(), self.front.height())
+        } else {
+            self.content()
+        }
+    }
     fn close(&self) -> Rect {
         if self.popup {
             return Rect::new(self.x, self.y, 0, 0);
@@ -1606,7 +1614,11 @@ impl Server {
                 canvas: &mut self.screen,
                 clip: *rect,
             };
-            Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, &mut clipped);
+            // Windows are opaque: nothing under the topmost one covering this rectangle can show.
+            match self.windows.iter().rposition(|w| covers(w.opaque(), *rect)) {
+                Some(top) => Self::paint_windows(&self.windows[top..], self.focus, self.pointer, self.cursor, &mut clipped),
+                None => Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, &mut clipped),
+            }
         }
         (&self.screen, damage)
     }
@@ -1632,6 +1644,16 @@ impl Server {
         c: &mut impl Painter,
     ) {
         c.desktop(Theme::DESKTOP);
+        Self::paint_windows(windows, focus, pointer, cursor, c);
+    }
+
+    fn paint_windows(
+        windows: &[Window],
+        focus: Option<u32>,
+        pointer: (i32, i32),
+        cursor: Cursor,
+        c: &mut impl Painter,
+    ) {
         for w in windows {
             if w.popup {
                 c.blit(&w.front, w.x, w.y);

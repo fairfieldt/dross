@@ -3564,3 +3564,51 @@ fn every_renderer_gets_the_same_masks_and_cursors() {
     assert_eq!(painter.masks, [(30, 10, 300, Theme::INK)]);
     assert!(painter.fills > 0);
 }
+/// Damage repaints skip what's covered and join what moved: they must still give exactly what a full repaint does.
+#[test]
+fn damage_repaints_match_a_full_repaint_exactly() {
+    fn step(s: &mut Server, ids: &[u32], n: u32) {
+        // A small generator: the sequence only has to reach overlaps, moves and presents, the same in both servers.
+        let r = n.wrapping_mul(2654435761) >> 7;
+        let id = ids[r as usize % ids.len()];
+        match n % 6 {
+            0 | 1 => {
+                let color = 0xff00_0000 | r & 0xff_ffff;
+                reply(s, 1, id, Message::Upload { offset: r % 400, pixels: vec![color; 300] });
+                reply(s, 1, id, Message::Present);
+            }
+            2 => {
+                let at = (r as i32 % 620, (r >> 9) as i32 % 460);
+                s.input(Input::Pointer { x: at.0, y: at.1, down: false });
+            }
+            3 => {
+                // Press whatever is there, title bars included, so windows raise and drags start.
+                let at = (r as i32 % 620, (r >> 9) as i32 % 460);
+                s.input(Input::Pointer { x: at.0, y: at.1, down: true });
+            }
+            4 => {
+                let at = ((r >> 3) as i32 % 620, (r >> 11) as i32 % 460);
+                s.input(Input::Pointer { x: at.0, y: at.1, down: true });
+            }
+            _ => {
+                s.input(Input::Pointer { x: (r >> 5) as i32 % 620, y: (r >> 13) as i32 % 460, down: false });
+            }
+        }
+    }
+    let build = || {
+        let mut s = Server::new(640, 480).unwrap();
+        let ids: Vec<u32> = [(300, 200), (200, 150), (120, 90), (260, 220)].iter().map(|&(w, h)| create(&mut s, 1, w, h)).collect();
+        (s, ids)
+    };
+    let (mut damaged, ids) = build();
+    let (mut full, _) = build();
+    damaged.render_damage();
+    for n in 0..4000 {
+        step(&mut damaged, &ids, n);
+        step(&mut full, &ids, n);
+        let (screen, _) = damaged.render_damage();
+        let mut whole = oscar_desktop::canvas::Canvas::new(640, 480).unwrap();
+        full.paint(&mut whole).unwrap();
+        assert!(screen.pixels() == whole.pixels(), "step {n} differs from a full repaint");
+    }
+}
