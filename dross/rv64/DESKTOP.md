@@ -69,6 +69,8 @@ Known limits:
 - A hart's store in fresh memory has stopped for seconds until something woke an idle hart, which stalled
   gpud's startup on about a third of boots. The cause is unknown. Idle harts now wake every 10 ms as a workaround:
   none in 15 boots against 4 in 11 (`results/rv64-gpu-20261106/stall2/`). The cost in idle power is not measured.
+- The display mode is read from EDID once, at boot. With the monitor unplugged from a splitter, it follows
+  whatever else answers, and a later monitor may show out of range until the next boot.
 - No Vulkan: Mesa has no Vulkan driver for this GPU.
 
 ## Authority and lifetime
