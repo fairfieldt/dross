@@ -1,5 +1,5 @@
 //! One PCI function served to its driver over pcid's protocol, for a platform with no pcid: the function's configuration, its
-//! command register's driver bits, and its register BAR. No IOMMU domains or vectors, so a driver goes on with physical DMA and polling.
+//! command register's driver bits, register BAR, and optional platform-provided MSI-X route. DMA has no IOMMU isolation.
 use crate::designware;
 use alloc::{format, vec::Vec};
 use dross_abi::Error;
@@ -247,7 +247,7 @@ impl<C: ConfigSpace> Broker<C> {
                 Ok(memory) => (Ok(0), Vec::new(), Some(memory)),
                 Err(error) => (Err(error), Vec::new(), None),
             },
-            // No IOMMU domain and no vector: the driver goes on with explicit physical DMA and polling.
+            // No IOMMU domain or plain MSI. MSI-X attachments are handled by serve below.
             op::DISABLE_IRQS if own => (self.disable_irqs(), Vec::new(), None),
             op::DOMAIN | op::MSI if own => (Err(Error::NotFound), Vec::new(), None),
             _ => (Err(Error::AccessDenied), Vec::new(), None),

@@ -1,5 +1,5 @@
 //! nvmed: an NVMe controller for fsd. It owns the first NVMe function that `pci` offers: pcid on x86, with an IOMMU domain
-//! and MSI-X; on RV64 a broker with no domains or vectors, so explicit coherent physical DMA and polling.
+//! and MSI-X; on RV64 a function broker supplies coherent physical DMA and optional shared MSI-X.
 //! Read-only unless started with `%writable=1`. Nothing starts it on its own: init.conf or a supervisor names it.
 #![no_std]
 #![no_main]
