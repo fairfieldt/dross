@@ -47,7 +47,8 @@ account has emptied.
 
 One namespace, no metadata, blocks of 512 to 4096 bytes, 4 KiB controller pages, no hotplug. On RV64 the supervisor's NVMe
 function must already have a BAR from firmware (`pci enum` in U-Boot) or be on QEMU's unassigned host. `rv-nvme` runs as a
-standalone image; it isn't in the desktop image yet, which owns PCI through `rv-gpu`.
+standalone image, and in the desktop under `rv-desktop`, which owns PCI through `rv-gpu`: see
+[`rv64/DESKTOP.md`](../../rv64/DESKTOP.md).
 
 ## Tests
 
