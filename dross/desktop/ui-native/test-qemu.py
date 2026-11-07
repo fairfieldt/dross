@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import base64, hashlib, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import base64, hashlib, importlib.util, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
@@ -1802,13 +1802,68 @@ def without_git(selfhosted, to):
         raise SystemExit('nothing to take out of alpine-cc.tar')
 
 
-def six_real(shipping=False):
+def deck_builder():
+    """deck/build-desktop.py, for what it says a Deck's root and disk hold."""
+    sys.path.insert(0, str(dross / 'deck'))
+    spec = importlib.util.spec_from_file_location('deck_desktop', dross / 'deck/build-desktop.py')
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    return builder
+
+
+def deck_root(builder, selfhosted, to):
+    """A root in memory like a Deck's: Mesa's files, BusyBox and links to the tools on the disk, without what only its GPU needs."""
+    run(sys.executable, dross / 'deck/fetch-mesa.py')
+    mesa = dross / 'target/deck-mesa/rootfs'
+    busybox = dross / 'unix/target/src/busybox-1.37.0'
+    names = []
+    for name in builder.TOOL_TARS:
+        with tarfile.open(selfhosted / name) as tools:
+            names += tools.getnames()
+    with tarfile.open(to, 'w', format=tarfile.USTAR_FORMAT) as tar:
+        def data(name, content):
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+        for name in ['lib', 'usr']:
+            tar.add(mesa / name, arcname=name)
+        tar.add(busybox / 'busybox', arcname='bin/busybox')
+        data('root/.profile', b'')
+        data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
+        data('etc/group', b'root:x:0:\n')
+        for name in (busybox / 'busybox.links').read_text().splitlines():
+            info = tarfile.TarInfo(name.lstrip('/'))
+            info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
+            tar.addfile(info)
+        links = builder.tool_links(names, set(tar.getnames()))
+        print(f'root: {len(links)} links to the disk', flush=True)
+        for name, target in links.items():
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.mode = tarfile.SYMTYPE, target, 0o777
+            tar.addfile(info)
+        data('etc/ld-musl-x86_64.path', builder.tool_library_path())
+
+
+def deck_stick(builder, selfhosted, to):
+    """What deck/README.md says to unpack: the tool tars under tools/."""
+    with tarfile.open(to, 'w', format=tarfile.PAX_FORMAT) as out:
+        for name in builder.TOOL_TARS:
+            with tarfile.open(selfhosted / name) as tar:
+                for member in tar:
+                    member.name = 'tools/' + member.name.removeprefix('./')
+                    if member.islnk():
+                        member.linkname = 'tools/' + member.linkname.removeprefix('./')
+                    out.addfile(member, tar.extractfile(member) if member.isfile() else None)
+
+
+def six_real(shipping=False, deck=False):
     """Six with what it's for, on a root on disk: real Git, Cargo and rust-analyzer, all Linux programs, on a small project. Needs what
     linux/selfhost/run-test.sh needs. With `shipping`, the root has Rust and a compiler but no Git or rust-analyzer until tools/ship.py
-    --tools has sent them over SSH, the same way twice, and the second time sends nothing."""
+    --tools has sent them over SSH, the same way twice, and the second time sends nothing. With `deck`, the root is in memory as a Deck's is, and
+    the project and tools are on a disk at /data as deck/README.md says, with the CPU window server, as QEMU has no Deck's GPU."""
     if ACCEL != 'kvm':
         raise SystemExit('this needs KVM')
-    destination = desktop / 'target/ui-six-real'
+    destination = desktop / ('target/ui-six-deck' if deck else 'target/ui-six-real')
     destination.mkdir(parents=True, exist_ok=True)
     environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
                    'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
@@ -1844,6 +1899,11 @@ def six_real(shipping=False):
             probe.bind(('127.0.0.1', 0))
             port = probe.getsockname()[1]
         network = ['-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22', '-device', 'e1000,netdev=net0']
+    if deck:
+        builder = deck_builder()
+        deck_stick(builder, selfhosted, destination / 'tools.tar')
+        sources = [destination / 'tools.tar']
+        conf = here / 'qemu-six-deck-init.conf'
     source = b'fn main() {\n    let x = ;\n    println!("{x}");\n}\n'
     with tempfile.TemporaryDirectory() as tree:
         tree = Path(tree)
@@ -1863,10 +1923,16 @@ def six_real(shipping=False):
         (project / 'src/main.rs').write_bytes(source)
         (project / 'src/other.rs').write_text('fn broken( {\n')
         (project / 'new.txt').write_text('new\n')
+        if deck:
+            (tree / 'src/.config/six').mkdir(parents=True)
+            (tree / 'src/.config/six/config.toml').write_text('rundir = "/data/src/hello"\n')
         run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '8192'), *sources, tree, stdout=subprocess.DEVNULL)
     rootfs = destination / 'empty.tar'
-    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
-        pass
+    if deck:
+        deck_root(builder, selfhosted, rootfs)
+    else:
+        with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+            pass
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
     machine = NetworkedMachine(destination, [*network, '-drive', f'if=none,id=stick,format=raw,file={disk}',
@@ -1926,7 +1992,8 @@ def six_real(shipping=False):
                     return bool(marks(name)) == wanted
                 machine.until(name, looks)
                 print(f'{name}: after {time.monotonic() - start:.0f} s', flush=True)
-            type_in(':set rootdir=/src\n:set rundir=/src/hello\n:e hello/src/main.rs\n')
+            # On a Deck's layout it's %source-path and the configuration file that say these.
+            type_in(':e hello/src/main.rs\n' if deck else ':set rootdir=/src\n:set rundir=/src/hello\n:e hello/src/main.rs\n')
             time.sleep(3)
             machine.shot(connection, 'opened')
             if marks('opened'):
@@ -2003,7 +2070,7 @@ def six_real(shipping=False):
         raise SystemExit(f'main.rs holds {main_rs!r}, or nothing was built; see {destination}')
     if 'panic' in text:
         raise SystemExit(f'a panic; see {machine.log}')
-    print('six with real programs, sent by ship.py: ok' if shipping else 'six with real programs: ok')
+    print('six with real programs, on the layout of a Deck: ok' if deck else 'six with real programs, sent by ship.py: ok' if shipping else 'six with real programs: ok')
 
 
 def six_cost():
@@ -2098,6 +2165,8 @@ def main():
         return six_real()
     if '--six-ship' in sys.argv:
         return six_real(shipping=True)
+    if '--six-deck' in sys.argv:
+        return six_real(deck=True)
     if '--six-cost' in sys.argv:
         return six_cost()
     if '--six-linux' in sys.argv:

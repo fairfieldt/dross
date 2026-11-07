@@ -14,6 +14,15 @@ from build import ROOT, package, run
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+# With --six, Six's project and tools are on the --data disk. fsd gives Six the project from there and Linux programs see it under /data, so
+# these two have to name one place.
+SOURCE_ON_DISK, SOURCE_PATH = '/src', '/data/src'
+TOOLS_PATH = '/data/tools'
+# What linux/selfhost/fetch.py makes, to unpack under tools/ on the disk.
+TOOL_TARS = ['rust.tar', 'alpine-cc.tar', 'rust-analyzer.tar']
+# Whole directories, as tools look for what's in them by path.
+TOOL_DIRECTORIES = ['usr/local', 'usr/include', 'usr/lib/gcc', 'usr/libexec/gcc', 'usr/libexec/git-core', 'usr/share/git-core',
+                    'usr/x86_64-alpine-linux-musl']
 # Scoped OpRegion grants from the tested LCD F7A0131 firmware. The service
 # rejects any access outside these ranges; readiness is required before DMA.
 ACPI_PORTS = [(0x62, 1), (0x66, 1), (0x64, 1), (0x6c, 1), (0x72, 2),
@@ -41,14 +50,33 @@ def validate_wifi_credentials(path):
         raise ValueError('invalid private Wi-Fi credentials; only US/channel48 is supported')
 
 
+def tool_links(tar_names, taken):
+    """What the root needs to reach the tools on the disk: symbolic links, by the names six-run's PATH and the tools themselves look for, to
+    what's there. `tar_names` are what's in the tool tars and `taken` what the root has already. With no disk, they lead nowhere and a
+    tool is simply not installed."""
+    links = {name: f'{TOOLS_PATH}/{name}' for name in TOOL_DIRECTORIES if name not in taken}
+    for name in tar_names:
+        if name.startswith('usr/bin/') and name.count('/') == 2 and name not in taken:
+            links[name] = f'{TOOLS_PATH}/{name}'
+    return links
+
+
+def tool_library_path():
+    """musl's own list of where libraries are, then the disk's. The root's copies come first, as its programs were tested with those."""
+    return f'/lib\n/usr/local/lib\n/usr/lib\n{TOOLS_PATH}/usr/lib\n{TOOLS_PATH}/lib\n'.encode()
+
+
 def network_driver_lines(args):
     wifi = getattr(args, 'wifi_credentials', None) is not None
     data = getattr(args, 'data', False)
+    six = getattr(args, 'six', False)
     lines = ['channel disk', 'mount data /data'] if data else []
+    if six:
+        lines.append('channel files')
     lines += ['native usbd ' + ('@disk=block ' if data else '') + ('' if wifi else '@ethernet=ethernet ')
               + '@seat=seat %width=1280 %height=800']
     if data:
-        lines.append('native fsd @disk=block @data=service %writable=1')
+        lines.append('native fsd @disk=block @data=service ' + (f'@files=files %files-root={SOURCE_ON_DISK} ' if six else '') + '%writable=1')
     if wifi:
         lines.append('native deck-wifi @ethernet=ethernet '
                      '@module/rtw8822c_fw.bin=file/rtw8822c_fw.bin '
@@ -71,7 +99,9 @@ def session_check_line(geometry, values):
 def launcher_line(args, values):
     """The launcher and what it can start. It needs Mesa's environment for Quake, whose data is the player's own."""
     data = '%quake=/data/quake ' if getattr(args, 'data', False) else ''
-    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {font_grants()} {data}{values}'
+    six = (f'@module/oscar-six=module/oscar-six @module/six-run=module/six-run @files=grant/oscar-six/files %source-path={SOURCE_PATH} '
+           if getattr(args, 'six', False) else '')
+    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {six}{font_grants()} {data}{values}'
 
 
 def check_observation_ms(args):
@@ -90,9 +120,12 @@ def main():
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
+    parser.add_argument('--six', action='store_true', help='add Six, with its project and tools on the --data disk: see README.md')
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
     args = parser.parse_args()
+    if args.six and (not args.data or args.check):
+        parser.error('--six needs --data, and has no bounded check')
     if args.wifi_credentials:
         try:
             validate_wifi_credentials(args.wifi_credentials)
@@ -147,7 +180,23 @@ def main():
          '--features', 'app', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-launcher',
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
+    if args.six:
+        run(['python3', ROOT / 'linux/selfhost/fetch.py'])
+        run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six',
+             '--features', 'app', '--bin', 'oscar-six', '--release', '--target', 'x86_64-unknown-none'])
+        run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'six-run', '--features', 'app', '--release',
+             '--target', 'x86_64-unknown-linux-musl'], env=dict(os.environ, CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld',
+             CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C link-self-contained=yes'))
     stage(args, mesa, target)
+
+
+def stripped(path):
+    """A program's bytes with no symbols, which only make the image bigger."""
+    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+    objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
+    copy = OUT / f'{path.name}.stripped'
+    run([objcopy, '--strip-all', path, copy])
+    return copy.read_bytes()
 
 
 def stage(args, mesa, target):
@@ -175,6 +224,9 @@ def stage(args, mesa, target):
     else:
         files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
         files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
+    if getattr(args, 'six', False):
+        files['oscar-six'] = stripped(desktop / 'target/x86_64-unknown-none/release/oscar-six')
+        files['six-run'] = stripped(desktop / 'target/x86_64-unknown-linux-musl/release/six-run')
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
@@ -207,6 +259,16 @@ def stage(args, mesa, target):
             info = tarfile.TarInfo(name.lstrip('/'))
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
             tar.addfile(info)
+        if getattr(args, 'six', False):
+            names = []
+            for name in TOOL_TARS:
+                with tarfile.open(ROOT / 'target/selfhost' / name) as tools:
+                    names += tools.getnames()
+            for name, target_path in tool_links(names, set(tar.getnames())).items():
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname, info.mode = tarfile.SYMTYPE, target_path, 0o777
+                tar.addfile(info)
+            data('etc/ld-musl-x86_64.path', tool_library_path())
     files['rootfs.tar'] = rootfs.getvalue()
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
         VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json', GPUD_SOCKET='/tmp/gpud.sock')

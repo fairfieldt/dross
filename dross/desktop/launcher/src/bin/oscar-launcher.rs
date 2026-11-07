@@ -236,7 +236,15 @@ impl Desktop<'_> {
 
     /// A new connection for this start of the program, for each service its entry names.
     fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
-        let Some(broker) = &mut self.services else { return Ok(boot) };
+        let Some(broker) = &mut self.services else {
+            // A directory given as a grant is at the same place, and it's this that says where.
+            if entry.services.contains(&SOURCE)
+                && let Some(path) = self.b.value("source-path")
+            {
+                boot = boot.value("files-path", path);
+            }
+            return Ok(boot);
+        };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {

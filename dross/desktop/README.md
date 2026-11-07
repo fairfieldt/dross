@@ -196,6 +196,7 @@ ui-native/test-qemu.py --six-linux  # Six's helper: a command in its terminal, G
 ui-native/test-qemu.py --six-source  # What Six is given through the broker, and what it gets without it
 ui-native/test-qemu.py --six-real  # Real Git, Cargo and rust-analyzer in Six; needs linux/selfhost/fetch.py
 ui-native/test-qemu.py --six-ship  # The same on a root with no Git or rust-analyzer, until tools/ship.py --tools sends them
+ui-native/test-qemu.py --six-deck  # The same on a Deck's layout: a root in memory, with the project and tools on a disk at /data
 ui-native/test-qemu.py --six-cost  # What a key costs in Six's native build
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boot image, the rest from the root disk

@@ -1154,14 +1154,27 @@ impl Six {
         if let Some(inside) = path.strip_prefix('/') {
             return inside.strip_prefix(root.trim_start_matches('/')).map_or_else(|| String::from(path), |rest| String::from(rest.trim_start_matches('/')));
         }
-        match run.strip_prefix(root) {
+        let joined = match run.strip_prefix(root) {
             Some(below) if below.starts_with('/') => format!("{}/{path}", below.trim_start_matches('/')),
             _ => String::from(path),
+        };
+        // Git can name what's above where it runs.
+        let mut parts: Vec<&str> = Vec::new();
+        for part in joined.split('/') {
+            match part {
+                ".." if !parts.is_empty() => {
+                    parts.pop();
+                }
+                "." | "" => {}
+                _ => parts.push(part),
+            }
         }
+        parts.join("/")
     }
 
     fn git_status(&mut self) {
-        let argv = ["git", "status", "--porcelain"].map(String::from).to_vec();
+        // Not --porcelain, whose paths start at the repository, which can be above where this runs.
+        let argv = ["git", "status", "--short"].map(String::from).to_vec();
         self.helper_start(None, argv, Job::Git { text: String::new() });
     }
 
