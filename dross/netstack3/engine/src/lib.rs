@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU64, NonZeroUsize};
 use net_types::ethernet::Mac;
 use net_types::ip::{AddrSubnet, IpAddress as _, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr, Mtu, Subnet};
 use net_types::{AddrAndZone, SpecifiedAddr, UnicastAddr, ZonedAddr};
@@ -28,12 +28,14 @@ use netstack3_tcp::{
 };
 use oscar_netstack3_native::buffers::{ClientBuffers, SocketExtra};
 use oscar_netstack3_native::time::Instant;
-use oscar_netstack3_native::{Bindings, DeviceState, Identifier, TxAllocator};
+use oscar_netstack3_native::{Bindings, DeviceState, Identifier, Ipv6Event, TxAllocator};
 use packet::Buf;
 
 pub const MAX_SOCKETS: usize = 1024;
 pub const MAX_BACKLOG: usize = 128;
-pub const BUFFER_BYTES: usize = 32 * 1024;
+/// 32 KiB held a one-way transfer on the Unmatched to 147 Mb/s up and 124 down, against 172 and 139 with this:
+/// results/rv64-net-20261106/logs/s3-up.log, s3-down.log, cpu-up.log and cpu-down.log.
+pub const BUFFER_BYTES: usize = 128 * 1024;
 /// How long a closed socket waits for its peer to take more of its data, or to finish. Giving up sends a reset, which
 /// loses what is undelivered, and shows a reader that hasn't reached the end yet an error instead.
 const ABANDON_NS: u64 = 30_000_000_000;
@@ -108,6 +110,13 @@ pub struct Config {
     pub prefix: u8,
     pub gateway: Option<[u8; 4]>,
     pub mtu: u32,
+}
+/// Where IPv4 stands, which an address manager may change while sockets are open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Settings {
+    pub address: [u8; 4],
+    pub prefix: u8,
+    pub gateway: Option<[u8; 4]>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -186,6 +195,13 @@ pub struct Engine {
     datagrams: Vec<udp::DatagramSocket>,
     ipv6: Option<Ipv6Config>,
     link_local: [u8; 16],
+    /// From router advertisements. Plain data: the routing table is built from it, for the one device with neighbors.
+    discovered_routes: Vec<(Subnet<Ipv6Addr>, Option<SpecifiedAddr<Ipv6Addr>>)>,
+    discovered_addresses: Vec<[u8; 16]>,
+    addresses_changed: bool,
+    dad_failed: bool,
+    /// Scratch for what NDP has found out.
+    ipv6_events: Vec<Ipv6Event>,
     next_id: u64,
     config: Config,
     link: bool,
@@ -208,7 +224,21 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(config: Config, now_ns: u64) -> Result<Self, Error> {
-        if config.prefix > 32 || config.mtu < 576 || config.mtu > 2000 || config.address == [0; 4] {
+        if config.address == [0; 4] {
+            return Err(Error::Invalid);
+        }
+        let mut engine = Self::without_address(config.mac, config.mtu, now_ns)?;
+        engine.set_ipv4(Some(Ipv4Settings {
+            address: config.address,
+            prefix: config.prefix,
+            gateway: config.gateway,
+        }))?;
+        Ok(engine)
+    }
+    /// With only loopback, until `set_ipv4` gives it an address.
+    pub fn without_address(mac: [u8; 6], mtu: u32, now_ns: u64) -> Result<Self, Error> {
+        let config = Config { mac, address: [0; 4], prefix: 0, gateway: None, mtu };
+        if config.mtu < 576 || config.mtu > 2000 {
             return Err(Error::Invalid);
         }
         let mac = UnicastAddr::new(Mac::new(config.mac)).ok_or(Error::Invalid)?;
@@ -266,62 +296,13 @@ impl Engine {
                 )
                 .map_err(|_| Error::Invalid)?;
         }
-        let address = Ipv4Addr::new(config.address);
         core.api(&mut bindings)
             .device_ip::<Ipv4>()
             .add_ip_addr_subnet(
-                &ethernet.clone().into(),
-                AddrSubnet::new(address, config.prefix).map_err(|_| Error::Invalid)?,
+                &loopback.clone().into(),
+                AddrSubnet::new(Ipv4Addr::new([127, 0, 0, 1]), 8).map_err(|_| Error::Invalid)?,
             )
             .map_err(|_| Error::Invalid)?;
-        for (address, prefix) in [(Ipv4Addr::new([127, 0, 0, 1]), 8), (address, 32)] {
-            core.api(&mut bindings)
-                .device_ip::<Ipv4>()
-                .add_ip_addr_subnet(
-                    &loopback.clone().into(),
-                    AddrSubnet::new(address, prefix).map_err(|_| Error::Invalid)?,
-                )
-                .map_err(|_| Error::Invalid)?;
-        }
-        let mut routes = vec![
-            route(
-                Subnet::new(address.mask(config.prefix), config.prefix)
-                    .map_err(|_| Error::Invalid)?,
-                ethernet.clone().into(),
-                None,
-                100,
-            ),
-            route(
-                Subnet::new(Ipv4Addr::new([127, 0, 0, 0]), 8).unwrap(),
-                loopback.clone().into(),
-                None,
-                0,
-            ),
-            route(
-                Subnet::new(address, 32).unwrap(),
-                loopback.clone().into(),
-                None,
-                0,
-            ),
-        ];
-        if let Some(gateway) = config.gateway {
-            let gateway = SpecifiedAddr::new(Ipv4Addr::new(gateway)).ok_or(Error::Invalid)?;
-            routes.push(route(
-                Subnet::new(Ipv4Addr::new([0; 4]), 0).unwrap(),
-                ethernet.clone().into(),
-                Some(gateway),
-                100,
-            ));
-        }
-        let table = core.api(&mut bindings).routes::<Ipv4>().main_table_id();
-        core.api(&mut bindings).routes::<Ipv4>().set_routes(
-            &table,
-            routes
-                .into_iter()
-                .map(|entry| entry.with_generation(Generation::initial()))
-                .collect(),
-        );
-        drop(table);
         Ok(Self {
             core,
             bindings,
@@ -331,6 +312,11 @@ impl Engine {
             datagrams: Vec::new(),
             ipv6: None,
             link_local: [0; 16],
+            discovered_routes: Vec::new(),
+            discovered_addresses: Vec::new(),
+            addresses_changed: false,
+            dad_failed: false,
+            ipv6_events: Vec::new(),
             next_id: 1,
             config,
             link: true,
@@ -346,6 +332,121 @@ impl Engine {
             all_changed: false,
             alias_check: 0,
         })
+        .map(|mut engine: Self| {
+            engine.set_routes4();
+            engine
+        })
+    }
+    /// Changes the IPv4 address, or gives it up. Sockets using an address that has gone fail, with no route.
+    /// Settings that are the same as before change nothing, as when a lease is renewed.
+    pub fn set_ipv4(&mut self, settings: Option<Ipv4Settings>) -> Result<(), Error> {
+        let next = settings.unwrap_or(Ipv4Settings { address: [0; 4], prefix: 0, gateway: None });
+        if next.prefix > 32 {
+            return Err(Error::Invalid);
+        }
+        let old = Ipv4Settings {
+            address: self.config.address,
+            prefix: self.config.prefix,
+            gateway: self.config.gateway,
+        };
+        if old == next {
+            return Ok(());
+        }
+        let ethernet: DeviceId<Bindings> = self.ethernet.as_ref().unwrap().clone().into();
+        let loopback: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
+        if old.address != next.address || old.prefix != next.prefix {
+            if old.address != [0; 4] {
+                let address = SpecifiedAddr::new(Ipv4Addr::new(old.address)).unwrap();
+                for device in [&ethernet, &loopback] {
+                    self.api()
+                        .device_ip::<Ipv4>()
+                        .del_ip_addr(device, address)
+                        .map_err(|_| Error::Invalid)?;
+                }
+            }
+            if next.address != [0; 4] {
+                let address = Ipv4Addr::new(next.address);
+                self.api()
+                    .device_ip::<Ipv4>()
+                    .add_ip_addr_subnet(
+                        &ethernet,
+                        AddrSubnet::new(address, next.prefix).map_err(|_| Error::Invalid)?,
+                    )
+                    .map_err(|_| Error::Invalid)?;
+                self.api()
+                    .device_ip::<Ipv4>()
+                    .add_ip_addr_subnet(
+                        &loopback,
+                        AddrSubnet::new(address, 32).map_err(|_| Error::Invalid)?,
+                    )
+                    .map_err(|_| Error::Invalid)?;
+            }
+        }
+        drop(ethernet);
+        drop(loopback);
+        self.config.address = next.address;
+        self.config.prefix = next.prefix;
+        self.config.gateway = next.gateway;
+        self.set_routes4();
+        if old.address != next.address && old.address != [0; 4] {
+            self.sockets_lost_address4(old.address);
+        }
+        self.all_changed = true;
+        Ok(())
+    }
+    fn set_routes4(&mut self) {
+        let ethernet: DeviceId<Bindings> = self.ethernet.as_ref().unwrap().clone().into();
+        let loopback: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
+        let mut routes = vec![route(
+            Subnet::new(Ipv4Addr::new([127, 0, 0, 0]), 8).unwrap(),
+            loopback.clone(),
+            None,
+            0,
+        )];
+        if self.config.address != [0; 4] {
+            let address = Ipv4Addr::new(self.config.address);
+            routes.push(route(
+                Subnet::new(address.mask(self.config.prefix), self.config.prefix).unwrap(),
+                ethernet.clone(),
+                None,
+                100,
+            ));
+            routes.push(route(Subnet::new(address, 32).unwrap(), loopback.clone(), None, 0));
+            if let Some(gateway) = self.config.gateway.and_then(|g| SpecifiedAddr::new(Ipv4Addr::new(g))) {
+                routes.push(route(
+                    Subnet::new(Ipv4Addr::new([0; 4]), 0).unwrap(),
+                    ethernet.clone(),
+                    Some(gateway),
+                    100,
+                ));
+            }
+        }
+        drop(ethernet);
+        drop(loopback);
+        let table = self.api().routes::<Ipv4>().main_table_id();
+        self.api().routes::<Ipv4>().set_routes(
+            &table,
+            routes
+                .into_iter()
+                .map(|entry| entry.with_generation(Generation::initial()))
+                .collect(),
+        );
+        drop(table);
+    }
+    fn sockets_lost_address4(&mut self, address: [u8; 4]) {
+        for i in 0..self.sockets.len() {
+            let CoreSocket::V4(core) = self.sockets[i].core.clone() else { continue };
+            let local = match self.api().tcp::<Ipv4>().get_info(&core) {
+                SocketInfo::Bound(x) => x.addr.map(|a| a.addr().ipv4_bytes()),
+                SocketInfo::Connection(x) => Some(x.local_addr.ip.addr().ipv4_bytes()),
+                SocketInfo::Unbound(_) => None,
+            };
+            if local == Some(address) {
+                self.force(i);
+                self.sockets[i].error = Some(Error::NoRoute);
+            }
+        }
+        self.udp_lost_address(address);
     }
     fn api(&mut self) -> CoreApi<'_, &mut Bindings> {
         self.core.api(&mut self.bindings)
@@ -961,7 +1062,7 @@ impl Engine {
         self.link = up;
     }
     pub fn is_local(&self, address: [u8; 4]) -> bool {
-        address[0] == 127 || address == self.config.address
+        address[0] == 127 || (address == self.config.address && address != [0; 4])
     }
     fn ensure_local_alias(&mut self, address: [u8; 4]) -> Result<(), Error> {
         if address[0] != 127 || address == [127, 0, 0, 1] || self.aliases.contains(&address) {
@@ -1176,6 +1277,7 @@ impl Engine {
             }
         }
         self.loopback_pending |= self.bindings.take_rx_pending();
+        self.apply_ipv6_events();
         self.collect_activity();
         if self.now >= self.next_closing {
             self.next_closing = u64::MAX;

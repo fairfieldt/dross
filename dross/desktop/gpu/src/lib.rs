@@ -5,7 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
-use std::{ffi::CStr, path::Path};
+use oscar_desktop::server::Server;
+use std::{ffi::CStr, path::Path, time::Instant};
 
 #[doc(hidden)]
 pub mod power_protocol;
@@ -16,10 +17,19 @@ pub use oscar_desktop::server::TOTAL_PIXELS;
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const WAIT_NS: u64 = 500_000_000;
+/// How long one turn of the window server waits for a frame before going back to its clients: a whole normal frame.
+pub const TURN_WAIT_NS: u64 = 20_000_000;
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv"));
 
+/// What became of a frame: done, or still on the GPU. Late isn't a failure: the frame is left in flight, and everything
+/// the GPU may touch stays as it is until a later wait says Done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Done,
+    Late,
+}
 struct Draw {
     push: [u32; 12],
     clip: Rect,
@@ -489,7 +499,7 @@ impl Renderer {
     pub unsafe fn import_output(&mut self, pointer: *mut u8, bytes: u64, pitch: u32) -> Result<()> {
         let (width, height) = self.output_dimensions();
         ensure!(
-            !self.poisoned && self.external_host,
+            !self.poisoned && !self.in_flight && self.external_host,
             "external host memory unsupported"
         );
         ensure!(
@@ -886,19 +896,47 @@ impl Renderer {
             result
         }
     }
-    pub fn drain(&mut self) -> Result<()> {
+    /// Waits for the frame in flight, if any. A timeout is only Late. Any other failure means the driver has given up on
+    /// the GPU (gpud: no progress on the ring for 10 s), so this renderer is poisoned and its backing kept to process exit.
+    pub fn wait(&mut self, timeout_ns: u64) -> Result<Progress> {
         ensure!(!self.poisoned, "renderer completion is uncertain");
         if self.in_flight {
-            if let Err(error) = unsafe { self.device.wait_for_fences(&[self.fence], true, WAIT_NS) } {
-                self.poisoned = true;
-                bail!("graphics fence failed within {} ms: {error:?}", WAIT_NS / 1_000_000);
+            match unsafe { self.device.wait_for_fences(&[self.fence], true, timeout_ns) } {
+                Ok(()) => self.in_flight = false,
+                Err(vk::Result::TIMEOUT) => return Ok(Progress::Late),
+                Err(error) => {
+                    self.poisoned = true;
+                    bail!("GPU stalled: {error:?}");
+                }
             }
-            self.in_flight = false;
         }
+        Ok(Progress::Done)
+    }
+    pub fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+    pub fn drain(&mut self) -> Result<()> {
+        ensure!(self.wait(WAIT_NS)? == Progress::Done, "graphics fence not done within {} ms", WAIT_NS / 1_000_000);
         Ok(())
     }
+    /// Submits a frame and waits for it, for programs with nothing else to do.
     pub fn render(&mut self, frame: &Frame) -> Result<&[u32]> {
+        self.submit(frame)?;
+        self.drain()?;
+        Ok(self.output())
+    }
+    /// The last finished frame. Only meaningful once `wait` has said Done.
+    pub fn output(&self) -> &[u32] {
+        let (_, output_height) = self.output_dimensions();
+        // SAFETY: the mapping holds this many pixels, and the fence shows the copy into it has finished.
+        unsafe {
+            std::slice::from_raw_parts(self.readback.mapped.cast(), self.output_pitch as usize * output_height as usize)
+        }
+    }
+    /// Starts a frame. There can only be one in flight: wait for the last first.
+    pub fn submit(&mut self, frame: &Frame) -> Result<()> {
         ensure!(!self.poisoned, "renderer lost; restart required");
+        ensure!(!self.in_flight, "a frame is in flight");
         frame.check()?;
         ensure!(
             (frame.width, frame.height) == (self.width, self.height),
@@ -1048,11 +1086,51 @@ impl Renderer {
                 return Err(e.into());
             }
             self.in_flight = true;
-            self.drain()?;
-            Ok(std::slice::from_raw_parts(
-                self.readback.mapped.cast(),
-                self.output_pitch as usize * output_height as usize,
-            ))
+        }
+        Ok(())
+    }
+}
+/// A window server's frames, one turn of its loop at a time, so a long job on the GPU costs frames and not its clients:
+/// input and presents go on being served while a frame is late. Only a stalled GPU ends the turns, with an error.
+#[derive(Default)]
+pub struct Turns {
+    late_since: Option<Instant>,
+}
+impl Turns {
+    /// Finishes the frame in flight, or starts one if the scene has changed, and passes on what's finished.
+    pub fn run(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: &mut Frame,
+        server: &mut Server,
+        present: impl FnOnce(&[u32]) -> Result<(), dross_rt::Error>,
+    ) -> Result<(), dross_rt::Error> {
+        let failed = |error: anyhow::Error| {
+            eprintln!("windowd graphics: {error:#}");
+            dross_rt::Error::NoResources
+        };
+        if !renderer.in_flight() {
+            if !server.is_dirty() {
+                return Ok(());
+            }
+            frame.reset();
+            server.paint(frame).map_err(|_| dross_rt::Error::InvalidArgs)?;
+            renderer.submit(frame).map_err(failed)?;
+        }
+        match renderer.wait(TURN_WAIT_NS).map_err(failed)? {
+            Progress::Late => {
+                if self.late_since.is_none() {
+                    eprintln!("windowd graphics: frame late");
+                    self.late_since = Some(Instant::now());
+                }
+                Ok(())
+            }
+            Progress::Done => {
+                if let Some(since) = self.late_since.take() {
+                    eprintln!("windowd graphics: frame done after {} ms", since.elapsed().as_millis());
+                }
+                present(renderer.output())
+            }
         }
     }
 }
@@ -1060,8 +1138,8 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         // Do not free backing that a timed-out GPU may still access. The server must
         // exit. gpud retains imported and owned backing until its tracked fences finish.
-        // No unbounded device_wait_idle on shutdown.
-        if self.poisoned {
+        // No unbounded device_wait_idle on shutdown. A frame still in flight is the same case.
+        if self.poisoned || self.in_flight {
             // The caller may drop its window/scanout now. Keep Vulkan's separate
             // CPU alias valid for worker threads until the process itself exits.
             if let Some(mapping) = self.readback.native.take() {

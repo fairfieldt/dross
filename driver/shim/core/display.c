@@ -146,15 +146,18 @@ static int flip(struct amdgpu_device *adev,unsigned index,u64 base,u32 *frame)
     WREG32(mmGRPH_PRIMARY_SURFACE_ADDRESS+off,lower_32_bits(base));
     RREG32(mmGRPH_PRIMARY_SURFACE_ADDRESS+off);
     u64 deadline=lkpi_ktime_ns()+100*NSEC_PER_MSEC;
+    /* Most of a frame is spent here, so sleep rather than spin: the flip latches at vblank whether anyone watches or not,
+     * and being up to a millisecond late to notice only starts the next frame that much later. */
     while(lkpi_ktime_ns()<deadline) {
+        lkpi_msleep(1);
+        u32 interrupt=RREG32(mmGRPH_INTERRUPT_STATUS+off);
+        if(!(interrupt&GRPH_INTERRUPT_STATUS__GRPH_PFLIP_INT_OCCURRED_MASK))continue;
         u64 programmed=(u64)RREG32(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH+off)<<32;
         programmed|=RREG32(mmGRPH_PRIMARY_SURFACE_ADDRESS+off)&0xffffff00;
-        u32 interrupt=RREG32(mmGRPH_INTERRUPT_STATUS+off);
         u32 current=RREG32(mmCRTC_STATUS_FRAME_COUNT+off);
-        if(programmed==base && (interrupt&GRPH_INTERRUPT_STATUS__GRPH_PFLIP_INT_OCCURRED_MASK) && !(RREG32(mmGRPH_UPDATE+off)&GRPH_UPDATE__GRPH_SURFACE_UPDATE_PENDING_MASK) && current!=before) {
+        if(programmed==base && !(RREG32(mmGRPH_UPDATE+off)&GRPH_UPDATE__GRPH_SURFACE_UPDATE_PENDING_MASK) && current!=before) {
             *frame=current;return 0;
         }
-        udelay(50);
     }
     dev_err(adev->dev,"display %u flip timeout: wanted %#llx, primary %#x:%08x, frame %u -> %u, update %#x, interrupt %#x/control %#x\n",
         index,(unsigned long long)base,RREG32(mmGRPH_PRIMARY_SURFACE_ADDRESS_HIGH+off),

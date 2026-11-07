@@ -15,6 +15,15 @@ fn validate(text: &str) {
         );
         assert!(keys.insert(key), "duplicate network config key {key}");
         match key {
+            "dhcp-renew-s" => {
+                assert!(
+                    value.parse::<u32>().expect("invalid dhcp-renew-s") >= 10,
+                    "dhcp-renew-s must be at least 10"
+                );
+            }
+            "gateway6" => {
+                value.parse::<std::net::Ipv6Addr>().expect("invalid IPv6 address");
+            }
             "ip" | "peer-ipv4" | "gateway" => {
                 value
                     .parse::<std::net::Ipv4Addr>()
@@ -34,8 +43,25 @@ fn validate(text: &str) {
             }
             "run-ms" => {
                 assert!(
-                    (1000..=90000).contains(&value.parse::<u64>().expect("invalid run-ms")),
-                    "run-ms must be 1000..90000"
+                    (1000..=900_000).contains(&value.parse::<u64>().expect("invalid run-ms")),
+                    "run-ms must be 1000..900000"
+                );
+            }
+            "peer-ipv6" | "peer-ipv6-link" | "transfer-ipv6" => {
+                value
+                    .parse::<std::net::Ipv6Addr>()
+                    .expect("invalid IPv6 address");
+            }
+            "transfer" => {
+                assert!(
+                    value.split(',').all(|d| matches!(d, "up" | "down" | "both")),
+                    "transfer is a list of up, down and both"
+                );
+            }
+            "transfer-s" => {
+                assert!(
+                    (1..=800).contains(&value.parse::<u32>().expect("invalid transfer-s")),
+                    "transfer-s must be 1..800"
                 );
             }
             _ => panic!("unknown network config key {key}"),

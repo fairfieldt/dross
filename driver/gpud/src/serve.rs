@@ -10,7 +10,7 @@ use crate::retirement::LastUse;
 use anyhow::{Context, Result, bail};
 use gpud_platform::iova::IovaAllocator;
 use gpud_platform::{DmaAccess, DmaBuffer, DmaSpace, PciDevice};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
@@ -95,6 +95,8 @@ pub(crate) struct Shared {
     pub(crate) accepting: RwLock<bool>,
     pub(crate) submitted: Mutex<LastUse>,
     pub(crate) display_live: AtomicBool,
+    /// Rings `stall::Watch` has given up on, until they progress. A wait on one fails rather than times out.
+    stalled: Mutex<HashSet<i32>>,
     power_state: power_gate::State,
 }
 
@@ -237,6 +239,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         accepting: RwLock::new(true),
         submitted: Mutex::new(LastUse::default()),
         display_live: AtomicBool::new(false),
+        stalled: Mutex::new(HashSet::new()),
         power_state: power_gate::State::new(),
     });
     crate::display::start(shared.clone());
@@ -415,6 +418,14 @@ fn watch_rings(shared: Arc<Shared>) -> ! {
                 }
                 None => {}
             }
+            let mut stalled = shared.stalled.lock().unwrap();
+            if watch.stalled(ring) {
+                if stalled.insert(ring) {
+                    crate::hw::log("error", &format!("ring key {ring}: stalled; waits on it now fail"));
+                }
+            } else {
+                stalled.remove(&ring);
+            }
         }
     }
 }
@@ -535,6 +546,9 @@ impl Client {
                         if w.timeout_ns < 0 { 500_000_000 } else { w.timeout_ns.min(500_000_000) },
                     )
                 };
+                if r == -libc::ETIME && self.shared.stalled.lock().unwrap().contains(&fence_ring(w.fence)) {
+                    return Err(libc::ECANCELED);
+                }
                 if r != 0 { Err(-r) } else { Ok((Vec::new(), None)) }
             }
             RING => {

@@ -418,6 +418,14 @@ impl Engine {
             }
         }
     }
+    pub(super) fn udp_lost_address(&mut self, address: [u8; 4]) {
+        for i in 0..self.datagrams.len() {
+            let id = self.datagrams[i].id;
+            if matches!(self.udp_local_addr(id), Ok(IpEndpoint::V4(e)) if e.address == address) {
+                self.datagrams[i].error = Some(Error::NoRoute);
+            }
+        }
+    }
     pub(super) fn udp_uses_alias(&mut self, alias: [u8; 4]) -> bool {
         for i in 0..self.datagrams.len() {
             let id = self.datagrams[i].id;

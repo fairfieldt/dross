@@ -6,7 +6,7 @@ use oscar_desktop::{
     protocol::{Input, Message, Packet},
     server::Server,
 };
-use oscar_desktop_gpu::{Frame, Renderer};
+use oscar_desktop_gpu::{Frame, Renderer, Progress};
 fn compare(actual: &[u32], expected: &[u32], tolerance: i32) -> Result<()> {
     ensure!(actual.len() == expected.len(), "pixel count mismatch");
     for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
@@ -147,5 +147,11 @@ fn main() -> Result<()> {
     }
     compare(gpu.render(&frame)?, &expected, 1)?;
     println!("ok: clockwise output, clipped textures, desktop pattern and glyphs");
+    // A frame can be late, and stays good: a second can't start until it's done.
+    gpu.submit(&frame)?;
+    ensure!(gpu.submit(&frame).is_err(), "a second frame started over one in flight");
+    while gpu.wait(0)? == Progress::Late {}
+    compare(gpu.output(), &expected, 1)?;
+    println!("ok: a frame in flight, waited for without blocking");
     Ok(())
 }

@@ -4,6 +4,8 @@
 extern crate alloc;
 #[path = "../fixture.rs"]
 mod extended;
+#[path = "../address_fixture.rs"]
+mod address;
 #[allow(dead_code)]
 #[path = "../seed.rs"]
 mod seed;
@@ -219,6 +221,9 @@ fn run(boot: Handle) -> Result<(), Failure> {
     let mut seed = seed::Seed::read(boot)?;
     if seed.value("mode") == Some("external") {
         return extended::external(&mut seed);
+    }
+    if seed.value("mode") == Some("address") {
+        return address::run(&mut seed);
     }
     let connect_cap = seed.take("connect").ok_or(Error::BadHandle)?;
     // This alias has no concurrent reader. At the final raw-wire test the SDK

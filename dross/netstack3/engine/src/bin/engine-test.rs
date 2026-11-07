@@ -203,7 +203,7 @@ fn wire(drop_syn: bool, drop_data: bool) {
         lab.receive(1, server, &large[offset..offset + n]);
         offset += n;
     }
-    // A second large response crosses the 32 KiB ring boundary as well.
+    // A second large response crosses the ring boundary as well.
     let mut offset = 0;
     while offset < large.len() {
         lab.until(|lab| lab.engines[1].readiness(server).unwrap().writable);
@@ -320,15 +320,17 @@ fn close_gives_up_on_stuck_reader() {
     // What it had taken is still there, and then the error: its window was shut, so reading is what shows the sender gone.
     let mut scratch = [0; 4096];
     let mut got = 0;
-    lab.until(|lab| match lab.engines[1].read(server, &mut scratch, false) {
-        Ok(n) => {
-            assert!(n > 0 && scratch[..n].iter().enumerate().all(|(i, b)| *b == (got + i) as u8));
-            got += n;
-            false
+    loop {
+        match lab.engines[1].read(server, &mut scratch, false) {
+            Ok(n) => {
+                assert!(n > 0 && scratch[..n].iter().enumerate().all(|(i, b)| *b == (got + i) as u8));
+                got += n;
+            }
+            // Reading needs no event from the network, so only waiting has to find one.
+            Err(Error::WouldBlock) => assert!(lab.step(), "engine stalled without a deadline"),
+            Err(_) => break,
         }
-        Err(Error::WouldBlock) => false,
-        Err(_) => true,
-    });
+    }
     assert!(got > 0 && got < data.len());
     dross_rt::println!("engine-test: close gives up on a stuck reader PASS");
 }
