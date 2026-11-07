@@ -10,6 +10,7 @@ bench = false
 [dependencies]
 dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
+rv-storage = { path = "../rv-storage" }
 rv-gpu = { path = "../rv-gpu" }
 rv-audio = { path = "../rv-audio" }
 audiod = { path = "../audiod" }

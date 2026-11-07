@@ -148,7 +148,7 @@ trait Widget: Any {
     fn paint(&self, cx: &mut PaintCx) {}
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
-    // And laid_out, focusable, tab_only, wants_tab, text_input, baseline(scale), timer, action, anchor_at, anchor_y,
+    // And laid_out, focusable, tab_only, wants_tab, text_input, takes_commands, baseline(scale), timer, action, anchor_at, anchor_y,
     // default_role, tooltip, tooltip_at, access_key and cursor, each with a default.
 }
 ```
@@ -432,6 +432,26 @@ These apply to `oscar-ui` and to anything built on it. Clippy `disallowed-method
   Thai, Lao, Khmer and Burmese need.
 - `String::to_uppercase` isn't locale-aware, so case changes go through `oscar-intl`
   (Turkish `i`), and sorting uses the collator, never byte order.
+
+### Code views
+
+A code view (`six/src/view.rs`, `CodeEditor`) is the one place these rules differ, for reasons of what code is and how it's edited. Each difference was measured on Noto Sans
+Mono 13:
+
+| Rule | In a code view | Why |
+|---|---|---|
+| First-strong direction | Every line is left to right | `// مرحبا x` keeps its `//` on the left and `x` on the right, with the Arabic right inside it. The window around it still mirrors |
+| Arrow keys move visually | `h`, `l` and the arrows go through the text's order, a grapheme at a time | What Vim means by them. The caret shows where the grapheme is drawn |
+| Tall text grows the line | Line height is fixed, and taller text is clipped to it | A line's place is arithmetic, which makes a long file cheap. Latin is 18 pixels, Han 19, Arabic 28 |
+| Words by the segmenter | Vim's word classes for `w`, `b` and `e` | Graphemes still for `x` and `l` |
+| Paste CRLF to LF | Still, and a file's own endings are kept apart from the text | Saving mustn't rewrite every line |
+| Untrusted text | Bidi formatting characters show as `<202e>`, and control characters as `^G` | U+202E really reorders what's around it, the Trojan Source case. The bytes stay as they are; only the display copy changes |
+| Tabs | Spaces in the display copy, with a map back | Parley draws a tab as one cell |
+| Invalid UTF-8 | The file is refused, in plain words | The rope holds UTF-8 |
+| Graphemes on a grid | A line of ASCII paints from a table of masks at quarter-pixel places; any other line is shaped and kept while it shows | Han is 1.625 cells, Hangul 1.5, emoji 2.12, so the grid holds only for ASCII. Virtual columns come from East Asian Width, as `j` and `k` need them |
+
+`Widget::takes_commands` says plain keys are commands just now: on a layout that isn't Latin the control hears the letter on the key, as shortcuts already do. `PaintCx::mask` and
+`TextSystem::paint_quarters` are what a control needs to keep its own masks.
 
 ### Fonts
 

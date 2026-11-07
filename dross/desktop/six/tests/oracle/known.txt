@@ -1,0 +1,43 @@
+# Corpus cases that still differ from Vim, by number in corpus.txt, each with the keys it seems to turn on. That's where to start looking and
+# not a finding: none of these has been traced through Vim. None is what Six means to do. A case that starts to match has to come off this list.
+159 An Ex command as an operator's motion, `d:`, isn't supported
+163 Jump list after `:g`
+190 `c` with Ctrl-V forcing a block on a mark, not worked out
+208 A step through `J` in Visual mode after an undo, not worked out
+482 The cursor after `2u` over a block change
+515 The cursor after `g+` that has nothing to redo
+616 A block whose end is on a wide Tab, `Ctrl-V B`
+659 Where `]` is left after Ctrl-A on a selection
+718 `:u` with nothing to undo, then `` `' ``
+737 `g?aw` on an empty line after `2u`
+934 Vim deletes a character when `"ap` runs in Visual mode with an empty register
+1113 Jump list after a macro's failed search
+1326 An Ex command as an operator's motion, `d:`, isn't supported
+1327 `d`^` before any insert
+1352 `d''` after the lines holding that mark were deleted
+1397 Block change with `expandtab` where a Tab is cut
+1515 `gi` after a failed `)`
+1658 A macro's `~` run twice with a failed step
+1957 `'[` in a failed count of arrows, then `R` with Ctrl-R
+2027 `3i` in Visual mode with text objects that fail
+2097 `g-` after `X` at the line's start, which changes nothing
+2252 `gi` after lines swap under a macro
+2340 `.` for a Visual `x` that ran with a shift
+2376 `c` on `go` with `V` selected, then `Ctrl-U`
+2425 `` c`` `` after a Visual `D`
+2462 `g?` with `go` forced in Visual mode
+2527 The cursor after `Y` following a macro
+2555 `V?` with a search offset `b-1` at the file's start
+2605 `.` for an insert that began at `gi`
+2616 `c])` with no bracket, then `2x` and `u`
+2633 `s` with Ctrl-T at the line's start after an undo
+2668 A block `X` with Ctrl-V and a failed Ctrl-A
+2677 `2<C-v>` and `I` on a selection from `gv`
+2685 Where `]` is after a failed `dat`
+2705 `3O` with an arrow and then Backspace: the count
+2791 Ctrl-R with register 4, which is empty, repeats in `I`
+2854 `a"` after `A` in a block change's last line
+2880 Ctrl-T on a line left empty after Delete
+2899 `.` of a failed `gp`
+2910 Jump list after `vi]` fails
+2926 `.` of a macro's `p` after `q1@b`

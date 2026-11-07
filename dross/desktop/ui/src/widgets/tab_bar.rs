@@ -79,6 +79,9 @@ impl TabBar {
             tab.layout = None;
         }
     }
+    pub fn label(&self, index: usize) -> Option<&str> {
+        self.tabs.get(index).map(|tab| tab.label.as_str())
+    }
     pub fn select(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
