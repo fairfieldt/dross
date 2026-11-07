@@ -998,6 +998,38 @@ struct Client {
 pub(crate) fn client_bit(clients: &[Client]) -> u64 {
     2 << (clients.len() % 63)
 }
+/// As much of the file at `off` as fits in `out`: fewer bytes only at its end.
+fn file_read(fd: i32, off: u64, out: &mut [u8], mapped: &mut [Mapped]) -> Result<usize, i64> {
+    let len = out.len();
+    let mut n = 0;
+    // While it has memory, the file is what's there, including what programs just stored. Mixed with what
+    // isn't loaded yet, this must not come up short: that would read as the end of the file.
+    let inode = if mapped.is_empty() { None } else { Some(file_info(fd)?.inode) };
+    match mapped.iter().find(|m| Some(m.inode) == inode) {
+        Some(m) => {
+            let total = (len as u64).min(m.size.saturating_sub(off));
+            while (n as u64) < total {
+                let at = off + n as u64;
+                match m.loaded(at, total - n as u64) {
+                    Some((from, part)) => {
+                        // SAFETY: loaded memory mapped here, and room in `out`.
+                        unsafe { core::ptr::copy_nonoverlapping(from, out[n..].as_mut_ptr(), part as usize) };
+                        n += part as usize;
+                    }
+                    None => {
+                        let stop = ((at / CHUNK + 1) * CHUNK).min(off + total);
+                        let mut done = 0;
+                        check(unsafe { lwext4::oscar_fd_read(fd, at, out[n..].as_mut_ptr().cast(), (stop - at) as usize, &mut done) })?;
+                        n += done;
+                        if done == 0 { break; }
+                    }
+                }
+            }
+        }
+        None => check(unsafe { lwext4::oscar_fd_read(fd, off, out.as_mut_ptr().cast(), len, &mut n) })?,
+    }
+    Ok(n)
+}
 fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
     let u32at = |at: usize| -> Result<u32, i64> {
         Ok(u32::from_le_bytes(
@@ -1014,36 +1046,7 @@ fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, O
         1 => {
             let len = (u32at(12)? as usize).min(60 * 1024);
             out.resize(8 + len, 0);
-            let mut n = 0;
-            let off = u64at(4)?;
-            // While it has memory, the file is what's there, including what programs just stored. Mixed with what
-            // isn't loaded yet, this must not come up short: that would read as the end of the file.
-            let inode = if mapped.is_empty() { None } else { Some(file_info(fd)?.inode) };
-            match mapped.iter().find(|m| Some(m.inode) == inode) {
-                Some(m) => {
-                    let total = (len as u64).min(m.size.saturating_sub(off));
-                    while (n as u64) < total {
-                        let at = off + n as u64;
-                        match m.loaded(at, total - n as u64) {
-                            Some((from, part)) => {
-                                // SAFETY: loaded memory mapped here, and room in `out`.
-                                unsafe { core::ptr::copy_nonoverlapping(from, out[8 + n..].as_mut_ptr(), part as usize) };
-                                n += part as usize;
-                            }
-                            None => {
-                                let stop = ((at / CHUNK + 1) * CHUNK).min(off + total);
-                                let mut done = 0;
-                                check(unsafe { lwext4::oscar_fd_read(fd, at, out[8 + n..].as_mut_ptr().cast(), (stop - at) as usize, &mut done) })?;
-                                n += done;
-                                if done == 0 { break; }
-                            }
-                        }
-                    }
-                }
-                None => check(unsafe {
-                    lwext4::oscar_fd_read(fd, off, out[8..].as_mut_ptr().cast(), len, &mut n)
-                })?,
-            }
+            let n = file_read(fd, u64at(4)?, &mut out[8..], mapped)?;
             out.truncate(8 + n);
         }
         2 => {

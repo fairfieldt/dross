@@ -2,11 +2,11 @@
 //! what is below it: a path has no `..`, and no path passes through or ends at a symbolic link, so nothing can lead out.
 //! The server is one thread, so nothing changes between checking a path and using it. Each request becomes one of the
 //! mount's operations, so that mapped files, journaling and limits are the same for both.
-use super::{close_client, handle, handle_file, lwext4, stat_mode, Client, Mapped};
+use super::{close_client, file_read, handle, handle_file, lwext4, stat_mode, Client, Mapped};
 use alloc::{ffi::CString, format, string::String, vec::Vec};
 use dross_rt::protocol::{
-    filesystem::{code, directory_ops, file_ops, open_flags},
-    frame::Frame,
+    filesystem::{code, directory_ops, file_ops, open_flags, MAX_TRANSFER},
+    frame::{Frame, Header},
     network::reply_message,
     schema,
 };
@@ -39,6 +39,7 @@ pub struct Objects {
     /// The broker's control channels for each service, with what its clients reach and whether they may write.
     providers: Vec<(OwnedHandle, String, bool)>,
     root: String,
+    read_message: Vec<u8>,
 }
 
 /// What a filesystem error is called on this interface.
@@ -153,6 +154,32 @@ fn reply(channel: Handle, protocol: u32, ordinal: u32, id: u64, result: Result<(
     true
 }
 
+/// Answers a read in one message built where the file's bytes land, since every large read pays for any copy here: a U74
+/// spends about 200 of a 60 KiB call's 787 us on three of them (results/rv64-nvme-20261106/fsd-analysis). `message` holds
+/// whatever the last reply left, and only what this read wrote goes out. False if the client can't take the reply.
+fn read_reply(channel: Handle, id: u64, request: &[u8], fd: i32, mapped: &mut [Mapped], message: &mut [u8]) -> bool {
+    // The reply's status, then the file protocol's own, as `reply` sends them.
+    const STATUS: usize = schema::MAX_HEADER_BYTES;
+    const WIRE: usize = STATUS + 4;
+    const BODY: usize = WIRE + 4;
+    let failed = |wire| reply(channel, schema::PROTOCOL_FILE, file_ops::READ, id, Err(wire));
+    let (Ok(offset), Ok(count)) = (u64_at(request, 0), u32_at(request, 8)) else {
+        return failed(code::INVALID);
+    };
+    let count = (count as usize).min(MAX_TRANSFER);
+    let n = match file_read(fd, offset, &mut message[BODY..BODY + count], mapped) {
+        Ok(n) => n,
+        Err(errno) => return failed(wire_code(errno)),
+    };
+    let header = Header::new(schema::PROTOCOL_FILE, 1, schema::KIND_REPLY, file_ops::READ, id, BODY - STATUS + n, 0);
+    if header.and_then(|header| header.encode(message)).is_err() {
+        return false;
+    }
+    message[STATUS..WIRE].fill(0);
+    message[WIRE..BODY].copy_from_slice(&code::OK.to_le_bytes());
+    sys::channel_write(channel, &message[..BODY + n], &[]).is_ok()
+}
+
 /// A request's ordinal, ID and what follows its deadline, for a request of `protocol`. `None` ends the object.
 fn parse(bytes: &[u8], handles: usize, protocol: u32) -> Option<(u32, u64, &[u8])> {
     if handles != 0 {
@@ -174,7 +201,7 @@ impl Objects {
             sys::channel_bind(channel, notify, 1).map_err(|_| code::FAILED)?;
             directories.push(Directory { channel, root: root.clone(), writable });
         }
-        Ok(Self { directories, files: Vec::new(), notify, providers: Vec::new(), root })
+        Ok(Self { directories, files: Vec::new(), notify, providers: Vec::new(), root, read_message: alloc::vec![0; schema::MAX_MESSAGE_BYTES] })
     }
 
     fn count(&self) -> usize {
@@ -448,6 +475,9 @@ impl Objects {
                     }
                     let parsed = parse(&buffer[..length], attached, schema::PROTOCOL_FILE);
                     let answered = parsed.is_some_and(|(ordinal, id, request)| {
+                        if ordinal == file_ops::READ {
+                            return read_reply(channel, id, request, fd, mapped, &mut self.read_message);
+                        }
                         let result = file_request(ordinal, request, fd, writable, mapped).map(|payload| (payload, None));
                         if matches!(ordinal, file_ops::WRITE | file_ops::TRUNCATE) {
                             changed();
@@ -487,12 +517,6 @@ impl Objects {
 fn file_request(ordinal: u32, request: &[u8], fd: i32, writable: bool, mapped: &mut [Mapped]) -> Result<Vec<u8>, i32> {
     let require_writable = || if writable { Ok(()) } else { Err(code::DENIED) };
     match ordinal {
-        file_ops::READ => {
-            let mut read = 1u32.to_le_bytes().to_vec();
-            read.extend_from_slice(&u64_at(request, 0)?.to_le_bytes());
-            read.extend_from_slice(&u32_at(request, 8)?.to_le_bytes());
-            file_op(&read, fd, mapped)
-        }
         file_ops::WRITE => {
             require_writable()?;
             let mut write = 2u32.to_le_bytes().to_vec();
