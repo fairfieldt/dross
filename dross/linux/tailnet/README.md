@@ -9,3 +9,24 @@ guest runs Tailscale's `testcontrol`, a relay and STUN. tailscale and tailscaled
 are made in `target/tailnet/` for this link alone.
 
 Before it: `./build-linux.sh` and `unix/build.sh`. It replaces the staged Unix root with one holding its test keys.
+
+## Results
+
+Stock tailscaled 1.104.5, tree `b15438ac`, under KVM on `voyage`: `-cpu IvyBridge,+x2apic`, 12 CPUs and 4 GiB for the guest under test, 8 and 3 GiB for
+the peer, e1000 on both. All 13 checks passed on dross, direct and relayed. Medians, with ranges, of the runs in `results/tailscale-sandbox/`, where
+load on the 32-CPU host ran from about 19 to 105:
+
+| | dross, direct (6) | dross, relayed (2) | Linux, direct (2) | Linux, relayed (1) |
+|---|---|---|---|---|
+| SOCKS5 send, Mbit/s | 20.6 (17.6-46.9) | 24.6 (21.7-27.5) | 265, 441 | 16.6 |
+| SOCKS5 receive, Mbit/s | 7.2 (4.9-21.2) | 17.4 (8.0-26.9) | 356, 804 | 8.0 |
+| SOCKS5 echo of 64 bytes, p50, ms | 20.1 (6.8-49.8) | 19.0 (10.5-27.5) | 44, 47 | 44 |
+| SOCKS5 echo, p90, ms | 55.6 (48.9-59.9) | 88.4 (87.4-89.4) | 48, 52 | 48 |
+| SSH upload, Mbit/s | 3.6 (2.5-4.8) | 5.6 (5.3-5.9) | 7.5, 7.7 | 6.6 |
+| SSH download, Mbit/s | 29.9 (13.2-45.9) | 13.0 (6.8-19.1) | 209, 444 | 6.1 |
+| 1 MiB by native TLS through the proxy, ms | 660 (345-1577) | 604 (516-692) | | |
+
+Direct throughput on dross falls into two groups, about 20 and about 45 Mbit/s send, and what decides which isn't known. One direct run of 9 had a 64-byte
+echo take over 10 s, and its proxy connection was dropped; 24,000 more round trips didn't repeat it, and the cause isn't known.
+
+A real control server hasn't been tested, nor a real machine. `control` here is testcontrol, which is told to stop asking for a key once both nodes are in.
