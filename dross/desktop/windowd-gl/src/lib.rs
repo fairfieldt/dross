@@ -487,6 +487,8 @@ fn scanout_fd(index: u32, token: u64) -> Result<c_int, String> {
     let fd = unsafe { call(index, token) };
     if fd < 0 { Err(format!("scanout surface {index}: {fd}")) } else { Ok(fd) }
 }
+/// A frame this long in the GPU is reported, once. Only the GPU saying it has stalled ends this.
+const FRAME_LATE: std::time::Duration = std::time::Duration::from_millis(500);
 /// One frame's `Painter` calls, for the render thread. A blit holds the window's
 /// pixels, so a client presenting meanwhile gets a new buffer and waits for nothing.
 enum Command {
@@ -649,17 +651,31 @@ fn run() -> Result<i32, String> {
     let spawn: fn(Box<dyn FnOnce() + Send>) = |work| { std::thread::spawn(work); };
     oscar_desktop_native::windowd::SPAWN_THREAD.store(spawn as usize, std::sync::atomic::Ordering::Relaxed);
     let bounds = Rect::new(0, 0, width, height);
-    let mut rendering = false;
+    let mut rendering = None;
+    let mut late = false;
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, oscar_desktop::server::TOTAL_PIXELS, (width, height), |server, display| {
         // One frame at a time. New damage waits here and joins the next one.
-        if rendering {
+        if let Some(started) = rendering {
+            let started: std::time::Instant = started;
             match done.try_recv() {
                 Ok(()) => {
-                    rendering = false;
+                    rendering = None;
                     display.scene_shown();
+                    if std::mem::take(&mut late) {
+                        eprintln!("windowd graphics: frame done after {} ms", started.elapsed().as_millis());
+                    }
                 }
-                Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Disconnected) => return Err(Error::PeerClosed),
+                Err(TryRecvError::Empty) => {
+                    if !late && started.elapsed() >= FRAME_LATE {
+                        late = true;
+                        eprintln!("windowd graphics: frame late");
+                    }
+                    return Ok(());
+                }
+                Err(TryRecvError::Disconnected) => {
+                    eprintln!("windowd graphics: GPU stalled: the render thread stopped");
+                    return Err(Error::PeerClosed);
+                }
             }
         }
         if !server.is_dirty() {
@@ -677,7 +693,7 @@ fn run() -> Result<i32, String> {
         };
         send_frame.send(Frame { commands: recorder.commands, flipper: display.flipper(), reference }).map_err(|_| Error::PeerClosed)?;
         display.scene_taken();
-        rendering = true;
+        rendering = Some(std::time::Instant::now());
         Ok(())
     });
     // Ending the frames ends the thread, which finishes any frame it has.
