@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the network-boot U-Boot on voyage, from the official repository.
+# Build the network-boot U-Boot from the official repository; README.md lists the tools.
 # Usage: build-uboot.sh WORK; the Image ends up at WORK/out/u-boot-netboot.Image.
 # WORK needs tools/gcc-14.2.0-nolibc (kernel.org crosstool) and tools/root
 # (bison and flex unpacked from Debian packages, nothing installed).
