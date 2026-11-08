@@ -203,6 +203,30 @@ def network_load(console, server, payload, bundle):
     console.command("setenv fdt_high ffffffffffffffff")
 
 
+def typed_session(console, lines):
+    """Native readiness is already verified by main; preserve any test failure."""
+    try:
+        # A shell throws away input before its first prompt; pace like hands do.
+        time.sleep(15)
+        for line in lines:
+            text, _, expected = line.partition("=>")
+            for byte in text.encode() + b"\r":
+                console.write(bytes([byte])); time.sleep(.02)
+            console.until(expected.encode(), 60)
+    except Exception:
+        print("Typed check failed; attempting bounded normal Ctrl-D cleanup.", flush=True)
+        try:
+            console.write(b"\x04")
+            console.until(b"rv64: shutdown unavailable; halted (success)", 60)
+            print("Failure cleanup reached native success-halt; original check still failed.", flush=True)
+        except Exception as cleanup:
+            print(f"Failure cleanup incomplete: {cleanup!r}; caller recovery still required.", flush=True)
+        raise
+    # Do not retry a normal-stop failure: the caller owns recovery and safety checks.
+    console.write(b"\x04")
+    return console.until(b"rv64: shutdown unavailable; halted (success)", 60)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
@@ -271,15 +295,7 @@ def main():
             marker = args.expect.encode() if args.live or args.type else b"rv64: shutdown unavailable; halted (success)"
             output = console.until(marker, args.timeout)
             if args.type:
-                # A shell throws away what's typed before its first prompt, and the terminal paces like hands do.
-                time.sleep(15)
-                for line in args.type:
-                    text, _, expected = line.partition("=>")
-                    for byte in text.encode() + b"\r":
-                        console.write(bytes([byte])); time.sleep(.02)
-                    console.until(expected.encode(), 60)
-                console.write(b"\x04")
-                output += console.until(b"rv64: shutdown unavailable; halted (success)", 60)
+                output += typed_session(console, args.type)
             if args.expect.encode() not in output and not args.type: raise RuntimeError("required native success marker missing")
             print("PASS: required native marker; system left running." if args.live else
                   "PASS: required native marker and successful halt.", flush=True)
