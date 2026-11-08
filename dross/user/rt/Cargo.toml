@@ -9,6 +9,8 @@ description = "Runtime for dross programs: system calls, entry, heap, threads, b
 default = ["runtime"]
 # The program entry point, heap and panic handler; off for libraries that only use the system calls and pcid.
 runtime = []
+# Share the native heap with Rust's System allocator without entry/panic handlers.
+hosted = []
 
 [dependencies]
 dross-abi = { path = "../../abi" }

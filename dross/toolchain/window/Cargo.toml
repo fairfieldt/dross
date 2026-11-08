@@ -1,0 +1,21 @@
+[package]
+name = "dross-std-window"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+dross-host = { path = "../host" }
+dross-rt = { path = "../../user/rt", default-features = false }
+oscar-ui = { path = "../../desktop/ui" }
+oscar-ui-native = { path = "../../desktop/ui-native" }
+oscar-text = { path = "../../desktop/text" }
+oscar-text-native = { path = "../../desktop/text-native" }
+oscar-intl = { path = "../../desktop/intl" }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"

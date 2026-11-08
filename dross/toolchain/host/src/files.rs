@@ -1,0 +1,209 @@
+//! Private pointers identify open descriptions only within this process.
+use alloc::boxed::Box;
+use core::slice;
+use dross_rt::{
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    protocol::filesystem::{self as fs, FileError},
+    sync::Mutex,
+};
+static ROOT: Mutex<Option<fs::Directory>> = Mutex::new(None);
+static PENDING: dross_rt::Lock<Option<dross_rt::Handle>> = dross_rt::Lock::new(None);
+static AVAILABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn initialize(handle: dross_rt::Handle) {
+    PENDING.with(|slot| *slot = Some(handle));
+    AVAILABLE.store(true, core::sync::atomic::Ordering::Release);
+}
+pub fn available() -> bool {
+    AVAILABLE.load(core::sync::atomic::Ordering::Acquire)
+}
+fn deadline() -> Deadline {
+    Deadline::from_now(Duration::from_millis(5000))
+}
+fn error(error: FileError) -> i32 {
+    match error {
+        FileError::NotFound => 1,
+        FileError::Exists => 2,
+        FileError::Denied => 3,
+        FileError::NotDirectory => 4,
+        FileError::IsDirectory => 5,
+        FileError::NotEmpty => 6,
+        FileError::NoSpace => 7,
+        FileError::Invalid => 8,
+        FileError::Limit | FileError::TooLarge => 9,
+        _ => 10,
+    }
+}
+fn root<T>(f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>) -> Result<T, i32> {
+    let mut root = ROOT.lock();
+    if root.is_none() {
+        let handle = PENDING.with(Option::take).ok_or(3)?;
+        // SAFETY: removing the runtime's pending entry transfers ownership here.
+        *root = Some(fs::Directory::new(unsafe { OwnedHandle::from_raw(handle) }).map_err(error)?);
+    }
+    f(root.as_mut().unwrap()).map_err(error)
+}
+unsafe fn text<'a>(bytes: *const u8, len: usize) -> Result<&'a str, i32> {
+    core::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).map_err(|_| 8)
+}
+struct Description {
+    file: fs::File,
+    offset: u64,
+}
+unsafe fn file<'a>(id: usize) -> &'a Mutex<Description> {
+    unsafe { &*(id as *const Mutex<Description>) }
+}
+unsafe fn info(out: *mut u64, value: fs::Info) {
+    unsafe { slice::from_raw_parts_mut(out, 4) }.copy_from_slice(&[
+        value.inode,
+        value.size,
+        value.modified,
+        u64::from(value.mode),
+    ]);
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_open(
+    path: *const u8,
+    len: usize,
+    flags: u32,
+    out: *mut usize,
+) -> i32 {
+    let result = (|| {
+        let path = unsafe { text(path, len) }?;
+        let file = root(|root| root.open(path, flags, deadline()))?;
+        unsafe {
+            *out = Box::into_raw(Box::new(Mutex::new(Description { file, offset: 0 }))) as usize
+        };
+        Ok(())
+    })();
+    result.err().unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_close(id: usize) {
+    drop(unsafe { Box::from_raw(id as *mut Mutex<Description>) });
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_read(id: usize, bytes: *mut u8, len: usize) -> isize {
+    let mut file = unsafe { file(id) }.lock();
+    let offset = file.offset;
+    match file.file.read(offset, len, deadline()) {
+        Ok(data) => {
+            if data.len() > len {
+                return -10;
+            }
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len()) };
+            file.offset += data.len() as u64;
+            data.len() as isize
+        }
+        Err(e) => -error(e) as isize,
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_write(id: usize, bytes: *const u8, len: usize) -> isize {
+    let bytes = unsafe { slice::from_raw_parts(bytes, len) };
+    let mut file = unsafe { file(id) }.lock();
+    let offset = file.offset;
+    match file.file.write(offset, bytes, deadline()) {
+        Ok(n) if n <= len => {
+            file.offset += n as u64;
+            n as isize
+        }
+        Ok(_) => -10,
+        Err(e) => -error(e) as isize,
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_seek(id: usize, kind: u32, offset: i64, out: *mut u64) -> i32 {
+    let mut file = unsafe { file(id) }.lock();
+    let result = (|| {
+        let position = match kind {
+            0 => offset as u64,
+            1 => file.offset.checked_add_signed(offset).ok_or(8)?,
+            2 => file
+                .file
+                .info(deadline())
+                .map_err(error)?
+                .size
+                .checked_add_signed(offset)
+                .ok_or(8)?,
+            _ => return Err(8),
+        };
+        file.offset = position;
+        unsafe { *out = position };
+        Ok(())
+    })();
+    result.err().unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_file_op(id: usize, op: u32, arg: u64, out: *mut u64) -> i32 {
+    let mut file = unsafe { file(id) }.lock();
+    let result = match op {
+        0 => file
+            .file
+            .info(deadline())
+            .map(|value| unsafe { info(out, value) }),
+        1 => file.file.sync(deadline()),
+        2 => file.file.truncate(arg, deadline()),
+        3 => file.file.set_permissions(arg as u32, deadline()),
+        _ => return 8,
+    };
+    result.err().map(error).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_path_op(
+    op: u32,
+    path: *const u8,
+    len: usize,
+    to: *const u8,
+    to_len: usize,
+    out: *mut u64,
+) -> i32 {
+    let result = (|| {
+        let (path, to) = unsafe { (text(path, len)?, text(to, to_len)?) };
+        root(|root| match op {
+            0 => root
+                .info(path, deadline())
+                .map(|value| unsafe { info(out, value) }),
+            1 => root.create_directory(path, deadline()),
+            2 => root.remove(path, deadline()),
+            3 => root.rename(path, to, deadline()),
+            _ => Err(FileError::Invalid),
+        })
+    })();
+    result.err().unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_readdir(
+    path: *const u8,
+    len: usize,
+    context: *mut (),
+    emit: extern "C" fn(*mut (), *const u8, usize, u32, u64),
+) -> i32 {
+    let result = (|| {
+        let path = unsafe { text(path, len) }?;
+        let mut directory = root(|root| root.open_directory(path, false, deadline()))?;
+        let end = deadline();
+        let mut cursor = 0;
+        loop {
+            let (entries, next) = directory.list(cursor, end).map_err(error)?;
+            for entry in entries {
+                emit(
+                    context,
+                    entry.name.as_ptr(),
+                    entry.name.len(),
+                    entry.mode,
+                    entry.size,
+                );
+            }
+            if next == 0 {
+                break;
+            }
+            if next == cursor {
+                return Err(10);
+            }
+            cursor = next;
+        }
+        Ok(())
+    })();
+    result.err().unwrap_or(0)
+}

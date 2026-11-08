@@ -67,6 +67,10 @@ path has been tested on hardware.
 
 ## Building native programs
 
+The [native Rust standard library](toolchain/README.md) can cross-build ordinary
+`std` applications for dross. Its compiler-hosting and Six build-runner work is
+still in progress.
+
 Run the platform build scripts from their documented working directory. Cargo
 finds configuration relative to its invocation directory, not just a supplied
 `--manifest-path`. In particular, builds invoked from `dross/` inherit

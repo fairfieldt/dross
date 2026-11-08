@@ -23,9 +23,14 @@ def main():
     parser.add_argument('--init-conf', required=True, type=Path)
     parser.add_argument('--rootfs', required=True, type=Path)
     parser.add_argument('--features', default='audit-test')
+    parser.add_argument('--native-only', action='store_true', help='Omit unixd from the build and boot bundle')
     parser.add_argument('--esp', type=Path, help='Use an already tested ESP snapshot instead of rebuilding its kernel and native programs')
     parser.add_argument('--module', action='append', default=[], metavar='NAME=FILE')
+    parser.add_argument('--omit-module', action='append', default=[], metavar='NAME',
+                        help='Leave a standard optional module out of a focused test bundle')
     args = parser.parse_args()
+    if args.native_only and 'unix' in args.features.replace(',', ' ').split():
+        parser.error('--native-only cannot enable the unix kernel feature')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     target = out / 'cargo'
@@ -36,13 +41,16 @@ def main():
     if not args.esp:
         run(['cargo', 'build', '-p', 'dross', '--release', '--target', 'x86_64-unknown-none',
              '--target-dir', target, *features])
-        run(['cargo', 'build', '-p', 'init', '-p', 'selftest', '-p', 'pcid', '-p', 'usbd', '-p', 'dross-serviced', '-p', 'dross-unixd',
+        unixd = [] if args.native_only else ['-p', 'dross-unixd']
+        run(['cargo', 'build', '-p', 'init', '-p', 'selftest', '-p', 'pcid', '-p', 'usbd', '-p', 'dross-serviced', *unixd,
              '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
         run([ROOT / 'user/c-api-test/build.sh'],
             env={**os.environ, 'OUT': str(out / 'c-api-test')})
     inputs = {'dross.elf': args.esp.resolve() / 'dross.elf' if args.esp else target / 'x86_64-unknown-none/release/dross',
               'rootfs.tar': args.rootfs.resolve(), 'init.conf': args.init_conf.resolve()}
     for name in ['init', 'selftest', 'pcid', 'usbd', 'unixd']:
+        if args.native_only and name == 'unixd':
+            continue
         inputs[name] = args.esp.resolve() / 'modules' / name if args.esp else target / 'x86_64-unknown-none/release' / name
     # New selftests exercise a real directory process and a freestanding C client.
     # Preserve older snapshot contents when explicitly using --esp.
@@ -61,8 +69,14 @@ def main():
             parser.error('module must be NAME=FILE with a name of at most 31 bytes')
         if name in supplied or name in {'dross.elf', 'rootfs.tar', 'init.conf'}:
             parser.error(f'duplicate module: {name}')
+        if args.native_only and name == 'unixd':
+            parser.error('--native-only cannot include unixd')
         supplied.add(name)
         inputs[name] = Path(path).resolve()
+    for name in args.omit_module:
+        if name not in {'selftest', 'pcid', 'usbd', 'unixd', 'serviced', 'c-api-test'}:
+            parser.error(f'cannot omit required or unknown module: {name}')
+        inputs.pop(name, None)
     # The loader stops on more than this, before it can show or log anything.
     limit = int(re.search(r'MAX_MODULES: usize = (\d+)', (ROOT / 'bootinfo/src/lib.rs').read_text())[1])
     if len(inputs) - 1 > limit:

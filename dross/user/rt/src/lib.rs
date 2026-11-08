@@ -23,8 +23,8 @@ pub mod thread;
 pub use dross_abi::{Error, FOREVER};
 pub use sys::Handle;
 
-#[cfg(feature = "runtime")]
-mod heap;
+#[cfg(any(feature = "runtime", feature = "hosted"))]
+pub mod heap;
 
 #[cfg(feature = "runtime")]
 mod runtime {

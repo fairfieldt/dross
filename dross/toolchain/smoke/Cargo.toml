@@ -1,0 +1,15 @@
+[package]
+name = "dross-std-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+dross-host = { path = "../host" }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
