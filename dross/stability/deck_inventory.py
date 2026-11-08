@@ -33,7 +33,7 @@ def inventory(run=subprocess.run, boot_id=None):
         if result.returncode:
             raise RuntimeError(f'{args[0]} failed ({result.returncode}): {result.stderr.strip()}')
         return result.stdout
-    hostname = checked(['hostname']).strip()
+    hostname = Path('/etc/hostname').read_text().strip()
     if not hostname:
         raise ValueError('missing host identity')
     boot = checked(['efibootmgr', '-v'])

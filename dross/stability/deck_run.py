@@ -98,7 +98,7 @@ class Backend:
             remaining = deadline-time.monotonic()
             if remaining <= 0: break
             try:
-                r = subprocess.run(STEAMOS+['hostname; cat /proc/sys/kernel/random/boot_id'], capture_output=True, text=True, timeout=min(8, remaining))
+                r = subprocess.run(STEAMOS+['cat /etc/hostname; cat /proc/sys/kernel/random/boot_id'], capture_output=True, text=True, timeout=min(8, remaining))
                 lines = r.stdout.splitlines()
                 if r.returncode == 0 and len(lines) == 2 and re.fullmatch('[0-9a-f-]{36}', lines[1]):
                     if lines[1] != before_id:

@@ -4,8 +4,56 @@ import io
 from pathlib import Path
 import tempfile
 import unittest
+import copy
+import subprocess
 from unittest.mock import patch
 import deck_remote
+
+
+class DataMountTests(unittest.TestCase):
+    def setUp(self):
+        self.info = {'hostname': 'steamdeck', 'boot_id': 'same-boot',
+                     'esp': {'path': '/dev/known-usb1', 'mounts': []},
+                     'data': {'path': '/dev/known-usb2', 'mounts': ['/run/media/deck/DROSSDATA']}}
+        self.commands = []
+
+    def unmount(self, args):
+        self.commands.append(args)
+        self.info['data']['mounts'] = []
+
+    def invoke(self, users):
+        with patch.object(deck_remote, 'inventory', side_effect=lambda: copy.deepcopy(self.info), create=True), patch.object(deck_remote.subprocess, 'run', return_value=users), patch.object(deck_remote, 'cmd', side_effect=self.unmount):
+            return deck_remote.inventory_unmounted()
+
+    def test_only_known_idle_data_mount_is_unmounted(self):
+        result = self.invoke(subprocess.CompletedProcess([], 1, '', ''))
+        self.assertEqual(result['data']['mounts'], [])
+        self.assertEqual(self.commands, [['umount', '/dev/known-usb2']])
+
+    def test_busy_or_unknown_users_never_unmount(self):
+        for result in [subprocess.CompletedProcess([], 0, '123', ''),
+                       subprocess.CompletedProcess([], 1, '', 'permission denied'),
+                       subprocess.CompletedProcess([], 2, '', '')]:
+            with self.assertRaisesRegex(ValueError, 'busy or'):
+                self.invoke(result)
+        self.assertEqual(self.commands, [])
+
+    def test_other_mounts_are_never_unmounted(self):
+        self.info['data']['mounts'] = ['/somewhere-else']
+        with self.assertRaisesRegex(ValueError, 'unexpected'):
+            self.invoke(subprocess.CompletedProcess([], 1, '', ''))
+        self.info['esp']['mounts'] = ['/boot']
+        with self.assertRaisesRegex(ValueError, 'ESP is already mounted'):
+            self.invoke(subprocess.CompletedProcess([], 1, '', ''))
+        self.assertEqual(self.commands, [])
+
+    def test_changed_identity_after_unmount_is_rejected(self):
+        def unmount(args):
+            self.unmount(args)
+            self.info['boot_id'] = 'another-boot'
+        with patch.object(deck_remote, 'inventory', side_effect=lambda: copy.deepcopy(self.info), create=True), patch.object(deck_remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', '')), patch.object(deck_remote, 'cmd', side_effect=unmount):
+            with self.assertRaisesRegex(ValueError, 'inventory changed'):
+                deck_remote.inventory_unmounted()
 
 
 class RemoteTests(unittest.TestCase):

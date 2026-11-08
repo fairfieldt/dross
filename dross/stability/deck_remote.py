@@ -33,6 +33,29 @@ def check_file(path):
         raise ValueError('expected regular file: '+str(path))
 
 
+def inventory_unmounted():
+    """Allow only SteamOS's idle automount of the inventory-validated USB data partition."""
+    info = inventory()
+    if info['esp']['mounts']:
+        raise ValueError('removable USB ESP is already mounted')
+    targets = info['data']['mounts']
+    if not targets:
+        return info
+    if targets != ['/run/media/deck/DROSSDATA']:
+        raise ValueError('unexpected removable USB data mount')
+    source = info['data']['path']
+    users = subprocess.run(['fuser', '-m', targets[0]], capture_output=True, text=True, timeout=15)
+    if users.returncode != 1 or users.stdout.strip() or users.stderr.strip():
+        raise ValueError('removable USB data is busy or its users could not be checked')
+    cmd(['umount', source])
+    after = inventory()
+    expected = {**info, 'data': {**info['data'], 'mounts': []}}
+    if after != expected:
+        raise ValueError('removable USB inventory changed during unmount')
+    print('Unmounted idle known USB data at '+targets[0], file=sys.stderr)
+    return after
+
+
 def mount_esp(info, name):
     if info['esp']['mounts'] or info['data']['mounts']:
         raise ValueError('removable USB partitions must be unmounted')
@@ -63,7 +86,7 @@ def next_boot(raw):
 
 
 def baseline(config):
-    info = inventory()
+    info = inventory_unmounted()
     if not re.fullmatch(r'[0-9a-f-]{36}', info['boot_id']):
         raise ValueError('invalid boot ID')
     mount = mount_esp(info, config['token'])
@@ -82,7 +105,7 @@ def baseline(config):
 
 
 def stage(config):
-    before = config['before']; info = inventory()
+    before = config['before']; info = inventory_unmounted()
     if info != {k: before[k] for k in info}:
         raise ValueError('host inventory changed after baseline')
     number = config['entry']
@@ -138,7 +161,7 @@ def restore(config):
         raise ValueError('EFI entry is not ours; retain lease')
     if n == number: cmd(['efibootmgr', '--delete-bootnext'])
     if entry: cmd(['efibootmgr', '--bootnum', number, '--delete-bootnum'])
-    info = inventory()
+    info = inventory_unmounted()
     if info['efibootmgr'] != before['efibootmgr']:
         raise ValueError('unrelated EFI settings differ; retain lease')
     for key in ('hostname', 'usb_serial', 'usb_ptuuid'):
