@@ -16,7 +16,9 @@ tools are not executed on the build host. See the official
 Tool bytes go in `/disk/tools` on the fresh 4 GiB data image, outside the GUI
 apps' file grant. Small `/usr/local/bin` links expose wrappers to the terminal
 and Six's helper. Cargo/cache state goes in `/disk/.cargo` and `/disk/.cache`;
-project `target/` stays beside its source. Reuse an existing user's data image
+compiler/linker temporary files go in `/disk/.tmp-tools`, and project `target/`
+stays beside its source. These directories are created privately after the disk
+mount. The RAM filesystem's small file/total limits are unchanged. Reuse an existing user's data image
 only through a separately reviewed migration; the 6T builder requires a new
 output and does not upgrade an old disk in place.
 

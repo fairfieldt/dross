@@ -127,8 +127,8 @@ reboot
         conf = phone_configuration(conf, display)
         conf = conf.replace('require fsready 60000 7265616479\n',
                             'require fsready 60000 7265616479\n'
-                            'check /bin/busybox 0 mkdir -p /disk/.cargo /disk/.cache\n'
-                            'check /bin/busybox 0 chmod 700 /disk/.cargo /disk/.cache\n')
+                            'check /bin/busybox 0 mkdir -p /disk/.cargo /disk/.cache /disk/.tmp-tools\n'
+                            'check /bin/busybox 0 chmod 700 /disk/.cargo /disk/.cache /disk/.tmp-tools\n')
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',

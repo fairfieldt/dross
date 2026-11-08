@@ -124,6 +124,7 @@ def wrapper(command):
 unset LD_PRELOAD
 export PATH={DISK}/wrappers:/usr/local/bin:/usr/bin:/bin
 {library_environment}
+export TMPDIR=/disk/.tmp-tools
 export CARGO_HOME=/disk/.cargo
 export XDG_CACHE_HOME=/disk/.cache
 export RUSTC={DISK}/wrappers/rustc

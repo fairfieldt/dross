@@ -203,6 +203,7 @@ class PackageTests(unittest.TestCase):
                 self.assertIn('unset LD_LIBRARY_PATH', script)
             else:
                 self.assertIn('LD_LIBRARY_PATH=/disk/tools/usr/lib', script)
+            self.assertIn('TMPDIR=/disk/.tmp-tools', script)
             self.assertIn('CARGO_HOME=/disk/.cargo', script)
             self.assertIn('unset LD_PRELOAD', script)
         self.assertIn('--sysroot=/disk/tools', tools.wrapper('cc').decode())
