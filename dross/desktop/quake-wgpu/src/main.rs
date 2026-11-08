@@ -419,7 +419,12 @@ fn main() -> Result<()> {
         world_frames += u32::from(game.world_loaded());
         rendered += 1;
         if connect.is_some() {
-            std::thread::sleep(Duration::from_millis(16));
+            // FrameDone paces native windows. The extra sleep held Indite at
+            // 42.68 vs 60.03 application FPS:
+            // results/continuing-work-20261107/indite-quiet-pacing/QUIET-SUMMARY.json.
+            if window.is_none() {
+                std::thread::sleep(Duration::from_millis(16));
+            }
         } else if frames.is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
