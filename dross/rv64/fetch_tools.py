@@ -359,6 +359,8 @@ def pack(out, cache):
                         add(name, mode=member.mode, link=member.linkname)
                     elif member.isfile() or member.islnk():
                         add(name, source.extractfile(member).read(), member.mode)
+                        if member.islnk():
+                            manifest['files'][name]['package_hardlink'] = safe_name(member.linkname)
                     else:
                         raise ValueError('unsupported APK member type')
         manifest['rust_rpath_aliases'] = rust_rpath_aliases(manifest['files'])

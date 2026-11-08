@@ -127,6 +127,8 @@ def main():
         profile = Path(tempfile.mkdtemp(prefix='six-tools-', dir=OUTPUT)) / 'profile'
         modules = ram_tools.apply_profile(modules, args.six_tools.resolve(), profile)
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
+    if (OUTPUT / 'desktop-bundle').stat().st_size > 1024 ** 3:
+        raise ValueError('desktop bundle exceeds the 1 GiB run-unmatched loader limit')
     def artifact(path):
         with path.open('rb') as source:
             return {'bytes': path.stat().st_size, 'sha256': hashlib.file_digest(source, 'sha256').hexdigest()}

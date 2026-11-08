@@ -14,31 +14,31 @@ import fetch_tools
 
 PREFIX = 'opt/dross-tools'
 SOURCE_PREFIX = 'usr/local/lib/rustlib/src/rust/library/'
-COMMANDS = {key: fetch_tools.COMMANDS[key] for key in ['cargo', 'rustc', 'rustdoc', 'rust-analyzer', 'git', 'cc', 'gcc', 'ld']}
+COMMANDS = dict(fetch_tools.COMMANDS)
 
 
 def selected_runtime(files):
     selected = set()
     for name in files:
-        if name.startswith(SOURCE_PREFIX):
+        if name.startswith(SOURCE_PREFIX) or name.startswith('wrappers/'):
             continue
         if name.startswith('usr/local/'):
             if '/rustlib/riscv64gc-unknown-linux-musl/bin/' in name:
                 continue  # The qualified GCC link path supplies the linker.
             if name.startswith('usr/local/lib/') and '/' not in name[len('usr/local/lib/'):] and name.endswith('.so') and 'librustc_driver-' not in name:
                 continue  # Build-time compiler proc-macro plugins, not runtime dependencies.
-        elif name.startswith(('usr/bin/git', 'usr/libexec/git-core/', 'usr/share/git-core/', 'etc/ssl/')):
-            pass
-        elif name.startswith('usr/share/licenses/'):
-            pass
-        elif name in {'usr/bin/gcc', 'usr/bin/ld'} or name.endswith(('/collect2', '/liblto_plugin.so')) or name.startswith('usr/lib/gcc/') and '/plugin/' not in name and '/include/' not in name:
-            pass
-        elif name in {'usr/lib/crt1.o', 'usr/lib/crti.o', 'usr/lib/crtn.o', 'usr/lib/Scrt1.o', 'usr/lib/rcrt1.o', 'usr/lib/libc.so',
-                      'usr/lib/libc.a', 'usr/lib/libgcc_s.so', 'usr/lib/libpthread.a', 'usr/lib/libm.a', 'usr/lib/librt.a', 'usr/lib/libdl.a',
-                      'usr/lib/libresolv.a', 'usr/lib/libutil.a', 'usr/lib/libxnet.a'}:
-            pass
         else:
-            continue
+            # Keep the audited Alpine package layout, including every linker
+            # script, CRT/static archive, alias, binutils tool and LTO helper.
+            # Headers/docs and the C/C++ compiler frontends are outside this
+            # Rust-project profile; do not infer link inputs from ELF alone.
+            parts = PurePosixPath(name).parts
+            if any(part in {'include', 'include-fixed'} for part in parts):
+                continue
+            if name.startswith(('usr/share/doc/', 'usr/share/man/', 'usr/share/info/')):
+                continue
+            if name.startswith('usr/libexec/gcc/') and PurePosixPath(name).name in {'cc1', 'cc1plus'}:
+                continue
         selected.add(name)
     provided = {'libc.so', 'libc.musl-riscv64.so.1'}
     pending = list(selected)
@@ -113,6 +113,8 @@ def prepare(out, base_root, full_archive, full_manifest):
     fetch_tools.COMMANDS = COMMANDS
     root = out / 'rootfs.tar'
     existing = set()
+    hardlinks = {}
+    stored_payload = 0
     with tarfile.open(root, 'w', format=tarfile.USTAR_FORMAT) as result:
         with tarfile.open(base_root) as source:
             loader = source.extractfile('lib/ld-musl-riscv64.so.1').read()
@@ -150,7 +152,20 @@ def prepare(out, base_root, full_archive, full_manifest):
                 if destination in existing:
                     raise ValueError('tool collision: ' + destination)
                 directory_entry(str(PurePosixPath(destination).parent))
-                result.addfile(normalized(member, destination), source.extractfile(member) if member.isfile() else None)
+                target = runtime[name].get('package_hardlink')
+                linked = PREFIX + '/' + target if target else ''
+                # Restore only the pinned package's original hardlink identity.
+                # The runtime already imports USTAR hardlinks to earlier nodes.
+                if target in selected and linked in existing and len(linked.encode()) <= 100:
+                    if any(runtime[name].get(key) != runtime[target].get(key) for key in ['bytes', 'sha256', 'mode']):
+                        raise ValueError('package hardlink content or mode differs: ' + name)
+                    info = normalized(member, destination)
+                    info.type, info.size, info.linkname = tarfile.LNKTYPE, 0, linked
+                    result.addfile(info)
+                    hardlinks[name] = target
+                else:
+                    result.addfile(normalized(member, destination), source.extractfile(member) if member.isfile() else None)
+                    stored_payload += member.size if member.isfile() else 0
                 existing.add(destination)
         for command in COMMANDS:
             wrapper = fetch_tools.wrapper(command).decode().replace('/disk/.tmp-tools', '/tmp/dross-tools').replace('/disk/.cargo', '/tmp/dross-cargo').replace('/disk/.cache', '/tmp/dross-cache')
@@ -174,6 +189,7 @@ def prepare(out, base_root, full_archive, full_manifest):
         # Use the existing loader/aliases and add only command links plus metadata.
         # configure_root inspects the already-written base entries in this tar.
         fetch_tools.configure_root(result, profile, loader)
+    profile.update(runtime_hardlinks=hardlinks, runtime_stored_payload_bytes=stored_payload)
     profile.update(root_archive={'bytes': root.stat().st_size, 'sha256': fetch_tools.file_sha256(root)},
                    runtime_payload_bytes=sum(item.get('bytes', 0) for item in runtime.values()), source_carrier_bytes=carrier.stat().st_size)
     with tarfile.open(root) as archive:
@@ -185,6 +201,8 @@ def prepare(out, base_root, full_archive, full_manifest):
             if member.isfile():
                 regular += member.size
         profile.update(root_nodes_including_parents=len(nodes), root_regular_bytes=regular)
+    if profile['root_nodes_including_parents'] >= 4096:
+        raise ValueError('composed RAM root leaves no room under the 4096-node runtime limit')
     (out / 'manifest.json').write_text(json.dumps(profile, indent=2) + '\n')
     print(json.dumps({key: profile[key] for key in ['root_archive', 'runtime_payload_bytes', 'source_carrier_bytes', 'root_nodes_including_parents', 'root_regular_bytes']}, indent=2))
 
