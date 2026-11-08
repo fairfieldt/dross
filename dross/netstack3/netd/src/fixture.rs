@@ -156,7 +156,7 @@ fn tcp_read(
     }
     Ok(bytes)
 }
-fn dns_tests(
+pub(super) fn dns_tests(
     datagrams: &mut Network,
     listen: &mut Network,
     resolver: &mut Resolver,

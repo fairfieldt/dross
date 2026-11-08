@@ -13,6 +13,118 @@ the same source revision for all imported directories. A fresh preparation in
 `/tmp/oscar-netstack3-clean-proof` also succeeded; the fetched source is replaced
 from fresh staging directories and cannot retain removed files from an older pin.
 
+## OIPL raw-IP links, 2026-11-07
+
+The `codex/ip-link` branch retains the upstream pin and the existing socket,
+timer, fragment and conntrack policies. OIPL is a driver transport under the
+same native/ONET application interfaces. VM tests use QEMU TCG with one and four
+CPUs; physical acceptance is recorded below. No modem result is claimed.
+
+| Check | Evidence |
+| --- | --- |
+| OIPL codec | Two host sequencing/layout tests and 3,656 independent Python/Rust comparisons |
+| Raw-IP engines | IPv4-only, IPv6-only and dual-stack TCP/UDP at MTUs 1280 and 1500, with typed output and no Ethernet/neighbor-resolution path |
+| Stream integrity | Exact 100,003-byte payloads, partial writes/reads and ring wrap, dropped SYN/data recovery using deterministic clocks, half-close/EOF |
+| Datagram integrity | Empty packets, peek/truncation, source/destination/interface metadata, connected filtering, bounded RX queues, exact maximum MTU payload and one byte over |
+| Configuration/ingress | Missing families and invalid MTU rejected; malformed/fragmented IPv4/IPv6 dropped; explicitly configured scoped IPv6 link-local delivery |
+| Engine lifecycle | Link-down fails external sockets, self-address delivery survives, new connections succeed after up; unaccepted external children retire while listeners survive |
+| Native service | Two real netd instances over bounded OIPL channels, TCP/UDP, A/AAAA DNS, CNAME/correlation/negative/cancel/timeout and UDP-to-TCP fallback |
+| Pressure/lifetime | Full 256-message output channel, continued connect-timer and local-client dispatch, Link handling, stale RX drops, no queued TX replay; duplicate generation and peer closure retire workers |
+| Bootstrap | Both/neither transport rejected, Packet-before-Info rejected, attached handles closed, no readiness on failure; down startup still serves loopback |
+| Compatibility | Existing Ethernet engine and dual-stack native executables, native capability/Unix/OpenSSH suites on SMP 1 and 4; 267 framing, 1,534 TCP and 2,010 UDP/DNS independent codec comparisons |
+
+Logs, commands and input hashes are in repository-root `results/ip-link/` and
+`results/ip-link-20261107/` outside this branch. Regenerable binaries and ESPs
+remain under `target/`. The native fixture supplies no PCI, DMA or Unix-service
+authority to either netd. No performance improvement is claimed.
+
+Build the VM inputs from this worktree:
+
+```sh
+# From dross/
+cargo build --locked -p dross --target x86_64-unknown-none --release
+cargo build --locked -p dross-boot --target x86_64-unknown-uefi --release
+# From dross/netstack3/ (selects the pinned toolchain)
+python3 prepare.py
+cargo build --locked -p oscar-netd -p oscar-netstack3-engine --bins --target x86_64-unknown-none --release
+python3 vm-test.py ip-link-test 1
+python3 vm-test.py ip-link-test 4
+python3 vm-test.py native-net-test 1
+python3 vm-test.py native-net-test 4
+python3 vm-test.py engine-test 1
+python3 vm-test.py engine-test 4
+python3 vm-test.py dual-stack-test 1
+python3 vm-test.py dual-stack-test 4
+# From dross/unix/
+cargo test --locked -p oscar-ip-link
+python3 ip-link/tests/check.py
+python3 build.py
+SMP=1 python3 test.py
+SMP=4 python3 test.py
+# From the repository root
+python3 dross/protocol/tests/check.py
+python3 dross/protocol/tests/check_network.py
+python3 dross/protocol/tests/check_network_extensions.py
+```
+
+`vm-test.py` boots the selected finite native program as init and stops on its
+success marker or a failure/timeout. For `native-net-test` it supplies the netd
+and fixture executable images as boot modules; the fixture spawns its own peers
+and bounded forwarding process. Full Unix tests bind SSH forwarding to the
+host's tailnet address.
+
+## IP-link hardware acceptance, 2026-11-07
+
+The same implementation (`7864dc7d`) passed all four native test processes on
+**enlight, Mac Pro 6,1 (24 logical CPUs)** and **Five, HiFive Unmatched A00
+(four application harts)**: `ip-link-test`, `engine-test`, `dual-stack-test`,
+and the two-netd OIPL `native-net-test`. Each process returned zero. Raw-IP
+IPv4-only, IPv6-only and dual-stack TCP/UDP, MTU boundaries, deterministic loss,
+link generations, bounded pressure, native DNS and Ethernet regressions passed.
+These runs use deterministic packet queues and OIPL fixture channels on actual
+Oscar hardware; they establish no modem, physical raw-IP driver or throughput
+result. Mac Pro's physical Ethernet was used to collect the kernel log.
+
+Evidence is in repository-root `results/ip-link-hardware-20261107/`:
+`enlight-netlog.txt`, `five-1.log`, `acceptance.json`, image/module hashes,
+boot/recovery logs and controller scripts. The Mac used lease 233 and a
+one-shot EFI entry, then returned to Linux with its BootOrder unchanged; the
+entry and temporary image were removed. Five used controller lease 23 and the
+legacy board lock, RAM-only JTAG upload and fresh private DTB entropy. No
+firmware or persistent board storage was written.
+
+Five's first controller run timed out waiting for a terminal halt marker even
+though all four test processes had already exited zero. Its embedded binary
+bootstrap differs from init's named bootstrap, so the launcher had not obtained
+a shutdown capability. After the user raised preserving reboot ability, no
+shutdown request was added to the physical run. JTAG warm reset subsequently reached the stock U-Boot
+prompt (`five-restore.log`), verifying powered reboot access. FTDI interfaces
+were closed before releasing the lease. The reusable RV64 launcher now
+explicitly closes its bootstrap capabilities and returns to the idle kernel
+without requesting SBI shutdown; use the runner's `--live` mode to finish at
+`ip-link-hardware: ALL PASSED`, then coordinate the powered warm-reset handoff.
+
+Deck acceptance was **skipped at the user's request**. Two attempts produced
+no captured networking result; the first image omitted the shell executable
+needed for its SSH log collector. SteamOS return and original BootOrder were
+verified, and the temporary EFI entry and USB image were removed before
+controller lease 22 was released. No Deck pass is claimed.
+
+Prepare the self-contained cohort from `dross/netstack3`:
+
+```sh
+python3 prepare.py
+python3 hardware-test.py
+python3 hardware-test.py --arch riscv64
+```
+
+The builder embeds stripped, hashed copies of the four tests and netd in a
+finite launcher under `target/hardware-test/ARCH/`. Acquire the relevant gpuq
+lease before hardware access and retain device locks. The RV64 launcher uses
+the board's embedded binary bootstrap. The x86 launcher accepts init's named
+bootstrap or the empty native-run bootstrap. Hardware staging remains a
+separate operation; these build commands do not boot or modify a device.
+
 ## Address management and TCP buffers, 2026-11-06
 
 `netd` keeps a DHCP lease and takes IPv6 addresses and routes from router

@@ -5,6 +5,8 @@
 extern crate alloc;
 mod address;
 mod ethernet;
+mod ip_link;
+mod transport;
 mod ethernet_diag;
 mod legacy;
 mod native;

@@ -4,10 +4,10 @@
 serves both the private ONET v1 adapter used by Unix sockets and the native TCP
 capability protocols for TCP, datagrams and resolver jobs. TCP, UDP, ARP, NDP,
 timers, routing and socket buffers run in this
-process. The service receives Ethernet frames from a separate NIC driver.
+process. The service receives Ethernet frames or complete IP packets from a driver.
 It receives no PCI or system resource.
 
-The required bootstrap handles are `ethernet` and `ready`. Optional `service`
+The required bootstrap handles are `ready` and exactly one of `ethernet` or `ip-link`. Optional `service`
 is the private ONET connection from the kernel. Optional `native/connect`,
 `native/listen` and `native/network` grant native CONNECT, LISTEN or both.
 `native/network` continues to grant CONNECT|LISTEN only. `native/datagram`
@@ -22,7 +22,7 @@ IPv6 uses `::1`, a MAC-derived link-local address, and optional static `ip6`,
 `prefix6` (default 64), and `gateway6`. Ethernet MTU must be at least 1280. DAD
 runs before READY with a five-second bound when the link is up. A link-down
 startup still permits local traffic; link-up runs DAD through the normal packet
-and timer loop. Scope 1 names Ethernet and scope 2 names loopback. IPv4 and IPv6
+and timer loop. Scope 1 names the external link and scope 2 names loopback. IPv4 and IPv6
 sockets are separate; IPv4-mapped IPv6 addresses are unsupported. This is manual
 configuration, without router advertisements or SLAAC.
 
@@ -108,3 +108,20 @@ No GPU workload ran. See the parent validation record for limits and cleanup.
 [`build-netd.py`](../build-netd.py) stages both binaries into the Unix suite's
 native output. See [native networking](../../NETWORKING.md) and
 [service protocols](../../protocol/README.md) for the public contracts.
+
+## OIPL bootstrap
+
+`ip-link` is an [OIPL v1](../../unix/ip-link/PROTOCOL.md) channel. Info must
+arrive within 15 seconds. Supply `ip`, `ip6`, or both, matching Info's families.
+The addresses are provider-assigned hosts; prefixes, if supplied, must be 32
+and 128 respectively. Gateways are rejected. Defaults route directly through
+the link. There is no implicit IPv4 address or MAC-derived IPv6 address.
+DNS configuration and application capability protocols are unchanged.
+
+The adapter holds at most 32 outbound packets, services at most 32 inbound
+messages per dispatch, and subscribes to WRITABLE only for queued usable output.
+Link generations clear queues and retire external flows even across up-to-up
+transitions. Stale RX is counted and dropped; future generations, duplicate
+Link events, repeated Info, bad envelopes and attachments fail the worker.
+Malformed IP packets are counted drops. READY also permits a down link.
+Peer closure requires a fresh service and fresh capabilities.

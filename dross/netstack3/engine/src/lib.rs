@@ -9,6 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU64, NonZeroUsize};
 use net_types::ethernet::Mac;
+use net_types::ip::IpVersion;
 use net_types::ip::{AddrSubnet, IpAddress as _, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr, Mtu, Subnet};
 use net_types::{AddrAndZone, SpecifiedAddr, UnicastAddr, ZonedAddr};
 use netstack3_base::{RngContext as _, TcpSocketState, WorkQueueReport};
@@ -20,12 +21,16 @@ use netstack3_device::ethernet::{
     RecvEthernetFrameMeta,
 };
 use netstack3_device::loopback::{LoopbackCreationProperties, LoopbackDevice, LoopbackDeviceId};
+use netstack3_device::pure_ip::{
+    PureIpDevice, PureIpDeviceCreationProperties, PureIpDeviceId, PureIpDeviceReceiveFrameMetadata,
+};
 use netstack3_device::{DeviceId, WeakDeviceId};
 use netstack3_ip::device::IpDeviceConfigurationUpdate;
 use netstack3_ip::{Entry, Generation, Metric, RawMetric};
 use netstack3_tcp::{
     AcceptError, BindError, ConnectError, ConnectionError, ListenError, SocketInfo, TcpSocketId,
 };
+pub use oscar_netstack3_native::Output;
 use oscar_netstack3_native::buffers::{ClientBuffers, SocketExtra};
 use oscar_netstack3_native::time::Instant;
 use oscar_netstack3_native::{Bindings, DeviceState, Identifier, Ipv6Event, TxAllocator};
@@ -196,10 +201,72 @@ struct Socket {
     closing: Option<Closing>,
 }
 
+#[derive(Clone)]
+enum External {
+    Ethernet(EthernetDeviceId<Bindings>),
+    Ip(PureIpDeviceId<Bindings>),
+}
+impl External {
+    fn id(&self) -> DeviceId<Bindings> {
+        match self {
+            Self::Ethernet(d) => d.clone().into(),
+            Self::Ip(d) => d.clone().into(),
+        }
+    }
+}
+/// Provider-assigned host addresses. Defaults route directly to the IP link.
+#[derive(Clone, Copy, Debug)]
+pub struct IpConfig {
+    pub address: Option<[u8; 4]>,
+    pub address6: Option<[u8; 16]>,
+    pub mtu: u32,
+}
+/// Matches external peers, including passive children that have not been accepted.
+/// Listeners have no destination and local peers retain their loopback lifetime.
+struct ExternalFlows {
+    address: [u8; 4],
+    address6: Option<[u8; 16]>,
+    link_local: [u8; 16],
+}
+impl<C> netstack3_base::IpSocketPropertiesMatcher<C> for ExternalFlows {
+    fn matches_ip_socket<S: netstack3_base::IpSocketProperties<C>>(&self, socket: &S) -> bool {
+        use netstack3_base::{
+            AddressMatcher, AddressMatcherEither, AddressMatcherType, BoundAddressMatcherEither,
+            SubnetMatcher,
+        };
+        if socket.dst_addr_matches(&BoundAddressMatcherEither::Unbound) {
+            return false;
+        }
+        let v4 = |a, prefix| {
+            BoundAddressMatcherEither::Bound(AddressMatcherEither::V4(AddressMatcher {
+                matcher: AddressMatcherType::Subnet(SubnetMatcher(
+                    Subnet::new(Ipv4Addr::new(a), prefix).unwrap(),
+                )),
+                invert: false,
+            }))
+        };
+        let v6 = |a| {
+            BoundAddressMatcherEither::Bound(AddressMatcherEither::V6(AddressMatcher {
+                matcher: AddressMatcherType::Range(
+                    Ipv6Addr::from_bytes(a)..=Ipv6Addr::from_bytes(a),
+                ),
+                invert: false,
+            }))
+        };
+        !socket.dst_addr_matches(&v4([127, 0, 0, 0], 8))
+            && !socket.dst_addr_matches(&v4(self.address, 32))
+            && !socket.dst_addr_matches(&v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
+            && !self
+                .address6
+                .is_some_and(|a| socket.dst_addr_matches(&v6(a)))
+            && !(self.link_local != [0; 16] && socket.dst_addr_matches(&v6(self.link_local)))
+    }
+}
+
 pub struct Engine {
     core: StackState<Bindings>,
     bindings: Bindings,
-    ethernet: Option<EthernetDeviceId<Bindings>>,
+    external: Option<External>,
     loopback: Option<LoopbackDeviceId<Bindings>>,
     sockets: Vec<Socket>,
     datagrams: Vec<udp::DatagramSocket>,
@@ -248,10 +315,53 @@ impl Engine {
     /// With only loopback, until `set_ipv4` gives it an address.
     pub fn without_address(mac: [u8; 6], mtu: u32, now_ns: u64) -> Result<Self, Error> {
         let config = Config { mac, address: [0; 4], prefix: 0, gateway: None, mtu };
-        if config.mtu < 576 || config.mtu > 2000 {
+        Self::construct(config, None, now_ns)
+    }
+    pub fn new_ip(config: IpConfig, now_ns: u64) -> Result<Self, Error> {
+        if (config.address.is_none() && config.address6.is_none()) || config.address == Some([0; 4]) {
             return Err(Error::Invalid);
         }
-        let mac = UnicastAddr::new(Mac::new(config.mac)).ok_or(Error::Invalid)?;
+        let mut engine = Self::construct(
+            Config {
+                mac: [0; 6],
+                address: [0; 4],
+                prefix: 0,
+                gateway: None,
+                mtu: config.mtu,
+            },
+            Some(config),
+            now_ns,
+        )?;
+        if let Some(address) = config.address {
+            engine.set_ipv4(Some(Ipv4Settings { address, prefix: 32, gateway: None }))?;
+        }
+        if let Some(address) = config.address6 {
+            engine.configure_ipv6(Ipv6Config {
+                address: Some(address),
+                prefix: 128,
+                gateway: None,
+            })?;
+        }
+        Ok(engine)
+    }
+    fn raw_ip(&self) -> bool {
+        matches!(self.external, Some(External::Ip(_)))
+    }
+    fn external_id(&self) -> DeviceId<Bindings> {
+        self.external.as_ref().unwrap().id()
+    }
+    fn construct(config: Config, ip: Option<IpConfig>, now_ns: u64) -> Result<Self, Error> {
+        if config.prefix > 32
+            || config.mtu < 576
+            || config.mtu > 2000
+        {
+            return Err(Error::Invalid);
+        }
+        let mac = if ip.is_none() {
+            Some(UnicastAddr::new(Mac::new(config.mac)).ok_or(Error::Invalid)?)
+        } else {
+            None
+        };
         let mut sockets = Vec::new();
         sockets
             .try_reserve_exact(MAX_SOCKETS)
@@ -263,21 +373,35 @@ impl Engine {
             .ipv6_builder()
             .slaac_stable_secret_key(IidSecret::new_random(&mut bindings.rng()));
         let core = builder.build_with_ctx(&mut bindings);
-        let ethernet = core
-            .api(&mut bindings)
-            .device::<EthernetLinkDevice>()
-            .add_device(
+        let external = if ip.is_some() {
+            External::Ip(core.api(&mut bindings).device::<PureIpDevice>().add_device(
                 Identifier(NonZeroU64::new(1).unwrap()),
-                EthernetCreationProperties {
-                    mac,
-                    max_frame_size: MaxEthernetFrameSize::from_mtu(Mtu::new(config.mtu))
-                        .ok_or(Error::Invalid)?,
+                PureIpDeviceCreationProperties {
+                    mtu: Mtu::new(config.mtu),
                     tx_offload_spec: Default::default(),
                 },
                 RawMetric(100),
                 DeviceState,
                 TxAllocator,
-            );
+            ))
+        } else {
+            External::Ethernet(
+                core.api(&mut bindings)
+                    .device::<EthernetLinkDevice>()
+                    .add_device(
+                        Identifier(NonZeroU64::new(1).unwrap()),
+                        EthernetCreationProperties {
+                            mac: mac.unwrap(),
+                            max_frame_size: MaxEthernetFrameSize::from_mtu(Mtu::new(config.mtu))
+                                .ok_or(Error::Invalid)?,
+                            tx_offload_spec: Default::default(),
+                        },
+                        RawMetric(100),
+                        DeviceState,
+                        TxAllocator,
+                    ),
+            )
+        };
         let loopback = core
             .api(&mut bindings)
             .device::<LoopbackDevice>()
@@ -290,10 +414,7 @@ impl Engine {
                 DeviceState,
                 netstack3_device::queue::BufVecU8Allocator,
             );
-        for device in [
-            DeviceId::from(ethernet.clone()),
-            DeviceId::from(loopback.clone()),
-        ] {
+        for device in [external.id(), DeviceId::from(loopback.clone())] {
             core.api(&mut bindings)
                 .device_ip::<Ipv4>()
                 .update_configuration(
@@ -316,7 +437,7 @@ impl Engine {
         Ok(Self {
             core,
             bindings,
-            ethernet: Some(ethernet),
+            external: Some(external),
             loopback: Some(loopback),
             sockets,
             datagrams: Vec::new(),
@@ -361,7 +482,7 @@ impl Engine {
     }
     pub fn set_ipv4(&mut self, settings: Option<Ipv4Settings>) -> Result<(), Error> {
         let next = settings.unwrap_or(Ipv4Settings { address: [0; 4], prefix: 0, gateway: None });
-        if next.prefix > 32 {
+        if next.prefix > 32 || (self.raw_ip() && settings.is_some_and(|s| s.address == [0; 4] || s.prefix != 32 || s.gateway.is_some())) {
             return Err(Error::Invalid);
         }
         let old = Ipv4Settings {
@@ -372,7 +493,7 @@ impl Engine {
         if old == next {
             return Ok(());
         }
-        let ethernet: DeviceId<Bindings> = self.ethernet.as_ref().unwrap().clone().into();
+        let ethernet: DeviceId<Bindings> = self.external_id();
         let loopback: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
         if old.address != next.address || old.prefix != next.prefix {
             if old.address != [0; 4] {
@@ -415,7 +536,7 @@ impl Engine {
         Ok(())
     }
     fn set_routes4(&mut self) {
-        let ethernet: DeviceId<Bindings> = self.ethernet.as_ref().unwrap().clone().into();
+        let ethernet: DeviceId<Bindings> = self.external_id();
         let loopback: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
         let mut routes = vec![route(
             Subnet::new(Ipv4Addr::new([127, 0, 0, 0]), 8).unwrap(),
@@ -426,7 +547,11 @@ impl Engine {
         if self.config.address != [0; 4] {
             let address = Ipv4Addr::new(self.config.address);
             routes.push(route(
-                Subnet::new(address.mask(self.config.prefix), self.config.prefix).unwrap(),
+                if self.raw_ip() {
+                    Subnet::new(Ipv4Addr::new([0; 4]), 0).unwrap()
+                } else {
+                    Subnet::new(address.mask(self.config.prefix), self.config.prefix).unwrap()
+                },
                 ethernet.clone(),
                 None,
                 100,
@@ -702,14 +827,29 @@ impl Engine {
         let CoreSocket::V4(core) = self.sockets[i].core.clone() else {
             unreachable!()
         };
-        let (child, peer, buffers) =
-            self.api()
-                .tcp::<Ipv4>()
-                .accept(&core)
-                .map_err(|e| match e {
-                    AcceptError::WouldBlock => Error::WouldBlock,
-                    _ => Error::WrongState,
-                })?;
+        // A retired passive child can remain in the upstream accept queue.
+        // Drain closed entries within the listener's bounded backlog budget.
+        let mut accepted = None;
+        for _ in 0..MAX_BACKLOG {
+            let (child, peer, buffers) =
+                self.api()
+                    .tcp::<Ipv4>()
+                    .accept(&core)
+                    .map_err(|e| match e {
+                        AcceptError::WouldBlock => Error::WouldBlock,
+                        _ => Error::WrongState,
+                    })?;
+            if self.api().tcp::<Ipv4>().get_tcp_info(&child).state == TcpSocketState::Close {
+                self.api().tcp::<Ipv4>().close(child);
+                if !self.link && !self.is_local(peer.ip.addr().ipv4_bytes()) {
+                    return Err(Error::NoRoute);
+                }
+                continue;
+            }
+            accepted = Some((child, peer, buffers));
+            break;
+        }
+        let (child, peer, buffers) = accepted.ok_or(Error::WouldBlock)?;
         let remote = Endpoint {
             address: peer.ip.addr().ipv4_bytes(),
             port: peer.port.get(),
@@ -995,7 +1135,10 @@ impl Engine {
         Ok(())
     }
     fn unread(&self, i: usize) -> usize {
-        self.sockets[i].buffers.as_ref().map_or(0, ClientBuffers::readable)
+        self.sockets[i]
+            .buffers
+            .as_ref()
+            .map_or(0, ClientBuffers::readable)
     }
     fn unsent(&mut self, i: usize) -> usize {
         let core = self.sockets[i].core.clone();
@@ -1051,7 +1194,7 @@ impl Engine {
     pub fn set_link(&mut self, up: bool) {
         self.all_changed = true;
         if self.link != up && self.ipv6.is_some() {
-            let device = self.ethernet.as_ref().unwrap().clone().into();
+            let device = self.external_id();
             if self
                 .api()
                 .device_ip::<Ipv6>()
@@ -1069,6 +1212,14 @@ impl Engine {
             }
         }
         if self.link && !up {
+            self.discard_output();
+            let external = ExternalFlows {
+                address: self.config.address,
+                address6: self.ipv6.and_then(|c| c.address),
+                link_local: self.link_local,
+            };
+            self.api().tcp::<Ipv4>().disconnect_bound(&external);
+            self.api().tcp::<Ipv6>().disconnect_bound(&external);
             for i in 0..self.sockets.len() {
                 if self.sockets[i].remote.is_some_and(|r| !self.is_local_ip(r)) {
                     self.force(i);
@@ -1080,6 +1231,9 @@ impl Engine {
             self.udp_link_down();
         }
         self.link = up;
+        if !up {
+            self.discard_output();
+        }
     }
     pub fn is_local(&self, address: [u8; 4]) -> bool {
         address[0] == 127 || (address == self.config.address && address != [0; 4])
@@ -1144,6 +1298,44 @@ impl Engine {
             }
         }
     }
+    pub fn discard_output(&mut self) {
+        self.bindings.clear_output();
+    }
+    pub fn take_output(&mut self) -> Option<Output> {
+        self.bindings.pop_output()
+    }
+    pub fn receive_ip(&mut self, family: Family, packet: &[u8]) -> Result<(), Error> {
+        let Some(External::Ip(device)) = self.external.as_ref() else {
+            return Err(Error::Invalid);
+        };
+        if !self.link
+            || packet.len() > self.config.mtu as usize
+            || !valid_ip(family, packet)
+            || (family == Family::Ipv6 && self.ipv6.is_none())
+            || (family == Family::Ipv4 && self.config.address == [0; 4])
+        {
+            return Err(Error::Invalid);
+        }
+        let device = device.clone();
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(packet.len())
+            .map_err(|_| Error::NoResources)?;
+        bytes.extend_from_slice(packet);
+        self.api().device::<PureIpDevice>().receive_frame(
+            PureIpDeviceReceiveFrameMetadata {
+                device_id: device,
+                ip_version: match family {
+                    Family::Ipv4 => IpVersion::V4,
+                    Family::Ipv6 => IpVersion::V6,
+                },
+                parsing_context: Default::default(),
+                gso_info: None,
+            },
+            Buf::new(bytes, ..),
+        );
+        Ok(())
+    }
     pub fn receive_ethernet(&mut self, frame: &[u8]) -> Result<(), Error> {
         if !self.link
             || frame.len() < 14
@@ -1152,17 +1344,24 @@ impl Engine {
         {
             return Err(Error::Invalid);
         }
-        // No IP fragment retention in v1. TCP uses the configured path MTU.
-        if frame[12..14] == [8, 0]
-            && (frame.len() < 34 || (u16::from_be_bytes([frame[20], frame[21]]) & 0x3fff) != 0)
-        {
-            return Err(Error::Invalid);
-        }
-        if frame[12..14] == [0x86, 0xdd] {
-            if self.ipv6.is_none() || !ipv6::valid_packet(&frame[14..]) {
+        let ip = &frame[14..];
+        if frame[12..14] == [8, 0] {
+            if ip.len() < 20 {
                 return Err(Error::Invalid);
             }
-        } else if frame[12..14] != [8, 0] && frame[12..14] != [8, 6] {
+            let len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+            if len > ip.len() || !valid_ip(Family::Ipv4, &ip[..len]) {
+                return Err(Error::Invalid);
+            }
+        } else if frame[12..14] == [0x86, 0xdd] {
+            if self.ipv6.is_none() || ip.len() < 40 {
+                return Err(Error::Invalid);
+            }
+            let len = 40 + u16::from_be_bytes([ip[4], ip[5]]) as usize;
+            if len > ip.len() || !valid_ip(Family::Ipv6, &ip[..len]) {
+                return Err(Error::Invalid);
+            }
+        } else if frame[12..14] != [8, 6] {
             return Err(Error::Invalid);
         }
         let mut bytes = Vec::new();
@@ -1170,7 +1369,10 @@ impl Engine {
             .try_reserve_exact(frame.len())
             .map_err(|_| Error::NoResources)?;
         bytes.extend_from_slice(frame);
-        let device = self.ethernet.as_ref().unwrap().clone();
+        let Some(External::Ethernet(device)) = self.external.as_ref() else {
+            return Err(Error::Invalid);
+        };
+        let device = device.clone();
         self.api().device::<EthernetLinkDevice>().receive_frame(
             RecvEthernetFrameMeta {
                 device_id: device,
@@ -1219,7 +1421,10 @@ impl Engine {
         let state = tcp!(self, &core, get_tcp_info()).state;
         // By TIME_WAIT everything sent has been acknowledged. Waiting there holds a slot for nothing: the peer has
         // finished too, and all a retransmitted FIN can get is a reset.
-        if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait) || deadline <= self.now || self.unread(i) != 0 {
+        if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait)
+            || deadline <= self.now
+            || self.unread(i) != 0
+        {
             if state != TcpSocketState::Close {
                 self.force(i)
             }
@@ -1240,9 +1445,13 @@ impl Engine {
         active.sort_unstable();
         active.dedup();
         for cookie in active.drain(..) {
-            let Ok(at) = self.cookies.binary_search_by_key(&cookie, |c| c.0) else { continue };
+            let Ok(at) = self.cookies.binary_search_by_key(&cookie, |c| c.0) else {
+                continue;
+            };
             let id = self.cookies[at].1;
-            let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) else { continue };
+            let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) else {
+                continue;
+            };
             if self.sockets[i].closing.is_some() {
                 self.finish_closing(i);
             } else {
@@ -1253,7 +1462,9 @@ impl Engine {
         self.active = active;
         for at in 0..self.listeners.len() {
             let id = self.listeners[at];
-            let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) else { continue };
+            let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) else {
+                continue;
+            };
             let ready = self.sockets[i].extra.accept_ready();
             if ready != self.sockets[i].accept_reported {
                 self.sockets[i].accept_reported = ready;
@@ -1313,7 +1524,8 @@ impl Engine {
             // `remove` found none in the list, which was empty: those still here go back.
             self.closing = closing;
             let sockets = &self.sockets;
-            self.closing.retain(|id| sockets.binary_search_by_key(&id.0, |s| s.id.0).is_ok());
+            self.closing
+                .retain(|id| sockets.binary_search_by_key(&id.0, |s| s.id.0).is_ok());
         }
         let sockets = self.sockets.len() + self.datagrams.len();
         if !self.aliases.is_empty() && sockets < self.alias_check {
@@ -1414,11 +1626,15 @@ impl Drop for Engine {
         let table = self.api().routes::<Ipv4>().main_table_id();
         self.api().routes::<Ipv4>().set_routes(&table, Vec::new());
         drop(table);
-        if let Some(device) = self.ethernet.take() {
-            let _ = self
-                .api()
-                .device::<EthernetLinkDevice>()
-                .remove_device(device);
+        if let Some(device) = self.external.take() {
+            match device {
+                External::Ethernet(d) => {
+                    let _ = self.api().device::<EthernetLinkDevice>().remove_device(d);
+                }
+                External::Ip(d) => {
+                    let _ = self.api().device::<PureIpDevice>().remove_device(d);
+                }
+            }
         }
         if let Some(device) = self.loopback.take() {
             let _ = self.api().device::<LoopbackDevice>().remove_device(device);
@@ -1517,4 +1733,21 @@ impl netstack3_core::inspect::Inspector for ResourceInspector<'_> {
     fn record_str(&mut self, _: &str, _: &str) {}
     fn record_string(&mut self, _: &str, _: String) {}
     fn record_bool(&mut self, _: &str, _: bool) {}
+}
+
+/// Structural checks shared by raw ingress; transport checksums remain core's responsibility.
+pub fn valid_ip(family: Family, p: &[u8]) -> bool {
+    match family {
+        Family::Ipv4 => {
+            p.len() >= 20
+                && p[0] >> 4 == 4
+                && (p[0] as usize & 15) * 4 >= 20
+                && (p[0] as usize & 15) * 4 <= p.len()
+                && u16::from_be_bytes([p[2], p[3]]) as usize == p.len()
+                && u16::from_be_bytes([p[6], p[7]]) & 0x3fff == 0
+        }
+        Family::Ipv6 => {
+            ipv6::valid_packet(p) && u16::from_be_bytes([p[4], p[5]]) as usize + 40 == p.len()
+        }
+    }
 }

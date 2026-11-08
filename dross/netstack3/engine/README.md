@@ -24,15 +24,20 @@ receive packets during a bounded startup wait while the link is up; a duplicate
 leaves it false. A service may start for local sockets while the link is down.
 Link-up repeats Ethernet DAD; local loopback remains enabled.
 `ipv6_dad_failed()` is a sticky diagnostic for core-reported duplicate-address
-or ongoing conflicts on addresses configured here. Router advertisements add
+or ongoing conflicts on addresses configured here. Ethernet router advertisements add
 addresses and routes, at most 8 and 16; `discovered_ipv6_addresses()` lists those
 usable now. `set_ipv4` changes or removes the IPv4 address at any time, which is how
 a DHCP client applies a lease; `without_address` starts with loopback only.
 Sockets using an address that has gone fail with no route. IPv6 requires a configured MTU of at least 1,280 bytes. Interface 1 is
-Ethernet and interface 2 is loopback. Link-local endpoints require scope 1;
+the external link and interface 2 is loopback. Link-local endpoints require scope 1;
 non-link-local endpoints require scope 0. IPv4-mapped IPv6 and multicast socket
 endpoints are unsupported in this interface. ICMPv6 and NDP still pass through
 the ingress validator and core.
+
+The raw-IP constructor uses explicit addresses and routes and emits typed IP
+packets without MAC addressing or ARP/NDP. Its endpoint generation tracks link
+replacement; it shares the socket and timer contracts below. See
+[IP-link transport](../IP-LINK.md).
 
 The adapter calls `pump(now_ns)` after messages, NIC input and timer deadlines.
 Each pump processes at most 64 due timers and eight loopback receive batches.
@@ -155,3 +160,16 @@ peek/truncation, empty packets, connect/disconnect, RX overflow, shutdown,
 and malformed/fragmented IPv6 rejection. These are deterministic in-process
 links; physical NIC acceptance is an integration test, not implied by building
 the binaries. No new performance claim is made.
+
+## Raw IP links
+
+`Engine::new_ip(IpConfig)` accepts optional IPv4 and IPv6 host addresses and
+an MTU, with at least one address required. It creates an upstream pure-IP
+device and explicit direct default routes. It needs no MAC, gateway, ARP,
+NDP or DAD. IPv6 link-local addresses must be supplied explicitly.
+`receive_ip` validates complete packets; `take_output` returns typed Ethernet
+or IP output from one shared 64-packet queue with a 2048-byte allocation limit.
+The caller must match the transport and supply the monotonic clock.
+
+A generation change retires external flows by calling `set_link(false)`,
+`discard_output`, then `set_link(up)`. Loopback and listeners survive.

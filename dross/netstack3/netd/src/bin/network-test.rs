@@ -6,6 +6,8 @@ extern crate alloc;
 mod extended;
 #[path = "../address_fixture.rs"]
 mod address;
+#[path = "../ip_fixture.rs"]
+mod ip_fixture;
 #[allow(dead_code)]
 #[path = "../seed.rs"]
 mod seed;
@@ -219,6 +221,12 @@ fn no_wait_observer(
 }
 fn run(boot: Handle) -> Result<(), Failure> {
     let mut seed = seed::Seed::read(boot)?;
+    if seed.value("mode") == Some("ip-relay")
+        || seed.value("mode") == Some("ip-fixture")
+        || seed.value("hypervisor").is_some()
+    {
+        return ip_fixture::run(&mut seed);
+    }
     if seed.value("mode") == Some("external") {
         return extended::external(&mut seed);
     }
@@ -290,21 +298,46 @@ fn run(boot: Handle) -> Result<(), Failure> {
         "listen cannot connect",
     )?;
     if let Some(second) = &mut second {
-        check(second.describe(deadline)?.rights == network::CONNECT, "second connect grant")?;
+        check(
+            second.describe(deadline)?.rights == network::CONNECT,
+            "second connect grant",
+        )?;
         check(
             matches!(
-                second.listen_tcp(Endpoint::v4([127, 0, 0, 1], 0), lr::ALL, sr::ALL, 1, deadline),
+                second.listen_tcp(
+                    Endpoint::v4([127, 0, 0, 1], 0),
+                    lr::ALL,
+                    sr::ALL,
+                    1,
+                    deadline
+                ),
                 Err(NetworkError::Denied)
             ),
             "second connect grant cannot listen",
         )?;
-        let mut listener = listen.listen_tcp(Endpoint::v4([127, 0, 0, 1], 0), lr::ALL, sr::ALL, 2, deadline)?;
-        let local = listener.info(deadline)?.local.ok_or(Failure::Check("two clients' listener"))?;
+        let mut listener = listen.listen_tcp(
+            Endpoint::v4([127, 0, 0, 1], 0),
+            lr::ALL,
+            sr::ALL,
+            2,
+            deadline,
+        )?;
+        let local = listener
+            .info(deadline)?
+            .local
+            .ok_or(Failure::Check("two clients' listener"))?;
         for (client, key) in [(&mut connect, 50), (second, 51)] {
             let mut stream = client.begin_connect(local, sr::ALL, deadline)?;
-            let mut connected = stream.observe(signals::CONNECTED | signals::ERROR | signals::PEER_CLOSED, key, deadline)?;
+            let mut connected = stream.observe(
+                signals::CONNECTED | signals::ERROR | signals::PEER_CLOSED,
+                key,
+                deadline,
+            )?;
             let event = connected.receive(deadline)?;
-            check(event.error == 0 && event.signals & signals::CONNECTED != 0, "both connect grants connect")?;
+            check(
+                event.error == 0 && event.signals & signals::CONNECTED != 0,
+                "both connect grants connect",
+            )?;
             stream.cancel(&mut connected, deadline)?;
         }
     }
@@ -365,7 +398,11 @@ fn run(boot: Handle) -> Result<(), Failure> {
     listener.rearm(&mut watch, deadline)?;
     // Soon, with nothing else going on to wake the service: it has to send this as it answers.
     check(
-        watch.receive(Deadline::from_now(Duration::from_millis(200)))?.signals & signals::ACCEPTABLE != 0,
+        watch
+            .receive(Deadline::from_now(Duration::from_millis(200)))?
+            .signals
+            & signals::ACCEPTABLE
+            != 0,
         "ready rearm immediate",
     )?;
     let mut server = loop {
@@ -482,11 +519,18 @@ fn run(boot: Handle) -> Result<(), Failure> {
     dross_rt::thread::sleep(Duration::from_millis(500));
     let mut already = server.observe(signals::READABLE, 47, deadline)?;
     check(
-        already.receive(Deadline::from_now(Duration::from_millis(200)))?.signals & signals::READABLE != 0,
+        already
+            .receive(Deadline::from_now(Duration::from_millis(200)))?
+            .signals
+            & signals::READABLE
+            != 0,
         "observer of what is already so",
     )?;
     server.cancel(&mut already, deadline)?;
-    check(matches!(server.read(8, deadline)?, ReadResult::Data(d) if d.bytes() == b"q"), "observed data")?;
+    check(
+        matches!(server.read(8, deadline)?, ReadResult::Data(d) if d.bytes() == b"q"),
+        "observed data",
+    )?;
     client.cancel(&mut probe, deadline)?;
     client.abort(deadline)?;
     check(client.is_retired(), "abort retires local control")?;

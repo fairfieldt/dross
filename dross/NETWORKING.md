@@ -25,7 +25,7 @@ at the compatibility boundary.
 Applications receive these capabilities through bootstrap or a service directory.
 A process name, user ID or known service name does not itself grant access.
 Administration and raw-packet access require separate capabilities. Drivers own
-PCI, interrupts and DMA; the network service receives an Ethernet channel.
+PCI, interrupts and DMA; the network service receives an OETH Ethernet or OIPL raw-IP channel.
 
 Connect, listen and datagrams have independent factory grants. The existing
 combined factory keeps its connect/listen grant; datagrams require explicit
@@ -161,13 +161,17 @@ sockets are unsupported. Loopback includes `::1` and the configured local global
 address. Ethernet learns neighbors through NDP and checks new addresses with
 Duplicate Address Detection. Ethernet IPv6 requires an MTU of at least 1,280.
 
-A supervisor may supply a static global address, prefix and gateway. The service
+For Ethernet, a supervisor may supply a static global address, prefix and gateway. The service
 derives a link-local address from the MAC, configures `::1`, solicits routers,
 and takes global addresses, on-link prefixes and default routes from router
 advertisements (SLAAC, with an address that is new on each boot). Connections
 using a learned address fail with no route when it ends. Link loss keeps loopback
 available; returning links restart DAD and solicitation. Scoped link-local endpoints
-name interface 1 (Ethernet); ordinary global and loopback endpoints use scope 0.
+name interface 1 (the external link); ordinary global and loopback endpoints use scope 0.
+
+Raw-IP links use explicitly configured addresses and routes; they do not derive
+a MAC-based link-local address or use Ethernet neighbor discovery. See
+[OIPL raw-IP links](netstack3/IP-LINK.md) for bootstrap and link-generation rules.
 Received packets report their actual owning interface, including local delivery.
 
 ## Datagram sockets
@@ -245,3 +249,10 @@ capability restriction, observed readiness without lost wakeups, partial I/O,
 half-close, cancellation and channel closure. Resource tests must include pending
 accepts, closing sockets, packet queues, timers and fragments, as well as explicit
 client objects. A top-level socket count alone does not bound memory use.
+
+Raw-IP drivers use [OIPL v1](unix/ip-link/PROTOCOL.md). A service accepts exactly
+one Ethernet or IP-link endpoint. IP links use explicit provider-assigned IPv4
+and/or IPv6 host addresses, direct default routes, and no synthetic MAC or
+neighbor resolution. This choice does not change application capabilities.
+Static DNS remains explicit. Modem negotiation, live configuration and multiple
+external interfaces are outside this boundary.
