@@ -40,7 +40,10 @@ impl Drop for Charge<'_> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::Quota;
+    use alloc::vec::Vec;
     use std::sync::Arc;
 
     #[test]
