@@ -124,7 +124,7 @@ not physical resident RAM. Sampling began after the standalone cold Cargo build.
 Four known prior test-owned home files retained their hashes. The run ended by
 normal checked shutdown: no live Unix clients, unmounted `/disk`, fsd/NVMe clean
 and reclaimed, desktop account zero, successful native halt. All allocation errors,
-failed captures, input-limit failures and five separate PeerClosed observations
+failed captures, input-limit failures and separate PeerClosed observations
 remain in the evidence; PeerClosed's exact origin is unproved. The profile must
 not be described as deployed on Five until this graphics blocker and the remaining
 actual Six gates are resolved.
