@@ -31,16 +31,26 @@ replace('net_udp.c','\tgethostname(buff, MAXHOSTNAMELEN);\n\tlocal = gethostbyna
     }''')
 replace('net_udp.c','address.sin_addr.s_addr = INADDR_ANY;','address.sin_addr.s_addr = bindAddr;')
 # Keep the real engine main loop, with native lifecycle hooks and line-buffered logs.
-replace('sys_linux.c','#include "quakedef.h"','#include "quakedef.h"\nextern void oscar_server_prepare(void);\nextern int oscar_server_stop_requested(void);\nextern int oscar_server_take_restart(void);\nextern void oscar_server_restarted(void);\nextern void oscar_server_ready(int,const char *);')
+replace('sys_linux.c','#include "quakedef.h"','#include "quakedef.h"\nextern void oscar_server_prepare(void);\nextern int oscar_server_stop_requested(void);\nextern int oscar_server_take_restart(void);\nextern void oscar_server_ready(int,const char *);')
 replace('sys_linux.c','int main (int c, char **v)','int oscar_quake_server_main (int c, char **v)')
 replace('sys_linux.c','\tmemset(&parms, 0, sizeof(parms));','\toscar_server_prepare();\n\tmemset(&parms, 0, sizeof(parms));')
 replace('sys_linux.c','\tparms.memsize = 8*1024*1024;','\tparms.memsize = 64*1024*1024;')
 replace('sys_linux.c','    while (1)\n    {','''    while (1)
     {
         if (oscar_server_stop_requested()) { Host_Shutdown(); return 0; }
-        int restarting = oscar_server_take_restart();
-        if (restarting) Cbuf_AddText("map start\\n");''')
-replace('sys_linux.c','        Host_Frame (time);','        Host_Frame (time);\n        if (sv.active) oscar_server_ready(net_hostport, sv.name);\n        if (restarting && sv.active) oscar_server_restarted();')
+        if (oscar_server_take_restart()) Cbuf_AddText("map start\\n");''')
+replace('sys_linux.c','        Host_Frame (time);','        Host_Frame (time);\n        if (sv.active) oscar_server_ready(net_hostport, sv.name);')
+# A new-game ACK must follow the actual map command, not merely a frame call
+# which Host_FilterTime can skip. This hook runs on the engine thread after
+# SV_SpawnServer succeeded; the request state excludes initial map startup.
+replace('host_cmd.c', '\tif (!sv.active)\n\t\treturn;\n\t\n\tif (cls.state != ca_dedicated)', '''\tif (!sv.active)
+\t\treturn;
+    {
+        extern int oscar_server_complete_restart(void);
+        extern void oscar_server_restarted(void);
+        if (!strcmp(name,"start") && oscar_server_complete_restart()) oscar_server_restarted();
+    }
+\tif (cls.state != ca_dedicated)''')
 # A null keyboard is deliberate; this executable is a dedicated server only.
 with (out/'sys_linux.c').open('a') as stream:stream.write('\nvoid Sys_SendKeyEvents(void) {}\n')
 
