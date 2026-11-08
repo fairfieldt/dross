@@ -40,3 +40,9 @@ filesystem UUID before enabling writes. `deck/sd-card.py plan` is offline;
 manifest SHA and fresh exact CID/CSD/PCI/capacity, no mounts or holders, and an
 exclusive block FD. It cannot select NVMe or accept a caller-supplied disk path.
 Physical use remains coordinated under the whole-Deck lease and nested lock.
+
+The inherited200MHz OPE clock guard accepts phase0 and the exact residual
+phase9 left by Linux's warm-reboot fix; DLL selection and every other phase
+remain rejected. This changes no vendor register. Primary source and the
+observed before-reset registers are retained in
+`results/deck-sd-clock-20261108/CLOCK-REVIEW.md`.

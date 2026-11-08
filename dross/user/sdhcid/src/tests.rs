@@ -268,3 +268,20 @@ fn batch_bounds_are_validated_before_any_prefix_write() {
  assert_eq!(c.host.commands.len(),before);
  c.write_range(100,&[0x3c;1024]).unwrap();let mut b=[0;1024];c.read_range(100,&mut b).unwrap();assert_eq!(b,[0x3c;1024]);
 }
+
+#[test]
+fn inherited_ope_phase9_retains_the_standard_base_clock_and_rejects_dll() {
+    // Actual diag4 registers, before reset or the first SD command.
+    let (pll,caps,version)=(0x2510_2259,0x25f8_c8bf,0x0603);
+    for phase in 0..16 {
+        assert_eq!(o2::clock_configuration(pll,phase<<20,caps,version),matches!(phase,0|9));
+        assert!(!o2::clock_configuration(pll,(phase<<20)|(1<<16),caps,version));
+    }
+    for source in [0,0x0090_0000] {
+        for wrong_pll in [0,0x2c28_2259,u32::MAX] {assert!(!o2::clock_configuration(wrong_pll,source,caps,version));}
+        for wrong_caps in [0,(caps&!0xff00)|(199<<8),caps&!(1<<24),u32::MAX] {assert!(!o2::clock_configuration(pll,source,wrong_caps,version));}
+        for wrong_version in [0,1,2,4,u16::MAX] {assert!(!o2::clock_configuration(pll,source,caps,wrong_version));}
+    }
+    assert_eq!(divisor(version as u8,200_000_000,400_000),Ok((0xfa00,400_000)));
+    assert_eq!(divisor(version as u8,200_000_000,25_000_000),Ok((0x0400,25_000_000)));
+}

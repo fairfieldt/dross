@@ -15,7 +15,12 @@ pub fn controller(bdf:u16,vendor:u16,device:u16,class:u32,revision:u8,subsystem:
         && bars[2..].iter().all(|b|b.1==0)
 }
 pub fn clock_configuration(pll:u32,source:u32,caps:u32,version:u16)->bool {
-    pll>>16==0x2510 && source&((1<<16)|(15<<20))==0
+    // Linux58aeb562 switches back to OPE by clearing DLL-select only, leaving
+    // its fixed phase9 behind. Accept that exact inherited state and zero;
+    // other phases and every DLL-selected state remain unsupported.
+    // Primary source and raw hardware: results/deck-sd-clock-20261108/CLOCK-REVIEW.md.
+    let mode=source&((1<<16)|(15<<20));
+    pll>>16==0x2510 && matches!(mode,0|0x0090_0000)
         && (caps>>8)&255==200 && caps&(1<<24)!=0 && version as u8==3
 }
 pub fn card(id:&Identity)->bool {id.cid==CID && id.csd==CSD && id.blocks==BLOCKS && id.block_addressed}
