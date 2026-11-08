@@ -48,6 +48,11 @@ class PackageTests(unittest.TestCase):
         self.assertIn('usr/lib/libctf.so.0', selected)
         self.assertIn('usr/lib/libctf.so.0.0.0', selected)
 
+    def test_ram_retains_non_elf_rust_linker_script(self):
+        files = {path: {} for path in ram_tools.COMMANDS.values()}
+        files['usr/lib/libgcc_s.so'] = {'bytes': 127}
+        self.assertIn('usr/lib/libgcc_s.so', ram_tools.selected_runtime(files))
+
     def test_linux_elf_classes_and_wrong_arch(self):
         for kind in (1, 2, 3):
             self.assertEqual(tools.elf_record(elf(kind=kind), 'fixture')['machine'], 243)

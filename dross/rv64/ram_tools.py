@@ -34,7 +34,7 @@ def selected_runtime(files):
         elif name in {'usr/bin/gcc', 'usr/bin/ld'} or name.endswith(('/collect2', '/liblto_plugin.so')) or name.startswith('usr/lib/gcc/') and '/plugin/' not in name and '/include/' not in name:
             pass
         elif name in {'usr/lib/crt1.o', 'usr/lib/crti.o', 'usr/lib/crtn.o', 'usr/lib/Scrt1.o', 'usr/lib/rcrt1.o', 'usr/lib/libc.so',
-                      'usr/lib/libc.a', 'usr/lib/libpthread.a', 'usr/lib/libm.a', 'usr/lib/librt.a', 'usr/lib/libdl.a',
+                      'usr/lib/libc.a', 'usr/lib/libgcc_s.so', 'usr/lib/libpthread.a', 'usr/lib/libm.a', 'usr/lib/librt.a', 'usr/lib/libdl.a',
                       'usr/lib/libresolv.a', 'usr/lib/libutil.a', 'usr/lib/libxnet.a'}:
             pass
         else:
