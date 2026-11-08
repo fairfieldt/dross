@@ -53,6 +53,16 @@ def main():
         archive = Path(spec['archive'])
         if digest(archive) != spec['archive_sha256']:
             raise ValueError('source archive checksum differs')
+        filesystem = os.statvfs(target.parent)
+        block = filesystem.f_frsize or filesystem.f_bsize
+        parents = {str(parent) for name in spec['files'] for parent in PurePosixPath(name).parents}
+        needed = sum((item['bytes'] + block - 1) // block * block for item in spec['files'].values())
+        # Account for directories and leave room for the first small-crate build.
+        needed += len(parents) * block + (64 << 20)
+        available = filesystem.f_bavail * block
+        print(f'rust-src: disk available {available} bytes, source/build allowance {needed} bytes', flush=True)
+        if available < needed:
+            raise OSError('not enough free space; existing home files left unchanged')
         # Boot owns this mount before the launcher or input starts. An incomplete
         # stage remains for inspection; no existing path or failed stage is deleted.
         stage = Path(tempfile.mkdtemp(prefix=target.name + '.stage-', dir=target.parent))

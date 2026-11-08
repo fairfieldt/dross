@@ -29,7 +29,7 @@ def selected_runtime(files):
                 continue  # Build-time compiler proc-macro plugins, not runtime dependencies.
         elif name.startswith('usr/share/licenses/'):
             pass
-        elif name in {'usr/bin/gcc', 'usr/bin/ld'} or name.endswith('/collect2') or name.startswith('usr/lib/gcc/') and '/plugin/' not in name and '/include/' not in name:
+        elif name in {'usr/bin/gcc', 'usr/bin/ld'} or name.endswith(('/collect2', '/liblto_plugin.so')) or name.startswith('usr/lib/gcc/') and '/plugin/' not in name and '/include/' not in name:
             pass
         elif name in {'usr/lib/crt1.o', 'usr/lib/crti.o', 'usr/lib/crtn.o', 'usr/lib/Scrt1.o', 'usr/lib/rcrt1.o', 'usr/lib/libc.so',
                       'usr/lib/libc.a', 'usr/lib/libpthread.a', 'usr/lib/libm.a', 'usr/lib/librt.a', 'usr/lib/libdl.a',
@@ -177,6 +177,20 @@ def prepare(out, base_root, full_archive, full_manifest):
         profile.update(root_nodes_including_parents=len(nodes), root_regular_bytes=regular)
     (out / 'manifest.json').write_text(json.dumps(profile, indent=2) + '\n')
     print(json.dumps({key: profile[key] for key in ['root_archive', 'runtime_payload_bytes', 'source_carrier_bytes', 'root_nodes_including_parents', 'root_regular_bytes']}, indent=2))
+
+
+def apply_profile(modules, audited_tools, output):
+    """Compose the standard desktop modules with an audited immutable tool tree."""
+    modules = dict(modules)
+    if 'nvme-root' in modules or 'six-tools' in modules:
+        raise ValueError('RAM tools require the existing RAM root and separate home mount')
+    prepare(output, modules['rootfs.tar'], audited_tools / 'tools.tar', audited_tools / 'manifest.json')
+    modules['rootfs.tar'] = output / 'rootfs.tar'
+    marker = output / 'six-tools'
+    marker.write_text(json.dumps({'layout': 'RAM tools with owned disk analysis sources',
+                                  'profile_sha256': fetch_tools.file_sha256(output / 'manifest.json')}) + '\n')
+    modules['six-tools'] = marker
+    return modules
 
 
 if __name__ == '__main__':

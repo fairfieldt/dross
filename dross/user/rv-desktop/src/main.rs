@@ -1088,7 +1088,7 @@ fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, wid
     let bridge = sys::spawn_linux(
         b.handle("module/unix-terminal-bridge").expect("PTY bridge"),
         &["unix-terminal-bridge"],
-        &["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
+        &["PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
         Some(message),
     )
     .expect("spawn PTY bridge");
