@@ -1,0 +1,468 @@
+{
+  "architecture": "riscv64",
+  "rust": [
+    {
+      "component": "rustc",
+      "version": "1.99.1",
+      "filename": "rustc-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/rustc-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "sha256": "82ad5aa3fc4b57070a0dce9614a793459d6c05914b2da37b18c5e7413b89f911",
+      "bytes": 121949568
+    },
+    {
+      "component": "cargo",
+      "version": "1.99.1",
+      "filename": "cargo-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/cargo-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "sha256": "dcbf47802c4d3c747f755352fc076723d40c9303e006ba28a174b29897c0495d",
+      "bytes": 11597260
+    },
+    {
+      "component": "rust-std",
+      "version": "1.99.1",
+      "filename": "rust-std-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/rust-std-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "sha256": "59797f5c7c87ef38c1d202576cb6fb9c6423730d8efcaf2fab7c367d2d878a39",
+      "bytes": 27896828
+    },
+    {
+      "component": "rust-analyzer",
+      "version": "1.99.1",
+      "filename": "rust-analyzer-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/rust-analyzer-1.99.1-riscv64gc-unknown-linux-musl.tar.xz",
+      "sha256": "7bbf5e77dc501e619f743b552fc7f31d1637d834e615911722b59bceccec2ebc",
+      "bytes": 10159848
+    },
+    {
+      "component": "rust-src",
+      "version": "1.99.1",
+      "filename": "rust-src-1.99.1.tar.xz",
+      "url": "https://static.rust-lang.org/dist/2026-10-15/rust-src-1.99.1.tar.xz",
+      "sha256": "e485a88c45db546b73571df7bebfcb4454ba4fb552c492e25fc5b00eeb5bf22d",
+      "bytes": 5863216
+    }
+  ],
+  "alpine": [
+    {
+      "name": "musl",
+      "version": "1.2.6-r3",
+      "filename": "musl-1.2.6-r3.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/musl-1.2.6-r3.apk",
+      "sha256": "f21b18f22a511de1e57f70112f761d0daad0c7d74e0734a82fcd5e037387dbb4",
+      "bytes": 431255,
+      "installed_bytes": 613024,
+      "dependencies": "",
+      "license": "MIT",
+      "origin": "musl",
+      "index_checksum": "Q1rZc4QBfiQgzIHlb4UNikJJ5fhoI="
+    },
+    {
+      "name": "jansson",
+      "version": "2.15.0-r0",
+      "filename": "jansson-2.15.0-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/jansson-2.15.0-r0.apk",
+      "sha256": "835e58892c8e6edf0d3c2a45412be8937aa83b7670db106172de781f2686b95c",
+      "bytes": 48094,
+      "installed_bytes": 75584,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "MIT",
+      "origin": "jansson",
+      "index_checksum": "Q1s9LDQsURflbVsIYbl5SMQPDi4t8="
+    },
+    {
+      "name": "zlib",
+      "version": "1.4-r0",
+      "filename": "zlib-1.4-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/zlib-1.4-r0.apk",
+      "sha256": "066be0a62cb512c3bebbe87165d93e909e1237efb7ceb4424ac30e28b032a6dc",
+      "bytes": 52332,
+      "installed_bytes": 79744,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "Zlib",
+      "origin": "zlib",
+      "index_checksum": "Q1LadwK3BIGJkHXme7mg3bpKSOJeU="
+    },
+    {
+      "name": "zstd-libs",
+      "version": "1.5.7-r2",
+      "filename": "zstd-libs-1.5.7-r2.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/zstd-libs-1.5.7-r2.apk",
+      "sha256": "6d1b83640dae191c1efb34cbef49fafe6eda507c49232efa4948c8dfad4eab87",
+      "bytes": 453654,
+      "installed_bytes": 689992,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "BSD-3-Clause OR GPL-2.0-or-later",
+      "origin": "zstd",
+      "index_checksum": "Q13dImluNSLvIUv5WDcB9Mbvnta9A="
+    },
+    {
+      "name": "binutils",
+      "version": "2.45.1-r1",
+      "filename": "binutils-2.45.1-r1.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/binutils-2.45.1-r1.apk",
+      "sha256": "bbfe6325fcf280467f09940530b2cfc1ca35563da313be073e02a42c95be2207",
+      "bytes": 2229034,
+      "installed_bytes": 12399200,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libjansson.so.4 so:libz.so.1 so:libzstd.so.1",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause",
+      "origin": "binutils",
+      "index_checksum": "Q1z80oRj/dD6SbJetps5/3ZCFth68="
+    },
+    {
+      "name": "libgcc-static",
+      "version": "15.2.0-r5",
+      "filename": "libgcc-static-15.2.0-r5.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libgcc-static-15.2.0-r5.apk",
+      "sha256": "051a2cc45d5bfd218f9f492e3b85e121dcf8060298f7c82cfbf8d2de1b255049",
+      "bytes": 366889,
+      "installed_bytes": 1885652,
+      "dependencies": "",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "index_checksum": "Q1IK+AMm0ssj2ZzRsv4FOYT13MwoE="
+    },
+    {
+      "name": "libgomp",
+      "version": "15.2.0-r5",
+      "filename": "libgomp-15.2.0-r5.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libgomp-15.2.0-r5.apk",
+      "sha256": "a4a4986302965503214983acdde2f1d304c7a1268ec86972dd9efb246b1d3561",
+      "bytes": 147986,
+      "installed_bytes": 264760,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "index_checksum": "Q1LmOW3LdYsS9DhgVbaQsYHjXECu4="
+    },
+    {
+      "name": "libatomic",
+      "version": "15.2.0-r5",
+      "filename": "libatomic-15.2.0-r5.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libatomic-15.2.0-r5.apk",
+      "sha256": "ec66df8426fc430c46d7d9e82753510b5f7722343dc229333653b26e0e8d237c",
+      "bytes": 10335,
+      "installed_bytes": 22168,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "index_checksum": "Q113OdEETWERTero5mffDthzovUno="
+    },
+    {
+      "name": "libgcc",
+      "version": "15.2.0-r5",
+      "filename": "libgcc-15.2.0-r5.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libgcc-15.2.0-r5.apk",
+      "sha256": "cff2a42ccdec635c115ccafb5efabf2b7c836df6a8eff133b63b98cd7c295cfa",
+      "bytes": 69815,
+      "installed_bytes": 120640,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "index_checksum": "Q1c/6gogD430DeJ6UgCMXjwtFhhU4="
+    },
+    {
+      "name": "gmp",
+      "version": "6.3.0-r4",
+      "filename": "gmp-6.3.0-r4.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/gmp-6.3.0-r4.apk",
+      "sha256": "3332cf4c4fdfe29eb1f88a7db3f187a503ab126af875d310f989c0a5eb77d62f",
+      "bytes": 229272,
+      "installed_bytes": 374584,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+      "origin": "gmp",
+      "index_checksum": "Q10oDPX4C8scoWxzrf6OwCq0Rwx88="
+    },
+    {
+      "name": "isl26",
+      "version": "0.26-r2",
+      "filename": "isl26-0.26-r2.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/isl26-0.26-r2.apk",
+      "sha256": "e5f19319d35e2c1e7b30df2359fe9f128c350d0a222a84f24c0c226734838bd2",
+      "bytes": 880649,
+      "installed_bytes": 1833368,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libgmp.so.10",
+      "license": "MIT",
+      "origin": "isl26",
+      "index_checksum": "Q1v2OJlxDe5StxauU206Xun4pKyl0="
+    },
+    {
+      "name": "mpfr4",
+      "version": "4.2.2-r0",
+      "filename": "mpfr4-4.2.2-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/mpfr4-4.2.2-r0.apk",
+      "sha256": "453f0bf5b678e69471077b6f4259389be40a0be030593d43fe9721f41ea8f1e5",
+      "bytes": 222948,
+      "installed_bytes": 386936,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libgmp.so.10",
+      "license": "LGPL-3.0-or-later",
+      "origin": "mpfr4",
+      "index_checksum": "Q1NpdNViruStsY1Tx9QrV4ZLiLN9U="
+    },
+    {
+      "name": "mpc1",
+      "version": "1.3.1-r1",
+      "filename": "mpc1-1.3.1-r1.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/mpc1-1.3.1-r1.apk",
+      "sha256": "c2add16a035787b10d23e88b53c7f3c14a39498f8594b714c861af0665ab08ce",
+      "bytes": 52991,
+      "installed_bytes": 100000,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libgmp.so.10 so:libmpfr.so.6",
+      "license": "LGPL-3.0-or-later",
+      "origin": "mpc1",
+      "index_checksum": "Q1HvYKTHXaNe7dPuzc+RVNzqqxafE="
+    },
+    {
+      "name": "libstdc++",
+      "version": "15.2.0-r5",
+      "filename": "libstdc++-15.2.0-r5.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libstdc++-15.2.0-r5.apk",
+      "sha256": "dd2fe67cc1a9dd0e69bc1b6f7e51f699419c1073f105f740fa71f3ee502c2daf",
+      "bytes": 947522,
+      "installed_bytes": 2443752,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libgcc_s.so.1",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "index_checksum": "Q1BhZ4nGo/7OR/5UCIsjNFJkj2SvA="
+    },
+    {
+      "name": "gcc",
+      "version": "15.2.0-r5",
+      "filename": "gcc-15.2.0-r5.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/gcc-15.2.0-r5.apk",
+      "sha256": "af7a7d1dd19fe4745c3dc0ed1ab83624d80db9e558502476cee385fff7eee2fa",
+      "bytes": 68140750,
+      "installed_bytes": 197630698,
+      "dependencies": "binutils libgcc-static libgomp=15.2.0-r5 libatomic=15.2.0-r5 libgomp=15.2.0-r5 so:libc.musl-riscv64.so.1 so:libgcc_s.so.1 so:libgmp.so.10 so:libisl.so.23 so:libmpc.so.3 so:libmpfr.so.6 so:libstdc++.so.6 so:libz.so.1",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "origin": "gcc",
+      "index_checksum": "Q1dcW2PrG7IkGxIO0n+BHKDnMB6CU="
+    },
+    {
+      "name": "musl-dev",
+      "version": "1.2.6-r3",
+      "filename": "musl-dev-1.2.6-r3.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/musl-dev-1.2.6-r3.apk",
+      "sha256": "f47066d861413b3d76fe200240ea2919cdf807f82770d574a16d10dbd6b56ad7",
+      "bytes": 5860972,
+      "installed_bytes": 28838309,
+      "dependencies": "musl=1.2.6-r3",
+      "license": "MIT",
+      "origin": "musl",
+      "index_checksum": "Q1uMXSpiFwrxsuHJk0Gz2hy6x0N6c="
+    },
+    {
+      "name": "make",
+      "version": "4.4.1-r4",
+      "filename": "make-4.4.1-r4.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/make-4.4.1-r4.apk",
+      "sha256": "f3e901e5575d77ebe01ebc864dc022d670106ceddda71311cca730ac0079a1c2",
+      "bytes": 119438,
+      "installed_bytes": 219409,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "GPL-3.0-or-later",
+      "origin": "make",
+      "index_checksum": "Q1S+O6IxqtfxnWAygySwX0tdLFsxU="
+    },
+    {
+      "name": "git",
+      "version": "2.54.0-r0",
+      "filename": "git-2.54.0-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/git-2.54.0-r0.apk",
+      "sha256": "79b4755f4c01972d034d02eb20b7fcd739fbb3d2dd33486b2fbf3921de6d7223",
+      "bytes": 3607167,
+      "installed_bytes": 6406744,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libcurl.so.4 so:libexpat.so.1 so:libpcre2-8.so.0 so:libz.so.1",
+      "license": "GPL-2.0-only",
+      "apk_index_checksum": "Q1e4exTz3hIYxh19etdbOemSjFtzA="
+    },
+    {
+      "name": "git-init-template",
+      "version": "2.54.0-r0",
+      "filename": "git-init-template-2.54.0-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/git-init-template-2.54.0-r0.apk",
+      "sha256": "4dcf35b2aa92256a8bc4e10e90401167b7c87188fed4e4db0db64ba4c721f1c2",
+      "bytes": 10562,
+      "installed_bytes": 22490,
+      "dependencies": "",
+      "license": "GPL-2.0-only",
+      "apk_index_checksum": "Q1sm6BGI9tPhPdbqYA+4ruOhbg5c0="
+    },
+    {
+      "name": "libcurl",
+      "version": "8.23.0-r0",
+      "filename": "libcurl-8.23.0-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libcurl-8.23.0-r0.apk",
+      "sha256": "39329a803f074c9bef5df3e59cbae958c3edfe5116dbb7b9eabde500a6db62a0",
+      "bytes": 367344,
+      "installed_bytes": 689523,
+      "dependencies": "ca-certificates-bundle so:libbrotlidec.so.1 so:libc.musl-riscv64.so.1 so:libcares.so.2 so:libcrypto.so.3 so:libidn2.so.0 so:libnghttp2.so.14 so:libpsl.so.5 so:libssl.so.3 so:libz.so.1 so:libzstd.so.1",
+      "license": "curl",
+      "apk_index_checksum": "Q1xPE8qNQDf6MbQCPhYzh/yqdVBOg="
+    },
+    {
+      "name": "libexpat",
+      "version": "2.10.0-r0",
+      "filename": "libexpat-2.10.0-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libexpat-2.10.0-r0.apk",
+      "sha256": "ff83ff99ed3abda143a9ff8e5184c847afdd7bbe134136f499d59951cad93190",
+      "bytes": 64610,
+      "installed_bytes": 132840,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "MIT",
+      "apk_index_checksum": "Q1Ij08/HKC3zbfAPV+pJ8IeioBDLc="
+    },
+    {
+      "name": "pcre2",
+      "version": "10.49-r0",
+      "filename": "pcre2-10.49-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/pcre2-10.49-r0.apk",
+      "sha256": "8e3b03de36955d0d06462a4b341fda20ddfa06891241696b47177a46268959e4",
+      "bytes": 324230,
+      "installed_bytes": 659144,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "BSD-3-Clause",
+      "apk_index_checksum": "Q121SaY8Icm2OfDXpqZ1XjVuROa+M="
+    },
+    {
+      "name": "libcrypto3",
+      "version": "3.5.9-r0",
+      "filename": "libcrypto3-3.5.9-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libcrypto3-3.5.9-r0.apk",
+      "sha256": "c6d54d429a4edf7d08904be26c7ed6f4d5509f367b84f16982ec99aff26c1925",
+      "bytes": 1657630,
+      "installed_bytes": 4080774,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "Apache-2.0",
+      "apk_index_checksum": "Q1r1h4JTwtg7Bia9xcjHDjLTfvE4o="
+    },
+    {
+      "name": "libssl3",
+      "version": "3.5.9-r0",
+      "filename": "libssl3-3.5.9-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libssl3-3.5.9-r0.apk",
+      "sha256": "3271613a205fea23db94fd26a50c489ca75cf7534d0dc6319f61c3db5aff564d",
+      "bytes": 386618,
+      "installed_bytes": 802664,
+      "dependencies": "libcrypto3=3.5.9-r0 so:libc.musl-riscv64.so.1 so:libcrypto.so.3",
+      "license": "Apache-2.0",
+      "apk_index_checksum": "Q1/B8NMUoCxG89EXH671ROqIuygYA="
+    },
+    {
+      "name": "brotli-libs",
+      "version": "1.2.1-r0",
+      "filename": "brotli-libs-1.2.1-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/brotli-libs-1.2.1-r0.apk",
+      "sha256": "d11f8030094bb25b917c1be0063bb4ec76eb2f7ae63d1af7faebc9588004fd73",
+      "bytes": 461982,
+      "installed_bytes": 894488,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "MIT",
+      "apk_index_checksum": "Q1qE719Ala7Qc60hSNtA5IY6c4iwI="
+    },
+    {
+      "name": "c-ares",
+      "version": "1.34.9-r0",
+      "filename": "c-ares-1.34.9-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/c-ares-1.34.9-r0.apk",
+      "sha256": "57626f69b45782a3faf8f711c85a70df247ed57831542cab93eddab948cad547",
+      "bytes": 118052,
+      "installed_bytes": 222976,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "MIT",
+      "apk_index_checksum": "Q11L8M1ec0XyRxGRMciGcp7XnxbAs="
+    },
+    {
+      "name": "libidn2",
+      "version": "2.3.8-r0",
+      "filename": "libidn2-2.3.8-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libidn2-2.3.8-r0.apk",
+      "sha256": "f7969149f59dae73510cc721c50368e3841dab82593f8f79b05a532be27ea3c4",
+      "bytes": 104873,
+      "installed_bytes": 190432,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libunistring.so.5",
+      "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+      "apk_index_checksum": "Q1h7X8U7r16nFqhB6cnSj5DcCWA14="
+    },
+    {
+      "name": "libpsl",
+      "version": "0.21.5-r3",
+      "filename": "libpsl-0.21.5-r3.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libpsl-0.21.5-r3.apk",
+      "sha256": "6998c5711b3bd428d247e59afe0ccfc658c31f6f7573af75a342a1ab28469c7e",
+      "bytes": 54520,
+      "installed_bytes": 67384,
+      "dependencies": "so:libc.musl-riscv64.so.1 so:libidn2.so.0 so:libunistring.so.5",
+      "license": "MIT",
+      "apk_index_checksum": "Q1+DkZgqYgHTVnZWKjYzkcU2THNFE="
+    },
+    {
+      "name": "libunistring",
+      "version": "1.4.2-r0",
+      "filename": "libunistring-1.4.2-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/libunistring-1.4.2-r0.apk",
+      "sha256": "bdec9670c7e516493e23d0e7e145db1380cbce4dc46949b837961b25bc4cc81d",
+      "bytes": 753556,
+      "installed_bytes": 1898296,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+      "apk_index_checksum": "Q1vb1ggq4v2D5R/OuGZDRJiVQB3ew="
+    },
+    {
+      "name": "nghttp2-libs",
+      "version": "1.70.0-r0",
+      "filename": "nghttp2-libs-1.70.0-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/nghttp2-libs-1.70.0-r0.apk",
+      "sha256": "af2fd97dd2b3c8625917ff84a02536e3940e66cff88b09727df299e4ae4f52b3",
+      "bytes": 64360,
+      "installed_bytes": 128808,
+      "dependencies": "so:libc.musl-riscv64.so.1",
+      "license": "MIT",
+      "apk_index_checksum": "Q1uTVqp7CdoNRPVE73kWLigwizZPc="
+    },
+    {
+      "name": "ca-certificates-bundle",
+      "version": "20261020-r0",
+      "filename": "ca-certificates-bundle-20261020-r0.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/ca-certificates-bundle-20261020-r0.apk",
+      "sha256": "85fe5ddecef8de77fcf6e2dc3c74e600425b32e85aabd69aa59cb37f31d8aaa2",
+      "bytes": 106851,
+      "installed_bytes": 178791,
+      "dependencies": "",
+      "license": "MPL-2.0 AND MIT",
+      "apk_index_checksum": "Q1fG5jX4aq+0bLOwFdhQWzpfYRVr0="
+    }
+  ],
+  "indices": {
+    "main-APKINDEX.tar.gz": {
+      "bytes": 522686,
+      "sha256": "4b28b77bd8d4ec9bd0d589c47eacff6f5266c604ef5dfed51809cd259314ff20"
+    },
+    "community-APKINDEX.tar.gz": {
+      "bytes": 2023976,
+      "sha256": "e82ca75713079d111f5d8d0d2d439bcd1cf68f7b6662eb98a0467835a69a501a"
+    }
+  },
+  "resolved_utc": "2026-11-08T10:41:00Z",
+  "runtime": [
+    {
+      "name": "musl",
+      "filename": "musl-1.2.6-r3.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/musl-1.2.6-r3.apk",
+      "sha256": "f21b18f22a511de1e57f70112f761d0daad0c7d74e0734a82fcd5e037387dbb4",
+      "bytes": 431255
+    },
+    {
+      "name": "busybox",
+      "filename": "busybox-1.37.0-r31.apk",
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/busybox-1.37.0-r31.apk",
+      "sha256": "6bc9af4835cea09ae6501d6473d3185ec65244a1b333a891aa88ff7eb5506936",
+      "bytes": 542362
+    }
+  ],
+  "git_index": {
+    "architecture": "riscv64",
+    "index_url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/riscv64/APKINDEX.tar.gz",
+    "index_sha256": "4b28b77bd8d4ec9bd0d589c47eacff6f5266c604ef5dfed51809cd259314ff20"
+  }
+}

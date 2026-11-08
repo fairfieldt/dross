@@ -338,10 +338,13 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     println!("rv-desktop: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     dma_checks(resources);
     let disk_root = resources.platform.handle("module/nvme-root").is_some();
+    let rust_tools = resources.platform.handle("module/six-tools").is_some();
+    assert!(!rust_tools || !disk_root, "RAM tools require the RAM runtime root");
+    let mounted_files = disk_root || rust_tools;
     assert!(!disk_root || resources.platform.handle("module/rootfs.tar").is_none(), "NVMe root must not have a RAM archive fallback");
     // This boot starts one supervisor. Record its actual identity before it
     // creates services; names are never authority for the shutdown gate.
-    let supervisor_pid = disk_root.then(|| {
+    let supervisor_pid = mounted_files.then(|| {
         let tasks = live_tasks(resources.system).expect("initial native tasks");
         log_tasks("initial", &tasks);
         assert_eq!(tasks.len(), 1, "NVMe-root supervisor must start alone");
@@ -349,20 +352,20 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     });
     // The broker and filesystem are native: neither needs Unixd or graphics.
     let mut services = start_services(resources.platform);
-    let mut files = if disk_root {
+    let mut files = if mounted_files {
         let admin = services.as_mut().and_then(|services| services.files.take());
         let files = start_files(resources.platform, gpu.as_ref().map(|gpu| gpu.pci_broker()), admin);
         if files.is_none() {
             if let Some(services) = services { services.stop(); }
-            println!("rv-desktop: required NVMe root unavailable FAIL");
+            println!("rv-desktop: required NVMe filesystem unavailable FAIL");
             return 1;
         }
         files
     } else { None };
     // Register/mount root before gpud, GL's loader or a terminal can ask for it.
-    let unix = match start_unix(resources.platform, resources.system, files.as_ref().filter(|_| disk_root)) {
+    let unix = match start_unix(resources.platform, resources.system, files.as_ref().filter(|_| mounted_files), if disk_root { "/" } else { "/disk" }) {
         Ok(Some(unix)) => Some(unix),
-        Ok(None) if !disk_root => None,
+        Ok(None) if !mounted_files => None,
         outcome => {
             println!("rv-desktop: required Unix root startup failed {outcome:?}");
             if let Some(services) = services { services.stop(); }
@@ -370,6 +373,13 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             return 1;
         }
     };
+    if rust_tools && let Err(error) = prepare_rust_sources(resources.system) {
+        println!("rv-desktop: pinned Rust source setup failed {error:?}");
+        if let Some(unix) = unix { unix.stop(); }
+        if let Some(services) = services { services.stop(); }
+        if let Some(files) = files { files.stop(); }
+        return 1;
+    }
     let mut display = Display::new(gpu, resources.dma, resources.platform, resources.system);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
@@ -497,7 +507,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    if !disk_root {
+    if !mounted_files {
         let admin = services.as_mut().and_then(|services| services.files.take());
         files = start_files(resources.platform, display.pci.clone(), admin);
     }
@@ -670,7 +680,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     if let Some(launcher) = launcher {
         if !launcher.stop() {
             core::mem::forget(display);
-            if disk_root { recovery_hold(resources.system, "launcher stop unproved"); }
+            if mounted_files { recovery_hold(resources.system, "launcher stop unproved"); }
             return 1;
         }
     }
@@ -680,7 +690,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     if display.audio_unproven || !display.stop_driver() {
         core::mem::forget(display);
-        if disk_root { recovery_hold(resources.system, "audio/GPU stop unproved"); }
+        if mounted_files { recovery_hold(resources.system, "audio/GPU stop unproved"); }
         return 1;
     }
     let network_clean = network.is_none_or(|network| network.stop());
@@ -710,7 +720,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(account).unwrap();
     if !files_clean || charge != 0 {
         core::mem::forget(display);
-        if disk_root { recovery_hold(resources.system, "storage/account stop unproved"); }
+        if mounted_files { recovery_hold(resources.system, "storage/account stop unproved"); }
         return 1;
     }
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
@@ -946,6 +956,7 @@ fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, adm
         .value("uuid", HOME_UUID)
         .value("files-root", "/home")
         .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+    if b.handle("module/six-tools").is_some() { seed = seed.value("source-root", "/home"); }
     if let Some(admin) = admin { seed = seed.handle("services", admin); }
     let fsd = bootstrap::spawn(server, "fsd", seed, u64::MAX).ok()?;
     let pci = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
@@ -1077,7 +1088,7 @@ fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, wid
     let bridge = sys::spawn_linux(
         b.handle("module/unix-terminal-bridge").expect("PTY bridge"),
         &["unix-terminal-bridge"],
-        &["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
+        &["PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
         Some(message),
     )
     .expect("spawn PTY bridge");
@@ -1127,6 +1138,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
         .value("server", "192.168.0.66:8000")
         .value("server-wait", "0")
         .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+    if b.handle("module/six-tools").is_some() { seed = seed.value("source-path", "/disk/home"); }
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
             seed = seed.handle("services", services);
@@ -1179,11 +1191,11 @@ struct Unix {
     process: Handle,
     personality: Handle,
     system: Handle,
-    disk_root: bool,
+    mount_at: Option<&'static str>,
 }
 impl Unix {
     fn stop(self) {
-        if self.disk_root {
+        if let Some(path) = self.mount_at {
             let (reply, sent) = sys::channel_create().expect("unmount reply");
             let proof = sys::dup(self.system, rights::WRITE | rights::TRANSFER).unwrap();
             let request = personality::Request { number: personality::UNMOUNT, pid: 0, tid: 0, args: [0; 6] };
@@ -1193,7 +1205,7 @@ impl Unix {
             sys::close(reply).unwrap();
             assert_eq!(got, Ok((8, 0)), "Unix root unmount reply");
             assert_eq!(i64::from_le_bytes(status), 0, "Unix root unmount status");
-            println!("rv-desktop: Unix NVMe root unmounted");
+            println!("rv-desktop: Unix {} unmounted", if path == "/" { "NVMe root" } else { "NVMe files at /disk" });
         }
         sys::process_terminate(self.process, 0).unwrap();
         assert_eq!(sys::process_wait(self.process, sys::after_ms(5_000)), Ok(0));
@@ -1202,7 +1214,7 @@ impl Unix {
         println!("rv-desktop: Unix server stopped");
     }
 }
-fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -> Result<Option<Unix>, Error> {
+fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, mount_at: &'static str) -> Result<Option<Unix>, Error> {
     let Some(image) = b.handle("module/unixd") else { return Ok(None); };
     let (personality, service) = sys::channel_create().unwrap();
     let served = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
@@ -1216,15 +1228,15 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -
     let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start Unix server");
     sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
         .expect("register Unix server");
-    let mut unix = Unix { process, personality, system, disk_root: false };
+    let mut unix = Unix { process, personality, system, mount_at: None };
     if let Some(files) = files {
-        if let Err(error) = sys::unix_mount(system, files.control, "/") {
+        if let Err(error) = sys::unix_mount(system, files.control, mount_at) {
             unix.stop();
             return Err(error);
         }
-        unix.disk_root = true;
+        unix.mount_at = Some(mount_at);
         // Fail before GPU/GL, instead of silently reaching an archive root.
-        for path in ["/bin/busybox", "/lib/ld-musl-riscv64.so.1", "/usr/bin/python3", "/usr/bin/dyntest"] {
+        for path in if mount_at == "/" { &["/bin/busybox", "/lib/ld-musl-riscv64.so.1", "/usr/bin/python3", "/usr/bin/dyntest"][..] } else { &[][..] } {
             match sys::unix_image(system, path) {
                 Ok(image) => sys::close(image).unwrap(),
                 Err(error) => {
@@ -1234,9 +1246,27 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -
                 }
             }
         }
-        println!("rv-desktop: Unix root on NVMe ready, no RAM archive");
+        if mount_at == "/" { println!("rv-desktop: Unix root on NVMe ready, no RAM archive"); }
+        else { println!("rv-desktop: existing NVMe files mounted at /disk beside RAM runtime"); }
     }
     Ok(Some(unix))
+}
+
+fn prepare_rust_sources(system: Handle) -> Result<(), Error> {
+    let image = sys::unix_image(system, "/usr/bin/python3")?;
+    let started = sys::spawn_linux(image, &["python3", "/usr/libexec/dross-rust-src.py"], &["PATH=/usr/bin:/bin"], None);
+    sys::close(image)?;
+    let process = started?;
+    let status = sys::process_wait(process, sys::after_ms(180_000));
+    if status.is_err() {
+        let _ = sys::process_terminate(process, 137);
+        if sys::process_wait(process, sys::after_ms(5_000)).is_err() {
+            recovery_hold(system, "Rust source setup child stop unproved");
+        }
+    }
+    sys::close(process)?;
+    println!("rv-desktop: pinned Rust source setup exit {status:?}");
+    match status { Ok(0) => Ok(()), Err(error) => Err(error), _ => Err(Error::InvalidArgs) }
 }
 
 struct Services {
@@ -1260,7 +1290,8 @@ fn start_services(b: &bootstrap::Bootstrap) -> Option<Services> {
     let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
     let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
     let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
-    let rules = [rule("net/connect", schema::PROTOCOL_NETWORK), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
+    let mut rules = vec![rule("net/connect", schema::PROTOCOL_NETWORK), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
+    if b.handle("module/six-tools").is_some() { rules.push(rule("source", schema::PROTOCOL_FILES)); }
     let mut seed = Seed::new();
     seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
     seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
