@@ -873,5 +873,6 @@ impl ClientRenderer {
                 &mut glyph_commands,
             );
         }
+        gfx_state.draw_uniforms.borrow().flush(gfx_state.queue());
     }
 }

@@ -383,7 +383,7 @@ pub trait Pipeline {
                 state.draw_uniforms.borrow_mut().update(fpc_offset,d);
             }
         }
-        let offset=state.draw_uniforms.borrow_mut().upload(state.queue());
+        let offset=state.draw_uniforms.borrow_mut().snapshot();
         if Self::name()=="particle" {pass.set_bind_group(0,&state.particle_pipeline().bind_group,&[offset]);}
         else {pass.set_bind_group(0,&state.world_bind_groups()[0],&[offset]);}
 
