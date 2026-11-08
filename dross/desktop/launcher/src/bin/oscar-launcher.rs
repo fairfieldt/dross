@@ -513,6 +513,7 @@ impl Desktop<'_> {
             "epoch",
             "open",
             "quake",
+            "map",
             "gpu-backend",
             "gpu-bus",
             "LD_LIBRARY_PATH",

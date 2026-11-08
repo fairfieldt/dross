@@ -31,7 +31,7 @@ pub enum Action {
 pub type Actions = Rc<RefCell<Vec<Action>>>;
 
 /// Show only actions the frontend actually implements. Classic Quake remains
-/// available for save/load, audio and multiplayer configuration.
+/// available for save/load and multiplayer configuration. Packaged games are silent.
 pub fn build_main_menu(actions: Actions, local: bool) -> Result<Menu, failure::Error> {
     let add = |builder: MenuBuilder, label, action| {
         let actions = actions.clone();

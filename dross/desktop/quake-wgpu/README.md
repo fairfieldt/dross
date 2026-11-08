@@ -3,7 +3,8 @@
 Richter's Quake1 client and GPU renderer run through Oscar's shared wgpu device
 and native window. The local session starts the original protocol15 dedicated
 engine for QuakeC simulation. This frontend is silent: audio output is not implemented. The separate classic
-Quake launcher entry retains the existing save/load, audio and multiplayer UI.
+Quake launcher entry retains the existing save/load and multiplayer UI. Both
+packaged Dross game paths are silent; no working audio output is claimed.
 The wgpu entry provides local singleplayer, a working Resume/New game/Console/
 Quit menu and protocol15 external-server connection through the command line.
 It does not offer placeholder options or claim save/load support. See [PROVENANCE.md](PROVENANCE.md) for upstream revisions/licenses.

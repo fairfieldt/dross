@@ -2,6 +2,7 @@
 mod editor;
 mod input;
 mod menu;
+mod session_control;
 use anyhow::{Result, anyhow, ensure};
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event, Window};
@@ -239,16 +240,22 @@ fn main() -> Result<()> {
         if let Some(ch) = session {
             let mut packet = [0; 16];
             match sys::channel_read(ch, &mut packet, &mut [], 0) {
-                Ok((4, 0)) if &packet[..4] == b"quit" => {
-                    native_input.release(&mut input.borrow_mut())?;
-                    return Ok(());
-                }
-                Ok((9, 0)) if &packet[..9] == b"restarted" && restart_deadline.is_some() => {
-                    restart_deadline = None;
-                    console
-                        .borrow()
-                        .stuff_text(format!("connect {}\n", connect.unwrap()));
-                    println!("Quake: new game server active; reconnecting");
+                Ok((n, handles)) => {
+                    match session_control::parse(&packet[..n], handles, restart_deadline.is_some())?
+                    {
+                        session_control::Message::Quit => {
+                            native_input.release(&mut input.borrow_mut())?;
+                            return Ok(());
+                        }
+                        session_control::Message::Restarted => {
+                            restart_deadline = None;
+                            console.borrow().stuff_text(format!(
+                                "connect {}\n",
+                                connect.ok_or_else(|| anyhow!("no local endpoint"))?
+                            ));
+                            println!("Quake: new game server active; reconnecting");
+                        }
+                    }
                 }
                 Err(dross_rt::Error::PeerClosed) => return Ok(()),
                 Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
