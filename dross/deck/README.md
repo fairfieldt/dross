@@ -1,13 +1,24 @@
 # Steam Deck LCD bring-up
 
-Worktree: `../dross-deck`, branch `deck-bringup`. Merge `bc582cf` includes main
-through `e7f707b`; the original worktree remains untouched. Integration was
-prepared in `../dross-deck-integration`. Its fresh desktop build through
-`e927f0a` and emulated S3 checks pass;
-boot96 also accepted exact native rendering, Memory imports, physical scanout,
-retained window pause/resume and a 1 MiB Ethernet round trip on that image.
-Boot99 accepted the final service-broker image's rendering, Memory imports,
-physical scanout, retained windows and exact 1 MiB Ethernet round trip.
+## Current build and acceptance scope
+
+Use the [full image builder](#build-the-desktop-image) from a clean source pin.
+The pending release uses OSCR3, a trusted system keyboard/mobile shell and
+separate classic/wgpu Quake entries. All services, shim, clients and catalog must
+match. See [current boundaries](../STATUS.md); earlier physical checks below do
+not establish current full-app, physical touch or cursor acceptance.
+
+The current370 emulated USB fixture mounted ext4 successfully but later rejected
+a flush and failed GUI file operations. A diagnostic non-reproduction is not a
+fix or a waiver. Keep matching release CPU file/save/reopen and physical full-app
+checks separate from the small `--check` presentation fixture.
+
+## Historical bring-up evidence
+
+The following boot-numbered observations identify retained earlier cohorts;
+old worktree names are not build inputs. Boot96 accepted native rendering,
+Memory imports, physical scanout, retained pause/resume and Ethernet. Boot99
+accepted the service-broker image's corresponding checks.
 
 The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
@@ -291,9 +302,9 @@ Source, machine inventory, ACPI tables and camera frames are archived under
 The initial emulated AMD boot exposed a loader bug above 512 GiB. The direct map
 now uses all needed PML4 slots, and kernel paging clears the whole identity
 half. An eight-CPU AMD QEMU boot subsequently reached native init and returned
-successfully. The Deck's high framebuffer BAR also needs explicit coverage:
-its GOP address may lie outside firmware memory-map descriptors. That correction
-is built but not yet verified on the unit.
+successfully. The Deck's high framebuffer BAR needed explicit coverage because its GOP
+address may lie outside firmware memory-map descriptors. Boot12 below validated
+the corrected physical handoff.
 
 The first physical attempt stopped before any confirmed kernel output; it did
 not reach `boot ok`. Later, readable captures distinguished the pre-EBS watchdog
@@ -465,8 +476,8 @@ The dock's CDC-ECM endpoint now also feeds the existing Netstack3 service. Its
 static IPv4 address reused the dock's active DHCP lease, 192.168.0.206/24, with
 gateway 192.168.0.1. Authenticated Dropbear SSH on port 2222 executed commands
 inside dross over Ethernet. This is separate from SteamOS SSH on port 22.
-The image used a dedicated development client key and host key, kept only in
-ignored build output; it does not reuse the QEMU suite's identities. Dropbear
+The image used a dedicated development client key and host key, kept in
+private local identity storage; it does not reuse the QEMU suite's identities. Dropbear
 is compiled without syslog, so its `-E` flag is unavailable. Password
 authentication and forwarding are disabled in its build.
 
@@ -530,9 +541,12 @@ component hashes, init configuration and package provenance beside it. It
 does not write USB, change boot entries or boot a machine.
 
 The full image runs the offscreen checks, starts the watchdog feeder and opens
-BusyBox in the landscape desktop. Super-Space opens the exact `apps.conf` list:
-Scrawl, Notepad, Six, Terminal, Oscar chat, Webb3, MicroPython, Controls, Doom and
-Quake. Every program comes from this build. Fonts, spelling data, the Webb3 CA
+BusyBox in the landscape desktop. Super-Space opens the exact hardware catalog:
+Scrawl, Notepad, Six, Terminal, Oscar, webb3, Python, Every Control, Doom,
+Quake (classic) and Quake wgpu. The wgpu session uses Vulkan bus04 and the same
+gpud socket as windowd. The trusted keyboard is packaged with OSCR3/mobile
+wiring; QEMU touch tests do not establish physical touch usability. Every program
+comes from this build. Fonts, spelling data, the Webb3 CA
 and Freedoom are in the boot runtime; private Quake data stays on `/data`.
 
 Build from a clean checkout or a verified source archive. `--source-sha` names
@@ -590,6 +604,10 @@ ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes \
 
 Inside this RAM-root development image, `reboot -f` returns to the ordinary
 SteamOS boot order; that path passed after boot 47 with watchdog bootstatus 0.
-The native watchdog reset test (boot 46) instead reported 32. The EFI entry
+The native watchdog reset test (boot 46) instead reported 32. These are exact
+older recovery observations. A current finite fixture must have an independent
+reboot deadline and a verified stock return; clean-S5 charger attach has not
+been established as automatic recovery for a hung battery-powered Deck.
+The EFI entry
 D030 and normal BootOrder remain as documented above. Physical keyboard and
 touch input after the retained controller cycle still need an operator check. No synthetic physical input is injected into the session.

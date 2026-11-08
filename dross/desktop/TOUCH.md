@@ -1,6 +1,7 @@
 # Touch shell and virtual keyboard
 
-Oscar keeps its NeXT charcoal title bars, BeOS yellow active tab, gray beveled controls and slate tray. Touch changes placement, navigation and input behavior. This document describes the first implementation and the remaining design work, as of 2026-11-07.
+Oscar keeps its NeXT charcoal title bars, BeOS yellow active tab, gray beveled controls and slate tray. Touch changes placement, navigation and input behavior. This document describes the implemented API and its limits as of 2026-11-07.
+See [source and acceptance boundaries](../STATUS.md) for the pending release.
 
 ## Screen geometry
 
@@ -11,7 +12,7 @@ Oscar keeps its NeXT charcoal title bars, BeOS yellow active tab, gray beveled c
 | Steam Deck LCD landscape | 1280 × 800 | 1 | 1280 × 800 | Split, 320 high |
 | Steam Deck LCD portrait | 800 × 1280 | 1 | 800 × 1280 | Unified, 320 high |
 
-The 6T starts at the agreed 3× scale. The CPU compositor expands logical pixels, including glyphs, and transforms seat coordinates once. This preserves native framebuffer size; host-window zoom is independent. Rendering glyphs directly at physical density is future work. The Deck uses its existing landscape scanout rotation and scale 1. Apps work with configured dimensions, not device names.
+The 6T starts at the agreed 3× scale. The CPU compositor expands logical pixels, including glyphs, and transforms seat coordinates once. This preserves native framebuffer size; host-window zoom is independent. Glyphs are not rendered directly at physical density. The Deck uses its existing landscape scanout rotation and scale 1. Apps work with configured dimensions, not device names.
 
 The [QEMU profile](../aarch64/PHONE.md) exercises all four geometries. It emulates a virt machine, not a Snapdragon or Van Gogh. Orientation is selected at boot; live rotation, sensor policy, cutout/rounded-corner safe areas and physical density calibration are not implemented.
 
@@ -66,7 +67,7 @@ The server owns one seat session, bound to the focused window and app-local widg
 
 The keyboard keeps at most one unacknowledged edit and 64 queued semantic intents. A stale-revision rejection may retry a Commit or Key using the authoritative revision; it never replays an Action or a positional operation. Session changes drop the old queue. An app that does not reply within two seconds blocks further submission until a reply/new session; no speculative document copy lives in the keyboard. Payloads are not logged.
 
-`TextArea` keeps its original committed snapshot and selection during preedit. Updates alter only marked display; `text()` and app notifications exclude unfinished composition. Finish commits once with one undo step; Cancel restores the original selection, including direction. `RichEditor` keeps preedit outside the app-owned block model and emits its usual `RichEdit` on commit. Its preedit reuses the current toolkit’s inline composition and rewrap; candidate placement remains future work. While rich preedit is active, a key/action first finishes composition; an IME should await Finish and the app model update before issuing a subsequent navigation or submission action. The wire protocol can support another trusted language engine without changing app ownership.
+`TextArea` keeps its original committed snapshot and selection during preedit. Updates alter only marked display; `text()` and app notifications exclude unfinished composition. Finish commits once with one undo step; Cancel restores the original selection, including direction. `RichEditor` keeps preedit outside the app-owned block model and emits its usual `RichEdit` on commit. Its preedit reuses the current toolkit’s inline composition and rewrap; there is no candidate-placement API. While rich preedit is active, a key/action first finishes composition; an IME should await Finish and the app model update before issuing a subsequent navigation or submission action. The wire protocol can support another trusted language engine without changing app ownership.
 
 Android's [IME lifecycle](https://developer.android.com/develop/ui/views/touch-and-input/creating-input-method) motivates a system service with focused editor sessions. Its [InputConnection](https://developer.android.com/reference/android/view/inputmethod/InputConnection) separates committed text, composition, surrounding context, selection and actions. Oscar uses explicit revisions and bounded snapshots to handle asynchronous app edits and focus races.
 
@@ -84,7 +85,8 @@ TerminalView sends UTF-8 commits directly to the PTY; keys retain normal termina
 
 The dock reserves its entire bottom band, including the split gap, plus navigation. Managed app bounds already exclude these reservations; apps must not subtract them again. Normal Configure generations protect surface swaps from stale frames. The toolkit reveals the focused caret through scroll ancestors after layout. The keyboard appears for a newly focused editable target. Native menus suspend the editor target while retaining the dock reservation, so opening a popup cannot resize away its own parent. Hide preserves editor focus and is remembered per live field; tap the field or Keys to reopen. Moving through Home/launcher does not silently forget that dismissal.
 
-The first version uses immediate layout changes, a fixed dock and one reservation; it does not expose arbitrary overlay regions or floating placement. Android's [keyboard insets](https://developer.android.com/develop/ui/views/layout/sw-keyboard), Apple's [keyboard layout guide](https://developer.apple.com/documentation/uikit/adjusting-your-layout-with-keyboard-layout-guide) and the [W3C VirtualKeyboard working draft](https://www.w3.org/TR/virtual-keyboard/) support keeping keyboard geometry distinct from ordinary app layout. A future overlay API should report actual occlusion regions, dock reservation and safe areas separately, and synchronize animation/orientation with contact cancellation.
+The first version uses immediate layout changes, a fixed dock and one reservation; it does not expose arbitrary overlay regions or floating placement. Android's [keyboard insets](https://developer.android.com/develop/ui/views/layout/sw-keyboard), Apple's [keyboard layout guide](https://developer.apple.com/documentation/uikit/adjusting-your-layout-with-keyboard-layout-guide) and the [W3C VirtualKeyboard working draft](https://www.w3.org/TR/virtual-keyboard/) support keeping keyboard geometry distinct from ordinary app layout. Overlay placement, animated insets and live orientation/contact synchronization
+are unsupported; no dormant options for them are shipped.
 
 ## Integration and acceptance
 
@@ -92,4 +94,7 @@ The [phone runner](../aarch64/PHONE.md) provisions the service for both devices.
 
 Tests cover all four key geometries, overlapping Shift, slide/cancel/repeat, symbol coverage, protocol ownership/duplicates/staleness, composition undo, UTF-8 and grapheme deletion, Next, password state/pixels/semantics/clipboard, native terminal bytes and contact cancellation. QEMU `--check` types through the real virtio multitouch driver into real widgets, tests focus revocation while a key is held, hides/reopens the panel, searches from Home and starts/activates Notepad without duplicating it. It saves native-resolution screenshots, serial logs, binary hashes and source snapshots under `results/`.
 
-Physical Deck acceptance is coordinated with task #1881 through gpuq and its established recovery path. QEMU does not establish thumb reach, typing accuracy, input-to-photon latency, GPU scanout behavior or post-suspend physical touch. Phone hardware, notch masks and live rotation still need acceptance. Screen-reader touch exploration/announcements, controller key navigation, localized labels, additional layouts, candidate UI, prediction, swipe typing, dictation, autofill, haptics and third-party keyboard installation remain subsequent work. No untested feature switches for these are shipped.
+Physical Deck acceptance requires its exclusive gpuq controller reservation and
+[established recovery path](../stability/HARDWARE.md). Physical OSCR3 touch/keyboard
+acceptance remains pending. Hardware cursor publication has a separate human
+visual gate; it is excluded from the pending release. QEMU does not establish thumb reach, typing accuracy, input-to-photon latency, GPU scanout behavior or post-suspend physical touch. Phone hardware, notch masks and live rotation still need acceptance. Screen-reader touch exploration/announcements, controller key navigation, localized labels, additional layouts, candidate UI, prediction, swipe typing, dictation, autofill, haptics and third-party keyboard installation remain subsequent work. No untested feature switches for these are shipped.

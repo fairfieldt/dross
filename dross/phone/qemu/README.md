@@ -1,5 +1,9 @@
 # sdm845-lite
 
+This custom board is for boot/handoff modeling. The current full-app 6T layout
+emulator uses stock QEMU virt; see [PHONE.md](../../aarch64/PHONE.md). It does
+not require this custom QEMU build or claim Snapdragon device emulation.
+
 A QEMU board with the Snapdragon 845's memory map, running under HVF, for testing kernel and driver bring-up against the
 OnePlus 6T's layout before there is a phone.
 

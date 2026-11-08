@@ -33,6 +33,9 @@ Build native images with `DROSS_MUSL_LIBC=/path/to/ld-musl-ARCH.so.1
 [build instructions](server/README.md). Build output is regenerated under
 `target/bin` and must be staged with the matching native desktop protocol.
 
+These are Unixd Linux-ABI executables using native window capabilities; they
+are not static native-ABI ELFs.
+
 Native client bootstrap: `window` capability; `quake`, `gpu-bus`,
 `gpu-backend=vulkan|gles`, and either `demo` or `server` values. Mesa's loader
 environment must exist at process creation. Native Vulkan copies the GPU

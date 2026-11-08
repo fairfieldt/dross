@@ -1,4 +1,8 @@
-# Unmatched graphics bring-up
+# Unmatched graphics
+
+For the full GLES desktop and its current NVMe root, use [DESKTOP.md](DESKTOP.md).
+The `rv-gpu` payload below is a separate scanout/engine bring-up check, not the
+full app image. See [current release boundaries](../STATUS.md).
 
 The installed GPU is Cedar `1002:68f9`, subsystem `1545:5450`, with HDMI audio
 `1002:aa68`. The native RV64 probe enumerated it at `07:00.0`, read its
@@ -140,13 +144,12 @@ the pattern after CPU halt. The `rv-gpu` image remains the bring-up acceptance p
 [`rv-desktop` image](DESKTOP.md) now runs the existing compositor and native
 terminal using this surface, with shared-window checks and USB/serial seat input.
 
-## Next steps
+## Remaining display work
 
-1. Profile input, client painting, composition and VRAM writes before optimizing latency.
-   Native USB keyboard/mouse input and combined DMA/desktop teardown are validated.
-2. Add hotplug, additional EDID timings and display lifecycle handling.
-3. Extend the validated Cedar upload path to hardware cursor and rendering.
-   The current Tahiti/D700 shader path cannot be selected by changing the ID.
+Profile input, client painting, composition and VRAM writes before optimizing
+latency. Hotplug, broader EDID timings and display lifecycle coverage remain
+limited. Cedar has its own ring/command backend and Mesa r600/GLES renderer;
+changing a Tahiti device ID cannot supply those semantics.
 
 DMA-domain creation still returns NotFound on RV64. No identity-DMA fallback
 or claim of IOMMU isolation was added. Explicit coherent physical DMA and the
@@ -166,9 +169,9 @@ two drivers claiming the same PLIC source independently.
 | ASMedia `1b21:1142` xHCI | Native DMA/MSI, hubs, keyboard/mouse, USB block writes and ext4 marker-file read validated; shared PCI broker | Hotplug and wider device coverage |
 | GEM Ethernet and PHY | Native 1 Gb/s full duplex, DHCP and external binary TCP echo through Netstack3 validated; clean DMA/account teardown | DHCP renewal, physical IPv6 and sustained throughput |
 | microSD over SiFive SPI | Native capacity and block-zero read; SPI state restoration validated | Filesystem/write integration; preserve boot firmware during development |
-| NVMe, Intel 600p in the M.2 slot (06:00.0) | Native polled `nvmed` on physical DMA: reads, writes, ext4 through fsd across a warm reset, clean stop and DMA reclaim. See `user/nvmed/README.md` | Not in the desktop image; MSI |
+| NVMe, Intel 600p in the M.2 slot (06:00.0) | Native polled `nvmed` on physical DMA: reads, writes, ext4 through fsd across a warm reset, clean stop and DMA reclaim. See `user/nvmed/README.md` | Integrated files-only or full NVMe-root desktop modes; MSI remains unsupported |
 | M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
-| Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data. The desktop's audio service (see [DESKTOP.md](DESKTOP.md)) has run only in QEMU, where it does not start | Service run on the board; source-side timing and a frame-exact capture |
+| Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data. The desktop has a bounded finite-clip service; see [DESKTOP.md](DESKTOP.md) | Full game streaming audio is absent; source-side timing and frame-exact service capture remain separate checks |
 | I²C, TMP451, DA9063 PMIC/RTC | Native identity, temperature and RTC reads with state restoration validated | RTC time setting and power/reset transitions |
 | GPIO, PWM | Firmware nodes present | No native consumer tested |
 
@@ -177,25 +180,19 @@ in [VALIDATION.md](VALIDATION.md) and `results/rv64/cedar-20261105/` outside Git
 
 ## Acceleration boundary
 
-Frame production uses CPU painting/composition. On this Cedar board the
-compositor now stages damaged pixels in coherent system RAM and a bounded GPU
-DMA upload copies them through the GART to scanout VRAM. CPU framebuffer
-presentation remains the path for platforms without this backend. Shared presentation snapshots and
-marks the entire client content area damaged; the 1000×700 terminal therefore
-republishes 2.8 MB of pixels per client frame. This is a data-volume calculation,
-not measured throughput or a diagnosis of the user's observed lag. Pointer-only
-damage can be smaller. Input is serviced on a bounded 10 ms supervisor loop;
-client/compositor notification waits are interruptible, not mandatory frame delays.
-No end-to-end latency profile has yet separated these costs.
+The CPU compositor path supports staged damaged-region GPU DMA uploads to
+scanout. The separate OpenGL compositor renders with Mesa r600 through Cedar's
+classic Radeon gpud/preload path; it is not the Tahiti/Van Gogh Vulkan backend.
+Classic QuakeSpasm and the wgpu GLES frontend render on Cedar, then explicitly
+read pixels back for native-window presentation. There is no Cedar Vulkan
+backend or zero-copy game scanout claim. See [desktop](DESKTOP.md),
+[wgpu Cedar checks](../desktop/wgpu/CEDAR.md) and
+[Quake](../desktop/quakegl/README.md) for exact source/evidence and limits.
 
-The existing gpud engine backend accepts Tahiti/D700 or the distinct Van Gogh
-path. Cedar display bring-up does not make that command/shader backend usable.
-A staged Cedar path now has bounded DMA-ring copy/fence tests with full
-readback and staged damaged-region uploads. Hardware cursor, VRAM composition
-and shader rendering remain subsequent work.
-Linux's radeon Evergreen implementation is the engine reference; Mesa's r600
-backend is the later shader/OpenGL reference. The compositor's Painter interface
-already separates scene description from a concrete renderer.
+Shared-window damage volume, CPU painting, GPU composition, readback and
+notification delays are different costs. Historical latency/slow-frame traces
+do not identify one common cause. Keep the 10 ms idle tick labeled a workaround;
+no unmeasured optimization switch follows from those observations.
 
 References: [Evergreen DMA](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/radeon/evergreen_dma.c),
 [Evergreen initialization](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/radeon/evergreen.c),

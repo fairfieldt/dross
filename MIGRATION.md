@@ -32,27 +32,17 @@ GUI toolkit work moved to this checkout on 2026-11-03 and continues here. The de
 `dross/desktop/TOOLKIT.md`, and its evidence, `results/dross/text-spike-20261103/`,
 were moved rather than copied, so trashcan has nothing left to bring over for it.
 
-## Bring over work completed after the split
+## Source ownership
 
-For work already completed in the old checkout, commit it in trashcan first.
-New work belongs in this repository. Review the changes from the recorded
-baseline before applying them here. For example, from this repository:
+New kernel, driver and desktop work belongs here. The initial import and the
+handoffs above are complete; replaying a diff from the original split baseline
+would duplicate changes. Transfer any separately reviewed old work as a small
+explicit patch with its own source pin and validation.
 
-```sh
-git -C ../trashcan diff --binary d7093a56355cdd1865b359bf7e39fc91f92f9053 HEAD -- \
-  dross/ driver/ scripts/with-clocks.sh scripts/clockmon.sh scripts/clocksummary.sh \
-  > /tmp/dross-followup.patch
-git apply --stat /tmp/dross-followup.patch
-git apply --3way --index /tmp/dross-followup.patch
-git diff --cached
-# Resolve any conflicts, run the relevant checks, then commit and push.
-```
-
-This baseline patch is for the first follow-up sync. For later syncs, replace the
-baseline with the trashcan commit last imported to avoid replaying changes.
-Review new files explicitly; untracked files are absent from a Git diff.
-Keep the old copies until the active agents have finished and their work has
-been transferred and validated. Removal from trashcan is a separate step.
+The inference engine remains in trashcan. Keep original source copies until
+their active work has been transferred and validated; removal is a separate
+step. See [current source and acceptance boundaries](dross/STATUS.md) for the
+pending release, rather than treating the import tests below as current coverage.
 
 ## Import validation
 

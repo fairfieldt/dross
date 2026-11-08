@@ -5,7 +5,9 @@ input through `virtiod`. QEMU loads the kernel directly, with no firmware. There
 
 ## Build and run
 
-For phone UI layout testing, use the [OnePlus 6T layout emulator](PHONE.md): native portrait or landscape resolution with 3x UI scaling, launcher and Notepad.
+For persistent phone-layout desktop or the smaller disk-free input checks, use
+the [6T QEMU profiles](PHONE.md). Both use native framebuffer dimensions and 3x
+UI scaling. This is emulation, not physical Snapdragon support acceptance.
 
 Needs Rust's `aarch64-unknown-none`, `aarch64-unknown-none-softfloat` and `aarch64-unknown-linux-musl` targets,
 `aarch64-unknown-none` on the toolchain in `netstack3/rust-toolchain.toml`, Zig, QEMU, and e2fsprogs for disk images.
@@ -40,13 +42,14 @@ also needs Ninja, flex, bison, llvm-strip and Python venv support, as its script
 
 The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
 data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
-Notepad, Scrawl, Six, Every Control, webb3, Doom and Quake. On macOS, Option is the guest's Super key: Option-Space opens the launcher
+the ten-app software catalog (including Notepad, Scrawl, Six, Every Control,
+Oscar, webb3, Python, Doom and classic Quake). On macOS, Option is the guest's Super key: Option-Space opens the launcher
 and Option-S saves. Ctrl-Option-G grabs or releases input. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
 before closing QEMU. The root archive is temporary; keep your files on `/disk`.
 
 Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
-the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. Six's compiler and language-server
-tools are not included. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
+the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. Git is included for Six; Cargo and rust-analyzer are not. The hardware-only
+Quake wgpu entry is omitted. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
 `serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
 
 File access goes through the service broker, giving each app start a fresh connection. Webb3 opens its Settings
@@ -162,4 +165,6 @@ qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 2
 
 ## Results
 
-See [VALIDATION.md](VALIDATION.md).
+See [VALIDATION.md](VALIDATION.md) for dated port evidence and
+[STATUS.md](../STATUS.md) for pending-release acceptance limits. A successful
+build is not an all-app pass on every layout or a physical-phone result.

@@ -1,8 +1,13 @@
-# Quake on OpenGL
+# Quake (classic): OpenGL
 
-QuakeSpasm 0.97.0, unchanged, for the HiFive Unmatched, whose Radeon HD 5450 (Cedar) has OpenGL through Mesa's r600 and no
-Vulkan. It's a separate program from [`../quake`](../quake/README.md), which stays what the Mac Pro and the Deck run. The source
-and license are in [PROVENANCE.md](PROVENANCE.md). The game's data isn't here.
+QuakeSpasm 0.97.0 runs on the HiFive Unmatched with Cedar/r600 GLES/OpenGL,
+and on AArch64 QEMU with Mesa softpipe. Cedar has no Vulkan backend. It is
+separate from [vkQuake](../quake/README.md), the classic engine on Mac/Deck.
+The source and license are in [PROVENANCE.md](PROVENANCE.md). The game's data is not included.
+
+The distinct [Quake wgpu entry](../quake-wgpu/README.md) uses a different frontend
+and local server; it does not replace classic Quake on ARM/software profiles.
+Both packaged paths are silent.
 
 ## Build
 
@@ -10,7 +15,10 @@ and license are in [PROVENANCE.md](PROVENANCE.md). The game's data isn't here.
     MESA=DIRECTORY QUAKE_DATA=DIRECTORY/id1 python3 rv64/build-desktop.py
 
 `MESA` is what `../gpu/build-mesa-rv64.sh` installs, with Mesa's headers in `usr/include`. `QUAKE_DATA` holds `pak0.pak`. This writes the
-whole desktop as `target/rv64-gl/desktop-bundle`, which holds your data, so keep it to yourself.
+whole desktop as `target/rv64-gl/desktop-bundle`, which holds your data, so keep it private.
+For ARM use [the AArch64 full builder](../../aarch64/README.md), which supplies
+`DROSS_LINUX_ARCH=aarch64`, the matching Mesa SDK and musl loader. Do not use
+RV executables or another checkout's targets as dependencies.
 
 ## Run
 

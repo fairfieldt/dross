@@ -1,8 +1,10 @@
 # Integration handoff
 
-This port starts directly from `d99e85df0dc86db2fc0567ac44e5f22c1782ff65`.
-It does not import another branch's cursor history or change kernel, Unixd,
-touch, phone, keyboard, compositor or existing application sources.
+The initial OSCR3 port used `d99e85df`. The current release integrates the
+functional game/session/catalog changes on the common370 source, without the
+private hardware-cursor candidate. See [current source and acceptance
+boundaries](../../STATUS.md). Historical port/feasibility evidence below keeps
+its original source pin; it is not a current full-platform pass.
 
 ## Source scope
 
@@ -17,8 +19,9 @@ touch, phone, keyboard, compositor or existing application sources.
   Licenses and exact upstream pins are in both PROVENANCE.md files.
 - `deck/build-wgpu.py` and `deck/WGPU.md`: explicit finite test-image builder.
   No normal desktop install, USB staging, firmware selection or automatic boot.
-- Desktop workspace membership/lock and a GPU README link are the only edits
-  outside those new paths.
+- Full x86/RV builders, shared target-aware catalog and launcher session ownership
+  package a separate game entry with its client/server/runtime closure. ARM and
+  software-only profiles retain classic Quake and hide hardware-only wgpu.
 
 OSCR v3 uses physical KeyboardState reports for held game controls. Printable
 console input comes from committed Text events; character Key events and releases
@@ -53,7 +56,7 @@ Retain deliverables outside target. Outputs:
 | quake-wgpu/build-musl.sh | desktop/quake-wgpu/target/bin/ (last requested architecture) |
 | server/build-musl.sh | desktop/quake-wgpu/server/target/musl-ARCH/bin/ |
 
-The clean port build passed wgpu bin checks, all three native input tests, the
+The initial OSCR3 port build passed wgpu bin checks, all three native input tests, the
 reliable-fragment regression and all six cross-build scripts above. The 15
 retained executables have the expected ELF architecture/interpreter and only a
 musl DT_NEEDED entry. These retained Alpine loaders use the SONAMEs
@@ -103,13 +106,22 @@ Original evidence remains outside this branch in:
 - results/wgpu-oscr3-port-20261107/: clean port build/test logs, exact source and
   artifact manifests. CPU builds run on Voyage; there is no new hardware claim.
 
-Combined OSCR v3/native acceptance remains required on D700 and Cedar. The Deck
-still needs platform boot recovery and its first successful native wgpu run;
-its GPU support is not validated. Original matched-cohort hardware results must
+The common370 private D700 scene later passed on bus06 with GPU release,
+separately from the production game/menu/session changes. The latter passed
+x86/RV builds and five CPU/KVM lifecycle checks: actual local-server New game,
+unexpected server exit, nonzero client exit, launcher peer close and launcher
+stop during restart. The CPU fixtures mock the renderer; they prove no GPU
+rendering or gameplay. Exact commands, binaries and failed fixture attempts are
+retained at `results/continuing-work-20261107/quake-wgpu-release/HANDOFF.md` and
+`results/quake-wgpu-release-20261107/`.
+
+Matching release OSCR3/game/native acceptance remains required on D700 and Cedar.
+The Deck has a finite CPU recovery control but still needs its first successful
+native wgpu run and current full-app storage/recovery acceptance. Original matched-cohort hardware results must
 not be relabeled as tests of this port. Confirm text/key input, resizes,
 frame acknowledgements, scanout restoration and safe driver teardown in the
 combined image. A long gameplay/resource test remains useful after the baseline
-Unixd growth fix; this prototype does not establish full game coverage.
+Unixd growth fix; the current game integration does not establish full game coverage.
 
 Audio is silent. No proprietary PAK is vendored. There is no software fallback,
 WebGPU conformance, zero-copy scanout or performance improvement claim. No 6T

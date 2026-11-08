@@ -1,8 +1,8 @@
 # Unix tools and SSH on Oscar
 
-This is an opt-in Unix development image. It builds BusyBox 1.37.0 and Dropbear
-2026.94 as static x86-64 musl executables and runs them on dross. The regular
-hardware build, init program and init.conf files do not enable it.
+The standalone suite builds an opt-in Unix development image. It builds BusyBox 1.37.0 and Dropbear
+2026.94 as static x86-64 musl executables and runs them on dross. Full desktop platform builders also package Unixd, BusyBox and their runtime;
+use their separate SSH identities and generated init configurations.
 
 ## Build and test
 
@@ -19,8 +19,9 @@ cd dross/unix
 SMP=1 ./run-qemu.sh
 ```
 
-All build output, downloaded source, guest keys and test logs stay under this
-workspace's `target/` or ignored `vendor-cache/`. In particular, this does not
+Regenerable build output and downloaded source stay under this workspace's
+`target/` or ignored `vendor-cache/`. Retain keys in `~/.config/dross/` and copy
+images, manifests and test evidence needed later to private `results/` storage. In particular, this does not
 replace `dross/target/esp`, modify a mounted ESP, boot a Mac Pro, configure a real
 NIC or change the hardware bring-up configuration. Source archives are pinned by
 SHA-256 in `build.py`; Cargo dependencies are locked in both workspaces. Upstream
@@ -140,8 +141,8 @@ forwards bytes. Closing the frontend hangs up and reaps the shell.
 A desktop supervisor creates a channel pair, gives one endpoint to this bridge
 and the other to `oscar-terminal` (or `oscar-session` with `app terminal`). This
 uses the same PTY implementation as Dropbear. It requires no change to the window
-protocol or terminal parser. The existing graphical bootstrap still needs its
-separate exclusive framebuffer/input handoff before hardware use.
+protocol or terminal parser. Full desktop session/windowd owns the exclusive
+display/input handoff; a terminal client does not receive those capabilities.
 
 ## Implemented semantics and limits
 

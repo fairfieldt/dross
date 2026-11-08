@@ -1,5 +1,10 @@
 # LCD Deck platform power
 
+This guide records bounded service behavior and dated suspend experiments. A
+retained preparation/abort or an individual device resume is not full-system
+display/input recovery. Current physical full-app/touch and S3 acceptance remain
+separate gates; see [STATUS.md](../STATUS.md) and the [Deck guide](README.md).
+
 `deck-power` provides the bounded PNP0C09 EC command protocol, i8042 translated
 volume keys, and polled fixed power-button status. The initial service reads
 EC status and the firmware's XEC3 telemetry region without changing fan,

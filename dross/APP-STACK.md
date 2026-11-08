@@ -1,16 +1,18 @@
-# Native application stack plan
+# Native application stack
 
-This plan moves Oscar's applications from the Linux compatibility layer to the
-native environment. It applies the implementation order in
+The implemented native stack follows the implementation order in
 [Oscar application API design](API-DESIGN.md) with real applications as acceptance
-tests. Native applications are `no_std + alloc`; a Rust `std` port stays out of
-scope until these foundations exist.
+tests. Native applications are `no_std + alloc`; there is no native Rust `std`
+port. Programs needing `std` use the Unixd/Linux adapter.
 
-## Starting point
+## Current programs
 
-`oscar-chat-gui`, webb3 and `oscar-notepad` are native. `oscar-term` is still a Linux
-program. The kernel's mount keeps its own fsd protocol, which is crash-tested and which
-native programs don't use.
+Chat, webb3, Notepad, Scrawl, Six, Controls, the launcher, system keyboard and
+MicroPython run natively. `oscar-terminal` is the native byte-stream window;
+`oscar-term` provides Linux shell tabs. Six uses a Linux helper for external tools.
+Doom and both Quake renderers use Unixd/Linux compatibility. fsd serves native
+file capabilities and the Unix filesystem adapter. See [STATUS.md](STATUS.md) for
+profile-specific tools and acceptance limits.
 
 ## Tests
 
@@ -65,9 +67,13 @@ webb3 uses TLS when it has a `ca` grant, and sends its device key in cleartext
 without one. TLS trusts only the granted roots and fails with no clock. With a `proxy` value its connections go
 through that SOCKS5 proxy, `tailscaled`'s on a tailnet.
 
-A network or file grant serves one client, so a program's second start has neither
-until the services can make new connections to a capability. webb3's key comes from a
-boot module; it can move to a file now that files exist.
+A directly passed channel serves one client. Full desktop profiles use the service
+broker to create fresh file/network connections on each start; do not wire a
+one-shot channel as a reusable app grant. Webb3 can open Settings without a key
+and save server credentials in its granted files directory. A boot-module key is
+still supported; images containing private keys must remain private. A SOCKS
+proxy resolves hostnames for that connection; direct hostname use needs a resolver
+grant. Packaged proxy routing is not proof of real Tailscale enrollment.
 
 Follow the [development guidelines](../AGENTS.md): remove candidates and switches
 that don't show a benefit, and measure performance claims end to end.

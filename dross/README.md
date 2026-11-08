@@ -1,5 +1,9 @@
 # dross
 
+[Current source and acceptance boundaries](STATUS.md) separates pending-release
+capabilities from exact tested cohorts. Full images and hardware checks require
+matching platform, service, driver, window protocol and app artifacts.
+
 [Native RV64 bring-up](rv64/README.md) covers QEMU and the hardware-tested HiFive Unmatched handoff.
 [AArch64 on QEMU virt](aarch64/README.md) covers the port with virtio devices.
 
@@ -11,18 +15,18 @@ object-wait subscriptions and deadlines, and [Memory ownership and allocation](M
 for reclamation and allocation budgets.
 See [Oscar application API design](API-DESIGN.md) for the proposed public SDK and
 service contracts, including process launch and service discovery.
-See [Native application stack plan](APP-STACK.md) for moving applications off Linux
-compatibility.
+See [Native application stack](APP-STACK.md) for the native programs and Linux adapters.
 See [Native networking interfaces](NETWORKING.md) for network capabilities,
 TCP connections, readiness events and deadline behavior.
 The first [owned Rust SDK](user/rt/README.md) and draft
 [bootstrap and directory protocols](protocol/README.md) are implemented, including
 a native C interoperability test.
 
-dross is the kernel of Oscar, the operating system of the trashcan appliance: Mac Pro 6,1s running distributed
-inference, with the drivers (`driver/`: gpud for the D700s, tbd for Thunderbolt, ethd for Ethernet) as user
-programs. It is written in Rust. QEMU provides repeatable kernel tests; the Mac Pro
-provides the hardware checks for its drivers.
+dross is Oscar's Rust kernel. Its Mac Pro 6,1 drivers (`driver/`: gpud for the
+D700s, tbd for Thunderbolt, ethd for Ethernet) run as user programs. LCD Deck,
+RV64 Unmatched and AArch64 virt profiles share kernel/runtime services with
+platform-specific devices. QEMU provides repeatable CPU tests; physical device
+checks retain their own exact source and hardware evidence.
 
 Status: dross boots from UEFI, brings up all CPUs and the IOMMU, and runs user programs: processes, threads pinned
 to CPUs, channels and notifications, memory objects, and handles as capabilities, including device memory, I/O
@@ -60,6 +64,28 @@ path has been tested on hardware.
 | `linux/posixtest/` | A Rust `std` program that checks the Linux interface (its own workspace: it needs unwinding) |
 | `linux/rootfs/` | Files Linux programs see (packed into the `rootfs.tar` module) |
 | `linux/*.conf` | What init runs: `qemu-init.conf` for `run-qemu.sh`, `macpro-init.conf` for a first boot on a Mac Pro |
+
+## Building native programs
+
+Run the platform build scripts from their documented working directory. Cargo
+finds configuration relative to its invocation directory, not just a supplied
+`--manifest-path`. In particular, builds invoked from `dross/` inherit
+[`.cargo/config.toml`](.cargo/config.toml); a standalone fixture outside that tree
+does not. Use the relevant platform script/configuration rather than copying
+x86 flags to ARM or RV.
+
+Before staging a native ELF, check its target machine, `ET_EXEC` (type 2), absence
+of a dynamic interpreter, and entry point inside an executable `PT_LOAD`. Then
+require an actual execution marker in a CPU boot. Architecture and absence of
+an interpreter alone do not prove the loader accepts it. Unixd Linux programs
+are a separate class: dynamic PIE/`ET_DYN` with the matching musl loader is valid.
+Retain the source/module hashes with that proof.
+
+Build directories are disposable. Before retiring completed scratch, preserve
+images, manifests, failed attempts and logs outside `target/`. Use
+[`scripts/retire-scratch.py`](../scripts/retire-scratch.py) in preview mode, inspect
+its ownership/retention checks, then use `--delete` only for the reviewed paths.
+Never remove an active checkout or another worker's build outputs.
 
 ## What the kernel does at boot
 

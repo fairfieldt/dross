@@ -1,5 +1,10 @@
 # Native RV64 bring-up
 
+For the current all-app/GLES/NVMe-root image, use [DESKTOP.md](DESKTOP.md).
+The native acceptance payloads below test narrower mechanisms. Guest Rust
+Cargo/language-server tooling and native SD integration are not completed
+release features; see [current source/acceptance scope](../STATUS.md).
+
 Build a native SBI payload and run its acceptance suite:
 
 ```sh

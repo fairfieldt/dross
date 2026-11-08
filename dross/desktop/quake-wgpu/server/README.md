@@ -37,11 +37,13 @@ tailnet interface. Defaults apply when the executable receives no arguments.
 
 The optional `ready` channel receives exactly seven bytes: ASCII `ready`
 followed by the actual UDP port as u16 little endian. It is sent after the
-initial map becomes active; the server then closes that handle. The launcher
-connects the client to that port. The optional `control` channel accepts four
-bytes `stop`; closing its peer also requests shutdown. The server runs
-Host_Shutdown, joins the control thread and exits0. The launcher owns and
-reaps this child when its game client closes.
+initial map becomes active; the server then closes that handle. The game
+session connects the client to that port. The optional `control` channel accepts
+`stop` (four bytes) or `restart` (seven). Restart requests `map start`; the server
+sends `restarted` only after the actual new map is active. Closing the control
+peer requests shutdown. The server runs Host_Shutdown, joins the control thread
+and exits0. The session owns/reaps it after the renderer exits; launcher-level
+shutdown waits for that session cleanup. See the [game guide](../README.md).
 
 `test-server.py` checks dedicated startup, ephemeral-port reporting, UDP server
 info, real map changes, and graceful stop. Use `--bind` with the host tailnet

@@ -16,7 +16,10 @@ cargo build --manifest-path unix/Cargo.toml -p oscar-native-run \
 ```
 
 The image must use the native entry convention and be an ET_EXEC ELF, with static
-relocation and an x86-64 machine type. A Linux executable is not a native image
+relocation, an x86-64 machine type, no interpreter and an entry inside an
+executable PT_LOAD. Invoke native builds from `dross/` so its target-specific
+[Cargo configuration](../../.cargo/config.toml) is applied; an external fixture
+workspace does not inherit those settings from a manifest path. A Linux executable is not a native image
 even if its ELF header has those values.
 
 The child receives an empty BootstrapV2 message, with no device, system, filesystem

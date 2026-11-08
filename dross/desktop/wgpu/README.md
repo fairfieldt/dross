@@ -1,9 +1,13 @@
-# wgpu graphics prototype
+# wgpu graphics
 
 This crate uses wgpu 30.0.1 over Mesa RADV/Vulkan or Mesa OpenGL/GLES and Oscar's existing GPU services.
 It is separate from the compositor and is not an OS graphics ABI commitment.
-The current source is ported to the OSCR v3 integration baseline d99e85df.
+The current source uses OSCR3 and is integrated with the target-aware game
+catalog. The initial port used d99e85df; later production integration uses the
+common370 platform baseline. Build a matching release cohort, not a mix of
+historical executables.
 See [INTEGRATION.md](INTEGRATION.md) for packaging, retained evidence and gates.
+This shared API does not imply every application/backend is hardware-accepted.
 
 The scene uses WGSL, an indexed draw, a sampled RGBA texture and a depth
 attachment. A near textured quad is drawn before a larger cyan quad; the later

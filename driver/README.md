@@ -1,6 +1,6 @@
 # gpud: a userspace driver server for the Mac Pro 6,1's D700s
 
-`gpud` is the start of a GPU driver that runs as an ordinary process: it owns one FirePro D700 (Tahiti XT, GCN 1)
+`gpud` is a GPU driver that runs as an ordinary process: it owns one FirePro D700 (Tahiti XT, GCN 1)
 through an IOMMU and serves the inference engine. Linux is the development harness; the interfaces are drawn so
 the same driver runs on dross with its platform backend replaced. The engine in
 [trashcan](https://github.com/fairfieldt/trashcan/tree/main/engine) stays the reference implementation, running on Linux's amdgpu.
@@ -15,8 +15,15 @@ decodes at 20.7 tok/s against amdgpu's 24.7. With one `gpud serve` per D700, the
 both (40.5 tok/s against amdgpu's 50.5). The plan is `docs/plan.md`.
 
 Steam Deck LCD bring-up is tracked in [Van Gogh support](docs/vangogh.md).
-It currently has a read-only BAR5 probe and firmware IP discovery parsing;
-engine and display support remain to be ported.
+The native Van Gogh path supports engine initialization, RADV rendering,
+shared Memory imports and rotated LCD scanout. Its retained historical hardware
+checks do not establish current full-app, physical OSCR3 touch or system-resume
+acceptance; see the [Deck guide](../dross/deck/README.md) and
+[current boundaries](../dross/STATUS.md).
+
+Cedar has a separate classic Radeon/r600 GLES path on RV64; it is not the
+Tahiti command backend with a different device ID. See
+[RV graphics](../dross/rv64/GRAPHICS.md).
 
 On dross, the Mac Pro now also passes Vulkan graphics and native Memory import
 checks, GPU window composition, and current-mode DCE6 page flips. Real Doom and a
@@ -67,11 +74,13 @@ teardown step; `GPUD_KMSG=1` copies every log line to the kernel log (with `sysc
 netconsole shows the last step before a hang. If the GPU stops answering MMIO, `gpud` stops touching it at the first
 dead read and waits to be killed; the GPU then needs a reboot.
 
-`client/build.sh` builds `libgpud_drm.so` and `drminfo` (in the cross-compiling VM).
+`client/build.sh` builds `libgpud_drm.so` and `drminfo` in this checkout.
+Use the platform builder for its matching cross-compiled runtime; never borrow
+another checkout's target artifacts.
 
 ## Licenses
 
-The Rust code here is MIT, like the rest of the repository. The Linux amdgpu code the driver will import (see
+The Rust code here is MIT, like the rest of the repository. The Linux amdgpu code imported by the driver (see
 `docs/plan.md`) keeps its own license: the SI hardware files carry AMD's MIT-style text, and anything GPL-2.0 from
 the kernel (for example `drivers/dma-buf/`) keeps the GPL, which then covers the `gpud` binary as a whole. Imported
 files go under `driver/linux/` unmodified where possible, with their upstream path, version and changes recorded

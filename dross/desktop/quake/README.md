@@ -1,8 +1,11 @@
-# Quake in an Oscar window
+# Quake (classic): Vulkan
 
-vkQuake 1.37.0, unchanged, as a program on Oscar. It renders with Vulkan through Mesa and gpud, in a normal window the
+The classic launcher entry uses vkQuake 1.37.0, as a program on Oscar. It renders with Vulkan through Mesa and gpud, in a normal window the
 window server composes, and takes keyboard, mouse and gamepad. It runs under dross's Linux compatibility layer as a
 dynamic musl program. The source and license are in [PROVENANCE.md](PROVENANCE.md). The game's data isn't here.
+
+The separate [Quake wgpu entry](../quake-wgpu/README.md) does not replace this
+engine's menu/save/load behavior. Packaged games are silent.
 
 ## Build
 
@@ -59,8 +62,10 @@ busy is dropped. Nothing on the GPU waits for the host: semaphores are signalled
     QUAKE_DATA=DIRECTORY ./test-qemu.py                   # with the player's id1/, which stays in ignored target/
 
 The host tests cover the arguments and the data check, key, pointer and gamepad translation, and message wrapping. The QEMU
-test boots Oscar with the launcher and the CPU window server, drawing with Mesa's lavapipe, since QEMU has no GPU for RADV. It
-needs 64 GiB of guest memory, as lavapipe grows a memfd a little at a time, which the Linux layer does by copying it. It has its
+test boots Oscar with the launcher and the CPU window server, drawing with Mesa's lavapipe, since QEMU has no GPU for RADV. The historical standalone runner
+still defaults to 64 GiB (`MEM` overrides it); that is not a current runtime
+minimum. Unixd's shared-memfd backing changed after those tests. Matching
+current full-image close/reopen checks remain necessary. It has its
 own made-up pak that reaches the console, so that it needs nothing of the player's.
 
 It checks the missing-data message, a frame reaching the window, a typed command reaching the console, and closing the window:

@@ -1,11 +1,15 @@
 # OnePlus 6T (fajita)
 
+This guide covers the physical-phone boot-image/handoff tools. For the persistent
+full desktop and system keyboard on stock QEMU virt, use
+[the 6T layout profiles](../aarch64/PHONE.md). The optional
+[sdm845-lite model](qemu/README.md) is a separate early bring-up model.
+
 Tools that make and check a phone boot image, and the first image to run on a phone.
 
 **Nothing here has run on a phone.** ABL's rules come from an offline read of OnePlus's 11.1.2.2 binary
 (`results/oneplus-6t/firmware/abl-findings.md`), and Qualcomm's reference source where that read doesn't reach. A pass from
-`abl_sim.py` means only that an image satisfies our reading. The stub has run only on QEMU `virt` under HVF. The first boot tests
-all of it.
+`abl_sim.py` means only that an image satisfies our reading. The stub has run only on QEMU `virt` under HVF. A physical boot would require its own reviewed acceptance plan.
 
 **Dross needs the 11.1.2.2 ABL.** 10.3.12 writes no `rng-seed`, and dross refuses to boot without one.
 

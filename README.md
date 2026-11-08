@@ -1,13 +1,18 @@
 # dross
 
-Dross is the kernel of Oscar, an operating system for the Mac Pro 6,1.
+Dross is the kernel of Oscar, an operating system with Mac Pro 6,1, LCD Steam
+Deck, HiFive Unmatched and AArch64 QEMU profiles.
 This repository includes Oscar's desktop, networking and userland, plus the
 userspace GPU, Thunderbolt and Ethernet drivers.
 
 - [Kernel, interfaces, build and hardware instructions](dross/README.md)
 - [Oscar desktop](dross/desktop/README.md)
+- [Current source and acceptance boundaries](dross/STATUS.md)
+- [Full Mac/Deck images](dross/desktop/tools/FULL-IMAGES.md)
+- [RV64 desktop](dross/rv64/DESKTOP.md)
+- [AArch64 desktop](dross/aarch64/README.md) and [6T layout emulator](dross/aarch64/PHONE.md)
 - [Drivers: gpud, tbd and ethd](driver/README.md)
-- [Repository split and pending work](MIGRATION.md)
+- [Repository split and source ownership](MIGRATION.md)
 
 The existing layout keeps build paths intact: `dross/` and `driver/` are
 separate Cargo workspaces. Run commands from the directory named in each guide.

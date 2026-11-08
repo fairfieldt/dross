@@ -1,9 +1,14 @@
 # Oscar desktop
 
+See [current source and acceptance boundaries](../STATUS.md) and
+[full x86 image packaging](tools/FULL-IMAGES.md) before staging a release.
+
 A workspace for Oscar's window server, GUI toolkit, Trash shell and terminal
-emulator. `dross/build.sh` builds the native desktop binaries; `init.conf` connects
-the session, display and USB input. Build output stays in this directory's
-`target/`. The baseline renderer uses the CPU. `gpu/` adds a musl Vulkan compositor
+emulator. `dross/build.sh` builds the base native desktop binaries; full platform
+builders add the app/runtime closure. `init.conf` connects
+the session, display and USB input. Desktop Cargo output stays in this
+directory's `target/`; platform builders also use their own `dross/target/`
+output. The baseline renderer uses the CPU. `gpu/` adds a musl Vulkan compositor
 adapter, with its current validation and display limits documented separately.
 
 ![Oscar desktop](preview.png)
@@ -98,8 +103,8 @@ assets. Controls have concrete actions; the UI carries no infrastructure labels.
 ## Launching
 
 `launcher/` starts each program in its environment: native or Linux. A handle it was given as `grant/PROGRAM/NAME`
-reaches only that program, as `NAME`. Memory, such as a key, goes to every start; a channel serves one client, so it goes
-to the first.
+reaches only that program, as `NAME`. Memory, such as a key, goes to every start. A directly passed channel serves
+one client; use broker services for reusable file/network access.
 
 A `services` handle, a view of the service broker, gives the programs that need files or the network a fresh connection
 each time they start, so any number can run. In `init.conf`:
@@ -117,14 +122,19 @@ native oscar-launcher ... @services=services
 A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
 fsd registers `files` and `files-read`, reaching `files-root`, and with `%programs-root`, `programs`, read-only, reaching that.
 
-webb3 takes `network` and `resolver` from netd, `files` (where it saves and attaches files, keeps drafts and preferences, under `.webb3/SERVER`, and keys pasted
-into Settings, as plain text in `.webb3/servers.json`; without it they last as long as the program, and files can't be saved), `key` (a memory object holding its device key), and a `webb3` value
-(HOST:PORT):
+For a direct named connection, webb3 takes `network` and `resolver` from netd.
+Profiles using a SOCKS proxy resolve names there and need only `network`.
+ARM starts its local proxy; x86 requires explicit proxy/direct-peer configuration.
+`files` holds attachments, drafts and preferences under `.webb3/SERVER`, and
+Settings credentials as plain text in `.webb3/servers.json`. Without it, settings
+last only for that process and files cannot be saved. An optional `key` memory
+object supplies a device key; `webb3` supplies HOST:PORT. Minimal proxy wiring
+(the proxy itself must be running):
 
 ```
-channel webb3net
-native unix-netd ... @webb3net=native/connect
-native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key %webb3=HOST:PORT
+broker @netadmin=admin/net @services=view/desktop %rules/desktop=net/connect:network
+native unix-netd ... @netadmin=services
+native oscar-launcher ... @services=services @module/oscar-webb3=module/oscar-webb3 %proxy=127.0.0.1:1055 %webb3=HOST:PORT
 ```
 
 With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and trusts only those. Pass `%epoch=$boot-epoch`
@@ -134,13 +144,10 @@ machine can't reach, and the server must still prove it is the name in `webb3`. 
 `%proxy=ADDRESS:PORT` makes its connections through a SOCKS5 proxy, such as `tailscaled`'s, which also resolves the names; a
 server's name then needs the proxy to know it. `%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
 
-The real server, from indite, whose LAN address is the only one its port admits (homelab's `hosts/webb3`):
-
-```
-native oscar-launcher ... @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key @module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %webb3=webb3.tdf.sh:8789 %webb3-at=192.168.0.199:8789
-```
-
-`webb3-ca` is `webb3/ca/roots.pem`, and `webb3-key` a boot module holding the device key, so that image is a secret.
+Full profiles start without a private device key. Open webb3 Settings to add a
+server and key; persistent `files` keeps them across app starts. Real server
+authentication and tailnet enrollment require separate acceptance. A boot-module
+`key` grant is still supported and makes that image private.
 
 ## Oscar chat
 

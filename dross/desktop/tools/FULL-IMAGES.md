@@ -2,7 +2,10 @@
 
 `../../deck/build-desktop.py` prepares the LCD Deck image.
 `build-mac-desktop.py` uses the same complete runtime/app/data build for the
-MacPro6,1: GPU 02:00.0 computes, GPU 06:00.0 displays, Ethernet 0c:00.0.
+MacPro6,1: gpud owns 02:00.0 on `gpu0.sock` and 06:00.0 on `gpu1.sock`;
+windowd and current app rendering/native import select 06:00.0/`gpu1.sock`
+(`gpu-bus=6`). Ethernet is 0c:00.0. This is not a cross-GPU import path or a
+dual-D700 full-desktop acceptance claim.
 Enlight uses that profile only after checking its actual PCI identity.
 
 Both entry points require explicit dedicated SSH key files, NIC address and
@@ -37,3 +40,13 @@ SOCKS and direct numeric peer options match the Deck README. Stock Tailscale
 is available for manual startup with persistent `/data/var/lib/tailscale`, but
 no enrollment or auth key is included. Real server authentication, DNS and
 physical GPU/input checks remain separate acceptance gates.
+
+The hardware catalog now contains eleven apps, including separate classic and
+wgpu Quake entries. Software profiles expose ten. OSCR3 server, keyboard and
+all clients must match. A build/audit is not a physical all-app pass; consult
+[STATUS.md](../../STATUS.md) before reusing an older acceptance cohort.
+
+Firmware inputs can be host symlinks. The builder materializes the explicit
+firmware bytes at their original guest names and records original/resolved paths,
+SHA-256, package/source and licensing in `firmware-manifest.json`. Verify those
+regular archive members; do not copy dangling symlinks without their targets.

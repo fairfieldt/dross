@@ -1,8 +1,10 @@
 # Oscar GUI toolkit design
 
-Status: design agreed 2026-11-03. Phases 1 and 2 are done, and phases 3 to 6 in part, for hardware or translations: the
-[plan](#plan) says which parts. It replaced the small immediate-mode toolkit Trash began with and extends the provisional
-window protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is unchanged.
+The toolkit replaced Trash's immediate-mode controls. Its original 2026-11-03
+phase plan below is historical; current source uses OSCR3 and includes the
+[trusted keyboard/editing API](TOUCH.md). See [STATUS.md](../STATUS.md) for
+profile-specific acceptance. The visual recipe in [README.md](README.md) is
+unchanged.
 
 ## Goals
 
@@ -631,10 +633,12 @@ real Arabic and Japanese, so this stays tested while few real translations exist
 
 ## Window protocol changes
 
-The toolkit needed a v2 of OSCR, which is `VERSION` now. It still has its own framing: moving onto the shared schema
-and the 32-byte framing, as `API-DESIGN.md` plans, and adding the protocol to the registry with Rust and C bindings
-are still to come. Each item below is needed by a specific control, and the toolkit reaches windowd only through its
-backend trait, so controls stay independent of that.
+The current OSCR `VERSION` is 3. It retains its own framing, separate from the
+32-byte shared service schema in `API-DESIGN.md`; there is no cross-version
+negotiation. Build windowd, launcher, keyboard and every native/Linux client
+together. Version3 adds revisioned EditorState/TextEdit/TextReply and trusted
+keyboard sessions; [TOUCH.md](TOUCH.md) documents their ownership and bounds.
+The controls below use backend traits rather than direct windowd calls.
 
 | Change | Needed by | Detail |
 |---|---|---|
@@ -726,7 +730,7 @@ Forward are in a browser.
 | Rendering | Golden images on the host, per control, with its states side by side, at each scale and in each locale, compared by hash; an alert or a dialog in its own window. `ui-gallery/tests/golden.rs` says how to add a control, and `UPDATE_GOLDENS=1 cargo test -p oscar-ui-gallery --test golden` accepts a change. Every run leaves its pictures in `target/ui-actual` to compare |
 | Text corpus | Scripts above plus Unicode's own samples: bidi, combining, ZWJ, stacked marks, long runs |
 | Robustness | Fuzz the editor and layout with random scalars and edits: no panic, offsets valid, cost bounded. Add to `stability/run.py` next to the planned terminal fuzzing |
-| Protocol | Malformed v2 packets, in `core/tests/desktop.rs`; Rust-to-C and C-to-Rust exchanges, per `API-DESIGN.md`, once there are C bindings |
+| Protocol | Malformed OSCR packets, in `core/tests/desktop.rs`; Rust-to-C and C-to-Rust exchanges, per `API-DESIGN.md`, once there are C bindings |
 | Hardware | Same golden corpus in QEMU and on a Mac Pro; keystroke-to-present latency and sustained CPU use, recorded with source and clocks per `gpu/HARDWARE.md` |
 
 Performance options need an end-to-end measurement before they're kept, as for the rest
@@ -740,7 +744,7 @@ Each phase ends in something usable and removes what it replaces.
 |---|---|---|
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
-| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Done on the host and in QEMU through the USB seat (`ui-gallery/tests/input.rs`, `ui-native/test-qemu.py --keyboard`), except that Apple keyboards work only once the hub work is done, and that it hasn't been on hardware |
+| 3. Input | OSCR keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Done on the host and in QEMU through the USB seat (`ui-gallery/tests/input.rs`, `ui-native/test-qemu.py --keyboard`), with boot-attached hub support now implemented; current physical OSCR3 touch/keyboard acceptance is separate |
 | 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Built, with related and modal windows, and tested in QEMU on the CPU server. Done when popups, cursors and title masks work on hardware |
 | 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, dates, sorting, case mapping, pseudo-locales, goldens of the controls that exist in `en-XA` and `ar-XB`, their mirroring and the direction flag. Done when there are Arabic and Japanese catalogs, and the chat window is localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | Part done: the baseline's controls are built, Trash and the terminal chrome are on the toolkit (`trash/`), and `ui.rs` is gone. One program uses every control (`oscar-controls`, from `ui-gallery/src/controls.rs`), driven by tests on the host (`ui-gallery/tests/every_control.rs`) and in QEMU (`ui-native/test-qemu.py --controls`). Done when that's run on hardware |

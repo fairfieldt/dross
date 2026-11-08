@@ -17,7 +17,13 @@ python3 dross/aarch64/phone.py --desktop /path/to/6t-FULL_COMMIT_SHA
 
 This profile includes all ten desktop apps, the system keyboard, Home/search, fonts, dictionary, terminal, game data, trusted TLS and a 4 GiB writable disk. Save in `/disk/home`; Six opens the packaged source in `/disk/home/src`. The source tree is editable; AArch64 Git is included; Cargo and rust-analyzer are not included. Build landscape separately with `--orientation landscape`; rotation is selected at boot. Each run retains separate serial/command evidence. No real Tailscale enrollment is performed by the builder.
 
-This is QEMU virt with CPU-rendered desktop/QuakeSpasm, not Snapdragon hardware or the hardware-only wgpu prototype.
+This is QEMU virt with CPU-rendered desktop/QuakeSpasm. It omits the
+hardware-only wgpu game. The profile supports ten apps; that is a packaging
+claim, not an all-app acceptance result. Source `db99fec3` portrait HVF checks
+covered Notepad save, Six/Git, held-key Quake movement and five exact persisted
+files after host quit/reopen. They did not prove guest-clean/power-loss recovery,
+all ten apps or landscape. Doom presentation and a terminal start after an
+accumulated prefix remain separate checks; see [current scope](../STATUS.md).
 
 # Touch layout emulator
 
@@ -47,6 +53,6 @@ python3 dross/aarch64/phone.py --no-build --check --device deck --orientation po
 
 `--check` uses a real two-field guest fixture, the system keyboard and QMP multitouch events. It checks exact scanout dimensions; UTF-8 typing and a held accent; two-contact Shift; focus transfer while another key is held; secret-field redaction; hide/reopen; Home pull-down search; and starting then activating Notepad without a duplicate process. It exits after saving native-resolution PNG screenshots, serial/stderr logs, init configuration, binary hashes and source metadata. Success writes `PASS`. Output directories must be new or empty. Default evidence goes to a unique `results/` directory; regenerable boot bundles go under `dross/target/phone/`. `--no-build` reuses only this checkout's build outputs.
 
-This is a layout emulator, not Snapdragon or Deck hardware emulation. It provides virtio multitouch, an absolute tablet and physical keyboard events. It does not simulate notch/corner safe areas, panel physical density, sensors, haptics or firmware. Portrait and landscape use separate boots; live rotation is future work. Scaling expands compositor pixels, including text. Verify thumb reach, touch accuracy, physical size and scanout latency on the real devices.
+This is a layout emulator, not Snapdragon or Deck hardware emulation. It provides virtio multitouch, an absolute tablet and physical keyboard events. It does not simulate notch/corner safe areas, panel physical density, sensors, haptics or firmware. Portrait and landscape use separate boots; live rotation is unsupported. Scaling expands compositor pixels, including text. Verify thumb reach, touch accuracy, physical size and scanout latency on the real devices.
 
 The kernel accepts bounded `dross.display=WIDTHxHEIGHT` in `/chosen/bootargs`; absent/invalid geometry retains the 1280 × 800 default. The runner supplies matching GPU `xres`/`yres`. `%scale=3` affects output and seat transforms once; existing profiles keep scale 1. `%mobile=1` selects full-screen app placement and navigation. The keyboard receives a private bootstrap connection named `client/keyboard` and no display/device authority. No network listeners are opened; QMP uses a private temporary Unix socket.

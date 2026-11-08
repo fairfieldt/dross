@@ -1,5 +1,13 @@
 # Native RV64 desktop
 
+The full builder includes a matching OSCR3 catalog, classic QuakeSpasm and a
+separate hardware-only Quake wgpu GLES session. Software profiles expose ten
+apps; supported hardware profiles expose eleven. Runtime helpers are not extra
+apps. Six has editable source but guest Cargo/rust-analyzer support is deferred.
+See [current boundaries](../STATUS.md) before treating a dated run as release
+acceptance. Native SD filesystem integration is not established by USB storage
+or SPI sector-read tests.
+
 `rv-desktop` boots the tested Cedar scanout, then starts the existing native
 `oscar-windowd` compositor and `trash` terminal client as separate RV64
 processes. It does not require the Linux personality or userspace Unix server.
@@ -51,7 +59,11 @@ With `nvmed` and `fsd` in the bundle, as `rv64/cohort.py` and `rv64/build-deskto
 NVMe drive at boot and gives programs its `/home` as `files`, through the broker. Notepad and Scrawl save there. `nvmed` polls,
 with one command at a time, and `rv-desktop` answers its PCI requests.
 
-The drive has to be prepared once, which erases its first 32 GiB. Make the fixture on voyage, not the Mac:
+Installation is a separate destructive operation, not a prerequisite to repeat
+a boot on an existing volume. Do not run the following historical provisioning
+recipe against a populated or forensic drive. It replaces the selected first
+32 GiB and requires explicit ownership/backup and controller authorization.
+Make the fixture on Voyage, not the Mac:
 
 ```sh
 python3 rv64/make-desktop-fs.py ../results/fixture.ext4 32
@@ -117,9 +129,15 @@ Known limits:
 
 - Some frames take 100 ms or more with no upload to account for them, and which GL call is slow varies.
   gpud's and the preload's call times don't explain them (`batch/w*.log`). They show as the drag rate's spread.
-- A hart's store in fresh memory has stopped for seconds until something woke an idle hart, which stalled
-  gpud's startup on about a third of boots. The cause is unknown. Idle harts now wake every 10 ms as a workaround:
-  none in 15 boots against 4 in 11 (`results/rv64-gpu-20261106/stall2/`). The cost in idle power is not measured.
+- Historical traces show a hart stopped at a fresh-memory store for seconds,
+  with startup later continuing after debug intervention. The cause is unknown.
+  Idle harts now wake every 10 ms as a workaround:
+  the original report's pooled boot counts are not a controlled comparison. A later
+  archive audit found 5 stalled outcomes in 17 watcher runs of image `511300b4`,
+  whose exact source/dirty snapshot is unknown. Image prefixes are not commit
+  IDs. Later matched no-tick controls did not reproduce the startup stall, so
+  no cause or fix is established. See the source/time/denominator audit in
+  `results/continuing-work-20261107/GRAPHICS-PROGRESS.md`. The idle-power cost is unmeasured.
 - The display mode is read from EDID once, at boot. With the monitor unplugged from a splitter, it follows
   whatever else answers, and a later monitor may show out of range until the next boot.
 - No Vulkan: Mesa has no Vulkan driver for this GPU.

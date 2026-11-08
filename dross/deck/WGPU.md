@@ -1,13 +1,16 @@
 # wgpu on the LCD Deck
 
-Physical wgpu acceptance is pending. The 2026-11-07 finite boots returned to
-SteamOS before the fixture could be observed over native SSH. An unmodified,
-hash-identical boot99 control also failed, with camera evidence of AP startup
-errors before graphics initialization. A fresh 7d8a619d platform image builds,
-but has not yet been tested. These results establish a platform boot blocker,
-not a Deck wgpu pass. The Deck is cleanly shut down with the charger on and
-its original EFI settings restored; a physical Power press is needed before
-the next finite test. See `results/wgpu-multigpu-20261107/deck/`.
+Physical wgpu acceptance on the Deck remains pending. Early finite attempts and
+an unchanged boot99 control did not reach usable native SSH; retained captures
+showed AP startup errors, which do not establish a renderer failure. A later
+clean `7d8a619d` finite CPU control reached native execution and returned to
+SteamOS with its boot settings restored. That establishes a recovery control,
+not a wgpu or current full-app pass. See `results/wgpu-multigpu-20261107/deck/`
+and `results/continuing-work-20261107/GRAPHICS-PROGRESS.md`.
+
+Current full builders package a distinct Quake wgpu entry and OSCR3 keyboard.
+Build and validate a matching release cohort; do not substitute historical core,
+shim, Mesa or client binaries. See [current boundaries](../STATUS.md).
 
 The native wgpu fixture uses the existing Van Gogh gpud/RADV path, selects
 PCI bus 4, and forwards `rotation=90` to GPU windowd. The window is in logical
