@@ -120,8 +120,10 @@ def run_hardware(manifest_path, out, target):
     identity = controller_identity.inspect(target)
     manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
     expected_count = 2 if target == 'five' else 1
-    if manifest['target'] != target or manifest['profile'] != target+'-boot' or len(manifest['artifacts']) != expected_count:
-        raise ValueError(f'{target} requires profile {target}-boot and {expected_count} artifact(s)')
+    profiles = {target+'-boot'}
+    if target == 'deck': profiles.add('deck-observe-return')
+    if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) != expected_count:
+        raise ValueError(f'{target} requires a supported profile and {expected_count} artifact(s)')
     out = out.resolve()
     if 'target' in out.parts: raise ValueError('results must be outside target')
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -141,7 +143,8 @@ def run_hardware(manifest_path, out, target):
         context['preparation_seconds'] = round(time.monotonic()-preparation_started, 3)
         (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
         minutes = math.ceil((manifest['duration_seconds']+900)/60)
-        request = subprocess.run(['gpuq', '--on', target, '--json', 'request', 'finite '+target+' boot',
+        label = 'Deck return/restoration observation' if manifest['profile'] == 'deck-observe-return' else 'finite '+target+' boot'
+        request = subprocess.run(['gpuq', '--on', target, '--json', 'request', label,
                                   '--est', str(minutes), '--owner', 'dross prepared run'],
                                  capture_output=True, text=True, check=True, timeout=30)
         reply = json.loads(request.stdout)
@@ -191,7 +194,7 @@ def run_hardware(manifest_path, out, target):
             command = ['gpuq', '--on', target, 'yield', str(ticket)]
         else:
             command = ['gpuq', '--on', target, 'release', str(ticket), '-r',
-                       target+' finite run '+result['status']+'; restoration verified']
+                       target+' '+manifest['profile']+' '+result['status']+'; restoration verified']
         subprocess.run(command, check=True, timeout=30)
         result['lease_action'] = 'yielded' if own.get('yield_requested') else 'released'
         (out/'result.json').write_text(json.dumps(result, indent=2)+'\n')

@@ -80,6 +80,50 @@ repeat the boot blindly. Interruption writes `STOP`, stops further native probes
 and waits for the finite guest to return before restoration. The implementation
 is mock-tested only; physical operation and preparation time are unverified.
 
+## Deck observational return profile (injected tests only)
+
+Use `deck-observe-return` for an already finite diagnostic EFI that deliberately
+has no native SSH or apps. This profile performs the same reviewed artifact
+staging, one-shot selection, ordinary reboot and exact restoration as
+`deck-boot`. It makes no native SSH probes and never invokes a camera/helper.
+The existing `deck-boot` profile still requires authenticated native SSH and a
+matching source report; it is unchanged as a qualification requirement.
+
+```sh
+python3 dross/stability/run_manifest.py prepare --target deck \
+  --source FULL_40_CHARACTER_COMMIT --profile deck-observe-return --seconds 180 \
+  --artifact voyage.tdf.sh:/storage/results/OWNER/finite-cpu/DROSS.EFI \
+  --out /retained/deck-cpu.json
+python3 dross/stability/run_prepared.py --manifest /retained/deck-cpu.json \
+  --out /retained/results/deck-cpu-1
+```
+
+Here `--seconds` is the observation budget for a new SteamOS boot; it does not
+receive the SSH profile's additional 360s allowance. Individual SSH calls and
+staging/restoration operations retain their existing finite command timeouts.
+A pass means only `acceptance_scope: return-restoration-only`: a new SteamOS boot
+was observed and the original EFI, trace and firmware settings were verified
+restored. The result separately records native entry, native SSH, guest source,
+apps and full-boot acceptance as unproved when no evidence exists. It never
+infers guest execution from an absent SSH service, elapsed time or BootNext
+consumption. Any available native observations or failure markers remain in the
+result and `observation.json`; they do not expand this profile's acceptance scope.
+
+A missing new boot, stage error, interruption or failed restoration is still a
+failed run. Unsafe results retain the ticket and legacy lock until recovery or
+explicit handoff. Artifact identity and declared source are retained even when
+the guest reports no source marker. Physical qualification remains pending.
+
+Concrete reference: `results/continuing-work-20261107/deck-release-788748ec/`
+`physical-ticket26-cpu-control/finite-fixture.json` declares
+`no_GPU_UI_storage_SSH: true`, child reset 20s and independent init reset 45s.
+Its `stock-first.json` records a new SteamOS boot 74.835s after
+`reboot-request.json`; `restoration.json` records the original EFI and exact
+trace/settings restored. That demonstrates a return/restoration outcome, with
+native entry and app/SSH acceptance unproved. Its old observer's camera calls
+are not used by this adapter. Retain the current platform owner's actual fixture
+and limits for a future coordinated window.
+
 ## Five finite boot profile (injected tests only)
 
 The two artifacts are the flat RISC-V Image followed by the seedless native

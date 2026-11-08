@@ -42,7 +42,9 @@ class RemoteUncertain(RuntimeError):
 
 
 class Backend:
-    def __init__(self, out): self.out = out
+    def __init__(self, out, native_probe=True):
+        self.out = out
+        self.native_probe = native_probe
     def action(self, action, config, image=None):
         script = shlex.join(['sudo', '-n', 'python3', '-c', remote_program(), action, json.dumps(config, separators=(',', ':'))])
         with (self.out/(action+'.stderr')).open('ab') as errors:
@@ -78,11 +80,12 @@ class Backend:
             return {'timeout': True, 'ambiguous': True}
     def observe(self, before_id, source, seconds, interrupted):
         deadline = time.monotonic()+seconds
-        native = False; native_source = None; probe = 0; last_old = False; failures = set()
+        native = False; native_source = None; probe = 0; last_old = False; failures = set(); native_attempts = 0
         while time.monotonic() < deadline:
             try:
-                if interrupted(): raise InterruptedError('stop native probes')
-                r = subprocess.run(NATIVE+['printf "DROSS_NONCE_%s\\n" "$((334+5))"; cat /etc/dross-build.json; /usr/bin/logdump'], capture_output=True, timeout=8)
+                if not self.native_probe or interrupted(): raise InterruptedError('skip native probes')
+                native_attempts += 1
+                r = subprocess.run(NATIVE+['printf "DROSS_NONCE_%s\\n" "$((334+5))"; cat /etc/dross-build.json; /usr/bin/logdump'], capture_output=True, timeout=min(8, max(.001, deadline-time.monotonic())))
                 if r.returncode == 0 and b'DROSS_NONCE_339' in r.stdout:
                     (self.out/f'native-{probe}.log').write_bytes(r.stdout+r.stderr)
                     output = r.stdout.decode(errors='replace')
@@ -92,20 +95,22 @@ class Backend:
                     except (ValueError, IndexError, AttributeError): native_source = None
                     native = True
             except (subprocess.TimeoutExpired, InterruptedError): pass
+            remaining = deadline-time.monotonic()
+            if remaining <= 0: break
             try:
-                r = subprocess.run(STEAMOS+['hostname; cat /proc/sys/kernel/random/boot_id'], capture_output=True, text=True, timeout=8)
+                r = subprocess.run(STEAMOS+['hostname; cat /proc/sys/kernel/random/boot_id'], capture_output=True, text=True, timeout=min(8, remaining))
                 lines = r.stdout.splitlines()
                 if r.returncode == 0 and len(lines) == 2 and re.fullmatch('[0-9a-f-]{36}', lines[1]):
                     if lines[1] != before_id:
                         return {'returned': True, 'boot_id': lines[1], 'native_seen': native,
-                                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures)}
+                                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures), 'native_ssh_attempts': native_attempts}
                     last_old = True
                 else: last_old = False
             except subprocess.TimeoutExpired: last_old = False
             probe += 1
-            time.sleep(2)
+            time.sleep(min(2, max(0, deadline-time.monotonic())))
         return {'returned': False, 'old_linux_responsive': last_old, 'native_seen': native,
-                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures)}
+                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures), 'native_ssh_attempts': native_attempts}
 
 
 def choose_entry(raw):
@@ -117,7 +122,16 @@ def choose_entry(raw):
 
 def execute(manifest, image, out, backend, interrupted=lambda: False):
     started = time.monotonic()
+    target = manifest.get('target', 'deck')
+    profile = manifest.get('profile', target+'-boot')
+    observational = profile == 'deck-observe-return'
+    if observational and target != 'deck': raise ValueError('return-only profile is Deck-specific')
+    observation_budget = manifest['duration_seconds'] if observational else manifest['duration_seconds']+360
+    evidence = {'native_entry': 'unproved', 'native_ssh': 'unproved', 'guest_source': 'unproved', 'apps': 'unproved', 'full_boot_acceptance': 'unproved'}
+    new_return = False
     state = {'started_unix': time.time(), 'target': manifest.get('target', 'deck'), 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
+             'profile': profile, 'acceptance_scope': 'return-restoration-only' if observational else 'native-ssh-source-return-restoration',
+             'evidence': evidence, 'return_restoration_verified': False,
              'safe_to_release': False, 'source_commit_claimed': manifest['source_commit_claimed'],
              'artifact_sha256': manifest['artifacts'][0]['sha256'], 'hardware_verified': False}
     config = {'target': manifest.get('target', 'deck'), 'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
@@ -139,13 +153,22 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
         save(out/'reboot.json', backend.reboot())
         update(phase='waiting-for-return')
         observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'],
-                                      manifest['duration_seconds']+360, interrupted)
+                                      observation_budget, interrupted)
         save(out/'observation.json', observation)
+        evidence = {**evidence,
+                    'native_entry': 'observed' if observation.get('native_seen') else 'unproved',
+                    'native_ssh': 'observed' if observation.get('native_seen') else 'unproved',
+                    'guest_source': ('matching-report' if observation.get('source_matches') else 'mismatching-report') if observation.get('native_source') else 'unproved'}
+        update(evidence=evidence, native_failure_markers=observation.get('native_failures', []),
+               native_source_report=observation.get('native_source'), observed_return_boot_id=observation.get('boot_id'))
         if not observation['returned']:
             raise TimeoutError('no new SteamOS boot observed within deadline')
-        if not observation['native_seen'] or not observation['source_matches']:
+        if not observation.get('boot_id') or observation['boot_id'] == before['boot_id']:
+            raise RuntimeError('SteamOS return did not prove a new boot ID')
+        new_return = True
+        if not observational and (not observation['native_seen'] or not observation['source_matches']):
             raise RuntimeError('native SSH or matching source marker missing')
-        if observation.get('native_failures'):
+        if not observational and observation.get('native_failures'):
             raise RuntimeError('native failure marker observed')
         if interrupted(): raise InterruptedError('interrupted during boot')
     except BaseException as error:
@@ -158,7 +181,7 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
                 if isinstance(problem, (subprocess.TimeoutExpired, RemoteUncertain)) and not rebooted:
                     raise RuntimeError('staging command timed out; lease retained for inspection')
                 if rebooted and observation is None:
-                    observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'], 360, interrupted)
+                    observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'], manifest['duration_seconds'] if observational else 360, interrupted)
                     save(out/'observation.json', observation)
                 if rebooted and not observation['returned'] and not observation.get('old_linux_responsive'):
                     raise RuntimeError('SteamOS unreachable; lease retained for recovery')
@@ -166,7 +189,7 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
                 receipt = backend.action('restore', config)
                 save(out/'restore.json', receipt)
                 if not receipt.get('restored'): raise RuntimeError('restoration was not verified')
-                update(restoration_verified=True, safe_to_release=True)
+                update(restoration_verified=True, safe_to_release=True, return_restoration_verified=new_return)
             except BaseException as error:
                 update(recovery_error=repr(error), safe_to_release=False)
         elif before is not None:
@@ -198,7 +221,7 @@ def main():
             stopped[0] = True
         return stopped[0]
     result = None
-    try: result = execute(manifest, image, out, Backend(out), interrupted)
+    try: result = execute(manifest, image, out, Backend(out, native_probe=manifest.get('profile') != 'deck-observe-return'), interrupted)
     finally:
         if result is None or not result['safe_to_release']: hold_unsafe(out, ticket)
     return 0 if result['status'] == 'pass' else 1

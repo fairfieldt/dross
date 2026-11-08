@@ -62,11 +62,11 @@ class PhoneRunTests(unittest.TestCase):
 
 @patch.object(run_prepared.controller_identity, 'inspect', new=lambda target: {'test': True})
 class DeckSupervisorTests(unittest.TestCase):
-    def run_case(self, safe):
+    def run_case(self, safe, profile='deck-boot'):
         from unittest.mock import patch
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
         root = Path(temporary.name); image = root/'image'; image.write_bytes(b'efi')
-        path = root/'prepared.json'; path.write_text(json.dumps(run_manifest.prepare('deck', 'a'*40, 'deck-boot', 1, [image])))
+        path = root/'prepared.json'; path.write_text(json.dumps(run_manifest.prepare('deck', 'a'*40, profile, 1, [image])))
         calls = []
         def run(cmd, **kwargs):
             calls.append(cmd)
@@ -87,6 +87,15 @@ class DeckSupervisorTests(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(RuntimeError, 'retain ticket'): run_prepared.run_deck(path, root/'out')
         return calls
+    def test_observational_profile_uses_same_exclusions_and_scoped_release(self):
+        calls=self.run_case(True,profile='deck-observe-return')
+        runner=next(c for c in calls if 'lockf' in c)
+        self.assertIn('/tmp/deck.lock',runner)
+        release=next(c for c in calls if 'release' in c)
+        self.assertIn('deck-observe-return',release[-1])
+        unsafe=self.run_case(False,profile='deck-observe-return')
+        self.assertFalse(any('release' in c or 'yield' in c for c in unsafe))
+
     def test_release_only_after_verified_restore_and_nested_lock(self):
         calls = self.run_case(True)
         runner = next(c for c in calls if 'lockf' in c)

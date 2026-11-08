@@ -14,6 +14,24 @@ isolated Voyage `/storage` work area with jobs4, nice19 and ionice3. The prepare
 manifest records declared source and exact artifact hashes; matching guest text
 is an additional observation, not independent build-origin proof.
 
+## Deck diagnostics that intentionally omit SSH
+
+For the current roughly 80-second CPU fixtures, qualify `deck-observe-return`
+first. Supply the existing finite diagnostic EFI unchanged, with its declared
+source, module/EFI hashes, reset/watchdog limits and prior return evidence.
+Do not add network services or apps just to satisfy the SSH-required profile.
+Use a 180-second explicit observation budget and a new result directory. The
+full command and ticket26's 74.835-second reference are in
+[RUN-MANIFEST.md](RUN-MANIFEST.md#deck-observational-return-profile-injected-tests-only).
+
+This profile makes no native SSH or camera attempts. Only new SteamOS return
+and exact restoration can pass. Native entry, guest source, apps and full boot
+remain unproved without their own evidence. The same controller identity,
+gpuq/legacy locks, owned EFI pathname compatibility, removable-device identity,
+unmounted-partition and no-power-action requirements below still apply.
+Timeout, interruption or uncertain restoration remains a failure with guarded
+custody. `deck-boot` remains the separate strict SSH/source profile described next.
+
 ## Deck: one EFI, native SSH, finite ordinary return
 
 Supply one `DROSS.EFI` using the owner's known-returning loader/kernel and the

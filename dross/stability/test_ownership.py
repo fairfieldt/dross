@@ -4,6 +4,10 @@ import os
 import signal
 from pathlib import Path
 import tempfile
+import shutil
+import subprocess
+import sys
+import time
 import unittest
 from unittest.mock import patch
 import controller_identity
@@ -25,6 +29,30 @@ class OwnershipTests(unittest.TestCase):
                 else:(out/'HANDOFF.json').write_text(json.dumps({'ticket':7,'reason':'operator accepted custody'}))
             ownership.hold_unsafe(out,7,sleep=sleep)
             self.assertEqual(len(calls),3)
+    @unittest.skipUnless(shutil.which('lockf'), 'requires BSD lockf')
+    def test_deck_legacy_lock_stays_held_until_explicit_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp);lock=out/'deck.lock'
+            program="from pathlib import Path;from ownership import hold_unsafe;import sys;p=Path(sys.argv[1]);(p/'READY').touch();hold_unsafe(p,77)"
+            env={**os.environ,'PYTHONPATH':str(Path(__file__).parent)}
+            child=subprocess.Popen(['lockf','-t','1',str(lock),sys.executable,'-c',program,str(out)],env=env)
+            try:
+                deadline=time.monotonic()+5
+                while not (out/'READY').exists():
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(),deadline)
+                    time.sleep(.02)
+                def contender():
+                    return subprocess.run(['lockf','-t','0',str(lock),sys.executable,'-c','pass'],capture_output=True).returncode
+                self.assertNotEqual(contender(),0)
+                (out/'HANDOFF.json').write_text(json.dumps({'ticket':99,'reason':'wrong ticket'}))
+                self.assertNotEqual(contender(),0)
+                (out/'HANDOFF.json').write_text(json.dumps({'ticket':77,'reason':'explicit operator custody'}))
+                self.assertEqual(child.wait(timeout=5),0)
+                self.assertEqual(contender(),0)
+            finally:
+                if child.poll() is None:child.kill();child.wait()
+
     def test_five_guard_keeps_actual_legacy_lock_on_unsafe_child_exit(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);out=root/'out';out.mkdir();lock=root/'lock';calls=[]
