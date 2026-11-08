@@ -112,14 +112,16 @@ def run_phone(manifest_path, out):
 
 def run_hardware(manifest_path, out, target):
     manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
-    expected_count = 1 if target == 'deck' else 2
+    expected_count = 2 if target == 'five' else 1
     if manifest['target'] != target or manifest['profile'] != target+'-boot' or len(manifest['artifacts']) != expected_count:
         raise ValueError(f'{target} requires profile {target}-boot and {expected_count} artifact(s)')
     out = out.resolve()
     if 'target' in out.parts: raise ValueError('results must be outside target')
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
-    names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py') if target == 'deck' else ('run_prepared.py', 'run_manifest.py', 'five_run.py')
+    if target == 'deck': names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py')
+    elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py')
+    else: names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'mac_run.py', 'mac_remote.py', 'mac_grub.py')
     sources = [ROOT/'stability'/name for name in names]
     if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py')]
     context = {'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
@@ -142,10 +144,15 @@ def run_hardware(manifest_path, out, target):
             raise RuntimeError(f'lease wait did not grant ticket {ticket}; inspect ticket before retrying')
         if target == 'deck':
             locked = ['lockf', '-t', '3600', '/tmp/deck.lock', sys.executable, str(ROOT/'stability/deck_run.py')]
-        else:
+        elif target == 'five':
             locked = ['unmatched-board', 'run', '--name', f'dross-prepared-{ticket}', '--class', 'normal',
                       '--seconds', str(manifest['duration_seconds']+300), '--', sys.executable, str(ROOT/'stability/five_run.py')]
-        command = ['gpuq', '--on', target, 'run', str(ticket), '--', *locked, str(out/'inputs.json'), str(out)]
+        else:
+            locked = None
+        if locked is not None:
+            command = ['gpuq', '--on', target, 'run', str(ticket), '--', *locked, str(out/'inputs.json'), str(out)]
+        else:
+            command = [sys.executable, str(ROOT/'stability/mac_run.py'), str(out/'inputs.json'), str(out), str(ticket)]
         (out/'command.json').write_text(json.dumps(command, indent=2)+'\n')
         old_handlers = {}
         def stop(signum, frame): (out/'STOP').touch()
@@ -224,6 +231,7 @@ def main():
         target = prepared.get('target')
         if target == 'deck': result = run_deck(args.manifest, args.out)
         elif target == 'five': result = run_five(args.manifest, args.out)
+        elif target in ('indite', 'enlight'): result = run_hardware(args.manifest, args.out, target)
         else: result = run_phone(args.manifest, args.out)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)

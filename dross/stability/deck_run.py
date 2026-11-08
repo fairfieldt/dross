@@ -77,14 +77,16 @@ class Backend:
             return {'timeout': True, 'ambiguous': True}
     def observe(self, before_id, source, seconds, interrupted):
         deadline = time.monotonic()+seconds
-        native = False; native_source = None; probe = 0; last_old = False
+        native = False; native_source = None; probe = 0; last_old = False; failures = set()
         while time.monotonic() < deadline:
             try:
                 if interrupted(): raise InterruptedError('stop native probes')
                 r = subprocess.run(NATIVE+['printf "DROSS_NONCE_%s\\n" "$((334+5))"; cat /etc/dross-build.json; /usr/bin/logdump'], capture_output=True, timeout=8)
                 if r.returncode == 0 and b'DROSS_NONCE_339' in r.stdout:
                     (self.out/f'native-{probe}.log').write_bytes(r.stdout+r.stderr)
-                    lines = r.stdout.decode(errors='replace').splitlines()
+                    output = r.stdout.decode(errors='replace')
+                    failures.update(x for x in ('panic on cpu', 'kernel fault', 'checks FAILED', 'BadElf') if x in output)
+                    lines = output.splitlines()
                     try: native_source = json.JSONDecoder().raw_decode('\n'.join(lines[1:]).lstrip())[0].get('source_sha')
                     except (ValueError, IndexError, AttributeError): native_source = None
                     native = True
@@ -95,14 +97,14 @@ class Backend:
                 if r.returncode == 0 and len(lines) == 2 and re.fullmatch('[0-9a-f-]{36}', lines[1]):
                     if lines[1] != before_id:
                         return {'returned': True, 'boot_id': lines[1], 'native_seen': native,
-                                'native_source': native_source, 'source_matches': native_source == source}
+                                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures)}
                     last_old = True
                 else: last_old = False
             except subprocess.TimeoutExpired: last_old = False
             probe += 1
             time.sleep(2)
         return {'returned': False, 'old_linux_responsive': last_old, 'native_seen': native,
-                'native_source': native_source, 'source_matches': native_source == source}
+                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures)}
 
 
 def choose_entry(raw):
@@ -113,10 +115,10 @@ def choose_entry(raw):
 
 
 def execute(manifest, image, out, backend, interrupted=lambda: False):
-    state = {'target': 'deck', 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
+    state = {'target': manifest.get('target', 'deck'), 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
              'safe_to_release': False, 'source_commit_claimed': manifest['source_commit_claimed'],
              'artifact_sha256': manifest['artifacts'][0]['sha256'], 'hardware_verified': False}
-    config = {'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
+    config = {'target': manifest.get('target', 'deck'), 'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
               'sha256': manifest['artifacts'][0]['sha256']}
     mutated = False; rebooted = False; before = None; problem = None; observation = None
     def update(**values): state.update(values); save(out/'result.json', state)
@@ -140,6 +142,8 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
             raise TimeoutError('no new SteamOS boot observed within deadline')
         if not observation['native_seen'] or not observation['source_matches']:
             raise RuntimeError('native SSH or matching source marker missing')
+        if observation.get('native_failures'):
+            raise RuntimeError('native failure marker observed')
         if interrupted(): raise InterruptedError('interrupted during boot')
     except BaseException as error:
         problem = error

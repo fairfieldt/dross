@@ -1,10 +1,10 @@
-# Run input manifest (partial workflow)
+# Prepared finite runs
 
 This records the requested target, declared source commit, finite profile and
 artifact hashes. It does not establish that the artifacts were built from the
 claimed commit or that the profile really causes a bounded guest return. Retain
-the build evidence alongside it. The phone VM adapter below consumes this format; preparing or verifying a
-manifest never accesses hardware.
+the build evidence alongside it. Preparing or verifying a manifest never accesses
+hardware.
 
 ```sh
 python3 dross/stability/run_manifest.py prepare --target deck \
@@ -17,12 +17,11 @@ A manifest is create-only. Reverification fails if a retained input changes.
 Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. Source provenance is explicitly a claim, not a build proof.
 
-This is not the requested one-command run workflow. The physical adapters,
-lease and nested-lock handling, fresh baselines, staging, bounded return,
-restoration, structured results and VM adapters remain to be implemented and
-reviewed. In particular, do not use the old stability controller as a generic
-adapter: it has fixed boot-device and entry assumptions and its cleanup does not
-verify the complete current baseline. Physical behavior remains unverified.
+Deck, Five, Indite, Enlight and phone VM adapters are implemented but have only
+injected tests; none has been physically or VM validated. The RV64 cohort VM
+adapter remains unimplemented. Do not use the old stability controller as a
+generic adapter: it has fixed boot-device and entry assumptions and its cleanup
+does not verify the complete current baseline.
 
 ## Phone VM boot profile (mock-tested only)
 
@@ -45,7 +44,7 @@ serial/controller logs, and ends the VM at the profile deadline. The observed
 source marker and absence of selected fatal markers are a boot check, not proof
 of guest shutdown or app acceptance. A build manifest agreeing with the source
 claim is not independent proof of build origin. The adapter has not been run
-on a VM; hardware adapters and all their safety guarantees remain outstanding.
+on a VM.
 
 ## Deck finite boot profile (injected tests only)
 
@@ -103,3 +102,30 @@ warm-resets to the verified stock prompt again. It never performs an AC cycle,
 firmware write or persistent U-Boot environment write. UART settings are
 restored after each console. Failure to verify the final prompt retains the
 lease. It has not been physically tested.
+
+## Indite and Enlight finite boot profiles (injected tests only)
+
+Prepare an image that emits `/etc/dross-build.json` with `source_sha`, serves
+`/usr/bin/logdump` through the configured test SSH identity, and returns to Linux
+without intervention. Replace `indite` with `enlight` in both options for that
+machine:
+
+```sh
+python3 dross/stability/run_manifest.py prepare --target indite \
+  --source FULL_40_CHARACTER_COMMIT --profile indite-boot --seconds 180 \
+  --artifact voyage.tdf.sh:/storage/results/IMAGE/DROSS.EFI \
+  --out /path/to/retained/indite-run.json
+python3 dross/stability/run_prepared.py --manifest /path/to/retained/indite-run.json \
+  --out /path/to/retained/results/indite-run-1
+```
+
+Each host operation runs through the granted host gpuq ticket. The controller
+checks fresh host, disk, EFI and GRUB state, stages an owned EFI file and
+one-shot entry, performs one ordinary reboot and captures authenticated native
+logs. It requires a new Linux boot and matching source report. Indite selects a
+verified current-kernel GRUB entry for the return; Enlight requires its effective
+default to resolve to the current Linux kernel. Before release, exact prior EFI
+settings, GRUB environment bytes, trace and EFI file inventory are checked or
+restored. No automatic power cycle is attempted. A disconnected staging command,
+missing Linux return, unexpected boot change or failed restoration retains the
+lease for investigation. Neither adapter has been physically tested.
