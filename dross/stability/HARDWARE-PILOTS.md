@@ -1,9 +1,9 @@
 # Small finite adapter pilots
 
-Hardware adoption remains pending a coordinated window after each platform's
-active diagnostics finish. These requirements describe the current command,
-without changing its success predicates or live controllers. Platform owners
-supply retained artifacts; no build or physical dispatch is requested here.
+These requirements describe the current command, without changing its success
+predicates or live controllers. Platform owners supply retained artifacts. A
+hardware run needs no approval beyond its gpuq lease and the machine's lock:
+queue it, and gpuq orders it with everyone else's.
 
 For either platform, retain the exact source/build manifest, wrapper/init changes,
 module hashes and finite-return evidence alongside the image under Voyage
