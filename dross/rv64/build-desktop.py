@@ -112,11 +112,11 @@ def main():
     # Match the actual RV module names, and distinguish the hardware-only app
     # from the classic software-compatible catalog for acceptance controllers.
     sys.path.insert(0,str(ROOT/'desktop/tools'))
-    import app_catalog
+    import app_catalog, ship
     catalog=OUTPUT/'apps.conf';catalog.write_bytes(app_catalog.catalog('riscv64'));modules['apps.conf']=catalog
     names={row[1] for row in app_catalog.entries(catalog.read_bytes())}
     names.update(['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver'])
-    record=app_catalog.manifest({n:modules[n].read_bytes() for n in sorted(names)},os.getenv('DROSS_SOURCE_SHA'),3,'riscv64')
+    record=app_catalog.manifest({n:modules[n].read_bytes() for n in sorted(names)},os.getenv('DROSS_SOURCE_SHA'),ship.protocol_version(),'riscv64')
     (OUTPUT/'apps-manifest.json').write_text(json.dumps(record,indent=2)+'\n')
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if args.test:
