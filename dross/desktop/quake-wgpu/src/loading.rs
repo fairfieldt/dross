@@ -5,6 +5,28 @@ use oscar_desktop_native::window::Event;
 use std::collections::VecDeque;
 use crate::session_control::{self, Message};
 
+/// A session command wins over input from a window whose owner is stopping.
+pub enum LoopInput {
+    Session(Message),
+    Window(Option<Event>),
+    Idle,
+}
+
+pub fn next_input(
+    control: impl FnOnce() -> Result<Option<Message>>,
+    window: impl FnOnce() -> core::result::Result<Option<Event>, dross_rt::Error>,
+) -> Result<LoopInput> {
+    if let Some(message) = control()? {
+        return Ok(LoopInput::Session(message));
+    }
+    match window() {
+        Ok(event) => Ok(LoopInput::Window(event)),
+        Err(dross_rt::Error::PeerClosed) => Ok(LoopInput::Window(Some(Event::Close))),
+        Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => Ok(LoopInput::Idle),
+        Err(error) => Err(anyhow!("input: {error:?}")),
+    }
+}
+
 pub fn session(channel: Option<Handle>, restart_pending: bool) -> Result<Option<Message>> {
     let Some(channel) = channel else { return Ok(None) };
     let mut packet = [0; 16];
@@ -41,6 +63,71 @@ pub fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_owned_quit_wins_over_closed_window() {
+        let mut pending = VecDeque::from([Message::Quit]);
+        let window_called = std::cell::Cell::new(false);
+        let step = next_input(
+            || Ok(pending.pop_front()),
+            || {
+                window_called.set(true);
+                Err(dross_rt::Error::PeerClosed)
+            },
+        )
+        .unwrap();
+        assert!(matches!(step, LoopInput::Session(Message::Quit)));
+        assert!(!window_called.get());
+        assert!(pending.is_empty());
+    }
+    #[test]
+    fn closed_window_is_normal_without_owned_quit_or_a_rendered_frame() {
+        assert!(matches!(
+            next_input(|| Ok(None), || Err(dross_rt::Error::PeerClosed)).unwrap(),
+            LoopInput::Window(Some(Event::Close))
+        ));
+    }
+    #[test]
+    fn malformed_control_and_other_input_errors_remain_errors() {
+        assert!(next_input(
+            || session_control::parse(b"invalid", 0, false).map(Some),
+            || panic!("invalid control must not poll the window")
+        )
+        .is_err());
+        assert!(next_input(|| Ok(None), || Err(dross_rt::Error::InvalidArgs)).is_err());
+    }
+    #[test]
+    fn restart_and_resize_are_delivered_without_reordering() {
+        let mut control = VecDeque::from([Message::Restarted]);
+        let mut window = VecDeque::from([Event::Resized {
+            width: 801,
+            height: 603,
+        }]);
+        assert!(matches!(
+            next_input(|| Ok(control.pop_front()), || Ok(window.pop_front())).unwrap(),
+            LoopInput::Session(Message::Restarted)
+        ));
+        assert_eq!(window.len(), 1);
+        assert!(matches!(
+            next_input(|| Ok(control.pop_front()), || Ok(window.pop_front())).unwrap(),
+            LoopInput::Window(Some(Event::Resized {
+                width: 801,
+                height: 603
+            }))
+        ));
+    }
+    #[test]
+    fn empty_event_and_wait_are_distinct() {
+        assert!(matches!(
+            next_input(|| Ok(None), || Ok(None)).unwrap(),
+            LoopInput::Window(None)
+        ));
+        for error in [dross_rt::Error::ShouldWait, dross_rt::Error::TimedOut] {
+            assert!(matches!(
+                next_input(|| Ok(None), || Err(error)).unwrap(),
+                LoopInput::Idle
+            ));
+        }
+    }
     #[test]
     fn close_cancels_loading_and_preserves_prior_resize() {
         let mut events = VecDeque::from([Event::Resized { width: 801, height: 603 }, Event::Close]);

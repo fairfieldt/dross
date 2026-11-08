@@ -189,78 +189,101 @@ fn main() -> Result<()> {
         if frames.is_some_and(|limit| rendered >= limit) {
             break;
         }
-        if let Some(window) = window.as_mut() {
-            for _ in 0..32 {
-                let event = match pending_window.pop_front() {
+        let mut check_session = true;
+        let mut window_polls = 0;
+        while window_polls < 32 {
+            let step = loading::next_input(
+                || {
+                    if !check_session {
+                        return Ok(None);
+                    }
+                    check_session = false;
+                    match pending_session.pop_front() {
+                        Some(message) => Ok(Some(message)),
+                        None => loading::session(session, restart_deadline.is_some()),
+                    }
+                },
+                || match pending_window.pop_front() {
                     Some(event) => Ok(Some(event)),
-                    None => window.poll(0),
-                };
-                match event {
-                    Ok(Some(Event::Close)) => {
-                        println!(
-                            "ok: Quake native close after {rendered} frames, {world_frames} world frames"
-                        );
+                    None => window.as_mut().map_or(Ok(None), |window| window.poll(0)),
+                },
+            )?;
+            match step {
+                loading::LoopInput::Session(message) => match message {
+                    session_control::Message::Quit => {
+                        native_input.release(&mut input.borrow_mut())?;
                         return Ok(());
                     }
-                    Ok(Some(Event::Resized { width, height })) => {
-                        graphics.update(Extent2d { width, height }, 1);
-                        output = Output::new(&gpu.device, width, height)?;
-                        let (p, bytes) = window.shared_memory();
-                        destination = if backend == Backend::Vulkan {
-                            Some(unsafe {
-                                oscar_wgpu::native::import(&gpu.device, p, bytes, width, height)?
-                            })
-                        } else {
-                            None
-                        };
-                    }
-                    Ok(Some(Event::Input(event))) => {
-                        input_reports += u32::from(matches!(
-                            event,
-                            oscar_desktop::protocol::Input::KeyboardState { .. }
+                    session_control::Message::Restarted => {
+                        restart_deadline = None;
+                        console.borrow().stuff_text(format!(
+                            "connect {}\n",
+                            connect.ok_or_else(|| anyhow!("no local endpoint"))?
                         ));
-                        native_input.handle(&mut input.borrow_mut(), event)?;
+                        println!("Quake: new game server active; reconnecting");
                     }
-                    Ok(Some(Event::Text(text))) => {
-                        native_input.text(&mut input.borrow_mut(), &text)?;
-                        editor.changed();
-                    }
-                    Ok(Some(Event::Focus(value))) => {
-                        focused = value;
-                        if !value {
-                            native_input.release(&mut input.borrow_mut())?;
+                },
+                loading::LoopInput::Idle => break,
+                loading::LoopInput::Window(event) => {
+                    window_polls += 1;
+                    match event {
+                        Some(Event::Close) => {
+                            println!(
+                            "ok: Quake native close after {rendered} frames, {world_frames} world frames"
+                        );
+                            return Ok(());
                         }
+                        Some(Event::Resized { width, height }) => {
+                            let window = window
+                                .as_mut()
+                                .ok_or_else(|| anyhow!("resize without a window"))?;
+                            graphics.update(Extent2d { width, height }, 1);
+                            output = Output::new(&gpu.device, width, height)?;
+                            let (p, bytes) = window.shared_memory();
+                            destination = if backend == Backend::Vulkan {
+                                Some(unsafe {
+                                    oscar_wgpu::native::import(
+                                        &gpu.device,
+                                        p,
+                                        bytes,
+                                        width,
+                                        height,
+                                    )?
+                                })
+                            } else {
+                                None
+                            };
+                        }
+                        Some(Event::Input(event)) => {
+                            input_reports += u32::from(matches!(
+                                event,
+                                oscar_desktop::protocol::Input::KeyboardState { .. }
+                            ));
+                            native_input.handle(&mut input.borrow_mut(), event)?;
+                        }
+                        Some(Event::Text(text)) => {
+                            native_input.text(&mut input.borrow_mut(), &text)?;
+                            editor.changed();
+                        }
+                        Some(Event::Focus(value)) => {
+                            focused = value;
+                            if !value {
+                                native_input.release(&mut input.borrow_mut())?;
+                            }
+                        }
+                        Some(Event::TextEdit(edit)) => {
+                            let window = window
+                                .as_mut()
+                                .ok_or_else(|| anyhow!("text edit without a window"))?;
+                            editor.focus(focused && input.borrow().focus() == InputFocus::Console);
+                            let reply =
+                                editor.edit(&mut input.borrow_mut(), &mut native_input, edit)?;
+                            window
+                                .send_message(oscar_desktop::protocol::Message::TextReply(reply))
+                                .map_err(|e| anyhow!("text reply: {e:?}"))?;
+                        }
+                        _ => {}
                     }
-                    Ok(Some(Event::TextEdit(edit))) => {
-                        editor.focus(focused && input.borrow().focus() == InputFocus::Console);
-                        let reply =
-                            editor.edit(&mut input.borrow_mut(), &mut native_input, edit)?;
-                        window
-                            .send_message(oscar_desktop::protocol::Message::TextReply(reply))
-                            .map_err(|e| anyhow!("text reply: {e:?}"))?;
-                    }
-                    Ok(_) => {}
-                    Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
-                    Err(e) => return Err(anyhow!("input: {e:?}")),
-                }
-            }
-        }
-        let session_message = match pending_session.pop_front() {
-            Some(message) => Some(message),
-            None => loading::session(session, restart_deadline.is_some())?,
-        };
-        if let Some(message) = session_message {
-            match message {
-                session_control::Message::Quit => {
-                    native_input.release(&mut input.borrow_mut())?;
-                    return Ok(());
-                }
-                session_control::Message::Restarted => {
-                    restart_deadline = None;
-                    console.borrow().stuff_text(format!(
-                        "connect {}\n", connect.ok_or_else(|| anyhow!("no local endpoint"))?
-                    ));
-                    println!("Quake: new game server active; reconnecting");
                 }
             }
         }
