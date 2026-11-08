@@ -309,22 +309,49 @@ const LEFT_CTRL: u8 = 0x01;
 
 /// Presses and releases the key that types `byte`, with `extra` HID modifiers held.
 fn press_ascii(channel: Handle, byte: u8, extra: u8) {
+    try_press_ascii(channel, byte, extra).expect("bootstrap seat input");
+}
+fn try_press_ascii(channel: Handle, byte: u8, extra: u8) -> Result<(), Error> {
     if let Some((usage, shift)) = ascii_key(byte) {
         let modifiers = extra | if shift { 0x02 } else { 0 };
         for state in [KeyState::Press, KeyState::Release] {
-            send_input(channel, Input::SeatKey { usage, state, modifiers });
+            try_send_input(channel, Input::SeatKey { usage, state, modifiers })?;
         }
     }
+    Ok(())
 }
 fn type_text(input: Handle, text: &str) {
-    for byte in text.bytes() {
-        press_ascii(input, byte, 0);
-    }
+    try_type_text(input, text).expect("bootstrap seat text");
 }
-
+fn try_type_text(input: Handle, text: &str) -> Result<(), Error> {
+    for byte in text.bytes() {
+        try_press_ascii(input, byte, 0)?;
+    }
+    Ok(())
+}
 fn send_input(channel: Handle, input: Input) {
+    try_send_input(channel, input).expect("bootstrap seat input");
+}
+fn try_send_input(channel: Handle, input: Input) -> Result<(), Error> {
     let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
-    sys::channel_write(channel, &bytes, &[]).expect("trusted seat input");
+    sys::channel_write(channel, &bytes, &[])
+}
+/// A closed compositor is a failed session, but its remaining services still
+/// need the same bounded stop/reclamation path as an ordinary desktop exit.
+fn finish_child(process: Handle, label: &str) -> Result<(i64, bool), Error> {
+    let ended = sys::process_wait(process, sys::after_ms(5000));
+    println!("rv-desktop: {label} ended {ended:?}");
+    match ended {
+        Ok(code) => Ok((code, false)),
+        Err(Error::TimedOut | Error::ShouldWait) => {
+            let stop = sys::process_terminate(process, 1);
+            println!("rv-desktop: {label} stop request {stop:?}");
+            let ended = sys::process_wait(process, sys::after_ms(5000));
+            println!("rv-desktop: {label} stopped {ended:?}");
+            ended.map(|code| (code, true))
+        }
+        Err(error) => Err(error),
+    }
 }
 fn frame(window: &mut Window, color: u32) {
     let (w, h) = window.dimensions();
@@ -525,6 +552,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         pause(10);
         files_check(input, files);
     }
+    let mut session_failed = false;
     if headless && bridge.is_some() && seat_lines.is_none() && !checking {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
@@ -635,7 +663,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     break;
                 }
                 if let Some(lines) = &mut seat_lines {
-                    lines.byte(byte, input, &display);
+                    if let Err(error) = lines.byte(byte, input, &display) {
+                        println!("rv-desktop: seat input closed {error:?}; stopping failed session");
+                        session_failed = true;
+                        stop = true;
+                        break;
+                    }
                     continue;
                 }
                 // Ctrl-G plays one quiet check clip through the audio service.
@@ -643,7 +676,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     let clip = audiod::pcm::tone(24000).expect("audio check clip");
                     sounding = rv_audio::service::send_clip(sound, 1, &clip).is_ok();
                 }
-                press_ascii(input, byte, 0);
+                if let Err(error) = try_press_ascii(input, byte, 0) {
+                    println!("rv-desktop: serial input closed {error:?}; stopping failed session");
+                    session_failed = true;
+                    stop = true;
+                    break;
+                }
             }
             if bits != 0 {
                 sys::irq_ack(uart.irq).unwrap();
@@ -660,21 +698,31 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             sys::close(sound).unwrap();
         }
     }
-    sys::close(control).unwrap();
-    assert_eq!(sys::process_wait(server, sys::after_ms(5000)).unwrap(), 0);
-    // However a terminal ended, it was only that terminal.
-    let ended = sys::process_wait(client, sys::after_ms(5000));
-    println!("rv-desktop: terminal ended {ended:?}");
-    if ended.is_err() {
-        sys::process_terminate(client, 1).unwrap();
-        println!("rv-desktop: terminal stopped {:?}", sys::process_wait(client, sys::after_ms(5000)));
+    if let Err(error) = sys::close(control) {
+        println!("rv-desktop: compositor control close {error:?}");
+        session_failed = true;
     }
-    sys::close(server).unwrap();
-    sys::close(client).unwrap();
+    for (process, label) in [(server, "compositor"), (client, "terminal")] {
+        match finish_child(process, label) {
+            Ok((code, forced)) => session_failed |= code != 0 || forced,
+            Err(error) => {
+                println!("rv-desktop: {label} stop unproved {error:?}");
+                core::mem::forget(display);
+                recovery_hold(resources.system, "compositor/terminal stop unproved");
+            }
+        }
+        sys::close(process).unwrap();
+    }
     sys::close(input).unwrap();
     if let Some(bridge) = bridge {
-        // Closing the terminal hung up the shell. What the terminal last wrote is charged to it until the bridge goes.
-        println!("rv-desktop: PTY bridge ended {:?}", sys::process_wait(bridge, sys::after_ms(5000)).unwrap());
+        match finish_child(bridge, "PTY bridge") {
+            Ok((code, forced)) => session_failed |= code != 0 || forced,
+            Err(error) => {
+                println!("rv-desktop: PTY bridge stop unproved {error:?}");
+                core::mem::forget(display);
+                recovery_hold(resources.system, "PTY bridge stop unproved");
+            }
+        }
         sys::close(bridge).unwrap();
     }
     if let Some(launcher) = launcher {
@@ -724,7 +772,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         return 1;
     }
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
-    0
+    if session_failed { 1 } else { 0 }
 }
 /// SYSTEM_EXIT also requests the Unix server's unmount. An unproved client or
 /// device stop must instead leave this owner and its services alive for the
@@ -1396,15 +1444,15 @@ impl Network {
 struct SeatLines(String);
 impl SeatLines {
     /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
-    fn key(input: Handle, usage: u8, down: bool) {
+    fn key(input: Handle, usage: u8, down: bool) -> Result<(), Error> {
         let state = if down { KeyState::Press } else { KeyState::Release };
-        send_input(input, Input::SeatKey { usage, state, modifiers: 0 });
-        send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] });
+        try_send_input(input, Input::SeatKey { usage, state, modifiers: 0 })?;
+        try_send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] })
     }
-    fn byte(&mut self, byte: u8, input: Handle, display: &Display) {
+    fn byte(&mut self, byte: u8, input: Handle, display: &Display) -> Result<(), Error> {
         if byte != b'\n' && byte != b'\r' {
             self.0.push(byte as char);
-            return;
+            return Ok(());
         }
         let line = core::mem::take(&mut self.0);
         println!("seat {line}");
@@ -1412,32 +1460,32 @@ impl SeatLines {
         let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
         let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
         match command {
-            "d" => Self::key(input, usage, true),
-            "u" => Self::key(input, usage, false),
+            "d" => Self::key(input, usage, true)?,
+            "u" => Self::key(input, usage, false)?,
             "h" => {
                 for state in [KeyState::Press, KeyState::Release] {
-                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
+                    try_send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 })?;
                 }
             }
-            "t" => type_text(input, rest),
+            "t" => try_type_text(input, rest)?,
             "k" => {
                 if let Some(byte) = rest.bytes().next() {
-                    press_ascii(input, byte, LEFT_CTRL);
+                    try_press_ascii(input, byte, LEFT_CTRL)?;
                 }
             }
             "n" => {
-                Self::key(input, 0x28, true);
-                Self::key(input, 0x28, false);
+                Self::key(input, 0x28, true)?;
+                Self::key(input, 0x28, false)?;
             }
             "p" => {
                 if let (Some(x), Some(y), Some(down)) = (numbers.next(), numbers.next(), numbers.next()) {
-                    send_input(input, Input::Pointer { x, y, down: down != 0 });
+                    try_send_input(input, Input::Pointer { x, y, down: down != 0 })?;
                 }
             }
-            "r" => send_input(input, Input::SecondaryPress { x: 0, y: 0 }),
+            "r" => try_send_input(input, Input::SecondaryPress { x: 0, y: 0 })?,
             "w" => {
                 if let Some(delta) = numbers.next() {
-                    send_input(input, Input::Wheel { x: 0, y: 0, delta });
+                    try_send_input(input, Input::Wheel { x: 0, y: 0, delta })?;
                 }
             }
             "s" => display.print_shot(),
@@ -1448,6 +1496,7 @@ impl SeatLines {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 struct Uart {
