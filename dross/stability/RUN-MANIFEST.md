@@ -17,8 +17,9 @@ A manifest is create-only. Reverification fails if a retained input changes.
 Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. Source provenance is explicitly a claim, not a build proof.
 
-Hardware adapters have injected tests only. The phone boot profile has two
-isolated HVF validations on Pinkerton using retained db99fec3 inputs. The RV64
+The Enlight current-kernel profile has two physical headless validations with
+retained d99 R5 inputs. Deck, Five and Indite adapters remain validated through
+injected tests only. The phone boot profile has two isolated HVF validations on Pinkerton using retained db99fec3 inputs. The RV64
 desktop lifecycle profile has two real Voyage VM validations using the retained
 mixed-source cohort described below. These do not validate current release images. Do not use the old stability controller as a
 generic adapter: it has fixed boot-device and entry assumptions and its cleanup
@@ -151,7 +152,7 @@ firmware write or persistent U-Boot environment write. UART settings are
 restored after each console. Failure to verify the final prompt retains the
 lease. It has not been physically tested.
 
-## Indite and Enlight finite boot profiles (injected tests only)
+## Indite and Enlight finite boot profiles
 
 Prepare an image that emits `/etc/dross-build.json` with `source_sha`, serves
 `/usr/bin/logdump` through the configured test SSH identity, and returns to Linux
@@ -191,7 +192,20 @@ environment change is restored byte for byte. Before release, exact prior EFI
 settings, kernel/root, GRUB state, trace and EFI file inventory are checked or
 restored. No automatic power cycle is attempted. A disconnected staging command,
 missing Linux return, unexpected boot change or failed restoration retains the
-lease for investigation. Neither adapter has been physically tested.
+lease for investigation. Indite and Enlight's default-return profile have not
+been physically tested. The explicit Enlight current-kernel profile passed two
+headless runs on 2026-11-08, tickets235/236, with the unchanged retained R5 EFI
+SHA256849d1713… and declared d99 runtime. Commands returned0 in390.019/383.737s;
+automatic baseline/staging before reboot took147.537/148.032s. Both proved native
+SSH/source, new s2 Linux boot and exact restoration, without power recovery.
+They do not prove current-release apps, graphics or hardware-watchdog operation.
+
+The initial ticket234 stopped before BootNext because the60s volume sync bound
+expired. Custody remained held through exact preboot recovery. The copy path now
+matches R5's explicit image flush/fsync before the separately bounded volume
+sync; no acceptance predicate or command deadline was relaxed. Failure evidence
+and both successful one-command runs are retained in
+`results/continuing-work-20261107/enlight-shared-run-physical-20261108/REPORT.md`.
 
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
@@ -223,10 +237,11 @@ Before requesting any hardware ticket, the command requires controller-mode
 registration and checks that the registered controller's DNS address matches
 this machine's actual tailnet address. The same check runs after the wait.
 Read-only verification on this host matched `ms.tdf.sh` and local tailnet address
-`100.101.45.117` for Deck and Five. Indite and Enlight currently use agent-mode
-registrations and are rejected before requesting a ticket: their registration
-and controller route need root review after active runs finish. This command
-never changes queue registrations.
+`100.101.45.117` for Deck, Five and the coordinated Enlight controller adoption.
+Indite remains agent mode and is rejected before requesting a ticket; its
+controller transition needs a separate coordinated window. Enlight now uses
+controller mode with `ssh=ms.tdf.sh` and its reporting agent disabled/inactive.
+The run command itself never changes queue registrations.
 
 On an unsafe result, the controller keeps the gpuq command and any legacy lock
 alive. It waits until recovery is verified or an operator records an explicit
@@ -249,7 +264,8 @@ Evidence: `results/continuing-work-20261107/shared-run-validation-20261108/`.
 
 The exact deferred Indite/Enlight registration and caller-route plan is in
 [MAC-CONTROLLER-PLAN.md](MAC-CONTROLLER-PLAN.md). No registration or service
-changes were executed during validation.
+changes were executed during VM validation. Enlight was subsequently converted
+in the coordinated physical window recorded in that plan.
 
 The minimum owner-supplied hardware pilot contracts are in
 [HARDWARE-PILOTS.md](HARDWARE-PILOTS.md). These are requirements for a later

@@ -1,7 +1,8 @@
 # Indite/Enlight controller-mode adoption plan
 
-This is a plan for root's coordinated idle window. No registration, service or
-active platform controller was changed during preparation.
+This records the reviewed coordinated transition and rollback. Enlight's
+executed window is recorded below; Indite remains a future transition. No active
+platform controller was changed.
 
 ## Verified context
 
@@ -12,10 +13,10 @@ session; it does not imply that the shell is running on a different machine.
 The runner checks address equality at invocation and again after ticket grant.
 A changed alias or invocation from another machine causes refusal.
 
-Current Indite and Enlight registrations use agent mode, target-host SSH routes
-and `/home/fairfieldt/trashcan-exp/.lock`. They must remain in that mode while the
-current build/test owners use them. The prepared runner rejects these modes
-before requesting tickets. The full lifecycle needs a controller-mode queue:
+At preparation, both Mac registrations used agent mode, target-host SSH routes
+and `/home/fairfieldt/trashcan-exp/.lock`. Indite remains unchanged. Enlight was
+converted only in the coordinated window recorded below. Agent registrations
+remain rejected before the prepared runner requests tickets. The full lifecycle needs a controller-mode queue:
 its lease survives target reboot and a yield request, and one outer `gpuq run`
 on Pinkerton covers all target SSH operations including restoration.
 
@@ -136,6 +137,34 @@ hash/source mix and prepared manifest are retained under
 `current-s2-runner-profile-v2.json`, and `prepared-current.json`.
 This proves read-only preparation, not physical qualification of the new adapter.
 The previous `REVIEW.md` records the initial rejection; its proposed baseline
-alignment is superseded by the current-kernel plan. Registration remains agent
-mode until the coordinated transition above. Five MiB per card of idle driver
+alignment is superseded by the current-kernel plan. Preparation itself left the
+registration unchanged; the subsequent coordinated execution is recorded below. Five MiB per card of idle driver
 memory is not a run gate and does not justify unloading the driver.
+
+## Executed Enlight window, 2026-11-08
+
+Fresh read-only inspection matched the reviewed s2 host/config/custom/environment
+baseline, enabled/active agent unit, empty queue, no legacy holder and no compute
+or DRM caller. Only Enlight was converted using the commands above. Local route
+identity matched100.101.45.117. Its agent is now disabled/inactive; the queue
+remains controller mode on `ms.tdf.sh`, empty and released after validation.
+Other machine registrations were verified unchanged. No other service changed.
+
+The unchanged R5 headless artifact passed two one-command runs, tickets235/236,
+on source402b05f7. Native SSH/source, a new s2 Linux boot, exact raw GRUB state,
+EFI settings, USB inventory and trace restoration passed both times. Invocation
+times were390.019/383.737s; baseline/staging before reboot147.537/148.032s.
+No power recovery was used. This is headless runner qualification, not full-app,
+current-release, graphics or watchdog acceptance. Indite/Deck/Five adapter
+physical qualification remains separate.
+
+Initial ticket234 hit the60s USB volume-sync bound before BootNext. The guardian
+retained custody through verified exact preboot restoration and explicit handoff;
+only then was the failed ticket released. The source fix matches R5's explicit
+image flush/fsync before the bounded volume sync. No deadline or restore check
+was relaxed. Evidence, timings, transition receipts and rollback captures:
+`results/continuing-work-20261107/enlight-shared-run-physical-20261108/REPORT.md`.
+Retain the captured agent-mode rollback above if coordinated rollback is needed;
+do not run it with an active or unsafe ticket. Update deployment configuration
+in its own reviewed change before any future deployment can overwrite this
+accepted live registration.
