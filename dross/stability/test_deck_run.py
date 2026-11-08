@@ -72,12 +72,16 @@ class DeckRunTests(unittest.TestCase):
     def test_observer_skips_native_ssh_and_uses_explicit_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             calls=[]
+            now=[0.0]
             new='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
             def run(command,**kwargs):
                 calls.append(command)
+                now[0]+=0.1
+                if command[-1].startswith('hostname;'):
+                    return subprocess.CompletedProcess(command, 0, new+'\n', 'hostname: command not found\n')
                 return subprocess.CompletedProcess(command,0,'steamdeck\n'+new+'\n','')
-            with patch.object(deck_run.subprocess,'run',side_effect=run):
-                result=deck_run.Backend(Path(tmp),native_probe=False).observe('old','a'*40,180,lambda:False)
+            with patch.object(deck_run.subprocess,'run',side_effect=run),patch.object(deck_run.time,'monotonic',side_effect=lambda:now[0]),patch.object(deck_run.time,'sleep',side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds)):
+                result=deck_run.Backend(Path(tmp),native_probe=False).observe('old','a'*40,3,lambda:False)
             self.assertEqual(len(calls),1)
             self.assertEqual(calls[0][:-1],deck_run.STEAMOS)
             self.assertEqual(result['native_ssh_attempts'],0)
