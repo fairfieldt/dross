@@ -18,7 +18,13 @@ sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
 from desktop_profile import geometry, phone_configuration
 from fetch_git import fetch as fetch_git
-from fetch_tools import pack as fetch_tools, configure_root as configure_tool_root
+# rv64 is on sys.path for the shared bundle packer, but has a different
+# fetch_tools module. Bind this profile to its own pinned architecture even if
+# another builder has already imported the unqualified module name.
+tools_spec = importlib.util.spec_from_file_location('aarch64_tools', Path(__file__).with_name('fetch_tools.py'))
+tools_module = importlib.util.module_from_spec(tools_spec)
+tools_spec.loader.exec_module(tools_module)
+fetch_tools, configure_tool_root = tools_module.pack, tools_module.configure_root
 
 
 def main():

@@ -188,11 +188,20 @@ pub fn alloc_phys(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
             return None;
         }
     }
-    FRAMES
-        .lock()
-        .as_mut()
-        .expect("memory not initialized")
-        .alloc(pages as u64, align, ceiling)
+    let mut guard = FRAMES.lock();
+    let frames = guard.as_mut().expect("memory not initialized");
+    // Physical DMA on these platforms is limited to addresses below 4 GiB.
+    // Use unrestricted RAM first for ordinary allocations, preserving low RAM
+    // for device buffers. Fall back when a machine has no suitable high run.
+    // results/rv64-five-tools-deploy-20261108/ records GPU allocation failure
+    // with no low frames despite 13 GiB free and ample pin/GART budget.
+    #[cfg(not(target_arch = "x86_64"))]
+    if ceiling > 1 << 32 {
+        if let Some(address) = frames.alloc_from(pages as u64, align, 1 << 32, ceiling) {
+            return Some(address);
+        }
+    }
+    frames.alloc(pages as u64, align, ceiling)
 }
 
 #[cfg(feature = "audit-test")]

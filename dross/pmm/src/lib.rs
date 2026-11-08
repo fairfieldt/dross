@@ -12,6 +12,7 @@ pub struct Frames<'a> {
     frames: u64,
     free: u64,
     hint: u64,
+    range_hint: u64,
 }
 
 impl<'a> Frames<'a> {
@@ -24,7 +25,13 @@ impl<'a> Frames<'a> {
     pub fn new(bits: &'a mut [u64]) -> Self {
         bits.fill(!0);
         let frames = bits.len() as u64 * 64;
-        Frames { bits, frames, free: 0, hint: 0 }
+        Frames {
+            bits,
+            frames,
+            free: 0,
+            hint: 0,
+            range_hint: 0,
+        }
     }
 
     pub fn free_frames(&self) -> u64 {
@@ -38,11 +45,7 @@ impl<'a> Frames<'a> {
     fn set(&mut self, f: u64, used: bool) {
         let w = &mut self.bits[(f / 64) as usize];
         let m = 1u64 << (f % 64);
-        if used {
-            *w |= m
-        } else {
-            *w &= !m
-        }
+        if used { *w |= m } else { *w &= !m }
     }
 
     /// Sets frames [first, last) to `used`, a word at a time where it can; returns how many changed.
@@ -53,7 +56,11 @@ impl<'a> Frames<'a> {
             let w = (f / 64) as usize;
             let lo = f % 64;
             let hi = (last - (f - lo)).min(64);
-            let mask = if hi - lo == 64 { !0 } else { ((1u64 << (hi - lo)) - 1) << lo };
+            let mask = if hi - lo == 64 {
+                !0
+            } else {
+                ((1u64 << (hi - lo)) - 1) << lo
+            };
             let old = self.bits[w];
             self.bits[w] = if used { old | mask } else { old & !mask };
             changed += ((old ^ self.bits[w]) & mask).count_ones() as u64;
@@ -83,11 +90,27 @@ impl<'a> Frames<'a> {
     /// `count` contiguous frames aligned to `align` bytes (a power of two, at least 4096), ending at or below
     /// `ceiling` (exclusive; `u64::MAX` for none). Returns the physical address.
     pub fn alloc(&mut self, count: u64, align: u64, ceiling: u64) -> Option<u64> {
+        self.alloc_between(count, align, 0, ceiling)
+    }
+
+    /// Like `alloc`, within [floor, ceiling). An unsuccessful search
+    /// leaves the bitmap and hint unchanged.
+    pub fn alloc_from(&mut self, count: u64, align: u64, floor: u64, ceiling: u64) -> Option<u64> {
+        // Keep the bounded-range cursor separate: alternating DMA and high-RAM
+        // requests should not restart each other's search from the range start.
+        core::mem::swap(&mut self.hint, &mut self.range_hint);
+        let result = self.alloc_between(count, align, floor, ceiling);
+        core::mem::swap(&mut self.hint, &mut self.range_hint);
+        result
+    }
+
+    fn alloc_between(&mut self, count: u64, align: u64, floor: u64, ceiling: u64) -> Option<u64> {
         assert!(align.is_power_of_two() && align >= FRAME && count > 0);
         let step = align / FRAME;
+        let bottom = floor.div_ceil(FRAME);
         let top = (ceiling / FRAME).min(self.frames);
-        // Two passes: from the hint, then from 0.
-        for from in [self.hint, 0] {
+        // Two passes: from the hint within the range, then from its start.
+        for from in [self.hint.max(bottom), bottom] {
             let mut f = from.next_multiple_of(step);
             while f + count <= top {
                 match (f..f + count).find(|&g| self.is_used(g)) {
@@ -120,6 +143,51 @@ impl<'a> Frames<'a> {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn high_range_keeps_low_frames_available_for_dma_and_can_fall_back() {
+        const HIGH: u64 = 1 << 32;
+        let mut bits = std::vec![0; Frames::words_for(HIGH + 4 * FRAME)];
+        let mut frames = Frames::new(&mut bits);
+        frames.release(FRAME, 5 * FRAME);
+        frames.release(HIGH, HIGH + 4 * FRAME);
+        assert_eq!(frames.alloc_from(3, FRAME, HIGH, u64::MAX), Some(HIGH));
+        assert_eq!(frames.hint, 0);
+        let high_hint = frames.range_hint;
+        // Explicit DMA keeps its own cursor and leaves the high cursor alone.
+        assert_eq!(frames.alloc(4, FRAME, HIGH), Some(FRAME));
+        assert_eq!(frames.range_hint, high_hint);
+        let low_hint = frames.hint;
+        assert_eq!(
+            frames.alloc_from(1, FRAME, HIGH, u64::MAX),
+            Some(HIGH + 3 * FRAME)
+        );
+        assert_eq!(frames.hint, low_hint);
+        let before = (frames.free, frames.hint, frames.range_hint);
+        assert_eq!(frames.alloc_from(1, FRAME, HIGH, u64::MAX), None);
+        assert_eq!((frames.free, frames.hint, frames.range_hint), before);
+        frames.free(FRAME, 4);
+        assert_eq!(
+            frames
+                .alloc_from(1, FRAME, HIGH, u64::MAX)
+                .or_else(|| frames.alloc(1, FRAME, HIGH)),
+            Some(FRAME)
+        );
+    }
+
+    #[test]
+    fn bounded_range_rounds_edges_and_preserves_alignment() {
+        let mut bits = [0; Frames::words_for(16 * FRAME)];
+        let mut frames = Frames::new(&mut bits);
+        frames.release(0, 16 * FRAME);
+        assert_eq!(
+            frames.alloc_from(2, 4 * FRAME, FRAME + 1, 7 * FRAME),
+            Some(4 * FRAME)
+        );
+        assert_eq!(frames.alloc_from(2, FRAME, 6 * FRAME, 7 * FRAME + 1), None);
+        assert_eq!(frames.alloc_from(1, FRAME, 9 * FRAME, 8 * FRAME), None);
+        assert_eq!(frames.free_frames(), 14);
+    }
 
     #[test]
     fn alloc_align_ceiling_free() {

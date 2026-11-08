@@ -84,7 +84,7 @@ pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
     // The generic initializer keeps an earlier private firmware seed. Without
     // firmware entropy or a fresh module seed it must fail closed.
     crate::random::initialize(seed);
-    let epoch = modules
+    let bundled_epoch = || modules
         .iter()
         .find(|m| m.0 == "boot-epoch")
         .map(|(_, off, len)| {
@@ -95,7 +95,18 @@ pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
                 .expect("boot epoch")
         })
         .unwrap_or(0);
+    // A reusable bundle records packaging time, not this boot's UTC. A loader
+    // can supply a fresh big-endian u64 immediately before the RAM handoff.
+    let (epoch, clock_source) = match chosen.property("dross,boot-epoch") {
+        Some(property) => {
+            let value = u64::from_be_bytes(property.value.try_into().expect("boot UTC must be u64"));
+            assert!(value > 0 && value <= u64::MAX / 1_000_000_000, "invalid boot UTC");
+            (value, "loader")
+        }
+        None => (bundled_epoch(), "bundle"),
+    };
     crate::time::set_boot_epoch(epoch);
+    crate::println!("boot: UTC epoch {epoch} from {clock_source}");
     let mut text = String::new();
     let mut handles = Vec::new();
     for &(name, offset, size) in modules

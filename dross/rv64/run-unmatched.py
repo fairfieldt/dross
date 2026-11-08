@@ -17,6 +17,7 @@ import time
 
 from private_dtb import install_private_seed
 from fdt_entropy import MAX_DTB
+from boot_time import install_boot_time
 import netboot
 from netboot import marker_received  # noqa: F401 (tested here)
 
@@ -290,6 +291,8 @@ def main():
                 network_load(console, server, payload, bundle)
             if bundle is not None:
                 console.command("setenv initrd_high ffffffffffffffff")  # RAM environment only; never saveenv.
+                epoch = install_boot_time(console, DTB_LOAD)
+                print(f"Boot UTC epoch {epoch} verified in RAM DTB.", flush=True)
             print(f"Booting {time.monotonic() - reset_at:.1f} s after reset.", flush=True)
             console.write(boot_command(None if bundle is None else len(bundle)).encode("ascii") + b"\r")
             marker = args.expect.encode() if args.live or args.type else b"rv64: shutdown unavailable; halted (success)"

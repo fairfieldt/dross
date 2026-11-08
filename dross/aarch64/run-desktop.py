@@ -6,11 +6,14 @@ import json
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from desktop_profile import display_arguments
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'rv64'))
+from boot_time import with_boot_time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('directory', type=Path)
@@ -52,10 +55,39 @@ command = [qemu, '-name', 'Dross — AArch64', '-machine', 'virt,gic-version=3',
            '-qmp', f'unix:{socket_directory}/qmp.sock,server=on,wait=off',
            '-monitor', f'unix:{socket_directory}/monitor.sock,server=on,wait=off',
            '-display', 'none' if args.headless else ('cocoa,zoom-to-fit=on,swap-opt-cmd=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot']
-(run_directory / 'run.json').write_text(json.dumps({'source_sha': manifest['source_sha'],
-    'command': command, 'geometry': display, 'data': str(directory / 'data.img')}, indent=2) + '\n')
-print('RUN_DIRECTORY=' + str(run_directory), flush=True)
+boot_dtb = socket_directory / 'boot.dtb'
+# QEMU builds the exact device tree without starting a guest. Keep its RNG seed
+# inside the private temporary directory and do not retain/hash the tree.
+dump_command = command.copy()
+machine = dump_command.index('-machine') + 1
+dump_command[machine] += f',dumpdtb={boot_dtb}'
+dump_command[dump_command.index('-display') + 1] = 'none'
+dump_command[dump_command.index('-serial') + 1] = 'none'
+for option in ['-qmp', '-monitor']:
+    at = dump_command.index(option)
+    del dump_command[at:at + 2]
 try:
+    # Bounded VM controllers stop the process group with SIGTERM. Unwind through
+    # subprocess.run's child reaping and our private DTB cleanup on that path.
+    def terminate(number, _frame):
+        raise SystemExit(128 + number)
+    signal.signal(signal.SIGTERM, terminate)
+    subprocess.run(dump_command, check=True, timeout=15, stdout=subprocess.DEVNULL)
+    epoch = time.time_ns() // 1_000_000_000
+    private_dtb = bytearray(boot_dtb.read_bytes())
+    updated_dtb = None
+    try:
+        updated_dtb = with_boot_time(private_dtb, epoch)
+        boot_dtb.write_bytes(updated_dtb)
+    finally:
+        private_dtb[:] = bytes(len(private_dtb))
+        if updated_dtb is not None:
+            updated_dtb[:] = bytes(len(updated_dtb))
+    command += ['-dtb', str(boot_dtb)]
+    (run_directory / 'run.json').write_text(json.dumps({'source_sha': manifest['source_sha'],
+        'boot_epoch': epoch,
+        'command': command, 'geometry': display, 'data': str(directory / 'data.img')}, indent=2) + '\n')
+    print('RUN_DIRECTORY=' + str(run_directory), flush=True)
     sys.exit(subprocess.run(command).returncode)
 finally:
     sockets.cleanup()

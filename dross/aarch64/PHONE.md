@@ -59,3 +59,7 @@ python3 dross/aarch64/phone.py --no-build --check --device deck --orientation po
 This is a layout emulator, not Snapdragon or Deck hardware emulation. It provides virtio multitouch, an absolute tablet and physical keyboard events. It does not simulate notch/corner safe areas, panel physical density, sensors, haptics or firmware. Portrait and landscape use separate boots; live rotation is unsupported. Scaling expands compositor pixels, including text. Verify thumb reach, touch accuracy, physical size and scanout latency on the real devices.
 
 The kernel accepts bounded `dross.display=WIDTHxHEIGHT` in `/chosen/bootargs`; absent/invalid geometry retains the 1280 × 800 default. The runner supplies matching GPU `xres`/`yres`. `%scale=3` affects output and seat transforms once; existing profiles keep scale 1. `%mobile=1` selects full-screen app placement and navigation. The keyboard receives a private bootstrap connection named `client/keyboard` and no display/device authority. No network listeners are opened; QMP uses a private temporary Unix socket.
+
+The interactive `run-desktop.py` launcher supplies fresh host wall time for each
+boot; see [`BOOT-TIME.md`](../rv64/BOOT-TIME.md). This does not change the clock
+policy of the separate finite layout-acceptance runner.

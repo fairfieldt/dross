@@ -6,7 +6,7 @@ with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. 
 machine, the client signs in by itself; without it, it asks for a server in Settings. Writes target/rv64-gl/desktop-bundle, which holds that data and any key,
 and with --test what `desktop/quakegl/test-qemu.py` boots, target/rv64-gl/desktop-test-bundle and desktop-board-test-bundle: the same, with a
 seat on the serial console."""
-import argparse, json, os, subprocess, sys, tarfile
+import argparse, hashlib, json, os, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 import cohort
@@ -60,7 +60,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--test', action='store_true')
     parser.add_argument('--nvme-root', action='store_true', help='load the Linux root from the UUID-checked NVMe filesystem')
+    parser.add_argument('--six-tools', type=Path, help='audited RV64 tools directory from rv64/fetch_tools.py; RAM binaries and owned NVMe home sources')
     args = parser.parse_args()
+    if args.six_tools and args.nvme_root:
+        parser.error('--six-tools uses the RAM root beside the existing NVMe home')
     mesa, data = os.environ['MESA'], os.environ['QUAKE_DATA']
     # build-gl.sh takes the loader from its ROOTFS, and the staged root has one.
     environment = dict(os.environ, MESA=mesa, ROOTFS=str(cohort.STAGE / 'rootfs.tar'))
@@ -72,7 +75,7 @@ def main():
         subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
                         '--config', 'profile.release.debug=0', *arguments], cwd=ROOT, check=True, env=native)
     subprocess.run(['python3', 'user/python/build.py', 'riscv64'], cwd=ROOT, check=True)
-    # Six's Linux helper, as oscar-term is built in cohort.build_desktop(). The board has no cargo, git or rust-analyzer for it to reach.
+    # Six's Linux helper, as oscar-term is built in cohort.build_desktop().
     key = 'CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL'
     subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-linux-musl',
                     '-p', 'six-run', '--features', 'app', '--bin', 'six-run'], cwd=ROOT, check=True,
@@ -118,7 +121,23 @@ def main():
     names.update(['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver'])
     record=app_catalog.manifest({n:modules[n].read_bytes() for n in sorted(names)},os.getenv('DROSS_SOURCE_SHA'),ship.protocol_version(),'riscv64')
     (OUTPUT/'apps-manifest.json').write_text(json.dumps(record,indent=2)+'\n')
+    if args.six_tools:
+        import ram_tools
+        # Each build retains an independent, fully audited composed root.
+        profile = Path(tempfile.mkdtemp(prefix='six-tools-', dir=OUTPUT)) / 'profile'
+        modules = ram_tools.apply_profile(modules, args.six_tools.resolve(), profile)
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
+    if (OUTPUT / 'desktop-bundle').stat().st_size > 1024 ** 3:
+        raise ValueError('desktop bundle exceeds the 1 GiB run-unmatched loader limit')
+    def artifact(path):
+        with path.open('rb') as source:
+            return {'bytes': path.stat().st_size, 'sha256': hashlib.file_digest(source, 'sha256').hexdigest()}
+    runtime = {'source': os.getenv('DROSS_SOURCE_SHA'), 'bundle': artifact(OUTPUT / 'desktop-bundle'),
+               'modules': {name: artifact(path) for name, path in sorted(modules.items())},
+               'entropy': 'fresh loader FDT; bundle is seedless'}
+    kernel = ROOT / 'target/dross-rv64-plain.Image'
+    runtime['kernel'] = artifact(kernel) if kernel.exists() else None
+    (OUTPUT / 'runtime-manifest.json').write_text(json.dumps(runtime, indent=2) + '\n')
     if args.test:
         marker = OUTPUT / 'seat-test'
         marker.write_text('The serial console is a seat.\n')

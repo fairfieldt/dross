@@ -309,22 +309,49 @@ const LEFT_CTRL: u8 = 0x01;
 
 /// Presses and releases the key that types `byte`, with `extra` HID modifiers held.
 fn press_ascii(channel: Handle, byte: u8, extra: u8) {
+    try_press_ascii(channel, byte, extra).expect("bootstrap seat input");
+}
+fn try_press_ascii(channel: Handle, byte: u8, extra: u8) -> Result<(), Error> {
     if let Some((usage, shift)) = ascii_key(byte) {
         let modifiers = extra | if shift { 0x02 } else { 0 };
         for state in [KeyState::Press, KeyState::Release] {
-            send_input(channel, Input::SeatKey { usage, state, modifiers });
+            try_send_input(channel, Input::SeatKey { usage, state, modifiers })?;
         }
     }
+    Ok(())
 }
 fn type_text(input: Handle, text: &str) {
-    for byte in text.bytes() {
-        press_ascii(input, byte, 0);
-    }
+    try_type_text(input, text).expect("bootstrap seat text");
 }
-
+fn try_type_text(input: Handle, text: &str) -> Result<(), Error> {
+    for byte in text.bytes() {
+        try_press_ascii(input, byte, 0)?;
+    }
+    Ok(())
+}
 fn send_input(channel: Handle, input: Input) {
+    try_send_input(channel, input).expect("bootstrap seat input");
+}
+fn try_send_input(channel: Handle, input: Input) -> Result<(), Error> {
     let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
-    sys::channel_write(channel, &bytes, &[]).expect("trusted seat input");
+    sys::channel_write(channel, &bytes, &[])
+}
+/// A closed compositor is a failed session, but its remaining services still
+/// need the same bounded stop/reclamation path as an ordinary desktop exit.
+fn finish_child(process: Handle, label: &str) -> Result<(i64, bool), Error> {
+    let ended = sys::process_wait(process, sys::after_ms(5000));
+    println!("rv-desktop: {label} ended {ended:?}");
+    match ended {
+        Ok(code) => Ok((code, false)),
+        Err(Error::TimedOut | Error::ShouldWait) => {
+            let stop = sys::process_terminate(process, 1);
+            println!("rv-desktop: {label} stop request {stop:?}");
+            let ended = sys::process_wait(process, sys::after_ms(5000));
+            println!("rv-desktop: {label} stopped {ended:?}");
+            ended.map(|code| (code, true))
+        }
+        Err(error) => Err(error),
+    }
 }
 fn frame(window: &mut Window, color: u32) {
     let (w, h) = window.dimensions();
@@ -338,10 +365,13 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     println!("rv-desktop: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     dma_checks(resources);
     let disk_root = resources.platform.handle("module/nvme-root").is_some();
+    let rust_tools = resources.platform.handle("module/six-tools").is_some();
+    assert!(!rust_tools || !disk_root, "RAM tools require the RAM runtime root");
+    let mounted_files = disk_root || rust_tools;
     assert!(!disk_root || resources.platform.handle("module/rootfs.tar").is_none(), "NVMe root must not have a RAM archive fallback");
     // This boot starts one supervisor. Record its actual identity before it
     // creates services; names are never authority for the shutdown gate.
-    let supervisor_pid = disk_root.then(|| {
+    let supervisor_pid = mounted_files.then(|| {
         let tasks = live_tasks(resources.system).expect("initial native tasks");
         log_tasks("initial", &tasks);
         assert_eq!(tasks.len(), 1, "NVMe-root supervisor must start alone");
@@ -349,20 +379,20 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     });
     // The broker and filesystem are native: neither needs Unixd or graphics.
     let mut services = start_services(resources.platform);
-    let mut files = if disk_root {
+    let mut files = if mounted_files {
         let admin = services.as_mut().and_then(|services| services.files.take());
         let files = start_files(resources.platform, gpu.as_ref().map(|gpu| gpu.pci_broker()), admin);
         if files.is_none() {
             if let Some(services) = services { services.stop(); }
-            println!("rv-desktop: required NVMe root unavailable FAIL");
+            println!("rv-desktop: required NVMe filesystem unavailable FAIL");
             return 1;
         }
         files
     } else { None };
     // Register/mount root before gpud, GL's loader or a terminal can ask for it.
-    let unix = match start_unix(resources.platform, resources.system, files.as_ref().filter(|_| disk_root)) {
+    let unix = match start_unix(resources.platform, resources.system, files.as_ref().filter(|_| mounted_files), if disk_root { "/" } else { "/disk" }) {
         Ok(Some(unix)) => Some(unix),
-        Ok(None) if !disk_root => None,
+        Ok(None) if !mounted_files => None,
         outcome => {
             println!("rv-desktop: required Unix root startup failed {outcome:?}");
             if let Some(services) = services { services.stop(); }
@@ -370,6 +400,13 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             return 1;
         }
     };
+    if rust_tools && let Err(error) = prepare_rust_sources(resources.system) {
+        println!("rv-desktop: pinned Rust source setup failed {error:?}");
+        if let Some(unix) = unix { unix.stop(); }
+        if let Some(services) = services { services.stop(); }
+        if let Some(files) = files { files.stop(); }
+        return 1;
+    }
     let mut display = Display::new(gpu, resources.dma, resources.platform, resources.system);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
@@ -497,7 +534,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    if !disk_root {
+    if !mounted_files {
         let admin = services.as_mut().and_then(|services| services.files.take());
         files = start_files(resources.platform, display.pci.clone(), admin);
     }
@@ -515,6 +552,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         pause(10);
         files_check(input, files);
     }
+    let mut session_failed = false;
     if headless && bridge.is_some() && seat_lines.is_none() && !checking {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
@@ -625,7 +663,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     break;
                 }
                 if let Some(lines) = &mut seat_lines {
-                    lines.byte(byte, input, &display);
+                    if let Err(error) = lines.byte(byte, input, &display) {
+                        println!("rv-desktop: seat input closed {error:?}; stopping failed session");
+                        session_failed = true;
+                        stop = true;
+                        break;
+                    }
                     continue;
                 }
                 // Ctrl-G plays one quiet check clip through the audio service.
@@ -633,7 +676,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     let clip = audiod::pcm::tone(24000).expect("audio check clip");
                     sounding = rv_audio::service::send_clip(sound, 1, &clip).is_ok();
                 }
-                press_ascii(input, byte, 0);
+                if let Err(error) = try_press_ascii(input, byte, 0) {
+                    println!("rv-desktop: serial input closed {error:?}; stopping failed session");
+                    session_failed = true;
+                    stop = true;
+                    break;
+                }
             }
             if bits != 0 {
                 sys::irq_ack(uart.irq).unwrap();
@@ -650,27 +698,37 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             sys::close(sound).unwrap();
         }
     }
-    sys::close(control).unwrap();
-    assert_eq!(sys::process_wait(server, sys::after_ms(5000)).unwrap(), 0);
-    // However a terminal ended, it was only that terminal.
-    let ended = sys::process_wait(client, sys::after_ms(5000));
-    println!("rv-desktop: terminal ended {ended:?}");
-    if ended.is_err() {
-        sys::process_terminate(client, 1).unwrap();
-        println!("rv-desktop: terminal stopped {:?}", sys::process_wait(client, sys::after_ms(5000)));
+    if let Err(error) = sys::close(control) {
+        println!("rv-desktop: compositor control close {error:?}");
+        session_failed = true;
     }
-    sys::close(server).unwrap();
-    sys::close(client).unwrap();
+    for (process, label) in [(server, "compositor"), (client, "terminal")] {
+        match finish_child(process, label) {
+            Ok((code, forced)) => session_failed |= code != 0 || forced,
+            Err(error) => {
+                println!("rv-desktop: {label} stop unproved {error:?}");
+                core::mem::forget(display);
+                recovery_hold(resources.system, "compositor/terminal stop unproved");
+            }
+        }
+        sys::close(process).unwrap();
+    }
     sys::close(input).unwrap();
     if let Some(bridge) = bridge {
-        // Closing the terminal hung up the shell. What the terminal last wrote is charged to it until the bridge goes.
-        println!("rv-desktop: PTY bridge ended {:?}", sys::process_wait(bridge, sys::after_ms(5000)).unwrap());
+        match finish_child(bridge, "PTY bridge") {
+            Ok((code, forced)) => session_failed |= code != 0 || forced,
+            Err(error) => {
+                println!("rv-desktop: PTY bridge stop unproved {error:?}");
+                core::mem::forget(display);
+                recovery_hold(resources.system, "PTY bridge stop unproved");
+            }
+        }
         sys::close(bridge).unwrap();
     }
     if let Some(launcher) = launcher {
         if !launcher.stop() {
             core::mem::forget(display);
-            if disk_root { recovery_hold(resources.system, "launcher stop unproved"); }
+            if mounted_files { recovery_hold(resources.system, "launcher stop unproved"); }
             return 1;
         }
     }
@@ -680,7 +738,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     if display.audio_unproven || !display.stop_driver() {
         core::mem::forget(display);
-        if disk_root { recovery_hold(resources.system, "audio/GPU stop unproved"); }
+        if mounted_files { recovery_hold(resources.system, "audio/GPU stop unproved"); }
         return 1;
     }
     let network_clean = network.is_none_or(|network| network.stop());
@@ -710,11 +768,11 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(account).unwrap();
     if !files_clean || charge != 0 {
         core::mem::forget(display);
-        if disk_root { recovery_hold(resources.system, "storage/account stop unproved"); }
+        if mounted_files { recovery_hold(resources.system, "storage/account stop unproved"); }
         return 1;
     }
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
-    0
+    if session_failed { 1 } else { 0 }
 }
 /// SYSTEM_EXIT also requests the Unix server's unmount. An unproved client or
 /// device stop must instead leave this owner and its services alive for the
@@ -946,6 +1004,7 @@ fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, adm
         .value("uuid", HOME_UUID)
         .value("files-root", "/home")
         .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+    if b.handle("module/six-tools").is_some() { seed = seed.value("source-root", "/home"); }
     if let Some(admin) = admin { seed = seed.handle("services", admin); }
     let fsd = bootstrap::spawn(server, "fsd", seed, u64::MAX).ok()?;
     let pci = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
@@ -1077,7 +1136,7 @@ fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, wid
     let bridge = sys::spawn_linux(
         b.handle("module/unix-terminal-bridge").expect("PTY bridge"),
         &["unix-terminal-bridge"],
-        &["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
+        &["PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
         Some(message),
     )
     .expect("spawn PTY bridge");
@@ -1127,6 +1186,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
         .value("server", "192.168.0.66:8000")
         .value("server-wait", "0")
         .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+    if b.handle("module/six-tools").is_some() { seed = seed.value("source-path", "/disk/home"); }
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
             seed = seed.handle("services", services);
@@ -1179,11 +1239,11 @@ struct Unix {
     process: Handle,
     personality: Handle,
     system: Handle,
-    disk_root: bool,
+    mount_at: Option<&'static str>,
 }
 impl Unix {
     fn stop(self) {
-        if self.disk_root {
+        if let Some(path) = self.mount_at {
             let (reply, sent) = sys::channel_create().expect("unmount reply");
             let proof = sys::dup(self.system, rights::WRITE | rights::TRANSFER).unwrap();
             let request = personality::Request { number: personality::UNMOUNT, pid: 0, tid: 0, args: [0; 6] };
@@ -1193,7 +1253,7 @@ impl Unix {
             sys::close(reply).unwrap();
             assert_eq!(got, Ok((8, 0)), "Unix root unmount reply");
             assert_eq!(i64::from_le_bytes(status), 0, "Unix root unmount status");
-            println!("rv-desktop: Unix NVMe root unmounted");
+            println!("rv-desktop: Unix {} unmounted", if path == "/" { "NVMe root" } else { "NVMe files at /disk" });
         }
         sys::process_terminate(self.process, 0).unwrap();
         assert_eq!(sys::process_wait(self.process, sys::after_ms(5_000)), Ok(0));
@@ -1202,7 +1262,7 @@ impl Unix {
         println!("rv-desktop: Unix server stopped");
     }
 }
-fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -> Result<Option<Unix>, Error> {
+fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>, mount_at: &'static str) -> Result<Option<Unix>, Error> {
     let Some(image) = b.handle("module/unixd") else { return Ok(None); };
     let (personality, service) = sys::channel_create().unwrap();
     let served = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
@@ -1216,15 +1276,15 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -
     let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start Unix server");
     sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
         .expect("register Unix server");
-    let mut unix = Unix { process, personality, system, disk_root: false };
+    let mut unix = Unix { process, personality, system, mount_at: None };
     if let Some(files) = files {
-        if let Err(error) = sys::unix_mount(system, files.control, "/") {
+        if let Err(error) = sys::unix_mount(system, files.control, mount_at) {
             unix.stop();
             return Err(error);
         }
-        unix.disk_root = true;
+        unix.mount_at = Some(mount_at);
         // Fail before GPU/GL, instead of silently reaching an archive root.
-        for path in ["/bin/busybox", "/lib/ld-musl-riscv64.so.1", "/usr/bin/python3", "/usr/bin/dyntest"] {
+        for path in if mount_at == "/" { &["/bin/busybox", "/lib/ld-musl-riscv64.so.1", "/usr/bin/python3", "/usr/bin/dyntest"][..] } else { &[][..] } {
             match sys::unix_image(system, path) {
                 Ok(image) => sys::close(image).unwrap(),
                 Err(error) => {
@@ -1234,9 +1294,27 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -
                 }
             }
         }
-        println!("rv-desktop: Unix root on NVMe ready, no RAM archive");
+        if mount_at == "/" { println!("rv-desktop: Unix root on NVMe ready, no RAM archive"); }
+        else { println!("rv-desktop: existing NVMe files mounted at /disk beside RAM runtime"); }
     }
     Ok(Some(unix))
+}
+
+fn prepare_rust_sources(system: Handle) -> Result<(), Error> {
+    let image = sys::unix_image(system, "/usr/bin/python3")?;
+    let started = sys::spawn_linux(image, &["python3", "/usr/libexec/dross-rust-src.py"], &["PATH=/usr/bin:/bin"], None);
+    sys::close(image)?;
+    let process = started?;
+    let status = sys::process_wait(process, sys::after_ms(180_000));
+    if status.is_err() {
+        let _ = sys::process_terminate(process, 137);
+        if sys::process_wait(process, sys::after_ms(5_000)).is_err() {
+            recovery_hold(system, "Rust source setup child stop unproved");
+        }
+    }
+    sys::close(process)?;
+    println!("rv-desktop: pinned Rust source setup exit {status:?}");
+    match status { Ok(0) => Ok(()), Err(error) => Err(error), _ => Err(Error::InvalidArgs) }
 }
 
 struct Services {
@@ -1260,7 +1338,8 @@ fn start_services(b: &bootstrap::Bootstrap) -> Option<Services> {
     let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
     let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
     let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
-    let rules = [rule("net/connect", schema::PROTOCOL_NETWORK), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
+    let mut rules = vec![rule("net/connect", schema::PROTOCOL_NETWORK), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
+    if b.handle("module/six-tools").is_some() { rules.push(rule("source", schema::PROTOCOL_FILES)); }
     let mut seed = Seed::new();
     seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
     seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
@@ -1365,15 +1444,15 @@ impl Network {
 struct SeatLines(String);
 impl SeatLines {
     /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
-    fn key(input: Handle, usage: u8, down: bool) {
+    fn key(input: Handle, usage: u8, down: bool) -> Result<(), Error> {
         let state = if down { KeyState::Press } else { KeyState::Release };
-        send_input(input, Input::SeatKey { usage, state, modifiers: 0 });
-        send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] });
+        try_send_input(input, Input::SeatKey { usage, state, modifiers: 0 })?;
+        try_send_input(input, Input::KeyboardState { modifiers: 0, keys: [if down { usage } else { 0 }, 0, 0, 0, 0, 0] })
     }
-    fn byte(&mut self, byte: u8, input: Handle, display: &Display) {
+    fn byte(&mut self, byte: u8, input: Handle, display: &Display) -> Result<(), Error> {
         if byte != b'\n' && byte != b'\r' {
             self.0.push(byte as char);
-            return;
+            return Ok(());
         }
         let line = core::mem::take(&mut self.0);
         println!("seat {line}");
@@ -1381,32 +1460,32 @@ impl SeatLines {
         let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
         let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
         match command {
-            "d" => Self::key(input, usage, true),
-            "u" => Self::key(input, usage, false),
+            "d" => Self::key(input, usage, true)?,
+            "u" => Self::key(input, usage, false)?,
             "h" => {
                 for state in [KeyState::Press, KeyState::Release] {
-                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
+                    try_send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 })?;
                 }
             }
-            "t" => type_text(input, rest),
+            "t" => try_type_text(input, rest)?,
             "k" => {
                 if let Some(byte) = rest.bytes().next() {
-                    press_ascii(input, byte, LEFT_CTRL);
+                    try_press_ascii(input, byte, LEFT_CTRL)?;
                 }
             }
             "n" => {
-                Self::key(input, 0x28, true);
-                Self::key(input, 0x28, false);
+                Self::key(input, 0x28, true)?;
+                Self::key(input, 0x28, false)?;
             }
             "p" => {
                 if let (Some(x), Some(y), Some(down)) = (numbers.next(), numbers.next(), numbers.next()) {
-                    send_input(input, Input::Pointer { x, y, down: down != 0 });
+                    try_send_input(input, Input::Pointer { x, y, down: down != 0 })?;
                 }
             }
-            "r" => send_input(input, Input::SecondaryPress { x: 0, y: 0 }),
+            "r" => try_send_input(input, Input::SecondaryPress { x: 0, y: 0 })?,
             "w" => {
                 if let Some(delta) = numbers.next() {
-                    send_input(input, Input::Wheel { x: 0, y: 0, delta });
+                    try_send_input(input, Input::Wheel { x: 0, y: 0, delta })?;
                 }
             }
             "s" => display.print_shot(),
@@ -1417,6 +1496,7 @@ impl SeatLines {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 struct Uart {
