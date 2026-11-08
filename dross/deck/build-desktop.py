@@ -30,7 +30,7 @@ TOOL_TARS = ['rust.tar', 'alpine-cc.tar', 'rust-analyzer.tar']
 # Whole directories, as tools look for what's in them by path.
 TOOL_DIRECTORIES = ['usr/include', 'usr/lib/gcc', 'usr/libexec/gcc', 'usr/libexec/git-core', 'usr/share/git-core',
                     'usr/x86_64-alpine-linux-musl']
-# Scoped OpRegion grants from the tested LCD F7A0131 firmware. The service
+# Scoped OpRegion grants used by the LCD Deck on F7A0133. The service
 # rejects any access outside these ranges; readiness is required before DMA.
 ACPI_PORTS = [(0x62, 1), (0x66, 1), (0x64, 1), (0x6c, 1), (0x72, 2),
               (0x80, 4), (0xb0, 2), (0x400, 0x80), (0xc00, 2), (0xcd6, 2), (0xcd8, 8)]
