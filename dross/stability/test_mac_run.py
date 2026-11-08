@@ -8,7 +8,7 @@ import deck_run
 import mac_run
 
 class MacControlTests(unittest.TestCase):
-    def test_remote_commands_are_leased_and_program_compiles(self):
+    def test_remote_cleanup_does_not_start_a_new_yield_refused_lease(self):
         compile(mac_run.remote_program(), 'remote', 'exec')
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp); backend=mac_run.Backend(root,'indite',42);calls=[]
@@ -19,7 +19,8 @@ class MacControlTests(unittest.TestCase):
                 self.assertEqual(backend.action('baseline',{'token':'a'*32})['boot_id'],'test')
             self.assertEqual(calls[0][0], 'ssh')
             self.assertIn('indite.tdf.sh',calls[0])
-            self.assertIn('gpuq run 42 -- sudo -n python3',calls[0][-1])
+            self.assertIn('sudo -n python3',calls[0][-1])
+            self.assertNotIn('gpuq run',calls[0][-1])
     def test_mac_timeout_retains_lease_and_no_cleanup_without_return(self):
         class Fake:
             def __init__(self):self.actions=[]

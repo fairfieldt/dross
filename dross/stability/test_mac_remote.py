@@ -25,7 +25,7 @@ class MacRemoteTests(unittest.TestCase):
             if str(path)=='/etc/default/grub':return 'x'
             if str(path)=='/boot/grub/grub.cfg':return 'y'
             return original_digest(path)
-        self.patches=[patch.object(mac_remote,'digest',digest),patch.object(mac_remote,'inspect_host',self.inspect),patch.object(mac_remote,'volume',lambda *x:(self.mount,False)),
+        self.patches=[patch.object(mac_remote,'custom_cfg_state',lambda *a:{'present':False},create=True),patch.object(mac_remote,'digest',digest),patch.object(mac_remote,'inspect_host',self.inspect),patch.object(mac_remote,'volume',lambda *x:(self.mount,False)),
                       patch.object(mac_remote,'finish_volume',lambda *x:None),patch.object(mac_remote,'cmd',self.cmd),
                       patch.object(mac_remote,'Path',self.path)]
         for item in self.patches:item.start();self.addCleanup(item.stop)
@@ -37,7 +37,7 @@ class MacRemoteTests(unittest.TestCase):
         if self.next:raise ValueError('existing BootNext')
         return {'hostname':target,'boot_id':self.boot,'kernel':'kernel','root_uuid':'uuid','boot_order':'0000,0080',
                 'efibootmgr':self.efi(),'grub_env':self.env(),'grub_env_base64':base64.b64encode(self.grub.read_bytes()).decode(),
-                'grub_files':{'defaults':'x','cfg':'y'},'linux_entry':{'selector':'selected'},
+                'grub_custom_cfg':{'present':False},'grub_files':{'defaults':'x','cfg':'y'},'linux_entry':{'selector':'selected'},
                 'disk':{'path':'/dev/sdb'},'esp':{'path':'/dev/sdb1'},'mounts':[]}
     def cmd(self,args,timeout=60):
         if args==['hostname']:return self.config['target']

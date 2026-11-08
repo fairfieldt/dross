@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from ownership import hold_unsafe
 
 HERE = Path(__file__).resolve().parent
 STEAMOS = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=6',
@@ -196,7 +197,10 @@ def main():
         except (OSError, ValueError, subprocess.SubprocessError):
             stopped[0] = True
         return stopped[0]
-    result = execute(manifest, image, out, Backend(out), interrupted)
+    result = None
+    try: result = execute(manifest, image, out, Backend(out), interrupted)
+    finally:
+        if result is None or not result['safe_to_release']: hold_unsafe(out, ticket)
     return 0 if result['status'] == 'pass' else 1
 
 

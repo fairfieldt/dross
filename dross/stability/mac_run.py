@@ -2,6 +2,7 @@
 """Finite leased Indite/Enlight EFI boot; all host mutations run through gpuq."""
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import time
 import deck_run
+from ownership import hold_unsafe
 
 HERE = Path(__file__).resolve().parent
 
@@ -19,7 +21,7 @@ def remote_program():
     remote = base64.b64encode((HERE/'mac_remote.py').read_bytes()).decode()
     return ("import base64;g={'__name__':'mac_grub'};"
             f"exec(compile(base64.b64decode({grub!r}),'mac_grub.py','exec'),g);"
-            "h={'__name__':'__main__','current_entry':g['current_entry'],'default_entry':g['default_entry']};"
+            "h={'__name__':'__main__','current_entry':g['current_entry'],'default_entry':g['default_entry'],'custom_cfg_state':g['custom_cfg_state'],'audit_includes':g['audit_includes']};"
             f"exec(compile(base64.b64decode({remote!r}),'mac_remote.py','exec'),h)")
 
 
@@ -35,7 +37,7 @@ class Backend:
             '-i',str(Path.home()/'.config/dross/deck-ssh/client'),'-p','2222','root@'+ip]
 
     def action(self, action, config, image=None):
-        remote = shlex.join(['gpuq','run',str(self.ticket),'--','sudo','-n','python3','-c',remote_program(),
+        remote = shlex.join(['sudo','-n','python3','-c',remote_program(),
                              action,json.dumps(config,separators=(',',':'))])
         with (self.out/(action+'.stderr')).open('ab') as errors:
             if image and str(image).startswith('voyage.tdf.sh:'):
@@ -62,7 +64,7 @@ class Backend:
         return json.loads(r.stdout)
 
     def reboot(self):
-        command = shlex.join(['gpuq','run',str(self.ticket),'--','sudo','-n','reboot'])
+        command = shlex.join(['sudo','-n','reboot'])
         try:
             r=subprocess.run(self.host+[command],capture_output=True,timeout=12)
             (self.out/'reboot.log').write_bytes(r.stdout+r.stderr)
@@ -71,7 +73,7 @@ class Backend:
 
     def observe(self, old, source, seconds, interrupted):
         deadline=time.monotonic()+seconds; native=False; native_source=None; old_live=False; count=0; failures=set()
-        host_command=shlex.join(['gpuq','run',str(self.ticket),'--','sh','-c','hostname; cat /proc/sys/kernel/random/boot_id'])
+        host_command=shlex.join(['sh','-c','hostname; cat /proc/sys/kernel/random/boot_id'])
         while time.monotonic()<deadline:
             if not interrupted():
                 try:
@@ -98,6 +100,7 @@ class Backend:
 
 def main():
     manifest=json.loads(Path(sys.argv[1]).read_text());out=Path(sys.argv[2]);ticket=int(sys.argv[3]);target=manifest['target']
+    if os.environ.get('GPUQ_TICKET')!=str(ticket):raise RuntimeError('must remain inside the controller lease for the entire lifecycle')
     stopped=[False];last=[0.0]
     def stop(signum,frame):stopped[0]=True
     signal.signal(signal.SIGINT,stop);signal.signal(signal.SIGTERM,stop)
@@ -111,7 +114,10 @@ def main():
             if own.get('id')!=ticket or own.get('state')!='running' or own.get('yield_requested'):stopped[0]=True
         except (OSError,ValueError,subprocess.SubprocessError):stopped[0]=True
         return stopped[0]
-    result=deck_run.execute(manifest,manifest['artifacts'][0]['path'],out,Backend(out,target,ticket),interrupted)
+    result=None
+    try:result=deck_run.execute(manifest,manifest['artifacts'][0]['path'],out,Backend(out,target,ticket),interrupted)
+    finally:
+        if result is None or not result['safe_to_release']:hold_unsafe(out,ticket)
     return 0 if result['status']=='pass' else 1
 
 if __name__=='__main__':sys.exit(main())

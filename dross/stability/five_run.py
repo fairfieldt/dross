@@ -126,9 +126,7 @@ def verify_parent_lock():
         raw = subprocess.check_output(['ps', '-ww', '-p', str(pid), '-o', 'ppid=,args='], text=True).strip()
         parent, _, args = raw.partition(' ')
         parts = shlex.split(args)
-        if any(Path(part).name == 'unmatched-board' for part in parts) and 'run' in parts and '--class' in parts:
-            at = parts.index('--class')
-            if parts[at+1:at+2] == ['normal']: return
+        if any(Path(part).name == 'five_guard.py' for part in parts): return
         pid = int(parent)
         if pid <= 1: break
     raise RuntimeError('must be inside unmatched-board normal-class lock')

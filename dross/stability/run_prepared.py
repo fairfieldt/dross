@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import run_manifest
+import controller_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ('kernel.Image', 'desktop.bundle', 'data.img', 'manifest.json')
@@ -116,6 +117,7 @@ def run_phone(manifest_path, out):
 
 def run_hardware(manifest_path, out, target):
     preparation_started = time.monotonic()
+    identity = controller_identity.inspect(target)
     manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
     expected_count = 2 if target == 'five' else 1
     if manifest['target'] != target or manifest['profile'] != target+'-boot' or len(manifest['artifacts']) != expected_count:
@@ -125,11 +127,12 @@ def run_hardware(manifest_path, out, target):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
     if target == 'deck': names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py')
-    elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py')
+    elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py', 'five_guard.py', 'ownership.py', 'controller_identity.py')
     else: names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'mac_run.py', 'mac_remote.py', 'mac_grub.py')
+    names = tuple(dict.fromkeys((*names, 'ownership.py', 'controller_identity.py')))
     sources = [ROOT/'stability'/name for name in names]
     if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py')]
-    context = {'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
+    context = {'identity': identity, 'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
                'controller_source_sha256': {p.name: run_manifest.digest(p) for p in sources}}
     (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
     ticket = None
@@ -149,17 +152,16 @@ def run_hardware(manifest_path, out, target):
         (out/'wait.log').write_text(wait.stdout+wait.stderr)
         if wait.returncode != 0:
             raise RuntimeError(f'lease wait did not grant ticket {ticket}; inspect ticket before retrying')
+        current_identity = controller_identity.inspect(target)
+        if current_identity != identity: raise RuntimeError('registered controller changed while waiting')
         if target == 'deck':
             locked = ['lockf', '-t', '3600', '/tmp/deck.lock', sys.executable, str(ROOT/'stability/deck_run.py')]
         elif target == 'five':
-            locked = ['unmatched-board', 'run', '--name', f'dross-prepared-{ticket}', '--class', 'normal',
-                      '--seconds', str(manifest['duration_seconds']+300), '--', sys.executable, str(ROOT/'stability/five_run.py')]
+            locked = [sys.executable, str(ROOT/'stability/five_guard.py')]
         else:
-            locked = None
-        if locked is not None:
-            command = ['gpuq', '--on', target, 'run', str(ticket), '--', *locked, str(out/'inputs.json'), str(out)]
-        else:
-            command = [sys.executable, str(ROOT/'stability/mac_run.py'), str(out/'inputs.json'), str(out), str(ticket)]
+            locked = [sys.executable, str(ROOT/'stability/mac_run.py')]
+        command = ['gpuq', '--on', target, 'run', str(ticket), '--', *locked, str(out/'inputs.json'), str(out)]
+        if target in ('indite','enlight'): command.append(str(ticket))
         (out/'command.json').write_text(json.dumps(command, indent=2)+'\n')
         old_handlers = {}
         def stop(signum, frame): (out/'STOP').touch()

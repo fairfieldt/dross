@@ -54,7 +54,9 @@ def inspect_host(target):
     cfg = Path('/boot/grub/grub.cfg').read_text(); defaults = Path('/etc/default/grub').read_text()
     kernel = cmd(['uname', '-r']); root_uuid = cmd(['findmnt', '-nro', 'UUID', '/'])
     if not root_uuid: raise ValueError('missing root UUID')
+    audit_includes(cfg)
     proof = current_entry(cfg, kernel, root_uuid) if target == 'indite' else default_entry(defaults, cfg, grub_env, kernel, root_uuid)
+    custom = custom_cfg_state(hashlib.sha256(cfg.encode()).hexdigest(), hashlib.sha256(defaults.encode()).hexdigest(), proof['selector'])
     blocks = json.loads(cmd(['lsblk', '--json', '--bytes', '--tree', '-o',
                              'PATH,TYPE,SIZE,SERIAL,TRAN,PTTYPE,PTUUID,PARTUUID,FSTYPE,UUID,MOUNTPOINTS']))['blockdevices']
     serial = 'S1FVNYAFB00093' if target == 'indite' else 'C7D74F85'
@@ -80,7 +82,7 @@ def inspect_host(target):
     return {'hostname': hostname, 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
             'kernel': kernel, 'root_uuid': root_uuid, 'efibootmgr': raw, 'boot_order': field('BootOrder'),
             'grub_env': grub_env, 'grub_env_base64': base64.b64encode(grub.read_bytes()).decode(),
-            'grub_files': {'defaults': hashlib.sha256(defaults.encode()).hexdigest(), 'cfg': hashlib.sha256(cfg.encode()).hexdigest()},
+            'grub_custom_cfg': custom, 'grub_files': {'defaults': hashlib.sha256(defaults.encode()).hexdigest(), 'cfg': hashlib.sha256(cfg.encode()).hexdigest()},
             'linux_entry': proof, 'disk': {k:disk.get(k) for k in ('path','serial','ptuuid','size','tran')},
             'esp': {k:part.get(k) for k in ('path','partuuid','uuid','size')}, 'mounts': mounts}
 
@@ -166,6 +168,8 @@ def restore(config):
         raise ValueError('host or Linux identity changed')
     files = {'defaults': digest('/etc/default/grub'), 'cfg': digest('/boot/grub/grub.cfg')}
     if files != before['grub_files']: raise ValueError('GRUB configuration changed')
+    if custom_cfg_state(files['cfg'],files['defaults'],before['linux_entry']['selector']) != before['grub_custom_cfg']:
+        raise ValueError('GRUB custom configuration changed')
     # Permit only this controller's GRUB next_entry, or its normal consumption.
     env_text = cmd(['grub-editenv','/boot/grub/grubenv','list'])
     env = dict(line.split('=',1) for line in env_text.splitlines() if '=' in line)
@@ -180,7 +184,7 @@ def restore(config):
             stream.seek(0); stream.write(prior); stream.truncate(); stream.flush(); os.fsync(stream.fileno())
         if grub.read_bytes() != prior: raise ValueError('GRUB restore failed')
     current = inspect_host(config['target'])
-    for key in ('hostname','kernel','root_uuid','boot_order','efibootmgr','grub_env','grub_env_base64','grub_files','linux_entry','disk','esp','mounts'):
+    for key in ('hostname','kernel','root_uuid','boot_order','efibootmgr','grub_env','grub_env_base64','grub_files','grub_custom_cfg','linux_entry','disk','esp','mounts'):
         if current[key] != before[key]: raise ValueError('host baseline differs: '+key)
     mount, owned = volume(config['target'], current, config['token'])
     try:

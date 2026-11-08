@@ -60,6 +60,7 @@ class PhoneRunTests(unittest.TestCase):
             self.assertFalse(result['source_marker_seen'])
 
 
+@patch.object(run_prepared.controller_identity, 'inspect', new=lambda target: {'test': True})
 class DeckSupervisorTests(unittest.TestCase):
     def run_case(self, safe):
         from unittest.mock import patch
@@ -96,6 +97,7 @@ class DeckSupervisorTests(unittest.TestCase):
         self.assertFalse(any('release' in c or 'yield' in c for c in calls))
 
 
+@patch.object(run_prepared.controller_identity, 'inspect', new=lambda target: {'test': True})
 class FiveSupervisorTests(unittest.TestCase):
     def test_normal_board_lock_and_safe_release(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -118,8 +120,8 @@ class FiveSupervisorTests(unittest.TestCase):
                 def wait(self): return 0
             with patch.object(run_prepared, 'stage_five'), patch.object(run_prepared.subprocess, 'run', side_effect=run), patch.object(run_prepared.subprocess, 'Popen', Process), patch.object(run_prepared.platform, 'platform', return_value='test'):
                 result = run_prepared.run_five(manifest, root/'out')
-            command = next(c for c in calls if 'unmatched-board' in c)
-            self.assertEqual(command[command.index('--class')+1], 'normal')
+            command = next(c for c in calls if any(str(x).endswith('five_guard.py') for x in c))
+            self.assertIn('five_guard.py', ' '.join(command))
             self.assertEqual(result['lease_action'], 'released')
 
 

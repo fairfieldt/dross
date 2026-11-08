@@ -1,0 +1,50 @@
+import fcntl
+import json
+import os
+import signal
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import controller_identity
+import five_guard
+import ownership
+
+class OwnershipTests(unittest.TestCase):
+    def test_controller_mode_and_actual_tailnet_identity_required(self):
+        with self.assertRaises(ValueError):controller_identity.validate({'controller':False},['100.1.2.3'],['100.1.2.3'])
+        with self.assertRaises(ValueError):controller_identity.validate({'controller':True},['100.1.2.3'],['100.9.9.9'])
+        controller_identity.validate({'controller':True},['100.1.2.3'],['100.1.2.3'])
+    def test_unsafe_hold_waits_for_matching_explicit_handoff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out=Path(temp);calls=[]
+            def sleep(seconds):
+                calls.append(seconds)
+                if len(calls)==1:(out/'HANDOFF.json').write_text('{bad')
+                elif len(calls)==2:(out/'HANDOFF.json').write_text(json.dumps({'ticket':99,'reason':'wrong'}))
+                else:(out/'HANDOFF.json').write_text(json.dumps({'ticket':7,'reason':'operator accepted custody'}))
+            ownership.hold_unsafe(out,7,sleep=sleep)
+            self.assertEqual(len(calls),3)
+    def test_five_guard_keeps_actual_legacy_lock_on_unsafe_child_exit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);out=root/'out';out.mkdir();lock=root/'lock';calls=[]
+            env={'GPUQ_TICKET':'77','UNMATCHED_BOARD_LOCK':str(lock),'UNMATCHED_BOARD_QUEUE':str(root/'queue'),
+                 'UNMATCHED_BOARD_GATE':str(root/'gate')}
+            class Child:
+                def __init__(self,*a,**kw):(out/'result.json').write_text('{"safe_to_release":false}')
+                def wait(self):return 1
+            def held(out,ticket):
+                self.assertTrue(callable(signal.getsignal(signal.SIGTERM)))
+                fd=os.open(lock,os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    calls.append(ticket)
+                finally:os.close(fd)
+            with patch.dict(os.environ,env),patch.object(five_guard.sys,'argv',['five_guard.py',str(root/'manifest'),str(out)]),patch.object(five_guard.subprocess,'Popen',Child),patch.object(five_guard,'hold_unsafe',side_effect=held):
+                self.assertEqual(five_guard.main(),1)
+            self.assertEqual(calls,[77])
+            fd=os.open(lock,os.O_RDWR)
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            finally:os.close(fd)
+
+if __name__=='__main__':unittest.main()
