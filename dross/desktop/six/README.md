@@ -20,8 +20,9 @@ tools with `--six`; AArch64 `--profile 6t` includes real Git, while the regular
 ARM desktop does not. The 6T builder also prepares
 [on-disk Rust/Cargo/analyzer](../../aarch64/TOOLS.md); actual guest build/run and
 Six diagnostic checks remain separate from packaging.
-RV guest Rust tooling is deferred. Editable source and a helper binary do not
-by themselves provide a compiler or prove a project builds. Repeated file
+The RV64 `--six-tools` profile adds pinned Rust/Cargo, Git and rust-analyzer,
+with RAM-backed programs and projects on the existing NVMe home filesystem. See
+[RV64 tools](../../rv64/TOOLS.md) for its storage contract, commands and qualification. Repeated file
 access uses fresh broker connections; see [current boundaries](../../STATUS.md).
 
 ## Keys
@@ -95,7 +96,7 @@ lsp = true
 
 ## With less than that
 
-Six runs with no Linux programs, as on the RV64 desktop, where there's no Rust toolchain or language server. It opens, highlights, edits and saves, and what needs them says so in the
+Six also runs with profiles that omit Linux tools. The RV64 editor-only profile has no Rust toolchain, Git or language server; the separate `--six-tools` profile supplies them. It opens, highlights, edits and saves, and what needs them says so in the
 status row: `That program isn't installed here.`, `Git isn't available here.`, `rust-analyzer isn't available here.`, or with no helper at all, `Linux programs aren't available here.`
 With no disk, it starts with an empty buffer and says `Files aren't available here.` when asked to open or save. `rv64/test-six.py` checks each of these under QEMU.
 
@@ -105,7 +106,7 @@ Vimscript, plugins and `:map`. `:s` with `c`, across line breaks, or with `\=`. 
 regular expression engine doesn't have. `gq` fills to 79 columns, as there's no `textwidth`. `=` indents by how deep brackets go rather than by Vim's C indenter. `%`
 doesn't pair `#if` with `#endif`. No folds, no `:terminal`, no wrapped lines, and there's one font size. From a language server only its diagnostics are used: no completion, hover or
 go-to. A file over 256 KiB tells it what changed only when it's saved. `git`, `cargo` and `rust-analyzer` have to be on the Linux root's path, built for musl; `linux/selfhost/fetch.py` prepares the x86 tools and `aarch64/fetch_tools.py`
-prepares the 6T tools.
+prepares the 6T tools. RV64 uses `rv64/fetch_tools.py` with the `rv64/build-desktop.py --six-tools` profile.
 
 ## Where it differs from Vim on purpose
 
