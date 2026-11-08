@@ -122,6 +122,7 @@ def run_hardware(manifest_path, out, target):
     expected_count = 2 if target == 'five' else 1
     profiles = {target+'-boot'}
     if target == 'deck': profiles.add('deck-observe-return')
+    if target == 'enlight': profiles.add('enlight-boot-current')
     if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) != expected_count:
         raise ValueError(f'{target} requires a supported profile and {expected_count} artifact(s)')
     out = out.resolve()

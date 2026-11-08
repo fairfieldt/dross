@@ -173,9 +173,22 @@ started for cleanup after a yield request. The controller
 checks fresh host, disk, EFI and GRUB state, stages an owned EFI file and
 one-shot entry, performs one ordinary reboot and captures authenticated native
 logs. It requires a new Linux boot and matching source report. Indite selects a
-verified current-kernel GRUB entry for the return; Enlight requires its effective
-default to resolve to the current Linux kernel. Before release, exact prior EFI
-settings, GRUB environment bytes, trace and EFI file inventory are checked or
+verified current-kernel GRUB entry for the return; the `enlight-boot` profile
+requires its effective default to resolve to the current Linux kernel. For
+Enlight with a different running kernel, explicitly prepare
+`--profile enlight-boot-current` to select its unique generated current-kernel
+entry once, using the same return policy as Indite. The selector comes from the
+fresh kernel, root UUID and parsed menu; callers do not edit boot IDs. An absent
+or ambiguous entry, wrong kernel/root/initrd or pending selection causes refusal.
+Present custom configuration still requires the exact audited R5 bytes, ownership,
+mode and configuration hashes. The old default profile keeps its strict equality
+checks.
+
+The baseline retains raw GRUB config/default/custom snapshots and original
+environment bytes. Config/default/custom files are never rewritten: changes
+fail restoration rather than overwrite another caller. The owned one-shot
+environment change is restored byte for byte. Before release, exact prior EFI
+settings, kernel/root, GRUB state, trace and EFI file inventory are checked or
 restored. No automatic power cycle is attempted. A disconnected staging command,
 missing Linux return, unexpected boot change or failed restoration retains the
 lease for investigation. Neither adapter has been physically tested.

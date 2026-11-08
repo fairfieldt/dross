@@ -118,3 +118,24 @@ Use the corresponding captured Enlight values for that machine. Restore its
 prior enabled/active service state, not an assumed one. Verify agent reporting,
 registration fields and history. Update `gpuq/deploy/hub.json` and its related deployment documentation in their
 own reviewed change before any later deployment can overwrite the accepted registry.
+
+## Enlight current-kernel pilot preparation
+
+Read-only preparation on 2026-11-08 found a unique generated entry for the running
+`7.3.0-rc7-p2p-s2`, with its existing root UUID and matching installed initrd.
+The audited normal fallback still resolves to older `7.3.0-rc7-p2p`; do not boot
+that older kernel merely to align an old profile. The explicit
+`enlight-boot-current` profile reuses Indite's one-shot current-kernel return and
+keeps all exact restoration checks. The old `enlight-boot` profile still refuses
+this mismatch. No GRUB configuration or custom-file edit is needed.
+
+Concrete selected-entry proof, raw baseline snapshots, unchanged R5 headless EFI
+hash/source mix and prepared manifest are retained under
+`results/continuing-work-20261107/enlight-runner-pilot-preparation-20261108/` in
+`CURRENT-KERNEL-REVIEW.md`, `pilot-current-record.json`,
+`current-s2-runner-profile-v2.json`, and `prepared-current.json`.
+This proves read-only preparation, not physical qualification of the new adapter.
+The previous `REVIEW.md` records the initial rejection; its proposed baseline
+alignment is superseded by the current-kernel plan. Registration remains agent
+mode until the coordinated transition above. Five MiB per card of idle driver
+memory is not a run gate and does not justify unloading the driver.

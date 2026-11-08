@@ -21,7 +21,7 @@ def remote_program():
     remote = base64.b64encode((HERE/'mac_remote.py').read_bytes()).decode()
     return ("import base64;g={'__name__':'mac_grub'};"
             f"exec(compile(base64.b64decode({grub!r}),'mac_grub.py','exec'),g);"
-            "h={'__name__':'__main__','current_entry':g['current_entry'],'default_entry':g['default_entry'],'custom_cfg_state':g['custom_cfg_state'],'audit_includes':g['audit_includes']};"
+            "h={'__name__':'__main__','current_entry':g['current_entry'],'default_entry':g['default_entry'],'custom_cfg_state':g['custom_cfg_state'],'current_custom_cfg_state':g['current_custom_cfg_state'],'audit_includes':g['audit_includes']};"
             f"exec(compile(base64.b64decode({remote!r}),'mac_remote.py','exec'),h)")
 
 

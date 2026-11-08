@@ -1,5 +1,6 @@
 """Conservative GRUB menu selection, derived from the Enlight controller's offline-checked parser."""
 from pathlib import Path
+import base64
 import hashlib
 import os
 import stat
@@ -20,7 +21,7 @@ def stat_record(info):
          'bytes':info.st_size,'inode':info.st_ino,'device':info.st_dev,'nlink':info.st_nlink,
          'mtime_ns':info.st_mtime_ns,'ctime_ns':info.st_ctime_ns}
 
-def validate_custom(snapshot,cfg_sha,defaults_sha,effective):
+def validate_custom_bytes(snapshot,cfg_sha,defaults_sha):
  if not snapshot['present']:return snapshot
  assert snapshot['path']==CUSTOM_PATH and snapshot['resolved_path']==CUSTOM_PATH,'unexpected custom.cfg path'
  assert snapshot['readlink'] is None and stat.S_ISREG(snapshot['lstat']['mode']),'custom.cfg is not a regular non-symlink'
@@ -30,6 +31,11 @@ def validate_custom(snapshot,cfg_sha,defaults_sha,effective):
  assert info['bytes']==649 and snapshot['bytes']==649,'custom.cfg size differs from649'
  assert snapshot['sha256']==AUDITED_CUSTOM_SHA,'custom.cfg hash is not reviewed'
  assert cfg_sha==AUDITED_CFG_SHA and defaults_sha==AUDITED_DEFAULTS_SHA,'custom.cfg is outside the exact audited cfg/defaults cohort'
+ return snapshot
+
+def validate_custom(snapshot,cfg_sha,defaults_sha,effective):
+ snapshot=validate_custom_bytes(snapshot,cfg_sha,defaults_sha)
+ if not snapshot['present']:return snapshot
  assert effective==AUDITED_FALLBACK,'custom.cfg requires the exact audited literal fallback'
  return {**snapshot,'validation_policy':'exact-reviewed-deferred-menuentry'}
 
@@ -41,7 +47,7 @@ def validate_live_cohort(proof,custom,cfg_sha,defaults_sha):
  assert custom['present'],'reviewed custom.cfg is missing from live cohort'
  return validate_custom(custom,cfg_sha,defaults_sha,proof['effective'])
 
-def custom_cfg_state(cfg_sha=None,defaults_sha=None,effective=None,path=CUSTOM_PATH):
+def read_custom_snapshot(path=CUSTOM_PATH):
  p=Path(path)
  if not os.path.lexists(p):return {'path':str(p),'present':False}
  initial=stat_record(p.lstat())
@@ -53,9 +59,21 @@ def custom_cfg_state(cfg_sha=None,defaults_sha=None,effective=None,path=CUSTOM_P
   assert stat_record(os.fstat(f.fileno()))==initial,'custom.cfg changed during read'
  assert stat_record(p.lstat())==initial,'custom.cfg changed after read'
  snapshot={'path':str(p),'present':True,'lstat':initial,'readlink':None,'resolved_path':str(p.resolve(strict=True)),
-           'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
- return validate_custom(snapshot,cfg_sha,defaults_sha,effective)
+           'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'base64':base64.b64encode(data).decode()}
+ return snapshot
 
+def custom_cfg_state(cfg_sha=None,defaults_sha=None,effective=None,path=CUSTOM_PATH):
+ return validate_custom(read_custom_snapshot(path),cfg_sha,defaults_sha,effective)
+
+def current_custom_cfg_state(cfg_sha,defaults_sha,selector,kernel,root_uuid,path=CUSTOM_PATH):
+ # The exact audited custom file only declares a deferred tbd-iommu menuentry.
+ # A separately proven, unique generated current-kernel selector is safe to
+ # select once; no custom bytes, default settings or include policy are relaxed.
+ expected='gnulinux-advanced-'+root_uuid+'>gnulinux-'+kernel+'-advanced-'+root_uuid
+ if selector!=expected:raise ValueError('one-shot selector differs from current-kernel proof')
+ snapshot=validate_custom_bytes(read_custom_snapshot(path),cfg_sha,defaults_sha)
+ if not snapshot['present']:return snapshot
+ return {**snapshot,'validation_policy':'exact-reviewed-deferred-menuentry-current-kernel-one-shot'}
 
 
 def menus(cfg):
@@ -113,7 +131,7 @@ def prove_entry(node, kernel, root_uuid):
 
 
 def current_entry(cfg, kernel, root_uuid):
-    # Current Debian-generated Indite path, checked against the actual menu and body.
+    # Current Debian-generated kernel path, checked against the actual menu and body.
     selector = 'gnulinux-advanced-'+root_uuid+'>gnulinux-'+kernel+'-advanced-'+root_uuid
     if not re.fullmatch(r'[A-Za-z0-9_.>+:-]+', selector): raise ValueError('unsafe GRUB selector')
     return {'selector': selector, **prove_entry(selected(menus(cfg), selector), kernel, root_uuid)}

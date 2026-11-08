@@ -136,6 +136,8 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
              'artifact_sha256': manifest['artifacts'][0]['sha256'], 'hardware_verified': False}
     config = {'target': manifest.get('target', 'deck'), 'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
               'sha256': manifest['artifacts'][0]['sha256']}
+    if target in ('indite','enlight'):
+        config['return_policy'] = 'current-kernel-one-shot' if target=='indite' or profile=='enlight-boot-current' else 'normal-default'
     mutated = False; rebooted = False; before = None; problem = None; observation = None
     def update(**values): state.update(values); save(out/'result.json', state)
     update()

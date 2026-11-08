@@ -21,6 +21,22 @@ class MacControlTests(unittest.TestCase):
             self.assertIn('indite.tdf.sh',calls[0])
             self.assertIn('sudo -n python3',calls[0][-1])
             self.assertNotIn('gpuq run',calls[0][-1])
+    def test_explicit_enlight_profile_carries_reviewed_one_shot_policy(self):
+        for profile,policy in [('enlight-boot-current','current-kernel-one-shot'),('enlight-boot','normal-default')]:
+            with self.subTest(profile=profile),tempfile.TemporaryDirectory() as tmp:
+                seen=[]
+                class Fake:
+                    def action(self,name,config,image=None):
+                        seen.append(config['return_policy'])
+                        if name=='baseline':return {'boot_id':'old','efibootmgr':'BootOrder: 0000,0080\n'}
+                        if name=='stage':return {'selected':'ok'}
+                        return {'restored':True}
+                    def reboot(self):return {'exit_code':0}
+                    def observe(self,*args):return {'returned':True,'boot_id':'new','native_seen':True,'native_source':'a'*40,'source_matches':True}
+                root=Path(tmp);manifest={'target':'enlight','profile':profile,'source_commit_claimed':'a'*40,'duration_seconds':30,'artifacts':[{'sha256':'b'*64,'size':1}]}
+                state=deck_run.execute(manifest,root/'image',root,Fake())
+                self.assertEqual(state['status'],'pass');self.assertEqual(set(seen),{policy})
+
     def test_mac_timeout_retains_lease_and_no_cleanup_without_return(self):
         class Fake:
             def __init__(self):self.actions=[]

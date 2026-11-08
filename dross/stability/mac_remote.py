@@ -36,7 +36,15 @@ def file_inventory(mount):
     return result
 
 
-def inspect_host(target):
+def read_custom_state(policy,files,proof,kernel,root_uuid):
+    if policy=='current-kernel-one-shot':
+        return current_custom_cfg_state(files['cfg'],files['defaults'],proof['selector'],kernel,root_uuid)
+    return custom_cfg_state(files['cfg'],files['defaults'],proof['selector'])
+
+
+def inspect_host(target, policy=None):
+    policy = policy or ('current-kernel-one-shot' if target=='indite' else 'normal-default')
+    if policy not in ('normal-default','current-kernel-one-shot'): raise ValueError('unknown return policy')
     hostname = cmd(['hostname'])
     if hostname != target or Path('/sys/class/dmi/id/product_name').read_text().strip() != 'MacPro6,1':
         raise ValueError('unexpected Mac identity')
@@ -51,12 +59,13 @@ def inspect_host(target):
     grub_env = dict(line.split('=', 1) for line in grub_env_text.splitlines() if '=' in line)
     if grub_env.get('next_entry') or grub_env.get('recordfail', '0') not in ('', '0'):
         raise ValueError('pending GRUB selection or recordfail')
-    cfg = Path('/boot/grub/grub.cfg').read_text(); defaults = Path('/etc/default/grub').read_text()
+    cfg_bytes = Path('/boot/grub/grub.cfg').read_bytes(); defaults_bytes = Path('/etc/default/grub').read_bytes()
+    cfg = cfg_bytes.decode(); defaults = defaults_bytes.decode()
     kernel = cmd(['uname', '-r']); root_uuid = cmd(['findmnt', '-nro', 'UUID', '/'])
     if not root_uuid: raise ValueError('missing root UUID')
     audit_includes(cfg)
-    proof = current_entry(cfg, kernel, root_uuid) if target == 'indite' else default_entry(defaults, cfg, grub_env, kernel, root_uuid)
-    custom = custom_cfg_state(hashlib.sha256(cfg.encode()).hexdigest(), hashlib.sha256(defaults.encode()).hexdigest(), proof['selector'])
+    proof = current_entry(cfg, kernel, root_uuid) if policy=='current-kernel-one-shot' else default_entry(defaults, cfg, grub_env, kernel, root_uuid)
+    custom = read_custom_state(policy, {'cfg':hashlib.sha256(cfg.encode()).hexdigest(),'defaults':hashlib.sha256(defaults.encode()).hexdigest()}, proof, kernel, root_uuid)
     blocks = json.loads(cmd(['lsblk', '--json', '--bytes', '--tree', '-o',
                              'PATH,TYPE,SIZE,SERIAL,TRAN,PTTYPE,PTUUID,PARTUUID,FSTYPE,UUID,MOUNTPOINTS']))['blockdevices']
     serial = 'S1FVNYAFB00093' if target == 'indite' else 'C7D74F85'
@@ -79,10 +88,12 @@ def inspect_host(target):
     elif mounts: raise ValueError('Enlight USB mounted by another caller')
     grub = Path('/boot/grub/grubenv')
     if grub.is_symlink() or not grub.is_file() or grub.stat().st_size > 65536: raise ValueError('unsafe GRUB environment')
-    return {'hostname': hostname, 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+    return {'return_policy':policy, 'hostname': hostname, 'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
             'kernel': kernel, 'root_uuid': root_uuid, 'efibootmgr': raw, 'boot_order': field('BootOrder'),
             'grub_env': grub_env, 'grub_env_base64': base64.b64encode(grub.read_bytes()).decode(),
-            'grub_custom_cfg': custom, 'grub_files': {'defaults': hashlib.sha256(defaults.encode()).hexdigest(), 'cfg': hashlib.sha256(cfg.encode()).hexdigest()},
+            'grub_custom_cfg': custom,
+            'grub_file_snapshots': {'cfg':base64.b64encode(cfg_bytes).decode(),'defaults':base64.b64encode(defaults_bytes).decode()},
+            'grub_files': {'defaults': hashlib.sha256(defaults.encode()).hexdigest(), 'cfg': hashlib.sha256(cfg.encode()).hexdigest()},
             'linux_entry': proof, 'disk': {k:disk.get(k) for k in ('path','serial','ptuuid','size','tran')},
             'esp': {k:part.get(k) for k in ('path','partuuid','uuid','size')}, 'mounts': mounts}
 
@@ -102,7 +113,7 @@ def finish_volume(mount, owned):
 
 
 def take_snapshot(config):
-    info = inspect_host(config['target'])
+    info = inspect_host(config['target'], config.get('return_policy'))
     mount, owned = volume(config['target'], info, config['token'])
     try:
         files = file_inventory(mount)
@@ -116,7 +127,7 @@ def take_snapshot(config):
 
 
 def stage(config):
-    before = config['before']; current = inspect_host(config['target'])
+    before = config['before']; current = inspect_host(config['target'], config.get('return_policy'))
     if current != {k: before[k] for k in current}: raise ValueError('host changed since baseline')
     if re.search(r'^Boot'+config['entry'], current['efibootmgr'], re.M): raise ValueError('EFI slot exists')
     mount, owned = volume(config['target'], current, config['token'])
@@ -129,7 +140,7 @@ def stage(config):
         if image.stat().st_size != config['size'] or digest(image) != config['sha256']:
             raise ValueError('image hash mismatch')
     finally: finish_volume(mount, owned)
-    current = inspect_host(config['target'])
+    current = inspect_host(config['target'], config.get('return_policy'))
     if current != {k: before[k] for k in current}: raise ValueError('host changed during staging')
     loader = '\\EFI\\dross-run-'+config['token']+'\\BOOTX64.EFI'
     parent = current['disk']['path']; part = current['esp']['path']
@@ -142,12 +153,12 @@ def stage(config):
     if not match or ('Dross '+config['token']) not in match.group() or loader not in match.group(): raise ValueError('owned entry mismatch')
     order = re.search(r'^BootOrder: (.+)$', raw, re.M)
     if not order or order.group(1) != before['boot_order']: raise ValueError('BootOrder changed')
-    if config['target'] == 'indite': cmd(['grub-reboot', before['linux_entry']['selector']])
+    if before['return_policy']=='current-kernel-one-shot': cmd(['grub-reboot', before['linux_entry']['selector']])
     cmd(['efibootmgr','--bootnext',config['entry']])
     selected = cmd(['efibootmgr','-v'])
     if not re.search(r'^BootNext: '+config['entry']+r'$', selected, re.M): raise ValueError('BootNext was not selected')
     if not re.search(r'^BootOrder: '+re.escape(before['boot_order'])+r'$', selected, re.M): raise ValueError('BootOrder changed')
-    if config['target'] == 'indite':
+    if before['return_policy']=='current-kernel-one-shot':
         env = cmd(['grub-editenv','/boot/grub/grubenv','list'])
         if 'next_entry='+before['linux_entry']['selector'] not in env.splitlines(): raise ValueError('GRUB selection missing')
     return {'selected': selected}
@@ -168,7 +179,7 @@ def restore(config):
         raise ValueError('host or Linux identity changed')
     files = {'defaults': digest('/etc/default/grub'), 'cfg': digest('/boot/grub/grub.cfg')}
     if files != before['grub_files']: raise ValueError('GRUB configuration changed')
-    if custom_cfg_state(files['cfg'],files['defaults'],before['linux_entry']['selector']) != before['grub_custom_cfg']:
+    if read_custom_state(before['return_policy'],files,before['linux_entry'],before['kernel'],before['root_uuid']) != before['grub_custom_cfg']:
         raise ValueError('GRUB custom configuration changed')
     # Permit only this controller's GRUB next_entry, or its normal consumption.
     env_text = cmd(['grub-editenv','/boot/grub/grubenv','list'])
@@ -183,8 +194,8 @@ def restore(config):
         with grub.open('r+b') as stream:
             stream.seek(0); stream.write(prior); stream.truncate(); stream.flush(); os.fsync(stream.fileno())
         if grub.read_bytes() != prior: raise ValueError('GRUB restore failed')
-    current = inspect_host(config['target'])
-    for key in ('hostname','kernel','root_uuid','boot_order','efibootmgr','grub_env','grub_env_base64','grub_files','grub_custom_cfg','linux_entry','disk','esp','mounts'):
+    current = inspect_host(config['target'], config.get('return_policy'))
+    for key in ('return_policy','hostname','kernel','root_uuid','boot_order','efibootmgr','grub_env','grub_env_base64','grub_files','grub_file_snapshots','grub_custom_cfg','linux_entry','disk','esp','mounts'):
         if current[key] != before[key]: raise ValueError('host baseline differs: '+key)
     mount, owned = volume(config['target'], current, config['token'])
     try:

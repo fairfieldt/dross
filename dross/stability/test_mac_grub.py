@@ -1,4 +1,7 @@
 import unittest
+import base64
+from pathlib import Path
+import tempfile
 import hashlib
 import stat
 from unittest.mock import patch
@@ -38,11 +41,40 @@ class GrubTests(unittest.TestCase):
         mac_grub.validate_custom(snapshot,mac_grub.AUDITED_CFG_SHA,mac_grub.AUDITED_DEFAULTS_SHA,mac_grub.AUDITED_FALLBACK)
         with self.assertRaises(AssertionError):mac_grub.validate_custom({**snapshot,'sha256':'bad'},mac_grub.AUDITED_CFG_SHA,mac_grub.AUDITED_DEFAULTS_SHA,mac_grub.AUDITED_FALLBACK)
 
+    def test_custom_snapshot_retains_exact_bytes_and_refuses_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'custom.cfg';data=b'# original\r\nmenuentry \"test\" {}\n'
+            path.write_bytes(data)
+            snapshot=mac_grub.read_custom_snapshot(path)
+            self.assertEqual(base64.b64decode(snapshot['base64']),data)
+            self.assertEqual(snapshot['sha256'],hashlib.sha256(data).hexdigest())
+            link=Path(tmp)/'link';link.symlink_to(path)
+            with self.assertRaises(AssertionError):mac_grub.read_custom_snapshot(link)
+
+    def test_current_one_shot_keeps_exact_audited_custom_byte_checks(self):
+        root='f5ad8741-67fd-4764-94cb-ef3889feef03';kernel='7.3.0-rc7-p2p-s2'
+        selector='gnulinux-advanced-'+root+'>gnulinux-'+kernel+'-advanced-'+root
+        snapshot={'path':mac_grub.CUSTOM_PATH,'resolved_path':mac_grub.CUSTOM_PATH,'present':True,'readlink':None,
+                  'lstat':{'mode':stat.S_IFREG|0o644,'uid':0,'gid':0,'bytes':649},'bytes':649,'sha256':mac_grub.AUDITED_CUSTOM_SHA}
+        with self.assertRaises(AssertionError):mac_grub.validate_custom(snapshot,mac_grub.AUDITED_CFG_SHA,mac_grub.AUDITED_DEFAULTS_SHA,selector)
+        with patch.object(mac_grub,'read_custom_snapshot',return_value=snapshot):
+            result=mac_grub.current_custom_cfg_state(mac_grub.AUDITED_CFG_SHA,mac_grub.AUDITED_DEFAULTS_SHA,selector,kernel,root)
+            self.assertIn('current-kernel-one-shot',result['validation_policy'])
+            with self.assertRaises(AssertionError):mac_grub.current_custom_cfg_state('changed',mac_grub.AUDITED_DEFAULTS_SHA,selector,kernel,root)
+            with self.assertRaises(AssertionError):mac_grub.current_custom_cfg_state(mac_grub.AUDITED_CFG_SHA,'changed',selector,kernel,root)
+            with self.assertRaises(ValueError):mac_grub.current_custom_cfg_state(mac_grub.AUDITED_CFG_SHA,mac_grub.AUDITED_DEFAULTS_SHA,'tbd-iommu',kernel,root)
+        with patch.object(mac_grub,'read_custom_snapshot',return_value={**snapshot,'sha256':'changed'}):
+            with self.assertRaises(AssertionError):mac_grub.current_custom_cfg_state(mac_grub.AUDITED_CFG_SHA,mac_grub.AUDITED_DEFAULTS_SHA,selector,kernel,root)
+    def test_generated_selector_must_resolve_uniquely(self):
+        roots=mac_grub.menus(CFG);roots[0]['children'].append(roots[0]['children'][0])
+        with self.assertRaisesRegex(ValueError,'ambiguous'):mac_grub.selected(roots,DEFAULT)
+        with self.assertRaises(ValueError):mac_grub.current_entry(CFG,KERNEL+'-s2',ROOT)
+
     def test_current_and_default_resolve_current_kernel(self):
         self.assertEqual(mac_grub.current_entry(CFG, KERNEL, ROOT)['selector'], DEFAULT)
         self.assertEqual(mac_grub.default_entry('GRUB_DEFAULT="'+DEFAULT+'"\n', CFG, {}, KERNEL, ROOT)['selector'], DEFAULT)
     def test_reject_wrong_root_kernel_and_rescue(self):
-        for cfg in (CFG.replace('root=UUID='+ROOT, 'root=UUID=other'), CFG.replace('vmlinuz-'+KERNEL, 'vmlinuz-other'), CFG.replace('ro quiet', 'ro single')):
+        for cfg in (CFG.replace('root=UUID='+ROOT, 'root=UUID=other'), CFG.replace('vmlinuz-'+KERNEL, 'vmlinuz-other'), CFG.replace('ro quiet', 'ro single'), CFG.replace('initrd /boot/initrd.img-'+KERNEL, 'initrd /boot/initrd.img-other')):
             with self.assertRaises(ValueError): mac_grub.current_entry(cfg, KERNEL, ROOT)
     def test_reject_pending_or_unrelated_default(self):
         with self.assertRaises(ValueError): mac_grub.default_entry('GRUB_DEFAULT="'+DEFAULT+'"', CFG, {'next_entry':'other'}, KERNEL, ROOT)
