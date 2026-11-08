@@ -12,6 +12,7 @@ pub mod netlink;
 mod processes;
 mod procfs;
 pub mod pty;
+mod ramfs_quota;
 pub mod signals;
 pub mod vfs;
 

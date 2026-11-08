@@ -3,6 +3,7 @@
 use super::*;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
+use super::ramfs_quota::{Charge, Quota};
 
 pub const REG: u32 = 0o100000;
 pub const DIR: u32 = 0o040000;
@@ -33,6 +34,9 @@ pub fn set_physical_memory(bytes: u64) {
     }
 }
 const MAX_NODES: usize = 4096;
+// Directory scans cache mounted metadata in TREE too. It must not consume the
+// RAM-inode budget needed by files and PTYs (results/continuing-work-20261107/release-6t/VFS-2964-RESULT.md).
+static RAM_NODES: Quota = Quota::new(MAX_NODES);
 const EBUSY: Errno = 16;
 const EROFS: Errno = 30;
 #[derive(Clone, Copy)]
@@ -55,6 +59,7 @@ pub struct Node {
     links: AtomicU64,
     /// A node served by a userspace filesystem (`mount.rs`).
     pub remote: Option<Remote>,
+    _ram_charge: Option<Charge<'static>>,
 }
 pub struct Remote {
     mount: Arc<super::mount::Mount>,
@@ -196,6 +201,7 @@ impl Node {
             ino: self.ino,
             links: AtomicU64::new(self.links()),
             remote,
+            _ram_charge: None,
         })
     }
     /// A RAM file's memory once something has mapped it shared.
@@ -501,14 +507,14 @@ fn insert(
     gid: u32,
     data: Vec<u8>,
 ) -> Result<Arc<Node>, Errno> {
-    if tree.nodes.len() >= MAX_NODES
-        || BYTES.load(Ordering::Relaxed) + data.len() > total_limit()
+    if BYTES.load(Ordering::Relaxed) + data.len() > total_limit()
         || data.len() > file_limit()
     {
         return Err(28);
     }
+    let charge = RAM_NODES.acquire().ok_or(28)?;
     let now = clock_ns(0);
-    let node = new_node(
+    let node = new_node_with_charge(
         tree,
         Attr {
             mode,
@@ -520,11 +526,21 @@ fn insert(
         },
         data,
         None,
+        Some(charge),
     );
     tree.nodes.insert(path, node.clone());
     Ok(node)
 }
 fn new_node(tree: &mut Tree, attr: Attr, data: Vec<u8>, remote: Option<Remote>) -> Arc<Node> {
+    new_node_with_charge(tree, attr, data, remote, None)
+}
+fn new_node_with_charge(
+    tree: &mut Tree,
+    attr: Attr,
+    data: Vec<u8>,
+    remote: Option<Remote>,
+    ram_charge: Option<Charge<'static>>,
+) -> Arc<Node> {
     BYTES.fetch_add(data.len(), Ordering::Relaxed);
     let ino = tree.next;
     tree.next += 1;
@@ -536,6 +552,7 @@ fn new_node(tree: &mut Tree, attr: Attr, data: Vec<u8>, remote: Option<Remote>) 
         ino,
         links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }),
         remote,
+        _ram_charge: ram_charge,
     })
 }
 /// The boot module already retains these bytes. Borrow them instead of charging
@@ -787,7 +804,7 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
                 total_limit() as u64 / 4096,
                 (BYTES.load(Ordering::Relaxed) as u64).div_ceil(4096),
             );
-            let nodes = TREE.lock().nodes.len() as u64;
+            let nodes = RAM_NODES.used() as u64;
             (
                 0x0102_1994,
                 [
