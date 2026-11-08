@@ -39,6 +39,7 @@ try:
   if b'rv64: shutdown unavailable; halted (success)' in tail or b'system: exit requested by init with code 0' in tail:
    reason='guest-completion-marker';break
 finally:
+ signal.alarm(0)
  sel.close()
  if child.poll() is None:
   try:os.killpg(child.pid,signal.SIGTERM)
@@ -54,8 +55,8 @@ print('\nDROSS_COHORT_RESULT='+json.dumps({'stop_reason':reason,'exit_code':chil
 
 def run(manifest_path, out):
     began=time.monotonic();manifest=run_manifest.verify(json.loads(manifest_path.read_text()))
-    if manifest['target']!='cohort-vm' or manifest['profile']!='cohort-boot' or len(manifest['artifacts'])!=2:
-        raise ValueError('cohort-vm requires cohort-boot and Image then bundle')
+    if manifest['target']!='cohort-vm' or manifest['profile'] not in ('cohort-boot','cohort-desktop-lifecycle') or len(manifest['artifacts'])!=2:
+        raise ValueError('cohort-vm requires a supported finite cohort profile and Image then bundle')
     prefix='voyage.tdf.sh:'
     if any(not e['path'].startswith(prefix) for e in manifest['artifacts']):
         raise ValueError('cohort VM inputs must be retained on Voyage /storage')
@@ -68,11 +69,12 @@ def run(manifest_path, out):
     args={'command':command,'files':files,'seconds':manifest['duration_seconds']}
     ssh=['ssh','-T','-oBatchMode=yes','-oConnectTimeout=5','voyage.tdf.sh',
          shlex.join(['python3','-u','-c',REMOTE,json.dumps(args,separators=(',',':'))])]
-    result={'target':'cohort-vm','profile':'cohort-boot','source_commit_claimed':manifest['source_commit_claimed'],
+    result={'target':'cohort-vm','profile':manifest['profile'],'source_commit_claimed':manifest['source_commit_claimed'],
             'source_provenance':'declared source; origin not independently verified','status':'fail',
             'command':command,'preparation_seconds':round(time.monotonic()-began,3),
             'controller_host':platform.node(),
             'controller_source_sha256':{p.name:run_manifest.digest(p) for p in [Path(__file__),ROOT/'rv64/cohort.py']}}
+    run_started=time.monotonic()
     try:
         with (out/'uart.log').open('wb') as log, (out/'ssh.stderr').open('wb') as errors:
             try:r=subprocess.run(ssh,stdin=subprocess.DEVNULL,stdout=log,stderr=errors,timeout=manifest['duration_seconds']+30)
@@ -81,13 +83,29 @@ def run(manifest_path, out):
         matches=[line.removeprefix('DROSS_COHORT_RESULT=') for line in text.splitlines() if line.startswith('DROSS_COHORT_RESULT=')]
         if len(matches)!=1:raise RuntimeError('remote QEMU completion receipt missing')
         result['remote']=json.loads(matches[0]);result['ssh_exit_code']=r.returncode
-        required=['rv-desktop: build '+manifest['source_commit_claimed'],'init: all checks passed']
+        required=['rv-desktop: build '+manifest['source_commit_claimed']]
+        if manifest['profile']=='cohort-boot':
+            required+=['init: all checks passed']
+        else:
+            # Existing rv64/run.py desktop gates plus the retained RAM lifecycle's
+            # Unix and owned-process cleanup gates. This is a distinct profile.
+            required+=[
+                'rv-desktop: shared-window snapshots and framebuffer presentation PASS',
+                'rv-desktop: native terminal first frame acknowledged PASS',
+                'physical DMA pin, rollback and quiescent reclamation passed',
+                'launcher: owned session children reaped PASS',
+                'rv-desktop: Unix server stopped',
+                'rv-desktop: desktop account charge 0',
+                'rv-desktop: compositor, terminal and surface reclamation PASS',
+            ]
         result['missing']=[marker for marker in required if marker not in text]
         result['failures']=[marker for marker in ('panic on cpu','init: panic','halted (failure)') if marker in text]
-        if r.returncode==0 and result['remote']['stop_reason']=='guest-completion-marker' and not result['missing'] and not result['failures']:
+        if r.returncode==0 and result['remote']['stop_reason']=='guest-completion-marker' and result['remote'].get('exit_code') in (0,-15) and not result['missing'] and not result['failures']:
             result['status']='pass'
     except BaseException as error:
         result['error']=repr(error);raise
     finally:
+        result['run_seconds']=round(time.monotonic()-run_started,3)
+        result['invocation_seconds']=round(time.monotonic()-began,3)
         (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     return result

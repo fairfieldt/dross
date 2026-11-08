@@ -17,8 +17,9 @@ A manifest is create-only. Reverification fails if a retained input changes.
 Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. Source provenance is explicitly a claim, not a build proof.
 
-Deck, Five, Indite, Enlight, phone VM and RV64 cohort VM adapters have only
-injected tests; none has been physically or VM validated. Do not use the old stability controller as a
+Hardware adapters and the phone VM adapter have injected tests only. The RV64
+desktop lifecycle profile has real Voyage VM validation using the retained mixed
+source cohort described below; this is not validation of current release images. Do not use the old stability controller as a
 generic adapter: it has fixed boot-device and entry assumptions and its cleanup
 does not verify the complete current baseline.
 
@@ -94,7 +95,9 @@ python3 dross/stability/run_prepared.py --manifest /path/to/retained/five-run.js
 ```
 
 The command retains and validates inputs before requesting the Five lease,
-then uses `unmatched-board run --class normal` inside gpuq. It verifies the
+then uses the installed `unmatched-board` normal queue and lock helpers inside
+gpuq. A small guard retains that lock after unsafe controller exit; the CLI
+timeout cannot release it prematurely. It verifies the
 board identity at a stock U-Boot prompt after a powered JTAG warm reset, uses
 the existing RAM-only runner, captures UART/JTAG logs and source marker, then
 warm-resets to the verified stock prompt again. It never performs an AC cycle,
@@ -118,7 +121,9 @@ python3 dross/stability/run_prepared.py --manifest /path/to/retained/indite-run.
   --out /path/to/retained/results/indite-run-1
 ```
 
-Each host operation runs through the granted host gpuq ticket. The controller
+The complete Mac controller runs inside one controller-mode gpuq command,
+including its SSH host operations and recovery. A fresh `gpuq run` is never
+started for cleanup after a yield request. The controller
 checks fresh host, disk, EFI and GRUB state, stages an owned EFI file and
 one-shot entry, performs one ordinary reboot and captures authenticated native
 logs. It requires a new Linux boot and matching source report. Indite selects a
@@ -150,3 +155,33 @@ The guest must report `rv-desktop: build FULL_COMMIT`, `init: all checks passed`
 and a successful halt or system exit marker. Missing markers, failure markers,
 SSH errors and deadline expiry fail the run. The remote watchdog stops only its
 own QEMU process. No VM execution has been performed for this adapter.
+
+## Ownership and hardware gates
+
+Before requesting any hardware ticket, the command requires controller-mode
+registration and checks that the registered controller's DNS address matches
+this machine's actual tailnet address. The same check runs after the wait.
+Read-only verification on this host matched `ms.tdf.sh` and local tailnet address
+`100.101.45.117` for Deck and Five. Indite and Enlight currently use agent-mode
+registrations and are rejected before requesting a ticket: their registration
+and controller route need root review after active runs finish. This command
+never changes queue registrations.
+
+On an unsafe result, the controller keeps the gpuq command and any legacy lock
+alive. It waits until recovery is verified or an operator records an explicit
+handoff in the result directory's `HANDOFF.json`, containing the matching numeric
+`ticket` and a nonempty `reason`. Invalid or unrelated handoff files do not release
+anything. Handoff releases local exclusions but does not mark recovery safe or
+release the gpuq ticket. Never kill the guardian to clear a lock.
+
+GRUB `custom.cfg` is recorded and checked. Present executable custom configuration
+is accepted only for the exact audited Enlight R5 configuration, defaults and
+custom-file hashes. The audited generated fallback exception is limited to that
+exact configuration pair. Unknown executable includes are rejected.
+
+The real retained desktop fixture uses `cohort-desktop-lifecycle`, which requires
+its existing render, terminal, DMA, child-reap, Unix-stop, zero-account and final
+surface-reclamation gates plus a successful guest completion. `cohort-boot`
+retains its separate `init: all checks passed` requirement; the first validation
+attempt under that profile remains a failure despite its guest exit code 0.
+Evidence: `results/continuing-work-20261107/shared-run-validation-20261108/`.
