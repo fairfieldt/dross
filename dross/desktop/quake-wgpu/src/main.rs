@@ -1,6 +1,7 @@
 //! Richter's game client and GPU renderer in an Oscar shared window.
 mod editor;
 mod input;
+mod loading;
 mod menu;
 mod session_control;
 use anyhow::{Result, anyhow, ensure};
@@ -20,6 +21,7 @@ use richter::{
 };
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -179,6 +181,8 @@ fn main() -> Result<()> {
     let mut previous = start;
     let mut rendered = 0u32;
     let mut world_frames = 0u32;
+    let mut pending_window = VecDeque::new();
+    let mut pending_session = VecDeque::new();
     let mut visible_world_frames = 0u32;
     let mut hashes = std::collections::HashSet::new();
     loop {
@@ -187,7 +191,11 @@ fn main() -> Result<()> {
         }
         if let Some(window) = window.as_mut() {
             for _ in 0..32 {
-                match window.poll(0) {
+                let event = match pending_window.pop_front() {
+                    Some(event) => Ok(Some(event)),
+                    None => window.poll(0),
+                };
+                match event {
                     Ok(Some(Event::Close)) => {
                         println!(
                             "ok: Quake native close after {rendered} frames, {world_frames} world frames"
@@ -237,29 +245,23 @@ fn main() -> Result<()> {
                 }
             }
         }
-        if let Some(ch) = session {
-            let mut packet = [0; 16];
-            match sys::channel_read(ch, &mut packet, &mut [], 0) {
-                Ok((n, handles)) => {
-                    match session_control::parse(&packet[..n], handles, restart_deadline.is_some())?
-                    {
-                        session_control::Message::Quit => {
-                            native_input.release(&mut input.borrow_mut())?;
-                            return Ok(());
-                        }
-                        session_control::Message::Restarted => {
-                            restart_deadline = None;
-                            console.borrow().stuff_text(format!(
-                                "connect {}\n",
-                                connect.ok_or_else(|| anyhow!("no local endpoint"))?
-                            ));
-                            println!("Quake: new game server active; reconnecting");
-                        }
-                    }
+        let session_message = match pending_session.pop_front() {
+            Some(message) => Some(message),
+            None => loading::session(session, restart_deadline.is_some())?,
+        };
+        if let Some(message) = session_message {
+            match message {
+                session_control::Message::Quit => {
+                    native_input.release(&mut input.borrow_mut())?;
+                    return Ok(());
                 }
-                Err(dross_rt::Error::PeerClosed) => return Ok(()),
-                Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
-                other => return Err(anyhow!("session control: {other:?}")),
+                session_control::Message::Restarted => {
+                    restart_deadline = None;
+                    console.borrow().stuff_text(format!(
+                        "connect {}\n", connect.ok_or_else(|| anyhow!("no local endpoint"))?
+                    ));
+                    println!("Quake: new game server active; reconnecting");
+                }
             }
         }
         if let Some(until) = restart_deadline {
@@ -319,8 +321,39 @@ fn main() -> Result<()> {
             &mut input.borrow_mut(),
             dt.num_microseconds().unwrap_or(0) as f64 / 1_000_000.,
         )?;
-        game.frame(dt, &graphics)
-            .map_err(|e| anyhow!("game: {e}"))?;
+        let mut loading_error = None;
+        let mut loading_closed = false;
+        let frame = game.frame_with_loading_control(dt, &graphics, &mut || {
+            let result = loading::poll(
+                || match window.as_mut() {
+                    None => Ok(None),
+                    Some(window) => match window.poll(0) {
+                        Ok(event) => Ok(event),
+                        Err(dross_rt::Error::PeerClosed) => Ok(Some(Event::Close)),
+                        Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => Ok(None),
+                        Err(error) => Err(anyhow!("loading input: {error:?}")),
+                    },
+                },
+                || loading::session(session, restart_deadline.is_some()),
+                &mut pending_window,
+                &mut pending_session,
+            );
+            match result {
+                Ok(true) => true,
+                Ok(false) => { loading_closed = true; false }
+                Err(error) => { loading_error = Some(error); false }
+            }
+        });
+        if let Some(error) = loading_error { return Err(error); }
+        if loading_closed {
+            native_input.release(&mut input.borrow_mut())?;
+            println!("ok: Quake native close while loading");
+            return Ok(());
+        }
+        frame.map_err(|e| anyhow!("game: {e}"))?;
+        // Window::poll has already accepted any new shared buffer. Apply its
+        // queued resize before graphics can use the previous dimensions/import.
+        if !pending_window.is_empty() || !pending_session.is_empty() { continue; }
         if let Some(game_input) = input.borrow_mut().game_input_mut() {
             game.handle_input(game_input, dt)
                 .map_err(|e| anyhow!("game input: {e}"))?;

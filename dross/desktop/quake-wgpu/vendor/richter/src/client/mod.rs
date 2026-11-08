@@ -118,6 +118,8 @@ const CONSOLE_DIVIDER: &'static str = "\
 
 #[derive(Error, Debug)]
 pub enum ClientError {
+    #[error("World loading cancelled")]
+    LoadingCancelled,
     #[error("Connection rejected: {0}")]
     ConnectionRejected(String),
     #[error("Couldn't read cvar value: {0}")]
@@ -249,6 +251,7 @@ impl Connection {
         &mut self,
         new_stage: SignOnStage,
         gfx_state: &GraphicsState,
+        loading_control: &mut dyn FnMut() -> bool,
     ) -> Result<(), ClientError> {
         use SignOnStage::*;
 
@@ -304,11 +307,12 @@ impl Connection {
                     Prespawn | ClientInfo | Begin => ConnectionState::SignOn(new_stage),
 
                     // finished signing on, build world renderer
-                    Done => ConnectionState::Connected(WorldRenderer::new(
+                    Done => ConnectionState::Connected(WorldRenderer::new_with_loading_control(
                         gfx_state,
                         self.state.models(),
                         1,
-                    )),
+                        loading_control,
+                    )?),
                 }
             }
 
@@ -329,6 +333,7 @@ impl Connection {
         console: &mut Console,
         music_player: &mut MusicPlayer,
         kick_vars: KickVars,
+        loading_control: &mut dyn FnMut() -> bool,
     ) -> Result<ConnectionStatus, ClientError> {
         use ConnectionStatus::*;
 
@@ -421,7 +426,7 @@ impl Connection {
 
                 ServerCmd::FastUpdate(ent_update) => {
                     // first update signals the last sign-on stage
-                    self.handle_signon(SignOnStage::Done, gfx_state)?;
+                    self.handle_signon(SignOnStage::Done, gfx_state, loading_control)?;
 
                     let ent_id = ent_update.ent_id as usize;
                     self.state.update_entity(ent_id, ent_update)?;
@@ -534,7 +539,7 @@ impl Connection {
                     self.state.set_view_entity(ent_id as usize)?;
                 }
 
-                ServerCmd::SignOnStage { stage } => self.handle_signon(stage, gfx_state)?,
+                ServerCmd::SignOnStage { stage } => self.handle_signon(stage, gfx_state, loading_control)?,
 
                 ServerCmd::Sound {
                     volume,
@@ -767,13 +772,14 @@ impl Connection {
         bob_vars: BobVars,
         cl_nolerp: f32,
         sv_gravity: f32,
+        loading_control: &mut dyn FnMut() -> bool,
     ) -> Result<ConnectionStatus, ClientError> {
         debug!("frame time: {}ms", frame_time.num_milliseconds());
 
         // do this _before_ parsing server messages so that we know when to
         // request the next message from the demo server.
         self.state.advance_time(frame_time);
-        match self.parse_server_msg(vfs, gfx_state, cmds, console, music_player, kick_vars)? {
+        match self.parse_server_msg(vfs, gfx_state, cmds, console, music_player, kick_vars, loading_control)? {
             ConnectionStatus::Maintain => (),
             // if Disconnect or NextDemo, delegate up the chain
             s => return Ok(s),
@@ -953,6 +959,15 @@ impl Client {
         frame_time: Duration,
         gfx_state: &GraphicsState,
     ) -> Result<(), ClientError> {
+        self.frame_with_loading_control(frame_time, gfx_state, &mut || true)
+    }
+
+    pub fn frame_with_loading_control(
+        &mut self,
+        frame_time: Duration,
+        gfx_state: &GraphicsState,
+        loading_control: &mut dyn FnMut() -> bool,
+    ) -> Result<(), ClientError> {
         let cl_nolerp = self.cvar_value("cl_nolerp")?;
         let sv_gravity = self.cvar_value("sv_gravity")?;
         let idle_vars = self.idle_vars()?;
@@ -974,6 +989,7 @@ impl Client {
                 bob_vars,
                 cl_nolerp,
                 sv_gravity,
+                loading_control,
             )?,
             None => ConnectionStatus::Disconnect,
         };

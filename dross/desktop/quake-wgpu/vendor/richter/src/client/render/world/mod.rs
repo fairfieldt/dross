@@ -34,6 +34,7 @@ use crate::{
     },
 };
 
+use crate::client::ClientError;
 use bumpalo::Bump;
 use cgmath::{Euler, InnerSpace, Matrix4, SquareMatrix as _, Vector3, Vector4};
 use chrono::Duration;
@@ -316,6 +317,16 @@ pub struct WorldRenderer {
 
 impl WorldRenderer {
     pub fn new(state: &GraphicsState, models: &[Model], worldmodel_id: usize) -> WorldRenderer {
+        Self::new_with_loading_control(state, models, worldmodel_id, &mut || true)
+            .expect("world construction without cancellation")
+    }
+
+    pub fn new_with_loading_control(
+        state: &GraphicsState,
+        models: &[Model],
+        worldmodel_id: usize,
+        loading_control: &mut dyn FnMut() -> bool,
+    ) -> Result<WorldRenderer, ClientError> {
         let mut worldmodel_renderer = None;
         let mut entity_renderers = Vec::new();
         let mut brush_textures = BrushTextureCache::new();
@@ -326,13 +337,13 @@ impl WorldRenderer {
         });
 
         for (i, model) in models.iter().enumerate() {
+            if !loading_control() { return Err(ClientError::LoadingCancelled); }
             if i == worldmodel_id {
                 match *model.kind() {
                     ModelKind::Brush(ref bmodel) => {
                         worldmodel_renderer = Some(
                             BrushRendererBuilder::new(bmodel, true)
-                                .build(state, &mut brush_textures)
-                                .unwrap(),
+                                .build(state, &mut brush_textures, loading_control)?,
                         );
                     }
                     _ => panic!("Invalid worldmodel"),
@@ -346,8 +357,7 @@ impl WorldRenderer {
                     ModelKind::Brush(ref bmodel) => {
                         entity_renderers.push(EntityRenderer::Brush(
                             BrushRendererBuilder::new(bmodel, false)
-                                .build(state, &mut brush_textures)
-                                .unwrap(),
+                                .build(state, &mut brush_textures, loading_control)?,
                         ));
                     }
 
@@ -364,12 +374,12 @@ impl WorldRenderer {
             }
         }
 
-        WorldRenderer {
+        Ok(WorldRenderer {
             worldmodel_renderer: worldmodel_renderer.unwrap(),
             entity_renderers,
             world_uniform_block,
             entity_uniform_blocks: RefCell::new(Vec::new()),
-        }
+        })
     }
 
     pub fn update_uniform_buffers<'a, I>(

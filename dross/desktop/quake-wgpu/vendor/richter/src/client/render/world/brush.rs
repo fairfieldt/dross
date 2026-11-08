@@ -45,10 +45,10 @@ use crate::{
     },
 };
 
+use crate::client::ClientError;
 use bumpalo::Bump;
 use cgmath::{InnerSpace as _, Matrix4, Vector3};
 use chrono::Duration;
-use failure::Error;
 use super::lightmap_atlas::LightmapAtlas;
 
 pub struct BrushPipeline {
@@ -611,13 +611,15 @@ impl BrushRendererBuilder {
         mut self,
         state: &GraphicsState,
         cache: &mut BrushTextureCache,
-    ) -> Result<BrushRenderer, Error> {
+        loading_control: &mut dyn FnMut() -> bool,
+    ) -> Result<BrushRenderer, ClientError> {
         let key = Rc::as_ptr(&self.bsp_data);
         let (textures, per_texture_bind_groups, lightmaps) = if let Some(pool) = cache.get(&key) {
             debug_assert!(Rc::ptr_eq(&pool.bsp_data, &self.bsp_data));
             (pool.textures.clone(), pool.bind_groups.clone(), pool.lightmaps.clone())
         } else {
             for tex in self.bsp_data.textures().iter() {
+                if !loading_control() { return Err(ClientError::LoadingCancelled); }
                 self.textures.push(self.create_brush_texture(state, tex));
             }
             let textures = Rc::new(std::mem::take(&mut self.textures));
@@ -636,6 +638,9 @@ impl BrushRendererBuilder {
         // bsp_face_id is the id of the face in the bsp data
         // face_id is the new id of the face in the renderer
         for bsp_face_id in self.face_range.start..self.face_range.end {
+            if (bsp_face_id - self.face_range.start) % 32 == 0 && !loading_control() {
+                return Err(ClientError::LoadingCancelled);
+            }
             let face_id = self.faces.len();
             let face = self.create_face(bsp_face_id, &lightmaps);
             self.faces.push(face);
@@ -648,6 +653,7 @@ impl BrushRendererBuilder {
                 .push(face_id);
         }
 
+        if !loading_control() { return Err(ClientError::LoadingCancelled); }
         use wgpu::util::DeviceExt as _;
         let vertex_buffer = state
             .device()
