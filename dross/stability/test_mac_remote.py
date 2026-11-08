@@ -60,6 +60,21 @@ class MacRemoteTests(unittest.TestCase):
         self.config['before']=mac_remote.take_snapshot(self.config)
         incoming=io.TextIOWrapper(io.BytesIO(self.image if data is None else data))
         with patch.object(mac_remote.sys,'stdin',incoming):return mac_remote.stage(self.config)
+    def test_image_is_fsynced_before_boot_selection(self):
+        calls=[];original=self.cmd
+        def command(args,timeout=60):
+            if '--bootnext' in args:self.assertEqual(calls,['image-fsync'])
+            return original(args,timeout)
+        with patch.object(mac_remote.os,'fsync',side_effect=lambda fd:calls.append('image-fsync')),patch.object(mac_remote,'cmd',command):
+            self.stage()
+        self.assertEqual(calls,['image-fsync'])
+    def test_image_fsync_failure_prevents_boot_selection_and_restores(self):
+        with patch.object(mac_remote.os,'fsync',side_effect=OSError('injected image flush failure')):
+            with self.assertRaisesRegex(OSError,'image flush'):self.stage()
+        self.assertIsNone(self.entry);self.assertIsNone(self.next)
+        self.assertTrue(mac_remote.restore(self.config)['restored'])
+        self.assertFalse((self.mount/'EFI'/('dross-run-'+self.token)).exists())
+
     def test_enlight_current_policy_uses_one_shot_and_restores_exact_baseline(self):
         self.config.update(target='enlight',return_policy='current-kernel-one-shot')
         self.stage();self.assertEqual(self.grub_reboots,['selected'])

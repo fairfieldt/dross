@@ -136,7 +136,11 @@ def stage(config):
         folder = mount/'EFI'/('dross-run-'+config['token']); folder.mkdir(mode=0o700)
         (folder/'owner').write_text(config['token'])
         image = folder/'BOOTX64.EFI'
-        with image.open('xb') as stream: shutil.copyfileobj(sys.stdin.buffer, stream, length=4 << 20)
+        with image.open('xb') as stream:
+            shutil.copyfileobj(sys.stdin.buffer, stream, length=4 << 20)
+            # Match the proven R5 copy path: drain image writes before the
+            # separately bounded volume sync (shared-run-physical-20261108).
+            stream.flush(); os.fsync(stream.fileno())
         if image.stat().st_size != config['size'] or digest(image) != config['sha256']:
             raise ValueError('image hash mismatch')
     finally: finish_volume(mount, owned)
