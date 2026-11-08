@@ -1,5 +1,6 @@
 pub mod alias;
 pub mod brush;
+mod lightmap_atlas;
 pub mod deferred;
 pub mod particle;
 pub mod postprocess;

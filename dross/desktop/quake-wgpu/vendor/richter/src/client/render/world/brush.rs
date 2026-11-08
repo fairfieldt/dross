@@ -33,7 +33,7 @@ use crate::{
         pipeline::PushConstantUpdate,
         warp,
         world::{BindGroupLayoutId, WorldPipelineBase},
-        Camera, GraphicsState, LightmapData, Pipeline, TextureData,
+        Camera, GraphicsState, Pipeline, TextureData,
     },
     common::{
         bsp::{
@@ -49,6 +49,7 @@ use bumpalo::Bump;
 use cgmath::{InnerSpace as _, Matrix4, Vector3};
 use chrono::Duration;
 use failure::Error;
+use super::lightmap_atlas::LightmapAtlas;
 
 pub struct BrushPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -306,7 +307,7 @@ struct BrushFace {
 
     texture_id: usize,
 
-    lightmap_ids: Vec<usize>,
+    lightmap_page: usize,
     light_styles: [u8; 4],
 
     /// Indicates whether the face should be drawn this frame.
@@ -334,13 +335,14 @@ where
 }
 
 // One world uses one GraphicsState. Inline BSP models share immutable texture
-// pixels and their matching bind-group indices, but keep geometry and lightmaps.
+// pixels, lightmap pages and matching bindings, but keep model geometry.
 // Repeated creation was observed in results/continuing-work-20261107/five-quake-b107.
 pub(super) struct BrushTexturePool {
     // Keep the identity alive for as long as its address is a cache key.
     bsp_data: Rc<BspData>,
     textures: Rc<Vec<BrushTexture>>,
     bind_groups: Rc<Vec<wgpu::BindGroup>>,
+    lightmaps: Rc<LightmapAtlas>,
 }
 
 pub(super) type BrushTextureCache = HashMap<*const BspData, BrushTexturePool>;
@@ -352,13 +354,11 @@ pub struct BrushRendererBuilder {
     leaves: Option<Vec<BrushLeaf>>,
 
     per_texture_bind_groups: RefCell<Vec<wgpu::BindGroup>>,
-    per_face_bind_groups: Vec<wgpu::BindGroup>,
 
     vertices: Vec<BrushVertex>,
     faces: Vec<BrushFace>,
     texture_chains: HashMap<usize, Vec<usize>>,
     textures: Vec<BrushTexture>,
-    lightmaps: Vec<wgpu::Texture>,
     //lightmap_views: Vec<wgpu::TextureView>,
 }
 
@@ -378,17 +378,15 @@ impl BrushRendererBuilder {
                 None
             },
             per_texture_bind_groups: RefCell::new(Vec::new()),
-            per_face_bind_groups: Vec::new(),
             vertices: Vec::new(),
             faces: Vec::new(),
             texture_chains: HashMap::new(),
             textures: Vec::new(),
-            lightmaps: Vec::new(),
             //lightmap_views: Vec::new(),
         }
     }
 
-    fn create_face(&mut self, state: &GraphicsState, face_id: usize) -> BrushFace {
+    fn create_face(&mut self, face_id: usize, lightmaps: &LightmapAtlas) -> BrushFace {
         let face = &self.bsp_data.faces()[face_id];
         let face_vert_id = self.vertices.len();
         let texinfo = &self.bsp_data.texinfo()[face.texinfo_id];
@@ -463,27 +461,8 @@ impl BrushRendererBuilder {
             }
         }
 
-        // build the lightmaps
-        let lightmaps = if !texinfo.special {
-            self.bsp_data.face_lightmaps(face_id)
-        } else {
-            Vec::new()
-        };
-
-        let mut lightmap_ids = Vec::new();
-        for lightmap in lightmaps {
-            let lightmap_data = TextureData::Lightmap(LightmapData {
-                lightmap: Cow::Borrowed(lightmap.data()),
-            });
-
-            let texture =
-                state.create_texture(None, lightmap.width(), lightmap.height(), &lightmap_data);
-
-            let id = self.lightmaps.len();
-            self.lightmaps.push(texture);
-            //self.lightmap_views
-            //.push(self.lightmaps[id].create_view(&Default::default()));
-            lightmap_ids.push(id);
+        for vertex in &mut self.vertices[face_vert_id..] {
+            vertex.lightmap_texcoord = lightmaps.uv(face_id, vertex.lightmap_texcoord);
         }
 
         BrushFace {
@@ -491,7 +470,7 @@ impl BrushRendererBuilder {
             min,
             max,
             texture_id: texinfo.tex_id as usize,
-            lightmap_ids,
+            lightmap_page: lightmaps.page(face_id),
             light_styles: face.light_styles,
             draw_flag: Cell::new(true),
         }
@@ -518,31 +497,6 @@ impl BrushRendererBuilder {
                     resource: wgpu::BindingResource::TextureView(&tex.fullbright_view),
                 },
             ],
-        };
-        state.device().create_bind_group(&desc)
-    }
-
-    fn create_per_face_bind_group(&self, state: &GraphicsState, face_id: usize) -> wgpu::BindGroup {
-        let mut lightmap_views: Vec<_> = self.faces[face_id]
-            .lightmap_ids
-            .iter()
-            .map(|id| self.lightmaps[*id].create_view(&Default::default()))
-            .collect();
-        lightmap_views.resize_with(4, || {
-            state.default_lightmap().create_view(&Default::default())
-        });
-
-        let lightmap_view_refs = lightmap_views.iter().collect::<Vec<_>>();
-
-        let layout = &state
-            .brush_pipeline()
-            .bind_group_layout(BindGroupLayoutId::PerFace);
-        let desc = wgpu::BindGroupDescriptor {
-            label: Some("per-face bind group"),
-            layout,
-            entries: &lightmap_view_refs.iter().enumerate().map(|(i,view)|wgpu::BindGroupEntry {
-                binding:i as u32,resource:wgpu::BindingResource::TextureView(view)
-            }).collect::<Vec<_>>(),
         };
         state.device().create_bind_group(&desc)
     }
@@ -659,29 +613,31 @@ impl BrushRendererBuilder {
         cache: &mut BrushTextureCache,
     ) -> Result<BrushRenderer, Error> {
         let key = Rc::as_ptr(&self.bsp_data);
-        let (textures, per_texture_bind_groups) = if let Some(pool) = cache.get(&key) {
+        let (textures, per_texture_bind_groups, lightmaps) = if let Some(pool) = cache.get(&key) {
             debug_assert!(Rc::ptr_eq(&pool.bsp_data, &self.bsp_data));
-            (pool.textures.clone(), pool.bind_groups.clone())
+            (pool.textures.clone(), pool.bind_groups.clone(), pool.lightmaps.clone())
         } else {
             for tex in self.bsp_data.textures().iter() {
                 self.textures.push(self.create_brush_texture(state, tex));
             }
             let textures = Rc::new(std::mem::take(&mut self.textures));
             let bind_groups = Rc::new(self.per_texture_bind_groups.take());
+            let lightmaps = Rc::new(LightmapAtlas::new(state, &self.bsp_data));
             cache.insert(key, BrushTexturePool {
                 bsp_data: self.bsp_data.clone(),
                 textures: textures.clone(),
                 bind_groups: bind_groups.clone(),
+                lightmaps: lightmaps.clone(),
             });
-            (textures, bind_groups)
+            (textures, bind_groups, lightmaps)
         };
 
-        // generate faces, vertices and lightmaps
+        // Generate geometry using the shared BSP lightmap placements.
         // bsp_face_id is the id of the face in the bsp data
         // face_id is the new id of the face in the renderer
         for bsp_face_id in self.face_range.start..self.face_range.end {
             let face_id = self.faces.len();
-            let face = self.create_face(state, bsp_face_id);
+            let face = self.create_face(bsp_face_id, &lightmaps);
             self.faces.push(face);
 
             let face_tex_id = self.faces[face_id].texture_id;
@@ -690,10 +646,6 @@ impl BrushRendererBuilder {
                 .entry(face_tex_id)
                 .or_insert(Vec::new())
                 .push(face_id);
-
-            // generate face bind group
-            let per_face_bind_group = self.create_per_face_bind_group(state, face_id);
-            self.per_face_bind_groups.push(per_face_bind_group);
         }
 
         use wgpu::util::DeviceExt as _;
@@ -710,11 +662,10 @@ impl BrushRendererBuilder {
             vertex_buffer,
             leaves: self.leaves,
             per_texture_bind_groups,
-            per_face_bind_groups: self.per_face_bind_groups,
             texture_chains: self.texture_chains,
             faces: self.faces,
             textures,
-            lightmaps: self.lightmaps,
+            lightmaps,
             //lightmap_views: self.lightmap_views,
         })
     }
@@ -727,14 +678,13 @@ pub struct BrushRenderer {
 
     vertex_buffer: wgpu::Buffer,
     per_texture_bind_groups: Rc<Vec<wgpu::BindGroup>>,
-    per_face_bind_groups: Vec<wgpu::BindGroup>,
 
     // faces are grouped by texture to reduce the number of texture rebinds
     // texture_chains maps texture ids to face ids
     texture_chains: HashMap<usize, Vec<usize>>,
     faces: Vec<BrushFace>,
     textures: Rc<Vec<BrushTexture>>,
-    lightmaps: Vec<wgpu::Texture>,
+    lightmaps: Rc<LightmapAtlas>,
     //lightmap_views: Vec<wgpu::TextureView>,
 }
 
@@ -769,6 +719,7 @@ impl BrushRenderer {
             }
         }
 
+        let mut bound_lightmap_page = None;
         for (tex_id, face_ids) in self.texture_chains.iter() {
             use PushConstantUpdate::*;
             BrushPipeline::set_push_constants(
@@ -815,11 +766,14 @@ impl BrushRenderer {
                     continue;
                 }
 
-                pass.set_bind_group(
-                    BindGroupLayoutId::PerFace as u32,
-                    &self.per_face_bind_groups[*face_id],
-                    &[],
-                );
+                if bound_lightmap_page != Some(face.lightmap_page) {
+                    pass.set_bind_group(
+                        BindGroupLayoutId::PerFace as u32,
+                        self.lightmaps.bind_group(face.lightmap_page),
+                        &[],
+                    );
+                    bound_lightmap_page = Some(face.lightmap_page);
+                }
 
                 pass.draw(face.vertices.clone(), 0..1);
             }
