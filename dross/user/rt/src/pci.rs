@@ -316,6 +316,21 @@ impl Mmio {
             "mmio access at {offset:#x} past {:#x} or misaligned", self.len);
         self.base + offset as u64
     }
+    pub fn write8(&self, offset: usize, value: u8) {
+        crate::io::device_fence();
+        unsafe { (self.at(offset, 1) as *mut u8).write_volatile(value) };
+        crate::io::device_fence();
+    }
+    pub fn read16(&self, offset: usize) -> u16 {
+        crate::io::device_fence();
+        let value = unsafe { (self.at(offset, 2) as *const u16).read_volatile() };
+        crate::io::device_fence(); value
+    }
+    pub fn write16(&self, offset: usize, value: u16) {
+        crate::io::device_fence();
+        unsafe { (self.at(offset, 2) as *mut u16).write_volatile(value) };
+        crate::io::device_fence();
+    }
     pub fn read32(&self, offset: usize) -> u32 {
         crate::io::device_fence();
         // SAFETY: inside the mapped BAR.

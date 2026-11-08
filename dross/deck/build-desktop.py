@@ -83,12 +83,16 @@ def network_driver_lines(args):
         lines += ['broker @netadmin=admin/net ' + ('@fsadmin=admin/files ' if data else '')
                   + '@services=view/desktop %rules/desktop='
                   + ('files:files,source:files,' if data else '') + 'net/connect:network']
-    lines += ['native usbd ' + ('@disk=block ' if data else '') + ('' if wifi else '@ethernet=ethernet ')
+    sd = getattr(args, 'sd_data', False)
+    if sd:
+        lines.append(f'native sdhcid @disk=block @module/sdhcid=self-image %source={args.source_sha} '
+                     f'%module-sha={args.sd_module_sha} %module-bytes={args.sd_module_bytes}')
+    lines += ['native usbd ' + ('@disk=block ' if data and not sd else '') + ('' if wifi else '@ethernet=ethernet ')
               + '@seat=seat %width=1280 %height=800']
     if data:
         lines.append('native fsd @disk=block @data=service ' +
                      ('@fsadmin=services @fsready=ready %files-root=/home %source-root=/src ' if full else '') +
-                     ('%epoch=$boot-epoch ' if full else '') + '%writable=1')
+                     ('%epoch=$boot-epoch ' if full else '') + '%writable=1' + (' %uuid=ea51d279-682c-45ac-bc9f-e19915151515' if sd else ''))
     if wifi:
         lines.append('native deck-wifi @ethernet=ethernet '
                      '@module/rtw8822c_fw.bin=file/rtw8822c_fw.bin '
@@ -137,6 +141,7 @@ def main(profile="deck"):
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
+    parser.add_argument('--sd-data', action='store_true', help='mount the prepared microSD data partition at /data')
     parser.add_argument('--six', action='store_true', help='include compiler, Git and language tools in the prepared data tree')
     parser.add_argument('--quake-data', type=Path, help='private directory containing id1/pak0.pak')
     parser.add_argument('--source-tree', type=Path, help='source to copy into the prepared /src; defaults to this checkout')
@@ -148,6 +153,10 @@ def main(profile="deck"):
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
     args = parser.parse_args()
     args.profile = profile
+    if args.sd_data:
+        args.data = True
+        if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
+            parser.error('--sd-data needs the Deck profile and verified --source-sha')
     if profile == 'indite':
         OUT = ROOT / 'target/mac-desktop'
         if args.check or args.wifi_credentials or args.display_core:
@@ -217,6 +226,10 @@ def main(profile="deck"):
          '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd', '-p', 'fsd',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
+    if args.sd_data:
+        run(['cargo', 'build', '--manifest-path', ROOT / 'user/sdhcid/Cargo.toml', '--features', 'native',
+             '--bin', 'sdhcid', '--release', '--target', 'x86_64-unknown-none', '--target-dir', OUT / 'sd-cargo'],
+            env={**os.environ, 'DROSS_BUILD_SHA': args.source_sha, 'DROSS_SOURCE_SHA': args.source_sha})
     if not args.check:
         run(['cargo', 'build', '-p', 'dross-serviced', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
@@ -256,6 +269,10 @@ def stage(args, mesa, target):
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
     if args.data:
         files['fsd'] = (binaries / 'fsd').read_bytes()
+    if getattr(args, 'sd_data', False):
+        files['sdhcid'] = (OUT / 'sd-cargo/x86_64-unknown-none/release/sdhcid').read_bytes()
+        args.sd_module_bytes = len(files['sdhcid'])
+        args.sd_module_sha = hashlib.sha256(files['sdhcid']).hexdigest()
     if not args.check:
         files['serviced'] = (binaries / 'serviced').read_bytes()
         files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()

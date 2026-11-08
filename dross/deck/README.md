@@ -568,6 +568,74 @@ source are separate broker roots, with fresh connections for each app start.
 `desktop/ui-native/test-qemu.py --six-deck` tests the Six disk layout with the
 CPU window server.
 
+`--sd-data` instead grants the exact qualified O2/SH64G block owner to fsd and
+pins its ext4 UUID. It preserves USB input and optional dock networking without
+giving USB the block channel. The docked finite pilot below qualifies SD-backed
+storage with the full desktop startup; undocked boot remains a separate gate.
+
+On a Linux build host, `deck/sd-desktop.py` can package a retained, hash-verified
+production desktop and a pinned `sdhcid` module from the qualified storage source.
+It requires `--state` from `sd-state.py`: a clean, read-only stopped export of
+the current owned USB namespace. The original snapshot, immutable factory
+reference and mutable overlay remain separate. Home, edited source/projects,
+`.six-tools`, ownership, links, xattrs and nanosecond mtimes are preserved. Known
+RAM-root links/configs point into that same namespace; user files are not rewritten.
+Pass the archived packaging
+commit, the SD module's own source commit, the retained bundle SHA256, new output
+and loader-target directories, and the retained mtools directory. It emits a
+finite full-desktop profile and a production profile with explicit component
+provenance, a measured-size ext4 seed, and the unchanged exact-card GPT layout.
+A root Linux build populates a new owned ext4 image and uses a temporary owned
+loop mount to retain subsecond mtimes. It never installs or changes boot entries.
+The captured state must still match the stopped USB namespace before migration;
+refresh and rebuild if the user has changed files since the export.
+
+The ESP contains `EFI/DROSS/SD-DROSS.EFI` and no removable `BOOTX64.EFI` fallback.
+The first finite boot is intended for a separately reviewed temporary create-only
+SD boot entry and BootNext, without adding SD to BootOrder. The finite profile
+starts the full desktop, observes it for 30 seconds and requests an ordinary
+reboot; it leaves the firmware watchdog available and omits the feeder. Both
+profiles omit `boot.trace`, which otherwise writes a trace and runtime variable.
+Installation must preserve the previous qualification filesystem externally
+before replacing it, keep one exclusive media descriptor throughout, and verify
+both GPT copies unchanged. A small seed does not claim the whole data partition's
+capacity, and no sparse-copy shortcut assumes the physical card is zero.
+
+The captured full tree occupies about 1.62 GB of a 2 GiB filesystem, leaving
+525,590,528 bytes free. All 13,545 captured objects match the image in
+`results/deck-sd-desktop-20261108/state3-image-audit.json`. The first stateful
+QEMU native write hit its existing 20-second service bound; later Unix save
+and independent cold native/Unix readback passed. That first cohort remains a
+failure, retained under `qemu-state-1`; the cold verify and wrong-source rejection
+are under `qemu-state-2`. GCC and Git start in QEMU, but the earlier factory
+Rust startup exceeded its 180-second control
+bound; this remains an unqualified usability result. The qualified driver stays
+at 25 MHz, one-bit, single-block PIO. Measure relevant cold file and tool startup
+on hardware before claiming tool usability or retaining another transfer mode.
+`sd-desktop-check` provides a separate finite diagnostic with stage marks around
+exclusive creation of a new file, write, sync, close, reopen and read. Its service
+bounds remain 20 seconds. It never truncates an existing user file.
+
+The physical docked pilot under ticket81 booted the unique SD EFI through a
+temporary full SD device path and BootNext, with the USB EFI left unchanged.
+Native and Unix paths each saved, synced and reopened a new 8192-byte file;
+independent SteamOS readback verified both after the normal return. The native
+save lifecycle took 0.708 seconds. The full 11-app launcher and all three
+production Vulkan checks logged success. Exact original EFI settings and USB
+files were restored, protected SD ESP/GPT hashes matched, and owned descriptors,
+mounts, receivers and inhibitor were cleaned before the actual lease release.
+Evidence is in `results/deck-sd-desktop-20261108/pilot-attempt-4/physical-pilot-4/`.
+This is a bounded boot-path proof, not cryptographic firmware attestation.
+
+Physical Rust `--version` was killed and reaped at its 8-second diagnostic bound;
+tool usability remains unqualified. The camera missed the GUI interval, so a
+desktop photo and undocked operation also remain unqualified. Earlier host
+preflight and emulator failures remain in their original attempt directories.
+The installed filesystem now contains live saved files: future activation must
+update only the ESP while preserving data and GPT, rather than reinstalling the
+seed. The installed finite diagnostic has no watchdog feeder; the prepared
+production profile has not yet been activated on this SD card.
+
 `--proxy IPv4:port` passes a SOCKS5 route to Webb3. `--webb3 HOST:port` defaults
 to `webb3.tdf.sh:8789`; `--webb3-at IPv4:port` can specify its direct address
 while retaining its TLS name. Native DNS and real enrollment are separate gates.
