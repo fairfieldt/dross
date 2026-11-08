@@ -36,7 +36,6 @@ extern crate bitflags;
 extern crate byteorder;
 extern crate cgmath;
 extern crate chrono;
-extern crate env_logger;
 #[macro_use]
 extern crate failure;
 #[macro_use]
@@ -49,7 +48,10 @@ extern crate num_derive;
 extern crate rand;
 extern crate regex;
 extern crate rodio;
+#[cfg(not(target_os = "dross"))]
 extern crate winit;
+#[cfg(target_os = "dross")]
+extern crate quake_events as winit;
 
 pub mod client;
 pub mod common;

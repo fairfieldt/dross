@@ -1,4 +1,6 @@
 //! Richter's game client and GPU renderer in an Oscar shared window.
+#[cfg(target_os = "dross")]
+extern crate quake_events as winit;
 mod editor;
 mod input;
 mod loading;

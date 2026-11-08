@@ -23,6 +23,7 @@ pub mod bitset;
 pub mod bsp;
 pub mod console;
 pub mod engine;
+#[cfg(not(target_os = "dross"))]
 pub mod host;
 pub mod math;
 pub mod mdl;
