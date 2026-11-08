@@ -570,8 +570,8 @@ CPU window server.
 
 `--sd-data` instead grants the exact qualified O2/SH64G block owner to fsd and
 pins its ext4 UUID. It preserves USB input and optional dock networking without
-giving USB the block channel. Its full desktop startup still needs physical
-acceptance; the short storage qualification does not establish undocked boot.
+giving USB the block channel. The docked finite pilot below qualifies SD-backed
+storage with the full desktop startup; undocked boot remains a separate gate.
 
 On a Linux build host, `deck/sd-desktop.py` can package a retained, hash-verified
 production desktop and a pinned `sdhcid` module from the qualified storage source.
@@ -615,6 +615,26 @@ on hardware before claiming tool usability or retaining another transfer mode.
 `sd-desktop-check` provides a separate finite diagnostic with stage marks around
 exclusive creation of a new file, write, sync, close, reopen and read. Its service
 bounds remain 20 seconds. It never truncates an existing user file.
+
+The physical docked pilot under ticket81 booted the unique SD EFI through a
+temporary full SD device path and BootNext, with the USB EFI left unchanged.
+Native and Unix paths each saved, synced and reopened a new 8192-byte file;
+independent SteamOS readback verified both after the normal return. The native
+save lifecycle took 0.708 seconds. The full 11-app launcher and all three
+production Vulkan checks logged success. Exact original EFI settings and USB
+files were restored, protected SD ESP/GPT hashes matched, and owned descriptors,
+mounts, receivers and inhibitor were cleaned before the actual lease release.
+Evidence is in `results/deck-sd-desktop-20261108/pilot-attempt-4/physical-pilot-4/`.
+This is a bounded boot-path proof, not cryptographic firmware attestation.
+
+Physical Rust `--version` was killed and reaped at its 8-second diagnostic bound;
+tool usability remains unqualified. The camera missed the GUI interval, so a
+desktop photo and undocked operation also remain unqualified. Earlier host
+preflight and emulator failures remain in their original attempt directories.
+The installed filesystem now contains live saved files: future activation must
+update only the ESP while preserving data and GPT, rather than reinstalling the
+seed. The installed finite diagnostic has no watchdog feeder; the prepared
+production profile has not yet been activated on this SD card.
 
 `--proxy IPv4:port` passes a SOCKS5 route to Webb3. `--webb3 HOST:port` defaults
 to `webb3.tdf.sh:8789`; `--webb3-at IPv4:port` can specify its direct address
