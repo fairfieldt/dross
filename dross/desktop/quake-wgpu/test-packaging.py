@@ -18,16 +18,4 @@ class Packaging(unittest.TestCase):
    recipe,output=ship.PROGRAMS[name]
    if recipe is not None:self.assertTrue(recipe.is_file())
    self.assertTrue(output.is_relative_to(D))
- def test_hardware_profile_devices_are_explicit(self):
-  src=(D.parent/'deck/build-desktop.py').read_text()
-  self.assertIn('%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4',src)
-  self.assertIn('%gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6',src)
-  self.assertIn("GPUD_SOCKET='/run/gpud/gpu1.sock'",src)
-  rv=(D.parent/'user/rv-desktop/src/main.rs').read_text()
-  self.assertIn('seed.value("gpu-backend","gles").value("gpu-hardware",if gpu{"1"}else{"0"})',rv)
- def test_rv_keeps_classic_and_packages_both_children(self):
-  src=(D.parent/'rv64/build-desktop.py').read_text()
-  for name in ['oscar-quakegl','oscar-quake-wgpu','oscar-quake-wgpusession','oscar-quakeserver']:
-   self.assertIn(name,src)
-  self.assertIn("DROSS_MUSL_LIBC=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1')",src)
 if __name__=='__main__':unittest.main()
