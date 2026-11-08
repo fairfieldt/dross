@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+mod frame;
+
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 400;
 struct Game {
@@ -18,6 +20,8 @@ struct Game {
     delivered: [bool; 256],
     quit: bool,
     frames: u64,
+    scaled: Vec<u32>,
+    failed: bool,
     #[cfg(feature = "acceptance")]
     observer: Option<Handle>,
 }
@@ -109,6 +113,8 @@ pub extern "C" fn DG_Init() {
         "Doom",
     )
     .expect("Doom window");
+    let (width, height) = window.dimensions();
+    println!("Doom: framebuffer {WIDTH}x{HEIGHT}, window {width}x{height}");
     *GAME.lock().unwrap() = Some(Game {
         window,
         keys: [false; 256],
@@ -116,6 +122,8 @@ pub extern "C" fn DG_Init() {
         delivered: [false; 256],
         quit: false,
         frames: 0,
+        scaled: Vec::new(),
+        failed: false,
         #[cfg(feature = "acceptance")]
         observer: b.handle("check"),
     });
@@ -142,10 +150,21 @@ pub extern "C" fn DG_DrawFrame() {
     // SAFETY: DoomGeneric allocates exactly WIDTH*HEIGHT u32s before DG_Init;
     // engine execution and this callback are on one thread.
     let pixels = unsafe { std::slice::from_raw_parts(DG_ScreenBuffer, (WIDTH * HEIGHT) as usize) };
-    match game.window.present(pixels) {
+    let dimensions = game.window.dimensions();
+    let output = if dimensions == (WIDTH, HEIGHT) {
+        pixels
+    } else {
+        frame::fit(pixels, (WIDTH, HEIGHT), dimensions, &mut game.scaled);
+        &game.scaled
+    };
+    match game.window.present(output) {
         Ok(()) => game.frames += 1,
         Err(Error::ShouldWait) => {}
-        Err(_) => game.quit = true,
+        Err(error) => {
+            eprintln!("Doom: present failed: {error:?}");
+            game.failed = true;
+            game.quit = true;
+        }
     }
 }
 #[unsafe(no_mangle)]
@@ -200,5 +219,10 @@ fn main() {
         }
     }
     // Window Drop releases the mapping/channel and asks windowd to remove it.
-    drop(GAME.lock().unwrap().take());
+    let game = GAME.lock().unwrap().take();
+    let failed = game.as_ref().is_some_and(|g| g.failed);
+    drop(game);
+    if failed {
+        std::process::exit(1);
+    }
 }
