@@ -29,8 +29,6 @@ for name, expected in manifest['files'].items():
     if digest != expected['sha256']:
         sys.exit(f'Artifact hash mismatch: {name}')
 display = manifest.get('geometry')
-if display and shutil.disk_usage(directory).free < 40 << 30:
-    sys.exit('The desktop volume needs at least 40 GiB free.')
 run_directory = directory / f'run-{time.time_ns()}'
 run_directory.mkdir()
 sockets = tempfile.TemporaryDirectory(prefix='dross-desktop-')

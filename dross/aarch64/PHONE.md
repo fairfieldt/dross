@@ -9,7 +9,7 @@ MESA=/path/to/aarch64-mesa QUAKE_DATA=/path/to/id1 \
   --source-sha FULL_COMMIT_SHA --out /storage/results/6t-FULL_COMMIT_SHA
 ```
 
-Copy the finished artifact directory to a volume with at least 40 GiB free. Keep `data.img`: it holds saved files across VM restarts. Run on an ARM64 Mac or Linux host:
+Copy the finished artifact directory to the runtime volume. Keep `data.img`: it holds saved files across VM restarts. Run on an ARM64 Mac or Linux host:
 
 ```sh
 python3 dross/aarch64/phone.py --desktop /path/to/6t-FULL_COMMIT_SHA
