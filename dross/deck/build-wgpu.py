@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import tarfile
@@ -76,15 +77,18 @@ def fixture_config(base):
     if gpu is None:
         raise ValueError('base has no GPU service')
     lines = lines[:gpu + 1]
+    # gpud serves the fixture a channel of its own, not a socket (an older base names one).
+    lines[gpu] = re.sub(r' --socket \S+', '', lines[gpu]).replace('start gpud ', 'start gpud @gpu-wgpurun=client ', 1)
+    lines.insert(1, 'channel gpu-wgpurun')
     lines = [line for line in lines if not line.startswith('native deck-watchdog ')]
     lines.insert(-1, 'native deck-watchdog @watchdog=resource/physical %seconds=90')
     graphics = ('%LD_LIBRARY_PATH=/usr/lib:/lib %LD_PRELOAD=/usr/lib/libgpud_drm.so '
-                '%VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json %GPUD_SOCKET=/tmp/gpud.sock')
+                '%VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %rotation=90 %gpu-bus=4')
     lines += ['sleep 1500',
               'check oscar-wgpurun 0 @module/oscar-wgpucheck=oscar-wgpucheck '
-              '@module/oscar-wgpuaccept=oscar-wgpuaccept @module/oscar-windowd-gpu=windowd '
+              '@module/oscar-wgpuaccept=oscar-wgpuaccept @module/oscar-windowd-gpu=windowd @gpu-wgpurun=gpu '
               f'@display=display @scanout=scanout {geometry} {graphics}',
               'sleep 15000', 'reboot']
     lines[0] = 'check-timeout 130000'

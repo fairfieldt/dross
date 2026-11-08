@@ -46,7 +46,6 @@ fn main() -> Result<()> {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
     ]
     .iter()
     .filter_map(|k| b.value(k).map(|v| format!("{k}={v}")))
@@ -57,7 +56,7 @@ fn main() -> Result<()> {
         required("windowd")?,
         &["oscar-windowd-gpu"],
         &env,
-        Some(n(boot.send())?),
+        Some(n(n(dross_rt::protocol::gpu::connections(&b, boot))?.send())?),
     ))?;
     let mut window = n(Window::open(client, 480, 320, "3D"))?;
     n(window.set_resizable(240, 160))?;

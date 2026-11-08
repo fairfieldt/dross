@@ -32,12 +32,23 @@ pub fn started_by_dross() -> bool {
 /// Ethernet channel, come the same way as `pci`).
 #[cfg(feature = "std")]
 pub fn bootstrap_handle(name: &str) -> Option<Handle> {
+    bootstrap()?.handle(name)
+}
+
+/// Every handle with this name in the bootstrap message, in order.
+#[cfg(feature = "std")]
+pub fn bootstrap_handles(name: &str) -> Vec<Handle> {
+    bootstrap().map_or_else(Vec::new, |b| b.handles.iter().filter(|(n, _)| n == name).map(|(_, h)| *h).collect())
+}
+
+#[cfg(feature = "std")]
+fn bootstrap() -> Option<&'static dross_rt::bootstrap::Bootstrap> {
     static BOOT: std::sync::OnceLock<Option<dross_rt::bootstrap::Bootstrap>> = std::sync::OnceLock::new();
-    let b = BOOT.get_or_init(|| {
+    BOOT.get_or_init(|| {
         let h: u32 = std::env::var("DROSS_BOOTSTRAP").ok()?.parse().ok()?;
         dross_rt::bootstrap::Bootstrap::read(Handle(h)).ok()
-    });
-    b.as_ref()?.handle(name)
+    })
+    .as_ref()
 }
 
 /// Opens `address` through the pcid connection named `pci` in this program's bootstrap message.

@@ -5,6 +5,7 @@ pub mod filesystem;
 pub mod frame;
 pub mod schema;
 pub mod network;
+pub mod gpu;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolError {
     Frame(frame::FrameError),

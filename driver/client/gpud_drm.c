@@ -2,16 +2,18 @@
 /*
  * libgpud_drm.so: puts gpud behind an unmodified Mesa RADV and libdrm. Loaded with LD_PRELOAD, it
  *
- * - connects to every gpud in /run/gpud (one ADDRESS.sock per GPU, in PCI order) and answers libdrm's device
- *   enumeration with one AMD device per GPU, whose render node is the client's buffer file from that gpud (a memfd,
- *   opened as /proc/self/fd/N), so RADV opens it and later mmap()s host-visible buffers out of it;
+ * - connects to every gpud and answers libdrm's device enumeration with one AMD device per GPU, whose render node is
+ *   a file standing for that connection (opened as /proc/self/fd/N), out of which RADV mmap()s host-visible buffers.
+ *   On dross the connections are the channels named `gpu` in the bootstrap message (see connect_dross), and each host
+ *   buffer comes with a Memory handle of its own, which mmap maps. On Linux they are gpud's Unix sockets, one
+ *   /run/gpud/ADDRESS.sock per GPU in PCI order, and the render node is the client's buffer file (a memfd) from gpud;
  * - intercepts ioctl() on that file and implements the DRM and AMDGPU ioctls RADV uses (version, caps, GEM close,
  *   syncobjs, and AMDGPU info, GEM create/mmap/VA/metadata/op, context, CS, fence waits, VM, fence-to-handle), with
  *   buffer objects, address spaces and submission in gpud and syncobjs and contexts here.
  *
  * Everything a DRM file holds in the kernel (buffers, syncobjs, contexts) is per device here too. Every other fd and
- * call goes to the real libc and libdrm. GPUD_SOCKET (paths separated by ':') overrides the sockets; GPUD_DRM_DEBUG=1
- * logs each ioctl.
+ * call goes to the real libc and libdrm. On Linux, GPUD_SOCKET (paths separated by ':') overrides the sockets.
+ * GPUD_DRM_DEBUG=1 logs each ioctl.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -85,7 +87,8 @@ struct syncobj;
 /* One GPU: its gpud connection and what a DRM file would hold in the kernel. */
 struct gdev {
 	int sock;
-	pthread_mutex_t conn_lock; /* one request at a time on the socket */
+	uint32_t chan;		   /* on dross: the channel to gpud, instead of the socket */
+	pthread_mutex_t conn_lock; /* one request at a time */
 	uint32_t *radeon_window;   /* Cedar: commands and relocations for gpud to copy */
 	pthread_mutex_t radeon_cs_lock;
 	int bo_fd;
@@ -119,60 +122,188 @@ static int (*real_ioctl)(int, ioctl_req, ...);
 
 #define LOG(...) do { if (debug) fprintf(stderr, "gpud_drm: " __VA_ARGS__); } while (0)
 
-/* ---- the connection ---- */
-static int rpc_fd(struct gdev *g, int fd_in, uint32_t op, const void *req, uint32_t req_len, const void *req2, uint32_t req2_len,
-	       void *rep, uint32_t rep_len, int *fd_out)
+/* ---- dross's native calls (dross/abi): the same from a Linux program as from a native one ---- */
+#define NATIVE_CLOCK 5
+#define NATIVE_HANDLE_CLOSE 6
+#define NATIVE_MEM_CREATE 8
+#define NATIVE_CHANNEL_WRITE 14
+#define NATIVE_CHANNEL_READ 15
+#define NATIVE_HANDLE_FD 32
+#define NATIVE_VM_MEMORY 36
+#define NATIVE_MSG_HANDLES 64
+
+/* 0 and *value, or the kernel's nonzero status. */
+static int64_t native_call6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+			    uint64_t *value)
+{
+#if defined(__x86_64__)
+	register uint64_t r2 __asm__("rdx") = a2;
+	register uint64_t r3 __asm__("r10") = a3;
+	register uint64_t r4 __asm__("r8") = a4;
+	register uint64_t r5 __asm__("r9") = a5;
+	int64_t status = nr | 0x40000000;
+	__asm__ volatile("syscall" : "+a"(status), "+r"(r2) : "D"(a0), "S"(a1), "r"(r3), "r"(r4), "r"(r5) : "rcx", "r11", "memory");
+	*value = r2;
+	return status;
+#elif defined(__riscv) && __riscv_xlen == 64
+	register uint64_t r0 __asm__("a0") = a0;
+	register uint64_t r1 __asm__("a1") = a1;
+	register uint64_t r2 __asm__("a2") = a2;
+	register uint64_t r3 __asm__("a3") = a3;
+	register uint64_t r4 __asm__("a4") = a4;
+	register uint64_t r5 __asm__("a5") = a5;
+	register uint64_t r7 __asm__("a7") = nr | 0x40000000;
+	__asm__ volatile("ecall" : "+r"(r0), "+r"(r1) : "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
+	*value = r1;
+	return (int64_t)r0;
+#elif defined(__aarch64__)
+	register uint64_t r0 __asm__("x0") = a0;
+	register uint64_t r1 __asm__("x1") = a1;
+	register uint64_t r2 __asm__("x2") = a2;
+	register uint64_t r3 __asm__("x3") = a3;
+	register uint64_t r4 __asm__("x4") = a4;
+	register uint64_t r5 __asm__("x5") = a5;
+	register uint64_t r8 __asm__("x8") = nr | 0x40000000;
+	__asm__ volatile("svc #0" : "+r"(r0), "+r"(r1) : "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r8) : "memory");
+	*value = r1;
+	return (int64_t)r0;
+#else
+	(void)nr; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+	*value = 0;
+	return -1;
+#endif
+}
+
+static int native_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t *value)
+{
+	return native_call6(nr, a, b, 0, 0, 0, 0, value) == 0 ? 0 : -EINVAL;
+}
+
+static void native_close(uint32_t handle)
+{
+	uint64_t ignored;
+
+	if (handle)
+		native_call(NATIVE_HANDLE_CLOSE, handle, 0, &ignored);
+}
+
+static bool on_dross(void)
+{
+	return getenv("DROSS_BOOTSTRAP") != NULL;
+}
+
+/* A Linux fd for a Memory handle, which stays the caller's; -1 if it can't have one. */
+static int memory_fd(uint32_t memory)
+{
+	uint64_t fd;
+
+	return native_call(NATIVE_HANDLE_FD, memory, 0, &fd) ? -1 : (int)fd;
+}
+
+/* ---- the connection: a Unix socket to gpud on Linux, a channel of the client's own on dross ---- */
+
+/* How long a reply may take on a channel before the device is given up on. gpud bounds each of its own waits. */
+#define REPLY_NS (30ull * 1000000000ull)
+
+/* One request and its reply. att_in (an fd, or on dross a handle, which goes to gpud whatever happens) or -1;
+ * *att_out gets what the reply carries, or -1. */
+static int rpc_att(struct gdev *g, long att_in, uint32_t op, const void *req, uint32_t req_len, const void *req2,
+		   uint32_t req2_len, void *rep, uint32_t rep_len, long *att_out)
 {
 	char buf[GPUD_MAX_MSG];
 	struct gpud_req *h = (struct gpud_req *)buf;
 	struct gpud_rep *rh = (struct gpud_rep *)buf;
-	char cbuf[CMSG_SPACE(sizeof(int))];
-	struct iovec iov = { buf, sizeof(buf) };
-	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf) };
 	ssize_t n;
 
-	if (sizeof(*h) + req_len + req2_len > sizeof(buf))
+	if (att_out)
+		*att_out = -1;
+	if (sizeof(*h) + req_len + req2_len > sizeof(buf)) {
+		if (g->chan && att_in >= 0)
+			native_close((uint32_t)att_in);
 		return -E2BIG;
+	}
 	h->op = op;
 	h->len = req_len + req2_len;
 	memcpy(buf + sizeof(*h), req, req_len);
 	if (req2_len)
 		memcpy(buf + sizeof(*h) + req_len, req2, req2_len);
 	pthread_mutex_lock(&g->conn_lock);
-	iov.iov_len = sizeof(*h) + h->len;
-    msg.msg_controllen = 0;
-    if (fd_in >= 0) {
-        memset(cbuf, 0, sizeof(cbuf));
-        msg.msg_controllen = sizeof(cbuf);
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &fd_in, sizeof(int));
-    }
-    if (sendmsg(g->sock, &msg, MSG_NOSIGNAL) < 0) {
+	if (g->chan) {
+		uint32_t handles[NATIVE_MSG_HANDLES], in = (uint32_t)att_in;
+		uint64_t now, got;
+
+		if (native_call6(NATIVE_CHANNEL_WRITE, g->chan, (uintptr_t)buf, sizeof(*h) + h->len, (uintptr_t)&in,
+				 att_in >= 0, 0, &got)) {
+			if (att_in >= 0)
+				native_close((uint32_t)att_in);
+			pthread_mutex_unlock(&g->conn_lock);
+			return -EIO;
+		}
+		native_call(NATIVE_CLOCK, 0, 0, &now);
+		if (native_call6(NATIVE_CHANNEL_READ, g->chan, (uintptr_t)buf, sizeof(buf), (uintptr_t)handles,
+				 NATIVE_MSG_HANDLES, now + REPLY_NS, &got)) {
+			/* A late reply would answer the next request: this connection is over. */
+			fprintf(stderr, "gpud_drm: no reply from gpud to op %u\n", op);
+			native_close(g->chan);
+			g->chan = 0;
+			pthread_mutex_unlock(&g->conn_lock);
+			return -EIO;
+		}
 		pthread_mutex_unlock(&g->conn_lock);
-		return -EIO;
+		n = (ssize_t)(got & 0xffffffff);
+		for (uint32_t i = 0; i < got >> 32; i++) {
+			if (i == 0 && att_out)
+				*att_out = handles[0];
+			else
+				native_close(handles[i]);
+		}
+	} else {
+		char cbuf[CMSG_SPACE(sizeof(int))];
+		struct iovec iov = { buf, sizeof(*h) + h->len };
+		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = 0 };
+
+		if (att_in >= 0) {
+			int fd_in = (int)att_in;
+			struct cmsghdr *c;
+
+			memset(cbuf, 0, sizeof(cbuf));
+			msg.msg_controllen = sizeof(cbuf);
+			c = CMSG_FIRSTHDR(&msg);
+			c->cmsg_level = SOL_SOCKET;
+			c->cmsg_type = SCM_RIGHTS;
+			c->cmsg_len = CMSG_LEN(sizeof(int));
+			memcpy(CMSG_DATA(c), &fd_in, sizeof(int));
+		}
+		if (g->sock < 0 || sendmsg(g->sock, &msg, MSG_NOSIGNAL) < 0) {
+			pthread_mutex_unlock(&g->conn_lock);
+			return -EIO;
+		}
+		iov.iov_len = sizeof(buf);
+		msg.msg_controllen = sizeof(cbuf);
+		n = recvmsg(g->sock, &msg, MSG_CMSG_CLOEXEC);
+		pthread_mutex_unlock(&g->conn_lock);
+		if (n >= (ssize_t)sizeof(*rh)) {
+			struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+
+			if (c && c->cmsg_type == SCM_RIGHTS) {
+				if (att_out)
+					*att_out = *(int *)CMSG_DATA(c);
+				else
+					close(*(int *)CMSG_DATA(c));
+			}
+		}
 	}
-	iov.iov_len = sizeof(buf);
-    msg.msg_controllen = sizeof(cbuf);
-    n = recvmsg(g->sock, &msg, MSG_CMSG_CLOEXEC);
-	pthread_mutex_unlock(&g->conn_lock);
 	if (n < (ssize_t)sizeof(*rh))
 		return -EIO;
-	if (fd_out) {
-		struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-
-		*fd_out = c && c->cmsg_type == SCM_RIGHTS ? *(int *)CMSG_DATA(c) : -1;
-	}
 	if (rh->status == 0 && rep)
 		memcpy(rep, buf + sizeof(*rh), rh->len < rep_len ? rh->len : rep_len);
 	return rh->status;
 }
 
 static int rpc(struct gdev *g, uint32_t op, const void *req, uint32_t req_len, const void *req2, uint32_t req2_len,
-               void *rep, uint32_t rep_len, int *fd_out)
+               void *rep, uint32_t rep_len, long *att_out)
 {
-    return rpc_fd(g, -1, op, req, req_len, req2, req2_len, rep, rep_len, fd_out);
+	return rpc_att(g, -1, op, req, req_len, req2, req2_len, rep, rep_len, att_out);
 }
 
 static pthread_once_t connect_once = PTHREAD_ONCE_INIT;
@@ -180,30 +311,46 @@ static pthread_once_t connect_once = PTHREAD_ONCE_INIT;
 #define CEDAR_DEVICE_ID 0x68f9
 static bool radeon_device(const struct gdev *g) { return g->hello.device_id == CEDAR_DEVICE_ID; }
 
-static bool connect_one(struct gdev *g, const char *path)
+/* After the connection: HELLO, and the file Mesa takes for the render node. att is what HELLO sent: the buffer
+ * file (Linux), Cedar's command window (dross), or nothing. */
+static bool hello(struct gdev *g, const char *name)
 {
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	struct stat st;
-	int fd = -1;
-	int hello_status;
+	long att = -1;
+	int fd;
+	int status;
 
-	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-	g->sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-	if (g->sock < 0 || connect(g->sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		fprintf(stderr, "gpud_drm: can't connect to gpud at %s: %s\n", path, strerror(errno));
-		goto fail;
-	}
-	pthread_mutex_init(&g->conn_lock, NULL);
 	pthread_mutex_init(&g->bo_lock, NULL);
 	pthread_mutex_init(&g->sync_lock, NULL);
 	pthread_cond_init(&g->sync_cond, NULL);
 	g->next_ctx = 1;
-	hello_status = rpc(g, GPUD_HELLO, NULL, 0, NULL, 0, &g->hello, sizeof(g->hello), &fd);
-	if (hello_status || fd < 0 ||
-	    g->hello.version != GPUD_PROTO_VERSION) {
-		fprintf(stderr, "gpud_drm: gpud handshake failed on %s: status %d, fd %d, version %u, errno %d\n",
-		        path, hello_status, fd, g->hello.version, errno);
-		goto fail;
+	status = rpc_att(g, -1, GPUD_HELLO, NULL, 0, NULL, 0, &g->hello, sizeof(g->hello), &att);
+	if (status || g->hello.version != GPUD_PROTO_VERSION || (!g->chan && att < 0)) {
+		fprintf(stderr, "gpud_drm: gpud handshake failed on %s: status %d, version %u\n", name, status,
+			g->hello.version);
+		if (att >= 0 && g->chan)
+			native_close((uint32_t)att);
+		else if (att >= 0)
+			close((int)att);
+		return false;
+	}
+	if (g->chan) {
+		/* Buffers come as Memory handles of their own. The render node is a page standing for the device, or
+		 * Cedar's command window. */
+		uint64_t memory = (uint64_t)att;
+
+		if (att < 0 && native_call(NATIVE_MEM_CREATE, 4096, 0, &memory)) {
+			fprintf(stderr, "gpud_drm: no memory for %s's render node\n", name);
+			return false;
+		}
+		fd = memory_fd((uint32_t)memory);
+		native_close((uint32_t)memory);
+		if (fd < 0) {
+			fprintf(stderr, "gpud_drm: no render node for %s\n", name);
+			return false;
+		}
+	} else {
+		fd = (int)att;
 	}
 	/* Out of the way of the application's own low fds. */
 	g->bo_fd = fcntl(fd, F_DUPFD_CLOEXEC, 1000);
@@ -215,45 +362,133 @@ static bool connect_one(struct gdev *g, const char *path)
 	if (radeon_device(g)) {
 		/* The window every command stream goes through. */
 		static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+		size_t window = g->hello.bo_file_size;
 
 		if (!real_mmap)
 			real_mmap = dlsym(RTLD_NEXT, "mmap");
 		pthread_mutex_init(&g->radeon_cs_lock, NULL);
-		g->radeon_window = real_mmap(NULL, g->hello.bo_file_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->bo_fd, 0);
+		g->radeon_window = real_mmap(NULL, window, PROT_READ | PROT_WRITE, MAP_SHARED, g->bo_fd, 0);
 		if (g->radeon_window == MAP_FAILED) {
 			fprintf(stderr, "gpud_drm: command window: %s\n", strerror(errno));
-			goto fail;
+			return false;
 		}
 	}
-	LOG("connected to %s: VMID %u, buffer file %s (%llu GiB)\n", path, g->hello.vmid, g->bo_path,
-	    (unsigned long long)(g->hello.bo_file_size >> 30));
+	LOG("connected to %s: VMID %u, render node %s\n", name, g->hello.vmid, g->bo_path);
 	return true;
-fail:
+}
+
+static bool connect_socket(struct gdev *g, const char *path)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	pthread_mutex_init(&g->conn_lock, NULL);
+	g->sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (g->sock < 0 || connect(g->sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		fprintf(stderr, "gpud_drm: can't connect to gpud at %s: %s\n", path, strerror(errno));
+	} else if (hello(g, path)) {
+		return true;
+	}
 	if (g->sock >= 0)
 		close(g->sock);
 	g->sock = -1;
 	return false;
 }
 
-/* Every gpud socket, in PCI address order (their names), or GPUD_SOCKET's list. */
+static bool connect_channel(struct gdev *g, uint32_t channel)
+{
+	char name[32];
+
+	snprintf(name, sizeof(name), "channel %u", channel);
+	pthread_mutex_init(&g->conn_lock, NULL);
+	g->sock = -1;
+	g->chan = channel;
+	if (hello(g, name))
+		return true;
+	native_close(g->chan);
+	g->chan = 0;
+	return false;
+}
+
+/* Each handle named `gpu` in a bootstrap message, as text lines (`@NAME` names the next handle), in order. */
+static void connect_bootstrap(const char *text, size_t len, const uint32_t *handles, uint32_t count)
+{
+	uint32_t next = 0;
+
+	for (size_t at = 0; at < len;) {
+		const char *line = text + at, *nl = memchr(line, '\n', len - at);
+		size_t n = nl ? (size_t)(nl - line) : len - at;
+
+		if (n > 0 && line[0] == '@' && next < count) {
+			uint32_t h = handles[next++];
+
+			if (n == 4 && !memcmp(line, "@gpu", 4) && ndevs < GPUD_MAX_DEVICES && connect_channel(&devs[ndevs], h))
+				ndevs++;
+			else if (!(n == 4 && !memcmp(line, "@gpu", 4)))
+				native_close(h);
+		}
+		at += n + 1;
+	}
+	while (next < count)
+		native_close(handles[next++]);
+}
+
+/* On dross: the channels named `gpu` in the bootstrap message. GPUD_CHANNEL=bootstrap reads that message here, for
+ * programs that don't read it themselves; otherwise the program has, and DROSS_HANDLES lists what it got. */
+static void connect_dross(void)
+{
+	const char *mode = getenv("GPUD_CHANNEL");
+
+	if (mode && !strcmp(mode, "bootstrap")) {
+		static char text[GPUD_MAX_MSG];
+		uint32_t handles[NATIVE_MSG_HANDLES];
+		uint64_t got;
+
+		if (native_call6(NATIVE_CHANNEL_READ, 1, (uintptr_t)text, sizeof(text), (uintptr_t)handles,
+				 NATIVE_MSG_HANDLES, 0, &got)) {
+			fprintf(stderr, "gpud_drm: no bootstrap message for GPUD_CHANNEL=bootstrap\n");
+			return;
+		}
+		connect_bootstrap(text, got & 0xffffffff, handles, (uint32_t)(got >> 32));
+		return;
+	}
+	const char *list = getenv("DROSS_HANDLES");
+
+	for (const char *line = list; line && *line && ndevs < GPUD_MAX_DEVICES;) {
+		const char *nl = strchr(line, '\n');
+		unsigned handle;
+
+		if (!strncmp(line, "gpu=", 4) && sscanf(line + 4, "%u", &handle) == 1 && connect_channel(&devs[ndevs], handle))
+			ndevs++;
+		line = nl ? nl + 1 : NULL;
+	}
+	if (!ndevs)
+		fprintf(stderr, "gpud_drm: no gpud channel: the bootstrap message names none `gpu`\n");
+}
+
+/* Linux: every gpud socket, in PCI address order (their names), or GPUD_SOCKET's list. */
 static void do_connect(void)
 {
 	const char *env = getenv("GPUD_SOCKET");
 	glob_t gl = { 0 };
 
 	debug = getenv("GPUD_DRM_DEBUG") && *getenv("GPUD_DRM_DEBUG") == '1';
+	if (on_dross()) {
+		connect_dross();
+		return;
+	}
 	if (env) {
 		char *list = strdup(env), *save = NULL;
 
 		for (char *p = strtok_r(list, ":", &save); p && ndevs < GPUD_MAX_DEVICES; p = strtok_r(NULL, ":", &save))
-			if (connect_one(&devs[ndevs], p))
+			if (connect_socket(&devs[ndevs], p))
 				ndevs++;
 		free(list);
 		return;
 	}
 	if (glob(GPUD_SOCKET_DIR "/*.sock", 0, NULL, &gl) == 0)
 		for (size_t i = 0; i < gl.gl_pathc && ndevs < GPUD_MAX_DEVICES; i++)
-			if (connect_one(&devs[ndevs], gl.gl_pathv[i]))
+			if (connect_socket(&devs[ndevs], gl.gl_pathv[i]))
 				ndevs++;
 	globfree(&gl);
 	if (!ndevs)
@@ -338,6 +573,7 @@ static int fence_wait(struct gdev *g, uint64_t fence, int64_t deadline)
 struct bo {
 	struct gpud_bo_rep rep;
 	struct drm_amdgpu_gem_metadata meta;
+	uint32_t memory; /* on dross, a host buffer's Memory handle, which mmap maps */
 	bool used;
 };
 static struct bo *bo_get(struct gdev *g, uint32_t handle)
@@ -522,7 +758,7 @@ static int get_cap(struct drm_get_cap *c)
 	}
 }
 
-static int bo_register(struct gdev *g, const struct gpud_bo_rep *rep)
+static int bo_register(struct gdev *g, const struct gpud_bo_rep *rep, uint32_t memory)
 {
 	pthread_mutex_lock(&g->bo_lock);
 	if (rep->handle >= g->nbos) {
@@ -537,41 +773,35 @@ static int bo_register(struct gdev *g, const struct gpud_bo_rep *rep)
 		g->bos = b;
 		g->nbos = n;
 	}
-	g->bos[rep->handle] = (struct bo){ .rep = *rep, .used = true };
+	g->bos[rep->handle] = (struct bo){ .rep = *rep, .memory = memory, .used = true };
 	pthread_mutex_unlock(&g->bo_lock);
     return 0;
 }
 
 /* Native Memory is the import authority. No arbitrary process pointer is sent
- * to gpud: VM_MEMORY derives a bounded object handle and SCM_RIGHTS retains it. */
-static int native_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t *value)
-{
-#if defined(__x86_64__)
-    register uint64_t result __asm__("rdx") = 0;
-    int64_t status = nr | 0x40000000;
-    __asm__ volatile("syscall" : "+a"(status), "+d"(result) : "D"(a), "S"(b) : "rcx", "r11", "memory");
-    *value = result;
-    return status == 0 ? 0 : -EINVAL;
-#else
-    return -ENOTSUP;
-#endif
-}
+ * to gpud: VM_MEMORY derives a bounded object handle, which goes to gpud with the request. */
 static int gem_userptr(struct gdev *g, struct drm_amdgpu_gem_userptr *a)
 {
-    uint64_t range[2], memory, fd, ignored;
-    if (!getenv("DROSS_BOOTSTRAP") || !a->size || (a->addr | a->size) & 4095)
-        return -EINVAL;
-    if (native_call(36, a->addr, (uintptr_t)range, &memory)) return -EINVAL;
-    int r = -EINVAL;
-    if (range[1] >= a->size && !native_call(32, memory, 0, &fd)) {
-        struct gpud_bo_import_req req = { .offset = range[0], .size = a->size };
-        struct gpud_bo_rep rep;
-        r = rpc_fd(g, fd, GPUD_BO_IMPORT, &req, sizeof(req), NULL, 0, &rep, sizeof(rep), NULL);
-        close(fd);
-        if (!r) { r = bo_register(g, &rep); a->handle = rep.handle; }
-    }
-    native_call(6, memory, 0, &ignored);
-    return r;
+	uint64_t range[2], memory;
+	struct gpud_bo_import_req req;
+	struct gpud_bo_rep rep;
+	int r;
+
+	if (!g->chan || !a->size || (a->addr | a->size) & 4095)
+		return -EINVAL;
+	if (native_call(NATIVE_VM_MEMORY, a->addr, (uintptr_t)range, &memory))
+		return -EINVAL;
+	if (range[1] < a->size) {
+		native_close((uint32_t)memory);
+		return -EINVAL;
+	}
+	req = (struct gpud_bo_import_req){ .offset = range[0], .size = a->size };
+	r = rpc_att(g, (long)memory, GPUD_BO_IMPORT, &req, sizeof(req), NULL, 0, &rep, sizeof(rep), NULL);
+	if (!r) {
+		r = bo_register(g, &rep, 0);
+		a->handle = rep.handle;
+	}
+	return r;
 }
 
 static int gem_create(struct gdev *g, union drm_amdgpu_gem_create *a)
@@ -583,12 +813,15 @@ static int gem_create(struct gdev *g, union drm_amdgpu_gem_create *a)
 		.flags = a->in.domain_flags,
 	};
 	struct gpud_bo_rep rep;
-	int r = rpc(g, GPUD_BO_CREATE, &req, sizeof(req), NULL, 0, &rep, sizeof(rep), NULL);
+	long memory = -1;
+	int r = rpc(g, GPUD_BO_CREATE, &req, sizeof(req), NULL, 0, &rep, sizeof(rep), &memory);
 
 	if (r)
 		return r;
-	if ((r = bo_register(g, &rep)))
+	if ((r = bo_register(g, &rep, memory >= 0 ? (uint32_t)memory : 0))) {
+		native_close(memory >= 0 ? (uint32_t)memory : 0);
 		return r;
+	}
 	LOG("BO %u: %llu bytes, domains %#llx flags %#llx -> %s\n", rep.handle, (unsigned long long)rep.size,
 	    (unsigned long long)req.domains, (unsigned long long)req.flags, rep.domain == AMDGPU_GEM_DOMAIN_VRAM ? "VRAM" : "GTT");
 	memset(a, 0, sizeof(*a));
@@ -600,11 +833,17 @@ static int gem_close(struct gdev *g, struct drm_gem_close *c)
 {
 	struct gpud_bo_handle h = { .handle = c->handle };
 	int r = rpc(g, GPUD_BO_FREE, &h, sizeof(h), NULL, 0, NULL, 0, NULL);
+	uint32_t memory = 0;
 
 	pthread_mutex_lock(&g->bo_lock);
-	if (bo_get(g, c->handle))
+	if (bo_get(g, c->handle)) {
 		g->bos[c->handle].used = false;
+		memory = g->bos[c->handle].memory;
+		g->bos[c->handle].memory = 0;
+	}
 	pthread_mutex_unlock(&g->bo_lock);
+	/* Mappings hold the memory themselves. */
+	native_close(memory);
 	return r;
 }
 
@@ -1381,15 +1620,46 @@ static void *radeon_mmap(struct gdev *g, void *addr, size_t length, int prot, in
 	static void *(*real)(void *, size_t, int, int, int, off_t);
 	struct gpud_r_handle h = { .handle = (uint32_t)((uint64_t)offset >> 12) };
 	struct gpud_r_map rep;
-	int fd = -1;
-	int r;
+	long memory = -1;
+	int fd, r;
 	void *mapping;
 
 	if (!real)
 		real = dlsym(RTLD_NEXT, "mmap");
-	r = rpc(g, GPUD_R_GEM_MAP, &h, sizeof(h), NULL, 0, &rep, sizeof(rep), &fd);
-	if (r || fd < 0) {
+	r = rpc(g, GPUD_R_GEM_MAP, &h, sizeof(h), NULL, 0, &rep, sizeof(rep), &memory);
+	if (r || memory < 0) {
 		errno = r ? -r : EIO;
+		return MAP_FAILED;
+	}
+	fd = memory_fd((uint32_t)memory);
+	native_close((uint32_t)memory);
+	if (fd < 0) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	mapping = real(addr, length, prot, flags, fd, 0);
+	close(fd);
+	return mapping;
+}
+
+/* A host buffer on dross: the offset from GEM_MMAP names it (gpud's memory_token), and its own Memory is mapped. */
+static void *memory_mmap(struct gdev *g, void *addr, size_t length, int prot, int flags, off_t offset)
+{
+	static void *(*real)(void *, size_t, int, int, int, off_t);
+	uint32_t handle = (uint32_t)((uint64_t)offset >> 32);
+	int fd = -1;
+	void *mapping;
+	struct bo *b;
+
+	if (!real)
+		real = dlsym(RTLD_NEXT, "mmap");
+	pthread_mutex_lock(&g->bo_lock);
+	b = bo_get(g, handle);
+	if (b && b->memory && b->rep.mmap_offset == (uint64_t)offset && length <= b->rep.size)
+		fd = memory_fd(b->memory);
+	pthread_mutex_unlock(&g->bo_lock);
+	if (fd < 0) {
+		errno = EINVAL;
 		return MAP_FAILED;
 	}
 	mapping = real(addr, length, prot, flags, fd, 0);
@@ -1404,6 +1674,8 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 
 	if (g && radeon_device(g) && offset != 0)
 		return radeon_mmap(g, addr, length, prot, flags, offset);
+	if (g && g->chan && !radeon_device(g))
+		return memory_mmap(g, addr, length, prot, flags, offset);
 	if (!real)
 		real = dlsym(RTLD_NEXT, "mmap");
 	return real(addr, length, prot, flags, fd, offset);

@@ -105,8 +105,14 @@ def font_grants():
     return ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
 
 
+def gpu_clients(names):
+    """A gpud connection for each program named: init.conf's channels, and gpud's ends of them. A program gets the
+    other end as `gpu`, `@NAME=gpu`."""
+    return [f'channel {name}' for name in names], ' '.join(f'@{name}=client' for name in names)
+
+
 def session_check_line(geometry, values):
-    return ('native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input '
+    return ('native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input @gpu-sessioncheck=gpu '
             '@module/oscar-session=session @module/oscar-terminal=terminal-image '
             '@module/oscar-windowd-gpu=windowd-gpu @module/unix-terminal-bridge=terminal-bridge '
             f'{font_grants()} {geometry} {values}')
@@ -301,12 +307,15 @@ def stage(args, mesa, target):
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
     files['rootfs.tar'] = runtime_root(args, mesa)
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
-        VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json', GPUD_SOCKET='/tmp/gpud.sock')
-    environment = ' '.join(f'{k}={v}' for k, v in graphics.items())
+        VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
+    # The checks below don't read their bootstrap messages: libgpud_drm.so takes its channel from it.
+    environment = ' '.join(f'{k}={v}' for k, v in graphics.items()) + ' GPUD_CHANNEL=bootstrap'
     values = ' '.join(f'%{k}={v}' for k, v in graphics.items())
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %rotation=90 %gpu-bus=4')
-    conf = ['check-timeout 45000', 'channel acpi-ready']
+    gpu_channels, gpud_clients = gpu_clients(['gpu-vkcheck', 'gpu-vkshare', 'gpu-raycheck']
+        + (['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck'] if args.check else ['gpu-session', 'gpu-launcher']))
+    conf = ['check-timeout 45000', 'channel acpi-ready', *gpu_channels]
     acpi_args = ['@acpi=firmware', '@acpi-ready=ready', '%stage=initialize', '%cpu=0', '%ecam=$ecam']
     for i, (address, size) in enumerate(ACPI_PORTS):
         conf.append(f'ioport acpi-port{i} {address:#x} {size:#x}')
@@ -332,17 +341,17 @@ def stage(args, mesa, target):
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
         f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
         *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
-        'start gpud @scanout=display serve --discovery /discovery.bin --socket /tmp/gpud.sock'
+        f'start gpud @scanout=display {gpud_clients} serve --discovery /discovery.bin'
             + (' --display-core' if args.display_core else '')
             + ' 0000:04:00.0',
         'sleep 1500',
-        f'check busybox 0 env {environment} /usr/bin/oscar-vkcheck --bus 4',
-        f'check busybox 0 env {environment} /usr/bin/oscar-vkshare --bus 4',
-        f'check busybox 0 env {environment} /usr/bin/oscar-raycheck --bus 4',
+        f'check busybox 0 @gpu-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 4',
+        f'check busybox 0 @gpu-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 4',
+        f'check busybox 0 @gpu-raycheck=gpu env {environment} /usr/bin/oscar-raycheck --bus 4',
     ]
     if args.check:
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
-            conf.append(f'check {fixture} 0 @display=display @+scanout=scanout '
+            conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
         conf += [session_check_line(geometry, values), f'sleep {check_observation_ms(args)}', 'reboot']
     else:
@@ -353,12 +362,12 @@ def stage(args, mesa, target):
                  'channel launch',
                  'channel keyboard',
                  'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal @launch=launcher '
-                 '@keyboard=client/keyboard %mobile=1 '
+                 '@keyboard=client/keyboard @gpu-session=gpu %mobile=1 '
                  '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                  f'@module/oscar-terminal=module/oscar-terminal {font_grants()} %app=terminal '
                  f'%client-width=800 %client-height=500 {geometry} {values}',
                  'native oscar-keyboard @keyboard=window %width=1280 %screen-height=800',
-                 launcher_line(args, values + " %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4")]
+                 launcher_line(args, values + " @gpu-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4")]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
@@ -385,12 +394,13 @@ def stage_mac(args, mesa, target):
     for name in ['oscar-session', 'oscar-launcher']:
         files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
-                    VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json',
-                    GPUD_SOCKET='/run/gpud/gpu1.sock')
+                    VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
+    gpu_channels, gpud_clients = gpu_clients(['gpu1-session', 'gpu1-launcher'])
     values = ' '.join(f'%{key}={value}' for key, value in graphics.items())
     conf = ['check-timeout 600000', 'mount data /data',
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
+            *gpu_channels,
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
                 '%rules/desktop=files:files,source:files,net/connect:network',
             'netservice network',
@@ -403,16 +413,16 @@ def stage_mac(args, mesa, target):
             'require fsready 60000 7265616479', 'wait netready 15000',
             'check busybox 0 cat /etc/dross-build.json',
             f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
-            'start gpud serve 0000:02:00.0 --socket /run/gpud/gpu0.sock',
-            'start gpud serve 0000:06:00.0 --socket /run/gpud/gpu1.sock @scanout=display',
+            'start gpud serve 0000:02:00.0',
+            f'start gpud serve 0000:06:00.0 @scanout=display {gpud_clients}',
             'sleep 3000',
             'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
             'channel terminal',
-            'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher '
+            'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
                 '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                 f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                 f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
-            launcher_line(args, values + " %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
+            launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32), 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')

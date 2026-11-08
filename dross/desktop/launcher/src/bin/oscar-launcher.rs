@@ -3,7 +3,8 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
-//! at once, and `locale`.
+//! at once, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
+//! its own.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
@@ -519,13 +520,16 @@ impl Desktop<'_> {
             "LD_LIBRARY_PATH",
             "LD_PRELOAD",
             "VK_DRIVER_FILES",
-            "GPUD_SOCKET",
             "EGL_PLATFORM",
             "DRI_PRIME",
         ] {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }
+        }
+        // A Linux program can draw with Mesa: a connection of its own to each gpud the launcher reaches.
+        if entry.environment == Environment::Linux {
+            boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -784,7 +788,6 @@ fn graphics_environment(b: &Bootstrap) -> Vec<String> {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
         "EGL_PLATFORM",
         "LIBGL_ALWAYS_SOFTWARE",
         "GALLIUM_DRIVER",

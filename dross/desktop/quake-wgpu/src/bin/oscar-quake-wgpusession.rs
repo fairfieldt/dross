@@ -168,6 +168,7 @@ fn main() -> Result<()> {
         }
     }
     boot = boot.value("server", &format!("{address}:{port}"));
+    let boot = native(dross_rt::protocol::gpu::connections(&b, boot))?;
     let env = oscar_wgpu::native::graphics_environment(&b);
     let env: Vec<_> = env.iter().map(String::as_str).collect();
     let process = spawn(required("client-image")?, "oscar-quake-wgpu", boot, &env)?;

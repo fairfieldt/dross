@@ -89,14 +89,13 @@ fn main() -> Result<()> {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
     ]
     .iter()
     .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
     .collect();
     environment.push("DROSS_BOOTSTRAP=1".into());
     let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
-    let child = native(boot.send())?;
+    let child = native(native(dross_rt::protocol::gpu::connections(&b, boot))?.send())?;
     let process = native(sys::spawn_linux(
         required("windowd-gpu")?,
         &["oscar-windowd-gpu"],

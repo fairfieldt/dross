@@ -13,6 +13,8 @@ pub const SUBMIT: u32 = 7;
 pub const WAIT: u32 = 8;
 pub const RING: u32 = 9;
 pub const BO_IMPORT: u32 = 10;
+/// On dross: a new connection, as the reply's handle. Any number of clients can start from one channel.
+pub const CONNECT: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

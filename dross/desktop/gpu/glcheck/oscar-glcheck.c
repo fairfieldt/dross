@@ -16,10 +16,13 @@ static const unsigned char CLEARED[4] = {10, 20, 30, 255};
 unsigned *oscar_window_open(unsigned width, unsigned height, const char *title);
 int oscar_window_present(unsigned long long ms);
 enum { SCALE = 8 };
+static unsigned *window;
 
-/* Show the checked pixels in a window, if this process was given one. */
+/* The window, if this process was given one. Before Mesa: its bootstrap message also names gpud's channel. */
+static void open_window(void) { window = oscar_window_open(SIZE * SCALE, SIZE * SCALE, "OpenGL"); }
+
+/* Show the checked pixels in the window. */
 static int show(const unsigned char *pixels) {
-    unsigned *window = oscar_window_open(SIZE * SCALE, SIZE * SCALE, "OpenGL");
     if (!window) return 0;
     for (int y = 0; y < SIZE * SCALE; y++) {
         for (int x = 0; x < SIZE * SCALE; x++) {
@@ -34,6 +37,7 @@ static int show(const unsigned char *pixels) {
     return status;
 }
 #else
+static void open_window(void) {}
 static int show(const unsigned char *pixels) { (void)pixels; return 0; }
 #endif
 
@@ -70,6 +74,7 @@ static int fail(const char *what) {
 }
 
 int main(void) {
+    open_window();
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_display =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (!get_display) return fail("no eglGetPlatformDisplayEXT");

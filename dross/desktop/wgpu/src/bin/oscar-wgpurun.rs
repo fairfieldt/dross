@@ -24,7 +24,7 @@ fn main() -> Result<()> {
                 boot = boot.handle(key, required(key)?);
             }
         }
-        let child = n(boot.send())?;
+        let child = n(n(dross_rt::protocol::gpu::connections(&b, boot))?.send())?;
         let process = n(sys::spawn_linux(
             required(name)?,
             &[name],

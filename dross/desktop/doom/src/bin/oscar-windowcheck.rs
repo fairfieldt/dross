@@ -57,14 +57,13 @@ fn main() {
             "LD_LIBRARY_PATH",
             "LD_PRELOAD",
             "VK_DRIVER_FILES",
-            "GPUD_SOCKET",
         ]
         .iter()
         .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
         .collect();
         environment.push("DROSS_BOOTSTRAP=1".into());
         let env: Vec<&str> = environment.iter().map(String::as_str).collect();
-        let bootstrap = boot.send().unwrap();
+        let bootstrap = dross_rt::protocol::gpu::connections(&b, boot).unwrap().send().unwrap();
         sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(bootstrap)).unwrap()
     } else {
         dross_rt::bootstrap::spawn(b.handle("windowd").unwrap(), "windowcheck", boot, u64::MAX)

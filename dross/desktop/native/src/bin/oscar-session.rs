@@ -50,7 +50,7 @@ fn main(bootstrap: Handle) -> i32 {
     let windowd = if let Some(image) = b.handle("module/oscar-windowd-gpu") {
         let environment = graphics_environment(&b);
         let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
-        let child = wb.send().expect("windowd bootstrap");
+        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpud connection").send().expect("windowd bootstrap");
         sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(child))
             .expect("spawn GPU windowd")
     } else {
@@ -117,7 +117,7 @@ fn main(bootstrap: Handle) -> i32 {
     let started = if vulkan {
         let environment = graphics_environment(&b);
         let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
-        let boot = ab.send().expect("Vulkan app bootstrap");
+        let boot = dross_rt::protocol::gpu::connections(&b, ab).expect("gpud connection").send().expect("Vulkan app bootstrap");
         sys::spawn_linux(image, &["oscar-vkdraw"], &env, Some(boot))
     } else if doom {
         let boot = ab.send().expect("Doom bootstrap");
@@ -158,7 +158,6 @@ fn graphics_environment(b: &Bootstrap) -> alloc::vec::Vec<alloc::string::String>
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
     ]
     .iter()
     .filter_map(|key| b.value(key).map(|value| alloc::format!("{key}={value}")))

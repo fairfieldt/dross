@@ -16,7 +16,30 @@ impl Bootstrap {
         let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
         let mut hs = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
         let (nb, nh) = sys::channel_read(ch, &mut bytes, &mut hs, crate::FOREVER)?;
-        Ok(Self::parse(&bytes[..nb], &hs[..nh]))
+        let b = Self::parse(&bytes[..nb], &hs[..nh]);
+        #[cfg(target_os = "linux")]
+        if ch == Handle(1) {
+            b.publish();
+        }
+        Ok(b)
+    }
+
+    /// A Linux program's own bootstrap handles, by name, for the libraries in its process that use one (such as
+    /// libgpud_drm.so with `gpu`): `DROSS_HANDLES`, lines `NAME=HANDLE`. Read the bootstrap before starting threads.
+    #[cfg(target_os = "linux")]
+    fn publish(&self) {
+        unsafe extern "C" {
+            fn setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32;
+        }
+        let mut list = String::new();
+        for (name, h) in &self.handles {
+            if !name.contains(['\n', '\0', '=']) {
+                list.push_str(&alloc::format!("{name}={}\n", h.0));
+            }
+        }
+        list.push('\0');
+        // SAFETY: both strings end in NUL; setenv copies them.
+        unsafe { setenv(b"DROSS_HANDLES\0".as_ptr(), list.as_ptr(), 1) };
     }
 
     /// A bootstrap message already read from its channel.

@@ -109,7 +109,7 @@ fn main() -> Result<()> {
         required("windowd")?,
         &["oscar-windowd-gpu"],
         &env,
-        Some(n(wb.send())?),
+        Some(n(n(dross_rt::protocol::gpu::connections(&b, wb))?.send())?),
     ))?;
     let mut qb = Builder::default()
         .handle("window", client)
