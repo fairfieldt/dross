@@ -17,9 +17,10 @@ A manifest is create-only. Reverification fails if a retained input changes.
 Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. Source provenance is explicitly a claim, not a build proof.
 
-Hardware adapters and the phone VM adapter have injected tests only. The RV64
-desktop lifecycle profile has real Voyage VM validation using the retained mixed
-source cohort described below; this is not validation of current release images. Do not use the old stability controller as a
+Hardware adapters have injected tests only. The phone boot profile has two
+isolated HVF validations on Pinkerton using retained db99fec3 inputs. The RV64
+desktop lifecycle profile has two real Voyage VM validations using the retained
+mixed-source cohort described below. These do not validate current release images. Do not use the old stability controller as a
 generic adapter: it has fixed boot-device and entry assumptions and its cleanup
 does not verify the complete current baseline.
 
@@ -43,8 +44,9 @@ prepared hashes and the build manifest, copies the disk before boot, retains
 serial/controller logs, and ends the VM at the profile deadline. The observed
 source marker and absence of selected fatal markers are a boot check, not proof
 of guest shutdown or app acceptance. A build manifest agreeing with the source
-claim is not independent proof of build origin. The adapter has not been run
-on a VM.
+claim is not independent proof of build origin. Two isolated HVF runs passed the 30-second boot/host-stop profile. Their input
+disk remained unchanged and both private disks were closed after stop. Evidence:
+`/Volumes/Green/dross-shared-phone-validation-20261108/REPORT.md`.
 
 ## Deck finite boot profile (injected tests only)
 
@@ -185,3 +187,7 @@ surface-reclamation gates plus a successful guest completion. `cohort-boot`
 retains its separate `init: all checks passed` requirement; the first validation
 attempt under that profile remains a failure despite its guest exit code 0.
 Evidence: `results/continuing-work-20261107/shared-run-validation-20261108/`.
+
+The exact deferred Indite/Enlight registration and caller-route plan is in
+[MAC-CONTROLLER-PLAN.md](MAC-CONTROLLER-PLAN.md). No registration or service
+changes were executed during validation.
