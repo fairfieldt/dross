@@ -39,8 +39,16 @@ def build(out, source_sha, *, musl_libc=None):
     return programs
 
 
-def data_tree(out, quake=None, source=None, tools=False):
+def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None):
     """A regenerable initial ext4 tree; the caller decides how and where to install it."""
+    loader = None
+    if tools:
+        if musl_libc is None:
+            raise ValueError('tools need the selected runtime musl loader')
+        loader_name = Path(musl_libc).name
+        loader = Path(musl_libc).resolve(strict=True)
+        if not loader.is_file():
+            raise ValueError('musl_libc must name the packaged runtime loader')
     tree = out / 'data-root'
     if tree.exists():
         shutil.rmtree(tree)
@@ -71,6 +79,13 @@ def data_tree(out, quake=None, source=None, tools=False):
                         member = member.replace(linkname=os.path.relpath(member.linkname.lstrip('/'), Path(member.name).parent))
                     return tarfile.data_filter(member, destination)
                 archive.extractall(tree / 'tools', filter=guest_links)
+        # Alpine's usr/lib/libc.so points to ../../lib/ld-musl-*.so.1, but
+        # its compiler archive omits that loader. Use the image's exact one.
+        destination = tree / 'tools/lib' / loader_name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists() and destination.read_bytes() != loader.read_bytes():
+            raise ValueError('tool archive loader differs from the selected runtime')
+        shutil.copy2(loader, destination)
     return tree
 
 

@@ -1,5 +1,6 @@
-"""Packaging must link new apps against the runtime selected by the image builder."""
+"""Apps and prepared tools use the runtime selected by the image builder."""
 import os
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +11,45 @@ import ship
 
 
 class RuntimeLoaderTest(unittest.TestCase):
+    def test_prepared_tools_resolve_guest_libc_link_to_image_loader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'target/selfhost/tools.tar'
+            archive.parent.mkdir(parents=True)
+            with tarfile.open(archive, 'w') as out:
+                link = tarfile.TarInfo('usr/lib/libc.so')
+                link.type = tarfile.SYMTYPE
+                link.linkname = '../../lib/ld-musl-x86_64.so.1'
+                out.addfile(link)
+                absolute = tarfile.TarInfo('usr/lib/libc-absolute.so')
+                absolute.type = tarfile.SYMTYPE
+                absolute.linkname = '/lib/ld-musl-x86_64.so.1'
+                out.addfile(absolute)
+            loader = root / 'runtime/lib/ld-musl-x86_64.so.1'
+            loader.parent.mkdir(parents=True)
+            selected = loader.parent / 'selected-musl.so'
+            selected.write_bytes(b'exact image loader')
+            loader.symlink_to(selected.name)
+            with patch.object(package_apps, 'ROOT', root), \
+                 patch.object(ship, 'TOOLS', ['tools.tar']):
+                tree = package_apps.data_tree(root / 'prepared', tools=True, musl_libc=loader)
+            libc = tree / 'tools/usr/lib/libc.so'
+            self.assertTrue(libc.is_symlink())
+            self.assertEqual(libc.resolve(strict=True), (tree / 'tools/lib' / loader.name).resolve())
+            self.assertEqual(libc.read_bytes(), loader.read_bytes())
+            self.assertEqual((tree / 'tools/usr/lib/libc-absolute.so').resolve(strict=True), libc.resolve())
+            self.assertFalse((root / 'lib').exists())
+
+    def test_missing_tools_loader_preserves_existing_prepared_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / 'data-root/home/marker'
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes(b'previous preparation')
+            with self.assertRaises(FileNotFoundError):
+                package_apps.data_tree(root, tools=True, musl_libc=root / 'absent-loader')
+            self.assertEqual(marker.read_bytes(), b'previous preparation')
+
     def test_recipe_receives_image_loader_instead_of_host_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

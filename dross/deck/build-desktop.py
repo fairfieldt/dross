@@ -237,7 +237,8 @@ def main(profile="deck"):
         args.programs = package_apps.build(OUT, source_sha=args.source_sha,
                                           musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
         package_apps.data_tree(OUT, quake=args.quake_data,
-                               source=args.source_tree or ROOT.parent, tools=args.six)
+                               source=args.source_tree or ROOT.parent, tools=args.six,
+                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
     if profile == 'indite':
         subprocess.run(['cargo', 'build', '-p', 'ethd', '--release', '--target', 'x86_64-unknown-linux-musl',
                         '--target-dir', str(OUT / 'driver-cargo')], cwd=driver, check=True,
