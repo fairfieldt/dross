@@ -70,7 +70,12 @@ def with_boot_time(blob, epoch):
 
 
 def readback_matches(reply, epoch):
-    values = re.findall(rb'dross,boot-epoch\s*=\s*<\s*(?:0x)?([0-9a-fA-F]{1,8})\s+(?:0x)?([0-9a-fA-F]{1,8})\s*>\s*;', reply)
+    # U-Boot's property printer omits DTS's trailing semicolon. Require an
+    # exact assignment line and accept either printed form; do not accept a
+    # substring of an error/echo line or ambiguous duplicate assignments.
+    pattern = rb'\s*dross,boot-epoch\s*=\s*<\s*(?:0x)?([0-9a-fA-F]{1,8})\s+(?:0x)?([0-9a-fA-F]{1,8})\s*>\s*;?\s*'
+    values = [match.groups() for line in reply.splitlines()
+              if (match := re.fullmatch(pattern, line)) is not None]
     return len(values) == 1 and (int(values[0][0], 16) << 32 | int(values[0][1], 16)) == epoch
 
 
