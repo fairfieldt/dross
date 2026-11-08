@@ -61,6 +61,17 @@ class BootTimeTests(unittest.TestCase):
                       b'dross,boot-epoch = <0x0 0x1>;\ndross,boot-epoch = <0x0 0x1>;']:
             self.assertFalse(readback_matches(reply, 1))
 
+    def test_actual_unmatched_property_print_without_semicolon(self):
+        # results/rv64-five-tools-deploy-20261108/final-4f8dc749/live-73/uart.log
+        reply = (b'=> fdt print /chosen dross,boot-epoch\r\n'
+                 b'dross,boot-epoch = <0x00000000 0x6af0ec68>\r\n=> ')
+        epoch = 0x6af0ec68
+        self.assertTrue(readback_matches(reply, epoch))
+        self.assertFalse(readback_matches(reply, epoch + 1))
+        self.assertFalse(readback_matches(reply + b'\r\ndross,boot-epoch = <0x0 0x6af0ec68>', epoch))
+        self.assertFalse(readback_matches(b'error: dross,boot-epoch = <0x0 0x6af0ec68>', epoch))
+        self.assertTrue(readback_matches(b'dross,boot-epoch = <0x0 0x6af0ec68>;', epoch))
+
     def test_bad_epoch_or_command_never_reaches_handoff(self):
         for epoch in [0, -1, True, 1.5, MAX_EPOCH + 1]:
             console = Console(1)
