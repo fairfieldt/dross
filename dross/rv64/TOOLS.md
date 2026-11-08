@@ -114,7 +114,7 @@ stale/gray UI does not establish diagnostic clear. Six build/run, a second app
 lifetime and a physical cold-save check remain unproved in this cohort. Ordinary
 Six close restored the Terminal. After close, read-only gpud queries reported
 4,579,328 GTT bytes used and a 67,108,864-byte GART aperture; there is no before-close
-counter sample. The allocation failure cause is unresolved.
+counter sample. That cohort alone did not resolve the allocation failure cause.
 
 Whole-system native allocator free memory was 15,169,160 KiB before tool execution;
 its minimum sampled value during the UI work was 13,291,814,912 bytes. RAM-root
@@ -125,9 +125,50 @@ Four known prior test-owned home files retained their hashes. The run ended by
 normal checked shutdown: no live Unix clients, unmounted `/disk`, fsd/NVMe clean
 and reclaimed, desktop account zero, successful native halt. All allocation errors,
 failed captures, input-limit failures and separate PeerClosed observations
-remain in the evidence; PeerClosed's exact origin is unproved. The profile must
-not be described as deployed on Five until this graphics blocker and the remaining
-actual Six gates are resolved.
+remain in the evidence; PeerClosed's exact origin is unproved. These results are
+historical failures and are not replaced by later successful comparisons.
+
+## Physical memory placement and fixed comparison
+
+Diagnostic cohort 70 retained the same tool bundle. Its first failing constrained
+physical requests had zero or 4,096 bytes free below 4 GiB while whole-system free
+memory exceeded 14 GB. The first backing failure had only 12,890,112 pinned bytes,
+and sampled GTT use stayed below 4,730,880 bytes. These records distinguish the
+observed low-address physical allocation failure from the 64 MiB pin quota and
+GART aperture. Global free memory alone could not establish this cause.
+
+The production allocator now prefers high memory for unconstrained allocations
+on physical-DMA platforms. Explicit low-address limits and the pin quota remain
+unchanged; separate search cursors avoid rescanning the other address range.
+The diagnostic-only logging is excluded from the production policy.
+
+Fixed comparison 71 used the byte-identical a921 test bundle and the corrected
+allocator kernel. Actual Six Git status/diff, analyzer mismatch, saved correction
+and empty Problems pane, `:make`, program execution and a new Six process with
+saved-source readback and another program execution all passed. Cold Cargo
+build/run took 33.816/1.475 seconds; Six's build reported 17.20 seconds. The first
+settled mismatch capture was about 241 seconds after enabling LSP, an observation
+upper bound rather than notification latency. Earlier empty captures remain
+non-passes. Whole-system sampled allocator free memory stayed above
+13,183,098,880 bytes and RAM-root free nodes above 1,962. Periodic compatibility
+VmRSS remains mapped/backed-byte accounting, not resident physical memory or an
+exact peak. There were no workload allocation errors, generic kernel faults or
+Rust panics. The run ended with all children reaped, storage and device DMA
+reclaimed, desktop account zero and successful native halt.
+
+Cohort 70 also exposed two lifecycle failures: trusted input-peer closure panicked
+the supervisor, and the inner-controller exception released the legacy exclusion.
+The original failure and one documented warm recovery are retained as failures,
+not normal teardown. The supervisor now records input failure and continues its
+bounded guarded cleanup, returning nonzero. A controlled compositor-close CPU-QEMU
+reproduction preserves the original panic, then proves mounted-root/account-zero
+cleanup with init exit 1 after the fix, plus an ordinary exit-0 control. The outer
+[controller holder](controller-custody.md) retains the actual legacy exclusion
+on an inner failure; injected-failure tests cover that path before board use.
+
+Production deployment requires the combined exact-source boot and runtime smoke,
+retained with its runtime manifest. Comparison results are component evidence; a
+branch-only diagnostic kernel is not the production image.
 
 ## Earlier investigation: source 068c8c6d
 

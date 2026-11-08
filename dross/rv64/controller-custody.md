@@ -13,7 +13,8 @@ A zero controller exit releases only when its fresh state names that exact PID,
 sets `phase` to `halted`, and proves `release_safe`. Other exits, missing proof,
 exceptions and signals keep the holder alive inside `unmatched-board`. This
 prevents the controller failure from releasing the legacy lock while the whole
-device is unsafe. An external SIGKILL or expired legacy guard cannot be caught.
+device is unsafe. A SIGKILL to the holder, a signal to the external legacy guard, or an expired
+legacy guard cannot be caught by this holder.
 
 For a failed session, retain the lease and inspect the actual device state. A
 pinned `--recovery-script` plus `--recovery-sha256` can run once after the child
