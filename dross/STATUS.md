@@ -24,8 +24,10 @@ File and network broker grants create fresh connections for repeated launches.
 Full images carry editable source and writable file roots; persistent data is
 installed separately. Six's tools depend on the profile: x86 `--six` adds its
 toolchain; the AArch64 `--profile 6t` includes Git, but the regular ARM desktop
-does not. Neither ARM profile includes Cargo/rust-analyzer. RV guest Rust tooling
-is deferred. Tailscale binaries and persistent state paths do not establish
+does not. The 6T builder prepares pinned on-disk Rust/Cargo/analyzer tools;
+actual crate build/run and Six diagnostics need their own execution gates. See
+[6T tools](aarch64/TOOLS.md). RV guest Rust tooling is not integrated; availability
+experiments do not establish support. Tailscale binaries and persistent state paths do not establish
 enrollment, real-server authentication or policy approval.
 
 ## Measured scope as of 2026-11-07

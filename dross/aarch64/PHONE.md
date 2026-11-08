@@ -15,7 +15,7 @@ Copy the finished artifact directory to a volume with at least 40 GiB free. Keep
 python3 dross/aarch64/phone.py --desktop /path/to/6t-FULL_COMMIT_SHA
 ```
 
-This profile includes all ten desktop apps, the system keyboard, Home/search, fonts, dictionary, terminal, game data, trusted TLS and a 4 GiB writable disk. Save in `/disk/home`; Six opens the packaged source in `/disk/home/src`. The source tree is editable; this `--profile 6t` build includes AArch64 Git, unlike the regular desktop profile. Cargo and rust-analyzer are not included. Build landscape separately with `--orientation landscape`; rotation is selected at boot. Each run retains separate serial/command evidence. No real Tailscale enrollment is performed by the builder.
+This profile includes all ten desktop apps, the system keyboard, Home/search, fonts, dictionary, terminal, game data, trusted TLS and a 4 GiB writable disk. Save in `/disk/home`; Six opens the packaged source in `/disk/home/src`. The source tree is editable. This `--profile 6t` build includes Git and prepares the pinned on-disk Rust/Cargo/analyzer closure, unlike the regular desktop profile; see [tools and execution gates](TOOLS.md). Packaging is not proof of a successful build or language-server diagnostic. Build landscape separately with `--orientation landscape`; rotation is selected at boot. Each run retains separate serial/command evidence. No real Tailscale enrollment is performed by the builder.
 
 This is QEMU virt with CPU-rendered desktop/QuakeSpasm. It omits the
 hardware-only wgpu game. The profile supports ten apps; that is a packaging

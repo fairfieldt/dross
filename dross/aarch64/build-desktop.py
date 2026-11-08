@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
 from desktop_profile import geometry, phone_configuration
 from fetch_git import fetch as fetch_git
+from fetch_tools import pack as fetch_tools, configure_root as configure_tool_root
 
 
 def main():
@@ -45,6 +46,7 @@ def main():
     if display and any(os.environ.get(name) != args.source_sha for name in ['DROSS_SOURCE_SHA', 'DROSS_BUILD_SHA']):
         parser.error('set DROSS_SOURCE_SHA and DROSS_BUILD_SHA to --source-sha before building the full 6T desktop')
     git_archive, git_manifest = fetch_git(out / 'git') if display else (None, None)
+    tools_archive, tools_manifest = fetch_tools(out / 'tools', out / 'tool-inputs') if display else (None, None)
     spec = importlib.util.spec_from_file_location('tailnet_fetch', ROOT / 'linux/tailnet/fetch.py')
     tailnet_fetch = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tailnet_fetch)
@@ -123,6 +125,10 @@ reboot
 '''
     if display:
         conf = phone_configuration(conf, display)
+        conf = conf.replace('require fsready 60000 7265616479\n',
+                            'require fsready 60000 7265616479\n'
+                            'check /bin/busybox 0 mkdir -p /disk/.cargo /disk/.cache\n'
+                            'check /bin/busybox 0 chmod 700 /disk/.cargo /disk/.cache\n')
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
@@ -145,6 +151,7 @@ reboot
     rootfs = out / 'rootfs.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
         with tarfile.open(unix / 'rootfs.tar') as base:
+            profile_loader = base.extractfile('lib/ld-musl-aarch64.so.1').read()
             for member in base:
                 archive.addfile(member, base.extractfile(member) if member.isfile() else None)
         for program, path in tailnet.items():
@@ -181,6 +188,8 @@ reboot
         archive.addfile(config, io.BytesIO(settings))
         if (mesa / 'SOURCES').exists():
             archive.add(mesa / 'SOURCES', arcname='usr/share/licenses/mesa/SOURCES')
+        if tools_manifest:
+            configure_tool_root(archive, tools_manifest, profile_loader)
         notices = mesa / 'licenses'
         if not notices.exists():
             notices = mesa.parent / 'licenses'
@@ -208,9 +217,10 @@ reboot
                              '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Packaged source']]:
                 subprocess.run(['git', *command], cwd=source_tree, env=git_env, check=True)
         (tree / 'home/README.txt').write_text('Files saved here stay on this virtual disk across VM restarts.\n')
-        run([sys.executable, 'linux/mkroot.py', str(disk), '4096' if display else '1024', str(tree)])
+        run([sys.executable, 'linux/mkroot.py', str(disk), '4096' if display else '1024', str(tree)]
+            + ([str(tools_archive)] if tools_archive else []))
     manifest = {'source_sha': args.source_sha, 'profile': args.profile, 'geometry': display,
-                'git': git_manifest,
+                'git': git_manifest, 'tools': tools_manifest,
                 'data_initial': {'bytes': disk.stat().st_size,
                                  'sha256': hashlib.file_digest(disk.open('rb'), 'sha256').hexdigest()}, 'architecture': 'aarch64', 'display': 'software virtio-gpu',
                 'programs': programs,

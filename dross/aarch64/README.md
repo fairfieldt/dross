@@ -49,7 +49,8 @@ before closing QEMU. The root archive is temporary; keep your files on `/disk`.
 
 Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
 the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. The regular desktop does not include Git, Cargo or rust-analyzer.
-`--profile 6t` adds Git for Six, but still no Cargo or rust-analyzer. The hardware-only
+`--profile 6t` adds Git and the [on-disk development tools](TOOLS.md), with
+separate Cargo build/run and Six language-server acceptance gates. The hardware-only
 Quake wgpu entry is omitted. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
 `serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
 

@@ -17,7 +17,9 @@ compatibility for itself. A small Linux helper, `six-run`, reaches `cargo`, `git
 
 Tool availability is profile-specific. x86 full images add compiler/Git/LSP
 tools with `--six`; AArch64 `--profile 6t` includes real Git, while the regular
-ARM desktop does not. Neither ARM profile includes Cargo or rust-analyzer.
+ARM desktop does not. The 6T builder also prepares
+[on-disk Rust/Cargo/analyzer](../../aarch64/TOOLS.md); actual guest build/run and
+Six diagnostic checks remain separate from packaging.
 RV guest Rust tooling is deferred. Editable source and a helper binary do not
 by themselves provide a compiler or prove a project builds. Repeated file
 access uses fresh broker connections; see [current boundaries](../../STATUS.md).
@@ -102,7 +104,8 @@ With no disk, it starts with an empty buffer and says `Files aren't available he
 Vimscript, plugins and `:map`. `:s` with `c`, across line breaks, or with `\=`. Backreferences and lookaround in patterns: `\1`, `\@=` and the like, which the
 regular expression engine doesn't have. `gq` fills to 79 columns, as there's no `textwidth`. `=` indents by how deep brackets go rather than by Vim's C indenter. `%`
 doesn't pair `#if` with `#endif`. No folds, no `:terminal`, no wrapped lines, and there's one font size. From a language server only its diagnostics are used: no completion, hover or
-go-to. A file over 256 KiB tells it what changed only when it's saved. `git`, `cargo` and `rust-analyzer` have to be on the Linux root's path, built for musl; `linux/selfhost/fetch.py` gets the first two.
+go-to. A file over 256 KiB tells it what changed only when it's saved. `git`, `cargo` and `rust-analyzer` have to be on the Linux root's path, built for musl; `linux/selfhost/fetch.py` prepares the x86 tools and `aarch64/fetch_tools.py`
+prepares the 6T tools.
 
 ## Where it differs from Vim on purpose
 
