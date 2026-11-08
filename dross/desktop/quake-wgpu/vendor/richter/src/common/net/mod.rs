@@ -2710,6 +2710,7 @@ mod test {
 
     #[test]
     fn unreliable_backpressure_preserves_sequence_and_latest_input() {
+        use std::convert::TryInto;
         let (mut src, mut dst) = gen_qsocket_pair();
         let mut refused = Vec::new();
         let error = src.send_msg_unreliable_with(b"old move", |_, packet, _| {
