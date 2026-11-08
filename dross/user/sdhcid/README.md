@@ -1,8 +1,13 @@
 # SDHCI qualification
 
 This separate workspace contains the bounded single-block PIO core and native
-qualification fixtures. The `--sd-data` Deck builder wiring is physically
-unqualified. USB remains the default data provider.
+qualification fixtures. The exact O2/SH64G path passed the short physical
+save/sync/close/reopen and independent 8192-byte readback checks at source
+`027666f13f663c34db48ba975723baf648d1b0d4`; the separate recovery and final
+protection receipts are retained in
+`results/deck-sd-clock6-20261108/FINAL-SD-QUALIFICATION.md`.
+The full `sdhcid` desktop startup and firmware boot from SD remain separate
+physical integration gates. USB remains the default data provider.
 
 Run host tests with:
 
@@ -26,10 +31,9 @@ completion, then disables interrupts, clocks and power. A failed session retains
 its PCI owner for an independently reviewed reset.
 
 The QEMU fixtures reject physical controllers before mapping MMIO. The separate
-O2 read-only fixture restricts the observed reader/card identity; it has not
-qualified physical writable storage or firmware boot from the card. The production
-owner pins GPT/data bounds and the filesystem UUID. Physical
-O2 read/write/sync/restart evidence and undocked boot acceptance remain required. No source here
+O2 fixtures restrict the observed reader/card identity. The production owner
+pins GPT/data bounds and the filesystem UUID. Production desktop startup,
+firmware boot from the card and undocked acceptance remain required. No source here
 authorizes card provisioning, firmware changes or NVMe writes.
 
 The candidate card layout fixes disk/partition GUIDs and both GPT copies. A
@@ -46,3 +50,9 @@ phase9 left by Linux's warm-reboot fix; DLL selection and every other phase
 remain rejected. This changes no vendor register. Primary source and the
 observed before-reset registers are retained in
 `results/deck-sd-clock-20261108/CLOCK-REVIEW.md`.
+
+`sdhci-qemu-server` is a separate emulator-only block service for testing the
+production Unix `/data` mount and native file-service namespace against a larger
+prepared image. It accepts only QEMU's `1b36:0007` at `00:04.0` (encoded BDF
+`0x0020`) and the supplied exact image capacity. It never widens the physical
+O2 owner's policy. The normal production image does not contain this binary.

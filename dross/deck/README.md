@@ -568,6 +568,40 @@ source are separate broker roots, with fresh connections for each app start.
 `desktop/ui-native/test-qemu.py --six-deck` tests the Six disk layout with the
 CPU window server.
 
+`--sd-data` instead grants the exact qualified O2/SH64G block owner to fsd and
+pins its ext4 UUID. It preserves USB input and optional dock networking without
+giving USB the block channel. Its full desktop startup still needs physical
+acceptance; the short storage qualification does not establish undocked boot.
+
+On a Linux build host, `deck/sd-desktop.py` can package a retained, hash-verified
+production desktop and a pinned `sdhcid` module from the qualified storage source, without rebuilding or
+replacing its apps, runtime assets or tool links. Pass the archived packaging
+commit, the SD module's own source commit, the retained bundle SHA256, new output
+and loader-target directories, and the retained mtools directory. It emits a
+finite full-desktop profile and a production profile with explicit component
+provenance, a measured-size ext4 seed, and the unchanged exact-card GPT layout.
+This prepares regular files only; it never installs, changes boot entries or
+selects a device.
+
+The ESP contains `EFI/DROSS/SD-DROSS.EFI` and no removable `BOOTX64.EFI` fallback.
+The first finite boot is intended for a separately reviewed temporary create-only
+SD boot entry and BootNext, without adding SD to BootOrder. The finite profile
+starts the full desktop, observes it for 30 seconds and requests an ordinary
+reboot; it leaves the firmware watchdog available and omits the feeder. Both
+profiles omit `boot.trace`, which otherwise writes a trace and runtime variable.
+Installation must preserve the previous qualification filesystem externally
+before replacing it, keep one exclusive media descriptor throughout, and verify
+both GPT copies unchanged. A small seed does not claim the whole data partition's
+capacity, and no sparse-copy shortcut assumes the physical card is zero.
+
+The initial full tree occupies about 1.62 GB of a 2 GiB filesystem, leaving about
+525 MB free in `results/deck-sd-desktop-20261108/capacity-result.json`.
+Native/Unix save and separate-VM readback controls pass for that namespace.
+GCC and Git start in QEMU, but Rust startup exceeded its 180-second control
+bound; this remains an unqualified usability result. The qualified driver stays
+at 25 MHz, one-bit, single-block PIO. Measure relevant cold file and tool startup
+on hardware before claiming tool usability or retaining another transfer mode.
+
 `--proxy IPv4:port` passes a SOCKS5 route to Webb3. `--webb3 HOST:port` defaults
 to `webb3.tdf.sh:8789`; `--webb3-at IPv4:port` can specify its direct address
 while retaining its TLS name. Native DNS and real enrollment are separate gates.
