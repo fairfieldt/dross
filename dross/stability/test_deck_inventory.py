@@ -22,7 +22,7 @@ class DeckInventoryTests(unittest.TestCase):
         disk = dict(path='/dev/sdb', type='disk', serial=USB_SERIAL, tran='usb', pttype='gpt', ptuuid=USB_GPT, size=128000000000, children=partitions)
         def run(cmd, **kwargs):
             if cmd[0] == 'hostname': return self.result(stdout='steamdeck\n')
-            if cmd[0] == 'efibootmgr': return self.result(stdout='BootOrder: 0000,2001\n')
+            if cmd[0] == 'efibootmgr': return self.result(stdout='BootCurrent: 0000\nBootOrder: 0000,2001\nBoot0000* SteamOS\n')
             if cmd[0] == 'lsblk': return self.result(stdout=json.dumps({'blockdevices': [disk]}))
             if cmd[0] == 'findmnt': return self.result(1)
             raise AssertionError(cmd)

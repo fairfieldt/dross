@@ -14,12 +14,18 @@ import time
 HERE = Path(__file__).resolve().parent
 RV64 = HERE.parent/'rv64'
 sys.path.insert(0, str(RV64))
-import netboot
+try:
+    import netboot
+finally:
+    sys.path.remove(str(RV64))
 
 
 def load_runner():
     spec = importlib.util.spec_from_file_location('five_run_unmatched', RV64/'run-unmatched.py')
-    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(RV64))
+    try: spec.loader.exec_module(module)
+    finally: sys.path.remove(str(RV64))
     return module
 
 

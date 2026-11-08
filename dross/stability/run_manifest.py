@@ -55,8 +55,8 @@ def artifact_info(value):
 def prepare(target, source, profile, seconds, paths):
     if target not in TARGETS or not re.fullmatch(r'[0-9a-f]{40}', source):
         raise ValueError('target and full source commit are required')
-    if not profile.strip() or not 1 <= seconds <= 86400:
-        raise ValueError('a named finite profile and duration between 1 and 86400 seconds are required')
+    if not profile.strip() or seconds < 1:
+        raise ValueError('a named finite profile and a positive duration are required')
     if not paths:
         raise ValueError('at least one artifact is required')
     files = [artifact_info(p) for p in paths]

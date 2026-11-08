@@ -45,7 +45,8 @@ def inspect_host(target):
         match = re.search('^'+name+r': (.+)$', raw, re.M)
         return match.group(1) if match else None
     if field('BootNext'): raise ValueError('existing BootNext')
-    if field('BootCurrent') != '0000': raise ValueError('unexpected Linux boot entry')
+    if field('BootCurrent') != '0000' or not field('BootOrder') or field('BootOrder').split(',')[0] != field('BootCurrent'):
+        raise ValueError('current Linux boot entry is not the normal first boot')
     grub_env_text = cmd(['grub-editenv', '/boot/grub/grubenv', 'list'])
     grub_env = dict(line.split('=', 1) for line in grub_env_text.splitlines() if '=' in line)
     if grub_env.get('next_entry') or grub_env.get('recordfail', '0') not in ('', '0'):

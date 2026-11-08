@@ -12,11 +12,16 @@ import run_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'rv64'))
-import cohort
+try:
+    import cohort
+finally:
+    sys.path.remove(str(ROOT/'rv64'))
 
 REMOTE = r'''
 import hashlib,json,os,selectors,signal,subprocess,sys,time
 args=json.loads(sys.argv[1]);files=args['files']
+def alarm(signum, frame): raise TimeoutError('remote overall deadline')
+signal.signal(signal.SIGALRM, alarm);signal.alarm(args['seconds']+20)
 for item in files:
  p=item['path'];f=open(p,'rb');h=hashlib.file_digest(f,'sha256').hexdigest()
  if h!=item['sha256'] or os.stat(p).st_size!=item['size']:raise ValueError('input changed: '+p)

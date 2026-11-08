@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only Deck removable-disk and boot inventory, for execution under its locks."""
 import json
+import re
 from pathlib import Path
 import subprocess
 
@@ -38,6 +39,12 @@ def inventory(run=subprocess.run, boot_id=None):
     boot = checked(['efibootmgr', '-v'])
     if any(line.startswith('BootNext:') for line in boot.splitlines()):
         raise ValueError('existing BootNext belongs to another run')
+    current = re.search(r'^BootCurrent: ([0-9A-Fa-f]{4})$', boot, re.M)
+    order = re.search(r'^BootOrder: ([0-9A-Fa-f,]+)$', boot, re.M)
+    if not current or not order or order.group(1).split(',')[0].upper() != current.group(1).upper():
+        raise ValueError('current SteamOS boot entry is not the normal first boot')
+    if not re.search(r'^Boot'+re.escape(current.group(1))+r'[ *]', boot, re.M | re.I):
+        raise ValueError('current boot entry missing from firmware inventory')
     blocks = json.loads(checked(['lsblk', '--bytes', '--json', '--tree', '-o',
         'PATH,TYPE,SIZE,SERIAL,TRAN,PTTYPE,PTUUID,PARTUUID,FSTYPE,UUID,MOUNTPOINTS']))['blockdevices']
     disks = [d for d in blocks if d.get('serial') == USB_SERIAL]
