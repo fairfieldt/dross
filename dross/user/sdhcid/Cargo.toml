@@ -68,3 +68,10 @@ path = "src/filecheck.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "sdhci-qemu-server"
+path = "src/qemu-server.rs"
+required-features = ["native"]
+test = false
+bench = false
