@@ -24,7 +24,7 @@ mixed-source cohort described below. These do not validate current release image
 generic adapter: it has fixed boot-device and entry assumptions and its cleanup
 does not verify the complete current baseline.
 
-## Phone VM boot profile (mock-tested only)
+## Phone VM boot profile (bounded HVF validation)
 
 The first runnable adapter uses the existing AArch64 desktop runner, with a
 private copy of the prepared disk and a finite host deadline. Prepare the four
@@ -136,7 +136,7 @@ restored. No automatic power cycle is attempted. A disconnected staging command,
 missing Linux return, unexpected boot change or failed restoration retains the
 lease for investigation. Neither adapter has been physically tested.
 
-## RV64 cohort VM boot profile (injected tests only)
+## RV64 cohort VM profiles (bounded Voyage validation)
 
 The first artifact is the RV64 kernel Image; the second is the seedless cohort
 bundle. Both must be retained on Voyage under `/storage`. This uses the existing
@@ -156,7 +156,9 @@ python3 dross/stability/run_prepared.py --manifest /path/to/retained/cohort-run.
 The guest must report `rv-desktop: build FULL_COMMIT`, `init: all checks passed`
 and a successful halt or system exit marker. Missing markers, failure markers,
 SSH errors and deadline expiry fail the run. The remote watchdog stops only its
-own QEMU process. No VM execution has been performed for this adapter.
+own QEMU process. The retained desktop fixture failed this boot profile’s
+unchanged check-marker requirement. Its separate desktop lifecycle profile
+passed twice, as described below.
 
 ## Ownership and hardware gates
 
@@ -191,3 +193,7 @@ Evidence: `results/continuing-work-20261107/shared-run-validation-20261108/`.
 The exact deferred Indite/Enlight registration and caller-route plan is in
 [MAC-CONTROLLER-PLAN.md](MAC-CONTROLLER-PLAN.md). No registration or service
 changes were executed during validation.
+
+The minimum owner-supplied hardware pilot contracts are in
+[HARDWARE-PILOTS.md](HARDWARE-PILOTS.md). These are requirements for a later
+coordinated window, not authorization to dispatch hardware now.
