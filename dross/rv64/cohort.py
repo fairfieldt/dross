@@ -301,6 +301,13 @@ def run(name, results, kernel, timeout, repeat):
     return code
 
 
+def prepared_qemu_command(kernel, bundle):
+    """The existing Voyage virt cohort configuration, with retained inputs."""
+    return ['/storage/work/dross-aarch64/bin/qemu-system-riscv64', '-machine', 'virt', '-cpu', 'sifive-u54',
+            '-smp', '4', '-m', '16G', '-kernel', str(kernel), '-initrd', str(bundle), '-nographic',
+            '-monitor', 'none', '-no-reboot', '-nic', 'none']
+
+
 def qemu(name, results, kernel, timeout):
     """The same cohort on QEMU virt on voyage, for comparison: never TCG on this Mac."""
     modules, conf = COHORTS[name]()
