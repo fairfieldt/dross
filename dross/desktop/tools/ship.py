@@ -66,14 +66,14 @@ def remote(host, command, **kwargs):
     return subprocess.run(ssh_command(host, command), check=True, **kwargs)
 
 
-def built(name, build, directory):
+def built(name, build, directory, *, env=None):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
     if isinstance(build, Path):
-        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL, env=env)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
-                       env={**os.environ, **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)
-    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+                       env={**(os.environ if env is None else env), **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)
+    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True, env=env).strip())
     objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
     with tempfile.NamedTemporaryFile() as stripped:
         subprocess.run([objcopy, '--strip-all', directory / name, stripped.name], check=True)

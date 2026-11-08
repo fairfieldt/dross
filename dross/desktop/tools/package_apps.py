@@ -14,10 +14,16 @@ ROOT = ship.dross
 DESKTOP = ship.desktop
 
 
-def build(out, source_sha):
-    subprocess.run([DESKTOP / 'fonts/fetch.sh'], check=True)
-    subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True)
-    programs = {name: ship.built(name, recipe, directory)
+def build(out, source_sha, *, musl_libc=None):
+    environment = dict(os.environ)
+    if musl_libc is not None:
+        loader = Path(musl_libc).resolve(strict=True)
+        if not loader.is_file():
+            raise ValueError('musl_libc must name the packaged runtime loader')
+        environment['DROSS_MUSL_LIBC'] = str(loader)
+    subprocess.run([DESKTOP / 'fonts/fetch.sh'], check=True, env=environment)
+    subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True, env=environment)
+    programs = {name: ship.built(name, recipe, directory, env=environment)
                 for name, (recipe, directory) in ship.PROGRAMS.items()}
     record=app_catalog.manifest(programs,source_sha,ship.protocol_version())
     directory = out / 'programs'

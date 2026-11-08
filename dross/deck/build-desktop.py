@@ -234,7 +234,8 @@ def main(profile="deck"):
         if profile == 'deck':
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
-        args.programs = package_apps.build(OUT, source_sha=args.source_sha)
+        args.programs = package_apps.build(OUT, source_sha=args.source_sha,
+                                          musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six)
     if profile == 'indite':
