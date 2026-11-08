@@ -47,6 +47,10 @@ For Six, set `rundir` to that crate before opening its Rust file, while keeping
 `rootdir` at `/disk/home/src` so file capability paths remain correct. For a
 repeatable test use `.config/six/config.toml` under that source root:
 
+```sh
+mkdir -p /disk/home/src/.config/six
+```
+
 ```toml
 rundir = "/disk/home/src/dross/linux/selfhost/work/nodeps"
 makeprg = "cargo build --offline"
@@ -62,9 +66,20 @@ image. Keep logs, source/module/tool hashes, elapsed time and disk/memory usage.
 
 ## Acceptance boundary
 
-Packaging and inert closure checks are separate from guest execution. Actual
-Cargo build/run and a real Six analyzer diagnostic remain required before
-calling this profile's development tools accepted. x86/Deck prepared tools also
+The clean `b5ad7b59` full-profile HVF cohort on Pinkerton built the small crate
+in a Cargo-reported 1.20 seconds, ran its executable successfully, and completed
+a build from Six. Real rust-analyzer 1.99.1 reported an intentional format-string
+error in Six's Problems panel; correction and save cleared it. Closing Six
+removed the analyzer and both proc-macro children; reopening the valid file
+worked. Evidence: `results/continuing-work-20261107/release-6t-b5ad/TOOLS-ACCEPTANCE.json`.
+
+The on-disk tool archive is 1,113,743,360 bytes. One analyzer RSS snapshot was
+845,672 KiB, with two proc-macro children at 222,536 KiB each. These per-process
+mapped-RSS values may count shared mappings repeatedly; they are not a peak or
+an additive physical-memory cost.
+
+Packaging alone does not transfer that execution result to other cohorts.
+x86/Deck prepared tools also
 need matching-release build/LSP checks; earlier self-hosting measurements do not
 cover every later image. No RV or physical-phone acceptance follows from ARM
 packaging or QEMU results.

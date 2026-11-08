@@ -19,11 +19,14 @@ This profile includes all ten desktop apps, the system keyboard, Home/search, fo
 
 This is QEMU virt with CPU-rendered desktop/QuakeSpasm. It omits the
 hardware-only wgpu game. The profile supports ten apps; that is a packaging
-claim, not an all-app acceptance result. Source `db99fec3` portrait HVF checks
+claim by itself. Source `b5ad7b59` portrait HVF checks drew all ten apps and
+passed a small Cargo build/run, Six build and analyzer error/correction cycle.
+Source `db99fec3` portrait HVF checks
 covered Notepad save, Six/Git, held-key Quake movement and five exact persisted
 files after host quit/reopen. They did not prove guest-clean/power-loss recovery,
-all ten apps or landscape. Doom presentation and a terminal start after an
-accumulated prefix remain separate checks; see [current scope](../STATUS.md).
+all ten apps or landscape. Separate cohorts verified the Doom window-fit and
+RAM-node quota fixes. These results do not establish guest-clean shutdown or
+physical-phone support; see [current scope](../STATUS.md).
 
 # Touch layout emulator
 

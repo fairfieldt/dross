@@ -25,7 +25,7 @@ Full images carry editable source and writable file roots; persistent data is
 installed separately. Six's tools depend on the profile: x86 `--six` adds its
 toolchain; the AArch64 `--profile 6t` includes Git, but the regular ARM desktop
 does not. The 6T builder prepares pinned on-disk Rust/Cargo/analyzer tools;
-actual crate build/run and Six diagnostics need their own execution gates. See
+the `b5ad7b59` HVF cohort passed a small crate build/run and Six diagnostics. See
 [6T tools](aarch64/TOOLS.md). RV guest Rust tooling is not integrated; availability
 experiments do not establish support. Tailscale binaries and persistent state paths do not establish
 enrollment, real-server authentication or policy approval.
@@ -34,10 +34,10 @@ enrollment, real-server authentication or policy approval.
 
 | Profile | Retained evidence | Remaining checks |
 | --- | --- | --- |
-| Mac Pro/D700 | Earlier Vulkan/native-window checks; 37024855 CPU full-app checks; isolated bus06 wgpu scene and checked GPU release | Matching release full desktop/apps on physical hardware; dual-D700 behavior is not established by a bus06 scene |
-| LCD Deck | Earlier physical GPU/input/network checks and finite stock-return control; d99 CPU full-app cohort | 37024855 emulated USB flush/file failure remains unresolved; matching release full-app, physical OSCR3 touch/keyboard and recovery acceptance |
-| Five/Unmatched | Native boot, Cedar/GLES, USB/network, NVMe filesystem/root, and FU740 SPI SD block/ext4 read-write and warm-reset verification in the RV guides | Matching full-app/game/cleanup checks; default desktop SD-storage wiring; SD cold-power/failure coverage |
-| AArch64 QEMU | Software desktop, files, Doom and classic Quake CPU evidence; Git in the 6T profile | Matching full persistent 6T profile acceptance; QEMU is not Snapdragon hardware |
+| Mac Pro/D700 | `788748ec` physical app frames, Notepad/Six file checks and hardware compositor; earlier isolated bus06 wgpu scene/release | Complete game/tool acceptance; Webb3's 1024-pixel window correction; dual-D700 behavior is not established by a bus06 scene |
+| LCD Deck | Earlier physical GPU/input/network checks; new finite `788748ec` attempts return to SteamOS | Current full desktop does not reach authenticated native SSH; startup diagnosis, physical OSCR3 touch/keyboard and app acceptance remain required |
+| Five/Unmatched | `788748ec` native app/file persistence, Python close/reopen, Doom/classic Quake input and clean teardown; earlier NVMe root and FU740 SPI SD write/readback | New wgpu game initialization/close fails while building world resources; default desktop SD wiring and cold-power/failure coverage |
+| AArch64 QEMU | `b5ad7b59` ten app draws, Cargo build/run, Six build and real analyzer diagnostics/clear; earlier file/game controls | Final merged-source full-profile acceptance; guest-clean shutdown and power-loss recovery; QEMU is not Snapdragon hardware |
 
 The 6T layout runner checks real widgets/system keyboard under emulated virtio
 multitouch at native framebuffer sizes. It does not measure physical reach,
