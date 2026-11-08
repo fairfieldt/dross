@@ -1,6 +1,7 @@
 //! Bounded first-save diagnostic for a production SD namespace; no media capability.
 #![no_std]
 #![no_main]
+extern crate alloc;
 use dross_rt::{Handle,sys,println,bootstrap::Bootstrap,owned::OwnedHandle,
     deadline::{Deadline,Duration},protocol::filesystem::{Directory,FileError,open_flags::{READ,WRITE,CREATE,EXCLUSIVE}}};
 dross_rt::main!(main);
