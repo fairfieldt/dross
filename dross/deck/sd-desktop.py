@@ -2,7 +2,8 @@
 """Package a retained production desktop for the exact qualification SD layout.
 
 Only regular build inputs and new output files are used. This never installs,
-selects a boot, accesses a device, or changes the desktop's app/tool namespace.
+selects a boot, accesses physical media, or changes the app/tool namespace.
+A root Linux build uses its own new loop image to preserve captured timestamps.
 """
 import argparse
 import hashlib

@@ -75,3 +75,10 @@ path = "src/qemu-server.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "sd-desktop-check"
+path = "src/desktopcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
