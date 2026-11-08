@@ -2,6 +2,9 @@
 """Service/configuration gates; no compiler, filesystem image or QEMU."""
 import ast
 import hashlib
+import io
+import tarfile
+import fetch_git
 import json
 from pathlib import Path
 import runpy
@@ -79,6 +82,32 @@ class ProfileTests(unittest.TestCase):
             evidence = list(directory.glob('run-*/run.json'))
             self.assertEqual(len(evidence), 1)
             self.assertEqual(json.loads(evidence[0].read_text())['source_sha'], 'a' * 40)
+
+
+class GitClosureTests(unittest.TestCase):
+    def test_foreign_elf_is_rejected(self):
+        for machine in [62, 243]:
+            header = bytearray(64); header[:6] = b'\x7fELF\x02\x01'; header[18:20] = machine.to_bytes(2, 'little')
+            with self.assertRaisesRegex(ValueError, 'AArch64'): fetch_git.regular_record(header, 'foreign')
+
+    def test_pinned_package_is_audited_without_executing_or_extracting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary); archive = out / 'git-fixture.apk'
+            header = bytearray(64); header[:6] = b'\x7fELF\x02\x01'; header[18:20] = (183).to_bytes(2, 'little')
+            with tarfile.open(archive, 'w:gz') as packed:
+                member = tarfile.TarInfo('usr/bin/git'); member.size = len(header)
+                packed.addfile(member, io.BytesIO(header))
+            raw = archive.read_bytes(); lock = out / 'lock.json'
+            lock.write_text(json.dumps({'git': {'version': 'fixture', 'bytes': len(raw),
+                                              'sha256': hashlib.sha256(raw).hexdigest()}}))
+            with patch.object(fetch_git, 'LOCK', lock), patch('urllib.request.urlopen') as network:
+                target, manifest = fetch_git.fetch(out)
+                network.assert_not_called()
+                self.assertEqual(manifest['files']['usr/bin/git']['elf_machine'], 183)
+                self.assertFalse((out / 'usr').exists())
+                with tarfile.open(target) as packed: self.assertEqual(packed.extractfile('usr/bin/git').read(), header)
+                archive.write_bytes(raw + b'changed')
+                with self.assertRaisesRegex(ValueError, 'checksum/size'): fetch_git.fetch(out)
 
 
 if __name__ == '__main__': unittest.main()

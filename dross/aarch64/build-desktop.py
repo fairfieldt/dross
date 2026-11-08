@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
 from desktop_profile import geometry, phone_configuration
+from fetch_git import fetch as fetch_git
 
 
 def main():
@@ -41,6 +42,9 @@ def main():
     if args.profile == '6t' and any(out.iterdir()):
         parser.error('the full 6T build output must be new or empty; keep runtime data separately')
     display = geometry(args.orientation) if args.profile == '6t' else None
+    if display and any(os.environ.get(name) != args.source_sha for name in ['DROSS_SOURCE_SHA', 'DROSS_BUILD_SHA']):
+        parser.error('set DROSS_SOURCE_SHA and DROSS_BUILD_SHA to --source-sha before building the full 6T desktop')
+    git_archive, git_manifest = fetch_git(out / 'git') if display else (None, None)
     spec = importlib.util.spec_from_file_location('tailnet_fetch', ROOT / 'linux/tailnet/fetch.py')
     tailnet_fetch = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tailnet_fetch)
@@ -156,7 +160,13 @@ reboot
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
         for font in fonts:
             archive.add(font, arcname='usr/share/fonts/' + font.name)
-        archive.add(mesa / 'usr/lib', arcname='usr/lib')
+        archive.add(mesa / 'usr/lib', arcname='usr/lib',
+                    filter=lambda member: None if git_manifest and member.name in git_manifest['files'] and not member.isdir() else member)
+        if git_archive:
+            with tarfile.open(git_archive) as git:
+                for member in git:
+                    archive.addfile(member, git.extractfile(member) if member.isfile() else None)
+            archive.add(out / 'git/manifest.json', arcname='usr/share/licenses/git/APK-SOURCES.json')
         for name in ['libc.so', 'libc.musl-aarch64.so.1']:
             alias = tarfile.TarInfo('lib/' + name)
             alias.type = tarfile.SYMTYPE
@@ -188,9 +198,19 @@ reboot
         if display:
             shutil.copytree(ROOT.parent, tree / 'home/src',
                 ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))
+            source_tree = tree / 'home/src'
+            git_env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+            git_env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                           GIT_CONFIG_SYSTEM='/dev/null', GIT_AUTHOR_DATE='2000-01-01T00:00:00+0000',
+                           GIT_COMMITTER_DATE='2000-01-01T00:00:00+0000')
+            for command in [['init', '--template=', '-b', 'main'], ['add', '--all'],
+                            ['-c', 'user.name=Dross source', '-c', 'user.email=source@example.invalid',
+                             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Packaged source']]:
+                subprocess.run(['git', *command], cwd=source_tree, env=git_env, check=True)
         (tree / 'home/README.txt').write_text('Files saved here stay on this virtual disk across VM restarts.\n')
         run([sys.executable, 'linux/mkroot.py', str(disk), '4096' if display else '1024', str(tree)])
     manifest = {'source_sha': args.source_sha, 'profile': args.profile, 'geometry': display,
+                'git': git_manifest,
                 'data_initial': {'bytes': disk.stat().st_size,
                                  'sha256': hashlib.file_digest(disk.open('rb'), 'sha256').hexdigest()}, 'architecture': 'aarch64', 'display': 'software virtio-gpu',
                 'programs': programs,
