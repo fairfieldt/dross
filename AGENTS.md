@@ -19,6 +19,10 @@ keep each queue submission well under that, and never leave GPU work waiting on 
 
 # Build output
 
+On Voyage, source `~/claude-work/dross-tools/env.sh` before builds. Add
+`~/claude-work/dross-tools/gbin` to `PATH` for `glslc`; the login shell does not
+expose these tools by default. Use your own source/build tree under `/storage`.
+
 Everything under a `target/` directory may be deleted at any time, so keep there only what a build can regenerate. Keys go in
 `~/.config/dross/`; fixtures, images under test and anything to read later go in `results/`. Don't make a script read another
 checkout's `target/`.

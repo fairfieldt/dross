@@ -164,6 +164,11 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
     }
     let set = |label: &u8, v: u64| unsafe { ((DIRECT_MAP + page + off(label) as u64) as *mut u64).write_volatile(v) };
 
+    // Match Linux's no-delay rule for AMD family >= 0xf. Deck control images
+    // differing only in this delay brought up 8/8 CPUs at 0 us and 1/8 at 10 ms:
+    // results/continuing-work-20261107/DECK-CPU-STARTUP.md
+    let features = cpu::Features::detect();
+    let legacy_init_delay = features.vendor != *b"AuthenticAMD" || features.family < 0xf;
     let bsp = apic::id();
     let madt = Madt::parse(&acpi.madt).unwrap();
     let mut index = 1u32;
@@ -178,7 +183,7 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
         set(unsafe { &AP_ARG }, index as u64);
         STARTED.store(false, Ordering::Release);
         apic::send_ipi(apic_id, apic::ICR_INIT);
-        time::delay_us(10_000);
+        if legacy_init_delay { time::delay_us(10_000); }
         let mut up = false;
         for _ in 0..2 {
             apic::send_ipi(apic_id, apic::ICR_STARTUP | page >> 12);
