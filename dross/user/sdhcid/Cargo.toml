@@ -1,0 +1,70 @@
+[package]
+name = "sdhcid"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+native = ["dep:dross-rt", "dep:sha2"]
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false, optional = true }
+dross-rt = { path = "../rt", optional = true }
+
+[[bin]]
+name = "sdhci-check"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"
+
+[[bin]]
+name = "sdhci-deck-check"
+path = "src/deckcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "sdhci-write-check"
+path = "src/writecheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "sdhci-fs-check"
+path = "src/fscheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "sdhcid"
+path = "src/server.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "sdhci-deck-fs-check"
+path = "src/deckfscheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "sd-file-check"
+path = "src/filecheck.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -1,0 +1,42 @@
+# SDHCI qualification
+
+This separate workspace contains the bounded single-block PIO core and native
+qualification fixtures. The `--sd-data` Deck builder wiring is physically
+unqualified. USB remains the default data provider.
+
+Run host tests with:
+
+```
+cargo test --manifest-path dross/user/sdhcid/Cargo.toml
+```
+
+Native binaries require `--features native --target x86_64-unknown-none`, static
+relocation and the kernel code model. Set `DROSS_BUILD_SHA` and `DROSS_SOURCE_SHA`
+to the exact archived source commit. `sdhci-fs-check` runs the existing native
+`sd-file-check` through the real `fsd` service and explicitly unmounts before
+stopping the SD controller. The short fixture writes 8192 bytes, syncs, closes
+and reopens the file; a separate boot verifies the pattern without rewriting it.
+The longer `filetest` suite remains separately selectable for filesystem tests.
+
+Writes default to disabled. Enabling them fixes one initialized card identity
+and an explicit block range. The core rejects optional SD cache extensions,
+write protection and replacement media. An uncertain command permanently faults
+the session; there is no retry or rebind. Healthy shutdown waits for programming
+completion, then disables interrupts, clocks and power. A failed session retains
+its PCI owner for an independently reviewed reset.
+
+The QEMU fixtures reject physical controllers before mapping MMIO. The separate
+O2 read-only fixture restricts the observed reader/card identity; it has not
+qualified physical writable storage or firmware boot from the card. The production
+owner pins GPT/data bounds and the filesystem UUID. Physical
+O2 read/write/sync/restart evidence and undocked boot acceptance remain required. No source here
+authorizes card provisioning, firmware changes or NVMe writes.
+
+The candidate card layout fixes disk/partition GUIDs and both GPT copies. A
+2 GiB FAT32 ESP begins at LBA 2048; only data LBAs 4196352 through 124733439
+(61,714,989,056 bytes) may be written natively. The O2 server also checks the
+filesystem UUID before enabling writes. `deck/sd-card.py plan` is offline;
+`prepare` emits reviewed images and a manifest. Provisioning requires the exact
+manifest SHA and fresh exact CID/CSD/PCI/capacity, no mounts or holders, and an
+exclusive block FD. It cannot select NVMe or accept a caller-supplied disk path.
+Physical use remains coordinated under the whole-Deck lease and nested lock.
