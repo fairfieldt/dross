@@ -46,6 +46,43 @@ def load(name, path):
     return module
 
 
+class TypedCleanupTests(unittest.TestCase):
+    class Console:
+        def __init__(self, failure=None, cleanup_failure=None):
+            self.writes=[];self.waits=[];self.failure=failure;self.cleanup_failure=cleanup_failure
+        def write(self,data): self.writes.append(data)
+        def until(self,marker,timeout):
+            self.waits.append((marker,timeout))
+            if marker==b"CHECK" and self.failure is not None: raise self.failure
+            if marker==b"rv64: shutdown unavailable; halted (success)" and self.cleanup_failure is not None: raise self.cleanup_failure
+            return marker
+
+    @patch.object(RUN.time, 'sleep')
+    def test_success_stops_once(self,sleep):
+        c=self.Console();self.assertIn(b'halted (success)',RUN.typed_session(c,['x=>CHECK']))
+        self.assertEqual(c.writes,[b'x',b'\r',b'\x04']);self.assertEqual(c.waits[-1][1],60)
+
+    @patch.object(RUN.time, 'sleep')
+    def test_assertion_and_timeout_attempt_cleanup_but_preserve_original(self,sleep):
+        for error in (AssertionError('callback'),TimeoutError('close wait')):
+            c=self.Console(error)
+            with self.assertRaises(type(error)) as caught: RUN.typed_session(c,['x=>CHECK'])
+            self.assertIs(caught.exception,error);self.assertEqual(c.writes.count(b'\x04'),1)
+            self.assertEqual(c.waits[-1],(b'rv64: shutdown unavailable; halted (success)',60))
+
+    @patch.object(RUN.time, 'sleep')
+    def test_cleanup_failure_preserves_original(self,sleep):
+        original=AssertionError('callback');c=self.Console(original,TimeoutError('halt'))
+        with self.assertRaises(AssertionError) as caught: RUN.typed_session(c,['x=>CHECK'])
+        self.assertIs(caught.exception,original);self.assertEqual(c.writes.count(b'\x04'),1)
+
+    @patch.object(RUN.time, 'sleep')
+    def test_normal_stop_timeout_is_not_retried(self,sleep):
+        c=self.Console(cleanup_failure=TimeoutError('halt'))
+        with self.assertRaises(TimeoutError): RUN.typed_session(c,['x=>CHECK'])
+        self.assertEqual(c.writes.count(b'\x04'),1)
+
+
 class NetworkBootTests(unittest.TestCase):
     def test_tftp_request_and_options(self):
         serve = load('serve', 'uboot/serve.py')
