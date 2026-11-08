@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,11 @@ for option in ['-qmp', '-monitor']:
     at = dump_command.index(option)
     del dump_command[at:at + 2]
 try:
+    # Bounded VM controllers stop the process group with SIGTERM. Unwind through
+    # subprocess.run's child reaping and our private DTB cleanup on that path.
+    def terminate(number, _frame):
+        raise SystemExit(128 + number)
+    signal.signal(signal.SIGTERM, terminate)
     subprocess.run(dump_command, check=True, timeout=15, stdout=subprocess.DEVNULL)
     epoch = time.time_ns() // 1_000_000_000
     private_dtb = bytearray(boot_dtb.read_bytes())
@@ -77,15 +83,11 @@ try:
         private_dtb[:] = bytes(len(private_dtb))
         if updated_dtb is not None:
             updated_dtb[:] = bytes(len(updated_dtb))
-except BaseException:
-    sockets.cleanup()
-    raise
-command += ['-dtb', str(boot_dtb)]
-(run_directory / 'run.json').write_text(json.dumps({'source_sha': manifest['source_sha'],
-    'boot_epoch': epoch,
-    'command': command, 'geometry': display, 'data': str(directory / 'data.img')}, indent=2) + '\n')
-print('RUN_DIRECTORY=' + str(run_directory), flush=True)
-try:
+    command += ['-dtb', str(boot_dtb)]
+    (run_directory / 'run.json').write_text(json.dumps({'source_sha': manifest['source_sha'],
+        'boot_epoch': epoch,
+        'command': command, 'geometry': display, 'data': str(directory / 'data.img')}, indent=2) + '\n')
+    print('RUN_DIRECTORY=' + str(run_directory), flush=True)
     sys.exit(subprocess.run(command).returncode)
 finally:
     sockets.cleanup()
