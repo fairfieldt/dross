@@ -1,3 +1,23 @@
+# Persistent full desktop
+
+Build the full 6T profile on the Linux build host:
+
+```sh
+MESA=/path/to/aarch64-mesa QUAKE_DATA=/path/to/id1 \
+  python3 dross/aarch64/build-desktop.py --profile 6t --orientation portrait \
+  --source-sha FULL_COMMIT_SHA --out /storage/results/6t-FULL_COMMIT_SHA
+```
+
+Copy the finished artifact directory to a volume with at least 40 GiB free. Keep `data.img`: it holds saved files across VM restarts. Run on an ARM64 Mac or Linux host:
+
+```sh
+python3 dross/aarch64/phone.py --desktop /path/to/6t-FULL_COMMIT_SHA
+```
+
+This profile includes all ten desktop apps, the system keyboard, Home/search, fonts, dictionary, terminal, game data, trusted TLS and a 4 GiB writable disk. Save in `/disk/home`; Six opens the packaged source in `/disk/home/src`. The source tree is editable; an ARM Git/Rust toolchain is not included. Build landscape separately with `--orientation landscape`; rotation is selected at boot. Each run retains separate serial/command evidence. No real Tailscale enrollment is performed by the builder.
+
+This is QEMU virt with CPU-rendered desktop/QuakeSpasm, not Snapdragon hardware or the hardware-only wgpu prototype.
+
 # Touch layout emulator
 
 Run real Oscar apps on QEMU virt with the OnePlus 6T framebuffer and 3× integer scaling. Portrait is 1080 × 2340 physical / 360 × 780 logical; landscape is 2340 × 1080 / 780 × 360. The same runner supports the Deck's 1280 × 800 or 800 × 1280 framebuffer at scale 1. Host-window zoom never changes the guest framebuffer.

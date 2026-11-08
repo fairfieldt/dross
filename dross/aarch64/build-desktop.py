@@ -16,12 +16,15 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
+from desktop_profile import geometry, phone_configuration
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--source-sha', required=True)
+    parser.add_argument('--profile', choices=['desktop', '6t'], default='desktop')
+    parser.add_argument('--orientation', choices=['portrait', 'landscape'], default='portrait')
     parser.add_argument('--unix-ready', action='store_true', help='use this tree\'s completed Unix build')
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
@@ -35,6 +38,9 @@ def main():
             parser.error(f'missing game dependency: {path}')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if args.profile == '6t' and any(out.iterdir()):
+        parser.error('the full 6T build output must be new or empty; keep runtime data separately')
+    display = geometry(args.orientation) if args.profile == '6t' else None
     spec = importlib.util.spec_from_file_location('tailnet_fetch', ROOT / 'linux/tailnet/fetch.py')
     tailnet_fetch = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tailnet_fetch)
@@ -51,6 +57,9 @@ def main():
                              ('oscar-trash', 'app')]:
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-none', '-p', package, '--features', feature, '--bins'])
+    if display:
+        run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
+             '--target', 'aarch64-unknown-none', '-p', 'oscar-keyboard', '--features', 'native', '--bins'])
     run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
          '--target', 'aarch64-unknown-none', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'],
         env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
@@ -108,11 +117,15 @@ check /bin/busybox 0 uname -m
 sleep 604800000
 reboot
 '''
+    if display:
+        conf = phone_configuration(conf, display)
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
                                           'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3',
                                           'oscar-chat-gui', 'oscar-terminal']]
+    if display:
+        modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]
     modules += [('oscar-python', ROOT / 'target/micropython/cargo/aarch64-unknown-none/release/oscar-python')]
     modules += [(n, musl / n) for n in ['oscar-term', 'six-run', 'oscar-doom']]
     modules += [('oscar-quakegl', ROOT / 'desktop/target/quakegl-musl-aarch64/bin/oscar-quakegl')]
@@ -172,9 +185,14 @@ reboot
     if not disk.exists():
         tree = out / 'initial-data'
         (tree / 'home').mkdir(parents=True, exist_ok=True)
+        if display:
+            shutil.copytree(ROOT.parent, tree / 'home/src',
+                ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))
         (tree / 'home/README.txt').write_text('Files saved here stay on this virtual disk across VM restarts.\n')
-        run([sys.executable, 'linux/mkroot.py', str(disk), '1024', str(tree)])
-    manifest = {'source_sha': args.source_sha, 'architecture': 'aarch64', 'display': 'software virtio-gpu',
+        run([sys.executable, 'linux/mkroot.py', str(disk), '4096' if display else '1024', str(tree)])
+    manifest = {'source_sha': args.source_sha, 'profile': args.profile, 'geometry': display,
+                'data_initial': {'bytes': disk.stat().st_size,
+                                 'sha256': hashlib.file_digest(disk.open('rb'), 'sha256').hexdigest()}, 'architecture': 'aarch64', 'display': 'software virtio-gpu',
                 'programs': programs,
                 'tailnet': json.loads((out / 'tailnet/manifest.json').read_text()),
                 'files': {p.name: {'sha256': hashlib.file_digest(p.open('rb'), 'sha256').hexdigest(),

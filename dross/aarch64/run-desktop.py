@@ -8,6 +8,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+from desktop_profile import display_arguments
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('directory', type=Path)
@@ -25,6 +28,13 @@ for name, expected in manifest['files'].items():
         digest = hashlib.file_digest(source, 'sha256').hexdigest()
     if digest != expected['sha256']:
         sys.exit(f'Artifact hash mismatch: {name}')
+display = manifest.get('geometry')
+if display and shutil.disk_usage(directory).free < 40 << 30:
+    sys.exit('The desktop volume needs at least 40 GiB free.')
+run_directory = directory / f'run-{time.time_ns()}'
+run_directory.mkdir()
+sockets = tempfile.TemporaryDirectory(prefix='dross-desktop-')
+socket_directory = Path(sockets.name)
 print('SOURCE_SHA=' + manifest['source_sha'], flush=True)
 qemu = shutil.which('qemu-system-aarch64')
 if not qemu:
@@ -35,12 +45,19 @@ command = [qemu, '-name', 'Dross — AArch64', '-machine', 'virt,gic-version=3',
            '-global', 'virtio-mmio.force-legacy=false',
            '-kernel', str(directory / 'kernel.Image'), '-initrd', str(directory / 'desktop.bundle'),
            '-drive', f'if=none,id=disk,format=raw,file={directory}/data.img',
-           '-device', 'virtio-blk-device,drive=disk', '-device', 'virtio-gpu-device',
+           '-device', 'virtio-blk-device,drive=disk',
+           *(display_arguments(display) if display else ['-device', 'virtio-gpu-device']),
            '-device', 'virtio-keyboard-device', '-device', 'virtio-mouse-device', '-device', 'virtio-tablet-device',
            '-nic', 'none', '-netdev', 'user,id=net', '-device', 'virtio-net-device,netdev=net',
            '-audiodev', 'none,id=audio',
-           '-serial', f'file:{directory}/serial.log',
-           '-qmp', f'unix:{directory}/qmp.sock,server=on,wait=off',
-           '-monitor', f'unix:{directory}/monitor.sock,server=on,wait=off',
-           '-display', 'none' if args.headless else ('cocoa,swap-opt-cmd=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot']
-sys.exit(subprocess.run(command).returncode)
+           '-serial', f'file:{run_directory}/serial.log',
+           '-qmp', f'unix:{socket_directory}/qmp.sock,server=on,wait=off',
+           '-monitor', f'unix:{socket_directory}/monitor.sock,server=on,wait=off',
+           '-display', 'none' if args.headless else ('cocoa,zoom-to-fit=on,swap-opt-cmd=on,left-command-key=on' if darwin else 'gtk'), '-no-reboot']
+(run_directory / 'run.json').write_text(json.dumps({'source_sha': manifest['source_sha'],
+    'command': command, 'geometry': display, 'data': str(directory / 'data.img')}, indent=2) + '\n')
+print('RUN_DIRECTORY=' + str(run_directory), flush=True)
+try:
+    sys.exit(subprocess.run(command).returncode)
+finally:
+    sockets.cleanup()

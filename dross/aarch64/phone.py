@@ -211,12 +211,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device',choices=['6t','deck'],default='6t')
     parser.add_argument('--orientation', choices=['portrait', 'landscape'])
+    parser.add_argument('--desktop', type=Path, help='run an already-built persistent full 6T desktop directory')
     parser.add_argument('--no-build', action='store_true')
     parser.add_argument('--check', action='store_true', help='headless scanout, pointer, launcher and typing checks; then exit')
     parser.add_argument('--accel', choices=['hvf', 'kvm', 'tcg'],
                         default='hvf' if platform.system() == 'Darwin' else ('kvm' if platform.machine() in ['aarch64', 'arm64'] else 'tcg'))
     parser.add_argument('--out', type=Path, help='directory for screenshots, logs and run metadata (default: results/phone-TIMESTAMP)')
     args = parser.parse_args()
+    if args.desktop:
+        if args.check or args.out or args.device != '6t' or args.accel == 'tcg':
+            parser.error('--desktop uses the persistent HVF/KVM runner; layout checks stay separate')
+        manifest = json.loads((args.desktop / 'manifest.json').read_text())
+        if manifest.get('profile') != '6t':
+            parser.error('--desktop requires a full 6T artifact')
+        if args.orientation and manifest['geometry']['orientation'] != args.orientation:
+            parser.error('orientation does not match the built desktop')
+        return subprocess.run([sys.executable, str(ROOT / 'aarch64/run-desktop.py'), str(args.desktop)], check=True).returncode
     args.orientation=args.orientation or ('portrait' if args.device=='6t' else 'landscape')
     dimensions=((1080,2340) if args.device=='6t' else (800,1280))
     if args.orientation=='landscape':dimensions=dimensions[::-1]
