@@ -88,6 +88,10 @@ fn main() -> Result<()> {
             .set_resizable(320, 200)
             .map_err(|e| anyhow!("resize: {e:?}"))?;
     }
+    let (width, height) = window
+        .as_ref()
+        .map(Window::dimensions)
+        .unwrap_or((width, height));
     let gpu = Gpu::request(
         backend,
         bus,
@@ -100,6 +104,10 @@ fn main() -> Result<()> {
             ..Default::default()
         },
     )?;
+    println!(
+        "Quake renderer: {:?} bus={bus:?} adapter={:?} window={width}x{height}",
+        backend, gpu.info
+    );
     let vfs = Rc::new(Vfs::with_base_dir(basedir));
     let names = Rc::new(RefCell::new(Vec::new()));
     let cvars = Rc::new(RefCell::new(CvarRegistry::new(names.clone())));

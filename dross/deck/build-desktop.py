@@ -340,7 +340,7 @@ def stage(args, mesa, target):
                  f'@module/oscar-terminal=module/oscar-terminal {font_grants()} %app=terminal '
                  f'%client-width=800 %client-height=500 {geometry} {values}',
                  'native oscar-keyboard @keyboard=window %width=1280 %screen-height=800',
-                 launcher_line(args, values)]
+                 launcher_line(args, values + " %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4")]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
@@ -394,7 +394,7 @@ def stage_mac(args, mesa, target):
                 '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                 f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                 f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
-            launcher_line(args, values)]
+            launcher_line(args, values + " %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32), 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')

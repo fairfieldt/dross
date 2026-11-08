@@ -128,6 +128,15 @@ const ENTRIES: &[Entry] = &[
         services: &[],
         helper: None,
     },
+    Entry {
+        command: "quake-wgpu",
+        module: "module/oscar-quake-wgpusession",
+        name: m::quake_wgpu,
+        size: (640, 400),
+        environment: Environment::Linux,
+        services: &[],
+        helper: None,
+    },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
     Entry {
@@ -198,7 +207,11 @@ impl App {
             program: line.program,
             name: line.name,
             size: line.size,
-            environment: if line.native { Environment::Native } else { Environment::Linux },
+            environment: if line.native {
+                Environment::Native
+            } else {
+                Environment::Linux
+            },
             services: line
                 .reach
                 .iter()
@@ -229,6 +242,7 @@ struct Desktop<'a> {
     tags: Vec<String>,
     available: Vec<App>,
     running: Vec<Handle>,
+    managed: Vec<(Handle, Handle)>,
 }
 impl Desktop<'_> {
     fn stop_requested(&mut self) -> bool {
@@ -246,20 +260,49 @@ impl Desktop<'_> {
     /// These are owned process capabilities, including Python's interpreter
     /// and console. Terminate concurrently, then wait against one deadline.
     fn stop_children(&mut self) -> bool {
+        // A Quake session owns a GPU renderer and CPU server. Ask its
+        // supervisor to close/reap them; never kill that ownership boundary.
+        let managed_until = sys::after_ms(20_000);
+        for (_, control) in &self.managed {
+            let _ = sys::channel_write(*control, b"stop", &[]);
+        }
         let until = sys::after_ms(5_000);
         let mut clean = true;
         for process in &self.running {
-            println!("launcher: stop owned child {:?}", sys::process_info(*process));
-            if sys::process_wait(*process, 0).is_err() && sys::process_terminate(*process, 0).is_err() {
+            println!(
+                "launcher: stop owned child {:?}",
+                sys::process_info(*process)
+            );
+            if self.managed.iter().any(|(p, _)| p == process) {
+                continue;
+            }
+            if sys::process_wait(*process, 0).is_err()
+                && sys::process_terminate(*process, 0).is_err()
+            {
                 clean = false;
             }
         }
         let mut retained = Vec::new();
         for process in core::mem::take(&mut self.running) {
             let info = sys::process_info(process);
-            let exit = sys::process_wait(process, until);
+            let managed = self.managed.iter().position(|(p, _)| *p == process);
+            let exit = sys::process_wait(
+                process,
+                if managed.is_some() {
+                    managed_until
+                } else {
+                    until
+                },
+            );
+            if managed.is_some() && exit != Ok(0) {
+                clean = false;
+            }
             println!("launcher: owned child {info:?} reaped {exit:?}");
             if exit.is_ok() {
+                if let Some(i) = managed {
+                    let (_, ch) = self.managed.remove(i);
+                    let _ = sys::close(ch);
+                }
                 let _ = sys::close(process);
             } else {
                 clean = false;
@@ -342,7 +385,14 @@ impl Desktop<'_> {
         let bytes = self.read_shipped(&format!("bin/{VERSION}/{program}"))?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
-        let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok();
+        let at = sys::vm_map(
+            memory,
+            0,
+            size,
+            0,
+            dross_abi::vm::READ | dross_abi::vm::WRITE,
+        )
+        .ok();
         let Some(at) = at else {
             let _ = sys::close(memory);
             return None;
@@ -356,7 +406,11 @@ impl Desktop<'_> {
     /// A file from the `programs` service, if it's there.
     fn read_shipped(&mut self, path: &str) -> Option<Vec<u8>> {
         let until = || Deadline::from_now(Duration::from_secs(35));
-        let connection = self.services.as_mut()?.connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until()).ok()?;
+        let connection = self
+            .services
+            .as_mut()?
+            .connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until())
+            .ok()?;
         let mut programs = Directory::new(connection.endpoint).ok()?;
         programs
             .open(path, open_flags::READ, until())
@@ -374,15 +428,28 @@ impl Desktop<'_> {
         // A full image supplies its app list with the matching program modules.
         let bundled = self.b.handle("apps").and_then(|memory| {
             let size = sys::mem_size(memory).ok()?;
-            if size > 64 << 10 { return None; }
+            if size > 64 << 10 {
+                return None;
+            }
             let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
             // SAFETY: this mapping is readable for size bytes and is copied before unmapping.
-            let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
+            let bytes =
+                unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
             let _ = sys::vm_unmap(at, size);
-            String::from_utf8(bytes).ok().map(|text| String::from(text.trim_end_matches('\0')))
+            String::from_utf8(bytes)
+                .ok()
+                .map(|text| String::from(text.trim_end_matches('\0')))
         });
-        if let Some(text) = bundled.or_else(|| self.read_shipped("apps.conf").and_then(|bytes| String::from_utf8(bytes).ok())) {
-            self.available = text.lines().filter_map(app_line).map(App::from_line).collect();
+        if let Some(text) = bundled.or_else(|| {
+            self.read_shipped("apps.conf")
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        }) {
+            self.available = text
+                .lines()
+                .filter_map(app_line)
+                .map(App::from_line)
+                .filter(|e| e.command != "quake-wgpu" || self.b.value("gpu-hardware") == Some("1"))
+                .collect();
             return;
         }
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
@@ -391,6 +458,7 @@ impl Desktop<'_> {
         self.available = ENTRIES
             .iter()
             .filter(|e| b.handle(e.module).is_some())
+            .filter(|e| e.command != "quake-wgpu" || b.value("gpu-hardware") == Some("1"))
             .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
             .map(|e| App::from_entry(e, &intl))
             .collect();
@@ -436,7 +504,24 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
-        for name in ["server", "server-wait", "proxy", "webb3", "webb3-at", "epoch", "open"] {
+        for name in [
+            "server",
+            "server-wait",
+            "proxy",
+            "webb3",
+            "webb3-at",
+            "epoch",
+            "open",
+            "quake",
+            "gpu-backend",
+            "gpu-bus",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "VK_DRIVER_FILES",
+            "GPUD_SOCKET",
+            "EGL_PLATFORM",
+            "DRI_PRIME",
+        ] {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }
@@ -454,7 +539,10 @@ impl Desktop<'_> {
         for (at, (name, handle)) in self.grants.iter().enumerate() {
             if let Some(name) = name.strip_prefix(&granted) {
                 if sys::mem_size(*handle).is_ok() {
-                    boot = boot.handle(name, sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?);
+                    boot = boot.handle(
+                        name,
+                        sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?,
+                    );
                 } else {
                     boot = boot.handle(name, *handle);
                     used.push(at);
@@ -469,42 +557,98 @@ impl Desktop<'_> {
             let shipped_helper = self.shipped(helper);
             let image = shipped_helper.or(self.b.handle(&format!("module/{helper}")));
             if let Some(image) = image {
-                boot = boot.handle("helper", sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?);
+                boot = boot.handle(
+                    "helper",
+                    sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?,
+                );
             }
             if let Some(memory) = shipped_helper {
                 let _ = sys::close(memory);
             }
         }
+        if entry.command == "quake-wgpu" {
+            for (name, program) in [
+                ("server-image", "oscar-quakeserver"),
+                ("client-image", "oscar-quake-wgpu"),
+            ] {
+                let shipped = self.shipped(program);
+                let image = shipped
+                    .or(self.b.handle(&format!("module/{program}")))
+                    .ok_or(Error::InvalidArgs)?;
+                boot = boot.handle(
+                    name,
+                    sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?,
+                );
+                if let Some(h) = shipped {
+                    let _ = sys::close(h);
+                }
+            }
+        }
         let program = entry.program.as_str();
         let shipped = self.shipped(program);
-        let image = shipped.or(self.b.handle(&format!("module/{program}"))).ok_or(Error::InvalidArgs)?;
+        let image = shipped
+            .or(self.b.handle(&format!("module/{program}")))
+            .ok_or(Error::InvalidArgs)?;
         let started = self.run(entry, boot, image, program);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
         }
         if started.is_ok() {
-            println!("launcher: started {program}{}", if shipped.is_some() { " from disk" } else { "" });
+            println!(
+                "launcher: started {program}{}",
+                if shipped.is_some() { " from disk" } else { "" }
+            );
         }
         started
     }
 
-    fn run(&mut self, entry: &App, boot: Builder, image: Handle, program: &str) -> Result<(), Error> {
+    fn run(
+        &mut self,
+        entry: &App,
+        boot: Builder,
+        image: Handle,
+        program: &str,
+    ) -> Result<(), Error> {
         // The window goes to the terminal, and the program gets the other end of the terminal's stream.
         if entry.command == "python" {
             let shipped = self.shipped("oscar-terminal");
-            let terminal = shipped.or(self.b.handle(TERMINAL)).ok_or(Error::InvalidArgs)?;
+            let terminal = shipped
+                .or(self.b.handle(TERMINAL))
+                .ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
-            let window = boot.handle("terminal", stream).value("title", &entry.name).send()?;
+            let window = boot
+                .handle("terminal", stream)
+                .value("title", &entry.name)
+                .send()?;
             let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);
             }
             self.running.push(started?);
-            let python = self.connect(entry, Builder::default().handle("console", console))?.send()?;
-            self.running.push(sys::spawn(image, program, Some(python), u64::MAX)?);
+            let python = self
+                .connect(entry, Builder::default().handle("console", console))?
+                .send()?;
+            self.running
+                .push(sys::spawn(image, program, Some(python), u64::MAX)?);
             return Ok(());
         }
-        let boot = self.connect(entry, boot)?.send()?;
+        let mut boot = self.connect(entry, boot)?;
+        let managed = if entry.command == "quake-wgpu" {
+            let (ours, theirs) = sys::channel_create()?;
+            boot = boot.handle("session-control", theirs);
+            Some(ours)
+        } else {
+            None
+        };
+        let boot = match boot.send() {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(h) = managed {
+                    let _ = sys::close(h);
+                }
+                return Err(e);
+            }
+        };
         if entry.environment == Environment::Native {
             let process = sys::spawn(image, program, Some(boot), u64::MAX)?;
             self.running.push(process);
@@ -512,7 +656,11 @@ impl Desktop<'_> {
         }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
-        let quake = ["oscar-quake", "-basedir", self.b.value("quake").unwrap_or("/root/quake")];
+        let quake = [
+            "oscar-quake",
+            "-basedir",
+            self.b.value("quake").unwrap_or("/root/quake"),
+        ];
         let plain = [program];
         let argv: &[&str] = match entry.command.as_str() {
             "doom" => &doom,
@@ -522,15 +670,42 @@ impl Desktop<'_> {
         let mut environment = vec![String::from("HOME=/root")];
         if entry.command == "quake" {
             environment.extend(graphics_environment(self.b));
+        } else if entry.command == "quake-wgpu" {
+            // The CPU session supervisor forwards the renderer values in its
+            // bootstrap, but must not preload the GPU shim into itself/server.
+            environment.push(String::from("DROSS_BOOTSTRAP=1"));
+            if let Some(path) = self.b.value("LD_LIBRARY_PATH") {
+                environment.push(format!("LD_LIBRARY_PATH={path}"));
+            }
         }
         let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
-        let process = sys::spawn_linux(image, argv, &environment, Some(boot))?;
+        let process = match sys::spawn_linux(image, argv, &environment, Some(boot)) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = sys::close(boot);
+                if let Some(h) = managed {
+                    let _ = sys::close(h);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(control) = managed {
+            self.managed.push((process, control));
+        }
         self.running.push(process);
         Ok(())
     }
 
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
+        self.managed.retain(|(process, control)| {
+            if sys::process_wait(*process, 0).is_ok() {
+                let _ = sys::close(*control);
+                false
+            } else {
+                true
+            }
+        });
         self.running
             .retain(|process| match sys::process_wait(*process, 0) {
                 Ok(_) => {
@@ -574,7 +749,9 @@ impl Desktop<'_> {
         let programs = self.programs();
         let mut launcher = Launcher::build(&mut ui, &programs);
         loop {
-            if self.stop_requested() { return Ok(None); }
+            if self.stop_requested() {
+                return Ok(None);
+            }
             match ui.wait(sys::after_ms(100))? {
                 Event::Timeout => {}
                 Event::Ready(_) => {}
@@ -602,10 +779,18 @@ impl Desktop<'_> {
 
 /// What a program that draws with Mesa needs, as the session gives its GPU window server.
 fn graphics_environment(b: &Bootstrap) -> Vec<String> {
-    let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET", "EGL_PLATFORM", "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER"]
-        .iter()
-        .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
-        .collect();
+    let mut environment: Vec<String> = [
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "VK_DRIVER_FILES",
+        "GPUD_SOCKET",
+        "EGL_PLATFORM",
+        "LIBGL_ALWAYS_SOFTWARE",
+        "GALLIUM_DRIVER",
+    ]
+    .iter()
+    .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
+    .collect();
     environment.push(String::from("DROSS_BOOTSTRAP=1"));
     environment
 }
@@ -639,12 +824,15 @@ fn main(bootstrap: Handle) -> i32 {
         b: &b,
         grants,
         // SAFETY: the bootstrap's handle, which only this uses.
-        services: b.handle("services").map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })),
+        services: b
+            .handle("services")
+            .map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })),
         windowd,
         font_bytes,
         tags,
         available: Vec::new(),
         running: Vec::new(),
+        managed: Vec::new(),
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());
@@ -658,7 +846,9 @@ fn main(bootstrap: Handle) -> i32 {
         println!("launcher: {} didn't start: {error:?}", entry.command);
     }
     let exit = loop {
-        if desktop.stop_requested() { break 0; }
+        if desktop.stop_requested() {
+            break 0;
+        }
         match sys::notify_wait(notify, sys::after_ms(1000)) {
             Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
             Err(_) => break 1,
@@ -681,7 +871,9 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
     };
-    if !desktop.stop_children() { return 1; }
+    if !desktop.stop_children() {
+        return 1;
+    }
     if let Some(control) = b.handle("control") {
         // No success reply can precede verified wait/close of every tracked child.
         let _ = sys::channel_write(control, &0i64.to_le_bytes(), &[]);

@@ -80,6 +80,7 @@ impl Gpu {
                 if pci.pci_bus != bus {
                     continue;
                 }
+                println!("adapter PCI: {:04x}:{:02x}:{:02x}.{} (requested bus {bus})",pci.pci_domain,pci.pci_bus,pci.pci_device,pci.pci_function);
             }
             chosen = Some(adapter);
             break;

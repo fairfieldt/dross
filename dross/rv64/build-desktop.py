@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The Unmatched's whole desktop as one bundle: the OpenGL compositor, gpud and Mesa r600, the shell in a terminal with CPython, and the
-launcher with what `desktop/oscar/apps.conf` lists, with `oscar-quakegl` for Quake. Needs `python3 unix/build.py --arch riscv64` and
+launcher with the catalog apps, classic QuakeSpasm and a separate hardware GLES Quake wgpu session. Needs `python3 unix/build.py --arch riscv64` and
 `python3 linux/python/fetch-alpine.py --arch riscv64` first. MESA names `desktop/gpu/build-mesa-rv64.sh`'s install root,
 with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. With WEBB3_KEY, a file holding webb3's device key for this
 machine, the client signs in by itself; without it, it asks for a server in Settings. Writes target/rv64-gl/desktop-bundle, which holds that data and any key,
@@ -80,6 +80,11 @@ def main():
                             f'{key}_RUSTFLAGS': '-C link-self-contained=yes -C target-feature=+crt-static'}))
     subprocess.run(['sh', 'desktop/quakegl/build-musl.sh'], cwd=ROOT, check=True,
                    env=dict(environment, MUSL=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1')))
+    # The wgpu frontend uses the existing GLES/r600 runtime on the board.
+    # Keep QuakeSpasm too: it supplies save/load/audio and the software-QEMU path.
+    wgpu_env=dict(environment, DROSS_MUSL_LIBC=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1'))
+    subprocess.run(['sh','desktop/quake-wgpu/build-musl.sh','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
+    subprocess.run(['sh','desktop/quake-wgpu/server/build-musl.sh','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
     modules, _ = cohort.desktop()
     modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=ROOT / '../driver/target/gpud-musl/bin/gpud')
     root_archive = root(data)
@@ -92,6 +97,9 @@ def main():
         modules['rootfs.tar'] = root_archive
     modules['oscar-windowd-gl'] = OUTPUT / 'oscar-windowd-gl'
     modules['oscar-quakegl'] = ROOT / 'desktop/target/quakegl-musl/bin/oscar-quakegl'
+    for name in ['oscar-quake-wgpu','oscar-quake-wgpusession']:
+        modules[name]=ROOT/'desktop/quake-wgpu/target/bin'/name
+    modules['oscar-quakeserver']=ROOT/'desktop/quake-wgpu/server/target/musl-riscv64/bin/oscar-quakeserver'
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
     modules['six-run'] = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release/six-run'

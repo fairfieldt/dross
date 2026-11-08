@@ -1145,6 +1145,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     for (key, value) in graphics {
         seed = seed.value(key, value);
     }
+    seed=seed.value("gpu-backend","gles").value("gpu-hardware",if gpu{"1"}else{"0"});
     // Settings also needs trusted TLS and time when no device key was bundled.
     if let Some(ca) = b.handle("module/webb3-ca") {
         seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
