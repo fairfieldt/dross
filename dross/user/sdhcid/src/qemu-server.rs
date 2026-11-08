@@ -50,7 +50,7 @@ fn child(b:&Bootstrap)->Result<()> {
     let bdf=expected(b)?;
     let info=pci.list()?.into_iter().find(|i|i.bdf==bdf).ok_or(Error::NotFound)?;
     // No physical controller, including Deck's1217:8621, can reach MMIO here.
-    if info.bdf!=0x0400 || info.vendor!=0x1b36 || info.device!=0x0007 || info.class!=0x080501 || !valid_bar(&info) {
+    if info.bdf!=0x0020 || info.vendor!=0x1b36 || info.device!=0x0007 || info.class!=0x080501 || !valid_bar(&info) {
         return Err(Error::AccessDenied);
     }
     let device=pci.open(bdf)?;let saved=device.config_read(4,2)?;
@@ -90,15 +90,15 @@ fn owner(b:&Bootstrap)->Result<()> {
     let cards:alloc::vec::Vec<_>=infos.iter().filter(|i|i.class>>8==0x0805).collect();
     if cards.len()!=1{return Err(Error::AccessDenied);}
     let info=cards[0];
-    if info.bdf!=0x0400 || info.vendor!=0x1b36 || info.device!=0x0007 || info.class!=0x080501 || !valid_bar(info){return Err(Error::AccessDenied);}
+    if info.bdf!=0x0020 || info.vendor!=0x1b36 || info.device!=0x0007 || info.class!=0x080501 || !valid_bar(info){return Err(Error::AccessDenied);}
     let blocks=b.value_u64("blocks").filter(|n|*n>=65536).ok_or(Error::InvalidArgs)?;
     let account=sys::account_child(Handle(0),32<<20)?;
     let seed=Builder::default().handle("pci",sys::dup(peer,dross_rt::abi::rights::ALL)?)
         .handle("block",required(b,"block")?).value("source",SOURCE).value("role","block")
-        .value("bdf","1024").value("blocks",&format!("{blocks}"));
+        .value("bdf","32").value("blocks",&format!("{blocks}"));
     let child=dross_rt::bootstrap::spawn_in(account,required(b,"self-image")?,"qemu-sd-block",seed,u64::MAX)?;
     if sys::process_wait(child,dross_rt::FOREVER)?!=0{return Err(Error::Busy);}
-    pci.release(0x0400,child)?;sys::close(child)?;
+    pci.release(0x0020,child)?;sys::close(child)?;
     let until=sys::after_ms(1_000);
     let charged=loop{let n=sys::account_info(account)?[0];if n==0 || sys::clock()>=until{break n;}sys::yield_now();};
     if charged!=0{return Err(Error::Busy);}sys::close(account)?;
