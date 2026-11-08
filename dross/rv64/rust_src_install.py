@@ -19,12 +19,15 @@ def digest(path):
 
 
 def verify(directory, spec):
+    started = time.monotonic()
+    print('rust-src: verification starting', flush=True)
     parents = {directory}
     for name in spec['files']:
         parents.update(directory / parent for parent in PurePosixPath(name).parents if str(parent) != '.')
     if any(not stat.S_ISDIR(path.lstat().st_mode) for path in parents):
         raise ValueError('source parent is not a real directory')
-    for name, expected in spec['files'].items():
+    print('rust-src: verified {} source directories in {:.3f} s'.format(len(parents), time.monotonic() - started), flush=True)
+    for index, (name, expected) in enumerate(spec['files'].items(), 1):
         relative = PurePosixPath(name)
         if relative.is_absolute() or '..' in relative.parts:
             raise ValueError('invalid source manifest path')
@@ -32,6 +35,8 @@ def verify(directory, spec):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != expected['bytes'] or digest(path) != expected['sha256']:
             raise ValueError('pinned source differs: ' + name)
+        if index % 512 == 0 or index == len(spec['files']):
+            print('rust-src: verified {} files in {:.3f} s'.format(index, time.monotonic() - started), flush=True)
 
 
 def main():
@@ -43,6 +48,7 @@ def main():
     if not stat.S_ISDIR(target.parent.lstat().st_mode):
         raise ValueError('home is not a real directory')
     identity = {key: spec[key] for key in ['version', 'upstream_sha256', 'archive_sha256']}
+    print('rust-src: manifest loaded in {:.3f} s'.format(time.monotonic() - started), flush=True)
     if target.exists() or target.is_symlink():
         owner = target / OWNER
         if target.is_symlink() or not target.is_dir() or not stat.S_ISREG(owner.lstat().st_mode) or json.loads(owner.read_text()) != identity:
@@ -66,6 +72,8 @@ def main():
         # Boot owns this mount before the launcher or input starts. An incomplete
         # stage remains for inspection; no existing path or failed stage is deleted.
         stage = Path(tempfile.mkdtemp(prefix=target.name + '.stage-', dir=target.parent))
+        extraction_started = time.monotonic()
+        print('rust-src: extraction starting', flush=True)
         with tarfile.open(archive, 'r:gz') as source:
             names = set()
             for member in source.getmembers():
@@ -76,6 +84,7 @@ def main():
             if names != set(spec['files']):
                 raise ValueError('source inventory differs')
             source.extractall(stage, filter='data')
+        print('rust-src: extraction complete in {:.3f} s'.format(time.monotonic() - extraction_started), flush=True)
         verify(stage, spec)
         with (stage / OWNER).open('x') as record:
             record.write(json.dumps(identity, sort_keys=True) + '\n')
