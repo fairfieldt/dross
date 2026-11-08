@@ -60,4 +60,40 @@ class PhoneRunTests(unittest.TestCase):
             self.assertFalse(result['source_marker_seen'])
 
 
+class DeckSupervisorTests(unittest.TestCase):
+    def run_case(self, safe):
+        from unittest.mock import patch
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name); image = root/'image'; image.write_bytes(b'efi')
+        path = root/'prepared.json'; path.write_text(json.dumps(run_manifest.prepare('deck', 'a'*40, 'deck-boot', 1, [image])))
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if 'request' in cmd: return subprocess.CompletedProcess(cmd, 0, json.dumps({'ticket': {'id': 7}}), '')
+            if 'wait' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+            if 'status' in cmd: return subprocess.CompletedProcess(cmd, 0, json.dumps({'you': {'id': 7, 'state': 'running'}}), '')
+            if 'release' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+            raise AssertionError(cmd)
+        class Process:
+            def __init__(self, command, **kw):
+                calls.append(command)
+                (root/'out/result.json').write_text(json.dumps({'status': 'pass' if safe else 'fail', 'safe_to_release': safe}))
+            def wait(self): return 0
+        with patch.object(run_prepared.subprocess, 'run', side_effect=run), patch.object(run_prepared.subprocess, 'Popen', Process), patch.object(run_prepared.platform, 'platform', return_value='test'):
+            if safe:
+                result = run_prepared.run_deck(path, root/'out')
+                self.assertEqual(result['lease_action'], 'released')
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'retain ticket'): run_prepared.run_deck(path, root/'out')
+        return calls
+    def test_release_only_after_verified_restore_and_nested_lock(self):
+        calls = self.run_case(True)
+        runner = next(c for c in calls if 'lockf' in c)
+        self.assertIn('/tmp/deck.lock', runner)
+        self.assertTrue(any('release' in c for c in calls))
+    def test_uncertain_restore_never_releases(self):
+        calls = self.run_case(False)
+        self.assertFalse(any('release' in c or 'yield' in c for c in calls))
+
+
 if __name__ == '__main__': unittest.main()

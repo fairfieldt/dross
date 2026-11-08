@@ -8,6 +8,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import sys
 
 TARGETS = ('indite', 'enlight', 'deck', 'five', 'phone-vm', 'cohort-vm')
@@ -25,6 +27,31 @@ def outside_target(path):
     return path
 
 
+def artifact_info(value):
+    value = str(value)
+    prefix = 'voyage.tdf.sh:'
+    if value.startswith(prefix):
+        remote = value[len(prefix):]
+        path = Path(remote)
+        if not path.is_absolute() or '..' in path.parts or 'target' in path.parts or not remote.startswith('/storage/'):
+            raise ValueError('Voyage artifact must be a retained /storage file outside target')
+        program = ("import hashlib,json,sys;from pathlib import Path;"
+                   "p=Path(sys.argv[1]).resolve(strict=True);"
+                   "assert p.is_file() and str(p).startswith('/storage/') and 'target' not in p.parts;"
+                   "f=p.open('rb');h=hashlib.file_digest(f,'sha256').hexdigest();"
+                   "print(json.dumps({'path':str(p),'size':p.stat().st_size,'sha256':h}))")
+        result = subprocess.run(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
+                                 shlex.join(['python3', '-c', program, remote])],
+                                capture_output=True, text=True, timeout=600, check=True)
+        item = json.loads(result.stdout)
+        canonical = Path(item['path'])
+        if not str(canonical).startswith('/storage/') or 'target' in canonical.parts or not re.fullmatch('[0-9a-f]{64}', item['sha256']):
+            raise ValueError('invalid Voyage artifact hash response')
+        return {'path': prefix+str(canonical), 'size': int(item['size']), 'sha256': item['sha256']}
+    path = outside_target(Path(value))
+    return {'path': str(path), 'size': path.stat().st_size, 'sha256': digest(path)}
+
+
 def prepare(target, source, profile, seconds, paths):
     if target not in TARGETS or not re.fullmatch(r'[0-9a-f]{40}', source):
         raise ValueError('target and full source commit are required')
@@ -32,12 +59,11 @@ def prepare(target, source, profile, seconds, paths):
         raise ValueError('a named finite profile and duration between 1 and 86400 seconds are required')
     if not paths:
         raise ValueError('at least one artifact is required')
-    files = [outside_target(Path(p)) for p in paths]
-    if len(set(files)) != len(files):
+    files = [artifact_info(p) for p in paths]
+    if len({p['path'] for p in files}) != len(files):
         raise ValueError('duplicate artifact')
     return {'version': 1, 'target': target, 'source_commit_claimed': source,
-            'profile': profile, 'duration_seconds': seconds,
-            'artifacts': [{'path': str(p), 'size': p.stat().st_size, 'sha256': digest(p)} for p in files]}
+            'profile': profile, 'duration_seconds': seconds, 'artifacts': files}
 
 
 def verify(manifest):
@@ -59,7 +85,7 @@ def main():
     new.add_argument('--source', required=True, help='full source commit claimed by the build')
     new.add_argument('--profile', required=True)
     new.add_argument('--seconds', required=True, type=int)
-    new.add_argument('--artifact', required=True, action='append', type=Path)
+    new.add_argument('--artifact', required=True, action='append')
     new.add_argument('--out', required=True, type=Path)
     check = sub.add_parser('verify')
     check.add_argument('manifest', type=Path)
@@ -75,7 +101,7 @@ def main():
         else:
             verify(json.loads(args.manifest.read_text()))
         return 0
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, subprocess.SubprocessError) as error:
         print(f'run manifest: {error}', file=sys.stderr)
         return 1
 

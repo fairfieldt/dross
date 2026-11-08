@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Finite Deck boot controller. Run only under gpuq and /tmp/deck.lock."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+STEAMOS = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=6',
+           '-oHostKeyAlias=192.168.0.94', 'deck@192.168.0.206']
+NATIVE = ['ssh', '-F', '/dev/null', '-oIdentityAgent=none', '-oIdentitiesOnly=yes',
+          '-oStrictHostKeyChecking=yes', '-oBatchMode=yes', '-oConnectTimeout=3',
+          '-oUserKnownHostsFile='+str(Path.home()/'.config/dross/deck-ssh/known_hosts'),
+          '-i', str(Path.home()/'.config/dross/deck-ssh/client'), '-p', '2222', 'root@192.168.0.206']
+
+
+def save(path, value):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(value, indent=2)+'\n')
+    tmp.replace(path)
+
+
+def remote_program():
+    inv = base64.b64encode((HERE/'deck_inventory.py').read_bytes()).decode()
+    remote = base64.b64encode((HERE/'deck_remote.py').read_bytes()).decode()
+    return ("import base64;g={'__name__':'deck_inventory'};"
+            f"exec(compile(base64.b64decode({inv!r}),'deck_inventory.py','exec'),g);"
+            "h={'__name__':'__main__','inventory':g['inventory'],'mounts':g['mounts']};"
+            f"exec(compile(base64.b64decode({remote!r}),'deck_remote.py','exec'),h)")
+
+
+class RemoteUncertain(RuntimeError):
+    pass
+
+
+class Backend:
+    def __init__(self, out): self.out = out
+    def action(self, action, config, image=None):
+        script = shlex.join(['sudo', '-n', 'python3', '-c', remote_program(), action, json.dumps(config, separators=(',', ':'))])
+        with (self.out/(action+'.stderr')).open('ab') as errors:
+            if image and str(image).startswith('voyage.tdf.sh:'):
+                remote = str(image).split(':', 1)[1]
+                with (self.out/'artifact-producer.stderr').open('ab') as producer_errors:
+                    producer = subprocess.Popen(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
+                                                 'cat -- '+shlex.quote(remote)], stdout=subprocess.PIPE, stderr=producer_errors)
+                    try:
+                        r = subprocess.run(STEAMOS+[script], stdin=producer.stdout, stdout=subprocess.PIPE, stderr=errors, timeout=240)
+                        producer.stdout.close()
+                        producer_code = producer.wait(timeout=15)
+                        if r.returncode == 255: raise RemoteUncertain('stage SSH disconnected; state is unknown')
+                        if producer_code != 0: raise RuntimeError('artifact producer failed')
+                    finally:
+                        if producer.stdout and not producer.stdout.closed: producer.stdout.close()
+                        if producer.poll() is None: producer.kill(); producer.wait()
+            elif image:
+                with Path(image).open('rb') as stream:
+                    r = subprocess.run(STEAMOS+[script], stdin=stream, stdout=subprocess.PIPE, stderr=errors, timeout=240)
+            else:
+                r = subprocess.run(STEAMOS+[script], stdout=subprocess.PIPE, stderr=errors, timeout=180)
+        (self.out/(action+'.stdout')).write_bytes(r.stdout)
+        if r.returncode == 255: raise RemoteUncertain(action+' SSH disconnected; state is unknown')
+        if r.returncode: raise RuntimeError(action+' failed; see '+action+'.stderr')
+        return json.loads(r.stdout)
+    def reboot(self):
+        try:
+            r = subprocess.run(STEAMOS+['sudo -n systemctl reboot'], capture_output=True, timeout=12)
+            (self.out/'reboot.log').write_bytes(r.stdout+r.stderr)
+            return {'exit_code': r.returncode, 'ambiguous': r.returncode != 0}
+        except subprocess.TimeoutExpired:
+            return {'timeout': True, 'ambiguous': True}
+    def observe(self, before_id, source, seconds, interrupted):
+        deadline = time.monotonic()+seconds
+        native = False; native_source = None; probe = 0; last_old = False
+        while time.monotonic() < deadline:
+            try:
+                if interrupted(): raise InterruptedError('stop native probes')
+                r = subprocess.run(NATIVE+['printf "DROSS_NONCE_%s\\n" "$((334+5))"; cat /etc/dross-build.json; /usr/bin/logdump'], capture_output=True, timeout=8)
+                if r.returncode == 0 and b'DROSS_NONCE_339' in r.stdout:
+                    (self.out/f'native-{probe}.log').write_bytes(r.stdout+r.stderr)
+                    lines = r.stdout.decode(errors='replace').splitlines()
+                    try: native_source = json.JSONDecoder().raw_decode('\n'.join(lines[1:]).lstrip())[0].get('source_sha')
+                    except (ValueError, IndexError, AttributeError): native_source = None
+                    native = True
+            except (subprocess.TimeoutExpired, InterruptedError): pass
+            try:
+                r = subprocess.run(STEAMOS+['hostname; cat /proc/sys/kernel/random/boot_id'], capture_output=True, text=True, timeout=8)
+                lines = r.stdout.splitlines()
+                if r.returncode == 0 and len(lines) == 2 and re.fullmatch('[0-9a-f-]{36}', lines[1]):
+                    if lines[1] != before_id:
+                        return {'returned': True, 'boot_id': lines[1], 'native_seen': native,
+                                'native_source': native_source, 'source_matches': native_source == source}
+                    last_old = True
+                else: last_old = False
+            except subprocess.TimeoutExpired: last_old = False
+            probe += 1
+            time.sleep(2)
+        return {'returned': False, 'old_linux_responsive': last_old, 'native_seen': native,
+                'native_source': native_source, 'source_matches': native_source == source}
+
+
+def choose_entry(raw):
+    for value in range(0xD030, 0xD100):
+        number = f'{value:04X}'
+        if not re.search(r'^Boot'+number, raw, re.M): return number
+    raise ValueError('no free owned EFI entry number')
+
+
+def execute(manifest, image, out, backend, interrupted=lambda: False):
+    state = {'target': 'deck', 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
+             'safe_to_release': False, 'source_commit_claimed': manifest['source_commit_claimed'],
+             'artifact_sha256': manifest['artifacts'][0]['sha256'], 'hardware_verified': False}
+    config = {'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
+              'sha256': manifest['artifacts'][0]['sha256']}
+    mutated = False; rebooted = False; before = None; problem = None; observation = None
+    def update(**values): state.update(values); save(out/'result.json', state)
+    update()
+    try:
+        before = backend.action('baseline', config)
+        save(out/'baseline.json', before)
+        config['before'] = before; config['entry'] = choose_entry(before['efibootmgr'])
+        if interrupted(): raise InterruptedError('interrupted before staging')
+        mutated = True; update(phase='stage', entry=config['entry'])
+        selected = backend.action('stage', config, image)
+        save(out/'selected.json', selected)
+        if interrupted(): raise InterruptedError('interrupted before reboot')
+        rebooted = True; update(phase='reboot-requested')
+        save(out/'reboot.json', backend.reboot())
+        update(phase='waiting-for-return')
+        observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'],
+                                      manifest['duration_seconds']+360, interrupted)
+        save(out/'observation.json', observation)
+        if not observation['returned']:
+            raise TimeoutError('no new SteamOS boot observed within deadline')
+        if not observation['native_seen'] or not observation['source_matches']:
+            raise RuntimeError('native SSH or matching source marker missing')
+        if interrupted(): raise InterruptedError('interrupted during boot')
+    except BaseException as error:
+        problem = error
+        update(error=repr(error))
+    finally:
+        if mutated:
+            try:
+                # A remote stage timeout may still be executing; do not race it.
+                if isinstance(problem, (subprocess.TimeoutExpired, RemoteUncertain)) and not rebooted:
+                    raise RuntimeError('staging command timed out; lease retained for inspection')
+                if rebooted and observation is None:
+                    observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'], 360, interrupted)
+                    save(out/'observation.json', observation)
+                if rebooted and not observation['returned'] and not observation.get('old_linux_responsive'):
+                    raise RuntimeError('SteamOS unreachable; lease retained for recovery')
+                update(phase='restore')
+                receipt = backend.action('restore', config)
+                save(out/'restore.json', receipt)
+                if not receipt.get('restored'): raise RuntimeError('restoration was not verified')
+                update(restoration_verified=True, safe_to_release=True)
+            except BaseException as error:
+                update(recovery_error=repr(error), safe_to_release=False)
+        elif before is not None:
+            update(safe_to_release=True, restoration_verified=True)
+        # Baseline failure may have left an uncertain mount; keep the lease.
+        update(phase='finished', status='pass' if problem is None and state['restoration_verified'] else 'fail')
+    return state
+
+
+def main():
+    manifest = json.loads(Path(sys.argv[1]).read_text()); out = Path(sys.argv[2]); image = manifest['artifacts'][0]['path']
+    stopped = [False]
+    def stop(signum, frame): stopped[0] = True
+    signal.signal(signal.SIGINT, stop); signal.signal(signal.SIGTERM, stop)
+    ticket = os.environ.get('GPUQ_TICKET')
+    if not ticket or not ticket.isdigit(): raise RuntimeError('must run inside a gpuq lease')
+    last = [0.0]
+    def interrupted():
+        if stopped[0] or (out/'STOP').exists(): return True
+        if time.monotonic() - last[0] < 15: return False
+        last[0] = time.monotonic()
+        try:
+            r = subprocess.run(['gpuq', '--on', 'deck', '--json', 'status', ticket],
+                               capture_output=True, text=True, timeout=12, check=True)
+            own = json.loads(r.stdout).get('you') or {}
+            if own.get('id') != int(ticket) or own.get('state') != 'running' or own.get('yield_requested'):
+                stopped[0] = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            stopped[0] = True
+        return stopped[0]
+    result = execute(manifest, image, out, Backend(out), interrupted)
+    return 0 if result['status'] == 'pass' else 1
+
+
+if __name__ == '__main__': sys.exit(main())

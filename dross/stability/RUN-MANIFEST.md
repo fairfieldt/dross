@@ -46,3 +46,35 @@ source marker and absence of selected fatal markers are a boot check, not proof
 of guest shutdown or app acceptance. A build manifest agreeing with the source
 claim is not independent proof of build origin. The adapter has not been run
 on a VM; hardware adapters and all their safety guarantees remain outstanding.
+
+## Deck finite boot profile (injected tests only)
+
+Run on the Deck controller host after a validation window is coordinated. The
+image must already contain a finite native run and its hardware watchdog. This
+controller does not prove a watchdog is present by reading the EFI image.
+
+```sh
+python3 dross/stability/run_manifest.py prepare --target deck \
+  --source FULL_40_CHARACTER_COMMIT --profile deck-boot --seconds 180 \
+  --artifact voyage.tdf.sh:/storage/results/IMAGE/DROSS.EFI \
+  --out /path/to/retained/deck-run.json
+python3 dross/stability/run_prepared.py --manifest /path/to/retained/deck-run.json \
+  --out /path/to/retained/results/deck-run-1
+```
+
+The second command rechecks the image, requests and waits for gpuq, and holds
+`lockf /tmp/deck.lock` inside the lease. It records the fresh host, boot and
+removable USB baseline; creates an owned temporary EFI entry and file; selects
+BootNext; performs one normal reboot; captures authenticated native logs; and
+waits for a new SteamOS boot. It verifies the original EFI and exact firmware
+settings and restores the pre-run boot trace. A source match is a guest report,
+not independent build-origin proof. `result.json` records the outcome and
+whether restoration was verified. No camera, audio or default devices are opened.
+
+A pre-existing BootNext, unrecognized USB, mounted USB partition or other unsafe
+state is rejected. If a remote stage command times out or disconnects, SteamOS
+fails to return, or restoration is uncertain, the ticket is retained. Inspect
+`result.json`, `supervisor-error.json`, and the ticket before intervening; never
+repeat the boot blindly. Interruption writes `STOP`, stops further native probes,
+and waits for the finite guest to return before restoration. The implementation
+is mock-tested only; physical operation and preparation time are unverified.

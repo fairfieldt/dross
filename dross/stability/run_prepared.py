@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Run a prepared finite profile and retain its evidence.
 
-Only the phone VM adapter is implemented. No hardware access is performed.
+Deck hardware and phone VM adapters use a retained input manifest.
 """
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
+import platform
 from pathlib import Path
 import shutil
 import signal
@@ -106,13 +108,81 @@ def run_phone(manifest_path, out):
     return result
 
 
+
+def run_deck(manifest_path, out):
+    manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
+    if manifest['target'] != 'deck' or manifest['profile'] != 'deck-boot' or len(manifest['artifacts']) != 1:
+        raise ValueError('Deck requires profile deck-boot and exactly one EFI artifact')
+    out = out.resolve()
+    if 'target' in out.parts: raise ValueError('results must be outside target')
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
+    sources = [ROOT/'stability'/name for name in ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py')]
+    context = {'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
+               'controller_source_sha256': {p.name: run_manifest.digest(p) for p in sources}}
+    (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
+    ticket = None
+    try:
+        minutes = math.ceil((manifest['duration_seconds']+900)/60)
+        request = subprocess.run(['gpuq', '--on', 'deck', '--json', 'request', 'finite Deck boot',
+                                  '--est', str(minutes), '--owner', 'dross prepared run'],
+                                 capture_output=True, text=True, check=True, timeout=30)
+        reply = json.loads(request.stdout)
+        ticket = int(reply['ticket']['id'])
+        (out/'ticket.json').write_text(json.dumps(reply, indent=2)+'\n')
+        wait = subprocess.run(['gpuq', '--on', 'deck', 'wait', str(ticket), '--timeout', '3600'],
+                              capture_output=True, text=True, timeout=3620)
+        (out/'wait.log').write_text(wait.stdout+wait.stderr)
+        if wait.returncode != 0:
+            raise RuntimeError(f'lease wait did not grant ticket {ticket}; inspect ticket before retrying')
+        command = ['gpuq', '--on', 'deck', 'run', str(ticket), '--', 'lockf', '-t', '3600', '/tmp/deck.lock',
+                   sys.executable, str(ROOT/'stability/deck_run.py'), str(out/'inputs.json'), str(out)]
+        (out/'command.json').write_text(json.dumps(command, indent=2)+'\n')
+        old_handlers = {}
+        def stop(signum, frame): (out/'STOP').touch()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            old_handlers[signum] = signal.signal(signum, stop)
+        try:
+            with (out/'controller.log').open('wb') as log:
+                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                process.wait()
+        finally:
+            for signum, handler in old_handlers.items(): signal.signal(signum, handler)
+        result_path = out/'result.json'
+        if not result_path.exists(): raise RuntimeError(f'controller ended without a result; retain ticket {ticket}')
+        result = json.loads(result_path.read_text())
+        if not result.get('safe_to_release'):
+            raise RuntimeError(f'restoration not verified; retain ticket {ticket}')
+        status = subprocess.run(['gpuq', '--on', 'deck', '--json', 'status', str(ticket)],
+                                capture_output=True, text=True, check=True, timeout=30)
+        lease = json.loads(status.stdout)
+        (out/'lease-final.json').write_text(json.dumps(lease, indent=2)+'\n')
+        own = lease.get('you') or {}
+        if own.get('id') != ticket or own.get('state') != 'running':
+            raise RuntimeError(f'cannot verify current ticket {ticket}; do not release')
+        if own.get('yield_requested'):
+            command = ['gpuq', '--on', 'deck', 'yield', str(ticket)]
+        else:
+            command = ['gpuq', '--on', 'deck', 'release', str(ticket), '-r',
+                       'Deck finite run '+result['status']+'; restoration verified']
+        subprocess.run(command, check=True, timeout=30)
+        result['lease_action'] = 'yielded' if own.get('yield_requested') else 'released'
+        (out/'result.json').write_text(json.dumps(result, indent=2)+'\n')
+        return result
+    except BaseException as error:
+        (out/'supervisor-error.json').write_text(json.dumps({'error': repr(error), 'ticket': ticket,
+            'lease_action': 'not released; inspect ticket and device'}, indent=2)+'\n')
+        raise
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--manifest', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     try:
-        result = run_phone(args.manifest, args.out)
+        prepared = json.loads(args.manifest.read_text())
+        result = run_deck(args.manifest, args.out) if prepared.get('target') == 'deck' else run_phone(args.manifest, args.out)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         return 1
