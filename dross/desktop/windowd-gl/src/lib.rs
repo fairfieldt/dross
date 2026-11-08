@@ -715,11 +715,16 @@ pub unsafe extern "C" fn oscar_windowd_gl_main() -> i32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod pixel_tests {
     use super::*;
 
+    #[link(name = "EGL")]
+    #[link(name = "GLESv2")]
+    unsafe extern "C" {}
+
     #[test]
+    #[ignore = "requires explicitly forced CPU Mesa softpipe"]
     fn software_renderer_matches_independent_pixels_for_recent_and_stale_consumers() {
         // Explicit CPU Mesa only: this test must never open the shared GPU.
         assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
