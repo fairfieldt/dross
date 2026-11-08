@@ -1,8 +1,7 @@
 # Indite/Enlight controller-mode adoption plan
 
-This records the reviewed coordinated transition and rollback. Enlight's
-executed window is recorded below; Indite remains a future transition. No active
-platform controller was changed.
+This records the coordinated transition and rollback. Enlight and Indite's
+executed windows are recorded below.
 
 ## Verified context
 
@@ -14,8 +13,8 @@ The runner checks address equality at invocation and again after ticket grant.
 A changed alias or invocation from another machine causes refusal.
 
 At preparation, both Mac registrations used agent mode, target-host SSH routes
-and `/home/fairfieldt/trashcan-exp/.lock`. Indite remains unchanged. Enlight was
-converted only in the coordinated window recorded below. Agent registrations
+and `/home/fairfieldt/trashcan-exp/.lock`. Both were converted in the separate
+idle windows recorded below. Agent registrations
 remain rejected before the prepared runner requests tickets. The full lifecycle needs a controller-mode queue:
 its lease survives target reboot and a yield request, and one outer `gpuq run`
 on Pinkerton covers all target SSH operations including restoration.
@@ -148,7 +147,7 @@ baseline, enabled/active agent unit, empty queue, no legacy holder and no comput
 or DRM caller. Only Enlight was converted using the commands above. Local route
 identity matched100.101.45.117. Its agent is now disabled/inactive; the queue
 remains controller mode on `ms.tdf.sh`, empty and released after validation.
-Other machine registrations were verified unchanged. No other service changed.
+Other machine registrations were verified unchanged in that window. No other service changed.
 
 The unchanged R5 headless artifact passed two one-command runs, tickets235/236,
 on source402b05f7. Native SSH/source, a new s2 Linux boot, exact raw GRUB state,
@@ -156,7 +155,7 @@ EFI settings, USB inventory and trace restoration passed both times. Invocation
 times were390.019/383.737s; baseline/staging before reboot147.537/148.032s.
 No power recovery was used. This is headless runner qualification, not full-app,
 current-release, graphics or watchdog acceptance. Indite/Deck/Five adapter
-physical qualification remains separate.
+physical qualification remained separate at that point.
 
 Initial ticket234 hit the60s USB volume-sync bound before BootNext. The guardian
 retained custody through verified exact preboot restoration and explicit handoff;
@@ -168,3 +167,29 @@ Retain the captured agent-mode rollback above if coordinated rollback is needed;
 do not run it with an active or unsafe ticket. Update deployment configuration
 in its own reviewed change before any future deployment can overwrite this
 accepted live registration.
+
+## Executed Indite window, 2026-11-08
+
+After the final f869 guest build completed, the empty queue, idle legacy lock,
+no GPU callers and enabled/active agent unit were recorded. Indite was converted
+to controller mode on `ms.tdf.sh`; its agent is disabled/inactive. The existing
+network custom.cfg is 856 bytes and skips its network include when the generated
+header sets `boot_once`. The current-kernel profile now recognizes that exact
+three-file hash cohort; Enlight and normal-default checks remain unchanged.
+
+Initial ticket433 stopped at baseline before staging, selection or reboot
+because the earlier validator accepted only Enlight's custom file. Root verified
+the same Linux boot and unchanged EFI/GRUB, recorded a custody handoff and released
+it. The corrected controller passed88 tests. Ticket434 then passed native
+SSH/source, return to the same s2 kernel in a new Linux boot, and exact EFI,
+GRUB/custom/environment and file restoration. Automatic preboot preparation took
+17.967s; baseline through restored return took359.437s. No power recovery was used.
+
+Separate app acceptance on that finite f869 image exercised all11 catalog apps,
+files, Six Git/Cargo/program execution, Doom/classic gameplay and two60s wgpu
+sessions with clean client/server closes. Trusted injected input and native
+scanout snapshots do not establish physical HID or human cursor acceptance, nor
+quiet frame rate. The runtime requested reboot; this is not full graceful GPU
+teardown proof. Ticket435 independently verified saved bytes after Linux return
+and unmounted the data volume. Evidence:
+`results/continuing-work-20261107/release-indite-f869/`.

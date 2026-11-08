@@ -18,8 +18,9 @@ Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. Source provenance is explicitly a claim, not a build proof.
 
 The Enlight current-kernel profile has two physical headless validations with
-retained d99 R5 inputs. Deck, Five and Indite adapters remain validated through
-injected tests only. The phone boot profile has two isolated HVF validations on Pinkerton using retained db99fec3 inputs. The RV64
+retained d99 R5 inputs. Indite's current-kernel profile passed a finite f869
+full-app boot and exact return/restoration, with app acceptance recorded separately.
+Deck and Five adapters remain validated through injected tests only. The phone boot profile has two isolated HVF validations on Pinkerton using retained db99fec3 inputs. The RV64
 desktop lifecycle profile has two real Voyage VM validations using the retained
 mixed-source cohort described below. These do not validate current release images. Do not use the old stability controller as a
 generic adapter: it has fixed boot-device and entry assumptions and its cleanup
