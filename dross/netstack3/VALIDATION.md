@@ -17,8 +17,8 @@ from fresh staging directories and cannot retain removed files from an older pin
 
 The `codex/ip-link` branch retains the upstream pin and the existing socket,
 timer, fragment and conntrack policies. OIPL is a driver transport under the
-same native/ONET application interfaces. No modem or physical-device result is
-claimed. Tests use QEMU TCG with one and four CPUs.
+same native/ONET application interfaces. VM tests use QEMU TCG with one and four
+CPUs; physical acceptance is recorded below. No modem result is claimed.
 
 | Check | Evidence |
 | --- | --- |
@@ -72,6 +72,58 @@ success marker or a failure/timeout. For `native-net-test` it supplies the netd
 and fixture executable images as boot modules; the fixture spawns its own peers
 and bounded forwarding process. Full Unix tests bind SSH forwarding to the
 host's tailnet address.
+
+## IP-link hardware acceptance, 2026-11-07
+
+The same implementation (`7864dc7d`) passed all four native test processes on
+**enlight, Mac Pro 6,1 (24 logical CPUs)** and **Five, HiFive Unmatched A00
+(four application harts)**: `ip-link-test`, `engine-test`, `dual-stack-test`,
+and the two-netd OIPL `native-net-test`. Each process returned zero. Raw-IP
+IPv4-only, IPv6-only and dual-stack TCP/UDP, MTU boundaries, deterministic loss,
+link generations, bounded pressure, native DNS and Ethernet regressions passed.
+These runs use deterministic packet queues and OIPL fixture channels on actual
+Oscar hardware; they establish no modem, physical raw-IP driver or throughput
+result. Mac Pro's physical Ethernet was used to collect the kernel log.
+
+Evidence is in repository-root `results/ip-link-hardware-20261107/`:
+`enlight-netlog.txt`, `five-1.log`, `acceptance.json`, image/module hashes,
+boot/recovery logs and controller scripts. The Mac used lease 233 and a
+one-shot EFI entry, then returned to Linux with its BootOrder unchanged; the
+entry and temporary image were removed. Five used controller lease 23 and the
+legacy board lock, RAM-only JTAG upload and fresh private DTB entropy. No
+firmware or persistent board storage was written.
+
+Five's first controller run timed out waiting for a terminal halt marker even
+though all four test processes had already exited zero. Its embedded binary
+bootstrap differs from init's named bootstrap, so the launcher had not obtained
+a shutdown capability. After the user raised preserving reboot ability, no
+shutdown request was added to the physical run. JTAG warm reset subsequently reached the stock U-Boot
+prompt (`five-restore.log`), verifying powered reboot access. FTDI interfaces
+were closed before releasing the lease. The reusable RV64 launcher now
+explicitly closes its bootstrap capabilities and returns to the idle kernel
+without requesting SBI shutdown; use the runner's `--live` mode to finish at
+`ip-link-hardware: ALL PASSED`, then coordinate the powered warm-reset handoff.
+
+Deck acceptance was **skipped at the user's request**. Two attempts produced
+no captured networking result; the first image omitted the shell executable
+needed for its SSH log collector. SteamOS return and original BootOrder were
+verified, and the temporary EFI entry and USB image were removed before
+controller lease 22 was released. No Deck pass is claimed.
+
+Prepare the self-contained cohort from `dross/netstack3`:
+
+```sh
+python3 prepare.py
+python3 hardware-test.py
+python3 hardware-test.py --arch riscv64
+```
+
+The builder embeds stripped, hashed copies of the four tests and netd in a
+finite launcher under `target/hardware-test/ARCH/`. Acquire the relevant gpuq
+lease before hardware access and retain device locks. The RV64 launcher uses
+the board's embedded binary bootstrap. The x86 launcher accepts init's named
+bootstrap or the empty native-run bootstrap. Hardware staging remains a
+separate operation; these build commands do not boot or modify a device.
 
 ## UDP, DNS and IPv6 integration, 2026-11-03
 
