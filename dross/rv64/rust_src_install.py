@@ -39,6 +39,60 @@ def verify(directory, spec):
             print('rust-src: verified {} files in {:.3f} s'.format(index, time.monotonic() - started), flush=True)
 
 
+def extract_sources(archive, stage, files):
+    """One gzip pass into an exclusive stage; validate every directory we open."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptors = [os.open(stage, directory_flags)]
+    parents = []
+    names = set()
+    started = time.monotonic()
+    try:
+        if stat.S_IMODE(os.fstat(descriptors[0]).st_mode) != 0o700:
+            raise ValueError('source stage is not private')
+        with tarfile.open(archive, 'r|gz') as source:
+            for member in source:
+                relative = PurePosixPath(member.name)
+                expected = files.get(member.name)
+                if (relative.is_absolute() or '..' in relative.parts or not relative.parts
+                        or str(relative) != member.name or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                        or member.name in names or expected is None or member.size != expected['bytes']):
+                    raise ValueError('invalid source archive member')
+                wanted = list(relative.parts[:-1])
+                common = 0
+                while common < min(len(parents), len(wanted)) and parents[common] == wanted[common]:
+                    common += 1
+                while len(parents) > common:
+                    parents.pop()
+                    os.close(descriptors.pop())
+                for part in wanted[common:]:
+                    try:
+                        os.mkdir(part, mode=0o755, dir_fd=descriptors[-1])
+                    except FileExistsError:
+                        pass
+                    # O_DIRECTORY and O_NOFOLLOW reject files and symlink parents.
+                    descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
+                    parents.append(part)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                output = os.open(relative.name, flags, 0o644, dir_fd=descriptors[-1])
+                checksum = hashlib.sha256()
+                written = 0
+                with os.fdopen(output, 'wb') as target, source.extractfile(member) as content:
+                    while chunk := content.read(256 << 10):
+                        target.write(chunk)
+                        checksum.update(chunk)
+                        written += len(chunk)
+                if written != expected['bytes'] or checksum.hexdigest() != expected['sha256']:
+                    raise ValueError('source member checksum differs: ' + member.name)
+                names.add(member.name)
+                if len(names) % 512 == 0 or len(names) == len(files):
+                    print('rust-src: extracted {} files in {:.3f} s'.format(len(names), time.monotonic() - started), flush=True)
+        if names != set(files):
+            raise ValueError('source inventory differs')
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
 def main():
     started = time.monotonic()
     spec = json.loads(SPEC.read_text())
@@ -74,16 +128,7 @@ def main():
         stage = Path(tempfile.mkdtemp(prefix=target.name + '.stage-', dir=target.parent))
         extraction_started = time.monotonic()
         print('rust-src: extraction starting', flush=True)
-        with tarfile.open(archive, 'r:gz') as source:
-            names = set()
-            for member in source.getmembers():
-                relative = PurePosixPath(member.name)
-                if relative.is_absolute() or '..' in relative.parts or not member.isfile() or member.name in names:
-                    raise ValueError('invalid source archive member')
-                names.add(member.name)
-            if names != set(spec['files']):
-                raise ValueError('source inventory differs')
-            source.extractall(stage, filter='data')
+        extract_sources(archive, stage, spec['files'])
         print('rust-src: extraction complete in {:.3f} s'.format(time.monotonic() - extraction_started), flush=True)
         verify(stage, spec)
         with (stage / OWNER).open('x') as record:

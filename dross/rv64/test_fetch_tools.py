@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 import unittest
 import fetch_tools as tools
+import ram_tools
 
 
 def elf(machine=243, kind=2):
@@ -36,6 +37,17 @@ def manifest():
 
 
 class PackageTests(unittest.TestCase):
+    def test_ram_loader_alias_is_retained_and_soname_alone_rejected(self):
+        files = {path: {} for path in ram_tools.COMMANDS.values()}
+        files['usr/bin/ld'] = {'elf': {'needed': ['libctf.so.0']}}
+        files['usr/lib/libctf.so.0.0.0'] = {'elf': {'needed': [], 'soname': 'libctf.so.0'}}
+        with self.assertRaisesRegex(ValueError, 'dependency filename'):
+            ram_tools.selected_runtime(files)
+        files['usr/lib/libctf.so.0'] = {'type': 'link', 'target': 'libctf.so.0.0.0'}
+        selected = ram_tools.selected_runtime(files)
+        self.assertIn('usr/lib/libctf.so.0', selected)
+        self.assertIn('usr/lib/libctf.so.0.0.0', selected)
+
     def test_linux_elf_classes_and_wrong_arch(self):
         for kind in (1, 2, 3):
             self.assertEqual(tools.elf_record(elf(kind=kind), 'fixture')['machine'], 243)

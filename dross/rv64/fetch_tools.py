@@ -1,4 +1,4 @@
-"""Private RV64 musl tool experiment; no release builder imports this module, never run on the host."""
+"""Pinned RV64 musl development tool closure, never executed on the host."""
 import argparse
 import hashlib
 import io
@@ -14,6 +14,7 @@ DISK = '/disk/tools'
 MAX_PAYLOAD = 1536 * 1024 * 1024
 COMMANDS = {'rustc': 'usr/local/bin/rustc', 'rustdoc': 'usr/local/bin/rustdoc',
             'cargo': 'usr/local/bin/cargo',
+            'git': 'usr/bin/git',
             'rust-analyzer': 'usr/local/bin/rust-analyzer',
             **{n: 'usr/bin/' + n for n in ['gcc', 'as', 'ld', 'ar', 'nm', 'ranlib',
                                          'strip', 'objdump', 'readelf', 'make']},
@@ -120,10 +121,12 @@ def wrapper(command):
     if command in ('gcc', 'cc'):
         extra = f' --sysroot={DISK}'
     library_environment = 'unset LD_LIBRARY_PATH' if command in ('rustc', 'rustdoc', 'cargo', 'rust-analyzer', 'make') else f'export LD_LIBRARY_PATH={DISK}/usr/lib:/lib:/usr/lib'
+    git_environment = f'export GIT_EXEC_PATH={DISK}/usr/libexec/git-core\nexport GIT_TEMPLATE_DIR={DISK}/usr/share/git-core/templates\nexport GIT_SSL_CAINFO={DISK}/etc/ssl/certs/ca-certificates.crt' if command == 'git' else ''
     return f'''#!/bin/sh
 unset LD_PRELOAD
 export PATH={DISK}/wrappers:/usr/local/bin:/usr/bin:/bin
 {library_environment}
+{git_environment}
 export TMPDIR=/disk/.tmp-tools
 export CARGO_HOME=/disk/.cargo
 export XDG_CACHE_HOME=/disk/.cache

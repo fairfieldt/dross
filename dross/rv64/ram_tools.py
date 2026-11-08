@@ -14,7 +14,7 @@ import fetch_tools
 
 PREFIX = 'opt/dross-tools'
 SOURCE_PREFIX = 'usr/local/lib/rustlib/src/rust/library/'
-COMMANDS = {key: fetch_tools.COMMANDS[key] for key in ['cargo', 'rustc', 'rustdoc', 'rust-analyzer', 'cc', 'gcc', 'ld']}
+COMMANDS = {key: fetch_tools.COMMANDS[key] for key in ['cargo', 'rustc', 'rustdoc', 'rust-analyzer', 'git', 'cc', 'gcc', 'ld']}
 
 
 def selected_runtime(files):
@@ -27,6 +27,8 @@ def selected_runtime(files):
                 continue  # The qualified GCC link path supplies the linker.
             if name.startswith('usr/local/lib/') and '/' not in name[len('usr/local/lib/'):] and name.endswith('.so') and 'librustc_driver-' not in name:
                 continue  # Build-time compiler proc-macro plugins, not runtime dependencies.
+        elif name.startswith(('usr/bin/git', 'usr/libexec/git-core/', 'usr/share/git-core/', 'etc/ssl/')):
+            pass
         elif name.startswith('usr/share/licenses/'):
             pass
         elif name in {'usr/bin/gcc', 'usr/bin/ld'} or name.endswith(('/collect2', '/liblto_plugin.so')) or name.startswith('usr/lib/gcc/') and '/plugin/' not in name and '/include/' not in name:
@@ -38,13 +40,21 @@ def selected_runtime(files):
         else:
             continue
         selected.add(name)
-    sonames = {item['elf']['soname']: name for name, item in files.items() if item.get('elf', {}).get('soname')}
     provided = {'libc.so', 'libc.musl-riscv64.so.1'}
     pending = list(selected)
     while pending:
         name = pending.pop()
         item = files[name]
-        wanted = [sonames[lib] for lib in item.get('elf', {}).get('needed', []) if lib not in provided]
+        wanted = []
+        for library in item.get('elf', {}).get('needed', []):
+            if library in provided:
+                continue
+            # The loader opens DT_NEEDED's filename, not an arbitrary ELF with
+            # that SONAME. Retain the package alias and then its link target.
+            target = next((path for path in ['usr/lib/' + library, 'usr/local/lib/' + library] if path in files), None)
+            if target is None:
+                raise ValueError(f'missing loader dependency filename: {name}: {library}')
+            wanted.append(target)
         if item.get('type') == 'link' and item['target'] != '/lib/ld-musl-riscv64.so.1':
             wanted.append(os.path.normpath(str(PurePosixPath(name).parent / item['target'])))
         for target in wanted:
