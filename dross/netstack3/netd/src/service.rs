@@ -1,4 +1,4 @@
-use crate::{ethernet::Ethernet, seed::Seed};
+use crate::{ethernet::Ethernet, ip_link::IpLink, seed::Seed, transport::Transport};
 use alloc::vec::Vec;
 use dross_rt::{
     Error, Handle,
@@ -79,7 +79,8 @@ impl Connections {
     fn new() -> Result<Self, Error> {
         fn reserved<T>() -> Result<Vec<T>, Error> {
             let mut v = Vec::new();
-            v.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
+            v.try_reserve_exact(MAX_CONNECTIONS)
+                .map_err(|_| Error::NoMemory)?;
             Ok(v)
         }
         Ok(Self {
@@ -410,65 +411,101 @@ fn ipv6(s: &str) -> Result<[u8; 16], Error> {
 }
 pub fn run(boot: Handle) -> Result<(), Error> {
     let mut seed = Seed::read(boot)?;
-    let ethernet = seed.take("ethernet").ok_or(Error::BadHandle)?;
+    let ethernet = seed.take("ethernet");
+    let ip_link = seed.take("ip-link");
     let ready = seed.take("ready").ok_or(Error::BadHandle)?;
     let mut legacy = seed.take("service");
-    let mut nic = Ethernet::new(ethernet)?;
-    let address = ipv4(seed.value("ip").unwrap_or("10.0.2.15"))?;
-    let prefix = seed
-        .value("prefix")
-        .unwrap_or("24")
-        .parse::<u8>()
-        .map_err(|_| Error::InvalidArgs)?;
-    if prefix > 32 {
-        return Err(Error::InvalidArgs);
-    }
-    let gateway = seed
-        .value("gateway")
-        .or_else(|| {
-            if seed.value("ip").is_none() {
-                Some("10.0.2.2")
-            } else {
-                None
+    let (mut engine, mut nic) = match (ethernet, ip_link) {
+        (Some(ethernet), None) => {
+            let nic = Ethernet::new(ethernet)?;
+            let address = ipv4(seed.value("ip").unwrap_or("10.0.2.15"))?;
+            let prefix = seed
+                .value("prefix")
+                .unwrap_or("24")
+                .parse::<u8>()
+                .map_err(|_| Error::InvalidArgs)?;
+            if prefix > 32 {
+                return Err(Error::InvalidArgs);
             }
-        })
-        .map(ipv4)
-        .transpose()?;
-    let mut engine = Engine::new(
-        oscar_netstack3_engine::Config {
-            mac: nic.info.mac,
-            address,
-            prefix,
-            gateway,
-            mtu: nic.info.mtu as u32,
-        },
-        sys::clock(),
-    )
-    .map_err(|_| Error::NoResources)?;
-    let address6 = seed.value("ip6").map(ipv6).transpose()?;
-    let prefix6 = seed
-        .value("prefix6")
-        .unwrap_or("64")
-        .parse::<u8>()
-        .map_err(|_| Error::InvalidArgs)?;
-    if prefix6 > 128 {
-        return Err(Error::InvalidArgs);
-    }
-    let gateway6 = seed.value("gateway6").map(ipv6).transpose()?;
-    engine
-        .configure_ipv6(oscar_netstack3_engine::Ipv6Config {
-            address: address6,
-            prefix: prefix6,
-            gateway: gateway6,
-        })
-        .map_err(|_| Error::InvalidArgs)?;
-    engine.set_link(nic.info.link.up);
+            let gateway = seed
+                .value("gateway")
+                .or_else(|| {
+                    if seed.value("ip").is_none() {
+                        Some("10.0.2.2")
+                    } else {
+                        None
+                    }
+                })
+                .map(ipv4)
+                .transpose()?;
+            let mut engine = Engine::new(
+                oscar_netstack3_engine::Config {
+                    mac: nic.info.mac,
+                    address,
+                    prefix,
+                    gateway,
+                    mtu: nic.info.mtu as u32,
+                },
+                sys::clock(),
+            )
+            .map_err(|_| Error::NoResources)?;
+            let address6 = seed.value("ip6").map(ipv6).transpose()?;
+            let prefix6 = seed
+                .value("prefix6")
+                .unwrap_or("64")
+                .parse::<u8>()
+                .map_err(|_| Error::InvalidArgs)?;
+            if prefix6 > 128 {
+                return Err(Error::InvalidArgs);
+            }
+            let gateway6 = seed.value("gateway6").map(ipv6).transpose()?;
+            engine
+                .configure_ipv6(oscar_netstack3_engine::Ipv6Config {
+                    address: address6,
+                    prefix: prefix6,
+                    gateway: gateway6,
+                })
+                .map_err(|_| Error::InvalidArgs)?;
+            engine.set_link(nic.info.link.up);
+            (engine, Transport::Ethernet(nic))
+        }
+        (None, Some(channel)) => {
+            let nic = IpLink::new(channel)?;
+            let address = seed.value("ip").map(ipv4).transpose()?;
+            let address6 = seed.value("ip6").map(ipv6).transpose()?;
+            if seed.value("gateway").is_some()
+                || seed.value("gateway6").is_some()
+                || seed.value("prefix").is_some_and(|s| s != "32")
+                || seed.value("prefix6").is_some_and(|s| s != "128")
+                || (address.is_some() && !nic.info().supports(4))
+                || (address6.is_some() && !nic.info().supports(6))
+            {
+                return Err(Error::InvalidArgs);
+            }
+            let mut engine = Engine::new_ip(
+                oscar_netstack3_engine::IpConfig {
+                    address,
+                    address6,
+                    mtu: nic.info().mtu,
+                },
+                sys::clock(),
+            )
+            .map_err(|_| Error::InvalidArgs)?;
+            engine.set_link(nic.info().up);
+            (engine, Transport::Ip(nic))
+        }
+        _ => return Err(Error::InvalidArgs),
+    };
     // Every connection subscribes, and factories, providers and queries besides.
     let queue = EventQueue::create(MAX_CONNECTIONS + 128)?;
-    ipv6_startup(&mut engine, &mut nic, &queue)?;
+    if matches!(nic, Transport::Ethernet(_)) {
+        ipv6_startup(&mut engine, &mut nic, &queue)?;
+    }
     let connections = Connections::new()?;
     let mut connecting = Vec::new();
-    connecting.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
+    connecting
+        .try_reserve_exact(MAX_CONNECTIONS)
+        .map_err(|_| Error::NoMemory)?;
     let mut factories = Vec::new();
     for (name, rights) in [
         ("native/connect", 1),
@@ -520,7 +557,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
             )?;
             providers.try_reserve(1).map_err(|_| Error::NoMemory)?;
-            providers.push(Provider { endpoint: ours, rights, wait: Some(wait) });
+            providers.push(Provider {
+                endpoint: ours,
+                rights,
+                wait: Some(wait),
+            });
         }
     }
     let resolver_endpoint = seed.take("native/resolver");
@@ -576,7 +617,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     queries
         .try_reserve_exact(oscar_resolver::MAX_JOBS)
         .map_err(|_| Error::NoMemory)?;
-    if legacy.is_none() && factories.is_empty() && providers.is_empty() && resolver_factory.is_none() {
+    if legacy.is_none()
+        && factories.is_empty()
+        && providers.is_empty()
+        && resolver_factory.is_none()
+    {
         return Err(Error::BadHandle);
     }
     if seed.remaining() != 0 {
@@ -600,9 +645,13 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let mut nic_wait = None;
     // What fired, and what to arm again.
     let mut delivered: Vec<u64> = Vec::new();
-    delivered.try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT).map_err(|_| Error::NoMemory)?;
+    delivered
+        .try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT)
+        .map_err(|_| Error::NoMemory)?;
     let mut rearm: Vec<u64> = Vec::new();
-    rearm.try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT).map_err(|_| Error::NoMemory)?;
+    rearm
+        .try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT)
+        .map_err(|_| Error::NoMemory)?;
     if let Some(root) = &legacy {
         crate::wait::Registration::update(
             &mut legacy_wait,
@@ -613,7 +662,12 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             &mut rearm,
         )?;
     }
-    nic.wait(&mut nic_wait, daemon.queue.as_handle().as_raw(), &[], &mut rearm)?;
+    nic.wait(
+        &mut nic_wait,
+        daemon.queue.as_handle().as_raw(),
+        &[],
+        &mut rearm,
+    )?;
     sys::channel_write(ready.as_handle().as_raw(), b"ready", &[])?;
     drop(ready);
     sys::log("netd: Netstack3 ready");
@@ -625,16 +679,23 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let mut taken = [dross_abi::event::Event::default(); dross_abi::EVENT_BATCH_LIMIT];
     let mut taken_count = 0;
     let mut batch: Vec<u32> = Vec::new();
-    batch.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
+    batch
+        .try_reserve_exact(MAX_CONNECTIONS)
+        .map_err(|_| Error::NoMemory)?;
     let mut sockets: Vec<SocketId> = Vec::new();
-    sockets.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
+    sockets
+        .try_reserve_exact(MAX_CONNECTIONS)
+        .map_err(|_| Error::NoMemory)?;
     loop {
         let mut client_events = 0;
         for event in &taken[..taken_count] {
             if event.key != 0 {
                 let slot = (event.key - 1) as u32;
                 if let Some(c) = daemon.connections.get_mut(slot) {
-                    if c.wait.as_ref().is_some_and(|wait| wait.id() == event.subscription) {
+                    if c.wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.id() == event.subscription)
+                    {
                         c.readable = true;
                     }
                 }
@@ -642,7 +703,10 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 client_events += 1;
             }
         }
-        let full = changed || client_events == 0 || client_events != taken_count || sys::clock() >= deadline;
+        let full = changed
+            || client_events == 0
+            || client_events != taken_count
+            || sys::clock() >= deadline;
         changed = false;
         let mut more = false;
         if full {
@@ -681,7 +745,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         core::mem::swap(&mut batch, &mut daemon.connections.active);
         for &slot in &batch {
             daemon.connections.untouch(slot);
-            let Some(mut c) = daemon.connections.take(slot) else { continue };
+            let Some(mut c) = daemon.connections.take(slot) else {
+                continue;
+            };
             daemon.processing = true;
             c.refresh(&mut daemon.engine);
             crate::native::notify(&mut c);
@@ -689,7 +755,10 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if !c.dead && c.flush_reply() && c.readable {
                 match owned::receive(c.endpoint.as_handle(), Deadline::IMMEDIATE) {
                     Ok(m) => {
-                        let op = m.bytes().get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                        let op = m
+                            .bytes()
+                            .get(..4)
+                            .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
                         match c.role {
                             Role::Legacy(_) => {
                                 crate::legacy::handle(&mut daemon, &mut c, m);
@@ -746,7 +815,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             core::mem::swap(&mut batch, &mut daemon.connections.active);
             for &slot in &batch {
                 daemon.connections.untouch(slot);
-                let Some(c) = daemon.connections.get_mut(slot) else { continue };
+                let Some(c) = daemon.connections.get_mut(slot) else {
+                    continue;
+                };
                 c.refresh(&mut daemon.engine);
                 crate::native::notify(c);
                 crate::legacy::publish(c);
@@ -766,7 +837,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 }
             }
             for &slot in &daemon.connecting {
-                if let Some(d) = daemon.connections.get_mut(slot).and_then(|c| c.connect_deadline) {
+                if let Some(d) = daemon
+                    .connections
+                    .get_mut(slot)
+                    .and_then(|c| c.connect_deadline)
+                {
                     deadline = deadline.min(d)
                 }
             }
@@ -843,7 +918,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         core::mem::swap(&mut batch, &mut daemon.connections.waiting);
         for &slot in &batch {
             daemon.connections.waited(slot);
-            let Some(c) = daemon.connections.get_mut(slot) else { continue };
+            let Some(c) = daemon.connections.get_mut(slot) else {
+                continue;
+            };
             let signals = PEER_CLOSED
                 | if c.reply.is_some() {
                     WRITABLE
@@ -877,7 +954,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         failed_endpoint |= crate::query::wait(&mut daemon, &delivered, &mut rearm);
         // After a failed registration, look again straight away.
         changed |= failed_endpoint;
-        let until = if failed_endpoint { 0 } else { Deadline::at_monotonic_ns(deadline).as_monotonic_ns() };
+        let until = if failed_endpoint {
+            0
+        } else {
+            Deadline::at_monotonic_ns(deadline).as_monotonic_ns()
+        };
         delivered.clear();
         taken_count = 0;
         match sys::event_wait(daemon.queue.as_handle().as_raw(), &rearm, &mut taken, until) {
@@ -895,7 +976,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
 
 // DAD runs before registering client endpoints, so waiting here cannot consume
 // and disarm a client's queued request event. Only real NIC/core deadlines wake.
-fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> Result<(), Error> {
+fn ipv6_startup(engine: &mut Engine, nic: &mut Transport, queue: &EventQueue) -> Result<(), Error> {
     let deadline = sys::after_ms(5000);
     let mut wait = None;
     let mut delivered = None::<u64>;
@@ -910,7 +991,7 @@ fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> 
             sys::log("netd: IPv6 duplicate address detected during startup");
             return Err(Error::InvalidArgs);
         }
-        if engine.ipv6_ready() || !nic.info.link.up {
+        if engine.ipv6_ready() || !nic.up() {
             return Ok(());
         }
         if sys::clock() >= deadline {
@@ -921,7 +1002,12 @@ fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> 
             continue;
         }
         let mut rearm = Vec::new();
-        nic.wait(&mut wait, queue.as_handle().as_raw(), delivered.as_slice(), &mut rearm)?;
+        nic.wait(
+            &mut wait,
+            queue.as_handle().as_raw(),
+            delivered.as_slice(),
+            &mut rearm,
+        )?;
         for id in rearm {
             sys::subscription_rearm(queue.as_handle().as_raw(), id)?;
         }

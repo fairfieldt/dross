@@ -43,6 +43,10 @@ name = "oscar-ethernet"
 version = "0.1.0"
 
 [[package]]
+name = "oscar-ip-link"
+version = "0.1.0"
+
+[[package]]
 name = "oscar-native-run"
 version = "0.1.0"
 dependencies = [

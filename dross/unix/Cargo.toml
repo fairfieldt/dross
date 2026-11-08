@@ -1,5 +1,5 @@
 [workspace]
-members = ["init", "terminal-bridge", "ethernet", "nic", "native-run"]
+members = ["init", "terminal-bridge", "ethernet", "ip-link", "nic", "native-run"]
 resolver = "2"
 [profile.dev]
 panic = "abort"

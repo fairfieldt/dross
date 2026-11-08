@@ -26,7 +26,7 @@ Link-up repeats Ethernet DAD; local loopback remains enabled.
 `ipv6_dad_failed()` is a sticky diagnostic for core-reported duplicate-address
 or ongoing conflicts. The engine does not learn configuration from router advertisements, SLAAC or
 DHCP. IPv6 requires a configured MTU of at least 1,280 bytes. Interface 1 is
-Ethernet and interface 2 is loopback. Link-local endpoints require scope 1;
+the external link and interface 2 is loopback. Link-local endpoints require scope 1;
 non-link-local endpoints require scope 0. IPv4-mapped IPv6 and multicast socket
 endpoints are unsupported in this interface. ICMPv6 and NDP still pass through
 the ingress validator and core.
@@ -152,3 +152,16 @@ peek/truncation, empty packets, connect/disconnect, RX overflow, shutdown,
 and malformed/fragmented IPv6 rejection. These are deterministic in-process
 links; physical NIC acceptance is an integration test, not implied by building
 the binaries. No new performance claim is made.
+
+## Raw IP links
+
+`Engine::new_ip(IpConfig)` accepts optional IPv4 and IPv6 host addresses and
+an MTU, with at least one address required. It creates an upstream pure-IP
+device and explicit direct default routes. It needs no MAC, gateway, ARP,
+NDP or DAD. IPv6 link-local addresses must be supplied explicitly.
+`receive_ip` validates complete packets; `take_output` returns typed Ethernet
+or IP output from one shared 64-packet queue with a 2048-byte allocation limit.
+The caller must match the transport and supply the monotonic clock.
+
+A generation change retires external flows by calling `set_link(false)`,
+`discard_output`, then `set_link(up)`. Loopback and listeners survive.

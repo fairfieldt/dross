@@ -33,7 +33,12 @@ impl Engine {
             return Err(Error::Invalid);
         }
         if let Some(a) = config.address {
-            if a == [0; 16] || a == LOOPBACK || a[0] == 255 || mapped(a) || link_local(a) {
+            if a == [0; 16]
+                || a == LOOPBACK
+                || a[0] == 255
+                || mapped(a)
+                || (link_local(a) && !self.raw_ip())
+            {
                 return Err(Error::Invalid);
             }
         }
@@ -42,15 +47,33 @@ impl Engine {
                 return Err(Error::Invalid);
             }
         }
-        let ethernet: DeviceId<Bindings> = self.ethernet.as_ref().unwrap().clone().into();
+        if self.raw_ip()
+            && (config.prefix != 128 || config.gateway.is_some() || config.address.is_none())
+        {
+            return Err(Error::Invalid);
+        }
+        let raw = self.raw_ip();
+        let ethernet: DeviceId<Bindings> = self.external_id();
         let lo: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
-        self.link_local = Mac::new(self.config.mac)
-            .to_ipv6_link_local()
-            .addr()
-            .ipv6_bytes();
+        if raw {
+            self.link_local = config.address.filter(|a| link_local(*a)).unwrap_or([0; 16]);
+        }
+        if !raw {
+            self.link_local = Mac::new(self.config.mac)
+                .to_ipv6_link_local()
+                .addr()
+                .ipv6_bytes();
+        }
         // DAD stays enabled on Ethernet. Loopback has no competing link peers.
         for (device, dad) in [
-            (ethernet.clone(), Some(NonZeroU16::new(1).unwrap())),
+            (
+                ethernet.clone(),
+                if raw {
+                    None
+                } else {
+                    Some(NonZeroU16::new(1).unwrap())
+                },
+            ),
             (lo.clone(), None),
         ] {
             let enabled = device == lo || self.link;
@@ -74,6 +97,9 @@ impl Engine {
             (ethernet.clone(), self.link_local, 64),
             (lo.clone(), LOOPBACK, 128),
         ] {
+            if raw && device == ethernet {
+                continue;
+            }
             self.api()
                 .device_ip::<Ipv6>()
                 .add_ip_addr_subnet(
@@ -100,6 +126,15 @@ impl Engine {
                 100,
             ),
         ];
+        if raw {
+            routes.truncate(1);
+            routes.push(route6(
+                Subnet::new(Ipv6Addr::from_bytes([0; 16]), 0).unwrap(),
+                ethernet.clone(),
+                None,
+                100,
+            ));
+        }
         if let Some(a) = config.address {
             let addr = Ipv6Addr::from_bytes(a);
             self.api()
@@ -152,8 +187,8 @@ impl Engine {
             return false;
         };
         let link_local = self.link_local;
-        let device = self.ethernet.as_ref().unwrap().clone().into();
-        let mut link = false;
+        let device = self.external_id();
+        let mut link = self.raw_ip();
         let mut global = config.address.is_none();
         self.api()
             .device_ip::<Ipv6>()
@@ -165,11 +200,13 @@ impl Engine {
         link && global
     }
     pub fn ipv6_link_local(&self) -> Option<Endpoint6> {
-        self.ipv6.map(|_| Endpoint6 {
-            address: self.link_local,
-            port: 0,
-            scope_id: 1,
-        })
+        self.ipv6
+            .filter(|_| self.link_local != [0; 16])
+            .map(|_| Endpoint6 {
+                address: self.link_local,
+                port: 0,
+                scope_id: 1,
+            })
     }
     pub fn is_local_ip(&self, e: IpEndpoint) -> bool {
         match e {
@@ -204,8 +241,7 @@ impl Engine {
                 return Err(Error::Invalid);
             }
             Ok(Some(ZonedAddr::Zoned(
-                AddrAndZone::new(addr, self.ethernet.as_ref().unwrap().clone().into())
-                    .ok_or(Error::Invalid)?,
+                AddrAndZone::new(addr, self.external_id()).ok_or(Error::Invalid)?,
             )))
         } else if e.scope_id != 0 {
             Err(Error::Invalid)
@@ -293,14 +329,35 @@ impl Engine {
         let CoreSocket::V6(core) = self.sockets[i].core.clone() else {
             return Err(Error::Invalid);
         };
-        let (child, peer, buffers) =
-            self.api()
-                .tcp::<Ipv6>()
-                .accept(&core)
-                .map_err(|e| match e {
-                    AcceptError::WouldBlock => Error::WouldBlock,
-                    _ => Error::WrongState,
-                })?;
+        // A retired passive child can remain in the upstream accept queue.
+        // Drain closed entries within the listener's bounded backlog budget.
+        let mut accepted = None;
+        for _ in 0..MAX_BACKLOG {
+            let (child, peer, buffers) =
+                self.api()
+                    .tcp::<Ipv6>()
+                    .accept(&core)
+                    .map_err(|e| match e {
+                        AcceptError::WouldBlock => Error::WouldBlock,
+                        _ => Error::WrongState,
+                    })?;
+            if self.api().tcp::<Ipv6>().get_tcp_info(&child).state == TcpSocketState::Close {
+                self.api().tcp::<Ipv6>().close(child);
+                if !self.link
+                    && !self.is_local_ip(IpEndpoint::V6(Endpoint6 {
+                        address: peer.ip.addr().ipv6_bytes(),
+                        port: peer.port.get(),
+                        scope_id: 1,
+                    }))
+                {
+                    return Err(Error::NoRoute);
+                }
+                continue;
+            }
+            accepted = Some((child, peer, buffers));
+            break;
+        }
+        let (child, peer, buffers) = accepted.ok_or(Error::WouldBlock)?;
         let address = peer.ip.addr().ipv6_bytes();
         let remote = IpEndpoint::V6(Endpoint6 {
             address,

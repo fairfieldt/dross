@@ -5,13 +5,17 @@ This standalone workspace packages a pinned Fuchsia Netstack3 core for Oscar.
 bounded socket admission and monotonic timers. `dns-wire/` validates DNS
 messages; `resolver/` forwards bounded A/AAAA jobs with retry and TCP fallback. `netd/` runs it as a native userspace service.
 The service replaces smoltcp and exposes both native network capabilities and
-Oscar's existing private Linux socket adapter. Drivers supply OETH frame channels;
+Oscar's existing private Linux socket adapter. Drivers supply OETH Ethernet or OIPL raw-IP channels;
 the service receives no PCI or system capability.
 
 [Native networking interfaces](../NETWORKING.md) describes the public contract.
 [ONET v1](netd/ONET.md) documents the Linux adapter. The proof programs remain
 separate: simulated links and logical time exercise the engine without a NIC.
 Read [VALIDATION.md](VALIDATION.md) for the tested artifacts and their limits.
+
+[OIPL v1](../unix/ip-link/PROTOCOL.md) supplies raw-IP transport for explicitly
+configured IPv4 and/or IPv6 host addresses, without a MAC or neighbor resolution.
+Modem drivers and live bearer configuration remain separate work.
 
 Build the service and its native acceptance program:
 

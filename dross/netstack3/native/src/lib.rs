@@ -113,10 +113,15 @@ impl Drop for Timer {
 
 #[derive(Debug)]
 pub struct FrameBytes(pub Vec<u8>);
+#[derive(Debug)]
+pub enum Output {
+    Ethernet(Vec<u8>),
+    Ip(IpVersion, Vec<u8>),
+}
 struct State {
     now: AtomicU64,
     timers: Arc<Mutex<TimerPool>>,
-    frames: Mutex<VecDeque<FrameBytes>>,
+    frames: Mutex<VecDeque<Output>>,
     frame_high_water: AtomicU64,
     deferred: Mutex<Vec<Completion>>,
     events: AtomicU64,
@@ -189,8 +194,20 @@ impl Bindings {
         let entry = pool.entries.swap_remove(index);
         Some((entry.dispatch, entry.id))
     }
-    pub fn pop_frame(&mut self) -> Option<FrameBytes> {
+    pub fn pop_output(&mut self) -> Option<Output> {
         self.state.frames.lock().pop_front()
+    }
+    pub fn clear_output(&mut self) {
+        self.state.frames.lock().clear();
+    }
+    pub fn pop_frame(&mut self) -> Option<FrameBytes> {
+        match self.pop_output()? {
+            Output::Ethernet(b) => Some(FrameBytes(b)),
+            Output::Ip(..) => {
+                self.mark_failed();
+                None
+            }
+        }
     }
     pub fn mark_failed(&self) {
         self.state.failed.store(true, Ordering::Release);
@@ -496,7 +513,7 @@ impl DeviceLayerEventDispatcher for Bindings {
         if queue.len() >= MAX_FRAMES || frame.as_ref().len() > MAX_FRAME_BYTES {
             return Err(DeviceSendFrameError::NoBuffers);
         }
-        queue.push_back(FrameBytes(frame.into_inner()));
+        queue.push_back(Output::Ethernet(frame.into_inner()));
         self.state
             .frame_high_water
             .fetch_max(queue.len() as u64, Ordering::Relaxed);
@@ -505,12 +522,25 @@ impl DeviceLayerEventDispatcher for Bindings {
     fn send_ip_packet(
         &mut self,
         _device: &PureIpDeviceId<Self>,
-        _packet: Buf<Vec<u8>>,
-        _version: IpVersion,
+        packet: Buf<Vec<u8>>,
+        version: IpVersion,
         _dequeue: Option<&mut ()>,
         _offload: Option<netstack3_base::ChecksumOffloadResult>,
     ) -> Result<(), DeviceSendFrameError> {
-        Err(DeviceSendFrameError::NoBuffers)
+        let mut queue = self.state.frames.lock();
+        if queue.len() >= MAX_FRAMES || packet.as_ref().len() > MAX_FRAME_BYTES {
+            return Err(DeviceSendFrameError::NoBuffers);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(packet.as_ref().len())
+            .map_err(|_| DeviceSendFrameError::NoBuffers)?;
+        bytes.extend_from_slice(packet.as_ref());
+        queue.push_back(Output::Ip(version, bytes));
+        self.state
+            .frame_high_water
+            .fetch_max(queue.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 }
 #[derive(Debug)]
