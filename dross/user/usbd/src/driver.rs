@@ -976,8 +976,9 @@ impl Xhci {
         for e in self.endpoints.iter_mut().filter(|e| e.slot == slot) {
             queue(e);
         }
-        for i in first_endpoint..self.endpoints.len() {
+        for i in 0..self.endpoints.len() {
             let e = &mut self.endpoints[i];
+            if e.slot != slot { continue; }
             if e.kind == Hid::Keyboard {
                 // Drain startup reports before tracking held keys, as in Linux usbhid_open.
                 // Native 0/50 ms comparison: results/deck-startup-drain-f60e-20261108/.
