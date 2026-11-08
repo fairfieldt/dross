@@ -6,7 +6,7 @@ with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. 
 machine, the client signs in by itself; without it, it asks for a server in Settings. Writes target/rv64-gl/desktop-bundle, which holds that data and any key,
 and with --test what `desktop/quakegl/test-qemu.py` boots, target/rv64-gl/desktop-test-bundle and desktop-board-test-bundle: the same, with a
 seat on the serial console."""
-import argparse, os, subprocess, tarfile
+import argparse, json, os, subprocess, sys, tarfile
 from pathlib import Path
 
 import cohort
@@ -109,6 +109,15 @@ def main():
     modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
+    # Match the actual RV module names, and distinguish the hardware-only app
+    # from the classic software-compatible catalog for acceptance controllers.
+    sys.path.insert(0,str(ROOT/'desktop/tools'))
+    import app_catalog
+    catalog=OUTPUT/'apps.conf';catalog.write_bytes(app_catalog.catalog('riscv64'));modules['apps.conf']=catalog
+    names={row[1] for row in app_catalog.entries(catalog.read_bytes())}
+    names.update(['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver'])
+    record=app_catalog.manifest({n:modules[n].read_bytes() for n in sorted(names)},os.getenv('DROSS_SOURCE_SHA'),3,'riscv64')
+    (OUTPUT/'apps-manifest.json').write_text(json.dumps(record,indent=2)+'\n')
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if args.test:
         marker = OUTPUT / 'seat-test'

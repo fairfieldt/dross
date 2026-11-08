@@ -1157,6 +1157,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
             .value("webb3", "webb3.tdf.sh:8789")
             .value("webb3-at", "192.168.0.199:8789");
     }
+    if let Some(catalog)=b.handle("module/apps.conf") {seed=seed.handle("apps",sys::dup(catalog,delegated).unwrap());}
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());

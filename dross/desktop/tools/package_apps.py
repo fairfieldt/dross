@@ -8,6 +8,7 @@ import tarfile
 from pathlib import Path
 
 import ship
+import app_catalog
 
 ROOT = ship.dross
 DESKTOP = ship.desktop
@@ -18,10 +19,7 @@ def build(out, source_sha):
     subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True)
     programs = {name: ship.built(name, recipe, directory)
                 for name, (recipe, directory) in ship.PROGRAMS.items()}
-    expected = {line.split()[1] for line in (DESKTOP / 'oscar/apps.conf').read_text().splitlines()
-                if line.strip() and not line.startswith('#')}
-    if not expected.issubset(programs):
-        raise ValueError(f'apps.conf has no binary: {sorted(expected - programs.keys())}')
+    record=app_catalog.manifest(programs,source_sha,ship.protocol_version())
     directory = out / 'programs'
     directory.mkdir(parents=True, exist_ok=True)
     for name, data in programs.items():
@@ -30,9 +28,7 @@ def build(out, source_sha):
     tailnet.mkdir(parents=True, exist_ok=True)
     for name, data in ship.tailscale_binaries():
         (tailnet / name).write_bytes(data)
-    record = {'source_sha': source_sha, 'tailscale_version': ship.TAILSCALE_VERSION, 'tailscale_archive_sha256': ship.TAILSCALE_SHA256, 'protocol': ship.protocol_version(), 'apps': sorted(expected),
-              'programs': {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
-                           for name, data in programs.items()}}
+    record.update(tailscale_version=ship.TAILSCALE_VERSION,tailscale_archive_sha256=ship.TAILSCALE_SHA256)
     (out / 'apps-manifest.json').write_text(json.dumps(record, indent=2) + '\n')
     return programs
 
