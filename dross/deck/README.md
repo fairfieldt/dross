@@ -555,7 +555,11 @@ that source; boot prints it and the app hashes. `--quake-data` must contain
 `home/`, editable `src/` and `quake/`. `--source-tree` can choose another project.
 `--six` additionally fetches and prepares the pinned compiler, Git and language
 tools under `tools/`, with links from the boot root. Six is present with or
-without those tools. A project built offline needs its vendored dependencies.
+without those tools. Tool wrappers put compiler temporary files and Cargo/cache
+state in `/data/.six-tools`; the original tool binaries stay under `/data/tools`.
+Git trusts only the configured `/data/src` project when copied files retain the
+builder's ownership. Runtime libraries keep their existing lookup order. A
+project built offline needs its vendored dependencies.
 
 Copy the prepared data tree to the confirmed ext4 data partition as a separate
 installation step. `--data` mounts the first USB disk's first Linux GPT partition

@@ -16,6 +16,7 @@ from build import ROOT, package, run
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import package_apps
+import x86_tools
 
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
@@ -27,7 +28,7 @@ TOOLS_PATH = '/data/tools'
 # What linux/selfhost/fetch.py makes, to unpack under tools/ on the disk.
 TOOL_TARS = ['rust.tar', 'alpine-cc.tar', 'rust-analyzer.tar']
 # Whole directories, as tools look for what's in them by path.
-TOOL_DIRECTORIES = ['usr/local', 'usr/include', 'usr/lib/gcc', 'usr/libexec/gcc', 'usr/libexec/git-core', 'usr/share/git-core',
+TOOL_DIRECTORIES = ['usr/include', 'usr/lib/gcc', 'usr/libexec/gcc', 'usr/libexec/git-core', 'usr/share/git-core',
                     'usr/x86_64-alpine-linux-musl']
 # Scoped OpRegion grants from the tested LCD F7A0131 firmware. The service
 # rejects any access outside these ranges; readiness is required before DMA.
@@ -61,9 +62,7 @@ def tool_links(tar_names, taken):
     what's there. `tar_names` are what's in the tool tars and `taken` what the root has already. With no disk, they lead nowhere and a
     tool is simply not installed."""
     links = {name: f'{TOOLS_PATH}/{name}' for name in TOOL_DIRECTORIES if name not in taken}
-    for name in tar_names:
-        if name.startswith('usr/bin/') and name.count('/') == 2 and name not in taken:
-            links[name] = f'{TOOLS_PATH}/{name}'
+    links.update(x86_tools.root_links(tar_names, taken))
     return links
 
 
@@ -475,10 +474,7 @@ def runtime_root(args, mesa):
             for name in TOOL_TARS:
                 with tarfile.open(ROOT / 'target/selfhost' / name) as tools:
                     names += tools.getnames()
-            for name, target_path in tool_links(names, set(tar.getnames())).items():
-                info = tarfile.TarInfo(name)
-                info.type, info.linkname, info.mode = tarfile.SYMTYPE, target_path, 0o777
-                tar.addfile(info)
+            x86_tools.configure_root(tar, tool_links(names, set(tar.getnames())), SOURCE_PATH)
             data('etc/ld-musl-x86_64.path', tool_library_path())
     return rootfs.getvalue()
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import ship
 import app_catalog
+import x86_tools
 
 ROOT = ship.dross
 DESKTOP = ship.desktop
@@ -86,6 +87,7 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None):
         if destination.exists() and destination.read_bytes() != loader.read_bytes():
             raise ValueError('tool archive loader differs from the selected runtime')
         shutil.copy2(loader, destination)
+        x86_tools.prepare_data(tree)
     return tree
 
 

@@ -46,8 +46,9 @@ class SixBuilderTests(unittest.TestCase):
 
     def test_links_reach_the_disk_and_replace_nothing(self):
         links = desktop.tool_links(['usr/bin/git', 'usr/bin/gcc', 'usr/bin/env', 'usr/lib/libz.so.1', 'usr/libexec/git-core/git-add'], {'usr/bin/env', 'usr/include'})
-        self.assertEqual(links['usr/bin/git'], '/data/tools/usr/bin/git')
-        self.assertEqual(links['usr/local'], '/data/tools/usr/local')
+        self.assertEqual(links['usr/bin/git'], '/data/tools/wrappers/git')
+        self.assertNotIn('usr/local', links)
+        self.assertEqual(links['usr/local/bin/cargo'], '/data/tools/wrappers/cargo')
         self.assertEqual(links['usr/libexec/git-core'], '/data/tools/usr/libexec/git-core')
         self.assertNotIn('usr/bin/env', links)
         self.assertNotIn('usr/include', links)

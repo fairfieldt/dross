@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import package_apps
 import ship
+import x86_tools
+import io
 
 
 class RuntimeLoaderTest(unittest.TestCase):
@@ -25,6 +27,10 @@ class RuntimeLoaderTest(unittest.TestCase):
                 absolute.type = tarfile.SYMTYPE
                 absolute.linkname = '/lib/ld-musl-x86_64.so.1'
                 out.addfile(absolute)
+                for raw in set(x86_tools.COMMANDS.values()):
+                    info = tarfile.TarInfo(raw)
+                    info.size = 4
+                    out.addfile(info, io.BytesIO(b'tool'))
             loader = root / 'runtime/lib/ld-musl-x86_64.so.1'
             loader.parent.mkdir(parents=True)
             selected = loader.parent / 'selected-musl.so'
@@ -39,6 +45,9 @@ class RuntimeLoaderTest(unittest.TestCase):
             self.assertEqual(libc.read_bytes(), loader.read_bytes())
             self.assertEqual((tree / 'tools/usr/lib/libc-absolute.so').resolve(strict=True), libc.resolve())
             self.assertFalse((root / 'lib').exists())
+            self.assertTrue((tree / '.six-tools/tmp').is_dir())
+            self.assertTrue((tree / '.six-tools/cargo').is_dir())
+            self.assertEqual((tree / 'tools/wrappers/cargo').read_bytes(), x86_tools.wrapper('cargo'))
 
     def test_missing_tools_loader_preserves_existing_prepared_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
