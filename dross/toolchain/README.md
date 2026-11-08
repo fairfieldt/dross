@@ -1,9 +1,9 @@
 # Native Rust standard library
 
-This is the first part of the native toolchain project. It cross-builds an
-upstream Rust standard library with a dross platform backend and runs ordinary
-Rust applications without Linux or unixd. The compiler still runs on the build
-host. **Building an application from Six with unixd absent is not implemented.**
+The existing Linux Rust/C tools run through unixd and build native dross
+applications. The native std backend and SDK below support ordinary Rust main
+functions alongside the existing no_std desktop applications. Six's build-and-run
+acceptance passes with this toolchain; native compiler hosting comes afterward.
 
 The branch started at origin/main `5c36f3ee`, including Six and its existing
 Linux toolchain. Rust is pinned to the same 1.99.1 release used by Six's tool
@@ -106,23 +106,50 @@ and the C/C++ runtime needed by LLVM/linker remain work. No successful native
 rustc/Cargo build is claimed. The console window fixture is not the Six acceptance
 target.
 
-## Remaining acceptance target
+## Building from Six
 
-Six must edit, compile, launch and interact with the window example inside a VM
-whose kernel and boot bundle omit Unix/unixd. Source changes must change the
-observed application's behavior, with compiler diagnostics returning to Six.
-A host-precompiled application does not satisfy that target.
+On an x86_64 Linux KVM host, prepare the shipped tools, vendor the kernel,
+desktop and window workspaces, and export the matching native target libraries:
 
-Next work is native child-process/stream support, compiler/linker hosting and
-Six's native build runner. Retain the existing Linux helper while bootstrapping;
-remove it from the acceptance VM when the native build chain can replace it.
+```sh
+python3 dross/toolchain/guest-tools.py
+cargo vendor --locked --versioned-dirs --manifest-path dross/Cargo.toml \
+  --sync dross/desktop/Cargo.toml --sync dross/toolchain/window/Cargo.toml \
+  dross/target/native-guest-vendor
+python3 dross/toolchain/build.py
+python3 dross/toolchain/export-sdk.py
+python3 dross/toolchain/test-unix-build.py --out results/native-apps/six-build
+```
+
+The acceptance VM receives target libraries as an SDK, like Rust's existing
+freestanding target packages. It receives application source and vendored crates,
+not a precompiled counter executable. Inside the guest, Six edits the initial
+counter from 0 to 40 and saves it, then `:make` runs the existing unixd-hosted
+Cargo/rustc. The launcher reads the newly built native ELF from disk. Enter
+increments it to 41. The same build produces native Notepad, Scrawl, Six, Trash
+and terminal executables; the harness checks every output's ELF contract and
+retains hashes, the edited source, guest compiler log and screenshots.
+
+`results/native-apps/six-build-4` records the passing cohort on Voyage. The first
+cold build in the same fixture also passed; later runs reused its disposable
+disk to verify editing, rebuilding and launch without repeating the full build.
+`--reuse-disk PATH` recovers a stopped fixture, resets the counter source and
+repeats that edit/build/run check. Do not use it on a running or shared volume.
+The fixture's generated root grants the launcher fresh `source`, `files` and
+`programs` connections through the existing service broker.
+
+Native build-tool hosting is deferred until the application work is ready.
+The next workload is Quake/wgpu with a native game executable talking to a
+native graphics-service API; the service may retain its existing unixd/Mesa
+backend. Native Mesa is explicitly deferred. Networking and the graphics
+client/service bridge remain application-port work; Quake is not yet a native
+build success.
 
 The larger follow-up workload is Quake/wgpu. Its current native window/input
 integration can be reused, but the client/server are Linux-ABI executables.
 Richter needs filesystem access, UDP, threads, clocks and standard library
-support. The dedicated C server needs a native C runtime/toolchain. Mesa's
-Vulkan/GLES libraries and loading path also need a native host interface; std
-alone does not remove that Linux dependency. Validate fixed demo frames, input,
+support. The dedicated C server needs a native C runtime/toolchain. For this phase, Mesa remains in the existing graphics-service backend; the
+native game process must use a capability-based client interface. Validate fixed demo frames, input,
 resize/close and local client/server gameplay separately from compiling the
 source on dross. GPU validation ultimately needs supported hardware; the first
 compiler/runtime checks can stay in VMs.

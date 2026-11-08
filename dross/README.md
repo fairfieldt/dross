@@ -68,8 +68,8 @@ path has been tested on hardware.
 ## Building native programs
 
 The [native Rust standard library](toolchain/README.md) can cross-build ordinary
-`std` applications for dross. Its compiler-hosting and Six build-runner work is
-still in progress.
+`std` applications for dross. Six can build and run native applications using the existing unixd-hosted
+toolchain; native compiler hosting is later work.
 
 Run the platform build scripts from their documented working directory. Cargo
 finds configuration relative to its invocation directory, not just a supplied
