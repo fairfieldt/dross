@@ -78,3 +78,28 @@ fails to return, or restoration is uncertain, the ticket is retained. Inspect
 repeat the boot blindly. Interruption writes `STOP`, stops further native probes,
 and waits for the finite guest to return before restoration. The implementation
 is mock-tested only; physical operation and preparation time are unverified.
+
+## Five finite boot profile (injected tests only)
+
+The two artifacts are the flat RISC-V Image followed by the seedless native
+module bundle. The profile requires a finite image that emits
+`rv-desktop: build FULL_COMMIT` and halts successfully.
+
+```sh
+python3 dross/stability/run_manifest.py prepare --target five \
+  --source FULL_40_CHARACTER_COMMIT --profile five-boot --seconds 240 \
+  --artifact voyage.tdf.sh:/storage/results/IMAGE/kernel.Image \
+  --artifact voyage.tdf.sh:/storage/results/IMAGE/desktop.bundle \
+  --out /path/to/retained/five-run.json
+python3 dross/stability/run_prepared.py --manifest /path/to/retained/five-run.json \
+  --out /path/to/retained/results/five-run-1
+```
+
+The command retains and validates inputs before requesting the Five lease,
+then uses `unmatched-board run --class normal` inside gpuq. It verifies the
+board identity at a stock U-Boot prompt after a powered JTAG warm reset, uses
+the existing RAM-only runner, captures UART/JTAG logs and source marker, then
+warm-resets to the verified stock prompt again. It never performs an AC cycle,
+firmware write or persistent U-Boot environment write. UART settings are
+restored after each console. Failure to verify the final prompt retains the
+lease. It has not been physically tested.

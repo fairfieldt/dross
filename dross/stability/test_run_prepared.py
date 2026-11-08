@@ -96,4 +96,31 @@ class DeckSupervisorTests(unittest.TestCase):
         self.assertFalse(any('release' in c or 'yield' in c for c in calls))
 
 
+class FiveSupervisorTests(unittest.TestCase):
+    def test_normal_board_lock_and_safe_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); a = root/'kernel'; b = root/'bundle'; a.write_bytes(b'a'); b.write_bytes(b'b')
+            manifest = root/'prepared.json'
+            manifest.write_text(json.dumps(run_manifest.prepare('five', 'a'*40, 'five-boot', 10, [a, b])))
+            calls = []
+            def run(cmd, **kwargs):
+                calls.append(cmd)
+                if 'request' in cmd: return subprocess.CompletedProcess(cmd, 0, json.dumps({'ticket': {'id': 9}}), '')
+                if 'wait' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+                if 'status' in cmd: return subprocess.CompletedProcess(cmd, 0, json.dumps({'you': {'id': 9, 'state': 'running'}}), '')
+                if 'release' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+                raise AssertionError(cmd)
+            class Process:
+                def __init__(self, command, **kwargs):
+                    calls.append(command)
+                    self.env = kwargs['env']
+                    (root/'out/result.json').write_text(json.dumps({'status': 'pass', 'safe_to_release': True}))
+                def wait(self): return 0
+            with patch.object(run_prepared, 'stage_five'), patch.object(run_prepared.subprocess, 'run', side_effect=run), patch.object(run_prepared.subprocess, 'Popen', Process), patch.object(run_prepared.platform, 'platform', return_value='test'):
+                result = run_prepared.run_five(manifest, root/'out')
+            command = next(c for c in calls if 'unmatched-board' in c)
+            self.assertEqual(command[command.index('--class')+1], 'normal')
+            self.assertEqual(result['lease_action'], 'released')
+
+
 if __name__ == '__main__': unittest.main()

@@ -11,6 +11,7 @@ import os
 import platform
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -109,34 +110,42 @@ def run_phone(manifest_path, out):
 
 
 
-def run_deck(manifest_path, out):
+def run_hardware(manifest_path, out, target):
     manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
-    if manifest['target'] != 'deck' or manifest['profile'] != 'deck-boot' or len(manifest['artifacts']) != 1:
-        raise ValueError('Deck requires profile deck-boot and exactly one EFI artifact')
+    expected_count = 1 if target == 'deck' else 2
+    if manifest['target'] != target or manifest['profile'] != target+'-boot' or len(manifest['artifacts']) != expected_count:
+        raise ValueError(f'{target} requires profile {target}-boot and {expected_count} artifact(s)')
     out = out.resolve()
     if 'target' in out.parts: raise ValueError('results must be outside target')
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
-    sources = [ROOT/'stability'/name for name in ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py')]
+    names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py') if target == 'deck' else ('run_prepared.py', 'run_manifest.py', 'five_run.py')
+    sources = [ROOT/'stability'/name for name in names]
+    if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py')]
     context = {'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
                'controller_source_sha256': {p.name: run_manifest.digest(p) for p in sources}}
     (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
     ticket = None
     try:
+        if target == 'five': stage_five(manifest, out)
         minutes = math.ceil((manifest['duration_seconds']+900)/60)
-        request = subprocess.run(['gpuq', '--on', 'deck', '--json', 'request', 'finite Deck boot',
+        request = subprocess.run(['gpuq', '--on', target, '--json', 'request', 'finite '+target+' boot',
                                   '--est', str(minutes), '--owner', 'dross prepared run'],
                                  capture_output=True, text=True, check=True, timeout=30)
         reply = json.loads(request.stdout)
         ticket = int(reply['ticket']['id'])
         (out/'ticket.json').write_text(json.dumps(reply, indent=2)+'\n')
-        wait = subprocess.run(['gpuq', '--on', 'deck', 'wait', str(ticket), '--timeout', '3600'],
+        wait = subprocess.run(['gpuq', '--on', target, 'wait', str(ticket), '--timeout', '3600'],
                               capture_output=True, text=True, timeout=3620)
         (out/'wait.log').write_text(wait.stdout+wait.stderr)
         if wait.returncode != 0:
             raise RuntimeError(f'lease wait did not grant ticket {ticket}; inspect ticket before retrying')
-        command = ['gpuq', '--on', 'deck', 'run', str(ticket), '--', 'lockf', '-t', '3600', '/tmp/deck.lock',
-                   sys.executable, str(ROOT/'stability/deck_run.py'), str(out/'inputs.json'), str(out)]
+        if target == 'deck':
+            locked = ['lockf', '-t', '3600', '/tmp/deck.lock', sys.executable, str(ROOT/'stability/deck_run.py')]
+        else:
+            locked = ['unmatched-board', 'run', '--name', f'dross-prepared-{ticket}', '--class', 'normal',
+                      '--seconds', str(manifest['duration_seconds']+300), '--', sys.executable, str(ROOT/'stability/five_run.py')]
+        command = ['gpuq', '--on', target, 'run', str(ticket), '--', *locked, str(out/'inputs.json'), str(out)]
         (out/'command.json').write_text(json.dumps(command, indent=2)+'\n')
         old_handlers = {}
         def stop(signum, frame): (out/'STOP').touch()
@@ -144,7 +153,9 @@ def run_deck(manifest_path, out):
             old_handlers[signum] = signal.signal(signum, stop)
         try:
             with (out/'controller.log').open('wb') as log:
-                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                env = os.environ.copy()
+                if target == 'five': env['UNMATCHED_BOARD_LOG'] = str(out/'board-usage.jsonl')
+                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
                 process.wait()
         finally:
             for signum, handler in old_handlers.items(): signal.signal(signum, handler)
@@ -153,7 +164,7 @@ def run_deck(manifest_path, out):
         result = json.loads(result_path.read_text())
         if not result.get('safe_to_release'):
             raise RuntimeError(f'restoration not verified; retain ticket {ticket}')
-        status = subprocess.run(['gpuq', '--on', 'deck', '--json', 'status', str(ticket)],
+        status = subprocess.run(['gpuq', '--on', target, '--json', 'status', str(ticket)],
                                 capture_output=True, text=True, check=True, timeout=30)
         lease = json.loads(status.stdout)
         (out/'lease-final.json').write_text(json.dumps(lease, indent=2)+'\n')
@@ -161,10 +172,10 @@ def run_deck(manifest_path, out):
         if own.get('id') != ticket or own.get('state') != 'running':
             raise RuntimeError(f'cannot verify current ticket {ticket}; do not release')
         if own.get('yield_requested'):
-            command = ['gpuq', '--on', 'deck', 'yield', str(ticket)]
+            command = ['gpuq', '--on', target, 'yield', str(ticket)]
         else:
-            command = ['gpuq', '--on', 'deck', 'release', str(ticket), '-r',
-                       'Deck finite run '+result['status']+'; restoration verified']
+            command = ['gpuq', '--on', target, 'release', str(ticket), '-r',
+                       target+' finite run '+result['status']+'; restoration verified']
         subprocess.run(command, check=True, timeout=30)
         result['lease_action'] = 'yielded' if own.get('yield_requested') else 'released'
         (out/'result.json').write_text(json.dumps(result, indent=2)+'\n')
@@ -175,6 +186,34 @@ def run_deck(manifest_path, out):
         raise
 
 
+def stage_five(manifest, out):
+    """Retain and validate both RAM-boot inputs before requesting a board."""
+    staged = out/'artifacts'; staged.mkdir(mode=0o700)
+    for entry, name in zip(manifest['artifacts'], ('kernel.Image', 'desktop.bundle')):
+        source = entry['path']; dest = staged/name
+        if source.startswith('voyage.tdf.sh:'):
+            with dest.open('xb') as stream:
+                subprocess.run(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
+                                'cat -- '+shlex.quote(source.split(':', 1)[1])], stdout=stream, check=True, timeout=600)
+        else: shutil.copyfile(source, dest)
+        if dest.stat().st_size != entry['size'] or run_manifest.digest(dest) != entry['sha256']:
+            raise ValueError('staged Five input mismatch: '+name)
+    import five_run
+    runner = five_run.load_runner()
+    image = runner.read_payload(staged/'kernel.Image', 32*1024*1024, 'Image')
+    bundle = runner.read_payload(staged/'desktop.bundle', runner.MAX_INITRD, 'initrd')
+    runner.validate_bundle(bundle); runner.validate_layout(image, len(bundle))
+    runner.netboot.check_public(image, 'Image'); runner.netboot.check_public(bundle, 'initrd')
+
+
+def run_deck(manifest_path, out):
+    return run_hardware(manifest_path, out, 'deck')
+
+
+def run_five(manifest_path, out):
+    return run_hardware(manifest_path, out, 'five')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--manifest', type=Path, required=True)
@@ -182,7 +221,10 @@ def main():
     args = p.parse_args()
     try:
         prepared = json.loads(args.manifest.read_text())
-        result = run_deck(args.manifest, args.out) if prepared.get('target') == 'deck' else run_phone(args.manifest, args.out)
+        target = prepared.get('target')
+        if target == 'deck': result = run_deck(args.manifest, args.out)
+        elif target == 'five': result = run_five(args.manifest, args.out)
+        else: result = run_phone(args.manifest, args.out)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         return 1
