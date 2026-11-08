@@ -6,16 +6,18 @@ use ash::vk;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
 use oscar_desktop::server::Server;
-use std::{ffi::CStr, path::Path, time::Instant};
+use std::{ffi::CStr, ops::Range, path::Path, sync::atomic::{AtomicU64, Ordering}, time::Instant};
 
 #[doc(hidden)]
 pub mod power_protocol;
 
-/// Every window is uploaded with each frame, so the window server's budget sets the storage.
+/// Window snapshots stay within the window server's pixel budget.
 pub use oscar_desktop::server::TOTAL_PIXELS;
 /// Window pixels, then the title bars' glyphs or masks: at most 16 windows of about 40 Ki words.
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
+const MAX_UPLOAD_RANGES: usize = MAX_DRAWS;
+static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
 const WAIT_NS: u64 = 500_000_000;
 /// How long one turn of the window server waits for a frame before going back to its clients: a whole normal frame.
 pub const TURN_WAIT_NS: u64 = 20_000_000;
@@ -34,6 +36,24 @@ struct Draw {
     push: [u32; 12],
     clip: Rect,
 }
+#[derive(Clone, Copy)]
+struct WindowWords {
+    canvas: u64,
+    generation: u64,
+    at: usize,
+    len: usize,
+    width: u32,
+    height: u32,
+}
+#[derive(Default)]
+struct UploadState { last: Option<(u64, u64)> }
+impl UploadState {
+    fn full(&self, frame: &Frame) -> bool {
+        frame.full_upload || !self.last.is_some_and(|(id, epoch)| id == frame.id
+            && (epoch == frame.epoch || epoch == frame.epoch.wrapping_sub(1)))
+    }
+    fn commit(&mut self, frame: &Frame) { self.last = Some((frame.id, frame.epoch)); }
+}
 /// CPU command recording has fixed limits and owns its upload data. A client cannot
 /// change a surface after recording and race the GPU's read of that snapshot.
 pub struct Frame {
@@ -42,6 +62,15 @@ pub struct Frame {
     words: Vec<u32>,
     draws: Vec<Draw>,
     failed: bool,
+    id: u64,
+    epoch: u64,
+    used: usize,
+    previous_windows: Vec<WindowWords>,
+    windows: Vec<WindowWords>,
+    window_index: usize,
+    cache_recording: bool,
+    changed: Vec<Range<usize>>,
+    full_upload: bool,
 }
 impl Frame {
     pub fn new(width: u32, height: u32) -> Result<Self> {
@@ -58,27 +87,109 @@ impl Frame {
             words: Vec::new(),
             draws: Vec::new(),
             failed: false,
+            id: NEXT_FRAME.fetch_add(1, Ordering::Relaxed),
+            epoch: 0,
+            used: 0,
+            previous_windows: Vec::new(),
+            windows: Vec::new(),
+            window_index: 0,
+            cache_recording: true,
+            changed: Vec::new(),
+            full_upload: false,
         })
     }
     pub fn reset(&mut self) {
-        self.words.clear();
+        // Reuse only the previous frame's exact canvas/offset layout. These
+        // words are ours, never an Arc of client-writable pixels.
+        self.epoch = self.epoch.wrapping_add(1);
+        self.used = 0;
+        std::mem::swap(&mut self.previous_windows, &mut self.windows);
+        self.windows.clear();
+        self.window_index = 0;
+        self.cache_recording = true;
+        self.changed.clear();
+        self.full_upload = false;
         self.draws.clear();
         self.failed = false;
     }
     pub fn check(&self) -> Result<()> {
         ensure!(
-            !self.failed,
+            !self.failed && self.used <= self.words.len() && self.used <= MAX_WORDS,
             "composition exceeds bounded recording storage"
         );
         Ok(())
     }
-    fn upload(&mut self, words: impl IntoIterator<Item = u32>, n: usize) -> Option<u32> {
-        if n > MAX_WORDS.saturating_sub(self.words.len()) || self.words.try_reserve(n).is_err() {
+    fn reserve_words(&mut self, n: usize) -> Option<usize> {
+        if n > MAX_WORDS.saturating_sub(self.used) {
             self.failed = true;
             return None;
         }
-        let at = self.words.len();
-        self.words.extend(words);
+        let at = self.used;
+        let end = at + n;
+        if end > self.words.len() {
+            if self.words.try_reserve(end - self.words.len()).is_err() {
+                self.failed = true;return None;
+            }
+            self.words.resize(end, 0);
+        }
+        self.used = end;
+        Some(at)
+    }
+    fn changed(&mut self, range: Range<usize>) {
+        if self.full_upload || range.is_empty() { return; }
+        if let Some(last) = self.changed.last_mut() {
+            if range.start <= last.end && range.end >= last.start {
+                last.start = last.start.min(range.start);last.end = last.end.max(range.end);return;
+            }
+        }
+        if self.changed.len() == MAX_UPLOAD_RANGES || self.changed.try_reserve(1).is_err() {
+            self.full_upload = true;self.changed.clear();
+        } else { self.changed.push(range); }
+    }
+    fn upload(&mut self, words: impl IntoIterator<Item = u32>, n: usize) -> Option<u32> {
+        let at = self.reserve_words(n)?;
+        let mut words = words.into_iter();
+        for target in &mut self.words[at..at+n] {
+            let Some(word) = words.next() else { self.failed = true;return None; };
+            *target = word;
+        }
+        if words.next().is_some() { self.failed = true;return None; }
+        self.changed(at..at+n);
+        Some(at as u32)
+    }
+    fn window_words(&mut self, source: &Canvas) -> Option<u32> {
+        let n = source.pixels().len();let at = self.reserve_words(n)?;
+        let previous = self.previous_windows.get(self.window_index).copied().filter(|p|
+            p.canvas == source.id() && p.at == at && p.len == n
+            && p.width == source.width() && p.height == source.height());
+        self.window_index += 1;
+        // The measured native cell path copied a whole window twice per frame.
+        // results/continuing-work-20261107/native-first-baseline-20261108/NATIVE-GRAPHICS-PERFORMANCE.md
+        match previous.and_then(|p| source.changes_since(p.generation)) {
+            Some(rects) => {
+                for rect in rects.copied().map(|r|r.intersect(source.bounds())).filter(|r|r.w!=0&&r.h!=0) {
+                    if rect.x == 0 && rect.w == source.width() {
+                        let begin=rect.y as usize*source.width() as usize;
+                        let end=begin+rect.h as usize*source.width() as usize;
+                        self.words[at+begin..at+end].copy_from_slice(&source.pixels()[begin..end]);
+                        self.changed(at+begin..at+end);
+                        continue;
+                    }
+                    for y in rect.y as usize..rect.y as usize+rect.h as usize {
+                        let begin=y*source.width() as usize+rect.x as usize;let end=begin+rect.w as usize;
+                        self.words[at+begin..at+end].copy_from_slice(&source.pixels()[begin..end]);
+                        self.changed(at+begin..at+end);
+                    }
+                }
+            }
+            None => {
+                self.words[at..at+n].copy_from_slice(source.pixels());self.changed(at..at+n);
+            }
+        }
+        if self.cache_recording {
+            if self.windows.len() == MAX_DRAWS || self.windows.try_reserve(1).is_err() { self.cache_recording=false; }
+            else { self.windows.push(WindowWords { canvas:source.id(),generation:source.generation(),at,len:n,width:source.width(),height:source.height() }); }
+        }
         Some(at as u32)
     }
     fn draw(&mut self, rect: Rect, clip: Rect, color: u32, mode: u32, offset: u32, stride: u32) {
@@ -120,7 +231,7 @@ impl Painter for Frame {
         self.draw(self.bounds(), self.bounds(), color, 3, 0, 0);
     }
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
-        if let Some(offset) = self.upload(source.pixels().iter().copied(), source.pixels().len()) {
+        if let Some(offset) = self.window_words(source) {
             self.draw(
                 Rect::new(x, y, source.width(), source.height()),
                 self.bounds(),
@@ -256,6 +367,7 @@ pub struct Renderer {
     external_host: bool,
     output_pitch: u32,
     clockwise: bool,
+    upload_state: UploadState,
 }
 impl Renderer {
     /// library is only a loader location (e.g. MoltenVK for host correctness tests).
@@ -416,6 +528,7 @@ impl Renderer {
             external_host,
             output_pitch: if clockwise { height } else { width },
             clockwise,
+            upload_state: UploadState::default(),
         };
         r.initialize(pdev, qfi)?;
         Ok(r)
@@ -946,11 +1059,13 @@ impl Renderer {
         let d = &self.device;
         // SAFETY: recording owns upload words; no preceding submission remains in flight.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.words.as_ptr(),
-                self.upload.mapped.cast(),
-                frame.words.len(),
-            );
+            if self.upload_state.full(frame) {
+                std::ptr::copy_nonoverlapping(frame.words.as_ptr(), self.upload.mapped.cast(), frame.used);
+            } else {
+                for range in &frame.changed {
+                    std::ptr::copy_nonoverlapping(frame.words.as_ptr().add(range.start), self.upload.mapped.cast::<u32>().add(range.start), range.len());
+                }
+            }
             d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
             d.begin_command_buffer(
                 self.cb,
@@ -1086,6 +1201,7 @@ impl Renderer {
                 return Err(e.into());
             }
             self.in_flight = true;
+            self.upload_state.commit(frame);
         }
         Ok(())
     }
@@ -1219,6 +1335,9 @@ mod tests {
     /// What the shaders do with a frame's recorded draws, as the CPU would do it. This needs no device, and it shows the
     /// draws have the right place, clip, words and mode. The real pipeline is tested by `oscar-vkcheck`, on a GPU.
     fn replay(frame: &Frame) -> Canvas {
+        replay_words(frame, &frame.words)
+    }
+    fn replay_words(frame: &Frame, words: &[u32]) -> Canvas {
         let mut out = Canvas::new(frame.width, frame.height).unwrap();
         for draw in &frame.draws {
             let [x, y, _, _, _, _, color, mode, offset, stride, ..] = draw.push;
@@ -1227,7 +1346,7 @@ mod tests {
                 for px in draw.clip.x..draw.clip.x + draw.clip.w as i32 {
                     let (sx, sy) = ((px - x) as usize, (py - y) as usize);
                     let word = match mode {
-                        1 | 2 => frame.words[offset as usize + sy * stride as usize + sx],
+                        1 | 2 => words[offset as usize + sy * stride as usize + sx],
                         3 if py % 4 == 0 && px % 4 == py % 8 / 4 * 2 => 0x555d61,
                         _ => color,
                     };
@@ -1266,6 +1385,72 @@ mod tests {
     fn window(server: &mut Server, client: u32, title: &str) -> u32 {
         let message = Message::CreateShared { width: 400, height: 200, title: title.into() };
         server.request(client, Packet::new(1, 0, message))[0].packet.window
+    }
+    #[derive(Default)]
+    struct Uploaded { state: UploadState, words: Vec<u32> }
+    impl Uploaded {
+        fn copy(&mut self, frame: &Frame) -> usize {
+            frame.check().unwrap();self.words.resize(frame.used, 0);
+            let ranges=if self.state.full(frame){vec![0..frame.used]}else{frame.changed.clone()};
+            let mut copied=0;
+            for range in ranges {
+                assert!(range.end<=frame.used);copied+=range.len();
+                self.words[range.clone()].copy_from_slice(&frame.words[range]);
+            }
+            self.state.commit(frame);copied*4
+        }
+        fn scene(&mut self, frame: &mut Frame, server: &mut Server) -> usize {
+            frame.reset();server.paint(frame).unwrap();let bytes=self.copy(frame);
+            let mut expected=Canvas::new(frame.width,frame.height).unwrap();server.paint_reference(&mut expected);
+            assert_eq!(replay_words(frame,&self.words).pixels(),expected.pixels());bytes
+        }
+    }
+    #[test]
+    fn cached_window_uploads_match_independent_pixels_across_layouts_and_skipped_frames() {
+        let mut server=Server::new(1280,800).unwrap();let one=window(&mut server,1,"One");let two=window(&mut server,2,"Two");
+        let mut pixels=vec![0x315274;400*200];
+        server.present_shared(1,one,1,|out|out.copy_from_slice(&pixels)).unwrap();
+        server.present_shared(2,two,1,|out|out.fill(0xc08040)).unwrap();
+        let mut frame=Frame::new(1280,800).unwrap();let mut gpu=Uploaded::default();let first=gpu.scene(&mut frame,&mut server);
+        let rect=Rect::new(31,47,8,16);
+        for y in 47..63 {pixels[y*400+31..y*400+39].fill(0x80c040);}
+        server.present_damage(1,one,2,&[rect],|at,out|out.copy_from_slice(&pixels[at..at+out.len()])).unwrap();
+        let cell=gpu.scene(&mut frame,&mut server);assert!(cell<first/8,"initial {first}, cell {cell}");
+        let unchanged=gpu.scene(&mut frame,&mut server);assert!(unchanged<first/8);
+        // New glyph/layout offsets invalidate old slots, even for untouched windows.
+        server.request(1,Packet::new(3,one,Message::SetTitleMask{title:"Wider".into(),width:300,height:19,mask:vec![200;300*19]}));
+        gpu.scene(&mut frame,&mut server);
+        server.request(1,Packet::new(4,one,Message::Close));gpu.scene(&mut frame,&mut server);
+        let three=server.request(3,Packet::new(1,0,Message::CreateShared{width:600,height:300,title:"Three".into()}))[0].packet.window;
+        server.present_shared(3,three,1,|out|out.fill(0x4080c0)).unwrap();gpu.scene(&mut frame,&mut server);
+        // A recorded frame can be skipped. Its dirt must not disappear from the next upload.
+        server.present_damage(2,two,2,&[Rect::new(0,0,8,16)],|_,out|out.fill(0x123456)).unwrap();
+        frame.reset();server.paint(&mut frame).unwrap();
+        server.present_damage(2,two,3,&[Rect::new(100,100,8,16)],|_,out|out.fill(0xfedcba)).unwrap();
+        gpu.scene(&mut frame,&mut server);
+        // A second renderer or a different Frame never inherits another upload buffer's validity.
+        let mut other_gpu=Uploaded::default();assert_eq!(other_gpu.copy(&frame),frame.used*4);
+        assert_eq!(replay_words(&frame,&other_gpu.words).pixels(),replay_words(&frame,&gpu.words).pixels());
+        let mut other_frame=Frame::new(1280,800).unwrap();gpu.scene(&mut other_frame,&mut server);
+        assert_eq!(gpu.copy(&frame),frame.used*4);
+        println!("cache independent scene pixels PASS initial_bytes={first} cell_bytes={cell} unchanged_bytes={unchanged}");
+    }
+    #[test]
+    fn bounded_upload_range_fallback_and_repeated_canvas_are_correct() {
+        let mut source=Canvas::new(600,400).unwrap();source.pixels_mut().fill(0x315274);
+        let mut frame=Frame::new(1280,800).unwrap();let mut gpu=Uploaded::default();
+        let record=|frame:&mut Frame,source:&Canvas|{frame.reset();frame.desktop(0x505050);frame.blit(source,-20,10);frame.blit(source,650,300);};
+        record(&mut frame,&source);gpu.copy(&frame);
+        let rects:Vec<_>=(0..8).map(|x|Rect::new(x*2,0,1,400)).collect();
+        for round in 0..16 {
+            let pixels=source.pixels_mut_in(&rects);
+            for rect in &rects {for y in 0..400 {pixels[y*600+rect.x as usize]=0x4080a0+round;}}
+        }
+        record(&mut frame,&source);assert!(frame.full_upload);gpu.copy(&frame);
+        let mut expected=Canvas::new(1280,800).unwrap();expected.desktop(0x505050);expected.blit(&source,-20,10);expected.blit(&source,650,300);
+        assert_eq!(replay_words(&frame,&gpu.words).pixels(),expected.pixels());
+        record(&mut frame,&source);let bytes=gpu.copy(&frame);assert_eq!(bytes,0);
+        assert_eq!(replay_words(&frame,&gpu.words).pixels(),expected.pixels());
     }
 
     #[test]

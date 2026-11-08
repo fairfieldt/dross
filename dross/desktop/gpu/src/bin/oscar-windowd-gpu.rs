@@ -32,7 +32,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("windowd graphics: {}", renderer.device_name);
+    eprintln!("windowd graphics: {} source={}", renderer.device_name, option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded"));
     let mut scanout = b.handle("scanout").map(|channel| {
         oscar_desktop_native::scanout::Scanout::acquire(channel).expect("exclusive scanout")
     });

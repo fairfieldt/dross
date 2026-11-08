@@ -53,6 +53,40 @@ fn main() -> Result<()> {
     }
     compare(gpu.render(&frame)?, expected.pixels(), 0)?;
     println!("ok: exact solid, clipped texture and desktop pattern pixels");
+    // Actual GPU readback, independent of the renderer's cached CPU words.
+    // Both blits of the same canvas must update, including the clipped one.
+    for round in 0..20u32 {
+        let rect=Rect::new((round*3%29)as i32,(round%8)as i32,8,16);
+        let pixels=texture.pixels_mut_in(&[rect]);
+        for y in rect.y as usize..rect.y as usize+16 {
+            pixels[y*37+rect.x as usize..y*37+rect.x as usize+8].fill(0x80c040+round);
+        }
+        frame.reset();expected.desktop(0x5b6469);frame.desktop(0x5b6469);
+        for target in [&mut frame as &mut dyn Painter,&mut expected as &mut dyn Painter] {
+            target.blit(&texture,120,33);target.blit(&texture,-11,400);
+        }
+        compare(gpu.render(&frame)?,expected.pixels(),0)?;
+    }
+    // Skip an upload after a real edit. The following frame must include it,
+    // even though its own damage list names a different rectangle.
+    for (x,color,submit) in [(0,0x123456,false),(20,0xfedcba,true)] {
+        let rect=Rect::new(x,0,8,16);let pixels=texture.pixels_mut_in(&[rect]);
+        for y in 0..16 {pixels[y*37+x as usize..y*37+x as usize+8].fill(color);}
+        frame.reset();expected.desktop(0x5b6469);frame.desktop(0x5b6469);
+        for target in [&mut frame as &mut dyn Painter,&mut expected as &mut dyn Painter] {
+            target.blit(&texture,120,33);target.blit(&texture,-11,400);
+        }
+        if submit {compare(gpu.render(&frame)?,expected.pixels(),0)?;}
+    }
+    let mut second=Renderer::new(width,height,bus,library)?;
+    compare(second.render(&frame)?,expected.pixels(),0)?;
+    drop(second);
+    let mut different=Frame::new(width,height)?;
+    let mut pixel=Canvas::new(1,1).unwrap();pixel.pixels_mut()[0]=0xf08020;
+    different.blit(&pixel,0,0);gpu.render(&different)?;
+    // Reusing the old Frame on that renderer must replace the foreign contents.
+    compare(gpu.render(&frame)?,expected.pixels(),0)?;
+    println!("ok: cached8x16 GPU pixels, history fallback, skipped frames, renderer and frame identity source={}",option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded"));
     let mut server = Server::new(width, height).unwrap();
     for (client, title) in [(1, "Terminal"), (2, "Doom")] {
         let replies = server.request(
