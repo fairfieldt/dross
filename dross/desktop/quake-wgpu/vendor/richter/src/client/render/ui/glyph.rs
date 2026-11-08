@@ -318,7 +318,7 @@ impl GlyphRenderer {
                                 (GLYPH_WIDTH as f32 * scale) as u32,
                                 (GLYPH_HEIGHT as f32 * scale) as u32,
                             ),
-                            layer: chr as u32,
+                            layer: if chr as u32<=255 {chr as u32}else{'?' as u32},
                         });
                     }
                 }

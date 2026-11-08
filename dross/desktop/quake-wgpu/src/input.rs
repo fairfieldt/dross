@@ -52,7 +52,13 @@ impl NativeInput {
         self.axes = [0; 6];
         self.down = false;
         self.pointer = None;
-        self.sync_keys(input)
+        // Release game bindings even if focus changed to menu/console before
+        // the physical release arrived. Those input handlers ignore key-up.
+        let focus = input.focus();
+        input.set_focus(richter::client::input::InputFocus::Game);
+        let result = self.sync_keys(input);
+        input.set_focus(focus);
+        result
     }
 
     pub fn text(&mut self, input: &mut Input, text: &str) -> Result<()> {
@@ -70,8 +76,12 @@ impl NativeInput {
                 self.sync_keys(input)?;
             }
 
-            Native::Key { logical, state, mods, .. }
-                if state != KeyState::Release && !mods.shortcut() => {
+            Native::Key {
+                logical,
+                state,
+                mods,
+                ..
+            } if state != KeyState::Release && !mods.shortcut() => {
                 // OSCR v3 commits printable text separately, after layout/composition.
                 let character = match logical {
                     Key::Enter => Some('\r'),
@@ -124,6 +134,37 @@ impl NativeInput {
         }
         Ok(())
     }
+    pub fn console_key(
+        &mut self,
+        input: &mut Input,
+        key: Key,
+        mods: oscar_desktop::protocol::Mods,
+    ) -> Result<bool> {
+        if mods.shortcut() {
+            return Ok(false);
+        }
+        let character = match key {
+            Key::Enter => Some('\r'),
+            Key::Backspace => Some('\x08'),
+            Key::Tab => Some('\t'),
+            _ => None,
+        };
+        if let Some(c) = character {
+            Self::event(input, WindowEvent::ReceivedCharacter(c))?;
+            return Ok(true);
+        }
+        let key = match key {
+            Key::Left => V::Left,
+            Key::Right => V::Right,
+            Key::Up => V::Up,
+            Key::Down => V::Down,
+            Key::Escape => V::Escape,
+            _ => return Ok(false),
+        };
+        Self::key(input, key, true)?;
+        Self::key(input, key, false)?;
+        Ok(true)
+    }
     fn sync_keys(&mut self, input: &mut Input) -> Result<()> {
         let mut desired: std::collections::HashSet<V> =
             self.keys.into_iter().filter_map(hid).collect();
@@ -142,7 +183,14 @@ impl NativeInput {
             }
         }
         for (bit, key) in [
-            (0, V::Space),
+            (
+                0,
+                if input.focus() == richter::client::input::InputFocus::Menu {
+                    V::Return
+                } else {
+                    V::Space
+                },
+            ),
             (2, V::E),
             (7, V::Escape),
             (12, V::Up),
@@ -154,6 +202,10 @@ impl NativeInput {
             if self.buttons & (1 << bit) != 0 {
                 desired.insert(key);
             }
+        }
+        if input.focus() == richter::client::input::InputFocus::Menu && self.buttons & (1 << 1) != 0
+        {
+            desired.insert(V::Escape);
         }
         for (axis, positive, key) in [
             (0, false, V::A),
@@ -255,7 +307,7 @@ fn hid(code: u8) -> Option<V> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use richter::{
         client::{
@@ -265,7 +317,7 @@ mod tests {
         common::console::{CmdRegistry, Console, CvarRegistry},
     };
     use std::{cell::RefCell, rc::Rc};
-    fn input_with_console() -> (Input, Rc<RefCell<Console>>) {
+    pub(crate) fn input_with_console() -> (Input, Rc<RefCell<Console>>) {
         let names = Rc::new(RefCell::new(Vec::new()));
         let commands = Rc::new(RefCell::new(CmdRegistry::new(names.clone())));
         let cvars = Rc::new(RefCell::new(CvarRegistry::new(names)));
@@ -293,19 +345,43 @@ mod tests {
         input.set_focus(InputFocus::Console);
         let mut native = NativeInput::default();
         for state in [KeyState::Press, KeyState::Release] {
-            native.handle(&mut input, Native::Key {
-                usage: 8, logical: Key::Character('e'), state, mods: Mods(0),
-            }).unwrap();
+            native
+                .handle(
+                    &mut input,
+                    Native::Key {
+                        usage: 8,
+                        logical: Key::Character('e'),
+                        state,
+                        mods: Mods(0),
+                    },
+                )
+                .unwrap();
         }
         assert_eq!(console.borrow().get_string(), "");
         native.text(&mut input, "é").unwrap();
-        native.handle(&mut input, Native::Key {
-            usage: 42, logical: Key::Backspace, state: KeyState::Release, mods: Mods(0),
-        }).unwrap();
+        native
+            .handle(
+                &mut input,
+                Native::Key {
+                    usage: 42,
+                    logical: Key::Backspace,
+                    state: KeyState::Release,
+                    mods: Mods(0),
+                },
+            )
+            .unwrap();
         assert_eq!(console.borrow().get_string(), "é");
-        native.handle(&mut input, Native::Key {
-            usage: 42, logical: Key::Backspace, state: KeyState::Press, mods: Mods(0),
-        }).unwrap();
+        native
+            .handle(
+                &mut input,
+                Native::Key {
+                    usage: 42,
+                    logical: Key::Backspace,
+                    state: KeyState::Press,
+                    mods: Mods(0),
+                },
+            )
+            .unwrap();
         assert_eq!(console.borrow().get_string(), "");
     }
     #[test]
@@ -380,5 +456,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(input.game_input().unwrap().mouse_delta(), (0., 0.));
+    }
+    #[test]
+    fn opening_menu_then_losing_focus_releases_game_bindings() {
+        let mut input = input();
+        let mut native = NativeInput::default();
+        native
+            .handle(
+                &mut input,
+                Native::KeyboardState {
+                    keys: [26, 0, 0, 0, 0, 0],
+                    modifiers: 0,
+                },
+            )
+            .unwrap();
+        assert!(input.game_input().unwrap().action_state(Action::Forward));
+        input.set_focus(InputFocus::Menu);
+        native.release(&mut input).unwrap();
+        assert_eq!(input.focus(), InputFocus::Menu);
+        input.set_focus(InputFocus::Game);
+        assert!(!input.game_input().unwrap().action_state(Action::Forward));
     }
 }

@@ -19,106 +19,70 @@
 // SOFTWARE.
 
 use richter::client::menu::{Menu, MenuBodyView, MenuBuilder, MenuView};
+use std::{cell::RefCell, rc::Rc};
 
-use failure::Error;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Resume,
+    NewGame,
+    Console,
+    Quit,
+}
+pub type Actions = Rc<RefCell<Vec<Action>>>;
 
-pub fn build_main_menu() -> Result<Menu, Error> {
-    Ok(MenuBuilder::new()
-        .add_submenu("Single Player", build_menu_sp()?)
-        .add_submenu("Multiplayer", build_menu_mp()?)
-        .add_submenu("Options", build_menu_options()?)
-        .add_action("Help/Ordering", Box::new(|| ()))
-        .add_action("Quit", Box::new(|| ()))
-        .build(MenuView {
-            draw_plaque: true,
-            title_path: "gfx/ttl_main.lmp".to_string(),
-            body: MenuBodyView::Predefined {
-                path: "gfx/mainmenu.lmp".to_string(),
-            },
-        }))
+/// Show only actions the frontend actually implements. Classic Quake remains
+/// available for save/load, audio and multiplayer configuration.
+pub fn build_main_menu(actions: Actions, local: bool) -> Result<Menu, failure::Error> {
+    let add = |builder: MenuBuilder, label, action| {
+        let actions = actions.clone();
+        builder.add_action(label, Box::new(move || actions.borrow_mut().push(action)))
+    };
+    let mut menu = add(MenuBuilder::new(), "Resume game", Action::Resume);
+    if local {
+        menu = add(menu, "New game", Action::NewGame);
+    }
+    menu = add(menu, "Console", Action::Console);
+    menu = add(menu, "Quit", Action::Quit);
+    Ok(menu.build(MenuView {
+        draw_plaque: true,
+        title_path: "gfx/ttl_main.lmp".into(),
+        body: MenuBodyView::Dynamic,
+    }))
 }
 
-fn build_menu_sp() -> Result<Menu, Error> {
-    Ok(MenuBuilder::new()
-        .add_action("New Game", Box::new(|| ()))
-        // .add_submenu("Load", unimplemented!())
-        // .add_submenu("Save", unimplemented!())
-        .build(MenuView {
-            draw_plaque: true,
-            title_path: "gfx/ttl_sgl.lmp".to_string(),
-            body: MenuBodyView::Predefined {
-                path: "gfx/sp_menu.lmp".to_string(),
-            },
-        }))
-}
-
-fn build_menu_mp() -> Result<Menu, Error> {
-    Ok(MenuBuilder::new()
-        .add_submenu("Join a Game", build_menu_mp_join()?)
-        // .add_submenu("New Game", unimplemented!())
-        // .add_submenu("Setup", unimplemented!())
-        .build(MenuView {
-            draw_plaque: true,
-            title_path: "gfx/p_multi.lmp".to_string(),
-            body: MenuBodyView::Predefined {
-                path: "gfx/mp_menu.lmp".to_string(),
-            },
-        }))
-}
-
-fn build_menu_mp_join() -> Result<Menu, Error> {
-    Ok(MenuBuilder::new()
-        .add_submenu("TCP", build_menu_mp_join_tcp()?)
-        // .add_textbox // description
-        .build(MenuView {
-            draw_plaque: true,
-            title_path: "gfx/p_multi.lmp".to_string(),
-            body: MenuBodyView::Predefined {
-                path: "gfx/mp_menu.lmp".to_string(),
-            },
-        }))
-}
-
-fn build_menu_mp_join_tcp() -> Result<Menu, Error> {
-    // Join Game - TCP/IP          // title
-    //
-    //  Address: 127.0.0.1         // label
-    //
-    //  Port     [26000]           // text field
-    //
-    //  Search for local games...  // menu
-    //
-    //  Join game at:              // label
-    //  [                        ] // text field
-    Ok(MenuBuilder::new()
-        // .add
-        .add_toggle("placeholder", false, Box::new(|_| ()))
-        .build(MenuView {
-            draw_plaque: true,
-            title_path: "gfx/p_multi.lmp".to_string(),
-            body: MenuBodyView::Dynamic,
-        }))
-}
-
-fn build_menu_options() -> Result<Menu, Error> {
-    Ok(MenuBuilder::new()
-        // .add_submenu("Customize controls", unimplemented!())
-        .add_action("Go to console", Box::new(|| ()))
-        .add_action("Reset to defaults", Box::new(|| ()))
-        .add_slider("Render scale", 0.25, 1.0, 2, 0, Box::new(|_| ()))?
-        .add_slider("Screen Size", 0.0, 1.0, 10, 9, Box::new(|_| ()))?
-        .add_slider("Brightness", 0.0, 1.0, 10, 9, Box::new(|_| ()))?
-        .add_slider("Mouse Speed", 0.0, 1.0, 10, 9, Box::new(|_| ()))?
-        .add_slider("CD music volume", 0.0, 1.0, 10, 9, Box::new(|_| ()))?
-        .add_slider("Sound volume", 0.0, 1.0, 10, 9, Box::new(|_| ()))?
-        .add_toggle("Always run", true, Box::new(|_| ()))
-        .add_toggle("Invert mouse", false, Box::new(|_| ()))
-        .add_toggle("Lookspring", false, Box::new(|_| ()))
-        .add_toggle("Lookstrafe", false, Box::new(|_| ()))
-        // .add_submenu("Video options", unimplemented!())
-        .build(MenuView {
-            draw_plaque: true,
-            title_path: "gfx/p_option.lmp".to_string(),
-            body: MenuBodyView::Dynamic,
-        }))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_menu_actions_are_real_and_ordered() {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let menu = build_main_menu(actions.clone(), true).unwrap();
+        // Menu is active at its first item, as when togglemenu opens it.
+        for _ in 0..4 {
+            menu.activate().unwrap();
+            menu.next().unwrap();
+        }
+        assert_eq!(
+            *actions.borrow(),
+            [
+                Action::Resume,
+                Action::NewGame,
+                Action::Console,
+                Action::Quit
+            ]
+        );
+    }
+    #[test]
+    fn external_or_demo_menu_does_not_offer_local_restart() {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let menu = build_main_menu(actions.clone(), false).unwrap();
+        for _ in 0..3 {
+            menu.activate().unwrap();
+            menu.next().unwrap();
+        }
+        assert_eq!(
+            *actions.borrow(),
+            [Action::Resume, Action::Console, Action::Quit]
+        );
+    }
 }

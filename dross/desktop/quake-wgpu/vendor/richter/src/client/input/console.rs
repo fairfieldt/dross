@@ -50,6 +50,7 @@ impl ConsoleInput {
                     Key::Left => self.console.borrow_mut().cursor_left(),
                     Key::Right => self.console.borrow_mut().cursor_right(),
                     Key::Grave => self.console.borrow_mut().stuff_text("toggleconsole\n"),
+                    Key::Escape => self.console.borrow_mut().stuff_text("togglemenu\n"),
                     _ => (),
                 },
 

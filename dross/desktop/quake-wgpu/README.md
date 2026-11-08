@@ -1,9 +1,12 @@
-# Quake wgpu prototype
+# Quake wgpu
 
 Richter's Quake1 client and GPU renderer run through Oscar's shared wgpu device
 and native window. The local session starts the original protocol15 dedicated
-engine for QuakeC simulation. This is a silent prototype: audio output is not
-implemented. See [PROVENANCE.md](PROVENANCE.md) for upstream revisions/licenses.
+engine for QuakeC simulation. This frontend is silent: audio output is not implemented. The separate classic
+Quake launcher entry retains the existing save/load, audio and multiplayer UI.
+The wgpu entry provides local singleplayer, a working Resume/New game/Console/
+Quit menu and protocol15 external-server connection through the command line.
+It does not offer placeholder options or claim save/load support. See [PROVENANCE.md](PROVENANCE.md) for upstream revisions/licenses.
 
 This directory is a standalone Cargo workspace. Host tools needed: Rust,
 `glslc` and, for the dynamic-musl builds, Zig and the Rust musl target.
@@ -64,3 +67,35 @@ Retained validation is under `results/wgpu-multigpu-20261107/quake`: D700
 Vulkan/GLES world screenshots, matched world-region comparison, original-server
 network gameplay, and native Oscar presentation/resize/input/close boot logs.
 These are feasibility results, not full game or backend conformance.
+
+## Packaged desktop
+
+Supported physical x86 Vulkan and RV64 GLES profiles ship a separate **Quake
+wgpu** entry. **Quake (classic)** remains the existing vkQuake/QuakeSpasm engine.
+ARM and software-only VM profiles keep that existing software path; they do not
+advertise a hardware-only adapter as playable. The launcher's `gpu-hardware=1`
+bootstrap profile selects the additional entry, with explicit `gpu-backend` and,
+for Vulkan, `gpu-bus`. Mac uses bus06/gpu1.sock for both windowd and native import;
+Deck uses bus04. RV uses GLES/r600 and GPU readback, with no Vulkan bus selector.
+This does not establish cross-D700 import or acceptance of a second GPU's work.
+
+The launcher supplies client/server images and retains a private session-control
+channel for each start. A normal close, Quit, launcher stop or lost launcher peer
+requests renderer exit first; the session waits/reaps it before stopping/reaping
+the CPU server. It never forcibly kills a renderer as GPU reclamation. A missing
+renderer exit retains the server/control/process capabilities and withholds the
+launcher's session shutdown success. New game resets the real server to `start`,
+waits for map readiness and reconnects a fresh client state. Both engine processes
+are new on an ordinary close/reopen. The local bind is loopback/ephemeral only.
+
+Physical OSCR3 reports drive held game controls; committed Text supplies console
+characters. The console also publishes a revisioned context-free input target
+for the trusted virtual keyboard, replying to Commit/composition/Action/control
+keys and rejecting positional edits to scrollback. It is not an editable widget
+document. Its Quake bitmap font shows `?` for unsupported glyphs; UTF-8 input is
+not an assertion of Unicode font coverage. Focus/menu changes release held game
+bindings. Gamepad A selects menu items, B cancels and Start opens the menu.
+
+The exact packaged PAK and Mesa/shim/loader closure must be audited on every
+platform; frontend/session/server share one source pin/protocol. CPU host tests
+or software classic-Quake acceptance do not establish hardware wgpu rendering.

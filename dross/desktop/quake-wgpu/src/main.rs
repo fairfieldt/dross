@@ -1,4 +1,5 @@
 //! Richter's game client and GPU renderer in an Oscar shared window.
+mod editor;
 mod input;
 mod menu;
 use anyhow::{Result, anyhow, ensure};
@@ -106,8 +107,11 @@ fn main() -> Result<()> {
     render::register_cvars(&cvars.borrow());
     let cmds = Rc::new(RefCell::new(CmdRegistry::new(names)));
     let console = Rc::new(RefCell::new(Console::new(cmds.clone(), cvars.clone())));
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let session = bootstrap.as_ref().and_then(|b| b.handle("session"));
     let menu = Rc::new(RefCell::new(
-        menu::build_main_menu().map_err(|e| anyhow!("menu: {e}"))?,
+        menu::build_main_menu(actions.clone(), session.is_some())
+            .map_err(|e| anyhow!("menu: {e}"))?,
     ));
     let input = Rc::new(RefCell::new(Input::new(
         InputFocus::Game,
@@ -126,12 +130,20 @@ fn main() -> Result<()> {
     let mut game = Client::new(
         vfs,
         cvars.clone(),
-        cmds,
+        cmds.clone(),
         console.clone(),
         input.clone(),
         &graphics,
         &menu.borrow(),
     );
+    let quit = actions.clone();
+    cmds.borrow_mut().insert_or_replace(
+        "quit",
+        Box::new(move |_| {
+            quit.borrow_mut().push(menu::Action::Quit);
+            String::new()
+        }),
+    )?;
     console.borrow().stuff_text(match demo {
         Some(demo) => format!("playdemo {}\n", demo.strip_suffix(".dem").unwrap_or(demo)),
         None => format!("connect {}\n", connect.unwrap()),
@@ -147,6 +159,11 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let mut native_input = input::NativeInput::default();
+    let mut editor = editor::Editor::default();
+    let mut focused = true;
+    let mut input_focus = InputFocus::Game;
+    let mut published = None;
+    let mut restart_deadline = None;
     let mut movement_start = None;
     let mut movement_distance = 0f32;
     let start = Instant::now();
@@ -189,19 +206,70 @@ fn main() -> Result<()> {
                     }
                     Ok(Some(Event::Text(text))) => {
                         native_input.text(&mut input.borrow_mut(), &text)?;
+                        editor.changed();
                     }
-                    Ok(Some(Event::Focus(false))) => {
-                        native_input.release(&mut input.borrow_mut())?
+                    Ok(Some(Event::Focus(value))) => {
+                        focused = value;
+                        if !value {
+                            native_input.release(&mut input.borrow_mut())?;
+                        }
+                    }
+                    Ok(Some(Event::TextEdit(edit))) => {
+                        editor.focus(focused && input.borrow().focus() == InputFocus::Console);
+                        let reply =
+                            editor.edit(&mut input.borrow_mut(), &mut native_input, edit)?;
+                        window
+                            .send_message(oscar_desktop::protocol::Message::TextReply(reply))
+                            .map_err(|e| anyhow!("text reply: {e:?}"))?;
                     }
                     Ok(_) => {}
                     Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
                     Err(e) => return Err(anyhow!("input: {e:?}")),
                 }
             }
-            if !window.can_present() {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
+        }
+        if let Some(ch) = session {
+            let mut packet = [0; 16];
+            match sys::channel_read(ch, &mut packet, &mut [], 0) {
+                Ok((4, 0)) if &packet[..4] == b"quit" => {
+                    native_input.release(&mut input.borrow_mut())?;
+                    return Ok(());
+                }
+                Ok((9, 0)) if &packet[..9] == b"restarted" && restart_deadline.is_some() => {
+                    restart_deadline = None;
+                    console
+                        .borrow()
+                        .stuff_text(format!("connect {}\n", connect.unwrap()));
+                    println!("Quake: new game server active; reconnecting");
+                }
+                Err(dross_rt::Error::PeerClosed) => return Ok(()),
+                Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
+                other => return Err(anyhow!("session control: {other:?}")),
             }
+        }
+        if let Some(until) = restart_deadline {
+            ensure!(Instant::now() < until, "new game restart timed out");
+        }
+        for action in core::mem::take(&mut *actions.borrow_mut()) {
+            native_input.release(&mut input.borrow_mut())?;
+            match action {
+                menu::Action::Resume => input.borrow_mut().set_focus(InputFocus::Game),
+                menu::Action::Console => input.borrow_mut().set_focus(InputFocus::Console),
+                menu::Action::Quit => return Ok(()),
+                menu::Action::NewGame => {
+                    let ch = session.ok_or_else(|| anyhow!("no local server"))?;
+                    if restart_deadline.is_none() {
+                        game.disconnect();
+                        sys::channel_write(ch, b"restart", &[])
+                            .map_err(|e| anyhow!("restart: {e:?}"))?;
+                        restart_deadline = Some(Instant::now() + Duration::from_secs(10));
+                    }
+                }
+            }
+        }
+        if window.as_ref().is_some_and(|w| !w.can_present()) {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
         }
         if let (Some(observer), Some(report)) = (observer, pending_report.take()) {
             let _ = sys::channel_write(observer, &report, &[]);
@@ -243,6 +311,20 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow!("game input: {e}"))?;
         }
         console.borrow().execute();
+        let next_focus = input.borrow().focus();
+        if next_focus != input_focus {
+            native_input.release(&mut input.borrow_mut())?;
+            input_focus = next_focus;
+        }
+        editor.focus(focused && next_focus == InputFocus::Console);
+        let state = editor.state();
+        if state != published {
+            if let Some(w) = window.as_ref() {
+                w.send_message(oscar_desktop::protocol::Message::EditorState(state.clone()))
+                    .map_err(|e| anyhow!("console editor: {e:?}"))?;
+            }
+            published = state;
+        }
         if rendered == 0 {
             for line in console.borrow().output().lines() {
                 println!("console: {}", line.iter().collect::<String>());
