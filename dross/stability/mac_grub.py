@@ -16,21 +16,32 @@ CUSTOM_PATH='/boot/grub/custom.cfg'
 AUDITED_CUSTOM_SHA='70fcd86cd8ad976b2fb6df3e9df14a615b4c207485c763a34fe0c2f6b7440ef4'
 AUDITED_FALLBACK='gnulinux-advanced-f5ad8741-67fd-4764-94cb-ef3889feef03>gnulinux-7.3.0-rc7-p2p-advanced-f5ad8741-67fd-4764-94cb-ef3889feef03'
 
+# Indite's existing network include is skipped when the generated header sets
+# boot_once for grub-reboot. Keep that proof bound to all three reviewed files.
+# Physical baseline: results/continuing-work-20261107/release-indite-f869/.
+INDITE_CFG_SHA='e3db73ed782dee275f079c90537d2464433513a5e1aae04ebaf2bbeec7dbf225'
+INDITE_DEFAULTS_SHA='317fb1b66ff0c0c5849c9b243670edc8f5f680808cc05ff3b231d177179cb282'
+INDITE_CUSTOM_SHA='4a5c5ae421254cac67a43c46ab4ac08e0246e618413428523daf14c3aaef3e87'
+
 def stat_record(info):
  return {'mode':info.st_mode,'type':stat.filemode(info.st_mode),'uid':info.st_uid,'gid':info.st_gid,
          'bytes':info.st_size,'inode':info.st_ino,'device':info.st_dev,'nlink':info.st_nlink,
          'mtime_ns':info.st_mtime_ns,'ctime_ns':info.st_ctime_ns}
 
-def validate_custom_bytes(snapshot,cfg_sha,defaults_sha):
+def validate_custom_bytes(snapshot,cfg_sha,defaults_sha,current=False):
  if not snapshot['present']:return snapshot
  assert snapshot['path']==CUSTOM_PATH and snapshot['resolved_path']==CUSTOM_PATH,'unexpected custom.cfg path'
  assert snapshot['readlink'] is None and stat.S_ISREG(snapshot['lstat']['mode']),'custom.cfg is not a regular non-symlink'
  info=snapshot['lstat']
  assert info['uid']==0 and info['gid']==0,'custom.cfg owner/group is not root'
  assert stat.S_IMODE(info['mode'])==0o644,'custom.cfg mode differs from0644'
- assert info['bytes']==649 and snapshot['bytes']==649,'custom.cfg size differs from649'
- assert snapshot['sha256']==AUDITED_CUSTOM_SHA,'custom.cfg hash is not reviewed'
- assert cfg_sha==AUDITED_CFG_SHA and defaults_sha==AUDITED_DEFAULTS_SHA,'custom.cfg is outside the exact audited cfg/defaults cohort'
+ if current and (cfg_sha,defaults_sha)==(INDITE_CFG_SHA,INDITE_DEFAULTS_SHA):
+  size,expected=856,INDITE_CUSTOM_SHA
+ else:
+  assert cfg_sha==AUDITED_CFG_SHA and defaults_sha==AUDITED_DEFAULTS_SHA,'custom.cfg is outside the exact audited cfg/defaults cohort'
+  size,expected=649,AUDITED_CUSTOM_SHA
+ assert info['bytes']==size and snapshot['bytes']==size,'custom.cfg size differs from reviewed file'
+ assert snapshot['sha256']==expected,'custom.cfg hash is not reviewed'
  return snapshot
 
 def validate_custom(snapshot,cfg_sha,defaults_sha,effective):
@@ -55,7 +66,7 @@ def read_custom_snapshot(path=CUSTOM_PATH):
  # O_NOFOLLOW plus fd/lstat equality refuses replacement during this read.
  with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW),'rb') as f:
   assert stat_record(os.fstat(f.fileno()))==initial,'custom.cfg changed before read'
-  data=f.read(650)
+  data=f.read(857)
   assert stat_record(os.fstat(f.fileno()))==initial,'custom.cfg changed during read'
  assert stat_record(p.lstat())==initial,'custom.cfg changed after read'
  snapshot={'path':str(p),'present':True,'lstat':initial,'readlink':None,'resolved_path':str(p.resolve(strict=True)),
@@ -66,14 +77,15 @@ def custom_cfg_state(cfg_sha=None,defaults_sha=None,effective=None,path=CUSTOM_P
  return validate_custom(read_custom_snapshot(path),cfg_sha,defaults_sha,effective)
 
 def current_custom_cfg_state(cfg_sha,defaults_sha,selector,kernel,root_uuid,path=CUSTOM_PATH):
- # The exact audited custom file only declares a deferred tbd-iommu menuentry.
- # A separately proven, unique generated current-kernel selector is safe to
- # select once; no custom bytes, default settings or include policy are relaxed.
+ # Enlight declares a deferred menuentry; Indite guards its network include
+ # with boot_once. Both require their exact reviewed generated header/defaults
+ # and a separately proven unique current-kernel selector.
  expected='gnulinux-advanced-'+root_uuid+'>gnulinux-'+kernel+'-advanced-'+root_uuid
  if selector!=expected:raise ValueError('one-shot selector differs from current-kernel proof')
- snapshot=validate_custom_bytes(read_custom_snapshot(path),cfg_sha,defaults_sha)
+ snapshot=validate_custom_bytes(read_custom_snapshot(path),cfg_sha,defaults_sha,current=True)
  if not snapshot['present']:return snapshot
- return {**snapshot,'validation_policy':'exact-reviewed-deferred-menuentry-current-kernel-one-shot'}
+ kind='boot-once-network-guard' if cfg_sha==INDITE_CFG_SHA else 'deferred-menuentry'
+ return {**snapshot,'validation_policy':'exact-reviewed-'+kind+'-current-kernel-one-shot'}
 
 
 def menus(cfg):

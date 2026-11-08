@@ -27,6 +27,22 @@ menuentry 'Other' --id other {
 '''.replace('DEFAULT', DEFAULT).replace('KERNEL', KERNEL).replace('ROOT', ROOT)
 
 class GrubTests(unittest.TestCase):
+    def test_indite_network_custom_requires_exact_one_shot_cohort(self):
+        selector=DEFAULT
+        snapshot={'path':mac_grub.CUSTOM_PATH,'resolved_path':mac_grub.CUSTOM_PATH,'present':True,'readlink':None,
+                  'lstat':{'mode':stat.S_IFREG|0o644,'uid':0,'gid':0,'bytes':856},'bytes':856,'sha256':mac_grub.INDITE_CUSTOM_SHA}
+        cfg,defaults=mac_grub.INDITE_CFG_SHA,mac_grub.INDITE_DEFAULTS_SHA
+        with patch.object(mac_grub,'read_custom_snapshot',return_value=snapshot):
+            result=mac_grub.current_custom_cfg_state(cfg,defaults,selector,KERNEL,ROOT)
+            self.assertIn('boot-once-network-guard',result['validation_policy'])
+            for a,b in [('changed',defaults),(cfg,'changed')]:
+                with self.assertRaises(AssertionError):mac_grub.current_custom_cfg_state(a,b,selector,KERNEL,ROOT)
+            with self.assertRaises(ValueError):mac_grub.current_custom_cfg_state(cfg,defaults,'dross',KERNEL,ROOT)
+            with self.assertRaises(AssertionError):mac_grub.validate_custom(snapshot,cfg,defaults,selector)
+        for change in ({'sha256':'changed'},{'bytes':855},{'readlink':'other'},{'lstat':{**snapshot['lstat'],'uid':1000}}):
+            with patch.object(mac_grub,'read_custom_snapshot',return_value={**snapshot,**change}):
+                with self.assertRaises(AssertionError):mac_grub.current_custom_cfg_state(cfg,defaults,selector,KERNEL,ROOT)
+
     def test_exact_audited_mismatch_exception_is_hash_bounded(self):
         defaults='GRUB_DEFAULT=other'
         with patch.object(mac_grub,'AUDITED_CFG_SHA',hashlib.sha256(CFG.encode()).hexdigest()),patch.object(mac_grub,'AUDITED_DEFAULTS_SHA',hashlib.sha256(defaults.encode()).hexdigest()),patch.object(mac_grub,'AUDITED_FALLBACK',DEFAULT):
