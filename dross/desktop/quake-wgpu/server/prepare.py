@@ -40,6 +40,10 @@ replace('sys_linux.c','    while (1)\n    {','''    while (1)
         if (oscar_server_stop_requested()) { Host_Shutdown(); return 0; }
         if (oscar_server_take_restart()) Cbuf_AddText("map start\\n");''')
 replace('sys_linux.c','        Host_Frame (time);','        Host_Frame (time);\n        if (sv.active) oscar_server_ready(net_hostport, sv.name);')
+# Sleep 1 ms between dedicated tick checks. Five's whole-client rates improved
+# from 4.01–4.09 to 7.58–7.84 frames/s; GPU clocks were not sampled.
+# results/continuing-work-20261107/five-server-wait-20261108/RESULT.md
+replace('sys_linux.c', '\t\t\t\tusleep(1);', '\t\t\t\tusleep(1000);')
 # A new-game ACK must follow the actual map command, not merely a frame call
 # which Host_FilterTime can skip. This hook runs on the engine thread after
 # SV_SpawnServer succeeded; the request state excludes initial map startup.
