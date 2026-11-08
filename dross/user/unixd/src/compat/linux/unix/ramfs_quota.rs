@@ -18,12 +18,16 @@ impl Quota {
     }
 
     pub(super) fn acquire(&self) -> Option<Charge<'_>> {
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < self.limit).then(|| used + 1)
-            })
-            .ok()
-            .map(|_| Charge(self))
+        let mut used = self.used();
+        loop {
+            if used >= self.limit {
+                return None;
+            }
+            match self.used.compare_exchange_weak(used, used + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some(Charge(self)),
+                Err(actual) => used = actual,
+            }
+        }
     }
 }
 
