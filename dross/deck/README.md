@@ -628,13 +628,29 @@ Evidence is in `results/deck-sd-desktop-20261108/pilot-attempt-4/physical-pilot-
 This is a bounded boot-path proof, not cryptographic firmware attestation.
 
 Physical Rust `--version` was killed and reaped at its 8-second diagnostic bound;
-tool usability remains unqualified. The camera missed the GUI interval, so a
-desktop photo and undocked operation also remain unqualified. Earlier host
+tool usability remains unqualified. That pilot's camera missed the GUI interval.
+Earlier host
 preflight and emulator failures remain in their original attempt directories.
 The installed filesystem now contains live saved files: future activation must
 update only the ESP while preserving data and GPT, rather than reinstalling the
 seed. The installed finite diagnostic has no watchdog feeder; the prepared
 production profile has not yet been activated on this SD card.
+
+Ticket83 then booted the integrated `6731fbf7` release candidate and fresh SD module
+from an ESP-only replacement, preserving every byte of the live data filesystem
+during installation. Native and Unix paths verified both existing 8192-byte
+files. A new 43,766-byte SD log passed create, sync, close and reopen in about
+0.599 seconds; independent SteamOS readback matched it. The 11-program launcher
+and all three Vulkan checks passed, and the camera shows Terminal and the
+on-screen keyboard. Normal SteamOS return took 146.53 seconds. Protected ESP/GPT,
+original USB files and full EFI settings matched before actual safe lease release.
+Evidence and the photo are in
+`results/deck-sd-desktop-20261108/offline-preparation-4/pilot-continuation-1/physical-docked-1/`.
+The retained new-main QEMU first-write timeout was not reproduced by that physical
+log write; its cause remains unresolved. Undocked operation, individual app/input
+acceptance and Rust startup remain separate gates. The prepared offline finite
+profile removes dock readiness and log-receiver dependencies, but is not yet
+installed or physically qualified.
 
 `--proxy IPv4:port` passes a SOCKS5 route to Webb3. `--webb3 HOST:port` defaults
 to `webb3.tdf.sh:8789`; `--webb3-at IPv4:port` can specify its direct address
