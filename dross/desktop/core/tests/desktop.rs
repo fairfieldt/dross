@@ -819,7 +819,11 @@ fn the_bitmap_font_shows_a_box_for_a_letter_it_doesnt_have() {
     // It stays inside what it's given.
     let mut c = Canvas::new(20, 20).unwrap();
     c.text(0, 0, "日", 0xffffff, Rect::new(0, 0, 3, 4));
-    assert!(c.pixels().chunks(20).enumerate().all(|(y, row)| row.iter().enumerate().all(|(x, p)| *p == 0 || (x < 3 && y < 4))));
+    assert!(c.pixels().chunks(20).enumerate().all(|(y, row)| {
+        row.iter()
+            .enumerate()
+            .all(|(x, p)| *p == 0 || (x < 3 && y < 4))
+    }));
 }
 
 #[test]
@@ -1923,7 +1927,7 @@ fn only_the_focused_window_after_input_can_paste() {
 
 #[test]
 fn captured_lcd_deck_mouse_preserves_buttons_motion_and_wheel() {
-    use oscar_desktop::hid::{parse_mouse, MouseReport};
+    use oscar_desktop::hid::{MouseReport, parse_mouse};
     let format = parse_mouse(include_bytes!("data/steamdeck-mouse.hid")).unwrap();
     assert!(format.has_wheel());
     assert_eq!(format.read(&[3, 0xf9, 12, 0xff, 0]),
@@ -2122,7 +2126,16 @@ fn typed_on(s: &mut Server, usage: u8, modifiers: u8) -> Vec<Message> {
     heard
 }
 fn text_of(heard: &[Message]) -> String {
-    heard.iter().filter_map(|m| if let Message::Text(text) = m { Some(text.as_str()) } else { None }).collect()
+    heard
+        .iter()
+        .filter_map(|m| {
+            if let Message::Text(text) = m {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[test]
@@ -2130,23 +2143,36 @@ fn a_seat_key_becomes_key_and_text_for_the_focused_window() {
     let mut s = Server::new(800, 600).unwrap();
     create(&mut s, 1, 200, 100);
     let heard = typed_on(&mut s, 0x04, 0x02);
-    assert_eq!(heard, [
+    assert_eq!(
+        heard,
+        [
+            Message::Input(Input::Key {
+                usage: 0x04,
+                logical: Key::Character('A'),
+                state: KeyState::Press,
+                mods: Mods(Mods::SHIFT),
+            }),
+            Message::Text("A".into()),
+            Message::Input(Input::Key {
+                usage: 0x04,
+                logical: Key::Character('A'),
+                state: KeyState::Release,
+                mods: Mods(Mods::SHIFT),
+            }),
+        ]
+    );
+    let repeat = s.input(Input::SeatKey {
+        usage: 0x04,
+        state: KeyState::Repeat,
+        modifiers: 0,
+    });
+    assert!(matches!(
+        repeat[0].packet.message,
         Message::Input(Input::Key {
-            usage: 0x04,
-            logical: Key::Character('A'),
-            state: KeyState::Press,
-            mods: Mods(Mods::SHIFT),
-        }),
-        Message::Text("A".into()),
-        Message::Input(Input::Key {
-            usage: 0x04,
-            logical: Key::Character('A'),
-            state: KeyState::Release,
-            mods: Mods(Mods::SHIFT),
-        }),
-    ]);
-    let repeat = s.input(Input::SeatKey { usage: 0x04, state: KeyState::Repeat, modifiers: 0 });
-    assert!(matches!(repeat[0].packet.message, Message::Input(Input::Key { state: KeyState::Repeat, .. })));
+            state: KeyState::Repeat,
+            ..
+        })
+    ));
     assert_eq!(repeat[1].packet.message, Message::Text("a".into()));
     // With a shortcut modifier there's a key and nothing typed.
     let heard = typed_on(&mut s, 0x06, 0x08);
@@ -2217,9 +2243,22 @@ fn the_test_composer_works_only_for_a_window_that_takes_composition() {
     assert_eq!(s.text_state(id).unwrap().caret_rect, Rect::new(10, 20, 1, 18));
     // Keys it takes aren't heard at all, release included, and what's composed comes as it changes.
     let press = |s: &mut Server, usage| -> Vec<Message> {
-        s.input(Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }).into_iter().map(|d| d.packet.message).collect()
+        s.input(Input::SeatKey {
+            usage,
+            state: KeyState::Press,
+            modifiers: 0,
+        })
+        .into_iter()
+        .map(|d| d.packet.message)
+        .collect()
     };
-    let release = |s: &mut Server, usage| s.input(Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 });
+    let release = |s: &mut Server, usage| {
+        s.input(Input::SeatKey {
+            usage,
+            state: KeyState::Release,
+            modifiers: 0,
+        })
+    };
     assert_eq!(press(&mut s, 0x11), [preedit("n", Some(1), &[(1, true)])]);
     assert!(release(&mut s, 0x11).is_empty());
     assert_eq!(press(&mut s, 0x0c), [preedit("に", Some(3), &[(3, false)])]);
@@ -2446,7 +2485,12 @@ fn window_and_popup(s: &mut Server) -> (u32, u32) {
     let popup = out
         .iter()
         .find(|d| matches!(d.packet.message, Message::PopupPlaced { .. }))
-        .unwrap_or_else(|| panic!("{:?}", out.iter().map(|d| &d.packet.message).collect::<Vec<_>>()))
+        .unwrap_or_else(|| {
+            panic!(
+                "{:?}",
+                out.iter().map(|d| &d.packet.message).collect::<Vec<_>>()
+            )
+        })
         .packet
         .window;
     (id, popup)
@@ -2537,7 +2581,12 @@ fn window_messages_of_v2_round_trip_and_reject_what_is_wrong() {
         bytes.extend_from_slice(payload);
         bytes
     };
-    let numbers = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let numbers = |values: &[u32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
     assert!(Packet::decode(&wire(37, &[5])).is_err(), "no such cursor");
     assert!(Packet::decode(&wire(39, &[2])).is_err(), "not a boolean");
     assert!(Packet::decode(&wire(35, &numbers(&[0, 0, 0, 0, 0, 1]))).is_err(), "no width");
@@ -2931,9 +2980,20 @@ fn popups_are_charged_like_windows_and_refused_when_over() {
     // A window's size is charged the same way, so a popup can't make room for more than the budget.
     let refused = s.request(
         8,
-        Packet::new(1, 0, Message::CreateShared { width: 120, height: 80, title: "More".into() }),
+        Packet::new(
+            1,
+            0,
+            Message::CreateShared {
+                width: 120,
+                height: 80,
+                title: "More".into(),
+            },
+        ),
     );
-    assert_eq!(refused.last().unwrap().packet.message, Message::Error(Fault::Limit));
+    assert_eq!(
+        refused.last().unwrap().packet.message,
+        Message::Error(Fault::Limit)
+    );
 
     // With every window open, there's no slot for a popup, but one never holds a slot from a window.
     let mut s = Server::new(1280, 800).unwrap();
@@ -4054,7 +4114,11 @@ impl Twins {
     fn both(&mut self, mut act: impl FnMut(&mut Server) -> Vec<Delivery>) -> Vec<Delivery> {
         let out = act(&mut self.told);
         let same = act(&mut self.whole);
-        let said = |out: &[Delivery]| out.iter().map(|d| (d.client, d.packet.clone())).collect::<Vec<_>>();
+        let said = |out: &[Delivery]| {
+            out.iter()
+                .map(|d| (d.client, d.packet.clone()))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(said(&out), said(&same));
         for d in &out {
             match d.packet.message {
@@ -4117,7 +4181,10 @@ impl Twins {
             self.windows[index] = (client, id, width, vec![color; width as usize * height as usize]);
             let surface = self.windows[index].3.clone();
             self.both(|s| {
-                s.present_configured(client, id, 1, generation, |pixels| pixels.copy_from_slice(&surface)).unwrap()
+                s.present_configured(client, id, 1, generation, |pixels| {
+                    pixels.copy_from_slice(&surface)
+                })
+                .unwrap()
             });
         }
     }
@@ -4188,9 +4255,27 @@ fn run_twins(seed: u64, rounds: u32) {
                     continue;
                 };
                 let (dx, dy) = (next(300) as i32 - 150, next(200) as i32 - 100);
-                t.both(|s| s.input(Input::Pointer { x: x + 40, y: y + 8, down: true }));
-                t.both(|s| s.input(Input::Pointer { x: x + 40 + dx, y: y + 8 + dy, down: true }));
-                t.both(|s| s.input(Input::Pointer { x: x + 40 + dx, y: y + 8 + dy, down: false }));
+                t.both(|s| {
+                    s.input(Input::Pointer {
+                        x: x + 40,
+                        y: y + 8,
+                        down: true,
+                    })
+                });
+                t.both(|s| {
+                    s.input(Input::Pointer {
+                        x: x + 40 + dx,
+                        y: y + 8 + dy,
+                        down: true,
+                    })
+                });
+                t.both(|s| {
+                    s.input(Input::Pointer {
+                        x: x + 40 + dx,
+                        y: y + 8 + dy,
+                        down: false,
+                    })
+                });
                 down = false;
             }
             // Dragging its right edge, if it lets that.
@@ -4201,9 +4286,27 @@ fn run_twins(seed: u64, rounds: u32) {
                 };
                 let (edge, middle) = (x + w as i32 - 1, y + h as i32 / 2);
                 let by = next(60) as i32 - 30;
-                t.both(|s| s.input(Input::Pointer { x: edge, y: middle, down: true }));
-                t.both(|s| s.input(Input::Pointer { x: edge + by, y: middle, down: true }));
-                t.both(|s| s.input(Input::Pointer { x: edge + by, y: middle, down: false }));
+                t.both(|s| {
+                    s.input(Input::Pointer {
+                        x: edge,
+                        y: middle,
+                        down: true,
+                    })
+                });
+                t.both(|s| {
+                    s.input(Input::Pointer {
+                        x: edge + by,
+                        y: middle,
+                        down: true,
+                    })
+                });
+                t.both(|s| {
+                    s.input(Input::Pointer {
+                        x: edge + by,
+                        y: middle,
+                        down: false,
+                    })
+                });
                 down = false;
             }
             5 => {

@@ -42,15 +42,19 @@ impl Native<'_> {
 }
 impl power::Io for Native<'_> {
     fn retain_release(&mut self) -> Result<(), i32> {
-        if let Some(contact) = self.touch.release() {
+        let had_contacts = self.touch.has_contacts();
+        let primary = self.touch.release();
+        if had_contacts || primary.is_some() {
             if let Some(seat) = self.bootstrap.handle("seat") {
                 let bytes = Packet::new(
                     0,
                     0,
-                    Message::Input(Input::Pointer {
-                        x: contact.x as i32,
-                        y: contact.y as i32,
-                        down: false,
+                    Message::Input(Input::TouchFrame {
+                        device: 1,
+                        time: sys::clock(),
+                        count: 0,
+                        contacts: [oscar_desktop::protocol::TouchPoint::default(); 16],
+                        cancel: true,
                     }),
                 )
                 .encode()

@@ -193,6 +193,11 @@ const ASM_TARGETS: &[AsmTarget] = &[
     // Oscar: native programs are ELF, with this calling convention. See PROVENANCE.md.
     AsmTarget {
         oss: &["none"],
+        arch: AARCH64,
+        perlasm_format: "linux64",
+    },
+    AsmTarget {
+        oss: &["none"],
         arch: X86_64,
         perlasm_format: "elf",
     },

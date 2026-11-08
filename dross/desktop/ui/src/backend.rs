@@ -18,6 +18,7 @@ pub enum BackendEvent {
     Text(String),
     /// What the user is composing is now this.
     Preedit(Preedit),
+    TextEdit(oscar_desktop::input::TextEdit),
     Focus(bool),
     CloseRequested,
     /// Another thread called the program's waker.
@@ -50,6 +51,24 @@ pub enum Relation {
 }
 
 pub trait Backend {
+    fn show_input_panel(&mut self, _visible: bool) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn dimensions(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn set_text_input(
+        &mut self,
+        _state: Option<oscar_desktop::input::TextState>,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn reply_text_input(
+        &mut self,
+        _reply: oscar_desktop::input::TextReply,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// The next pending event, without waiting.
     fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError>;
     /// Whether the previous frame has been taken, so another may be presented.
@@ -147,6 +166,9 @@ pub struct HeadlessPopup {
 /// [`Headless::acknowledge`]. Deterministic, so tests can compare pixels.
 #[derive(Default)]
 pub struct Headless {
+    pub text_input: Option<oscar_desktop::input::TextState>,
+    pub text_replies: Vec<oscar_desktop::input::TextReply>,
+    pub panel_requests: Vec<bool>,
     pub pending: VecDeque<BackendEvent>,
     pub clock: u64,
     pub frames: u32,
@@ -209,6 +231,25 @@ impl Headless {
     }
 }
 impl Backend for Headless {
+    fn set_text_input(
+        &mut self,
+        state: Option<oscar_desktop::input::TextState>,
+    ) -> Result<(), BackendError> {
+        self.text_input = state;
+        Ok(())
+    }
+    fn reply_text_input(
+        &mut self,
+        reply: oscar_desktop::input::TextReply,
+    ) -> Result<(), BackendError> {
+        self.text_input = reply.state.clone();
+        self.text_replies.push(reply);
+        Ok(())
+    }
+    fn show_input_panel(&mut self, visible: bool) -> Result<(), BackendError> {
+        self.panel_requests.push(visible);
+        Ok(())
+    }
     fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError> {
         Ok(self.pending.pop_front())
     }

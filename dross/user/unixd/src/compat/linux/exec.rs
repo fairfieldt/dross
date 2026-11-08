@@ -311,6 +311,12 @@ pub(super) fn load(
     let so = (strings_at - sp) as usize;
     img[so..so + strings.len()].copy_from_slice(&strings);
     stack.write(STACK_SIZE - total, &img)?;
+    let mut auxiliary = Vec::with_capacity((aux.len() + 1) * 16);
+    for (key, value) in aux.into_iter().chain(core::iter::once((0, 0))) {
+        auxiliary.extend_from_slice(&key.to_le_bytes());
+        auxiliary.extend_from_slice(&value.to_le_bytes());
+    }
+    *super::unix::state(&p).auxv.lock() = auxiliary;
 
     Ok((p, entry, sp))
 }

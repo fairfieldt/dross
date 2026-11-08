@@ -254,6 +254,25 @@ impl Socket {
         self.endpoint.signals().unregister(me);
     }
 }
+/// What netd says the Ethernet interface is, if there is a netd.
+pub(super) struct Interface {
+    pub mac: [u8; 6],
+    pub up: bool,
+    pub prefix: u8,
+    pub mtu: u32,
+    pub address: [u8; 4],
+}
+pub(super) fn interface() -> Option<Interface> {
+    let reply = Socket::new(true).ok()?.rpc(14, &[]).ok()?;
+    let info: &[u8; 20] = reply.bytes.get(8..)?.try_into().ok()?;
+    Some(Interface {
+        mac: info[..6].try_into().ok()?,
+        up: info[6] != 0,
+        prefix: info[7],
+        mtu: u32::from_le_bytes(info[8..12].try_into().ok()?),
+        address: info[12..16].try_into().ok()?,
+    })
+}
 fn get(p: &Process, fd: u64) -> Result<Arc<Socket>, Errno> {
     match &linux(p).files.get(fd as i32)?.kind {
         super::super::fs::Kind::Net(socket) => Ok(socket.clone()),
@@ -270,7 +289,7 @@ fn address(p: &Process, ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     }
     Ok(bytes)
 }
-fn address_out(p: &Process, ptr: u64, len: u64, bytes: &[u8]) -> R {
+pub(super) fn address_out(p: &Process, ptr: u64, len: u64, bytes: &[u8]) -> R {
     if ptr != 0 {
         let capacity = read_u32(p, len)? as usize;
         write_user(p, ptr, &bytes[..capacity.min(bytes.len())])?;
@@ -295,7 +314,7 @@ pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
             )
         })());
     }
-    if !matches!(n, 42..=52 | 54 | 55 | 288) || get(p, a[0]).is_err() {
+    if !matches!(n, 42..=52 | 54 | 55 | 288 | 299 | 307) || get(p, a[0]).is_err() {
         return None;
     }
     Some(inner(p, n, a))
@@ -305,6 +324,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     let file = linux(p).files.get(a[0] as i32)?;
     let nb = file.nonblocking();
     match n {
+        299 | 307 => many(p, n, a),
         49 => {
             let address = address(p, a[1], a[2])?;
             let port = u16::from_be_bytes([address[2], address[3]]);
@@ -488,6 +508,36 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         _ => Err(ENOSYS),
     }
+}
+
+/// recvmmsg and sendmmsg: each message as recvmsg or sendmsg does it, and how many went. A failure after the first ends the
+/// run and isn't reported, as on Linux. Only recvmmsg has a timeout, checked after each message, as on Linux.
+fn many(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_WAITFORONE: u64 = 0x10000;
+    const UIO_MAXIOV: u64 = 1024;
+    let stride = super::super::abi::MSGHDR_BYTES as u64 + 8;
+    let (each, deadline) = if n == 299 {
+        let timeout = (a[4] != 0).then(|| read_timespec(p, a[4])).transpose()?;
+        (47, timeout.map(|ns| time::now_ns().saturating_add(ns)))
+    } else {
+        (46, None)
+    };
+    let mut done = 0;
+    while done < a[2].min(UIO_MAXIOV) {
+        let message = a[1] + done * stride;
+        let dontwait = if done > 0 && a[3] & MSG_WAITFORONE != 0 { MSG_DONTWAIT } else { 0 };
+        match inner(p, each, [a[0], message, a[3] & !MSG_WAITFORONE | dontwait, 0, 0, 0]) {
+            Ok(length) => write_u32(p, message + super::super::abi::MSGHDR_BYTES as u64, length as u32)?,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+        done += 1;
+        if deadline.is_some_and(|deadline| time::now_ns() >= deadline) {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 impl Drop for Socket {

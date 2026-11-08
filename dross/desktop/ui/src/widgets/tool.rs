@@ -109,7 +109,9 @@ impl Widget for ToolButton {
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         let size = cx.size();
-        let within = |x: i32, y: i32| x >= 0 && y >= 0 && (x as u32) < size.width && (y as u32) < size.height;
+        let within = |x: i32, y: i32| {
+            x >= 0 && y >= 0 && (x as u32) < size.width && (y as u32) < size.height
+        };
         match *event {
             InputEvent::PointerDown { .. } => {
                 self.pressed = true;
@@ -122,6 +124,12 @@ impl Widget for ToolButton {
                     self.pressed = within(x, y);
                     cx.repaint();
                 }
+                Handled::Yes
+            }
+            InputEvent::PointerCancel => {
+                self.pressed = false;
+                cx.release_pointer();
+                cx.repaint();
                 Handled::Yes
             }
             InputEvent::PointerUp { x, y } => {

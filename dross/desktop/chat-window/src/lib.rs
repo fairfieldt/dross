@@ -82,6 +82,11 @@ impl ChatWindow {
         let input = ui.add(
             compose,
             TextArea::lines(4, 4)
+                .input_options(oscar_ui::input::InputOptions {
+                    action: oscar_ui::input::EnterAction::Send,
+                    multiline: true,
+                    ..Default::default()
+                })
                 .label(m::message())
                 .submit_on_enter()
                 .max_bytes(MAX_INPUT),

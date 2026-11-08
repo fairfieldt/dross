@@ -1,0 +1,15 @@
+[package]
+name = "oscar-wgpu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+pollster = "0.4"
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+oscar-desktop-native = { path = "../native" }
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-abi = { path = "../../abi" }
+oscar-desktop = { path = "../core" }

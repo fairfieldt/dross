@@ -4,11 +4,13 @@
 use super::*;
 use alloc::sync::{Arc, Weak};
 use dross_rt::sync::{Mutex, MutexGuard};
+mod receiver;
+use receiver::{Cleanup, Resources};
 struct Owner {
     host: Mutex<Host>,
     dbi: Mapping,
     _config: Mapping,
-    msi: Mutex<Option<Receiver>>,
+    msi: Mutex<MsiState>,
 }
 const MSI_VECTORS: usize = 32;
 const ADDRESS_LOW: u32 = 0x820;
@@ -18,6 +20,56 @@ const MASK: u32 = 0x82c;
 const STATUS: u32 = 0x830;
 // The demultiplexer's own notification: bit 0 is the PLIC source.
 const STOP: u64 = 2;
+struct MsiState {
+    receiver: Option<Receiver>,
+    retained: Option<Resources<Handle>>,
+    // Intentionally retain the owner too: the weak registry must not permit a
+    // fresh claim over quarantined registers/IRQ after other clients drop.
+    quarantine: Option<Arc<Owner>>,
+}
+impl MsiState {
+    const fn new() -> Self { Self { receiver: None, retained: None, quarantine: None } }
+}
+struct ReceiverStart<'a> {
+    owner: &'a Arc<Owner>,
+    clients: &'a Arc<Mutex<[Option<(Handle, u64)>; MSI_VECTORS]>>,
+    resource: Handle,
+    source: u32,
+}
+impl receiver::Start<Handle> for ReceiverStart<'_> {
+    type Error = dross_rt::Error;
+    type Worker = dross_rt::thread::JoinHandle;
+    fn notification(&mut self) -> sys::Result<Handle> { sys::notify_create() }
+    fn irq(&mut self, notification: Handle) -> sys::Result<Handle> {
+        sys::irq_bind(self.resource, self.source, notification, 1, 0)
+    }
+    fn worker(&mut self, notification: Handle, irq: Handle) -> sys::Result<Self::Worker> {
+        let owner = self.owner.clone();
+        let clients = self.clients.clone();
+        dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU,
+            move || demultiplex(owner, clients, notification, irq))
+    }
+}
+struct ReceiverCleanup<'a> {
+    dbi: &'a Mapping,
+    saved: [u32; 4],
+    authority: Handle,
+}
+impl Cleanup<Handle> for ReceiverCleanup<'_> {
+    fn quiesce(&mut self) -> bool {
+        self.dbi.write(MASK, u32::MAX);
+        self.dbi.write(ENABLE, 0);
+        self.dbi.write(STATUS, u32::MAX);
+        self.dbi.read(ENABLE) == 0 && self.dbi.read(MASK) == u32::MAX
+    }
+    fn restore(&mut self) -> bool {
+        let offsets = [ADDRESS_LOW, ADDRESS_HIGH, ENABLE, MASK];
+        for (offset, value) in offsets.into_iter().zip(self.saved) { self.dbi.write(offset, value); }
+        offsets.into_iter().zip(self.saved).all(|(offset, value)| self.dbi.read(offset) == value)
+    }
+    fn close(&mut self, handle: Handle) -> bool { sys::close(handle).is_ok() }
+    fn reclaim(&mut self, handle: Handle) -> bool { sys::dma_buffer_reclaim(self.authority, handle).is_ok() }
+}
 /// The DesignWare receiver is one PLIC source with 32 inbound vectors. One
 /// thread clears each vector's status, completes the PLIC claim and signals
 /// the vector's client, whose device-side state stays its own to drain.
@@ -70,7 +122,7 @@ impl PciBroker {
             host: Mutex::new(host),
             dbi,
             _config: config,
-            msi: Mutex::new(None),
+            msi: Mutex::new(MsiState::new()),
         });
         *registry = Some(Arc::downgrade(&owner));
         Self(owner)
@@ -101,7 +153,7 @@ impl PciBroker {
             host: Mutex::new(host),
             dbi,
             _config: config,
-            msi: Mutex::new(None),
+            msi: Mutex::new(MsiState::new()),
         });
         *registry = Some(Arc::downgrade(&owner));
         Self(owner)
@@ -109,15 +161,28 @@ impl PciBroker {
     pub fn lock(&self) -> MutexGuard<'_, Host> {
         self.0.host.lock()
     }
+    /// A quarantined receiver cannot be claimed or reported as released,
+    /// including retries after the caller has already consumed its vector.
+    pub fn msi_health(&self) -> sys::Result<()> {
+        if self.0.msi.lock().quarantine.is_some() {
+            Err(dross_rt::Error::NoResources)
+        } else {
+            Ok(())
+        }
+    }
     /// Route the next free vector to `notification` with `bits`. The first
     /// vector claims the receiver and PLIC source; the last release restores
     /// them. The caller keeps `notification` open until it releases the vector.
     pub fn msi_vector(&self, boot: &Bootstrap, notification: Handle, bits: u64) -> sys::Result<MsiVector> {
+        if bits == 0 { return Err(dross_rt::Error::InvalidArgs); }
+        // Kernel type and SIGNAL-rights check, without setting an event bit.
+        sys::notify_signal(notification, 0)?;
         let mut msi = self.0.msi.lock();
-        if msi.is_none() {
-            *msi = Some(self.claim_receiver(boot)?);
+        if msi.quarantine.is_some() { return Err(dross_rt::Error::NoResources); }
+        if msi.receiver.is_none() {
+            msi.receiver = Some(self.claim_receiver(boot, &mut msi)?);
         }
-        let receiver = msi.as_ref().unwrap();
+        let receiver = msi.receiver.as_ref().unwrap();
         let mut clients = receiver.clients.lock();
         let index = clients.iter().position(Option::is_none).ok_or(dross_rt::Error::NoMemory)?;
         clients[index] = Some((notification, bits));
@@ -127,58 +192,67 @@ impl PciBroker {
         self.0.dbi.write(MASK, self.0.dbi.read(MASK) & !bit);
         Ok(MsiVector { broker: self.clone(), index: index as u32, address: receiver.physical, data: index as u16 })
     }
-    fn claim_receiver(&self, boot: &Bootstrap) -> sys::Result<Receiver> {
+    fn claim_receiver(&self, boot: &Bootstrap, state: &mut MsiState) -> sys::Result<Receiver> {
         let dbi = &self.0.dbi;
         let saved = [dbi.read(ADDRESS_LOW), dbi.read(ADDRESS_HIGH), dbi.read(ENABLE), dbi.read(MASK)];
-        assert_eq!(saved[2], 0, "MSI receiver must be unowned");
+        if saved[2] != 0 { return Err(dross_rt::Error::Busy); }
         let authority = boot.handle("resource/dma-physical").ok_or(dross_rt::Error::NotFound)?;
         let source = boot.value_u64("pcie-msi").ok_or(dross_rt::Error::NotFound)? as u32;
         let resource = boot.handle("resource/pcie-msi").ok_or(dross_rt::Error::NotFound)?;
         let (target, physical) = sys::dma_buffer_create(authority, 4096)?;
+        let mut resources = Resources { target: Some(target), notification: None, irq: None, programmed: true, pinned: true };
         dbi.write(ENABLE, 0);
         dbi.write(MASK, u32::MAX);
         dbi.write(STATUS, u32::MAX);
         dbi.write(ADDRESS_LOW, physical as u32);
         dbi.write(ADDRESS_HIGH, (physical >> 32) as u32);
-        let notification = sys::notify_create()?;
-        let irq = sys::irq_bind(resource, source, notification, 1, 0)?;
         let clients = Arc::new(Mutex::new([None; MSI_VECTORS]));
-        let worker = {
-            let clients = clients.clone();
-            let owner = self.0.clone();
-            dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
-                demultiplex(owner, clients, notification, irq);
-            })
-            .map_err(|_| dross_rt::Error::NoMemory)?
-        };
-        Ok(Receiver { clients, notification, worker, irq, authority, target, physical, saved })
+        let started = receiver::start(&mut resources, &mut ReceiverStart {
+            owner: &self.0, clients: &clients, resource, source,
+        });
+        match started {
+            Ok((notification, irq, worker)) => Ok(Receiver { clients, notification, worker, irq, authority, target, physical, saved }),
+            Err(error) => {
+                if !resources.cleanup(&mut ReceiverCleanup { dbi, saved, authority }) {
+                    state.quarantine = Some(self.0.clone());
+                    state.retained = Some(resources);
+                    println!("PCI MSI receiver rollback failed; resources retained");
+                }
+                Err(error)
+            }
+        }
     }
+
     fn release_vector(&self, index: u32) {
         let mut msi = self.0.msi.lock();
-        let receiver = msi.as_ref().expect("MSI receiver");
+        let receiver = msi.receiver.as_mut().expect("MSI receiver");
         let bit = 1u32 << index;
         let dbi = &self.0.dbi;
-        dbi.write(MASK, dbi.read(MASK) | bit);
-        dbi.write(ENABLE, dbi.read(ENABLE) & !bit);
-        dbi.write(STATUS, bit);
         let idle = {
+            // Serialize hardware status and route ownership with dispatch.
             let mut clients = receiver.clients.lock();
+            dbi.write(MASK, dbi.read(MASK) | bit);
+            dbi.write(ENABLE, dbi.read(ENABLE) & !bit);
+            dbi.write(STATUS, bit);
             clients[index as usize] = None;
             clients.iter().all(Option::is_none)
         };
-        if !idle {
+        if !idle { return; }
+        if sys::notify_signal(receiver.notification, STOP).is_err()
+            || receiver.worker.wait_until(sys::after_ms(30_000)).is_err() {
+            // Keep the receiver and worker handle alive if it did not stop.
+            msi.quarantine = Some(self.0.clone());
+            println!("PCI MSI receiver did not stop; resources retained");
             return;
         }
-        let receiver = msi.take().unwrap();
-        sys::notify_signal(receiver.notification, STOP).unwrap();
-        receiver.worker.join().expect("MSI demultiplexer quiescence");
-        sys::close(receiver.irq).unwrap();
-        sys::close(receiver.notification).unwrap();
-        for (offset, value) in [ADDRESS_LOW, ADDRESS_HIGH, ENABLE, MASK].into_iter().zip(receiver.saved) {
-            dbi.write(offset, value);
+        let receiver = msi.receiver.take().unwrap();
+        let mut resources = Resources { target: Some(receiver.target), notification: Some(receiver.notification),
+            irq: Some(receiver.irq), programmed: true, pinned: true };
+        if !resources.cleanup(&mut ReceiverCleanup { dbi, saved: receiver.saved, authority: receiver.authority }) {
+            msi.quarantine = Some(self.0.clone());
+            msi.retained = Some(resources);
+            println!("PCI MSI receiver cleanup failed; resources retained");
         }
-        sys::dma_buffer_reclaim(receiver.authority, receiver.target).unwrap();
-        sys::close(receiver.target).unwrap();
     }
 }
 fn demultiplex(
@@ -190,23 +264,47 @@ fn demultiplex(
     loop {
         let bits = sys::notify_wait(notification, dross_rt::FOREVER).expect("MSI notification");
         if bits & 1 != 0 {
-            let status = owner.dbi.read(STATUS);
-            // Clearing before signaling means an MSI that follows the client's
-            // drain sets status again and keeps the source asserted.
-            owner.dbi.write(STATUS, status);
             let clients = clients.lock();
-            for (index, client) in clients.iter().enumerate() {
-                if status & (1 << index) != 0 {
-                    if let Some((target, bits)) = client {
-                        sys::notify_signal(*target, *bits).expect("MSI client notification");
-                    }
-                }
-            }
+            // Hold the route table before sampling status, through dispatch.
+            // Clear before signaling so subsequent device events remain set.
+            receiver::dispatch(&clients, || owner.dbi.read(STATUS),
+                |status| owner.dbi.write(STATUS, status),
+                |target, bits| sys::notify_signal(target, bits).expect("MSI client notification"));
             drop(clients);
             sys::irq_ack(irq).expect("MSI PLIC completion");
         }
         if bits & STOP != 0 {
             return;
         }
+    }
+}
+
+/// A function broker's configuration and one shared inbound MSI route.
+/// The borrowed bootstrap handles remain owned by the supervisor until halt.
+pub struct MsiConfig {
+    broker: PciBroker,
+    boot: Bootstrap,
+    vector: Option<MsiVector>,
+}
+impl MsiConfig {
+    pub fn new(broker: PciBroker, boot: &Bootstrap) -> Self {
+        Self { broker, boot: Bootstrap { handles: boot.handles.clone(), values: boot.values.clone() }, vector: None }
+    }
+    pub fn claim(boot: &Bootstrap) -> Self { Self::new(PciBroker::claim(boot), boot) }
+}
+impl pcid::function::ConfigSpace for MsiConfig {
+    fn read32(&mut self, bdf: u16, at: u16) -> u32 { self.broker.lock().read32(bdf, at).unwrap_or(u32::MAX) }
+    fn write32(&mut self, bdf: u16, at: u16, value: u32) { let _ = self.broker.lock().write32(bdf, at, value); }
+    fn write16(&mut self, bdf: u16, at: u16, value: u16) { let _ = self.broker.lock().write16(bdf, at, value); }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> sys::Result<(u64, u16)> {
+        if self.vector.is_some() { return Err(dross_rt::Error::Busy); }
+        let vector = self.broker.msi_vector(&self.boot, notification, bits)?;
+        let route = (vector.address, vector.data);
+        self.vector = Some(vector);
+        Ok(route)
+    }
+    fn release_msi(&mut self) -> sys::Result<()> {
+        if let Some(vector) = self.vector.take() { vector.release(); }
+        self.broker.msi_health()
     }
 }

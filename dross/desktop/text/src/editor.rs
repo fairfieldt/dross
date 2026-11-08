@@ -117,6 +117,11 @@ impl Editor {
         self.inner.raw_selection().text_range()
     }
 
+    pub fn selection_ends(&self) -> (usize, usize) {
+        let s = self.inner.raw_selection();
+        (s.anchor().index(), s.focus().index())
+    }
+
     /// Sets the selection from byte offsets of `raw_text`. Offsets snap to grapheme boundaries.
     pub fn select_bytes(&mut self, system: &mut TextSystem, start: usize, end: usize) {
         let text = self.inner.raw_text();
@@ -138,6 +143,26 @@ impl Editor {
     /// other than a composition operation commits it first; no sequence of operations can panic.
     pub fn apply(&mut self, system: &mut TextSystem, op: EditOp) {
         let composed = self.inner.raw_compose().clone();
+        let selection = if let Some(range) = &composed {
+            range.end..range.end
+        } else {
+            self.inner.raw_selection().text_range()
+        };
+        let deletion = if selection.is_empty() {
+            let text = self.inner.raw_text();
+            match op {
+                EditOp::Backspace => Some(
+                    crate::clean::snap_to_grapheme(text, selection.start.saturating_sub(1))
+                        ..selection.end,
+                ),
+                EditOp::Delete => {
+                    Some(selection.start..crate::clean::next_grapheme(text, selection.end))
+                }
+                _ => None,
+            }
+        } else {
+            Some(selection)
+        };
         let mut d = self.inner.driver(&mut system.fonts, &mut system.layouts);
         if !matches!(op, EditOp::Compose { .. } | EditOp::CancelCompose)
             && let Some(composed) = composed
@@ -148,8 +173,12 @@ impl Editor {
         }
         match op {
             EditOp::Insert(text) => d.insert_or_replace_selection(text),
-            EditOp::Backspace => d.backdelete(),
-            EditOp::Delete => d.delete(),
+            EditOp::Backspace | EditOp::Delete => {
+                if let Some(range) = deletion {
+                    d.select_byte_range(range.start, range.end);
+                    d.insert_or_replace_selection("");
+                }
+            }
             EditOp::BackspaceWord => d.backdelete_word(),
             EditOp::DeleteWord => d.delete_word(),
             EditOp::Left { extend: false } => d.move_left(),

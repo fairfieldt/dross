@@ -114,6 +114,10 @@ fn changed(cx: &mut Cx) {
     cx.emit(Event::Changed(id));
 }
 impl Widget for Screen {
+    fn text_snapshot(&self) -> Option<oscar_desktop::input::TextState> {
+        self.view.text_snapshot()
+    }
+
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.view.measure(cx, proposal)
     }
@@ -158,6 +162,7 @@ impl Widget for Screen {
                 changed(cx);
                 handled
             }
+            InputEvent::TextEdit(_) => Handled::No,
             _ => self.view.event(cx, event),
         }
     }

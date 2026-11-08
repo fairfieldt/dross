@@ -81,7 +81,11 @@ impl Platform {
             Input::SecondaryPress { x, y } => self.translator.secondary_press(x, y),
             Input::Wheel { delta, .. } => self.translator.wheel(delta),
             Input::Gamepad { buttons, axes } => self.translator.gamepad_report(buttons, axes),
-            Input::Key { .. } | Input::SeatKey { .. } => {}
+            Input::Touch { phase: oscar_desktop::protocol::TouchPhase::Cancel, .. } => {
+                let (x, y, _) = self.translator.position();
+                self.translator.pointer(x, y, false);
+            }
+            Input::Touch { .. } | Input::TouchFrame { .. } | Input::Key { .. } | Input::SeatKey { .. } => {}
         }
     }
 }

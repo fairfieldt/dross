@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "trash", "notepad", "six", "six-run", "scrawl", "image", "launcher", "webb3", "host", "native", "glwindow", "windowd-gl", "chat", "http", "tls", "gpu", "doom", "quake", "quakegl"]
+members = ["keyboard", "core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "trash", "notepad", "six", "six-run", "scrawl", "image", "launcher", "webb3", "host", "native", "glwindow", "windowd-gl", "chat", "http", "tls", "gpu", "wgpu", "doom", "quake", "quakegl"]
 default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "trash", "notepad", "six", "six-run", "scrawl", "image", "launcher", "webb3", "host", "chat", "http", "tls", "quake"]
 resolver = "2"
 

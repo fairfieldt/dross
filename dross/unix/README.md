@@ -187,6 +187,10 @@ separate exclusive framebuffer/input handoff before hardware use.
 * PTYs: canonical/raw input, erase/kill/EOF, echo and CR/LF output, dimensions,
   controlling terminals, foreground groups, hangup and poll. Full termios timing,
   software flow control and every tty ioctl are not implemented.
+* `AF_NETLINK` sockets, `NETLINK_ROUTE` only, answer dumps of links and IPv4 addresses from what netd says (`user/unixd/.../unix/netlink.rs`),
+  which is what Go's `net.Interfaces` and `getifaddrs` read. Every other request gets EOPNOTSUPP. A socket can't listen for changes: binding to
+  a group fails the same way, and `tailscaled` then looks again every 10 s. `recvmmsg` and `sendmmsg` work on network sockets. `splice` says
+  EINVAL, as nothing here can, which is what lets Go's `io.Copy` between sockets fall back. Go's own checks are `linux/gocheck`, in the probe.
 * Dropbear is built with public-key authentication and without password/PAM auth,
   compression or forwarding. It uses upstream cryptography and static linking;
   there is no custom SSH protocol or crypto implementation. The first guest account

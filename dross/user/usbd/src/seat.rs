@@ -2,7 +2,7 @@
 //! display server on the `seat` channel. Keys go as physical usages, and the display server has the layout; a held
 //! key repeats after 500 ms, 30 times a second; the pointer moves over the display and stays on it.
 
-use dross_rt::{sys, Handle};
+use dross_rt::{Handle, sys};
 use oscar_desktop::protocol::{Input, Key, KeyState, Message, Mods, Packet};
 
 const REPEAT_DELAY_NS: u64 = 500_000_000;
@@ -27,15 +27,48 @@ pub struct Seat {
     modifiers: u8,
     pending_keyboard: Option<Input>,
     pending_gamepad: Option<Input>,
+    pending_touch: alloc::vec::Vec<Input>,
 }
 
 impl Seat {
     pub fn new(ch: Handle, width: u32, height: u32) -> Seat {
         let (width, height) = (width.max(1) as i32, height.max(1) as i32);
-        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, secondary: false, sides: 0, held: None, modifiers: 0, pending_keyboard: None, pending_gamepad: None };
+        let seat = Seat {
+            ch,
+            width,
+            height,
+            x: width / 2,
+            y: height / 2,
+            down: false,
+            secondary: false,
+            sides: 0,
+            held: None,
+            modifiers: 0,
+            pending_keyboard: None,
+            pending_gamepad: None,
+            pending_touch: alloc::vec::Vec::new(),
+        };
         // The pointer starts where this says, so that a wheel before any move finds the right window.
         seat.send(Input::Pointer { x: seat.x, y: seat.y, down: false });
         seat
+    }
+
+    pub fn touch_frame(&mut self, input: Input) {
+        let Input::TouchFrame { device, .. } = input else {
+            return;
+        };
+        if let Some(old) = self
+            .pending_touch
+            .iter_mut()
+            .find(|p| matches!(p,Input::TouchFrame{device:d,..} if *d==device))
+        {
+            if !matches!(old, Input::TouchFrame { cancel: true, .. }) {
+                *old = input;
+            }
+        } else if self.pending_touch.len() < 64 {
+            self.pending_touch.push(input);
+        }
+        self.flush_keyboard();
     }
 
     fn send(&self, input: Input) {
@@ -137,9 +170,18 @@ impl Seat {
         Ok(())
     }
     fn flush_keyboard(&mut self) {
-        if let Some(input)=self.pending_keyboard {
-            if let Ok(bytes)=Packet::new(0,0,Message::Input(input)).encode() {
-                if sys::channel_write(self.ch,&bytes,&[]).is_ok() { self.pending_keyboard=None; }
+        self.pending_touch.retain(|input| {
+            Packet::new(0, 0, Message::Input(*input))
+                .encode()
+                .map_or(true, |bytes| {
+                    sys::channel_write(self.ch, &bytes, &[]).is_err()
+                })
+        });
+        if let Some(input) = self.pending_keyboard {
+            if let Ok(bytes) = Packet::new(0, 0, Message::Input(input)).encode() {
+                if sys::channel_write(self.ch, &bytes, &[]).is_ok() {
+                    self.pending_keyboard = None;
+                }
             }
         }
         if let Some(input)=self.pending_gamepad {
@@ -154,11 +196,16 @@ impl Seat {
         if let Some((usage,at))=self.held {
             if now>=at { self.send_key(usage,KeyState::Repeat); self.held=Some((usage,now+REPEAT_EVERY_NS)); }
         }
-        let repeat=self.held.map(|(_,at)|at);
-        match (repeat,self.pending_keyboard.is_some() || self.pending_gamepad.is_some()) {
-            (Some(at),true)=>Some(at.min(now+1_000_000)),
-            (None,true)=>Some(now+1_000_000),
-            (at,false)=>at,
+        let repeat = self.held.map(|(_, at)| at);
+        match (
+            repeat,
+            self.pending_keyboard.is_some()
+                || self.pending_gamepad.is_some()
+                || !self.pending_touch.is_empty(),
+        ) {
+            (Some(at), true) => Some(at.min(now + 1_000_000)),
+            (None, true) => Some(now + 1_000_000),
+            (at, false) => at,
         }
     }
 

@@ -15,7 +15,6 @@ use dross_rt::{
     println, sys,
 };
 use nvmed::controller::CLASS;
-use pcid::designware::Host;
 use pcid::function::{Broker, COMMAND, COMMAND_MASTER, ConfigSpace, Ecam, claim_ecam, descriptor, enumerate, map, register_bar, stop_function, windows};
 use rv_storage::probe::{pair, raw, spawn_image};
 dross_rt::main!(main);
@@ -36,14 +35,14 @@ const RUN_MS: u64 = 900_000;
 const RECLAIM_MS: u64 = 5_000;
 enum Config {
     Ecam(Ecam),
-    Bridge(Host),
+    Bridge(rv_gpu::MsiConfig),
 }
 
 impl ConfigSpace for Config {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
         match self {
             Config::Ecam(ecam) => ecam.read32(bdf, offset),
-            Config::Bridge(host) => host.read32(bdf, offset & !3).unwrap_or(u32::MAX),
+            Config::Bridge(host) => host.read32(bdf, offset & !3),
         }
     }
     fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
@@ -62,6 +61,12 @@ impl ConfigSpace for Config {
             }
         }
     }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
+        match self { Self::Bridge(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
+    }
+    fn release_msi(&mut self) -> Result<(), Error> {
+        if let Self::Bridge(host) = self { host.release_msi() } else { Ok(()) }
+    }
     fn unassigned(&self) -> bool {
         matches!(self, Config::Ecam(_))
     }
@@ -70,15 +75,7 @@ impl ConfigSpace for Config {
 fn claim(boot: &Bootstrap) -> Result<(&'static str, Config), &'static str> {
     match boot.value("platform") {
         Some("pci-ecam") => Ok(("pci-ecam", Config::Ecam(claim_ecam(boot).ok_or("no ECAM")?))),
-        Some("fu740-pcie") => {
-            let (dbi, dbi_bytes) = descriptor(boot, "dbi").ok_or("no DBI")?;
-            let (config, config_bytes) = descriptor(boot, "config").ok_or("no config")?;
-            let dbi = map(boot.handle("resource/dbi").ok_or("no DBI")?, dbi, dbi_bytes).map_err(|_| "mapping DBI")?;
-            let mapped = map(boot.handle("resource/config").ok_or("no config")?, config, config_bytes).map_err(|_| "mapping config")?;
-            // SAFETY: these mappings live until the system exits, and this is the only program using them.
-            let host = unsafe { Host::claim(dbi, mapped, config) }.map_err(|_| "PCIe link down: run pci enum in U-Boot before booting")?;
-            Ok(("fu740-pcie", Config::Bridge(host)))
-        }
+        Some("fu740-pcie") => Ok(("fu740-pcie", Config::Bridge(rv_gpu::MsiConfig::claim(boot)))),
         _ => Err("no PCIe host"),
     }
 }
@@ -106,7 +103,7 @@ fn account(system: Handle) -> Result<OwnedHandle, Error> {
 }
 
 /// Starts the programs for `MODE`. The PCI end this keeps, and what to wait for.
-fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHandle, Vec<Child>), Error> {
+fn launch(boot: &Bootstrap, account: Handle, writable: bool, system: Handle) -> Result<(OwnedHandle, Vec<Child>), Error> {
     let (pci_ours, pci_theirs) = pair()?;
     let (block_driver, block_client) = pair()?;
     let (report, done) = pair()?;
@@ -128,6 +125,8 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
         children.push(Child { name: "nvme-check", process: spawn_image(account, CHECK, "nvme-check", handles, &mode)?, exit: None });
     } else {
         let mut handles = vec![("block", block_client), ("done", done)];
+        let counters = unsafe { OwnedHandle::from_raw(sys::dup(system, rights::READ | rights::TRANSFER)?) };
+        handles.push(("resource/system", counters));
         if MODE == "install" {
             handles.push(("fixture", fixture_memory()?));
         }
@@ -136,7 +135,20 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
     Ok((pci_ours, children))
 }
 
+fn cpu_busy(system: Handle) -> Result<u64, Error> {
+    let mut total = 0;
+    for cpu in 0..64 {
+        match sys::raw(dross_abi::sys::SYSTEM_CPU_TIME, [system.0 as u64, cpu, 0, 0, 0, 0]) {
+            Ok(value) => total += value,
+            Err(Error::OutOfRange) => return Ok(total),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::OutOfRange)
+}
+
 fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
+    println!("rv-nvme: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     let (platform, mut config) = match claim(boot) {
         Ok(claimed) => claimed,
         Err(why) => {
@@ -177,13 +189,15 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
     println!("rv-nvme: NVMe endpoint {:02x}:{:02x}.{} registers {:#x}, {} KiB", bdf >> 8, bdf >> 3 & 31, bdf & 7, bar.phys, bar.size >> 10);
     let mut info = Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class: CLASS, bars: Default::default() };
     info.bars[0] = bar;
-    let mut broker = Broker { config, bdf, class: CLASS, info, resource };
+    let mut broker = Broker::new(config, bdf, CLASS, info, resource);
     let Ok(account) = account(system) else {
         println!("rv-nvme: account FAIL");
         return 1;
     };
+    let started = sys::clock();
+    let before_cpu = cpu_busy(system);
     let account_raw = raw(&account);
-    let (pci_channel, mut children) = match launch(boot, account_raw, writable) {
+    let (pci_channel, mut children) = match launch(boot, account_raw, writable, system) {
         Ok(launched) => launched,
         Err(error) => {
             println!("rv-nvme: starting programs: {error:?} FAIL");
@@ -211,9 +225,16 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
         }
         let _ = sys::notify_wait(wake, sys::after_ms(5));
     }
+    let elapsed = sys::clock() - started;
+    let busy = before_cpu.and_then(|before| cpu_busy(system).map(|after| after.saturating_sub(before)));
+    println!("rv-nvme: workload wall {} us, CPU busy us {:?}", elapsed / 1000, busy.map(|ns| ns / 1000));
+    for child in &children {
+        println!("rv-nvme: {} CPU us {:?}", child.name, sys::process_info(raw(&child.process)).map(|info| info.cpu_ns / 1000));
+    }
     // Whatever happened to nvmed, nothing masters the bus once this is done.
     let master_was_on = broker.config.read32(bdf, COMMAND) & COMMAND_MASTER != 0;
-    stop_function(&mut broker.config, bdf);
+    let irq_restored = broker.stop().is_ok();
+    println!("rv-nvme: IRQ routes restored {irq_restored}");
     let master_off = broker.config.read32(bdf, COMMAND) & COMMAND_MASTER == 0;
     // A filesystem that can't write may not mount, and a stuck controller can't stop cleanly: nvme-check judges those.
     let may_fail = |child: &Child| child.name == "fsd" && MODE == "files-fail" || child.name == "nvmed" && MODE == "hang";
@@ -232,7 +253,7 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
         }
         let _ = sys::notify_wait(wake, sys::after_ms(5));
     };
-    let passed = exits_good && master_off && !master_was_on && charge == 0;
+    let passed = exits_good && master_off && !master_was_on && irq_restored && charge == 0;
     println!(
         "rv-nvme: {MODE}: programs {}, bus master {}, child account charge {charge} {}",
         if exits_good { "exited well" } else { "failed" },
@@ -244,6 +265,21 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
 
 fn main(handle: Handle) -> i32 {
     let (boot, system) = rv_storage::platform::read(handle).expect("rv-nvme bootstrap");
+    // Embedded probes receive the System resource separately. Bundle boots name
+    // it in Bootstrap; retain a separate owner because finish closes both sets.
+    let system = match system {
+        Some(handle) => Some(handle),
+        None => match boot.handle("resource/system") {
+            Some(resource) => match sys::dup(resource, rights::ALL) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    println!("rv-nvme: duplicate system resource {error:?} FAIL");
+                    return rv_storage::platform::finish(boot, handle, None, 1);
+                }
+            },
+            None => None,
+        },
+    };
     let code = run(&boot, system);
     rv_storage::platform::finish(boot, handle, system, code)
 }

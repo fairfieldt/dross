@@ -15,8 +15,8 @@ const FILES: [&str; 9] = [
     "version",
     "filesystems",
 ];
-const PROCESS_FILES: [&str; 8] = [
-    "cmdline", "comm", "cwd", "exe", "mounts", "stat", "statm", "status",
+const PROCESS_FILES: [&str; 9] = [
+    "auxv", "cmdline", "comm", "cwd", "exe", "mounts", "stat", "statm", "status",
 ];
 
 fn ticks(ns: u64) -> u64 {
@@ -394,6 +394,7 @@ pub fn lookup(me: &Process, path: &str) -> Option<(String, Arc<Node>)> {
     };
     let linux = is_linux(&target);
     let node = match name {
+        "auxv" if linux => owned(REG | 0o400, state(&target).auxv.lock().clone()),
         "stat" => owned(REG | 0o444, stat_text(&target).into_bytes()),
         "status" => owned(REG | 0o444, status_text(&target).into_bytes()),
         "comm" => owned(

@@ -1,5 +1,8 @@
 # Vulkan rendering on Oscar
 
+The [wgpu prototype](../wgpu/README.md) supplies shared Vulkan/GLES application
+rendering; the [Quake port](../quake-wgpu/README.md) exercises that interface.
+
 `oscar-windowd-gpu` is a musl executable. It implements the same native OSCR
 channels and shared-window extension as native windowd, using Vulkan graphics
 through Mesa RADV and gpud. Linux compatibility is an adapter dependency; clients

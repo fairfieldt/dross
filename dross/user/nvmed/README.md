@@ -17,11 +17,19 @@ It takes the first function of class 010802 from the `pci` channel.
 
 | | x86 | RV64 |
 | --- | --- | --- |
-| PCI | `pcid` | `rv-nvme`, a supervisor that serves pcid's protocol for this one function |
+| PCI | `pcid` | `rv-nvme` or the desktop's function broker |
 | DMA | IOMMU domain | explicit coherent physical DMA ([DMA.md](../../rv64/DMA.md)), no isolation |
-| Completions | MSI-X, checked every 10 ms anyway | polling: yields for 2 ms, then sleeps 1 ms at a time |
+| Completions | MSI-X, checked every 10 ms anyway | MSI-X through the shared FU740 receiver; polling when no route is available |
 
-FU740's one MSI receiver belongs to USB today, so RV64 polls.
+The FU740 broker programs entry 0 of the controller's MSI-X table with the address and data returned by
+`PciBroker::msi_vector`. Other entries stay masked while the route is active. USB and the GPU can hold other routes in the
+same receiver. QEMU virt does not provide this FU740 delivery path, so its RV64 tests use polling.
+
+On the Intel 600p, two boots each read 512 MiB on the final driver code. Polling took 1.388 s and MSI-X took 1.422 s
+(2.4% longer). Scheduler-accounted CPU during the read loop fell from 1.403 s to 0.120 s (91.5% less), with 4,114 completion
+notifications in each interrupt boot. All four boots restored IRQ routes and returned the child account to zero. This measures
+CPU work during the block-service workload, not power or idle interrupt cost. Source, exact image hashes and per-boot results:
+`results/rv64-followup-1881/nvme-final-measurements.json`. Desktop IRQ delivery remains unproven; QEMU falls back to polling.
 
 ## Failure
 
@@ -41,7 +49,9 @@ then turns bus mastering off and reads it back. Only if RDY read back clear from
 read back off, does it reclaim DMA memory. Otherwise it leaves the memory with the kernel until reboot and exits non-zero.
 
 Under `rv-nvme` the supervisor also clears the function's command bits after `nvmed` exits, then checks that the children's
-account has emptied.
+account has emptied. The broker disables bus mastering, masks MSI-X, restores the saved table and control register,
+and checks readback before releasing the shared route. Failed teardown retains the mapping and route rather than freeing
+memory still reachable by interrupts.
 
 ## Limits
 

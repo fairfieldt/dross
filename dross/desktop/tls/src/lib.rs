@@ -346,6 +346,7 @@ impl<T: Transport> Transport for MaybeTlsStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oscar_http::socks::Socks5;
     use rcgen::{CertificateParams, DistinguishedName, IsCa, KeyPair, date_time_ymd};
     use rustls::pki_types::PrivateKeyDer;
     use std::{
@@ -598,6 +599,65 @@ mod tests {
     fn roots_must_be_certificates() {
         assert!(config(b"", june_2030).is_err());
         assert!(config(b"not a certificate", june_2030).is_err());
+    }
+
+    /// A proxy that connects to the port it's asked for, whatever the name, and says what name that was.
+    fn socks_proxy() -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let proxy = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut head = [0; 3];
+            client.read_exact(&mut head).unwrap();
+            Write::write_all(&mut client, &[5, 0]).unwrap();
+            let mut request = [0; 5];
+            client.read_exact(&mut request).unwrap();
+            let mut name = vec![0; request[4] as usize + 2];
+            client.read_exact(&mut name).unwrap();
+            let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
+            let mut server = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            Write::write_all(&mut client, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let (mut up_from, mut up_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut up_from, &mut up_to);
+                let _ = up_to.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut server, &mut client);
+            name.truncate(name.len() - 2);
+            String::from_utf8(name).unwrap()
+        });
+        (address, proxy)
+    }
+
+    /// As on a tailnet: through the proxy to one name, with the server having to prove it is another.
+    #[test]
+    fn a_proxy_carries_tls_and_doesn_t_change_who_must_prove_what() {
+        let authority = authority();
+        let (address, server) = serve(&authority, "good.test", 2035, Vec::new(), true);
+        let port = address.rsplit_once(':').unwrap().1;
+        let (proxy, seen) = socks_proxy();
+        let mut connector = TlsConnector {
+            inner: Socks5 { inner: Tcp, proxy: Some(proxy) },
+            config: client(&authority, june_2030).config,
+            peer: Some(format!("far.test:{port}")),
+        };
+        let mut stream = connector.connect("good.test:443", TIMEOUT).unwrap();
+        stream.write_all(b"hello", TIMEOUT).unwrap();
+        assert_eq!(read_all(&mut stream).unwrap(), b"hello");
+        assert_eq!(seen.join().unwrap(), "far.test");
+        let _ = server.join();
+
+        let (address, server) = serve(&authority, "other.test", 2035, Vec::new(), true);
+        let port = address.rsplit_once(':').unwrap().1;
+        let (proxy, seen) = socks_proxy();
+        let mut connector = TlsConnector {
+            inner: Socks5 { inner: Tcp, proxy: Some(proxy) },
+            config: client(&authority, june_2030).config,
+            peer: Some(format!("far.test:{port}")),
+        };
+        assert!(connector.connect("good.test:443", TIMEOUT).is_err());
+        let _ = server.join();
+        let _ = seen.join();
     }
 
     /// Bytes tampered with on the wire end the connection, instead of arriving.

@@ -338,6 +338,20 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 let _ = d.engine.take_error(c.socket);
                 scalar.bytes_mut()[..8].copy_from_slice(&value.to_le_bytes());
             }
+            14 => {
+                if !arg.is_empty() {
+                    return Err(NetError::Invalid);
+                }
+                let interface = d.engine.interface();
+                let mut info = [0; 20];
+                info[..6].copy_from_slice(&interface.mac);
+                info[6] = u8::from(interface.up);
+                info[7] = interface.prefix;
+                info[8..12].copy_from_slice(&interface.mtu.to_le_bytes());
+                info[12..16].copy_from_slice(&interface.address);
+                info[16..20].copy_from_slice(&interface.gateway.unwrap_or([0; 4]));
+                return Ok(Some(output(0, &info).map_err(|_| NetError::NoResources)?));
+            }
             _ => {
                 scalar.bytes_mut()[..8].copy_from_slice(&(-38i64).to_le_bytes());
             }

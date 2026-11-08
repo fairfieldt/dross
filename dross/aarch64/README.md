@@ -5,6 +5,8 @@ input through `virtiod`. QEMU loads the kernel directly, with no firmware. There
 
 ## Build and run
 
+For phone UI layout testing, use the [OnePlus 6T layout emulator](PHONE.md): native portrait or landscape resolution with 3x UI scaling, launcher and Notepad.
+
 Needs Rust's `aarch64-unknown-none`, `aarch64-unknown-none-softfloat` and `aarch64-unknown-linux-musl` targets,
 `aarch64-unknown-none` on the toolchain in `netstack3/rust-toolchain.toml`, Zig, QEMU, and e2fsprogs for disk images.
 
@@ -21,6 +23,49 @@ python3 aarch64/python.py probe.py         # CPython, on a root on the virtio di
 
 The runners use HVF on a Mac and KVM on an arm64 Linux host. `aarch64/run.py --accel tcg --cpu cortex-a72` covers a CPU
 without PAN that needs its data cache cleaned for instruction fetch, which an M3 doesn't.
+
+### Interactive desktop
+
+Build in a clean checkout with the prerequisites above, then copy the output directory to an ARM64 machine with QEMU:
+
+```sh
+DROSS_LINUX_ARCH=aarch64 sh desktop/gpu/build-mesa-rv64.sh /path/to/mesa
+export MESA=/path/to/mesa QUAKE_DATA=/path/to/id1
+python3 aarch64/build-desktop.py --out /path/to/desktop --source-sha "$(git rev-parse HEAD)"
+python3 aarch64/run-desktop.py /path/to/desktop
+```
+
+`QUAKE_DATA` holds your existing `pak0.pak`. The builder fetches the pinned Freedoom data itself. Mesa's cross-build
+also needs Ninja, flex, bison, llvm-strip and Python venv support, as its script documents.
+
+The VM uses four CPUs, 4 GiB RAM, hardware virtualization, a 1280×800 software display, and a persistent 1 GiB ext4
+data disk. Rebuilding preserves an existing `data.img`. Terminal opens first; Super-Space opens the launcher for
+Notepad, Scrawl, Six, Every Control, webb3, Doom and Quake. On macOS, Option is the guest's Super key: Option-Space opens the launcher
+and Option-S saves. Ctrl-Option-G grabs or releases input. Files saved through the apps live in `/disk/home` from the terminal. Run `sync`
+before closing QEMU. The root archive is temporary; keep your files on `/disk`.
+
+Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
+the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. Six's compiler and language-server
+tools are not included. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
+`serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
+
+File access goes through the service broker, giving each app start a fresh connection. Webb3 opens its Settings
+without a device key; add your server and key there. Its preferences and drafts use the persistent data disk.
+
+The builder also includes pinned ARM Tailscale and starts its userspace daemon.
+It remains logged out until explicitly enrolled. `/var/lib/tailscale` points to
+`/disk/.tailscale`, mode 0700, outside the GUI apps' `/home` file grant. The
+launcher passes the local SOCKS proxy `127.0.0.1:1055`; native Webb3 sends its
+server name through that proxy without a DNS grant. No auth key is packaged.
+Choose the node's enrollment, tags and access policy before connecting it to a
+real tailnet. Startup checks and disk-path persistence passed two private ARM
+TCG boots; enrolled identity persistence and real-server access remain unproven:
+`results/continuing-work-20261107/arm-state-check/`.
+
+Quake uses its existing `r_scale 2` setting: a 320×200 3D view within its 640×400 window. On hallow's M2, two full
+timedemos each measured 14.2 fps, versus 6.9/7.1 fps at full resolution. Evidence: `results/continuing-work-20261107/hallow-games/`.
+
+### ABI checks
 
 For the ABI checks, build the fixtures with `linux/a64-signal-test.sh` and `linux/unix-regression-tests.sh`, then:
 
@@ -110,7 +155,7 @@ qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 2
 
 - QEMU `virt` only. Up to 32 CPUs, and RAM within its window below 256 GiB.
 - virtio-mmio only: no virtio-pci, no MSI, no pcid. One disk and one network device are served; more are ignored.
-- The display is 1280x800, QEMU's default, copied to the device at 30 Hz, however little changed.
+- The display defaults to 1280x800; `dross.display=WIDTHxHEIGHT` in the kernel command line selects a bounded framebuffer geometry. It is copied to the device at 30 Hz, however little changed.
 - `AT_HWCAP` reports FP and ASIMD only. No SVE or SME state is saved, and neither is enabled.
 - Zig 0.14.1's `__clear_cache` omits the barrier after `ic ivau`, and on an M3 under HVF that runs stale code. Programs that
   generate code should use the full sequence: see `linux/a64-signal-test.c`.

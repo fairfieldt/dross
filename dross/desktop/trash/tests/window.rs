@@ -31,10 +31,21 @@ impl Environment for Files {
 fn options(width: u32, height: u32, language: &str) -> UiOptions {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(1 << 20);
-    for font in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSansMono-Regular.ttf"] {
-        text.register(Box::leak(fs::read(dir.join(font)).unwrap().into_boxed_slice()));
+    for font in [
+        "fonts/NotoSans-Regular.ttf",
+        "fonts/NotoSansMono-Regular.ttf",
+    ] {
+        text.register(Box::leak(
+            fs::read(dir.join(font)).unwrap().into_boxed_slice(),
+        ));
     }
-    UiOptions { width, height, scale: 1, text, intl: Intl::new(&[language]) }
+    UiOptions {
+        width,
+        height,
+        scale: 1,
+        text,
+        intl: Intl::new(&[language]),
+    }
 }
 fn window(width: u32, height: u32) -> Ui<Headless> {
     Ui::open(Headless::default(), options(width, height, "en")).unwrap()
@@ -713,4 +724,43 @@ fn random_keys_and_bytes_show_what_a_full_repaint_shows() {
             }
         }
     }
+}
+
+#[test]
+fn virtual_keyboard_commits_and_shortcuts_reach_the_native_terminal_stream() {
+    use oscar_ui::input::{EditCommand, Purpose, TextEdit};
+    let (mut ui, mut app) = terminal();
+    ui.frame().unwrap();
+    for (i, command) in [
+        EditCommand::Commit("é".into()),
+        EditCommand::Key {
+            key: Key::Character('c'),
+            mods: Mods(Mods::CTRL),
+        },
+        EditCommand::Action,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let state = ui
+            .backend()
+            .text_input
+            .clone()
+            .expect("terminal input snapshot");
+        assert_eq!(state.options.purpose, Purpose::Terminal);
+        assert!(!state.complete && state.context.is_empty());
+        ui.backend_mut()
+            .pending
+            .push_back(BackendEvent::TextEdit(TextEdit {
+                session: 1,
+                sequence: i as u32 + 1,
+                widget: state.widget,
+                revision: state.revision,
+                command,
+            }));
+        settle(&mut ui, &mut app);
+        ui.frame().unwrap();
+        assert!(ui.backend().text_replies.last().unwrap().accepted);
+    }
+    assert_eq!(app.take_input(), "é\u{3}\r".as_bytes());
 }

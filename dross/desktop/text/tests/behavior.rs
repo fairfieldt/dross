@@ -690,7 +690,9 @@ fn check_marks_and_keyboard_keys_come_from_the_symbols_face() {
     assert_eq!(runs.last().unwrap().font, sans);
     let mut drawn = 0;
     let layout = system.layout("⌘✓", &style, None);
-    system.paint(&layout, 0, 0, |mask| drawn += mask.coverage.iter().filter(|c| **c > 128).count());
+    system.paint(&layout, 0, 0, |mask| {
+        drawn += mask.coverage.iter().filter(|c| **c > 128).count()
+    });
     assert!(drawn > 10);
 }
 
@@ -737,4 +739,33 @@ fn offsets_outside_the_text_or_inside_a_character_are_harmless() {
     let empty = system.layout_rich("", &Style::default(), &[], Some(10));
     assert_eq!(empty.hit(5, 5), 0);
     let _ = (empty.rects(0..0), empty.word_at(0, 0), empty.line_at(0, 0));
+}
+
+#[test]
+fn deletion_after_preedit_uses_the_committed_caret_and_whole_graphemes() {
+    use oscar_text::EditOp::*;
+    let mut system = latin();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("old!");
+    editor.refresh(&mut system);
+    editor.select_bytes(&mut system, 0, 3);
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "e\u{301}",
+            cursor: None,
+        },
+    );
+    editor.apply(&mut system, Backspace);
+    assert_eq!(editor.text(), "!");
+    assert!(!editor.is_composing());
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "é",
+            cursor: None,
+        },
+    );
+    editor.apply(&mut system, Delete);
+    assert_eq!(editor.text(), "é");
 }

@@ -429,3 +429,84 @@ fn a_client_with_a_frame_done_always_unread_still_hears_the_pointer() {
     }
     assert!(sent.len() >= 49, "only {} positions sent", sent.len());
 }
+
+#[test]
+fn two_touch_contacts_coalesce_independently_and_keep_releases_when_the_peer_stalls() {
+    use oscar_desktop::protocol::TouchPhase;
+    let mut clients = vec![connection(1)];
+    let mut sent = Vec::new();
+    let reading = core::cell::Cell::new(true);
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        if !reading.get() {
+            return Err(Error::ShouldWait);
+        }
+        sent.push(Packet::decode(bytes).unwrap());
+        Ok(())
+    };
+    let touch = |id, x, phase| Delivery {
+        client: 1,
+        packet: Packet::new(
+            0,
+            7,
+            Message::Input(Input::Touch {
+                device: 3,
+                id,
+                x,
+                y: 10,
+                phase,
+                time: 0,
+            }),
+        ),
+    };
+    queue_with(
+        &mut clients,
+        vec![touch(1, 1, TouchPhase::Down), touch(2, 2, TouchPhase::Down)],
+        &mut send,
+    );
+    flush_with(&mut clients[0], &mut send);
+    reading.set(false);
+    for i in 0..2000 {
+        queue_with(
+            &mut clients,
+            vec![
+                touch(1, i, TouchPhase::Move),
+                touch(2, 2000 - i, TouchPhase::Move),
+            ],
+            &mut send,
+        );
+    }
+    assert_eq!(clients[0].held.len(), 2);
+    for i in 0..40 {
+        queue_with(&mut clients, vec![input(1, i)], &mut send);
+    }
+    queue_with(
+        &mut clients,
+        vec![
+            touch(1, 1999, TouchPhase::Up),
+            touch(2, 1, TouchPhase::Cancel),
+        ],
+        &mut send,
+    );
+    assert!(!clients[0].dead);
+    assert_eq!(clients[0].held.len(), 2);
+    assert_eq!(clients[0].pending.len(), MAX_PENDING);
+    reading.set(true);
+    flush_with(&mut clients[0], &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
+    let touches: Vec<_> = sent
+        .iter()
+        .filter_map(|p| match p.message {
+            Message::Input(Input::Touch { id, phase, .. }) => Some((id, phase)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        touches,
+        vec![
+            (1, TouchPhase::Down),
+            (2, TouchPhase::Down),
+            (1, TouchPhase::Up),
+            (2, TouchPhase::Cancel)
+        ]
+    );
+}

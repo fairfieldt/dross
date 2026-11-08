@@ -251,6 +251,32 @@ impl Default for TerminalView {
     }
 }
 impl Widget for TerminalView {
+    fn edit_text_input(
+        &mut self,
+        cx: &mut Cx,
+        command: &oscar_desktop::input::EditCommand,
+    ) -> Handled {
+        self.event(cx, &InputEvent::TextEdit(command))
+    }
+    fn text_snapshot(&self) -> Option<oscar_desktop::input::TextState> {
+        use oscar_desktop::input::*;
+        Some(TextState {
+            widget: 0,
+            revision: 0,
+            options: InputOptions {
+                purpose: Purpose::Terminal,
+                action: EnterAction::Newline,
+                literal: true,
+                multiline: true,
+                ..Default::default()
+            },
+            context: String::new(),
+            anchor: 0,
+            focus: 0,
+            caret: Rect::new(4, 4, 1, 16),
+            complete: false,
+        })
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let style = self.style(cx);
         let probe = cx.text_system().layout("M", &style, None);
@@ -388,6 +414,16 @@ impl Widget for TerminalView {
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         match *event {
+            InputEvent::TextEdit(command) => {
+                use oscar_desktop::input::EditCommand;
+                match command {
+                    EditCommand::Commit(text) => self.send(cx, text.as_bytes()),
+                    EditCommand::Action => self.send(cx, &encode_key(Key::Enter, Mods::default())),
+                    EditCommand::Finish | EditCommand::Cancel => {}
+                    _ => return Handled::No,
+                }
+                Handled::Yes
+            }
             InputEvent::Text(text) => {
                 self.send(cx, text.as_bytes());
                 Handled::Yes

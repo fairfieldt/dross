@@ -6,6 +6,8 @@ use alloc::{string::String, vec::Vec};
 use core::ops::Range;
 use oscar_text::{EditOp, Editor, TextLayout, clean};
 
+#[path = "text_area_input.rs"]
+mod input;
 const PAD: u32 = 4;
 const BLINK: u64 = 530_000_000;
 /// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
@@ -44,6 +46,7 @@ struct Composing {
 
 /// Editable text. Single-line unless given `lines`.
 pub struct TextArea {
+    input_options: Option<oscar_desktop::input::InputOptions>,
     label: Option<Msg>,
     name: String,
     initial: String,
@@ -101,6 +104,7 @@ impl TextArea {
     /// One line.
     pub fn field() -> Self {
         Self {
+            input_options: None,
             label: None,
             name: String::new(),
             initial: String::new(),
@@ -398,11 +402,11 @@ impl TextArea {
             return None;
         }
         let editor = self.editor.as_ref()?;
-        let selection = editor.selection();
+        let (start, end) = editor.selection_ends();
         Some(Snapshot {
             text: String::from(editor.raw_text()),
-            start: selection.start,
-            end: selection.end,
+            start,
+            end,
         })
     }
 
@@ -557,7 +561,9 @@ impl TextArea {
             return;
         }
         let width = self.field_width as i32;
-        let (empty, wide, rtl) = self.editor.as_ref().map_or((true, 0, false), |e| (e.raw_text().is_empty(), e.width() as i32, e.is_rtl()));
+        let (empty, wide, rtl) = self.editor.as_ref().map_or((true, 0, false), |e| {
+            (e.raw_text().is_empty(), e.width() as i32, e.is_rtl())
+        });
         // Text that fits sits at the side it reads from, and nothing typed yet at the interface's.
         let reads_rtl = if empty { self.rtl } else { rtl };
         if self.multi_line && !empty {
@@ -609,9 +615,7 @@ impl TextArea {
         }
         let before = match self.composing.take() {
             Some(composing) => composing.before,
-            None => self
-                .snapshot()
-                .filter(|snapshot| snapshot.start != snapshot.end),
+            None => self.snapshot(),
         };
         self.composing = Some(Composing {
             segments: preedit.segments.clone(),
@@ -652,6 +656,7 @@ impl TextArea {
         });
         if self.composing.is_some() {
             self.cancel_composing(cx);
+            self.run = Run::None;
             if let Some(text) = composed {
                 self.insert(cx, &text);
             }
@@ -931,6 +936,13 @@ fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str>
 }
 
 impl Widget for TextArea {
+    fn edit_text_input(
+        &mut self,
+        cx: &mut Cx,
+        command: &oscar_desktop::input::EditCommand,
+    ) -> Handled {
+        self.input_command(cx, command)
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.ensure_editor(cx);
         self.scale = cx.scale();
@@ -1079,6 +1091,7 @@ impl Widget for TextArea {
             self.over_bar = self.on_bar(cx, x);
         }
         match *event {
+            InputEvent::TextEdit(command) => self.input_command(cx, command),
             // Not for this to take, since it does nothing with them.
             InputEvent::Text(_) | InputEvent::Key { key: Key::Enter, .. } if self.read_only => Handled::No,
             InputEvent::PointerDown { x, y, .. } if self.on_bar(cx, x) => {
@@ -1108,7 +1121,7 @@ impl Widget for TextArea {
                 cx.repaint();
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } if self.drag.is_some() => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel if self.drag.is_some() => {
                 self.drag = None;
                 cx.release_pointer();
                 Handled::Yes
@@ -1143,7 +1156,7 @@ impl Widget for TextArea {
                 );
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
                 self.selecting = false;
                 cx.release_pointer();
                 Handled::Yes
@@ -1194,6 +1207,9 @@ impl Widget for TextArea {
     }
     fn focusable(&self) -> bool {
         true
+    }
+    fn text_snapshot(&self) -> Option<oscar_desktop::input::TextState> {
+        self.input_snapshot()
     }
     fn text_input(&self) -> Option<TextInput> {
         if self.read_only {

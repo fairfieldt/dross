@@ -65,6 +65,7 @@ def main():
                 archive.addfile(info,io.BytesIO(content))
             data('bin/busybox',(busybox/'busybox_unstripped').read_bytes(),0o755)
             data('bin/unix-probe',(out/'unix-probe').read_bytes(),0o755)
+            if arch.name == 'x86_64': data('bin/gocheck',(out/'gocheck').read_bytes(),0o755)
             data('usr/bin/sigwait-check',(out/'sigwait-check').read_bytes(),0o755)
             if (out/'linux-abi').exists(): data('usr/bin/linux-abi',(out/'linux-abi').read_bytes(),0o755)
             data('usr/share/licenses/busybox/LICENSE',(busybox/'LICENSE').read_bytes())

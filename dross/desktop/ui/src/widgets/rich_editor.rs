@@ -15,6 +15,8 @@ use core::ops::Range;
 use oscar_desktop::canvas::Canvas;
 use oscar_text::{Align, Bounds, Caret, Family, RichLayout, Span, Style, TextLayout, clean};
 
+#[path = "rich_editor_input.rs"]
+mod input;
 const PAD: u32 = 6;
 const BLINK: u64 = 530_000_000;
 /// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
@@ -271,8 +273,9 @@ impl RichEditor {
     }
     /// Where the sheet's left edge is, from the control's corner.
     pub fn sheet_left(&self) -> i32 {
-        self.sheet
-            .map_or(0, |sheet| (self.width.saturating_sub(sheet.width) / 2) as i32)
+        self.sheet.map_or(0, |sheet| {
+            (self.width.saturating_sub(sheet.width) / 2) as i32
+        })
     }
     /// Replaces the text, keeping the layouts of blocks that didn't change, and keeping the selection
     /// where it is if it's still in the text. Call through `Ui::update`.
@@ -956,6 +959,16 @@ impl Slot {
     }
 }
 impl Widget for RichEditor {
+    fn edit_text_input(
+        &mut self,
+        cx: &mut Cx,
+        command: &oscar_desktop::input::EditCommand,
+    ) -> Handled {
+        self.input_command(cx, command)
+    }
+    fn text_snapshot(&self) -> Option<oscar_desktop::input::TextState> {
+        Some(self.input_snapshot())
+    }
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         if self.name.is_empty() {
             self.name = cx.format(&self.label);
@@ -1173,7 +1186,7 @@ impl Widget for RichEditor {
                 }
                 Handled::Yes
             }
-            InputEvent::PointerUp { .. } => {
+            InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
                 self.selecting = false;
                 cx.release_pointer();
                 Handled::Yes
@@ -1191,6 +1204,7 @@ impl Widget for RichEditor {
                 cx.emit(Event::ContextMenu { id, row: None, x, y });
                 Handled::Yes
             }
+            InputEvent::TextEdit(command) => self.input_command(cx, command),
             InputEvent::Text(text) => {
                 if self.composing.is_some() {
                     self.set_composing(cx, None);

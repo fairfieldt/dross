@@ -2,6 +2,7 @@
 use std::{env, fs, io::Read, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=DROSS_BUILD_SHA");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for name in ["DROSS_RV_NVMED", "DROSS_RV_NVME_CHECK", "DROSS_RV_FSD"] {
         println!("cargo:rerun-if-env-changed={name}");

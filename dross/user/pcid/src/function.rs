@@ -1,11 +1,13 @@
 //! One PCI function served to its driver over pcid's protocol, for a platform with no pcid: the function's configuration, its
-//! command register's driver bits, and its register BAR. No IOMMU domains or vectors, so a driver goes on with physical DMA and polling.
+//! command register's driver bits, register BAR, and optional platform-provided MSI-X route. DMA has no IOMMU isolation.
 use crate::designware;
 use alloc::{format, vec::Vec};
 use dross_abi::Error;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{self, Bar, Info, Request, op};
 use dross_rt::{Handle, println, sys};
+
+mod msix;
 
 pub const COMMAND: u16 = 4;
 /// Memory, bus master and INTx disable: all a driver may change in the command register.
@@ -16,6 +18,9 @@ pub trait ConfigSpace {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32;
     fn write32(&mut self, bdf: u16, offset: u16, value: u32);
     fn write16(&mut self, bdf: u16, offset: u16, value: u16);
+    fn allocate_msi(&mut self, _notification: Handle, _bits: u64) -> Result<(u64, u16), Error> { Err(Error::NotFound) }
+    /// Called only after MSI-X and bus mastering have been disabled.
+    fn release_msi(&mut self) -> Result<(), Error> { Ok(()) }
     /// Whether nothing else has placed BARs on this host: QEMU's.
     fn unassigned(&self) -> bool {
         false
@@ -196,9 +201,29 @@ pub struct Broker<C: ConfigSpace> {
     pub class: u32,
     pub info: Info,
     pub resource: Handle,
+    interrupts: Option<msix::Enabled>,
 }
 
 impl<C: ConfigSpace> Broker<C> {
+    pub fn new(config: C, bdf: u16, class: u32, info: Info, resource: Handle) -> Self {
+        Self { config, bdf, class, info, resource, interrupts: None }
+    }
+    pub fn stop(&mut self) -> Result<(), Error> {
+        stop_function(&mut self.config, self.bdf);
+        self.disable_irqs().map(|_| ())
+    }
+    fn disable_irqs(&mut self) -> Result<u64, Error> {
+        if let Some(enabled) = self.interrupts.take() {
+            if let Err(enabled) = enabled.disable(&mut self.config, self.bdf) {
+                self.interrupts = Some(enabled); return Err(Error::Busy);
+            }
+        } else {
+            // Setup can fail after the shared receiver has acquired resources
+            // but before an Enabled exists. Its quarantine must still surface.
+            self.config.release_msi()?;
+        }
+        Ok(0)
+    }
     fn answer(&mut self, request: Request) -> (Result<u64, Error>, Vec<u8>, Option<Handle>) {
         let own = request.bdf == self.bdf as u32;
         let width = request.b;
@@ -222,8 +247,9 @@ impl<C: ConfigSpace> Broker<C> {
                 Ok(memory) => (Ok(0), Vec::new(), Some(memory)),
                 Err(error) => (Err(error), Vec::new(), None),
             },
-            // No IOMMU domain and no vector: the driver goes on with explicit physical DMA and polling.
-            op::DOMAIN | op::MSI | op::DISABLE_IRQS if own => (Err(Error::NotFound), Vec::new(), None),
+            // No IOMMU domain or plain MSI. MSI-X attachments are handled by serve below.
+            op::DISABLE_IRQS if own => (self.disable_irqs(), Vec::new(), None),
+            op::DOMAIN | op::MSI if own => (Err(Error::NotFound), Vec::new(), None),
             _ => (Err(Error::AccessDenied), Vec::new(), None),
         }
     }
@@ -238,17 +264,63 @@ impl<C: ConfigSpace> Broker<C> {
                 Err(Error::ShouldWait | Error::TimedOut) => return true,
                 Err(_) => return false,
             };
-            for &handle in &handles[..attached] {
-                let _ = sys::close(handle);
-            }
             let Some(request) = Request::decode(&bytes[..length]) else {
+                for &handle in &handles[..attached] { let _ = sys::close(handle); }
                 return false;
             };
-            let (status, payload, handle) = self.answer(request);
+            let (status, payload, handle) = if request.op == op::MSI && request.bdf == self.bdf as u32
+                && attached == 1 && self.interrupts.is_none() {
+                match msix::Enabled::enable(&mut self.config, &self.info, self.resource, handles[0], request.a, request.c) {
+                    Ok((enabled, token)) => { self.interrupts = Some(enabled); (Ok(0), Vec::new(), Some(token)) },
+                    Err(error) => { let _ = sys::close(handles[0]); (Err(error), Vec::new(), None) }
+                }
+            } else {
+                for &handle in &handles[..attached] { let _ = sys::close(handle); }
+                self.answer(request)
+            };
             let reply = pci::reply(status, &payload);
             if sys::channel_write(channel, &reply, handle.as_slice()).is_err() {
+                if let Some(handle) = handle { let _ = sys::close(handle); }
                 return false;
             }
         }
+    }
+}
+
+impl<C: ConfigSpace> Drop for Broker<C> {
+    fn drop(&mut self) {
+        if self.stop().is_err() {
+            if let Some(enabled) = self.interrupts.take() { core::mem::forget(enabled); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_setup_quarantine_is_checked_without_an_enabled_route_and_on_retry() {
+        struct FailedSetup { command: u16, releases: usize }
+        impl ConfigSpace for FailedSetup {
+            fn read32(&mut self, _: u16, at: u16) -> u32 {
+                assert_eq!(at, COMMAND); self.command as u32
+            }
+            fn write16(&mut self, _: u16, at: u16, value: u16) {
+                assert_eq!(at, COMMAND); self.command = value;
+            }
+            fn write32(&mut self, _: u16, _: u16, _: u32) { unreachable!() }
+            fn release_msi(&mut self) -> Result<(), Error> {
+                self.releases += 1;
+                Err(Error::NoResources)
+            }
+        }
+        let config = FailedSetup { command: COMMAND_DRIVER_BITS as u16, releases: 0 };
+        let info = Info { bdf: 0x600, vendor: 0x8086, device: 0xf1a5, class: 0x010802, bars: Default::default() };
+        let mut broker = Broker::new(config, 0x600, 0x010802, info, Handle(0));
+        assert_eq!(broker.stop(), Err(Error::NoResources));
+        assert_eq!(broker.config.command as u32 & COMMAND_DRIVER_BITS, 0);
+        assert_eq!(broker.stop(), Err(Error::NoResources));
+        assert_eq!(broker.config.releases, 2);
+        assert!(broker.interrupts.is_none());
     }
 }

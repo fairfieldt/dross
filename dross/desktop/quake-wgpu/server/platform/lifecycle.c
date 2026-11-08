@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+static _Atomic int stopping;
+static void stop_signal(int signal) { (void)signal; atomic_store(&stopping,1); }
+void oscar_server_request_stop(void) { atomic_store(&stopping,1); }
+int oscar_server_stop_requested(void) { return atomic_load(&stopping); }
+void oscar_server_prepare(void) {
+    setvbuf(stdout,0,_IONBF,0);
+    signal(SIGTERM,stop_signal);
+    signal(SIGINT,stop_signal);
+}

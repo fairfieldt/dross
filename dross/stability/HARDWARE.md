@@ -5,6 +5,37 @@ through gpuq before changing boot state, even for CPU-only kernel tests: reboot
 would otherwise interrupt another agent's GPU work. Build and analyze locally;
 release the lease between hardware runs.
 
+## Controller reservations: Five and Deck
+
+Five (the HiFive Unmatched) and the Deck are registered as `five` and `deck` in
+gpuq, with `ms.tdf.sh` as their controller host. Reserve the whole device before
+UART/JTAG access, video capture, boot selection, disk access or power changes.
+Read `gpuq rules`, request and wait, then execute on the controller:
+
+```sh
+gpuq --on five run ID -- unmatched-board run --name '#TASK' --class normal --seconds 180 -- COMMAND
+gpuq --on deck run ID -- lockf -t 3600 /tmp/deck.lock COMMAND
+```
+
+Keep the old locks inside the lease until every caller has migrated. If a runner
+already takes that lock, wrap the runner only once. Controller leases require
+explicit release after device state and owned resources are safe; a lost client
+heartbeat does not release the device. Build before reserving it.
+
+Five must stay powered: JTAG warm reset works, but the A00 needs its physical
+power button after an AC cut. The Uno/relay power-button controller is not wired.
+Do not cut its smart plug for unattended recovery. Preserve the original NVMe
+power-test evidence before any writable mount or root installation; see
+`results/continuing-work-20261107/STORAGE-PROGRESS.md`.
+
+On the Deck, use only the removable USB identified in [its recovery notes](../deck/README.md#hardware-and-recovery).
+Do not use its NVMe or unplug its hub while dross runs. Start with a finite image
+and verify a changed SteamOS boot ID, consumed BootNext, unchanged BootOrder and
+restored USB image before promoting a longer test. The 2026-11-07 CPU pilot
+returned to SteamOS 78.058 seconds after requesting reboot and restored the
+original USB EFI. This proves that bounded CPU iteration, not GPU or app recovery:
+`results/continuing-work-20261107/deck-pilot/`.
+
 ## Machines and recovery
 
 | Machine | Smart switch shortcuts on pinkerton | Notes |

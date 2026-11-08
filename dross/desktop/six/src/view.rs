@@ -181,7 +181,9 @@ impl AsciiPainter {
             let glyph = core::str::from_utf8(&one).unwrap_or("?");
             self.layouts[byte as usize] = Some(text.layout(glyph, &Self::style(scale), None));
         }
-        let Some(layout) = &self.layouts[byte as usize] else { return };
+        let Some(layout) = &self.layouts[byte as usize] else {
+            return;
+        };
         let mut made = None;
         text.paint_quarters(layout, quarter as i32, 0, |mask| {
             made = Some(CellMask { left: mask.x, top: mask.y, width: mask.width, height: mask.height, coverage: mask.coverage.into() });
@@ -243,7 +245,9 @@ impl Row {
         // The last anchor at or before this buffer byte.
         let at = self.map.partition_point(|(_, buffer)| *buffer as usize <= col);
         match at.checked_sub(1).map(|at| self.map[at]) {
-            Some((display, buffer)) => (display as usize + col - buffer as usize).min(self.text.len()),
+            Some((display, buffer)) => {
+                (display as usize + col - buffer as usize).min(self.text.len())
+            }
             None => col.min(self.text.len()),
         }
     }
@@ -604,7 +608,9 @@ impl CodeEditor {
         self.painter.measure(cx.text_system(), scale);
         let current = vim.window_id() == self.window;
         let mode = vim.mode;
-        let Some(window) = vim.window_at_mut(self.window) else { return };
+        let Some(window) = vim.window_at_mut(self.window) else {
+            return;
+        };
         let changes = window.take_changes();
         let (top, cursor, buffer_id) = (window.top, window.cursor, window.buffer);
         if self.fit == 0 {
@@ -624,7 +630,9 @@ impl CodeEditor {
                 row.stale = true;
             }
         }
-        let Some(buffer) = vim.buffer_at_mut(buffer_id) else { return };
+        let Some(buffer) = vim.buffer_at_mut(buffer_id) else {
+            return;
+        };
         let line_count = buffer.line_count();
         // How much room numbers want.
         let number_cells = if number || relative {
@@ -832,7 +840,9 @@ impl CodeEditor {
 
     /// Slides the view along the lines by half a screen when the cursor leaves it. True if it moved.
     fn keep_caret_in_view(&mut self, cx: &Cx) -> bool {
-        let Some(caret) = self.caret else { return false };
+        let Some(caret) = self.caret else {
+            return false;
+        };
         let scale = cx.scale() as i32;
         let room = self.width as i32 * scale - self.gutter;
         if room <= 0 {
@@ -890,7 +900,9 @@ impl CodeEditor {
 
     /// The caret rectangle for the input method.
     fn caret_rect(&self, scale: u32) -> Rect {
-        let Some(caret) = self.caret else { return Rect::default() };
+        let Some(caret) = self.caret else {
+            return Rect::default();
+        };
         let x = (self.gutter + caret.x - self.left) / scale as i32;
         Rect::new(x, self.row_top(caret.row, scale), 2, self.row_height_logical(scale))
     }
@@ -1069,7 +1081,9 @@ fn splice_composition(text_system: &mut TextSystem, row: &mut Row, col: usize, p
 fn select_row(row: &mut Row, selection: Option<(VisualKind, Pos, Pos, bool)>, tabstop: usize, buffer: &Buffer) {
     row.selected = None;
     row.selected_rects.clear();
-    let Some((kind, a, b, to_end)) = selection else { return };
+    let Some((kind, a, b, to_end)) = selection else {
+        return;
+    };
     let (first, last) = if a <= b { (a, b) } else { (b, a) };
     if row.line < first.line || row.line > last.line {
         return;
@@ -1119,6 +1133,26 @@ fn select_row(row: &mut Row, selection: Option<(VisualKind, Pos, Pos, bool)>, ta
 }
 
 impl Widget for CodeEditor {
+    fn text_snapshot(&self) -> Option<oscar_ui::input::TextState> {
+        let caret = self.caret_rect(1);
+        Some(oscar_ui::input::TextState {
+            widget: 0,
+            revision: 0,
+            options: oscar_ui::input::InputOptions {
+                purpose: oscar_ui::input::Purpose::Code,
+                literal: true,
+                multiline: true,
+                action: oscar_ui::input::EnterAction::Newline,
+                ..Default::default()
+            },
+            context: String::new(),
+            anchor: 0,
+            focus: 0,
+            caret,
+            complete: false,
+        })
+    }
+
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let scale = cx.scale();
         self.painter.measure(cx.text_system(), scale);

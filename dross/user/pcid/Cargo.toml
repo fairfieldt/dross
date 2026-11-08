@@ -4,17 +4,23 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+default = ["native"]
+native = ["dross-rt/runtime"]
+
 [[bin]]
 name = "pcid"
+required-features = ["native"]
 test = false
 bench = false
 
 [[bin]]
 name = "pcid-pmcheck"
 path = "src/bin/pmcheck.rs"
+required-features = ["native"]
 test = false
 bench = false
 
 [dependencies]
-dross-rt = { path = "../rt" }
+dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }

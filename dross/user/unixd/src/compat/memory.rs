@@ -6,10 +6,12 @@ use dross_rt::{Handle, sys};
 pub struct Memory {
     cap: Arc<Cap>,
     file: Option<Arc<crate::linux::unix::mount::OpenFile>>,
+    /// Flat backing pieces of a growing memfd, shared with its earlier mappings.
+    parts: Option<Vec<Arc<Memory>>>,
 }
 impl Memory {
     pub fn from_cap(cap: Arc<Cap>) -> Self {
-        Self { cap, file: None }
+        Self { cap, file: None, parts: None }
     }
     pub fn adopt(handle: Handle) -> Result<Self, Error> {
         Ok(Self::from_cap(Cap::adopt(handle)?))
@@ -113,6 +115,17 @@ impl Memory {
         )?;
         let mut memory = Self::adopt(Handle(raw as u32))?;
         memory.file = Some(file);
+        Ok(memory)
+    }
+    /// Append backing without copying the prefix or changing its existing aliases.
+    pub fn append_shared(prefix: Arc<Self>, tail: Arc<Self>) -> Result<Self, Error> {
+        let mut parts = prefix.parts.clone().unwrap_or_else(|| alloc::vec![prefix]);
+        parts.push(tail);
+        let handles = parts.iter().map(|m| m.handle().map(|h| h.0 as u64))
+            .collect::<Result<Vec<_>, _>>()?;
+        let raw = sys::raw(81, [handles.as_ptr() as u64, handles.len() as u64, 0, 0, 0, 0])?;
+        let mut memory = Self::adopt(Handle(raw as u32))?;
+        memory.parts = Some(parts);
         Ok(memory)
     }
     pub fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Error> {

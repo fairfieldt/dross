@@ -7,6 +7,11 @@ here=Path(__file__).resolve().parent;dross=here.parent
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--arch', choices=ARCHITECTURES, default='x86_64')
 args=parser.parse_args();arch=ARCHITECTURES[args.arch]
+# Give the C builds the same job budget as Cargo, including its negative CPU offset.
+cpu=os.cpu_count() or 2
+jobs=int(os.getenv('CARGO_BUILD_JOBS',str(min(cpu,8))))
+if jobs == 0:parser.error('CARGO_BUILD_JOBS must not be zero')
+if jobs < 0:jobs=max(1,cpu+jobs)
 out=arch.output(here);cache=here/'vendor-cache';sources=out/'src'
 os.environ['DROSS_LINUX_ARCH']=arch.name
 out.mkdir(parents=True,exist_ok=True);cache.mkdir(exist_ok=True);sources.mkdir(exist_ok=True)
@@ -33,6 +38,18 @@ for source,name in [('probe/main.c','unix-probe'),('probe/sigwait.c','sigwait-ch
 run(['zig','cc','-target',f'{arch.name}-linux-musl','-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
 run(['zig','build-exe','-target',f'{arch.name}-linux-musl','-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])
 
+# Go, for linux/gocheck, which checks what Go programs need of the Linux interface. Nothing else here uses it.
+if arch.name == 'x86_64':
+ GO={('Linux','x86_64'):('linux-amd64','65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40'),
+     ('Darwin','arm64'):('darwin-arm64','dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2')}
+ host=GO[(os.uname().sysname,os.uname().machine)]
+ goarchive=f'go1.27.3.{host[0]}.tar.gz';fetch(f'https://go.dev/dl/{goarchive}',host[1])
+ goroot=out/'go-1.27.3'
+ if not (goroot/'go/bin/go').exists():
+  goroot.mkdir(exist_ok=True)
+  with tarfile.open(cache/goarchive) as tar:tar.extractall(goroot,filter='data')
+ goenv=os.environ.copy();goenv.update(GOOS='linux',GOARCH='amd64',CGO_ENABLED='0',GOTOOLCHAIN='local',GOPATH=str(out/'gopath'),GOCACHE=str(out/'gocache'),GOFLAGS='-trimpath')
+ run([goroot/'go/bin/go','build','-o',out/'gocheck','.'],dross/'linux/gocheck',goenv,log='gocheck-build.log')
 for name,version,url,sha in packages:
  archive=cache/f'{name}-{version}.tar.bz2';fetch(url,sha)
  source=sources/f'{name}-{version}'
@@ -50,12 +67,12 @@ for key in ['CONFIG_SH_IS_NONE','CONFIG_BASH_IS_ASH','CONFIG_BASH_IS_HUSH']:
  config=re.sub(r'^'+key+r'=y$','# '+key+' is not set',config,flags=re.M)
 (source/'.config').write_text(config)
 run(['make','oldconfig','HOSTCC=cc'],source,log='busybox-config.log',input='\n'*10000)
-run(['make',f'-j{min(os.cpu_count() or 2,8)}','HOSTCC=cc',f'CC={here}/cc',f'ARCH={arch.name}','AR=zig ar','SKIP_STRIP=y'],source,log='busybox-build.log')
+run(['make',f'-j{jobs}','HOSTCC=cc',f'CC={here}/cc',f'ARCH={arch.name}','AR=zig ar','SKIP_STRIP=y'],source,log='busybox-build.log')
 run(['make','busybox.links','HOSTCC=cc',f'CC={here}/cc',f'ARCH={arch.name}'],source,log='busybox-links.log')
 source=sources/'dropbear-2026.94';shutil.copy2(here/'dropbear-localoptions.h',source/'localoptions.h')
 env=os.environ.copy();env.update(CC=str(here/'cc'),AR='zig ar',RANLIB='zig ar s')
 run(['./configure',f'--host={arch.name}-linux-musl','--disable-zlib','--disable-syslog','--disable-lastlog','--disable-utmp','--disable-utmpx','--disable-wtmp','--disable-wtmpx','--enable-static'],source,env,log='dropbear-config.log')
-run(['make',f'-j{min(os.cpu_count() or 2,8)}','PROGRAMS=dropbear dropbearkey dropbearconvert dbclient','AR=zig ar','RANLIB=zig ar s'],source,env,log='dropbear-build.log')
+run(['make',f'-j{jobs}','PROGRAMS=dropbear dropbearkey dropbearconvert dbclient','AR=zig ar','RANLIB=zig ar s'],source,env,log='dropbear-build.log')
 env=os.environ.copy();env['CARGO_TARGET_DIR']=str(out/'kernel')
 if arch.name == 'riscv64':
  run(['cargo','build','--locked','-p','init','--target',arch.native,'--release'],dross,env)

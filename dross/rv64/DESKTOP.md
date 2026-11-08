@@ -69,6 +69,18 @@ a copy, and checks the result with Linux's `debugfs` and `e2fsck`. It covers a c
 The same check passed on the Unmatched with the 600p, keys through the test seat on the CPU compositor:
 `results/rv64-desktop-files-20261106/board/`.
 
+## Linux root on NVMe
+
+`rv64/build-desktop.py --nvme-root --test` builds the full cohort with an `nvme-root` module and no `rootfs.tar` module. Populate an owned image on Voyage:
+
+```sh
+python3 rv64/make-desktop-fs.py ../results/desktop-root.ext4 1 --root target/rv64-gl/desktop-root.tar
+```
+
+This creates a new image and refuses an existing output. It keeps the same UUID and `/home` access as the files-only image. Installation replaces the image's entire range; preserve existing files before an upgrade.
+
+The supervisor starts the native filesystem before Unixd, mounts it at `/`, and checks the required shell, loader, CPython and dynamic test program before starting Linux gpud, the GL compositor or apps. Native framebuffer/PCI preparation still precedes the supervisor callback. A missing drive, wrong UUID or missing required program ends this mode. It has no RAM archive fallback. Native programs still receive `/home` through the existing files service, and networking keeps the existing grants. Shutdown stops the Linux consumers and network, unmounts the Unix root, then stops the filesystem and NVMe driver.
+
 ## OpenGL compositor
 
 With gpud and Mesa in a module bundle, the compositor runs on the GPU instead. `rv64/build-gl.sh`

@@ -425,7 +425,7 @@ impl Disk {
         self.expect("even for a flush", got, EIO);
     }
 
-    fn read_only_mode(&mut self) {
+    fn read_only_mode(&mut self, system: Option<Handle>) {
         self.refusals();
         let got = self.io(1, 0, 1);
         self.expect("read block 0", got, 0);
@@ -436,6 +436,18 @@ impl Disk {
         let got = self.io(1, 0, most);
         let same = self.window[..first.len()] == first[..];
         self.check("read a whole window from block 0", got == 0 && same, got);
+        let before_cpu = cpu_busy(system);
+        let started = sys::clock();
+        let mut completed = 0u64;
+        for index in 0..if self.blocks >= most as u64 { 512u64 } else { 0 } {
+            let lba = index * most as u64 % (self.blocks - most as u64 + 1);
+            let status = self.io(1, lba, most);
+            if status != 0 { self.expect("sequential read", status, 0); break; }
+            completed += most as u64 * self.block_bytes as u64;
+        }
+        let elapsed = sys::clock() - started;
+        let busy = before_cpu.zip(cpu_busy(system)).map(|(before, after)| after.saturating_sub(before) / 1000);
+        println!("read-only throughput: {completed} bytes in {} us, CPU busy us {busy:?}", elapsed / 1000);
         let got = self.io(1, self.blocks - 1, 1);
         self.expect("read the last block", got, 0);
         let got = self.io(2, 0, 1);
@@ -443,6 +455,19 @@ impl Disk {
         let got = self.ask(&[3]);
         self.expect("a flush has nothing to do", got, 0);
     }
+}
+
+fn cpu_busy(system: Option<Handle>) -> Option<u64> {
+    let system = system?;
+    let mut total = 0;
+    for cpu in 0..64 {
+        match sys::raw(dross_abi::sys::SYSTEM_CPU_TIME, [system.0 as u64, cpu, 0, 0, 0, 0]) {
+            Ok(value) => total += value,
+            Err(dross_rt::Error::OutOfRange) => return Some(total),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn blocks(boot: &Bootstrap, mode: &str) -> bool {
@@ -457,7 +482,7 @@ fn blocks(boot: &Bootstrap, mode: &str) -> bool {
         "raw" => disk.raw_mode(),
         "install" => disk.install_mode(boot),
         "speed" => disk.speed_mode(),
-        _ => disk.read_only_mode(),
+        _ => disk.read_only_mode(boot.handle("resource/system")),
     }
     let channel = disk.channel;
     let passed = disk.failed == 0;

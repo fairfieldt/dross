@@ -1,7 +1,8 @@
 //! The network thread on dross, where it waits on the kernel's queue and netd, against `fake_webb3.FaultServer`:
 //! `test-qemu.py --webb3-net`. Bootstrap: `network` and `resolver`, `ca` and `epoch` for TLS, values `webb3` (HOST:PORT
-//! of the server), `closed` (a port nothing listens on) and `silent` (a port that accepts and says nothing). Each step
+//! of the server), `proxy` (HOST:PORT of a SOCKS5 proxy), `closed` (a port nothing listens on) and `silent` (a port that accepts and says nothing). Each step
 //! logs `netcheck: ok NAME` or `netcheck: FAIL NAME`, and the last `netcheck: done`. The server checks what it can see.
+//! With `fetch` (a path), it only gets that from `webb3`, with `webb3-at` as where to connect, and logs `netcheck: fetched`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -15,7 +16,7 @@ use dross_rt::{
     sync::{Receiver, channel},
     sys, thread,
 };
-use oscar_http::native::NativeNetwork;
+use oscar_http::{native::NativeNetwork, socks::Socks5};
 use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_webb3::{Net, News, Request, http::{Client, Patience}};
 
@@ -37,12 +38,12 @@ fn read_text(memory: Handle) -> Option<String> {
     Some(String::from_utf8(bytes).ok()?.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string())
 }
 
-fn connector(b: &Bootstrap) -> MaybeTls<NativeNetwork> {
-    let inner = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
+fn connector(b: &Bootstrap) -> MaybeTls<Socks5<NativeNetwork>> {
+    let inner = Socks5 { inner: NativeNetwork::new(b.handle("network"), b.handle("resolver")), proxy: b.value("proxy").map(String::from) };
     let Some(ca) = b.handle("ca") else { return MaybeTls::Plain(inner) };
     BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
     let roots = read_text(ca).expect("certificates");
-    MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now).expect("certificates"), peer: None })
+    MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now).expect("certificates"), peer: b.value("webb3-at").map(String::from) })
 }
 
 /// News until `found` picks something out, or `None` after `ms`.
@@ -76,7 +77,7 @@ fn folders(news: &Receiver<News>, machine: &str) -> bool {
 }
 
 struct Check {
-    connector: MaybeTls<NativeNetwork>,
+    connector: MaybeTls<Socks5<NativeNetwork>>,
     failures: u32,
 }
 
@@ -221,10 +222,35 @@ impl Check {
     }
 }
 
+fn fetch(mut connector: MaybeTls<Socks5<NativeNetwork>>, address: &str, path: &str) -> i32 {
+    let request = oscar_http::Request { method: "GET", path, headers: &[], body: None };
+    let patience = Duration::from_secs(60);
+    let timeouts = oscar_http::Timeouts { connect: patience, read: patience, write: patience };
+    let started = sys::clock();
+    let fetched = oscar_http::send(&mut connector, address, &request, timeouts).and_then(|mut response| {
+        let status = response.status();
+        response.read_to_end(16 << 20).map(|body| (status, body.len()))
+    });
+    let took_ms = (sys::clock() - started) / 1_000_000;
+    match fetched {
+        Ok((status, bytes)) => {
+            println!("netcheck: fetched {status} {bytes} bytes in {took_ms} ms");
+            i32::from(status != 200)
+        }
+        Err(why) => {
+            println!("netcheck: FAIL fetch: {why}");
+            1
+        }
+    }
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("netcheck bootstrap");
     let _ = sys::close(bootstrap);
+    if let Some(path) = b.value("fetch") {
+        return fetch(connector(&b), b.value("webb3").unwrap_or(""), path);
+    }
     let mut check = Check { connector: connector(&b), failures: 0 };
     check.run(b.value("webb3").unwrap_or(""), b.value("closed").unwrap_or("1"), b.value("silent").unwrap_or("1"));
     println!("netcheck: done, {} failed", check.failures);

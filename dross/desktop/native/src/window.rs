@@ -16,6 +16,12 @@ pub enum Event {
     Text(String),
     /// What the user is composing is now this.
     Preedit(Preedit),
+    TextEdit(oscar_desktop::input::TextEdit),
+    InputContext {
+        session: u64,
+        state: Option<oscar_desktop::input::TextState>,
+    },
+    TextReply(oscar_desktop::input::TextReply),
     Focus(bool),
     Close,
     /// The user chose this size. The next frame must cover all of it.
@@ -154,8 +160,20 @@ impl Window {
         let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(OPEN_TIMEOUT_MS))?;
         // The server may make a child window smaller, to fit the screen.
         let granted = match Packet::decode(&bytes[..n]) {
-            Ok(Packet { serial: 1, window, message: Message::CreatedShared { width: w, height: h } })
-                if window != 0 && w != 0 && h != 0 && w <= width && h <= height && nh == 1 =>
+            Ok(Packet {
+                serial: 1,
+                window,
+                message:
+                    Message::CreatedShared {
+                        width: w,
+                        height: h,
+                    },
+            }) if window != 0
+                && w != 0
+                && h != 0
+                && w <= MAX_DIMENSION
+                && h <= MAX_DIMENSION
+                && nh == 1 =>
             {
                 Some((window, w, h))
             }
@@ -184,6 +202,12 @@ impl Window {
             popups: PopupClient::default(),
             popup: None,
         })
+    }
+    pub fn send_message(&self, message: Message) -> Result<(), Error> {
+        let packet = Packet::new(0, self.id, message)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -522,6 +546,11 @@ impl Window {
                 self.in_flight = false;
                 None
             }
+            Message::TextEdit(edit) => Some(Event::TextEdit(edit)),
+            Message::InputContext { session, state } => {
+                Some(Event::InputContext { session, state })
+            }
+            Message::TextReply(reply) => Some(Event::TextReply(reply)),
             Message::Input(input) => Some(Event::Input(input)),
             Message::Text(text) => Some(Event::Text(text)),
             Message::Preedit(preedit) => Some(Event::Preedit(preedit)),

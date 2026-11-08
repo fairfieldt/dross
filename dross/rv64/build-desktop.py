@@ -59,6 +59,7 @@ def root(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--test', action='store_true')
+    parser.add_argument('--nvme-root', action='store_true', help='load the Linux root from the UUID-checked NVMe filesystem')
     args = parser.parse_args()
     mesa, data = os.environ['MESA'], os.environ['QUAKE_DATA']
     # build-gl.sh takes the loader from its ROOTFS, and the staged root has one.
@@ -81,7 +82,14 @@ def main():
                    env=dict(environment, MUSL=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1')))
     modules, _ = cohort.desktop()
     modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=ROOT / '../driver/target/gpud-musl/bin/gpud')
-    modules['rootfs.tar'] = root(data)
+    root_archive = root(data)
+    if args.nvme_root:
+        modules.pop('rootfs.tar', None)
+        marker = OUTPUT / 'nvme-root'
+        marker.write_text('Require the UUID-checked NVMe root; no RAM archive.\n')
+        modules['nvme-root'] = marker
+    else:
+        modules['rootfs.tar'] = root_archive
     modules['oscar-windowd-gl'] = OUTPUT / 'oscar-windowd-gl'
     modules['oscar-quakegl'] = ROOT / 'desktop/target/quakegl-musl/bin/oscar-quakegl'
     for name in NATIVE:
@@ -90,9 +98,9 @@ def main():
     modules['oscar-python'] = ROOT / 'target/micropython/cargo/riscv64gc-unknown-none-elf/release/oscar-python'
     # Scrawl's spelling.
     modules['en-words.txt'] = ROOT / 'desktop/scrawl/data/en-words.txt'
+    modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
-        modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if args.test:
         marker = OUTPUT / 'seat-test'

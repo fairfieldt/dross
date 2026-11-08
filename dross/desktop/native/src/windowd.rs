@@ -117,16 +117,41 @@ impl Drop for Connection {
 /// Pointer motion, gamepad state, keyboard state and focus wait here instead, each new one replacing the last, until
 /// the client has read everything sent to it (`release_held`). A press or release carries its own position and goes
 /// through the queue in order. Returns whether `packet` is held, and so dealt with.
+fn same_touch(a: &Packet, b: &Packet) -> bool {
+    a.window == b.window
+        && matches!((&a.message,&b.message),
+        (Message::Input(Input::Touch{device:ad,id:ai,..}),Message::Input(Input::Touch{device:bd,id:bi,..})) if ad==bd&&ai==bi)
+}
 fn hold_latest(connection: &mut Connection, packet: &Packet) -> bool {
+    if let Message::Input(Input::Touch { phase, .. }) = packet.message {
+        if phase == oscar_desktop::protocol::TouchPhase::Move {
+            if let Some(held) = connection.held.iter_mut().find(|p| same_touch(p, packet)) {
+                *held = packet.clone();
+            } else {
+                connection.held.push(packet.clone());
+            }
+            return true;
+        }
+        connection.held.retain(|p| !same_touch(p, packet));
+        return false;
+    }
     match packet.message {
         Message::Input(Input::Pointer { down, .. }) if down != connection.pointer_down => {
             connection.pointer_down = down;
             // This one says where the pointer is now, for this window.
-            let same = |m: &Packet| m.window == packet.window && matches!(m.message, Message::Input(Input::Pointer { .. }));
+            let same = |m: &Packet| {
+                m.window == packet.window
+                    && matches!(m.message, Message::Input(Input::Pointer { .. }))
+            };
             connection.held.retain(|m| !same(m));
             return false;
         }
-        Message::Input(Input::Pointer { .. } | Input::Gamepad { .. } | Input::KeyboardState { .. }) | Message::Focus(_) => {}
+        Message::Input(
+            Input::Pointer { .. } | Input::Gamepad { .. } | Input::KeyboardState { .. },
+        )
+        | Message::Focus(_)
+        | Message::InputContext { .. }
+        | Message::TextReply(_) => {}
         _ => return false,
     }
     let kind = core::mem::discriminant(&packet.message);
@@ -152,8 +177,13 @@ fn hold_past_limit(
     send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
 ) -> bool {
     let key = match packet.message {
-        Message::Input(Input::Pointer { .. }) => None,
-        Message::Input(Input::Key { usage, logical, state, .. }) => Some((usage, logical, state)),
+        Message::Input(Input::Pointer { .. } | Input::Touch { .. }) => None,
+        Message::Input(Input::Key {
+            usage,
+            logical,
+            state,
+            ..
+        }) => Some((usage, logical, state)),
         _ => return false,
     };
     let same_key = |m: &Packet, usage: u8, logical: Key| {
@@ -171,7 +201,9 @@ fn hold_past_limit(
         return false;
     }
     match key {
-        Some((usage, logical, KeyState::Release)) => connection.held.retain(|m| !same_key(m, usage, logical)),
+        Some((usage, logical, KeyState::Release)) => {
+            connection.held.retain(|m| !same_key(m, usage, logical))
+        }
         Some(_) => return false,
         None => {}
     }
@@ -270,7 +302,8 @@ fn delivery_kind(message: &Message) -> &'static str {
         Message::Input(Input::Key { .. }) => "key",
         Message::Text(_) => "text",
         Message::Preedit(_) => "preedit",
-        Message::Input(Input::Pointer { .. }) => "pointer",
+        Message::Input(Input::Pointer { .. } | Input::Touch { .. }) => "pointer",
+        Message::TextEdit(_) => "key",
         Message::Input(Input::Wheel { .. }) => "wheel",
         Message::Input(Input::SecondaryPress { .. }) => "wheel",
         Message::FrameDone => "frame-done",
@@ -386,6 +419,8 @@ pub const LAUNCHER_HOT_KEY: &[u8] = b"HOTK";
 pub const LAUNCHER_CONNECT: &[u8] = b"CONN";
 /// The same, for a client whose windows open centered.
 pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
+pub const LAUNCHER_CONNECT_APP: &[u8] = b"APPC";
+pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
 const LAUNCHER_BIT: u64 = 62;
 const MAX_CONNECTIONS: usize = 32;
 
@@ -421,6 +456,61 @@ fn connect(
 
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
+
+fn scale_input(input: Input, scale: u32) -> Input {
+    let scale = scale as i32;
+    match input {
+        Input::Touch {
+            device,
+            id,
+            x,
+            y,
+            phase,
+            time,
+        } => Input::Touch {
+            device,
+            id,
+            x: x.div_euclid(scale),
+            y: y.div_euclid(scale),
+            phase,
+            time,
+        },
+        Input::TouchFrame {
+            device,
+            time,
+            count,
+            mut contacts,
+            cancel,
+        } => {
+            for c in &mut contacts[..count as usize] {
+                c.x = c.x.div_euclid(scale);
+                c.y = c.y.div_euclid(scale);
+            }
+            Input::TouchFrame {
+                device,
+                time,
+                count,
+                contacts,
+                cancel,
+            }
+        }
+        Input::Pointer { x, y, down } => Input::Pointer {
+            x: x.div_euclid(scale),
+            y: y.div_euclid(scale),
+            down,
+        },
+        Input::Wheel { x, y, delta } => Input::Wheel {
+            x: x.div_euclid(scale),
+            y: y.div_euclid(scale),
+            delta,
+        },
+        Input::SecondaryPress { x, y } => Input::SecondaryPress {
+            x: x.div_euclid(scale),
+            y: y.div_euclid(scale),
+        },
+        other => other,
+    }
+}
 
 /// Collapse motion while preserving the position of every button transition.
 #[derive(Default)]
@@ -473,7 +563,13 @@ impl SeatThread {
         spawn_thread(Box::new(move || {
             let mut bytes = vec![0; MAX_PACKET];
             while let Ok(n) = read(input, &mut bytes, dross_rt::FOREVER) {
-                let Ok(Packet { message: Message::Input(event), .. }) = Packet::decode(&bytes[..n]) else { break };
+                let Ok(Packet {
+                    message: Message::Input(event),
+                    ..
+                }) = Packet::decode(&bytes[..n])
+                else {
+                    break;
+                };
                 if let Input::Pointer { x, y, .. } = event {
                     let position = (x.clamp(0, width as i32 - 1), y.clamp(0, height as i32 - 1));
                     *seat.position.lock() = position;
@@ -585,6 +681,7 @@ pub struct Display {
     rgb: bool,
     width: u32,
     height: u32,
+    scale: u32,
 }
 impl Display {
     /// Where a compositor can draw directly: an uploaded staging surface, which is cached memory. A real
@@ -593,10 +690,14 @@ impl Display {
         (self.present.is_some() && !self.rgb && self.stride == self.width as usize).then_some(self.at)
     }
     pub fn present(&mut self, canvas: &Canvas) {
-        self.present_pixels(canvas.pixels(), canvas.width());
+        self.present_damage(canvas, &[canvas.bounds()]);
     }
     /// Copies only what changed: writing to the framebuffer is the slowest step of a frame.
     pub fn present_damage(&mut self, canvas: &Canvas, damage: &[Rect]) {
+        assert_eq!(
+            (canvas.width() * self.scale, canvas.height() * self.scale),
+            (self.width, self.height)
+        );
         let width = canvas.width() as usize;
         let pixels = canvas.pixels();
         dross_rt::io::device_fence();
@@ -612,22 +713,42 @@ impl Display {
                     } else {
                         pixel
                     };
-                    // SAFETY: as in present_pixels, and the rectangle is inside the canvas,
-                    // which main checked against the display's geometry.
-                    unsafe {
-                        self.at
-                            .add(y * self.stride + rect.x as usize + i)
-                            .write_volatile(pixel);
+                    let scale = self.scale as usize;
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            // SAFETY: the canvas scaled by this integer exactly fits the validated display mapping.
+                            unsafe {
+                                self.at
+                                    .add(
+                                        (y * scale + dy) * self.stride
+                                            + (rect.x as usize + i) * scale
+                                            + dx,
+                                    )
+                                    .write_volatile(pixel);
+                            }
+                        }
                     }
                 }
             }
         }
         dross_rt::io::device_fence();
         if self.present.is_some() {
+            let damage: Vec<_> = damage
+                .iter()
+                .map(|r| r.intersect(canvas.bounds()))
+                .map(|r| {
+                    Rect::new(
+                        r.x * self.scale as i32,
+                        r.y * self.scale as i32,
+                        r.w * self.scale,
+                        r.h * self.scale,
+                    )
+                })
+                .collect();
             let ranges = crate::present::damage_ranges(
-                damage,
-                canvas.width(),
-                canvas.height(),
+                &damage,
+                self.width,
+                self.height,
                 self.stride as u64,
                 self.offset,
                 self.bytes,
@@ -759,7 +880,27 @@ fn run_common(
         "bgr" => false,
         _ => return 1,
     };
-    let (logical_width, logical_height) = logical.unwrap_or((width, height));
+    // The CPU compositor uses logical surfaces and integer replication for a high-density panel.
+    // Explicit logical geometry belongs to the caller (e.g. a GPU compositor's panel rotation).
+    let scale = if logical.is_some() {
+        1
+    } else {
+        b.value_u64("scale").unwrap_or(1)
+    };
+    if !(1..=4).contains(&scale)
+        || !(width as u64).is_multiple_of(scale)
+        || !(height as u64).is_multiple_of(scale)
+    {
+        return 1;
+    }
+    let scale = scale as u32;
+    let (logical_width, logical_height) = logical.unwrap_or((width / scale, height / scale));
+    dross_rt::println!(
+        "windowd: {}x{} scale {}",
+        logical_width,
+        logical_height,
+        scale
+    );
     let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
     if let Some(layouts) = b.value("layout") {
@@ -798,6 +939,7 @@ fn run_common(
         rgb,
         width,
         height,
+        scale,
     };
     if let Some(memory) = display.compose_memory() && (logical_width, logical_height) == (width, height) {
         // SAFETY: main validated stride, height and the mapping, which lasts as long as this program, and
@@ -821,6 +963,9 @@ fn run_common(
                 return 1;
             }
             let id = connections.len() as u32 + 1;
+            if name == "client/keyboard" {
+                server.set_input_service(id, b.value("mobile") == Some("1"));
+            }
             sys::channel_bind(*h, notify, 1 << id).expect("bind client");
             connections.push(Connection {
                 id,
@@ -858,8 +1003,12 @@ fn run_common(
                 return 1;
             }
             for _ in 0..SEAT_BATCH {
-                let Some(input) = thread.queue.lock().pop_front() else { break };
-                seat.push(input, |input| queue(&mut connections, server.input(input)));
+                let Some(input) = thread.queue.lock().pop_front() else {
+                    break;
+                };
+                seat.push(scale_input(input, scale), |input| {
+                    queue(&mut connections, server.input(input))
+                });
             }
         } else {
             for _ in 0..SEAT_BATCH {
@@ -869,7 +1018,9 @@ fn run_common(
                             message: Message::Input(input),
                             ..
                         }) => {
-                            seat.push(input, |input| queue(&mut connections, server.input(input)));
+                            seat.push(scale_input(input, scale), |input| {
+                                queue(&mut connections, server.input(input))
+                            });
                         }
                         _ => return 1,
                     },
@@ -890,6 +1041,26 @@ fn run_common(
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_ACTIVATE => {
+                        let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
+                        let result = server.activate_app(name);
+                        let found = result.is_some();
+                        if let Some(out) = result {
+                            queue(&mut connections, out);
+                        }
+                        let _ = sys::channel_write(
+                            channel,
+                            &[b'A', b'C', b'T', b'V', u8::from(found)],
+                            &[],
+                        );
+                    }
+                    Ok((n, 1)) if n > 4 && bytes[..4] == *LAUNCHER_CONNECT_APP => {
+                        let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
+                        let id = next_connection;
+                        if connect(&mut connections, &mut next_connection, notify, handles[0]) {
+                            server.name_app(id, name);
+                        }
+                    }
                     Ok((n, 1))
                         if matches!(&bytes[..n], LAUNCHER_CONNECT | LAUNCHER_CONNECT_CENTERED) =>
                     {
@@ -1009,7 +1180,9 @@ fn run_common(
                                     let (serial, parent) = (p.serial, p.window);
                                     let mut out = server.request(id, p);
                                     // A surface that can't be made refuses the popup, as its budget would.
-                                    if let Some(placed) = out.iter().position(|d| matches!(d.packet.message, Message::PopupPlaced { .. })) {
+                                    if let Some(placed) = out.iter().position(|d| {
+                                        matches!(d.packet.message, Message::PopupPlaced { .. })
+                                    }) {
                                         let popup = out[placed].packet.window;
                                         let Message::PopupPlaced { width, height, .. } = out[placed].packet.message else {
                                             unreachable!()
@@ -1168,6 +1341,77 @@ pub mod cost;
 
 #[cfg(test)]
 mod seat_tests {
+    #[test]
+    fn integer_scale_maps_edges_and_keeps_keys() {
+        use super::*;
+        let pointer = Input::Pointer {
+            x: 1079,
+            y: 2339,
+            down: true,
+        };
+        assert_eq!(
+            scale_input(pointer, 3),
+            Input::Pointer {
+                x: 359,
+                y: 779,
+                down: true
+            }
+        );
+        assert_eq!(
+            scale_input(
+                Input::Pointer {
+                    x: -1,
+                    y: -1,
+                    down: false
+                },
+                3
+            ),
+            Input::Pointer {
+                x: -1,
+                y: -1,
+                down: false
+            }
+        );
+        let key = Input::press(oscar_desktop::protocol::Key::Enter, Default::default());
+        assert_eq!(scale_input(key, 3), key);
+    }
+
+    #[test]
+    fn scaled_damage_respects_stride_clip_and_color() {
+        use super::*;
+        let mut canvas = Canvas::new(2, 2).unwrap();
+        canvas
+            .pixels_mut()
+            .copy_from_slice(&[0x112233, 0x445566, 0x778899, 0xaabbcc]);
+        let mut pixels = vec![0xdeadbeef; 8 * 6];
+        let mut display = Display {
+            notify: Handle(0),
+            frames: HeldFrames::default(),
+            present: None,
+            offset: 0,
+            bytes: (pixels.len() * 4) as u64,
+            at: pixels.as_mut_ptr(),
+            stride: 8,
+            rgb: true,
+            width: 6,
+            height: 6,
+            scale: 3,
+        };
+        display.present_damage(&canvas, &[Rect::new(1, 1, 99, 99)]);
+        for y in 0..6 {
+            for x in 0..8 {
+                assert_eq!(
+                    pixels[y * 8 + x],
+                    if y >= 3 && (3..6).contains(&x) {
+                        0xccbbaa
+                    } else {
+                        0xdeadbeef
+                    }
+                );
+            }
+        }
+    }
+
     use super::*;
     #[test]
     fn frame_done_waits_for_the_scene_on_a_render_thread_only() {

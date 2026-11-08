@@ -144,6 +144,9 @@ pub struct Ui<B: Backend> {
     unhandled: Option<(Key, Mods, String)>,
     /// What the backend last heard.
     text_state: TextState,
+    edit_state: Option<oscar_desktop::input::TextState>,
+    text_revision: u64,
+    panel_requested: bool,
     /// Dialogs open over this window, which its `wait` serves.
     pub(crate) dialogs: Vec<Held<B>>,
     pub(crate) next_dialog: u32,
@@ -254,7 +257,11 @@ impl<B: Backend> Ui<B> {
         }
     }
 
-    fn opened(backend: B, options: UiOptions) -> Result<Self, BackendError> {
+    fn opened(backend: B, mut options: UiOptions) -> Result<Self, BackendError> {
+        if let Some((w, h)) = backend.dimensions() {
+            options.width = w;
+            options.height = h;
+        }
         let scale = options.scale.max(1);
         let canvas =
             Canvas::new(options.width, options.height).map_err(|_| BackendError::Protocol)?;
@@ -319,6 +326,9 @@ impl<B: Backend> Ui<B> {
             eat_text: false,
             unhandled: None,
             text_state: TextState::default(),
+            edit_state: None,
+            text_revision: 0,
+            panel_requested: false,
             dialogs: Vec::new(),
             next_dialog: 0,
         };
@@ -651,6 +661,7 @@ impl<B: Backend> Ui<B> {
             }
             self.shared.now = self.backend.now();
             self.send_clipboard()?;
+            self.sync_text_input()?;
             self.pump()?;
             self.serve_dialogs();
             // Each input can produce an event, so a flood mustn't keep painting away.
@@ -714,6 +725,121 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    fn current_text_input(&self) -> Option<oscar_desktop::input::TextState> {
+        if !self.shared.window_focused || self.shared.overlay.is_some() {
+            return None;
+        }
+        let index = self.shared.focus?;
+        let node = &self.tree.nodes[index as usize];
+        if !node.live || !usable(&self.tree, index) {
+            return None;
+        }
+        let mut state = node.widget.as_ref()?.text_snapshot()?;
+        state.widget = ((node.generation as u64) << 32) | (index as u64 + 1);
+        state.revision = 0;
+        let (x, y) = self.tree.origin(index);
+        let scale = self.shared.scale;
+        state.caret.x = state.caret.x.saturating_add(x).saturating_mul(scale as i32);
+        state.caret.y = state.caret.y.saturating_add(y).saturating_mul(scale as i32);
+        state.caret.w = state.caret.w.saturating_mul(scale);
+        state.caret.h = state.caret.h.saturating_mul(scale);
+        Some(state)
+    }
+    fn sync_text_input(&mut self) -> Result<(), BackendError> {
+        let state = self.current_text_input();
+        let mut previous = self.edit_state.clone();
+        if let Some(s) = &mut previous {
+            s.revision = 0;
+        }
+        if state != previous {
+            self.text_revision = self.text_revision.wrapping_add(1).max(1);
+            self.edit_state = state.map(|mut s| {
+                s.revision = self.text_revision;
+                s
+            });
+            self.backend.set_text_input(self.edit_state.clone())?;
+        }
+        if core::mem::take(&mut self.panel_requested) && self.edit_state.is_some() {
+            self.backend.show_input_panel(true)?;
+        }
+        Ok(())
+    }
+    fn text_edit(&mut self, edit: oscar_desktop::input::TextEdit) -> Result<(), BackendError> {
+        self.sync_text_input()?;
+        let valid = self
+            .edit_state
+            .as_ref()
+            .is_some_and(|s| s.widget == edit.widget && s.revision == edit.revision && (!matches!(edit.command,oscar_desktop::input::EditCommand::Action)||s.options.action_enabled));
+        let mut accepted = false;
+        if valid && let Some(focus) = self.shared.focus {
+            accepted = match &edit.command {
+                oscar_desktop::input::EditCommand::Key { key, mods } => {
+                    self.key(0, *key, KeyState::Press, *mods);
+                    if let Key::Character(c) = key && !mods.shortcut() && !mods.has(Mods::ALT) {
+                        let mut bytes = [0;4];self.text(c.encode_utf8(&mut bytes));
+                    }
+                    true
+                }
+                oscar_desktop::input::EditCommand::Action
+                    if self.edit_state.as_ref().is_some_and(|s| {
+                        s.options.action == oscar_desktop::input::EnterAction::Next
+                            && s.options.action_enabled
+                    }) =>
+                {
+                    let ok = dispatch(
+                        &mut self.tree,
+                        &mut self.shared,
+                        focus,
+                        &InputEvent::TextEdit(&oscar_desktop::input::EditCommand::Finish),
+                    ) == Handled::Yes;
+                    if ok {
+                        let mut order = Vec::new();
+                        collect_focusable(&self.tree, self.root, &mut order);
+                        order.retain(|i| {
+                            self.tree.nodes[*i as usize]
+                                .widget
+                                .as_ref()
+                                .is_some_and(|w| w.text_snapshot().is_some())
+                        });
+                        if let Some(at) = order.iter().position(|i| *i == focus)
+                            && let Some(next) = order.get(at + 1)
+                        {
+                            set_focus(&mut self.tree, &mut self.shared, Some(*next));
+                        }
+                    }
+                    ok
+                }
+                _ => {
+                    dispatch(
+                        &mut self.tree,
+                        &mut self.shared,
+                        focus,
+                        &InputEvent::TextEdit(&edit.command),
+                    ) == Handled::Yes
+                }
+            };
+        }
+        self.sync_text_input()?;
+        if accepted
+            && self
+                .edit_state
+                .as_ref()
+                .is_some_and(|s| s.revision == edit.revision)
+        {
+            self.text_revision = self.text_revision.wrapping_add(1).max(1);
+            if let Some(s) = &mut self.edit_state {
+                s.revision = self.text_revision;
+            }
+        }
+        self.backend
+            .reply_text_input(oscar_desktop::input::TextReply {
+                session: edit.session,
+                sequence: edit.sequence,
+                accepted,
+                state: self.edit_state.clone(),
+            })
+    }
+
     /// Tells the backend what controls did with the clipboard.
     fn send_clipboard(&mut self) -> Result<(), BackendError> {
         if let Some(text) = self.shared.copied.take() {
@@ -750,7 +876,11 @@ impl<B: Backend> Ui<B> {
                 return Ok(());
             };
             match event {
+                BackendEvent::TextEdit(edit) => self.text_edit(edit)?,
                 BackendEvent::Input(input) => {
+                    if matches!(input, Input::Pointer { down: true, .. }) {
+                        self.panel_requested = true;
+                    }
                     self.since_frame = self.since_frame.saturating_add(1);
                     self.input(input);
                 }
@@ -763,6 +893,9 @@ impl<B: Backend> Ui<B> {
                     self.preedit(&preedit);
                 }
                 BackendEvent::Focus(focused) => {
+                    if !focused {
+                        self.cancel_pointer();
+                    }
                     self.quiet_tip();
                     self.shared.window_focused = focused;
                     self.shared.events.push_back(Event::WindowFocus(focused));
@@ -1071,7 +1204,12 @@ impl<B: Backend> Ui<B> {
         if self.shared.needs_layout {
             self.layout();
         }
+        self.reveal_input();
+        if self.shared.needs_layout {
+            self.layout();
+        }
         self.send_text_state()?;
+        self.sync_text_input()?;
         self.settle_overlay();
         if self.cursor != self.sent_cursor {
             self.sent_cursor = self.cursor;
@@ -1315,7 +1453,15 @@ impl<B: Backend> Ui<B> {
                 state,
                 mods,
             } => self.key(usage, logical, state, mods),
-            Input::SeatKey { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {}
+            Input::Touch {
+                phase: oscar_desktop::protocol::TouchPhase::Cancel,
+                ..
+            } => self.cancel_pointer(),
+            Input::Touch { .. }
+            | Input::TouchFrame { .. }
+            | Input::SeatKey { .. }
+            | Input::KeyboardState { .. }
+            | Input::Gamepad { .. } => {}
         }
     }
 
@@ -1389,7 +1535,9 @@ impl<B: Backend> Ui<B> {
         }
         let mut order = Vec::new();
         collect_focusable(&self.tree, id.index, &mut order);
-        let Some(first) = order.first().copied() else { return false };
+        let Some(first) = order.first().copied() else {
+            return false;
+        };
         set_focus(&mut self.tree, &mut self.shared, Some(first));
         self.reveal(first);
         true
@@ -1594,6 +1742,20 @@ impl<B: Backend> Ui<B> {
         true
     }
 
+    fn cancel_pointer(&mut self) {
+        if let Some(target) = self.shared.capture.or(self.shared.overlay) {
+            dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                target,
+                &InputEvent::PointerCancel,
+            );
+        }
+        self.shared.capture = None;
+        self.pointer_down = false;
+        self.overlay_press = false;
+        self.last_click = None;
+    }
     fn pointer(&mut self, x: i32, y: i32, down: bool) {
         self.route_pointer(x, y, down);
         self.track_cursor();
@@ -1915,6 +2077,47 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    fn reveal_input(&mut self) {
+        if self.shared.capture.is_some() {
+            return;
+        }
+        let Some(index) = self.shared.focus else {
+            return;
+        };
+        let Some(state) = self.tree.nodes[index as usize]
+            .widget
+            .as_ref()
+            .and_then(|w| w.text_snapshot())
+        else {
+            return;
+        };
+        let node = &self.tree.nodes[index as usize];
+        let (mut y, height, mut at) = (
+            node.rect.y + state.caret.y,
+            state.caret.h.max(1),
+            node.parent,
+        );
+        while let Some(parent) = at {
+            let moved = self.tree.nodes[parent as usize]
+                .widget
+                .take()
+                .map(|mut widget| {
+                    let mut cx = Cx {
+                        tree: &mut self.tree,
+                        shared: &mut self.shared,
+                        node: parent,
+                    };
+                    let moved = (widget.as_mut() as &mut dyn core::any::Any)
+                        .downcast_mut::<Scroll>()
+                        .map_or(0, |scroll| scroll.reveal(&mut cx, y, height));
+                    self.tree.nodes[parent as usize].widget = Some(widget);
+                    moved
+                });
+            let node = &self.tree.nodes[parent as usize];
+            y = y + moved.unwrap_or(0) + node.rect.y;
+            at = node.parent;
+        }
+    }
     /// Every control in the tree, in tab order.
     fn all(&self) -> Vec<u32> {
         let mut out = Vec::new();
@@ -2237,7 +2440,10 @@ pub(crate) fn dispatch(
         shared,
         node: index,
     };
-    let handled = widget.event(&mut cx, event);
+    let handled = match event {
+        InputEvent::TextEdit(command) => widget.edit_text_input(&mut cx, command),
+        _ => widget.event(&mut cx, event),
+    };
     if tree.nodes[index as usize].live {
         tree.nodes[index as usize].widget = Some(widget);
     }

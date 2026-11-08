@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-# DROSS_LINUX_ARCH selects the architecture, as unix/cc does: x86_64 by default, riscv64 for the Unmatched.
+# DROSS_LINUX_ARCH selects the architecture, as unix/cc does.
 arch=${DROSS_LINUX_ARCH:-x86_64}
 case "$arch" in
     riscv64) rust_target=riscv64gc-unknown-linux-musl; static=' -C target-feature=+crt-static' ;;
+    aarch64) rust_target=aarch64-unknown-linux-musl; static=' -C target-feature=+crt-static' ;;
     *) rust_target=$arch-unknown-linux-musl; static= ;;
 esac
 tools=target/doom-tools/$arch

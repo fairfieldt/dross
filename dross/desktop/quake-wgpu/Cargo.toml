@@ -1,0 +1,26 @@
+[package]
+name = "oscar-quake-wgpu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+members = ["vendor/richter", "platform/audio"]
+resolver = "2"
+
+[dependencies]
+anyhow = "1"
+richter = { path = "vendor/richter" }
+wgpu = { version = "=30.0.1", default-features=false, features=["std","parking_lot","vulkan","vulkan-portability","wgsl","spirv"] }
+oscar-wgpu = { path = "../wgpu" }
+oscar-desktop-native = { path = "../native" }
+oscar-desktop = { path = "../core" }
+dross-rt = { path = "../../user/rt", default-features=false }
+chrono = "0.4"
+cgmath = "0.17"
+log = "0.4"
+failure="0.1"
+winit = {version="0.25",default-features=false,features=["x11"]}
+
+[profile.release]
+panic = "abort"

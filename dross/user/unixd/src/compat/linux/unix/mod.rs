@@ -8,6 +8,7 @@ pub mod locks;
 pub mod mount;
 mod multiplex;
 pub mod net;
+pub mod netlink;
 mod processes;
 mod procfs;
 pub mod pty;
@@ -49,6 +50,8 @@ pub struct State {
     pub alarm: Mutex<signals::Alarm>,
     /// What it was started as, for /proc: NUL-separated arguments, and the program's path.
     pub cmdline: Mutex<Vec<u8>>,
+    /// The exact auxiliary vector installed by exec, including AT_NULL.
+    pub auxv: Mutex<Vec<u8>>,
     pub exe: Mutex<String>,
 }
 #[derive(Clone)]
@@ -83,6 +86,7 @@ impl State {
             ctty: Mutex::new(None),
             alarm: Mutex::new(signals::Alarm::new()),
             cmdline: Mutex::new(Vec::new()),
+            auxv: Mutex::new(Vec::new()),
             exe: Mutex::new(String::new()),
         }
     }
@@ -100,6 +104,9 @@ pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Opt
         return Some(result);
     }
     if let Some(result) = signals::dispatch(p, frame, n, a) {
+        return Some(result);
+    }
+    if let Some(result) = netlink::dispatch(p, n, a) {
         return Some(result);
     }
     if let Some(result) = net::dispatch(p, n, a) {

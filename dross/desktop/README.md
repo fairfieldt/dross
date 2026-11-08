@@ -93,6 +93,8 @@ dock), 30% CDE (inset front panel, slate surfaces, grouped controls), 10% System
 tabs). These are toolkit theme constants and rendering primitives, not image
 assets. Controls have concrete actions; the UI carries no infrastructure labels.
 
+[Touch shell and keyboard design](TOUCH.md) covers phone and Deck presentation, the shared launcher and the implemented text-input API. The [6T QEMU layout emulator](../aarch64/PHONE.md) runs real apps and the system keyboard at native 6T/Deck resolutions in both orientations.
+
 ## Launching
 
 `launcher/` starts each program in its environment: native or Linux. A handle it was given as `grant/PROGRAM/NAME`
@@ -129,7 +131,8 @@ With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and t
 for checking dates; without it no certificate is accepted. `webb3/ca/roots.pem` has the roots for Let's Encrypt, which
 signs `webb3.tdf.sh`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
 machine can't reach, and the server must still prove it is the name in `webb3`. Without a `ca` grant it uses plain HTTP.
-`%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
+`%proxy=ADDRESS:PORT` makes its connections through a SOCKS5 proxy, such as `tailscaled`'s, which also resolves the names; a
+server's name then needs the proxy to know it. `%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
 
 The real server, from indite, whose LAN address is the only one its port admits (homelab's `hosts/webb3`):
 
@@ -268,6 +271,7 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/oscar/bin/VERSION/NAME` | Programs, by window protocol version | Closing and reopening it, or rebooting for the launcher, session and window server |
 | `/oscar/apps.conf` | What the launcher lists | The launcher's next opening |
 | `/oscar/desktop.conf` | Starts the session and the launcher; read by init after the root is up | Reboot |
+| `/oscar/bin/tailscaled`, `/oscar/bin/tailscale`, `/etc/tailscale.sh` | The tailnet, in a loop that restarts it. Enrolling is in the script's comment; `/var/lib/tailscale` keeps the node's keys | Reboot |
 | `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud`, `/usr/lib/libgpud-new.so` | Handed out when the desktop starts | Reboot |
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 

@@ -46,6 +46,7 @@ pub fn run(sizes: &[(u32, u32)], clock: impl Fn() -> u64, mut say: impl FnMut(&s
                 rgb: false,
                 width: SCREEN.0,
                 height: SCREEN.1,
+                scale: 1,
             };
             let done = server.present_shared(2, id, 1, |pixels| surface.read(0, pixels)).expect("first frame");
             assert_eq!(done.packet.message, Message::FrameDone);

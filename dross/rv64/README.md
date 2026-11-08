@@ -51,7 +51,7 @@ physical U74 core acceptance result.
 
 ## Hardware-tested Unmatched handoff
 
-Validated on the original HiFive Unmatched A00, PCB revision 3, with 16 GiB
+The machine is named **Five**. Validated on the original HiFive Unmatched A00, PCB revision 3, with 16 GiB
 RAM, four U74 application harts, and the stock 2021-04-07 U-Boot 2021.01.
 The acceptance suite passed on hardware, including repeated PLIC/UART delivery.
 Current development boots fetch the image over the network through a U-Boot
@@ -66,13 +66,17 @@ tool environment `hostname` is `pinkerton.local`; the Tailscale CLI reports
 `ms.tdf.sh`. The Unmatched itself has no persistent SSH test service. UART is
 `/dev/cu.usbserial-201201` (channel B, 115200 8N1); OpenOCD uses channel A
 through `rv64/unmatched.cfg`. Coordinate exclusive ownership before opening
-either interface. Do not run a second serial terminal alongside the runner.
+either interface. Rediscover channel B after a host reboot; the example path is
+not stable. Do not run a second serial terminal alongside the runner.
 
 The board must already have power. JTAG warm reset is tested. The current
 shortcuts are `computer3poweron` and `computer3poweroff`, but this A00 board
 requires a physical power-button press after AC restoration. Leave the
-in-progress Uno/relay controller alone. There is no GPU lease for these board
-or CPU-only QEMU tests; Voyage CUDA/model jobs have their separate gpuq rules.
+in-progress Uno/relay controller alone; it is not wired to the power-button header.
+Reserve `five` through gpuq on controller `ms.tdf.sh`, then retain the existing
+`unmatched-board` lock inside `gpuq --on five run ID -- ...`. See
+[hardware coordination](../stability/HARDWARE.md#controller-reservations-five-and-deck).
+CPU-only QEMU on Voyage needs no GPU lease.
 
 From `dross/`, use a new result directory for every invocation:
 
@@ -80,7 +84,8 @@ From `dross/`, use a new result directory for every invocation:
 board_log_dir="$PWD/../results/rv64/hardware-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$board_log_dir"
 ./rv64/build.sh rv-smoke
-python3 rv64/run-unmatched.py target/dross-rv64.Image \
+gpuq --on five run ID -- unmatched-board run --name '#TASK' --class normal --seconds 180 -- \
+  python3 rv64/run-unmatched.py target/dross-rv64.Image \
   --port /dev/cu.usbserial-201201 --log "$board_log_dir/smoke.log" \
   --expect 'rv-smoke: PASS'
 ```

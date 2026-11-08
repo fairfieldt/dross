@@ -55,7 +55,15 @@
 
 #define MP_STATE_PORT MP_STATE_VM
 #define MICROPY_HW_BOARD_NAME "Oscar"
+#if defined(__aarch64__)
+#define MICROPY_HW_MCU_NAME "aarch64"
+#elif defined(__riscv) && __riscv_xlen == 64
+#define MICROPY_HW_MCU_NAME "riscv64"
+#elif defined(__x86_64__)
 #define MICROPY_HW_MCU_NAME "x86-64"
+#else
+#error Unsupported MicroPython target
+#endif
 #define MICROPY_PY_SYS_PLATFORM "oscar"
 
 #define MICROPY_MAKE_POINTER_CALLABLE(p) ((void *)((mp_uint_t)(p)))

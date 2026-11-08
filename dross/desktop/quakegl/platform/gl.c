@@ -15,10 +15,19 @@ extern void oscar_present (void);
 extern void oscar_window_size (int *w, int *h);
 
 /* A jump through a pointer EGL fills in: no prototypes, so the engine's own declarations stand. */
+#if defined(__aarch64__)
+#define T(name) \
+    void *oscar_##name; \
+    __asm__ (".pushsection .text\n.globl " #name "\n.type " #name ", @function\n" #name \
+             ":\n\tadrp x16, :got:oscar_" #name "\n\tldr x16, [x16, :got_lo12:oscar_" #name "]\n\tldr x16, [x16]\n\tbr x16\n.size " #name ", .-" #name "\n.popsection\n");
+#elif defined(__riscv)
 #define T(name)                                                                                                     \
 	void *oscar_##name;                                                                                             \
 	__asm__ (".pushsection .text\n.globl " #name "\n.type " #name ", @function\n" #name                             \
 			 ":\n\tla t0, oscar_" #name "\n\tld t0, 0(t0)\n\tjr t0\n.size " #name ", .-" #name "\n.popsection\n");
+#else
+#error Unsupported Quake OpenGL dispatch architecture
+#endif
 #include "gl-functions.h"
 #undef T
 

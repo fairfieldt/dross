@@ -78,6 +78,7 @@ extern "C" fn oscar_console_write(bytes: *const u8, length: usize) {
             Ok(()) => bytes = &bytes[piece.len()..],
             // The terminal's queue is full: its reader is behind.
             Err(Error::ShouldWait) => thread::sleep(Duration::from_millis(1)),
+            Err(Error::PeerClosed) => sys::exit(0),
             Err(_) => return,
         }
     }
@@ -92,6 +93,10 @@ extern "C" fn oscar_console_read() -> c_int {
         state.input_at = 0;
         match sys::channel_read(console, &mut state.input, &mut [], FOREVER) {
             Ok((length, _)) => state.input.truncate(length),
+            // MicroPython ignores negative input values; terminal EOF must end
+            // the process, including raw REPL and scripts writing continuously.
+            // results/continuing-work-20261107/python-console-eof/
+            Err(Error::PeerClosed) => sys::exit(0),
             Err(_) => {
                 state.input.clear();
                 return -1;

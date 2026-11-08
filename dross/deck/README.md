@@ -184,6 +184,11 @@ were repeated and passed. Evidence is `results/deck-20261104/boot124/`.
 
 ## Hardware and recovery
 
+Reserve `deck` in gpuq before physical access. Run on controller `ms.tdf.sh`
+through `gpuq --on deck run ID -- lockf -t 3600 /tmp/deck.lock COMMAND`, retaining
+one legacy lock. Release only after restoring the device and owned boot files.
+See [controller coordination](../stability/HARDWARE.md#controller-reservations-five-and-deck).
+
 Test unit: Jupiter LCD, BIOS F7A0133 since 2026-11-05 (F7A0131 before), AMD Van Gogh `1002:163f`, eight logical CPUs.
 The Anker A8380 dock contains an RTL8153 (`0bda:8153`) and VIA USB hubs.
 The recovered SteamOS CPU inventory confirms no x2APIC or TSC-deadline support.
@@ -237,15 +242,14 @@ BootInfo. It rejects overflow and missing allocations instead of truncating
 the map. Host checks cover reclaim safety, descriptor boundaries and errors;
 the eight-CPU xAPIC/native timer regression also passed.
 
-The Logitech C922 (`046d:085c`) on the development Mac sees the whole screen.
-Run `python3 dross/deck/camera-server.py` in a Terminal with Camera permission.
-It binds to the Mac's tailnet address and serves the latest frame at
-`http://ms.tdf.sh:8766/frame.jpg`, with capture health at `/healthz`. Keep that
-Terminal open; agents retrieve frames over HTTP. This avoids the background
-worker's camera authorization failure, which coincided with its executable being replaced.
-Use bounded periodic HTTP captures for boot attempts so transient console
-output is retained. Firmware renders in the panel's portrait
-800x1280 orientation; camera frames may need rotation for inspection.
+The authorized observation camera is exactly **C922 Pro Stream Webcam**
+(`046d:085c`, serial `F87BA25F`). Select that device explicitly for video only;
+do not enumerate or open other cameras, microphones or default devices. The
+2026-11-07 exact-device helper and before/dross/SteamOS captures are retained in
+`results/hardware-recovery-20261107/` and
+`results/continuing-work-20261107/deck-pilot/`. The old camera HTTP server is not
+running. Firmware renders in portrait 800x1280 orientation; inspect the actual
+frame rather than treating capture success as a successful boot.
 The default automatic exposure washed out the loader text. For readable console
 captures, `uvc-util` from `jtfrey/uvc-util` commit `8110da7025c9` was built in
 `/tmp/deck-uvc-util`; select vendor/product `0x046d:0x085c`, set
@@ -508,11 +512,13 @@ python3 dross/deck/build-desktop.py \
   --firmware /path/to/captured-firmware \
   --host-key /path/to/dedicated-dropbear-hostkey \
   --authorized-key /path/to/development-client.pub \
-  --address 192.168.0.206/24 --gateway 192.168.0.1
+  --address 192.168.0.206/24 --gateway 192.168.0.1 \
+  --data --quake-data /path/to/private-quake-data \
+  --source-sha "$(git rev-parse HEAD)"
 ```
 
 Use the dock's reserved address, not another machine's address. Supply the
-nine captured `vangogh_*.bin` files and dedicated development SSH keys. The
+ten captured `vangogh_*.bin` files and dedicated development SSH keys. The
 Dropbear private host key stays in local build output and the image; do not
 commit or publish that image. The QEMU test keys are not used.
 
@@ -523,32 +529,36 @@ renderer and Unix tools. Output is `dross/target/deck-desktop/DROSS.EFI`, with
 component hashes, init configuration and package provenance beside it. It
 does not write USB, change boot entries or boot a machine.
 
-The normal image runs exact offscreen and native-Memory checks, starts the
-watchdog feeder, and opens a real BusyBox shell in the landscape GPU desktop.
-`--data` also serves the first USB disk's first Linux GPT partition, as read-write ext4, at `/data`. Format it
-with `mkfs.ext4 -b 4096`. To keep private data such as game files off the boot image, put them there.
-The Steam button or Super-Space opens the launcher, which offers Quake; see
-[its README](../desktop/quake/README.md). The image holds no game data; with `--data`, Quake looks in
-`quake/` on that partition.
+The full image runs the offscreen checks, starts the watchdog feeder and opens
+BusyBox in the landscape desktop. Super-Space opens the exact `apps.conf` list:
+Scrawl, Notepad, Six, Terminal, Oscar chat, Webb3, MicroPython, Controls, Doom and
+Quake. Every program comes from this build. Fonts, spelling data, the Webb3 CA
+and Freedoom are in the boot runtime; private Quake data stays on `/data`.
 
-`--six`, with `--data`, adds Six to the launcher, and adds only `oscar-six`, `six-run` and symbolic links to the image. Its project and its tools are on that partition. On a Linux
-machine, with the partition mounted at `/mnt`, after `python3 linux/selfhost/fetch.py`:
+Build from a clean checkout or a verified source archive. `--source-sha` names
+that source; boot prints it and the app hashes. `--quake-data` must contain
+`id1/pak0.pak`. The builder prepares `target/deck-desktop/data-root`, with
+`home/`, editable `src/` and `quake/`. `--source-tree` can choose another project.
+`--six` additionally fetches and prepares the pinned compiler, Git and language
+tools under `tools/`, with links from the boot root. Six is present with or
+without those tools. A project built offline needs its vendored dependencies.
 
-```sh
-mkdir -p /mnt/tools /mnt/src/.config/six
-tar -xf target/selfhost/rust.tar -C /mnt/tools
-tar -xf target/selfhost/alpine-cc.tar -C /mnt/tools
-tar -xf target/selfhost/rust-analyzer.tar -C /mnt/tools
-cp -a PROJECT /mnt/src/PROJECT    # with its .git for Git status, and vendored crates: there's no network to fetch them
-echo 'rundir = "/data/src/PROJECT"' > /mnt/src/.config/six/config.toml
-```
+Copy the prepared data tree to the confirmed ext4 data partition as a separate
+installation step. `--data` mounts the first USB disk's first Linux GPT partition
+at `/data`. The builder does not format or copy to a physical disk. Files and
+source are separate broker roots, with fresh connections for each app start.
+`desktop/ui-native/test-qemu.py --six-deck` tests the Six disk layout with the
+CPU window server.
 
-`src/` has to exist: without it fsd doesn't start, and `/data` goes with it. Six reaches `src/` and nothing else on the partition.
-`desktop/ui-native/test-qemu.py --six-deck` tests this layout, with the CPU window server.
-`--check` instead runs the bounded two-window presentation/restore fixture and
-reboots. The shell's PTY is 100×27 cells, matching its 800×500 native frontend.
-SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel
-log without waiting for future records.
+`--proxy IPv4:port` passes a SOCKS5 route to Webb3. `--webb3 HOST:port` defaults
+to `webb3.tdf.sh:8789`; `--webb3-at IPv4:port` can specify its direct address
+while retaining its TLS name. Native DNS and real enrollment are separate gates.
+Stock pinned Tailscale and `/etc/tailscale.sh` are staged but not started;
+manual startup uses persistent `/data/var/lib/tailscale`. No auth key is packed.
+
+`--check` retains the small bounded presentation/restore fixture and reboot;
+it does not build the full apps or need source/game inputs. SSH listens on the
+supplied IPv4 address, port 2222. `logdump` drains the current kernel log.
 
 RTL8822CE (`10ec:c822`, `03:00.0`) has a native driver in `driver/wifi` using
 unchanged Linux chip/RF code. Boot72 accepted WPA2/CCMP and exact 8 MiB SSH

@@ -9,7 +9,7 @@ extern crate alloc;
 mod test_disk;
 
 use alloc::{format, string::String, vec};
-use dross_abi::{rights, vm};
+use dross_abi::{personality, rights, vm};
 use dross_rt::{
     Error, Handle,
     bootstrap::{self, Builder},
@@ -55,9 +55,8 @@ struct Driver {
     scanout_token: u64,
 }
 /// Start the Unix personality, then gpud on what the display bring-up granted.
-fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, system: Handle) -> Option<Driver> {
+fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, _system: Handle) -> Option<Driver> {
     let image = boot.handle("module/gpud")?;
-    start_unix(boot, system);
     let grant = match gpu.grant_driver(boot) {
         Ok(grant) => grant,
         Err(error) => {
@@ -281,20 +280,23 @@ impl Display {
         }
     }
 }
+impl Display {
+    fn stop_driver(&mut self) -> bool {
+        let Some(driver) = self.driver.take() else { return true; };
+        let mut bytes = [0; 8];
+        oscar_desktop_native::present::encode(&oscar_desktop_native::present::Request::Stop, &mut bytes).unwrap();
+        let sent = sys::channel_write(driver.present, &bytes, &[]);
+        let stopped = sent.and_then(|()| sys::process_wait(driver.process, sys::after_ms(5000)));
+        if stopped == Ok(0) { println!("rv-desktop: gpud stopped its rings PASS"); }
+        else { println!("rv-desktop: gpud stop failed: {stopped:?}"); }
+        for handle in [driver.process, driver.present, driver.cursor, driver.staging] { let _ = sys::close(handle); }
+        stopped == Ok(0)
+    }
+}
 impl Drop for Display {
     fn drop(&mut self) {
-        if let Some(driver) = self.driver.take() {
-            let mut bytes = [0; 8];
-            oscar_desktop_native::present::encode(&oscar_desktop_native::present::Request::Stop, &mut bytes).unwrap();
-            sys::channel_write(driver.present, &bytes, &[]).expect("gpud stop");
-            match sys::process_wait(driver.process, sys::after_ms(5000)) {
-                Ok(0) => println!("rv-desktop: gpud stopped its rings PASS"),
-                other => println!("rv-desktop: gpud stop failed: {other:?}"),
-            }
-        }
-        if let Some(presenter) = self.presenter.take() {
-            presenter.stop();
-        }
+        self.stop_driver();
+        if let Some(presenter) = self.presenter.take() { presenter.stop(); }
         sys::vm_unmap(self.at, self.len).unwrap();
         sys::close(self.memory).unwrap();
     }
@@ -335,6 +337,39 @@ fn frame(window: &mut Window, color: u32) {
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
     println!("rv-desktop: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     dma_checks(resources);
+    let disk_root = resources.platform.handle("module/nvme-root").is_some();
+    assert!(!disk_root || resources.platform.handle("module/rootfs.tar").is_none(), "NVMe root must not have a RAM archive fallback");
+    // This boot starts one supervisor. Record its actual identity before it
+    // creates services; names are never authority for the shutdown gate.
+    let supervisor_pid = disk_root.then(|| {
+        let tasks = live_tasks(resources.system).expect("initial native tasks");
+        log_tasks("initial", &tasks);
+        assert_eq!(tasks.len(), 1, "NVMe-root supervisor must start alone");
+        tasks[0].pid
+    });
+    // The broker and filesystem are native: neither needs Unixd or graphics.
+    let mut services = start_services(resources.platform);
+    let mut files = if disk_root {
+        let admin = services.as_mut().and_then(|services| services.files.take());
+        let files = start_files(resources.platform, gpu.as_ref().map(|gpu| gpu.pci_broker()), admin);
+        if files.is_none() {
+            if let Some(services) = services { services.stop(); }
+            println!("rv-desktop: required NVMe root unavailable FAIL");
+            return 1;
+        }
+        files
+    } else { None };
+    // Register/mount root before gpud, GL's loader or a terminal can ask for it.
+    let unix = match start_unix(resources.platform, resources.system, files.as_ref().filter(|_| disk_root)) {
+        Ok(Some(unix)) => Some(unix),
+        Ok(None) if !disk_root => None,
+        outcome => {
+            println!("rv-desktop: required Unix root startup failed {outcome:?}");
+            if let Some(services) = services { services.stop(); }
+            if let Some(files) = files { files.stop(); }
+            return 1;
+        }
+    };
     let mut display = Display::new(gpu, resources.dma, resources.platform, resources.system);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
@@ -433,13 +468,13 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     let mut bridge = None;
     let mut network = None;
     let client = if resources.platform.handle("module/oscar-terminal").is_some() {
-        start_unix(resources.platform, resources.system);
-        network = start_network(resources.platform, resources.system);
+        network = start_network(resources.platform, resources.system, services.as_mut());
         if headless {
             // Later checks need the link: it has no DHCP to wait for.
             if let Some(net) = network.as_mut() {
                 let mut bytes = [0; 16];
                 sys::channel_read(net.report, &mut bytes, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).expect("network ready");
+                sys::close(net.report).unwrap();
                 net.report = Handle(0);
             }
         }
@@ -462,8 +497,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    let admin = network.as_mut().and_then(|network| network.files.take());
-    let files = admin.and_then(|admin| start_files(resources.platform, display.pci.clone(), admin));
+    if !disk_root {
+        let admin = services.as_mut().and_then(|services| services.files.take());
+        files = start_files(resources.platform, display.pci.clone(), admin);
+    }
     let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some(), network.as_mut()));
     let launched = launcher.is_some();
     let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
@@ -508,6 +545,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             assert_eq!(sys::process_wait(second, sys::after_ms(10000)), Ok(0), "terminal closes");
             assert_eq!(sys::process_wait(second_shell, sys::after_ms(10000)), Ok(0), "close hangs up its shell");
             println!("rv-desktop: terminal closed, desktop up");
+            for process in [second, second_shell, third, third_shell] {
+                sys::close(process).unwrap();
+            }
             sys::process_terminate(client, 1).unwrap();
             assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
             println!("rv-desktop: terminal failed, desktop up");
@@ -628,38 +668,99 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         sys::close(bridge).unwrap();
     }
     if let Some(launcher) = launcher {
-        // It waits on a window server that's gone, and its programs follow once they see that. They hold what they
-        // haven't read of the window server's, charged to the account, so this run ends without counting it.
-        sys::process_terminate(launcher, 0).unwrap();
-        sys::close(launcher).unwrap();
-    } else {
-        // A Linux compositor's last charges go when the Unix server has finished with it.
-        let end = sys::after_ms(2000);
-        while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
-            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+        if !launcher.stop() {
+            core::mem::forget(display);
+            if disk_root { recovery_hold(resources.system, "launcher stop unproved"); }
+            return 1;
         }
-        assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
     }
-    sys::close(account).unwrap();
-    if let Some(files) = files {
-        files.stop();
-    }
-    if let Some(network) = network {
-        network.stop();
-    }
-    println!("rv-desktop: compositor, terminal and surface reclamation PASS");
-    // Audio stops before the GPU owner restores AFMT and the shared bridges. An
-    // unproven HDA stop keeps all of it, including Drop's rollback, for a failed halt.
+    // HDA ends before gpud/AFMT rollback; all Linux consumers end before root.
     if let Some(audio) = display.audio.take() {
-        if audio.stop().is_err() {
-            display.audio_unproven = true;
-        }
+        if audio.stop().is_err() { display.audio_unproven = true; }
     }
-    if display.audio_unproven {
+    if display.audio_unproven || !display.stop_driver() {
+        core::mem::forget(display);
+        if disk_root { recovery_hold(resources.system, "audio/GPU stop unproved"); }
+        return 1;
+    }
+    let network_clean = network.is_none_or(|network| network.stop());
+    if let Some(supervisor) = supervisor_pid {
+        let mut allowed = vec![supervisor];
+        for process in [unix.as_ref().map(|unix| unix.process), services.as_ref().map(|services| services.process),
+                        files.as_ref().map(|files| files.fsd), files.as_ref().map(|files| files.nvmed)].into_iter().flatten() {
+            allowed.push(sys::process_info(process).expect("owned service identity").pid);
+        }
+        if !clients_stopped(resources.system, &allowed) || !network_clean {
+            core::mem::forget(display);
+            recovery_hold(resources.system, "client/network stop unproved");
+        }
+    } else if !network_clean {
         core::mem::forget(display);
         return 1;
     }
+    if let Some(unix) = unix { unix.stop(); }
+    if let Some(services) = services { services.stop(); }
+    let files_clean = files.is_none_or(|files| files.stop());
+    let end = sys::after_ms(5_000);
+    while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+    }
+    let charge = sys::account_info(account).unwrap()[0];
+    println!("rv-desktop: desktop account charge {charge}");
+    sys::close(account).unwrap();
+    if !files_clean || charge != 0 {
+        core::mem::forget(display);
+        if disk_root { recovery_hold(resources.system, "storage/account stop unproved"); }
+        return 1;
+    }
+    println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     0
+}
+/// SYSTEM_EXIT also requests the Unix server's unmount. An unproved client or
+/// device stop must instead leave this owner and its services alive for the
+/// controller's bounded powered-reset recovery; never report a successful halt.
+fn recovery_hold(system: Handle, reason: &str) -> ! {
+    println!("rv-desktop: recovery hold: {reason} FAIL; controlled reset required");
+    if let Ok(tasks) = live_tasks(system) { log_tasks("recovery hold", &tasks); }
+    loop { dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1)); }
+}
+/// TASK_NEXT lists only processes with live threads. Absence is not a claim
+/// that every exited process was waited/reaped; owned children are waited above.
+fn live_tasks(system: Handle) -> Result<alloc::vec::Vec<dross_abi::task::Snapshot>, Error> {
+    let mut tasks = alloc::vec::Vec::new();
+    let mut after = 0;
+    loop {
+        let mut task = dross_abi::task::Snapshot::default();
+        let next = sys::raw(dross_abi::sys::TASK_NEXT, [system.0 as u64, after, &mut task as *mut _ as u64, 0, 0, 0])?;
+        if next == 0 { return Ok(tasks); }
+        if next <= after || tasks.len() >= 512 { return Err(Error::OutOfRange); }
+        tasks.push(task);
+        after = next;
+    }
+}
+fn log_tasks(stage: &str, tasks: &[dross_abi::task::Snapshot]) {
+    println!("rv-desktop: live task snapshot {stage}: {}", tasks.len());
+    for task in tasks {
+        println!("rv-desktop: task {stage}: {task:?}");
+    }
+}
+fn clients_stopped(system: Handle, allowed: &[u64]) -> bool {
+    let end = sys::after_ms(FRAME_BOUND_MS);
+    let mut before = true;
+    loop {
+        let tasks = match live_tasks(system) {
+            Ok(tasks) => tasks,
+            Err(error) => { println!("rv-desktop: task snapshot failed {error:?}"); return false; }
+        };
+        if before { log_tasks("before root unmount wait", &tasks); before = false; }
+        if tasks.iter().all(|task| allowed.contains(&task.pid)) {
+            log_tasks("after root unmount wait", &tasks);
+            println!("rv-desktop: no live clients before root unmount PASS");
+            return true;
+        }
+        if sys::clock() >= end { log_tasks("root unmount wait timeout", &tasks); return false; }
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
+    }
 }
 /// The compositor on the GPU, when the bundle carries it and gpud is up. Anything
 /// short of its first flip leaves the CPU compositor to take over the same channels.
@@ -689,9 +790,6 @@ fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap,
             &["LD_LIBRARY_PATH=/usr/lib", "EGL_PLATFORM=surfaceless", "GALLIUM_DRIVER=softpipe", "MESA_SHADER_CACHE_DISABLE=true", "DROSS_BOOTSTRAP=1"],
         ),
     };
-    if display.driver.is_none() {
-        start_unix(boot, system);
-    }
     let handover = setup.send().expect("GL compositor bootstrap");
     let process = sys::spawn_linux_in(account, image, &["oscar-windowd-gl"], environment, Some(handover)).expect("spawn GL compositor");
     let mut message = [0u8; 8];
@@ -746,20 +844,20 @@ const NVME: u32 = 0x01_08_02;
 
 /// PCI configuration as this program can reach it: through the display's owner of the bus, or QEMU's ECAM.
 enum Bus {
-    Display(rv_gpu::PciBroker),
+    Display(rv_gpu::MsiConfig),
     Ecam(pcid::function::Ecam),
 }
 impl pcid::function::ConfigSpace for Bus {
     fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
         match self {
-            Bus::Display(broker) => broker.lock().read32(bdf, offset & !3).unwrap_or(u32::MAX),
+            Bus::Display(broker) => broker.read32(bdf, offset & !3),
             Bus::Ecam(ecam) => ecam.read32(bdf, offset),
         }
     }
     fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
         match self {
             Bus::Display(broker) => {
-                let _ = broker.lock().write32(bdf, offset, value);
+                let _ = broker.write32(bdf, offset, value);
             }
             Bus::Ecam(ecam) => ecam.write32(bdf, offset, value),
         }
@@ -767,11 +865,18 @@ impl pcid::function::ConfigSpace for Bus {
     fn write16(&mut self, bdf: u16, offset: u16, value: u16) {
         match self {
             Bus::Display(broker) => {
-                let _ = broker.lock().write16(bdf, offset, value);
+                let _ = broker.write16(bdf, offset, value);
             }
             Bus::Ecam(ecam) => ecam.write16(bdf, offset, value),
         }
     }
+    fn allocate_msi(&mut self, notification: Handle, bits: u64) -> Result<(u64,u16), Error> {
+        match self { Self::Display(host) => host.allocate_msi(notification,bits), _ => Err(Error::NotFound) }
+    }
+    fn release_msi(&mut self) -> Result<(), Error> {
+        if let Self::Display(host) = self { host.release_msi() } else { Ok(()) }
+    }
+
     fn unassigned(&self) -> bool {
         matches!(self, Bus::Ecam(_))
     }
@@ -789,12 +894,12 @@ struct Files {
 }
 
 /// Starts them if the bundle has them and there's a drive. Without one the desktop goes on: programs just get no files.
-fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, admin: Handle) -> Option<Files> {
+fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, admin: Option<Handle>) -> Option<Files> {
     use pcid::function::{Broker, ConfigSpace, claim_ecam, enumerate, register_bar, stop_function, windows};
     let (driver, server) = (b.handle("module/nvmed")?, b.handle("module/fsd")?);
     let authority = b.handle("resource/dma-physical")?;
     let mut bus = match display {
-        Some(broker) => Bus::Display(broker),
+        Some(broker) => Bus::Display(rv_gpu::MsiConfig::new(broker, b)),
         None => Bus::Ecam(claim_ecam(b)?),
     };
     let Some(bdf) = enumerate(&mut bus, NVME, "rv-desktop") else {
@@ -832,56 +937,58 @@ fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, adm
         u64::MAX,
     )
     .ok()?;
-    let fsd = bootstrap::spawn(
-        server,
-        "fsd",
-        Builder::default()
-            .handle("block", block_server)
-            .handle("service", service)
-            .handle("services", admin)
-            .handle("files", directory)
-            .handle("ready", ready)
-            .value("writable", "1")
-            .value("uuid", HOME_UUID)
-            .value("files-root", "/home")
-            .value("epoch", b.value("boot-epoch").unwrap_or("0")),
-        u64::MAX,
-    )
-    .ok()?;
+    let mut seed = Builder::default()
+        .handle("block", block_server)
+        .handle("service", service)
+        .handle("files", directory)
+        .handle("ready", ready)
+        .value("writable", "1")
+        .value("uuid", HOME_UUID)
+        .value("files-root", "/home")
+        .value("epoch", b.value("boot-epoch").unwrap_or("0"));
+    if let Some(admin) = admin { seed = seed.handle("services", admin); }
+    let fsd = bootstrap::spawn(server, "fsd", seed, u64::MAX).ok()?;
     let pci = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
-        let mut broker = Broker { config: bus, bdf, class: NVME, info, resource };
+        let mut broker = Broker::new(bus, bdf, NVME, info, resource);
         let wake = sys::notify_create().expect("PCI notification");
         sys::channel_bind(pci_ours, wake, 1).expect("PCI channel");
         while broker.serve(pci_ours) {
             let _ = sys::notify_wait(wake, sys::after_ms(100));
         }
         // Whatever happened to nvmed, nothing masters the bus once this is done.
-        stop_function(&mut broker.config, bdf);
+        println!("rv-desktop: NVMe PCI stop {:?}", broker.stop());
         let _ = sys::close(pci_ours);
         let _ = sys::close(wake);
     })
     .ok()?;
     let mut buffer = [0u8; 16];
     // A failed mount closes this, and programs find no `files`.
-    match sys::channel_read(ready_ours, &mut buffer, &mut [], sys::after_ms(30_000)) {
-        Ok((5, 0)) if &buffer[..5] == b"ready" => println!("rv-desktop: files on NVMe {:02x}:{:02x}.{}", bdf >> 8, bdf >> 3 & 31, bdf & 7),
-        got => println!("rv-desktop: fsd didn't mount the drive: {got:?}"),
-    }
+    let ready_result = sys::channel_read(ready_ours, &mut buffer, &mut [], sys::after_ms(30_000));
+    let mounted = matches!(ready_result, Ok((5, 0))) && &buffer[..5] == b"ready";
     let _ = sys::close(ready_ours);
-    Some(Files { control, fsd, nvmed, pci, check })
+    let files = Files { control, fsd, nvmed, pci, check };
+    if mounted {
+        println!("rv-desktop: files on NVMe {:02x}:{:02x}.{}", bdf >> 8, bdf >> 3 & 31, bdf & 7);
+        Some(files)
+    } else {
+        println!("rv-desktop: fsd didn't mount the drive: {ready_result:?}");
+        files.stop();
+        None
+    }
 }
 
 impl Files {
     /// Unmounts and stops the controller, each within its time.
-    fn stop(self) {
+    fn stop(self) -> bool {
         let _ = sys::close(self.control);
         let _ = sys::close(self.check);
         let fsd = sys::process_wait(self.fsd, sys::after_ms(15_000));
         let nvmed = sys::process_wait(self.nvmed, sys::after_ms(15_000));
         println!("rv-desktop: files stopped, fsd {fsd:?}, nvmed {nvmed:?}");
-        if nvmed.is_ok() {
-            let _ = self.pci.join();
-        }
+        sys::close(self.fsd).unwrap();
+        sys::close(self.nvmed).unwrap();
+        if nvmed.is_ok() { let _ = self.pci.join(); }
+        fsd == Ok(0) && nvmed == Ok(0)
     }
 }
 
@@ -991,13 +1098,35 @@ fn click(input: Handle, x: i32, y: i32) {
     }
 }
 /// The launcher, with the bundle's programs and fonts.
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> Handle {
+struct LauncherProcess { process: Handle, control: Handle }
+impl LauncherProcess {
+    fn stop(self) -> bool {
+        let until = sys::after_ms(10_000);
+        let sent = sys::channel_write(self.control, b"stop", &[]);
+        let mut status = [0; 8];
+        // The window server can end the launcher first. Its verified cleanup
+        // reply remains readable even after its endpoint closes.
+        let ack = sys::channel_read(self.control, &mut status, &mut [], until);
+        let ended = if ack == Ok((8, 0)) && i64::from_le_bytes(status) == 0 {
+            sys::process_wait(self.process, until)
+        } else { Err(Error::TimedOut) };
+        println!("rv-desktop: launcher owned-child stop send {sent:?}, ack {ack:?}, exit {ended:?}");
+        if ended != Ok(0) { return false; }
+        sys::close(self.control).unwrap();
+        sys::close(self.process).unwrap();
+        true
+    }
+}
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> LauncherProcess {
     // Chat's server is indite's, as in desktop-indite.conf. If it's down, chat says so instead of waiting for it.
+    let (control, child_control) = sys::channel_create().unwrap();
     let mut seed = Builder::default()
         .handle("windowd", windowd)
+        .handle("control", child_control)
         .value("iwad", "/freedoom1.wad")
         .value("server", "192.168.0.66:8000")
-        .value("server-wait", "0");
+        .value("server-wait", "0")
+        .value("epoch", b.value("boot-epoch").unwrap_or("0"));
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
             seed = seed.handle("services", services);
@@ -1016,20 +1145,22 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     for (key, value) in graphics {
         seed = seed.value(key, value);
     }
-    // webb3's device key, from the bundle, and the certificates it trusts for the real server (desktop/README.md).
+    // Settings also needs trusted TLS and time when no device key was bundled.
+    if let Some(ca) = b.handle("module/webb3-ca") {
+        seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
+    }
+    // An optional bundled device key chooses the initial server.
     if let Some(key) = b.handle("module/webb3-key") {
         seed = seed
             .handle("grant/oscar-webb3/key", sys::dup(key, delegated).unwrap())
             .value("webb3", "webb3.tdf.sh:8789")
-            .value("webb3-at", "192.168.0.199:8789")
-            .value("epoch", b.value("boot-epoch").unwrap_or("0"));
-        if let Some(ca) = b.handle("module/webb3-ca") {
-            seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
-        }
+            .value("webb3-at", "192.168.0.199:8789");
     }
     for (name, handle) in &b.handles {
-        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf") || *n == "en-words.txt") {
+        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
+        } else if name == "module/en-words.txt" {
+            seed = seed.handle("grant/oscar-scrawl/file/en-words.txt", sys::dup(*handle, delegated).unwrap());
         } else if (name.starts_with("module/oscar-") && name != "module/oscar-launcher") || name == "module/six-run" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
         }
@@ -1037,14 +1168,40 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     if let Some(files) = test_disk::start(b) {
         seed = seed.handle("grant/oscar-six/files", files);
     }
-    bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher")
+    let process = bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher");
+    LauncherProcess { process, control }
 }
 /// Starts the Unix server, as `unix/init` does, once: gpud, the GL compositor and the shell all need it.
-fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
-    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        return;
+#[derive(Debug)]
+struct Unix {
+    process: Handle,
+    personality: Handle,
+    system: Handle,
+    disk_root: bool,
+}
+impl Unix {
+    fn stop(self) {
+        if self.disk_root {
+            let (reply, sent) = sys::channel_create().expect("unmount reply");
+            let proof = sys::dup(self.system, rights::WRITE | rights::TRANSFER).unwrap();
+            let request = personality::Request { number: personality::UNMOUNT, pid: 0, tid: 0, args: [0; 6] };
+            sys::channel_write(self.personality, &request.encode(), &[sent, proof]).expect("unmount request");
+            let mut status = [0u8; 8];
+            let got = sys::channel_read(reply, &mut status, &mut [], sys::after_ms(30_000));
+            sys::close(reply).unwrap();
+            assert_eq!(got, Ok((8, 0)), "Unix root unmount reply");
+            assert_eq!(i64::from_le_bytes(status), 0, "Unix root unmount status");
+            println!("rv-desktop: Unix NVMe root unmounted");
+        }
+        sys::process_terminate(self.process, 0).unwrap();
+        assert_eq!(sys::process_wait(self.process, sys::after_ms(5_000)), Ok(0));
+        sys::close(self.process).unwrap();
+        sys::close(self.personality).unwrap();
+        println!("rv-desktop: Unix server stopped");
     }
+}
+fn start_unix(b: &bootstrap::Bootstrap, system: Handle, files: Option<&Files>) -> Result<Option<Unix>, Error> {
+    let Some(image) = b.handle("module/unixd") else { return Ok(None); };
     let (personality, service) = sys::channel_create().unwrap();
     let served = rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE;
     let mut seed = Builder::default()
@@ -1054,14 +1211,66 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
     if let Some(rootfs) = b.handle("module/rootfs.tar") {
         seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).unwrap());
     }
-    let unixd = bootstrap::spawn(b.handle("module/unixd").expect("Unix server"), "unixd", seed, u64::MAX).expect("start Unix server");
-    sys::close(unixd).unwrap();
+    let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start Unix server");
     sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64, personality.0 as u64, 0, 0, 0, 0])
         .expect("register Unix server");
+    let mut unix = Unix { process, personality, system, disk_root: false };
+    if let Some(files) = files {
+        if let Err(error) = sys::unix_mount(system, files.control, "/") {
+            unix.stop();
+            return Err(error);
+        }
+        unix.disk_root = true;
+        // Fail before GPU/GL, instead of silently reaching an archive root.
+        for path in ["/bin/busybox", "/lib/ld-musl-riscv64.so.1", "/usr/bin/python3", "/usr/bin/dyntest"] {
+            match sys::unix_image(system, path) {
+                Ok(image) => sys::close(image).unwrap(),
+                Err(error) => {
+                    println!("rv-desktop: required NVMe program {path}: {error:?}");
+                    unix.stop();
+                    return Err(error);
+                }
+            }
+        }
+        println!("rv-desktop: Unix root on NVMe ready, no RAM archive");
+    }
+    Ok(Some(unix))
+}
+
+struct Services {
+    process: Handle,
+    netd: Option<Handle>,
+    files: Option<Handle>,
+    desktop: Option<Handle>,
+}
+impl Services {
+    fn stop(self) {
+        for handle in [self.netd, self.files, self.desktop].into_iter().flatten() { sys::close(handle).unwrap(); }
+        sys::process_terminate(self.process, 0).unwrap();
+        assert_eq!(sys::process_wait(self.process, sys::after_ms(5_000)), Ok(0));
+        sys::close(self.process).unwrap();
+    }
+}
+fn start_services(b: &bootstrap::Bootstrap) -> Option<Services> {
+    use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
+    let broker = b.handle("module/serviced")?;
+    let (admin, admin_broker) = dross_rt::owned::Channel::pair().unwrap();
+    let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
+    let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
+    let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
+    let rules = [rule("net/connect", schema::PROTOCOL_NETWORK), rule("files", schema::PROTOCOL_FILES), rule("programs", schema::PROTOCOL_FILES)];
+    let mut seed = Seed::new();
+    seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
+    seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
+    seed.try_handle("view/desktop", schema::PROTOCOL_DIRECTORY, view_broker.into_untyped()).ok().unwrap();
+    seed.try_value("rules/desktop", &directory::encode_rules(&rules).unwrap()).unwrap();
+    let image = unsafe { dross_rt::owned::OwnedHandle::from_raw(sys::dup(broker, rights::READ).unwrap()) }.try_into_memory().ok().unwrap();
+    let process = dross_rt::launch::spawn(image.as_handle(), "serviced", seed.build().ok().unwrap(), Default::default()).ok().unwrap().into_raw();
+    Some(Services { process, netd: Some(admin.into_raw()), files: Some(files_admin.into_raw()), desktop: Some(view.into_raw()) })
 }
 /// Netstack3 for the Unix server and for native programs, with `unix-netd` in the bundle: on the board's Ethernet through
 /// rv-net, leased by DHCP; without GEM, as on QEMU, on a link that goes nowhere, so that loopback works.
-fn start_network(b: &bootstrap::Bootstrap, system: Handle) -> Option<Network> {
+fn start_network(b: &bootstrap::Bootstrap, system: Handle, broker: Option<&mut Services>) -> Option<Network> {
     let netd_image = b.handle("module/unix-netd")?;
     let (daemon, netd) = sys::channel_create().unwrap();
     sys::unix_net_register(system, daemon).expect("register network service");
@@ -1092,38 +1301,19 @@ fn start_network(b: &bootstrap::Bootstrap, system: Handle) -> Option<Network> {
     // Native programs' connections, through a broker, as `unix/init` has them. A lease hands out no DNS server that's used yet.
     let mut services = None;
     let mut resolver = None;
-    let mut files = None;
-    if let (Some(broker), Some(dns)) = (b.handle("module/serviced"), b.handle("module/dns-server").map(module_text)) {
-        use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
-        let (admin, admin_broker) = dross_rt::owned::Channel::pair().unwrap();
-        let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
-        let (files_admin, files_broker) = dross_rt::owned::Channel::pair().unwrap();
-        let rule = |name: &str, protocol| directory::Rule { name: name.into(), protocol, rights: directory::ENDPOINT_RIGHTS };
-        let rules = [
-            rule("net/connect", schema::PROTOCOL_NETWORK),
-            rule("files", schema::PROTOCOL_FILES),
-            rule("programs", schema::PROTOCOL_FILES),
-        ];
-        let mut seed = Seed::new();
-        seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, admin_broker.into_untyped()).ok().unwrap();
-        seed.try_handle("admin/files", schema::PROTOCOL_DIRECTORY, files_broker.into_untyped()).ok().unwrap();
-        seed.try_handle("view/desktop", schema::PROTOCOL_DIRECTORY, view_broker.into_untyped()).ok().unwrap();
-        seed.try_value("rules/desktop", &directory::encode_rules(&rules).unwrap()).unwrap();
-        let image = unsafe { dross_rt::owned::OwnedHandle::from_raw(sys::dup(broker, rights::READ).unwrap()) }.try_into_memory().ok().unwrap();
-        core::mem::forget(dross_rt::launch::spawn(image.as_handle(), "serviced", seed.build().ok().unwrap(), Default::default()).ok().unwrap());
-        let (factory, client) = sys::channel_create().unwrap();
-        setup = setup
-            .handle("services", admin.into_raw())
-            .handle("native/resolver", factory)
-            .value("dns-server", dns.trim_end_matches('\0').trim());
-        services = Some(view.into_raw());
-        files = Some(files_admin.into_raw());
-        resolver = Some(client);
+    if let Some(broker) = broker {
+        services = broker.desktop.take();
+        if let Some(admin) = broker.netd.take() { setup = setup.handle("services", admin); }
+        if let Some(dns) = b.handle("module/dns-server").map(module_text) {
+            let (factory, client) = sys::channel_create().unwrap();
+            setup = setup.handle("native/resolver", factory).value("dns-server", dns.trim_end_matches('\0').trim());
+            resolver = Some(client);
+        }
     }
     let netd = bootstrap::spawn(netd_image, "netd", setup, u64::MAX)
         .expect("start network service");
     println!("rv-desktop: network started");
-    Some(Network { netd, driver, report, services, resolver, files })
+    Some(Network { netd, driver, report, services, resolver })
 }
 /// A boot module's bytes as text, up to the end of its last page.
 fn module_text(module: Handle) -> alloc::string::String {
@@ -1140,8 +1330,6 @@ struct Network {
     /// A view of the service broker, for the launcher, and a resolver, for the first program that asks.
     services: Option<Handle>,
     resolver: Option<Handle>,
-    /// The broker's side for fsd to register `files` and `programs` with, held open until something does.
-    files: Option<Handle>,
 }
 impl Network {
     /// Says so when netd is up: with DHCP, after its first lease, or after 15 s without one.
@@ -1154,13 +1342,18 @@ impl Network {
         }
     }
     /// netd gone closes the link, on which the driver halts GEM and reclaims its DMA.
-    fn stop(self) {
+    fn stop(self) -> bool {
         sys::process_terminate(self.netd, 0).unwrap();
+        let netd = sys::process_wait(self.netd, sys::after_ms(5000));
         sys::close(self.netd).unwrap();
-        if let Some(driver) = self.driver {
-            println!("rv-desktop: GEM driver ended {:?}", sys::process_wait(driver, sys::after_ms(5000)));
+        for handle in [self.services, self.resolver, (self.report != Handle(0)).then_some(self.report)].into_iter().flatten() { let _ = sys::close(handle); }
+        let driver = self.driver.map(|driver| {
+            let exit = sys::process_wait(driver, sys::after_ms(5000));
+            println!("rv-desktop: GEM driver ended {exit:?}");
             sys::close(driver).unwrap();
-        }
+            exit
+        });
+        netd == Ok(0) && driver.is_none_or(|exit| exit == Ok(0))
     }
 }
 /// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat

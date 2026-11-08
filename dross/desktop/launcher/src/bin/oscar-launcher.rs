@@ -4,10 +4,12 @@
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
 //! at once, and `locale`.
+//! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
 //! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
-//! read at each start. They take the place of what's built in. See `tools/ship.py`.
+//! read at each start. They take the place of what's built in. An optional `apps` memory object fixes the list for a complete image.
+//! See `tools/ship.py`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -17,18 +19,18 @@ use dross_rt::{
     Error, Handle,
     bootstrap::{Bootstrap, Builder},
     deadline::{Deadline, Duration},
+    owned::OwnedHandle,
     println,
+    protocol::filesystem::{Directory, FileError, open_flags},
     protocol::{
         directory::{Client, ENDPOINT_RIGHTS},
         schema::{PROTOCOL_FILES, PROTOCOL_NETWORK},
     },
-    owned::OwnedHandle,
-    protocol::filesystem::{Directory, FileError, open_flags},
     sys,
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_CONNECT, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -38,6 +40,7 @@ use oscar_ui::{BackendError, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 const WINDOW_SERVER_BIT: u64 = 40;
+const CONTROL_BIT: u64 = 41;
 
 /// What it takes to start one program.
 struct Entry {
@@ -214,6 +217,8 @@ impl App {
 const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
+    pending_hot_key: bool,
+    stopping: bool,
     b: &'a Bootstrap,
     /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
     /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
@@ -226,6 +231,58 @@ struct Desktop<'a> {
     running: Vec<Handle>,
 }
 impl Desktop<'_> {
+    fn stop_requested(&mut self) -> bool {
+        if let Some(control) = self.b.handle("control") {
+            let mut bytes = [0; 16];
+            match sys::channel_read(control, &mut bytes, &mut [], 0) {
+                Ok((4, 0)) if &bytes[..4] == b"stop" => self.stopping = true,
+                Err(Error::PeerClosed) => self.stopping = true,
+                _ => {}
+            }
+        }
+        self.stopping
+    }
+
+    /// These are owned process capabilities, including Python's interpreter
+    /// and console. Terminate concurrently, then wait against one deadline.
+    fn stop_children(&mut self) -> bool {
+        let until = sys::after_ms(5_000);
+        let mut clean = true;
+        for process in &self.running {
+            println!("launcher: stop owned child {:?}", sys::process_info(*process));
+            if sys::process_wait(*process, 0).is_err() && sys::process_terminate(*process, 0).is_err() {
+                clean = false;
+            }
+        }
+        let mut retained = Vec::new();
+        for process in core::mem::take(&mut self.running) {
+            let info = sys::process_info(process);
+            let exit = sys::process_wait(process, until);
+            println!("launcher: owned child {info:?} reaped {exit:?}");
+            if exit.is_ok() {
+                let _ = sys::close(process);
+            } else {
+                clean = false;
+                retained.push(process);
+            }
+        }
+        self.running = retained;
+        clean
+    }
+    /// Initial content bounds supplied by the shell on a small display, in compositor coordinates.
+    fn fit(&self, (width, height): (u32, u32)) -> (u32, u32) {
+        let limit = |name: &str, requested: u32, minimum: u32| {
+            self.b
+                .value_u64(name)
+                .and_then(|n| u32::try_from(n).ok())
+                .map_or(requested, |n| requested.min(n.max(minimum)))
+        };
+        (
+            limit("max-width", width, 120),
+            limit("max-height", height, 80),
+        )
+    }
+
     fn text(&self) -> TextSystem {
         let mut system = TextSystem::new(1 << 20);
         for font in &self.font_bytes {
@@ -258,7 +315,9 @@ impl Desktop<'_> {
                     Ok(connection)
                 }
                 // A boot image from before there was `source`.
-                Err(_) if *service == SOURCE.1 => broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until),
+                Err(_) if *service == SOURCE.1 => {
+                    broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until)
+                }
                 Err(error) => Err(error),
             };
             let connection = match connection {
@@ -312,7 +371,17 @@ impl Desktop<'_> {
 
     /// Finds out what can be started: the list on the disk, or else what's built in.
     fn refresh(&mut self) {
-        if let Some(text) = self.read_shipped("apps.conf").and_then(|bytes| String::from_utf8(bytes).ok()) {
+        // A full image supplies its app list with the matching program modules.
+        let bundled = self.b.handle("apps").and_then(|memory| {
+            let size = sys::mem_size(memory).ok()?;
+            if size > 64 << 10 { return None; }
+            let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
+            // SAFETY: this mapping is readable for size bytes and is copied before unmapping.
+            let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
+            let _ = sys::vm_unmap(at, size);
+            String::from_utf8(bytes).ok().map(|text| String::from(text.trim_end_matches('\0')))
+        });
+        if let Some(text) = bundled.or_else(|| self.read_shipped("apps.conf").and_then(|bytes| String::from_utf8(bytes).ok())) {
             self.available = text.lines().filter_map(app_line).map(App::from_line).collect();
             return;
         }
@@ -328,13 +397,38 @@ impl Desktop<'_> {
     }
 
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let mut request = LAUNCHER_ACTIVATE.to_vec();
+        request.extend_from_slice(entry.program.as_bytes());
+        sys::channel_write(self.windowd, &request, &[])?;
+        let until = sys::after_ms(2000);
+        let mut reply = [0; 16];
+        loop {
+            let (n, nh) = sys::channel_read(self.windowd, &mut reply, &mut [], until)?;
+            if nh != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            if &reply[..n] == LAUNCHER_HOT_KEY {
+                self.pending_hot_key = true;
+                continue;
+            }
+            if n != 5 || reply[..4] != *LAUNCHER_ACTIVATE {
+                return Err(Error::InvalidArgs);
+            }
+            if reply[4] != 0 {
+                println!("launcher: activated {}", entry.program);
+                return Ok(());
+            }
+            break;
+        }
         let (ours, theirs) = sys::channel_create()?;
-        if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_CONNECT, &[theirs]) {
+        let mut request = LAUNCHER_CONNECT_APP.to_vec();
+        request.extend_from_slice(entry.program.as_bytes());
+        if let Err(error) = sys::channel_write(self.windowd, &request, &[theirs]) {
             let _ = sys::close(ours);
             let _ = sys::close(theirs);
             return Err(error);
         }
-        let (width, height) = entry.size;
+        let (width, height) = self.fit(entry.size);
         let mut boot = Builder::default()
             .handle("window", ours)
             .value("width", &format!("{width}"))
@@ -342,7 +436,7 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
-        for name in ["server", "server-wait", "webb3", "webb3-at", "epoch", "open"] {
+        for name in ["server", "server-wait", "proxy", "webb3", "webb3-at", "epoch", "open"] {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }
@@ -466,11 +560,12 @@ impl Desktop<'_> {
         let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
         let intl = Intl::new(&tags);
         let title = intl.format(&m::title());
-        let backend = WindowBackend::open_shared(ours, WIDTH, HEIGHT, &title, notify)
+        let (width, height) = self.fit((WIDTH, HEIGHT));
+        let backend = WindowBackend::open_shared(ours, width, height, &title, notify)
             .map_err(|_| BackendError::Disconnected)?;
         let options = UiOptions {
-            width: WIDTH,
-            height: HEIGHT,
+            width,
+            height,
             scale: 1,
             text: self.text(),
             intl,
@@ -479,6 +574,7 @@ impl Desktop<'_> {
         let programs = self.programs();
         let mut launcher = Launcher::build(&mut ui, &programs);
         loop {
+            if self.stop_requested() { return Ok(None); }
             match ui.wait(sys::after_ms(100))? {
                 Event::Timeout => {}
                 Event::Ready(_) => {}
@@ -496,7 +592,7 @@ impl Desktop<'_> {
 
     fn hot_key_pressed(&mut self) -> bool {
         let mut bytes = [0u8; 16];
-        let mut pressed = false;
+        let mut pressed = core::mem::take(&mut self.pending_hot_key);
         while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
             pressed |= &bytes[..n] == LAUNCHER_HOT_KEY;
         }
@@ -521,6 +617,9 @@ fn main(bootstrap: Handle) -> i32 {
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
+    if let Some(control) = b.handle("control") {
+        sys::channel_bind(control, notify, 1 << CONTROL_BIT).expect("bind session control");
+    }
     let mut font_bytes = vec![];
     for (name, handle) in &b.handles {
         if name.starts_with("file/") {
@@ -535,6 +634,8 @@ fn main(bootstrap: Handle) -> i32 {
         .map(|(name, handle)| (name.clone(), *handle))
         .collect();
     let mut desktop = Desktop {
+        pending_hot_key: false,
+        stopping: false,
         b: &b,
         grants,
         // SAFETY: the bootstrap's handle, which only this uses.
@@ -556,10 +657,11 @@ fn main(bootstrap: Handle) -> i32 {
     {
         println!("launcher: {} didn't start: {error:?}", entry.command);
     }
-    loop {
+    let exit = loop {
+        if desktop.stop_requested() { break 0; }
         match sys::notify_wait(notify, sys::after_ms(1000)) {
             Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
-            Err(_) => return 1,
+            Err(_) => break 1,
         }
         desktop.reap();
         if !desktop.hot_key_pressed() {
@@ -575,8 +677,15 @@ fn main(bootstrap: Handle) -> i32 {
             Err(error) => {
                 // The window server has gone: the session is over.
                 println!("launcher: {error:?}");
-                return 0;
+                break 0;
             }
         }
+    };
+    if !desktop.stop_children() { return 1; }
+    if let Some(control) = b.handle("control") {
+        // No success reply can precede verified wait/close of every tracked child.
+        let _ = sys::channel_write(control, &0i64.to_le_bytes(), &[]);
+        println!("launcher: owned session children reaped PASS");
     }
+    exit
 }

@@ -170,6 +170,12 @@ impl Widget for Button {
                 }
                 Handled::Yes
             }
+            InputEvent::PointerCancel => {
+                self.pressed = false;
+                cx.release_pointer();
+                cx.repaint();
+                Handled::Yes
+            }
             InputEvent::PointerUp { x, y } => {
                 let size = cx.size();
                 let inside =

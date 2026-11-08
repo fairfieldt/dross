@@ -13,6 +13,8 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <spawn.h>
 #include <sys/mman.h>
 #include <stdint.h>
@@ -20,10 +22,21 @@
 #include <sys/time.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/auxv.h>
 #include <dirent.h>
 #include <time.h>
 extern char **environ;
 static int failures;
+static int auxv_matches_stack(void) {
+ uint64_t words[64];int fd=open("/proc/self/auxv",O_RDONLY);if(fd<0)return 0;
+ ssize_t n=read(fd,words,sizeof words);close(fd);
+ if(n<16||n%16)return 0;
+ for(size_t i=0;i<(size_t)n/8;i+=2){
+  if(!words[i])return i==(size_t)n/8-2&&words[i+1]==0;
+  if(getauxval(words[i])!=words[i+1])return 0;
+ }
+ return 0;
+}
 static long elapsed_ms(struct timespec *start){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);return (now.tv_sec-start->tv_sec)*1000+(now.tv_nsec-start->tv_nsec)/1000000;}
 static void check(const char *name, int ok) { printf("unix: %s %s (errno %d)\n", ok ? "ok" : "FAIL", name, errno); if(!ok) failures++; }
 static int run(const char *command) {
@@ -91,7 +104,61 @@ static void flock_checks(void) {
  check("a bad descriptor is refused",flock(-1,LOCK_EX)==-1&&errno==EBADF);
  close(a);close(b);unlink("/tmp/flock-test");
 }
+/* Sends a dump request and reads to its end. The count of messages of type `want` and whether `needle` was in one. */
+static int netlink_dump(int s,int type,int want,const char *needle,int needle_length,int *found){
+ struct{struct nlmsghdr h;struct rtgenmsg g;char pad[3];}request={.h={.nlmsg_len=sizeof(request),.nlmsg_type=type,.nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP,.nlmsg_seq=7},.g={.rtgen_family=AF_UNSPEC}};
+ if(send(s,&request,sizeof(request),0)!=sizeof(request))return -1;
+ int count=0;char buffer[4096];*found=0;
+ for(;;){
+  int n=recv(s,buffer,sizeof(buffer),0);if(n<=0)return -1;
+  for(struct nlmsghdr *h=(void*)buffer;NLMSG_OK(h,(unsigned)n);h=NLMSG_NEXT(h,n)){
+   if(h->nlmsg_seq!=7||h->nlmsg_type==NLMSG_ERROR)return -1;
+   if(h->nlmsg_type==NLMSG_DONE)return count;
+   if(h->nlmsg_type==want){count++;if(memmem(h,h->nlmsg_len,needle,needle_length))*found=1;}
+  }
+ }
+}
+static void netlink_checks(void){
+ int s=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE),found=0;
+ struct sockaddr_nl name={.nl_family=AF_NETLINK};socklen_t length=sizeof(name);
+ check("netlink socket",s>=0&&bind(s,(struct sockaddr*)&name,sizeof(name))==0&&getsockname(s,(struct sockaddr*)&name,&length)==0&&name.nl_family==AF_NETLINK);
+ check("netlink lists links",netlink_dump(s,RTM_GETLINK,RTM_NEWLINK,"lo",3,&found)>=1&&found);
+ const unsigned char loopback[]={127,0,0,1};
+ check("netlink lists addresses",netlink_dump(s,RTM_GETADDR,RTM_NEWADDR,(const char*)loopback,4,&found)>=1&&found);
+ char byte;check("netlink has nothing unasked",recv(s,&byte,1,MSG_DONTWAIT)==-1&&errno==EAGAIN);
+ struct{struct nlmsghdr h;struct ifinfomsg i;}change={.h={.nlmsg_len=sizeof(change),.nlmsg_type=RTM_NEWLINK,.nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK,.nlmsg_seq=8}};
+ char reply[256];int got=send(s,&change,sizeof(change),0)==sizeof(change)?recv(s,reply,sizeof(reply),0):-1;
+ check("netlink refuses changes",got>=(int)sizeof(struct nlmsghdr)&&((struct nlmsghdr*)reply)->nlmsg_type==NLMSG_ERROR&&*(int*)NLMSG_DATA((struct nlmsghdr*)reply)==-EOPNOTSUPP);
+ close(s);
+ s=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);struct sockaddr_nl group={.nl_family=AF_NETLINK,.nl_groups=RTMGRP_LINK};
+ check("netlink can't listen for changes",s>=0&&bind(s,(struct sockaddr*)&group,sizeof(group))==-1&&errno==EOPNOTSUPP);close(s);
+ check("netlink is route only",socket(AF_NETLINK,SOCK_RAW,NETLINK_GENERIC)==-1&&errno==EPROTONOSUPPORT);
+}
+static void many_messages_checks(void){
+ int a=socket(AF_INET,SOCK_DGRAM,0),b=socket(AF_INET,SOCK_DGRAM,0);
+ struct sockaddr_in to={.sin_family=AF_INET,.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)}};
+ socklen_t length=sizeof(to);
+ check("mmsg sockets",a>=0&&b>=0&&bind(b,(struct sockaddr*)&to,sizeof(to))==0&&getsockname(b,(struct sockaddr*)&to,&length)==0);
+ char out[3][8]={"one","three","fives"};struct iovec oi[3];struct mmsghdr om[3];
+ for(int i=0;i<3;i++){oi[i]=(struct iovec){out[i],strlen(out[i])};om[i]=(struct mmsghdr){.msg_hdr={.msg_name=&to,.msg_namelen=sizeof(to),.msg_iov=&oi[i],.msg_iovlen=1}};}
+ check("sendmmsg sends all",sendmmsg(a,om,3,0)==3&&om[0].msg_len==3&&om[1].msg_len==5&&om[2].msg_len==5);
+ char in[4][16];struct iovec ii[4];struct mmsghdr im[4];struct sockaddr_in from[4];
+ for(int i=0;i<4;i++){ii[i]=(struct iovec){in[i],16};im[i]=(struct mmsghdr){.msg_hdr={.msg_name=&from[i],.msg_namelen=sizeof(from[i]),.msg_iov=&ii[i],.msg_iovlen=1}};}
+ usleep(50000);
+ int got=recvmmsg(b,im,4,MSG_WAITFORONE,0);
+ check("recvmmsg stops when none are left",got==3);
+ check("recvmmsg keeps each message",got==3&&im[0].msg_len==3&&!memcmp(in[0],"one",3)&&im[1].msg_len==5&&!memcmp(in[1],"three",5)&&im[2].msg_len==5&&!memcmp(in[2],"fives",5));
+ check("recvmmsg says who from",got==3&&im[0].msg_hdr.msg_namelen==sizeof(from[0])&&from[0].sin_family==AF_INET);
+ check("recvmmsg with nothing there",recvmmsg(b,im,4,MSG_DONTWAIT,0)==-1&&errno==EAGAIN);
+ close(a);close(b);
+}
+static void splice_checks(void){
+ int s=socket(AF_INET,SOCK_STREAM,0),p[2];
+ check("splice refuses with EINVAL, which Go falls back on",s>=0&&pipe(p)==0&&splice(s,0,p[1],0,4096,SPLICE_F_NONBLOCK)==-1&&errno==EINVAL);
+ close(s);close(p[0]);close(p[1]);
+}
 static void network_checks(void) {
+ netlink_checks();many_messages_checks();splice_checks();
  struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons(2345), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
  int first=socket(AF_INET,SOCK_STREAM,0),second=socket(AF_INET,SOCK_STREAM,0);
  int ok=first>=0&&second>=0&&bind(first,(struct sockaddr*)&address,sizeof(address))==0;
@@ -175,10 +242,17 @@ static void usage_checks(void) {
  check("wait4 reports the CPU time of a child and its children",waited&&us>1000&&all.ru_utime.tv_sec*1000000L+all.ru_utime.tv_usec>=us);
 }
 int main(int argc,char **argv) {
+ if(argc==2&&!strcmp(argv[1],"--check-auxv"))return auxv_matches_stack()?0:1;
  if(argc==3&&!strcmp(argv[1],"--check-fd"))return fcntl(atoi(argv[2]),F_GETFD)==-1&&errno==EBADF?0:1;
+ int auxonly=argc==2&&!strcmp(argv[1],"--check-auxv-lifecycle");
  int local=argc==2&&!strcmp(argv[1],"--local");
- if(argc!=1&&!local)return 2;
+ if(argc!=1&&!local&&!auxonly)return 2;
  setbuf(stdout,0); puts("unix: probe started");
+ check("proc auxv matches initial stack",auxv_matches_stack());
+ pid_t auxchild=fork();if(!auxchild)_exit(auxv_matches_stack()?0:1);
+ int auxstatus=0;check("proc auxv survives fork",auxchild>0&&waitpid(auxchild,&auxstatus,0)==auxchild&&WIFEXITED(auxstatus)&&WEXITSTATUS(auxstatus)==0);
+ check("proc auxv after exec",run("/bin/unix-probe --check-auxv")==0);
+ if(auxonly)return failures?1:0;
  pid_t spawned;char *spawn_args[]={"sh","-c","exit 9",0};int spawn_status=0;
  int spawn_error=posix_spawn(&spawned,"/bin/sh",0,0,spawn_args,environ);if(!spawn_error)waitpid(spawned,&spawn_status,0);
  check("posix_spawn and vfork",spawn_error==0&&WIFEXITED(spawn_status)&&WEXITSTATUS(spawn_status)==9);
@@ -230,6 +304,9 @@ int main(int argc,char **argv) {
  check("dynamic linker as a command",run("/lib/ld-musl-aarch64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #else
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
+#endif
+ #if defined(__x86_64__)
+ check("Go's runtime and net package",run("/bin/gocheck 10.0.2.15/24")==0);
 #endif
  flock_checks();network_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);

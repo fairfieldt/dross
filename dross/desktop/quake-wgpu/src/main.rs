@@ -1,0 +1,364 @@
+//! Richter's game client and GPU renderer in an Oscar shared window.
+mod input;
+mod menu;
+use anyhow::{Result, anyhow, ensure};
+use dross_rt::{Handle, bootstrap::Bootstrap, sys};
+use oscar_desktop_native::window::{Event, Window};
+use oscar_wgpu::{Backend, Gpu, output::Output};
+use richter::{
+    client::{
+        self, Client,
+        input::{Input, InputFocus},
+        render::{self, Extent2d, GraphicsState, RenderTargetResolve},
+    },
+    common::{
+        console::{CmdRegistry, Console, CvarRegistry},
+        vfs::Vfs,
+    },
+};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    let value = |key: &str| {
+        args.iter()
+            .position(|a| a == key)
+            .and_then(|i| args.get(i + 1))
+    };
+    let bootstrap = if std::env::var("DROSS_BOOTSTRAP").as_deref() == Ok("1") {
+        let b = Bootstrap::read(Handle(1)).map_err(|e| anyhow!("bootstrap: {e:?}"))?;
+        let _ = sys::close(Handle(1));
+        Some(b)
+    } else {
+        None
+    };
+    let observer = bootstrap.as_ref().and_then(|b| b.handle("observer"));
+    let mut pending_report: Option<Vec<u8>> = None;
+    let mut input_reports = 0u32;
+    let basedir = PathBuf::from(
+        value("--base-dir")
+            .map(String::as_str)
+            .or_else(|| bootstrap.as_ref().and_then(|b| b.value("quake")))
+            .unwrap_or("/root/quake"),
+    );
+    let backend = Backend::parse(
+        value("--backend")
+            .map(String::as_str)
+            .or_else(|| bootstrap.as_ref().and_then(|b| b.value("gpu-backend")))
+            .unwrap_or("vulkan"),
+    )?;
+    let bus = value("--bus").map(|n| n.parse()).transpose()?.or_else(|| {
+        bootstrap
+            .as_ref()
+            .and_then(|b| b.value_u64("gpu-bus"))
+            .map(|n| n as u32)
+    });
+    let frames: Option<u32> = value("--frames").map(|n| n.parse()).transpose()?;
+    let check_input = args.iter().any(|arg| arg == "--check-input");
+    let demo = value("--demo")
+        .map(String::as_str)
+        .or_else(|| bootstrap.as_ref().and_then(|b| b.value("demo")));
+    let connect = value("--connect")
+        .map(String::as_str)
+        .or_else(|| bootstrap.as_ref().and_then(|b| b.value("server")));
+    ensure!(
+        !check_input || (frames.is_some() && connect.is_some()),
+        "--check-input requires --connect and --frames"
+    );
+    ensure!(
+        demo.is_some() || connect.is_some(),
+        "supply --demo NAME or --connect HOST:PORT"
+    );
+    let (width, height) = (640, 400);
+    let mut window = bootstrap
+        .as_ref()
+        .and_then(|b| b.handle("window"))
+        .map(|channel| {
+            Window::open(channel, width, height, "Quake").map_err(|e| anyhow!("window: {e:?}"))
+        })
+        .transpose()?;
+    if let Some(window) = window.as_mut() {
+        window
+            .set_resizable(320, 200)
+            .map_err(|e| anyhow!("resize: {e:?}"))?;
+    }
+    let gpu = Gpu::request(
+        backend,
+        bus,
+        &wgpu::DeviceDescriptor {
+            label: Some("Quake"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits {
+                ..wgpu::Limits::downlevel_defaults()
+            },
+            ..Default::default()
+        },
+    )?;
+    let vfs = Rc::new(Vfs::with_base_dir(basedir));
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let cvars = Rc::new(RefCell::new(CvarRegistry::new(names.clone())));
+    client::register_cvars(&cvars.borrow()).map_err(|e| anyhow!("client cvars: {e}"))?;
+    render::register_cvars(&cvars.borrow());
+    let cmds = Rc::new(RefCell::new(CmdRegistry::new(names)));
+    let console = Rc::new(RefCell::new(Console::new(cmds.clone(), cvars.clone())));
+    let menu = Rc::new(RefCell::new(
+        menu::build_main_menu().map_err(|e| anyhow!("menu: {e}"))?,
+    ));
+    let input = Rc::new(RefCell::new(Input::new(
+        InputFocus::Game,
+        console.clone(),
+        menu.clone(),
+    )));
+    input.borrow_mut().bind_defaults();
+    let mut graphics = GraphicsState::new(
+        gpu.device.clone(),
+        gpu.queue.clone(),
+        Extent2d { width, height },
+        1,
+        vfs.clone(),
+    )
+    .map_err(|e| anyhow!("graphics: {e}"))?;
+    let mut game = Client::new(
+        vfs,
+        cvars.clone(),
+        cmds,
+        console.clone(),
+        input.clone(),
+        &graphics,
+        &menu.borrow(),
+    );
+    console.borrow().stuff_text(match demo {
+        Some(demo) => format!("playdemo {}\n", demo.strip_suffix(".dem").unwrap_or(demo)),
+        None => format!("connect {}\n", connect.unwrap()),
+    });
+    console.borrow().execute();
+    let mut output = Output::new(&gpu.device, width, height)?;
+    let mut destination = window
+        .as_ref()
+        .filter(|_| backend == Backend::Vulkan)
+        .map(|window| {
+            let (p, bytes) = window.shared_memory();
+            unsafe { oscar_wgpu::native::import(&gpu.device, p, bytes, width, height) }
+        })
+        .transpose()?;
+    let mut native_input = input::NativeInput::default();
+    let mut movement_start = None;
+    let mut movement_distance = 0f32;
+    let start = Instant::now();
+    let mut previous = start;
+    let mut rendered = 0u32;
+    let mut world_frames = 0u32;
+    let mut visible_world_frames = 0u32;
+    let mut hashes = std::collections::HashSet::new();
+    loop {
+        if frames.is_some_and(|limit| rendered >= limit) {
+            break;
+        }
+        if let Some(window) = window.as_mut() {
+            for _ in 0..32 {
+                match window.poll(0) {
+                    Ok(Some(Event::Close)) => {
+                        println!(
+                            "ok: Quake native close after {rendered} frames, {world_frames} world frames"
+                        );
+                        return Ok(());
+                    }
+                    Ok(Some(Event::Resized { width, height })) => {
+                        graphics.update(Extent2d { width, height }, 1);
+                        output = Output::new(&gpu.device, width, height)?;
+                        let (p, bytes) = window.shared_memory();
+                        destination = if backend == Backend::Vulkan {
+                            Some(unsafe {
+                                oscar_wgpu::native::import(&gpu.device, p, bytes, width, height)?
+                            })
+                        } else {
+                            None
+                        };
+                    }
+                    Ok(Some(Event::Input(event))) => {
+                        input_reports += u32::from(matches!(
+                            event,
+                            oscar_desktop::protocol::Input::KeyboardState { .. }
+                        ));
+                        native_input.handle(&mut input.borrow_mut(), event)?;
+                    }
+                    Ok(Some(Event::Text(text))) => {
+                        native_input.text(&mut input.borrow_mut(), &text)?;
+                    }
+                    Ok(Some(Event::Focus(false))) => {
+                        native_input.release(&mut input.borrow_mut())?
+                    }
+                    Ok(_) => {}
+                    Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => break,
+                    Err(e) => return Err(anyhow!("input: {e:?}")),
+                }
+            }
+            if !window.can_present() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+        }
+        if let (Some(observer), Some(report)) = (observer, pending_report.take()) {
+            let _ = sys::channel_write(observer, &report, &[]);
+        }
+        let now = Instant::now();
+        let dt = if frames.is_some() {
+            chrono::Duration::milliseconds(16)
+        } else {
+            chrono::Duration::from_std(now - previous)?
+        };
+        previous = now;
+        if check_input && game.world_loaded() {
+            if world_frames == 30 {
+                movement_start = game.player_origin();
+                native_input.handle(
+                    &mut input.borrow_mut(),
+                    oscar_desktop::protocol::Input::KeyboardState {
+                        keys: [26, 0, 0, 0, 0, 0],
+                        modifiers: 0,
+                    },
+                )?;
+            }
+            if world_frames == 90 {
+                native_input.release(&mut input.borrow_mut())?;
+            }
+            if let (Some(a), Some(b)) = (movement_start, game.player_origin()) {
+                movement_distance =
+                    movement_distance.max(((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt());
+            }
+        }
+        native_input.frame(
+            &mut input.borrow_mut(),
+            dt.num_microseconds().unwrap_or(0) as f64 / 1_000_000.,
+        )?;
+        game.frame(dt, &graphics)
+            .map_err(|e| anyhow!("game: {e}"))?;
+        if let Some(game_input) = input.borrow_mut().game_input_mut() {
+            game.handle_input(game_input, dt)
+                .map_err(|e| anyhow!("game input: {e}"))?;
+        }
+        console.borrow().execute();
+        if rendered == 0 {
+            for line in console.borrow().output().lines() {
+                println!("console: {}", line.iter().collect::<String>());
+            }
+        }
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        game.render(
+            &graphics,
+            &mut encoder,
+            output.width,
+            output.height,
+            &menu.borrow(),
+            input.borrow().focus(),
+        )
+        .map_err(|e| anyhow!("render: {e}"))?;
+        output.encode_from_texture(
+            &mut encoder,
+            graphics.final_pass_target().resolve_attachment(),
+            destination.as_ref(),
+        )?;
+        let submission = gpu.queue.submit([encoder.finish()]);
+        gpu.wait(submission);
+        let mut frame_visible = false;
+        if frames.is_some() || observer.is_some() {
+            let pixels = output.readback(&gpu.device, &gpu.queue)?;
+            let world_colors: std::collections::HashSet<_> = pixels
+                [..(output.width * (output.height * 2 / 3)) as usize]
+                .iter()
+                .map(|p| p & 0xffffff)
+                .filter(|p| *p != 0)
+                .collect();
+            frame_visible = game.world_loaded() && world_colors.len() > 32;
+            visible_world_frames += u32::from(frame_visible);
+            let hash = pixels[..(output.width * (output.height * 2 / 3)) as usize]
+                .iter()
+                .fold(0xcbf29ce484222325u64, |h, p| {
+                    (h ^ *p as u64).wrapping_mul(0x100000001b3)
+                });
+            if frame_visible {
+                hashes.insert(hash);
+            }
+            if rendered % 30 == 0 {
+                println!("frame {rendered}: {hash:016x}");
+            }
+            if frames.is_some_and(|limit| rendered + 1 == limit) {
+                if let Some(path) = value("--output") {
+                    save_ppm(path, output.width, output.height, &pixels)?;
+                }
+            }
+        }
+        if observer.is_some() {
+            let mut report = Vec::new();
+            for value in [
+                rendered + 1,
+                output.width,
+                output.height,
+                u32::from(game.world_loaded()),
+                u32::from(frame_visible),
+                input_reports,
+            ] {
+                report.extend_from_slice(&value.to_le_bytes());
+            }
+            let origin = game.player_origin();
+            for component in [origin.map_or(0., |p| p.x), origin.map_or(0., |p| p.y)] {
+                report.extend_from_slice(&component.to_le_bytes());
+            }
+            pending_report = Some(report);
+        }
+        if let Some(window) = window.as_mut() {
+            if backend == Backend::Vulkan {
+                window.present_ready()
+            } else {
+                window.present(&output.readback(&gpu.device, &gpu.queue)?)
+            }
+            .map_err(|e| anyhow!("present: {e:?}"))?;
+        }
+        world_frames += u32::from(game.world_loaded());
+        rendered += 1;
+        if connect.is_some() {
+            std::thread::sleep(Duration::from_millis(16));
+        } else if frames.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    if check_input {
+        ensure!(
+            movement_distance > 8.,
+            "forward input did not move the server player: {movement_distance}"
+        );
+        println!("input: server player moved {movement_distance:.1} units horizontally");
+    }
+    ensure!(
+        visible_world_frames > rendered / 2,
+        "too few nonblack world frames: {visible_world_frames}/{rendered}"
+    );
+    ensure!(
+        world_frames > rendered / 2,
+        "too few actual world frames: {world_frames}/{rendered}"
+    );
+    ensure!(
+        hashes.len() > 1,
+        "demo produced fewer than two distinct GPU frames"
+    );
+    println!(
+        "ok: Quake {rendered} frames, {world_frames} world frames, {} distinct frames, {:?}",
+        hashes.len(),
+        start.elapsed()
+    );
+    Ok(())
+}
+fn save_ppm(path: &str, w: u32, h: u32, pixels: &[u32]) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    write!(f, "P6\n{w} {h}\n255\n")?;
+    for p in pixels {
+        f.write_all(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8])?;
+    }
+    Ok(())
+}

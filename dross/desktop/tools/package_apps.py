@@ -1,0 +1,92 @@
+"""Build the existing app list and prepare a new data tree without touching a disk."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+from pathlib import Path
+
+import ship
+
+ROOT = ship.dross
+DESKTOP = ship.desktop
+
+
+def build(out, source_sha):
+    subprocess.run([DESKTOP / 'fonts/fetch.sh'], check=True)
+    subprocess.run([DESKTOP / 'doom/build-musl.sh'], check=True)
+    programs = {name: ship.built(name, recipe, directory)
+                for name, (recipe, directory) in ship.PROGRAMS.items()}
+    expected = {line.split()[1] for line in (DESKTOP / 'oscar/apps.conf').read_text().splitlines()
+                if line.strip() and not line.startswith('#')}
+    if not expected.issubset(programs):
+        raise ValueError(f'apps.conf has no binary: {sorted(expected - programs.keys())}')
+    directory = out / 'programs'
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, data in programs.items():
+        (directory / name).write_bytes(data)
+    tailnet = out / 'tailnet'
+    tailnet.mkdir(parents=True, exist_ok=True)
+    for name, data in ship.tailscale_binaries():
+        (tailnet / name).write_bytes(data)
+    record = {'source_sha': source_sha, 'tailscale_version': ship.TAILSCALE_VERSION, 'tailscale_archive_sha256': ship.TAILSCALE_SHA256, 'protocol': ship.protocol_version(), 'apps': sorted(expected),
+              'programs': {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+                           for name, data in programs.items()}}
+    (out / 'apps-manifest.json').write_text(json.dumps(record, indent=2) + '\n')
+    return programs
+
+
+def data_tree(out, quake=None, source=None, tools=False):
+    """A regenerable initial ext4 tree; the caller decides how and where to install it."""
+    tree = out / 'data-root'
+    if tree.exists():
+        shutil.rmtree(tree)
+    for name in ['home', 'src']:
+        (tree / name).mkdir(parents=True, exist_ok=True)
+    if quake:
+        if not (quake / 'id1/pak0.pak').is_file():
+            raise ValueError('Quake data must contain id1/pak0.pak')
+        shutil.copytree(quake, tree / 'quake')
+    if source:
+        shutil.copytree(source, tree / 'src', dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns('target', 'results', '.git', '__pycache__'))
+        config = tree / 'src/.config/six/config.toml'
+        if not config.exists():
+            project = '' if (tree / 'src/Cargo.toml').exists() else '/dross' if (tree / 'src/dross/Cargo.toml').exists() else None
+            if project is not None:
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(f'rundir = "/data/src{project}"\n')
+        for command in [['init', '-q'], ['add', '.'],
+                        ['-c', 'user.name=Dross source', '-c', 'user.email=source@example.invalid', 'commit', '-qm', 'Packaged source']]:
+            subprocess.run(['git', '-C', tree / 'src', *command], check=True)
+    if tools:
+        for name in ship.TOOLS:
+            with tarfile.open(ROOT / 'target/selfhost' / name) as archive:
+                def guest_links(member, destination):
+                    # Absolute links refer to the guest root. Keep extraction inside the prepared tree.
+                    if member.issym() and member.linkname.startswith('/'):
+                        member = member.replace(linkname=os.path.relpath(member.linkname.lstrip('/'), Path(member.name).parent))
+                    return tarfile.data_filter(member, destination)
+                archive.extractall(tree / 'tools', filter=guest_links)
+    return tree
+
+
+def add_root_assets(archive):
+    """The runtime's own pinned fonts, spelling data, CA and freely distributable Doom data."""
+    for font in ship.FONTS:
+        archive.add(font, arcname='usr/share/fonts/' + font.name)
+    for notice in sorted((DESKTOP / 'fonts').glob('*.txt')):
+        archive.add(notice, arcname='usr/share/licenses/fonts/' + notice.name)
+    for name, path in ship.DATA.items():
+        archive.add(path, arcname='usr/share/dross/' + name)
+    archive.add(DESKTOP / 'target/freedoom/freedoom1.wad', arcname='freedoom1.wad')
+    for name in ['COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
+        archive.add(DESKTOP / 'target/freedoom' / name, arcname='usr/share/licenses/freedoom/' + name)
+    # These names are read from the boot root, so a launcher gets the complete
+    # same font set without spending one loader module per font.
+    return ' '.join(f'@/usr/share/fonts/{font.name}=file/{font.name}' for font in ship.FONTS)
+
+
+def font_grants():
+    return ' '.join(f'@/usr/share/fonts/{font.name}=file/{font.name}' for font in ship.FONTS)

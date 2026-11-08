@@ -1,12 +1,18 @@
 #!/bin/sh
 # Cross-builds unmodified libdrm and Mesa (r600 and softpipe, without LLVM) for
-# riscv64-linux-musl. Output: DEST/usr/lib plus DEST/SOURCES (sources and hashes).
+# riscv64-linux-musl or aarch64-linux-musl. Output: DEST/usr/lib plus DEST/SOURCES (sources and hashes).
 # Needs zig, ninja, python3 with venv, flex, bison >= 3 and llvm-strip.
 # Usage: build-mesa-rv64.sh DEST
 set -eu
 dest=$(mkdir -p "$1" && cd "$1" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
-work=$here/target/mesa-rv64
+arch=${DROSS_LINUX_ARCH:-riscv64}
+case "$arch" in
+    riscv64) cpu_flag=-mcpu=baseline_rv64 ;;
+    aarch64) cpu_flag= ;;
+    *) echo "unsupported Mesa architecture: $arch" >&2; exit 2 ;;
+esac
+work=$here/target/mesa-$arch
 mesa=mesa-25.1.9
 mesa_sha=412df33a1bb3c785ed698555a3972118a37c458e7accf6ae53f4bb87b3db454a
 drm=libdrm-2.4.125
@@ -41,7 +47,7 @@ for a in "\$@"; do
         *) set -- "\$@" "\$a" ;;
     esac
 done
-exec zig $tool -target riscv64-linux-musl -mcpu=baseline_rv64 "\$@"
+exec zig $tool -target $arch-linux-musl $cpu_flag "\$@"
 CC
 done
 printf '#!/bin/sh\nexec zig ar "$@"\n' > tools/ar
@@ -57,8 +63,8 @@ strip = 'llvm-strip'
 pkg-config = 'pkg-config'
 [host_machine]
 system = 'linux'
-cpu_family = 'riscv64'
-cpu = 'riscv64'
+cpu_family = '$arch'
+cpu = '$arch'
 endian = 'little'
 CROSS
 PKG_CONFIG_PATH=$work/stage/usr/lib/pkgconfig
@@ -69,18 +75,19 @@ export PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
     --buildtype=release -Dintel=disabled -Dradeon=enabled -Damdgpu=disabled -Dnouveau=disabled -Dvmwgfx=disabled \
     -Domap=disabled -Dexynos=disabled -Dfreedreno=disabled -Dtegra=disabled -Dvc4=disabled -Detnaviv=disabled \
     -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false -Dudev=false
-ninja -C build-drm
+ninja -j "${CARGO_BUILD_JOBS:-4}" -C build-drm
 DESTDIR=$work/stage meson install -C build-drm --no-rebuild
 [ -f build-mesa/build.ninja ] || meson setup build-mesa "src/$mesa" --cross-file cross.ini --prefix=/usr --libdir=lib \
     --buildtype=release -Db_ndebug=true -Dllvm=disabled -Dgallium-drivers=r600,softpipe -Dvulkan-drivers= -Dplatforms= \
     -Degl=enabled -Dgbm=enabled -Dglx=disabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dshared-glapi=enabled \
     -Dxmlconfig=disabled -Dzstd=disabled -Dexpat=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dlmsensors=disabled \
     -Dbuild-tests=false -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dvideo-codecs= -Dtools= -Dshader-cache=disabled
-ninja -C build-mesa
+ninja -j "${CARGO_BUILD_JOBS:-4}" -C build-mesa
 DESTDIR=$work/stage meson install -C build-mesa --no-rebuild
 rm -rf "$dest/usr"
 mkdir -p "$dest/usr"
 cp -R stage/usr/lib "$dest/usr/lib"
+cp -R stage/usr/include "$dest/usr/include"
 rm -rf "$dest/usr/lib/pkgconfig"
 find "$dest/usr/lib" -type f -name '*.so*' -exec llvm-strip --strip-unneeded {} \;
 {

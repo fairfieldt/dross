@@ -3,13 +3,19 @@
 import argparse
 import io
 import ipaddress
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import tarfile
+import sys
 from build import ROOT, package, run
+
+sys.path.insert(0, str(ROOT / 'desktop/tools'))
+import package_apps
 
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
@@ -69,14 +75,21 @@ def tool_library_path():
 def network_driver_lines(args):
     wifi = getattr(args, 'wifi_credentials', None) is not None
     data = getattr(args, 'data', False)
-    six = getattr(args, 'six', False)
+    full = not getattr(args, 'check', False)
     lines = ['channel disk', 'mount data /data'] if data else []
-    if six:
-        lines.append('channel files')
+    if full:
+        lines += ['channel services', 'channel netadmin']
+        if data:
+            lines += ['channel fsadmin', 'channel fsready']
+        lines += ['broker @netadmin=admin/net ' + ('@fsadmin=admin/files ' if data else '')
+                  + '@services=view/desktop %rules/desktop='
+                  + ('files:files,source:files,' if data else '') + 'net/connect:network']
     lines += ['native usbd ' + ('@disk=block ' if data else '') + ('' if wifi else '@ethernet=ethernet ')
               + '@seat=seat %width=1280 %height=800']
     if data:
-        lines.append('native fsd @disk=block @data=service ' + (f'@files=files %files-root={SOURCE_ON_DISK} ' if six else '') + '%writable=1')
+        lines.append('native fsd @disk=block @data=service ' +
+                     ('@fsadmin=services @fsready=ready %files-root=/home %source-root=/src ' if full else '') +
+                     ('%epoch=$boot-epoch ' if full else '') + '%writable=1')
     if wifi:
         lines.append('native deck-wifi @ethernet=ethernet '
                      '@module/rtw8822c_fw.bin=file/rtw8822c_fw.bin '
@@ -98,10 +111,15 @@ def session_check_line(geometry, values):
 
 def launcher_line(args, values):
     """The launcher and what it can start. It needs Mesa's environment for Quake, whose data is the player's own."""
-    data = '%quake=/data/quake ' if getattr(args, 'data', False) else ''
-    six = (f'@module/oscar-six=module/oscar-six @module/six-run=module/six-run @files=grant/oscar-six/files %source-path={SOURCE_PATH} '
-           if getattr(args, 'six', False) else '')
-    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {six}{font_grants()} {data}{values}'
+    modules = ' '.join(f'@module/{name}=module/{name}' for name in package_apps.ship.PROGRAMS)
+    proxy = getattr(args, 'proxy', None)
+    webb3 = getattr(args, 'webb3', 'webb3.tdf.sh:8789')
+    at = getattr(args, 'webb3_at', None)
+    return (f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {modules} {package_apps.font_grants()} '
+            '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca '
+            f'%source-path={SOURCE_PATH} %iwad=/freedoom1.wad %quake=/data/quake %epoch=$boot-epoch '
+            + f'%webb3={webb3} ' + (f'%webb3-at={at} ' if at else '')
+            + (f'%proxy={proxy} ' if proxy else '') + values)
 
 
 def check_observation_ms(args):
@@ -110,7 +128,7 @@ def check_observation_ms(args):
     return 120000 if getattr(args, 'wifi_credentials', None) is not None else 5000
 
 
-def main():
+def main(profile="deck"):
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--firmware', type=Path, required=True, help='captured firmware directory')
@@ -120,10 +138,37 @@ def main():
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
-    parser.add_argument('--six', action='store_true', help='add Six, with its project and tools on the --data disk: see README.md')
+    parser.add_argument('--six', action='store_true', help='include compiler, Git and language tools in the prepared data tree')
+    parser.add_argument('--quake-data', type=Path, help='private directory containing id1/pak0.pak')
+    parser.add_argument('--source-tree', type=Path, help='source to copy into the prepared /src; defaults to this checkout')
+    parser.add_argument('--source-sha', default=os.getenv('DROSS_SOURCE_SHA'), help='verified 40-character commit of the source archive')
+    parser.add_argument('--proxy', help='numeric SOCKS5 proxy IPv4:port for webb3; enrollment is separate')
+    parser.add_argument('--webb3', default='webb3.tdf.sh:8789', help='webb3 TLS server name and port')
+    parser.add_argument('--webb3-at', help='numeric server IPv4:port when connecting without a resolver or proxy')
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
     args = parser.parse_args()
+    args.profile = profile
+    if profile == 'indite':
+        OUT = ROOT / 'target/mac-desktop'
+        if args.check or args.wifi_credentials or args.display_core:
+            parser.error('Mac packaging uses the full desktop profile')
+    for name in ['proxy', 'webb3_at']:
+        address = getattr(args, name)
+        if address:
+            try:
+                host, port = address.rsplit(':', 1)
+                ipaddress.IPv4Address(host)
+                if not 1 <= int(port) <= 65535:
+                    raise ValueError('invalid port')
+            except ValueError:
+                parser.error(f'--{name.replace("_", "-")} needs numeric IPv4:port')
+    if not args.webb3 or any(c.isspace() for c in args.webb3):
+        parser.error('--webb3 needs one server name and port')
+    if not args.check and not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
+        parser.error('the full desktop needs --source-sha from its verified source archive')
+    if not args.check and (not args.data or not args.quake_data):
+        parser.error('the full desktop needs --data and --quake-data')
     if args.six and (not args.data or args.check):
         parser.error('--six needs --data, and has no bounded check')
     if args.wifi_credentials:
@@ -137,7 +182,8 @@ def main():
             parser.error('private Wi-Fi output must not be a symlink')
         OUT.mkdir(parents=True, exist_ok=True, mode=0o700)
         OUT.chmod(0o700)
-    for path in [args.host_key, args.authorized_key, *[args.firmware / f'vangogh_{n}.bin' for n in FW_NAMES]]:
+    firmware = [args.firmware / f'vangogh_{n}.bin' for n in FW_NAMES] if profile == 'deck' else mac_firmware(args.firmware)
+    for path in [args.host_key, args.authorized_key, *firmware]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
     if args.gateway not in args.address.network:
@@ -172,6 +218,8 @@ def main():
          '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd', '-p', 'fsd',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
+    if not args.check:
+        run(['cargo', 'build', '-p', 'dross-serviced', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native',
@@ -182,21 +230,20 @@ def main():
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     if args.six:
         run(['python3', ROOT / 'linux/selfhost/fetch.py'])
-        run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six',
-             '--features', 'app', '--bin', 'oscar-six', '--release', '--target', 'x86_64-unknown-none'])
-        run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'six-run', '--features', 'app', '--release',
-             '--target', 'x86_64-unknown-linux-musl'], env=dict(os.environ, CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld',
-             CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C link-self-contained=yes'))
-    stage(args, mesa, target)
-
-
-def stripped(path):
-    """A program's bytes with no symbols, which only make the image bigger."""
-    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
-    objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    copy = OUT / f'{path.name}.stripped'
-    run([objcopy, '--strip-all', path, copy])
-    return copy.read_bytes()
+    if not args.check:
+        if profile == 'deck':
+            run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
+                 '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
+        args.programs = package_apps.build(OUT, source_sha=args.source_sha)
+        package_apps.data_tree(OUT, quake=args.quake_data,
+                               source=args.source_tree or ROOT.parent, tools=args.six)
+    if profile == 'indite':
+        subprocess.run(['cargo', 'build', '-p', 'ethd', '--release', '--target', 'x86_64-unknown-linux-musl',
+                        '--target-dir', str(OUT / 'driver-cargo')], cwd=driver, check=True,
+                       env={**os.environ, **package_apps.ship.MUSL_ENV})
+        stage_mac(args, mesa, target)
+    else:
+        stage(args, mesa, target)
 
 
 def stage(args, mesa, target):
@@ -208,6 +255,9 @@ def stage(args, mesa, target):
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
     if args.data:
         files['fsd'] = (binaries / 'fsd').read_bytes()
+    if not args.check:
+        files['serviced'] = (binaries / 'serviced').read_bytes()
+        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
     files['dross.elf'] = (binaries / 'dross').read_bytes()
     files['gpud'] = (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes()
     files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()
@@ -223,53 +273,15 @@ def stage(args, mesa, target):
         files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
     else:
         files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
-        files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
-    if getattr(args, 'six', False):
-        files['oscar-six'] = stripped(desktop / 'target/x86_64-unknown-none/release/oscar-six')
-        files['six-run'] = stripped(desktop / 'target/x86_64-unknown-linux-musl/release/six-run')
+        files.update(args.programs)
+        files['oscar-keyboard'] = (desktop / 'target/x86_64-unknown-none/release/oscar-keyboard').read_bytes()
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
         files['deck-wifi'] = (OUT / 'wifi-cargo/x86_64-unknown-none/release/deck-wifi').read_bytes()
         files['rtw8822c_fw.bin'] = (args.firmware / 'rtw8822c_fw.bin').read_bytes()
         files['wifi.credentials'] = args.wifi_credentials.read_bytes()
-    rootfs = io.BytesIO()
-    with tarfile.open(fileobj=rootfs, mode='w', format=tarfile.USTAR_FORMAT) as tar:
-        def data(name, content, mode=0o644):
-            info = tarfile.TarInfo(name)
-            info.size, info.mode = len(content), mode
-            tar.addfile(info, io.BytesIO(content))
-        for name in ['lib', 'usr']:
-            tar.add(mesa / name, arcname=name)
-        for name in FW_NAMES:
-            tar.add(args.firmware / f'vangogh_{name}.bin', arcname=f'lib/firmware/amdgpu/vangogh_{name}.bin')
-        tar.add(ROOT.parent / 'driver/platform/tests/data/steamdeck-lcd-discovery.bin', arcname='discovery.bin')
-        for name in ['oscar-vkcheck', 'oscar-vkshare', 'oscar-raycheck', 'oscar-dpmcheck']:
-            tar.add(gpu / name, arcname=f'usr/bin/{name}')
-        tar.add(OUT / 'client/libgpud_drm.so', arcname='usr/lib/libgpud_drm.so')
-        tar.add(OUT / 'client/drminfo', arcname='usr/bin/drminfo')
-        tar.add(OUT / 'logdump', arcname='usr/bin/logdump')
-        tar.add(unix / 'src/dropbear-2026.94/dropbear', arcname='usr/sbin/dropbear')
-        tar.add(busybox / 'busybox', arcname='bin/busybox')
-        data('etc/dropbear/hostkey', args.host_key.read_bytes(), 0o600)
-        data('root/.ssh/authorized_keys', args.authorized_key.read_bytes(), 0o600)
-        data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
-        data('etc/group', b'root:x:0:\n')
-        for name in (busybox / 'busybox.links').read_text().splitlines():
-            info = tarfile.TarInfo(name.lstrip('/'))
-            info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
-            tar.addfile(info)
-        if getattr(args, 'six', False):
-            names = []
-            for name in TOOL_TARS:
-                with tarfile.open(ROOT / 'target/selfhost' / name) as tools:
-                    names += tools.getnames()
-            for name, target_path in tool_links(names, set(tar.getnames())).items():
-                info = tarfile.TarInfo(name)
-                info.type, info.linkname, info.mode = tarfile.SYMTYPE, target_path, 0o777
-                tar.addfile(info)
-            data('etc/ld-musl-x86_64.path', tool_library_path())
-    files['rootfs.tar'] = rootfs.getvalue()
+    files['rootfs.tar'] = runtime_root(args, mesa)
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
         VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json', GPUD_SOCKET='/tmp/gpud.sock')
     environment = ' '.join(f'{k}={v}' for k, v in graphics.items())
@@ -296,7 +308,7 @@ def stage(args, mesa, target):
         *network_driver_lines(args),
         'native usbd @seat=seat %controller=0x0404 %width=1280 %height=800',
         'native deck-power @i8042=i8042 @ec-mmio=ec-mmio',
-        f'native unix-netd @ethernet=ethernet @network=service @netready=ready %ip={args.address.ip} '
+        f'native unix-netd @ethernet=ethernet @network=service @netready=ready ' + ('' if args.check else '@netadmin=services ') + f'%ip={args.address.ip} '
             f'%prefix={args.address.network.prefixlen} %gateway={args.gateway}',
         'wait netready 15000',
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
@@ -316,19 +328,157 @@ def stage(args, mesa, target):
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
         conf += [session_check_line(geometry, values), f'sleep {check_observation_ms(args)}', 'reboot']
     else:
-        conf += ['native deck-watchdog @watchdog=resource/physical',
+        conf += ['require fsready 60000 7265616479',
+                 'check busybox 0 cat /etc/dross-build.json',
+                 'native deck-watchdog @watchdog=resource/physical',
                  'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
                  'channel launch',
+                 'channel keyboard',
                  'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal @launch=launcher '
+                 '@keyboard=client/keyboard %mobile=1 '
                  '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                  f'@module/oscar-terminal=module/oscar-terminal {font_grants()} %app=terminal '
                  f'%client-width=800 %client-height=500 {geometry} {values}',
+                 'native oscar-keyboard @keyboard=window %width=1280 %screen-height=800',
                  launcher_line(args, values)]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
     package(files, target, OUT, private_names=('wifi.credentials',) if wifi else ())
+
+
+def stage_mac(args, mesa, target):
+    """A standalone immutable runtime plus explicitly prepared writable /data."""
+    binaries = target / 'x86_64-unknown-none/release'
+    desktop = ROOT / 'desktop'
+    unix = ROOT / 'unix/target'
+    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'fsd', 'unixd', 'serviced']}
+    files.update(args.programs)
+    files.update({'dross.elf': (binaries / 'dross').read_bytes(),
+                  'gpud': (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes(),
+                  'ethd': (OUT / 'driver-cargo/x86_64-unknown-linux-musl/release/ethd').read_bytes(),
+                  'unix-netd': (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes(),
+                  'unix-terminal-bridge': (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes(),
+                  'oscar-windowd-gpu': (desktop / 'target/gpu-musl/bin/oscar-windowd-gpu').read_bytes(),
+                  'apps.conf': (desktop / 'oscar/apps.conf').read_bytes(),
+                  'busybox': (unix / 'src/busybox-1.37.0/busybox').read_bytes(),
+                  'rootfs.tar': runtime_root(args, mesa)})
+    for name in ['oscar-session', 'oscar-launcher']:
+        files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
+    graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
+                    VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json',
+                    GPUD_SOCKET='/run/gpud/gpu1.sock')
+    values = ' '.join(f'%{key}={value}' for key, value in graphics.items())
+    conf = ['check-timeout 600000', 'mount data /data',
+            'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
+            'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
+            'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
+                '%rules/desktop=files:files,source:files,net/connect:network',
+            'netservice network',
+            'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
+            'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
+            'native fsd @disk=block @data=service @fsready=ready @fsadmin=services '
+                '%files-root=/home %source-root=/src %writable=1 %epoch=$boot-epoch',
+            f'native unix-netd @ethernet=ethernet @network=service @netadmin=services @netready=ready '
+                f'%ip={args.address.ip} %prefix={args.address.network.prefixlen} %gateway={args.gateway}',
+            'require fsready 60000 7265616479', 'wait netready 15000',
+            'check busybox 0 cat /etc/dross-build.json',
+            f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
+            'start gpud serve 0000:02:00.0 --socket /run/gpud/gpu0.sock',
+            'start gpud serve 0000:06:00.0 --socket /run/gpud/gpu1.sock @scanout=display',
+            'sleep 3000',
+            'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
+            'channel terminal',
+            'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher '
+                '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
+                f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
+                f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
+            launcher_line(args, values)]
+    files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32), 'boot.trace': b'1\n'})
+    (OUT / 'init.conf').write_bytes(files['init.conf'])
+    shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
+    package(files, target, OUT)
+
+
+def mac_firmware(directory):
+    return [directory / 'amdgpu' / f'tahiti_{name}.bin' for name in ['ce', 'mc', 'me', 'pfp', 'rlc', 'smc']] + [directory / 'radeon' / f'TAHITI_{name}.bin' for name in ['ce', 'mc', 'mc2', 'me', 'pfp', 'rlc', 'smc']]
+
+
+def runtime_root(args, mesa):
+    unix = ROOT / 'unix/target'
+    busybox = unix / 'src/busybox-1.37.0'
+    gpu = ROOT / 'desktop/target/gpu-musl/bin'
+    rootfs = io.BytesIO()
+    with tarfile.open(fileobj=rootfs, mode='w', format=tarfile.USTAR_FORMAT) as tar:
+        def data(name, content, mode=0o644):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(content), mode
+            tar.addfile(info, io.BytesIO(content))
+        for name in ['lib', 'usr']:
+            tar.add(mesa / name, arcname=name)
+        firmware = [(args.firmware / f'vangogh_{name}.bin', f'lib/firmware/amdgpu/vangogh_{name}.bin') for name in FW_NAMES] if args.profile == 'deck' else [(path, 'lib/firmware/' + str(path.relative_to(args.firmware))) for path in mac_firmware(args.firmware)]
+        firmware_manifest = {'files': []}
+        for path, guest_name in firmware:
+            # Distribution firmware names can be links to another chip's file.
+            # Materialize only these requested bytes; Mesa's own links stay intact.
+            content = path.read_bytes()
+            data(guest_name, content)
+            firmware_manifest['files'].append({'path': guest_name, 'source': str(path),
+                'resolved_source': str(path.resolve()), 'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
+        for name in ['graphics-manifest.json', 'psp-manifest.json']:
+            path = args.firmware / name
+            if path.is_file():
+                firmware_manifest[name] = json.loads(path.read_text())
+        notice = Path('/usr/share/doc/firmware-amd-graphics/copyright')
+        if args.profile == 'indite' and notice.is_file() and all(path.resolve().is_relative_to('/usr/lib/firmware') for path, _ in firmware):
+            text = notice.read_text()
+            firmware_manifest['upstream_url'] = next((line.removeprefix('Source: ') for line in text.splitlines() if line.startswith('Source: ')), None)
+            firmware_manifest['source_notice_sha256'] = hashlib.sha256(notice.read_bytes()).hexdigest()
+            if shutil.which('dpkg-query'):
+                record = subprocess.run(['dpkg-query', '-W', '-f=${Package} ${Version} ${source:Package} ${source:Version}', 'firmware-amd-graphics'], capture_output=True, text=True)
+                if record.returncode == 0:
+                    firmware_manifest['distribution_package'] = record.stdout.strip()
+        encoded = (json.dumps(firmware_manifest, indent=2) + '\n').encode()
+        data('etc/dross-firmware.json', encoded)
+        (OUT / 'firmware-manifest.json').write_bytes(encoded)
+        if args.profile == 'deck':
+            tar.add(ROOT.parent / 'driver/platform/tests/data/steamdeck-lcd-discovery.bin', arcname='discovery.bin')
+        for name in ['oscar-vkcheck', 'oscar-vkshare', 'oscar-raycheck', 'oscar-dpmcheck']:
+            tar.add(gpu / name, arcname=f'usr/bin/{name}')
+        tar.add(OUT / 'client/libgpud_drm.so', arcname='usr/lib/libgpud_drm.so')
+        tar.add(OUT / 'client/drminfo', arcname='usr/bin/drminfo')
+        tar.add(OUT / 'logdump', arcname='usr/bin/logdump')
+        tar.add(unix / 'src/dropbear-2026.94/dropbear', arcname='usr/sbin/dropbear')
+        tar.add(busybox / 'busybox', arcname='bin/busybox')
+        data('etc/dropbear/hostkey', args.host_key.read_bytes(), 0o600)
+        data('root/.ssh/authorized_keys', args.authorized_key.read_bytes(), 0o600)
+        data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
+        data('etc/group', b'root:x:0:\n')
+        for name in (busybox / 'busybox.links').read_text().splitlines():
+            info = tarfile.TarInfo(name.lstrip('/'))
+            info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
+            tar.addfile(info)
+        if not args.check:
+            package_apps.add_root_assets(tar)
+            data('etc/dross-build.json', (OUT / 'apps-manifest.json').read_bytes())
+            for name in ['tailscale', 'tailscaled']:
+                data('usr/bin/' + name, (OUT / 'tailnet' / name).read_bytes(), 0o755)
+            # Available after the user's enrollment choice. State belongs on the writable data disk.
+            tailnet = (ROOT / 'desktop/oscar/tailscale.sh').read_text()
+            tailnet = tailnet.replace('/oscar/bin/', '/usr/bin/').replace('/var/lib/tailscale', '/data/var/lib/tailscale')
+            data('etc/tailscale.sh', tailnet.encode(), 0o755)
+        if getattr(args, 'six', False):
+            names = []
+            for name in TOOL_TARS:
+                with tarfile.open(ROOT / 'target/selfhost' / name) as tools:
+                    names += tools.getnames()
+            for name, target_path in tool_links(names, set(tar.getnames())).items():
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname, info.mode = tarfile.SYMTYPE, target_path, 0o777
+                tar.addfile(info)
+            data('etc/ld-musl-x86_64.path', tool_library_path())
+    return rootfs.getvalue()
 
 
 if __name__ == '__main__':

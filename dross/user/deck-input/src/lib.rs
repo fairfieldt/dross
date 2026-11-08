@@ -84,6 +84,8 @@ pub struct Touch {
     active: Option<u8>,
     last: (u16, u16),
     frame: Option<Frame>,
+    contacts: [Option<Contact>; 16],
+    completed: bool,
 }
 
 struct Frame {
@@ -94,8 +96,17 @@ struct Frame {
 }
 impl Touch {
     /// End the followed contact and discard partial frames at a power boundary.
+    pub fn has_contacts(&self) -> bool {
+        self.contacts.iter().any(Option::is_some)
+    }
+    /// Each completed scan includes every active contact, independent of the legacy primary pointer.
+    pub fn take_frame(&mut self) -> Option<[Option<Contact>; 16]> {
+        core::mem::take(&mut self.completed).then_some(self.contacts)
+    }
     pub fn release(&mut self) -> Option<Contact> {
         self.frame = None;
+        self.contacts = [None; 16];
+        self.completed = false;
         self.active.take().map(|id| Contact {
             id,
             x: self.last.0,
@@ -144,6 +155,18 @@ impl Touch {
             }
         }
         let frame = self.frame.take();
+        self.contacts = core::array::from_fn(|i| {
+            frame
+                .as_ref()
+                .and_then(|f| f.contacts[i])
+                .map(|(id, x, y)| Contact {
+                    id,
+                    x: y,
+                    y: 799 - x,
+                    down: true,
+                })
+        });
+        self.completed = true;
         let selected = frame
             .as_ref()
             .and_then(|frame| {
@@ -186,6 +209,49 @@ mod tests {
         p[7..9].copy_from_slice(&y.to_le_bytes());
         p[59] = 1;
         p
+    }
+    #[test]
+    fn complete_frames_keep_both_fingers_and_empty_or_power_release_clears_all() {
+        let mut t = Touch::default();
+        let mut p = packet(7, 200, 300);
+        p[15] = 1;
+        p[16] = 8;
+        p[17..19].copy_from_slice(&400u16.to_le_bytes());
+        p[21..23].copy_from_slice(&500u16.to_le_bytes());
+        p[59] = 2;
+        t.report(&p);
+        let frame = t.take_frame().unwrap();
+        assert_eq!(frame.iter().flatten().count(), 2);
+        assert_eq!(
+            frame[0],
+            Some(Contact {
+                id: 7,
+                x: 300,
+                y: 599,
+                down: true
+            })
+        );
+        assert_eq!(
+            frame[1],
+            Some(Contact {
+                id: 8,
+                x: 500,
+                y: 399,
+                down: true
+            })
+        );
+        assert!(t.take_frame().is_none());
+        assert!(t.has_contacts());
+        t.release();
+        assert!(!t.has_contacts());
+        assert!(t.take_frame().is_none());
+        t.report(&p);
+        let mut empty = [0; 60];
+        empty[0] = 1;
+        empty[57] = 1;
+        t.report(&empty);
+        assert!(t.take_frame().unwrap().iter().all(Option::is_none));
+        assert!(!t.has_contacts());
     }
     #[test]
     fn inverse_clockwise_and_release() {

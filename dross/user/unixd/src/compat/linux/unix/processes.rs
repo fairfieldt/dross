@@ -50,6 +50,7 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     dst.sid.store(sid(parent), Ordering::Relaxed);
     *dst.ctty.lock() = src.ctty.lock().clone();
     *dst.cmdline.lock() = src.cmdline.lock().clone();
+    *dst.auxv.lock() = src.auxv.lock().clone();
     *dst.exe.lock() = src.exe.lock().clone();
     *dst.file_copies.lock() = src.file_copies.lock().clone();
 }
@@ -225,6 +226,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     sched::current().linux_signals.lock().exec();
     *sched::current().linux_name.lock() = [0; 16];
     *state(p).cmdline.lock() = argv;
+    *state(p).auxv.lock() = state(&loaded).auxv.lock().clone();
     state(p).file_copies.lock().clear();
     *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0).map_err(|_| EFAULT)?;

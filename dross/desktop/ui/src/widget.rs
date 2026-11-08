@@ -44,6 +44,8 @@ pub enum InputEvent<'a> {
         x: i32,
         y: i32,
     },
+    /// Contact was revoked without a release or activation.
+    PointerCancel,
     PointerMove {
         x: i32,
         y: i32,
@@ -62,6 +64,7 @@ pub enum InputEvent<'a> {
     /// What the user is composing is now this, shown at the caret and not yet part of the text. Empty if it was
     /// cancelled. Only a control with a [`Widget::text_input`] gets it.
     Preedit(&'a Preedit),
+    TextEdit(&'a oscar_desktop::input::EditCommand),
     /// Keep what's being composed as typed text, as a popup is taking the keyboard.
     EndComposition,
     /// What the user pasted, after this control's `Cx::request_paste`.
@@ -184,6 +187,50 @@ pub trait Widget: Any {
     /// Says it takes typed text, as a field does rather than a terminal, with what the input method should know.
     fn text_input(&self) -> Option<TextInput> {
         None
+    }
+    /// A bounded committed snapshot for the system virtual keyboard.
+    fn text_snapshot(&self) -> Option<oscar_desktop::input::TextState> {
+        let hint = self.text_input()?;
+        let privacy = if hint.content_type == ContentType::Password {
+            oscar_desktop::input::Privacy::Secret
+        } else {
+            oscar_desktop::input::Privacy::Normal
+        };
+        Some(oscar_desktop::input::TextState {
+            widget: 0,
+            revision: 0,
+            options: oscar_desktop::input::InputOptions {
+                privacy,
+                ..Default::default()
+            },
+            context: String::new(),
+            anchor: 0,
+            focus: 0,
+            caret: hint.caret,
+            complete: false,
+        })
+    }
+    /// Applies a virtual-keyboard transaction. The default adapts context-free widgets to existing events.
+    /// Editors that validate ranges or revisions override this; rejection must not fall back to plain text.
+    fn edit_text_input(
+        &mut self,
+        cx: &mut Cx,
+        command: &oscar_desktop::input::EditCommand,
+    ) -> Handled {
+        use oscar_desktop::input::EditCommand;
+        match command {
+            EditCommand::Commit(text) => self.event(cx, &InputEvent::Text(text)),
+            EditCommand::Action => self.event(
+                cx,
+                &InputEvent::Key {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                },
+            ),
+            EditCommand::Finish => self.event(cx, &InputEvent::EndComposition),
+            EditCommand::Cancel => self.event(cx, &InputEvent::Preedit(&Preedit::default())),
+            _ => Handled::No,
+        }
     }
     /// Says plain keys are commands here just now, as in an editor's Normal mode, so that they mean the same whatever the layout
     /// types. `InputEvent::Text` then says what's on the key's Latin layer, as shortcuts already go by.

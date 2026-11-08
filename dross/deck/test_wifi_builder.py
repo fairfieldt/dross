@@ -36,10 +36,12 @@ class WifiBuilderTests(unittest.TestCase):
         wifi = desktop.network_driver_lines(types.SimpleNamespace(wifi_credentials=Path('/private/profile')))
         self.assertEqual(sum('@ethernet=ethernet' in line for line in wired), 1)
         self.assertEqual(sum('@ethernet=ethernet' in line for line in wifi), 1)
-        self.assertIn('@ethernet=ethernet', wired[0])
-        self.assertNotIn('@ethernet', wifi[0])
-        self.assertIn('native deck-wifi', wifi[1])
-        self.assertIn('%wifi-country=US %wifi-channel=48', wifi[1])
+        wired_usb = next(line for line in wired if line.startswith('native usbd '))
+        wifi_usb = next(line for line in wifi if line.startswith('native usbd '))
+        wifi_driver = next(line for line in wifi if line.startswith('native deck-wifi '))
+        self.assertIn('@ethernet=ethernet', wired_usb)
+        self.assertNotIn('@ethernet', wifi_usb)
+        self.assertIn('%wifi-country=US %wifi-channel=48', wifi_driver)
         self.assertNotIn('/private/profile', '\n'.join(wifi))
 
     def test_bounded_session_uses_the_real_images_and_one_seat(self):
@@ -55,18 +57,16 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertNotIn('power', line)
         self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))
 
-    def test_the_launcher_offers_quake_with_no_game_data(self):
+    def test_full_launcher_names_the_prepared_quake_directory(self):
         line = desktop.launcher_line(types.SimpleNamespace(data=False), '%VK_DRIVER_FILES=/x')
         self.assertIn('@launch=windowd', line)
         self.assertIn('@module/oscar-quake=module/oscar-quake', line)
         self.assertTrue(line.endswith('%VK_DRIVER_FILES=/x'))
         self.assertNotIn('pak', line)
-        self.assertNotIn('%quake', line)
+        self.assertIn('%quake=/data/quake', line)
         on_the_disk = desktop.launcher_line(types.SimpleNamespace(data=True), '%VK_DRIVER_FILES=/x')
         self.assertIn('%quake=/data/quake', on_the_disk)
         self.assertTrue(on_the_disk.endswith('%VK_DRIVER_FILES=/x'))
-        source = Path(__file__).with_name('build-desktop.py').read_text()
-        self.assertNotIn('pak0', source)
 
     def test_wifi_remote_observation_is_finite_without_a_new_option(self):
         self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=None)), 5000)

@@ -259,6 +259,11 @@ impl Launcher {
         let field = ui.add(
             body,
             TextArea::field()
+                .input_options(oscar_ui::input::InputOptions {
+                    action: oscar_ui::input::EnterAction::Search,
+                    literal: true,
+                    ..Default::default()
+                })
                 .label(m::search())
                 .submit_on_enter()
                 .max_bytes(128),

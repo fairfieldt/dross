@@ -840,6 +840,8 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(time::now_ns() / 10_000_000)
         }
         157 => Ok(0),
+        // splice: no file here can. Go's `io.Copy` between two sockets falls back to a plain copy on EINVAL, and on nothing else.
+        275 => Err(EINVAL),
         // Extended attributes: no filesystem here keeps any, which programs handle as ENOTSUP and not as ENOSYS.
         188..=199 => Err(95),
         318 => {
