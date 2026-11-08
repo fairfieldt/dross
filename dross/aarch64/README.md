@@ -48,7 +48,8 @@ and Option-S saves. Ctrl-Option-G grabs or releases input. Files saved through t
 before closing QEMU. The root archive is temporary; keep your files on `/disk`.
 
 Outbound networking uses QEMU user networking with no incoming forwards. No audio device is connected. This is
-the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. Git is included for Six; Cargo and rust-analyzer are not. The hardware-only
+the software compositor; Quake uses Mesa softpipe on the CPU, without Radeon acceleration. The regular desktop does not include Git, Cargo or rust-analyzer.
+`--profile 6t` adds Git for Six, but still no Cargo or rust-analyzer. The hardware-only
 Quake wgpu entry is omitted. `manifest.json` identifies the source and immutable artifact hashes, checked at startup;
 `serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
 
@@ -166,5 +167,5 @@ qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 2
 ## Results
 
 See [VALIDATION.md](VALIDATION.md) for dated port evidence and
-[STATUS.md](../STATUS.md) for pending-release acceptance limits. A successful
+[STATUS.md](../STATUS.md) for profile-specific acceptance limits. A successful
 build is not an all-app pass on every layout or a physical-phone result.

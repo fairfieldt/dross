@@ -1,6 +1,6 @@
 # dross
 
-[Current source and acceptance boundaries](STATUS.md) separates pending-release
+[Current source and acceptance boundaries](STATUS.md) separates source
 capabilities from exact tested cohorts. Full images and hardware checks require
 matching platform, service, driver, window protocol and app artifacts.
 

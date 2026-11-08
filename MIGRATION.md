@@ -41,8 +41,8 @@ explicit patch with its own source pin and validation.
 
 The inference engine remains in trashcan. Keep original source copies until
 their active work has been transferred and validated; removal is a separate
-step. See [current source and acceptance boundaries](dross/STATUS.md) for the
-pending release, rather than treating the import tests below as current coverage.
+step. See [current source and acceptance boundaries](dross/STATUS.md) rather than
+treating the import tests below as current coverage.
 
 ## Import validation
 

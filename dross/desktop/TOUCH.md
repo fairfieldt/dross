@@ -1,7 +1,7 @@
 # Touch shell and virtual keyboard
 
 Oscar keeps its NeXT charcoal title bars, BeOS yellow active tab, gray beveled controls and slate tray. Touch changes placement, navigation and input behavior. This document describes the implemented API and its limits as of 2026-11-07.
-See [source and acceptance boundaries](../STATUS.md) for the pending release.
+See [source and acceptance boundaries](../STATUS.md) for profile-specific evidence and limits.
 
 ## Screen geometry
 
@@ -96,5 +96,5 @@ Tests cover all four key geometries, overlapping Shift, slide/cancel/repeat, sym
 
 Physical Deck acceptance requires its exclusive gpuq controller reservation and
 [established recovery path](../stability/HARDWARE.md). Physical OSCR3 touch/keyboard
-acceptance remains pending. Hardware cursor publication has a separate human
-visual gate; it is excluded from the pending release. QEMU does not establish thumb reach, typing accuracy, input-to-photon latency, GPU scanout behavior or post-suspend physical touch. Phone hardware, notch masks and live rotation still need acceptance. Screen-reader touch exploration/announcements, controller key navigation, localized labels, additional layouts, candidate UI, prediction, swipe typing, dictation, autofill, haptics and third-party keyboard installation remain subsequent work. No untested feature switches for these are shipped.
+acceptance remains pending. The optional D700/Deck hardware-cursor candidate has a separate human
+visual gate; it is not included in the documented profiles. QEMU does not establish thumb reach, typing accuracy, input-to-photon latency, GPU scanout behavior or post-suspend physical touch. Phone hardware, notch masks and live rotation still need acceptance. Screen-reader touch exploration/announcements, controller key navigation, localized labels, additional layouts, candidate UI, prediction, swipe typing, dictation, autofill, haptics and third-party keyboard installation remain subsequent work. No untested feature switches for these are shipped.

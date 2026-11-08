@@ -5,8 +5,11 @@ separate hardware-only Quake wgpu GLES session. Software profiles expose ten
 apps; supported hardware profiles expose eleven. Runtime helpers are not extra
 apps. Six has editable source but guest Cargo/rust-analyzer support is deferred.
 See [current boundaries](../STATUS.md) before treating a dated run as release
-acceptance. Native SD filesystem integration is not established by USB storage
-or SPI sector-read tests.
+acceptance. Five already has a native FU740 SPI SD block driver and tested
+fsd/ext4 read-write, sync and warm-reset readback through `rv-sd-fs`. Default
+desktop storage wiring still selects NVMe; SD desktop integration can reuse
+that driver/service protocol. See [SD validation](VALIDATION.md#microsd-read-and-write-2026-11-06).
+This does not cover the Deck's different SDHCI controller.
 
 `rv-desktop` boots the tested Cedar scanout, then starts the existing native
 `oscar-windowd` compositor and `trash` terminal client as separate RV64

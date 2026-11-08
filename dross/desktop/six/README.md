@@ -16,7 +16,8 @@ compatibility for itself. A small Linux helper, `six-run`, reaches `cargo`, `git
 | `../six-run/` | The Linux helper, and the messages it speaks |
 
 Tool availability is profile-specific. x86 full images add compiler/Git/LSP
-tools with `--six`; AArch64 includes real Git but no Cargo or rust-analyzer.
+tools with `--six`; AArch64 `--profile 6t` includes real Git, while the regular
+ARM desktop does not. Neither ARM profile includes Cargo or rust-analyzer.
 RV guest Rust tooling is deferred. Editable source and a helper binary do not
 by themselves provide a compiler or prove a project builds. Repeated file
 access uses fresh broker connections; see [current boundaries](../../STATUS.md).

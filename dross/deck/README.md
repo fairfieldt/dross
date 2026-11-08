@@ -3,7 +3,7 @@
 ## Current build and acceptance scope
 
 Use the [full image builder](#build-the-desktop-image) from a clean source pin.
-The pending release uses OSCR3, a trusted system keyboard/mobile shell and
+The full builder uses OSCR3, a trusted system keyboard/mobile shell and
 separate classic/wgpu Quake entries. All services, shim, clients and catalog must
 match. See [current boundaries](../STATUS.md); earlier physical checks below do
 not establish current full-app, physical touch or cursor acceptance.

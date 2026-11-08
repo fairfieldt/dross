@@ -1,9 +1,10 @@
 # Native RV64 bring-up
 
 For the current all-app/GLES/NVMe-root image, use [DESKTOP.md](DESKTOP.md).
-The native acceptance payloads below test narrower mechanisms. Guest Rust
-Cargo/language-server tooling and native SD integration are not completed
-release features; see [current source/acceptance scope](../STATUS.md).
+The native acceptance payloads below test narrower mechanisms. The FU740 SPI
+SD block driver and separate fsd/ext4 acceptance are implemented and physically
+tested; default desktop SD-storage wiring is separate. Guest Rust Cargo and
+language-server tooling are deferred; see [current scope](../STATUS.md).
 
 Build a native SBI payload and run its acceptance suite:
 
