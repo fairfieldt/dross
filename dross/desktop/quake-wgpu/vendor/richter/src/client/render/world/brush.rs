@@ -333,6 +333,18 @@ where
     }
 }
 
+// One world uses one GraphicsState. Inline BSP models share immutable texture
+// pixels and their matching bind-group indices, but keep geometry and lightmaps.
+// Repeated creation was observed in results/continuing-work-20261107/five-quake-b107.
+pub(super) struct BrushTexturePool {
+    // Keep the identity alive for as long as its address is a cache key.
+    bsp_data: Rc<BspData>,
+    textures: Rc<Vec<BrushTexture>>,
+    bind_groups: Rc<Vec<wgpu::BindGroup>>,
+}
+
+pub(super) type BrushTextureCache = HashMap<*const BspData, BrushTexturePool>;
+
 pub struct BrushRendererBuilder {
     bsp_data: Rc<BspData>,
     face_range: Range<usize>,
@@ -641,11 +653,28 @@ impl BrushRendererBuilder {
         }
     }
 
-    pub fn build(mut self, state: &GraphicsState) -> Result<BrushRenderer, Error> {
-        // create the diffuse and fullbright textures
-        for tex in self.bsp_data.textures().iter() {
-            self.textures.push(self.create_brush_texture(state, tex));
-        }
+    pub(super) fn build(
+        mut self,
+        state: &GraphicsState,
+        cache: &mut BrushTextureCache,
+    ) -> Result<BrushRenderer, Error> {
+        let key = Rc::as_ptr(&self.bsp_data);
+        let (textures, per_texture_bind_groups) = if let Some(pool) = cache.get(&key) {
+            debug_assert!(Rc::ptr_eq(&pool.bsp_data, &self.bsp_data));
+            (pool.textures.clone(), pool.bind_groups.clone())
+        } else {
+            for tex in self.bsp_data.textures().iter() {
+                self.textures.push(self.create_brush_texture(state, tex));
+            }
+            let textures = Rc::new(std::mem::take(&mut self.textures));
+            let bind_groups = Rc::new(self.per_texture_bind_groups.take());
+            cache.insert(key, BrushTexturePool {
+                bsp_data: self.bsp_data.clone(),
+                textures: textures.clone(),
+                bind_groups: bind_groups.clone(),
+            });
+            (textures, bind_groups)
+        };
 
         // generate faces, vertices and lightmaps
         // bsp_face_id is the id of the face in the bsp data
@@ -680,11 +709,11 @@ impl BrushRendererBuilder {
             bsp_data: self.bsp_data,
             vertex_buffer,
             leaves: self.leaves,
-            per_texture_bind_groups: self.per_texture_bind_groups.into_inner(),
+            per_texture_bind_groups,
             per_face_bind_groups: self.per_face_bind_groups,
             texture_chains: self.texture_chains,
             faces: self.faces,
-            textures: self.textures,
+            textures,
             lightmaps: self.lightmaps,
             //lightmap_views: self.lightmap_views,
         })
@@ -697,14 +726,14 @@ pub struct BrushRenderer {
     leaves: Option<Vec<BrushLeaf>>,
 
     vertex_buffer: wgpu::Buffer,
-    per_texture_bind_groups: Vec<wgpu::BindGroup>,
+    per_texture_bind_groups: Rc<Vec<wgpu::BindGroup>>,
     per_face_bind_groups: Vec<wgpu::BindGroup>,
 
     // faces are grouped by texture to reduce the number of texture rebinds
     // texture_chains maps texture ids to face ids
     texture_chains: HashMap<usize, Vec<usize>>,
     faces: Vec<BrushFace>,
-    textures: Vec<BrushTexture>,
+    textures: Rc<Vec<BrushTexture>>,
     lightmaps: Vec<wgpu::Texture>,
     //lightmap_views: Vec<wgpu::TextureView>,
 }

@@ -15,7 +15,7 @@ use crate::{
             uniform::{DynamicUniformBufferBlock, UniformArrayFloat, UniformBool},
             world::{
                 alias::{AliasPipeline, AliasRenderer},
-                brush::{BrushPipeline, BrushRenderer, BrushRendererBuilder},
+                brush::{BrushPipeline, BrushRenderer, BrushRendererBuilder, BrushTextureCache},
                 sprite::{SpritePipeline, SpriteRenderer},
             },
             GraphicsState, DEPTH_ATTACHMENT_FORMAT, DIFFUSE_ATTACHMENT_FORMAT,
@@ -317,6 +317,7 @@ impl WorldRenderer {
     pub fn new(state: &GraphicsState, models: &[Model], worldmodel_id: usize) -> WorldRenderer {
         let mut worldmodel_renderer = None;
         let mut entity_renderers = Vec::new();
+        let mut brush_textures = BrushTextureCache::new();
 
         let world_uniform_block = state.entity_uniform_buffer_mut().allocate(EntityUniforms {
             transform: Matrix4::identity(),
@@ -329,7 +330,7 @@ impl WorldRenderer {
                     ModelKind::Brush(ref bmodel) => {
                         worldmodel_renderer = Some(
                             BrushRendererBuilder::new(bmodel, true)
-                                .build(state)
+                                .build(state, &mut brush_textures)
                                 .unwrap(),
                         );
                     }
@@ -344,7 +345,7 @@ impl WorldRenderer {
                     ModelKind::Brush(ref bmodel) => {
                         entity_renderers.push(EntityRenderer::Brush(
                             BrushRendererBuilder::new(bmodel, false)
-                                .build(state)
+                                .build(state, &mut brush_textures)
                                 .unwrap(),
                         ));
                     }
