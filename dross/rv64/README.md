@@ -250,3 +250,6 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   [`user/nvmed`](../user/nvmed/README.md).
 
 See `VALIDATION.md` for commands and recorded results.
+
+The board runner supplies fresh wall time at the RAM handoff; see
+[`BOOT-TIME.md`](BOOT-TIME.md) for its source and compatibility fallback.
