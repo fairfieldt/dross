@@ -50,6 +50,13 @@ class ProductionTests(unittest.TestCase):
         self.assertTrue(output[-3].startswith('native oscar-launcher '))
         self.assertEqual(output[-2:], ['sleep 30000', 'reboot'])
 
+    def test_captured_namespace_keeps_existing_source_and_home_paths(self):
+        output = sd.sd_config(CONFIG, IMAGE, SOURCE, False, sd.state.NAMESPACE).decode()
+        self.assertIn('%files-root=/' + sd.state.NAMESPACE + '/home', output)
+        self.assertIn('%source-root=/' + sd.state.NAMESPACE + '/src', output)
+        self.assertIn('%source-path=/data/' + sd.state.NAMESPACE + '/src', output)
+        self.assertIn('%quake=/data/' + sd.state.NAMESPACE + '/quake', output)
+
     def test_wrong_or_unstamped_source_rejected(self):
         for source, image in [('b' * 40, IMAGE), (SOURCE, b'no source'), ('bad', IMAGE)]:
             with self.assertRaises(ValueError):

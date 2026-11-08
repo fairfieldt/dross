@@ -20,6 +20,9 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('sd_card', HERE / 'sd-card.py')
 card = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(card)
+spec = importlib.util.spec_from_file_location('sd_state', HERE / 'sd-state.py')
+state = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(state)
 EFI_PATH = 'EFI/DROSS/SD-DROSS.EFI'
 
 
@@ -62,7 +65,7 @@ def read_bundle(path, expected, manifest):
     return files
 
 
-def sd_config(config, sd_image, source, finite):
+def sd_config(config, sd_image, source, finite, namespace=None):
     if not re.fullmatch('[0-9a-f]{40}', source) or source.encode() not in sd_image:
         raise ValueError('SD module must contain its exact archived source')
     lines = config.decode().splitlines()
@@ -84,6 +87,17 @@ def sd_config(config, sd_image, source, finite):
     if any(x.startswith('%uuid=') for x in lines[fsd[0]].split()):
         raise ValueError('input filesystem already has a UUID policy')
     lines[fsd[0]] += f' %uuid={card.FS_UUID}'
+    if namespace is not None:
+        if namespace != state.NAMESPACE:
+            raise ValueError('unexpected captured USB namespace')
+        replacements = [('%files-root=/home', '%files-root=/' + namespace + '/home'),
+                        ('%source-root=/src', '%source-root=/' + namespace + '/src'),
+                        ('%source-path=/data/src', '%source-path=/data/' + namespace + '/src'),
+                        ('%quake=/data/quake', '%quake=/data/' + namespace + '/quake')]
+        for before, after in replacements:
+            if sum(line.count(before) for line in lines) != 1:
+                raise ValueError('desktop namespace field is missing or repeated: ' + before)
+            lines = [line.replace(before, after) for line in lines]
     sd = (f'native sdhcid @disk=block @module/sdhcid=self-image %source={source} '
           f'%module-sha={hashlib.sha256(sd_image).hexdigest()} %module-bytes={len(sd_image)}')
     lines.insert(usb[0], sd)
@@ -127,9 +141,15 @@ def make_data(tree, output, record):
     size = 1 << ((need * 5 // 4 - 1).bit_length())
     if size > (card.DATA_END - card.DATA_START) * 512:
         raise ValueError('desktop data does not fit the exact card data partition')
+    # Populate from the verified snapshot directly, including ownership,
+    # timestamps, hard links and extended attributes. No user source is rewritten.
+    with output.open('xb') as stream:
+        stream.truncate(size)
     commands = [
-        ['python3', HERE.parent / 'linux/mkroot.py', output, str(size >> 20), tree],
-        ['/usr/sbin/tune2fs', '-U', card.FS_UUID, '-m', '0', output],
+        ['/usr/sbin/mkfs.ext4', '-q', '-F', '-b', '4096', '-U', card.FS_UUID, '-m', '0',
+         '-O', '^orphan_file,^metadata_csum_seed',
+         '-E', 'lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0',
+         '-L', 'DROSS_DATA', '-d', tree, output],
         ['/usr/sbin/e2fsck', '-fn', output],
     ]
     for argv in commands:
@@ -160,6 +180,7 @@ def main():
     p.add_argument('--sdhcid', type=Path, required=True)
     p.add_argument('--sd-source-sha', required=True)
     p.add_argument('--source-sha', required=True, help='archived packaging source commit')
+    p.add_argument('--state', type=Path, required=True, help='verified stopped USB snapshot prepared by sd-state.py')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--target', type=Path, required=True, help='new, own regenerable loader target')
     p.add_argument('--mtools', type=Path, required=True)
@@ -178,10 +199,18 @@ def main():
     for name, expected in apps['programs'].items():
         if manifest[name] != expected:
             raise ValueError('desktop app does not match its production catalog')
-    tree = a.desktop / 'data-root'
+    captured = json.loads((a.state / 'state.json').read_text())
+    if not captured['passed'] or not captured['preserved_current_USB_state'] or captured['namespace'] != state.NAMESPACE:
+        raise ValueError('the current captured USB state is required; factory-empty home is not a migration')
+    if digest(a.state / 'state-files.json') != captured['state_files_sha256']:
+        raise ValueError('captured state manifest changed')
+    tree = a.state / 'tree'
+    expected_state = json.loads((a.state / 'state-files.json').read_text())
+    if state.inventory(tree / state.NAMESPACE) != expected_state:
+        raise ValueError('captured user files or metadata changed')
     record = tree_manifest(tree)
     for path in ['home', 'src', 'tools', 'quake/id1/pak0.pak']:
-        if path not in record:
+        if state.NAMESPACE + '/' + path not in record:
             raise ValueError(f'production data namespace lacks {path}')
     data = a.out / 'data-ext4.img'
     size = make_data(tree, data, record)
@@ -194,7 +223,8 @@ def main():
         files = dict(original)
         files.pop('boot.trace', None)  # trace also writes NVRAM; ordinary boot must not.
         files['sdhcid'] = sd_image
-        files['init.conf'] = sd_config(files['init.conf'], sd_image, a.sd_source_sha, profile == 'finite')
+        files['init.conf'] = sd_config(files['init.conf'], sd_image, a.sd_source_sha, profile == 'finite', state.NAMESPACE)
+        files['rootfs.tar'], root_changes = state.rebase_root(files['rootfs.tar'])
         (out / 'init.conf').write_bytes(files['init.conf'])
         package(files, a.target / profile, out)
         make_esp(out / 'DROSS.EFI', out / 'esp-fat32.img', a.mtools)
@@ -207,6 +237,7 @@ def main():
     result = dict(packaging_source=a.source_sha, desktop_source=apps['source_sha'],
                   desktop_bundle_sha256=a.desktop_bundle_sha256, sd_source=a.sd_source_sha,
                   sd_module_sha256=hashlib.sha256(sd_image).hexdigest(), layout=card.plan(),
+                  user_overlay=captured, namespace=state.NAMESPACE, runtime_namespace_changes=root_changes,
                   efi_path=EFI_PATH, removable_fallback=False, data_seed_bytes=size,
                   data_seed_sha256=digest(data), full_partition_capacity_claimed=False,
                   profiles=outputs, physical_installed=False)
