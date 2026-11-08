@@ -147,7 +147,8 @@ struct Endpoint {
     len: u32,
     kind: Hid,
     last: [u8; 8],
-    /// Reports delivered, for tests.
+    keyboard_drain_until: u64,
+    /// Reports received, for tests.
     #[cfg_attr(not(target_arch="riscv64"),allow(dead_code))]
     reports: u32,
     /// A mouse's report format, if it's using its own rather than the boot format.
@@ -942,7 +943,7 @@ impl Xhci {
             self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
             self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
             let buf = self.space.alloc(64).unwrap();
-            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8], reports: 0 });
+            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8], keyboard_drain_until: 0, reports: 0 });
         }
         let storage = bulk.map(|b| {
             let (out, inp) = self.storage_endpoints(&input, b);
@@ -975,9 +976,16 @@ impl Xhci {
         for e in self.endpoints.iter_mut().filter(|e| e.slot == slot) {
             queue(e);
         }
-        for e in self.endpoints.iter().filter(|e| e.slot == slot) {
-            self.doorbell(e.slot, e.dci);
-            println!("port {port}: {} ready", match e.kind {Hid::Keyboard=>"keyboard",Hid::DeckController=>"controller",_=>"mouse"});
+        for i in first_endpoint..self.endpoints.len() {
+            let e = &mut self.endpoints[i];
+            if e.kind == Hid::Keyboard {
+                // Drain startup reports before tracking held keys, as in Linux usbhid_open.
+                // Native 0/50 ms comparison: results/deck-startup-drain-f60e-20261108/.
+                e.keyboard_drain_until = sys::clock() + 50_000_000;
+            }
+            let (s, d, kind) = (e.slot, e.dci, e.kind);
+            self.doorbell(s, d);
+            println!("port {port}: {} ready", match kind {Hid::Keyboard=>"keyboard",Hid::DeckController=>"controller",_=>"mouse"});
         }
         if let Some((out, inp, max_packet)) = storage {
             self.storage = self.storage_start(slot, speed, max_packet, out, inp);
@@ -1022,6 +1030,7 @@ impl Xhci {
 
     /// A keyboard, mouse or controller report: delivered, and the endpoint's next transfer queued.
     fn input_event(&mut self, ev: &Trb) {
+        let observed = sys::clock();
         // Stopped with Suspend: the transfer stays queued. See `report`.
         if matches!(code(ev),26..=28) {return;}
         if self.attach_gap.is_some() {
@@ -1038,6 +1047,7 @@ impl Xhci {
             let mut r = [0u8; 8];
             let n = (got as usize).min(8);
             r[..n].copy_from_slice(&e.buf.slice()[..n]);
+            let draining = e.kind == Hid::Keyboard && observed < e.keyboard_drain_until;
             match e.kind {
                 Hid::DeckController => {
                     if !e.controller_seen {
@@ -1052,6 +1062,7 @@ impl Xhci {
                         }
                     }
                 }
+                Hid::Keyboard if draining => {}
                 Hid::Keyboard => {
                     if let Some(s) = &mut self.seat {
                         s.keyboard(&r, &e.last);
@@ -1098,7 +1109,7 @@ impl Xhci {
                     }
                 }
             }
-            e.last = r;
+            if !draining { e.last = r; }
         } else {
             println!("transfer on slot {slot} ep {dci} ended with code {}", code(ev));
         }
