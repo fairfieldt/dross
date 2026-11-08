@@ -56,6 +56,7 @@ def stop_group(process):
 
 
 def run_phone(manifest_path, out):
+    preparation_started = time.monotonic()
     manifest, files = inputs(manifest_path)
     out = out.resolve()
     if 'target' in out.parts:
@@ -64,7 +65,9 @@ def run_phone(manifest_path, out):
     result = {'target': 'phone-vm', 'profile': 'phone-boot', 'started': now(),
               'status': 'error', 'source_commit_claimed': manifest['source_commit_claimed'],
               'source_provenance': 'build manifest agrees; build origin not independently verified',
-              'guest_shutdown_verified': False}
+              'guest_shutdown_verified': False,
+              'controller_source_sha256': {p.name: run_manifest.digest(p) for p in
+                  [ROOT/'stability/run_prepared.py', ROOT/'aarch64/run-desktop.py', ROOT/'aarch64/desktop_profile.py']}}
     process = None
     try:
         (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
@@ -77,6 +80,7 @@ def run_phone(manifest_path, out):
             copy = staged/Path(entry['path']).name
             if copy.stat().st_size != entry['size'] or run_manifest.digest(copy) != entry['sha256']:
                 raise ValueError('copied artifact differs from verified input: '+copy.name)
+        result['preparation_seconds'] = round(time.monotonic()-preparation_started, 3)
         command = [sys.executable, str(ROOT/'aarch64/run-desktop.py'), str(staged), '--headless']
         result['command'] = command
         started = time.monotonic()
@@ -111,6 +115,7 @@ def run_phone(manifest_path, out):
 
 
 def run_hardware(manifest_path, out, target):
+    preparation_started = time.monotonic()
     manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
     expected_count = 2 if target == 'five' else 1
     if manifest['target'] != target or manifest['profile'] != target+'-boot' or len(manifest['artifacts']) != expected_count:
@@ -130,6 +135,8 @@ def run_hardware(manifest_path, out, target):
     ticket = None
     try:
         if target == 'five': stage_five(manifest, out)
+        context['preparation_seconds'] = round(time.monotonic()-preparation_started, 3)
+        (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
         minutes = math.ceil((manifest['duration_seconds']+900)/60)
         request = subprocess.run(['gpuq', '--on', target, '--json', 'request', 'finite '+target+' boot',
                                   '--est', str(minutes), '--owner', 'dross prepared run'],
@@ -232,6 +239,9 @@ def main():
         if target == 'deck': result = run_deck(args.manifest, args.out)
         elif target == 'five': result = run_five(args.manifest, args.out)
         elif target in ('indite', 'enlight'): result = run_hardware(args.manifest, args.out, target)
+        elif target == 'cohort-vm':
+            import cohort_vm
+            result = cohort_vm.run(args.manifest, args.out)
         else: result = run_phone(args.manifest, args.out)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)

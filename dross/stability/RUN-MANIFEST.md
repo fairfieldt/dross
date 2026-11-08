@@ -17,9 +17,8 @@ A manifest is create-only. Reverification fails if a retained input changes.
 Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. Source provenance is explicitly a claim, not a build proof.
 
-Deck, Five, Indite, Enlight and phone VM adapters are implemented but have only
-injected tests; none has been physically or VM validated. The RV64 cohort VM
-adapter remains unimplemented. Do not use the old stability controller as a
+Deck, Five, Indite, Enlight, phone VM and RV64 cohort VM adapters have only
+injected tests; none has been physically or VM validated. Do not use the old stability controller as a
 generic adapter: it has fixed boot-device and entry assumptions and its cleanup
 does not verify the complete current baseline.
 
@@ -129,3 +128,25 @@ settings, GRUB environment bytes, trace and EFI file inventory are checked or
 restored. No automatic power cycle is attempted. A disconnected staging command,
 missing Linux return, unexpected boot change or failed restoration retains the
 lease for investigation. Neither adapter has been physically tested.
+
+## RV64 cohort VM boot profile (injected tests only)
+
+The first artifact is the RV64 kernel Image; the second is the seedless cohort
+bundle. Both must be retained on Voyage under `/storage`. This uses the existing
+cohort QEMU virt geometry on Voyage and a private, bounded QEMU process; it never
+uses Mac TCG.
+
+```sh
+python3 dross/stability/run_manifest.py prepare --target cohort-vm \
+  --source FULL_40_CHARACTER_COMMIT --profile cohort-boot --seconds 240 \
+  --artifact voyage.tdf.sh:/storage/results/IMAGE/kernel.Image \
+  --artifact voyage.tdf.sh:/storage/results/IMAGE/desktop.bundle \
+  --out /path/to/retained/cohort-run.json
+python3 dross/stability/run_prepared.py --manifest /path/to/retained/cohort-run.json \
+  --out /path/to/retained/results/cohort-run-1
+```
+
+The guest must report `rv-desktop: build FULL_COMMIT`, `init: all checks passed`
+and a successful halt or system exit marker. Missing markers, failure markers,
+SSH errors and deadline expiry fail the run. The remote watchdog stops only its
+own QEMU process. No VM execution has been performed for this adapter.

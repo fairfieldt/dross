@@ -115,7 +115,8 @@ def choose_entry(raw):
 
 
 def execute(manifest, image, out, backend, interrupted=lambda: False):
-    state = {'target': manifest.get('target', 'deck'), 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
+    started = time.monotonic()
+    state = {'started_unix': time.time(), 'target': manifest.get('target', 'deck'), 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
              'safe_to_release': False, 'source_commit_claimed': manifest['source_commit_claimed'],
              'artifact_sha256': manifest['artifacts'][0]['sha256'], 'hardware_verified': False}
     config = {'target': manifest.get('target', 'deck'), 'token': secrets.token_hex(16), 'size': manifest['artifacts'][0]['size'],
@@ -131,6 +132,7 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
         mutated = True; update(phase='stage', entry=config['entry'])
         selected = backend.action('stage', config, image)
         save(out/'selected.json', selected)
+        update(preboot_preparation_seconds=round(time.monotonic()-started, 3))
         if interrupted(): raise InterruptedError('interrupted before reboot')
         rebooted = True; update(phase='reboot-requested')
         save(out/'reboot.json', backend.reboot())
@@ -169,7 +171,7 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
         elif before is not None:
             update(safe_to_release=True, restoration_verified=True)
         # Baseline failure may have left an uncertain mount; keep the lease.
-        update(phase='finished', status='pass' if problem is None and state['restoration_verified'] else 'fail')
+        update(phase='finished', finished_unix=time.time(), status='pass' if problem is None and state['restoration_verified'] else 'fail')
     return state
 
 
