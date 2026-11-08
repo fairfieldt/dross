@@ -2120,6 +2120,16 @@ impl QSocket {
     }
 
     pub fn send_msg_unreliable(&mut self, content: &[u8]) -> Result<(), NetError> {
+        self.send_msg_unreliable_with(content, |socket, packet, remote| {
+            socket.send_to(packet, remote)
+        })
+    }
+
+    fn send_msg_unreliable_with(
+        &mut self,
+        content: &[u8],
+        send: impl FnOnce(&UdpSocket, &[u8], SocketAddr) -> std::io::Result<usize>,
+    ) -> Result<(), NetError> {
         if content.len() == 0 {
             return Err(NetError::with_msg("Unreliable message has zero length"));
         }
@@ -2139,11 +2149,16 @@ impl QSocket {
         packet.write_u32::<NetworkEndian>(self.unreliable_send_sequence)?;
         packet.write_all(content)?;
 
-        // increment unreliable send sequence
+        // A nonblocking socket can refuse this datagram without sending it.
+        // Commit its sequence only after the whole datagram was accepted.
+        let sent = send(&self.socket, &packet, self.remote)?;
+        if sent != packet.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short unreliable datagram send",
+            ).into());
+        }
         self.unreliable_send_sequence += 1;
-
-        // send the message
-        self.socket.send_to(&packet, self.remote)?;
 
         // bump send count
         self.send_count += 1;
@@ -2691,6 +2706,39 @@ mod test {
             QSocket::new(src_udp, dst_addr),
             QSocket::new(dst_udp, src_addr),
         )
+    }
+
+    #[test]
+    fn unreliable_backpressure_preserves_sequence_and_latest_input() {
+        let (mut src, mut dst) = gen_qsocket_pair();
+        let mut refused = Vec::new();
+        let error = src.send_msg_unreliable_with(b"old move", |_, packet, _| {
+            refused.extend_from_slice(packet);
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }).unwrap_err();
+        assert!(matches!(error, NetError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert_eq!(u32::from_be_bytes(refused[4..8].try_into().unwrap()), 0);
+        assert_eq!((src.unreliable_send_sequence, src.send_count), (0, 0));
+        assert!(dst.recv_msg(BlockingMode::NonBlocking).unwrap().is_empty());
+
+        src.send_msg_unreliable(b"current move").unwrap();
+        assert_eq!((src.unreliable_send_sequence, src.send_count), (1, 1));
+        assert_eq!(dst.recv_msg(BlockingMode::Timeout(Duration::milliseconds(100))).unwrap(), b"current move");
+        src.send_msg_unreliable(b"next move").unwrap();
+        assert_eq!(dst.recv_msg(BlockingMode::Timeout(Duration::milliseconds(100))).unwrap(), b"next move");
+    }
+
+    #[test]
+    fn unreliable_failed_or_short_send_does_not_commit() {
+        let (mut src, _) = gen_qsocket_pair();
+        let error = src.send_msg_unreliable_with(b"move", |_, _, _| {
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        }).unwrap_err();
+        assert!(matches!(error, NetError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused));
+        assert_eq!((src.unreliable_send_sequence, src.send_count), (0, 0));
+        let error = src.send_msg_unreliable_with(b"move", |_, packet, _| Ok(packet.len() - 1)).unwrap_err();
+        assert!(matches!(error, NetError::Io(e) if e.kind() == std::io::ErrorKind::WriteZero));
+        assert_eq!((src.unreliable_send_sequence, src.send_count), (0, 0));
     }
 
     #[test]

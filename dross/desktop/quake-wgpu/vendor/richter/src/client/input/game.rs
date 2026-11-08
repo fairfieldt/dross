@@ -705,10 +705,13 @@ impl GameInput {
         .unwrap();
     }
 
-    // must be called every frame!
-    pub fn refresh(&mut self) {
+    // Mouse motion has already changed the local view this frame. An impulse
+    // must survive local send backpressure until a movement datagram is sent.
+    pub fn refresh_after_send(&mut self, sent: bool) {
         self.clear_mouse();
-        self.clear_impulse();
+        if sent {
+            self.clear_impulse();
+        }
     }
 
     fn clear_mouse(&mut self) {
@@ -725,6 +728,29 @@ impl GameInput {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn blocked_movement_keeps_impulse_without_reapplying_mouse() {
+        use crate::common::console::CvarRegistry;
+        let names = Rc::new(RefCell::new(Vec::new()));
+        let console = Rc::new(RefCell::new(Console::new(
+            Rc::new(RefCell::new(CmdRegistry::new(names.clone()))),
+            Rc::new(RefCell::new(CvarRegistry::new(names))),
+        )));
+        let mut input = GameInput::new(console);
+        input.impulse.set(7);
+        input.mouse_delta = (12.0, -4.0);
+        input.action_states.borrow_mut()[Action::Forward as usize] = true;
+        input.refresh_after_send(false);
+        assert_eq!(input.mouse_delta(), (0.0, 0.0));
+        assert_eq!(input.impulse(), 7);
+        assert!(input.action_state(Action::Forward));
+        input.refresh_after_send(false);
+        assert_eq!(input.impulse(), 7);
+        input.refresh_after_send(true);
+        assert_eq!(input.impulse(), 0);
+        assert!(input.action_state(Action::Forward));
+    }
 
     #[test]
     fn test_action_to_string() {

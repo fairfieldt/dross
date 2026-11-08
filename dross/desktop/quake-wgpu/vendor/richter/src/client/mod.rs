@@ -73,6 +73,33 @@ use sound::SoundError;
 use thiserror::Error;
 use view::BobVars;
 
+// Movement uses unreliable datagrams on a socket also polled nonblocking.
+// A refused send is retried as current input next frame, without blocking the
+// render/input loop. Other socket and protocol errors remain fatal.
+fn movement_sent(result: Result<(), NetError>) -> Result<bool, NetError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(NetError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod movement_send_tests {
+    use super::*;
+
+    #[test]
+    fn only_would_block_defers_movement() {
+        use std::io::ErrorKind;
+        assert!(movement_sent(Ok(())).unwrap());
+        assert!(!movement_sent(Err(NetError::Io(ErrorKind::WouldBlock.into()))).unwrap());
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused, ErrorKind::Interrupted, ErrorKind::WriteZero] {
+            assert!(matches!(movement_sent(Err(NetError::Io(kind.into()))), Err(NetError::Io(e)) if e.kind() == kind));
+        }
+        assert!(matches!(movement_sent(Err(NetError::InvalidData("protocol".into()))), Err(NetError::InvalidData(_))));
+    }
+}
+
 // connections are tried 3 times, see
 // https://github.com/id-Software/Quake/blob/master/WinQuake/net_dgrm.c#L1248
 const MAX_CONNECT_ATTEMPTS: usize = 3;
@@ -1065,10 +1092,8 @@ impl Client {
                 // TODO: arrayvec here
                 let mut msg = Vec::new();
                 move_cmd.serialize(&mut msg)?;
-                qsock.send_msg_unreliable(&msg)?;
-
-                // clear mouse and impulse
-                game_input.refresh();
+                let sent = movement_sent(qsock.send_msg_unreliable(&msg))?;
+                game_input.refresh_after_send(sent);
             }
 
             _ => (),
