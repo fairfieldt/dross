@@ -381,7 +381,25 @@ impl AddressSpace {
                 }
                 (mem, offset)
             };
-            if mem.fault_in(offset, PAGE).is_err() {
+            if let Err(_error) = mem.fault_in(offset, PAGE) {
+                // Death interrupts pager waits. Complete that cancellation at
+                // the trap return, rather than report a spurious access fault.
+                // A changed/removed mapping or a live pager failure stays a fault.
+                let me = crate::sched::current();
+                if me.killed()
+                    && self.lookup_mapping(addr).is_some_and(|(mapped, off, flags, _)| {
+                        Arc::ptr_eq(&mapped, &mem)
+                            && off == offset + (addr - at)
+                            && flags & need != 0
+                    })
+                {
+                    #[cfg(feature = "audit-test")]
+                    crate::println!(
+                        "paging: page-in cancelled pid {} tid {} address {:#x} access {:#x} error {:?}; mapping retained",
+                        crate::sched::current_process().pid(), me.tid, addr, need, _error
+                    );
+                    return true;
+                }
                 return false;
             }
         }
