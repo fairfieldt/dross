@@ -714,3 +714,52 @@ pub unsafe extern "C" fn oscar_windowd_gl_main() -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod pixel_tests {
+    use super::*;
+
+    #[test]
+    fn software_renderer_matches_independent_pixels_for_recent_and_stale_consumers() {
+        // Explicit CPU Mesa only: this test must never open the shared GPU.
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("GALLIUM_DRIVER").as_deref(), Ok("softpipe"));
+        const W: usize = 64;
+        const H: usize = 48;
+        let mut renderer = Renderer::new(W as u32, H as u32, None).unwrap();
+        let show = |renderer: &mut Renderer, source: &Canvas, expected: &[u32]| {
+            renderer.begin();
+            renderer.blit(source, 0, 0);
+            let surface = renderer.finish();
+            assert_eq!(renderer.read(surface), expected);
+        };
+        for cadence in [1, 2, 8, 16, 17, 31] {
+            let mut source = Canvas::new(W as u32, H as u32).unwrap();
+            let mut expected: Vec<u32> = (0..W*H).map(|i| 0x102030 + i as u32).collect();
+            source.pixels_mut().copy_from_slice(&expected);
+            show(&mut renderer, &source, &expected);
+            let held = source.share();
+            let held_pixels = expected.clone();
+            for step in 1..=96usize {
+                if step == 53 {
+                    source.pixels_mut().fill(0x315274);
+                    expected.fill(0x315274);
+                } else {
+                    let x = step * 7 % (W-8);
+                    let y = step * 11 % (H-16);
+                    let pixels = source.pixels_mut_in(&[Rect::new(x as i32, y as i32, 8, 16)]);
+                    let color = 0xc08040 + step as u32;
+                    for row in y..y+16 {
+                        pixels[row*W+x..row*W+x+8].fill(color);
+                        expected[row*W+x..row*W+x+8].fill(color);
+                    }
+                }
+                if step % cadence == 0 || step == 96 { show(&mut renderer, &source, &expected); }
+                assert_eq!(held.pixels(), held_pixels);
+            }
+            // An old immutable snapshot can use the same texture id safely too.
+            show(&mut renderer, &held, &held_pixels);
+            show(&mut renderer, &source, &expected);
+        }
+    }
+}

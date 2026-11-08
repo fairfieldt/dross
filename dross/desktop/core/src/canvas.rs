@@ -177,7 +177,11 @@ impl Canvas {
     pub fn pixels_mut_in(&mut self, rects: &[Rect]) -> &mut [u32] {
         let since = self.generation;
         self.generation = self.generation.wrapping_add(1);
-        if since == self.changes_from.wrapping_add(self.changes.len() as u64) && self.changes.len() < MAX_CHANGES {
+        if since == self.changes_from.wrapping_add(self.changes.len() as u64) {
+            if self.changes.len() == MAX_CHANGES {
+                self.changes.remove(0);
+                self.changes_from = self.changes_from.wrapping_add(1);
+            }
             self.changes.push(rects.to_vec());
         } else {
             self.changes.clear();
@@ -420,4 +424,128 @@ fn a_renderer_behind_gets_every_change_or_a_whole_update() {
         canvas.pixels_mut_in(&[rect(3)]);
     }
     assert!(canvas.changes_since(seen).is_none());
+}
+
+#[cfg(test)]
+mod damage_history_tests {
+    use super::*;
+
+    fn remembered(canvas: &Canvas, generation: u64) -> Option<Vec<Rect>> {
+        canvas.changes_since(generation).map(|changes| changes.copied().collect())
+    }
+
+    #[test]
+    fn recent_consumers_keep_every_change_after_the_history_fills() {
+        let mut canvas = Canvas::new(64, 8).unwrap();
+        let mut written = Vec::new();
+        for i in 0..80 {
+            let rect = Rect::new(i % 64, i / 64, 1, 1);
+            canvas.pixels_mut_in(&[rect]);
+            written.push(rect);
+            let retained = written.len().min(MAX_CHANGES);
+            assert_eq!(canvas.changes.len(), retained);
+            for age in 0..=retained {
+                let seen = canvas.generation().wrapping_sub(age as u64);
+                assert_eq!(remembered(&canvas, seen).unwrap(), written[written.len()-age..]);
+            }
+            assert!(remembered(&canvas, canvas.generation().wrapping_sub(retained as u64 + 1)).is_none());
+            assert!(remembered(&canvas, canvas.generation().wrapping_add(1)).is_none());
+        }
+    }
+
+    #[test]
+    fn full_mutation_invalidates_old_consumers_without_changing_snapshots() {
+        let mut canvas = Canvas::new(8, 8).unwrap();
+        for i in 0..20 {
+            canvas.pixels_mut_in(&[Rect::new(i % 8, 0, 1, 1)])[i as usize % 8] = i as u32;
+        }
+        let snapshot = canvas.share();
+        let snapshot_pixels = snapshot.pixels().to_vec();
+        let previous = canvas.generation();
+        let previous_damage = remembered(&snapshot, previous.wrapping_sub(16));
+        canvas.pixels_mut().fill(0x123456);
+        assert!(remembered(&canvas, previous).is_none());
+        assert!(remembered(&canvas, previous.wrapping_sub(1)).is_none());
+        assert_eq!(remembered(&canvas, canvas.generation()), Some(Vec::new()));
+        let after_full = canvas.generation();
+        let rect = Rect::new(0, 0, 1, 1);
+        canvas.pixels_mut_in(&[rect])[0] = 7;
+        assert_eq!(remembered(&canvas, after_full), Some(alloc::vec![rect]));
+        assert_eq!(snapshot.pixels(), snapshot_pixels);
+        assert_eq!(remembered(&snapshot, previous.wrapping_sub(16)), previous_damage);
+        assert_eq!(snapshot.generation(), previous);
+    }
+
+    #[test]
+    fn bounded_history_remains_contiguous_across_generation_wrap() {
+        let mut canvas = Canvas::new(64, 8).unwrap();
+        canvas.generation = u64::MAX - 5;
+        canvas.changes_from = canvas.generation;
+        let start = canvas.generation();
+        let mut written = Vec::new();
+        for i in 0..48 {
+            let rects = alloc::vec![Rect::new(i, 0, 1, 1), Rect::new(i, 1, 1, 1)];
+            canvas.pixels_mut_in(&rects);
+            written.extend(rects);
+            let count = (i as usize + 1).min(MAX_CHANGES);
+            assert_eq!(canvas.generation(), start.wrapping_add(i as u64 + 1));
+            assert_eq!(canvas.changes.len(), count);
+            for age in 0..=count {
+                assert_eq!(remembered(&canvas, canvas.generation().wrapping_sub(age as u64)).unwrap(), written[written.len()-2*age..]);
+            }
+            assert!(remembered(&canvas, canvas.generation().wrapping_sub(count as u64+1)).is_none());
+        }
+        let previous = canvas.generation();
+        canvas.pixels_mut();
+        assert!(remembered(&canvas, previous).is_none());
+    }
+
+    // An independent renderer model copies only advertised rectangles, or all pixels
+    // for a stale consumer. Its output must match an independently painted oracle.
+    #[test]
+    fn skipped_consumers_reconstruct_exact_pixels_across_full_and_partial_writes() {
+        const W: usize = 64;
+        const H: usize = 48;
+        for cadence in [1, 2, 8, 16, 17, 31] {
+            let mut canvas = Canvas::new(W as u32, H as u32).unwrap();
+            let mut expected = alloc::vec![0u32; W*H];
+            let mut rendered = expected.clone();
+            let mut seen = canvas.generation();
+            let mut snapshots = Vec::new();
+            for step in 1..=192usize {
+                if step % 53 == 0 {
+                    let color = 0x800000 + step as u32;
+                    canvas.pixels_mut().fill(color);
+                    expected.fill(color);
+                } else {
+                    let rects = [Rect::new((step*7 % (W-4)) as i32, (step*11 % (H-3)) as i32, 4, 3), Rect::new((step*13 % W) as i32, (step*17 % H) as i32, 1, 1)];
+                    let pixels = canvas.pixels_mut_in(&rects);
+                    for (which, rect) in rects.iter().enumerate() {
+                        let color = (step as u32 * 193 + which as u32 * 31) & 0xffffff;
+                        for y in rect.y as usize..rect.y as usize + rect.h as usize {
+                            for x in rect.x as usize..rect.x as usize + rect.w as usize {
+                                pixels[y*W+x] = color;
+                                expected[y*W+x] = color;
+                            }
+                        }
+                    }
+                }
+                if step % 23 == 0 { snapshots.push((canvas.share(), expected.clone())); }
+                if step % cadence == 0 || step == 192 {
+                    match canvas.changes_since(seen) {
+                        None => rendered.copy_from_slice(canvas.pixels()),
+                        Some(rects) => for r in rects {
+                            for y in r.y as usize..r.y as usize+r.h as usize {
+                                for x in r.x as usize..r.x as usize+r.w as usize { rendered[y*W+x] = canvas.pixels()[y*W+x]; }
+                            }
+                        },
+                    }
+                    assert_eq!(rendered, expected, "cadence={cadence} step={step}");
+                    seen = canvas.generation();
+                }
+                for (snapshot, oracle) in &snapshots { assert_eq!(snapshot.pixels(), oracle); }
+                assert!(canvas.changes.len() <= MAX_CHANGES);
+            }
+        }
+    }
 }
