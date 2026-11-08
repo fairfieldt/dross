@@ -39,6 +39,35 @@ static int send_all(int fd,const void *bytes,size_t n,long long deadline) {
     }
     return 0;
 }
+/* Carrier/route/listener startup can lag the ready capability. Each retry
+ * owns a new socket, and all attempts share the existing8s export deadline. */
+static int connect_bounded(const struct sockaddr_in *addr,long long deadline,
+                           int *stage,unsigned *attempts) {
+    for (;;) {
+        long long current=now_ms();if(current<0){errno=EIO;return -1;}
+        if(current>=deadline){errno=ETIMEDOUT;return -1;}
+        *stage=4;++*attempts;
+        int fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        if(fd<0)return -1;
+        *stage=5;int error=0;
+        if(connect(fd,(const struct sockaddr*)addr,sizeof(*addr))<0) {
+            error=errno;
+            if(error==EINPROGRESS) {
+                if(ready(fd,POLLOUT,deadline))error=errno;
+                else {
+                    socklen_t size=sizeof(error);
+                    if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size))error=errno;
+                }
+            }
+        }
+        if(!error)return fd;
+        close(fd);
+        if(error!=ENETUNREACH&&error!=ENETDOWN&&error!=EHOSTUNREACH&&error!=ECONNREFUSED){errno=error;return -1;}
+        current=now_ms();if(current<0){errno=EIO;return -1;}
+        long long left=deadline-current;if(left<=0){errno=ETIMEDOUT;return -1;}
+        (void)poll(NULL,0,(int)(left<100?left:100));
+    }
+}
 int main(int argc,char **argv) {
     if(argc!=4||strlen(argv[3])>80)return 2;
     char *last;long port=strtol(argv[2],&last,10);
@@ -46,14 +75,9 @@ int main(int argc,char **argv) {
     struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons((unsigned short)port)};
     if(inet_pton(AF_INET,argv[1],&addr.sin_addr)!=1)return 2;
     long long start=now_ms(),deadline=start+8000;if(start<0)return 3;
-    int sock=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
-    if(sock<0)return 4;
-    int code=5,log=-1;
-    if(connect(sock,(struct sockaddr*)&addr,sizeof(addr))<0) {
-        if(errno!=EINPROGRESS||ready(sock,POLLOUT,deadline))goto done;
-        int error=-1;socklen_t size=sizeof(error);
-        if(getsockopt(sock,SOL_SOCKET,SO_ERROR,&error,&size)||error)goto done;
-    }
+    int code=4,log=-1;unsigned attempts=0;
+    int sock=connect_bounded(&addr,deadline,&code,&attempts);
+    if(sock<0)goto done;
     code=6;char marker[128];int n=snprintf(marker,sizeof(marker),"SDLOG_BEGIN %s\n",argv[3]);
     if(n<=0||n>=(int)sizeof(marker)||send_all(sock,marker,(size_t)n,deadline))goto done;
     log=open("/dev/kmsg",O_RDONLY|O_NONBLOCK|O_CLOEXEC);if(log<0)goto done;
@@ -79,9 +103,9 @@ int main(int argc,char **argv) {
         at+=(size_t)got;
     }
     if(memcmp(marker,bytes,(size_t)n))goto done;
-    fprintf(stderr,"sd-log-export: source=%s bytes=%zu ACK PASS\n",DROSS_SOURCE,total);code=0;
+    fprintf(stderr,"sd-log-export: source=%s bytes=%zu ACK PASS connect_attempts=%u\n",DROSS_SOURCE,total,attempts);code=0;
 done:
-    if(log>=0)close(log);close(sock);
-    if(code)fprintf(stderr,"sd-log-export: source=%s failed stage=%d errno=%d\n",DROSS_SOURCE,code,errno);
+    if(log>=0)close(log);if(sock>=0)close(sock);
+    if(code)fprintf(stderr,"sd-log-export: source=%s failed stage=%d errno=%d connect_attempts=%u\n",DROSS_SOURCE,code,errno,attempts);
     return code;
 }
