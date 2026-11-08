@@ -119,7 +119,8 @@ def tree_manifest(root):
             path = Path(base) / name
             relative = path.relative_to(root).as_posix()
             status = path.lstat()
-            entry = {'mode': status.st_mode & 0o7777}
+            entry = {'mode': status.st_mode & 0o7777, 'uid': status.st_uid,
+                     'gid': status.st_gid, 'mtime_ns': status.st_mtime_ns}
             if path.is_symlink():
                 entry.update(type='symlink', target=os.readlink(path))
             elif path.is_dir():
@@ -150,13 +151,54 @@ def make_data(tree, output, record):
          '-O', '^orphan_file,^metadata_csum_seed',
          '-E', 'lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0',
          '-L', 'DROSS_DATA', '-d', tree, output],
-        ['/usr/sbin/e2fsck', '-fn', output],
     ]
     for argv in commands:
         subprocess.run([str(x) for x in argv], check=True)
+    restore_fractional_times(output, record)
+    subprocess.run(['/usr/sbin/e2fsck', '-fn', output], check=True)
     if tree_manifest(tree) != record:
         raise ValueError('desktop data changed while preparing its image')
     return size
+
+
+def restore_fractional_times(image, record):
+    # mke2fs -d truncated five captured user mtimes to seconds in
+    # results/deck-sd-desktop-20261108/state-image-audit.json. Use the standard
+    # ext4/utimens path on this newly created offline image, never the source.
+    fractional = [(name, entry['mtime_ns']) for name, entry in record.items()
+                  if entry['mtime_ns'] % 1_000_000_000]
+    if not fractional:
+        return
+    if os.geteuid() != 0 or image.is_symlink() or not image.is_file():
+        raise ValueError('offline image timestamp preservation requires a root Linux build')
+    mount = image.parent / '.metadata-mount'
+    mount.mkdir(mode=0o700, exist_ok=False)
+    loop, mounted = None, False
+    try:
+        loop = subprocess.check_output(['losetup', '--find', '--show', '--nooverlap', str(image)], text=True).strip()
+        if not re.fullmatch('/dev/loop[0-9]+', loop):
+            raise ValueError('unexpected owned loop device')
+        backing = Path('/sys/class/block') / Path(loop).name / 'loop/backing_file'
+        if Path(backing.read_text().strip()).resolve() != image.resolve():
+            raise ValueError('loop does not refer to the new owned image')
+        subprocess.run(['mount', '-t', 'ext4', '-o', 'rw,nosuid,nodev,noexec', loop, str(mount)], check=True)
+        mounted = True
+        for name, expected in fractional:
+            path = mount / name
+            current = path.lstat()
+            os.utime(path, ns=(current.st_atime_ns, expected), follow_symlinks=False)
+            if path.lstat().st_mtime_ns != expected:
+                raise ValueError('offline image timestamp differs: ' + name)
+        subprocess.run(['sync', '-f', str(mount)], check=True)
+    finally:
+        if mounted:
+            subprocess.run(['umount', str(mount)], check=True)
+        mount.rmdir()
+        if loop is not None:
+            subprocess.run(['losetup', '-d', loop], check=True)
+    (image.parent / 'fractional-times.json').write_text(json.dumps({
+        'restored_entries': len(fractional), 'owned_loop_detached': True,
+        'own_mount_absent': not mount.exists(), 'source_not_written': True}, indent=2) + '\n')
 
 
 def make_esp(efi, output, mtools):

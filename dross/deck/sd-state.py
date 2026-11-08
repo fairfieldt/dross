@@ -180,7 +180,7 @@ def prepare(snapshot, receipt_path, inventory_path, factory, out):
                                                      full_snapshot_sha256=receipt['archive_sha256']))]:
         (out / name).write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
     archive = out / 'mutable-overlay.tar.gz'
-    selected = b'\0'.join((NAMESPACE + '/' + name).encode() for name in mutable) + b'\0'
+    selected = b'\0'.join(os.fsencode(NAMESPACE + '/' + name) for name in mutable) + b'\0'
     subprocess.run(['tar', '--create', '--format=pax', '--numeric-owner', '--acls', '--xattrs', '--sparse',
                     '--no-recursion', '--null', '--directory', str(tree), '--files-from=-',
                     '--use-compress-program=gzip -1 -n', '--file', str(archive)], input=selected, check=True)
