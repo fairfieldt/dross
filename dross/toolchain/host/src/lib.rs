@@ -2,6 +2,7 @@
 #![no_std]
 extern crate alloc;
 mod files;
+mod network;
 use core::{
     alloc::{GlobalAlloc, Layout},
     sync::atomic::AtomicU32,
@@ -15,6 +16,9 @@ static CONSOLE: AtomicU32 = AtomicU32::new(0);
 /// Whether a filesystem directory was delegated to the standard runtime.
 pub fn has_files() -> bool {
     files::available()
+}
+pub fn has_network() -> bool {
+    network::available()
 }
 pub fn has_console() -> bool {
     CONSOLE.load(core::sync::atomic::Ordering::Acquire) != 0
@@ -43,6 +47,9 @@ extern "C" fn _start(bootstrap: u64) -> ! {
     });
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "files") {
         files::initialize(boot.handles.swap_remove(index).1);
+    }
+    if let Some(index) = boot.handles.iter().position(|(name, _)| name == "network") {
+        network::initialize(boot.handles.swap_remove(index).1);
     }
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "console") {
         CONSOLE.store(

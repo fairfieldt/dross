@@ -31,6 +31,7 @@ def prepare():
         file.write_text(text.replace(before, after, 1))
 
     selections = {
+        'net/connection': 'mod dross; pub use dross::*;',
         'pal': 'mod dross; pub use dross::*;',
         'alloc': 'mod dross; use dross as imp;',
         'fs': 'mod dross; use dross as imp;',

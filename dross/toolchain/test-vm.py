@@ -21,6 +21,7 @@ parser.add_argument('--seconds', type=int, default=120)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument('--filesystem', action='store_true')
 mode.add_argument('--window', action='store_true')
+mode.add_argument('--network', action='store_true')
 args = parser.parse_args()
 args.out = args.out.resolve()
 args.out.mkdir(parents=True, exist_ok=True)
@@ -49,6 +50,13 @@ native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display
 native-check dross-std-window 0 @counter=window @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf %hold-ms=5000
 reboot
 '''
+if args.network:
+    subprocess.run(['python3', str(DROSS / 'netstack3/build-netd.py')], check=True)
+    subprocess.run(['cargo', 'build', '--release', '--manifest-path', str(HERE / 'network-fixture/Cargo.toml'),
+                    '--target', 'x86_64-unknown-none', '--target-dir', str(vm / 'cargo')], cwd=DROSS, check=True)
+    extra_modules = ['--module', f'unix-netd={DROSS}/unix/target/native/x86_64-unknown-none/release/unix-netd',
+                     '--module', f'dross-std-network-fixture={vm}/cargo/x86_64-unknown-none/release/dross-std-network-fixture']
+    conf = 'check-timeout 90000\nnative-check dross-std-network-fixture 0 @module/unix-netd=netd-image @module/dross-std-smoke=app-image\nreboot\n'
 if args.filesystem:
     tree = args.out / 'tree'
     (tree / 'project').mkdir(parents=True, exist_ok=True)
@@ -136,6 +144,8 @@ record['seconds'] = time.monotonic() - start
 serial = (args.out / 'serial.log').read_text(errors='replace')
 marker = 'std-window: count=1' if args.window else 'std-smoke: allocation'
 passed = record['returncode'] == 33 and marker in serial and 'init: all checks passed' in serial
+if args.network:
+    passed &= 'std-smoke: native UDP' in serial
 if args.window:
     from PIL import Image
     for stem in ['before', 'after']:

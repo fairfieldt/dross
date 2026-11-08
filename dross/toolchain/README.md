@@ -19,6 +19,7 @@ python3 dross/toolchain/build.py
 python3 dross/toolchain/build.py dross/toolchain/window/Cargo.toml
 python3 dross/toolchain/test-vm.py --out results/native-toolchain/smoke
 python3 dross/toolchain/test-vm.py --filesystem --out results/native-toolchain/files
+python3 dross/toolchain/test-vm.py --network --out results/native-toolchain/network
 python3 dross/toolchain/test-vm.py --window --out results/native-toolchain/window
 ```
 
@@ -80,9 +81,19 @@ Implemented:
 - Output to an explicitly delegated console, or UTF-8 diagnostic output to the
   native log. stdout/stderr currently share that sink. A full console queue
   returns WouldBlock; blocking stream backpressure, stdin and pipes remain work.
+- UDP bind, local/peer addresses, send/receive, peeking, connected-peer filtering,
+  shared clones, nonblocking mode and read/write timeouts through the native
+  Network/DatagramSocket protocols. Blocking receives release the RPC lock while
+  waiting so another thread can send. No network access exists without a
+  delegated `network` capability. Numeric addresses and localhost work; DNS,
+  TCP, multicast, broadcast/TTL options and asynchronous socket errors remain
+  unsupported. Datagram sends respect the service's link MTU and 16 KiB inline
+  limit; there is no fragmentation in this backend. A received packet beyond
+  the inline limit returns InvalidInput when the caller's buffer could otherwise
+  hold more, rather than silently reporting a complete read.
 - Native process exit and panic-abort output.
 
-The runtime consumes `files` and `console` capabilities from the existing text
+The runtime consumes `files`, `network` and `console` capabilities from the existing text
 bootstrap. `files` is the entire authority of std::fs: `/name` and `name` refer
 to that same delegated root, never the machine's root. It rejects parent
 components, NULs and symlink traversal. It has no working directory yet. Native
@@ -101,7 +112,7 @@ filesystem protocol; do not depend on POSIX behavior during concurrent type
 replacement.
 
 This is not yet a complete compiler-hosting std port. Subprocesses and captured
-streams, TCP/UDP/DNS, dynamic loading/procedural macros, wall-clock initialization,
+streams, TCP/DNS, dynamic loading/procedural macros, wall-clock initialization,
 and the C/C++ runtime needed by LLVM/linker remain work. No successful native
 rustc/Cargo build is claimed. The console window fixture is not the Six acceptance
 target.
@@ -168,3 +179,16 @@ sharing, explicit sync, truncation, rename/list and confinement. The kernel's
 separate self-test suite and physical hardware were not part of this cohort.
 `console-arm` and `console-rv` additionally verify binary stdout over a delegated
 channel, including non-UTF-8 and NUL bytes.
+
+The UDP VM fixture starts the real pinned Netstack3 service behind an inert
+Ethernet channel, with no unixd, physical NIC or external-network authority.
+It checks absent authority, duplicate binding, empty packets, short peeks and
+reads, clone state, timeout/rearm/cancellation, peer filtering, simultaneous
+send and blocking receive, and a 1,400-byte payload. The fixture terminates
+only its isolated network process after the application exits.
+
+The x86 UDP acceptance and the absent-network-capability run passed with four
+and one CPU respectively. Evidence is retained in
+`results/native-toolchain/udp-real-netstack-5/` and
+`results/native-toolchain/udp-no-authority/`. This is runtime/network validation;
+it does not establish that native Quake renders through the graphics service.

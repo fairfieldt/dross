@@ -82,7 +82,118 @@ fn files() {
 unsafe extern "C" {
     fn dross_abi_float(a: f64, b: i32, c: f64) -> f64;
 }
+fn udp() {
+    use std::{io::ErrorKind, net::UdpSocket};
+    if !dross_host::has_network() {
+        assert_eq!(
+            UdpSocket::bind("127.0.0.1:0").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        return;
+    }
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+    assert_ne!(a_addr.port(), 0);
+    assert_ne!(a_addr, b_addr);
+    assert_eq!(
+        UdpSocket::bind(a_addr).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    assert_eq!(a.peer_addr().unwrap_err().kind(), ErrorKind::NotConnected);
+    assert_eq!(
+        a.send(b"unconnected").unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(
+        a.set_read_timeout(Some(Duration::ZERO)).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        a.set_write_timeout(Some(Duration::ZERO))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(a.set_ttl(4).unwrap_err().kind(), ErrorKind::Unsupported);
+    let clone = a.try_clone().unwrap();
+    clone.set_nonblocking(true).unwrap();
+    let mut bytes = [0; 32];
+    assert_eq!(
+        a.recv_from(&mut bytes).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    a.set_nonblocking(false).unwrap();
+    clone
+        .set_read_timeout(Some(Duration::from_millis(40)))
+        .unwrap();
+    assert_eq!(a.read_timeout().unwrap(), Some(Duration::from_millis(40)));
+    let start = Instant::now();
+    assert_eq!(
+        a.recv_from(&mut bytes).unwrap_err().kind(),
+        ErrorKind::TimedOut
+    );
+    assert!(start.elapsed() >= Duration::from_millis(30));
+    a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(b.send_to(b"abcdef", a_addr).unwrap(), 6);
+    assert_eq!(a.peek_from(&mut bytes[..2]).unwrap(), (2, b_addr));
+    assert_eq!(&bytes[..2], b"ab");
+    assert_eq!(clone.peek_from(&mut bytes).unwrap(), (6, b_addr));
+    assert_eq!(&bytes[..6], b"abcdef");
+    assert_eq!(a.recv_from(&mut bytes[..3]).unwrap(), (3, b_addr));
+    assert_eq!(&bytes[..3], b"abc");
+    // Empty UDP packets are data and must be consumed, including by zero-length reads.
+    assert_eq!(b.send_to(&[], a_addr).unwrap(), 0);
+    assert_eq!(a.peek_from(&mut []).unwrap(), (0, b_addr));
+    assert_eq!(clone.recv_from(&mut bytes).unwrap(), (0, b_addr));
+    a.connect(b_addr).unwrap();
+    b.connect(a_addr).unwrap();
+    assert_eq!(clone.peer_addr().unwrap(), b_addr);
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+    other.send_to(b"wrong peer", a_addr).unwrap();
+    b.send(b"right peer").unwrap();
+    assert_eq!(a.recv(&mut bytes).unwrap(), 10);
+    assert_eq!(&bytes[..10], b"right peer");
+    // A blocking receive must leave the socket's RPC lock available to senders.
+    let receiver = thread::spawn(move || {
+        let mut bytes = [0; 32];
+        let n = clone.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], b"pong");
+    });
+    thread::sleep(Duration::from_millis(20));
+    a.set_nonblocking(true).unwrap();
+    assert_eq!(
+        a.recv(&mut bytes).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    a.set_nonblocking(false).unwrap();
+    a.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+    assert_eq!(a.recv(&mut bytes).unwrap_err().kind(), ErrorKind::TimedOut);
+    assert_eq!(a.send(b"ping").unwrap(), 4);
+    assert_eq!(b.recv(&mut bytes).unwrap(), 4);
+    assert_eq!(&bytes[..4], b"ping");
+    b.send(b"pong").unwrap();
+    receiver.join().unwrap();
+    // Exercise observer cancellation/recreation and description cleanup.
+    for _ in 0..12 {
+        a.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+        assert_eq!(a.recv(&mut bytes).unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+    assert!(a.send_to(&vec![0; 65536], b_addr).is_err());
+    let large: Vec<u8> = (0..1400).map(|n| (n ^ (n >> 8)) as u8).collect();
+    b.send(&large).unwrap();
+    let mut received = vec![0; large.len()];
+    a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(a.recv(&mut received).unwrap(), large.len());
+    assert_eq!(received, large);
+    println!(
+        "std-smoke: native UDP bind, clones, timeout, peek, truncation, empty datagram, peer filter, concurrent send/receive and 1400-byte payload passed"
+    );
+}
 fn main() {
+    udp();
     if dross_host::has_console() {
         use std::io::Write;
         std::io::stdout().write_all(b"BIN\xff\0END").unwrap();
