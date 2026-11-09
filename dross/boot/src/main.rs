@@ -9,6 +9,8 @@
 extern crate alloc;
 
 mod watchdog;
+mod return_policy;
+mod boot_return;
 mod trace;
 
 use bootinfo::{BootInfo, Framebuffer, Module, PixelFormat, Region, RegionMap, DIRECT_MAP, MAX_MODULES};
@@ -147,9 +149,9 @@ fn main() -> Status {
     info!("dross loader: firmware {} rev {:#x}", uefi::system::firmware_vendor(), uefi::system::firmware_revision());
 
     #[cfg(feature = "bundle")]
-    let (image, modules) = load_bundle(&mut pages);
+    let (image, mut modules) = load_bundle(&mut pages);
     #[cfg(not(feature = "bundle"))]
-    let (image, modules) = {
+    let (image, mut modules) = {
         let mut fs = uefi::fs::FileSystem::new(boot::get_image_file_system(boot::image_handle()).expect("no boot volume"));
         let image = fs.read(cstr16!("\\dross.elf")).expect("cannot read \\dross.elf");
         (image, load_modules(&mut fs, &mut pages))
@@ -235,6 +237,10 @@ fn main() -> Status {
     });
     let watchdog = watchdog::prepare(rsdp, &modules);
     trace.note(format_args!("tables ready; pml4 {:#x}; direct map {phys_limit:#x}; framebuffer {framebuffer:?}; watchdog prepared", tables.pml4));
+    if let Err(error) = boot_return::prepare(&mut modules) {
+        log::error!("boot return policy rejected: {error:?}");
+        return Status::ABORTED;
+    }
     if let Some(w) = &watchdog {
         w.arm(|expected, counts| trace.note(format_args!("watchdog expected {expected}; after STOP/REBOOT/COUNTDOWN/RUN/RESET: {counts:?}")));
     }

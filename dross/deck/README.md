@@ -574,6 +574,15 @@ pins its ext4 UUID. It preserves USB input and optional dock networking without
 giving USB the block channel. The docked finite pilot below qualifies SD-backed
 storage with the full desktop startup; undocked boot remains a separate gate.
 
+For a full image installed at a captured named SD EFI entry, add
+`--boot-return-policy /absolute/results/frozen-return/boot.return` to the
+`--sd-data` build. Generate it with `stability/boot_return_policy.py` from the
+exact current/return EFI snapshot. This packages the freshly built init and
+frozen return policy without `boot.trace`; USB and check defaults are unchanged.
+`cargo xtask image deck ... -- --sd-data --boot-return-policy FILE ...` forwards
+the same input. See `stability/BOOT-TARGETS.md` for the complete command and
+controller binding. The builder does not install or select the named entry.
+
 On a Linux build host, `deck/sd-desktop.py` can package a retained, hash-verified
 production desktop and a pinned `sdhcid` module from the qualified storage source.
 It requires `--state` from `sd-state.py`: a clean, read-only stopped export of
@@ -617,6 +626,21 @@ appended entry is a suspect; this observation alone does not establish the
 firmware's cause. Keep D032 outside BootOrder as in the qualified ticket117
 route, and retain device custody until a verified return or explicit handoff.
 Evidence: `results/deck-sd-e17-20261109/named-main-f1-run/`.
+
+A current-main trial from `489fa425` also returned to Dross after one normal
+`busybox reboot -f`, with D032 outside BootOrder before boot. All eleven captured
+raw boot variables matched the successful ticket117 baseline byte for byte;
+the x86 FADT reset implementation was unchanged. The running image, SD driver,
+mounted data, source hashes and fresh save passed, and the save survived that
+reboot. Automatic SteamOS return failed. After manual SteamOS recovery,
+independent closed readback passed, including the saved file, preserved home,
+source, tools, GPT and EFI images. Keeping D032 outside BootOrder alone therefore
+does not establish a reliable return.
+Firmware state outside those variables, changes during boot, runtime changes
+and card/controller state remain unseparated. Retain custody and do not repeat
+reboots without a recovery plan.
+Evidence: `results/deck-copy489-prep-20261109/named-copy489-run/ROOT-QUALIFICATION.json`
+and `BOOT-ROUTE-COMPARISON.json` in the same directory.
 
 A preceding removable-fallback trial booted the desktop but did not preserve
 the intended default route: after both recovery sequences, an automatic SD

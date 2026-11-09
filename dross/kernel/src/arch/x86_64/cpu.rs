@@ -195,6 +195,8 @@ impl PerCpu {
         self.kstack_top = top;
         self.tss.privilege_stack_table[0] = VirtAddr::new(top);
     }
+    /// A kernel stack overflow reaches the double-fault handler on its own stack here, so nothing needs the bounds.
+    pub fn set_stack_limit(&mut self, _: u64) {}
 
     /// Loads `owner`'s port bitmap (None: no ports) unless it is already loaded.
     pub fn load_iomap(&mut self, owner: u64, map: Option<&[u8; 8192]>) {

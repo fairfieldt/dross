@@ -12,17 +12,9 @@ pub mod log;
 pub mod pm;
 pub use devices::{physical_dma_supported, resources as boot_resources};
 use crate::{
-    cpu,
-    ipc::{ChannelEnd, Message},
-    mem,
-    memory::Memory,
-    object::{Entry, Object},
+    cpu, mem,
     paging::{self, ACCESSED, AP_READ_ONLY, ATTR_DEVICE_BLOCK, ATTR_NONCACHED, ATTR_NORMAL, DEVICE_MAP, NOT_GLOBAL, PXN, SHAREABLE, UXN},
-    process,
-    resource::{Kind, Resource},
-    sched,
 };
-use alloc::{sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use dross_abi::io;
@@ -127,8 +119,10 @@ a64_secondary:
     ldr x0, =a64_secondary_high
     br x0
 a64_secondary_high:
+    // x19: what the boot CPU left at the top of this CPU's stack.
     mov sp, x19
     mrs x0, mpidr_el1
+    mov x1, x19
     bl a64_ap
     b a64_hang
 // Firmware may enter at EL2. Nothing here uses it, so give EL1 what it needs and go there.
@@ -244,6 +238,7 @@ unsafe extern "C" {
     static _start_marker: u8;
     static __bss_start: u8;
     static __bss_end: u8;
+    static A64_BOOT_STACK: u8;
     fn a64_invalidate(start: u64, end: u64);
 }
 fn a64_tables_exhausted() -> ! {
@@ -394,9 +389,6 @@ pub mod qemu {
 #[repr(C, align(4096))]
 struct InitImage<T: ?Sized>(T);
 static INIT: &InitImage<[u8]> = &InitImage(*include_bytes!(env!("DROSS_A64_INIT")));
-static AP_INDEX: AtomicU64 = AtomicU64::new(0);
-const AP_LATE: u64 = u64::MAX;
-static AP_READY: AtomicU64 = AtomicU64::new(0);
 fn image_phys(va: u64) -> u64 {
     va - IMAGE_OFFSET.load(Ordering::Relaxed)
 }
@@ -429,16 +421,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     unsafe {
         crate::arch::load_page_root(empty_root());
     }
-    // Firmware supplied a trusted FDT in RAM, already mapped. Consume private firmware
-    // entropy before creating a shared view; the range is kept from allocation below.
-    let address = mem::virt(dtb) as *mut u8;
-    let total = u32::from_be(unsafe { core::ptr::read_unaligned((address as usize + 4) as *const u32) }) as usize;
-    assert!((40..=TREE_LIMIT as usize).contains(&total), "FDT size");
-    let tree = unsafe { core::slice::from_raw_parts_mut(address, total) };
-    let _ = bootinfo::fdt_nop::strip(tree);
-    let seed = bootinfo::fdt_seed::take(tree).ok().flatten();
-    if let Some(seed) = seed { let _ = crate::random::initialize_bytes(seed); }
-    let fdt = unsafe { fdt::Fdt::from_ptr(address as *const u8) }.expect("FDT");
+    // Firmware supplied a trusted FDT in RAM, already mapped. It's kept from allocation below.
+    let fdt = unsafe { boot::tree(mem::virt(dtb) as *mut u8, TREE_LIMIT as usize) };
     let hz: u64;
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) hz);
@@ -469,136 +453,73 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
         start_framebuffer(framebuffer);
     }
     crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());
-    memory::init(&fdt, dtb, (image, end), RAM_LIMIT);
-    paging::init(image_phys(core::ptr::addr_of!(KERNEL_L0) as u64), empty_root());
-    crate::time::init(hz);
     let mpidr: u64;
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) mpidr);
     }
-    let boot_affinity = cpu::mpidr_affinity(mpidr);
-    cpu::init(0, boot_affinity);
-    sched::init_cpu();
-    crate::irq::init(&fdt);
-    crate::irq::init_cpu();
-    crate::smp::set_online(1);
-    #[cfg(feature = "audit-test")]
-    {
-        map::audit(paging::kernel_root(), board.ram(), board.holes());
-        crate::heap::audit_test();
-        crate::paging::audit_test();
-        crate::account::audit_test();
-        crate::process::audit_prepare();
-        crate::sched::audit_test();
-        crate::park::audit_test();
-        crate::object::audit_test();
-        crate::physical_dma::audit_test();
-    }
-
-    let cpus = fdt.find_node("/cpus").unwrap();
-    for node in cpus.children() {
-        if !node.name.starts_with("cpu@")
-            || node
-                .property("status")
-                .and_then(|p| p.as_str())
-                .is_some_and(|s| s != "okay" && s != "ok")
-        {
-            continue;
-        }
-        let id = node.property("reg").unwrap().as_usize().unwrap() as u64;
-        if cpu::mpidr_affinity(id) == boot_affinity {
-            continue;
-        }
-        let index = crate::smp::online();
-        if index as usize == cpu::MAX_CPUS {
-            break;
-        }
-        let stack = mem::alloc_stack(16) + 65536;
-        AP_INDEX.store(index as u64, Ordering::Release);
-        AP_READY.store(0, Ordering::Release);
-        let status = psci(0xc400_0003, id, image_phys(a64_secondary as *const () as u64), stack);
-        // A phone with no console shouldn't die because one core refused.
-        if status != 0 {
-            crate::println!("aarch64: CPU {id:#x} refused to start: PSCI {status}");
-            continue;
-        }
-        let until = cpu::rdtsc() + hz;
-        while AP_READY.load(Ordering::Acquire) == 0 && cpu::rdtsc() < until {
-            core::hint::spin_loop();
-        }
-        if AP_READY.load(Ordering::Acquire) == 0 {
-            // It may still arrive, so it must not take a later CPU's place.
-            AP_INDEX.store(AP_LATE, Ordering::Release);
-            crate::println!("aarch64: CPU {id:#x} didn't start; going on without the rest");
-            break;
-        }
-        crate::smp::set_online(index + 1);
-    }
-    crate::println!(
-        "aarch64: {} CPUs, VMSAv8-64 48-bit, counter {} Hz, {} boot page tables",
-        crate::smp::online(),
-        hz,
-        map::tables_used()
-    );
-    if boot::start(&fdt) { sched::idle(); }
-    let init = &INIT.0;
-    let image = Arc::new(Memory::module(image_phys(init.as_ptr() as u64), init.len() as u64));
-    let (mine, theirs) = ChannelEnd::pair();
-    // The acceptance program receives through a PL011 if there is one; base zero tells it there's none.
-    let pl011 = match board.uart {
-        board::Uart::Pl011(base) => board::console(&fdt).and_then(|node| devices::interrupt_of(&node)).map(|source| (base, source)),
-        _ => None,
-    };
-    let (base, source) = pl011.unwrap_or((0, 0));
-    let handles = alloc::vec![
-        Entry::new(Object::Memory(image.clone())),
-        Entry::new(Object::Resource(Arc::new(Resource::root(Kind::System, 1)))),
-        Entry::new(Object::Resource(Arc::new(Resource {
-            kind: Kind::Physical,
-            base: base & !4095,
-            size: if base != 0 { 4096 } else { 0 }
-        }))),
-        Entry::new(Object::Resource(Arc::new(Resource {
-            kind: Kind::Irq,
-            base: source as u64,
-            size: if base != 0 { 1 } else { 0 }
-        })))
-    ];
-    let mut descriptor = Vec::new();
-    descriptor.extend_from_slice(&base.to_le_bytes());
-    descriptor.extend_from_slice(&source.to_le_bytes());
-    descriptor.extend_from_slice(&0u32.to_le_bytes());
-    mine.write(Message::new(descriptor, handles))
-        .unwrap_or_else(|_| panic!("bootstrap"));
-    // The native execution-test message remains stable. A second, named
-    // bootstrap message supplies optional board resources to platform drivers.
-    mine.write(devices::bootstrap(&fdt))
-        .unwrap_or_else(|_| panic!("platform bootstrap"));
-    process::spawn(
-        "a64-init",
-        &image,
-        0,
-        Some(Entry::new(Object::Channel(theirs))),
+    let hooks = Hooks { board: &board };
+    boot::run(
+        boot::Boot {
+            fdt: &fdt,
+            tree: dtb,
+            image: (image, end),
+            ram_limit: RAM_LIMIT,
+            hz,
+            cpu: cpu::mpidr_affinity(mpidr),
+            stack: core::ptr::addr_of!(A64_BOOT_STACK) as u64,
+        },
+        &hooks,
     )
-    .unwrap();
-    core::mem::forget(mine);
-    sched::idle()
 }
+struct Hooks<'a> {
+    board: &'a board::Board,
+}
+impl boot::Hooks for Hooks<'_> {
+    const NAME: &'static str = "aarch64";
+    const FIRMWARE: &'static str = "PSCI";
+    const INIT: &'static str = "a64-init";
+    fn paging(&self) {
+        paging::init(image_phys(core::ptr::addr_of!(KERNEL_L0) as u64), empty_root());
+    }
+    fn id(&self, reg: u64) -> u32 {
+        cpu::mpidr_affinity(reg)
+    }
+    fn start(&self, reg: u64, start: u64) -> Result<(), i64> {
+        match psci(0xc400_0003, reg, image_phys(a64_secondary as *const () as u64), start) {
+            0 => Ok(()),
+            status => Err(status),
+        }
+    }
+    #[cfg(feature = "audit-test")]
+    fn audit(&self) {
+        map::audit(paging::kernel_root(), self.board.ram(), self.board.holes());
+    }
+    fn summary(&self, cpus: u32, hz: u64) {
+        crate::println!(
+            "aarch64: {cpus} CPUs, VMSAv8-64 48-bit, counter {hz} Hz, {} boot page tables",
+            map::tables_used()
+        );
+    }
+    fn init_image(&self) -> (u64, u64) {
+        (image_phys(INIT.0.as_ptr() as u64), INIT.0.len() as u64)
+    }
+    /// The acceptance program receives through a PL011 if there is one.
+    fn console(&self, fdt: &fdt::Fdt<'_>) -> Option<(u64, u32, bool)> {
+        let board::Uart::Pl011(base) = self.board.uart else {
+            return None;
+        };
+        // This configures the interrupt's trigger, so it waits for the interrupt controller.
+        let source = devices::interrupt_of(&board::console(fdt)?)?;
+        Some((base, source, false))
+    }
+}
+/// A started CPU, on the stack `a64_secondary` set from `start`.
 #[unsafe(no_mangle)]
-extern "C" fn a64_ap(mpidr: u64) -> ! {
+extern "C" fn a64_ap(mpidr: u64, start: u64) -> ! {
     unsafe {
         crate::arch::load_page_root(empty_root());
     }
-    let index = AP_INDEX.load(Ordering::Acquire);
-    if index == AP_LATE {
-        cpu::halt_forever();
-    }
-    let index = index as u32;
-    cpu::init(index, cpu::mpidr_affinity(mpidr));
-    sched::init_cpu();
-    crate::irq::init_cpu();
-    AP_READY.store(1, Ordering::Release);
-    sched::idle()
+    boot::ap(cpu::mpidr_affinity(mpidr), start)
 }
 
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
