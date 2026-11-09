@@ -151,11 +151,7 @@ def run_hardware(manifest_path, out, target):
         reply = json.loads(request.stdout)
         ticket = int(reply['ticket']['id'])
         (out/'ticket.json').write_text(json.dumps(reply, indent=2)+'\n')
-        wait = subprocess.run(['gpuq', '--on', target, 'wait', str(ticket), '--timeout', '3600'],
-                              capture_output=True, text=True, timeout=3620)
-        (out/'wait.log').write_text(wait.stdout+wait.stderr)
-        if wait.returncode != 0:
-            raise RuntimeError(f'lease wait did not grant ticket {ticket}; inspect ticket before retrying')
+        await_lease(target, ticket, out)
         current_identity = controller_identity.inspect(target)
         if current_identity != identity: raise RuntimeError('registered controller changed while waiting')
         if target == 'deck':
@@ -204,6 +200,29 @@ def run_hardware(manifest_path, out, target):
         (out/'supervisor-error.json').write_text(json.dumps({'error': repr(error), 'ticket': ticket,
             'lease_action': 'not released; inspect ticket and device'}, indent=2)+'\n')
         raise
+
+
+def await_lease(target, ticket, out):
+    """Waits for as long as the ticket is queued: nothing is held before the grant. If the wait ends any other way,
+    including a signal, cancels the ticket, so the queue doesn't grant the machine to a runner that has gone."""
+    granted = False
+    def interrupt(signum, frame): raise KeyboardInterrupt
+    old_handler = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        with (out/'wait.log').open('a') as log:
+            while True:
+                # gpuq wait: 0 granted, 2 timed out (still queued), 3 ended.
+                wait = subprocess.run(['gpuq', '--on', target, 'wait', str(ticket), '--timeout', '3600'],
+                                      capture_output=True, text=True, timeout=3620)
+                log.write(wait.stdout+wait.stderr); log.flush()
+                if wait.returncode == 0: granted = True; return
+                if wait.returncode != 2:
+                    raise RuntimeError(f'lease wait for ticket {ticket} ended with gpuq exit {wait.returncode}')
+    finally:
+        signal.signal(signal.SIGTERM, old_handler)
+        if not granted:
+            subprocess.run(['gpuq', '--on', target, 'cancel', str(ticket), '-r', 'prepared run stopped before its lease'],
+                           capture_output=True, text=True, timeout=30)
 
 
 def stage_five(manifest, out):

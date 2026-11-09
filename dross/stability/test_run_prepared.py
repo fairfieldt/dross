@@ -106,6 +106,27 @@ class DeckSupervisorTests(unittest.TestCase):
         self.assertFalse(any('release' in c or 'yield' in c for c in calls))
 
 
+class LeaseWaitTests(unittest.TestCase):
+    def wait_with(self, codes):
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if 'wait' in cmd: return subprocess.CompletedProcess(cmd, codes.pop(0), 'still waiting\n', '')
+            if 'cancel' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+            raise AssertionError(cmd)
+        with tempfile.TemporaryDirectory() as temp, patch.object(run_prepared.subprocess, 'run', side_effect=run):
+            try: run_prepared.await_lease('indite', 5, Path(temp))
+            except RuntimeError: pass
+        return calls
+    def test_keeps_waiting_while_queued(self):
+        calls = self.wait_with([2, 2, 0])
+        self.assertEqual(sum('wait' in c for c in calls), 3)
+        self.assertFalse(any('cancel' in c for c in calls))
+    def test_cancels_a_ticket_it_stops_waiting_for(self):
+        calls = self.wait_with([2, 3])
+        self.assertIn('cancel', calls[-1])
+
+
 @patch.object(run_prepared.controller_identity, 'inspect', new=lambda target: {'test': True})
 class FiveSupervisorTests(unittest.TestCase):
     def test_normal_board_lock_and_safe_release(self):
