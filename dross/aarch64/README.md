@@ -55,7 +55,8 @@ Quake wgpu entry is omitted. `manifest.json` identifies the source and immutable
 `serial.log` contains the guest's source marker. QMP and monitor sockets stay local to the output directory.
 
 File access goes through the service broker, giving each app start a fresh connection. Webb3 opens its Settings
-without a device key; add your server and key there. Its preferences and drafts use the persistent data disk.
+without a device key; add your server (for example, `https://webb3.tdf.sh`) and key there.
+Its preferences and drafts use the persistent data disk.
 
 The builder also includes pinned ARM Tailscale and starts its userspace daemon.
 It remains logged out until explicitly enrolled. `/var/lib/tailscale` points to

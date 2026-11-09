@@ -145,8 +145,8 @@ machine can't reach, and the server must still prove it is the name in `webb3`. 
 server's name then needs the proxy to know it. `%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
 
 Full profiles start without a private device key. Open webb3 Settings to add a
-server and key; persistent `files` keeps them across app starts. Real server
-authentication and tailnet enrollment require separate acceptance. A boot-module
+server (for example, `https://webb3.tdf.sh`) and key; persistent `files` keeps them
+across app starts. Real server authentication and tailnet enrollment require separate acceptance. A boot-module
 `key` grant is still supported and makes that image private.
 
 ## Oscar chat

@@ -21,6 +21,7 @@ import x86_tools
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+WEBB3_SERVER = 'webb3.tdf.sh:443'
 # With --six, Six's project and tools are on the --data disk. fsd gives Six the project from there and Linux programs see it under /data, so
 # these two have to name one place.
 SOURCE_ON_DISK, SOURCE_PATH = '/src', '/data/src'
@@ -157,7 +158,7 @@ def launcher_line(args, values):
     """The launcher and what it can start. It needs Mesa's environment for Quake, whose data is the player's own."""
     modules = ' '.join(f'@module/{name}=module/{name}' for name in package_apps.ship.PROGRAMS)
     proxy = getattr(args, 'proxy', None)
-    webb3 = getattr(args, 'webb3', 'webb3.tdf.sh:8789')
+    webb3 = getattr(args, 'webb3', WEBB3_SERVER)
     at = getattr(args, 'webb3_at', None)
     return (f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {modules} {package_apps.font_grants()} '
             '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca '
@@ -190,7 +191,7 @@ def main(profile="deck"):
     parser.add_argument('--source-tree', type=Path, help='source to copy into the prepared /src; defaults to this checkout')
     parser.add_argument('--source-sha', default=os.getenv('DROSS_SOURCE_SHA'), help='verified 40-character commit of the source archive')
     parser.add_argument('--proxy', help='numeric SOCKS5 proxy IPv4:port for webb3; enrollment is separate')
-    parser.add_argument('--webb3', default='webb3.tdf.sh:8789', help='webb3 TLS server name and port')
+    parser.add_argument('--webb3', default=WEBB3_SERVER, help='webb3 TLS server name and port')
     parser.add_argument('--webb3-at', help='numeric server IPv4:port when connecting without a resolver or proxy')
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')

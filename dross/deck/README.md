@@ -675,8 +675,9 @@ profile removes dock readiness and log-receiver dependencies, but is not yet
 installed or physically qualified.
 
 `--proxy IPv4:port` passes a SOCKS5 route to Webb3. `--webb3 HOST:port` defaults
-to `webb3.tdf.sh:8789`; `--webb3-at IPv4:port` can specify its direct address
-while retaining its TLS name. Native DNS and real enrollment are separate gates.
+to `webb3.tdf.sh:443`; `--webb3-at IPv4:port` can specify its direct address
+while retaining its TLS name. The restricted LAN listener on port 8789 requires
+an explicit override. Native DNS and real enrollment are separate gates.
 Stock pinned Tailscale and `/etc/tailscale.sh` are staged but not started;
 manual startup uses persistent `/data/var/lib/tailscale`. No auth key is packed.
 
