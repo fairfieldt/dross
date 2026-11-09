@@ -202,6 +202,8 @@ pub fn ap(id: u32, start: u64) -> ! {
 /// Starts the program built into the kernel. Its first message is the one the native execution tests read; a
 /// second, named one gives platform drivers the board's devices.
 fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
+    // With no module bundle the seed can only have come from the tree. Without one this stops here, as on x86.
+    crate::random::initialize(None);
     let (address, length) = hooks.init_image();
     let image = Arc::new(Memory::module(address, length));
     let (mine, theirs) = ChannelEnd::pair();

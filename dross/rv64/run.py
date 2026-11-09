@@ -5,9 +5,12 @@ import os
 from pathlib import Path
 import selectors
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'rv64'))
+from fdt_entropy import with_seed
 p = argparse.ArgumentParser()
 p.add_argument('--program', choices=['rv-smoke', 'rv-desktop'], default='rv-smoke')
 p.add_argument('--machine', choices=['virt', 'sifive_u'], default='sifive_u')
@@ -30,9 +33,17 @@ cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',
        '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
 if a.initrd is not None:
     cmd += ['-initrd', str(a.initrd.resolve())]
+a.log.parent.mkdir(parents=True, exist_ok=True)
+seeded = None
 if a.dtb is not None:
     cmd += ['-dtb', str(a.dtb.resolve())]
-a.log.parent.mkdir(parents=True, exist_ok=True)
+elif a.machine == 'sifive_u':
+    # QEMU gives sifive_u no rng-seed, and the kernel starts no program without entropy: add this run's own.
+    seeded = a.log.with_suffix('.dtb')
+    dump = [f'{a.machine},dumpdtb={seeded}' if arg == a.machine else arg for arg in cmd[:cmd.index('-kernel')]]
+    subprocess.run(dump, check=True, capture_output=True)
+    seeded.write_bytes(with_seed(seeded.read_bytes(), os.urandom(32)))
+    cmd += ['-dtb', str(seeded)]
 required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'page-table allocation rollback and retry passed',
             b'all 4 partial ELF preparation failures reclaim account and retry',
@@ -91,4 +102,6 @@ with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PI
             child.kill()
             child.wait()
         sel.close()
+        if seeded is not None:
+            seeded.unlink(missing_ok=True)
 print(f'PASS: {a.machine}, {a.cpus} application harts; {a.log}')
