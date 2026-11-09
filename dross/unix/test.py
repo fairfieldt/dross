@@ -24,7 +24,7 @@ for root in ['/opt/homebrew/share/qemu','/usr/local/share/qemu','/usr/share/qemu
  if firmware:break
 if not firmware:raise SystemExit('No OVMF firmware found')
 shutil.copy2(firmware[1],out/'vars.fd')
-args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel',ACCEL,'-cpu','IvyBridge,+x2apic','-smp',os.environ.get('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off',
+args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel',ACCEL,'-cpu',os.environ.get('CPU','IvyBridge,+x2apic'),'-smp',os.environ.get('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off',
  '-drive',f'if=pflash,format=raw,readonly=on,file={firmware[0]}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{out}/esp',
  '-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial',f'file:{out}/qemu.log','-display','none','-no-reboot','-netdev',f'user,id=net0,hostfwd=tcp:{host_address}:{port}-:22','-device','e1000,netdev=net0']
 if sys.platform.startswith('linux') and shutil.which('nice') and shutil.which('ionice'):

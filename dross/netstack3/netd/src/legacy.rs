@@ -338,6 +338,25 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 let _ = d.engine.take_error(c.socket);
                 scalar.bytes_mut()[..8].copy_from_slice(&value.to_le_bytes());
             }
+            15 => {
+                if arg.len() != 8 {
+                    return Err(NetError::Invalid);
+                }
+                d.engine.set_tcp_option(
+                    c.socket,
+                    u32::from_le_bytes(arg[..4].try_into().unwrap()),
+                    u32::from_le_bytes(arg[4..].try_into().unwrap()),
+                )?;
+            }
+            16 => {
+                if arg.len() != 4 {
+                    return Err(NetError::Invalid);
+                }
+                let value = d
+                    .engine
+                    .tcp_option(c.socket, u32::from_le_bytes(arg.try_into().unwrap()))?;
+                scalar.bytes_mut()[..8].copy_from_slice(&u64::from(value).to_le_bytes());
+            }
             14 => {
                 if !arg.is_empty() {
                     return Err(NetError::Invalid);

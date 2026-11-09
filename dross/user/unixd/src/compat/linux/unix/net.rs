@@ -17,13 +17,27 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
-/// `SO_REUSEADDR`, `SO_KEEPALIVE`, `TCP_NODELAY` and, on UDP, `SO_BROADCAST`.
+/// Compatibility flags for reuse and UDP; TCP settings go to the real engine.
 fn option_bit(level: u64, name: u64, datagram: bool) -> Option<u32> {
     match (level, name) {
         (1, 2) => Some(1),
         (1, 9) => Some(2),
         (6, 1) => Some(4),
         (1, 6) if datagram => Some(8),
+        _ => None,
+    }
+}
+fn tcp_option(level: u64, name: u64, datagram: bool) -> Option<u32> {
+    if datagram {
+        return None;
+    }
+    match (level, name) {
+        (1, 9) => Some(0), // SO_KEEPALIVE
+        (6, 4) => Some(1), // TCP_KEEPIDLE
+        (6, 5) => Some(2), // TCP_KEEPINTVL
+        (6, 6) => Some(3), // TCP_KEEPCNT
+        (6, 1) => Some(4), // TCP_NODELAY
+        (0, 1) => Some(5), // IP_TOS
         _ => None,
     }
 }
@@ -465,6 +479,14 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Ordering::Relaxed,
                 );
                 Ok(0)
+            } else if let Some(option) = tcp_option(a[1], a[2], socket.datagram) {
+                if a[4] < 4 {
+                    return Err(EINVAL);
+                }
+                let mut request = option.to_le_bytes().to_vec();
+                request.extend_from_slice(&read_u32(p, a[3])?.to_le_bytes());
+                socket.rpc(15, &request)?;
+                Ok(0)
             } else if let Some(bit) = option_bit(a[1], a[2], socket.datagram) {
                 if read_u32(p, a[3])? != 0 {
                     socket.options.fetch_or(bit, Ordering::Relaxed);
@@ -494,6 +516,9 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 2
             } else if a[1] == 1 && a[2] == 38 {
                 if socket.datagram { 17 } else { 6 }
+            } else if let Some(option) = tcp_option(a[1], a[2], socket.datagram) {
+                let reply = socket.rpc(16, &option.to_le_bytes())?;
+                u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32
             } else if let Some(bit) = option_bit(a[1], a[2], socket.datagram) {
                 u32::from(socket.options.load(Ordering::Relaxed) & bit != 0)
             } else {
