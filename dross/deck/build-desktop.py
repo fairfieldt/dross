@@ -269,7 +269,8 @@ def main(profile="deck"):
         run(['cargo', 'build', '--manifest-path', ROOT / 'user/sdhcid/Cargo.toml', '--features', 'native',
              '--bin', 'sdhcid', '--release', '--target', 'x86_64-unknown-none', '--target-dir', OUT / 'sd-cargo'],
             env={**os.environ, 'DROSS_BUILD_SHA': args.source_sha, 'DROSS_SOURCE_SHA': args.source_sha})
-    if not args.check:
+    # The Mac's network broker runs in its checks too.
+    if not args.check or profile == 'indite':
         run(['cargo', 'build', '-p', 'dross-serviced', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
