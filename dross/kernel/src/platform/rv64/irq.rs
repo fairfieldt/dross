@@ -40,8 +40,16 @@ fn enable(source: u32, cpu: u32, on: bool) {
         core::arch::asm!("fence iorw, iorw");
     }
 }
-/// The PLIC needs nothing from each hart.
-pub fn init_cpu() {}
+/// Opens this hart's S-mode context. OpenSBI's warm init of a hart started later through HSM sets its S-mode
+/// threshold to 7, masking every source, after `init` set it to 0 (OpenSBI lib/utils/irqchip/plic.c,
+/// plic_warm_irqchip_init), so sources bound to any hart but the boot hart were never delivered.
+pub fn init_cpu() {
+    let hart = crate::cpu::this().apic_id;
+    let index = CONTEXTS.lock().iter().find(|&&(h, _)| h == hart).map(|c| c.1);
+    if let Some(index) = index {
+        write(0x20_0000 + index as u64 * 0x1000, 0);
+    }
+}
 pub fn init(fdt: &fdt::Fdt<'_>) {
     let plic = fdt
         .find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])
