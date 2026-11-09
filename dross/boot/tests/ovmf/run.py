@@ -26,7 +26,9 @@ command=['nice','-n19','ionice','-c3','qemu-system-x86_64','-machine','q35','-ac
          '-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{esp}',
          '-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial',f'file:{out}/serial.log',
          '-display','none','-monitor','none','-net','none']
-with (out/'qemu.log').open('wb') as log:r=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=60)
+with (out/'qemu.log').open('wb') as log:
+    try:r=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=45)
+    except subprocess.TimeoutExpired:r=subprocess.CompletedProcess(command,124)
 text=(out/'serial.log').read_text(errors='replace')
 passed=r.returncode==33 and 'OVMF_RETURN_LIFECYCLE_PASS' in text and 'fixture policy and rejection checks passed' in text
 result=dict(passed=passed,exit_code=r.returncode,seconds=round(time.monotonic()-started,3),command=command,
