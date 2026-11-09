@@ -589,7 +589,19 @@ pub fn kick(t: &Arc<Thread>) {
 /// Registers the current thread as about to block, with a deadline (TSC, `u64::MAX` for none). Then either
 /// `schedule()` (blocks unless woken meanwhile) or `cancel_block()`.
 pub fn prepare_block(me: &Arc<Thread>, deadline_tsc: u64) {
+    prepare_block_inner(me, deadline_tsc, false);
+}
+
+/// Register a killable wait atomically with wake's run-queue transaction. A kill
+/// before registration may have found a Running thread and had nothing to wake;
+/// checking under this same lock prevents subsequently putting it to sleep.
+pub fn prepare_block_unless_killed(me: &Arc<Thread>, deadline_tsc: u64) {
+    prepare_block_inner(me, deadline_tsc, true);
+}
+
+fn prepare_block_inner(me: &Arc<Thread>, deadline_tsc: u64, killable: bool) {
     let mut rq = cpu::this().sched.rq.lock();
+    if killable && me.killed() { return; }
     me.set(State::Blocking);
     if deadline_tsc != u64::MAX {
         rq.timers.push((deadline_tsc, me.clone()));
@@ -1095,7 +1107,11 @@ impl<T> WaitCell<T> {
                 return Err(WaitError::TimedOut);
             }
             g.1.push(me.clone());
-            prepare_block(&me, deadline_tsc);
+            if killable {
+                prepare_block_unless_killed(&me, deadline_tsc);
+            } else {
+                prepare_block(&me, deadline_tsc);
+            }
             drop(g);
             drop(serial);
             schedule();
