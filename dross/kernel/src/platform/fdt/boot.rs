@@ -106,9 +106,11 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
     {
         hooks.audit();
         crate::heap::audit_test();
+        crate::mem::audit_test();
         crate::paging::audit_test();
         crate::account::audit_test();
         crate::process::audit_prepare();
+        crate::memory::audit_test();
         crate::sched::audit_test();
         crate::park::audit_test();
         crate::object::audit_test();
