@@ -35,3 +35,9 @@ name = "oscar-sessioncheck"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-draincheck"
+required-features = ["native"]
+test = false
+bench = false
