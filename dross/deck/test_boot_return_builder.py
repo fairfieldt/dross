@@ -55,6 +55,8 @@ class ReturnBuilderTests(unittest.TestCase):
             for changes in [dict(sd_data=False),dict(check=True),dict(profile='indite')]:
                 bad=types.SimpleNamespace(**{**vars(args),**changes})
                 with self.assertRaises(ValueError):desktop.load_boot_return_policy(bad)
+            full_check=types.SimpleNamespace(**{**vars(args),'check':True,'full_check':True})
+            self.assertEqual(desktop.load_boot_return_policy(full_check),policy())
             path.write_bytes(policy()+b'extra')
             with self.assertRaises(ValueError):desktop.load_boot_return_policy(args)
 

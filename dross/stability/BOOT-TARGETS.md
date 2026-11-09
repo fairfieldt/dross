@@ -29,7 +29,9 @@ cargo xtask image deck --out RESULTS/armed-deck --source SOURCE_COMMIT -- \
 Use absolute input/result paths. This builds init from the selected source and
 packages the frozen policy in the same bundle. The armed profile omits
 `boot.trace`; USB, unarmed SD and check defaults keep their existing behavior.
-The policy option rejects check, USB and Mac profiles. `manifest.json` records
+The policy option also admits a full native app check (`--check --sd-data
+--quake-data DIR`) through that same named SD entry. Standalone checks, USB and
+Mac profiles are rejected. `manifest.json` records
 the exact init and policy hashes. Packaging rejects loader-owned
 `boot.return.status`, malformed policies, missing native init and policy/trace
 combinations. Bind the controller config's image/source fields to this build's

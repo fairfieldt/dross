@@ -244,8 +244,8 @@ def check_observation_ms(args):
 def load_boot_return_policy(args):
     path=getattr(args,'boot_return_policy',None)
     if path is None:return None
-    if args.profile!='deck' or not args.sd_data or args.check:
-        raise ValueError('--boot-return-policy requires a full Deck --sd-data image for its captured named EFI entry')
+    if args.profile!='deck' or not args.sd_data or (args.check and not getattr(args, 'full_check', False)):
+        raise ValueError('--boot-return-policy requires a full Deck --sd-data desktop or native app check for its captured named EFI entry')
     return boot_return_policy.read_policy(path)
 
 
