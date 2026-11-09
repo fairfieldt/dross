@@ -35,10 +35,12 @@ card DAT0 busy must all become idle within1 second. Active/busy cards are never
 reset. Interrupt and wake sources are masked and checked. `RESET_ALL` must clear
 within100ms, leaving SD bus power, internal/card clocks, data engines and
 interrupt enables off. Only observed defined W1C interrupt status is cleared;
-reserved status refuses. Version4.00 is qualified only for an empty/unpowered
-legacy-mode slot: host2
-zero, SDMA selected, card-detect test off, no UHS2/ADMA3/VDD2/HS400 capability or
-CQE interrupt state. The reset and final pre-BME checks also require that mode
+reserved status refuses. Version4.00 is qualified only for a legacy-mode slot:
+host2 zero, SDMA or 32-bit ADMA2 selected, card-detect test off, no UHS2/ADMA3/VDD2/HS400
+capability or CQE interrupt state. Either the slot is empty and unpowered, or (as firmware
+leaves the Deck's slot with a card in) a powered card is idle right now: no command or data
+inhibit, no transfer, DAT0 high. Anything in flight refuses without a write; no card
+command is ever sent, so the card's contents are untouched. The reset and final pre-BME checks also require that mode
 remain inactive. Later versions and extended engine modes are unsupported.
 
 After engine-stop proof, PCI INTx is masked, MSI/MSI-X are disabled by pcid and
