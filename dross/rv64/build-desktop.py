@@ -86,7 +86,7 @@ def main():
     # The wgpu frontend uses the existing GLES/r600 runtime on the board.
     # Keep QuakeSpasm too: it supplies save/load/audio and the software-QEMU path.
     wgpu_env=dict(environment, DROSS_MUSL_LIBC=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1'))
-    subprocess.run(['sh','desktop/quake-wgpu/build-musl.sh','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
+    subprocess.run(['python3','desktop/quake-wgpu/build-native.py','--arch','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
     subprocess.run(['sh','desktop/quake-wgpu/server/build-musl.sh','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
     modules, _ = cohort.desktop()
     modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=ROOT / '../driver/target/gpud-musl/bin/gpud')
@@ -100,8 +100,10 @@ def main():
         modules['rootfs.tar'] = root_archive
     modules['oscar-windowd-gl'] = OUTPUT / 'oscar-windowd-gl'
     modules['oscar-quakegl'] = ROOT / 'desktop/target/quakegl-musl/bin/oscar-quakegl'
-    for name in ['oscar-quake-wgpu','oscar-quake-wgpusession']:
-        modules[name]=ROOT/'desktop/quake-wgpu/target/bin'/name
+    for name in ['oscar-quake-wgpu','oscar-quake-session','oscar-wgpu-service']:
+        modules[name]=ROOT/'desktop/quake-wgpu/target/native-riscv64/bin'/name
+    import quake_assets
+    modules['quake-assets'] = quake_assets.build(data, OUTPUT / 'quake-assets.ext4')
     modules['oscar-quakeserver']=ROOT/'desktop/quake-wgpu/server/target/musl-riscv64/bin/oscar-quakeserver'
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
@@ -118,7 +120,7 @@ def main():
     import app_catalog, ship
     catalog=OUTPUT/'apps.conf';catalog.write_bytes(app_catalog.catalog('riscv64'));modules['apps.conf']=catalog
     names={row[1] for row in app_catalog.entries(catalog.read_bytes())}
-    names.update(['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver'])
+    names.update(['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver','oscar-wgpu-service'])
     record=app_catalog.manifest({n:modules[n].read_bytes() for n in sorted(names)},os.getenv('DROSS_SOURCE_SHA'),ship.protocol_version(),'riscv64')
     (OUTPUT/'apps-manifest.json').write_text(json.dumps(record,indent=2)+'\n')
     if args.six_tools:
