@@ -218,20 +218,20 @@
            system("clrxdisasm --version > /dev/null 2>&1") == 0;
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -900,6 +900,16 @@
-       .VALVE_video_encode_rgb_conversion =
+@@ -901,6 +901,16 @@
           pdev->video_encode_enabled && pdev->info.vcn_ip_version >= VCN_2_0_0 && pdev->info.vcn_ip_version != VCN_2_2_0,
     };
+    *out_ext = ext;
 +#if defined(__dross__)
 +   /* Native Memory grants are not Linux external fds; placed maps and host
 +    * imports are outside the first native adapter's supported contract. */
-+   ext.KHR_external_fence_fd = false;
-+   ext.KHR_external_memory_fd = false;
-+   ext.KHR_external_semaphore_fd = false;
-+   ext.EXT_external_memory_dma_buf = false;
-+   ext.EXT_external_memory_host = false;
-+   ext.EXT_map_memory_placed = false;
++   out_ext->KHR_external_fence_fd = false;
++   out_ext->KHR_external_memory_fd = false;
++   out_ext->KHR_external_semaphore_fd = false;
++   out_ext->EXT_external_memory_dma_buf = false;
++   out_ext->EXT_external_memory_host = false;
++   out_ext->EXT_map_memory_placed = false;
 +#endif
-    *out_ext = ext;
  }
  
+ static void

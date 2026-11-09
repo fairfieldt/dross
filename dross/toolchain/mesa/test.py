@@ -32,6 +32,7 @@ def main():
         ('c-runtime', ROOT/'c-runtime/Cargo.toml', []),
         ('c-smoke', ROOT/'c-smoke/Cargo.toml', []),
         ('mesa-smoke', ROOT/'mesa-smoke/Cargo.toml', []),
+        ('mesa-frame', ROOT/'mesa-frame/Cargo.toml', []),
         ('gpud', REPO/'driver/gpud/Cargo.toml', ['--bin','gpud']),
     ]:
         run(name+'-build', [sys.executable, ROOT/'build.py', manifest, *extra])
@@ -40,11 +41,13 @@ def main():
     (fixture/'firmware.bin').write_bytes(bytes(i&255 for i in range(8193)))
     binaries = out/'bin'
     binaries.mkdir(exist_ok=True)
-    for name in ['dross-c-smoke', 'dross-mesa-smoke', 'gpud']:
+    for name in ['dross-c-smoke', 'dross-mesa-smoke', 'dross-mesa-frame', 'dross-mesa-fd-test', 'gpud']:
         shutil.copy2(ROOT/'target/build/x86_64-unknown-dross/release'/name, binaries/name)
     for name, executable, marker, extra in [
         ('c-runtime-vm', 'dross-c-smoke', 'native-c:', ['--filesystem','--fixture',fixture]),
         ('mesa-vm', 'dross-mesa-smoke', 'native-mesa: ACO AMD', []),
+        ('mesa-runtime', 'dross-mesa-frame', 'Vulkan instance/runtime check passed', ['--arg','runtime-check']),
+        ('mesa-memory', 'dross-mesa-fd-test', 'native-mesa-fd:', []),
         ('gpud-vm', 'gpud', 'gpud-native: imported GMC', ['--arg','runtime-check']),
         ('mesa-one-cpu', 'dross-mesa-smoke', 'native-mesa: ACO AMD', ['--smp','1']),
     ]:

@@ -129,6 +129,7 @@ default_library = 'static'
     run([sys.executable, str(HERE/'configure.py')], 'configure', env=env)
     run(['ninja', '-j', str(args.jobs), '-C', str(mesa), 'src/amd/vulkan/libvulkan_radeon.a'], 'mesa-build', env=env)
     run([sys.executable, str(ROOT/'build.py'), str(ROOT/'mesa-smoke/Cargo.toml')], 'mesa-smoke-build', env=env)
+    run([sys.executable, str(ROOT/'build.py'), str(ROOT/'mesa-frame/Cargo.toml')], 'mesa-frame-build', env=env)
     (LOG/'inputs.json').write_text(json.dumps({'zig': zig['version'], 'sources': source_records}, indent=2)+'\n')
     print(ROOT/'target/build/x86_64-unknown-dross/release/dross-mesa-smoke')
 

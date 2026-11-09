@@ -1,6 +1,6 @@
 #include <errno.h>
-#include <setjmp.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -91,19 +91,49 @@ int c_runtime_check(void) {
   if (pthread_barrier_init(&barrier, 0, 4) ||
       pthread_key_create(&key, destructor))
     return 20;
-  snprintf(text,sizeof(text),"%#llx %lu %s",0xfeedbeefULL,123UL,"ok");
-  if(strcmp(text,"0xfeedbeef 123 ok"))return 23;
-  unsigned long long hex=0;unsigned long integer=0;double real=0;char word[3]={0};
-  if(sscanf("0xfeedbeef 123 1.25 ok","%llx %lu %lf %2s",&hex,&integer,&real,word)!=4||hex!=0xfeedbeefULL||integer!=123||real!=1.25||strcmp(word,"ok"))return 24;
-  char *end=0;errno=0;if(strtoll("-9223372036854775808!",&end,10)!=(-9223372036854775807LL-1)||*end!='!'||errno)return 25;
-  errno=0;if(strtoull("18446744073709551616!",&end,10)!=~0ULL||*end!='!'||errno!=ERANGE)return 26;
-  char *allocated=0;if(asprintf(&allocated,"%#llx %s",hex,word)!=13||strcmp(allocated,"0xfeedbeef ok"))return 27;free(allocated);
-  time_t epoch=0;struct tm utc;char date[64];if(!localtime_r(&epoch,&utc)||strftime(date,sizeof(date),"%Y.%m.%d_%H.%M.%S %a %Z",&utc)!=27||strcmp(date,"1970.01.01_00.00.00 Thu UTC"))return 28;
+  snprintf(text, sizeof(text), "%#llx %lu %s", 0xfeedbeefULL, 123UL, "ok");
+  if (strcmp(text, "0xfeedbeef 123 ok"))
+    return 23;
+  unsigned long long hex = 0;
+  unsigned long integer = 0;
+  double real = 0;
+  char word[3] = {0};
+  if (sscanf("0xfeedbeef 123 1.25 ok", "%llx %lu %lf %2s", &hex, &integer,
+             &real, word) != 4 ||
+      hex != 0xfeedbeefULL || integer != 123 || real != 1.25 ||
+      strcmp(word, "ok"))
+    return 24;
+  char *end = 0;
+  errno = 0;
+  if (strtoll("-9223372036854775808!", &end, 10) !=
+          (-9223372036854775807LL - 1) ||
+      *end != '!' || errno)
+    return 25;
+  errno = 0;
+  if (strtoull("18446744073709551616!", &end, 10) != ~0ULL || *end != '!' ||
+      errno != ERANGE)
+    return 26;
+  char *allocated = 0;
+  if (asprintf(&allocated, "%#llx %s", hex, word) != 13 ||
+      strcmp(allocated, "0xfeedbeef ok"))
+    return 27;
+  free(allocated);
+  time_t epoch = 0;
+  struct tm utc;
+  char date[64];
+  if (!localtime_r(&epoch, &utc) ||
+      strftime(date, sizeof(date), "%Y.%m.%d_%H.%M.%S %a %Z", &utc) != 27 ||
+      strcmp(date, "1970.01.01_00.00.00 Thu UTC"))
+    return 28;
   jmp_buf jump;
-  volatile int jumped=0;
-  int value=setjmp(jump);
-  if(!jumped){jumped=1;longjmp(jump,42);}
-  if(value!=42||jumped!=1)return 29;
+  volatile int jumped = 0;
+  int value = setjmp(jump);
+  if (!jumped) {
+    jumped = 1;
+    longjmp(jump, 42);
+  }
+  if (value != 42 || jumped != 1)
+    return 29;
   pthread_t threads[4];
   for (uintptr_t i = 0; i < 4; i++)
     if (pthread_create(&threads[i], 0, worker, (void *)(i + 1)))
