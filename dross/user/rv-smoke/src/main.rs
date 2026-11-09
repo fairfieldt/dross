@@ -344,9 +344,11 @@ fn main(boot: Handle) -> i32 {
     sys::system_exit(system, 0)
 }
 
-/// Holds the UART's transmit interrupt asserted (a level the idle transmitter keeps pending) while binding
-/// the source to each hart in turn and closing it, so claims race closes and rebinds on other harts. The line
-/// must still deliver afterwards: a claim completed while its source was disabled would leave it dead.
+/// Binds the UART's source to each hart in turn and closes it while the UART's transmit interrupt rises (the
+/// idle transmitter asserts it as soon as it is enabled), so claims race closes and rebinds on other harts. The
+/// line must still deliver afterwards: a claim completed while its source was disabled would leave it dead.
+/// The interrupt is lowered and raised again each time, since a level that never drops gives QEMU's PLIC
+/// nothing new to pend after a completion.
 #[cfg(target_arch = "riscv64")]
 fn plic_churn(irq_resource: Handle, source: u32, mapped: u64, sifive: bool) {
     let notification = sys::notify_create().unwrap();
@@ -356,22 +358,24 @@ fn plic_churn(irq_resource: Handle, source: u32, mapped: u64, sifive: bool) {
         harts += 1;
     }
     assert!(harts > 0);
-    uart_transmit_interrupt(mapped, sifive, true);
     for i in 0..3000u32 {
         let irq = sys::irq_bind(irq_resource, source, notification, 1, i % harts).unwrap();
+        uart_transmit_interrupt(mapped, sifive, true);
         if i % 3 == 0 {
             sys::irq_ack(irq).unwrap();
         }
         sys::close(irq).unwrap();
+        uart_transmit_interrupt(mapped, sifive, false);
     }
     sys::close(notification).unwrap();
     let notification = sys::notify_create().unwrap();
     for hart in 0..harts {
         let irq = sys::irq_bind(irq_resource, source, notification, 1, hart).unwrap();
+        uart_transmit_interrupt(mapped, sifive, true);
         assert_eq!(sys::notify_wait(notification, sys::after_ms(2000)), Ok(1), "PLIC source dead after churn");
+        uart_transmit_interrupt(mapped, sifive, false);
         sys::close(irq).unwrap();
     }
-    uart_transmit_interrupt(mapped, sifive, false);
     sys::close(notification).unwrap();
     sys::log("rv-smoke: PLIC bind/close churn on a live interrupt passed");
 }
