@@ -48,7 +48,8 @@ pub fn install_bootstrap(boot:dross_rt::bootstrap::Bootstrap) {
     assert!(BOOT.set(Some(boot)).is_ok(),"driver bootstrap already installed");
 }
 #[cfg(feature="std")]
-fn bootstrap() -> Option<&'static dross_rt::bootstrap::Bootstrap> {
+/// The process's bootstrap, consumed once by the native entry point or Linux adapter.
+pub fn bootstrap() -> Option<&'static dross_rt::bootstrap::Bootstrap> {
     BOOT.get_or_init(|| {
         let h: u32 = std::env::var("DROSS_BOOTSTRAP").ok()?.parse().ok()?;
         dross_rt::bootstrap::Bootstrap::read(Handle(h)).ok()

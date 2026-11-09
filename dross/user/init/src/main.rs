@@ -19,6 +19,13 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("bootstrap");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
     println!("started with {}", names.join(" "));
+    // This reserved module is created only by the loader after verified BootNext readback.
+    if let Some(status) = b.handle("module/boot.return.status") {
+        let text = read_module(status);
+        assert!(text.len() <= 96 && text.starts_with("boot-return-v1 ")
+            && text.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "invalid boot return status");
+        println!("{text}");
+    }
     let system = b.handle("resource/system").expect("system resource");
     let ioport = b.handle("resource/ioport");
 

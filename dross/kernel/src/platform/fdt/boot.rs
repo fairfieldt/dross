@@ -1,16 +1,336 @@
-//! Immutable native boot modules from the firmware's /chosen initrd range.
+//! The boot sequence device-tree boards share, from the parsed tree to the first user process: either init from the
+//! firmware's /chosen initrd range of immutable native modules, or the program built into the kernel.
 use crate::{
+    cpu,
     ipc::{ChannelEnd, Message},
     mem,
     memory::Memory,
     object::{Entry, Object},
     process,
     resource::{Kind, Resource},
+    sched,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
+use crate::arch::StackBounds;
+use core::sync::atomic::{AtomicU32, Ordering};
+use fdt::{Fdt, node::FdtNode};
 
-/// Returns false when the firmware supplied no module bundle.
-pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
+/// What differs between boards once each has its console, its early page tables and the tree.
+pub trait Hooks {
+    /// The log's prefix.
+    const NAME: &'static str;
+    /// The firmware interface that starts CPUs, for the log.
+    const FIRMWARE: &'static str;
+    /// The process name of the program built into the kernel.
+    const INIT: &'static str;
+    /// Installs the kernel's own page tables, once frames can be allocated.
+    fn paging(&self);
+    /// Whether the kernel can run on a CPU the tree enables.
+    fn usable(&self, _: &FdtNode<'_, '_>) -> bool {
+        true
+    }
+    /// The hardware identity a CPU node's `reg` gives, as `cpu::init` records it.
+    fn id(&self, reg: u64) -> u32;
+    /// Asks firmware to start a CPU at the board's secondary entry, which puts its stack pointer at `start` and
+    /// calls `ap` with it. The error is firmware's status.
+    fn start(&self, reg: u64, start: u64) -> Result<(), i64>;
+    /// Checks only this board has.
+    #[cfg(feature = "audit-test")]
+    fn audit(&self) {}
+    /// Reports the CPUs that started and the timer.
+    fn summary(&self, cpus: u32, hz: u64);
+    /// The built-in program: its physical address and length.
+    fn init_image(&self) -> (u64, u64);
+    /// The serial port the built-in program is given: its base, interrupt and whether it's a SiFive UART.
+    fn console(&self, fdt: &Fdt<'_>) -> Option<(u64, u32, bool)>;
+}
+
+/// Where the boot CPU found itself.
+pub struct Boot<'a, 'b> {
+    pub fdt: &'b Fdt<'a>,
+    /// The tree's physical address.
+    pub tree: u64,
+    /// Physical memory the kernel keeps from allocation: its image and anything below it firmware may still use.
+    pub image: (u64, u64),
+    /// RAM must end below this.
+    pub ram_limit: u64,
+    /// The timer's frequency.
+    pub hz: u64,
+    /// The boot CPU's hardware identity.
+    pub cpu: u32,
+}
+
+/// Takes firmware's private entropy out of the tree before anything else can read it, and parses what's left.
+/// `address` must be a writable tree firmware handed over, which nothing else reads yet, of at most `limit` bytes.
+pub unsafe fn tree(address: *mut u8, limit: usize) -> Fdt<'static> {
+    let total = u32::from_be(unsafe { core::ptr::read_unaligned(address.add(4) as *const u32) }) as usize;
+    assert!((40..=limit).contains(&total), "FDT size");
+    let tree = unsafe { core::slice::from_raw_parts_mut(address, total) };
+    let _ = bootinfo::fdt_nop::strip(tree);
+    if let Some(seed) = bootinfo::fdt_seed::take(tree).ok().flatten() {
+        let _ = crate::random::initialize_bytes(seed);
+    }
+    unsafe { Fdt::from_ptr(address) }.expect("FDT")
+}
+
+/// Pages of the boot CPU's stack, which becomes its idle thread's, and of each started CPU's.
+const STACK_PAGES: usize = 16;
+
+/// The rest of the boot CPU's work, the same on every device-tree board. Ends as its idle thread.
+pub fn run<H: Hooks>(boot: Boot<'_, '_>, hooks: &H) -> ! {
+    super::memory::init(boot.fdt, boot.tree, boot.image, boot.ram_limit);
+    hooks.paging();
+    // The image's boot stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
+    // kernel stack. This frame stays where it is, as nothing returns to it.
+    let base = mem::alloc_stack(STACK_PAGES);
+    let stack = StackBounds { limit: base, top: base + (STACK_PAGES * 4096) as u64 };
+    let state = (boot, hooks, stack);
+    // SAFETY: a fresh stack of its own. No CPU block exists yet to record it in.
+    unsafe { crate::arch::run_on_stack(core::ptr::null_mut(), stack, boot_cpu::<H>, &raw const state as u64) }
+}
+
+/// `run` on the boot CPU's own guarded stack.
+extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
+    // SAFETY: `run` passed its frame's state, which stays put.
+    let (boot, hooks, stack) = unsafe { &*(state as *const (Boot<'_, '_>, &H, StackBounds)) };
+    let fdt = boot.fdt;
+    crate::time::init(boot.hz);
+    let pc = cpu::prepare(0, boot.cpu, *stack);
+    cpu::enter(pc);
+    cpu::publish(pc);
+    sched::init_cpu();
+    crate::irq::init(fdt);
+    crate::irq::init_cpu();
+    crate::smp::set_online(1);
+    #[cfg(feature = "audit-test")]
+    {
+        hooks.audit();
+        crate::heap::audit_test();
+        crate::paging::audit_test();
+        crate::account::audit_test();
+        crate::process::audit_prepare();
+        crate::sched::audit_test();
+        crate::park::audit_test();
+        crate::object::audit_test();
+        crate::physical_dma::audit_test();
+        let test = fdt.chosen().bootargs().and_then(|args| {
+            args.split(' ').find_map(|arg| match arg {
+                "dross.overflow-test" => Some("fresh"),
+                _ => arg.strip_prefix("dross.overflow-test="),
+            })
+        });
+        if let Some(test) = test {
+            overflow_test(test);
+        }
+    }
+    start_cpus(fdt, *hooks, boot.cpu, boot.hz);
+    hooks.summary(crate::smp::online(), boot.hz);
+    if !start(fdt) {
+        start_builtin(fdt, *hooks);
+    }
+    sched::idle()
+}
+
+const WAITING: u32 = 0;
+const CLAIMED: u32 = 1;
+const READY: u32 = 2;
+const ABANDONED: u32 = 3;
+
+/// What a starting CPU finds at the top of its stack, where the boot CPU put it: its state, and the block the boot
+/// CPU made for it, with its panic stack and idle thread, so that it allocates nothing itself. A CPU given up on
+/// keeps its stack, so if it comes up later it reads this, sees it's too late, and stops. Until the boot CPU
+/// publishes it, no other CPU can find it.
+#[repr(C, align(16))]
+struct Start {
+    state: AtomicU32,
+    cpu: u64,
+}
+
+/// Starts the other CPUs the tree enables, up to `cpu::MAX_CPUS`, one at a time. One that doesn't start within a
+/// second isn't counted, and the next one takes its place.
+fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
+    let cpus = fdt.find_node("/cpus").expect("/cpus");
+    let usable = |node: &FdtNode<'_, '_>| {
+        node.name.starts_with("cpu@")
+            && node.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")
+            && hooks.usable(node)
+    };
+    let listed = cpus.children().filter(usable).count();
+    if listed > cpu::MAX_CPUS {
+        crate::println!("{}: {listed} CPUs in the device tree; starting {}", H::NAME, cpu::MAX_CPUS);
+    }
+    for node in cpus.children().filter(usable) {
+        let Some(reg) = node.property("reg").and_then(|p| p.as_usize()).map(|reg| reg as u64) else {
+            continue;
+        };
+        if hooks.id(reg) == boot {
+            continue;
+        }
+        let index = crate::smp::online();
+        if index as usize == cpu::MAX_CPUS {
+            break;
+        }
+        let base = mem::alloc_stack(STACK_PAGES);
+        let start = (base + (STACK_PAGES * 4096 - size_of::<Start>()) as u64) as *mut Start;
+        let pc = cpu::prepare(index, hooks.id(reg), StackBounds { limit: base, top: start as u64 });
+        sched::prepare_cpu(pc);
+        // SAFETY: the top of a fresh stack nothing else uses yet.
+        let start = unsafe {
+            start.write(Start { state: AtomicU32::new(WAITING), cpu: &raw const *pc as u64 });
+            &*start
+        };
+        if let Err(status) = hooks.start(reg, start as *const Start as u64) {
+            // A phone with no console shouldn't die because one core refused.
+            crate::println!("{}: CPU {reg:#x} refused to start: {} {status}", H::NAME, H::FIRMWARE);
+            cpu::discard(pc);
+            mem::free_stack(base, STACK_PAGES);
+            continue;
+        }
+        let until = cpu::rdtsc().saturating_add(hz);
+        while start.state.load(Ordering::Acquire) != READY && cpu::rdtsc() < until {
+            core::hint::spin_loop();
+        }
+        // It may still come up, on the stack it keeps: whatever it reaches next, it finds this and stops.
+        match start.state.swap(ABANDONED, Ordering::AcqRel) {
+            READY => {}
+            WAITING => {
+                crate::println!("{}: CPU {reg:#x} didn't start; going on without it", H::NAME);
+                // It never claimed its block, so it never will.
+                cpu::discard(pc);
+                continue;
+            }
+            _ => {
+                // Its block, panic stack and idle thread stay its own: it may be using them.
+                crate::println!("{}: CPU {reg:#x} didn't finish starting; going on without it", H::NAME);
+                continue;
+            }
+        }
+        cpu::publish(pc);
+        crate::smp::set_online(index + 1);
+    }
+}
+
+/// A started CPU, with `start` at the top of the stack it runs on. Ends as its idle thread.
+pub fn ap(id: u32, start: u64) -> ! {
+    // SAFETY: the boot CPU wrote it there and never frees it while this CPU may run.
+    let start = unsafe { &*(start as *const Start) };
+    if start.state.compare_exchange(WAITING, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // Given up on: its index may be another CPU's by now.
+        cpu::halt_forever();
+    }
+    // SAFETY: made for this CPU, and freed only if it never claims it.
+    let pc = unsafe { &*(start.cpu as *const cpu::PerCpu) };
+    debug_assert_eq!(pc.apic_id, id);
+    cpu::enter(pc);
+    sched::init_cpu();
+    crate::irq::init_cpu();
+    if start.state.compare_exchange(CLAIMED, READY, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // Too slow: nobody knows of this CPU, and another may have its index.
+        cpu::halt_forever();
+    }
+    sched::idle()
+}
+
+/// Starts the program built into the kernel. Its first message is the one the native execution tests read; a
+/// second, named one gives platform drivers the board's devices.
+fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
+    // With no module bundle the seed can only have come from the tree. Without one this stops here, as on x86.
+    crate::random::initialize(None);
+    let (address, length) = hooks.init_image();
+    let image = Arc::new(Memory::module(address, length));
+    let (mine, theirs) = ChannelEnd::pair();
+    // Base zero tells the program there's no serial port.
+    let (base, source, sifive) = hooks.console(fdt).unwrap_or((0, 0, false));
+    let present = base != 0;
+    let handles = alloc::vec![
+        Entry::new(Object::Memory(image.clone())),
+        Entry::new(Object::Resource(Arc::new(Resource::root(Kind::System, 1)))),
+        Entry::new(Object::Resource(Arc::new(Resource {
+            kind: Kind::Physical,
+            base: base & !4095,
+            size: if present { 4096 } else { 0 }
+        }))),
+        Entry::new(Object::Resource(Arc::new(Resource {
+            kind: Kind::Irq,
+            base: source as u64,
+            size: if present { 1 } else { 0 }
+        })))
+    ];
+    let mut descriptor = Vec::new();
+    descriptor.extend_from_slice(&base.to_le_bytes());
+    descriptor.extend_from_slice(&source.to_le_bytes());
+    descriptor.extend_from_slice(&u32::from(sifive).to_le_bytes());
+    mine.write(Message::new(descriptor, handles))
+        .unwrap_or_else(|_| panic!("bootstrap"));
+    mine.write(super::devices::bootstrap(fdt))
+        .unwrap_or_else(|_| panic!("platform bootstrap"));
+    process::spawn(H::INIT, &image, 0, Some(Entry::new(Object::Channel(theirs)))).unwrap();
+    core::mem::forget(mine);
+}
+
+/// Overflows a guarded kernel stack, which must be reported as that. The boot ends there. `dross.overflow-test`
+/// on the command line recurses on a fresh stack; `=boot` on the boot CPU's own; `=far` moves the stack pointer
+/// past the guard page at once, as a large frame does, and stores there; `=irq` moves it 1 MiB below the stack,
+/// which may be anything, and takes a timer interrupt there without touching it.
+#[cfg(feature = "audit-test")]
+fn overflow_test(test: &str) -> ! {
+    const PAGES: usize = 4;
+    /// From the top of the stack to 12 KiB under its limit: past the guard page, into the unused top of the 21-page
+    /// slot below, as kernel stacks there have at most 16 pages.
+    const FAR: u64 = (PAGES * 4096) as u64 + (12 << 10);
+    #[inline(never)]
+    extern "C" fn deeper(depth: u64) -> u64 {
+        let mut frame = [depth; 16];
+        core::hint::black_box(&mut frame);
+        if core::hint::black_box(depth) == u64::MAX {
+            return 0;
+        }
+        deeper(depth + 1).wrapping_add(frame[depth as usize % 16])
+    }
+    extern "C" fn overflow(_: u64) -> ! {
+        let depth = deeper(0);
+        panic!("overflow test returned from depth {depth}")
+    }
+    extern "C" fn far(_: u64) -> ! {
+        // SAFETY: the store faults; the trap after it is in case it didn't.
+        unsafe {
+            #[cfg(target_arch = "riscv64")]
+            core::arch::asm!("sub sp, sp, {far}", "sd zero, 0(sp)", "ebreak", far = in(reg) FAR, options(noreturn));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("sub sp, sp, {far}", "str xzr, [sp]", "brk #0", far = in(reg) FAR, options(noreturn));
+        }
+    }
+    const AWAY: u64 = 1 << 20;
+    extern "C" fn interrupt(_: u64) -> ! {
+        crate::platform::arm_timer(crate::platform::ticks());
+        // SAFETY: the interrupt is taken at once, and nothing returns from it.
+        unsafe {
+            #[cfg(target_arch = "riscv64")]
+            core::arch::asm!("sub sp, sp, {away}", "csrsi sstatus, 2", "1: wfi", "j 1b", away = in(reg) AWAY, options(noreturn));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("sub sp, sp, {away}", "msr daifclr, #2", "1: wfi", "b 1b", away = in(reg) AWAY, options(noreturn));
+        }
+    }
+    let pc = cpu::this();
+    if test == "boot" {
+        crate::println!("audit: overflowing the boot CPU's stack at {:#x}", pc.stack.limit);
+        overflow(0);
+    }
+    let entry: extern "C" fn(u64) -> ! = match test {
+        "fresh" => overflow,
+        "far" => far,
+        "irq" => interrupt,
+        _ => panic!("dross.overflow-test={test}: not fresh, boot, far or irq"),
+    };
+    let base = mem::alloc_stack(PAGES);
+    let stack = StackBounds { limit: base, top: base + (PAGES * 4096) as u64 };
+    crate::println!("audit: overflowing a {PAGES}-page kernel stack at {base:#x} ({test})");
+    // SAFETY: a fresh stack of its own; nothing returns from it.
+    unsafe { crate::arch::run_on_stack(&raw mut pc.stack, stack, entry, 0) }
+}
+
+/// Starts init from the module bundle. Returns false when the firmware supplied none.
+fn start(fdt: &fdt::Fdt<'_>) -> bool {
     let Some(chosen) = fdt.find_node("/chosen") else {
         return false;
     };

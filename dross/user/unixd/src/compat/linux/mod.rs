@@ -592,12 +592,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
                 }
                 return Ok(a[0]);
             }
-            if a[3] & MREMAP_MAYMOVE == 0 {
-                return Err(ENOMEM);
-            }
+            // musl probes the initial stack with nonmoving growth requests.
+            // An unmapped source is EFAULT even when growth cannot move.
             let (memory, offset, flags, following) = p.aspace.lookup_mapping(a[0]).ok_or(EFAULT)?;
             if following < old {
                 return Err(EFAULT);
+            }
+            if a[3] & MREMAP_MAYMOVE == 0 {
+                return Err(ENOMEM);
             }
             if flags & crate::paging::FORK_SHARED != 0 {
                 return Err(ENOMEM);
