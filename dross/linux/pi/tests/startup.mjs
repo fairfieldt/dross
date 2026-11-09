@@ -3,7 +3,6 @@
 import {spawn} from 'node:child_process';
 await import('./probe.mjs');
 await import('./network.mjs');
-await import('./rpc.mjs');
 let child;
 const deadline=setTimeout(()=>{console.error('STARTUP deadline reached');child?.kill('SIGKILL');},90000);
 try{
