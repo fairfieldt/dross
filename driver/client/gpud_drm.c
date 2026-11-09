@@ -44,6 +44,7 @@
 #ifdef DROSS_NATIVE_CLIENT
 /* Explicit process-local adapter; these descriptors name native Memory only. */
 extern int dross_mesa_memory_fd(uint32_t);
+extern void *dross_mesa_map_memory(uint32_t, void *, size_t, int, int, off_t);
 extern void *dross_mesa_real_mmap(void *, size_t, int, int, int, off_t);
 #endif
 
@@ -1990,8 +1991,17 @@ static void *memory_mmap(struct gdev *g, void *addr, size_t length, int prot, in
 		real = dlsym(RTLD_NEXT, "mmap");
 	pthread_mutex_lock(&g->bo_lock);
 	b = bo_get(g, handle);
-	if (b && b->memory && b->rep.mmap_offset == (uint64_t)offset && length <= b->rep.size)
-		fd = memory_fd(b->memory);
+	if (b && b->memory && b->rep.mmap_offset == (uint64_t)offset && length <= b->rep.size) {
+#ifdef DROSS_NATIVE_CLIENT
+        /* BO grants deliberately lack DUPLICATE. Map the delegated capability
+         * directly; the mapping retains its backing after BO/handle close. */
+        mapping = dross_mesa_map_memory(b->memory, addr, length, prot, flags, 0);
+        pthread_mutex_unlock(&g->bo_lock);
+        return mapping;
+#else
+        fd = memory_fd(b->memory);
+#endif
+    }
 	pthread_mutex_unlock(&g->bo_lock);
 	if (fd < 0) {
 		errno = EINVAL;

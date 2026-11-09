@@ -287,3 +287,41 @@ pub extern "C" fn munmap(address: *mut c_void, length: usize) -> i32 {
     };
     sys::vm_unmap(address as u64, size).map_or_else(|_| error(22), |_| 0)
 }
+
+/// Borrow a delegated BO capability for VM_MAP; no HANDLE_DUP or fd bridge.
+#[unsafe(no_mangle)]
+pub extern "C" fn dross_mesa_map_memory(
+    handle: u32,
+    address: *mut c_void,
+    length: usize,
+    prot: i32,
+    flags: i32,
+    offset: i64,
+) -> *mut c_void {
+    let fail = || {
+        error(22);
+        usize::MAX as *mut c_void
+    };
+    let Some(size) = (length as u64).checked_add(4095).map(|n| n & !4095) else {
+        return fail();
+    };
+    if size == 0
+        || offset < 0
+        || offset % 4096 != 0
+        || flags & 0x10 != 0
+        || flags & 3 != 1
+        || prot & !7 != 0
+    {
+        return fail();
+    }
+    sys::vm_map(
+        Handle(handle),
+        offset as u64,
+        size,
+        address as u64,
+        (if prot & 1 != 0 { vm::READ } else { 0 })
+            | (if prot & 2 != 0 { vm::WRITE } else { 0 })
+            | (if prot & 4 != 0 { vm::EXECUTE } else { 0 }),
+    )
+    .map_or_else(|_| fail(), |p| p as *mut c_void)
+}
