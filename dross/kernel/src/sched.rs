@@ -635,10 +635,13 @@ pub fn exit_current() -> ! {
     unreachable!("a dead thread was scheduled");
 }
 
-/// Called at the end of every interrupt and system call: reschedules if asked to.
-pub fn preempt_point() {
+/// Called at the end of every interrupt and system call: reschedules while asked to. The work after a switch can wake
+/// a thread here, which only sets the flag again; leaving with it set would let the current thread run on in user mode,
+/// with no slice timer armed if the queue was empty when it was picked. Says whether it switched.
+pub fn preempt_point() -> bool {
     let pc = cpu::this();
-    if pc.sched.need_resched.swap(false, Ordering::AcqRel) {
+    let mut switched = false;
+    while pc.sched.need_resched.swap(false, Ordering::AcqRel) {
         let asked = pc.sched.resched_at.swap(0, Ordering::Relaxed);
         if asked != 0 && time::ms_since(asked) > 5.0 {
             let me = current();
@@ -652,7 +655,9 @@ pub fn preempt_point() {
             );
         }
         schedule();
+        switched = true;
     }
+    switched
 }
 
 pub fn request_resched() {
