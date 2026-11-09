@@ -29,7 +29,7 @@ It bounds images to 8 MiB, checks the x86-64 ELF header and copies the image int
 supervisor-owned native Memory before changing the selected image. The upload
 file may then be removed. The currently running process keeps its old image.
 `set KEY VALUE` updates the next launch's LD_LIBRARY_PATH, LD_PRELOAD,
-VK_DRIVER_FILES, GPUD_SOCKET or IWAD (`iwad`) value. Stage shared libraries under
+VK_DRIVER_FILES or IWAD (`iwad`) value. Each launch gets its own gpud connection. Stage shared libraries under
 a new path before changing the preload value.
 
 `run` launches the bounded native-window/scanout checker with the selected Doom,
@@ -73,7 +73,7 @@ Include modules `gpud-dev`, `gpud`, `oscar-windowd-gpu`, `oscar-scanoutcheck`,
 `gpud-devctl` in the Linux rootfs. Replace the ordinary gpud start and desktop
 check with the following, keeping the existing network, USB and disk services:
 
-    start gpud-dev @display=framebuffer @module/gpud=module/gpud @module/oscar-windowd-gpu=module/oscar-windowd-gpu @module/oscar-scanoutcheck=module/oscar-scanoutcheck @module/oscar-doom=module/oscar-doom @module/oscar-vkdraw=module/oscar-vkdraw %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 %iwad=/disk/.oscar-hardware-20261103/freedoom1.wad %LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib %LD_PRELOAD=/usr/lib/libgpud-new.so %VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json %GPUD_SOCKET=/run/gpud/gpu1.sock
+    start gpud-dev @display=framebuffer @module/gpud=module/gpud @module/oscar-windowd-gpu=module/oscar-windowd-gpu @module/oscar-scanoutcheck=module/oscar-scanoutcheck @module/oscar-doom=module/oscar-doom @module/oscar-vkdraw=module/oscar-vkdraw %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 %iwad=/disk/.oscar-hardware-20261103/freedoom1.wad %LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib %LD_PRELOAD=/usr/lib/libgpud-new.so %VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json
 
 Init supplies the supervisor's PCI connection automatically. Do not start a
 second gpud for the same function. The supervisor creates its own private display

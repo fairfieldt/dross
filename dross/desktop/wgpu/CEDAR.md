@@ -33,12 +33,12 @@ The parent process must supply actual environment variables when spawning:
 ```text
 LD_PRELOAD=/usr/lib/libgpud_drm.so
 LD_LIBRARY_PATH=/usr/lib
-GPUD_SOCKET=/run/gpud/cedar.sock
 EGL_PLATFORM=surfaceless
 DROSS_BOOTSTRAP=1
 ```
 
-It also supplies the native `window` bootstrap handle. Mesa's EGL, GLES, Gallium,
+It also supplies the native `window` bootstrap handle, and `gpu`, a connection to
+gpud from its own. Mesa's EGL, GLES, Gallium,
 GBM, DRM and zlib shared libraries and the RISC-V musl loader must be in the boot
 root. These are the same libraries used by the existing OpenGL compositor.
 `Backend::Gles` requests the GL backend; Mesa chooses the hardware adapter.

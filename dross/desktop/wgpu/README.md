@@ -56,8 +56,8 @@ window IPC and Memory sharing use native Oscar capabilities.
 
 For a Linux D700 check, build `oscar-wgpucheck` for the host and run it under
 that machine's gpuq lease, with `scripts/with-clocks.sh`. Native checks use the
-existing `LD_LIBRARY_PATH`, `LD_PRELOAD`, `VK_DRIVER_FILES` and `GPUD_SOCKET`
-configuration documented in `../gpu/README.md`. All D700 GPU work and reboots
+existing `LD_LIBRARY_PATH`, `LD_PRELOAD` and `VK_DRIVER_FILES` configuration and
+a `gpu` channel, as documented in `../gpu/README.md`. All D700 GPU work and reboots
 require a lease.
 
 ## Shared application API

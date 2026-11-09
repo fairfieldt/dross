@@ -30,7 +30,7 @@ On the Deck, its root is in RAM and too small for the data, so the data goes on 
 
 Open the launcher with Super-Space or a gamepad's Steam button, then type `quake` and press Enter, or tap Quake. Close the
 window to quit. The launcher needs `@module/oscar-quake=module/oscar-quake`, and the session's graphics values
-`%LD_LIBRARY_PATH`, `%LD_PRELOAD`, `%VK_DRIVER_FILES` and `%GPUD_SOCKET`.
+`%LD_LIBRARY_PATH`, `%LD_PRELOAD` and `%VK_DRIVER_FILES`, and the launcher a gpud channel, `@NAME=gpu`.
 
 Controls are the game's. On a keyboard, the arrows move, Ctrl fires, Space jumps, Esc opens the menu and \` opens the console.
 The gamepad's sticks move and look, and its right trigger fires.
