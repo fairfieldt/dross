@@ -39,6 +39,8 @@ fn enable(source: u32, cpu: u32, on: bool) {
         core::arch::asm!("fence iorw, iorw");
     }
 }
+/// The PLIC needs nothing from each hart.
+pub fn init_cpu() {}
 pub fn init(fdt: &fdt::Fdt<'_>) {
     let plic = fdt
         .find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])

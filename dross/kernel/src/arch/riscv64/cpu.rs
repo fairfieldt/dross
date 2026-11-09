@@ -45,6 +45,7 @@ impl PerCpu {
     }
     pub fn load_iomap(&mut self, _: u64, _: Option<&[u8; 8192]>) {}
 }
+/// Sets up this CPU. Others find it once it's published.
 pub fn init(index: u32, hart: u32) {
     let p = crate::mem::alloc_zeroed(size_of::<PerCpu>().div_ceil(4096), 4096) as *mut PerCpu;
     unsafe {
@@ -59,13 +60,16 @@ pub fn init(index: u32, hart: u32) {
         });
         asm!("mv tp, {}", in(reg) p);
     }
-    CPUS[index as usize].store(p as u64, Ordering::Release);
     unsafe extern "C" {
         fn trap_entry();
     }
     unsafe {
         asm!("csrw stvec, {}", "csrw sscratch, zero", "csrs sstatus, {}", "csrs sie, {}",in(reg) trap_entry as *const () as u64,in(reg) 3u64<<13,in(reg) (1u64<<5)|(1<<1)|(1<<9));
     }
+}
+/// Lets other CPUs find this one by its index.
+pub fn publish(cpu: &PerCpu) {
+    CPUS[cpu.index as usize].store(cpu.self_ptr, Ordering::Release);
 }
 pub fn halt_forever() -> ! {
     crate::arch::disable_interrupts();

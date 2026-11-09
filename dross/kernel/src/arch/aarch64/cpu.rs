@@ -51,6 +51,7 @@ impl PerCpu {
 pub fn mpidr_affinity(mpidr: u64) -> u32 {
     (mpidr & 0xff_ffff) as u32 | (((mpidr >> 32) & 0xff) as u32) << 24
 }
+/// Sets up this CPU. Others find it once it's published.
 pub fn init(index: u32, affinity: u32) {
     let p = crate::mem::alloc_zeroed(size_of::<PerCpu>().div_ceil(4096), 4096) as *mut PerCpu;
     unsafe {
@@ -66,7 +67,6 @@ pub fn init(index: u32, affinity: u32) {
         });
         asm!("msr tpidr_el1, {}", in(reg) p);
     }
-    CPUS[index as usize].store(p as u64, Ordering::Release);
     unsafe extern "C" {
         fn a64_vectors();
     }
@@ -84,6 +84,10 @@ pub fn init(index: u32, affinity: u32) {
         );
     }
     crate::paging::init_cpu();
+}
+/// Lets other CPUs find this one by its index.
+pub fn publish(cpu: &PerCpu) {
+    CPUS[cpu.index as usize].store(cpu.self_ptr, Ordering::Release);
 }
 pub fn halt_forever() -> ! {
     crate::arch::disable_interrupts();
