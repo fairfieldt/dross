@@ -152,13 +152,17 @@ impl Process {
             crate::sched::kick(&t)
         }
     }
+    /// Ends the process. The kernel first: marking a thread killed ends the calls it has here, and its kernel thread
+    /// must already be killed when it sees its reply go, or it returns EIO to user code (libuv then asserts).
+    /// PROCESS_TERMINATE has marked every thread killed when it returns, so none can return to user after that.
     pub fn kill(&self, code: i64) {
         self.dying.store(true, Ordering::Release);
+        let _ = sys::process_terminate(self.handle(), code);
         for t in self.threads.lock().iter().cloned() {
             t.mark_killed();
         }
-        let _ = sys::process_terminate(self.handle(), code);
     }
+    /// Ends the other threads, for exec; the kernel first, as in `kill`.
     pub fn kill_other_threads(&self, me: &Arc<Thread>) {
         let _ = sys::raw(
             95,

@@ -141,9 +141,10 @@ impl Thread {
         self.notification.signal(1);
         self.exited.update(|v| *v = true)
     }
+    /// The kernel first, as in `Process::kill`: marking ends this thread's calls here.
     pub fn kill(&self) {
-        self.mark_killed();
         let _ = sys::thread_terminate(self.handle);
+        self.mark_killed();
     }
     pub fn runnable(&self) -> bool {
         !self.killed()
