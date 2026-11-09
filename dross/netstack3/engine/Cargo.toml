@@ -17,3 +17,5 @@ netstack3_tcp = { path = "../target/manifests/netstack3_tcp" }
 net_types = { path = "../target/manifests/net_types" }
 packet = { path = "../target/manifests/packet" }
 dross-rt = { path = "../../user/rt" }
+
+packet_formats = { path = "../target/manifests/packet_formats" }

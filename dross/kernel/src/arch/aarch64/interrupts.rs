@@ -7,6 +7,7 @@ const IRQ: u64 = 1;
 const EC_SVC: u64 = 0x15;
 const EC_INSTRUCTION_ABORT: u64 = 0x20;
 const EC_DATA_ABORT: u64 = 0x24;
+const EC_DATA_ABORT_KERNEL: u64 = 0x25;
 /// The first REGISTER_WORDS are serialized for process controllers; `cause` (ESR_EL1) is private.
 #[repr(C)]
 pub struct Frame {
@@ -18,7 +19,13 @@ pub struct Frame {
     pub cause: u64,
 }
 const _: () = assert!(size_of::<Frame>() == 288);
-global_asm!(include_str!("trap.S"));
+global_asm!(
+    include_str!("trap.S"),
+    PANIC_STACK = const core::mem::offset_of!(crate::cpu::PerCpu, panic_stack),
+    PANIC_STACK_BYTES = const crate::cpu::PANIC_STACK_PAGES * 4096,
+    STACK_LIMIT = const core::mem::offset_of!(crate::cpu::PerCpu, stack) + core::mem::offset_of!(crate::arch::StackBounds, limit),
+    STACK_TOP = const core::mem::offset_of!(crate::cpu::PerCpu, stack) + core::mem::offset_of!(crate::arch::StackBounds, top),
+);
 /// Which access a translation, access flag or permission abort needs, if it is one of those.
 fn abort_access(esr: u64) -> Option<u64> {
     if !matches!(esr & 0x3f, 0x04..=0x0f) {
@@ -68,6 +75,23 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
             let value: u64;
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) value);
+            }
+            if kind == SYNC && !user {
+                // trap.S moved to the panic stack, leaving the stack pointer it had above this frame.
+                let sp = unsafe { *(f as *const Frame).add(1).cast::<u64>() };
+                let stack = crate::cpu::this().stack;
+                // A push that faults leaves the stack pointer where it was, so the address says it too.
+                let guard = class == EC_DATA_ABORT_KERNEL && value < stack.limit && value >= stack.limit.saturating_sub(4096);
+                let what = if sp < stack.limit || guard {
+                    "kernel stack overflow"
+                } else if sp > stack.top {
+                    "kernel stack pointer above its stack"
+                } else {
+                    ""
+                };
+                if !what.is_empty() {
+                    panic!("{what}: pc {:#x} far {:#x} sp {sp:#x} limit {:#x} esr {:#x}", f.pc, value, stack.limit, f.cause);
+                }
             }
             panic!(
                 "kernel exception kind {} esr {:#x} pc {:#x} far {:#x}",

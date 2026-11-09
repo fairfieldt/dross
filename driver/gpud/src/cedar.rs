@@ -12,9 +12,10 @@ use cedar_engine::{Cursor, Engine, Io, Memory, Reloc};
 use dross_abi::vm;
 use dross_rt::{
     Handle,
-    bootstrap::Bootstrap,
     sys,
 };
+#[cfg(target_os = "linux")]
+use dross_rt::bootstrap::Bootstrap;
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}};
@@ -646,7 +647,10 @@ fn flip(device: &Device, address: u64) -> i32 {
 
 /// Everything the display supervisor delegates, named in the bootstrap message.
 pub fn run() -> Result<()> {
+    #[cfg(target_os = "linux")]
     let boot = Bootstrap::read(Handle(1)).map_err(|e| anyhow!("bootstrap: {e:?}"))?;
+    #[cfg(target_os = "dross")]
+    let boot = gpud_platform::dross::bootstrap().context("native Cedar bootstrap")?;
     let handle = |name: &str| boot.handle(name).with_context(|| format!("bootstrap handle {name}"));
     let value = |name: &str| boot.value_u64(name).with_context(|| format!("bootstrap value {name}"));
     let mmio = map(handle("mmio")?, value("mmio-bytes")?)?;

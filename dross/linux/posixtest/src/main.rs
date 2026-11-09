@@ -13,6 +13,7 @@ mod memory_rights;
 mod socket_cycles;
 mod socket_timeouts;
 mod account_budget;
+mod mapping_limit;
 
 struct Tally(u32, u32);
 
@@ -110,6 +111,8 @@ fn main() {
         allocated && partial && charged() == baseline
     };
     t.check("partial unmap releases backing", reclaimed, String::new());
+    let (limited, detail) = mapping_limit::check();
+    t.check("mapping limit and quota fail with ENOMEM", limited, detail);
 
     // Threads.
     let sum: u64 = (0..8u64).map(|i| std::thread::spawn(move || (0..1000).map(|j| i * j).sum::<u64>())).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).sum();

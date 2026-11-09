@@ -228,6 +228,8 @@ fn main() {
     let started = Instant::now();
     while window.is_open() && !app.closed {
         ui.backend_mut().clock = started.elapsed().as_nanos() as u64;
+        ui.backend_mut().server.set_wall_time(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()));
         // A keyboard report's modifier byte.
         let mut modifiers = 0;
         for (bit, key) in [

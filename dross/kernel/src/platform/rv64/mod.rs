@@ -24,14 +24,10 @@ pub fn boot_resources(fdt: &fdt::Fdt<'_>, text: &mut alloc::string::String, hand
     handles.append(&mut devices.handles);
 }
 use crate::{
-    cpu,
-    ipc::{ChannelEnd, Message},
-    mem,
-    memory::Memory,
+    cpu, mem,
     object::{Entry, Object},
-    paging, process,
+    paging,
     resource::{Kind, Resource},
-    sched,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
@@ -62,6 +58,7 @@ unsafe extern "C" {
     static __rodata_end: u8;
     fn rv_secondary();
 }
+static ROOT_PA: AtomicU64 = AtomicU64::new(0);
 global_asm!(
     r#"
 .section .text.entry
@@ -119,6 +116,7 @@ rv_secondary:
     or t0, t0, t1
     csrw satp, t0
     sfence.vma
+    // a1: what the boot hart left at the top of this hart's stack.
     mv sp, a1
     li t0, 0x6000
     csrs sstatus, t0
@@ -179,22 +177,11 @@ pub mod qemu {
     }
 }
 static INIT: &[u8] = include_bytes!(env!("DROSS_RV_INIT"));
-static ROOT_PA: AtomicU64 = AtomicU64::new(0);
-static AP_INDEX: AtomicU64 = AtomicU64::new(0);
-static AP_READY: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
-    // OpenSBI supplied a mapped, trusted FDT in physical RAM. Parse before
-    // installing paging; preserve it and all firmware reservations below.
-    // Consume private firmware entropy before creating a shared FDT view.
-    // This trusted RAM range is reserved before any user process starts.
-    let total = u32::from_be(unsafe { core::ptr::read_unaligned((dtb + 4) as *const u32) }) as usize;
-    assert!((40..=2 * 1024 * 1024).contains(&total), "FDT size");
-    let seed = bootinfo::fdt_seed::take(unsafe {
-        core::slice::from_raw_parts_mut(dtb as *mut u8, total)
-    }).ok().flatten();
-    if let Some(seed) = seed { let _ = crate::random::initialize_bytes(seed); }
-    let fdt = unsafe { fdt::Fdt::from_ptr(dtb as *const u8) }.expect("FDT");
+    // OpenSBI supplied a trusted FDT in physical RAM, which this reaches before paging. It's kept from
+    // allocation along with all firmware reservations.
+    let fdt = unsafe { boot::tree(dtb as *mut u8, 2 * 1024 * 1024) };
     crate::random::set_seed_csr(fdt.cpus().all(|cpu| {
         let isa = |name| cpu.properties().find(|p| p.name == name).map(|p| p.value).unwrap_or(&[]);
         isa("riscv,isa-extensions").split(|&b| b == 0).any(|e| e == b"zkr" || e == b"zk")
@@ -265,118 +252,58 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     }
     ROOT_PA.store(root, Ordering::Release);
     crate::println!("rv64: {} boot hart {}", fdt.root().model(), hart);
-    memory::init(
-        &fdt,
-        dtb as u64,
-        (0x8000_0000, core::ptr::addr_of!(__kernel_end) as u64),
-        128 << 30,
-    );
-    paging::init(root);
-    crate::time::init(hz);
-    cpu::init(0, hart as u32);
-    sched::init_cpu();
-    crate::irq::init(&fdt);
-    crate::smp::set_online(1);
-    #[cfg(feature = "audit-test")]
-    {
-        crate::heap::audit_test();
-        crate::paging::audit_test();
-        crate::account::audit_test();
-        crate::process::audit_prepare();
-        crate::sched::audit_test();
-        crate::park::audit_test();
-        crate::object::audit_test();
-        crate::physical_dma::audit_test();
-    }
-
-    let cpus = fdt.find_node("/cpus").unwrap();
-    for node in cpus.children() {
-        if !node.name.starts_with("cpu@")
-            || node
-                .property("status")
-                .and_then(|p| p.as_str())
-                .is_some_and(|s| s != "okay" && s != "ok")
-            || node.property("mmu-type").and_then(|p| p.as_str()) != Some("riscv,sv39")
-        {
-            continue;
-        }
-        let id = node.property("reg").unwrap().as_usize().unwrap() as u64;
-        if id == hart {
-            continue;
-        }
-        let index = crate::smp::online();
-        if index == 4 {
-            break;
-        }
-        let stack = mem::alloc_stack(16) + 65536;
-        AP_INDEX.store(index as u64, Ordering::Release);
-        AP_READY.store(0, Ordering::Release);
-        let r = sbi(
-            0x48534d,
-            0,
-            [id, rv_secondary as *const () as u64, stack, 0, 0, 0],
-        );
-        assert_eq!(r.0, 0, "SBI hart_start");
-        let until = cpu::rdtsc() + hz;
-        while AP_READY.load(Ordering::Acquire) == 0 {
-            assert!(cpu::rdtsc() < until, "AP startup timeout");
-            core::hint::spin_loop();
-        }
-        crate::smp::set_online(index + 1);
-    }
-    crate::println!(
-        "rv64: {} application harts, Sv39, timebase {} Hz",
-        crate::smp::online(),
-        hz
-    );
-    if boot::start(&fdt) { sched::idle(); }
-    let image = Arc::new(Memory::module(INIT.as_ptr() as u64, INIT.len() as u64));
-    let (mine, theirs) = ChannelEnd::pair();
     let source = uart.interrupts().unwrap().next().unwrap() as u32;
-    let handles = alloc::vec![
-        Entry::new(Object::Memory(image.clone())),
-        Entry::new(Object::Resource(Arc::new(Resource::root(Kind::System, 1)))),
-        Entry::new(Object::Resource(Arc::new(Resource {
-            kind: Kind::Physical,
-            base: base & !4095,
-            size: 4096
-        }))),
-        Entry::new(Object::Resource(Arc::new(Resource {
-            kind: Kind::Irq,
-            base: source as u64,
-            size: 1
-        })))
-    ];
-    let mut descriptor = Vec::new();
-    descriptor.extend_from_slice(&base.to_le_bytes());
-    descriptor.extend_from_slice(&source.to_le_bytes());
-    descriptor.extend_from_slice(&(u32::from(sifive)).to_le_bytes());
-    mine.write(Message::new(descriptor, handles))
-        .unwrap_or_else(|_| panic!("bootstrap"));
-    // The native execution-test message remains stable. A second, named
-    // bootstrap message supplies optional board resources to platform drivers.
-    mine.write(devices::bootstrap(&fdt))
-        .unwrap_or_else(|_| panic!("platform bootstrap"));
-    process::spawn(
-        "rv-init",
-        &image,
-        0,
-        Some(Entry::new(Object::Channel(theirs))),
+    let hooks = Hooks { console: (base, source, sifive) };
+    boot::run(
+        boot::Boot {
+            fdt: &fdt,
+            tree: dtb as u64,
+            image: (0x8000_0000, core::ptr::addr_of!(__kernel_end) as u64),
+            ram_limit: 128 << 30,
+            hz,
+            cpu: hart as u32,
+        },
+        &hooks,
     )
-    .unwrap();
-    core::mem::forget(mine);
-    sched::idle()
 }
+struct Hooks {
+    console: (u64, u32, bool),
+}
+impl boot::Hooks for Hooks {
+    const NAME: &'static str = "rv64";
+    const FIRMWARE: &'static str = "SBI";
+    const INIT: &'static str = "rv-init";
+    fn paging(&self) {
+        paging::init(ROOT_PA.load(Ordering::Relaxed));
+    }
+    /// The kernel needs Sv39, which every hart with paging has; FU740's S7 monitor hart has none.
+    fn usable(&self, cpu: &fdt::node::FdtNode<'_, '_>) -> bool {
+        matches!(cpu.property("mmu-type").and_then(|p| p.as_str()), Some("riscv,sv39" | "riscv,sv48" | "riscv,sv57"))
+    }
+    fn id(&self, reg: u64) -> u32 {
+        reg as u32
+    }
+    fn start(&self, reg: u64, start: u64) -> Result<(), i64> {
+        let (status, _) = sbi(0x48534d, 0, [reg, rv_secondary as *const () as u64, start, 0, 0, 0]);
+        if status == 0 { Ok(()) } else { Err(status) }
+    }
+    fn summary(&self, cpus: u32, hz: u64) {
+        crate::println!("rv64: {cpus} application harts, Sv39, timebase {hz} Hz");
+    }
+    fn init_image(&self) -> (u64, u64) {
+        (INIT.as_ptr() as u64, INIT.len() as u64)
+    }
+    fn console(&self, _: &fdt::Fdt<'_>) -> Option<(u64, u32, bool)> {
+        Some(self.console)
+    }
+}
+/// A started hart, on the stack `rv_secondary` set from `start`.
 #[unsafe(no_mangle)]
-extern "C" fn rv_ap(hart: u64, _: u64) -> ! {
+extern "C" fn rv_ap(hart: u64, start: u64) -> ! {
     unsafe {
         crate::arch::load_page_root(ROOT_PA.load(Ordering::Acquire));
     }
-    let index = AP_INDEX.load(Ordering::Acquire) as u32;
-    cpu::init(index, hart as u32);
-    sched::init_cpu();
-    AP_READY.store(1, Ordering::Release);
-    sched::idle()
+    boot::ap(hart as u32, start)
 }
 
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {

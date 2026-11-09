@@ -15,12 +15,12 @@ class Fake:
         if self.fail == name: raise RuntimeError('injected '+name)
         if self.fail == 'lost-stage' and name == 'stage': raise deck_run.RemoteUncertain('lost SSH')
         if self.fail == 'timeout-stage' and name == 'stage': raise subprocess.TimeoutExpired('ssh', 1)
-        if name == 'baseline': return {'boot_id': 'old', 'efibootmgr': 'BootOrder: 0000\nBootD030* existing\n'}
+        if name == 'baseline': return {'boot_id': 'old', 'efibootmgr': 'BootCurrent: 0000\nBootOrder: 0000\nBootD030* existing\n'}
         if name == 'stage': return {'efi_entry': config['entry']}
         if name == 'restore': return {'restored': True}
     def reboot(self): self.calls.append('reboot'); return {'exit_code': 0}
-    def observe(self, *args):
-        self.calls.append('observe'); self.observed_seconds=args[2]; return self.observation
+    def observe(self, *args, steamos_entry=None):
+        self.calls.append('observe'); self.observed_seconds=args[2]; self.steamos_entry=steamos_entry; return self.observation
 
 
 class DeckRunTests(unittest.TestCase):
@@ -86,6 +86,44 @@ class DeckRunTests(unittest.TestCase):
             self.assertEqual(calls[0][:-1],deck_run.STEAMOS)
             self.assertEqual(result['native_ssh_attempts'],0)
             self.assertTrue(result['returned'])
+
+    def test_run_tells_the_observer_which_entry_is_steamos(self):
+        fake = Fake(); self.run_case(fake)
+        self.assertEqual(fake.steamos_entry, '0000')
+
+    def armed_observe(self, log, steamos_entry='0000', source='a'*40):
+        with tempfile.TemporaryDirectory() as tmp:
+            now=[0.0]; commands=[]; new='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+            def run(command, **kwargs):
+                commands.append(command); now[0]+=1
+                if command[-1] == 'busybox reboot -f': raise subprocess.TimeoutExpired(command, 8)
+                if command[:len(deck_run.NATIVE)] == deck_run.NATIVE:
+                    if any(c[-1] == 'busybox reboot -f' for c in commands): raise subprocess.TimeoutExpired(command, 8)
+                    return subprocess.CompletedProcess(command, 0, ('DROSS_NONCE_339\n{"source_sha": "'+'c'*40+'"}\n'+log).encode(), b'')
+                if any(c[-1] == 'busybox reboot -f' for c in commands):
+                    return subprocess.CompletedProcess(command, 0, 'steamdeck\n'+new+'\n', '')
+                return subprocess.CompletedProcess(command, 255, '', 'refused')
+            with patch.object(deck_run.subprocess,'run',side_effect=run),patch.object(deck_run.time,'monotonic',side_effect=lambda:now[0]),patch.object(deck_run.time,'sleep'):
+                result = deck_run.Backend(Path(tmp)).observe('old', source, 60, lambda: False, steamos_entry=steamos_entry)
+            return result, [c for c in commands if c[-1] == 'busybox reboot -f']
+
+    def test_armed_sd_desktop_is_rebooted_once_back_to_steamos(self):
+        result, reboots = self.armed_observe('6,71,1,-;init: boot-return-v1 '+'c'*32+' D032 0000 armed\n')
+        self.assertEqual(len(reboots), 1); self.assertTrue(result['returned'])
+        self.assertEqual(result['armed_return_reboot'], {'dross_entry': 'D032', 'steamos_entry': '0000', 'native_source': 'c'*40})
+        self.assertFalse(result['source_matches'])  # Recovery never turns into a pass for the run's own image.
+
+    def test_unarmed_or_foreign_return_target_is_never_rebooted(self):
+        for log, entry in [('init: boot-return-v1 '+'c'*32+' D032 0001 armed\n', '0000'),
+                           ('init: boot-return-v1 '+'c'*32+' D032 0000 refused\n', '0000'),
+                           ('init: nothing about returning\n', '0000'),
+                           ('init: boot-return-v1 '+'c'*32+' D032 0000 armed\n', None)]:
+            result, reboots = self.armed_observe(log, steamos_entry=entry)
+            self.assertEqual(reboots, []); self.assertIsNone(result['armed_return_reboot'])
+
+    def test_own_image_is_never_rebooted_even_if_armed(self):
+        result, reboots = self.armed_observe('init: boot-return-v1 '+'c'*32+' D032 0000 armed\n', source='c'*40)
+        self.assertEqual(reboots, [])
 
     def test_observational_probe_timeout_is_capped_to_remaining_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
