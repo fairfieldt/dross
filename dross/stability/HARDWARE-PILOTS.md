@@ -77,7 +77,7 @@ Prepare once, substituting the retained artifact and full source SHA:
 ```sh
 python3 dross/stability/run_manifest.py prepare --target deck \
   --source FULL_SOURCE_SHA --profile deck-boot --seconds 180 \
-  --artifact voyage.tdf.sh:/storage/results/OWNER/deck-pilot/DROSS.EFI \
+  --artifact HOST:/path/to/results/OWNER/deck-pilot/DROSS.EFI \
   --out /retained/deck-pilot.json
 ```
 
@@ -133,8 +133,8 @@ Prepare once, preserving artifact order:
 ```sh
 python3 dross/stability/run_manifest.py prepare --target five \
   --source FULL_SOURCE_SHA --profile five-boot --seconds 120 \
-  --artifact voyage.tdf.sh:/storage/results/OWNER/five-pilot/kernel.Image \
-  --artifact voyage.tdf.sh:/storage/results/OWNER/five-pilot/desktop.bundle \
+  --artifact HOST:/path/to/results/OWNER/five-pilot/kernel.Image \
+  --artifact HOST:/path/to/results/OWNER/five-pilot/desktop.bundle \
   --out /retained/five-pilot.json
 ```
 

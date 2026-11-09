@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from ownership import hold_unsafe
+import run_manifest
 
 HERE = Path(__file__).resolve().parent
 STEAMOS = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=6',
@@ -48,11 +49,9 @@ class Backend:
     def action(self, action, config, image=None):
         script = shlex.join(['sudo', '-n', 'python3', '-c', remote_program(), action, json.dumps(config, separators=(',', ':'))])
         with (self.out/(action+'.stderr')).open('ab') as errors:
-            if image and str(image).startswith('voyage.tdf.sh:'):
-                remote = str(image).split(':', 1)[1]
+            if image and run_manifest.remote(image):
                 with (self.out/'artifact-producer.stderr').open('ab') as producer_errors:
-                    producer = subprocess.Popen(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
-                                                 'cat -- '+shlex.quote(remote)], stdout=subprocess.PIPE, stderr=producer_errors)
+                    producer = subprocess.Popen(run_manifest.fetch_command(image), stdout=subprocess.PIPE, stderr=producer_errors)
                     try:
                         r = subprocess.run(STEAMOS+[script], stdin=producer.stdout, stdout=subprocess.PIPE, stderr=errors, timeout=240)
                         producer.stdout.close()

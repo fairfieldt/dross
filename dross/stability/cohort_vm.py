@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run retained RV64 cohort inputs on Voyage, with a remote bounded watchdog."""
+"""Run retained RV64 cohort inputs on the KVM host that holds them, with a remote bounded watchdog."""
 import json
 import os
 import platform
@@ -57,17 +57,19 @@ def run(manifest_path, out):
     began=time.monotonic();manifest=run_manifest.verify(json.loads(manifest_path.read_text()))
     if manifest['target']!='cohort-vm' or manifest['profile'] not in ('cohort-boot','cohort-desktop-lifecycle') or len(manifest['artifacts'])!=2:
         raise ValueError('cohort-vm requires a supported finite cohort profile and Image then bundle')
-    prefix='voyage.tdf.sh:'
-    if any(not e['path'].startswith(prefix) for e in manifest['artifacts']):
-        raise ValueError('cohort VM inputs must be retained on Voyage /storage')
+    # QEMU runs where the inputs are: one host, with KVM.
+    hosts={(run_manifest.remote(e['path']) or (None,))[0] for e in manifest['artifacts']}
+    if len(hosts)!=1 or None in hosts:
+        raise ValueError('cohort VM inputs must be retained on one KVM host, as HOST:/path')
+    host=hosts.pop()
     out=out.resolve()
     if 'target' in out.parts:raise ValueError('results must be outside target')
     out.mkdir(parents=True,mode=0o700,exist_ok=False)
     (out/'inputs.json').write_text(json.dumps(manifest,indent=2)+'\n')
-    files=[{**entry,'path':entry['path'][len(prefix):]} for entry in manifest['artifacts']]
+    files=[{**entry,'path':run_manifest.remote(entry['path'])[1]} for entry in manifest['artifacts']]
     command=cohort.prepared_qemu_command(files[0]['path'],files[1]['path'])
     args={'command':command,'files':files,'seconds':manifest['duration_seconds']}
-    ssh=['ssh','-T','-oBatchMode=yes','-oConnectTimeout=5','voyage.tdf.sh',
+    ssh=['ssh','-T','-oBatchMode=yes','-oConnectTimeout=5',host,
          shlex.join(['python3','-u','-c',REMOTE,json.dumps(args,separators=(',',':'))])]
     result={'target':'cohort-vm','profile':manifest['profile'],'source_commit_claimed':manifest['source_commit_claimed'],
             'source_provenance':'declared source; origin not independently verified','status':'fail',

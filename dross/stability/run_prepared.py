@@ -123,10 +123,7 @@ def run_hardware(manifest_path, out, target):
     profiles = {target+'-boot'}
     if target == 'deck': profiles.add('deck-observe-return')
     if target == 'enlight': profiles.add('enlight-boot-current')
-    if target == 'indite': profiles.add('indite-check')
-    # indite-check: the EFI image, and optionally the files it needs on the Oscar disk.
-    counts = {1, 2} if manifest['profile'] == 'indite-check' else {expected_count}
-    if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) not in counts:
+    if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) != expected_count:
         raise ValueError(f'{target} requires a supported profile and {expected_count} artifact(s)')
     out = out.resolve()
     if 'target' in out.parts: raise ValueError('results must be outside target')
@@ -134,7 +131,7 @@ def run_hardware(manifest_path, out, target):
     (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
     if target == 'deck': names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py')
     elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py', 'five_guard.py', 'ownership.py', 'controller_identity.py')
-    else: names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'mac_run.py', 'mac_remote.py', 'mac_grub.py', 'mac_check.py')
+    else: names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'mac_run.py', 'mac_remote.py', 'mac_grub.py')
     names = tuple(dict.fromkeys((*names, 'ownership.py', 'controller_identity.py')))
     sources = [ROOT/'stability'/name for name in names]
     if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py')]
@@ -214,10 +211,9 @@ def stage_five(manifest, out):
     staged = out/'artifacts'; staged.mkdir(mode=0o700)
     for entry, name in zip(manifest['artifacts'], ('kernel.Image', 'desktop.bundle')):
         source = entry['path']; dest = staged/name
-        if source.startswith('voyage.tdf.sh:'):
+        if run_manifest.remote(source):
             with dest.open('xb') as stream:
-                subprocess.run(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
-                                'cat -- '+shlex.quote(source.split(':', 1)[1])], stdout=stream, check=True, timeout=600)
+                subprocess.run(run_manifest.fetch_command(source), stdout=stream, check=True, timeout=600)
         else: shutil.copyfile(source, dest)
         if dest.stat().st_size != entry['size'] or run_manifest.digest(dest) != entry['sha256']:
             raise ValueError('staged Five input mismatch: '+name)

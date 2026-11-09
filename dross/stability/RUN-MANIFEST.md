@@ -15,7 +15,8 @@ python3 dross/stability/run_manifest.py verify /path/to/retained/manifest.json
 
 A manifest is create-only. Reverification fails if a retained input changes.
 Inputs and manifest must be outside `target/`; no image bytes or keys are copied
-into the repository. Source provenance is explicitly a claim, not a build proof.
+into the repository. An input on another machine is `HOST:/absolute/path`, read
+with `ssh HOST`. Source provenance is explicitly a claim, not a build proof.
 
 The Enlight current-kernel profile has two physical headless validations with
 retained d99 R5 inputs. Indite's current-kernel profile passed a finite f869
@@ -59,7 +60,7 @@ controller does not prove a watchdog is present by reading the EFI image.
 ```sh
 python3 dross/stability/run_manifest.py prepare --target deck \
   --source FULL_40_CHARACTER_COMMIT --profile deck-boot --seconds 180 \
-  --artifact voyage.tdf.sh:/storage/results/IMAGE/DROSS.EFI \
+  --artifact HOST:/path/to/results/IMAGE/DROSS.EFI \
   --out /path/to/retained/deck-run.json
 python3 dross/stability/run_prepared.py --manifest /path/to/retained/deck-run.json \
   --out /path/to/retained/results/deck-run-1
@@ -99,7 +100,7 @@ matching source report; it is unchanged as a qualification requirement.
 ```sh
 python3 dross/stability/run_manifest.py prepare --target deck \
   --source FULL_40_CHARACTER_COMMIT --profile deck-observe-return --seconds 180 \
-  --artifact voyage.tdf.sh:/storage/results/OWNER/finite-cpu/DROSS.EFI \
+  --artifact HOST:/path/to/results/OWNER/finite-cpu/DROSS.EFI \
   --out /retained/deck-cpu.json
 python3 dross/stability/run_prepared.py --manifest /retained/deck-cpu.json \
   --out /retained/results/deck-cpu-1
@@ -143,8 +144,8 @@ Ctrl-D takes `--options FILE` (`five_run.py`): `expect`, the UART line to boot t
 ```sh
 python3 dross/stability/run_manifest.py prepare --target five \
   --source FULL_40_CHARACTER_COMMIT --profile five-boot --seconds 240 \
-  --artifact voyage.tdf.sh:/storage/results/IMAGE/kernel.Image \
-  --artifact voyage.tdf.sh:/storage/results/IMAGE/desktop.bundle \
+  --artifact HOST:/path/to/results/IMAGE/kernel.Image \
+  --artifact HOST:/path/to/results/IMAGE/desktop.bundle \
   --out /path/to/retained/five-run.json
 python3 dross/stability/run_prepared.py --manifest /path/to/retained/five-run.json \
   --out /path/to/retained/results/five-run-1
@@ -171,7 +172,7 @@ machine:
 ```sh
 python3 dross/stability/run_manifest.py prepare --target indite \
   --source FULL_40_CHARACTER_COMMIT --profile indite-boot --seconds 180 \
-  --artifact voyage.tdf.sh:/storage/results/IMAGE/DROSS.EFI \
+  --artifact HOST:/path/to/results/IMAGE/DROSS.EFI \
   --out /path/to/retained/indite-run.json
 python3 dross/stability/run_prepared.py --manifest /path/to/retained/indite-run.json \
   --out /path/to/retained/results/indite-run-1
@@ -216,38 +217,6 @@ sync; no acceptance predicate or command deadline was relaxed. Failure evidence
 and both successful one-command runs are retained in
 `results/continuing-work-20261107/enlight-shared-run-physical-20261108/REPORT.md`.
 
-## Indite check images (indite-check)
-
-For an image whose root is Indite's Oscar disk, such as a GPU check that uses the
-disk's Mesa: the runner can put files the image needs in `/dross-run` on that disk,
-keeps the image's network log, judges the run by it, and runs steps while the image
-is up. `stability/mac_check.py` describes the options. On Voyage, from `dross/`:
-
-```sh
-cargo xtask image indite --init-conf my.conf --disk files/ --module NAME=FILE \
-  --out /storage/results/RUN
-```
-
-The init.conf boots from the disk (a `root` line), reaches `/dross-run/NAME` for its
-files and ends with `reboot`; the build adds the source marker after the root moves.
-Then, on the controller:
-
-```sh
-python3 dross/stability/run_manifest.py prepare --target indite --profile indite-check \
-  --source FULL_40_CHARACTER_COMMIT --seconds 600 --options options.json \
-  --artifact voyage.tdf.sh:/storage/results/RUN/BOOTX64.EFI \
-  --artifact voyage.tdf.sh:/storage/results/RUN/disk.tar --out /path/to/run.json
-python3 dross/stability/run_prepared.py --manifest /path/to/run.json --out /path/to/results/run-1
-```
-
-`/dross-run` must not exist before staging and holds only the archive's top-level
-files, marked with the run's token. Restoration removes it, then `e2fsck -fn` must
-be clean, or the lease stays held. The verdict needs the source marker, every
-`required` marker and no `failures` marker in the network log, every step run and
-each `expect` seen in its step's output. Steps over native SSH use the Oscar disk's
-own dropbear: its host key is in `~/.config/dross/indite-oscar/known_hosts`.
-`results/gpud-channels-1917/runner/` is the first run.
-
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
 The first artifact is the RV64 kernel Image; the second is the seedless cohort
@@ -258,8 +227,8 @@ uses Mac TCG.
 ```sh
 python3 dross/stability/run_manifest.py prepare --target cohort-vm \
   --source FULL_40_CHARACTER_COMMIT --profile cohort-boot --seconds 240 \
-  --artifact voyage.tdf.sh:/storage/results/IMAGE/kernel.Image \
-  --artifact voyage.tdf.sh:/storage/results/IMAGE/desktop.bundle \
+  --artifact HOST:/path/to/results/IMAGE/kernel.Image \
+  --artifact HOST:/path/to/results/IMAGE/desktop.bundle \
   --out /path/to/retained/cohort-run.json
 python3 dross/stability/run_prepared.py --manifest /path/to/retained/cohort-run.json \
   --out /path/to/retained/results/cohort-run-1

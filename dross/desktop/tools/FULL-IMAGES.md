@@ -2,15 +2,16 @@
 
 `../../deck/build-desktop.py` prepares the LCD Deck image.
 `build-mac-desktop.py` uses the same complete runtime/app/data build for the
-MacPro6,1: gpud owns 02:00.0 on `gpu0.sock` and 06:00.0 on `gpu1.sock`;
-windowd and current app rendering/native import select 06:00.0/`gpu1.sock`
-(`gpu-bus=6`). Ethernet is 0c:00.0. This is not a cross-GPU import path or a
+MacPro6,1: one gpud owns 02:00.0 and another 06:00.0, each serving its clients'
+channels; windowd and current app rendering/native import select 06:00.0 (`gpu-bus=6`). Ethernet is 0c:00.0. This is not a cross-GPU import path or a
 dual-D700 full-desktop acceptance claim.
 Enlight uses that profile only after checking its actual PCI identity.
 
-Both entry points require explicit dedicated SSH key files, NIC address and
-gateway, a verified source SHA, `--data` and private `--quake-data` containing
-`id1/pak0.pak`. For Mac, `--firmware /lib/firmware` supplies
+Build either with `cargo xtask image indite|deck --out DIR -- ARGS` (README.md, Building images). Both entry
+points require explicit dedicated SSH key files, NIC address and gateway, a verified source SHA, `--data` and
+private `--quake-data` containing `id1/pak0.pak`. `--check` instead builds the bounded GPU checks, then a reboot;
+on the Mac with `--data` it also starts trashcan from the data volume and asks it one question. `--trashcan DIR`
+puts trashcan and its model in the Mac's data tree; the desktop starts it on both D700s with the image's Mesa. For Mac, `--firmware /lib/firmware` supplies
 `amdgpu/tahiti_{ce,mc,me,pfp,rlc,smc}.bin` and
 `radeon/TAHITI_{ce,mc,mc2,me,pfp,rlc,smc}.bin`. Deck uses its captured
 `vangogh_*.bin` directory. No existing desktop root is an input.

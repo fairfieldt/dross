@@ -581,10 +581,18 @@ static struct bo *bo_get(struct gdev *g, uint32_t handle)
 	return handle < g->nbos && g->bos[handle].used ? &g->bos[handle] : NULL;
 }
 
-/* ---- g->syncobjs: a fence id, signalled, or nothing yet ---- */
+/* ---- g->syncobjs: a fence id, signalled, or nothing yet; and a timeline's points ---- */
+/* A timeline point is signalled once its fence and every earlier point's have finished, as the kernel's fence chains. */
+struct point {
+	uint64_t point, fence;
+	bool done;
+};
 struct syncobj {
 	bool used, signaled, has_fence;
 	uint64_t fence;
+	/* Points in increasing order; finished ones are dropped but for the last, which stands for all below it. */
+	struct point *pts;
+	uint32_t npts, cap;
 };
 static int syncobj_new(struct gdev *g, bool signaled, uint64_t fence, bool has_fence, uint32_t *handle)
 {
@@ -606,6 +614,7 @@ static int syncobj_new(struct gdev *g, bool signaled, uint64_t fence, bool has_f
 		h = g->nsyncobjs ? g->nsyncobjs : 1;
 		g->nsyncobjs = n;
 	}
+	free(g->syncobjs[h].pts);
 	g->syncobjs[h] = (struct syncobj){ .used = true, .signaled = signaled, .has_fence = has_fence, .fence = fence };
 	pthread_mutex_unlock(&g->sync_lock);
 	*handle = h;
@@ -651,8 +660,132 @@ static int syncobj_state(struct gdev *g, uint32_t h, uint32_t flags, uint64_t *f
 													       : -EINVAL;
 }
 
-static int syncobj_wait(struct gdev *g, const uint32_t *handles, uint32_t count, int64_t deadline, uint32_t flags,
-			uint32_t *first)
+/* Adds a point to a timeline, under sync_lock. Points only grow: one at or below the last is ignored. */
+static int point_add(struct syncobj *s, uint64_t point, bool done, uint64_t fence)
+{
+	if (s->npts && point <= s->pts[s->npts - 1].point)
+		return 0;
+	if (s->npts == s->cap) {
+		uint32_t n = s->cap ? s->cap * 2 : 8;
+		struct point *p = realloc(s->pts, n * sizeof(*p));
+
+		if (!p)
+			return -ENOMEM;
+		s->pts = p;
+		s->cap = n;
+	}
+	s->pts[s->npts++] = (struct point){ .point = point, .fence = fence, .done = done };
+	return 0;
+}
+
+/* Under sync_lock: marks the points waiting on a finished fence, then drops finished points but the last. */
+static void points_finished(struct syncobj *s, uint64_t fence)
+{
+	uint32_t keep = 0;
+
+	for (uint32_t i = 0; i < s->npts; i++)
+		if (!s->pts[i].done && s->pts[i].fence == fence)
+			s->pts[i].done = true;
+	while (keep + 1 < s->npts && s->pts[keep].done && s->pts[keep + 1].done)
+		keep++;
+	if (keep) {
+		memmove(s->pts, s->pts + keep, (s->npts - keep) * sizeof(*s->pts));
+		s->npts -= keep;
+	}
+}
+
+/* The first point at or above `point`, or -1 if nothing has been submitted for it yet. */
+static int64_t point_index(const struct syncobj *s, uint64_t point)
+{
+	for (uint32_t i = 0; i < s->npts; i++)
+		if (s->pts[i].point >= point)
+			return i;
+	return -1;
+}
+
+/* As syncobj_state, for timeline point `point` (0: the binary payload): pending on *fence, the first unfinished one
+ * at or below it. Under sync_lock. */
+static int point_state(struct gdev *g, uint32_t h, uint64_t point, uint32_t flags, uint64_t *fence)
+{
+	struct syncobj *s = syncobj_get(g, h);
+	int64_t at;
+
+	if (!point)
+		return syncobj_state(g, h, flags, fence);
+	if (!s)
+		return -ENOENT;
+	at = point_index(s, point);
+	if (at < 0)
+		return (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) ? -EAGAIN
+															: -EINVAL;
+	if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
+		return 1;
+	for (int64_t i = 0; i <= at; i++)
+		if (!s->pts[i].done) {
+			*fence = s->pts[i].fence;
+			return 0;
+		}
+	return 1;
+}
+
+/* Every unfinished fence a point waits for, for a submission's dependencies. Under sync_lock; 1 if none, 0, or -errno. */
+static int point_fences(struct gdev *g, uint32_t h, uint64_t point, uint64_t *deps, uint32_t *ndeps, uint32_t max)
+{
+	struct syncobj *s = syncobj_get(g, h);
+	uint64_t fence;
+	int st = point_state(g, h, point, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &fence);
+
+	if (st != 0 || !point) {
+		if (st == 0 && *ndeps < max)
+			deps[(*ndeps)++] = fence;
+		return st;
+	}
+	for (int64_t i = 0, at = point_index(s, point); i <= at; i++)
+		if (!s->pts[i].done && *ndeps < max)
+			deps[(*ndeps)++] = s->pts[i].fence;
+	return 0;
+}
+
+/* The latest signalled point, or with LAST_SUBMITTED the latest at all; 0 for none. */
+static int point_query(struct gdev *g, uint32_t h, uint32_t flags, uint64_t *point)
+{
+	pthread_mutex_lock(&g->sync_lock);
+	struct syncobj *s = syncobj_get(g, h);
+
+	if (!s) {
+		pthread_mutex_unlock(&g->sync_lock);
+		return -ENOENT;
+	}
+	*point = 0;
+	if (flags & DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) {
+		if (s->npts)
+			*point = s->pts[s->npts - 1].point;
+		pthread_mutex_unlock(&g->sync_lock);
+		return 0;
+	}
+	for (uint32_t i = 0; i < s->npts; i++) {
+		if (!s->pts[i].done) {
+			uint64_t fence = s->pts[i].fence;
+			struct gpud_wait_req w = { .fence = fence, .timeout_ns = 0 };
+
+			pthread_mutex_unlock(&g->sync_lock);
+			int r = rpc(g, GPUD_WAIT, &w, sizeof(w), NULL, 0, NULL, 0, NULL);
+			pthread_mutex_lock(&g->sync_lock);
+			if ((s = syncobj_get(g, h)) == NULL || r)
+				break;
+			points_finished(s, fence);
+			i = (uint32_t)-1; /* the points moved */
+			*point = 0;
+			continue;
+		}
+		*point = s->pts[i].point;
+	}
+	pthread_mutex_unlock(&g->sync_lock);
+	return 0;
+}
+
+static int syncobj_wait(struct gdev *g, const uint32_t *handles, const uint64_t *points, uint32_t count, int64_t deadline,
+			uint32_t flags, uint32_t *first)
 {
 	bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
 
@@ -664,8 +797,10 @@ static int syncobj_wait(struct gdev *g, const uint32_t *handles, uint32_t count,
 			uint64_t fence = 0;
 			int st;
 
+			uint64_t point = points ? points[i] : 0;
+
 			pthread_mutex_lock(&g->sync_lock);
-			st = syncobj_state(g, handles[i], flags, &fence);
+			st = point_state(g, handles[i], point, flags, &fence);
 			pthread_mutex_unlock(&g->sync_lock);
 			if (st == -EAGAIN) {
 				need_submit = true;
@@ -684,6 +819,18 @@ static int syncobj_wait(struct gdev *g, const uint32_t *handles, uint32_t count,
 				if (st == -ECANCELED)
 					return st;
 				st = st == 0;
+				if (st && point) {
+					/* A point may wait for more than this fence: look again. */
+					pthread_mutex_lock(&g->sync_lock);
+					struct syncobj *s = syncobj_get(g, handles[i]);
+
+					if (s)
+						points_finished(s, fence);
+					pthread_mutex_unlock(&g->sync_lock);
+					st = 0;
+					i--;
+					continue;
+				}
 			}
 			if (st) {
 				done++;
@@ -747,9 +894,9 @@ static int get_cap(struct drm_get_cap *c)
 {
 	switch (c->capability) {
 	case DRM_CAP_SYNCOBJ:
+	case DRM_CAP_SYNCOBJ_TIMELINE:
 		c->value = 1;
 		return 0;
-	case DRM_CAP_SYNCOBJ_TIMELINE:
 	case DRM_CAP_PRIME:
 		c->value = 0;
 		return 0;
@@ -976,6 +1123,7 @@ static int cs(struct gdev *g, union drm_amdgpu_cs *a)
 	struct gpud_ib_desc ibs[16];
 	uint64_t deps[256];
 	uint32_t nibs = 0, ndeps = 0, outs[64], nouts = 0;
+	uint64_t out_points[64];
 	struct gpud_submit_req req = { 0 };
 	struct gpud_fence_rep rep;
 	int r;
@@ -1034,8 +1182,47 @@ static int cs(struct gdev *g, union drm_amdgpu_cs *a)
 			struct drm_amdgpu_cs_chunk_sem *s = data;
 			uint32_t n = c->length_dw * 4 / sizeof(*s);
 
-			for (uint32_t k = 0; k < n && nouts < 64; k++)
+			for (uint32_t k = 0; k < n && nouts < 64; k++) {
+				out_points[nouts] = 0;
 				outs[nouts++] = s[k].handle;
+			}
+			break;
+		}
+		case AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT: {
+			struct drm_amdgpu_cs_chunk_syncobj *s = data;
+			uint32_t n = c->length_dw * 4 / sizeof(*s);
+
+			/* As SYNCOBJ_IN, for a point: every unfinished fence at or below it is a dependency. */
+			for (uint32_t k = 0; k < n; k++) {
+				int st;
+
+				for (;;) {
+					pthread_mutex_lock(&g->sync_lock);
+					st = point_fences(g, s[k].handle, s[k].point, deps, &ndeps, 256);
+					if (st == -EAGAIN) {
+						struct timespec ts;
+
+						clock_gettime(CLOCK_REALTIME, &ts);
+						ts.tv_sec += 1;
+						pthread_cond_timedwait(&g->sync_cond, &g->sync_lock, &ts);
+					}
+					pthread_mutex_unlock(&g->sync_lock);
+					if (st != -EAGAIN)
+						break;
+				}
+				if (st < 0)
+					return st;
+			}
+			break;
+		}
+		case AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL: {
+			struct drm_amdgpu_cs_chunk_syncobj *s = data;
+			uint32_t n = c->length_dw * 4 / sizeof(*s);
+
+			for (uint32_t k = 0; k < n && nouts < 64; k++) {
+				out_points[nouts] = s[k].point;
+				outs[nouts++] = s[k].handle;
+			}
 			break;
 		}
 		case AMDGPU_CHUNK_ID_DEPENDENCIES:
@@ -1072,8 +1259,19 @@ static int cs(struct gdev *g, union drm_amdgpu_cs *a)
 		sizeof(rep), NULL);
 	if (r)
 		return r;
-	for (uint32_t k = 0; k < nouts; k++)
-		syncobj_set_fence(g, outs[k], rep.fence);
+	for (uint32_t k = 0; k < nouts; k++) {
+		if (!out_points[k]) {
+			syncobj_set_fence(g, outs[k], rep.fence);
+			continue;
+		}
+		pthread_mutex_lock(&g->sync_lock);
+		struct syncobj *so = syncobj_get(g, outs[k]);
+
+		if (so)
+			point_add(so, out_points[k], false, rep.fence);
+		pthread_cond_broadcast(&g->sync_cond);
+		pthread_mutex_unlock(&g->sync_lock);
+	}
 	a->out.handle = rep.fence;
 	LOG("CS ip %u ring %u: %u IBs, %u deps -> fence %#llx\n", req.ip_type, req.ring, nibs, ndeps,
 	    (unsigned long long)rep.fence);
@@ -1320,8 +1518,12 @@ static int syncobj_ioctl(struct gdev *g, unsigned long req, void *arg)
 		pthread_mutex_lock(&g->sync_lock);
 		struct syncobj *s = syncobj_get(g, d->handle);
 
-		if (s)
+		if (s) {
 			s->used = false;
+			free(s->pts);
+			s->pts = NULL;
+			s->npts = s->cap = 0;
+		}
 		pthread_mutex_unlock(&g->sync_lock);
 		return s ? 0 : -ENOENT;
 	}
@@ -1337,6 +1539,8 @@ static int syncobj_ioctl(struct gdev *g, unsigned long req, void *arg)
 			if (s) {
 				s->signaled = _IOC_NR(req) == 0xc5;
 				s->has_fence = false;
+				if (_IOC_NR(req) == 0xc4)
+					s->npts = 0;
 			}
 		}
 		pthread_cond_broadcast(&g->sync_cond);
@@ -1346,30 +1550,100 @@ static int syncobj_ioctl(struct gdev *g, unsigned long req, void *arg)
 	case 0xc3: /* SYNCOBJ_WAIT */ {
 		struct drm_syncobj_wait *w = arg;
 
-		return syncobj_wait(g, (uint32_t *)(uintptr_t)w->handles, w->count_handles, abs_timeout(w->timeout_nsec),
+		return syncobj_wait(g, (uint32_t *)(uintptr_t)w->handles, NULL, w->count_handles, abs_timeout(w->timeout_nsec),
 				    w->flags, &w->first_signaled);
 	}
-	case 0xcc: /* SYNCOBJ_TRANSFER */ {
-		struct drm_syncobj_transfer *t = arg;
+	case 0xca: /* SYNCOBJ_TIMELINE_WAIT */ {
+		struct drm_syncobj_timeline_wait *w = arg;
 
-		if (t->src_point || t->dst_point)
-			return -EINVAL;
+		return syncobj_wait(g, (uint32_t *)(uintptr_t)w->handles, (uint64_t *)(uintptr_t)w->points, w->count_handles,
+				    abs_timeout(w->timeout_nsec), w->flags, &w->first_signaled);
+	}
+	case 0xcb: /* SYNCOBJ_QUERY */ {
+		struct drm_syncobj_timeline_array *a = arg;
+		uint32_t *h = (uint32_t *)(uintptr_t)a->handles;
+		uint64_t *points = (uint64_t *)(uintptr_t)a->points;
+
+		for (uint32_t i = 0; i < a->count_handles; i++) {
+			int r = point_query(g, h[i], a->flags, &points[i]);
+
+			if (r)
+				return r;
+		}
+		return 0;
+	}
+	case 0xcd: /* SYNCOBJ_TIMELINE_SIGNAL */ {
+		struct drm_syncobj_timeline_array *a = arg;
+		uint32_t *h = (uint32_t *)(uintptr_t)a->handles;
+		uint64_t *points = (uint64_t *)(uintptr_t)a->points;
+		int r = 0;
+
 		pthread_mutex_lock(&g->sync_lock);
-		struct syncobj *src = syncobj_get(g, t->src_handle), *dst = syncobj_get(g, t->dst_handle);
+		for (uint32_t i = 0; i < a->count_handles && !r; i++) {
+			struct syncobj *s = syncobj_get(g, h[i]);
 
-		if (src && dst) {
-			dst->signaled = src->signaled;
-			dst->has_fence = src->has_fence;
-			dst->fence = src->fence;
+			if (!s)
+				r = -ENOENT;
+			else if (!points[i])
+				s->signaled = true, s->has_fence = false;
+			else
+				r = point_add(s, points[i], true, 0);
 		}
 		pthread_cond_broadcast(&g->sync_cond);
 		pthread_mutex_unlock(&g->sync_lock);
-		return src && dst ? 0 : -ENOENT;
+		return r;
+	}
+	case 0xcc: /* SYNCOBJ_TRANSFER */ {
+		struct drm_syncobj_transfer *t = arg;
+		uint64_t fences[64];
+		uint32_t n = 0;
+		int st;
+
+		/* What the source point waits for, as one fence: on one ring the last stands for the rest; others are
+		 * on the GPU already, and finished first (bounded, as sync_file_merge). */
+		for (;;) {
+			pthread_mutex_lock(&g->sync_lock);
+			n = 0;
+			st = point_fences(g, t->src_handle, t->src_point, fences, &n, 64);
+			if (st == -EAGAIN && (t->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT)) {
+				struct timespec ts;
+
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_sec += 1;
+				pthread_cond_timedwait(&g->sync_cond, &g->sync_lock, &ts);
+			}
+			pthread_mutex_unlock(&g->sync_lock);
+			if (st != -EAGAIN || !(t->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))
+				break;
+		}
+		if (st < 0)
+			return st;
+		for (uint32_t i = 0; i + 1 < n; i++)
+			if (GPUD_FENCE_RING(fences[i]) != GPUD_FENCE_RING(fences[n - 1])) {
+				int r = fence_wait(g, fences[i], now_ns() + 2000000000);
+
+				if (r)
+					return r;
+			}
+		pthread_mutex_lock(&g->sync_lock);
+		struct syncobj *dst = syncobj_get(g, t->dst_handle);
+		int r = dst ? 0 : -ENOENT;
+
+		if (dst && t->dst_point) {
+			r = point_add(dst, t->dst_point, n == 0, n ? fences[n - 1] : 0);
+		} else if (dst) {
+			dst->signaled = n == 0;
+			dst->has_fence = n != 0;
+			dst->fence = n ? fences[n - 1] : 0;
+		}
+		pthread_cond_broadcast(&g->sync_cond);
+		pthread_mutex_unlock(&g->sync_lock);
+		return r;
 	}
 	default:
 		break;
 	}
-	/* Opaque fds need kernel objects; timelines are emulated by Mesa. Mesa can report this as a lost device, and nothing else. */
+	/* Opaque fds need kernel objects. Mesa can report this as a lost device, and nothing else. */
 	fprintf(stderr, "gpud_drm: syncobj ioctl nr %#x not supported\n", (unsigned)_IOC_NR(req));
 	return -EOPNOTSUPP;
 }

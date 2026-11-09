@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 /*
  * The adapter on dross, without a GPU: a stand-in gpud in a thread of this process serves a native channel and
- * answers the requests that carry handles (HELLO, CONNECT, BO_CREATE, BO_FREE, BO_IMPORT). The checks map a buffer
- * by the offset GEM_MMAP gives, import native memory, and connect from DROSS_HANDLES as dross_rt publishes it. A
+ * answers the requests that carry handles (HELLO, CONNECT, BO_CREATE, BO_FREE, BO_IMPORT), and SUBMIT and WAIT,
+ * with fences that finish when the test says. The checks map a buffer by the offset GEM_MMAP gives, import native
+ * memory, connect from DROSS_HANDLES as dross_rt publishes it, and use timeline syncobjs. A
  * Linux program on dross: build-linux.sh builds it as gpud-channel-test, and linux/qemu-init.conf runs it.
  */
 #include "gpud_drm.c"
@@ -27,6 +28,8 @@ static int checks;
 static uint32_t served[64];
 static _Atomic uint32_t imported;
 static _Atomic uint64_t imported_size;
+/* The stand-in's ring 0: fences up to `finished` have finished; submissions get the next sequence number. */
+static _Atomic uint64_t submitted, finished;
 
 static void *serve(void *arg);
 
@@ -107,6 +110,20 @@ static void *serve(void *arg)
 			rep->len = sizeof(r);
 			break;
 		}
+		case GPUD_SUBMIT: {
+			struct gpud_fence_rep r = { .fence = GPUD_FENCE(0, ++submitted) };
+
+			memcpy(answer, &r, sizeof(r));
+			rep->len = sizeof(r);
+			break;
+		}
+		case GPUD_WAIT: {
+			struct gpud_wait_req *w = payload;
+
+			if (GPUD_FENCE_SEQ(w->fence) > finished)
+				rep->status = -ETIME;
+			break;
+		}
 		default:
 			rep->status = -EINVAL;
 		}
@@ -178,6 +195,50 @@ int main(void)
 	unsetenv("GPUD_CHANNEL");
 	connect_dross();
 	CHECK(ndevs == 2 && devs[1].chan == (uint32_t)second && devs[1].hello.vmid == 1);
+
+	/* Timelines: a point submitted with a CS signals when its fence finishes; points only grow. */
+	struct drm_get_cap cap = { .capability = DRM_CAP_SYNCOBJ_TIMELINE };
+	CHECK(get_cap(&cap) == 0 && cap.value == 1);
+	uint32_t tl, bin;
+	CHECK(syncobj_new(g, false, 0, false, &tl) == 0 && syncobj_new(g, false, 0, false, &bin) == 0);
+	struct drm_amdgpu_cs_chunk_ib ib = { .ip_type = AMDGPU_HW_IP_GFX, .va_start = 0x1000, .ib_bytes = 64 };
+	struct drm_amdgpu_cs_chunk_syncobj point5 = { .handle = tl, .point = 5 };
+	struct drm_amdgpu_cs_chunk chunks[2] = { { .chunk_id = AMDGPU_CHUNK_ID_IB, .length_dw = sizeof(ib) / 4, .chunk_data = (uintptr_t)&ib },
+		{ .chunk_id = AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_SIGNAL, .length_dw = sizeof(point5) / 4, .chunk_data = (uintptr_t)&point5 } };
+	uint64_t chunk_ptrs[2] = { (uintptr_t)&chunks[0], (uintptr_t)&chunks[1] };
+	union drm_amdgpu_cs submit = { .in = { .num_chunks = 2, .chunks = (uintptr_t)chunk_ptrs } };
+	CHECK(cs(g, &submit) == 0);
+	uint64_t point = 99, wanted = 3;
+	struct drm_syncobj_timeline_array query = { .handles = (uintptr_t)&tl, .points = (uintptr_t)&point, .count_handles = 1 };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_QUERY, &query) == 0 && point == 0);
+	query.flags = DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED;
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_QUERY, &query) == 0 && point == 5);
+	struct drm_syncobj_timeline_wait wait = { .handles = (uintptr_t)&tl, .points = (uintptr_t)&wanted, .count_handles = 1,
+						  .timeout_nsec = now_ns() + 20000000 };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == -ETIME);
+	finished = submitted;
+	wait.timeout_nsec = now_ns() + 1000000000;
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == 0);
+	query.flags = 0;
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_QUERY, &query) == 0 && point == 5);
+	/* Not yet submitted: an error, or with WAIT_FOR_SUBMIT a wait that a CPU signal ends. */
+	wanted = 7;
+	wait.timeout_nsec = now_ns() + 20000000;
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == -EINVAL);
+	uint64_t seven = 7;
+	struct drm_syncobj_timeline_array signal = { .handles = (uintptr_t)&tl, .points = (uintptr_t)&seven, .count_handles = 1 };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &signal) == 0);
+	wait.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == 0);
+	/* A pending point moved to a binary syncobj, as RADV does before exporting a sync file. */
+	point5.point = 9;
+	CHECK(cs(g, &submit) == 0);
+	struct drm_syncobj_transfer move = { .src_handle = tl, .src_point = 9, .dst_handle = bin };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TRANSFER, &move) == 0);
+	CHECK(g->syncobjs[bin].has_fence && GPUD_FENCE_SEQ(g->syncobjs[bin].fence) == submitted);
+	finished = submitted;
+	struct drm_syncobj_wait binary = { .handles = (uintptr_t)&bin, .count_handles = 1, .timeout_nsec = now_ns() + 1000000000 };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_WAIT, &binary) == 0);
 
 	printf("gpud-channel-test: %d checks passed\n", checks);
 	return 0;
