@@ -28,8 +28,10 @@ pub fn idle_wait() {
     // of 100 wakes a second per idle hart. 4 stalls in 11 boots without, none in 15 with, boots alternating:
     // results/rv64-gpu-20261106/stall2/{n,m}*.log.
     crate::platform::arm_timer_by(crate::platform::ticks() + crate::time::ns_to_tsc(10_000_000));
+    // WFI wakes for an interrupt enabled in sie even while SIE is clear; it is taken in the window after, and the idle
+    // loop checks again. With SIE set at the WFI, one already pending would be taken first and return to the WFI.
     unsafe {
-        asm!("csrsi sstatus, 2", "wfi", "csrci sstatus, 2");
+        asm!("wfi", "csrsi sstatus, 2", "nop", "csrci sstatus, 2");
     }
 }
 pub fn page_root() -> u64 {
