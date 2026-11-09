@@ -660,7 +660,9 @@ static int syncobj_state(struct gdev *g, uint32_t h, uint32_t flags, uint64_t *f
 													       : -EINVAL;
 }
 
-/* Adds a point to a timeline, under sync_lock. Points only grow: one at or below the last is ignored. */
+/* Adds a point to a timeline, under sync_lock. Points only grow: one at or below the last is ignored, so a wait for it
+ * still resolves to the later point, pending or not. The kernel does the same (dma_fence_chain_init takes the
+ * previous point's seqno when the new one isn't later), and RADV relies on the kernel for this. */
 static int point_add(struct syncobj *s, uint64_t point, bool done, uint64_t fence)
 {
 	if (s->npts && point <= s->pts[s->npts - 1].point)
@@ -728,6 +730,22 @@ static int point_state(struct gdev *g, uint32_t h, uint64_t point, uint32_t flag
 	return 1;
 }
 
+/* Adds a submission's dependency. A ring finishes its fences in order, so one per ring stands for the rest: the list
+ * never outgrows the rings, and nothing is dropped. -E2BIG only past `max` rings. */
+static int dep_add(uint64_t *deps, uint32_t *ndeps, uint32_t max, uint64_t fence)
+{
+	for (uint32_t i = 0; i < *ndeps; i++)
+		if (GPUD_FENCE_RING(deps[i]) == GPUD_FENCE_RING(fence)) {
+			if (GPUD_FENCE_SEQ(fence) > GPUD_FENCE_SEQ(deps[i]))
+				deps[i] = fence;
+			return 0;
+		}
+	if (*ndeps == max)
+		return -E2BIG;
+	deps[(*ndeps)++] = fence;
+	return 0;
+}
+
 /* Every unfinished fence a point waits for, for a submission's dependencies. Under sync_lock; 1 if none, 0, or -errno. */
 static int point_fences(struct gdev *g, uint32_t h, uint64_t point, uint64_t *deps, uint32_t *ndeps, uint32_t max)
 {
@@ -735,14 +753,11 @@ static int point_fences(struct gdev *g, uint32_t h, uint64_t point, uint64_t *de
 	uint64_t fence;
 	int st = point_state(g, h, point, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &fence);
 
-	if (st != 0 || !point) {
-		if (st == 0 && *ndeps < max)
-			deps[(*ndeps)++] = fence;
-		return st;
-	}
+	if (st != 0 || !point)
+		return st == 0 ? dep_add(deps, ndeps, max, fence) : st;
 	for (int64_t i = 0, at = point_index(s, point); i <= at; i++)
-		if (!s->pts[i].done && *ndeps < max)
-			deps[(*ndeps)++] = s->pts[i].fence;
+		if (!s->pts[i].done && (st = dep_add(deps, ndeps, max, s->pts[i].fence)))
+			return st;
 	return 0;
 }
 
@@ -1173,8 +1188,8 @@ static int cs(struct gdev *g, union drm_amdgpu_cs *a)
 				}
 				if (st < 0)
 					return st;
-				if (st == 0 && ndeps < 256)
-					deps[ndeps++] = fence;
+				if (st == 0 && (st = dep_add(deps, &ndeps, 256, fence)))
+					return st;
 			}
 			break;
 		}
@@ -1230,11 +1245,12 @@ static int cs(struct gdev *g, union drm_amdgpu_cs *a)
 			struct drm_amdgpu_cs_chunk_dep *d = data;
 			uint32_t n = c->length_dw * 4 / sizeof(*d);
 
-			for (uint32_t k = 0; k < n && ndeps < 256; k++) {
+			for (uint32_t k = 0; k < n; k++) {
 				uint64_t fence;
 
-				if (d[k].handle && ring_fence(g, d[k].ip_type, d[k].ring, d[k].handle, &fence) == 0)
-					deps[ndeps++] = fence;
+				if (d[k].handle && ring_fence(g, d[k].ip_type, d[k].ring, d[k].handle, &fence) == 0 &&
+				    (r = dep_add(deps, &ndeps, 256, fence)))
+					return r;
 			}
 			break;
 		}

@@ -119,13 +119,14 @@ TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
-request='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
+# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc.
+body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
 for i in $(seq 1 50); do
-    if reply=$(wget -q -O - --header 'Content-Type: application/json' --post-data "$request" http://127.0.0.1:8000/v1/responses); then
-        echo "trashcan-check: $reply"
-        case "$reply" in *output_text*) exit 0 ;; esac
-        exit 1
-    fi
+    reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body" | nc -w 90 127.0.0.1 8000)
+    case "$reply" in
+    *output_text*) echo "trashcan-check: $reply" | tail -c 400; exit 0 ;;
+    *HTTP/*) echo "trashcan-check: $reply"; exit 1 ;;
+    esac
     sleep 2
 done
 echo 'trashcan-check: no answer in 100 s'
@@ -391,7 +392,7 @@ def stage(args, mesa, target):
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
-        conf += [session_check_line(geometry, values), f'sleep {check_observation_ms(args)}', 'reboot']
+        conf += [session_check_line(geometry, values), 'reboot', f'sleep {check_observation_ms(args)}']
     else:
         conf += ['require fsready 60000 7265616479',
                  'check busybox 0 cat /etc/dross-build.json',
@@ -451,7 +452,8 @@ def stage_mac(args, mesa, target):
                 '%format=$display-format %offset=0 %gpu-bus=6')
     trashcan = args.check and args.data or bool(getattr(args, 'trashcan', None))
     gpu0 = ['gpu0-vkcheck'] if args.check else []
-    gpu1 = (['gpu1-vkcheck', 'gpu1-vkshare', 'gpu1-raycheck', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
+    # No ray check: RADV offers no ray tracing on Tahiti (results/gpud-channels-1917/indite-full/run-1).
+    gpu1 = (['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
             if args.check else ['gpu1-session', 'gpu1-launcher'])
     if trashcan:
         gpu0.append('gpu0-trash')
@@ -482,8 +484,7 @@ def stage_mac(args, mesa, target):
     if args.check:
         conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
                  f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',
-                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6',
-                 f'check busybox 0 @gpu1-raycheck=gpu env {environment} /usr/bin/oscar-raycheck --bus 6']
+                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6']
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
@@ -491,7 +492,8 @@ def stage_mac(args, mesa, target):
         if trashcan:
             # Loading the model from the disk takes a while; then one answer from the Responses API.
             conf.append('check busybox 0 sh /usr/share/dross/trashcan-check.sh')
-        conf += [f'sleep {check_observation_ms(args)}', 'reboot']
+        # `reboot` first: init reports the checks' verdict there, and reboots after the window.
+        conf += ['reboot', f'sleep {check_observation_ms(args)}']
     else:
         conf += ['sleep 3000',
                  'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',

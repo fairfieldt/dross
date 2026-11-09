@@ -66,4 +66,18 @@ class MacControlTests(unittest.TestCase):
             state=deck_run.execute(manifest,root/'image',root,Fake())
             self.assertEqual(state['status'],'fail');self.assertTrue(state['safe_to_release'])
 
+    def test_required_lines_come_from_native_captures(self):
+        class Fake:
+            def action(self,name,config,image=None):
+                if name=='baseline':return {'boot_id':'old','efibootmgr':'BootOrder: 0000,0080\n'}
+                return {'restored':True} if name=='restore' else {'selected':'ok'}
+            def reboot(self):return {'exit_code':0}
+            def observe(self,*args):return {'returned':True,'boot_id':'new','native_seen':True,'native_source':'a'*40,'source_matches':True,'native_failures':[]}
+        for captured,status in [('init: all checks passed\n','pass'),('init: checks FAILED\n','fail')]:
+            with self.subTest(status=status),tempfile.TemporaryDirectory() as temp:
+                root=Path(temp);(root/'native-3.log').write_text(captured)
+                manifest={'target':'indite','profile':'indite-boot','source_commit_claimed':'a'*40,'duration_seconds':30,
+                          'artifacts':[{'sha256':'b'*64,'size':1}],'options':{'required':['all checks passed']}}
+                self.assertEqual(deck_run.execute(manifest,root/'image',root,Fake())['status'],status)
+
 if __name__=='__main__':unittest.main()
