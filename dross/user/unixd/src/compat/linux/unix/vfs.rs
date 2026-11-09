@@ -72,6 +72,8 @@ pub struct Remote {
     listed: core::sync::atomic::AtomicBool,
     /// The server's count of native programs' changes when it was listed.
     listed_at: AtomicU64,
+    /// A raced listing must retry stale-entry removal before a later readdir.
+    needs_prune: core::sync::atomic::AtomicBool,
     /// The mount's count of changes when this was last asked about.
     asked: AtomicU64,
     /// Active users retain backing; the node alone must not pin the file in RAM.
@@ -188,6 +190,7 @@ impl Node {
             links: AtomicU64::new(r.links.load(Ordering::Acquire)),
             listed: false.into(),
             listed_at: AtomicU64::new(0),
+            needs_prune: false.into(),
             content: Mutex::new(Weak::new()),
             asked: AtomicU64::new(u64::MAX),
         });
@@ -648,6 +651,7 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         links: AtomicU64::new(2),
         listed: false.into(),
             listed_at: AtomicU64::new(0),
+            needs_prune: false.into(),
         content: Mutex::new(Weak::new()),
         asked: AtomicU64::new(u64::MAX),
     };
@@ -851,6 +855,7 @@ pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         links: AtomicU64::new(2),
         listed: false.into(),
             listed_at: AtomicU64::new(0),
+            needs_prune: false.into(),
         content: Mutex::new(Weak::new()),
         asked: AtomicU64::new(u64::MAX),
     };
@@ -876,7 +881,7 @@ fn listed(r: &Remote) -> bool {
 }
 /// Brings a mounted directory's entries into the tree, and takes out what a native program removed.
 fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
-    let Some(r) = dir.remote.as_ref().filter(|r| !listed(r)) else {
+    let Some(r) = dir.remote.as_ref().filter(|r| !listed(r) || r.needs_prune.load(Ordering::Acquire)) else {
         return Ok(());
     };
     let again = r.listed.load(Ordering::Acquire);
@@ -936,6 +941,7 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
             links: AtomicU64::new(1),
             listed: false.into(),
             listed_at: AtomicU64::new(0),
+            needs_prune: false.into(),
             content: Mutex::new(Weak::new()),
             asked: AtomicU64::new(u64::MAX),
         };
@@ -950,12 +956,11 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
         let node = new_node(&mut tree, attr, e.target, Some(remote));
         tree.nodes.insert(path, node);
     }
-    // Local namespace writes update TREE themselves. They can prevent stale
-    // entries from being removed above, but cannot invalidate the captured
-    // native revision. Otherwise busy compiler writers can force the same
-    // missing-name listing to retry until lookup incorrectly returns ELOOP.
-    // A native mutation during the RPC still leaves this revision behind the
-    // shared counter and causes a fresh listing on the next miss.
+    // A completed listing can answer a missing-name lookup despite concurrent
+    // local writes, avoiding repeated listings until lookup returns ELOOP.
+    // If those writes prevented pruning, readdir must refresh again: otherwise
+    // a removed native name could remain cached after the writers stop.
+    r.needs_prune.store(!current, Ordering::Release);
     r.listed_at.store(native, Ordering::Release);
     r.listed.store(true, Ordering::Release);
     Ok(())
@@ -1256,6 +1261,7 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
             links: AtomicU64::new(1),
             listed: false.into(),
             listed_at: AtomicU64::new(0),
+            needs_prune: false.into(),
             content: Mutex::new(Weak::new()),
             asked: AtomicU64::new(u64::MAX),
         };
@@ -1582,6 +1588,7 @@ pub fn link(p: &Process, old: &str, new: &str, follow: bool) -> R {
                 links: AtomicU64::new(source.links() + 1),
                 listed: false.into(),
             listed_at: AtomicU64::new(0),
+            needs_prune: false.into(),
                 content: Mutex::new(Weak::new()),
                 asked: AtomicU64::new(u64::MAX),
             };
