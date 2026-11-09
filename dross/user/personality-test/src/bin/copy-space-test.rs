@@ -102,6 +102,8 @@ fn invariants() {
     sys::process_copy_space(p, shared, true).unwrap();
     byte(shared, 0x100000, Some(63));
     assert_eq!(byte(p, 0x200000, None), 63);
+    assert_eq!(sys::process_copy_space(p, child, false), Err(Error::Busy));
+    assert_eq!(byte(child, 0x100000, None), 99);
     sys::vm_unmap(local, 3 * PAGE).unwrap();
     for h in [p, child, shared, m, sliced, read_only] {
         sys::close(h).unwrap();
@@ -271,6 +273,52 @@ fn workload(system: Handle, bounded: bool) {
         assert_eq!(sys::process_info(cancelled).unwrap().virtual_bytes, TOTAL);
     }
     sys::close(cancelled).unwrap();
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+    // A target terminated during preparation must reject final publication.
+    let account = sys::account_create(system, 512 << 20).unwrap();
+    let target = process(Some(account), "terminated-copy-target");
+    let started = Arc::new(AtomicBool::new(false));
+    let worker = started.clone();
+    let status = Arc::new(AtomicU64::new(0));
+    let returned = status.clone();
+    let mut copier = thread::spawn_joinable(0, move || {
+        worker.store(true, Ordering::Release);
+        let result = sys::process_copy_space(source, target, false);
+        returned.store(
+            if result == Ok(()) {
+                1
+            } else if result == Err(Error::Busy) {
+                2
+            } else {
+                3
+            },
+            Ordering::Release,
+        );
+    })
+    .unwrap();
+    while !started.load(Ordering::Acquire) {
+        sys::yield_now();
+    }
+    thread::sleep_until(dross_rt::deadline::Deadline::at_monotonic_ns(
+        sys::after_ms(20),
+    ));
+    sys::process_terminate(target, 0).unwrap();
+    copier.wait_until(sys::after_ms(120_000)).unwrap();
+    let bytes = sys::process_info(target).unwrap().virtual_bytes;
+    let used = sys::account_info(account).unwrap()[0];
+    println!(
+        "copy-space: terminated target_bytes={} account_used={} status={}",
+        bytes,
+        used,
+        status.load(Ordering::Acquire)
+    );
+    if bounded {
+        assert_eq!(bytes, 0);
+        assert_eq!(used, PAGE);
+        assert_eq!(status.load(Ordering::Acquire), 2);
+    }
+    sys::close(target).unwrap();
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
     sys::close(account).unwrap();
     sys::close(source).unwrap();
