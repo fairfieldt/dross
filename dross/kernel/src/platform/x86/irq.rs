@@ -1,8 +1,9 @@
 //! Device interrupts as notifications: an MSI vector on a chosen CPU signals bits on a notification. The driver
 //! (or pcid for it) writes the returned address and data into the device's MSI capability. With interrupt
-//! remapping (AMD-Vi on the Deck, VT-d on the Mac Pro) they name a remapping entry that accepts only the requesting
-//! function, so a device can raise only the vectors allocated to it. Without remapping the address names the CPU
-//! directly, and the MSI window reservation plus vector hardening (interrupts.rs) are what limit a device.
+//! remapping (AMD-Vi on the Deck; VT-d where firmware declares it, not the Mac Pro) they name a remapping entry
+//! that accepts only the requesting function, so a device can raise only the vectors allocated to it. Without
+//! remapping (the Mac Pro) the address names the CPU directly, and the MSI window reservation plus vector
+//! hardening (interrupts.rs) are what limit a device.
 
 use alloc::sync::Arc;
 use dross_abi::Error;

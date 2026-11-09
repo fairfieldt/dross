@@ -3,10 +3,11 @@
 //! device from pcid and maps its memory objects into it. Faults are logged, with the device and address.
 //!
 //! The Mac Pro 6,1 has one unit for all devices and one reserved region (RMRR) for its USB controllers, which gets
-//! an identity-mapped domain so firmware's USB DMA keeps working. Its unit reports interrupt remapping and queued
-//! invalidation (ECAP 0xf020de) although the DMAR table's INTR_REMAP flag is clear and it lists no IOAPIC; the
-//! kernel keeps the IOAPIC masked and uses neither, so remapping is turned on wherever ECAP has IR and QI.
-//! Then every device MSI must name an entry of the remapping table that was set up for its requester ID.
+//! an identity-mapped domain so firmware's USB DMA keeps working. Interrupt remapping is used only where firmware
+//! declares it (DMAR INTR_REMAP, as Linux's dmar_ir_support requires) and the unit has IR and queued invalidation;
+//! then every device MSI must name a remapping entry set up for its requester ID. The Mac Pro's unit reports IR
+//! (ECAP 0xf020de) but its DMAR flag is clear, so it runs without remapping, as Linux does there: the MSI window
+//! reservation and the vector 16-31 hardening are its mitigation.
 
 use acpi::dmar::{scopes, Dmar, Remapping};
 use alloc::collections::BTreeMap;
@@ -320,7 +321,8 @@ pub fn init(acpi: &Acpi) {
     u.flush(mem::virt(u.root), PAGE);
     u.w64(RTADDR, u.root);
     u.command(GCMD_SRTP);
-    let remap = u.ecap & 1 << 3 != 0 && u.ecap & 1 << 1 != 0;
+    // Firmware's INTR_REMAP flag (DMAR flags bit 0) and the unit's IR and QI must all be present.
+    let remap = d.flags & 1 != 0 && u.ecap & 1 << 3 != 0 && u.ecap & 1 << 1 != 0;
     if remap {
         u.enable_queue();
     }
@@ -359,7 +361,13 @@ pub fn init(acpi: &Acpi) {
     }
     println!(
         "iommu: translation on; unattached devices are blocked; interrupt remapping {}",
-        if remap { "on" } else { "off (no ECAP.IR or QI)" }
+        if remap {
+            "on"
+        } else if d.flags & 1 == 0 {
+            "off (DMAR INTR_REMAP clear)"
+        } else {
+            "off (no ECAP.IR or QI)"
+        }
     );
 }
 
