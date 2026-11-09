@@ -237,15 +237,25 @@ impl<H: Host> Controller<H> {
         }
     }
     fn read_inner(&mut self, lba: u32, out: &mut [u8; 512]) -> Result<()> {
+        self.read_transfer(lba, out)
+    }
+    fn read_transfer(&mut self, address: u32, out: &mut [u8]) -> Result<()> {
+        let count = out.len() / 512;
+        if count == 0 || count > 128 || !out.len().is_multiple_of(512) { return Err(Error::Bounds); }
+        let end = self.deadline(1_000);
         self.host.write16(reg::BLOCK_SIZE, 512);
-        self.host.write16(reg::BLOCK_COUNT, 1);
-        let status = self.command(17, lba, 0x1a, Some(0x10))?[0];
+        self.host.write16(reg::BLOCK_COUNT, count as u16);
+        // Multi-block uses block count and Auto CMD12, without DMA.
+        let (command, mode) = if count == 1 { (17, 0x10) } else { (18, 0x36) };
+        let status = self.command(command, address, 0x1a, Some(mode))?[0];
         if status & 0xfdff_e008 != 0 { return Err(Error::Card(status)); }
-        self.wait_status(reg::READ_READY, self.deadline(500))?;
-        for word in out.chunks_exact_mut(4) {
-            word.copy_from_slice(&self.host.read32(reg::BUFFER).to_le_bytes());
+        for block in out.chunks_exact_mut(512) {
+            self.wait_status(reg::READ_READY, end)?;
+            for word in block.chunks_exact_mut(4) {
+                word.copy_from_slice(&self.host.read32(reg::BUFFER).to_le_bytes());
+            }
         }
-        self.wait_status(reg::DATA_DONE, self.deadline(500))
+        self.wait_status(reg::DATA_DONE, end)
     }
     pub fn read_block(&mut self, lba: u64, out: &mut [u8; 512]) -> Result<()> {
         let State::Ready(id) = self.state else { return Err(Error::Failed); };
@@ -282,6 +292,19 @@ impl<H: Host> Controller<H> {
         if self.writes.is_some(){return Err(Error::ReadOnly);}
         let scr=match self.scr_inner(id.rca){Ok(x)=>x,Err(e)=>{self.state=State::Failed;return Err(e)}};
         if !no_extension_cache(&scr) || id.csd[14]&0x30!=0 || ((u16::from(id.csd[4])<<4)|(u16::from(id.csd[5])>>4))&(1<<4)==0{return Err(Error::ReadOnly);}
+        let wide = (|| {
+            // The validated SCR advertises four-bit support. Change the card
+            // before the host; the qualified 25 MHz clock stays unchanged.
+            let app=self.command(55,u32::from(id.rca)<<16,0x1a,None)?[0];
+            if app&0xfdff_e008!=0 || app&0x20==0{return Err(Error::Card(app));}
+            let status=self.command(6,2,0x1a,None)?[0];
+            if status&0xfdff_e008!=0{return Err(Error::Card(status));}
+            let control=self.host.read8(reg::CONTROL);
+            self.host.write8(reg::CONTROL,control|2);
+            if self.host.read8(reg::CONTROL)&2==0{return Err(Error::Unsupported);}
+            Ok(())
+        })();
+        if let Err(error)=wide {self.state=State::Failed;return Err(error);}
         self.writes=Some((start,count));Ok(scr)
     }
     fn ready(&mut self,rca:u16,end:u64)->Result<()> {
@@ -314,7 +337,11 @@ impl<H: Host> Controller<H> {
         if data.is_empty() || !data.len().is_multiple_of(512){return Err(Error::Bounds);}
         let State::Ready(id)=self.state else{return Err(Error::Failed)};
         if lba.checked_add((data.len()/512) as u64).is_none_or(|e|e>id.blocks){return Err(Error::Bounds);}
-        for (i,b) in data.as_chunks_mut::<512>().0.iter_mut().enumerate(){self.read_block(lba+i as u64,b)?;}Ok(())
+        for (i,chunk) in data.chunks_mut(64<<10).enumerate(){
+            let address=self.address(lba+i as u64*128)?;
+            if let Err(error)=self.read_transfer(address,chunk){self.state=State::Failed;return Err(error);}
+        }
+        Ok(())
     }
     fn write_inner(&mut self,address:u32,data:&[u8;512],rca:u16)->Result<()> {
         self.card_present()?;

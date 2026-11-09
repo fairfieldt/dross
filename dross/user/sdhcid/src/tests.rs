@@ -31,16 +31,17 @@ struct Mock {
     scr:[u8;8],block_size:u16,current_command:u8,write_enabled:bool,
     written:[u8;512],media:BTreeMap<u32,[u8;512]>,completion_stuck:bool,
     programming:u32,status_error:u32,data_crc:bool,
+    control:u8,block_count:u16,remaining:u16,block_index:u32,stall_block:Option<u32>,
 }
 impl Default for Mock {
     fn default() -> Self { Self { now:0,status:0,clock:0,argument:0,transfer:0,response:[0;4],
         commands:Vec::new(),writes:Vec::new(),word:0,removed:Rc::new(Cell::new(false)),
         fail_command:None,timeout_command:None,reset_stuck:false,clock_stuck:false,
-        ifcond:0x1aa,voltage:true,high_capacity:true,csd:CSD,scr:0x0245848300000000u64.to_be_bytes(),block_size:512,current_command:0,write_enabled:true,written:[0;512],media:BTreeMap::new(),completion_stuck:false,programming:0,status_error:0,data_crc:false } }
+        ifcond:0x1aa,voltage:true,high_capacity:true,csd:CSD,scr:0x0245848300000000u64.to_be_bytes(),block_size:512,current_command:0,write_enabled:true,written:[0;512],media:BTreeMap::new(),completion_stuck:false,programming:0,status_error:0,data_crc:false,control:0,block_count:1,remaining:0,block_index:0,stall_block:None } }
 }
 impl Host for Mock {
     fn read8(&mut self, offset: usize) -> u8 {
-        assert_eq!(offset,reg::RESET);u8::from(self.reset_stuck)
+        match offset {reg::RESET=>u8::from(self.reset_stuck),reg::CONTROL=>self.control,_=>panic!("read8 {offset:x}")}
     }
     fn read16(&mut self, offset: usize) -> u16 {
         match offset { reg::VERSION=>2,reg::CLOCK=>self.clock|if self.clock_stuck {0}else{2},_=>panic!("read16 {offset:x}") }
@@ -52,37 +53,45 @@ impl Host for Mock {
             reg::STATUS=>self.status,
             reg::BUFFER=>{
                 let value=if self.current_command==51 {u32::from_le_bytes(self.scr[self.word as usize*4..self.word as usize*4+4].try_into().unwrap())}
-                    else if let Some(data)=self.media.get(&self.argument){u32::from_le_bytes(data[self.word as usize*4..self.word as usize*4+4].try_into().unwrap())}
-                    else{self.argument^self.word};
-                self.word+=1;if self.word*4==u32::from(self.block_size){self.status|=reg::DATA_DONE;}value
+                    else if let Some(data)=self.media.get(&(self.argument+self.block_index)){u32::from_le_bytes(data[self.word as usize*4..self.word as usize*4+4].try_into().unwrap())}
+                    else{(self.argument+self.block_index)^self.word};
+                self.word+=1;
+                if self.word*4==u32::from(self.block_size){
+                    if self.current_command==18 && self.remaining>1 {
+                        self.remaining-=1;self.block_index+=1;self.word=0;
+                        if self.stall_block!=Some(self.block_index){self.status|=reg::READ_READY;}
+                    } else {self.status|=reg::DATA_DONE;}
+                }
+                value
             },
             n if (reg::RESPONSE..reg::RESPONSE+16).contains(&n)=>self.response[(n-reg::RESPONSE)/4],
             _=>panic!("read32 {offset:x}"),
         }
     }
-    fn write8(&mut self, offset: usize, value: u8) {self.writes.push((offset,u32::from(value)));}
+    fn write8(&mut self, offset: usize, value: u8) {self.writes.push((offset,u32::from(value)));if offset==reg::CONTROL{self.control=value;}}
     fn write16(&mut self, offset: usize, value: u16) {
         self.writes.push((offset,u32::from(value)));
         match offset {
             reg::CLOCK=>self.clock=value,
             reg::TRANSFER=>self.transfer=value,
             reg::COMMAND=>{
-                let c=(value>>8) as u8;self.current_command=c;self.commands.push((c,self.argument,self.transfer));self.response=[0;4];
+                let c=(value>>8) as u8;self.current_command=c;self.block_index=0;self.commands.push((c,self.argument,self.transfer));self.response=[0;4];
                 if self.timeout_command==Some(c){return;}
                 self.status|=reg::CMD_DONE;
                 if self.fail_command==Some(c){self.status|=1<<17;return;}
                 match c {
-                    0=>{},8=>self.response[0]=self.ifcond,55=>self.response[0]=0x20,
+                    0|6=>{},8=>self.response[0]=self.ifcond,55=>self.response[0]=0x20,
                     41=>self.response[0]=0x8030_0000|if self.high_capacity {1<<30}else{0},2=>self.response=registers(CID),
                     3=>self.response[0]=0x1234_0000,9=>self.response=registers(self.csd),
                     7=>self.status|=reg::DATA_DONE,16=>{assert_eq!(self.argument,512);},
                     13=>{self.response[0]=if self.programming>0{self.programming-=1;0xe00}else{0x900}|self.status_error;},
                     17|51=>{self.word=0;self.status|=reg::READ_READY;},
+                    18=>{self.word=0;self.remaining=self.block_count;assert_eq!(self.transfer,0x36);self.status|=reg::READ_READY;},
                     24=>{self.word=0;assert_eq!(self.transfer,0);self.status|=reg::WRITE_READY;},
                     _=>panic!("unexpected card command {c}"),
                 }
             },
-            reg::BLOCK_SIZE=>self.block_size=value,reg::BLOCK_COUNT|reg::CONTROL2=>{},
+            reg::BLOCK_SIZE=>self.block_size=value,reg::BLOCK_COUNT=>self.block_count=value,reg::CONTROL2=>{},
             _=>panic!("write16 {offset:x}"),
         }
     }
@@ -140,6 +149,43 @@ fn bounds_rejection_does_not_issue_a_command_or_poison_ready_card() {
     assert_eq!(c.read_block(id.blocks,&mut [0;512]),Err(Error::Bounds));
     assert_eq!(c.read_block(u64::MAX,&mut [0;512]),Err(Error::Bounds));
     assert_eq!(c.host().writes.len(),n);c.read_block(0,&mut [0;512]).unwrap();
+}
+#[test]
+fn multi_block_reads_use_bounded_batches_auto_stop_and_exact_sector_order() {
+    let mut c=Controller::new(Mock::default());c.initialize().unwrap();
+    let before=c.host.commands.len();let mut bytes=std::vec![0;129*512];
+    c.read_range(20,&mut bytes).unwrap();
+    assert_eq!(&c.host.commands[before..],&[(18,20,0x36),(17,148,0x10)]);
+    for (block,data) in bytes.chunks_exact(512).enumerate(){
+        for (word,bytes) in data.chunks_exact(4).enumerate(){
+            assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()),(20+block as u32)^word as u32);
+        }
+    }
+    assert!(c.host.writes.iter().any(|&(r,v)|r==reg::BLOCK_COUNT&&v==128));
+    assert!(!c.host.writes.iter().any(|&(r,_)|r==reg::BUFFER));
+}
+#[test]
+fn multi_block_bounds_are_atomic_and_transfer_failures_poison_without_retry() {
+    let mut c=Controller::new(Mock::default());let id=c.initialize().unwrap();let n=c.host.commands.len();
+    assert_eq!(c.read_range(id.blocks-1,&mut [0;1024]),Err(Error::Bounds));
+    assert_eq!(c.read_range(0,&mut [0;513]),Err(Error::Bounds));
+    assert_eq!(c.host.commands.len(),n);
+    for case in 0..3 {
+        let mut m=Mock::default();match case {0=>m.fail_command=Some(18),1=>m.timeout_command=Some(18),_=>m.stall_block=Some(1)}
+        let mut c=Controller::new(m);c.initialize().unwrap();let before=c.host.commands.len();
+        let result=c.read_range(20,&mut [0;2048]);assert!(result.is_err());assert!(c.host.now<=1_020);
+        assert_eq!(c.host.commands[before..].iter().filter(|x|x.0==18).count(),1);
+        let n=c.host.commands.len();assert_eq!(c.read_block(20,&mut [0;512]),Err(Error::Failed));assert_eq!(c.stop(),Err(Error::Failed));assert_eq!(c.host.commands.len(),n);
+    }
+}
+#[test]
+fn four_bit_width_requires_valid_scr_and_successful_card_then_host_selection() {
+    let mut c=Controller::new(Mock::default());let id=c.initialize().unwrap();c.host.control=1;
+    c.allow_writes(&id,100,2).unwrap();assert_eq!(c.host.control,3);
+    let width=c.host.commands.iter().position(|x|x.0==6).unwrap();assert_eq!(c.host.commands[width],(6,2,0));assert_eq!(c.host.commands[width-1],(55,u32::from(id.rca)<<16,0));
+    let mut m=Mock::default();m.fail_command=Some(6);let mut c=Controller::new(m);let id=c.initialize().unwrap();
+    assert!(c.allow_writes(&id,100,2).is_err());assert_eq!(c.host.control,0);let n=c.host.commands.len();assert_eq!(c.write_block(100,&[0;512]),Err(Error::Failed));assert_eq!(c.host.commands.len(),n);
+    let mut m=Mock::default();m.scr[1]&=!4;let mut c=Controller::new(m);let id=c.initialize().unwrap();assert_eq!(c.allow_writes(&id,100,2),Err(Error::ReadOnly));assert!(!c.host.commands.iter().any(|x|x.0==6));
 }
 #[test]
 fn crc_error_poison_retains_owner_and_never_retries() {
@@ -226,7 +272,7 @@ fn pio_write_is_opt_in_identity_and_range_bounded_and_synchronous() {
  let mut read=[0;512];c.read_block(100,&mut read).unwrap();assert_eq!(read,bytes);c.flush().unwrap();c.stop().unwrap();
  assert_eq!(c.write_block(100,&bytes),Err(Error::Failed));
  assert_eq!(c.host.commands.iter().filter(|x|x.0==24).count(),1);
- assert!(c.host.commands.iter().all(|x|[0,8,55,41,2,3,9,7,13,16,17,24,51].contains(&x.0)));
+ assert!(c.host.commands.iter().all(|x|[0,6,8,55,41,2,3,9,7,13,16,17,24,51].contains(&x.0)));
 }
 #[test]
 fn write_cache_and_protection_policy_is_discovered_and_fails_closed() {
