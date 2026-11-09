@@ -91,7 +91,10 @@ fn main() {
         );
     }
     // What's in flight is left to finish, briefly: a renderer dropped with it keeps all it may touch until exit.
-    let _ = renderer.drain();
+    if let Err(error) = renderer.drain() {
+        eprintln!("windowd shutdown: graphics completion uncertain: {error:#}; custody retained");
+        loop { std::thread::park(); }
+    }
     drop(renderer);
     if let Some(output) = &mut scanout {
         if let Err(error) = output.release() {
