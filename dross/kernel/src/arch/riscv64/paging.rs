@@ -17,20 +17,24 @@ pub const ROOT_LEVEL: u32 = 3;
 pub const FORK_SHARED: u64 = 1 << 63;
 /// `sync_icache` covers instruction fetch; no page needs cleaning first.
 pub const SYNC_EXECUTABLE: bool = false;
+/// Guarded kernel stacks, then the kernel heap, in one GiB whose table `init` makes and never frees.
+pub const STACK_BASE: u64 = 0xffff_fff0_0000_0000;
+pub const STACK_WORDS: usize = 97;
+pub const HEAP_BASE: u64 = 0xffff_fff0_2000_0000;
+pub const HEAP_END: u64 = 0xffff_fff0_4000_0000;
+/// Entries of that GiB's table are what `mem/guarded.rs` may unlink once empty.
+pub const GUARDED_TABLE_SHIFT: u32 = 21;
 pub use crate::board::device_memory_allowed;
 static ROOT: AtomicU64 = AtomicU64::new(0);
-static STACK_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
-pub fn stack_table_bytes() -> u64 {
-    STACK_TABLE_BYTES.load(Ordering::Acquire)
-}
-fn stack_address(va: u64) -> bool {
-    (0xffff_fff0_0000_0000..0xffff_fff0_2000_0000).contains(&va)
-}
 pub fn table(p: u64) -> &'static mut [u64; 512] {
     unsafe { &mut *(mem::virt(p) as *mut [u64; 512]) }
 }
 pub fn kernel_pml4() -> u64 {
     ROOT.load(Ordering::Acquire)
+}
+/// Where kernel mappings are changed: the shared supervisor entries every process root copies.
+pub fn kernel_root() -> u64 {
+    kernel_pml4()
 }
 pub fn map_mmio(phys: u64, _: u64) -> u64 {
     mem::virt(phys)
@@ -53,6 +57,9 @@ pub fn is_table(entry: u64) -> bool {
 }
 pub fn child(entry: u64) -> u64 {
     (entry >> 10) << 12
+}
+pub fn kernel_leaf(pa: u64) -> u64 {
+    (pa >> 12) << 10 | V | R | W | A | D
 }
 #[cfg(feature = "audit-test")]
 pub fn leaf_writable(entry: u64) -> bool {
@@ -90,43 +97,6 @@ pub fn leaf_slot(
         p = child(*e);
     }
     Ok(&mut table(p)[(va >> 12 & 511) as usize])
-}
-pub fn kernel_map(va: u64, pa: u64) -> Result<(), Error> {
-    let slot = leaf_slot(kernel_pml4(), va, || {
-        let frame = mem::try_alloc_phys_zeroed(1)?;
-        if stack_address(va) {
-            STACK_TABLE_BYTES.fetch_add(4096, Ordering::Release);
-        }
-        Ok(frame)
-    })?;
-    unsafe {
-        assert_eq!(*slot, 0);
-        *slot = (pa >> 12) << 10 | V | R | W | A | D;
-    }
-    shootdown(0);
-    Ok(())
-}
-pub fn kernel_unmap(va: u64) -> u64 {
-    let slot = leaf_slot(kernel_pml4(), va, || Err(Error::NotFound)).unwrap();
-    let p = unsafe {
-        let p = child(*slot);
-        *slot = 0;
-        p
-    };
-    shootdown(0);
-    // Retain the preallocated root child; reclaim an empty lowest-level table.
-    let middle = child(table(kernel_pml4())[(va >> 30 & 511) as usize]);
-    let e = &mut table(middle)[(va >> 21 & 511) as usize];
-    let low = child(*e);
-    if table(low).iter().all(|&e| e == 0) {
-        *e = 0;
-        shootdown(0);
-        mem::free_phys(low, 1);
-        if stack_address(va) {
-            STACK_TABLE_BYTES.fetch_sub(4096, Ordering::Release);
-        }
-    }
-    p
 }
 pub fn fault_access(cause: u64) -> Option<u64> {
     match cause {
@@ -178,6 +148,9 @@ pub fn after_install(cpus: u64, executable: bool) {
     if executable {
         sync_icache();
     }
+}
+pub fn after_kernel_map() {
+    shootdown(0);
 }
 /// Sv39 allows replacing a leaf without first invalidating the old one.
 pub fn remap_barrier(_: u64) {}

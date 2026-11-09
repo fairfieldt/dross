@@ -28,10 +28,26 @@ pub const FORK_SHARED: u64 = 1 << 63;
 /// Instruction fetch is coherent with stores: no page needs cleaning before it runs.
 pub const SYNC_EXECUTABLE: bool = false;
 
+/// Guarded kernel stacks (PML4 slot 416) and the kernel heap (slots 400..415), for `mem/guarded.rs`. Each slot's
+/// PDPT is shared by every address space and never freed; what is below it comes and goes.
+pub const STACK_BASE: u64 = 0xffff_d000_0000_0000;
+/// 65536 stack slots of 84 KiB: 5.25 GiB of the slot's 512.
+pub const STACK_WORDS: usize = 1024;
+pub const HEAP_BASE: u64 = 0xffff_c800_0000_0000;
+pub const HEAP_END: u64 = HEAP_BASE + (16 << 39);
+/// Entries of the PDPTs are what `mem/guarded.rs` may unlink once empty.
+pub const GUARDED_TABLE_SHIFT: u32 = 30;
+
 static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
 
 pub fn kernel_pml4() -> u64 {
     KERNEL_PML4.load(Ordering::Relaxed)
+}
+
+/// The root to change kernel mappings through: any loaded one, since they share the kernel half. Before
+/// `init_kernel_space` this is the loader's, which becomes the kernel's.
+pub fn kernel_root() -> u64 {
+    x86_64::registers::control::Cr3::read().0.start_address().as_u64()
 }
 
 pub fn table(phys: u64) -> &'static mut [u64; 512] {
@@ -41,7 +57,7 @@ pub fn table(phys: u64) -> &'static mut [u64; 512] {
 
 /// After the APs are up: drop the identity map and give every kernel-half slot a PDPT.
 pub fn init_kernel_space() {
-    let pml4 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    let pml4 = kernel_root();
     let t = table(pml4);
     t[..256].fill(0);
     for slot in 256..512 {
@@ -78,6 +94,10 @@ pub fn user_leaf(phys: u64, flags: u64, uncached: bool) -> u64 {
         | if flags & vm::WRITE != 0 { WRITABLE } else { 0 }
         | if flags & vm::EXECUTE == 0 { NO_EXECUTE } else { 0 }
         | if uncached { NO_CACHE | WRITE_THROUGH } else { 0 }
+}
+/// A kernel data page: writable, never executable.
+pub fn kernel_leaf(phys: u64) -> u64 {
+    phys | PRESENT | WRITABLE | NO_EXECUTE
 }
 #[cfg(feature = "audit-test")]
 pub fn leaf_writable(entry: u64) -> bool {
@@ -127,6 +147,8 @@ pub fn fault_access(error: u64) -> Option<u64> {
 
 /// x86 caches no translation for an entry that isn't present: new user entries need no invalidation.
 pub fn after_install(_cpus: u64, _executable: bool) {}
+/// The same holds for new kernel entries.
+pub fn after_kernel_map() {}
 /// A present leaf may change to another translation directly; the caller's shootdown follows.
 pub fn remap_barrier(_: u64) {}
 
@@ -154,6 +176,25 @@ pub fn sync_executable(_phys: u64) {}
 /// x86 instruction and data caches are coherent; order preceding stores before return.
 pub fn sync_icache() {
     core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+const MMIO_BASE: u64 = 0xffff_c000_0000_0000;
+static MMIO_NEXT: AtomicU64 = AtomicU64::new(MMIO_BASE);
+static MMIO_LOCK: Mutex<()> = Mutex::new(());
+/// Maps `size` bytes of device memory at `phys` uncached (PCD|PWT, no execute) and returns the virtual address
+/// of `phys`. Mappings are permanent.
+pub fn map_mmio(phys: u64, size: u64) -> u64 {
+    let _guard = MMIO_LOCK.lock();
+    let first = phys & !4095;
+    let pages = (phys + size - first).div_ceil(4096);
+    let base = MMIO_NEXT.fetch_add(pages * 4096, Ordering::Relaxed);
+    for i in 0..pages {
+        let slot = leaf_slot(kernel_root(), base + i * 4096, || mem::try_alloc_phys_zeroed(1))
+            .expect("map_mmio");
+        // SAFETY: a fresh entry in the MMIO window, to device memory.
+        unsafe { *slot = (first + i * 4096) | PRESENT | WRITABLE | NO_CACHE | WRITE_THROUGH | NO_EXECUTE };
+    }
+    base + (phys - first)
 }
 
 /// Flushes the TLBs of the CPUs in `mask` (other than this one) and waits until they have. While waiting,

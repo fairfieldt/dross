@@ -275,6 +275,7 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     #[cfg(feature = "audit-test")]
     {
         crate::heap::audit_test();
+        crate::mem::audit_test();
         crate::paging::audit_test();
         crate::account::audit_test();
         crate::process::audit_prepare();

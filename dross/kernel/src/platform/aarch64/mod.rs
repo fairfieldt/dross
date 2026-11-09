@@ -486,6 +486,7 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     {
         map::audit(paging::kernel_root(), board.ram(), board.holes());
         crate::heap::audit_test();
+        crate::mem::audit_test();
         crate::paging::audit_test();
         crate::account::audit_test();
         crate::process::audit_prepare();
