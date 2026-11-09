@@ -111,6 +111,34 @@ def gpu_clients(names):
     return [f'channel {name}' for name in names], ' '.join(f'@{name}=client' for name in names)
 
 
+# trashcan on the Mac Pro, in the data tree (--trashcan) as on Indite's data volume: the engine and its model.
+TRASHCAN = 'trashcan/trashcan'
+TRASHCAN_MODEL = 'models/qwen3.5-9b/Qwen3.5-9B-trashcan-Q4_0.gguf'
+TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
+
+
+# Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
+TRASHCAN_CHECK = '''#!/bin/sh
+request='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
+for i in $(seq 1 50); do
+    if reply=$(wget -q -O - --header 'Content-Type: application/json' --post-data "$request" http://127.0.0.1:8000/v1/responses); then
+        echo "trashcan-check: $reply"
+        case "$reply" in *output_text*) exit 0 ;; esac
+        exit 1
+    fi
+    sleep 2
+done
+echo 'trashcan-check: no answer in 100 s'
+exit 1
+'''
+
+
+def trashcan_line(environment, channels):
+    """trashcan on both D700s with the image's Mesa, its Responses API on port 8000."""
+    return (f'start busybox {channels} env {environment} HOME=/root /data/{TRASHCAN} serve /data/{TRASHCAN_MODEL} '
+            f'--mtp /data/{TRASHCAN_MTP} --host 0.0.0.0 --port 8000')
+
+
 def session_check_line(geometry, values):
     return ('native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input @gpu-sessioncheck=gpu '
             '@module/oscar-session=session @module/oscar-terminal=terminal-image '
@@ -157,6 +185,8 @@ def main(profile="deck"):
     parser.add_argument('--webb3-at', help='numeric server IPv4:port when connecting without a resolver or proxy')
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
+    parser.add_argument('--trashcan', type=Path, help=f'Mac Pro: a directory holding {TRASHCAN}, {TRASHCAN_MODEL} and {TRASHCAN_MTP}, '
+                        'for the data tree')
     args = parser.parse_args()
     args.profile = profile
     if args.sd_data:
@@ -165,8 +195,11 @@ def main(profile="deck"):
             parser.error('--sd-data needs the Deck profile and verified --source-sha')
     if profile == 'indite':
         OUT = ROOT / 'target/mac-desktop'
-        if args.check or args.wifi_credentials or args.display_core:
-            parser.error('Mac packaging uses the full desktop profile')
+        if args.wifi_credentials or args.display_core:
+            parser.error('Mac packaging has no Wi-Fi or Display Core')
+    if args.trashcan and (profile != 'indite' or args.check or
+                          not all((args.trashcan / name).is_file() for name in (TRASHCAN, TRASHCAN_MODEL, TRASHCAN_MTP))):
+        parser.error(f'--trashcan is for the full Mac desktop and needs {TRASHCAN}, {TRASHCAN_MODEL} and {TRASHCAN_MTP}')
     for name in ['proxy', 'webb3_at']:
         address = getattr(args, name)
         if address:
@@ -257,6 +290,10 @@ def main(profile="deck"):
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
                                musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
+        if args.trashcan:
+            for name in (TRASHCAN, TRASHCAN_MODEL, TRASHCAN_MTP):
+                (OUT / 'data-root' / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(args.trashcan / name, OUT / 'data-root' / name)
     if profile == 'indite':
         subprocess.run(['cargo', 'build', '-p', 'ethd', '--release', '--target', 'x86_64-unknown-linux-musl',
                         '--target-dir', str(OUT / 'driver-cargo')], cwd=driver, check=True,
@@ -376,53 +413,93 @@ def stage(args, mesa, target):
 
 
 def stage_mac(args, mesa, target):
-    """A standalone immutable runtime plus explicitly prepared writable /data."""
+    """A standalone immutable runtime plus explicitly prepared writable /data. With --check: the GPU checks on both
+    D700s instead of the desktop, then a reboot; with --data too, trashcan from /data answering one request."""
     binaries = target / 'x86_64-unknown-none/release'
     desktop = ROOT / 'desktop'
     unix = ROOT / 'unix/target'
+    gpu = desktop / 'target/gpu-musl/bin'
+    native = desktop / 'target/x86_64-unknown-none/release'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'fsd', 'unixd', 'serviced']}
-    files.update(args.programs)
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
                   'gpud': (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes(),
                   'ethd': (OUT / 'driver-cargo/x86_64-unknown-linux-musl/release/ethd').read_bytes(),
                   'unix-netd': (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes(),
                   'unix-terminal-bridge': (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes(),
-                  'oscar-windowd-gpu': (desktop / 'target/gpu-musl/bin/oscar-windowd-gpu').read_bytes(),
-                  'apps.conf': (desktop / 'oscar/apps.conf').read_bytes(),
+                  'oscar-windowd-gpu': (gpu / 'oscar-windowd-gpu').read_bytes(),
                   'busybox': (unix / 'src/busybox-1.37.0/busybox').read_bytes(),
                   'rootfs.tar': runtime_root(args, mesa)})
-    for name in ['oscar-session', 'oscar-launcher']:
-        files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
+    if args.check:
+        for name in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
+            files[name] = (gpu / name).read_bytes()
+        for name in ['oscar-session', 'oscar-terminal', 'oscar-sessioncheck']:
+            files[name] = (native / name).read_bytes()
+        for name in FONTS:
+            files[name] = (desktop / 'fonts' / name).read_bytes()
+    else:
+        files.update(args.programs)
+        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        for name in ['oscar-session', 'oscar-launcher']:
+            files[name] = (native / name).read_bytes()
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
                     VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
-    gpu_channels, gpud_clients = gpu_clients(['gpu1-session', 'gpu1-launcher'])
     values = ' '.join(f'%{key}={value}' for key, value in graphics.items())
-    conf = ['check-timeout 600000', 'mount data /data',
+    # Programs that don't read their bootstrap messages: libgpud_drm.so takes its channels from it.
+    environment = ' '.join(f'{k}={v}' for k, v in graphics.items()) + ' GPUD_CHANNEL=bootstrap'
+    geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
+                '%format=$display-format %offset=0 %gpu-bus=6')
+    trashcan = args.check and args.data or bool(getattr(args, 'trashcan', None))
+    gpu0 = ['gpu0-vkcheck'] if args.check else []
+    gpu1 = (['gpu1-vkcheck', 'gpu1-vkshare', 'gpu1-raycheck', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
+            if args.check else ['gpu1-session', 'gpu1-launcher'])
+    if trashcan:
+        gpu0.append('gpu0-trash')
+        gpu1.append('gpu1-trash')
+    channels0, clients0 = gpu_clients(gpu0)
+    channels1, clients1 = gpu_clients(gpu1)
+    data = args.data or not args.check
+    conf = ['check-timeout 120000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
-            *gpu_channels,
+            *channels0, *channels1,
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
                 '%rules/desktop=files:files,source:files,net/connect:network',
             'netservice network',
             'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
             'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
-            'native fsd @disk=block @data=service @fsready=ready @fsadmin=services '
-                '%files-root=/home %source-root=/src %writable=1 %epoch=$boot-epoch',
+            *(['native fsd @disk=block @data=service @fsready=ready @fsadmin=services '
+                '%files-root=/home %source-root=/src %writable=1 %epoch=$boot-epoch'] if data else []),
             f'native unix-netd @ethernet=ethernet @network=service @netadmin=services @netready=ready '
                 f'%ip={args.address.ip} %prefix={args.address.network.prefixlen} %gateway={args.gateway}',
-            'require fsready 60000 7265616479', 'wait netready 15000',
+            *(['require fsready 60000 7265616479'] if data else []), 'wait netready 15000',
             'check busybox 0 cat /etc/dross-build.json',
             f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
-            'start gpud serve 0000:02:00.0',
-            f'start gpud serve 0000:06:00.0 @scanout=display {gpud_clients}',
-            'sleep 3000',
-            'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
-            'channel terminal',
-            'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
-                '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
-                f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
-                f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
-            launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
+            f'start gpud serve 0000:02:00.0 {clients0}',
+            f'start gpud serve 0000:06:00.0 @scanout=display {clients1}']
+    if trashcan:
+        conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu'))
+    if args.check:
+        conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
+                 f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',
+                 f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6',
+                 f'check busybox 0 @gpu1-raycheck=gpu env {environment} /usr/bin/oscar-raycheck --bus 6']
+        for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
+            conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
+                        f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
+        conf.append(session_check_line(geometry, values))
+        if trashcan:
+            # Loading the model from the disk takes a while; then one answer from the Responses API.
+            conf.append('check busybox 0 sh /usr/share/dross/trashcan-check.sh')
+        conf += [f'sleep {check_observation_ms(args)}', 'reboot']
+    else:
+        conf += ['sleep 3000',
+                 'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
+                 'channel terminal',
+                 'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
+                     '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
+                     f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
+                     f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
+                 launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32), 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
@@ -487,6 +564,8 @@ def runtime_root(args, mesa):
             info = tarfile.TarInfo(name.lstrip('/'))
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
             tar.addfile(info)
+        if args.check and args.data and args.profile == 'indite':
+            data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.encode(), 0o755)
         if args.check:
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())

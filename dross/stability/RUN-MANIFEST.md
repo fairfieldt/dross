@@ -219,38 +219,6 @@ sync; no acceptance predicate or command deadline was relaxed. Failure evidence
 and both successful one-command runs are retained in
 `results/continuing-work-20261107/enlight-shared-run-physical-20261108/REPORT.md`.
 
-## Indite check images (indite-check)
-
-For an image whose root is Indite's Oscar disk, such as a GPU check that uses the
-disk's Mesa: the runner can put files the image needs in `/dross-run` on that disk,
-keeps the image's network log, judges the run by it, and runs steps while the image
-is up. `stability/mac_check.py` describes the options. On Voyage, from `dross/`:
-
-```sh
-cargo xtask image indite --init-conf my.conf --disk files/ --module NAME=FILE \
-  --out /storage/results/RUN
-```
-
-The init.conf boots from the disk (a `root` line), reaches `/dross-run/NAME` for its
-files and ends with `reboot`; the build adds the source marker after the root moves.
-Then, on the controller:
-
-```sh
-python3 dross/stability/run_manifest.py prepare --target indite --profile indite-check \
-  --source FULL_40_CHARACTER_COMMIT --seconds 600 --options options.json \
-  --artifact HOST:/path/to/results/RUN/BOOTX64.EFI \
-  --artifact HOST:/path/to/results/RUN/disk.tar --out /path/to/run.json
-python3 dross/stability/run_prepared.py --manifest /path/to/run.json --out /path/to/results/run-1
-```
-
-`/dross-run` must not exist before staging and holds only the archive's top-level
-files, marked with the run's token. Restoration removes it, then `e2fsck -fn` must
-be clean, or the lease stays held. The verdict needs the source marker, every
-`required` marker and no `failures` marker in the network log, every step run and
-each `expect` seen in its step's output. Steps over native SSH use the Oscar disk's
-own dropbear: its host key is in `~/.config/dross/indite-oscar/known_hosts`.
-`results/gpud-channels-1917/runner/` is the first run.
-
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
 The first artifact is the RV64 kernel Image; the second is the seedless cohort
