@@ -76,3 +76,10 @@ extern "C" int mesa_frame_check(uint32_t gpu){
  vkUnmapMemory(device,buffer_memory);vkDestroyFence(device,fence,nullptr);vkDestroyCommandPool(device,pool,nullptr);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyShaderModule(device,fragment,nullptr);vkDestroyShaderModule(device,vertex,nullptr);vkDestroyFramebuffer(device,framebuffer,nullptr);vkDestroyRenderPass(device,pass,nullptr);vkDestroyImageView(device,view,nullptr);vkDestroyBuffer(device,buffer,nullptr);vkDestroyImage(device,image,nullptr);vkFreeMemory(device,buffer_memory,nullptr);vkFreeMemory(device,image_memory,nullptr);vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
  printf("native-mesa-frame: independent Memory import acknowledged, Vulkan objects destroyed\n");return 0;
 }
+extern "C" int mesa_runtime_check(){
+ VkInstance instance=VK_NULL_HANDLE;INSTANCE_FN(vkCreateInstance)
+ VkApplicationInfo app={VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="native Mesa runtime check";app.apiVersion=VK_API_VERSION_1_2;
+ VkInstanceCreateInfo info={VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};info.pApplicationInfo=&app;OK(vkCreateInstance(&info,nullptr,&instance));
+ INSTANCE_FN(vkDestroyInstance) vkDestroyInstance(instance,nullptr);
+ printf("native-mesa-frame: Vulkan instance/runtime check passed without a GPU\n");return 0;
+}

@@ -73,7 +73,8 @@ fn main() {
     sources.push(root.join("c/scan.c"));
     sources.push(musl.join("src/multibyte/mbsinit.c"));
     for name in ["setjmp", "longjmp"] {
-        sources.push(musl.join(format!("src/setjmp/{arch}/{name}.s")));
+        let suffix = if arch == "riscv64" { "S" } else { "s" };
+        sources.push(musl.join(format!("src/setjmp/{arch}/{name}.{suffix}")));
     }
     for name in ["isalnum", "isblank", "isxdigit", "isspace"] {
         sources.push(musl.join(format!("src/ctype/{name}.c")));
