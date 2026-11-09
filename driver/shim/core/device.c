@@ -168,6 +168,26 @@ void amdgpu_vmid_reset_all(struct amdgpu_device *adev) { (void)adev; }
 void amdgpu_vm_update_fault_cache(struct amdgpu_device *adev, unsigned int pasid, uint64_t addr, uint32_t status,
 				  unsigned int vmhub)
 {
+	/* A repeated fault must not evict the first failing IB from the finite
+	 * native log (results/native-production-20261109/indite-a6b81dd9/run-1).
+	 * This only bounds logging; fault handling and DMA custody are unchanged. */
+	static unsigned long count;
+	static uint64_t previous_addr;
+	static uint32_t previous_status, previous_pasid;
+	static unsigned int previous_hub;
+	if (__atomic_load_n(&previous_addr, __ATOMIC_RELAXED) != addr ||
+	    __atomic_load_n(&previous_status, __ATOMIC_RELAXED) != status ||
+	    __atomic_load_n(&previous_pasid, __ATOMIC_RELAXED) != pasid ||
+	    __atomic_load_n(&previous_hub, __ATOMIC_RELAXED) != vmhub) {
+		__atomic_store_n(&previous_addr, addr, __ATOMIC_RELAXED);
+		__atomic_store_n(&previous_status, status, __ATOMIC_RELAXED);
+		__atomic_store_n(&previous_pasid, pasid, __ATOMIC_RELAXED);
+		__atomic_store_n(&previous_hub, vmhub, __ATOMIC_RELAXED);
+		__atomic_store_n(&count, 0, __ATOMIC_RELAXED);
+	}
+	unsigned long seen = __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED);
+	if (seen > 16 && (seen & (seen - 1)))
+		return;
 	dev_err(adev->dev, "VM fault at %#llx (status %#x, pasid %u, hub %u)\n", (unsigned long long)addr, status, pasid,
 		vmhub);
 }
