@@ -157,7 +157,9 @@ fn main() -> Result<()> {
     server.disconnect(2);
     frame.reset();
     server.paint(&mut frame).unwrap();
-    compare(gpu.render(&frame)?, server.render().pixels(), 0)?;
+    // The taskbar's clock and labels are glyphs, which the hardware blends with rounding (as above); a window left
+    // on screen would differ by far more than one code value.
+    compare(gpu.render(&frame)?, server.render().pixels(), 1)?;
     println!("ok: disconnect clears window content");
     drop(gpu);
     let mut gpu = Renderer::new_rotated(width, height, bus, library)?;
