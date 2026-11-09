@@ -111,33 +111,31 @@ extern "C" int mesa_frame_check(uint32_t gpu) {
   DEVICE_FN(vkAllocateMemory)
   DEVICE_FN(vkBindImageMemory)
   DEVICE_FN(vkCreateBuffer)
-  DEVICE_FN(vkGetBufferMemoryRequirements) DEVICE_FN(
-      vkBindBufferMemory) DEVICE_FN(vkMapMemory) DEVICE_FN(vkUnmapMemory)
-      DEVICE_FN(vkCreateImageView) DEVICE_FN(vkCreateRenderPass) DEVICE_FN(
-          vkCreateFramebuffer) DEVICE_FN(vkCreateShaderModule)
-          DEVICE_FN(vkCreatePipelineLayout) DEVICE_FN(
-              vkCreateGraphicsPipelines) DEVICE_FN(vkCreateCommandPool)
-              DEVICE_FN(vkAllocateCommandBuffers) DEVICE_FN(
-                  vkBeginCommandBuffer) DEVICE_FN(vkCmdBeginRenderPass)
-                  DEVICE_FN(vkCmdBindPipeline) DEVICE_FN(vkCmdDraw) DEVICE_FN(
-                      vkCmdEndRenderPass) DEVICE_FN(vkCmdPipelineBarrier)
-                      DEVICE_FN(vkCmdCopyImageToBuffer) DEVICE_FN(
-                          vkEndCommandBuffer) DEVICE_FN(vkCreateFence)
-                          DEVICE_FN(vkQueueSubmit) DEVICE_FN(
-                              vkWaitForFences) DEVICE_FN(vkDestroyFence)
-                              DEVICE_FN(vkDestroyCommandPool) DEVICE_FN(
-                                  vkDestroyPipeline)
-                                  DEVICE_FN(vkDestroyPipelineLayout) DEVICE_FN(
-                                      vkDestroyShaderModule)
-                                      DEVICE_FN(vkDestroyFramebuffer) DEVICE_FN(
-                                          vkDestroyRenderPass)
-                                          DEVICE_FN(vkDestroyImageView)
-                                              DEVICE_FN(vkDestroyBuffer)
-                                                  DEVICE_FN(vkDestroyImage)
-                                                      DEVICE_FN(vkFreeMemory)
-                                                          DEVICE_FN(
-                                                              vkDestroyDevice)
-                                                              VkQueue queue;
+  DEVICE_FN(vkGetBufferMemoryRequirements)
+  DEVICE_FN(vkBindBufferMemory) DEVICE_FN(vkMapMemory) DEVICE_FN(
+      vkUnmapMemory) DEVICE_FN(vkCreateImageView) DEVICE_FN(vkCreateRenderPass)
+      DEVICE_FN(vkCreateFramebuffer) DEVICE_FN(vkCreateShaderModule) DEVICE_FN(
+          vkCreatePipelineLayout) DEVICE_FN(vkCreateGraphicsPipelines)
+          DEVICE_FN(vkCreateCommandPool) DEVICE_FN(vkAllocateCommandBuffers)
+              DEVICE_FN(vkBeginCommandBuffer) DEVICE_FN(
+                  vkCmdBeginRenderPass) DEVICE_FN(vkCmdBindPipeline)
+                  DEVICE_FN(vkCmdDraw) DEVICE_FN(vkCmdEndRenderPass) DEVICE_FN(
+                      vkCmdPipelineBarrier) DEVICE_FN(vkCmdCopyImageToBuffer)
+                      DEVICE_FN(vkEndCommandBuffer) DEVICE_FN(
+                          vkCreateFence) DEVICE_FN(vkQueueSubmit)
+                          DEVICE_FN(vkWaitForFences) DEVICE_FN(
+                              vkDestroyFence) DEVICE_FN(vkDestroyCommandPool)
+                              DEVICE_FN(vkDestroyPipeline) DEVICE_FN(
+                                  vkDestroyPipelineLayout)
+                                  DEVICE_FN(vkDestroyShaderModule) DEVICE_FN(
+                                      vkDestroyFramebuffer)
+                                      DEVICE_FN(vkDestroyRenderPass) DEVICE_FN(
+                                          vkDestroyImageView)
+                                          DEVICE_FN(vkDestroyBuffer)
+                                              DEVICE_FN(vkDestroyImage)
+                                                  DEVICE_FN(vkFreeMemory)
+                                                      DEVICE_FN(vkDestroyDevice)
+                                                          VkQueue queue;
   vkGetDeviceQueue(device, family, 0, &queue);
   const uint32_t width = 64, height = 64;
   const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -402,6 +400,21 @@ extern "C" int mesa_runtime_check() {
   info.pApplicationInfo = &app;
   OK(vkCreateInstance(&info, nullptr, &instance));
   InstanceLifetime lifetime{instance};
+  const char *names[] = {"vkGetPhysicalDeviceProperties2",
+                         "vkGetPhysicalDeviceMemoryProperties",
+                         "vkGetPhysicalDeviceQueueFamilyProperties",
+                         "vkGetPhysicalDeviceExternalSemaphoreProperties",
+                         "vkCreateDevice",
+                         "vkCreateGraphicsPipelines",
+                         "vkCmdDraw",
+                         "vkQueueSubmit",
+                         "vkWaitForFences"};
+  for (const char *name : names) {
+    if (!radv_GetInstanceProcAddr(instance, name)) {
+      printf("native-mesa-frame: missing required core entrypoint %s\n", name);
+      return 15;
+    }
+  }
   unsigned char first[16] = {}, second[16] = {};
   if (dross_test_radv_cache_uuid(first) || dross_test_radv_cache_uuid(second) ||
       memcmp(first, second, 16))

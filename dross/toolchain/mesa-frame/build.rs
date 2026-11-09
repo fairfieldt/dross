@@ -110,7 +110,15 @@ fn main() {
     println!("cargo:rustc-link-arg=--error-limit=0");
     for p in libs {
         println!("cargo:rerun-if-changed={}", p.display());
-        println!("cargo:rustc-link-arg={}", p.display());
+        if p.file_name().is_some_and(|n| n == "libvulkan_radeon.a") {
+            // Mesa's generated dispatch tables use weak entrypoints. Extract
+            // their definitions as its upstream link_whole dependency does.
+            println!("cargo:rustc-link-arg=--whole-archive");
+            println!("cargo:rustc-link-arg={}", p.display());
+            println!("cargo:rustc-link-arg=--no-whole-archive");
+        } else {
+            println!("cargo:rustc-link-arg={}", p.display());
+        }
     }
     println!(
         "cargo:rerun-if-changed=../target/build/x86_64-unknown-dross/release/libdross_c_runtime.a"

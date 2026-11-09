@@ -220,12 +220,21 @@ fn mesa_frame(boot: &Bootstrap, root: Handle) -> Result<bool> {
     ))?;
     let mut header = [0u8; 32];
     let mut handles = [Handle(0); 1];
-    let (n, nh) = os(sys::channel_read(
-        result,
-        &mut header,
-        &mut handles,
-        sys::after_ms(45000),
-    ))?;
+    let (n, nh) = match sys::channel_read(result, &mut header, &mut handles, sys::after_ms(45000)) {
+        Ok(value) => value,
+        Err(dross_rt::Error::PeerClosed) => {
+            let status = os(sys::process_wait(child, sys::after_ms(5000)))?;
+            require(status != 0, "renderer exited without a frame")?;
+            os(sys::close(child))?;
+            os(sys::close(result))?;
+            os(sys::close(root))?;
+            println!(
+                "native-gpu: renderer exited status={status}; checking driver drain without killing its owner"
+            );
+            return Ok(false);
+        }
+        Err(error) => return Err(format!("renderer reply: {error:?}")),
+    };
     if n == 8 && nh == 0 && header[..4] == *b"ABRT" {
         let status = i32::from_le_bytes(header[4..8].try_into().unwrap());
         require(
