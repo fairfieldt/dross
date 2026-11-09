@@ -1,0 +1,290 @@
+//! Native copy-space invariants and a real same-CPU copy responsiveness workload.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use dross_rt::abi::{Error, rights, task, vm};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, sys, thread};
+dross_rt::main!(main);
+const PAGE: u64 = 4096;
+fn map(p: Handle, m: Handle, off: u64, len: u64, at: u64, flags: u64) {
+    sys::process_map(
+        p,
+        m,
+        task::Map {
+            offset: off,
+            length: len,
+            address: at,
+            flags,
+        },
+    )
+    .unwrap();
+}
+fn byte(p: Handle, at: u64, value: Option<u8>) -> u8 {
+    let mut b = [value.unwrap_or(0)];
+    sys::raw(
+        if value.is_some() {
+            dross_rt::abi::sys::PROCESS_WRITE
+        } else {
+            dross_rt::abi::sys::PROCESS_READ
+        },
+        [p.0 as u64, at, b.as_mut_ptr() as u64, 1, 0, 0],
+    )
+    .unwrap();
+    b[0]
+}
+fn process(account: Option<Handle>, name: &str) -> Handle {
+    sys::process_create(account, None, name, None).unwrap()
+}
+fn invariants() {
+    let p = process(None, "copy-source");
+    let child = process(None, "copy-child");
+    let shared = process(None, "vfork-child");
+    let m = sys::mem_create(3 * PAGE, 0).unwrap();
+    let local = sys::vm_map(m, 0, 3 * PAGE, 0, vm::READ | vm::WRITE).unwrap();
+    unsafe {
+        (local as *mut u8).write_volatile(11);
+        ((local + PAGE) as *mut u8).write_volatile(37);
+    }
+    map(p, m, PAGE, PAGE, 0x100000, vm::READ | vm::WRITE);
+    let sliced = Handle(
+        sys::raw(
+            dross_rt::abi::sys::MEM_SLICE,
+            [m.0 as u64, PAGE, PAGE, 0, 0, 0],
+        )
+        .unwrap() as u32,
+    );
+    let read_only = sys::dup(sliced, rights::READ | rights::MAP).unwrap();
+    map(p, read_only, 0, PAGE, 0x200000, vm::READ);
+    let args = [
+        PAGE,
+        PAGE,
+        0x300000,
+        vm::READ | vm::WRITE | vm::INHERIT_SHARED,
+        vm::READ | vm::WRITE,
+        0,
+    ];
+    sys::raw(
+        dross_rt::abi::sys::PROCESS_MAP_EXT,
+        [p.0 as u64, m.0 as u64, args.as_ptr() as u64, 0, 0, 0],
+    )
+    .unwrap();
+    sys::process_vm(p, task::RESERVE, 0x400000, PAGE, 0).unwrap();
+    sys::process_copy_space(p, child, false).unwrap();
+    assert_eq!(byte(child, 0x100000, None), 37);
+    byte(child, 0x100000, Some(99));
+    assert_eq!(byte(child, 0x200000, None), 99);
+    assert_eq!(byte(p, 0x100000, None), 37);
+    assert_eq!(
+        sys::process_vm(child, task::PROTECT, 0x200000, PAGE, vm::READ | vm::WRITE),
+        Err(Error::AccessDenied)
+    );
+    byte(child, 0x300000, Some(55));
+    assert_eq!(byte(p, 0x100000, None), 55);
+    assert_eq!(byte(child, 0x100000, None), 99);
+    let mut absent = [0u8];
+    assert!(
+        sys::raw(
+            dross_rt::abi::sys::PROCESS_READ,
+            [
+                child.0 as u64,
+                0x400000,
+                absent.as_mut_ptr() as u64,
+                1,
+                0,
+                0
+            ]
+        )
+        .is_err()
+    );
+    assert_eq!(sys::process_info(child).unwrap().virtual_bytes, 4 * PAGE);
+    sys::process_copy_space(p, shared, true).unwrap();
+    byte(shared, 0x100000, Some(63));
+    assert_eq!(byte(p, 0x200000, None), 63);
+    sys::vm_unmap(local, 3 * PAGE).unwrap();
+    for h in [p, child, shared, m, sliced, read_only] {
+        sys::close(h).unwrap();
+    }
+    println!(
+        "copy-space: isolation, sliced aliases, offsets, shared inheritance, reservations and permission ceilings passed"
+    );
+}
+fn oom(system: Handle, bounded: bool) {
+    let account = sys::account_create(system, 6 * PAGE).unwrap();
+    let p = process(None, "oom-source");
+    let target = process(Some(account), "oom-target");
+    let small = process(None, "retry-source");
+    let m = sys::mem_create(PAGE, 0).unwrap();
+    map(p, m, 0, PAGE, 0x400000, vm::READ | vm::WRITE);
+    map(small, m, 0, PAGE, 0x400000, vm::READ | vm::WRITE);
+    // A separate object requires another private copy and another table branch.
+    let n = sys::mem_create(PAGE, 0).unwrap();
+    map(p, n, 0, PAGE, 0x40000000, vm::READ | vm::WRITE);
+    let status = sys::process_copy_space(p, target, false);
+    let bytes = sys::process_info(target).unwrap().virtual_bytes;
+    let used = sys::account_info(account).unwrap()[0];
+    println!(
+        "copy-space: oom status={:?} target_bytes={} account_used={}",
+        status, bytes, used
+    );
+    assert_eq!(status, Err(Error::NoMemory));
+    if bounded {
+        assert_eq!(bytes, 0);
+        assert_eq!(used, PAGE);
+        sys::process_copy_space(small, target, false).unwrap();
+    }
+    for h in [p, target, small, m, n] {
+        sys::close(h).unwrap();
+    }
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+}
+struct Trial {
+    ready: AtomicBool,
+    started: AtomicBool,
+    done: AtomicBool,
+    beats: AtomicU64,
+    gap: AtomicU64,
+    start: AtomicU64,
+    end: AtomicU64,
+}
+impl Trial {
+    fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            beats: AtomicU64::new(0),
+            gap: AtomicU64::new(0),
+            start: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+        }
+    }
+}
+fn workload(system: Handle, bounded: bool) {
+    // Real eager work: 128 MiB, 2,048 distinct objects/mappings. No synthetic delay.
+    const OBJECTS: u64 = 2048;
+    const BYTES: u64 = 16 * PAGE;
+    const TOTAL: u64 = OBJECTS * BYTES;
+    let source = process(None, "large-copy-source");
+    for i in 0..OBJECTS {
+        let m = sys::mem_create(BYTES, 0).unwrap();
+        map(
+            source,
+            m,
+            0,
+            BYTES,
+            0x1000000 + i * (BYTES + PAGE),
+            vm::READ | vm::WRITE,
+        );
+        sys::close(m).unwrap();
+    }
+    let target = process(None, "large-copy-target");
+    let state = Arc::new(Trial::new());
+    let observer = state.clone();
+    let mut heartbeat = thread::spawn_joinable(0, move || {
+        let mut last = sys::clock();
+        observer.ready.store(true, Ordering::Release);
+        loop {
+            sys::yield_now();
+            let now = sys::clock();
+            observer.gap.fetch_max(now - last, Ordering::Relaxed);
+            last = now;
+            if observer.started.load(Ordering::Acquire) {
+                observer.beats.fetch_add(1, Ordering::Relaxed);
+            }
+            if observer.done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    })
+    .unwrap();
+    let copying = state.clone();
+    let mut copier = thread::spawn_joinable(0, move || {
+        while !copying.ready.load(Ordering::Acquire) {
+            sys::yield_now();
+        }
+        copying.start.store(sys::clock(), Ordering::Relaxed);
+        copying.started.store(true, Ordering::Release);
+        sys::process_copy_space(source, target, false).unwrap();
+        copying.end.store(sys::clock(), Ordering::Relaxed);
+        copying.done.store(true, Ordering::Release);
+    })
+    .unwrap();
+    let deadline = sys::after_ms(120_000);
+    let mut samples = 0;
+    let mut partial = 0;
+    while !state.done.load(Ordering::Acquire) {
+        let bytes = sys::process_info(target).unwrap().virtual_bytes;
+        samples += 1;
+        if bytes != 0 && bytes != TOTAL {
+            partial += 1;
+        }
+        assert!(sys::clock() < deadline, "real copy stalled");
+        sys::yield_now();
+    }
+    copier.wait_until(deadline).unwrap();
+    heartbeat.wait_until(deadline).unwrap();
+    let elapsed = state.end.load(Ordering::Relaxed) - state.start.load(Ordering::Relaxed);
+    let gap = state.gap.load(Ordering::Relaxed);
+    let beats = state.beats.load(Ordering::Relaxed);
+    println!(
+        "copy-space: responsiveness bytes={} mappings={} elapsed_ns={} max_same_cpu_gap_ns={} beats={} visibility_samples={} partial_samples={}",
+        TOTAL, OBJECTS, elapsed, gap, beats, samples, partial
+    );
+    if bounded {
+        assert_eq!(partial, 0);
+        assert!(
+            beats > 2 && gap < elapsed / 2,
+            "copy must service its same-CPU runnable peer"
+        );
+    }
+    sys::close(target).unwrap();
+    // Terminate a copier while its real copy is running; the target remains empty.
+    let account = sys::account_create(system, 512 << 20).unwrap();
+    let cancelled = process(Some(account), "cancelled-copy");
+    let started = Arc::new(AtomicBool::new(false));
+    let worker = started.clone();
+    let mut copier = thread::spawn_joinable(0, move || {
+        worker.store(true, Ordering::Release);
+        let _ = sys::process_copy_space(source, cancelled, false);
+    })
+    .unwrap();
+    while !started.load(Ordering::Acquire) {
+        sys::yield_now();
+    }
+    let kill_at = sys::after_ms(20);
+    thread::sleep_until(dross_rt::deadline::Deadline::at_monotonic_ns(kill_at));
+    sys::thread_terminate(copier.as_handle()).unwrap();
+    copier.wait_until(sys::after_ms(120_000)).unwrap();
+    let bytes = sys::process_info(cancelled).unwrap().virtual_bytes;
+    let used = sys::account_info(account).unwrap()[0];
+    println!(
+        "copy-space: cancelled target_bytes={} account_used={}",
+        bytes, used
+    );
+    if bounded {
+        assert_eq!(bytes, 0);
+        assert_eq!(used, PAGE);
+        sys::process_copy_space(source, cancelled, true).unwrap();
+        assert_eq!(sys::process_info(cancelled).unwrap().virtual_bytes, TOTAL);
+    }
+    sys::close(cancelled).unwrap();
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+    sys::close(source).unwrap();
+}
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).unwrap();
+    let bounded = b.value("expect") == Some("bounded");
+    assert!(sys::cpu_count() >= 2);
+    invariants();
+    oom(b.handle("system").unwrap(), bounded);
+    workload(b.handle("system").unwrap(), bounded);
+    println!(
+        "copy-space: all checks passed expect={}",
+        if bounded { "bounded" } else { "legacy" }
+    );
+    0
+}
