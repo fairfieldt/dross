@@ -190,7 +190,7 @@ fn exercise(root: Handle) -> Result<()> {
     os(sys::close(root))?;
     Ok(())
 }
-fn mesa_frame(boot: &Bootstrap, root: Handle) -> Result<()> {
+fn mesa_frame(boot: &Bootstrap, root: Handle) -> Result<bool> {
     let image = boot.handle("mesa-frame").ok_or("missing renderer ELF")?;
     let image_size = boot
         .value_u64("mesa-frame-size")
@@ -226,6 +226,20 @@ fn mesa_frame(boot: &Bootstrap, root: Handle) -> Result<()> {
         &mut handles,
         sys::after_ms(45000),
     ))?;
+    if n == 8 && nh == 0 && header[..4] == *b"ABRT" {
+        let status = i32::from_le_bytes(header[4..8].try_into().unwrap());
+        require(
+            status != 0 && os(sys::process_wait(child, sys::after_ms(5000)))? == 1,
+            "invalid renderer abort",
+        )?;
+        os(sys::close(child))?;
+        os(sys::close(result))?;
+        os(sys::close(root))?;
+        println!(
+            "native-gpu: renderer initialization aborted before VkDevice, status={status}; checking driver drain"
+        );
+        return Ok(false);
+    }
     require(n == 32 && nh == 1, "invalid native frame transfer")?;
     let offset = u64::from_le_bytes(header[0..8].try_into().unwrap());
     let length = u64::from_le_bytes(header[8..16].try_into().unwrap());
@@ -297,9 +311,9 @@ fn mesa_frame(boot: &Bootstrap, root: Handle) -> Result<()> {
     println!(
         "native-gpu: native Mesa render/fence/cross-process Memory import and renderer exit passed"
     );
-    Ok(())
+    Ok(true)
 }
-fn run(boot: Bootstrap) -> Result<()> {
+fn run(boot: Bootstrap) -> Result<bool> {
     println!(
         "native-gpu: supervisor source {}",
         option_env!("DROSS_BUILD_SHA").unwrap_or("unrecorded")
@@ -348,7 +362,7 @@ fn run(boot: Bootstrap) -> Result<()> {
         )?;
         os(sys::close(process))?;
         println!("native-gpu: CPU control passed; no PCI/GPU opened");
-        return Ok(());
+        return Ok(true);
     }
     let (control, child_control) = os(sys::channel_create())?;
     let (gpu, child_gpu) = os(sys::channel_create())?;
@@ -399,11 +413,13 @@ fn run(boot: Bootstrap) -> Result<()> {
         n == 8 && nh == 0 && i64::from_le_bytes(ready) == 0,
         "native gpud not ready",
     )?;
-    if boot.handle("mesa-frame").is_some() {
-        mesa_frame(&boot, gpu)?;
+    let is_mesa = boot.handle("mesa-frame").is_some();
+    let success = if is_mesa {
+        mesa_frame(&boot, gpu)?
     } else {
         exercise(gpu)?;
-    }
+        true
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         os(sys::channel_write(control, &1u32.to_le_bytes(), &[]))?;
@@ -430,24 +446,31 @@ fn run(boot: Bootstrap) -> Result<()> {
     )?;
     os(sys::close(process))?;
     os(sys::close(control))?;
-    println!(
-        "native-gpu: native process, Memory buffers, real SDMA/fences and checked shutdown passed"
-    );
-    Ok(())
+    if is_mesa {
+        println!("native-gpu: checked native driver shutdown after Mesa success={success}");
+    } else {
+        println!(
+            "native-gpu: native process, Memory buffers, real SDMA/fences and checked shutdown passed"
+        );
+    }
+    Ok(success)
 }
 fn main() {
     let boot = dross_host::take_bootstrap().expect("native fixture bootstrap");
     let system = boot
         .handle("resource/system")
         .expect("finite return capability");
-    if let Err(error) = run(boot) {
-        println!("native-gpu: GPU_CUSTODY_RETAINED: {error}");
-        let word = AtomicU32::new(0);
-        loop {
-            let _ = sys::park(&word, 0, u64::MAX);
+    let success = match run(boot) {
+        Ok(success) => success,
+        Err(error) => {
+            println!("native-gpu: GPU_CUSTODY_RETAINED: {error}");
+            let word = AtomicU32::new(0);
+            loop {
+                let _ = sys::park(&word, 0, u64::MAX);
+            }
         }
-    }
+    };
     println!("native-gpu: checked finite return in 80 seconds");
     std::thread::sleep(Duration::from_secs(80));
-    sys::system_exit(system, 0);
+    sys::system_exit(system, if success { 0 } else { 1 });
 }

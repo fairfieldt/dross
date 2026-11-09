@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Configure the native RADV prototype against the native runtime archive."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ command = [
     '--buildtype', 'release',
 ]
 if (OUT/'build-mesa/meson-private/coredata.dat').exists():
-    command.append('--wipe')
+    command.append('--reconfigure')
 options = [
     'b_ndebug=true', 'llvm=disabled', 'amd-use-llvm=false', 'gallium-drivers=[]',
     'vulkan-drivers=amd', 'platforms=[]', 'egl=disabled', 'gbm=disabled',
@@ -29,6 +30,20 @@ options = [
     'build-tests=false', 'video-codecs=[]', 'tools=[]', 'shader-cache=disabled',
     'vulkan-layers=[]',
 ]
+# Native images have no dl_iterate_phdr/dlopen build-id discovery. Supply RADV's
+# supported override from the pinned inputs and all native runtime/build sources.
+identity_files = [*HERE.rglob('*.py'), *HERE.joinpath('patches').glob('*.patch'),
+                  *ROOT.joinpath('c-runtime/src').rglob('*.rs'),
+                  *ROOT.joinpath('c-runtime/c').glob('*'),
+                  *ROOT.joinpath('c-runtime/include').glob('*'),
+                  ROOT/'c-runtime/build.rs', ROOT/'c-runtime/Cargo.toml', ROOT/'c-runtime/Cargo.lock',
+                  *OUT.joinpath('sources').glob('*.tar.*')]
+identity_inputs = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in sorted(identity_files) if path.is_file()}
+identity_record = {'files': identity_inputs, 'compiler': 'zig-0.14.1', 'target': 'x86_64', 'options': options.copy()}
+identity = hashlib.sha256(json.dumps(identity_record, sort_keys=True).encode()).hexdigest()
+options.append('radv-build-id='+identity)
+(LOG/'native-build-id.json').write_text(json.dumps({'radv_build_id': identity, **identity_record}, indent=2)+'\n')
 command.extend('-D'+option for option in options)
 (LOG/'mesa-configure-command.json').write_text(json.dumps(command, indent=2)+'\n')
 with (LOG/'mesa-configure.log').open('w') as log:

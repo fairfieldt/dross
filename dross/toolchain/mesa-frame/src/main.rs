@@ -11,6 +11,7 @@ static RESULT: OnceLock<Handle> = OnceLock::new();
 unsafe extern "C" {
     fn mesa_frame_check(gpu: u32) -> i32;
     fn mesa_runtime_check() -> i32;
+    fn dross_mesa_has_device() -> i32;
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn dross_mesa_publish_frame(pointer: *mut c_void, length: usize) -> i32 {
@@ -51,11 +52,17 @@ pub extern "C" fn dross_mesa_publish_frame(pointer: *mut c_void, length: usize) 
 fn main() {
     dross_c_runtime::link();
     let boot = dross_host::take_bootstrap().expect("native renderer bootstrap");
+    unsafe {
+        std::env::set_var("RADV_DEBUG", "startup");
+    }
     if boot
         .values
         .iter()
         .any(|(name, value)| name == "arg" && value == "runtime-check")
     {
+        unsafe {
+            std::env::set_var("RADV_FORCE_FAMILY", "tahiti");
+        }
         assert_eq!(unsafe { mesa_runtime_check() }, 0);
         dross_c_runtime::finish();
         return;
@@ -72,6 +79,17 @@ fn main() {
     );
     let status =
         unsafe { mesa_frame_check(boot.handle("gpu").expect("explicit GPU capability").0) };
+    if status != 0 && unsafe { dross_mesa_has_device() } == 0 {
+        let mut message = b"ABRT".to_vec();
+        message.extend_from_slice(&status.to_le_bytes());
+        if sys::channel_write(*RESULT.get().unwrap(), &message, &[]).is_ok() {
+            println!(
+                "native-mesa-frame: initialization failed before VkDevice; requesting checked abort status={status}"
+            );
+            dross_c_runtime::finish();
+            std::process::exit(1);
+        }
+    }
     if status != 0 {
         println!("native-mesa-frame: GPU_CUSTODY_RETAINED status={status}");
         let word = AtomicU32::new(0);
