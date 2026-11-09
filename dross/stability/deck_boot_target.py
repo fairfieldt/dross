@@ -204,7 +204,7 @@ def execute(config, target, backend, out):
             current=backend.wait('steamos',config['snapshot_boot_id'])
             restored=backend.remote('restore');update(return_evidence=restored)
             if target=='steamos':
-                update(status='pass',safe_to_release=True,target_verified=True,phase='verified',boot_id=current['boot_id']);return state
+                update(status='pass',safe_to_release=True,target_verified=True,phase='verified',boot_id=current['boot_id'],seconds=round(time.monotonic()-started,3));return state
         else:
             # Never repair unknown initial state; repair is restricted to an observed owned return.
             if current['raw_base64']!=config['raw_base64']: raise ValueError('initial EFI baseline differs')
