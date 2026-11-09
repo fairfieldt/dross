@@ -341,6 +341,9 @@ Once the eSPI configuration owner is attempted, MEM_PHYSICAL cannot create a
 new mapping overlapping its 0xfec20000..0xfec20fff page. The reservation survives
 quarantine; current AML grants do not overlap it. Trusted pcid filters the
 LPC kernel-owned BDF, and the existing 8237 I/O reservation stays permanent.
+The LPC function's own ECAM page stays mappable through MEM_PHYSICAL (unlike
+the AMD IOMMU's page and register windows): acpid's AML needs it. DMA_ATTACH
+refuses both kernel-owned BDFs.
 AML's separate trusted ECAM fields can change LPC decode/LDRQ0, which is why
 preflight rechecks after `_PTS`. These checks exclude new bus-master generation
 under an exclusive unused-fabric owner. They are not an integrated

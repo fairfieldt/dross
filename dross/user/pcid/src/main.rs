@@ -549,7 +549,8 @@ fn main(boot: Handle) -> i32 {
     let buses: Vec<u8> = b.value("ecam-buses").unwrap_or("0 0").split(' ').filter_map(|v| v.parse().ok()).collect();
     let (first, last) = (buses[0], buses[1]);
     let size = ((last - first) as u64 + 1) << 20;
-    // The kernel refuses the pages of the functions it keeps (the IOMMU, the Deck's LPC bridge): map around them.
+    // The kernel refuses the AMD IOMMU function's page: map around it. Kernel-owned functions still mapped (the
+    // Deck's LPC bridge) are filtered through kernel-owned-bdfs as before.
     let ecam: Vec<_> = sys::map_physical_runs(ecam_res, base, size, vm::READ | vm::WRITE).expect("ecam map")
         .into_iter().map(|(phys, len, at)| (phys - base, len, at)).collect();
     let refused = (size - ecam.iter().map(|r| r.1).sum::<u64>()) / 4096;
