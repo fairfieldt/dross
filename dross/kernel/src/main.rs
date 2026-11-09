@@ -158,7 +158,6 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     heap::init();
     mem::record_ram(&info.memory_map());
     cpu::init_bsp();
-    mem::reclaim_boot_services(&info.memory_map());
     let acpi = firmware::Acpi::find(info);
     time::init(&acpi);
     apic::init(&acpi);
@@ -181,6 +180,9 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
+    // Firmware drivers (USB, network, storage) may still be doing DMA into their boot services buffers: hand those
+    // pages out only once the IOMMU blocks every unattached device. Until then only conventional memory is used.
+    mem::reclaim_boot_services(&info.memory_map());
     pm::configure_platform(&acpi);
     #[cfg(feature = "pm-platform-test")]
     pm_qemu::platform_test(info, &acpi);
