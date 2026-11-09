@@ -105,6 +105,7 @@ def main():
     import quake_assets
     modules['quake-assets'] = quake_assets.build(data, OUTPUT / 'quake-assets.ext4')
     modules['oscar-quakeserver']=ROOT/'desktop/quake-wgpu/server/target/musl-riscv64/bin/oscar-quakeserver'
+    quake_assets.audit(modules, root_archive, OUTPUT / 'quake-native-manifest.json')
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
     modules['six-run'] = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release/six-run'

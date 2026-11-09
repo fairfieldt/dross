@@ -40,9 +40,9 @@ fn main(boot: Handle) -> i32 {
     }
     // The original provider must still receive this offer, rather than the asset fsd.
     let worker = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
-        let message = owned::receive(provider.as_handle(), Deadline::from_now(Duration::from_secs(10))).unwrap();
+        let message = owned::receive(provider.as_handle().as_untyped(), Deadline::from_now(Duration::from_secs(10))).unwrap();
         let offer = directory::decode_offer(message).unwrap();
-        owned::try_send(provider.as_handle(), directory::offer_reply(offer.id, 0).unwrap()).unwrap();
+        owned::try_send(provider.as_handle().as_untyped(), directory::offer_reply(offer.id, 0).unwrap()).unwrap();
     }).unwrap();
     drop(client.connect("files", schema::PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, soon()).unwrap());
     worker.join().unwrap();

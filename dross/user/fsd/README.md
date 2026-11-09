@@ -372,3 +372,7 @@ The independent recovery, parent check and physical boot logs are
 `fs-counter-fix-netlog.txt` in the same archive. The physical boot also passed
 60 native and 28 POSIX checks. Physical recovery was tested by reboot; host
 interruption tests stop between block writes. No throughput measurements were taken.
+
+`%assets-only=1 %assets-root=PATH` registers only the read-only `assets` service.
+Use it for a separate immutable RAM asset image beside a writable home fsd; it
+does not register or replace `files`, `files-read`, `programs` or `source`.

@@ -1,6 +1,7 @@
 """Package Quake data for the existing read-only fsd RAM block service."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -33,3 +34,46 @@ def build(data, output):
               'runtime': 'read-only fsd over an immutable RAM block image; no NVMe writes'}
     output.with_suffix('.json').write_text(json.dumps(record, indent=2) + '\n')
     return output
+
+
+def audit(modules, root_archive, output):
+    """Record the actual native/hosted ABI and the matched packaged PAK/runtime."""
+    import struct
+    import sys
+    import tarfile
+    import fetch_tools
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'toolchain'))
+    from elf import check
+    def elf(data, name):
+        record = fetch_tools.elf_record(data, name)
+        if record is None:
+            raise ValueError('expected RV64 ELF: ' + name)
+        flags = struct.unpack_from('<I', data, 48)[0]
+        if flags & 6 != 4:
+            raise ValueError('expected RV64 double-float ABI: ' + name)
+        return dict(record, flags=flags, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
+    images = {}
+    for name in ['oscar-quake-wgpu', 'oscar-quake-session']:
+        check(modules[name], 'riscv64')
+        images[name] = elf(modules[name].read_bytes(), name)
+    for name in ['oscar-wgpu-service', 'oscar-quakeserver']:
+        images[name] = elf(modules[name].read_bytes(), name)
+        if images[name]['interpreter'] != '/lib/ld-musl-riscv64.so.1':
+            raise ValueError('hosted image loader mismatch: ' + name)
+    root = {}
+    with tarfile.open(root_archive) as archive:
+        for member in archive:
+            name = member.name.removeprefix('./')
+            if member.isfile() and (name.startswith('usr/lib/') and '.so' in name or name == 'lib/ld-musl-riscv64.so.1'):
+                data = archive.extractfile(member).read()
+                if data.startswith(b'\x7fELF'):
+                    root[name] = elf(data, name)
+        pak = archive.extractfile('root/quake/id1/pak0.pak').read()
+    assets = json.loads(modules['quake-assets'].with_suffix('.json').read_text())
+    if hashlib.sha256(pak).hexdigest() != assets['files']['id1/pak0.pak']['sha256']:
+        raise ValueError('native assets and hosted server PAK differ')
+    record = {'images': images, 'ram_runtime': root, 'assets': assets,
+              'source': os.environ.get('DROSS_SOURCE_SHA'), 'backend': 'gles',
+              'gpu_delegation': 'launcher and native session each mint fresh protocol::gpu::connections',
+              'qualification': 'packaging/ABI only; physical rendering and input require board acceptance'}
+    output.write_text(json.dumps(record, indent=2) + '\n')
