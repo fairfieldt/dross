@@ -606,8 +606,8 @@ the standard a56 desktop. Terminal, keyboard, SD-backed files and both saved
 25.3 seconds. The exact `Dross SD` entry D032 remains outside the unchanged
 BootOrder, with no BootNext. USB and SD user inventories matched before/after.
 Evidence: `results/deck-sd-main-functional-20261108/controller-named-a56/`.
-Manual Boot Manager selection, current-production undocked acceptance and full
-Cargo usability remain separate gates.
+Manual Boot Manager selection, current-production undocked acceptance and Six
+GUI usability on SD remain separate gates; the cold CLI measurements are below.
 
 A later named production trial from published source `f1a26f3f` appended D032
 after the existing BootOrder entries. It booted the expected production image
@@ -642,8 +642,9 @@ Rust startup exceeded its 180-second control
 bound; this remains an unqualified usability result for that pilot. The current
 driver uses validated four-bit support at the same 25 MHz clock, switching the
 card before the host. Reads batch at most 64 KiB through CMD18 with a programmed
-block count and AutoCMD12; a whole transfer has a one-second bound. Single-sector
-reads keep CMD17, and writes retain bounded single-block CMD24. There is no DMA
+block count and AutoCMD12. Polling waits within a batch share a one-second
+deadline; this does not bound time spent preempted or executing ready transfers.
+Single-sector reads keep CMD17, and writes retain bounded single-block CMD24. There is no DMA
 or automatic error recovery: a transfer failure poisons the owner.
 
 Two later cold physical runs of the full production desktop saved, synced and
