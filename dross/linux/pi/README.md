@@ -41,7 +41,7 @@ to `linux/mkroot.py` when creating a new filesystem-backed Unix root. It adds
 `/opt/pi`, `/usr/bin/pi` and `/usr/bin/webb3-daemon`; check for an existing
 installation at those destinations first. It keeps the root's shell, musl
 loader, libraries, certificate configuration, home directories and accounts.
-Use the matching unixd and Netstack3 service from this branch. The root needs
+Use the matching kernel, unixd, fsd and Netstack3 service from this branch. The root needs
 `/lib/ld-musl-x86_64.so.1` (the existing Alpine 3.24 Unix userland),
 BusyBox or equivalent shell tools, a writable home, and the normal network
 service. Do not place the dependency tree in the boot RAM archive: it exceeds
