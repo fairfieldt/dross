@@ -331,6 +331,41 @@ fn large_anonymous(system: Handle, bounded: bool) {
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
     sys::close(account).unwrap();
 }
+/// mprotect of one page in the middle of a large anonymous mapping: it splits the mapping in three. Off unless the
+/// bootstrap asks (`%split_gib=N`), since the guest needs that much memory.
+fn large_split(system: Handle, gib: u64) {
+    let bytes = gib << 30;
+    let account = sys::account_create(system, bytes + (64 << 20)).unwrap();
+    let space = process(Some(account), "large-split");
+    let memory = sys::mem_create_in(account, bytes, vm::PAGED).unwrap();
+    let at = sys::process_map(
+        space,
+        memory,
+        task::Map {
+            offset: 0,
+            length: bytes,
+            address: 0,
+            flags: vm::READ | vm::WRITE,
+        },
+    )
+    .unwrap();
+    // As Linux does: only the mapping holds the memory.
+    sys::close(memory).unwrap();
+    let middle = at + bytes / 2;
+    let started = sys::clock();
+    sys::process_vm(space, task::PROTECT, middle, PAGE, vm::READ).unwrap();
+    let protect = sys::clock() - started;
+    let started = sys::clock();
+    sys::process_vm(space, task::UNMAP, middle, PAGE, 0).unwrap();
+    let unmap = sys::clock() - started;
+    println!(
+        "copy-space: split of {} GiB: protect one page {} ns, unmap it {} ns",
+        gib, protect, unmap
+    );
+    sys::process_vm(space, task::UNMAP, at, bytes, 0).unwrap();
+    sys::close(space).unwrap();
+    sys::close(account).unwrap();
+}
 struct Trial {
     ready: AtomicBool,
     started: AtomicBool,
@@ -517,6 +552,9 @@ fn workload(system: Handle, bounded: bool) {
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     let bounded = b.value("expect") == Some("bounded");
+    if let Some(gib) = b.value("split_gib").and_then(|v| v.parse().ok()) {
+        large_split(b.handle("system").unwrap(), gib);
+    }
     assert!(sys::cpu_count() >= 2);
     invariants();
     paged_copy(bounded);
