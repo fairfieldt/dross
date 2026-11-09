@@ -60,9 +60,6 @@ fn main() {
         .iter()
         .any(|(name, value)| name == "arg" && value == "runtime-check")
     {
-        unsafe {
-            std::env::set_var("RADV_FORCE_FAMILY", "tahiti");
-        }
         assert_eq!(unsafe { mesa_runtime_check() }, 0);
         dross_c_runtime::finish();
         return;

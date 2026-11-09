@@ -6,6 +6,7 @@
 extern "C" PFN_vkVoidFunction radv_GetInstanceProcAddr(VkInstance,
                                                        const char *);
 extern "C" int dross_mesa_gpud_initialize(uint32_t);
+extern "C" int dross_test_radv_cache_uuid(void *);
 extern "C" int dross_mesa_publish_frame(void *, size_t);
 static bool device_created;
 extern "C" int dross_mesa_has_device() { return device_created; }
@@ -109,7 +110,8 @@ extern "C" int mesa_frame_check(uint32_t gpu) {
   DEVICE_FN(vkGetImageMemoryRequirements)
   DEVICE_FN(vkAllocateMemory)
   DEVICE_FN(vkBindImageMemory)
-  DEVICE_FN(vkCreateBuffer) DEVICE_FN(vkGetBufferMemoryRequirements) DEVICE_FN(
+  DEVICE_FN(vkCreateBuffer)
+  DEVICE_FN(vkGetBufferMemoryRequirements) DEVICE_FN(
       vkBindBufferMemory) DEVICE_FN(vkMapMemory) DEVICE_FN(vkUnmapMemory)
       DEVICE_FN(vkCreateImageView) DEVICE_FN(vkCreateRenderPass) DEVICE_FN(
           vkCreateFramebuffer) DEVICE_FN(vkCreateShaderModule)
@@ -400,13 +402,17 @@ extern "C" int mesa_runtime_check() {
   info.pApplicationInfo = &app;
   OK(vkCreateInstance(&info, nullptr, &instance));
   InstanceLifetime lifetime{instance};
-  INSTANCE_FN(vkEnumeratePhysicalDevices)
-  uint32_t count = 0;
-  OK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
-  if (count != 1)
+  unsigned char first[16] = {}, second[16] = {};
+  if (dross_test_radv_cache_uuid(first) || dross_test_radv_cache_uuid(second) ||
+      memcmp(first, second, 16))
     return 13;
-  printf("native-mesa-frame: CPU model physical-device/cache identity check "
-         "passed; no GPU execution\n");
+  unsigned nonzero = 0;
+  for (auto byte : first)
+    nonzero |= byte;
+  if (!nonzero)
+    return 14;
+  printf(
+      "native-mesa-frame: actual RADV cache UUID path passed without a GPU\n");
   printf("native-mesa-frame: Vulkan instance/runtime check passed without a "
          "GPU\n");
   return 0;

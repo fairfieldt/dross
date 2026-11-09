@@ -39,7 +39,7 @@ identity_files = [*HERE.rglob('*.py'), *HERE.joinpath('patches').glob('*.patch')
                   ROOT/'c-runtime/build.rs', ROOT/'c-runtime/Cargo.toml', ROOT/'c-runtime/Cargo.lock',
                   *OUT.joinpath('sources').glob('*.tar.*')]
 identity_inputs = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-                   for path in sorted(identity_files) if path.is_file()}
+                   for path in sorted(identity_files) if path.is_file() and not path.name.startswith("._")}
 identity_record = {'files': identity_inputs, 'compiler': 'zig-0.14.1', 'target': 'x86_64', 'options': options.copy()}
 identity = hashlib.sha256(json.dumps(identity_record, sort_keys=True).encode()).hexdigest()
 options.append('radv-build-id='+identity)

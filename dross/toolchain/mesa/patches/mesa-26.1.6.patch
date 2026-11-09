@@ -218,7 +218,23 @@
            system("clrxdisasm --version > /dev/null 2>&1") == 0;
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -901,6 +901,16 @@
+@@ -353,6 +353,15 @@
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+    return 0;
+ }
++
++#if defined(__dross__) && !AMD_LLVM_AVAILABLE
++/* Native acceptance exercises the actual cache-identity path without a device. */
++int dross_test_radv_cache_uuid(void *uuid);
++int dross_test_radv_cache_uuid(void *uuid)
++{
++   return radv_device_get_cache_uuid(NULL, uuid);
++}
++#endif
+ 
+ static void
+ radv_get_driver_uuid(void *uuid)
+@@ -901,6 +910,16 @@
           pdev->video_encode_enabled && pdev->info.vcn_ip_version >= VCN_2_0_0 && pdev->info.vcn_ip_version != VCN_2_2_0,
     };
     *out_ext = ext;
