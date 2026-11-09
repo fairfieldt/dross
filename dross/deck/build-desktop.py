@@ -119,14 +119,14 @@ TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
-# Waits for trashcan's port, then one request: BusyBox's wget has no --header here, so plain HTTP/1.0 through nc,
-# whose input stays open while the reply comes (BusyBox nc stops when its input ends). The first answer includes
-# warming up, so it gets 100 s.
+# Waits for trashcan's port, then one request. This BusyBox's wget has no --header and its nc no -w or -z, so plain
+# HTTP/1.0 through nc under timeout. nc runs until the server closes: 143 (killed by timeout) means it connected.
+# The first answer includes warming up, so it gets 100 s.
 open=
 for i in $(seq 1 60); do
     for host in 127.0.0.1 ADDRESS; do
-        error=$(nc -w 2 $host 8000 </dev/null 2>&1); code=$?
-        [ $code = 0 ] && { open=$host; break 2; }
+        error=$(timeout 3 nc $host 8000 </dev/null 2>&1); code=$?
+        [ $code = 0 -o $code = 143 ] && { open=$host; break 2; }
         [ $((i % 10)) = 1 ] && echo "trashcan-check: $host:8000 at $(cut -d' ' -f1 /proc/uptime) s: exit $code $error"
     done
     sleep 1
@@ -134,7 +134,7 @@ done
 [ -n "$open" ] || { echo "trashcan-check: port 8000 never opened"; exit 1; }
 echo "trashcan-check: $open:8000 open at $(cut -d' ' -f1 /proc/uptime) s"
 body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
-reply=$( (printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body"; sleep 100) | nc -w 100 $open 8000)
+reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body" | timeout 100 nc $open 8000)
 echo "trashcan-check: reply at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | tail -c 400)"
 case "$reply" in *output_text*) exit 0 ;; esac
 exit 1
