@@ -174,6 +174,8 @@ pub fn reap_deferred() {
 
 #[cfg(feature = "audit-test")]
 pub fn audit_test() {
+    // Segments earlier audits emptied (65530 mappings' tree nodes) would otherwise come back during this one.
+    while has_retired() { reap_deferred(); }
     let before = crate::mem::free_bytes();
     let mut large = alloc::vec::Vec::<u8>::new();
     large.try_reserve_exact(80 << 20).unwrap();

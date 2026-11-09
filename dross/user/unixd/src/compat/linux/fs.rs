@@ -208,6 +208,14 @@ impl Drop for File {
 
 impl File {
     pub fn new(kind: Kind, flags: u32) -> Arc<File> {
+        // Sockets are bidirectional. libuv uses F_GETFL to decide whether an
+        // inherited descriptor can be written before attempting any I/O.
+        let socket = match &kind {
+            Kind::Stream(end) => !end.is_pipe(),
+            Kind::Socket(_) | Kind::Listener(_) | Kind::Net(_) | Kind::Netlink(_) => true,
+            _ => false,
+        };
+        let flags = if socket { (flags & !O_ACCMODE) | 2 } else { flags };
         Self::with_memory_rights(kind, flags, None)
     }
 
@@ -1307,7 +1315,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             files
                 .insert_pair(
                     File::new(Kind::Stream(r), flags & O_NONBLOCK),
-                    File::new(Kind::Stream(w), flags & O_NONBLOCK),
+                    File::new(Kind::Stream(w), (flags & O_NONBLOCK) | 1),
                     flags & O_CLOEXEC != 0,
                     |first, second| {
                         let mut bytes = [0u8; 8];

@@ -11,7 +11,7 @@ use crate::mem;
 
 const PAGE: u64 = 4096;
 const MAX_VIEW_DEPTH: u8 = 16;
-const VIEW_METADATA: u64 = 256;
+pub(crate) const VIEW_METADATA: u64 = 256;
 /// Long allocations take interrupts every 2 MiB, about 200 us of zeroing.
 const WINDOW_PAGES: usize = 512;
 /// A fork owns its unpublished work; release every shared guard before this checkpoint.
@@ -29,8 +29,9 @@ enum Kind {
     /// Owned frames, one per page.
     Pages(Vec<u64>),
     Slice(Arc<Memory>, u64),
-    /// Linux anonymous ranges: independent page ownership permits partial unmap.
-    SharedPages(Vec<PageRef>),
+    /// Linux anonymous ranges and fork copies: a range of a shared page array. Views of other ranges are O(1),
+    /// and a page goes when no view covers it, so unmapping part of a range frees that part.
+    SharedPages(PageRange),
     /// Owned contiguous frames.
     Contiguous(u64),
     /// Immutable boot module frames, pinned for the machine lifetime.
@@ -219,6 +220,132 @@ impl PageRef {
     }
 }
 
+/// Page references that views share by range. Each page's reference is held while some view covers it, counted per
+/// run of pages rather than per page: a view of a range costs a few boundary updates, not a pass over its pages.
+struct PageArray {
+    pages: Vec<core::cell::UnsafeCell<core::mem::ManuallyDrop<PageRef>>>,
+    /// Views covering [key, next key); the last key is the length, covered by none.
+    coverage: spin::Mutex<alloc::collections::BTreeMap<usize, u32>>,
+}
+// SAFETY: a page's reference is read only while a view covers it, and dropped once, under `coverage`, when the last
+// view covering it goes; PageRef itself is Send and Sync.
+unsafe impl Sync for PageArray {}
+unsafe impl Send for PageArray {}
+
+impl PageArray {
+    /// Covered once, by the view this returns.
+    fn new(pages: Vec<PageRef>) -> Result<PageRange, Error> {
+        let len = pages.len();
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+        cells.extend(pages.into_iter().map(|page| core::cell::UnsafeCell::new(core::mem::ManuallyDrop::new(page))));
+        let mut coverage = alloc::collections::BTreeMap::new();
+        coverage.insert(0, 1);
+        coverage.insert(len, 0);
+        Ok(PageRange {
+            array: Arc::new(PageArray {
+                pages: cells,
+                coverage: spin::Mutex::new(coverage),
+            }),
+            start: 0,
+            len,
+        })
+    }
+
+    fn phys(&self, index: usize) -> u64 {
+        // SAFETY: the caller's view covers `index`, so its reference is live.
+        unsafe { (*self.pages[index].get()).phys() }
+    }
+
+    /// Makes `at` a boundary of the coverage runs.
+    fn cut(coverage: &mut alloc::collections::BTreeMap<usize, u32>, at: usize) {
+        let count = *coverage.range(..=at).next_back().unwrap().1;
+        coverage.entry(at).or_insert(count);
+    }
+
+    /// Adds a view of [start, end), which an existing view covers.
+    fn retain(&self, start: usize, end: usize) {
+        let mut coverage = self.coverage.lock();
+        Self::cut(&mut coverage, start);
+        Self::cut(&mut coverage, end);
+        for (_, count) in coverage.range_mut(start..end) {
+            *count += 1;
+        }
+        Self::merge(&mut coverage, start, end);
+    }
+
+    /// Ends a view of [start, end): the references to the pages no other view covers go.
+    fn release(&self, start: usize, end: usize) {
+        if start == end {
+            return;
+        }
+        let mut coverage = self.coverage.lock();
+        Self::cut(&mut coverage, start);
+        Self::cut(&mut coverage, end);
+        let mut runs = coverage.range_mut(start..=end).peekable();
+        while let Some((&at, count)) = runs.next() {
+            if at == end {
+                break;
+            }
+            *count -= 1;
+            if *count == 0 {
+                let stop = runs.peek().map_or(end, |(next, _)| **next);
+                for page in &self.pages[at..stop] {
+                    // SAFETY: the last view covering this page is going, and holds `coverage`.
+                    unsafe { core::mem::ManuallyDrop::drop(&mut *page.get()) };
+                }
+            }
+        }
+        Self::merge(&mut coverage, start, end);
+    }
+
+    /// Drops boundaries in [start, end] between runs with equal counts.
+    fn merge(coverage: &mut alloc::collections::BTreeMap<usize, u32>, start: usize, end: usize) {
+        for at in [start, end] {
+            let Some((_, &before)) = coverage.range(..at).next_back() else {
+                continue;
+            };
+            if coverage.get(&at) == Some(&before) && coverage.range(at + 1..).next().is_some() {
+                coverage.remove(&at);
+            }
+        }
+    }
+}
+
+/// A view of [start, start+len) of a page array.
+struct PageRange {
+    array: Arc<PageArray>,
+    start: usize,
+    len: usize,
+}
+impl PageRange {
+    fn phys(&self, index: usize) -> u64 {
+        assert!(index < self.len);
+        self.array.phys(self.start + index)
+    }
+    /// A view of [offset, offset+len) of this one.
+    fn view(&self, offset: usize, len: usize) -> PageRange {
+        let start = self.start + offset;
+        self.array.retain(start, start + len);
+        PageRange {
+            array: self.array.clone(),
+            start,
+            len,
+        }
+    }
+    /// Releases the last `count` pages of this view.
+    fn shrink(&mut self, count: usize) {
+        let end = self.start + self.len;
+        self.array.release(end - count, end);
+        self.len -= count;
+    }
+}
+impl Drop for PageRange {
+    fn drop(&mut self) {
+        self.array.release(self.start, self.start + self.len);
+    }
+}
+
 impl Clone for PageRef {
     fn clone(&self) -> PageRef {
         self.set.page(self.index as usize)
@@ -366,12 +493,10 @@ impl Memory {
         Self::anonymous_paged_in(size, crate::account::current())
     }
 
+    /// For a caller that holds no spin lock, as with `anonymous_preemptible`: Linux maps gigabytes this way, and
+    /// this CPU keeps taking interrupts and running other threads while they are zeroed.
     pub fn anonymous_paged_in(size: u64, account: Arc<Account>) -> Result<Memory, Error> {
-        Self::paged_in(size, account, false)
-    }
-
-    fn paged_in(size: u64, account: Arc<Account>, preemptible: bool) -> Result<Memory, Error> {
-        let mut memory = Self::allocate_in(size, false, false, account, preemptible)?;
+        let mut memory = Self::allocate_in(size, false, false, account, true)?;
         let count = (size / PAGE) as usize;
         let mut pages = Vec::new();
         pages
@@ -380,8 +505,17 @@ impl Memory {
         let Kind::Pages(frames) = &memory.kind else {
             unreachable!()
         };
+        let window = |i: usize| {
+            if i % WINDOW_PAGES == WINDOW_PAGES - 1 {
+                crate::sched::preemption_window();
+            }
+        };
+        let frames = frames.iter().enumerate().map(|(i, &phys)| {
+            window(i);
+            phys
+        });
         // On failure `memory` still owns its frames and charge.
-        let set = match FrameSet::new(frames.iter().copied(), memory._charge.take().unwrap()) {
+        let set = match FrameSet::new(frames, memory._charge.take().unwrap()) {
             Ok(set) => set,
             Err(charge) => {
                 memory._charge = Some(charge);
@@ -389,22 +523,36 @@ impl Memory {
             }
         };
         memory.kind = Kind::Pages(Vec::new());
-        pages.extend((0..count).map(|i| set.page(i)));
-        memory.kind = Kind::SharedPages(pages);
+        pages.extend((0..count).map(|i| {
+            window(i);
+            set.page(i)
+        }));
+        memory.kind = Kind::SharedPages(PageArray::new(pages)?);
         Ok(memory)
     }
 
-    /// Eager fork copies each physical page once, preserving aliases across views.
-    /// The caller owns its preparation state and holds no spin lock.
+    /// Eager fork copies each physical page of [offset, offset+len) once, preserving aliases across views and
+    /// mappings; the copy is `len` bytes long. The caller owns its preparation state and holds no spin lock: pages a
+    /// pager hasn't filled yet are brought in first, which can wait for the pager.
     pub fn copy_for_fork(
         &self,
+        offset: u64,
+        len: u64,
         account: Arc<Account>,
         copies: &mut PageCopies,
     ) -> Result<Memory, Error> {
         if !self.is_ram() {
             return Err(Error::AccessDenied);
         }
-        let count = (self.size / PAGE) as usize;
+        if offset % PAGE != 0
+            || len % PAGE != 0
+            || len == 0
+            || offset.checked_add(len).is_none_or(|end| end > self.size)
+        {
+            return Err(Error::OutOfRange);
+        }
+        let first = (offset / PAGE) as usize;
+        let count = (len / PAGE) as usize;
         let mut pages = Vec::new();
         pages
             .try_reserve_exact(count)
@@ -423,26 +571,62 @@ impl Memory {
         }
         let mut fresh = Fresh(Vec::new());
         let mut seen = alloc::collections::BTreeSet::new();
-        for index in 0..count {
-            if index % FORK_WINDOW_PAGES == 0 {
-                fork_checkpoint()?;
+        // Charged a window at a time, before that window's frames are taken: a fork the account can't pay for
+        // fails without first drawing on the machine's free memory.
+        let mut charge: Option<Charge> = None;
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact(FORK_WINDOW_PAGES.min(count))
+            .map_err(|_| Error::NoMemory)?;
+        let mut window = 0;
+        while window < count {
+            fork_checkpoint()?;
+            let n = (count - window).min(FORK_WINDOW_PAGES);
+            let at = (first + window) as u64 * PAGE;
+            // A page a pager hasn't filled has no frame (`page_phys` is 0): copying that would copy physical page 0.
+            self.fault_in(at, n as u64 * PAGE)?;
+            sources.clear();
+            for index in first + window..first + window + n {
+                let source = self.page_phys(index);
+                if source == 0 && self.paged {
+                    // Published frames never change, so this is a pager that answered without one.
+                    return Err(Error::PeerClosed);
+                }
+                if !copies.0.contains_key(&source) && seen.insert(source) {
+                    sources.push(source);
+                }
             }
-            let source = self.page_phys(index);
-            if !copies.0.contains_key(&source) && seen.insert(source) {
-                fresh.0.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                let phys = allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
-                // SAFETY: both frames are resident RAM, the destination is fresh.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        mem::virt(source) as *const u8,
-                        mem::virt(phys) as *mut u8,
-                        PAGE as usize,
-                    )
-                };
-                fresh.0.push((source, phys));
+            if !sources.is_empty() {
+                let bytes = sources.len() as u64 * PAGE;
+                let more = account.reserve(bytes)?;
+                match &mut charge {
+                    Some(charge) => charge.absorb(more),
+                    None => charge = Some(more),
+                }
+                ensure_free(bytes)?;
+                fresh
+                    .0
+                    .try_reserve(sources.len())
+                    .map_err(|_| Error::NoMemory)?;
+                for &source in &sources {
+                    let phys = allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
+                    // SAFETY: both frames are resident RAM, the destination is fresh.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            mem::virt(source) as *const u8,
+                            mem::virt(phys) as *mut u8,
+                            PAGE as usize,
+                        )
+                    };
+                    fresh.0.push((source, phys));
+                }
             }
+            window += n;
         }
-        let charge = account.reserve(fresh.0.len() as u64 * PAGE)?;
+        let charge = match charge {
+            Some(charge) => charge,
+            None => account.reserve(0)?,
+        };
         let set = FrameSet::new_for_fork(fresh.0.iter().map(|&(_, phys)| phys), charge)?;
         let made: Vec<(u64, u64)> = core::mem::take(&mut fresh.0);
         for (i, &(source, _)) in made.iter().enumerate() {
@@ -459,15 +643,15 @@ impl Memory {
             if index % FORK_WINDOW_PAGES == 0 {
                 fork_checkpoint()?;
             }
-            pages.push(copies.0[&self.page_phys(index)].clone());
+            pages.push(copies.0[&self.page_phys(first + index)].clone());
         }
         Ok(Memory {
             paged: false,
             depth: 0,
             _metadata: None,
             _lease: None,
-            size: self.size,
-            kind: Kind::SharedPages(pages),
+            size: len,
+            kind: Kind::SharedPages(PageArray::new(pages)?),
             writable: self.writable,
             _charge: None,
         })
@@ -476,16 +660,21 @@ impl Memory {
     /// Release owned, unpublished copied backing in bounded reference batches.
     pub(crate) fn discard_copy(mut self) {
         if let Kind::SharedPages(pages) = &mut self.kind {
-            while !pages.is_empty() {
-                pages.truncate(pages.len().saturating_sub(FORK_WINDOW_PAGES));
+            while pages.len > 0 {
+                pages.shrink(pages.len.min(FORK_WINDOW_PAGES));
                 crate::sched::preemption_window();
             }
         }
     }
 
     /// Returns an independent view for range-owned backing; explicit native objects
-    /// retain their original whole-object ownership contract.
+    /// retain their original whole-object ownership contract. Charged to the current account.
     pub fn slice(&self, offset: u64, len: u64) -> Result<Option<Memory>, Error> {
+        self.slice_in(offset, len, crate::account::current())
+    }
+
+    /// `slice` charged to `account`: an address space splitting a mapping charges itself. O(1) in the length.
+    pub fn slice_in(&self, offset: u64, len: u64, account: Arc<Account>) -> Result<Option<Memory>, Error> {
         if offset % PAGE != 0
             || len % PAGE != 0
             || offset.checked_add(len).is_none_or(|end| end > self.size)
@@ -495,21 +684,14 @@ impl Memory {
         let Kind::SharedPages(pages) = &self.kind else {
             return Ok(None);
         };
-        let start = (offset / PAGE) as usize;
-        let end = ((offset + len) / PAGE) as usize;
-        let metadata = crate::account::current()
-            .reserve(VIEW_METADATA + ((end - start) * core::mem::size_of::<PageRef>()) as u64)?;
-        let mut view = Vec::new();
-        view.try_reserve_exact(end - start)
-            .map_err(|_| Error::NoMemory)?;
-        view.extend(pages[start..end].iter().cloned());
+        let metadata = account.reserve(VIEW_METADATA)?;
         Ok(Some(Memory {
             paged: false,
             depth: 0,
             _metadata: Some(metadata),
             _lease: None,
             size: len,
-            kind: Kind::SharedPages(view),
+            kind: Kind::SharedPages(pages.view((offset / PAGE) as usize, (len / PAGE) as usize)),
             writable: self.writable,
             _charge: None,
         }))
@@ -778,7 +960,7 @@ impl Memory {
         match &self.kind {
             Kind::Slice(source, offset) => source.page_phys(i + (*offset / PAGE) as usize),
             Kind::Pages(v) => v[i],
-            Kind::SharedPages(v) => v[i].phys(),
+            Kind::SharedPages(v) => v.phys(i),
             Kind::Contiguous(p)
             | Kind::Module(p)
             | Kind::Borrowed(p)
@@ -1125,5 +1307,60 @@ pub fn audit_test() {
         assert!(matches!(view.read(PAGE, &mut byte), Err(Error::OutOfRange)));
     }
     assert_eq!(account.stats()[0], baseline);
+    {
+        // Fork copies only the mapped window of an object, and charges the child before it takes any frame.
+        let source = Memory::anonymous(64 * PAGE, false, false).unwrap();
+        source.write(5 * PAGE, &[0x77]).unwrap();
+        let child = Account::new(4 * PAGE);
+        let mut copies = PageCopies::new();
+        let copy = source
+            .copy_for_fork(4 * PAGE, 2 * PAGE, child.clone(), &mut copies)
+            .unwrap();
+        assert_eq!(copy.size(), 2 * PAGE);
+        assert_eq!(child.stats()[0], 2 * PAGE);
+        let mut byte = [0];
+        copy.read(PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [0x77]);
+        drop(copy);
+        drop(copies);
+        assert_eq!(child.stats()[0], 0);
+        let budget = 1 << 20;
+        mem::fail_after(budget);
+        let mut copies = PageCopies::new();
+        let failed = source.copy_for_fork(0, 64 * PAGE, child.clone(), &mut copies);
+        let left = mem::fail_after(-1);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        // Only the kernel heap may have grown meanwhile; the copy would take 64 frames.
+        assert!(budget - left < 64, "fork took {} frames before charging", budget - left);
+        drop(copies);
+        assert_eq!(child.stats()[0], 0);
+    }
+    assert_eq!(account.stats()[0], baseline);
+    {
+        // Views of a page array share it by range; a page goes when no view covers it.
+        let pages = Account::new(8 * PAGE);
+        let whole = Memory::anonymous_paged_in(8 * PAGE, pages.clone()).unwrap();
+        let a = whole.slice(0, 2 * PAGE).unwrap().unwrap();
+        let b = whole.slice(4 * PAGE, 4 * PAGE).unwrap().unwrap();
+        b.write(PAGE, &[0x42]).unwrap();
+        drop(whole);
+        assert_eq!(pages.stats()[0], 6 * PAGE);
+        let c = b.slice(PAGE, PAGE).unwrap().unwrap();
+        let d = b.slice(PAGE, 2 * PAGE).unwrap().unwrap();
+        drop(b);
+        assert_eq!(pages.stats()[0], 4 * PAGE);
+        drop(d);
+        assert_eq!(pages.stats()[0], 3 * PAGE);
+        let mut byte = [0];
+        c.read(0, &mut byte).unwrap();
+        assert_eq!(byte, [0x42]);
+        drop(a);
+        assert_eq!(pages.stats()[0], PAGE);
+        drop(c);
+        assert_eq!(pages.stats()[0], 0);
+    }
+    assert_eq!(account.stats()[0], baseline);
+    crate::println!("memory: page array views release exactly the pages no view covers");
+    crate::println!("memory: fork copies the mapped window and charges before it allocates");
     crate::println!("memory: charged bounded views and RAM range confinement passed");
 }

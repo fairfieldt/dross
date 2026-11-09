@@ -42,7 +42,10 @@ pub fn idle_wait() {
     // results/rv64-gpu-20261106/stall2/{n,m}*.log.
     crate::platform::arm_timer_by(crate::platform::ticks() + crate::time::ns_to_tsc(10_000_000));
     unsafe {
-        asm!("csrsi sstatus, 2", "wfi", "csrci sstatus, 2");
+        // WFI resumes for locally enabled interrupts with SIE clear. Handle them after WFI so a local wake
+        // during interrupt-time thread reaping returns to the idle loop's queue check, not another WFI.
+        // Reproduction and ordering control: results/five-idle-reap{,-control}-20261109/.
+        asm!("wfi", "csrsi sstatus, 2", "csrci sstatus, 2");
     }
 }
 pub fn page_root() -> u64 {

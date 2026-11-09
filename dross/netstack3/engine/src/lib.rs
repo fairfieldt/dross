@@ -683,6 +683,57 @@ impl Engine {
         };
         self.allocate(core, extra, None, Mode::New, None)
     }
+    /// TCP settings shared by the native engine and the Unix adapter.
+    /// 0: keepalive enabled, 1: idle seconds, 2: interval seconds,
+    /// 3: probe count, 4: disable Nagle, 5: IPv4 type of service.
+    pub fn tcp_option(&mut self, id: SocketId, option: u32) -> Result<u32, Error> {
+        let core = self.sockets[self.index(id)?].core.clone();
+        tcp!(
+            self,
+            &core,
+            with_socket_options(|o| match option {
+                0 => Ok(u32::from(o.keep_alive.enabled)),
+                1 => Ok(core::time::Duration::from(o.keep_alive.idle).as_secs() as u32),
+                2 => Ok(core::time::Duration::from(o.keep_alive.interval).as_secs() as u32),
+                3 => Ok(u32::from(o.keep_alive.count.get())),
+                4 => Ok(u32::from(!o.nagle_enabled)),
+                5 => Ok(u32::from(o.ip_options.ipv4_dscp_and_ecn.unwrap_or_default().dscp()) << 2),
+                _ => Err(Error::Unsupported),
+            })
+        )
+    }
+    pub fn set_tcp_option(&mut self, id: SocketId, option: u32, value: u32) -> Result<(), Error> {
+        match option {
+            0 | 4 => {}
+            1 | 2 if (1..=32767).contains(&value) => {}
+            3 if (1..=127).contains(&value) => {}
+            5 if value <= 255 => {}
+            5 => return Err(Error::Invalid),
+            1..=3 => return Err(Error::Invalid),
+            _ => return Err(Error::Unsupported),
+        }
+        let core = self.sockets[self.index(id)?].core.clone();
+        tcp!(
+            self,
+            &core,
+            with_socket_options_mut(|o| match option {
+                0 => o.keep_alive.enabled = value != 0,
+                1 =>
+                    o.keep_alive.idle =
+                        packet_formats::utils::NonZeroDuration::from_secs(value.into()).unwrap(),
+                2 =>
+                    o.keep_alive.interval =
+                        packet_formats::utils::NonZeroDuration::from_secs(value.into()).unwrap(),
+                3 => o.keep_alive.count = NonZeroU8::new(value as u8).unwrap(),
+                4 => o.nagle_enabled = value == 0,
+                5 =>
+                    o.ip_options.ipv4_dscp_and_ecn =
+                        Some(packet_formats::ip::DscpAndEcn::new((value >> 2) as u8, 0)),
+                _ => unreachable!(),
+            })
+        );
+        Ok(())
+    }
     pub fn bind(&mut self, id: SocketId, address: Endpoint) -> Result<(), Error> {
         self.bind_ip(id, IpEndpoint::V4(address))
     }

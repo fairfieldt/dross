@@ -8,6 +8,7 @@ import copy
 import subprocess
 from unittest.mock import patch
 import deck_remote
+import re
 
 
 class DataMountTests(unittest.TestCase):
@@ -86,6 +87,8 @@ class RemoteTests(unittest.TestCase):
             loader = args[args.index('--loader')+1]
             self.entry = f'Boot{self.number}* Dross {self.token}\t{loader}\n'; return ''
         if '--bootnext' in args: self.next = args[-1]; return ''
+        if '--bootorder' in args:
+            self.raw = re.sub(r'^BootOrder: .*$', 'BootOrder: '+args[-1], self.raw, flags=re.M); return ''
         if '--delete-bootnext' in args: self.next = None; return ''
         if '--delete-bootnum' in args:
             number = args[args.index('--bootnum')+1]
@@ -141,6 +144,34 @@ class RemoteTests(unittest.TestCase):
         self.stage(); self.entry = f'Boot{self.number}* foreign\t\\EFI\\foreign.efi\n'
         with self.assertRaisesRegex(ValueError, 'not ours'): deck_remote.restore(self.config)
         self.assertIsNotNone(self.entry); self.assertEqual(self.next, self.number)
+    def test_full_path_dross_entry_refuses_before_touching_anything(self):
+        self.raw = ('BootCurrent: 0000\nBootOrder: D032,0000,2001\nBootD030* Dross Deck test\tHD(1,GPT,a)/\\EFI\\DROSS\\DROSS.EFI\n'
+                    'BootD032* Dross SD\tPciRoot(0x0)/Pci(0x1,0x3)/Pci(0x0,0x0)/SD(0)/HD(1,GPT,b)/\\EFI\\DROSS\\SD-PRODUCTION.EFI\n')
+        with patch.object(deck_remote, 'inventory_unmounted', side_effect=AssertionError('inventory touched')):
+            with self.assertRaisesRegex(ValueError, 'D032 exists; the Deck firmware boots it ahead of SteamOS'):
+                deck_remote.baseline(self.config)
+        self.assertIsNone(self.next)
+    def test_short_path_dross_entries_are_allowed(self):
+        self.raw = 'BootCurrent: 0000\nBootOrder: 0000,2001\nBootD030* Dross Deck test\tHD(1,GPT,a)/\\EFI\\DROSS\\DROSS.EFI\n'
+        self.assertEqual(deck_remote.firmware_default_dross(self.raw), [])
+        self.assertIn('boot_id', deck_remote.baseline(self.config))
+    def test_firmware_moved_dross_entry_is_removed_from_boot_order_only(self):
+        before = 'BootCurrent: 0000\nBootOrder: 0000,2001\nBootD030* Dross Deck test\tHD(1)\n'
+        self.assertEqual(deck_remote.dross_insertion(before, before.replace('0000,2001', 'D030,0000,2001')), '0000,2001')
+        for after in [before.replace('0000,2001', '2001,0000'),
+                      before.replace('0000,2001', 'D030,0000,2001').replace('BootCurrent: 0000', 'BootCurrent: 2001'),
+                      before.replace('0000,2001', 'D031,0000,2001'),
+                      before.replace('0000,2001', 'D030,0000,2001,D030'),
+                      before]:
+            self.assertIsNone(deck_remote.dross_insertion(before, after))
+        foreign = 'BootCurrent: 0000\nBootOrder: 0000,2001\nBoot0007* Windows\tHD(2)\n'
+        self.assertIsNone(deck_remote.dross_insertion(foreign, foreign.replace('0000,2001', '0007,0000,2001')))
+    def test_restore_undoes_a_firmware_boot_order_move_of_a_dross_entry(self):
+        self.raw = 'BootCurrent: 0000\nBootOrder: 0000,2001\nBootD030* Dross Deck test\tHD(1)\n'
+        self.stage(); self.next = None
+        self.raw = self.raw.replace('BootOrder: 0000,2001', 'BootOrder: D030,0000,2001')
+        self.assertTrue(deck_remote.restore(self.config)['restored'])
+        self.assertIn('BootOrder: 0000,2001\n', self.raw)
     def test_changed_original_efi_never_deleted(self):
         self.stage(); self.next = None
         (self.mount/'EFI/DROSS/DROSS.EFI').write_bytes(b'changed elsewhere')

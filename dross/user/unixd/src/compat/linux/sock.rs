@@ -98,6 +98,7 @@ pub struct Endpoint {
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in nanoseconds. Zero means wait forever.
     read_timeout: AtomicU64,
     write_timeout: AtomicU64,
+    peer_credentials: Mutex<Option<[u32; 3]>>,
 }
 
 /// A wait's deadline in the scheduler's clock for a timeout in nanoseconds.
@@ -163,6 +164,7 @@ impl Endpoint {
             capacity,
             read_timeout: AtomicU64::new(0),
             write_timeout: AtomicU64::new(0),
+            peer_credentials: Mutex::new(None),
         }
     }
 
@@ -498,6 +500,8 @@ pub struct Listener {
     _charge: crate::account::Charge,
     ty: u32,
     path: String,
+    node: Arc<super::unix::vfs::Node>,
+    credentials: [u32; 3],
     queue: WaitCell<VecDeque<Arc<Endpoint>>>,
 }
 
@@ -527,7 +531,7 @@ static NAMES: Mutex<BTreeMap<String, Weak<Listener>>> = Mutex::new(BTreeMap::new
 /// A socket that isn't connected yet.
 pub enum State {
     Fresh { ty: u32 },
-    Bound { ty: u32, path: String },
+    Bound { ty: u32, path: String, node: Arc<super::unix::vfs::Node> },
 }
 
 fn read_path(p: &Process, addr: u64, len: u64) -> Result<String, Errno> {
@@ -539,14 +543,16 @@ fn read_path(p: &Process, addr: u64, len: u64) -> Result<String, Errno> {
         return Err(EAFNOSUPPORT);
     }
     let raw = &b[2..];
-    // Abstract names (leading NUL) and paths share the namespace.
-    let raw = if raw.first() == Some(&0) {
-        &raw[1..]
-    } else {
-        raw
-    };
+    // Abstract sockets need a separate namespace and are not supported here.
+    if raw.first() == Some(&0) { return Err(EAFNOSUPPORT); }
     let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-    String::from_utf8(raw[..end].to_vec()).map_err(|_| EINVAL)
+    if end == 0 { return Err(EINVAL); }
+    let path = String::from_utf8(raw[..end].to_vec()).map_err(|_| EINVAL)?;
+    Ok(super::unix::files::absolute(p, &path))
+}
+fn credentials(p: &Process) -> [u32; 3] {
+    let c = super::unix::state(p).credentials.lock();
+    [p.pid(), c.uid[1], c.gid[1]]
 }
 
 fn socket_type(f: &File) -> Option<u32> {
@@ -646,6 +652,8 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             let ty = a[1] as u32;
             let (x, y) = Endpoint::pair(ty & 0xf)?;
+            *x.peer_credentials.lock() = Some(credentials(p));
+            *y.peer_credentials.lock() = Some(credentials(p));
             files
                 .insert_pair(
                     File::new(Kind::Stream(x), ty & SOCK_NONBLOCK),
@@ -671,14 +679,11 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             let State::Fresh { ty } = *s else {
                 return Err(EINVAL);
             };
-            if NAMES
-                .lock()
-                .get(&path)
-                .is_some_and(|w| w.strong_count() > 0)
-            {
-                return Err(EADDRINUSE);
-            }
-            *s = State::Bound { ty, path };
+            let path = super::unix::vfs::destination(p, &path)?;
+            let mask = super::unix::state(p).mask.load(Ordering::Relaxed);
+            let node = super::unix::vfs::create(p, &path, 0o140000 | (0o777 & !mask), Vec::new())
+                .map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
+            *s = State::Bound { ty, path, node };
             Ok(0)
         }
         // listen: the fd becomes a listener in place.
@@ -691,7 +696,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Err(EINVAL)
                 };
             };
-            let State::Bound { ty, path } = &*s.lock() else {
+            let State::Bound { ty, path, node } = &*s.lock() else {
                 return Err(EINVAL);
             };
             let charge = crate::account::current()
@@ -701,6 +706,8 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 _charge: charge,
                 ty: *ty,
                 path: path.clone(),
+                node: node.clone(),
+                credentials: credentials(p),
                 queue: WaitCell::new(VecDeque::new()),
             });
             gc::listener(&l)?;
@@ -760,6 +767,8 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         42 => {
             let f = get(a[0])?;
             let path = read_path(p, a[1], a[2])?;
+            let (path, node) = super::unix::vfs::lookup_as(p, &path, true)?;
+            super::unix::vfs::check(p, &node, 2)?;
             let Kind::Socket(s) = &f.kind else {
                 return Err(EINVAL);
             };
@@ -773,6 +782,9 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 .get(&path)
                 .and_then(|w| w.upgrade())
                 .ok_or(ECONNREFUSED)?;
+            if !Arc::ptr_eq(&l.node, &node) { return Err(ECONNREFUSED); }
+            *mine.peer_credentials.lock() = Some(l.credentials);
+            *theirs.peer_credentials.lock() = Some(credentials(p));
             if l.ty != ty {
                 return Err(ECONNREFUSED);
             }
@@ -956,6 +968,15 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     &e.read_timeout
                 };
                 return write_timeval(p, a[3], a[4], timeout.load(Ordering::Relaxed));
+            }
+            if a[1] == 1 && a[2] == 17 {
+                let Kind::Stream(endpoint) = &f.kind else { return Err(ENOTCONN); };
+                let c = endpoint.peer_credentials.lock().ok_or(ENOTCONN)?;
+                let bytes: Vec<u8> = c.into_iter().flat_map(u32::to_le_bytes).collect();
+                let room = read_u32(p, a[4])? as usize;
+                write_user(p, a[3], &bytes[..room.min(bytes.len())])?;
+                write_u32(p, a[4], room.min(bytes.len()) as u32)?;
+                return Ok(0);
             }
             let v = match (a[1], a[2]) {
                 (1, 3) => socket_type(&f).ok_or(ENOTSOCK)?,

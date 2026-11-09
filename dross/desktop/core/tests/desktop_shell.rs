@@ -243,3 +243,95 @@ fn physical_meta_tab_also_previews_on_a_scaled_mobile_seat() {
     assert_eq!(s.focused(), Some(a));
     consistent(&mut s);
 }
+
+#[test]
+fn switching_from_the_desktop_starts_with_the_most_recent_app() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    s.input(Input::Pointer {
+        x: 630,
+        y: 420,
+        down: true,
+    });
+    s.input(Input::Pointer {
+        x: 630,
+        y: 420,
+        down: false,
+    });
+    assert_eq!(s.focused(), None);
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(b));
+}
+
+#[test]
+fn releasing_meta_before_tab_does_not_send_repeats_to_the_new_app() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    create(&mut s, 2, "Two");
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 8,
+    });
+    s.input(Input::SeatKey {
+        usage: 0xe3,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    let out = s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Repeat,
+        modifiers: 0,
+    });
+    assert!(
+        !out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Key { .. })))
+    );
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    let out = s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 0,
+    });
+    assert!(
+        out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Key { .. })))
+    );
+}
+
+#[test]
+fn every_switcher_entry_shows_its_name() {
+    use oscar_desktop::canvas::{Painter, Rect};
+    #[derive(Default)]
+    struct Names(Vec<String>);
+    impl Painter for Names {
+        fn bounds(&self) -> Rect {
+            Rect::new(0, 0, 640, 480)
+        }
+        fn fill(&mut self, _: Rect, _: u32) {}
+        fn blit(&mut self, _: &Canvas, _: i32, _: i32) {}
+        fn text(&mut self, _: i32, y: i32, text: &str, _: u32, _: Rect) {
+            if (200..280).contains(&y) && text.starts_with("App") {
+                self.0.push(text.into());
+            }
+        }
+        fn mask(&mut self, _: i32, _: i32, _: u32, _: u32, _: &[u8], _: u32, _: Rect) {}
+    }
+    let mut s = Server::new(640, 480).unwrap();
+    for (client, name) in [(1, "App One"), (2, "App Two"), (3, "App Three")] {
+        create(&mut s, client, name);
+    }
+    key(&mut s, Key::Tab, Mods::SUPER);
+    let mut names = Names::default();
+    s.paint(&mut names).unwrap();
+    assert_eq!(names.0.len(), 3);
+    for name in ["App One", "App Two", "App Three"] {
+        assert!(names.0.iter().any(|n| n == name));
+    }
+}

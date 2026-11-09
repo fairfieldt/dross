@@ -6,7 +6,6 @@
 extern crate alloc;
 
 mod account;
-#[cfg(not(target_arch = "x86_64"))]
 #[path = "mem/address_space.rs"]
 mod address_space;
 mod barrier;
@@ -65,10 +64,6 @@ mod supervisor;
 #[cfg(target_arch = "x86_64")]
 mod log;
 mod log_ring;
-#[cfg(target_arch = "x86_64")]
-#[path = "arch/x86_64/mem.rs"]
-mod mem;
-#[cfg(not(target_arch = "x86_64"))]
 #[path = "mem/guarded.rs"]
 mod mem;
 mod memory;

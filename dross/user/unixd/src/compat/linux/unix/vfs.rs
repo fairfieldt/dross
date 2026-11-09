@@ -1656,7 +1656,7 @@ impl Drop for Node {
     }
 }
 
-fn destination(p: &Process, path: &str) -> Result<String, Errno> {
+pub(crate) fn destination(p: &Process, path: &str) -> Result<String, Errno> {
     let trimmed = path.trim_end_matches('/');
     let name = trimmed.rsplit('/').next().ok_or(EINVAL)?;
     if matches!(name, "" | "." | "..") {

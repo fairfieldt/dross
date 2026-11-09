@@ -8,6 +8,7 @@
 # KVM where there is one; ACCEL chooses otherwise.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
 #   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi and an AMD CPU.
+#   CPU=host replaces the CPU model (KVM only).
 #   USB_HUBS=1 or 2 puts the keyboard and mouse behind hubs instead of on root ports.
 set -eu
 cd "$(dirname "$0")"
@@ -20,6 +21,8 @@ case "$IOMMU" in
     amd) cpu=EPYC,+x2apic,-fxsr-opt,-misalignsse,-osvw,-topoext,-nrip-save,-xsavec ;;
     *) echo "IOMMU must be intel or amd" >&2; exit 1 ;;
 esac
+# CPU=host under KVM covers what Ivy Bridge lacks, such as SMAP.
+cpu=${CPU:-$cpu}
 run_vm() {
     if [ "$IOMMU" = amd ]; then
         python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
