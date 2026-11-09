@@ -309,3 +309,77 @@ The exact original desktop kernel `511300b4…` also predates the idle timer;
 ordinary scheduler timers still exist there. Current-main deployments retain
 the 10 ms idle workaround. No production timer change follows from these
 synthetic experiments.
+
+## Deterministic A-exit/B-wake scheduler path
+
+Source review found a distinct software path after idle's final queue check:
+an SSIP can select A; A exits; switching back to idle reaps A and publishes
+`A.exited`; its real `WaitCell` wakes blocked B on that same CPU. The local wake
+sets `need_resched` and queues B without sending an IPI. The interrupted
+`preempt_point` then returns to WFI, past the outer idle loop's queue check.
+The outer post-reap queue check does not cover this nested interrupt path.
+
+The diagnostic source `ab37c25c` constructs actual blocked kernel continuation
+threads A and B in a real process, registers B on A's exit wait cell and wakes
+A through the normal remote wake/IPI path. CPU 1 is gated after idle's last
+queue check; no queue guard is held across the gate or WFI. A preparation IPI
+keeps it awake during allocations and is cleared before the real wake. The
+fixture waits for the real SSIP to be pending with SIE off, then executes the
+original `CSRsi SIE; WFI; CSRci SIE` sequence. This deliberately forces a
+specific interrupt boundary; it does not measure its natural frequency.
+
+At SSIP trap return, after scheduling, the fixture records whether the actual
+B TID is runnable in the run queue, queue length, `need_resched`, SIP and the
+saved SEPC. It logs only after a 120 ms observation window. A single 100 ms
+timer is the rescue; there is no 10 ms idle tick. After each case, both thread
+exit states, process live-thread count, CPU thread count, execution charges and
+zero remaining account bytes must be restored.
+
+Four QEMU cases and one physical boot with four cases reproduced this exact
+path. The board returned to `SEPC=0x80237676`, the loaded WFI instruction,
+with actual B queued, `need_resched=true`, queue length 1 and SIP zero in all
+four cases. A was reaped 89–105 microseconds after publication. B ran only
+5–10 microseconds after the rescue deadline, 100.003–100.007 ms after
+publication. The loaded Image is
+`6de29bf202cc6b20a0e3f329820800c5e703739188758739538c7a751919d41f`.
+
+The matched control `eb5ad3ef` swaps the existing 4-byte CSRsi and WFI
+instructions: `WFI; CSRsi SIE; CSRci SIE`. The architecture requires WFI to
+resume for a locally enabled pending interrupt independently of global SIE,
+and interrupt-condition reevaluation immediately after CSR enable writes.
+[RISC-V Privileged ISA, WFI and interrupt rules](https://docs.riscv.org/reference/isa/v20260120/priv/machine.html).
+Its QEMU gate passed before one physical control boot. Both Images have
+451,504 bytes. Only 41 bytes differ: four instruction bytes in the eight-byte
+swap, one relocated WFI-label reference byte and 36 bytes of fixed-length
+source identity. All other Image bytes are identical; `image-difference.json`
+retains every range. This preserves code layout rather than comparing another
+independently shifted kernel.
+
+The control records the same actual queued-B/need/SIP state but returns to
+`0x8023767a`, CSRci after WFI at `0x80237672`, in every case. B runs before
+rescue, 3–6 microseconds after A reap. Per-case publication-to-B latencies:
+
+| Ordering | Case 1 | Case 2 | Case 3 | Case 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Original, physical | 100,007 us | 100,003 us | 100,004 us | 100,004 us |
+| WFI before SIE, physical | 114 us | 91 us | 92 us | 92 us |
+| Original, QEMU | 100,734 us | 100,666 us | 100,692 us | 100,641 us |
+| WFI before SIE, QEMU | 1,295 us | 556 us | 548 us | 455 us |
+
+All eight physical cases passed thread/process/account restoration. These
+establish a controlled software lost wake and a local ordering discriminator.
+They do not establish that the historical startup stall traversed this path,
+explain the historical IRQ-off plain-SD capture, or measure desktop startup
+benefit. The main idle tick stays unchanged; no production ordering option or
+fix is retained from this fixture alone.
+
+Evidence: `results/five-idle-reap-20261109/` and
+`results/five-idle-reap-control-20261109/`, including complete source archives,
+loaded Image/ELF hashes, actual U-Boot RAM hashes, traces and per-case analysis.
+The control analyzer calls its predicate `control_expected`, distinct from the
+original delay's `reproduced` predicate; initial derived files with the earlier
+ambiguous field label remain alongside the corrected output. gpuq tickets 176
+and 178 and the normal unmatched-board guard covered the separate boots.
+Both verified powered warm-reset recovery, board identity and stock-U-Boot
+prompt before release. No application-hart debugger halt occurred in a measured
+case. No firmware/environment write was involved.
