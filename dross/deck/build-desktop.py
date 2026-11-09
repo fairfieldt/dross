@@ -122,13 +122,18 @@ TRASHCAN_CHECK = '''#!/bin/sh
 # Waits for trashcan's port, then one request: BusyBox's wget has no --header here, so plain HTTP/1.0 through nc,
 # whose input stays open while the reply comes (BusyBox nc stops when its input ends). The first answer includes
 # warming up, so it gets 100 s.
+open=
 for i in $(seq 1 60); do
-    nc -w 2 127.0.0.1 8000 </dev/null && break
+    for host in 127.0.0.1 ADDRESS; do
+        if error=$(nc -w 2 $host 8000 </dev/null 2>&1); then open=$host; break 2; fi
+        [ $i -le 2 ] && echo "trashcan-check: $host:8000 at $(cut -d' ' -f1 /proc/uptime) s: $error"
+    done
     sleep 1
 done
-echo "trashcan-check: port open at $(cut -d' ' -f1 /proc/uptime) s"
+[ -n "$open" ] || { echo "trashcan-check: port 8000 never opened"; exit 1; }
+echo "trashcan-check: $open:8000 open at $(cut -d' ' -f1 /proc/uptime) s"
 body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
-reply=$( (printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body"; sleep 100) | nc -w 100 127.0.0.1 8000)
+reply=$( (printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body"; sleep 100) | nc -w 100 $open 8000)
 echo "trashcan-check: reply at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | tail -c 400)"
 case "$reply" in *output_text*) exit 0 ;; esac
 exit 1
