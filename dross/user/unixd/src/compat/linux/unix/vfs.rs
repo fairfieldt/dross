@@ -950,9 +950,13 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
         let node = new_node(&mut tree, attr, e.target, Some(remote));
         tree.nodes.insert(path, node);
     }
-    if current {
-        r.listed_at.store(native, Ordering::Release);
-    }
+    // Local namespace writes update TREE themselves. They can prevent stale
+    // entries from being removed above, but cannot invalidate the captured
+    // native revision. Otherwise busy compiler writers can force the same
+    // missing-name listing to retry until lookup incorrectly returns ELOOP.
+    // A native mutation during the RPC still leaves this revision behind the
+    // shared counter and causes a fresh listing on the next miss.
+    r.listed_at.store(native, Ordering::Release);
     r.listed.store(true, Ordering::Release);
     Ok(())
 }
