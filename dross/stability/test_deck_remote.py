@@ -63,7 +63,7 @@ class RemoteTests(unittest.TestCase):
         (self.mount/'EFI/DROSS/DROSS.EFI').write_bytes(b'original EFI')
         (self.mount/'DROSS-BOOT.LOG').write_bytes(b'original trace')
         self.raw = 'BootCurrent: 0000\nBootOrder: 0000,2001\nBootD030* existing\n'
-        self.next = None; self.entry = None; self.boot_id = 'a'*8+'-'+'b'*4+'-'+'c'*4+'-'+'d'*4+'-'+'e'*12
+        self.next = None; self.entry = None; self.pxe = {}; self.boot_id = 'a'*8+'-'+'b'*4+'-'+'c'*4+'-'+'d'*4+'-'+'e'*12
         self.token = '1'*32; self.image = b'finite image'; self.number = 'D031'
         self.config = {'token': self.token, 'entry': self.number, 'size': len(self.image),
                        'sha256': hashlib.sha256(self.image).hexdigest()}
@@ -73,7 +73,7 @@ class RemoteTests(unittest.TestCase):
                         patch.object(deck_remote, 'cmd', self.cmd)]
         for item in self.patches: item.start(); self.addCleanup(item.stop)
     def raw_state(self):
-        return self.raw + (self.entry or '') + (f'BootNext: {self.next}\n' if self.next else '')
+        return self.raw + (self.entry or '') + ''.join(self.pxe.values()) + (f'BootNext: {self.next}\n' if self.next else '')
     def inventory(self):
         if self.next: raise ValueError('existing BootNext')
         return {'hostname': 'deck', 'boot_id': self.boot_id, 'efibootmgr': self.raw_state(),
@@ -87,7 +87,11 @@ class RemoteTests(unittest.TestCase):
             self.entry = f'Boot{self.number}* Dross {self.token}\t{loader}\n'; return ''
         if '--bootnext' in args: self.next = args[-1]; return ''
         if '--delete-bootnext' in args: self.next = None; return ''
-        if '--delete-bootnum' in args: self.entry = None; return ''
+        if '--delete-bootnum' in args:
+            number = args[args.index('--bootnum')+1]
+            if number in self.pxe: del self.pxe[number]
+            else: self.entry = None
+            return ''
         raise AssertionError(args)
     def stage(self, data=None):
         self.config['before'] = deck_remote.baseline(self.config)
@@ -104,6 +108,17 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual((self.mount/'DROSS-BOOT.LOG').read_bytes(), b'original trace')
         self.assertEqual((self.mount/'EFI/DROSS/DROSS.EFI').read_bytes(), b'original EFI')
         self.assertFalse(folder.exists())
+    def test_firmware_pxe_entries_for_the_dock_are_removed(self):
+        self.stage(); self.next = None
+        mac = '(A0-CE-C8-6F-E7-2D)'
+        self.pxe = {'0001': f'Boot0001* EFI PXE 0 for IPv4 {mac}\tPciRoot(0x0)/MAC\n      dp: 02\n    data: 52 43\n',
+                    '0002': f'Boot0002* EFI PXE 0 for IPv6 {mac}\tPciRoot(0x0)/MAC\n'}
+        receipt = deck_remote.restore(self.config)
+        self.assertEqual(receipt['firmware_pxe_removed'], ['0001', '0002']); self.assertEqual(self.raw_state(), self.raw)
+    def test_other_new_entries_still_keep_the_lease(self):
+        self.stage(); self.next = None
+        self.pxe = {'0003': 'Boot0003* EFI PXE 0 for IPv4 (00-11-22-33-44-55)\tPciRoot(0x0)/MAC\n'}
+        with self.assertRaisesRegex(ValueError, 'unrelated EFI settings differ'): deck_remote.restore(self.config)
     def test_partial_image_failure_rolls_back_only_owned_files(self):
         with self.assertRaisesRegex(ValueError, 'hash or size'): self.stage(b'partial')
         receipt = deck_remote.restore(self.config)

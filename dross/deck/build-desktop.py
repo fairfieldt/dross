@@ -487,6 +487,9 @@ def runtime_root(args, mesa):
             info = tarfile.TarInfo(name.lstrip('/'))
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
             tar.addfile(info)
+        if args.check:
+            # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
+            data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
         if not args.check:
             package_apps.add_root_assets(tar)
             data('etc/dross-build.json', (OUT / 'apps-manifest.json').read_bytes())

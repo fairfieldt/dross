@@ -82,6 +82,13 @@ repeat the boot blindly. Interruption writes `STOP`, stops further native probes
 and waits for the finite guest to return before restoration. The implementation
 is mock-tested only; physical operation and preparation time are unverified.
 
+Booting through the dock, the Deck's firmware adds `EFI PXE 0 for IPv4/IPv6
+(A0-CE-C8-6F-E7-2D)` boot entries for the dock's Ethernet. Restore removes those, when the
+baseline has neither and they are not in BootOrder, and lists them in the receipt; any other
+EFI change keeps the lease. The first physical deck-boot run (`results/gpud-channels-1917/deck/`)
+found them. `cargo xtask image deck -- ... --check` builds a check image with the source report
+this profile reads.
+
 ## Deck observational return profile (injected tests only)
 
 Use `deck-observe-return` for an already finite diagnostic EFI that deliberately

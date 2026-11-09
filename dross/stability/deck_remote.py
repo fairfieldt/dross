@@ -149,6 +149,18 @@ def stage(config):
     return {'efi_entry': number, 'selected': raw}
 
 
+# Booting through the dock, the firmware adds network boot options for the dock's Ethernet adapter. Restore removes
+# only these, when the baseline has neither the entry nor it in BootOrder; any other change keeps the lease.
+DOCK_PXE = re.compile(r'^Boot([0-9A-F]{4})\* EFI PXE 0 for IPv[46] \(A0-CE-C8-6F-E7-2D\)', re.M)
+
+
+def firmware_pxe(raw, before):
+    order = re.search(r'^BootOrder: (.+)$', raw, re.M)
+    order = order.group(1).split(',') if order else []
+    return [m.group(1) for m in DOCK_PXE.finditer(raw)
+            if not re.search(r'^Boot'+m.group(1), before['efibootmgr'], re.M) and m.group(1) not in order]
+
+
 def restore(config):
     before = config['before']; number = config['entry']
     # inventory normally rejects any BootNext; allow the owned entry only.
@@ -161,6 +173,8 @@ def restore(config):
         raise ValueError('EFI entry is not ours; retain lease')
     if n == number: cmd(['efibootmgr', '--delete-bootnext'])
     if entry: cmd(['efibootmgr', '--bootnum', number, '--delete-bootnum'])
+    pxe = firmware_pxe(cmd(['efibootmgr', '-v']), before)
+    for item in pxe: cmd(['efibootmgr', '--bootnum', item, '--delete-bootnum'])
     info = inventory_unmounted()
     if info['efibootmgr'] != before['efibootmgr']:
         raise ValueError('unrelated EFI settings differ; retain lease')
@@ -194,7 +208,7 @@ def restore(config):
     if final['efibootmgr'] != before['efibootmgr'] or final['esp']['mounts'] or final['data']['mounts']:
         raise ValueError('final boot or mount state differs')
     return {'restored': True, 'boot_id': final['boot_id'], 'efi_settings': final['efibootmgr'],
-            'original_efi_sha256': before['old_efi_sha256'], 'trace_restored': True}
+            'original_efi_sha256': before['old_efi_sha256'], 'trace_restored': True, 'firmware_pxe_removed': pxe}
 
 
 def main():
