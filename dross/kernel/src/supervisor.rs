@@ -458,12 +458,13 @@ pub fn register(
     endpoint: Arc<ChannelEnd>,
     system: Arc<crate::resource::Resource>,
 ) -> Result<(), dross_abi::Error> {
-    *SYSTEM.lock() = Some(system);
     {
         let mut service = SERVICE.lock();
         if service.as_ref().is_some_and(|s| !s.peer_closed()) {
             return Err(dross_abi::Error::Busy);
         }
+        // Only the registration that succeeds replaces the system resource.
+        *SYSTEM.lock() = Some(system);
         *service = Some(endpoint.clone());
     }
     let tables = TABLES.lock().clone();
