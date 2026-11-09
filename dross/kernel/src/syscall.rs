@@ -311,6 +311,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UNIX_MOUNT | sys::UNIX_NET_REGISTER | sys::UNIX_IMAGE
     ) {
         if let Some(endpoint) = crate::supervisor::service() {
+            // Before the table's lock: a copy can wait for a pager.
+            let path = match n {
+                sys::UNIX_IMAGE => copy_in(&p, a[1], a[2])?,
+                sys::UNIX_MOUNT => copy_in(&p, a[2], a[3])?,
+                _ => Vec::new(),
+            };
             let t = p.handles.lock();
             let resource = get_obj!(
                 t,
@@ -320,8 +326,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             )?;
             resource.check(Kind::System, 0, 1)?;
             let mut handles = Vec::new();
-            let (number, path) = if n == sys::UNIX_IMAGE {
-                (dross_abi::personality::IMAGE, copy_in(&p, a[1], a[2])?)
+            let number = if n == sys::UNIX_IMAGE {
+                dross_abi::personality::IMAGE
             } else {
                 let entry = t
                     .get(u32::try_from(a[1]).map_err(|_| Error::BadHandle)?)?
@@ -336,9 +342,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 }
                 handles.push(entry);
                 if n == sys::UNIX_MOUNT {
-                    (dross_abi::personality::MOUNT, copy_in(&p, a[2], a[3])?)
+                    dross_abi::personality::MOUNT
                 } else {
-                    (dross_abi::personality::NET_REGISTER, Vec::new())
+                    dross_abi::personality::NET_REGISTER
                 }
             };
             drop(t);
