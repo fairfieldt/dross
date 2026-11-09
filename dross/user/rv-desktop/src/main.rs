@@ -553,6 +553,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         files_check(input, files);
     }
     let mut session_failed = false;
+    let mut terminal_expected_exit = 0;
     if headless && bridge.is_some() && seat_lines.is_none() && !checking {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
@@ -588,6 +589,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             }
             sys::process_terminate(client, 1).unwrap();
             assert_eq!(sys::process_wait(client, sys::after_ms(10000)), Ok(1), "terminal fails");
+            terminal_expected_exit = 1;
             println!("rv-desktop: terminal failed, desktop up");
             for program in ["chat", "terminal", "doom"] {
                 press_ascii(input, b' ', LEFT_GUI);
@@ -702,9 +704,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         println!("rv-desktop: compositor control close {error:?}");
         session_failed = true;
     }
-    for (process, label) in [(server, "compositor"), (client, "terminal")] {
+    for (process, label, expected_exit) in [(server, "compositor", 0), (client, "terminal", terminal_expected_exit)] {
         match finish_child(process, label) {
-            Ok((code, forced)) => session_failed |= code != 0 || forced,
+            Ok((code, forced)) => session_failed |= code != expected_exit || forced,
             Err(error) => {
                 println!("rv-desktop: {label} stop unproved {error:?}");
                 core::mem::forget(display);
