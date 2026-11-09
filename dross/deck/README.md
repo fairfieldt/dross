@@ -8,7 +8,7 @@ separate classic/wgpu Quake entries. All services, shim, clients and catalog mus
 match. See [current boundaries](../STATUS.md); earlier physical checks below do
 not establish current full-app, physical touch or cursor acceptance.
 
-The current370 emulated USB fixture mounted ext4 successfully but later rejected
+The earlier370 emulated USB fixture mounted ext4 successfully but later rejected
 a flush and failed GUI file operations. A diagnostic non-reproduction is not a
 fix or a waiver. Keep matching release CPU file/save/reopen and physical full-app
 checks separate from the small `--check` presentation fixture.
@@ -543,8 +543,9 @@ does not write USB, change boot entries or boot a machine.
 The full image runs the offscreen checks, starts the watchdog feeder and opens
 BusyBox in the landscape desktop. Super-Space opens the exact hardware catalog:
 Scrawl, Notepad, Six, Terminal, Oscar, webb3, Python, Every Control, Doom,
-Quake (classic) and Quake wgpu. The wgpu session uses Vulkan bus04 and the same
-gpud socket as windowd. The trusted keyboard is packaged with OSCR3/mobile
+Quake (classic) and Quake wgpu. The wgpu graphics helper uses Vulkan bus04.
+Windowd and each graphics helper receive separate native gpud connections. The
+trusted keyboard is packaged with OSCR3/mobile
 wiring; QEMU touch tests do not establish physical touch usability. Every program
 comes from this build. Fonts, spelling data, the Webb3 CA
 and Freedoom are in the boot runtime; private Quake data stays on `/data`.
@@ -590,12 +591,32 @@ loop mount to retain subsecond mtimes. It never installs or changes boot entries
 The captured state must still match the stopped USB namespace before migration;
 refresh and rebuild if the user has changed files since the export.
 
-The ESP contains `EFI/DROSS/SD-DROSS.EFI` and no removable `BOOTX64.EFI` fallback.
+The finite ESP contains `EFI/DROSS/SD-DROSS.EFI`; the production ESP instead
+contains `EFI/DROSS/SD-PRODUCTION.EFI`. Each packaged file is read back and
+hash-checked, and each profile records its path in `sd-desktop.json`. Neither
+profile includes a removable `BOOTX64.EFI` fallback.
 The first finite boot is intended for a separately reviewed temporary create-only
 SD boot entry and BootNext, without adding SD to BootOrder. The finite profile
 starts the full desktop, observes it for 30 seconds and requests an ordinary
 reboot; it leaves the firmware watchdog available and omits the feeder. Both
 profiles omit `boot.trace`, which otherwise writes a trace and runtime variable.
+The named production path passed a docked one-shot boot under ticket117 using
+the standard a56 desktop. Terminal, keyboard, SD-backed files and both saved
+8192-byte patterns were observed; one normal SSH reboot returned to SteamOS in
+25.3 seconds. The exact `Dross SD` entry D032 remains outside the unchanged
+BootOrder, with no BootNext. USB and SD user inventories matched before/after.
+Evidence: `results/deck-sd-main-functional-20261108/controller-named-a56/`.
+Manual Boot Manager selection, current-production undocked acceptance and full
+Cargo usability remain separate gates.
+
+A preceding removable-fallback trial booted the desktop but did not preserve
+the intended default route: after both recovery sequences, an automatic SD
+entry was found ahead of SteamOS in BootOrder. Removing it from BootOrder while
+retaining that entry did not resolve the next boot. The fallback file and exact
+automatic entry were withdrawn; saved files and the named production image
+were preserved. Do not reuse that trial as a normal-return guarantee.
+Evidence: `results/deck-sd-main-functional-20261108/controller-deploy-a56/`.
+
 Installation must preserve the previous qualification filesystem externally
 before replacing it, keep one exclusive media descriptor throughout, and verify
 both GPT copies unchanged. A small seed does not claim the whole data partition's
@@ -633,8 +654,9 @@ Earlier host
 preflight and emulator failures remain in their original attempt directories.
 The installed filesystem now contains live saved files: future activation must
 update only the ESP while preserving data and GPT, rather than reinstalling the
-seed. The installed finite diagnostic has no watchdog feeder; the prepared
-production profile has not yet been activated on this SD card.
+seed. At that pilot milestone the finite diagnostic had no watchdog feeder and
+production had not been activated; the later named production proof is recorded
+above.
 
 Ticket83 then booted the integrated `6731fbf7` release candidate and fresh SD module
 from an ESP-only replacement, preserving every byte of the live data filesystem
