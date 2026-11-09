@@ -27,6 +27,16 @@ native oscar-launcher @services=services @module/apps.conf=apps %source-path=/da
 
 
 class ProductionTests(unittest.TestCase):
+    def test_unknown_ESP_profile_cannot_create_a_loader_image(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            efi, output = root / 'input.efi', root / 'output.img'
+            efi.write_bytes(b'fixture')
+            for profile in ['fallback', '../BOOTX64.EFI', '']:
+                with self.assertRaises(ValueError):
+                    sd.make_esp(efi, output, root, profile=profile)
+                self.assertFalse(output.exists())
+
     def test_only_block_ownership_and_uuid_change_in_full_profile(self):
         output = sd.sd_config(CONFIG, IMAGE, SOURCE, False).decode().splitlines()
         previous = CONFIG.decode().splitlines()

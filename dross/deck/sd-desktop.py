@@ -25,6 +25,7 @@ spec = importlib.util.spec_from_file_location('sd_state', HERE / 'sd-state.py')
 state = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(state)
 EFI_PATH = 'EFI/DROSS/SD-DROSS.EFI'
+PRODUCTION_EFI_PATH = 'EFI/DROSS/SD-PRODUCTION.EFI'
 
 
 def digest(path):
@@ -207,18 +208,30 @@ def restore_fractional_times(image, record):
         'own_mount_absent': not mount.exists(), 'source_not_written': True}, indent=2) + '\n')
 
 
-def make_esp(efi, output, mtools):
+def make_esp(efi, output, mtools, profile='finite'):
+    paths = {'finite': EFI_PATH, 'production': PRODUCTION_EFI_PATH}
+    if profile not in paths:
+        raise ValueError('expected finite or production ESP profile')
+    path = paths[profile]
     if efi.stat().st_size + (16 << 20) > (card.DATA_START - card.ESP_START) * 512:
         raise ValueError('EFI exceeds the exact ESP capacity')
     with output.open('xb') as stream:
         stream.truncate((card.DATA_START - card.ESP_START) * 512)
     subprocess.run(['/usr/sbin/mkfs.vfat', '-F', '32', '-n', 'DROSS_ESP', '-i', '53443634', str(output)], check=True)
     subprocess.run([mtools / 'mmd', '-i', output, '::/EFI', '::/EFI/DROSS'], check=True)
-    subprocess.run([mtools / 'mcopy', '-i', output, efi, '::/' + EFI_PATH], check=True)
-    # No removable fallback can hijack an ordinary SteamOS return.
+    subprocess.run([mtools / 'mcopy', '-i', output, efi, '::/' + path], check=True)
+    with subprocess.Popen([mtools / 'mtype', '-i', output, '::/' + path],
+                          stdout=subprocess.PIPE) as reader:
+        actual = hashlib.file_digest(reader.stdout, 'sha256').hexdigest()
+        if reader.wait() != 0 or actual != digest(efi):
+            raise ValueError('packaged EFI readback differs: ' + path)
+    # The tested firmware promoted a removable fallback ahead of SteamOS.
+    # See results/deck-sd-main-functional-20261108/controller-deploy-a56/.
+    # Both profiles use explicit paths; registration and boot acceptance are separate.
     absent = subprocess.run([mtools / 'mdir', '-i', output, '::/EFI/BOOT/BOOTX64.EFI'], capture_output=True)
     if absent.returncode == 0:
         raise ValueError('unexpected removable fallback loader')
+    return path
 
 
 def main():
@@ -275,10 +288,13 @@ def main():
         files['rootfs.tar'], root_changes = state.rebase_root(files['rootfs.tar'])
         (out / 'init.conf').write_bytes(files['init.conf'])
         package(files, a.target / profile, out)
-        make_esp(out / 'DROSS.EFI', out / 'esp-fat32.img', a.mtools)
+        path = make_esp(out / 'DROSS.EFI', out / 'esp-fat32.img', a.mtools,
+                        profile=profile)
         outputs[profile] = {
             name: {'bytes': (out / name).stat().st_size, 'sha256': digest(out / name)}
             for name in ['DROSS.EFI', 'bundle', 'manifest.json', 'esp-fat32.img']}
+        outputs[profile]['efi_path'] = path
+        outputs[profile]['removable_fallback'] = False
     primary, backup = card.tables()
     (a.out / 'gpt-primary.bin').write_bytes(primary)
     (a.out / 'gpt-backup.bin').write_bytes(backup)
@@ -286,7 +302,8 @@ def main():
                   desktop_bundle_sha256=a.desktop_bundle_sha256, sd_source=a.sd_source_sha,
                   sd_module_sha256=hashlib.sha256(sd_image).hexdigest(), layout=card.plan(),
                   user_overlay=captured, namespace=state.NAMESPACE, runtime_namespace_changes=root_changes,
-                  efi_path=EFI_PATH, removable_fallback=False, data_seed_bytes=size,
+                  efi_paths={profile: info['efi_path'] for profile, info in outputs.items()},
+                  removable_fallback=False, data_seed_bytes=size,
                   data_seed_sha256=digest(data), full_partition_capacity_claimed=False,
                   profiles=outputs, physical_installed=False)
     (a.out / 'sd-desktop.json').write_text(json.dumps(result, indent=2) + '\n')
