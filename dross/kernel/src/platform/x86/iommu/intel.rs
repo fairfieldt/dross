@@ -37,6 +37,8 @@ const GCMD_WBF: u32 = 1 << 27;
 const GSTS_PERSIST: u32 = 0x96ff_ffff;
 
 const PAGE: u64 = 4096;
+/// Bound on each register-based command or invalidation, as AMD-Vi's command waits.
+const WAIT_NS: u64 = 100_000_000;
 
 struct Unit {
     regs: u64,
@@ -86,26 +88,34 @@ impl Unit {
         unsafe { core::arch::asm!("mfence") };
     }
 
+    /// Sets an enable or one-shot command and waits for its status bit to be set.
     fn command(&self, bit: u32) {
         let s = self.r32(GSTS) & GSTS_PERSIST;
         self.w32(GCMD, s | bit);
-        self.wait_status(bit, true);
+        self.wait("status", || self.r32(GSTS) & bit != 0);
     }
 
-    fn wait_status(&self, bit: u32, set: bool) {
-        for _ in 0..10_000_000 {
-            if (self.r32(GSTS) & bit != 0) == set {
-                return;
+    /// Hardware has a bounded time to finish any register-based operation. A
+    /// unit that never finishes may still be walking stale tables, so stop
+    /// before any memory it might reach can be reused.
+    fn wait(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = crate::time::now_ns() + WAIT_NS;
+        while !done() {
+            if crate::time::now_ns() >= deadline {
+                panic!("iommu: {what} did not complete within {} ms; retaining DMA backing", WAIT_NS / 1_000_000);
             }
             core::hint::spin_loop();
         }
-        panic!("iommu: status bit {bit:#x} never became {set}");
     }
 
+    /// GSTS.WBFS is set while the flush is in progress and cleared when it
+    /// completes; a fast unit may finish before the first read, so wait only
+    /// for it to be clear (as Linux iommu_flush_write_buffer does).
     fn flush_write_buffer(&self) {
         if self.cap & 1 << 4 != 0 {
-            self.command(GCMD_WBF);
-            self.wait_status(GCMD_WBF, false);
+            let s = self.r32(GSTS) & GSTS_PERSIST;
+            self.w32(GCMD, s | GCMD_WBF);
+            self.wait("write buffer flush", || self.r32(GSTS) & GCMD_WBF == 0);
         }
     }
 
@@ -113,9 +123,7 @@ impl Unit {
     fn invalidate_all(&self) {
         self.flush_write_buffer();
         self.w64(CCMD, 1 << 63 | 1 << 61);
-        while self.r64(CCMD) & 1 << 63 != 0 {
-            core::hint::spin_loop();
-        }
+        self.wait("context-cache invalidation", || self.r64(CCMD) & 1 << 63 == 0);
         self.flush_iotlb();
     }
 
@@ -124,9 +132,7 @@ impl Unit {
         let iotlb = ((self.ecap >> 8 & 0x3ff) * 16 + 8) as usize;
         // Global invalidation, draining reads and writes.
         self.w64(iotlb, 1 << 63 | 1 << 60 | 1 << 49 | 1 << 48);
-        while self.r64(iotlb) & 1 << 63 != 0 {
-            core::hint::spin_loop();
-        }
+        self.wait("IOTLB invalidation", || self.r64(iotlb) & 1 << 63 == 0);
     }
 
     /// The unit can force snooping per mapping (ECAP.SC).
