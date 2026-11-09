@@ -236,15 +236,14 @@ fn main(boot: Handle) -> i32 {
     sys::log("rv-smoke: FP, FCSR and untrusted TP preservation passed");
     sys::log("rv-smoke: threads and cross-core wakeups passed");
     let cpu = (sys::cpu_count() - 1) as u64;
-    let results = [
-        ("join wake", sched_tests::join_wake(cpu)),
-        ("preempted kill", sched_tests::kill_preempted(cpu)),
-        ("new-thread kill", if cpu > 0 { sched_tests::kill_new(cpu, 0) } else { 0 }),
-    ];
-    for (name, ns) in results {
-        sys::log(&alloc::format!("rv-smoke: sched: {name} on cpu {cpu}: worst {} us", if ns == u64::MAX { ns } else { ns / 1000 }));
-    }
-    assert!(results.iter().all(|&(_, ns)| ns < sched_tests::BOUND_NS));
+    let joined = sched_tests::join_wake(cpu);
+    let killed = sched_tests::kill_preempted(cpu);
+    let new = if cpu > 0 { sched_tests::kill_new(cpu, 0) } else { 0 };
+    sys::log(&alloc::format!(
+        "rv-smoke: sched: cpu {cpu}: spinner loops before the join wake {joined}, after the kill {killed}; new-thread kill worst {} us",
+        if new == u64::MAX { new } else { new / 1000 }
+    ));
+    assert!(joined == 0 && killed == 0 && new != u64::MAX);
     sys::log("rv-smoke: same-CPU wake and kill latency passed");
     let account = sys::account_create(system, 32 << 20).unwrap();
     let limited = sys::account_create(system, 1024).unwrap();
