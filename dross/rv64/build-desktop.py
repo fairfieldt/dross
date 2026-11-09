@@ -90,6 +90,12 @@ def main():
     subprocess.run(['sh','desktop/quake-wgpu/server/build-musl.sh','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
     modules, _ = cohort.desktop()
     modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=ROOT / '../driver/target/gpud-musl/bin/gpud')
+    # Keep the full RAM tools profile within the loader bound. Static program
+    # loading uses program headers; module.compact verifies all loaded bytes.
+    import module
+    terminal = OUTPUT / 'oscar-term.elf'
+    terminal.write_bytes(module.compact(modules['oscar-term'].read_bytes()))
+    modules['oscar-term'] = terminal
     root_archive = root(data)
     if args.nvme_root:
         modules.pop('rootfs.tar', None)
@@ -105,7 +111,6 @@ def main():
     import quake_assets
     modules['quake-assets'] = quake_assets.build(data, OUTPUT / 'quake-assets.ext4')
     modules['oscar-quakeserver']=ROOT/'desktop/quake-wgpu/server/target/musl-riscv64/bin/oscar-quakeserver'
-    quake_assets.audit(modules, root_archive, OUTPUT / 'quake-native-manifest.json')
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
     modules['six-run'] = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release/six-run'
@@ -129,6 +134,7 @@ def main():
         # Each build retains an independent, fully audited composed root.
         profile = Path(tempfile.mkdtemp(prefix='six-tools-', dir=OUTPUT)) / 'profile'
         modules = ram_tools.apply_profile(modules, args.six_tools.resolve(), profile)
+    quake_assets.audit(modules, modules.get('rootfs.tar', root_archive), OUTPUT / 'quake-native-manifest.json')
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if (OUTPUT / 'desktop-bundle').stat().st_size > 1024 ** 3:
         raise ValueError('desktop bundle exceeds the 1 GiB run-unmatched loader limit')
