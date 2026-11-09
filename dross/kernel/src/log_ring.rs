@@ -205,17 +205,18 @@ impl Write for Cursor<'_> {
     }
 }
 
-/// Writes queued lines with `write`, up to `lines` of them, if no other CPU is (and, with `wait`, once it has
-/// finished). With `window`, takes interrupts between lines. Never allocates.
+/// Writes queued lines with `write`, up to `lines` of them, each while no other CPU is writing one (with `wait`,
+/// waiting for it; without, stopping). With `window`, takes interrupts between lines, holding nothing then: a CPU
+/// that took one and went on to run threads mustn't keep the others from writing. Never allocates.
 fn write_out(lines: usize, wait: bool, window: bool, mut write: impl FnMut(u64, &str)) {
     use core::sync::atomic::Ordering;
-    while DRAINING.swap(true, Ordering::Acquire) {
-        if !wait {
-            return;
-        }
-        crate::sched::preemption_window();
-    }
     for _ in 0..lines {
+        while DRAINING.swap(true, Ordering::Acquire) {
+            if !wait {
+                return;
+            }
+            crate::sched::preemption_window();
+        }
         // SAFETY: this CPU holds DRAINING.
         let scratch = unsafe { &mut *SCRATCH.0.get() };
         let next = match PENDING.try_lock() {
@@ -223,13 +224,17 @@ fn write_out(lines: usize, wait: bool, window: bool, mut write: impl FnMut(u64, 
             None if wait => PENDING.lock().pop(scratch),
             None => None,
         };
-        let Some((us, length)) = next else { break };
-        write(us, core::str::from_utf8(&scratch[..length]).unwrap_or("?"));
+        if let Some((us, length)) = next {
+            write(us, core::str::from_utf8(&scratch[..length]).unwrap_or("?"));
+        }
+        DRAINING.store(false, Ordering::Release);
+        if next.is_none() {
+            return;
+        }
         if window {
             crate::sched::preemption_window();
         }
     }
-    DRAINING.store(false, Ordering::Release);
 }
 
 /// Writes up to `lines` queued program lines to the console, taking interrupts between them, unless another CPU is
