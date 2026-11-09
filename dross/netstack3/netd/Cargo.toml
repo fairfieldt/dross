@@ -26,3 +26,9 @@ name = "native-net-test"
 path = "src/bin/network-test.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "loopback-net-test"
+path = "src/bin/loopback-test.rs"
+test = false
+bench = false

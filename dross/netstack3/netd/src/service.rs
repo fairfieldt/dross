@@ -416,9 +416,21 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let ready = seed.take("ready").ok_or(Error::BadHandle)?;
     let mut legacy = seed.take("service");
     let dhcp = seed.value("dhcp") == Some("1");
+    if ethernet.is_some() && ip_link.is_some() {
+        return Err(Error::InvalidArgs);
+    }
+    let ethernet = match ethernet.map(Ethernet::new).transpose() {
+        Ok(nic) => nic,
+        // USBD closes its endpoint when an undocked Deck has no NIC. Local
+        // sockets must outlive that absence; malformed OETH still fails closed.
+        Err(Error::PeerClosed) => {
+            sys::log("netd: no Ethernet driver; local sockets only");
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let (mut engine, mut nic, mut manager) = match (ethernet, ip_link) {
-        (Some(ethernet), None) => {
-            let nic = Ethernet::new(ethernet)?;
+        (Some(nic), None) => {
             // `dhcp 1`: the address comes from a server for as long as the service runs. `gateway` still overrides the router.
             if dhcp && seed.value("ip").is_some() {
                 return Err(Error::InvalidArgs);
@@ -507,6 +519,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             engine.set_link(nic.info().up);
             (engine, Transport::Ip(nic), None)
         }
+        (None, None) => (
+            Engine::loopback(sys::clock()).map_err(|_| Error::NoResources)?,
+            Transport::Loopback,
+            None,
+        ),
         _ => return Err(Error::InvalidArgs),
     };
     // Every connection subscribes, and factories, providers and queries besides.

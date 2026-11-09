@@ -7,7 +7,13 @@ timers, routing and socket buffers run in this
 process. The service receives Ethernet frames or complete IP packets from a driver.
 It receives no PCI or system resource.
 
-The required bootstrap handles are `ready` and exactly one of `ethernet` or `ip-link`. Optional `service`
+The required bootstrap handle is `ready`, with at most one of `ethernet` or `ip-link`.
+With neither transport, or when an Ethernet driver closes before sending its initial
+OETH information, the service retains IPv4 and IPv6 loopback sockets. The backing
+external device has no address, route or transport authority and stays down.
+Malformed OETH and a timed-out initial driver still fail; loss of an initialized
+transport still stops the service. This covers a Deck booted without its dock.
+Optional `service`
 is the private ONET connection from the kernel. Optional `native/connect`,
 `native/listen` and `native/network` grant native CONNECT, LISTEN or both.
 `native/network` continues to grant CONNECT|LISTEN only. `native/datagram`
@@ -65,8 +71,8 @@ attachments are handled explicitly.
 
 The upstream core still has infallible allocation paths. Core allocation or
 binding bookkeeping exhaustion can stop this worker, closing its channels;
-this is not a total graceful-OOM guarantee. The private ONET v1 adapter remains
-IPv4/TCP. Native UDP sends one complete packet, including empty packets; receive
+this is not a total graceful-OOM guarantee. The private ONET v1 adapter supplies
+IPv4/TCP, and ONET v2 supplies IPv4/UDP. Native UDP sends one complete packet, including empty packets; receive
 returns original/copied lengths, truncation, source, destination and interface.
 Receive truncation consumes the whole packet. Each socket holds at most 16
 packets/32 KiB. Outbound fragmentation and incoming fragment reassembly are

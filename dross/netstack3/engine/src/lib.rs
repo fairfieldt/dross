@@ -317,6 +317,14 @@ impl Engine {
         let config = Config { mac, address: [0; 4], prefix: 0, gateway: None, mtu };
         Self::construct(config, None, now_ns)
     }
+    /// Local sockets without a driver. The unaddressed backing device stays
+    /// down; its private identifier never supplies external transport authority.
+    pub fn loopback(now_ns: u64) -> Result<Self, Error> {
+        let mut engine = Self::without_address([2, 0, 0, 0, 0, 1], 1500, now_ns)?;
+        engine.configure_ipv6(Ipv6Config { address: None, prefix: 64, gateway: None })?;
+        engine.set_link(false);
+        Ok(engine)
+    }
     pub fn new_ip(config: IpConfig, now_ns: u64) -> Result<Self, Error> {
         if (config.address.is_none() && config.address6.is_none()) || config.address == Some([0; 4]) {
             return Err(Error::Invalid);
