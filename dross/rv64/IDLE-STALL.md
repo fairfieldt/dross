@@ -242,3 +242,70 @@ both exclusions until manual stock-U-Boot recovery and CSR restoration passed.
 The corrected hook is covered by a host-only two-command regression check and
 uses a wall-clock entry deadline. Failed logs remain archived. No firmware
 partition, persistent U-Boot environment, Linux boot, audio or video was involved.
+
+## Source-owned store/WFI discriminators
+
+Two diagnostic kernels based on the now byte-proven clean `8c0c9bec` kernel
+source used the retained original embedded init ELF and external initrd. They
+divert boot before userspace and run controlled comparisons with CPU 0 writing
+and the three APs either busy or in WFI. They do not run the desktop workload.
+Each passed its control/lifecycle gate in QEMU before two physical boots through
+the normal queue, under gpuq tickets 170 and 172 respectively. Every physical
+run verified its Image's actual U-Boot RAM hash, all output values and checked
+stock-U-Boot recovery before release.
+
+The first fixture (`2f833ae0`, Image `fce0c395…`) compares 64-byte and 1 MiB
+stores after writer ownership, remote shared reads or remote dirty last-touch.
+The second (`c3915941`, Image `7345b6b5…`) independently varies remote dirty
+data and remote page-table cacheline last-touch, and warm versus cold writer
+TLB. Cold cases execute global `SFENCE.VMA` on the writer immediately before
+measurement. The remote PTE store writes the identical value; every PTE bit is
+verified unchanged afterwards. Last-touch protocol does not directly inspect
+cache tags.
+
+There is no allocator or scheduler lock held across a comparison. Preparation
+finishes while the APs are awake; measurement starts after a 5 ms settling
+interval. AP timestamp recording is local until after rescue in the TLB
+variant. The writer does not read participant status, print or check output
+until the common 250 ms rescue deadline has passed. Each case records first
+volatile store, bulk stores and final fence separately, plus each participant's
+WFI interval and rescue time. Full per-case distributions remain in the two
+`physical*.analysis.json` files per fixture.
+
+Both fixtures completed 192/192 physical cases correctly and settled, with
+96 WFI cases each. No store was coupled to the rescue deadline. First-store
+duration was at most 1 microsecond, at the board's 1 MHz timer resolution.
+Maximum bulk-plus-fence duration was 1.557 ms busy / 0.881 ms WFI in the first
+fixture, and 1.577 ms busy / 0.729 ms WFI in the TLB fixture. Warm/cold maxima
+were 1.577 / 0.724 ms. These isolated timings are not product improvements.
+The historical plain-store stall was not reproduced; these negative synthetic
+results do not exclude another ownership or translation condition in it.
+
+Evidence: `results/five-store-wfi-20261109/` and
+`results/five-store-tlb-20261109/`, including source snapshots, complete hashes,
+ELFs, build logs, physical UART logs, timer traces and checked recovery.
+
+### Confirming the 10 ms workaround was absent
+
+Both fixture sources divert the primary hart to `store_probe::controller`
+before `boot::start`, and APs to `participant` before `sched::idle`. These
+functions never return. Both explicitly clear SIE and never set it in their
+loaded machine code. `sched::init_cpu` constructs the idle state and does not
+arm a timer. Each AP uses `timer_arm(deadline)` to replace any earlier deadline
+with the single 250 ms rescue, then disarms with `timer_arm(u64::MAX)`.
+Rust interrupt and scheduler handlers cannot run during this SIE-off window.
+
+The audit matches the loaded Image SHA in each physical U-Boot transcript to
+the retained ELF/source. Across all 576 physical WFI participant intervals,
+every recorded return count is exactly one and every first return equals the
+programmed rescue deadline at 1 microsecond resolution. For example, TLB
+physical1 case32 has AP entry `24467127`, deadline/first return `24717126`
+and exit `24717127` for all three APs. This is approximately 250 ms in WFI,
+without intervening 10 ms wakes. Each archive's `tick-audit.json` and
+`{controller,participant}-tick-audit.asm` retain source lines, assembly and
+timer evidence.
+
+The exact original desktop kernel `511300b4…` also predates the idle timer;
+ordinary scheduler timers still exist there. Current-main deployments retain
+the 10 ms idle workaround. No production timer change follows from these
+synthetic experiments.
