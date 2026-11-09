@@ -31,9 +31,9 @@ fn entry(path:&str)->Vec<u8>{
     out.extend_from_slice(&[b'T',0,0,0]);out.extend_from_slice(&dp);out
 }
 fn policy()->Vec<u8>{
-    let a=get(cstr16!("BootD032"));let b=get(cstr16!("Boot0000"));
+    let a=get(cstr16!("BootD032"));let b=get(cstr16!("BootD033"));
     let mut p=return_policy::MAGIC.to_vec();p.extend_from_slice(&[0x71;16]);
-    p.extend_from_slice(&0xd032u16.to_le_bytes());p.extend_from_slice(&0u16.to_le_bytes());
+    p.extend_from_slice(&0xd032u16.to_le_bytes());p.extend_from_slice(&0xd033u16.to_le_bytes());
     p.extend_from_slice(&(a.len() as u32).to_le_bytes());p.extend_from_slice(&(b.len() as u32).to_le_bytes());p.extend(a);p.extend(b);p
 }
 fn module(bytes:&mut [u8])->bootinfo::Module{
@@ -47,7 +47,7 @@ fn main()->Status{
     if stage_now==0 {
         note("fixture setup");
         set(cstr16!("BootD032"),&entry("\\EFI\\BOOT\\BOOTX64.EFI"));
-        set(cstr16!("Boot0000"),&entry("\\EFI\\DROSS\\RETURN.EFI"));
+        set(cstr16!("BootD033"),&entry("\\EFI\\DROSS\\RETURN.EFI"));
         // Deliberately default to Dross. Only the candidate's BootNext can select return.
         set(cstr16!("BootOrder"),&0xd032u16.to_le_bytes());
         set(cstr16!("BootNext"),&0xd032u16.to_le_bytes());stage(1);
@@ -55,28 +55,28 @@ fn main()->Status{
     }
     if stage_now==1 {
         assert_eq!(&get(cstr16!("BootCurrent"))[4..],&0xd032u16.to_le_bytes());absent();
-        let before_order=get(cstr16!("BootOrder"));let before_current=get(cstr16!("BootD032"));let before_target=get(cstr16!("Boot0000"));
+        let before_order=get(cstr16!("BootOrder"));let before_current=get(cstr16!("BootD032"));let before_target=get(cstr16!("BootD033"));
         boot_return::prepare(&mut []).unwrap();absent();
         let mut malformed=policy();malformed[0]=0;
         assert!(boot_return::prepare(&mut [module(&mut malformed)]).is_err());absent();
         let mut wrong=policy();wrong[24]=0x31;
         assert!(boot_return::prepare(&mut [module(&mut wrong)]).is_err());absent();
-        set(cstr16!("BootNext"),&0u16.to_le_bytes());
+        set(cstr16!("BootNext"),&0xd033u16.to_le_bytes());
         let mut bytes=policy();assert!(boot_return::prepare(&mut [module(&mut bytes)]).is_err());
-        assert_eq!(get(cstr16!("BootNext")),vec![7,0,0,0,0,0]);
+        assert_eq!(get(cstr16!("BootNext")),vec![7,0,0,0,0x33,0xd0]);
         runtime::set_variable(cstr16!("BootNext"),&V::GLOBAL_VARIABLE,A::empty(),&[]).unwrap();
         let mut bytes=policy();let mut modules=[module(&mut bytes)];boot_return::prepare(&mut modules).unwrap();
         assert_eq!(modules[0].name(),"boot.return.status");
-        assert_eq!(core::str::from_utf8(&bytes[..modules[0].size as usize]).unwrap(),format!("boot-return-v1 {} D032 0000 armed","71".repeat(16)));
-        assert_eq!(get(cstr16!("BootNext")),vec![7,0,0,0,0,0]);
-        assert_eq!(get(cstr16!("BootOrder")),before_order);assert_eq!(get(cstr16!("BootD032")),before_current);assert_eq!(get(cstr16!("Boot0000")),before_target);
+        assert_eq!(core::str::from_utf8(&bytes[..modules[0].size as usize]).unwrap(),format!("boot-return-v1 {} D032 D033 armed","71".repeat(16)));
+        assert_eq!(get(cstr16!("BootNext")),vec![7,0,0,0,0x33,0xd0]);
+        assert_eq!(get(cstr16!("BootOrder")),before_order);assert_eq!(get(cstr16!("BootD032")),before_current);assert_eq!(get(cstr16!("BootD033")),before_target);
         stage(2);note("fixture policy and rejection checks passed; ExitBootServices then CF9 reset");
         unsafe {let _map=boot::exit_boot_services(None);core::arch::asm!("out dx, al",in("dx")0xcf9u16,in("al")6u8,options(nomem,nostack));}
         loop {core::hint::spin_loop();}
     }
-    assert_eq!(stage_now,2);assert_eq!(&get(cstr16!("BootCurrent"))[4..],&0u16.to_le_bytes());absent();
+    assert_eq!(stage_now,2);assert_eq!(&get(cstr16!("BootCurrent"))[4..],&0xd033u16.to_le_bytes());absent();
     assert_eq!(get(cstr16!("BootOrder")),vec![7,0,0,0,0x32,0xd0]);
-    note("OVMF_RETURN_LIFECYCLE_PASS BootCurrent=0000 BootNext=absent BootOrder=D032");
+    note("OVMF_RETURN_LIFECYCLE_PASS BootCurrent=D033 BootNext=absent BootOrder=D032");
     unsafe {core::arch::asm!("out dx, eax",in("dx")0xf4u16,in("eax")0x10u32,options(nomem,nostack));}
     Status::SUCCESS
 }

@@ -33,7 +33,7 @@ result=dict(passed=passed,exit_code=r.returncode,seconds=round(time.monotonic()-
             fixture_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
             exercised=['opt-out','malformed-policy-no-write','wrong-current-no-write','existing-BootNext-no-write',
                        'exact-load-option-check','owned-BootNext-write-readback','status-handoff',
-                       'ExitBootServices','CF9-reset','firmware-consumed-BootNext','return-BootCurrent','unchanged-BootOrder'],
+                       'ExitBootServices','CF9-reset','firmware-consumed-BootNext','arbitrary-return-BootCurrent','unchanged-BootOrder'],
             scope='OVMF/KVM fixture; physical Deck return remains unproved')
 (out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result,indent=2))
 raise SystemExit(0 if passed else 1)
