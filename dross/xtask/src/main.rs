@@ -17,6 +17,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   native-gpu  Isolated native gpud hardware/CPU control image
   indite   Mac Pro desktop, DIR/DROSS.EFI: desktop/tools/build-mac-desktop.py with ARGS (--check: the GPU checks)
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check: the GPU checks)
+           full named SD: -- --sd-data --boot-return-policy FILE (plus desktop inputs)
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS

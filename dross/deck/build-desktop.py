@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import sys
-from build import ROOT, package, run
+from build import ROOT, package, run, boot_return_policy
 
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import package_apps
@@ -175,6 +175,20 @@ def check_observation_ms(args):
     return 120000 if getattr(args, 'wifi_credentials', None) is not None else 20000
 
 
+def load_boot_return_policy(args):
+    path=getattr(args,'boot_return_policy',None)
+    if path is None:return None
+    if args.profile!='deck' or not args.sd_data or args.check:
+        raise ValueError('--boot-return-policy requires a full Deck --sd-data image for its captured named EFI entry')
+    return boot_return_policy.read_policy(path)
+
+
+def boot_modules(args):
+    data=getattr(args,'boot_return_data',None)
+    # The armed named-SD profile has no ESP/NVRAM trace writes. Other profiles keep their existing trace.
+    return {'boot.trace':b'1\n'} if data is None else {'boot.return':data}
+
+
 def main(profile="deck"):
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
@@ -185,6 +199,7 @@ def main(profile="deck"):
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
+    parser.add_argument('--boot-return-policy', type=Path, help='frozen boot.return from stability/boot_return_policy.py; full named-SD image only')
     parser.add_argument('--sd-data', action='store_true', help='mount the prepared microSD data partition at /data')
     parser.add_argument('--six', action='store_true', help='include compiler, Git and language tools in the prepared data tree')
     parser.add_argument('--quake-data', type=Path, help='private directory containing id1/pak0.pak')
@@ -203,6 +218,10 @@ def main(profile="deck"):
         args.data = True
         if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
             parser.error('--sd-data needs the Deck profile and verified --source-sha')
+    try:
+        args.boot_return_data = load_boot_return_policy(args)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if profile == 'indite':
         OUT = ROOT / 'target/mac-desktop'
         if args.wifi_credentials or args.display_core:
@@ -417,7 +436,8 @@ def stage(args, mesa, target):
                  'native oscar-keyboard @keyboard=window %width=1280 %screen-height=800',
                  launcher_line(args, values + " @gpu-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4")]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
-                  'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})
+                  'watchdog.seconds': b'120\n'})
+    files.update(boot_modules(args))
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
     package(files, target, OUT, private_names=('wifi.credentials',) if wifi else ())

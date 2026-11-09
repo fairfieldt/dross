@@ -818,12 +818,15 @@ pub fn schedule() {
     let save = cur.ksp.get();
     // SAFETY: next's ksp was saved when it left its CPU (this one) or prepared by spawn_user.
     let next_sp = unsafe { *next.ksp.get() };
+    let next_stack = next.kstack.load(Ordering::Relaxed);
     drop(next);
     drop(cur);
     MutexGuard::leak(rq);
     // SAFETY: the guard was leaked above; release the lock before leaving this stack. Interrupts are off, so
     // nothing on this CPU can take it in between; other CPUs only queue threads here.
     unsafe { pc.sched.rq.force_unlock() };
+    // As late as it can be: a trap between here and the switch is checked against the next thread's stack.
+    cpu::this().set_stack_limit(next_stack);
     // SAFETY: switches stacks; `save` stays valid (the thread is referenced from the run queue or reap slot).
     unsafe { arch::switch_stack(save, next_sp) };
     after_switch();

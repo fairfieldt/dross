@@ -25,6 +25,8 @@ python3 aarch64/python.py probe.py         # CPython, on a root on the virtio di
 
 The runners use HVF on a Mac and KVM on an arm64 Linux host. `aarch64/run.py --accel tcg --cpu cortex-a72` covers a CPU
 without PAN that needs its data cache cleaned for instruction fetch, which an M3 doesn't.
+`aarch64/run.py --overflow-test` overflows a guarded kernel stack instead, and requires the kernel to report
+`kernel stack overflow`.
 
 ### Interactive desktop
 
