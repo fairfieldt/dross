@@ -19,11 +19,21 @@ parser.add_argument('--out', type=Path, required=True, help='Evidence directory 
 parser.add_argument('--smp', type=int, default=4)
 parser.add_argument('--seconds', type=int, default=120)
 parser.add_argument('--audit', action='store_true', help='Run kernel allocation, IPC, wait and capability audit checks at boot')
+parser.add_argument('--program', type=Path, help='Run this native executable instead of the standard fixture')
+parser.add_argument('--marker', help='Required success text for --program')
+parser.add_argument('--arg', action='append', default=[], help='Bootstrap argument for --program (one word)')
+parser.add_argument('--fixture', type=Path, help='Copy these files into the delegated filesystem root')
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument('--filesystem', action='store_true')
 mode.add_argument('--window', action='store_true')
 mode.add_argument('--network', action='store_true')
 args = parser.parse_args()
+if args.program and (not args.marker or args.window or args.network):
+    parser.error('--program requires --marker and cannot use --window or --network')
+if args.fixture and not args.filesystem:
+    parser.error('--fixture requires --filesystem')
+if args.arg and (not args.program or any(not a or any(c.isspace() for c in a) for a in args.arg)):
+    parser.error('--arg requires --program and a nonempty argument without whitespace')
 args.out = args.out.resolve()
 args.out.mkdir(parents=True, exist_ok=True)
 vm = HERE / 'target/vm'
@@ -33,6 +43,9 @@ extra_modules = []
 omit = ['--omit-module', 'selftest', '--omit-module', 'pcid', '--omit-module', 'usbd']
 extra_devices = []
 name = 'dross-std-window' if args.window else 'dross-std-smoke'
+if args.program:
+    name = args.program.stem
+    conf = f'check-timeout 30000\nnative-check {name} 0'+''.join(f' %arg={a}' for a in args.arg)+'\nreboot\n'
 if args.window:
     subprocess.run(['cargo', 'build', '--release', '--manifest-path', str(DROSS / 'desktop/Cargo.toml'),
                     '-p', 'oscar-desktop-native', '--features', 'native', '--bin', 'oscar-session', '--bin', 'oscar-windowd',
@@ -66,7 +79,10 @@ if args.filesystem:
     (tree/'project/seeded/from/child/payload').write_bytes(b'moved directory\n')
     (tree / 'secret').write_text('outside the delegated root\n')
     (tree / 'project/bin').mkdir(exist_ok=True)
-    shutil.copy2(HERE / 'target/build/x86_64-unknown-dross/release/dross-std-smoke', tree / 'project/bin/std-child')
+    if not args.program:
+        shutil.copy2(HERE / 'target/build/x86_64-unknown-dross/release/dross-std-smoke', tree / 'project/bin/std-child')
+    if args.fixture:
+        shutil.copytree(args.fixture, tree / 'project', dirs_exist_ok=True)
     disk = args.out / 'disk.img'
     subprocess.run(['python3', str(DROSS / 'linux/mkroot.py'), str(disk), '64', str(tree)], check=True)
     sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
@@ -82,12 +98,15 @@ channel disk
 channel files
 native usbd @disk=block
 native fsd @disk=block @files=files %writable=1 %files-root=/project %epoch=$boot-epoch
-native-check dross-std-smoke 0 @files=files
+native-check NAME 0 @files=files
 reboot
-'''
+'''.replace('NAME', name)
+    if args.program:
+        conf = conf.replace(f'native-check {name} 0 @files=files',
+                            f'native-check {name} 0 @files=files'+''.join(f' %arg={a}' for a in args.arg))
 (args.out / 'init.conf').write_text(conf)
 with tarfile.open(vm / 'empty.tar', 'w'): pass
-image = HERE / f'target/build/x86_64-unknown-dross/release/{name}'
+image = args.program.resolve() if args.program else HERE / f'target/build/x86_64-unknown-dross/release/{name}'
 with (args.out / 'stage.log').open('w') as log:
     subprocess.run(['python3', str(DROSS / 'stage-image.py'), '--out', str(vm), '--init-conf', str(args.out / 'init.conf'),
                     '--rootfs', str(vm / 'empty.tar'), '--features', 'audit-test' if args.audit else '', '--native-only',
@@ -114,8 +133,12 @@ command = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel',
            '-drive', f'if=pflash,format=raw,file={vm}/vars.fd',
            '-drive', f'format=raw,file=fat:rw:{vm}/esp',
            '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', *extra_devices]
-record = snapshot(DROSS, args.out, image, command,
-                  paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'])
+if args.program:
+    record = snapshot(DROSS.parent, args.out, image, command,
+                      paths=['dross/toolchain', 'dross/abi', 'dross/kernel', 'dross/user/rt', 'dross/stage-image.py', 'driver'])
+else:
+    record = snapshot(DROSS, args.out, image, command,
+                      paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'])
 record['elf'] = check(image, 'x86_64')
 start = time.monotonic()
 with (args.out / 'serial.log').open('w') as log:
@@ -150,6 +173,8 @@ record['seconds'] = time.monotonic() - start
 (args.out / 'run.json').write_text(json.dumps(record, indent=2) + '\n')
 serial = (args.out / 'serial.log').read_text(errors='replace')
 marker = 'std-window: count=1' if args.window else 'std-smoke: allocation'
+if args.program:
+    marker = args.marker
 passed = record['returncode'] == 33 and marker in serial and 'init: all checks passed' in serial
 if args.network:
     passed &= 'std-smoke: native UDP' in serial
@@ -159,8 +184,9 @@ if args.window:
         Image.open(args.out / f'{stem}.ppm').save(args.out / f'{stem}.png')
     passed &= (args.out / 'before.ppm').read_bytes() != (args.out / 'after.ppm').read_bytes()
 if args.filesystem:
-    passed &= 'std-smoke: filesystem' in serial
-    passed &= 'std-smoke: native subprocess' in serial
+    if not args.program:
+        passed &= 'std-smoke: filesystem' in serial
+        passed &= 'std-smoke: native subprocess' in serial
     fsck = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(disk)], capture_output=True, text=True)
     (args.out / 'fsck.log').write_text(fsck.stdout + fsck.stderr)
     passed &= fsck.returncode == 0

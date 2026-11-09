@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+for arg in "$@"; do
+    shift
+    case "$arg" in --target=*) ;; *) set -- "$@" "$arg" ;; esac
+done
+exec zig cc -target "${CARGO_CFG_TARGET_ARCH:-x86_64}-linux-musl" -ffreestanding -fno-stack-protector -fno-pic -fno-builtin -femulated-tls -I"$here/include" -include "$here/include/pthread.h" "$@"
