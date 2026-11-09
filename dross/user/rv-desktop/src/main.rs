@@ -47,7 +47,7 @@ fn image(bytes: &[u8]) -> Handle {
     sys::vm_unmap(at, len).unwrap();
     memory
 }
-/// gpud as a Linux program, owning the rings. Its present channel replaces the
+/// Native gpud, owning the rings. Its present channel replaces the
 /// in-process presenter, and it allocates the staging RAM the compositor gets.
 struct Driver {
     process: Handle,
@@ -58,7 +58,7 @@ struct Driver {
     staging: Handle,
     scanout_token: u64,
 }
-/// Start the Unix personality, then gpud on what the display bring-up granted.
+/// Start native gpud with the explicit display and DMA handover.
 fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Bootstrap, _system: Handle) -> Option<Driver> {
     let image = boot.handle("module/gpud")?;
     let grant = match gpu.grant_driver(boot) {
@@ -77,6 +77,8 @@ fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Boots
     let (gpud, gpud_server) = sys::channel_create().unwrap();
     let dma = boot.handle("resource/dma-physical").expect("physical DMA authority");
     let handover = Builder::default()
+        .value("program", "gpud")
+        .value("arg", "cedar")
         .handle("mmio", grant.mmio)
         .value("mmio-bytes", &format!("{:#x}", grant.mmio_bytes))
         .handle("vram-resource", sys::dup(grant.vram_resource, rights::READ | rights::WRITE | rights::TRANSFER).unwrap())
@@ -99,7 +101,7 @@ fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Boots
         .value("sclk-khz", &format!("{}", grant.sclk_khz))
         .send()
         .expect("gpud bootstrap");
-    let process = sys::spawn_linux(image, &["gpud", "cedar"], &["DROSS_BOOTSTRAP=1"], Some(handover)).expect("spawn gpud");
+    let process = sys::spawn(image, "gpud", Some(handover), u64::MAX).expect("spawn native gpud");
     let mut status = [0u8; 8];
     let mut handles = [Handle(0); 1];
     match sys::channel_read(control, &mut status, &mut handles, sys::after_ms(30000)) {

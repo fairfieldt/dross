@@ -72,6 +72,9 @@ pub struct Features {
     pub pdpe1gb: bool,
     pub nx: bool,
     pub hypervisor: bool,
+    /// Supervisor mode execution and access prevention (CPUID.7.0:EBX[7] and EBX[20]).
+    pub smep: bool,
+    pub smap: bool,
 }
 
 impl Features {
@@ -87,6 +90,7 @@ impl Features {
         let (ext_max, ..) = cpuid(0x8000_0000, 0);
         let (_, _, _, d81) = if ext_max >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { (0, 0, 0, 0) };
         let (_, _, _, d87) = if ext_max >= 0x8000_0007 { cpuid(0x8000_0007, 0) } else { (0, 0, 0, 0) };
+        let (_, b7, _, _) = if max >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
         Features {
             vendor,
             family,
@@ -100,6 +104,8 @@ impl Features {
             pdpe1gb: d81 & 1 << 26 != 0,
             nx: d81 & 1 << 20 != 0,
             invariant_tsc: d87 & 1 << 8 != 0,
+            smep: b7 & 1 << 7 != 0,
+            smap: b7 & 1 << 20 != 0,
         }
     }
 
@@ -125,6 +131,8 @@ impl fmt::Display for Features {
             (self.avx, "avx"),
             (self.pdpe1gb, "1g-pages"),
             (self.hypervisor, "hypervisor"),
+            (self.smep, "smep"),
+            (self.smap, "smap"),
         ] {
             write!(f, "{}{} ", if on { "+" } else { "-" }, name)?;
         }
@@ -195,8 +203,11 @@ impl PerCpu {
         self.kstack_top = top;
         self.tss.privilege_stack_table[0] = VirtAddr::new(top);
     }
-    /// A kernel stack overflow reaches the double-fault handler on its own stack here, so nothing needs the bounds.
-    pub fn set_stack_limit(&mut self, _: u64) {}
+    /// A kernel stack overflow reaches the double-fault handler on its own stack here, so nothing records the
+    /// bounds: switch_stack ignores these.
+    pub fn next_stack(&mut self, kstack: crate::arch::StackBounds) -> (*mut crate::arch::StackBounds, crate::arch::StackBounds) {
+        (core::ptr::null_mut(), kstack)
+    }
 
     /// Loads `owner`'s port bitmap (None: no ports) unless it is already loaded.
     pub fn load_iomap(&mut self, owner: u64, map: Option<&[u8; 8192]>) {
@@ -283,6 +294,36 @@ fn init_syscall() {
     }
 }
 
+static SMAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Read by interrupt entry, which clears RFLAGS.AC (a user program can set it) where STAC and CLAC exist.
+#[unsafe(no_mangle)]
+static SMAP_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Whether this machine's CPUs fault on kernel access to user pages outside `paging::with_sum`.
+#[inline]
+pub fn smap() -> bool {
+    SMAP.load(Ordering::Relaxed)
+}
+
+/// SMEP (the kernel can't execute user pages) and SMAP (nor touch them, except in `paging::with_sum`), where the
+/// CPU has them. Every CPU of a machine is the same model; S3 resume restores the CR4 captured with these set.
+fn init_protection() {
+    let features = Features::detect();
+    let mut flags = Cr4Flags::empty();
+    if features.smep {
+        flags |= Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION;
+    }
+    if features.smap {
+        flags |= Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION;
+        SMAP.store(true, Ordering::Relaxed);
+        SMAP_ON.store(1, Ordering::Relaxed);
+        // SAFETY: the kernel runs with AC clear, and no user page is mapped yet on this CPU.
+        unsafe { core::arch::asm!("clac") };
+    }
+    // SAFETY: the loader maps nothing user-accessible, and user pages only appear in the user half.
+    unsafe { Cr4::update(|f| *f |= flags) };
+}
+
 /// GDT, TSS, IDT, GS, extended state and `syscall` for the CPU this runs on.
 pub fn init_cpu(index: u32, apic_id: u32) {
     let pages = size_of::<PerCpu>().div_ceil(4096);
@@ -331,6 +372,7 @@ pub fn init_cpu(index: u32, apic_id: u32) {
     load_idt();
     init_fpu(index);
     init_syscall();
+    init_protection();
     PERCPUS[index as usize].store(pc as *const PerCpu as u64, Ordering::Release);
     APIC_IDS[index as usize].store(apic_id, Ordering::Release);
 }
@@ -339,5 +381,5 @@ pub fn init_bsp() {
     build_idt();
     let apic_id = cpuid(1, 0).1 >> 24;
     init_cpu(0, apic_id);
-    crate::println!("cpu0: gdt, tss, idt loaded; xsave area {} bytes", xsave_size());
+    crate::println!("cpu0: gdt, tss, idt loaded; xsave area {} bytes; cr4 {:#x}", xsave_size(), Cr4::read_raw());
 }

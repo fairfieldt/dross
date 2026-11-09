@@ -1,0 +1,86 @@
+{
+ "ada-libs": {
+  "sha256": "8e67ac4e73afcae75033dd36efdf9ae257b4acebc17afe5af672dac9987e4591",
+  "version": "4.0.0-r0"
+ },
+ "brotli-libs": {
+  "sha256": "62a7e37e43bbfc1f8525a00ad2125fd5897135dc93b849733884cb78ffd8e26c",
+  "version": "1.2.1-r0"
+ },
+ "busybox": {
+  "sha256": "0e626fa97cf937fda7bba4ed4dde8e2f2dbb5083ac34e02180cec0c4eba9351b",
+  "version": "1.37.0-r31"
+ },
+ "busybox-binsh": {
+  "sha256": "93f803ae5db6b729c0f66f4afba6e907ccc17d7d5f8b8c3d25bdb4636de2c48a",
+  "version": "1.37.0-r31"
+ },
+ "c-ares": {
+  "sha256": "3539a3e11c1ef1516117d8179a546ac882086e94e0d78ad51d687b3fa2b3b5f2",
+  "version": "1.34.9-r0"
+ },
+ "ca-certificates": {
+  "sha256": "ca8de7a7469e2a04b9008eb728d6de1a6da691e09e3379d83dfd77bbfce4e3f9",
+  "version": "20261020-r0"
+ },
+ "ca-certificates-bundle": {
+  "sha256": "bb008f6d214b6af7576324659856fb63dc8dcb4373f8345ff706388696f1254d",
+  "version": "20261020-r0"
+ },
+ "icu-data-en": {
+  "sha256": "7fc4d3abd06b6e3301c82e9f872e4555d4a41e2abc28087f4286aba01e5dd5a7",
+  "version": "78.1-r0"
+ },
+ "icu-libs": {
+  "sha256": "ef9a3035f23886cf0da5869902c736a775cf3db151ae1ab7f1406e2a0f84bd64",
+  "version": "78.1-r0"
+ },
+ "libcrypto3": {
+  "sha256": "6632d758d8f5e9ea3b650fe966f23bbf9a202f8b8dceecac93da135dec5e3689",
+  "version": "3.5.9-r0"
+ },
+ "libgcc": {
+  "sha256": "393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637",
+  "version": "15.2.0-r5"
+ },
+ "libssl3": {
+  "sha256": "05e3393fb95aa5751ca2f9d242f659f6cff82c1cc7767cc2df4a086f7ad01877",
+  "version": "3.5.9-r0"
+ },
+ "libstdc++": {
+  "sha256": "14c987b556f5385a5db18376e788c75f37d85321b8dc1920d926ea7daac1d6f6",
+  "version": "15.2.0-r5"
+ },
+ "musl": {
+  "sha256": "e142255d0fa397f14318996bc10378093dcc069dc3dd1b6818c8f28a789c21da",
+  "version": "1.2.6-r3"
+ },
+ "nghttp2-libs": {
+  "sha256": "f0c4014eb2f10308dcdfd84cd49c121673c7b78cb8182b6e7a1388d8ae112a3b",
+  "version": "1.70.0-r0"
+ },
+ "nodejs": {
+  "sha256": "71e642db219a034006b41d043a77d461c1507a8937f9d60d690b67e7b44d4264",
+  "version": "24.22.1-r1"
+ },
+ "simdjson": {
+  "sha256": "b57ae504ace2b17f62da0de606d1d982d4a35ba9e3dd589c8a37f1444f84f535",
+  "version": "4.2.4-r0"
+ },
+ "simdutf": {
+  "sha256": "5d286fce7f98524973e72a1e50a89dfc2043d37565b9ee5266968c5ee64e20c6",
+  "version": "9.0.0-r0"
+ },
+ "sqlite-libs": {
+  "sha256": "a8a216e53d22faa3f04d2e3650c1991af66f8d0b42fadff5afcdb9afb60b19e5",
+  "version": "3.53.4-r0"
+ },
+ "zlib": {
+  "sha256": "7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb",
+  "version": "1.4-r0"
+ },
+ "zstd-libs": {
+  "sha256": "23c6065b0049b2406441564bcf0032515a43f78e80d76fcb85535a3803ef5d4e",
+  "version": "1.5.7-r2"
+ }
+}

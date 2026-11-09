@@ -63,6 +63,17 @@ A Dross-to-Dross selection is explicitly reported as `via-steamos`: return to
 SteamOS, verify/restore the baseline, select Dross again, and verify its status.
 There are no automatic reboot retries. Every observation has a distinct filename.
 
+The Deck firmware boots a Dross entry with a full device path (the SD entry's
+`PciRoot(...)/SD(0)/HD(...)`) ahead of SteamOS on every plain reboot, whatever
+BootOrder says, and moves it back to the front of BootOrder when it does. With
+the entry deleted, a plain reboot returns to SteamOS; short `HD()` entries, like
+the prepared runner's, are never promoted (`results/deck-bootorder-20261109/`).
+So the entry exists only during a Dross session. The idle state is the frozen
+snapshot without it. Selecting Dross first writes its exact frozen bytes back to
+efivarfs and verifies the full snapshot; every verified return to SteamOS, and
+any failure before selection, deletes it again and verifies the idle state.
+The initial state must be the snapshot or its idle form, nothing else.
+
 After an observed owned return, cleanup may remove exactly one selected Dross
 entry reinserted into BootOrder. Every other captured variable must match, and
 removing that sole inclusion must yield the exact original sequence. Cleanup

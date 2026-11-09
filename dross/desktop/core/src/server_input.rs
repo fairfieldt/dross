@@ -42,7 +42,7 @@ impl Server {
         }
     }
     pub fn work_size(&self) -> (u32, u32) {
-        let nav = if self.text_seat.mobile { NAV } else { 0 };
+        let nav = if self.text_seat.mobile { NAV } else { desktop::TASKBAR_H };
         let panel = if self.text_seat.visible {
             self.text_seat
                 .panel
@@ -67,7 +67,7 @@ impl Server {
             .map_or(0, |p| p.canvas.height());
         Rect::new(
             0,
-            (self.screen.height() - h - if self.text_seat.mobile { NAV } else { 0 }) as i32,
+            (self.screen.height() - h - if self.text_seat.mobile { NAV } else { desktop::TASKBAR_H }) as i32,
             self.screen.width(),
             h,
         )
@@ -578,7 +578,7 @@ pub(super) fn paint_shell(seat: &TextSeat, windows: &[Window], c: &mut impl Pain
         c.blit(
             &p.canvas,
             0,
-            bounds.h as i32 - p.canvas.height() as i32 - if seat.mobile { NAV as i32 } else { 0 },
+            bounds.h as i32 - p.canvas.height() as i32 - if seat.mobile { NAV as i32 } else { desktop::TASKBAR_H as i32 },
         );
     }
 }
