@@ -182,14 +182,18 @@ pub fn init(acpi: &Acpi) {
     let fro_end = (u.cap >> 24 & 0x3ff) * 16 + ((u.cap >> 40 & 0xff) + 1) * 16;
     assert!(iotlb_end <= 0x1000 && fro_end <= 0x1000, "iommu: registers beyond the first page");
     println!(
-        "iommu: unit at {:#x} version {:#x}, {}-level tables, {} domains, coherent {}, snoop control {}, caching mode {}, translation {}",
+        "iommu: unit at {:#x} version {:#x} cap {:#x} ecap {:#x}, {}-level tables, {} domains, coherent {}, snoop control {}, caching mode {}, interrupt remapping {} (DMAR flags {:#x}), translation {}",
         base,
         u.r32(VER),
+        u.cap,
+        u.ecap,
         u.levels,
         1u64 << (4 + 2 * (u.cap & 7)),
         u.coherent(),
         u.snoop_control(),
         u.caching_mode(),
+        if u.ecap & 1 << 3 != 0 { "supported" } else { "unsupported" },
+        d.flags,
         if u.r32(GSTS) & GCMD_TE != 0 { "already on" } else { "off" }
     );
     // CAP.ND: 2^(4 + 2 * ND) domain IDs.
