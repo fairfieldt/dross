@@ -241,55 +241,54 @@ pub(super) fn paint(
     desktop: &Desktop,
     c: &mut impl Painter,
 ) {
-    if seat.mobile {
-        return;
-    }
     let bounds = c.bounds();
-    let bar = Rect::new(0, bounds.h as i32 - TASKBAR_H as i32, bounds.w, TASKBAR_H);
-    bevel(c, bar, Theme::FACE, false);
-    // Empty tray reservation: no pretend services or inert controls.
-    c.fill(Rect::new(TRAY_W as i32, bar.y + 5, 1, 22), Theme::SHADOW);
-    c.fill(Rect::new(TRAY_W as i32 + 1, bar.y + 5, 1, 22), Theme::LIGHT);
-    let entries = apps(windows);
-    let mut active = windows.iter().find(|w| Some(w.id) == focus);
-    while let Some(parent) = active.and_then(|w| w.parent) {
-        active = windows.iter().find(|w| w.id == parent);
-    }
-    let active_owner = active.map(|w| w.owner);
-    for (i, w) in entries.iter().enumerate() {
-        let r = task_rect(bounds, i, entries.len());
-        let active = Some(w.owner) == active_owner;
-        bevel(
-            c,
-            r,
-            if active { Theme::PAPER } else { Theme::FACE },
-            active,
-        );
-        if r.w >= 22 {
-            desktop.icon(w.owner).paint(c, r.x + 4, r.y + 4);
+    if !seat.mobile {
+        let bar = Rect::new(0, bounds.h as i32 - TASKBAR_H as i32, bounds.w, TASKBAR_H);
+        bevel(c, bar, Theme::FACE, false);
+        // Empty tray reservation: no pretend services or inert controls.
+        c.fill(Rect::new(TRAY_W as i32, bar.y + 5, 1, 22), Theme::SHADOW);
+        c.fill(Rect::new(TRAY_W as i32 + 1, bar.y + 5, 1, 22), Theme::LIGHT);
+        let entries = apps(windows);
+        let mut active = windows.iter().find(|w| Some(w.id) == focus);
+        while let Some(parent) = active.and_then(|w| w.parent) {
+            active = windows.iter().find(|w| w.id == parent);
         }
-        if r.w > 30 {
-            title(
+        let active_owner = active.map(|w| w.owner);
+        for (i, w) in entries.iter().enumerate() {
+            let r = task_rect(bounds, i, entries.len());
+            let active = Some(w.owner) == active_owner;
+            bevel(
                 c,
-                w,
-                r.x + 25,
-                r.y + 4,
-                Rect::new(r.x + 25, r.y + 2, r.w - 29, 20),
+                r,
+                if active { Theme::PAPER } else { Theme::FACE },
+                active,
             );
+            if r.w >= 22 {
+                desktop.icon(w.owner).paint(c, r.x + 4, r.y + 4);
+            }
+            if r.w > 30 {
+                title(
+                    c,
+                    w,
+                    r.x + 25,
+                    r.y + 4,
+                    Rect::new(r.x + 25, r.y + 2, r.w - 29, 20),
+                );
+            }
         }
+        let clock = Rect::new(bounds.w as i32 - CLOCK_W as i32 - 4, bar.y + 5, CLOCK_W, 24);
+        bevel(c, clock, Theme::FACE, true);
+        let time = desktop
+            .minute
+            .map(|m| alloc::format!("{:02}:{:02}", m / 60 % 24, m % 60));
+        c.text(
+            clock.x + 7,
+            clock.y + 4,
+            time.as_deref().unwrap_or("--:--"),
+            Theme::INK,
+            clock,
+        );
     }
-    let clock = Rect::new(bounds.w as i32 - CLOCK_W as i32 - 4, bar.y + 5, CLOCK_W, 24);
-    bevel(c, clock, Theme::FACE, true);
-    let time = desktop
-        .minute
-        .map(|m| alloc::format!("{:02}:{:02}", m / 60 % 24, m % 60));
-    c.text(
-        clock.x + 7,
-        clock.y + 4,
-        time.as_deref().unwrap_or("--:--"),
-        Theme::INK,
-        clock,
-    );
     if desktop.switcher.is_empty() {
         return;
     }

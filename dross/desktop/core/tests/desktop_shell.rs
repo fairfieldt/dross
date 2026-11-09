@@ -227,3 +227,19 @@ fn closing_one_top_level_window_keeps_its_app_in_the_switcher() {
     assert_eq!(s.focused(), Some(first));
     consistent(&mut s);
 }
+
+#[test]
+fn physical_meta_tab_also_previews_on_a_scaled_mobile_seat() {
+    let mut s = Server::new(360, 780).unwrap();
+    s.set_input_service(99, true);
+    let a = create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    let before = s.render().pixels().to_vec();
+    key(&mut s, Key::Tab, Mods::SUPER);
+    assert_eq!(s.focused(), Some(b));
+    assert_ne!(s.render().pixels(), before);
+    consistent(&mut s);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(a));
+    consistent(&mut s);
+}
