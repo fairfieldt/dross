@@ -155,7 +155,7 @@ print(json.dumps(dict(**a,before_raw_base64=before,removed_sole_owned_BootOrder_
 '''
         else: raise ValueError('unknown action')
         command=shlex.join(['sudo','-n','python3','-c',code])
-        r=subprocess.run(deck_run.STEAMOS+[command],capture_output=True,timeout=45)
+        r=subprocess.run(deck_run.STEAMOS+[command],capture_output=True,timeout=180 if action=='verify-installed' else 45)
         prefix=f'{self.count:03d}-{action}'
         (self.out/(prefix+'.stdout')).write_bytes(r.stdout);(self.out/(prefix+'.stderr')).write_bytes(r.stderr)
         r.check_returncode();return json.loads(r.stdout)
