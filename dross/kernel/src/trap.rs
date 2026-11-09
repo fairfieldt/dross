@@ -1,0 +1,55 @@
+//! What common code needs from a trapped user context, and the one path every architecture's system calls and
+//! returns to user mode take. Each architecture's `interrupts.rs` saves its `Frame`, decodes the trap and calls in
+//! here; it implements `UserFrame` for that frame.
+use core::sync::atomic::Ordering;
+
+use crate::interrupts::Frame;
+
+/// A user context saved by a trap.
+pub trait UserFrame {
+    /// The system call number register.
+    fn syscall_number(&self) -> u64;
+    /// The six argument registers.
+    fn syscall_args(&self) -> [u64; 6];
+    /// A native call's two result registers: status (0 or a negative `Error`), then value.
+    fn set_native_result(&mut self, status: u64, value: u64);
+    /// A forwarded call's one result register.
+    fn return_value(&self) -> u64;
+    fn set_return_value(&mut self, value: u64);
+    /// Keeps the number a forwarded call came in with, which its result may overwrite: in the serialized frame
+    /// (x86's error word, RISC-V's cause) or, on AArch64, whose result register isn't the number register and
+    /// whose frame has no spare serialized word, in the private cause word.
+    fn save_original_syscall(&mut self);
+    fn original_syscall_number(&self) -> u64;
+    /// The architecture's number for a fault (x86 vector, RISC-V scause, AArch64 ESR_EL1) and its detail (x86
+    /// error code, RISC-V stval, AArch64 ESR_EL1's ISS), for a supervisor.
+    fn fault_number(&self) -> u64;
+    fn fault_error(&self) -> u64;
+    /// The thread pointer the user had at the trap.
+    fn user_tls(&self) -> u64;
+    /// Gives the user a thread pointer set while it was in the kernel.
+    fn return_tls(&mut self);
+}
+
+/// A system call from user mode: forwarded to the process's supervisor, or run natively.
+pub fn handle_syscall(f: &mut Frame) {
+    let number = f.syscall_number();
+    crate::cpu::this().sched.last_syscall.store(number, Ordering::Relaxed);
+    if number & dross_abi::NATIVE == 0 && crate::sched::current_process().supervisor.lock().is_some() {
+        let value = crate::supervisor::syscall(f);
+        f.set_return_value(value);
+    } else {
+        let (status, value) = match crate::syscall::dispatch(number & !dross_abi::NATIVE, f.syscall_args()) {
+            Ok(value) => (0, value),
+            Err(e) => (e as i64 as u64, 0),
+        };
+        f.set_native_result(status, value);
+    }
+}
+
+/// Everything between a trap from user mode and going back there.
+pub fn return_to_user(f: &mut Frame) {
+    crate::supervisor::user_return(f);
+    crate::syscall::complete();
+    f.return_tls();
+}

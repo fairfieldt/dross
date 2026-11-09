@@ -110,6 +110,7 @@ mod time;
 #[path = "platform/fdt/time.rs"]
 mod time;
 mod timer;
+mod trap;
 mod arch;
 mod platform;
 #[cfg(target_arch = "riscv64")]

@@ -4,27 +4,19 @@ use crate::{
     ipc::{ChannelEnd, Message, ReadError},
     object::{Entry, Object},
     sched::{self, WaitError},
+    trap::UserFrame,
 };
 use alloc::{sync::Arc, vec::Vec};
 use dross_abi::personality as wire;
 
 pub fn syscall(frame: &mut Frame) -> u64 {
-    {
-        #[cfg(target_arch = "x86_64")]
-        {
-            frame.error = frame.rax;
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            frame.cause = frame.x[17];
-        }
-    }
+    frame.save_original_syscall();
     let p = sched::current_process();
     let endpoint = p.supervisor.lock().clone();
     let Some(endpoint) = endpoint else {
         return (-38i64) as u64;
     };
-    let number = syscall_number(frame);
+    let number = frame.original_syscall_number();
     match forward(&p, &endpoint, frame, number, None) {
         Ok(result) => result,
         // Never execute the syscall a second time after a transport failure.
@@ -49,7 +41,7 @@ fn forward(
         number,
         pid: p.pid() as u64,
         tid: me.tid as u64,
-        args: arguments.unwrap_or_else(|| syscall_args(frame)),
+        args: arguments.unwrap_or_else(|| frame.syscall_args()),
     };
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(wire::CALL_BYTES).map_err(|_| ())?;
@@ -210,7 +202,7 @@ fn forward(
                         p.kill(-1);
                     }
                 }
-                return Ok(return_value(frame));
+                return Ok(frame.return_value());
             }
             wire::COMPLETE => {
                 if reply.bytes.len() != wire::HEADER_BYTES || address != 0 || length != 0 {
@@ -510,63 +502,10 @@ pub fn fault(frame: &mut Frame, address: u64) -> bool {
         &endpoint,
         frame,
         wire::FAULT,
-        Some([fault_number(frame), fault_error(frame), address, 0, 0, 0]),
+        Some([frame.fault_number(), frame.fault_error(), address, 0, 0, 0]),
     ) {
         Ok(_) => {}
-        _ => p.kill(-1000 - fault_number(frame) as i64),
+        _ => p.kill(-1000 - frame.fault_number() as i64),
     }
     true
-}
-
-#[cfg(target_arch = "x86_64")]
-fn syscall_number(frame: &Frame) -> u64 {
-    frame.rax
-}
-#[cfg(target_arch = "riscv64")]
-fn syscall_number(frame: &Frame) -> u64 {
-    frame.x[17]
-}
-#[cfg(target_arch = "aarch64")]
-fn syscall_number(frame: &Frame) -> u64 {
-    frame.x[8]
-}
-#[cfg(target_arch = "x86_64")]
-fn return_value(frame: &Frame) -> u64 {
-    frame.rax
-}
-#[cfg(target_arch = "riscv64")]
-fn return_value(frame: &Frame) -> u64 {
-    frame.x[10]
-}
-#[cfg(target_arch = "aarch64")]
-fn return_value(frame: &Frame) -> u64 {
-    frame.x[0]
-}
-#[cfg(target_arch = "x86_64")]
-fn syscall_args(f: &Frame) -> [u64; 6] {
-    [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]
-}
-#[cfg(target_arch = "riscv64")]
-fn syscall_args(f: &Frame) -> [u64; 6] {
-    f.x[10..16].try_into().unwrap()
-}
-#[cfg(target_arch = "aarch64")]
-fn syscall_args(f: &Frame) -> [u64; 6] {
-    f.x[..6].try_into().unwrap()
-}
-#[cfg(target_arch = "x86_64")]
-fn fault_number(f: &Frame) -> u64 {
-    f.vector
-}
-#[cfg(not(target_arch = "x86_64"))]
-fn fault_number(f: &Frame) -> u64 {
-    f.cause
-}
-#[cfg(target_arch = "x86_64")]
-fn fault_error(f: &Frame) -> u64 {
-    f.error
-}
-#[cfg(not(target_arch = "x86_64"))]
-fn fault_error(_: &Frame) -> u64 {
-    0
 }

@@ -2,12 +2,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[cfg(target_arch="x86_64")]
-use core::arch::global_asm;
 use dross_abi::{Error, MSG_BYTES, MSG_HANDLES, dma, rights, sys, vm};
 
-#[cfg(target_arch="x86_64")]
-use crate::interrupts::Frame;
 use crate::iommu::Domain;
 use crate::ipc::{ChannelEnd, Message, Notification, ReadError};
 use crate::irq::Interrupt;
@@ -18,43 +14,6 @@ use crate::process::{self, Process};
 use crate::resource::Kind;
 use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
-
-#[cfg(target_arch = "x86_64")]
-global_asm!(
-    r#"
-.global syscall_entry
-syscall_entry:
-    swapgs
-    mov gs:[16], rsp
-    mov rsp, gs:[8]
-    push 0x1b
-    push qword ptr gs:[16]
-    push r11
-    push 0x23
-    push rcx
-    push 0
-    push 0x100
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push rbp
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rdi, rsp
-    cld
-    call syscall_dispatch
-    jmp isr_return
-"#
-);
 
 mod task;
 
@@ -184,34 +143,6 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
         child_tid: w[2],
         flags: w[3],
     }))
-}
-
-#[unsafe(no_mangle)]
-#[cfg(target_arch = "x86_64")]
-extern "C" fn syscall_dispatch(f: &mut Frame) {
-    let is_hosted = {
-        let process = sched::current_process();
-        process.supervisor.lock().is_some()
-    };
-    crate::cpu::this()
-        .sched
-        .last_syscall
-        .store(f.rax, core::sync::atomic::Ordering::Relaxed);
-    if is_hosted && f.rax & dross_abi::NATIVE == 0 {
-        f.rax = crate::supervisor::syscall(f);
-    } else {
-        let (rax, rdx) = match dispatch(
-            f.rax & !dross_abi::NATIVE,
-            [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9],
-        ) {
-            Ok(v) => (0, v),
-            Err(e) => (e as i64 as u64, 0),
-        };
-        f.rax = rax;
-        f.rdx = rdx;
-    }
-    crate::supervisor::user_return(f);
-    complete();
 }
 
 /// Return work shared by architecture trap entries.
