@@ -214,10 +214,9 @@ def stage_five(manifest, out):
     staged = out/'artifacts'; staged.mkdir(mode=0o700)
     for entry, name in zip(manifest['artifacts'], ('kernel.Image', 'desktop.bundle')):
         source = entry['path']; dest = staged/name
-        if source.startswith('voyage.tdf.sh:'):
+        if run_manifest.remote(source):
             with dest.open('xb') as stream:
-                subprocess.run(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
-                                'cat -- '+shlex.quote(source.split(':', 1)[1])], stdout=stream, check=True, timeout=600)
+                subprocess.run(run_manifest.fetch_command(source), stdout=stream, check=True, timeout=600)
         else: shutil.copyfile(source, dest)
         if dest.stat().st_size != entry['size'] or run_manifest.digest(dest) != entry['sha256']:
             raise ValueError('staged Five input mismatch: '+name)

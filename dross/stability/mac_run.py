@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import deck_run
+import run_manifest
 from ownership import hold_unsafe
 
 HERE = Path(__file__).resolve().parent
@@ -40,11 +41,9 @@ class Backend:
         remote = shlex.join(['sudo','-n','python3','-c',remote_program(),
                              action,json.dumps(config,separators=(',',':'))])
         with (self.out/(action+'.stderr')).open('ab') as errors:
-            if image and str(image).startswith('voyage.tdf.sh:'):
-                source = str(image).split(':',1)[1]
+            if image and run_manifest.remote(image):
                 with (self.out/'artifact-producer.stderr').open('ab') as producer_errors:
-                    p = subprocess.Popen(['ssh','-oBatchMode=yes','-oConnectTimeout=5','voyage.tdf.sh',
-                                          'cat -- '+shlex.quote(source)],stdout=subprocess.PIPE,stderr=producer_errors)
+                    p = subprocess.Popen(run_manifest.fetch_command(image),stdout=subprocess.PIPE,stderr=producer_errors)
                     try:
                         r = subprocess.run(self.host+[remote],stdin=p.stdout,stdout=subprocess.PIPE,stderr=errors,timeout=240)
                         p.stdout.close(); code=p.wait(timeout=15)

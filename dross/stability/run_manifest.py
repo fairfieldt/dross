@@ -27,27 +27,42 @@ def outside_target(path):
     return path
 
 
+def remote(value):
+    """An artifact on another machine, `HOST:/absolute/path`, reached with `ssh HOST`: (host, path); None for a local path."""
+    host, separator, path = str(value).partition(':')
+    if separator and path.startswith('/') and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', host):
+        return host, path
+    return None
+
+
+def ssh(host):
+    return ['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', host]
+
+
+def fetch_command(value):
+    """The command whose output is a remote artifact's bytes."""
+    host, path = remote(value)
+    return ssh(host)+['cat -- '+shlex.quote(path)]
+
+
 def artifact_info(value):
     value = str(value)
-    prefix = 'voyage.tdf.sh:'
-    if value.startswith(prefix):
-        remote = value[len(prefix):]
-        path = Path(remote)
-        if not path.is_absolute() or '..' in path.parts or 'target' in path.parts or not remote.startswith('/storage/'):
-            raise ValueError('Voyage artifact must be a retained /storage file outside target')
+    if remote(value):
+        host, path = remote(value)
+        if '..' in Path(path).parts or 'target' in Path(path).parts:
+            raise ValueError('a remote artifact must be a retained file outside target')
         program = ("import hashlib,json,sys;from pathlib import Path;"
                    "p=Path(sys.argv[1]).resolve(strict=True);"
-                   "assert p.is_file() and str(p).startswith('/storage/') and 'target' not in p.parts;"
+                   "assert p.is_file() and 'target' not in p.parts;"
                    "f=p.open('rb');h=hashlib.file_digest(f,'sha256').hexdigest();"
                    "print(json.dumps({'path':str(p),'size':p.stat().st_size,'sha256':h}))")
-        result = subprocess.run(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh',
-                                 shlex.join(['python3', '-c', program, remote])],
+        result = subprocess.run(ssh(host)+[shlex.join(['python3', '-c', program, path])],
                                 capture_output=True, text=True, timeout=600, check=True)
         item = json.loads(result.stdout)
         canonical = Path(item['path'])
-        if not str(canonical).startswith('/storage/') or 'target' in canonical.parts or not re.fullmatch('[0-9a-f]{64}', item['sha256']):
-            raise ValueError('invalid Voyage artifact hash response')
-        return {'path': prefix+str(canonical), 'size': int(item['size']), 'sha256': item['sha256']}
+        if not canonical.is_absolute() or 'target' in canonical.parts or not re.fullmatch('[0-9a-f]{64}', item['sha256']):
+            raise ValueError('invalid remote artifact hash response')
+        return {'path': host+':'+str(canonical), 'size': int(item['size']), 'sha256': item['sha256']}
     path = outside_target(Path(value))
     return {'path': str(path), 'size': path.stat().st_size, 'sha256': digest(path)}
 

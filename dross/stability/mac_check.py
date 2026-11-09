@@ -7,7 +7,7 @@ marker and no failure marker. Steps run while the image is up, each once its mar
 over native SSH or one on this host, with its output kept, and with `expect` the text that output must contain.
 The manifest's options say all of this:
 
-  {"netlog": {"host": "solid.tdf.sh", "bind": "100.121.199.1", "port": 6666},
+  {"netlog": {"host": "RECEIVER", "bind": "RECEIVER_IP", "port": 6666},
    "required": ["all checks passed", "vfs: / unmounted"],
    "failures": [": panic", "kernel fault", "checks FAILED"],
    "native_ssh": {"port": 22, "identity": "~/.ssh/id_ed25519", "known_hosts": "~/.config/dross/indite-oscar/known_hosts"},
@@ -23,6 +23,7 @@ import subprocess
 import tarfile
 import time
 import mac_run
+import run_manifest
 
 DEFAULT_FAILURES = [': panic', 'kernel fault', 'checks FAILED']
 
@@ -171,9 +172,8 @@ class CheckBackend(mac_run.Backend):
 
 
 def fetch(source, dest):
-    """A retained artifact, on this host or Voyage's /storage, copied for staging."""
-    if str(source).startswith('voyage.tdf.sh:'):
+    """A retained artifact, here or on another machine (HOST:/path), copied for staging."""
+    if run_manifest.remote(source):
         with dest.open('xb') as stream:
-            subprocess.run(['ssh', '-oBatchMode=yes', '-oConnectTimeout=5', 'voyage.tdf.sh', 'cat -- '+shlex.quote(str(source).split(':', 1)[1])],
-                           stdout=stream, check=True, timeout=600)
+            subprocess.run(run_manifest.fetch_command(source), stdout=stream, check=True, timeout=600)
     else: dest.write_bytes(Path(source).read_bytes())

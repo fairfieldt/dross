@@ -12,8 +12,8 @@ import cohort_vm
 class CohortTests(unittest.TestCase):
     def manifest(self):
         return {'target':'cohort-vm','profile':'cohort-boot','duration_seconds':3,'source_commit_claimed':'a'*40,
-                'artifacts':[{'path':'voyage.tdf.sh:/storage/results/k.Image','size':10,'sha256':'b'*64},
-                             {'path':'voyage.tdf.sh:/storage/results/bundle','size':20,'sha256':'c'*64}]}
+                'artifacts':[{'path':'builder.example:/srv/results/k.Image','size':10,'sha256':'b'*64},
+                             {'path':'builder.example:/srv/results/bundle','size':20,'sha256':'c'*64}]}
     def test_remote_execution_uses_existing_cohort_geometry_and_guest_markers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);prepared=root/'prepared.json';prepared.write_text('{}'); calls=[]
@@ -24,7 +24,7 @@ class CohortTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd,0)
             with patch.object(cohort_vm.run_manifest,'verify',return_value=self.manifest()), patch.object(cohort_vm.subprocess,'run',side_effect=run):
                 result=cohort_vm.run(prepared,root/'out')
-            self.assertEqual(result['status'],'pass');self.assertIn('voyage.tdf.sh',calls[0])
+            self.assertEqual(result['status'],'pass');self.assertIn('builder.example',calls[0])
             self.assertEqual(result['command'][result['command'].index('-machine')+1],'virt')
             self.assertEqual(json.loads((root/'out/result.json').read_text())['status'],'pass')
     def test_timeout_and_missing_markers_are_failures(self):
@@ -92,7 +92,7 @@ class CohortTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);prepared=root/'prepared.json';prepared.write_text('{}')
             with patch.object(cohort_vm.run_manifest,'verify',return_value=m):
-                with self.assertRaisesRegex(ValueError,'Voyage'):cohort_vm.run(prepared,root/'out')
+                with self.assertRaisesRegex(ValueError,'one KVM host'):cohort_vm.run(prepared,root/'out')
             self.assertFalse((root/'out').exists())
 
 if __name__=='__main__':unittest.main()

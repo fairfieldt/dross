@@ -147,11 +147,11 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console) |
 | `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
 
-`--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`
-(on Voyage, `/storage/results/NAME`); it gets the artifacts, `build.log` and `image.json`, the source and each
-artifact's SHA-256, which `stability/run_manifest.py prepare` takes for a hardware run ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md)).
-Build on Voyage, which has the tools (`~/claude-work/dross-tools/env.sh`: Rust, Zig, clang, glslc, Mesa's
-meson/ninja/flex/bison). The steps are the scripts it names in `build.log`.
+`--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`;
+it gets the artifacts, `build.log` and `image.json`, the source and each artifact's SHA-256, which
+`stability/run_manifest.py prepare` takes for a hardware run as `HOST:DIR/NAME` or a local path
+([RUN-MANIFEST.md](stability/RUN-MANIFEST.md)). A build needs Rust (with the targets in `rust-toolchain` files),
+Zig, clang, glslc and, for Mesa, meson, ninja, flex and bison. The steps are the scripts it names in `build.log`.
 
 ## Building and running
 

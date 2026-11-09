@@ -25,15 +25,17 @@ class ManifestTest(unittest.TestCase):
             self.assertNotEqual(subprocess.run([sys.executable, str(SCRIPT), 'verify', str(manifest)], capture_output=True).returncode, 0)
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
-    def test_voyage_artifact_hash_and_canonical_path_are_recorded(self):
-        response = subprocess.CompletedProcess([], 0, json.dumps({'path':'/storage/results/image','size':42,'sha256':'a'*64}), '')
+    def test_remote_artifact_hash_and_canonical_path_are_recorded(self):
+        response = subprocess.CompletedProcess([], 0, json.dumps({'path':'/srv/results/image','size':42,'sha256':'a'*64}), '')
         with patch.object(run_manifest.subprocess, 'run', return_value=response) as run:
-            record = run_manifest.artifact_info('voyage.tdf.sh:/storage/results/image')
-        self.assertEqual(record['path'], 'voyage.tdf.sh:/storage/results/image')
+            record = run_manifest.artifact_info('builder.example:/srv/results/link')
+        self.assertEqual(record['path'], 'builder.example:/srv/results/image')
         self.assertEqual(record['size'], 42)
-        self.assertIn('voyage.tdf.sh', run.call_args.args[0])
-        for path in ('voyage.tdf.sh:/storage/x/target/image', 'voyage.tdf.sh:/storage/../etc/image', 'voyage.tdf.sh:/tmp/image'):
+        self.assertIn('builder.example', run.call_args.args[0])
+        for path in ('builder.example:/srv/x/target/image', 'builder.example:/srv/../etc/image'):
             with self.assertRaises(ValueError): run_manifest.artifact_info(path)
+        self.assertIsNone(run_manifest.remote('relative:image'))
+        self.assertEqual(run_manifest.fetch_command('b.example:/a b')[-2:], ['b.example', "cat -- '/a b'"])
 
     def test_reject_unretained_or_unbounded_input(self):
         with tempfile.TemporaryDirectory() as directory:

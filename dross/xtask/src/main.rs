@@ -1,6 +1,6 @@
 //! `cargo xtask image PLATFORM --out DIR`, from dross/: builds a platform's image, with every step it needs, and
 //! writes the boot artifacts and image.json (source, artifacts and their SHA-256) to DIR, a directory outside
-//! target/ (on Voyage, /storage/results/NAME) that the hardware runner's manifest can name. Steps log to
+//! target/ that the hardware runner's manifest can name, here or as HOST:DIR. Steps log to
 //! DIR/build.log. README.md, "Building images", lists the platforms and what each needs.
 
 use serde_json::{Value, json};
