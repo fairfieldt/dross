@@ -58,12 +58,27 @@ class RestoringConsole(netboot.Console):
         finally: os.close(self.fd)
 
 
+class BoundedImageServer(netboot.ImageServer):
+    def close(self):
+        self.process.stdin.close(); self.process.stdin = None
+        try:
+            output, _ = self.process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            output, _ = self.process.communicate(timeout=5)
+            self.log.write(output); self.log.flush()
+            raise TimeoutError('owned RAM image server did not exit after EOF')
+        self.log.write(output); self.log.flush()
+
+
 class Backend:
     def __init__(self, out, manifest): self.out = out; self.manifest = manifest
-    def run(self):
+    def run(self, session=None):
         runner = load_runner()
         runner.netboot.Console = RestoringConsole
         old_args = sys.argv
+        old_fetch = runner.netboot.fetch if session is not None else None
+        old_server = runner.netboot.ImageServer if session is not None else None
         try:
             options = self.manifest.get('options') or {}
             sys.argv = [str(RV64/'run-unmatched.py'), str(self.out/'artifacts/kernel.Image'),
@@ -71,8 +86,29 @@ class Backend:
                         '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
             for line in options.get('type', []): sys.argv += ['--type', line]
+            if session is not None:
+                import five_desktop
+                sys.argv[sys.argv.index('--expect')+1] = five_desktop.READY_MARKER
+                sys.argv[sys.argv.index('--timeout')+1] = str(min(240, self.manifest['duration_seconds']))
+                sys.argv += ['--type', 'desktop custody']
+                runner.typed_session = lambda console, lines: session(console)
+                loaded = {}
+                def verified_fetch(console, server, label, address, data):
+                    result = old_fetch(console, server, label, address, data)
+                    # fetch returns only after the board's SHA-256 matches these bytes.
+                    import hashlib
+                    loaded[label] = {'address': address, 'bytes': len(data),
+                                     'sha256': hashlib.sha256(data).hexdigest()}
+                    five_desktop.save(self.out/'loaded-ram.json', loaded)
+                    return result
+                runner.netboot.fetch = verified_fetch
+                runner.netboot.ImageServer = BoundedImageServer
             runner.main()
-        finally: sys.argv = old_args
+        finally:
+            if session is not None:
+                runner.netboot.fetch = old_fetch
+                runner.netboot.ImageServer = old_server
+            sys.argv = old_args
     def warm_reset(self, name):
         runner = load_runner()
         with (self.out/(name+'-uart.log')).open('xb') as uart, (self.out/(name+'-jtag.log')).open('xb') as debug:
@@ -105,6 +141,9 @@ def judge(text, manifest):
 
 
 def execute(manifest, out, backend, interrupted=lambda: False):
+    if manifest.get('profile') == 'five-desktop':
+        import five_desktop
+        return five_desktop.execute(manifest, out, backend, interrupted)
     state = {'target': 'five', 'profile': 'five-boot', 'status': 'fail', 'safe_to_release': False,
              'restoration_verified': False, 'source_commit_claimed': manifest['source_commit_claimed'],
              'hardware_verified': False, 'started_unix': time.time()}
@@ -161,7 +200,8 @@ def main():
     if not os.environ.get('GPUQ_TICKET', '').isdigit(): raise RuntimeError('must run inside gpuq')
     verify_parent_lock()
     out = Path(sys.argv[2]); manifest = json.loads(Path(sys.argv[1]).read_text())
-    state = execute(manifest, out, Backend(out, manifest), lambda: (out/'STOP').exists())
+    state = execute(manifest, out, Backend(out, manifest), lambda: (out/'STOP').exists() or
+                    manifest.get('profile') == 'five-desktop' and (out.parent/'STOP').exists())
     return 0 if state['status'] == 'pass' else 1
 
 
