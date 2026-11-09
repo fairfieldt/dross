@@ -609,6 +609,15 @@ Evidence: `results/deck-sd-main-functional-20261108/controller-named-a56/`.
 Manual Boot Manager selection, current-production undocked acceptance and full
 Cargo usability remain separate gates.
 
+A later named production trial from published source `f1a26f3f` appended D032
+after the existing BootOrder entries. It booted the expected production image
+and passed SD save/sync/reopen and source/Git checks, but one normal reboot
+started Dross again. SteamOS return was not observed within 180 seconds. The
+appended entry is a suspect; this observation alone does not establish the
+firmware's cause. Keep D032 outside BootOrder as in the qualified ticket117
+route, and retain device custody until a verified return or explicit handoff.
+Evidence: `results/deck-sd-e17-20261109/named-main-f1-run/`.
+
 A preceding removable-fallback trial booted the desktop but did not preserve
 the intended default route: after both recovery sequences, an automatic SD
 entry was found ahead of SteamOS in BootOrder. Removing it from BootOrder while
@@ -630,9 +639,39 @@ and independent cold native/Unix readback passed. That first cohort remains a
 failure, retained under `qemu-state-1`; the cold verify and wrong-source rejection
 are under `qemu-state-2`. GCC and Git start in QEMU, but the earlier factory
 Rust startup exceeded its 180-second control
-bound; this remains an unqualified usability result. The qualified driver stays
-at 25 MHz, one-bit, single-block PIO. Measure relevant cold file and tool startup
-on hardware before claiming tool usability or retaining another transfer mode.
+bound; this remains an unqualified usability result for that pilot. The current
+driver uses validated four-bit support at the same 25 MHz clock, switching the
+card before the host. Reads batch at most 64 KiB through CMD18 with a programmed
+block count and AutoCMD12; a whole transfer has a one-second bound. Single-sector
+reads keep CMD17, and writes retain bounded single-block CMD24. There is no DMA
+or automatic error recovery: a transfer failure poisons the owner.
+
+Two later cold physical runs of the full production desktop saved, synced and
+reopened SD files, then cleaned, built offline and executed a small Cargo project.
+Cleanup/build/execution took 167.585 and 172.048 seconds; Cargo build alone took
+110.174 and 158.292 seconds. The previous driver failed to finish the same cold
+build within 298.964 seconds. A native 2 MiB read fell from 3.28 to 0.86 seconds
+with 64 KiB requests, while Linux direct I/O took 0.039 seconds on the same card.
+Cold tool startup remains slow and variable: first Git status took 67.723 seconds
+in one run and 4.829 seconds in the other. These are end-to-end SD measurements,
+not a sustained GPU-clock or throughput claim. Native polling changes without
+an end-to-end improvement were discarded. The tested driver source was
+`e18ace92a9eb47a784e3b899a3d595018f578d54`, with independent completion/error
+tests added in `f1a26f3f23b971294a73ecf3b700718cfff0fde1`.
+Evidence: `results/deck-sd-e17-20261109/PERFORMANCE-RESULTS.json`,
+`full-multiblock-1-run/`, `full-multiblock-2-run/` and
+`cold-after-e18-run2.json` under that archive. The cold Linux readback matched the
+new save and every one of the 13,577 captured old namespace objects after the
+normal return. Power-loss durability was not tested.
+
+The existing ext4 filesystem was grown within its unchanged data partition,
+preserving the stopped original filesystem backup and both exact GPT copies.
+Its usable filesystem capacity is 60,665,737,216 bytes. Standard `--sd-data`
+builds use canonical `/data/home`, `/data/src` and `/data/tools`; the earlier
+`release-deck-main-42d75aea366f` namespace remains intact. Source updates preserve
+the complete previous source tree under a unique `Previous-*` directory before
+installing fresh factory source. Home, tools and user projects must survive an
+update; do not reinstall a seed over this live filesystem.
 `sd-desktop-check` provides a separate finite diagnostic with stage marks around
 exclusive creation of a new file, write, sync, close, reopen and read. Its service
 bounds remain 20 seconds. It never truncates an existing user file.
