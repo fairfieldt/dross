@@ -238,7 +238,6 @@ unsafe extern "C" {
     static _start_marker: u8;
     static __bss_start: u8;
     static __bss_end: u8;
-    static A64_BOOT_STACK: u8;
     fn a64_invalidate(start: u64, end: u64);
 }
 fn a64_tables_exhausted() -> ! {
@@ -466,10 +465,6 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
             ram_limit: RAM_LIMIT,
             hz,
             cpu: cpu::mpidr_affinity(mpidr),
-            stack: crate::arch::StackBounds {
-                limit: core::ptr::addr_of!(A64_BOOT_STACK) as u64,
-                top: core::ptr::addr_of!(A64_BOOT_STACK) as u64 + 65536,
-            },
         },
         &hooks,
     )

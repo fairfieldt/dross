@@ -23,9 +23,9 @@ p.add_argument('--initrd', type=Path, help='module bundle, for rv-desktop with M
 p.add_argument('--memory', default='256M')
 p.add_argument('--require', action='append', default=[], help='another line the log must contain')
 p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
-p.add_argument('--overflow-test', nargs='?', const='fresh', choices=['fresh', 'far', 'irq'],
-               help='overflow a kernel stack, which must be reported: a fresh one (default), by a jump past the '
-                    'guard page, or by an interrupt after a jump')
+p.add_argument('--overflow-test', nargs='?', const='fresh', choices=['fresh', 'boot', 'far', 'irq'],
+               help='overflow a kernel stack, which must be reported: a fresh one (default), the boot CPU\'s own, '
+                    'by a jump past the guard page, or by an interrupt after that jump')
 a = p.parse_args()
 if a.machine == 'sifive_u' and a.cpus > 4:
     p.error('sifive_u has 4 application harts')

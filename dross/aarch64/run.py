@@ -17,9 +17,9 @@ p.add_argument('--no-build', action='store_true')
 p.add_argument('--accel', default='hvf' if platform.system() == 'Darwin' else 'kvm')
 # cortex-a72 under TCG has no PAN and needs the data cache cleaned for instruction fetch, unlike an M3 under HVF.
 p.add_argument('--cpu', help='CPU model; by default the host, or max under TCG')
-p.add_argument('--overflow-test', nargs='?', const='fresh', choices=['fresh', 'far', 'irq'],
-               help='overflow a kernel stack, which must be reported: a fresh one (default), by a jump past the '
-                    'guard page, or by an interrupt after a jump')
+p.add_argument('--overflow-test', nargs='?', const='fresh', choices=['fresh', 'boot', 'far', 'irq'],
+               help='overflow a kernel stack, which must be reported: a fresh one (default), the boot CPU\'s own, '
+                    'by a jump past the guard page, or by an interrupt after that jump')
 a = p.parse_args()
 if not a.no_build:
     subprocess.run([str(ROOT / 'aarch64/build.sh'), 'rv-smoke'], cwd=ROOT, check=True)

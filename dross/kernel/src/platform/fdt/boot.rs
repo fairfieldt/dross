@@ -58,8 +58,6 @@ pub struct Boot<'a, 'b> {
     pub hz: u64,
     /// The boot CPU's hardware identity.
     pub cpu: u32,
-    /// The stack this runs on.
-    pub stack: StackBounds,
 }
 
 /// Takes firmware's private entropy out of the tree before anything else can read it, and parses what's left.
@@ -75,13 +73,29 @@ pub unsafe fn tree(address: *mut u8, limit: usize) -> Fdt<'static> {
     unsafe { Fdt::from_ptr(address) }.expect("FDT")
 }
 
+/// Pages of the boot CPU's stack, which becomes its idle thread's, and of each started CPU's.
+const STACK_PAGES: usize = 16;
+
 /// The rest of the boot CPU's work, the same on every device-tree board. Ends as its idle thread.
 pub fn run<H: Hooks>(boot: Boot<'_, '_>, hooks: &H) -> ! {
-    let fdt = boot.fdt;
-    super::memory::init(fdt, boot.tree, boot.image, boot.ram_limit);
+    super::memory::init(boot.fdt, boot.tree, boot.image, boot.ram_limit);
     hooks.paging();
+    // The image's boot stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
+    // kernel stack. This frame stays where it is, as nothing returns to it.
+    let base = mem::alloc_stack(STACK_PAGES);
+    let stack = StackBounds { limit: base, top: base + (STACK_PAGES * 4096) as u64 };
+    let state = (boot, hooks, stack);
+    // SAFETY: a fresh stack of its own. No CPU block exists yet to record it in.
+    unsafe { crate::arch::run_on_stack(core::ptr::null_mut(), stack, boot_cpu::<H>, &raw const state as u64) }
+}
+
+/// `run` on the boot CPU's own guarded stack.
+extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
+    // SAFETY: `run` passed its frame's state, which stays put.
+    let (boot, hooks, stack) = unsafe { &*(state as *const (Boot<'_, '_>, &H, StackBounds)) };
+    let fdt = boot.fdt;
     crate::time::init(boot.hz);
-    cpu::init(0, boot.cpu, boot.stack);
+    cpu::init(0, boot.cpu, *stack);
     cpu::publish(cpu::this());
     sched::init_cpu();
     crate::irq::init(fdt);
@@ -108,16 +122,14 @@ pub fn run<H: Hooks>(boot: Boot<'_, '_>, hooks: &H) -> ! {
             overflow_test(test);
         }
     }
-    start_cpus(fdt, hooks, boot.cpu, boot.hz);
+    start_cpus(fdt, *hooks, boot.cpu, boot.hz);
     hooks.summary(crate::smp::online(), boot.hz);
     if !start(fdt) {
-        start_builtin(fdt, hooks);
+        start_builtin(fdt, *hooks);
     }
     sched::idle()
 }
 
-/// Pages of each started CPU's stack, which becomes its idle thread's.
-const AP_STACK_PAGES: usize = 16;
 const WAITING: u32 = 0;
 const CLAIMED: u32 = 1;
 const READY: u32 = 2;
@@ -158,8 +170,8 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
         if index as usize == cpu::MAX_CPUS {
             break;
         }
-        let base = mem::alloc_stack(AP_STACK_PAGES);
-        let start = (base + (AP_STACK_PAGES * 4096 - size_of::<Start>()) as u64) as *mut Start;
+        let base = mem::alloc_stack(STACK_PAGES);
+        let start = (base + (STACK_PAGES * 4096 - size_of::<Start>()) as u64) as *mut Start;
         // SAFETY: the top of a fresh stack nothing else uses yet.
         let start = unsafe {
             start.write(Start { index, state: AtomicU32::new(WAITING), stack: base, cpu: AtomicU64::new(0) });
@@ -168,7 +180,7 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
         if let Err(status) = hooks.start(reg, start as *const Start as u64) {
             // A phone with no console shouldn't die because one core refused.
             crate::println!("{}: CPU {reg:#x} refused to start: {} {status}", H::NAME, H::FIRMWARE);
-            mem::free_stack(base, AP_STACK_PAGES);
+            mem::free_stack(base, STACK_PAGES);
             continue;
         }
         let until = cpu::rdtsc().saturating_add(hz);
@@ -250,7 +262,7 @@ fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
 }
 
 /// Overflows a guarded kernel stack, which must be reported as that. The boot ends there. `dross.overflow-test`
-/// on the command line recurses on a fresh stack; `=far` moves the stack pointer
+/// on the command line recurses on a fresh stack; `=boot` on the boot CPU's own; `=far` moves the stack pointer
 /// past the guard page at once, as a large frame does, and stores there; `=irq` moves it 1 MiB below the stack,
 /// which may be anything, and takes a timer interrupt there without touching it.
 #[cfg(feature = "audit-test")]
@@ -293,11 +305,15 @@ fn overflow_test(test: &str) -> ! {
         }
     }
     let pc = cpu::this();
+    if test == "boot" {
+        crate::println!("audit: overflowing the boot CPU's stack at {:#x}", pc.stack.limit);
+        overflow(0);
+    }
     let entry: extern "C" fn(u64) -> ! = match test {
         "fresh" => overflow,
         "far" => far,
         "irq" => interrupt,
-        _ => panic!("dross.overflow-test={test}: not fresh, far or irq"),
+        _ => panic!("dross.overflow-test={test}: not fresh, boot, far or irq"),
     };
     let base = mem::alloc_stack(PAGES);
     let stack = StackBounds { limit: base, top: base + (PAGES * 4096) as u64 };

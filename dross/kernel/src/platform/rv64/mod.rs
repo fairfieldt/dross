@@ -56,7 +56,6 @@ unsafe extern "C" {
     static __kernel_end: u8;
     static __text_end: u8;
     static __rodata_end: u8;
-    static BOOT_STACK: u8;
     fn rv_secondary();
 }
 static ROOT_PA: AtomicU64 = AtomicU64::new(0);
@@ -129,7 +128,6 @@ rv_early_fault:
     j rv_early_fault
 .section .bss
 .balign 16
-.global BOOT_STACK
 BOOT_STACK:
     .space 65536
 "#
@@ -259,10 +257,6 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
             ram_limit: 128 << 30,
             hz,
             cpu: hart as u32,
-            stack: crate::arch::StackBounds {
-                limit: core::ptr::addr_of!(BOOT_STACK) as u64,
-                top: core::ptr::addr_of!(BOOT_STACK) as u64 + 65536,
-            },
         },
         &hooks,
     )
