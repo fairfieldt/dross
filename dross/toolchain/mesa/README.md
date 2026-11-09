@@ -1,11 +1,11 @@
 # Native graphics
 
-The x86_64 desktop builder selects native gpud, the static RADV compositor and native applications linked directly to wgpu/RADV. Native backend/compositor builds pass; full desktop rendering, presentation and shutdown gates remain required before this replacement qualifies for deployment.
+The x86_64 desktop builder selects native gpud, the static RADV compositor and native applications linked directly to wgpu/RADV. The ordinary full-image graphics gate passed on Indite D700 at source `e3134d3c`: physical presentation, two native Quake launch/world/close rounds, checked GPU shutdown, normal Linux return and exact restoration. Evidence is retained in `results/native-production-20261109/indite-e3134d3c/run-1/`. Deck and the reconciled current-main cohort require their own hardware gates.
 
 | Component | Implemented and checked | Remaining |
 | --- | --- | --- |
-| gpud | Full native executable, imported AMD C driver core, native bootstrap, channel/Memory transport, native PCI/DMA/IRQ backend; imported GMC address tests execute in a VM without unixd; native serving, Memory buffers, submissions/fences/readbacks and checked shutdown pass on Enlight D700 (source `1b69ba84`) | Mesa/service integration, further GPU/architecture validation |
-| Mesa | Mesa 26.1.6 RADV/ACO static build; native epilog generation for Tahiti/Navi21/Navi31; native Vulkan GPU-fenced 64×64 triangle and independent read-only Memory import pass on Enlight D700 (source `6865b5fd`), followed by renderer exit, checked DMA shutdown, normal Linux return and exact restoration | Desktop WSI/presentation, service integration, broader GPU/architecture coverage and conformance |
+| gpud | Full native executable and explicit firmware/PCI/DMA/IRQ grants; both D700 drivers serve the full desktop and pass checked shutdown at source `e3134d3c` | Broader GPU/architecture validation |
+| Mesa | Mesa 26.1.6 RADV/ACO static build, initialized native C++ runtime, native Memory import, physical compositor presentation and direct native wgpu Quake pass the full D700 image gate at source `e3134d3c` | Deck, native r600, broader architectures and conformance |
 
 The Mesa fixture checks deterministic machine code, changed code for changed shader operations, and generated diagnostic text. It also checks C++ global constructors/destructors, strings/vectors, and contended static initialization. It compiles shader parts; it neither executes those shaders on a GPU nor renders a frame. RADV's static-library build alone does not prove that every Vulkan runtime path has its C dependencies implemented.
 
@@ -36,7 +36,7 @@ Native gpud reads its bootstrap once through dross-host and installs it in gpud-
 
 This is a partial C/C++ runtime, not a general POSIX environment or a stable native C SDK. Cancellation, process signals, C++ exceptions/RTTI, a dynamic loader, arbitrary fd/ioctl compatibility, and the complete C library are outside this prototype. Mesa's CLRX subprocess disassembler is unavailable; its existing IR diagnostic fallback is used. Per-thread CPU profiling is unavailable, rather than substituted with wall-clock time.
 
-The native gpud hardware gate is described in [hardware acceptance](../gpu-hardware/README.md), separately from these Mesa VM tests. It passed on one Enlight D700 with a normal Linux return and exact restoration; the native Mesa frame/import gate passed on the same D700 at source `6865b5fd`. Production compositor and Quake application now link native Mesa; visible presentation and full-image Quake running on that replacement remain unproved. No clock-normalized throughput or frame-rate claim follows. x86_64 is the tested starting point. C runtime types use pointer-width definitions and native syscalls, but the Mesa build wrapper currently targets x86_64 explicitly; ARM/RV ports and tests remain required. Hardware validation must retain the existing bounded submissions and drain/quarantine rules before releasing DMA backing.
+The earlier native gpud and triangle gates are described in [hardware acceptance](../gpu-hardware/README.md). The subsequent ordinary full-image gate passed on Indite D700 at source `e3134d3c`, including real native Quake close/reopen and normal return. Its frame counts are functional evidence; no clock-normalized throughput or frame-rate claim follows. x86_64 is the tested starting point. The Mesa wrapper currently targets x86_64 explicitly; native r600 and ARM/RV Mesa ports remain required. Hardware validation retains bounded submissions and drain/quarantine rules before releasing DMA backing.
 
 Inputs and licenses are recorded in [PROVENANCE.md](PROVENANCE.md).
 
@@ -67,8 +67,10 @@ ACPI maps into a read-only table grant; no captured machine's VFCT is used.
 Init retains private controls and Process capabilities for the launcher,
 session and native gpud. A Unix reboot asks init to stop managed applications,
 close/drain presentation, and request gpud's existing checked DMA shutdown.
-Only acknowledged normal process exits permit reset. A failed or uncertain
-close retains custody and backing; no graphics owner is forcibly killed.
+GPU drivers must acknowledge checked drain and exit normally before reset.
+A failed CPU supervisor may exit without acknowledgement; its boot remains
+failed, and the driver's display/VMID/fence gates still must prove retirement.
+A live owner or uncertain GPU completion retains custody and backing.
 The existing platform watchdog remains independent recovery, and a watchdog
 return is not checked native graphics shutdown acceptance.
 
