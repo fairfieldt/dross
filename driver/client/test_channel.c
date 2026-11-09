@@ -30,6 +30,9 @@ static _Atomic uint32_t imported;
 static _Atomic uint64_t imported_size;
 /* The stand-in's ring 0: fences up to `finished` have finished; submissions get the next sequence number. */
 static _Atomic uint64_t submitted, finished;
+/* What the last submission depended on. */
+static _Atomic uint32_t last_ndeps;
+static _Atomic uint64_t last_dep;
 
 static void *serve(void *arg);
 
@@ -111,7 +114,13 @@ static void *serve(void *arg)
 			break;
 		}
 		case GPUD_SUBMIT: {
+			struct gpud_submit_req *q = payload;
+			uint64_t *deps = (uint64_t *)((char *)payload + sizeof(*q) + q->num_ibs * sizeof(struct gpud_ib_desc));
 			struct gpud_fence_rep r = { .fence = GPUD_FENCE(0, ++submitted) };
+
+			CHECK(q->num_deps <= 16);
+			last_ndeps = q->num_deps;
+			last_dep = q->num_deps ? deps[q->num_deps - 1] : 0;
 
 			memcpy(answer, &r, sizeof(r));
 			rep->len = sizeof(r);
@@ -239,6 +248,40 @@ int main(void)
 	finished = submitted;
 	struct drm_syncobj_wait binary = { .handles = (uintptr_t)&bin, .count_handles = 1, .timeout_nsec = now_ns() + 1000000000 };
 	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_WAIT, &binary) == 0);
+
+	/* A host signal below a pending point is ignored, as by the kernel: waiting for it waits for the pending one. */
+	uint32_t tl2;
+	CHECK(syncobj_new(g, false, 0, false, &tl2) == 0);
+	point5 = (struct drm_amdgpu_cs_chunk_syncobj){ .handle = tl2, .point = 10 };
+	CHECK(cs(g, &submit) == 0);
+	uint64_t five = 5;
+	signal = (struct drm_syncobj_timeline_array){ .handles = (uintptr_t)&tl2, .points = (uintptr_t)&five, .count_handles = 1 };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &signal) == 0);
+	wait = (struct drm_syncobj_timeline_wait){ .handles = (uintptr_t)&tl2, .points = (uintptr_t)&five, .count_handles = 1,
+						   .timeout_nsec = now_ns() + 20000000 };
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == -ETIME);
+	finished = submitted;
+	wait.timeout_nsec = now_ns() + 1000000000;
+	CHECK(syncobj_ioctl(g, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) == 0);
+
+	/* 300 waits on pending points of one ring: one dependency, the latest fence, and nothing dropped. */
+	static struct drm_amdgpu_cs_chunk_syncobj waits[300];
+	for (int k = 0; k < 300; k++) {
+		uint32_t h;
+
+		CHECK(syncobj_new(g, false, 0, false, &h) == 0);
+		point5 = (struct drm_amdgpu_cs_chunk_syncobj){ .handle = h, .point = 1 };
+		CHECK(cs(g, &submit) == 0);
+		waits[k] = (struct drm_amdgpu_cs_chunk_syncobj){ .handle = h, .point = 1 };
+	}
+	uint64_t latest = GPUD_FENCE(0, submitted);
+	struct drm_amdgpu_cs_chunk many[2] = { chunks[0], { .chunk_id = AMDGPU_CHUNK_ID_SYNCOBJ_TIMELINE_WAIT,
+		.length_dw = sizeof(waits) / 4, .chunk_data = (uintptr_t)waits } };
+	uint64_t many_ptrs[2] = { (uintptr_t)&many[0], (uintptr_t)&many[1] };
+	union drm_amdgpu_cs dependent = { .in = { .num_chunks = 2, .chunks = (uintptr_t)many_ptrs } };
+	CHECK(cs(g, &dependent) == 0);
+	CHECK(last_ndeps == 1 && last_dep == latest);
+	finished = submitted;
 
 	printf("gpud-channel-test: %d checks passed\n", checks);
 	return 0;

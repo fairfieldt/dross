@@ -276,7 +276,11 @@ fn main(boot: Handle) -> i32 {
                 li += 1;
             }
             "sleep" => sleep(words),
-            "reboot" => reboot = true,
+            // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
+            "reboot" => {
+                reboot = true;
+                println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
+            }
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&b, &mut channels, words[1]),

@@ -156,6 +156,10 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
         observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'],
                                       observation_budget, interrupted)
         save(out/'observation.json', observation)
+        # The manifest's `required` lines (a check image's "all checks passed"), in anything native SSH captured.
+        captured = ''.join(p.read_text(errors='replace') for p in sorted(out.glob('native-*.log')))
+        missing = ['missing: '+m for m in (manifest.get('options') or {}).get('required', []) if m not in captured]
+        if missing: observation['native_failures'] = [*observation.get('native_failures', []), *missing]
         evidence = {**evidence,
                     'native_entry': 'observed' if observation.get('native_seen') else 'unproved',
                     'native_ssh': 'observed' if observation.get('native_seen') else 'unproved',
