@@ -7,7 +7,7 @@
 # NETBOOT=1 boots the network-boot loader (kernel and modules built in) from an otherwise empty volume.
 # KVM where there is one; ACCEL chooses otherwise.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
-#   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi and an AMD CPU.
+#   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi (with interrupt remapping) and an AMD CPU.
 #   USB_HUBS=1 or 2 puts the keyboard and mouse behind hubs instead of on root ports.
 set -eu
 cd "$(dirname "$0")"
@@ -22,8 +22,11 @@ case "$IOMMU" in
 esac
 run_vm() {
     if [ "$IOMMU" = amd ]; then
+        # Interrupt remapping as on the Deck; under KVM it needs the IOAPIC in QEMU (split irqchip).
+        split=""
+        case "$accel" in kvm*) split="-machine kernel-irqchip=split" ;; esac
         python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
-            -device amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi "$@"
+            -device amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi $split "$@"
     else
         python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
     fi

@@ -310,10 +310,12 @@ pub fn ioport_enable(r: Handle, port: u16, count: u32) -> Result<()> {
 }
 
 /// An MSI vector that signals `bits` on `notification`. Returns the interrupt and the (address, data) to
-/// program into the device.
-pub fn irq_msi(irq: Handle, notification: Handle, bits: u64, cpu: u64) -> Result<(Handle, u64, u32)> {
+/// program into the device. `requester`: the PCI function that sends it (required where the IOMMU remaps
+/// interrupts; the data then works only from that function).
+pub fn irq_msi(irq: Handle, notification: Handle, bits: u64, cpu: u64, requester: Option<u16>) -> Result<(Handle, u64, u32)> {
     let mut out = [0u8; 12];
-    let h = syscall(n::IRQ_MSI, [irq.0 as u64, notification.0 as u64, bits, cpu, out.as_mut_ptr() as u64, 0])?;
+    let requester = requester.map_or(0, |bdf| dross_abi::irq::REQUESTER | bdf as u64);
+    let h = syscall(n::IRQ_MSI, [irq.0 as u64, notification.0 as u64, bits, cpu, out.as_mut_ptr() as u64, requester])?;
     Ok((Handle(h as u32), u64::from_le_bytes(out[..8].try_into().unwrap()), u32::from_le_bytes(out[8..].try_into().unwrap())))
 }
 

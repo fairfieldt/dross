@@ -81,7 +81,7 @@ pub struct Interrupt {
     cpu: u32,
 }
 impl Interrupt {
-    pub fn msi(_: u32, _: Arc<Notification>, _: u64) -> Result<Self, Error> {
+    pub fn msi(_: u32, _: Arc<Notification>, _: u64, _: Option<u16>) -> Result<Self, Error> {
         Err(Error::NotFound)
     }
     pub fn bind(

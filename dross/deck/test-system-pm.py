@@ -47,7 +47,7 @@ command = [
     'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
     '-cpu', cpu, '-smp', str(args.smp), '-m', '1G',
     '-device', 'AMDVI-PCI,id=amdvi,addr=10.0',
-    '-device', 'amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi',
+    '-device', 'amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi',
     '-device', 'edu,addr=2.0',
     '-drive', f'if=pflash,format=raw,readonly=on,file={firmware / "edk2-x86_64-code.fd"}',
     '-drive', f'if=pflash,format=raw,file={out / "vars.fd"}',

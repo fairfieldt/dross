@@ -1479,7 +1479,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             } else {
                 u32::try_from(a[3]).map_err(|_| Error::InvalidArgs)?
             };
-            let irq = Interrupt::msi(cpu, n, a[2])?;
+            let requester = match a[5] {
+                0 => None,
+                r if r & !(dross_abi::irq::REQUESTER | 0xffff) == 0 && r & dross_abi::irq::REQUESTER != 0 => Some(r as u16),
+                _ => return Err(Error::InvalidArgs),
+            };
+            if requester.is_some_and(crate::iommu::bdf_kernel_owned) {
+                return Err(Error::AccessDenied);
+            }
+            let irq = Interrupt::msi(cpu, n, a[2], requester)?;
             let mut out = [0u8; 12];
             out[..8].copy_from_slice(&irq.msi_address.to_le_bytes());
             out[8..].copy_from_slice(&irq.msi_data.to_le_bytes());

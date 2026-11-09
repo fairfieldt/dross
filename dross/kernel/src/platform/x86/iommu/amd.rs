@@ -39,6 +39,17 @@ const CONTROL_EVENT_INT: u64 = 1 << 3;
 const EVENT_OVERFLOW: u64 = 1 << 0;
 const EVENT_INTERRUPT: u64 = 1 << 1;
 const EVENT_LOG_RUN: u64 = 1 << 3;
+/// Interrupt remapping (DTE bits 191:128 as word 2): IV, a 256-entry table (IntTabLen 8), the table's
+/// address (bits 51:6) and IntCtl. IntCtl 0 aborts fixed and arbitrated interrupts, 2 remaps them.
+const DTE_IV: u64 = 1;
+const DTE_INT_TABLE_256: u64 = 8 << 1;
+const DTE_INT_TABLE: u64 = 0x000f_ffff_ffff_ffc0;
+const DTE_INT_REMAP: u64 = 2 << 60;
+/// The firmware's INIT, ExtInt, NMI and LINT0/1 pass bits, kept in word 2.
+const DTE_INT_PASS: u64 = 7 << 56 | 3 << 62;
+/// Legacy (32-bit) table entries; the MSI data is the index, and with 256 entries its delivery-mode bits
+/// 10:8 are zero (fixed).
+const IRT_ENTRIES: u16 = 256;
 /// At most this many device events are printed per window; the rest are counted.
 const EVENT_LOG_BURST: u32 = 16;
 const EVENT_LOG_WINDOW_NS: u64 = 1_000_000_000;
@@ -59,6 +70,17 @@ struct Unit {
     log_window: Cell<u64>,
     logged: Cell<u32>,
     suppressed: Cell<u64>,
+    /// Requester IDs whose interrupts pass through untranslated (IV=0): firmware-only and interrupt-source
+    /// IDs (IOAPIC, HPET) and the IOMMU itself. Every other ID has IV=1.
+    special: Vec<bool>,
+    remap: bool,
+    tables: BTreeMap<u16, RemapTable>,
+}
+
+/// One device's interrupt remapping table: a page, of which the first `IRT_ENTRIES` entries are used.
+struct RemapTable {
+    phys: u64,
+    used: [u64; IRT_ENTRIES as usize / 64],
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +91,7 @@ static PRESENT: AtomicBool = AtomicBool::new(false);
 /// Device-originated events seen, whether or not they were printed.
 pub static FAULTS: AtomicU64 = AtomicU64::new(0);
 static EVENT_RESTARTS: AtomicU64 = AtomicU64::new(0);
+static REMAP: AtomicBool = AtomicBool::new(false);
 
 fn table(phys: u64) -> &'static mut [u64; 512] {
     // SAFETY: page-table pages allocated and retained by this driver.
@@ -130,6 +153,9 @@ impl Unit {
     }
     fn invalidate_device(&self, bdf: u16) {
         self.enqueue([2 << 60 | bdf as u64, 0]);
+    }
+    fn invalidate_interrupts(&self, bdf: u16) {
+        self.enqueue([5 << 60 | bdf as u64, 0]);
     }
     fn invalidate_domain(&self, id: u16) {
         // All pages, including intermediate page-directory entries (S=1, PDE=1).
@@ -296,6 +322,9 @@ pub fn init(acpi: &Acpi) {
         log_window: Cell::new(0),
         logged: Cell::new(0),
         suppressed: Cell::new(0),
+        special: (0..=u16::MAX).map(|bdf| h.device_policy(bdf).unwrap().special).collect(),
+        remap: h.describes_ioapic(),
+        tables: BTreeMap::new(),
     };
     assert_eq!(
         u.read(CONTROL) & 1,
@@ -311,8 +340,15 @@ pub fn init(acpi: &Acpi) {
     );
     // V=0 means passthrough on AMD. Retain firmware interrupt/System Management
     // policy while blocking ordinary DMA; protected requester IDs cannot attach.
+    // With remapping, every requester a driver could control starts with IV=1 and IntCtl=0: its MSIs are
+    // refused until IRQ_MSI gives it a table. IOAPIC, HPET and firmware-only IDs keep IV=0 (their
+    // interrupts pass unchanged, as before remapping): the kernel keeps the IOAPIC masked and never
+    // delegates those IDs.
     for bdf in 0..=u16::MAX {
-        let dte = h.device_policy(bdf).unwrap().blocked_dte();
+        let mut dte = h.device_policy(bdf).unwrap().blocked_dte();
+        if u.remap && !u.special[bdf as usize] {
+            dte[2] |= DTE_IV;
+        }
         for (word, value) in dte.into_iter().enumerate() {
             unsafe { u.dte(bdf).add(word).write_volatile(value) };
         }
@@ -337,11 +373,13 @@ pub fn init(acpi: &Acpi) {
     }
     u.sync();
     println!(
-        "iommu: AMD-Vi at {:#x}, IVHD type {:#x}, 4-level tables, {} covered functions; unattached devices blocked",
+        "iommu: AMD-Vi at {:#x}, IVHD type {:#x}, 4-level tables, {} covered functions; unattached devices blocked; interrupt remapping {}",
         h.base,
         h.kind,
-        u.covered.iter().filter(|v| **v).count()
+        u.covered.iter().filter(|v| **v).count(),
+        if u.remap { "on" } else { "off (no IOAPIC in IVRS)" }
     );
+    REMAP.store(u.remap, Ordering::Release);
     super::set_domain_ids(1 << 16);
     *UNIT.lock() = Some(u);
     PRESENT.store(true, Ordering::Release);
@@ -481,6 +519,71 @@ pub fn fault_interrupt() {
 /// this function. It must never be delegated or frozen as a peripheral.
 pub fn controller_bdf() -> Option<u16> {
     without_interrupts(|| UNIT.lock().as_ref().map(|unit| unit.bdf))
+}
+
+/// Whether device MSIs go through per-device remapping tables.
+pub fn interrupt_remapping() -> bool {
+    REMAP.load(Ordering::Acquire)
+}
+
+/// Gives `bdf` a remapping entry that delivers `vector` to `apic_id` (fixed, physical) and returns its index,
+/// which is the MSI data the device must send (to address 0xfee00000). Only requesters that may hold a DMA
+/// domain qualify; their table is created on first use.
+pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<u16, Error> {
+    if apic_id > 255 {
+        return Err(Error::NotFound);
+    }
+    without_interrupts(|| {
+        let mut g = UNIT.lock();
+        let u = g.as_mut().ok_or(Error::NotFound)?;
+        if !u.remap || !u.covered[bdf as usize] {
+            return Err(Error::NotFound);
+        }
+        let new = !u.tables.contains_key(&bdf);
+        if new {
+            let phys = mem::try_alloc_phys_zeroed(1)?;
+            u.tables.insert(bdf, RemapTable { phys, used: [0; IRT_ENTRIES as usize / 64] });
+        }
+        let table = u.tables.get_mut(&bdf).unwrap();
+        let index = (0..IRT_ENTRIES).find(|&i| table.used[i as usize / 64] & 1 << (i % 64) == 0).ok_or(Error::NoResources)?;
+        table.used[index as usize / 64] |= 1 << (index % 64);
+        let phys = table.phys;
+        // RemapEn, fixed, physical destination.
+        let entry = 1 | apic_id << 8 | (vector as u32) << 16;
+        unsafe {
+            ((mem::virt(phys) + index as u64 * 4) as *mut u32).write_volatile(entry);
+            core::arch::asm!("sfence", options(nostack));
+        }
+        if new {
+            let word = unsafe { u.dte(bdf).add(2).read_volatile() } & DTE_INT_PASS;
+            unsafe {
+                u.dte(bdf).add(2).write_volatile(word | DTE_IV | DTE_INT_TABLE_256 | phys & DTE_INT_TABLE | DTE_INT_REMAP);
+                core::arch::asm!("sfence", options(nostack));
+            }
+            u.invalidate_device(bdf);
+        }
+        u.invalidate_interrupts(bdf);
+        u.sync();
+        Ok(index)
+    })
+}
+
+/// Clears an entry from `remap_msi`. Once this returns the device can no longer raise its vector.
+pub fn unmap_msi(bdf: u16, index: u16) {
+    without_interrupts(|| {
+        let mut g = UNIT.lock();
+        let u = g.as_mut().expect("AMD IOMMU");
+        let table = u.tables.get_mut(&bdf).expect("remapping table");
+        assert!(table.used[index as usize / 64] & 1 << (index % 64) != 0, "remapping entry freed twice");
+        unsafe {
+            ((mem::virt(table.phys) + index as u64 * 4) as *mut u32).write_volatile(0);
+            core::arch::asm!("sfence", options(nostack));
+        }
+        u.invalidate_interrupts(bdf);
+        u.sync();
+        // The table and the DTE stay: a device with no live entry has every MSI refused.
+        u.tables.get_mut(&bdf).unwrap().used[index as usize / 64] &= !(1 << (index % 64));
+    })
 }
 
 struct Inner {
@@ -789,6 +892,7 @@ fn audit_unattached_dma(acpi: &Acpi) {
             "granted edu DMA did not reach its target"
         );
         audit_event_overflow(regs, frame);
+        audit_interrupt_remapping(cfg, regs);
         audit_retained_pm(acpi, &domain);
         // Exercise the original live domain again after translation was
         // disabled and restored. Recreating it would hide lost DTE state.
@@ -840,6 +944,73 @@ fn audit_event_overflow(regs: u64, frame: u64) {
     // The later checks start the edu DMA without reprogramming it: point it back at the granted frame.
     unsafe { ((regs + 0x88) as *mut u32).write_volatile(frame as u32) };
     println!("iommu: AMD event log overflow restarted and logging resumed");
+}
+
+/// The edu device (00:02.0) raises MSIs through its remapping table: an allocated entry delivers, an index
+/// it was never given doesn't, and a freed entry stops delivering even once its vector has a new owner.
+#[cfg(feature = "audit-test")]
+fn audit_interrupt_remapping(cfg: u64, regs: u64) {
+    use crate::{ipc::Notification, irq::Interrupt};
+    if !interrupt_remapping() || crate::cpu::get(1).is_none() {
+        return;
+    }
+    let read8 = |off: u64| unsafe { ((cfg + off) as *const u8).read_volatile() };
+    let mut cap = read8(0x34) as u64 & !3;
+    while read8(cap) != 5 {
+        cap = read8(cap + 1) as u64 & !3;
+        assert!(cap >= 0x40, "edu MSI capability");
+    }
+    let control = (cfg + cap + 2) as *mut u16;
+    let old_control = unsafe { control.read_volatile() };
+    let data = cfg + cap + if old_control & 0x80 != 0 { 12 } else { 8 };
+    // Delivered to an idle AP: this CPU runs the audit with interrupts off.
+    let signalled = |n: &Notification| {
+        let deadline = crate::time::now_ns() + 100_000_000;
+        loop {
+            if let Ok(bits) = n.wait(0) {
+                return bits != 0;
+            }
+            if crate::time::now_ns() >= deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    };
+    let raise = |value: u32| unsafe {
+        ((data) as *mut u16).write_volatile(value as u16);
+        ((regs + 0x60) as *mut u32).write_volatile(1);
+    };
+    let lower = || unsafe { ((regs + 0x64) as *mut u32).write_volatile(1) };
+    let first = Arc::new(Notification::new().unwrap());
+    let irq = Interrupt::msi(1, first.clone(), 1, Some(0x10)).expect("edu remapped MSI");
+    assert_eq!(irq.msi_address, 0xfee0_0000);
+    unsafe {
+        ((cfg + cap + 4) as *mut u32).write_volatile(irq.msi_address as u32);
+        if old_control & 0x80 != 0 {
+            ((cfg + cap + 8) as *mut u32).write_volatile(0);
+        }
+        control.write_volatile(old_control & !(7 << 4) | 1);
+    }
+    raise(irq.msi_data);
+    assert!(signalled(&first), "remapped edu MSI not delivered");
+    lower();
+    raise(irq.msi_data + 1);
+    assert!(!signalled(&first), "MSI with an unallocated remapping index delivered");
+    lower();
+    let freed = irq.msi_data;
+    drop(irq);
+    let other = without_interrupts(|| {
+        let g = UNIT.lock();
+        (0..=u16::MAX).find(|&bdf| bdf != 0x10 && g.as_ref().unwrap().covered[bdf as usize]).expect("second requester")
+    });
+    let second = Arc::new(Notification::new().unwrap());
+    let reuse = Interrupt::msi(1, second.clone(), 1, Some(other)).expect("second remapped MSI");
+    raise(freed);
+    assert!(!signalled(&second) && !signalled(&first), "MSI delivered through a freed remapping entry");
+    lower();
+    drop(reuse);
+    unsafe { control.write_volatile(old_control) };
+    println!("iommu: AMD remapped MSI delivered; unallocated and freed entries refused");
 }
 
 /// Early QEMU-only retained-domain check. No OS device driver has started;

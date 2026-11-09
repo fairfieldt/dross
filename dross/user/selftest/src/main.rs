@@ -337,9 +337,9 @@ fn run_all(b: &Bootstrap) -> i32 {
     }
     if let Some(irq) = b.handle("resource/irq") {
         let notification = sys::notify_create().unwrap();
-        t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32) == Err(Error::InvalidArgs), "");
+        t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32, None) == Err(Error::InvalidArgs), "");
         let read_only = sys::dup(irq, rights::ALL & !rights::WRITE).unwrap();
-        t.check("interrupt allocation requires write authority", sys::irq_msi(read_only, notification, 1, 0) == Err(Error::AccessDenied), "");
+        t.check("interrupt allocation requires write authority", sys::irq_msi(read_only, notification, 1, 0, None) == Err(Error::AccessDenied), "");
         sys::close(read_only).unwrap();
         sys::close(notification).unwrap();
     }

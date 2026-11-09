@@ -320,7 +320,7 @@ impl Pcid {
                 let i = self.owned(r.bdf, client)?;
                 let notification = *sent.first().ok_or(Error::InvalidArgs)?;
                 let bdf = self.functions[i].info.bdf;
-                let (irq, addr, data) = sys::irq_msi(self.irq, notification, r.a, r.b)?;
+                let (irq, addr, data) = sys::irq_msi(self.irq, notification, r.a, r.b, Some(bdf))?;
                 let _ = sys::close(notification);
                 if let Some(cap) = self.functions[i].msi_cap {
                     for old in self.functions[i].irqs.drain(..) {

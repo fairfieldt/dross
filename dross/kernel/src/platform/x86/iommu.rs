@@ -117,6 +117,20 @@ pub unsafe fn resume_for_pm() -> Result<(), Error> {
     if !amd::present() { return Err(Error::NotFound); }
     unsafe { amd::resume() }
 }
+/// Whether device MSIs are translated through per-device tables (AMD-Vi with an IOAPIC in IVRS).
+pub fn interrupt_remapping() -> bool {
+    amd::present() && amd::interrupt_remapping()
+}
+
+/// See amd::remap_msi: the MSI data `bdf` must send to raise `vector` on `apic_id`.
+pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<u16, Error> {
+    amd::remap_msi(bdf, apic_id, vector)
+}
+
+pub fn unmap_msi(bdf: u16, index: u16) {
+    amd::unmap_msi(bdf, index)
+}
+
 pub fn fault_interrupt() {
     if amd::present() {
         amd::fault_interrupt();

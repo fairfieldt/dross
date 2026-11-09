@@ -147,4 +147,5 @@ fn deck_aliases_and_firmware_requesters_stay_out_of_pci_domains() {
     assert_eq!(p.flags, 0xd7);
     assert_eq!(p.blocked_dte(), [1 | 1 << 62, 1 << 40, 0xc700_0000_0000_0000, 0]);
     assert!(h.device_policy(0xa5).unwrap().shared);
+    assert!(h.describes_ioapic());
 }

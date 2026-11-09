@@ -44,7 +44,7 @@ impl EduMsi {
         let notification = Arc::new(Notification::new().expect("EDU MSI notification"));
         // BSP remains interrupt-disabled during the early boundary audit.
         // A real device interrupt is delivered to the retained idle AP.
-        let irq = Interrupt::msi(1, notification.clone(), 1).expect("EDU MSI vector");
+        let irq = Interrupt::msi(1, notification.clone(), 1, Some(0x10)).expect("EDU MSI vector");
         unsafe {
             ((cfg + cap + 4) as *mut u32).write_volatile(irq.msi_address as u32);
             if control & 0x80 != 0 {
