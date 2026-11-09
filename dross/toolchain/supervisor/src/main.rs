@@ -33,6 +33,7 @@ fn main(bootstrap: Handle) -> i32 {
         "std-smoke",
         Builder::default()
             .handle("console", child_console)
+            .value("boot-epoch", "1700000000")
             .value("program", "std-smoke")
             .value("arg", "native"),
         u64::MAX,

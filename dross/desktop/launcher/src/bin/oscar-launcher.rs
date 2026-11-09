@@ -499,6 +499,7 @@ impl Desktop<'_> {
         let (width, height) = self.fit(entry.size);
         let mut boot = Builder::default()
             .handle("window", ours)
+            .value("program", &entry.program)
             .value("width", &format!("{width}"))
             .value("height", &format!("{height}"));
         if let Some(locale) = self.b.value("locale") {
@@ -511,6 +512,7 @@ impl Desktop<'_> {
             "webb3",
             "webb3-at",
             "epoch",
+            "boot-epoch",
             "open",
             "quake",
             "map",

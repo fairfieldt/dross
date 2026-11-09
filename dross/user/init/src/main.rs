@@ -546,8 +546,14 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let img = image(b, &args.argv[0])?;
     let cpu=args.values.iter().find(|(name,_)|name=="cpu").and_then(|(_,v)|v.parse::<u64>().ok()).unwrap_or(u64::MAX);
-    // A native program has no argument vector: the arguments are one value.
-    let mut boot = builder(args, pci);
+    // Preserve joined legacy arguments alongside the SDK program/arg entries.
+    let mut boot = builder(args, pci).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    if !args.values.iter().any(|(name, _)| name == "program") {
+        boot = boot.value("program", &args.argv[0]);
+    }
+    if !args.values.iter().any(|(name, _)| name == "arg") {
+        for arg in &args.argv[1..] { boot = boot.value("arg", arg); }
+    }
     if args.argv.len() > 1 {
         boot = boot.value("args", &args.argv[1..].join(" "));
     }

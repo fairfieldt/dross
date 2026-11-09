@@ -193,10 +193,25 @@ fn udp() {
     );
 }
 fn main() {
-    udp();
     if dross_host::has_console() {
         use std::io::Write;
         std::io::stdout().write_all(b"BIN\xff\0END").unwrap();
+    }
+    udp();
+    if dross_host::has_wall_clock() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let monotonic = Instant::now();
+        thread::sleep(Duration::from_millis(3));
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            - before;
+        assert!(before.as_secs() > 1_600_000_000);
+        assert!(elapsed >= Duration::from_millis(2));
+        assert!(elapsed.abs_diff(monotonic.elapsed()) < Duration::from_millis(50));
+        println!("std-smoke: boot-anchored wall clock passed");
     }
     assert_eq!(unsafe { dross_abi_float(2.0, 3, 0.25) }, 6.25);
     // Exercise both the direct large-allocation path and over-aligned arenas.

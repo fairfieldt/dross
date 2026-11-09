@@ -5,17 +5,21 @@ mod files;
 mod network;
 use core::{
     alloc::{GlobalAlloc, Layout},
-    sync::atomic::AtomicU32,
+    sync::atomic::{AtomicU32, AtomicU64},
 };
 use dross_rt::{Lock, bootstrap::Bootstrap, sys};
 static HEAP: dross_rt::heap::ProgramHeap = dross_rt::heap::ProgramHeap::new();
 static BOOTSTRAP: Lock<Option<Bootstrap>> = Lock::new(None);
 static ARGS: Lock<alloc::vec::Vec<alloc::vec::Vec<u8>>> = Lock::new(alloc::vec::Vec::new());
+static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CONSOLE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether a filesystem directory was delegated to the standard runtime.
 pub fn has_files() -> bool {
     files::available()
+}
+pub fn has_wall_clock() -> bool {
+    BOOT_EPOCH.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 pub fn has_network() -> bool {
     network::available()
@@ -36,6 +40,12 @@ extern "C" fn _start(bootstrap: u64) -> ! {
     let mut boot =
         Bootstrap::read(sys::Handle(bootstrap as u32)).unwrap_or_else(|_| sys::exit(126));
     let _ = sys::close(sys::Handle(bootstrap as u32));
+    BOOT_EPOCH.store(
+        boot.value_u64("boot-epoch")
+            .or_else(|| boot.value_u64("epoch"))
+            .unwrap_or(0),
+        core::sync::atomic::Ordering::Release,
+    );
     ARGS.with(|args| {
         args.push(boot.value("program").unwrap_or("app").as_bytes().to_vec());
         args.extend(
@@ -129,6 +139,22 @@ unsafe extern "C" fn dross_host_arg(index: usize, bytes: *mut u8, capacity: usiz
 #[unsafe(no_mangle)]
 extern "C" fn dross_host_clock() -> u64 {
     sys::clock()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_walltime(seconds: *mut u64, nanos: *mut u32) -> bool {
+    let epoch = BOOT_EPOCH.load(core::sync::atomic::Ordering::Acquire);
+    if epoch == 0 {
+        return false;
+    }
+    let now = sys::clock();
+    let Some(sec) = epoch.checked_add(now / 1_000_000_000) else {
+        return false;
+    };
+    unsafe {
+        *seconds = sec;
+        *nanos = (now % 1_000_000_000) as u32;
+    }
+    true
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn dross_host_random(bytes: *mut u8, len: usize) -> bool {

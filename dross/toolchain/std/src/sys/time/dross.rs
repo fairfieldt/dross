@@ -35,7 +35,15 @@ impl SystemTime {
     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
 
     pub fn now() -> SystemTime {
-        panic!("time not implemented on this platform")
+        unsafe extern "C" {
+            fn dross_host_walltime(seconds: *mut u64, nanos: *mut u32) -> bool;
+        }
+        let (mut seconds, mut nanos) = (0, 0);
+        assert!(
+            unsafe { dross_host_walltime(&mut seconds, &mut nanos) },
+            "no boot wall clock provided"
+        );
+        SystemTime(Duration::new(seconds, nanos))
     }
 
     pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
