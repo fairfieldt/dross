@@ -15,13 +15,16 @@ const _: () = assert!(core::mem::offset_of!(Frame,fp) == 288);
 global_asm!(
     include_str!("trap.S"),
     PANIC_STACK = const core::mem::offset_of!(crate::cpu::PerCpu, panic_stack),
-    STACK_LIMIT = const core::mem::offset_of!(crate::cpu::PerCpu, stack_limit),
+    STACK_LIMIT = const core::mem::offset_of!(crate::cpu::PerCpu, stack) + core::mem::offset_of!(crate::arch::StackBounds, limit),
+    STACK_TOP = const core::mem::offset_of!(crate::cpu::PerCpu, stack) + core::mem::offset_of!(crate::arch::StackBounds, top),
     PANIC_STACK_BYTES = const crate::cpu::PANIC_STACK_PAGES * 4096,
 );
-/// trap.S found a trap taken in the kernel whose frame would go below the stack it runs on.
+/// trap.S found a trap taken in the kernel whose frame wouldn't fit on the stack it runs on: below it, or with the
+/// stack pointer above its top.
 #[unsafe(no_mangle)]
-extern "C" fn rv_kernel_stack_overflow(pc: u64, value: u64, sp: u64, cause: u64) -> ! {
-    panic!("kernel stack overflow: sepc {pc:#x} stval {value:#x} sp {sp:#x} scause {cause:#x}")
+extern "C" fn rv_kernel_stack_fault(pc: u64, value: u64, sp: u64, cause: u64, above: u64, limit: u64) -> ! {
+    let what = if above != 0 { "kernel stack pointer above its stack" } else { "kernel stack overflow" };
+    panic!("{what}: sepc {pc:#x} stval {value:#x} sp {sp:#x} limit {limit:#x} scause {cause:#x}")
 }
 #[unsafe(no_mangle)]
 extern "C" fn rv_trap(f: &mut Frame) {
