@@ -72,7 +72,9 @@ def audit(modules, root_archive, output):
     assets = json.loads(modules['quake-assets'].with_suffix('.json').read_text())
     if hashlib.sha256(pak).hexdigest() != assets['files']['id1/pak0.pak']['sha256']:
         raise ValueError('native assets and hosted server PAK differ')
-    record = {'images': images, 'ram_runtime': root, 'assets': assets,
+    record = {'images': images, 'build_runtime': root, 'assets': assets,
+              'ram_runtime_packaged': 'rootfs.tar' in modules,
+              'disk_runtime_audit_required': 'nvme-root' in modules,
               'source': os.environ.get('DROSS_SOURCE_SHA'), 'backend': 'gles',
               'gpu_delegation': 'launcher and native session each mint fresh protocol::gpu::connections',
               'qualification': 'packaging/ABI only; physical rendering and input require board acceptance'}

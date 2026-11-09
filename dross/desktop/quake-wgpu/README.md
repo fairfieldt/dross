@@ -123,6 +123,8 @@ matching PAK in the packaged RAM runtime root. `rv64/build-desktop.py` writes
 `quake-native-manifest.json` with native/hosted ELF ABIs and the PAK/Mesa/shim/loader
 hashes. `rv64/test-quake-assets.py` checks the real native asset service under
 RV64 QEMU, including confinement, read-only access, home registration and cleanup.
+The `--nvme-root` variant requires a separate audit of the existing on-disk
+loader/Mesa/PAK; the manifest marks that its prepared RAM runtime is not shipped.
 This CPU gate does not qualify physical rendering or gameplay.
 
 The exact packaged PAK and Mesa/shim/loader closure must be audited on every
