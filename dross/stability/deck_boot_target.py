@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Select and verify a prepared Deck boot target, under gpuq and /tmp/deck.lock.
+"""Select a prepared Deck target while retaining gpuq and the legacy lock through return.
 
-Run via gpuq --on deck run TICKET -- lockf -t 3600 /tmp/deck.lock python3 ...
+The CLI acquires both exclusions. Dross stays held for a bounded session; use
+--return-session with target steamos to request its early verified return.
 The prepared image must already be installed at the exact captured Dross entry.
 """
 import argparse
 import base64
+import fcntl
+import hashlib
+import math
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import signal
+import struct
+import uuid
 import subprocess
 import sys
 import time
-from boot_return_policy import GUID, key
+from boot_return_policy import GUID, key, freeze
 import deck_run
-from ownership import hold_unsafe
+from ownership import hold_unsafe, handoff
+import controller_identity
+import run_prepared
 
 # Remote code has no media access. Its only writes select BootNext and narrowly
 # remove a firmware-reinserted owned entry from BootOrder after verified return.
@@ -31,6 +40,35 @@ def call(args):
  r=subprocess.run(args,capture_output=True,text=True,timeout=20,check=True);return r.stdout
 def report():return dict(raw_base64=raw(),boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),hostname=Path('/etc/hostname').read_text().strip())
 '''
+
+
+def media_target(config):
+    """Resolve only the captured SD ESP and its exact file-path device-path nodes."""
+    raw=base64.b64decode(config['raw_base64'][key('Boot'+config['dross_entry'])],validate=True)
+    at=10
+    while raw[at:at+2]!=b'\0\0':at+=2
+    at+=2;end=at+int.from_bytes(raw[8:10],'little');parts=[];partition=None
+    while at<end:
+        kind,subtype,size=struct.unpack_from('<BBH',raw,at);node=raw[at:at+size]
+        if kind==4 and subtype==1:
+            if size!=42 or node[40:]!=b'\x02\x02':raise ValueError('not a captured GPT hard-drive path')
+            partition=str(uuid.UUID(bytes_le=node[24:40]))
+        if kind==4 and subtype==4:parts.append(node[4:].decode('utf-16le').rstrip('\0'))
+        at+=size
+    path=''.join(parts).replace('\\','/').lstrip('/')
+    if partition!='bd10c55e-79cb-4482-acd2-1ff9d69b9c21' or not path.startswith('EFI/') or any(p in ('','..','.') for p in path.split('/')):
+        raise ValueError('captured loader does not name the supported SD ESP')
+    return path
+
+
+def validate_receipt(receipt, config, ticket, identity, now=None):
+    now=time.time() if now is None else now
+    required={'format':'dross-installed-image-v1','gpuq_ticket':int(ticket),
+              'installed_efi_sha256':config['installed_efi_sha256'],'policy_sha256':config['policy_sha256'],
+              'raw_base64':config['raw_base64'],'controller_identity':identity}
+    if any(receipt.get(k)!=v for k,v in required.items()):raise ValueError('staging receipt does not match image, lease, baseline or controller')
+    if not 0<=now-receipt.get('verified_unix',0)<=1800:raise ValueError('staging receipt is stale')
+    return receipt
 
 
 def repair_plan(actual, expected, entry):
@@ -49,10 +87,54 @@ def repair_plan(actual, expected, entry):
 
 
 class Backend:
-    def __init__(self, out, config): self.out=out;self.config=config;self.count=0
+    def __init__(self, out, config, ticket=None, identity=None, receipt=None):
+        self.out=out;self.config=config;self.count=0;self.ticket=ticket;self.identity=identity;self.receipt=receipt
+    def verify_image(self):
+        if self.receipt is not None:
+            return validate_receipt(self.receipt,self.config,self.ticket,self.identity)
+        receipt=self.remote('verify-installed')
+        receipt.update(format='dross-installed-image-v1',gpuq_ticket=int(self.ticket),
+                       policy_sha256=self.config['policy_sha256'],controller_identity=self.identity,verified_unix=time.time())
+        validate_receipt(receipt,self.config,self.ticket,self.identity)
+        deck_run.save(self.out/f'{self.count:03d}-installed-receipt.json',receipt)
+        return receipt
     def remote(self, action, number=None):
         self.count+=1;code=REMOTE+'\ncfg='+repr(self.config)+'\n'
         if action=='probe': code+='print(json.dumps(report()))\n'
+        elif action=='verify-installed':
+            card=(Path(__file__).resolve().parents[1]/'deck/sd-card.py').read_text().rsplit('if __name__',1)[0]
+            code+='\n'+card+'\nEFI_RELATIVE='+repr(media_target(self.config))+'''
+
+assert raw()==cfg['raw_base64'],'EFI baseline changed before media proof'
+# Permit only the known card's idle SteamOS automount, as in the SD staging controller.
+pci=Path('/sys/bus/pci/devices/0000:02:00.0')
+cards=[p for p in Path('/sys/bus/mmc/devices').glob('mmc*:*') if pci.name in p.resolve().parts]
+assert len(cards)==1 and (cards[0]/'cid').read_text().strip()==CID and (cards[0]/'csd').read_text().strip()==CSD
+blocks=[p for p in Path('/sys/class/block').glob('mmcblk*') if re.fullmatch(r'mmcblk[0-9]+',p.name) and cards[0].resolve() in p.resolve().parents]
+assert len(blocks)==1
+number=(Path('/sys/class/block')/(blocks[0].name+'p2')/'dev').read_text().strip()
+rows=[line.split() for line in Path('/proc/self/mountinfo').read_text().splitlines() if line.split()[2]==number]
+if rows:
+ assert len(rows)==1 and rows[0][4]=='/run/media/deck/DROSS_DATA','unexpected SD data mount'
+ users=subprocess.run(['fuser','-m',rows[0][4]],capture_output=True,text=True,timeout=15)
+ assert users.returncode==1 and not users.stdout.strip() and not users.stderr.strip(),'SD data is busy'
+ subprocess.run(['umount','/dev/'+blocks[0].name+'p2'],check=True,timeout=20)
+block,numbers=identity();device='/dev/'+block.name
+fd=os.open(device,os.O_RDONLY|os.O_EXCL|os.O_NOFOLLOW)
+try:
+ a,b=tables();assert os.pread(fd,len(a),0)==a and os.pread(fd,len(b),(BLOCKS-33)*512)==b,'SD GPT differs'
+finally:os.close(fd)
+mount=Path('/run/dross-boot-target-'+cfg['token']);mount.mkdir(mode=0o700)
+try:
+ subprocess.run(['mount','-t','vfat','-o','ro,nosuid,nodev,noexec',device+'p1',str(mount)],check=True,timeout=20)
+ try:
+  image=mount/EFI_RELATIVE;assert image.is_file() and not image.is_symlink()
+  actual=digest(image);assert actual==cfg['installed_efi_sha256'],'installed EFI hash differs'
+ finally:subprocess.run(['umount',str(mount)],check=True,timeout=20)
+finally:mount.rmdir()
+assert raw()==cfg['raw_base64'],'EFI changed during media proof'
+print(json.dumps(dict(**report(),installed_efi_sha256=actual,SD_CID=CID,exact_GPT=True,efi_relative_path=EFI_RELATIVE,ESP_read_only=True,unmounted_idle_SD_data=bool(rows))))
+'''
         elif action=='select':
             code+='''
 assert raw()==cfg['raw_base64'],'EFI preflight changed'
@@ -122,12 +204,15 @@ def execute(config, target, backend, out):
             current=backend.wait('steamos',config['snapshot_boot_id'])
             restored=backend.remote('restore');update(return_evidence=restored)
             if target=='steamos':
-                update(status='pass',safe_to_release=True,phase='verified',boot_id=current['boot_id']);return state
+                update(status='pass',safe_to_release=True,target_verified=True,phase='verified',boot_id=current['boot_id']);return state
         else:
             # Never repair unknown initial state; repair is restricted to an observed owned return.
             if current['raw_base64']!=config['raw_base64']: raise ValueError('initial EFI baseline differs')
             update(route='direct')
         number=config['dross_entry'] if target=='dross' else config['steamos_entry']
+        if target=='dross':
+            update(phase='verify-installed-image')
+            installed=backend.verify_image();update(installed_image_evidence=installed)
         update(phase='select-one-shot')
         selected=backend.remote('select',number);update(selected=selected)
         backend.reboot('steamos')
@@ -135,32 +220,111 @@ def execute(config, target, backend, out):
         final=backend.wait(target,current['boot_id'])
         if target=='steamos':final=backend.remote('restore')
         # A verified Dross target intentionally retains the owned return BootNext.
-        update(status='pass',safe_to_release=True,phase='verified',final=final,
+        update(status='pass',safe_to_release=target=='steamos',target_verified=True,phase='verified',final=final,
                owned_return_armed=target=='dross',seconds=round(time.monotonic()-started,3))
     except BaseException as error:update(error=repr(error),seconds=round(time.monotonic()-started,3))
     return state
 
 
+def lease_state(ticket):
+    own=json.loads(subprocess.check_output(['gpuq','--on','deck','--json','status',str(ticket)],text=True,timeout=15)).get('you') or {}
+    if own.get('id')!=int(ticket) or own.get('state')!='running':raise RuntimeError('active Deck lease unavailable')
+    return own
+
+
+LEGACY_LOCK=Path('/tmp/deck.lock')
+
+def worker(cfg,target,out,hold_seconds,receipt_path=None):
+    ticket=os.environ.get('GPUQ_TICKET','')
+    if not ticket.isdigit():raise RuntimeError('worker must run inside gpuq')
+    identity=controller_identity.inspect('deck');lease=lease_state(ticket)
+    if lease.get('yield_requested'):raise RuntimeError('lease yielded before device custody')
+    # This process owns the actual BSD flock used by the installed lockf utility throughout selection, dwell and recovery.
+    lock=os.open(LEGACY_LOCK,os.O_RDWR|os.O_CREAT,0o600)
+    result=None
+    def stop(signum,frame):(out/'STOP').touch()
+    handlers={s:signal.signal(s,stop) for s in (signal.SIGINT,signal.SIGTERM)}
+    try:
+        deadline=time.monotonic()+60
+        while True:
+            if time.monotonic()>=deadline or (out/'STOP').exists():raise TimeoutError('legacy Deck lock unavailable')
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                held=os.fstat(lock)
+                try:current=os.stat(LEGACY_LOCK)
+                except FileNotFoundError:current=None
+                if current is not None and (held.st_dev,held.st_ino)==(current.st_dev,current.st_ino):break
+                os.close(lock);lock=os.open(LEGACY_LOCK,os.O_RDWR|os.O_CREAT,0o600)
+                continue
+            except BlockingIOError:
+                if time.monotonic()>=deadline or (out/'STOP').exists():raise TimeoutError('legacy Deck lock is held')
+                time.sleep(.2)
+        deck_run.save(out/'custody.json',{'ticket':int(ticket),'identity':identity,'legacy_lock':'/tmp/deck.lock','lock_owner_pid':os.getpid(),'acquired_unix':time.time()})
+        receipt=json.loads(receipt_path.read_text()) if receipt_path else None
+        if receipt:validate_receipt(receipt,cfg,ticket,identity)
+        result=execute(cfg,target,Backend(out,cfg,ticket,identity,receipt),out)
+        if target=='dross' and result.get('target_verified'):
+            deck_run.save(out/'TARGET-VERIFIED.json',result)
+            deadline=time.monotonic()+hold_seconds
+            # RETURN is an explicit request to the still-owning controller; no second lease is needed.
+            while time.monotonic()<deadline and not any((out/name).exists() for name in ('RETURN','STOP')):
+                if lease_state(ticket).get('yield_requested'):break
+                time.sleep(min(2,max(0,deadline-time.monotonic())))
+            returned=out/'return';returned.mkdir(mode=0o700)
+            cleanup=execute(cfg,'steamos',Backend(returned,cfg,ticket,identity,receipt),returned)
+            result={**result,'safe_to_release':cleanup['safe_to_release'],'return':cleanup,
+                    'status':'pass' if cleanup['status']=='pass' else 'fail','phase':'returned' if cleanup['safe_to_release'] else 'recovery-required'}
+            deck_run.save(out/'result.json',result)
+        if result is None or not result['safe_to_release']:hold_unsafe(out,ticket)
+        return result
+    finally:
+        # A failure after acquiring custody retains both exclusions until verified recovery or HANDOFF.json.
+        if (out/'custody.json').exists() and (result is None or not result.get('safe_to_release')):hold_unsafe(out,ticket)
+        os.close(lock)
+        for signum,handler in handlers.items():signal.signal(signum,handler)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('config',type=Path);p.add_argument('target',choices=['steamos','dross']);p.add_argument('out',type=Path)
-    a=p.parse_args();cfg=json.loads(a.config.read_text())
-    if cfg.get('format')!='dross-boot-target-v1' or not re.fullmatch('[0-9a-f]{40}',cfg.get('native_source_commit','')):
-        raise ValueError('invalid prepared config')
+    p.add_argument('--hold-seconds',type=int,default=600,help='Dross custody duration before automatic verified SteamOS return')
+    p.add_argument('--return-session',action='store_true',help='request SteamOS return from this existing held session')
+    p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
+    p.add_argument('--staging-receipt',type=Path)
+    a=p.parse_args();cfg=json.loads(a.config.read_text());out=a.out.resolve()
+    if a.return_session:
+        if a.target!='steamos' or not (out/'custody.json').is_file() or not (out/'TARGET-VERIFIED.json').is_file():raise ValueError('no verified held Dross session')
+        custody=json.loads((out/'custody.json').read_text());lease_state(custody['ticket'])
+        if controller_identity.inspect('deck')!=custody['identity']:raise ValueError('session belongs to another controller')
+        os.kill(custody['lock_owner_pid'],0)
+        (out/'RETURN').touch();return 0
+    if cfg.get('format')!='dross-boot-target-v1' or not re.fullmatch('[0-9a-f]{40}',cfg.get('native_source_commit','')):raise ValueError('invalid prepared config')
+    _,expected=freeze({'raw_base64':cfg['raw_base64'],'boot_id':cfg['snapshot_boot_id']},cfg['dross_entry'],cfg['steamos_entry'],cfg['token'])
+    if any(cfg[k]!=expected[k] for k in ('policy_sha256','status_marker')):raise ValueError('policy/config identity differs')
     if not re.fullmatch('[0-9a-f]{64}',cfg.get('installed_efi_sha256','')):raise ValueError('prepared image provenance missing')
-    ticket=os.environ.get('GPUQ_TICKET','')
-    if not ticket.isdigit():raise RuntimeError('run under gpuq and the legacy Deck lock')
-    lease=json.loads(subprocess.check_output(['gpuq','--on','deck','--json','status',ticket],text=True,timeout=15)).get('you') or {}
-    if lease.get('id')!=int(ticket) or lease.get('state')!='running' or lease.get('yield_requested'):
-        raise RuntimeError('active Deck lease unavailable')
-    out=a.out.resolve()
+    if not 1<=a.hold_seconds<=3600:raise ValueError('Dross custody must be bounded to 1..3600 seconds')
     if 'target' in out.parts:raise ValueError('retain evidence outside target')
-    out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    deck_run.save(out/'inputs.json',cfg)
-    result=None
-    try:result=execute(cfg,a.target,Backend(out,cfg),out);print(json.dumps(result,indent=2))
+    if a.worker:
+        result=worker(cfg,a.target,out,a.hold_seconds,a.staging_receipt);print(json.dumps(result,indent=2));return 0 if result['status']=='pass' else 1
+    identity=controller_identity.inspect('deck')
+    out.mkdir(mode=0o700,parents=True,exist_ok=False);deck_run.save(out/'inputs.json',cfg);deck_run.save(out/'controller.json',identity)
+    request=subprocess.run(['gpuq','--on','deck','--json','request','choose Deck '+a.target,'--est',str(math.ceil((a.hold_seconds+900)/60)),'--owner','dross boot target'],capture_output=True,text=True,check=True,timeout=30)
+    reply=json.loads(request.stdout);ticket=int(reply['ticket']['id']);deck_run.save(out/'ticket.json',reply)
+    run_prepared.await_lease('deck',ticket,out)
+    if controller_identity.inspect('deck')!=identity:raise RuntimeError('registered controller changed while waiting')
+    command=['gpuq','--on','deck','run',str(ticket),'--',sys.executable,str(Path(__file__).resolve()),str(a.config.resolve()),a.target,str(out),'--worker','--hold-seconds',str(a.hold_seconds)]
+    if a.staging_receipt:command+=['--staging-receipt',str(a.staging_receipt.resolve())]
+    deck_run.save(out/'command.json',command)
+    old={s:signal.signal(s,lambda signum,frame:(out/'STOP').touch()) for s in (signal.SIGINT,signal.SIGTERM)}
+    try:
+        with (out/'controller.log').open('wb') as log:subprocess.run(command,stdout=log,stderr=subprocess.STDOUT)
     finally:
-        if result is None or not result['safe_to_release']:hold_unsafe(out,ticket)
-    return 0 if result['status']=='pass' else 1
+        for signum,handler in old.items():signal.signal(signum,handler)
+    result=json.loads((out/'result.json').read_text())
+    if not result.get('safe_to_release'):raise RuntimeError('verified return missing; retain lease')
+    own=lease_state(ticket)
+    command=['gpuq','--on','deck','yield',str(ticket)] if own.get('yield_requested') else ['gpuq','--on','deck','release',str(ticket),'-r','boot target verified; SteamOS and exact EFI restoration verified']
+    subprocess.run(command,check=True,timeout=30)
+    print(json.dumps(result,indent=2));return 0 if result['status']=='pass' else 1
 
 if __name__=='__main__':sys.exit(main())

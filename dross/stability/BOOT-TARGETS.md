@@ -1,0 +1,61 @@
+# Prepared Deck boot targets
+
+This prototype needs repeated physical return/restoration evidence before adoption.
+The loader and init opt in through a `boot.return` module; existing images keep
+their current behavior. Freeze exact current and target load-option bytes with
+`boot_return_policy.py`; never substitute a remembered entry number.
+
+The loader validates BootCurrent, both exact EFI load options, their attributes,
+and absence of BootNext. It writes only the two-byte BootNext, verifies readback,
+and hands a token-bound status module to init for authenticated log capture.
+It never writes BootOrder or the ESP. A failed validation returns from the loader
+before entering the guest. The guest has no EFI runtime mapping or variable API.
+
+The installed image must have the frozen policy and rebuilt init. The controller
+verifies its exact SHA on the known SD through the existing card identity/GPT
+checks and a read-only ESP mount. The EFI path and GPT partition UUID come from
+the captured current load option. It may unmount only the known idle SteamOS data
+automount; a busy or unfamiliar mount is rejected.
+
+Run from the registered Deck controller:
+
+```sh
+python3 dross/stability/deck_boot_target.py CONFIG.json dross results/boot-session --hold-seconds 600
+```
+
+The command acquires gpuq and owns `/tmp/deck.lock` itself. Reaching Dross sets
+`target_verified=true` and keeps `safe_to_release=false`. Both exclusions remain
+held until a verified SteamOS return, a deadline or yield requests that return,
+or an explicit verified custody handoff. Request an early return from another
+terminal with:
+
+```sh
+python3 dross/stability/deck_boot_target.py CONFIG.json steamos results/boot-session --return-session
+```
+
+To reboot directly into SteamOS, use `steamos` with a new results directory.
+A Dross-to-Dross selection is explicitly reported as `via-steamos`: return to
+SteamOS, verify/restore the baseline, select Dross again, and verify its status.
+There are no automatic reboot retries. Every observation has a distinct filename.
+
+After an observed owned return, cleanup may remove exactly one selected Dross
+entry reinserted into BootOrder. Every other captured variable must match, and
+removing that sole inclusion must yield the exact original sequence. Cleanup
+rejects all other differences and verifies the full raw baseline afterward.
+
+For an existing outer lease/lock spanning staging, entry and return, the Python
+`execute` API can use `Backend(..., ticket=TICKET, identity=IDENTITY,
+receipt=RECEIPT)`. Its caller retains both exclusions while `safe_to_release` is
+false. A staging receipt is accepted only with format `dross-installed-image-v1`,
+the same integer `gpuq_ticket`, registered `controller_identity`, exact
+`installed_efi_sha256`, `policy_sha256`, raw baseline `raw_base64`, and a
+`verified_unix` timestamp no older than 30 minutes. The caller must produce that
+receipt from authenticated staging/hash verification while holding those same
+exclusions. An arbitrary prepared image hash in config is insufficient.
+
+Host policy tests run with `rustc --edition=2024 --test
+boot/src/return_policy.rs`. Controller tests live in
+`stability/test_deck_boot_target.py`. The disposable `boot/tests/ovmf/run.py`
+fixture runs the production policy/adapter through validation, readback,
+ExitBootServices, a CF9 reset, and a firmware-selected arbitrary return entry.
+Its image writes fixture EFI entries and must never be installed on hardware.
