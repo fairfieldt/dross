@@ -345,6 +345,6 @@ impl GlyphRenderer {
         pass.set_vertex_buffer(0, state.quad_pipeline().vertex_buffer().slice(..));
         pass.set_vertex_buffer(1, state.glyph_pipeline().instance_buffer().slice(..));
         pass.set_bind_group(0, &self.const_bind_group, &[]);
-        pass.draw(0..6, 0..commands.len() as u32);
+        pass.draw(0..6, 0..instances.len() as u32);
     }
 }
