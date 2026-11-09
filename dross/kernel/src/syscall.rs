@@ -229,6 +229,7 @@ pub(crate) fn complete() {
         }
         drop(me);
         if !sched::preempt_point() {
+            sched::load_changed_tls();
             return;
         }
     }

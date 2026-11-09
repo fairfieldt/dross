@@ -69,6 +69,9 @@ pub struct Thread {
     pub fs_base: AtomicU64,
     #[cfg(not(target_arch = "x86_64"))]
     pending_tls: Mutex<Option<u64>>,
+    /// `fs_base` changed while the thread may be running: load it before returning to user mode.
+    #[cfg(target_arch = "x86_64")]
+    tls_changed: AtomicBool,
     /// Optional user word zeroed and woken when the thread exits.
     pub clear_tid: AtomicU64,
     /// None for the idle threads.
@@ -285,6 +288,8 @@ pub fn init_cpu() {
         fs_base: AtomicU64::new(0),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
+        #[cfg(target_arch = "x86_64")]
+        tls_changed: AtomicBool::new(false),
         clear_tid: AtomicU64::new(0),
         process: None,
         cpu: pc.index,
@@ -446,6 +451,8 @@ fn spawn_with_stack(
         fs_base: AtomicU64::new(fs_base),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
+        #[cfg(target_arch = "x86_64")]
+        tls_changed: AtomicBool::new(false),
         clear_tid: AtomicU64::new(actions.exit_word),
         process: Some(process.clone()),
         cpu: cpu_index,
@@ -517,9 +524,23 @@ pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
         thread.fs_base.store(value, Ordering::Release);
         if Arc::ptr_eq(thread, &current()) {
             arch::set_tls(value);
+        } else {
+            // A switch loads FS base, but the thread may keep its CPU through the kick.
+            thread.tls_changed.store(true, Ordering::Release);
         }
     }
     kick(thread);
+}
+
+/// Loads a TLS base another thread set while this one held its CPU. Called on the way to user mode.
+pub fn load_changed_tls() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let me = current();
+        if me.tls_changed.swap(false, Ordering::AcqRel) {
+            arch::set_tls(me.fs_base.load(Ordering::Acquire));
+        }
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
