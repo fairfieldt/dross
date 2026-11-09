@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
 p.add_argument('--program', choices=['rv-smoke', 'rv-desktop'], default='rv-smoke')
 p.add_argument('--machine', choices=['virt', 'sifive_u'], default='sifive_u')
-p.add_argument('--cpus', type=int, choices=range(1, 5), default=4, help='application harts')
+p.add_argument('--cpus', type=int, choices=range(1, 9), default=4, help='application harts (at most 4 on sifive_u)')
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
@@ -20,6 +20,8 @@ p.add_argument('--memory', default='256M')
 p.add_argument('--require', action='append', default=[], help='another line the log must contain')
 p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
 a = p.parse_args()
+if a.machine == 'sifive_u' and a.cpus > 4:
+    p.error('sifive_u has 4 application harts')
 if not a.no_build:
     subprocess.run([str(ROOT / 'rv64/build.sh'), a.program], cwd=ROOT, check=True)
 cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',

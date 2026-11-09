@@ -1,6 +1,6 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
-pub const MAX_CPUS: usize = 32;
+pub const MAX_CPUS: usize = 64;
 #[repr(C, align(4096))]
 pub struct PerCpu {
     pub self_ptr: u64,

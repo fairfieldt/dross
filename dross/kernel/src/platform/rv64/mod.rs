@@ -271,9 +271,9 @@ impl boot::Hooks for Hooks {
     fn paging(&self) {
         paging::init(ROOT_PA.load(Ordering::Relaxed));
     }
-    /// The kernel needs Sv39; FU740's S7 monitor hart has no MMU.
+    /// The kernel needs Sv39, which every hart with paging has; FU740's S7 monitor hart has none.
     fn usable(&self, cpu: &fdt::node::FdtNode<'_, '_>) -> bool {
-        cpu.property("mmu-type").and_then(|p| p.as_str()) == Some("riscv,sv39")
+        matches!(cpu.property("mmu-type").and_then(|p| p.as_str()), Some("riscv,sv39" | "riscv,sv48" | "riscv,sv57"))
     }
     fn id(&self, reg: u64) -> u32 {
         reg as u32

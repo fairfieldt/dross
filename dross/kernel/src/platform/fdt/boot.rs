@@ -130,6 +130,10 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
             && node.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")
             && hooks.usable(node)
     };
+    let listed = cpus.children().filter(usable).count();
+    if listed > cpu::MAX_CPUS {
+        crate::println!("{}: {listed} CPUs in the device tree; starting {}", H::NAME, cpu::MAX_CPUS);
+    }
     for node in cpus.children().filter(usable) {
         let Some(reg) = node.property("reg").and_then(|p| p.as_usize()).map(|reg| reg as u64) else {
             continue;
