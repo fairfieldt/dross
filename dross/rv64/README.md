@@ -31,7 +31,7 @@ not U74 performance measurements or FU740 PCIe validation.
 
 QEMU's `sifive_u` tree has no `rng-seed`, and the kernel starts no program
 without entropy, so the runner gives each `sifive_u` run a fresh one in a copy
-of QEMU's tree. `virt` takes up to 8 harts. `--overflow-test` instead overflows
+of QEMU's tree. `virt` takes up to the kernel's 64 harts. `--overflow-test` instead overflows
 a guarded kernel stack and requires the kernel to report `kernel stack
 overflow`.
 

@@ -20,12 +20,15 @@ def main():
     parser.add_argument('--conf', required=True, type=Path)
     parser.add_argument('--module', action='append', default=[], metavar='NAME=PATH')
     parser.add_argument('--machine', choices=['virt', 'sifive_u'], default='virt')
-    parser.add_argument('--cpus', type=int, choices=range(1, 5), default=4)
+    parser.add_argument('--cpus', type=int, choices=range(1, 65), default=4, metavar='1-64',
+                        help="application harts, up to the kernel's 64 (at most 4 on sifive_u)")
     parser.add_argument('--memory', default='1G')
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--log', type=Path, default=ROOT / 'target/rv64-unix/qemu.log')
     parser.add_argument('--no-build', action='store_true')
     args = parser.parse_args()
+    if args.machine == 'sifive_u' and args.cpus > 4:
+        parser.error('sifive_u has 4 application harts')
     if not args.no_build:
         subprocess.run([str(ROOT / 'rv64/build.sh'), 'rv-unix'], cwd=ROOT, check=True)
     native = ROOT / 'target/riscv64gc-unknown-none-elf/release'

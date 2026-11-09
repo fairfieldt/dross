@@ -14,7 +14,8 @@ from fdt_entropy import with_seed
 p = argparse.ArgumentParser()
 p.add_argument('--program', choices=['rv-smoke', 'rv-desktop'], default='rv-smoke')
 p.add_argument('--machine', choices=['virt', 'sifive_u'], default='sifive_u')
-p.add_argument('--cpus', type=int, choices=range(1, 9), default=4, help='application harts (at most 4 on sifive_u)')
+p.add_argument('--cpus', type=int, choices=range(1, 65), default=4, metavar='1-64',
+               help='application harts, up to the kernel\'s 64 (at most 4 on sifive_u)')
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
