@@ -145,6 +145,7 @@ def session(console, manifest, out, state, update, interrupted, check_lease, clo
             update(teardown_error=repr(error), normal_teardown_verified=False)
             if problem is None: problem = error
     if problem is not None: raise problem
+    return b''  # run-unmatched appends the typed-session result to its boot bytes.
 
 
 def execute(manifest, out, backend, interrupted=lambda: False, check_lease=lease, clock=time.monotonic):

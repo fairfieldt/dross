@@ -39,7 +39,8 @@ class Fake:
         desktop.save(self.out/'loaded-ram.json', {
             label: {'address': address, 'bytes': 1, 'sha256': ('b' if self.mode == 'ram-mismatch' else 'a')*64}
             for label, address in [('Image', 0x84000000), ('initrd', 0x90000000)]})
-        session(self)
+        output = STARTUP.encode()
+        output += session(self)  # Match run-unmatched's typed_session return contract.
     def drain(self, seconds):
         self.clock.value += 31; self.drains += 1
         ready = self.out/'READY.json'
