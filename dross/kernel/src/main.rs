@@ -228,7 +228,9 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         text.push('\n');
         handles.push(Entry::new(o));
     };
-    for m in info.modules().iter().filter(|m| m.name() != "init") {
+    // As on device-tree boots: the seed is the kernel's alone, and the epoch is in the text below.
+    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch"));
+    for m in given() {
         add(&alloc::format!("module/{}", m.name()), Object::Memory(Arc::new(Memory::module(m.phys, m.size))), &mut text);
     }
     for (name, kind, size) in [
@@ -242,7 +244,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     }
     // Give the platform service actual firmware tables, with page-rounded
     // mappings and exact subrange metadata. Avoid exposing unrelated RAM.
-    let module_handles=info.modules().iter().filter(|m|m.name()!="init").count();
+    let module_handles=given().count();
     let f=info.framebuffer;
     let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
     let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);
