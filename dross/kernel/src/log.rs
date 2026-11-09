@@ -81,6 +81,13 @@ fn line(w: &mut Serial, args: fmt::Arguments) {
     }
 }
 
+/// A line already in the ring, stamped `us`, to the serial port and screen only.
+pub fn console(us: u64, text: &str) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _ = write!(SERIAL.lock(), "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, text);
+    });
+}
+
 pub use crate::log_ring::read_record;
 use crate::log_ring::RING;
 
@@ -88,7 +95,14 @@ pub fn print(args: fmt::Arguments) {
     #[cfg(feature = "pm-probe")]
     crate::pm::probe_log(args);
     // Interrupts off while holding the lock, so a handler on this CPU that logs can't deadlock on it.
-    x86_64::instructions::interrupts::without_interrupts(|| line(&mut SERIAL.lock(), args));
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut s = SERIAL.lock();
+        // Programs' queued lines come first: they were said before this.
+        crate::log_ring::before_kernel_line(|us, text| {
+            let _ = write!(s, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, text);
+        });
+        line(&mut s, args)
+    });
 }
 
 /// Last display mapping is gone. Clear stale application pixels before the
@@ -111,6 +125,10 @@ pub fn emergency(args: fmt::Arguments) {
             if first && crate::fbcon::claimed() {
                 if let Some(fb) = &mut s.fb { fb.clear(); }
             }
+            // What programs said before this, unless another CPU is in the middle of it.
+            crate::log_ring::before_kernel_line(|us, text| {
+                let _ = write!(s, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, text);
+            });
             line(&mut s, args)
         }
         None => line(&mut Serial { fb: None }, args),

@@ -179,6 +179,8 @@ pub struct Interrupt {
     pub msi_data: u32,
     source: u32,
 }
+/// Whether `IRQ_BIND` and `IRQ_ACK` have wired lines to work on.
+pub const WIRED: bool = true;
 impl Interrupt {
     pub fn msi(_: u32, _: Arc<Notification>, _: u64) -> Result<Self, Error> {
         Err(Error::NotFound)

@@ -720,7 +720,10 @@ impl Memory {
             frames: zeros(pages)?,
             requested: zeros(words)?,
             failed: zeros(words)?,
-            pager,
+            pager: {
+                pager.hold();
+                pager
+            },
             id,
             answered: crate::sched::WaitCell::new(()),
         };
@@ -863,6 +866,17 @@ impl Memory {
 
     /// Original ACPI RAM/NVS, pinned by the firmware memory map. Keep its WB
     /// attribute consistent with the direct map; only the shared FACS is writable.
+    /// Zeroes a boot module where the loader put it, for one only the kernel reads (the entropy seed).
+    pub fn erase_module(&self) {
+        let Kind::Module(phys) = self.kind else {
+            panic!("erasing memory that isn't a boot module");
+        };
+        for at in 0..self.size {
+            // SAFETY: the module's own bytes, in the direct map; nothing else holds this module.
+            unsafe { core::ptr::write_volatile(mem::virt(phys + at) as *mut u8, 0) };
+        }
+    }
+
     pub fn firmware(phys: u64, size: u64, writable: bool) -> Memory {
         assert!(phys.is_multiple_of(PAGE) && size.is_multiple_of(PAGE));
         Memory {
@@ -1048,6 +1062,12 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if let Some(lease) = &self._lease {
+            lease.release();
+        }
+        if let Kind::Paged(paged) = &self.kind {
+            paged.pager.release();
+        }
         match &self.kind {
             Kind::Slice(_, _) => {}
             Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
@@ -1111,6 +1131,36 @@ impl Memory {
             _lease: None,
         })
     }
+    /// Bytes [offset, offset+size) of `source` as an object that reaches nothing else: `source` itself when
+    /// that is all of it. Device registers and the framebuffer own no frames, so a narrower range is a new
+    /// object of the same kind; RAM becomes a slice.
+    pub fn window(source: Arc<Memory>, offset: u64, size: u64) -> Result<Arc<Memory>, Error> {
+        if offset == 0 && size == source.size() {
+            return Ok(source);
+        }
+        let kind = match source.kind {
+            Kind::Device(phys) => Kind::Device(phys + offset),
+            Kind::Display(phys) => Kind::Display(phys + offset),
+            _ => return Memory::sliced(source, offset, size).map(Arc::new),
+        };
+        if offset % PAGE != 0
+            || size == 0
+            || size % PAGE != 0
+            || offset.checked_add(size).is_none_or(|end| end > source.size())
+        {
+            return Err(Error::OutOfRange);
+        }
+        Ok(Arc::new(Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind,
+            writable: source.writable,
+            _charge: None,
+        }))
+    }
     pub fn composed(
         parts: Vec<Arc<Memory>>,
         lease: Option<Arc<crate::ipc::ChannelEnd>>,
@@ -1146,7 +1196,7 @@ impl Memory {
             kind: Kind::View(parts),
             writable,
             _charge: None,
-            _lease: lease,
+            _lease: lease.inspect(|end| end.hold()),
         })
     }
 }

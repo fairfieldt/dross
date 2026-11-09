@@ -88,6 +88,9 @@ pub mod sys {
     /// (endpoint READ|WRITE|TRANSFER, &LinuxSpawnArgs, account WRITE|TRANSFER or 0): served launch.
     /// The image must allow READ|MAP|TRANSFER; returned process rights are those granted by the server.
     pub const SPAWN_LINUX_SERVED: u64 = 64;
+    /// (text, length up to 4096): one line of the kernel log, as "process name: text", with control characters
+    /// but tab written as \xNN. It reaches the console shortly after; past 256 KiB at once or 64 KiB a second
+    /// from one process, lines are dropped.
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;
@@ -136,8 +139,9 @@ pub mod sys {
     /// (system resource, channel, path, path length): a read-only filesystem the program at the channel's other
     /// end serves appears at the path for Linux programs (`unix` kernels; kernel/src/linux/unix/mount.rs).
     pub const UNIX_MOUNT: u64 = 35;
-    /// (address, where to write two u64s): a handle to the memory object mapped at the address, with the rights
-    /// the mapping has (write only if it is writable); written: the address's offset in it and how many bytes of
+    /// (address, where to write two u64s): a handle to the mapped memory from the page holding the address to the
+    /// mapping's end, with the access the mapping has (write only if it is writable) and `TRANSFER`/`DUPLICATE`
+    /// only if the handle it was mapped with had them; written: the address's offset in it and how many bytes of
     /// the mapping follow the address (for DMA to memory a program mapped by address, such as a memfd).
     pub const VM_MEMORY: u64 = 36;
     /// (system resource, byte limit): new child of the caller's default budget; no RAM is reserved.
@@ -225,6 +229,9 @@ pub enum Error {
     BadElf = -13,
     NotFound = -14,
     NoResources = -15,
+    /// This machine has no hardware for the call: port I/O off x86, wired interrupts or physical DMA buffers on
+    /// x86. Every call exists on every architecture; this is how one says it can't be done here.
+    NotSupported = -16,
 }
 
 impl Error {
@@ -246,6 +253,7 @@ impl Error {
             -13 => BadElf,
             -14 => NotFound,
             -15 => NoResources,
+            -16 => NotSupported,
             _ => return None,
         })
     }
