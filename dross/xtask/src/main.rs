@@ -130,7 +130,18 @@ impl Build {
         self.steps.push(line.clone());
         let mut log = fs::OpenOptions::new().create(true).append(true).open(&self.log).map_err(|e| e.to_string())?;
         writeln!(log, "\n$ {line}").map_err(|e| e.to_string())?;
-        let status = Command::new(program).args(args).envs(env.iter().copied()).current_dir(&self.root)
+        let mut command = Command::new(program);
+        // What `cargo xtask` itself runs under (rustup's toolchain choice, this package's variables) isn't the
+        // steps': each picks its own toolchain (netstack3's rust-toolchain.toml), as from a shell.
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if ["RUSTUP_TOOLCHAIN", "RUST_RECURSION_COUNT", "RUSTC", "RUSTDOC", "CARGO", "CARGO_PRIMARY_PACKAGE"].contains(&key.as_ref())
+                || ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_CRATE_", "CARGO_BIN_"].iter().any(|p| key.starts_with(p))
+            {
+                command.env_remove(key.as_ref());
+            }
+        }
+        let status = command.args(args).envs(env.iter().copied()).current_dir(&self.root)
             .stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log).stdin(Stdio::null())
             .status().map_err(|e| format!("{program}: {e}"))?;
         if !status.success() {
