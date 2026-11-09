@@ -3,6 +3,7 @@
 #![no_main]
 
 extern crate alloc;
+mod vfct;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
@@ -475,12 +476,13 @@ fn include(b: &Bootstrap, channels: &mut Channels, path: &str) -> bool {
 
 /// Copy the live platform's VFCT table from the already scoped ACPI maps.
 /// The driver receives only the table bytes, with no writable or physical grant.
-fn acpi_vfct(b: &Bootstrap) -> Option<Handle> {
+fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
     let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>().ok(), |s| u64::from_str_radix(s, 16).ok());
     let mut table = b.value("vfct")?.split_whitespace();
     let physical = number(table.next()?)?;
     let length = number(table.next()?)?;
-    if !(36..=16 * 1024 * 1024).contains(&length) || table.next().is_some() { return None; }
+    let (length, backing) = vfct::layout(length)?;
+    if table.next().is_some() { return None; }
     for (name, value) in &b.values {
         let Some(index) = name.strip_prefix("acpi-map/") else { continue };
         let mut map = value.split_whitespace();
@@ -490,18 +492,18 @@ fn acpi_vfct(b: &Bootstrap) -> Option<Handle> {
         let source = b.handle(&alloc::format!("acpi/{index}"))?;
         let at = sys::vm_map(source, 0, size, 0, dross_abi::vm::READ).ok()?;
         let bytes = unsafe { core::slice::from_raw_parts((at + physical - base) as *const u8, length as usize) };
-        let memory = sys::mem_create(length, 0).ok();
+        let memory = sys::mem_create(backing, 0).ok();
         let result = memory.and_then(|memory| {
-            let result = sys::vm_map(memory, 0, length.next_multiple_of(4096), 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok().and_then(|dest| {
+            let result = sys::vm_map(memory, 0, backing, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok().and_then(|dest| {
                 unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()); }
-                sys::vm_unmap(dest, length.next_multiple_of(4096)).ok()?;
+                sys::vm_unmap(dest, backing).ok()?;
                 sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).ok()
             });
             let _ = sys::close(memory);
             result
         });
         let _ = sys::vm_unmap(at, size);
-        return result;
+        return result.map(|memory| (memory, length));
     }
     None
 }
@@ -528,7 +530,10 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
             if (chan, name) == ("acpi-vfct", "vfct") {
                 match acpi_vfct(b) {
-                    Some(memory) => args.handles.push(("vfct".into(), memory)),
+                    Some((memory, length)) => {
+                        args.handles.push(("vfct".into(), memory));
+                        args.values.push(("vfct-size".into(), alloc::format!("{length}")));
+                    },
                     None => println!("init.conf: exact VFCT capability unavailable"),
                 }
                 continue;
