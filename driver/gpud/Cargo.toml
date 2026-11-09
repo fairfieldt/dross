@@ -10,7 +10,6 @@ description = "Userspace AMDGPU driver server for the Mac Pro 6,1's FirePro D700
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 gpud-platform = { path = "../platform", features = ["dross"] }
-libc = "0.2"
 dross-rt = {path="../../dross/user/rt",default-features=false}
 dross-abi = {path="../../dross/abi"}
 cedar-engine = {path="../cedar"}
@@ -19,3 +18,9 @@ oscar-desktop-native = {path="../../dross/desktop/native"}
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
+
+[target.'cfg(not(target_os = "dross"))'.dependencies]
+libc = "0.2"
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-c-runtime = { path="../../dross/toolchain/c-runtime" }
+dross-host = { path="../../dross/toolchain/host" }

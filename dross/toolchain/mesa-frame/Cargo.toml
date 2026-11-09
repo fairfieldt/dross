@@ -1,0 +1,21 @@
+[package]
+name = "dross-mesa-frame"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+dross-c-runtime = {path="../c-runtime"}
+dross-host = {path="../host"}
+dross-rt = {path="../../user/rt",default-features=false}
+dross-abi = {path="../../abi"}
+[profile.release]
+panic="abort"
+
+[[bin]]
+name="dross-mesa-frame"
+path="src/main.rs"
+
+[[bin]]
+name="dross-mesa-fd-test"
+path="src/fd-test.rs"

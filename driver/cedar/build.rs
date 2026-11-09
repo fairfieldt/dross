@@ -195,6 +195,15 @@ fn main() {
     fs::write(out.join("radeon_cs.c"), selected).unwrap();
     println!("cargo:rerun-if-changed={}", upstream.join("radeon_cs.c").display());
     let mut cc = cc::Build::new();
+    if env::var("CARGO_CFG_TARGET_OS").unwrap()=="dross" {
+        println!("cargo:rerun-if-changed={}", root.join("../../dross/toolchain/c-runtime/include").display());
+        println!("cargo:rerun-if-changed={}", root.join("../../dross/toolchain/c-runtime/cc").display());
+        let arch=env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+        cc.target(&format!("{arch}-unknown-linux-musl"))
+            .compiler(root.join("../../dross/toolchain/c-runtime/cc"))
+            .archiver(root.join("../../dross/toolchain/c-runtime/ar"))
+            .ranlib(root.join("../../dross/toolchain/c-runtime/ranlib"));
+    }
     if env::var("TARGET").unwrap() == "riscv64gc-unknown-none-elf" {
         cc.compiler(
             env::var("CC_riscv64gc_unknown_none_elf")

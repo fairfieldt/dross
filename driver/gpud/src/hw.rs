@@ -25,6 +25,7 @@ struct GpudPlatform {
     config_read: extern "C" fn(*mut c_void, c_int, c_int, *mut u32) -> c_int,
     config_write: extern "C" fn(*mut c_void, c_int, c_int, u32) -> c_int,
     clock_ns: Option<extern "C" fn() -> u64>,
+    firmware_read: Option<extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void, *mut usize) -> c_int>,
 }
 
 #[repr(C)]
@@ -150,7 +151,7 @@ impl PreparedVangogh {
         let ctx = Box::new(Ctx { pci: pci.clone(), dma, buffers: Mutex::new(HashMap::new()) });
         let platform = Box::new(GpudPlatform { ctx: &*ctx as *const Ctx as *mut c_void,
             log: cb_log, dma_alloc: cb_dma_alloc, dma_free: cb_dma_free,
-            config_read: cb_config_read, config_write: cb_config_write, clock_ns: clock_ns() });
+            config_read: cb_config_read, config_write: cb_config_write, firmware_read: firmware_reader(), clock_ns: clock_ns() });
         let firmware = firmware.map(CString::new).transpose()?;
         let info = Box::new(GpudDeviceInfo {
             mmio: mmio.as_ptr().cast(), mmio_size: mmio.len(), vram: vram.as_ptr().cast(), vram_size: vram.len(),
@@ -271,6 +272,56 @@ extern "C" fn cb_config_read(ctx: *mut c_void, offset: c_int, size: c_int, value
 }
 
 /// On dross clock_gettime() is a call into the Unix personality; the native clock is the same one, without that.
+fn firmware_reader() -> Option<extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void, *mut usize) -> c_int> {
+    #[cfg(target_os = "dross")]
+    { Some(read_delegated_firmware) }
+    #[cfg(not(target_os = "dross"))]
+    { None }
+}
+#[cfg(target_os = "dross")]
+extern "C" fn read_delegated_firmware(_: *mut c_void, name: *const c_char, data: *mut *mut c_void, length: *mut usize) -> c_int {
+    use dross_rt::sys;
+    let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else { return -libc::EINVAL; };
+    let Some(memory) = gpud_platform::dross::bootstrap_handle(&format!("firmware/{name}")) else { return -libc::ENOENT; };
+    let Some(size) = gpud_platform::dross::bootstrap_value_u64(&format!("firmware-size/{name}")) else { return -libc::EINVAL; };
+    if size == 0 || size > 16 << 20 || sys::mem_size(memory).map_or(true, |n|size>n) { return -libc::EINVAL; }
+    let mapped_size=(size+4095)&!4095;
+    let Ok(address) = sys::vm_map(memory, 0, mapped_size, 0, dross_abi::vm::READ) else { return -libc::EIO; };
+    let allocation = unsafe { libc::malloc(size as usize) };
+    if !allocation.is_null() { unsafe { std::ptr::copy_nonoverlapping(address as *const u8, allocation.cast(), size as usize); } }
+    let _ = sys::vm_unmap(address, mapped_size);
+    if allocation.is_null() { return -libc::ENOMEM; }
+    unsafe { *data=allocation; *length=size as usize; }
+    0
+}
+
+/// CPU control exercises the actual C firmware loader against delegated Memory.
+#[cfg(target_os = "dross")]
+pub(crate) fn delegated_firmware_check() -> Result<()> {
+    if gpud_platform::dross::bootstrap_handle("firmware/amdgpu/tahiti_mc.bin").is_none() { return Ok(()); }
+    #[repr(C)] struct Firmware { size: usize, data: *const u8 }
+    unsafe extern "C" {
+        static mut lkpi_platform: *const GpudPlatform;
+        fn request_firmware(out:*mut *const Firmware,name:*const c_char,device:*mut c_void)->c_int;
+        fn release_firmware(firmware:*const Firmware);
+    }
+    let platform=GpudPlatform {ctx:std::ptr::null_mut(),log:cb_log,dma_alloc:cb_dma_alloc,dma_free:cb_dma_free,config_read:cb_config_read,config_write:cb_config_write,clock_ns:clock_ns(),firmware_read:firmware_reader()};
+    let previous=unsafe { let previous=lkpi_platform;lkpi_platform=&platform;previous };
+    let result=(|| -> Result<()> {
+        let mut firmware=std::ptr::null();
+        let code=unsafe {request_firmware(&mut firmware,c"amdgpu/tahiti_mc.bin".as_ptr(),std::ptr::null_mut())};
+        anyhow::ensure!(code==0&&!firmware.is_null(),"delegated C firmware load failed: {code}");
+        let expected=gpud_platform::dross::bootstrap_value_u64("firmware-size/amdgpu/tahiti_mc.bin").unwrap();
+        let actual=unsafe{(*firmware).size};
+        unsafe {release_firmware(firmware);}
+        anyhow::ensure!(actual as u64==expected,"delegated firmware size mismatch");
+        println!("gpud-native: actual C firmware callback and release passed ({actual} bytes)");
+        Ok(())
+    })();
+    unsafe {lkpi_platform=previous;}
+    result
+}
+
 fn clock_ns() -> Option<extern "C" fn() -> u64> {
     extern "C" fn native() -> u64 {
         dross_rt::sys::clock()
@@ -287,11 +338,30 @@ extern "C" fn cb_config_write(ctx: *mut c_void, offset: c_int, size: c_int, valu
     }
 }
 
+/// Native supervisors delegate the exact VFCT table as read-only Memory named `vfct`.
+/// The Linux host keeps its existing sysfs source.
+fn vfct_table() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    { std::fs::read("/sys/firmware/acpi/tables/VFCT").ok() }
+    #[cfg(target_os = "dross")]
+    {
+        use dross_rt::sys;
+        let memory = gpud_platform::dross::bootstrap_handle("vfct")?;
+        let size = sys::mem_size(memory).ok()?;
+        // ACPI table lengths are u32. Do not map an unbounded supplied object.
+        if !(36..=16 * 1024 * 1024).contains(&size) { return None; }
+        let address = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
+        let table = unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) }.to_vec();
+        let _ = sys::vm_unmap(address, size);
+        Some(table)
+    }
+}
+
 /// The GPU's VBIOS: its image in the ACPI VFCT table, chosen by exact PCI address and ID as amdgpu does. Power
 /// management (clock and voltage tables, the SMC's settings) comes from it; without it gpud runs at boot clocks.
 fn vbios(pci: &dyn PciDevice) -> Option<Vec<u8>> {
     use gpud_platform::vbios::{vfct_images, vfct_select};
-    let table = std::fs::read("/sys/firmware/acpi/tables/VFCT").ok()?;
+    let table = vfct_table()?;
     let images = vfct_images(&table).ok()?;
     let (vendor, device) = (pci.config_u16(0).ok()?, pci.config_u16(2).ok()?);
     match vfct_select(&images, pci.address(), vendor, device) {
@@ -311,7 +381,7 @@ pub struct Device {
     adev: *mut AmdgpuDevice,
     down: AtomicBool,
     irq_stop: Arc<AtomicBool>,
-    irq_thread: Option<std::thread::JoinHandle<()>>,
+    irq_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub interrupts: Arc<AtomicU64>,
     _platform: Box<GpudPlatform>,
     _info: Box<GpudDeviceInfo>,
@@ -352,7 +422,7 @@ impl Device {
             dma_free: cb_dma_free,
             config_read: cb_config_read,
             config_write: cb_config_write,
-            clock_ns: clock_ns(),
+            firmware_read: firmware_reader(), clock_ns: clock_ns(),
         });
         let addr = pci.address();
         let firmware_dir = CString::new(firmware_dir)?;
@@ -406,7 +476,7 @@ impl Device {
             adev,
             down: AtomicBool::new(false),
             irq_stop,
-            irq_thread: Some(irq_thread),
+            irq_thread: Mutex::new(Some(irq_thread)),
             interrupts,
             _platform: platform,
             _info: info,
@@ -431,7 +501,7 @@ impl Device {
         }
         let interrupts = p.event.as_ref().unwrap().count.clone();
         Ok(Self { adev, down: AtomicBool::new(false), irq_stop: Arc::new(AtomicBool::new(false)),
-            irq_thread: None, interrupts, _platform: p.platform, _info: p.info, _ctx: p.ctx,
+            irq_thread: Mutex::new(None), interrupts, _platform: p.platform, _info: p.info, _ctx: p.ctx,
             _mmio: p.mmio, _vram: p.vram, _firmware_dir: p.firmware.unwrap(), _vbios: Some(p.vbios),
             _doorbell: p.doorbell, _ips: p.ips, _irq_event: p.event, _irq_callback: p.irq, vangogh: true, display_ip: Some(p.display_ip) })
     }
@@ -571,6 +641,8 @@ impl Device {
         Ok(())
     }
 
+    pub(crate) fn dma_live_allocations(&self) -> usize { self._ctx.buffers.lock().unwrap().len() }
+
     /// Stops the engines and interrupts (gating off, then hw_fini of every block), once. The GPU is left as
     /// amdgpu's teardown leaves it, which is where the next init starts from.
     pub fn shutdown(&self) {
@@ -580,10 +652,47 @@ impl Device {
         log("debug", "shutdown");
         // The interrupt thread stops processing within one 50 ms wait.
         self.irq_stop.store(true, Ordering::Relaxed);
-        if !self.vangogh { std::thread::sleep(Duration::from_millis(60)); }
+        if let Some(worker) = self.irq_thread.lock().unwrap().take() {
+            if worker.join().is_err() {
+                log("error", "IRQ worker failed; DMA backing retained");
+                loop { std::thread::park(); }
+            }
+        }
         // SAFETY: adev is valid and nothing else uses it now.
         unsafe { if self.vangogh { gpud_vangogh_close(self.adev) } else { gpud_device_fini(self.adev) } };
         let _ = self._ctx.pci.disable_irqs();
+        #[cfg(target_os = "dross")]
+        {
+            // The native prototype releases DMA only after joined IRQ handling,
+            // IP hw_fini and a read-back proving PCI bus mastering disabled.
+            let stopped = (|| -> Result<()> {
+                self._ctx.pci.disable_irqs()?;
+                let command = self._ctx.pci.config_u16(4)? & !4;
+                self._ctx.pci.write(Region::Config, 4, &command.to_le_bytes())?;
+                anyhow::ensure!(self._ctx.pci.config_u16(4)? & 4 == 0, "PCI bus mastering remains enabled");
+                let mut cap = self._ctx.pci.config_u8(0x34)? as u16;
+                let mut pcie = None;
+                let mut seen = std::collections::HashSet::new();
+                while cap != 0 {
+                    anyhow::ensure!((0x40..=0xfc).contains(&cap) && cap % 4 == 0 && seen.insert(cap), "invalid PCI capability chain");
+                    if self._ctx.pci.config_u8(cap)? == 0x10 { pcie = Some(cap); break; }
+                    cap = self._ctx.pci.config_u8(cap + 1)? as u16;
+                }
+                let status = pcie.ok_or_else(||anyhow::anyhow!("missing PCIe transaction status"))? + 0x0a;
+                let deadline = std::time::Instant::now() + Duration::from_millis(100);
+                while self._ctx.pci.config_u16(status)? & (1 << 5) != 0 {
+                    anyhow::ensure!(std::time::Instant::now() < deadline, "PCIe transactions still pending");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })();
+            if let Err(error) = stopped {
+                log("error", &format!("DMA shutdown unproved: {error}; backing retained"));
+                loop { std::thread::park(); }
+            }
+            self._ctx.buffers.lock().unwrap().clear();
+            log("info", "native DMA shutdown: IRQ joined, engines stopped, PCI bus master=0, PCIe pending=0, C allocations released");
+        }
         log("debug", "shutdown done");
     }
 }
@@ -591,7 +700,7 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         self.irq_stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.irq_thread.take() {
+        if let Some(t) = self.irq_thread.get_mut().unwrap().take() {
             let _ = t.join();
         }
         self.shutdown();

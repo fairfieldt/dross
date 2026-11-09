@@ -2,6 +2,9 @@
 /* CPU-only checks for the fixed BO placement bridge to Linux GMC. */
 #include "amdgpu.h"
 #include <assert.h>
+#if defined(DROSS_NATIVE_RUNTIME_CHECK) && defined(NDEBUG)
+#error "native runtime acceptance requires active assertions"
+#endif
 #include "gmc_v10_0.h"
 #include "amdgpu_atombios.h"
 #include "amdgpu_atomfirmware.h"

@@ -38,7 +38,7 @@ const IN_USE: u32 = 0x625;
 
 /// Preserve firmware timing, pitch and tiling. Only the surface address and
 /// flip mode are changed, using hubp3_program_surface_flip_and_addr ordering.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os="linux",target_os="dross"))]
 pub struct Scanout<'a> {
     regs: &'a Mmio,
     low: usize,
@@ -62,7 +62,7 @@ impl Surface {
 const FIRMWARE_PITCH_FIELD: u32 = 832;
 const DC_PITCH_FIELD: u32 = 831;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os="linux",target_os="dross"))]
 impl<'a> Scanout<'a> {
     /// `display_core`: Display Core has programmed this plane, so its pitch field is accepted too.
     pub fn acquire(regs: &'a Mmio, ip: &Ip, display_core: bool) -> anyhow::Result<(Self, Surface)> {
@@ -126,7 +126,7 @@ impl<'a> Scanout<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os="linux",target_os="dross"))]
 impl Drop for Scanout<'_> {
     fn drop(&mut self) { let _ = self.restore(); }
 }
@@ -197,7 +197,7 @@ mod tests {
         assert!(read(&regs, &ip).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os="linux",target_os="dross"))]
     #[test]
     fn scanout_rejects_unsupported_or_pending_modes_before_writes() {
         let discovery = Discovery::parse(include_bytes!("../../platform/tests/data/steamdeck-lcd-discovery.bin")).unwrap();

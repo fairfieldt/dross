@@ -345,3 +345,5 @@ explicitly unsupported until file descriptions have a shared cross-process
 cursor. Symlinks and parent-directory components retain the filesystem backend's
 current restrictions. Network capabilities are not implicitly passed to
 children. The first compiler acceptance will use the offline source cache.
+
+Native gpud and Mesa process-hosting experiments are isolated in [the native graphics prototype](mesa/README.md). They reuse this toolchain and std; their VM checks do not yet establish hardware rendering.

@@ -197,12 +197,18 @@ int main(void)
 	/* CONNECT: another connection from this one, as a parent makes one for a program it starts. */
 	long second = -1;
 	CHECK(rpc_att(g, -1, GPUD_CONNECT, NULL, 0, NULL, 0, NULL, 0, &second) == 0 && second >= 0);
+#ifdef DROSS_NATIVE_CLIENT
+    /* The native caller delegates the fresh channel directly, without an environment fd list. */
+    CHECK(connect_channel(&devs[ndevs], (uint32_t)second));
+    ndevs++;
+#else
 	/* That program reads its bootstrap message, which names it `gpu`: DROSS_HANDLES, as dross_rt publishes it. */
 	char list[64];
 	snprintf(list, sizeof(list), "window=99\ngpu=%ld\n", second);
 	setenv("DROSS_HANDLES", list, 1);
 	unsetenv("GPUD_CHANNEL");
 	connect_dross();
+#endif
 	CHECK(ndevs == 2 && devs[1].chan == (uint32_t)second && devs[1].hello.vmid == 1);
 
 	/* Timelines: a point submitted with a CS signals when its fence finishes; points only grow. */

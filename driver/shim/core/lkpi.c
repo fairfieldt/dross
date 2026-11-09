@@ -121,23 +121,34 @@ int request_firmware(const struct firmware **out, const char *name, struct devic
 	(void)dev;
 	*out = NULL;
 	snprintf(path, sizeof(path), "%s/%s", lkpi_firmware_dir, name);
-	f = fopen(path, "rb");
-	if (!f) {
-		lkpi_log(LKPI_ERR, "firmware %s: %s\n", path, strerror(errno));
-		return -ENOENT;
-	}
-	fseek(f, 0, SEEK_END);
-	n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	fw = calloc(1, sizeof(*fw));
-	data = malloc(n > 0 ? n : 1);
-	if (!fw || !data || fread(data, 1, n, f) != (size_t)n) {
+	if (lkpi_platform && lkpi_platform->firmware_read) {
+		size_t size = 0;
+		int r = lkpi_platform->firmware_read(lkpi_platform->ctx, name, (void **)&data, &size);
+		if (r) return r;
+		if (size > LONG_MAX) { free(data); return -EINVAL; }
+		n = (long)size;
+		fw = calloc(1, sizeof(*fw));
+		if (!fw) { free(data); return -ENOMEM; }
+	} else {
+		f = fopen(path, "rb");
+		if (!f) {
+			lkpi_log(LKPI_ERR, "firmware %s: %s\n", path, strerror(errno));
+			return -ENOENT;
+		}
+		fseek(f, 0, SEEK_END);
+		n = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		fw = calloc(1, sizeof(*fw));
+		data = malloc(n > 0 ? n : 1);
+		if (!fw || !data || fread(data, 1, n, f) != (size_t)n) {
+			fclose(f);
+			free(fw);
+			free(data);
+			return -EIO;
+		}
 		fclose(f);
-		free(fw);
-		free(data);
-		return -EIO;
 	}
-	fclose(f);
+
 	extern int gpud_vangogh_gfx_firmware(const char *, const void *, size_t);
 	extern int gpud_psp_firmware(const char *, const void *, size_t);
 	if (gpud_vangogh_gfx_firmware(name, data, n) || gpud_psp_firmware(name, data, n)) {

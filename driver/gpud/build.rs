@@ -1,5 +1,5 @@
 // Compiles Linux's Southern Islands amdgpu files (driver/linux, unmodified) and gpud's C core (driver/shim) into one
-// static library. Linux targets only: elsewhere gpud builds without the hardware code (tests use the mock platform).
+// static library. Native dross uses its C runtime; Linux uses libc. Other targets test the mock platform.
 use std::path::PathBuf;
 
 const IMPORTED: &[&str] = &[
@@ -215,12 +215,22 @@ const DC_IMPORTED: &[&str] = &[
 const DC_CORE: &[&str] = &["dc_dm", "dc_dm_services", "dc_edid", "dc_other_asics"];
 
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
+    let native = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "dross";
+    if !native && std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let amd = root.join("linux/drivers/gpu/drm/amd");
     let mut build = cc::Build::new();
+    if native {
+        println!("cargo:rerun-if-changed={}", root.join("../dross/toolchain/c-runtime/include").display());
+        println!("cargo:rerun-if-changed={}", root.join("../dross/toolchain/c-runtime/cc").display());
+        let arch=std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+        build.target(&format!("{arch}-unknown-linux-musl"))
+            .compiler(root.join("../dross/toolchain/c-runtime/cc"))
+            .archiver(root.join("../dross/toolchain/c-runtime/ar"))
+            .ranlib(root.join("../dross/toolchain/c-runtime/ranlib"));
+    }
     build
         .std("gnu11")
         .define("_GNU_SOURCE", None)
@@ -252,6 +262,11 @@ fn main() {
         .include(amd.join("display/dmub/src"))
         .include(root.join("linux/include"))
         .include(root.join("linux/include/uapi"));
+    if native {
+        let mut check=build.clone();
+        check.flag("-UNDEBUG").define("DROSS_NATIVE_RUNTIME_CHECK", None).define("main", "dross_gpud_memory_check").file(root.join("shim/tests/memory-addresses.c"));
+        check.compile("gpud_native_check");
+    }
     for f in IMPORTED {
         build.file(amd.join(format!("{f}.c")));
     }
@@ -263,6 +278,13 @@ fn main() {
     // Display Core has its own include order and kernel configuration, from display/Makefile.
     let display = amd.join("display");
     let mut dc = cc::Build::new();
+    if native {
+        let arch=std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+        dc.target(&format!("{arch}-unknown-linux-musl"))
+            .compiler(root.join("../dross/toolchain/c-runtime/cc"))
+            .archiver(root.join("../dross/toolchain/c-runtime/ar"))
+            .ranlib(root.join("../dross/toolchain/c-runtime/ranlib"));
+    }
     dc.std("gnu11")
         .define("_GNU_SOURCE", None)
         .flag("-funsigned-char")

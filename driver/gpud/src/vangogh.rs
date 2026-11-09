@@ -18,7 +18,7 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
         let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
         let ip = discovery.ips.iter().find(|ip| ip.hw_id == 108 && ip.die == 0 && ip.instance == 0)
             .ok_or_else(|| anyhow::anyhow!("discovery has no primary NBIO"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os="linux",target_os="dross"))]
         {
             let info = crate::soc15::nbio_probe(&regs, ip)?;
             anyhow::ensure!(info.memsize == mib, "NBIO/absolute memory-size disagreement");
@@ -32,9 +32,9 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
             writeln!(out, "  GFX PT/INV/fault {:#x}/{:#x}/{:#x}, MM {:#x}/{:#x}/{:#x}",
                 hub.gfx_pt, hub.gfx_req, hub.gfx_fault, hub.mm_pt, hub.mm_req, hub.mm_fault)?;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os="linux",target_os="dross")))]
         { let _ = ip; anyhow::bail!("NBIO hardware probe requires the Linux ABI"); }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os="linux",target_os="dross"))]
         { let display = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.die == 0 && ip.instance == 0)
             .ok_or_else(|| anyhow::anyhow!("discovery has no primary display block"))?;
         for s in crate::dcn::read(&regs, display)? {
@@ -48,7 +48,7 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
 
 /// Bounded display acceptance; the CPU fills these buffers. GPU rendering is
 /// brought up separately and must not be inferred from a successful flip.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os="linux",target_os="dross"))]
 pub fn display_test(dev: &dyn PciDevice, bytes: &[u8]) -> anyhow::Result<()> {
     anyhow::ensure!(dev.config_u16(0)? == 0x1002 && dev.config_u16(2)? == DEVICE, "expected Van Gogh");
     let d = gpud_platform::discovery::Discovery::parse(bytes)?;
