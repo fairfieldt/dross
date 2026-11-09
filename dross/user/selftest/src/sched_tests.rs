@@ -41,36 +41,56 @@ struct Shared {
     count: AtomicU64,
 }
 
-/// A joins B on `cpu` while C spins there. B's exit is published on the switch to C, which wakes A on its own CPU.
-/// Returns C's loops between B's exit and A running, over 4 rounds (0 when the wake is taken).
+/// A waits on `cpu` for B to exit while C spins there. B's exit is published on the switch to C, which wakes A on its
+/// own CPU. Returns C's loops between B's exit and A running again, over 4 rounds (0 when the wake is taken).
+///
+/// The window is marked by the kernel, not by A or B in user mode, where a slice ending could stop either at the
+/// wrong moment: it opens when the kernel clears B's exit word, past which B never returns to user mode, and closes
+/// when A, back on the CPU, has the kernel copy out B's exit event.
 pub fn join_wake(cpu: u64) -> u64 {
+    use core::sync::atomic::AtomicU32;
+    use dross_rt::abi::sys as n;
+    #[derive(Default)]
+    struct Join {
+        exit_word: AtomicU32,
+        event: [AtomicU64; 3],
+        stop: AtomicBool,
+        count: AtomicU64,
+    }
     let mut total = 0u64;
     for _ in 0..4 {
         let loops = Arc::new(AtomicU64::new(u64::MAX));
         let l = loops.clone();
         let a = thread::spawn(cpu, move || {
             settle();
-            let shared = Arc::new(Shared::default());
-            let (sc, sb) = (shared.clone(), shared.clone());
-            let c = thread::spawn(cpu, move || spin(&sc.stop, &sc.after, &sc.count)).unwrap();
-            // B sleeps rather than spinning, so it can't run out its time and exit before A waits for it: then C,
-            // queued ahead of A, would rightly run first. 50 ms is well past the slice C started when A blocked, so B
-            // wakes to a slice of its own, not the end of C's, which could run out between `after` and its exit.
-            let b = thread::spawn(cpu, move || {
-                settle_for(50);
-                sb.after.store(true, Ordering::Release);
+            let join = Arc::new(Join::default());
+            join.exit_word.store(1, Ordering::Relaxed);
+            let j = join.clone();
+            let c = thread::spawn(cpu, move || {
+                while !j.stop.load(Ordering::Relaxed) {
+                    if j.exit_word.load(Ordering::Relaxed) == 0 && j.event[1].load(Ordering::Relaxed) == 0 {
+                        j.count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    core::hint::spin_loop();
+                }
             })
             .unwrap();
-            let joined = sys::thread_wait(b, sys::after_ms(DEADLINE_MS));
-            let ran = shared.count.load(Ordering::Relaxed);
-            shared.stop.store(true, Ordering::Relaxed);
-            if joined.is_ok() {
-                l.store(ran, Ordering::Relaxed);
+            // B sleeps rather than spinning, so it can't run out its time and exit before A waits for it. 50 ms is
+            // well past the slice C started when A blocked.
+            let b = thread::spawn(cpu, || settle_for(50)).unwrap();
+            sys::raw(n::THREAD_SETTINGS, [b.0 as u64, 1, &join.exit_word as *const _ as u64, 0, 0, 0]).unwrap();
+            let queue = sys::event_queue_create(1).unwrap();
+            sys::object_subscribe(queue, b, dross_abi::event::EXITED, 1).unwrap();
+            let waited = sys::raw(n::EVENT_QUEUE_WAIT, [queue.0 as u64, join.event.as_ptr() as u64, sys::after_ms(DEADLINE_MS), 0, 0, 0]);
+            join.stop.store(true, Ordering::Relaxed);
+            if waited.is_ok() {
+                l.store(join.count.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             sys::thread_wait(b, sys::after_ms(5000)).unwrap();
             sys::thread_wait(c, sys::after_ms(5000)).unwrap();
-            sys::close(b).unwrap();
-            sys::close(c).unwrap();
+            for h in [b, c, queue] {
+                sys::close(h).unwrap();
+            }
         })
         .unwrap();
         sys::thread_wait(a, sys::after_ms(10_000)).unwrap();
@@ -101,8 +121,9 @@ pub fn kill_preempted(cpu: u64) -> u64 {
             })
             .unwrap();
             sys::channel_read(mine, &mut [0], &mut [], sys::after_ms(DEADLINE_MS)).unwrap();
-            shared.after.store(true, Ordering::Release);
+            // After the kill: were K stopped between the two, T must not have spun meanwhile either.
             sys::thread_terminate(t).unwrap();
+            shared.after.store(true, Ordering::Release);
             let ended = sys::thread_wait(t, sys::after_ms(DEADLINE_MS));
             if ended.is_ok() {
                 l.store(shared.count.load(Ordering::Relaxed), Ordering::Relaxed);
