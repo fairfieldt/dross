@@ -208,6 +208,38 @@ sync; no acceptance predicate or command deadline was relaxed. Failure evidence
 and both successful one-command runs are retained in
 `results/continuing-work-20261107/enlight-shared-run-physical-20261108/REPORT.md`.
 
+## Indite check images (indite-check)
+
+For an image whose root is Indite's Oscar disk, such as a GPU check that uses the
+disk's Mesa: the runner can put files the image needs in `/dross-run` on that disk,
+keeps the image's network log, judges the run by it, and runs steps while the image
+is up. `stability/mac_check.py` describes the options. On Voyage, in the tree:
+
+```sh
+python3 dross/stability/check_image.py --source FULL_40_CHARACTER_COMMIT \
+  --init-conf my.conf --disk files/ --module NAME=FILE --out /storage/results/RUN
+```
+
+The init.conf boots from the disk (a `root` line), reaches `/dross-run/NAME` for its
+files and ends with `reboot`; the tool adds the source marker after the root moves.
+Then, on the controller:
+
+```sh
+python3 dross/stability/run_manifest.py prepare --target indite --profile indite-check \
+  --source FULL_40_CHARACTER_COMMIT --seconds 600 --options options.json \
+  --artifact voyage.tdf.sh:/storage/results/RUN/BOOTX64.EFI \
+  --artifact voyage.tdf.sh:/storage/results/RUN/disk.tar --out /path/to/run.json
+python3 dross/stability/run_prepared.py --manifest /path/to/run.json --out /path/to/results/run-1
+```
+
+`/dross-run` must not exist before staging and holds only the archive's top-level
+files, marked with the run's token. Restoration removes it, then `e2fsck -fn` must
+be clean, or the lease stays held. The verdict needs the source marker, every
+`required` marker and no `failures` marker in the network log, every step run and
+each `expect` seen in its step's output. Steps over native SSH use the Oscar disk's
+own dropbear: its host key is in `~/.config/dross/indite-oscar/known_hosts`.
+`results/gpud-channels-1917/runner/` is the first run.
+
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
 The first artifact is the RV64 kernel Image; the second is the seedless cohort
@@ -239,9 +271,8 @@ registration and checks that the registered controller's DNS address matches
 this machine's actual tailnet address. The same check runs after the wait.
 Read-only verification on this host matched `ms.tdf.sh` and local tailnet address
 `100.101.45.117` for Deck, Five and the coordinated Enlight controller adoption.
-Indite remains agent mode and is rejected before requesting a ticket; its
-controller transition needs a separate coordinated window. Enlight now uses
-controller mode with `ssh=ms.tdf.sh` and its reporting agent disabled/inactive.
+Indite and Enlight both use controller mode with `ssh=ms.tdf.sh` (`gpuq --on NAME
+--json status` shows `controller: true`).
 The run command itself never changes queue registrations.
 
 On an unsafe result, the controller keeps the gpuq command and any legacy lock
