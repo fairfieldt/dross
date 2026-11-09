@@ -243,3 +243,64 @@ fn physical_meta_tab_also_previews_on_a_scaled_mobile_seat() {
     assert_eq!(s.focused(), Some(a));
     consistent(&mut s);
 }
+
+#[test]
+fn switching_from_the_desktop_starts_with_the_most_recent_app() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    s.input(Input::Pointer {
+        x: 630,
+        y: 420,
+        down: true,
+    });
+    s.input(Input::Pointer {
+        x: 630,
+        y: 420,
+        down: false,
+    });
+    assert_eq!(s.focused(), None);
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(b));
+}
+
+#[test]
+fn releasing_meta_before_tab_does_not_send_repeats_to_the_new_app() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    create(&mut s, 2, "Two");
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 8,
+    });
+    s.input(Input::SeatKey {
+        usage: 0xe3,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    let out = s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Repeat,
+        modifiers: 0,
+    });
+    assert!(
+        !out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Key { .. })))
+    );
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    let out = s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 0,
+    });
+    assert!(
+        out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Key { .. })))
+    );
+}

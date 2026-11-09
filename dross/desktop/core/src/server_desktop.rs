@@ -154,7 +154,8 @@ impl Server {
     }
     pub(super) fn cycle_apps(&mut self, reverse: bool, modifier: u8, out: &mut Vec<Delivery>) {
         self.dismiss_popup(out);
-        if self.desktop.switcher.is_empty() {
+        let starting = self.desktop.switcher.is_empty();
+        if starting {
             let mut order: Vec<u32> = Vec::new();
             for w in self.windows.iter().rev().filter(|w| !w.popup) {
                 let root = self.root_of(w.id);
@@ -173,8 +174,11 @@ impl Server {
         }
         let count = self.desktop.switcher.len();
         if count != 0 {
-            self.desktop.selected =
-                (self.desktop.selected + if reverse { count - 1 } else { 1 }) % count;
+            self.desktop.selected = if starting && self.focus.is_none() {
+                if reverse { count - 1 } else { 0 }
+            } else {
+                (self.desktop.selected + if reverse { count - 1 } else { 1 }) % count
+            };
             self.add_damage(self.screen.bounds());
         }
     }
