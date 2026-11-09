@@ -28,7 +28,7 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
-    let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") && line.get(1) == Some(&"gpud"));
+    let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") && line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"));
     NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
     let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
     // Install the Unix service before any Linux process starts.
@@ -286,6 +286,9 @@ fn main(boot: Handle) -> i32 {
             "sleep" => sleep(words),
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
             "reboot" => {
+                // Keep network/log access alive through the configured final
+                // observation sleep, after the graphics drain proof exists.
+                if native_graphics { ensure_graphics_drained(); }
                 reboot = true;
                 println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
             }
@@ -383,11 +386,15 @@ fn drain_graphics() -> bool {
         true
     })
 }
-fn checked_exit(system: Handle, status: u64) -> ! {
+fn ensure_graphics_drained() {
     if !drain_graphics() {
+        println!("checks FAILED: native graphics did not drain; custody retained");
         let wait = sys::notify_create().expect("retained graphics epoch");
         loop { let _ = sys::notify_wait(wait, dross_rt::FOREVER); }
     }
+}
+fn checked_exit(system: Handle, status: u64) -> ! {
+    ensure_graphics_drained();
     sys::system_exit(system, status)
 }
 
@@ -658,7 +665,8 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 /// Starts a native program with explicit handles/values and an optional pcid connection.
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let img = image(b, &args.argv[0])?;
-    if args.argv[0] == "gpud" && !args.handles.iter().any(|(name, _)| name == "vfct") {
+    let gpu_serve = args.argv[0] == "gpud" && (args.argv.iter().skip(1).any(|arg| arg == "serve") || args.values.iter().any(|(name, value)| name == "arg" && value == "serve"));
+    if gpu_serve && !args.handles.iter().any(|(name, _)| name == "vfct") {
         println!("native gpud requires the live platform VFCT grant");
         return None;
     }
@@ -676,7 +684,7 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     }
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
     let owner = if !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed) { None } else { match name {
-        "gpud" if !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
+        "gpud" if gpu_serve && !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
         "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => Some(("oscar-launcher", "control")),
         "oscar-session" => Some(("oscar-session", "shutdown")),
         _ => None,
