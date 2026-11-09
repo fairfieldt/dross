@@ -369,13 +369,20 @@ fn drain_graphics() -> bool {
                         _ => break false,
                     }
                 };
-                if !acknowledged {
-                    println!("graphics shutdown: {name} did not acknowledge drain; custody retained");
+                let status = sys::process_wait(*process, sys::after_ms(5000));
+                if kind == "gpud" && (!acknowledged || status != Ok(0)) {
+                    println!("graphics shutdown: {name} did not prove checked drain and normal exit; custody retained");
                     return false;
                 }
-                if sys::process_wait(*process, sys::after_ms(5000)) != Ok(0) {
-                    println!("graphics shutdown: {name} did not exit normally; custody retained");
+                if status.is_err() {
+                    println!("graphics shutdown: {name} remains alive; custody retained");
                     return false;
+                }
+                if kind != "gpud" && (!acknowledged || status != Ok(0)) {
+                    // A failed CPU supervisor is not a DMA drain proof. Its
+                    // process is gone; the driver's display/VMID/fence gates
+                    // below still must prove that every GPU owner retired.
+                    println!("graphics shutdown: {name} exited with {status:?}; checking driver custody");
                 }
                 let _ = sys::close(*process);
                 let _ = sys::close(*control);
@@ -412,7 +419,13 @@ struct Args {
 /// A `start` or `native` line: runs the program; false if it could not be started.
 fn start(b: &Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let args = take_ends(b, channels, &words[1..]);
-    if words[0] == "native" { launch_native(b, &args, pci).is_some() } else { launch(b, &args, pci).is_some() }
+    let started = if words[0] == "native" { launch_native(b, &args, pci).is_some() } else { launch(b, &args, pci).is_some() };
+    if !started && words[0] == "native" && args.argv.first().is_some_and(|name| name == "gpud")
+        && (args.argv.iter().skip(1).any(|arg| arg == "serve") || args.values.iter().any(|(name, value)| name == "arg" && value == "serve")) {
+        println!("required native gpud refused before serving; stopping this boot");
+        checked_exit(b.handle("resource/system").expect("system resource"), 1);
+    }
+    started
 }
 
 /// `wait CHANNEL [MS]`: false if nothing came.

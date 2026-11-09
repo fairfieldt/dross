@@ -48,10 +48,23 @@ fn main() {
     if let Some(output) = &scanout {
         assert_eq!(output.dimensions(), (width, height));
         let (pointer, bytes, pitch) = output.shared_memory();
-        unsafe {
-            renderer
-                .import_output(pointer, bytes, pitch)
-                .expect("native GPU scanout memory import");
+        if let Err(error) = unsafe { renderer.import_output(pointer, bytes, pitch) } {
+            eprintln!("windowd initialization: native scanout import failed: {error:#}");
+            // No compositor submit has occurred. Still require the renderer's
+            // bounded drain before dropping its device and restoring scanout.
+            if let Err(error) = renderer.drain() {
+                eprintln!("windowd initialization: drain uncertain: {error:#}; custody retained");
+                loop { std::thread::park(); }
+            }
+            drop(renderer);
+            if let Some(output) = &mut scanout {
+                if let Err(error) = output.release() {
+                    eprintln!("windowd initialization: firmware restore uncertain: {error:?}; custody retained");
+                    loop { std::thread::park(); }
+                }
+            }
+            drop(scanout);
+            std::process::exit(1);
         }
         eprintln!(
             "windowd scanout: CRTC{} starts at frame{}",
