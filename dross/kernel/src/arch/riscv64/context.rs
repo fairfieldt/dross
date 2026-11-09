@@ -94,6 +94,21 @@ pub unsafe fn run_on_stack(slot: *mut crate::arch::StackBounds, stack: crate::ar
         )
     }
 }
+/// As `run_on_stack`, but `f` returns, and so does this, on the stack it was called on, with the bounds at `slot`
+/// as they were.
+/// SAFETY: as `run_on_stack`; interrupts are off.
+pub unsafe fn call_on_stack(slot: *mut crate::arch::StackBounds, stack: crate::arch::StackBounds, f: extern "C" fn(u64), arg: u64) {
+    unsafe {
+        asm!(
+            "mv s2, sp", "mv s5, {slot}",
+            "beqz s5, 1f", "ld s3, 0(s5)", "ld s4, 8(s5)", "sd {limit}, 0(s5)", "sd {top}, 8(s5)", "1:",
+            "mv sp, {top}", "jalr {f}", "mv sp, s2",
+            "beqz s5, 2f", "sd s3, 0(s5)", "sd s4, 8(s5)", "2:",
+            slot = in(reg) slot, limit = in(reg) stack.limit, top = in(reg) stack.top, f = in(reg) f, in("a0") arg,
+            out("s2") _, out("s3") _, out("s4") _, out("s5") _, clobber_abi("C"),
+        )
+    }
+}
 unsafe extern "C" {
     /// Saves this thread's stack pointer at `save` and continues on `next`, recording `stack` at `slot` with it. x86
     /// keeps no stack bounds and ignores the last two.

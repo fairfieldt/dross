@@ -101,9 +101,9 @@ struct Fill<'a> {
     /// XORed into the next key: hardware entropy, or zeros.
     mix: [u8; 32],
 }
-extern "C" fn fill_on_stack(request: *mut Fill) {
+extern "C" fn fill_on_stack(request: u64) {
     // SAFETY: `fill` passes a live request and waits for this to return.
-    let request = unsafe { &mut *request };
+    let request = unsafe { &mut *(request as *mut Fill) };
     request.rng.fill_bytes(request.bytes);
     let mut key = [0; 32];
     request.rng.fill_bytes(&mut key);
@@ -126,42 +126,11 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), dross_abi::Error> {
                 state.since_ns = now;
             }
             let mut request = Fill { rng: &mut state.rng, bytes, mix };
-            let top = STACK.0.get() as u64 + (64 << 10);
-            // SAFETY: a stack of its own, aligned, and left as it was found. r12 survives the C call and holds the old one.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                core::arch::asm!(
-                    "mov r12, rsp",
-                    "mov rsp, {top}",
-                    "call {function}",
-                    "mov rsp, r12",
-                    top = in(reg) top,
-                    function = in(reg) fill_on_stack as extern "C" fn(*mut Fill) as u64,
-                    in("rdi") &mut request as *mut Fill,
-                    out("r12") _,
-                    clobber_abi("C"),
-                );
-            }
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                core::arch::asm!(
-                    "mov x20, sp", "mov sp, {top}", "blr {function}", "mov sp, x20",
-                    top = in(reg) top,
-                    function = in(reg) fill_on_stack as extern "C" fn(*mut Fill) as u64,
-                    in("x0") &mut request as *mut Fill,
-                    out("x20") _, clobber_abi("C"),
-                );
-            }
-            #[cfg(target_arch = "riscv64")]
-            unsafe {
-                core::arch::asm!(
-                    "mv s2, sp", "mv sp, {top}", "jalr {function}", "mv sp, s2",
-                    top = in(reg) top,
-                    function = in(reg) fill_on_stack as extern "C" fn(*mut Fill) as u64,
-                    in("a0") &mut request as *mut Fill,
-                    out("s2") _, clobber_abi("C"),
-                );
-            }
+            let base = STACK.0.get() as u64;
+            // The CPU's recorded stack follows: a fault here is then reported against this stack.
+            let (slot, stack) = crate::cpu::this().next_stack(crate::arch::StackBounds { limit: base, top: base + (64 << 10) });
+            // SAFETY: a stack of its own, aligned, used only with RNG locked and interrupts off.
+            unsafe { crate::arch::call_on_stack(slot, stack, fill_on_stack, &mut request as *mut Fill as u64) };
             erase(&mut request.mix);
             Ok(())
         }
