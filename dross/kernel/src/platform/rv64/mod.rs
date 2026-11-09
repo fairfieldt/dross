@@ -182,6 +182,11 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     // OpenSBI supplied a trusted FDT in physical RAM, which this reaches before paging. It's kept from
     // allocation along with all firmware reservations.
     let fdt = unsafe { boot::tree(dtb as *mut u8, 2 * 1024 * 1024) };
+    crate::random::set_seed_csr(fdt.cpus().all(|cpu| {
+        let isa = |name| cpu.properties().find(|p| p.name == name).map(|p| p.value).unwrap_or(&[]);
+        isa("riscv,isa-extensions").split(|&b| b == 0).any(|e| e == b"zkr" || e == b"zk")
+            || isa("riscv,isa").split(|&b| b == b'_' || b == 0).any(|e| e == b"zkr" || e == b"zk")
+    }));
     let hz = fdt
         .find_node("/cpus")
         .unwrap()

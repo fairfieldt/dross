@@ -70,7 +70,6 @@ mod memory;
 mod random;
 #[path = "mem/physical.rs"]
 mod physical;
-#[cfg(not(target_arch = "x86_64"))]
 mod physical_dma;
 mod object;
 #[cfg(target_arch = "x86_64")]
@@ -106,6 +105,7 @@ mod time;
 #[path = "platform/fdt/time.rs"]
 mod time;
 mod timer;
+mod trap;
 mod arch;
 mod platform;
 #[cfg(target_arch = "riscv64")]
@@ -241,13 +241,16 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         text.push('\n');
         handles.push(Entry::new(o));
     };
-    for m in info.modules().iter().filter(|m| m.name() != "init") {
+    // As on device-tree boots: the seed is the kernel's alone, and the epoch is in the text below.
+    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch"));
+    for m in given() {
         add(&alloc::format!("module/{}", m.name()), Object::Memory(Arc::new(Memory::module(m.phys, m.size))), &mut text);
     }
     for (name, kind, size) in [
         ("physical", Kind::Physical, 1u64 << 52),
         ("ioport", Kind::IoPort, 0x10000),
-        ("irq", Kind::Irq, 1),
+        // One MSI per vector a CPU has for devices.
+        ("irq", Kind::Irq, (irq::LAST_VECTOR - irq::FIRST_VECTOR + 1) as u64 * smp::online() as u64),
         ("iommu", Kind::Iommu, 1),
         ("system", Kind::System, 1),
     ] {
@@ -255,7 +258,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     }
     // Give the platform service actual firmware tables, with page-rounded
     // mappings and exact subrange metadata. Avoid exposing unrelated RAM.
-    let module_handles=info.modules().iter().filter(|m|m.name()!="init").count();
+    let module_handles=given().count();
     let f=info.framebuffer;
     let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
     let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);

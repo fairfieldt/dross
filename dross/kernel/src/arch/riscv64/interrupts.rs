@@ -7,8 +7,8 @@ pub struct Frame {
     pub pc: u64,
     pub status: u64,
     pub cause: u64,
-    /// Native trap-owned FP registers followed by FCSR. Never imported from guest bytes.
-    _fp_padding: u64,
+    /// stval at a user fault (private: after the serialized words; zeroed at every trap entry).
+    pub tval: u64,
     pub fp: [u64; 33],
 }
 const _: () = assert!(core::mem::offset_of!(Frame,fp) == 288);
@@ -25,6 +25,42 @@ global_asm!(
 extern "C" fn rv_kernel_stack_fault(pc: u64, value: u64, sp: u64, cause: u64, above: u64, limit: u64) -> ! {
     let what = if above != 0 { "kernel stack pointer above its stack" } else { "kernel stack overflow" };
     panic!("{what}: sepc {pc:#x} stval {value:#x} sp {sp:#x} limit {limit:#x} scause {cause:#x}")
+}
+impl crate::trap::UserFrame for Frame {
+    fn syscall_number(&self) -> u64 {
+        self.x[17]
+    }
+    fn syscall_args(&self) -> [u64; 6] {
+        self.x[10..16].try_into().unwrap()
+    }
+    fn set_native_result(&mut self, status: u64, value: u64) {
+        self.x[10] = status;
+        self.x[11] = value;
+    }
+    fn return_value(&self) -> u64 {
+        self.x[10]
+    }
+    fn set_return_value(&mut self, value: u64) {
+        self.x[10] = value;
+    }
+    fn save_original_syscall(&mut self) {
+        self.cause = self.x[17];
+    }
+    fn original_syscall_number(&self) -> u64 {
+        self.cause
+    }
+    fn fault_number(&self) -> u64 {
+        self.cause
+    }
+    fn fault_error(&self) -> u64 {
+        self.tval
+    }
+    fn user_tls(&self) -> u64 {
+        self.x[4]
+    }
+    fn return_tls(&mut self) {
+        self.x[4] = crate::sched::return_user_tls(self.x[4]);
+    }
 }
 #[unsafe(no_mangle)]
 extern "C" fn rv_trap(f: &mut Frame) {
@@ -45,36 +81,22 @@ extern "C" fn rv_trap(f: &mut Frame) {
         }
         8 if user => {
             f.pc += 4;
-            let nr = f.x[17];
-            crate::cpu::this().sched.last_syscall.store(nr, core::sync::atomic::Ordering::Relaxed);
-            let supervised = crate::sched::current_process().supervisor.lock().is_some();
-            if supervised && nr & dross_abi::NATIVE == 0 {
-                f.x[10] = crate::supervisor::syscall(f);
-            } else {
-                match crate::syscall::dispatch(nr & !dross_abi::NATIVE,
-                    [f.x[10], f.x[11], f.x[12], f.x[13], f.x[14], f.x[15]]) {
-                    Ok(v) => { f.x[10] = 0; f.x[11] = v; }
-                    Err(e) => { f.x[10] = e as i64 as u64; f.x[11] = 0; }
-                }
-            }
+            crate::trap::handle_syscall(f);
         }
         _ if user => {
             let value: u64;
             unsafe {
                 asm!("csrr {}, stval",out(reg) value);
             }
+            f.tval = value;
             if matches!(f.cause,12|13|15) && crate::paging::fault(value,f.cause) {
-                crate::supervisor::user_return(f);
-                crate::syscall::complete();
-                f.x[4] = crate::sched::return_user_tls(f.x[4]);
+                crate::trap::return_to_user(f);
                 return;
             }
             #[cfg(feature = "audit-test")]
             crate::println!("rv64: user fault cause {} pc {:#x} address {:#x}", f.cause, f.pc, value);
             if crate::supervisor::fault(f,value) {
-                crate::supervisor::user_return(f);
-                crate::syscall::complete();
-                f.x[4] = crate::sched::return_user_tls(f.x[4]);
+                crate::trap::return_to_user(f);
                 return;
             }
             crate::println!(
@@ -98,9 +120,7 @@ extern "C" fn rv_trap(f: &mut Frame) {
         }
     }
     if user {
-        crate::supervisor::user_return(f);
-        crate::syscall::complete();
-        f.x[4] = crate::sched::return_user_tls(f.x[4]);
+        crate::trap::return_to_user(f);
     } else {
         crate::sched::preempt_point();
     }

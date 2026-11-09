@@ -52,4 +52,20 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
     worker.join().unwrap(); sys::channel_collect(system).unwrap();
     assert_eq!(used(), before);
     t.check("concurrent channel close and collection preserve authority and reclaim", true, "");
+
+    // A process that never ran, queued on the channel whose other end is its supervisor link: once both ends'
+    // handles close, only the cycle keeps it. The deferred collector frees it, without CHANNEL_COLLECT.
+    let (a, b) = sys::channel_create().unwrap();
+    let c = sys::process_create(None, Some(a), "cycle", None).unwrap();
+    assert!(used() > before);
+    sys::channel_write(b, &[], &[c]).unwrap();
+    sys::close(b).unwrap();
+    sys::close(a).unwrap();
+    let mut waited = 0;
+    while used() != before && waited < 400 {
+        thread::sleep(dross_rt::deadline::Duration::from_millis(5));
+        waited += 1;
+    }
+    t.check("an unstarted process queued on its own supervisor channel is freed", used() == before,
+        &alloc::format!("(after {} ms; {} bytes left)", waited * 5, used() as i64 - before as i64));
 }

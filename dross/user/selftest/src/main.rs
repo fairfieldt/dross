@@ -60,6 +60,7 @@ fn main(boot: Handle) -> i32 {
             sys::channel_read(reply, &mut [0u8; 1], &mut [], FOREVER).unwrap();
             0
         }
+        "vm-window" => vm_window(b.handle("memory").unwrap()),
         "page-fault" => {
             // SAFETY: deliberately touches an unmapped address.
             unsafe { (0x10 as *mut u64).write_volatile(1) };
@@ -93,6 +94,41 @@ fn main(boot: Handle) -> i32 {
         }
         _ => run_all(&b),
     }
+}
+
+/// Maps pages 4 to 7 of a 16-page object (page N holds N + 1) that came READ | MAP | TRANSFER; returns 0 when
+/// VM_MEMORY reaches only those pages with no more rights, else the number of the first failed check.
+fn vm_window(memory: Handle) -> i32 {
+    let at = sys::vm_map(memory, 4 << 12, 4 << 12, 0, vm::READ).unwrap();
+    sys::close(memory).unwrap();
+    let Ok((derived, offset, rest)) = sys::vm_memory(at + 4096 + 8) else { return 1 };
+    if (offset, rest) != (8, (3 << 12) - 8) {
+        return 2;
+    }
+    if sys::mem_size(derived) != Ok(3 << 12) {
+        return 3;
+    }
+    if sys::vm_map(derived, 0, 4 << 12, 0, vm::READ) != Err(Error::OutOfRange) {
+        return 4;
+    }
+    let Ok(view) = sys::vm_map(derived, 0, 3 << 12, 0, vm::READ) else { return 5 };
+    // SAFETY: three pages just mapped readable.
+    let seen = unsafe { [0, 1, 2].map(|page| ((view + (page << 12)) as *const u64).read_volatile()) };
+    if seen != [6, 7, 8] {
+        return 6;
+    }
+    if sys::vm_map(derived, 0, 4096, 0, vm::READ | vm::WRITE) != Err(Error::AccessDenied) {
+        return 7;
+    }
+    if sys::dup(derived, rights::READ) != Err(Error::AccessDenied) {
+        return 8;
+    }
+    let (x, y) = sys::channel_create().unwrap();
+    if sys::channel_write(x, b"", &[derived]).is_err() {
+        return 9;
+    }
+    let _ = (x, y);
+    0
 }
 
 /// One-way latencies (ns, sorted) of 1000 messages from cpu 0 to a thread on cpu 1 that waits for each blocked
@@ -258,6 +294,28 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("native mapping rights and exact VM_MEMORY authority", denied && exact, "");
     for h in [no_read, no_execute, derived] { sys::close(h).unwrap(); }
 
+    // VM_MEMORY gives the mapping's window, not the object behind it, and no right its mapper lacked.
+    let object = sys::mem_create(16 << 12, 0).unwrap();
+    let at = sys::vm_map(object, 0, 16 << 12, 0, vm::READ | vm::WRITE).unwrap();
+    for page in 0..16u64 {
+        // SAFETY: the 16 pages just mapped writable.
+        unsafe { ((at + (page << 12)) as *mut u64).write_volatile(page + 1) };
+    }
+    sys::vm_unmap(at, 16 << 12).unwrap();
+    let grant = sys::dup(object, rights::READ | rights::MAP | rights::TRANSFER).unwrap();
+    let code = bootstrap::spawn(me, "vm-window", Builder::default().value("mode", "vm-window").handle("memory", grant), u64::MAX)
+        .and_then(|p| sys::process_wait(p, sys::after_ms(10_000)));
+    let sealed = sys::dup(object, rights::READ | rights::MAP | rights::DUPLICATE).unwrap();
+    let at = sys::vm_map(sealed, 0, 4096, 0, vm::READ).unwrap();
+    let (derived, _, _) = sys::vm_memory(at).unwrap();
+    let (x, y) = sys::channel_create().unwrap();
+    let kept_seal = sys::channel_write(x, b"", &[derived]) == Err(Error::AccessDenied);
+    let duplicable = sys::dup(derived, rights::READ).map(|h| sys::close(h).unwrap()).is_ok();
+    t.check("VM_MEMORY gives only the mapping's window and the mapper's rights",
+        code == Ok(0) && kept_seal && duplicable, &alloc::format!("(child exit {code:?})"));
+    sys::vm_unmap(at, 4096).unwrap();
+    for h in [derived, sealed, object, x, y] { sys::close(h).unwrap(); }
+
     if let Some(resource) = b.handle("resource/test-mmio") {
         // Only mapping permissions are tested; no device register is read or written.
         let maps = |memory, flags| match sys::vm_map(memory, 0, 4096, 0, flags) {
@@ -332,7 +390,44 @@ fn run_all(b: &Bootstrap) -> i32 {
     if let Some(irq) = b.handle("resource/irq") {
         let notification = sys::notify_create().unwrap();
         t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32) == Err(Error::InvalidArgs), "");
+        // A resource covering one number allows one live MSI; closing it makes room again.
+        let one = sys::resource_sub(irq, 7, 1).unwrap();
+        let first = sys::irq_msi(one, notification, 1, 0);
+        let full = sys::irq_msi(one, notification, 1, 0) == Err(Error::NoResources);
+        let again = first.map(|(h, _, _)| sys::close(h).unwrap()).is_ok()
+            && sys::irq_msi(one, notification, 1, 0).map(|(h, _, _)| sys::close(h).unwrap()).is_ok();
+        t.check("an Irq resource's range bounds its live MSIs", full && again, "");
+        sys::close(one).unwrap();
         sys::close(notification).unwrap();
+    }
+    if let (Some(com1), Some(system)) = (b.handle("resource/com1"), b.handle("resource/system")) {
+        let (com1, system) = (sys::dup(com1, rights::READ).unwrap(), sys::dup(system, rights::READ).unwrap());
+        let ports = sys::ioport_enable(com1, 0x3f8, 8) == Err(Error::AccessDenied);
+        let exit = sys::raw(dross_abi::sys::SYSTEM_EXIT, [system.0 as u64, 0, 0, 0, 0, 0]) == Err(Error::AccessDenied);
+        t.check("IOPORT_ENABLE and SYSTEM_EXIT need WRITE", ports && exit, "");
+        sys::close(com1).unwrap();
+        sys::close(system).unwrap();
+    }
+
+    // The kernel writes control characters in a program's log line as \xNN (the harness looks for this line).
+    sys::log("log line escapes \x1b[31m and \n[    0.000000] end");
+
+    // A read into a bad buffer fails without taking the message.
+    {
+        let mut buf = [0u8; 16];
+        let (x, y) = sys::channel_create().unwrap();
+        let (keep, other) = sys::channel_create().unwrap();
+        sys::channel_write(x, b"kept", &[keep]).unwrap();
+        sys::channel_write(x, b"bytes", &[]).unwrap();
+        let read = |n, buffer: u64, handles: u64| sys::raw(n, [y.0 as u64, buffer, 8, handles, 1, 0]);
+        let refused = read(dross_abi::sys::CHANNEL_READ, 0x1000, 0) == Err(Error::InvalidArgs)
+            && read(dross_abi::sys::CHANNEL_READ, buf.as_mut_ptr() as u64, 0x1000) == Err(Error::InvalidArgs);
+        let mut h = [Handle(0); 1];
+        let first = sys::channel_read(y, &mut buf, &mut h, 0) == Ok((4, 1)) && &buf[..4] == b"kept";
+        let bytes_refused = sys::raw(dross_abi::sys::CHANNEL_READ_BYTES, [y.0 as u64, 0x1000, 8, 0, 0, 0]) == Err(Error::InvalidArgs);
+        let second = sys::channel_read_bytes(y, &mut buf[..8], 0) == Ok(5) && &buf[..5] == b"bytes";
+        t.check("a read into a bad buffer keeps the message", refused && first && bytes_refused && second, "");
+        for handle in [x, y, h[0], other] { sys::close(handle).unwrap(); }
     }
 
     // Malformed ELF segment ranges must not overflow or allocate from their claimed file size.
@@ -541,6 +636,65 @@ fn run_all(b: &Bootstrap) -> i32 {
     let late = if vm { 1_000_000 } else { 15_000 };
     let fine = got == want && us.iter().all(|&u| (10_000..late).contains(&u));
     t.check("timers", fine, &alloc::format!("(10 ms on each cpu took {:?} us; 0 = never woke)", us));
+
+    // The cost of entering and leaving the kernel: THREAD_SELF does nothing else. Median of 21 runs, so a
+    // time slice lost to the host or another thread doesn't count.
+    let mut runs = alloc::vec::Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = sys::clock();
+        for _ in 0..20_000 {
+            core::hint::black_box(sys::thread_self());
+        }
+        runs.push(sys::clock() - start);
+    }
+    runs.sort_unstable();
+    let tenths = runs[10] / 2_000;
+    t.check("null system call", true, &alloc::format!("(median {}.{} ns per call, {}.{} to {}.{} over 21 runs of 20000)",
+        tenths / 10, tenths % 10, runs[0] / 2_000 / 10, runs[0] / 2_000 % 10, runs[20] / 2_000 / 10, runs[20] / 2_000 % 10));
+
+    // Duplicating and closing a channel handle: this once asked for a trace of every channel at each close.
+    {
+        let (x, y) = sys::channel_create().unwrap();
+        let start = sys::clock();
+        for _ in 0..20_000 {
+            sys::close(sys::dup(x, rights::ALL).unwrap()).unwrap();
+        }
+        let ns = (sys::clock() - start) / 20_000;
+        t.check("dup and close", true, &alloc::format!("({ns} ns per pair over 20000)"));
+        sys::close(x).unwrap();
+        sys::close(y).unwrap();
+    }
+    // Messages streamed to a thread on another CPU, as fast as the queue takes them.
+    if cpus > 1 {
+        const COUNT: u64 = 50_000;
+        let (p, q) = sys::channel_create().unwrap();
+        let received = Arc::new(AtomicU64::new(0));
+        let counted = received.clone();
+        let reader = thread::spawn_joinable(1, move || {
+            let mut b = [0u8; 256];
+            while counted.load(Ordering::Relaxed) < COUNT && sys::channel_read(q, &mut b, &mut [], FOREVER).is_ok() {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        let payload = [7u8; 256];
+        let start = sys::clock();
+        let mut sent = 0;
+        while sent < COUNT {
+            match sys::channel_write(p, &payload, &[]) {
+                Ok(()) => sent += 1,
+                Err(Error::ShouldWait) => sys::yield_now(),
+                Err(_) => break,
+            }
+        }
+        reader.join().unwrap();
+        let ns = sys::clock() - start;
+        let got = received.load(Ordering::Relaxed);
+        t.check("channel stream", got == COUNT, &alloc::format!("({} messages of 256 bytes a second, cpu 0 -> 1)",
+            COUNT * 1_000_000_000 / ns.max(1)));
+        sys::close(p).unwrap();
+        sys::close(q).unwrap();
+    }
 
     // Round trips to a thread on another CPU.
     if cpus > 1 {
