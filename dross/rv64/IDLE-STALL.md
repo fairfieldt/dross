@@ -383,3 +383,68 @@ and 178 and the normal unmatched-board guard covered the separate boots.
 Both verified powered warm-reset recovery, board identity and stock-U-Boot
 prompt before release. No application-hart debugger halt occurred in a measured
 case. No firmware/environment write was involved.
+
+## Current-main correctness port, with the tick retained
+
+Production-only commit `c9fefd89777cd108a9915de4ce6639bf57f9b398`, based on
+published main `86a7c99a`, changes RV64 idle's three-instruction sequence to
+`WFI; CSRsi SIE; CSRci SIE` and explains the measured scheduler failure.
+The existing 10 ms `arm_timer_by` expression and workaround remain unchanged.
+This commit contains no fixture hooks or optional switch. It is a correctness
+fix for the independently reproduced software path; it does not identify the
+historical plain-store cause or replace its workaround.
+
+Separate diagnostic branches port the real A/B lifecycle to current main's
+post-SMP boot summary. They retain the production 10 ms timer, record its
+actual armed deadline and first timer IRQ, and keep the original 100 ms timer
+as a fallback. Thus the original ordering should delay B until about 10 ms,
+not 100 ms. Original and fixed cases retain actual queued-B/need/SIP/SEPC
+checks and thread/process/account restoration. Their preparation serves
+interrupts while CPU 1 stays awake waiting for `PREPARED`, so CPU 0's process
+and guarded-stack allocations can receive remote TLB service. Phase messages
+precede the measured window; neither arm logs during measurement.
+
+| Current-main ordering | Physical publication-to-B, four cases | QEMU publication-to-B, four cases |
+| --- | --- | --- |
+| Original (`f3413d69`) | 10,009; 10,007; 10,007; 10,007 us | 10,339; 10,089; 10,100; 10,102 us |
+| WFI before SIE (`1fc9d98f`) | 111; 92; 93; 92 us | 1,204; 400; 365; 396 us |
+
+All original physical cases return to the loaded WFI at `0x8023278a`, with
+B queued, `need_resched=true`, queue length 1 and SIP zero, and complete only
+after the recorded 10 ms timer IRQ. All fixed cases capture the same queue
+state but return beyond WFI to CSRci at `0x8023278e`, and B runs before that
+timer. The first-timer timestamp remains zero until the fixed window ends.
+All eight cases restore both thread exits, live-thread and CPU-thread counts,
+execution charges and account bytes to zero. The two 467,376-byte Images differ
+in only 43 bytes: four instruction bytes, one moved WFI-label reference byte
+and 38 fixed-length source-identity bytes. Every other loaded byte is identical.
+
+The production commit's separately built normal `rv-smoke` Image passes the
+standard four-application-hart suites on QEMU `sifive_u` and `virt`, then on the
+board. Native checks include timer/event-queue deadlines, cross-core thread
+wakes, FP/FCSR/TP preservation, process IPC/handles/account reclamation, fault
+containment and UART interrupt delivery/ACK, followed by the explicit successful
+halt marker. Production Image SHA:
+`421bb7bfa303f841d5384d60f48eda7a8fe494967aa3ee3bcbd4bbad9fe22072`.
+The normal payload was rebuilt from this production source; only the diagnostic
+fixtures use the retained embedded init input.
+
+Evidence: `results/five-idle-order-main-v2-20261109/`. Each of the three board
+boots matches its saved Image's actual U-Boot RAM hash. The optional single
+hart-0-only flag observation, declared for a 15 s unchanged native phase with
+a 10 s debugger bound, never fired. gpuq 180 and the normal board guard covered
+the finite batch; powered warm reset, board identity and stock-U-Boot prompt
+were verified before release (`safe_to_release: true`). No application hart
+was halted during a measured case. No firmware/environment write occurred.
+
+An earlier current-main native attempt under ticket 179 is retained separately
+in `results/five-idle-order-main-20261109/INCOMPLETE-ATTEMPT.txt`. It actually
+loaded the correct Image/initrd and reached the fixture source banner, but
+produced no case rows before a host interruption. Its initial classification
+as a preboot SSH failure was incorrect; the upload completed in 40.587 s.
+That incomplete native boot is excluded from correctness counts. It lacks
+phase evidence and does not establish why progress stopped. The revised
+preparation protocol's success does not prove that remote TLB service caused
+the earlier nonprogress. Both attempts and checked recovery logs remain.
+The retry uses task-owned `ssh`/`scp` symlinks to system clients while preserving
+Python 3.14 and the rest of PATH; no global wrapper/config changes were made.
