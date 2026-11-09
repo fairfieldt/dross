@@ -101,10 +101,26 @@ const EXCEPTIONS: [&str; 32] = [
     "reserved", "reserved", "hypervisor injection", "VMM communication", "security", "reserved",
 ];
 
+/// Set by an error-code stub (build.rs) when the CPU pushed no error code: the vector came from a device or IPI.
+const EXTERNAL: u64 = 1 << 8;
+static STRAY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A device wrote an MSI (or a CPU sent an IPI) with a vector the CPU reserves for exceptions. The local APIC
+/// accepted it like any interrupt, so it takes an EOI; it is never treated as the exception.
+fn stray(vector: u8) {
+    let n = STRAY.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        println!("cpu{}: interrupt on exception vector {vector} ignored ({n} so far)", cpu::index());
+    }
+    apic::eoi();
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn isr_dispatch(f: &mut Frame) {
     let from_user = f.cs & 3 != 0;
     match f.vector as u8 {
+        v if f.vector & EXTERNAL != 0 => stray(v),
+        v @ 16..32 if apic::in_service(v) => stray(v),
         14 if from_user && sched::current_process().aspace.fault(x86_64::registers::control::Cr2::read_raw(), f.error) => {}
         v @ 0..32 if from_user => user_fault(f, EXCEPTIONS[v as usize]),
         v @ 0..32 => fatal(f, EXCEPTIONS[v as usize]),
@@ -167,6 +183,26 @@ fn user_fault(f: &mut Frame, name: &str) {
         p.name, name, f.vector, f.error, f.rip, cr2, f.rsp
     );
     p.kill(-(f.vector as i64) - 1000);
+}
+
+/// Sends this CPU fixed IPIs on exception vectors, with and without a CPU error code; each must be taken as an
+/// interrupt and acknowledged.
+#[cfg(feature = "audit-test")]
+pub fn audit_stray_vectors() {
+    use core::sync::atomic::Ordering;
+    for vector in [17u8, 19, 30] {
+        let before = STRAY.load(Ordering::Relaxed);
+        apic::send_ipi(apic::id(), vector as u64);
+        let end = crate::time::now_ns() + 100_000_000;
+        x86_64::instructions::interrupts::enable();
+        while STRAY.load(Ordering::Relaxed) == before && crate::time::now_ns() < end {
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::interrupts::disable();
+        assert_eq!(STRAY.load(Ordering::Relaxed), before + 1, "IPI on exception vector {vector} not handled");
+        assert!(!apic::in_service(vector), "exception vector {vector} left in service");
+    }
+    println!("interrupts: IPIs on exception vectors 17, 19 and 30 acknowledged and ignored");
 }
 
 fn fatal(f: &Frame, name: &str) -> ! {

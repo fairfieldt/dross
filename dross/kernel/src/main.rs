@@ -173,6 +173,8 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     #[cfg(feature="pm-s3-test")]
     pm_qemu::s3_test(info,&acpi);
     #[cfg(feature = "audit-test")]
+    interrupts::audit_stray_vectors();
+    #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
     { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); memory::audit_test(); ipc::audit_test(); sched::audit_test(); park::audit_test(); events::audit_lifetimes(); }

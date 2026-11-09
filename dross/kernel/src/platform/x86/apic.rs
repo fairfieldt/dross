@@ -72,6 +72,20 @@ pub fn eoi() {
     write(X2_EOI, 0);
 }
 
+const X2_ISR: u32 = 0x810;
+
+/// Whether `vector` is in service here: this CPU's local APIC accepted it as an interrupt. CPU exceptions
+/// never set an ISR bit.
+pub fn in_service(vector: u8) -> bool {
+    // An exception can come before this CPU's APIC is on (or its registers mapped); nothing is in service then.
+    let base = rdmsr(IA32_APIC_BASE);
+    let x2 = USE_X2.load(Ordering::Relaxed);
+    if base & APIC_ENABLE == 0 || x2 && base & APIC_X2 == 0 || !x2 && LOCAL_MMIO.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    read(X2_ISR + vector as u32 / 32) & 1 << (vector % 32) != 0
+}
+
 pub fn error_status() -> u32 {
     write(X2_ESR, 0);
     read(X2_ESR) as u32
