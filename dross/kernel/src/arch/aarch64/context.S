@@ -10,7 +10,9 @@ switch_stack:
     stp x29, x30, [sp, #80]
     mov x9, sp
     str x9, [x0]
+    // The stack pointer and the bounds trap.S checks it against change together: nothing between can trap.
     mov sp, x1
+    stp x3, x4, [x2]
     ldp x19, x20, [sp, #0]
     ldp x21, x22, [sp, #16]
     ldp x23, x24, [sp, #32]
