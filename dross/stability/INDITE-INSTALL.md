@@ -1,0 +1,64 @@
+# Persistent Indite image
+
+`indite_install.py` supplies install/select/unselect/rollback operations to the
+normal Indite desktop controller. All require its existing running Indite gpuq
+lease and registered controller identity. They do not reboot or release it.
+
+The complete EFI stays on Linux ext4 at
+`/var/lib/dross/indite/releases/TOKEN/DROSS.EFI`. Only
+`/boot/efi/EFI/dross/BOOTX64.EFI` changes on the ESP. This small standalone GRUB
+loader finds the verified Linux filesystem by UUID, writes and reads back the
+verified current-kernel return selector, then chainloads that complete image.
+The existing `dross` GRUB entry, Linux default, custom file and EFI BootOrder
+stay unchanged. Canonical temporary EFI testing still has the full image size
+plus 16 MiB available after installation.
+
+The installer automatically builds the small loader using the existing
+`grub-mkstandalone` on Voyage. Its config, build command, log and image remain
+under `/storage/claude-work/indite-persistent-loader-TOKEN/results` there.
+The caller's result directory retains loader bytes, source hashes, baseline,
+inputs and the installation receipt. On Indite, exact old stub bytes and the
+baseline remain under `/var/lib/dross/indite/backups/TOKEN`. Replaced releases
+and failed staged inputs remain available; installation never removes them.
+
+The full image must match the supplied SHA-256 and embedded
+`etc/dross-build.json` source commit. Its standalone bundle must contain the
+full desktop modules and omit `boot.trace`, `entropy.seed`, boot-return policy
+and watchdog test modules. The installed image, loader, receipt, Linux proof
+and complete ESP inventory are checked again before selection.
+
+The Python interfaces accept paths or receipt dictionaries:
+
+```python
+receipt = indite_install.install(image, source, sha256, out, ticket)
+selected = indite_install.select(receipt, selection_out, ticket)
+```
+
+`selected['before']` is a fresh canonical Mac baseline. The caller owns reboot,
+native authentication/source checks, session shutdown, Linux return and normal
+restoration. If it stops before reboot, cancel only that exact selection with
+`indite_install.unselect(receipt, selected, cancel_out, ticket)`. It rejects a
+new Linux boot, altered receipt/files, or a foreign raw GRUB environment.
+`indite_install.rollback(receipt, rollback_out, ticket)` restores the exact
+previous stub and installation pointer while retaining the full staged image.
+The CLI exposes the same operations with `--ticket` and fresh `--out` paths.
+
+Offline evidence is retained at
+`results/indite-persistent-install-20261109/` locally and Voyage's
+`/storage/claude-work/indite-persistent-install-20261109/results/`.
+The initial old artifact contained `boot.trace`; ext4 chainloading reached its
+loader but that diagnostic required a firmware boot filesystem and panicked.
+A synthetic copy with only the trace module name changed demonstrated the
+loader path in x86 KVM: the 1,216,512-byte GRUB loader saved the return selector,
+chainloaded all 723,547,648 bytes, exited firmware and entered the kernel/init
+with the expected source. That synthetic image is never deployable. Generic
+QEMU lacks the Mac PCI devices, so subsequent board-service failures are
+expected. This proves the loader mechanism, not physical installation,
+desktop/app acceptance or performance.
+
+Focused checks:
+
+```sh
+cd dross/stability
+python3 -m unittest test_indite_install.py test_mac_grub.py test_mac_remote.py test_mac_run.py
+```
