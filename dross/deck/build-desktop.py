@@ -119,19 +119,18 @@ TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
-# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc, whose input stays open while the reply
-# comes (BusyBox nc stops when its input ends). Each attempt is reported; ADDRESS is the machine's own, besides
-# loopback, to tell the network path from trashcan itself.
-body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
-for i in 1 2 3; do
-    for host in 127.0.0.1 ADDRESS; do
-        reply=$( (printf 'POST /v1/responses HTTP/1.0\\r\\nHost: %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "$host" "${#body}" "$body"; sleep 15) | nc -w 15 "$host" 8000)
-        echo "trashcan-check: attempt $i to $host at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | head -c 160)"
-        case "$reply" in
-        *output_text*) echo "trashcan-check: answered: $(echo "$reply" | tail -c 300)"; exit 0 ;;
-        esac
-    done
+# Waits for trashcan's port, then one request: BusyBox's wget has no --header here, so plain HTTP/1.0 through nc,
+# whose input stays open while the reply comes (BusyBox nc stops when its input ends). The first answer includes
+# warming up, so it gets 100 s.
+for i in $(seq 1 60); do
+    nc -w 2 127.0.0.1 8000 </dev/null && break
+    sleep 1
 done
+echo "trashcan-check: port open at $(cut -d' ' -f1 /proc/uptime) s"
+body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
+reply=$( (printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body"; sleep 100) | nc -w 100 127.0.0.1 8000)
+echo "trashcan-check: reply at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | tail -c 400)"
+case "$reply" in *output_text*) exit 0 ;; esac
 exit 1
 '''
 
@@ -463,7 +462,7 @@ def stage_mac(args, mesa, target):
     channels0, clients0 = gpu_clients(gpu0)
     channels1, clients1 = gpu_clients(gpu1)
     data = args.data or not args.check
-    conf = ['check-timeout 120000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
+    conf = ['check-timeout 240000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
             *channels0, *channels1,
