@@ -55,6 +55,8 @@ class ReturnBuilderTests(unittest.TestCase):
             for changes in [dict(sd_data=False),dict(check=True),dict(profile='indite')]:
                 bad=types.SimpleNamespace(**{**vars(args),**changes})
                 with self.assertRaises(ValueError):desktop.load_boot_return_policy(bad)
+            full_check=types.SimpleNamespace(**{**vars(args),'check':True,'full_check':True})
+            self.assertEqual(desktop.load_boot_return_policy(full_check),policy())
             path.write_bytes(policy()+b'extra')
             with self.assertRaises(ValueError):desktop.load_boot_return_policy(args)
 
@@ -93,6 +95,8 @@ class ReturnBuilderTests(unittest.TestCase):
                 put(root/'desktop/target/x86_64-unknown-none/release'/name)
             for name in ['oscar-windowd-gpu','oscar-scanoutcheck']:
                 put(root/'desktop/target/gpu-musl/bin'/name)
+            for name in ['gpud','oscar-windowd-gpu']:
+                put(root/'toolchain/target/build/x86_64-unknown-dross/release'/name)
             for name in desktop.FONTS:put(root/'desktop/fonts'/name)
             put(root/'desktop/oscar/apps.conf');put(root.parent/'driver/target/gpud-musl/bin/gpud')
             put(root/'unix/target/native/x86_64-unknown-none/release/unix-netd')
@@ -100,10 +104,12 @@ class ReturnBuilderTests(unittest.TestCase):
             put(root/'unix/target/src/busybox-1.37.0/busybox')
             put(out/'sd-cargo/x86_64-unknown-none/release/sdhcid')
             put(root/'target/deck-mesa/manifest.json',b'{}')
+            for name in desktop.FW_NAMES:put(root/'firmware'/f'vangogh_{name}.bin')
+            put(root.parent/'driver/platform/tests/data/steamdeck-lcd-discovery.bin')
             put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
             path=root/'frozen.return';path.write_bytes(policy())
-            args=types.SimpleNamespace(profile='deck',data=True,sd_data=True,check=False,wifi_credentials=None,
-                source_sha='a'*40,boot_return_policy=path,display_core=False,programs={'fixture-app':b'app'},
+            args=types.SimpleNamespace(profile='deck',data=True,sd_data=True,check=False,full_check=False,wifi_credentials=None,
+                source_sha='a'*40,boot_return_policy=path,display_core=False,programs={'fixture-app':b'app'},firmware=root/'firmware',
                 address=ipaddress.IPv4Interface('192.0.2.2/24'),gateway=ipaddress.IPv4Address('192.0.2.1'))
             args.boot_return_data=desktop.load_boot_return_policy(args)
             with patch.object(desktop,'ROOT',root),patch.object(desktop,'OUT',out), \

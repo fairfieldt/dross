@@ -226,13 +226,32 @@ fn main() -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "dross"))]
+/// Native Deck discovery is an exact read-only Memory grant, not a Unix path.
+fn read_discovery(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "dross")]
+    {
+        let Some(path) = path else { return Ok(None) };
+        anyhow::ensure!(path == Path::new("/discovery.bin"), "unsupported native discovery name");
+        let memory = gpud_platform::dross::bootstrap_handle("discovery").ok_or_else(|| anyhow::anyhow!("missing discovery Memory"))?;
+        let size = gpud_platform::dross::bootstrap_value_u64("discovery-size").ok_or_else(|| anyhow::anyhow!("missing exact discovery length"))?;
+        anyhow::ensure!((1..=16 * 1024 * 1024).contains(&size) && size <= dross_rt::sys::mem_size(memory).map_err(|e| anyhow::anyhow!("discovery Memory: {e:?}"))?, "invalid discovery Memory size");
+        let mapped = (size + 4095) & !4095;
+        let at = dross_rt::sys::vm_map(memory, 0, mapped, 0, dross_abi::vm::READ).map_err(|e| anyhow::anyhow!("map discovery: {e:?}"))?;
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
+        dross_rt::sys::vm_unmap(at, mapped).map_err(|e| anyhow::anyhow!("unmap discovery: {e:?}"))?;
+        Ok(Some(bytes))
+    }
+    #[cfg(not(target_os = "dross"))]
+    { Ok(path.map(std::fs::read).transpose()?) }
+}
+
 fn run_init(address: &str, firmware_dir: &str, discovery: Option<&Path>) -> Result<()> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
     hw::log("debug", "opened");
-    let discovery = discovery.map(std::fs::read).transpose()?;
+    let discovery = read_discovery(discovery)?;
     let device = hw::Device::create(Arc::from(dev), Arc::from(dma), firmware_dir, discovery.as_deref())?;
     hw::log("debug", "created");
     let t0 = Instant::now();
@@ -257,7 +276,7 @@ fn run_serve(address: &str, firmware_dir: &str, socket: &str, discovery: Option<
     use std::sync::Arc;
 
     let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
-    let discovery = discovery.map(std::fs::read).transpose()?;
+    let discovery = read_discovery(discovery)?;
     serve::run(Arc::from(dev), Arc::from(dma), firmware_dir, socket, discovery.as_deref())
 }
 
@@ -289,7 +308,7 @@ fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_on
     use std::io::Write;
 
     let addr: PciAddress = address.parse()?;
-    let discovery = discovery.map(std::fs::read).transpose()?;
+    let discovery = read_discovery(discovery.as_deref())?;
     let mut out = std::io::stdout().lock();
     if gpud_platform::on_dross() {
         let (dma, dev) = gpud_platform::open(addr, 1 << 20..1 << 40)?;

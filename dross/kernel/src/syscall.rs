@@ -2,12 +2,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[cfg(target_arch="x86_64")]
-use core::arch::global_asm;
 use dross_abi::{Error, MSG_BYTES, MSG_HANDLES, dma, rights, sys, vm};
 
-#[cfg(target_arch="x86_64")]
-use crate::interrupts::Frame;
 use crate::iommu::Domain;
 use crate::ipc::{ChannelEnd, Message, Notification, ReadError};
 use crate::irq::Interrupt;
@@ -18,44 +14,6 @@ use crate::process::{self, Process};
 use crate::resource::Kind;
 use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
-use crate::cpu;
-
-#[cfg(target_arch = "x86_64")]
-global_asm!(
-    r#"
-.global syscall_entry
-syscall_entry:
-    swapgs
-    mov gs:[16], rsp
-    mov rsp, gs:[8]
-    push 0x1b
-    push qword ptr gs:[16]
-    push r11
-    push 0x23
-    push rcx
-    push 0
-    push 0x100
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push rbp
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rdi, rsp
-    cld
-    call syscall_dispatch
-    jmp isr_return
-"#
-);
 
 mod task;
 
@@ -187,34 +145,6 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
     }))
 }
 
-#[unsafe(no_mangle)]
-#[cfg(target_arch = "x86_64")]
-extern "C" fn syscall_dispatch(f: &mut Frame) {
-    let is_hosted = {
-        let process = sched::current_process();
-        process.supervisor.lock().is_some()
-    };
-    crate::cpu::this()
-        .sched
-        .last_syscall
-        .store(f.rax, core::sync::atomic::Ordering::Relaxed);
-    if is_hosted && f.rax & dross_abi::NATIVE == 0 {
-        f.rax = crate::supervisor::syscall(f);
-    } else {
-        let (rax, rdx) = match dispatch(
-            f.rax & !dross_abi::NATIVE,
-            [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9],
-        ) {
-            Ok(v) => (0, v),
-            Err(e) => (e as i64 as u64, 0),
-        };
-        f.rax = rax;
-        f.rdx = rdx;
-    }
-    crate::supervisor::user_return(f);
-    complete();
-}
-
 /// Return work shared by architecture trap entries.
 pub(crate) fn complete() {
     crate::ipc::reap_deferred();
@@ -227,6 +157,17 @@ pub(crate) fn complete() {
     }
     drop(me);
     sched::preempt_point();
+}
+
+/// The mapping at `addr` in `p`, as a handle may delegate it: its bytes from the page holding `addr` to the
+/// mapping's end (not the rest of the object behind it), `addr`'s offset in that window, the mapping's flags, the
+/// bytes from `addr` to the mapping's end, and the rights of the handle it was mapped with.
+fn mapping_window(p: &Process, addr: u64) -> Result<(Arc<Memory>, u64, u64, u64, u32), Error> {
+    let (memory, offset, flags, rest, held) = p.aspace.lookup_mapping(addr).ok_or(Error::NotFound)?;
+    let within_page = offset % 4096;
+    let size = rest.checked_add(within_page).ok_or(Error::OutOfRange)?;
+    let window = Memory::window(memory, offset - within_page, size)?;
+    Ok((window, within_page, flags, rest, held))
 }
 
 /// Copies for a forwarded call's stopped caller, with the authority of its reply channel.
@@ -280,17 +221,19 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
         }
     };
     let (nb, nh) = (m.bytes.len(), m.handles.len());
+    let mut ids = [0u8; MSG_HANDLES * 4];
+    for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
+        out.copy_from_slice(&id.to_le_bytes());
+    }
+    if let Err(error) = copy_out(p, a[3], &m.bytes).and_then(|_| copy_out(p, a[5], &ids[..nh * 4])) {
+        service.unread(m, true);
+        return Err(error);
+    }
     if m.forwarded {
         if let Some(Object::Channel(reply)) = m.handles.first().map(|e| &e.object) {
             reply.accept();
         }
     }
-    copy_out(p, a[3], &m.bytes)?;
-    let mut ids = [0u8; MSG_HANDLES * 4];
-    for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
-        out.copy_from_slice(&id.to_le_bytes());
-    }
-    copy_out(p, a[5], &ids[..nh * 4])?;
     let forwarded = if m.forwarded { wire::NEXT_FORWARDED } else { 0 };
     let mut incoming = incoming;
     incoming.publish(m.handles)?;
@@ -336,7 +279,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_MSI
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE => 1,
-        #[cfg(not(target_arch = "x86_64"))]
         sys::DMA_BUFFER if a[1] == dma::physical::ALLOCATE => 1,
         _ => 0,
     };
@@ -355,6 +297,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
+            crate::log_ring::flush();
             crate::qemu::reset("supervisor reset", true, 300);
         }
         let endpoint = get_obj!(
@@ -371,6 +314,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UNIX_MOUNT | sys::UNIX_NET_REGISTER | sys::UNIX_IMAGE
     ) {
         if let Some(endpoint) = crate::supervisor::service() {
+            // Before the table's lock: a copy can wait for a pager.
+            let path = match n {
+                sys::UNIX_IMAGE => copy_in(&p, a[1], a[2])?,
+                sys::UNIX_MOUNT => copy_in(&p, a[2], a[3])?,
+                _ => Vec::new(),
+            };
             let t = p.handles.lock();
             let resource = get_obj!(
                 t,
@@ -380,8 +329,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             )?;
             resource.check(Kind::System, 0, 1)?;
             let mut handles = Vec::new();
-            let (number, path) = if n == sys::UNIX_IMAGE {
-                (dross_abi::personality::IMAGE, copy_in(&p, a[1], a[2])?)
+            let number = if n == sys::UNIX_IMAGE {
+                dross_abi::personality::IMAGE
             } else {
                 let entry = t
                     .get(u32::try_from(a[1]).map_err(|_| Error::BadHandle)?)?
@@ -396,9 +345,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 }
                 handles.push(entry);
                 if n == sys::UNIX_MOUNT {
-                    (dross_abi::personality::MOUNT, copy_in(&p, a[2], a[3])?)
+                    dross_abi::personality::MOUNT
                 } else {
-                    (dross_abi::personality::NET_REGISTER, Vec::new())
+                    dross_abi::personality::NET_REGISTER
                 }
             };
             drop(t);
@@ -464,19 +413,19 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     }
 
     match n {
-        #[cfg(not(target_arch = "x86_64"))]
         sys::IRQ_BIND => {
             let t=p.handles.lock();
             let resource=get_obj!(t,a[0] as u32,Resource,rights::WRITE)?;
-            resource.check(Kind::Irq,a[1],1)?;
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
+            if !crate::irq::WIRED { return Err(Error::NotSupported); }
+            resource.check(Kind::Irq,a[1],1)?;
             let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
-        #[cfg(not(target_arch = "x86_64"))]
         sys::IRQ_ACK => {
             let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
+            if !crate::irq::WIRED { return Err(Error::NotSupported); }
             irq.ack();Ok(0)
         }
         sys::MEM_CREATE_PAGED => {
@@ -503,7 +452,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             let mut bytes = alloc::vec![0; a[1] as usize];
             crate::random::fill(&mut bytes).map_err(|_| Error::ShouldWait)?;
-            copy_out(&p, a[0], &bytes).map(|_| a[1])
+            let result = copy_out(&p, a[0], &bytes).map(|_| a[1]);
+            crate::random::erase(&mut bytes);
+            result
         }
         sys::THREAD_START => {
             let cpu = if a[2] == u64::MAX {
@@ -799,11 +750,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::LOG => {
             let b = copy_in(&p, a[0], a[1].min(4096))?;
-            println!(
-                "{}: {}",
-                p.name,
-                core::str::from_utf8(&b).unwrap_or("(not utf-8)").trim_end()
-            );
+            if p.log_allowed(b.len() as u64 + 1) {
+                crate::log_ring::user_line(&p.name, &b);
+            }
             Ok(0)
         }
         sys::PROCESS_EXIT => {
@@ -1098,7 +1047,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if endpoint.is_some() {
                 *child.service_budget.lock() = Some(p.account.clone());
             }
-            *child.supervisor.lock() = endpoint;
+            drop(child.set_supervisor(endpoint));
             if a[4] != 0 {
                 let mut t = p.handles.lock();
                 let boot = t
@@ -1153,7 +1102,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let _construction = child.construction()?;
             child
                 .aspace
-                .map_restricted(memory, offset, length, address, flags, max_flags)
+                .map_restricted(memory, offset, length, address, flags, max_flags, r)
         }
         sys::PROCESS_START => {
             if a[1] < 4096
@@ -1208,11 +1157,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             p.aspace
-                .map_restricted(m, a[1], a[2], a[3], flags, max_flags)
+                .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }
         sys::VM_UNMAP => p.aspace.unmap(a[0], a[1]).map(|_| 0),
         sys::VM_MEMORY => {
-            let (m, offset, flags, rest) = p.aspace.lookup_mapping(a[0]).ok_or(Error::NotFound)?;
+            let (m, offset, flags, rest, held) = mapping_window(&p, a[0])?;
             let mut out = offset.to_le_bytes().to_vec();
             out.extend_from_slice(&rest.to_le_bytes());
             copy_out(&p, a[1], &out)?;
@@ -1235,7 +1184,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 } else {
                     0
                 };
-            incoming.one(Entry::with_rights(Object::Memory(m), r))
+            incoming.one(Entry::with_rights(Object::Memory(m), r & held))
         }
         sys::SPAWN => {
             let name = copy_in(&p, a[1], a[2].min(64))?;
@@ -1379,12 +1328,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let ch = get_obj!(p.handles.lock(), a[0] as u32, Channel, rights::READ)?;
             if a[2] > MSG_BYTES as u64 { return Err(Error::InvalidArgs); }
             if a[2] == 0 { return Ok(0); }
-            let message = match ch.read_bytes(a[2] as usize, sched::deadline_from_ns(a[3])) {
+            let (message, ended) = match ch.read_bytes(a[2] as usize, sched::deadline_from_ns(a[3])) {
                 Ok(message) => message,
                 Err(crate::ipc::ByteReadError::Wait(error)) => return Err(wait_err(error)),
                 Err(crate::ipc::ByteReadError::Operation(error)) => return Err(error),
             };
-            copy_out(&p, a[1], &message.bytes)?;
+            if let Err(error) = copy_out(&p, a[1], &message.bytes) {
+                ch.unread(message, ended);
+                return Err(error);
+            }
             Ok(message.bytes.len() as u64)
         }
         sys::CHANNEL_READ => {
@@ -1399,12 +1351,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 }
             };
             let (nb, nh) = (m.bytes.len(), m.handles.len());
-            copy_out(&p, a[1], &m.bytes)?;
             let mut ids = [0u8; MSG_HANDLES * 4];
             for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
                 out.copy_from_slice(&id.to_le_bytes());
             }
-            copy_out(&p, a[3], &ids[..nh * 4])?;
+            if let Err(error) = copy_out(&p, a[1], &m.bytes).and_then(|_| copy_out(&p, a[3], &ids[..nh * 4])) {
+                ch.unread(m, true);
+                return Err(error);
+            }
             incoming.publish(m.handles)?;
             Ok(nb as u64 | (nh as u64) << 32)
         }
@@ -1450,47 +1404,32 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 held_rights,
             ))
         }
-        #[cfg(target_arch = "x86_64")]
         sys::IOPORT_ENABLE => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
-            r.check(Kind::IoPort, a[1], a[2])?;
-            if a[2] == 0 || a[1] + a[2] > 0x10000 {
-                return Err(Error::InvalidArgs);
-            }
-            if crate::pm::controller_io_owned(a[1], a[2]) {
-                return Err(Error::AccessDenied);
-            }
-            p.enable_ports(a[1] as u16, a[2] as u32);
-            // Reload this CPU's bitmap now; other CPUs load it at their next switch.
-            let ports = p.ioports.lock();
-            let pc = cpu::this();
-            pc.load_iomap(0, None);
-            pc.load_iomap(Arc::as_ptr(&p) as u64, ports.as_deref());
-            Ok(0)
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
+            crate::arch::enable_ports(&p, &r, a[1], a[2]).map(|_| 0)
         }
         sys::IRQ_MSI => {
             let t = p.handles.lock();
             let r = get_obj!(t, a[0] as u32, Resource, 0)?;
             let n = get_obj!(t, a[1] as u32, Notification, rights::SIGNAL)?;
             drop(t);
-            r.check(Kind::Irq, 0, 1)?;
             let cpu = if a[3] == u64::MAX {
                 sched::pick_cpu()
             } else {
                 u32::try_from(a[3]).map_err(|_| Error::InvalidArgs)?
             };
-            let irq = Interrupt::msi(cpu, n, a[2])?;
+            let irq = Arc::new(Interrupt::msi(cpu, n, a[2])?);
+            r.charge_msi(&irq)?;
             let mut out = [0u8; 12];
             out[..8].copy_from_slice(&irq.msi_address.to_le_bytes());
             out[8..].copy_from_slice(&irq.msi_data.to_le_bytes());
             copy_out(&p, a[4], &out)?;
-            insert(&mut incoming, Object::Interrupt(Arc::new(irq)))
+            insert(&mut incoming, Object::Interrupt(irq))
         }
-        #[cfg(not(target_arch = "x86_64"))]
         sys::DMA_BUFFER => {
             let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
+            if !crate::physical_dma::supported() {return Err(Error::NotSupported);}
             resource.check(Kind::PhysicalDma,0,1)?;
-            if !crate::board::physical_dma_supported() {return Err(Error::NotFound);}
             match a[1] {
                 dma::physical::ALLOCATE => {
                     let allocation=crate::physical_dma::allocate(a[2])?;
@@ -1656,8 +1595,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             crate::pm::system_suspend(request)
         }
         sys::SYSTEM_EXIT => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
+            crate::log_ring::flush();
             println!("system: exit requested by {} with code {}", p.name, a[1]);
             crate::supervisor::unmount();
             crate::qemu::exit(a[1] == 0)

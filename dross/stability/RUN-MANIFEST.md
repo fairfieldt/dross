@@ -175,6 +175,70 @@ firmware write or persistent U-Boot environment write. UART settings are
 restored after each console. Failure to verify the final prompt retains the
 lease. Retained physical runs are listed in the qualification table above.
 
+### Normal Five desktop standby
+
+`five_desktop.py start` prepares a `five-desktop` manifest and starts the shared
+controller independently of the calling terminal/chat (with `caffeinate -is` on
+macOS). Run it on the registered controller, `ms.tdf.sh`, from a retained checkout
+containing this helper. Read `gpuq rules` first. It requests its own Five ticket,
+waits for its grant, and holds the existing unmatched-board normal queue/lock.
+It never requests a separate device agent or changes firmware, power or disks.
+
+For the retained normal build from source
+`3434a5de1cf507f80bf495b18ccab32a6ffc6792`, after the coordinated main publication:
+
+```sh
+python3 dross/stability/five_desktop.py start \
+  --source 3434a5de1cf507f80bf495b18ccab32a6ffc6792 \
+  --kernel voyage.tdf.sh:/storage/results/native-release-3434-five-20261109/kernel.Image \
+  --bundle voyage.tdf.sh:/storage/results/native-release-3434-five-20261109/desktop-normal.bundle \
+  --seconds 43200 --out "$HOME/results/five-production-3434-20261109"
+```
+
+The normal bundle must come from `rv64/build-desktop.py`'s `desktop-bundle`.
+The profile validates the seedless bundle and full desktop/app modules and
+rejects seat/test/probe modules. There are no customizable shell hooks or
+readiness/teardown options. The root build's `normal-proof.json` retains its
+normal-versus-test inventory comparison beside the two inputs above. Each run
+retains its own hashed artifacts, module inventory, controller source hashes,
+source marker, and actual U-Boot-verified kernel/initrd RAM SHA-256 receipts.
+
+Starting the controller does not mean it is ready. `run/READY.json` is a fixed
+startup receipt written only after the source, loaded RAM, terminal first frame,
+native terminal and Cedar/OpenGL markers match, with current controller/lease
+checks. It explicitly has `final_acceptance: false`. `run/result.json` continues
+to report the phase and heartbeat; readiness has `status: running` and
+`safe_to_release: false`. The controller checks the lease and identity every
+30 seconds and services yield requests through bounded normal shutdown.
+
+```sh
+python3 dross/stability/five_desktop.py stop \
+  --out "$HOME/results/five-production-3434-20261109"
+```
+
+STOP works before staging, while queued, or while ready. Queued waits poll at
+30 seconds and cancel their ungranted ticket. A running desktop receives normal
+Ctrl-D with a 60-second halt bound. Success requires the launcher/owned-child,
+GPU rings, GEM, USB DMA, network DMA, audio, Unix, fsd, NVMe and zero-account
+teardown receipts, then powered JTAG restoration to identified stock U-Boot and
+verified UART settings restoration. Only then can the outer supervisor release
+or yield. Missing normal teardown or restoration retains **both** the gpuq and
+legacy exclusions through the existing unsafe-handoff guard. A workload failure
+remains a failure even if cleanup succeeds. Never cancel the running ticket to
+stop the desktop; use STOP and wait for `run/result.json`'s `lease_action`.
+
+The default lifetime is 12 hours; the maximum is 20 hours, leaving recovery
+margin below the legacy 24-hour guard. Expiry takes the same normal stop path.
+Final `pass` means that lifecycle and restoration completed; it does not establish
+new app, video or hardware acceptance (`hardware_verified` remains false).
+
+Before using this new controller unattended, the remaining hardware gate is a
+coordinated short `five-desktop` run on the retained normal bundle: observe a
+fresh READY and held exclusions, issue STOP, then verify complete teardown,
+stock U-Boot/UART restoration and release. Keep that evidence distinct from
+the prior finite `five-boot` acceptance. After it passes, start the 12-hour run
+above into a fresh output directory and leave the controller holding custody.
+
 ## Indite and Enlight finite boot profiles
 
 A check image (`cargo xtask image indite|deck --out DIR -- ... --check`) prints init's verdict at its `reboot`

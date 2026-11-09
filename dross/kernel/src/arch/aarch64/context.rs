@@ -18,6 +18,19 @@ pub fn user_registers(entry: u64, stack: u64, arg: u64) -> UserRegisters {
     r[PC] = entry;
     r
 }
+/// `IOPORT_ENABLE`: there is no port I/O space.
+pub fn enable_ports(
+    _: &alloc::sync::Arc<crate::process::Process>,
+    _: &crate::resource::Resource,
+    _: u64,
+    _: u64,
+) -> Result<(), dross_abi::Error> {
+    Err(dross_abi::Error::NotSupported)
+}
+/// The thread pointer is an ordinary register: any value is valid.
+pub fn validate_tls(_: u64) -> Result<(), dross_abi::Error> {
+    Ok(())
+}
 pub fn disable_interrupts() {
     unsafe {
         asm!("msr daifset, #2");
@@ -80,6 +93,21 @@ pub unsafe fn run_on_stack(slot: *mut crate::arch::StackBounds, stack: crate::ar
             "cbz {slot}, 1f", "stp {limit}, {top}, [{slot}]", "1:", "mov sp, {top}", "blr {f}",
             slot = in(reg) slot, limit = in(reg) stack.limit, top = in(reg) stack.top, f = in(reg) f, in("x0") arg,
             options(noreturn)
+        )
+    }
+}
+/// As `run_on_stack`, but `f` returns, and so does this, on the stack it was called on, with the bounds at `slot`
+/// as they were.
+/// SAFETY: as `run_on_stack`; interrupts are off.
+pub unsafe fn call_on_stack(slot: *mut crate::arch::StackBounds, stack: crate::arch::StackBounds, f: extern "C" fn(u64), arg: u64) {
+    unsafe {
+        core::arch::asm!(
+            "mov x20, sp", "mov x23, {slot}",
+            "cbz x23, 1f", "ldp x21, x22, [x23]", "stp {limit}, {top}, [x23]", "1:",
+            "mov sp, {top}", "blr {f}", "mov sp, x20",
+            "cbz x23, 2f", "stp x21, x22, [x23]", "2:",
+            slot = in(reg) slot, limit = in(reg) stack.limit, top = in(reg) stack.top, f = in(reg) f, in("x0") arg,
+            out("x20") _, out("x21") _, out("x22") _, out("x23") _, clobber_abi("C"),
         )
     }
 }

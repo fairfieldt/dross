@@ -14,7 +14,7 @@ class Packaging(unittest.TestCase):
   self.assertEqual(games['quake-wgpu'][1:5],['oscar-quake-session','native','640x400','assets,datagram'])
   self.assertNotEqual(games['quake'][5:],games['quake-wgpu'][5:])
   self.assertTrue({x[1] for x in lines}<=ship.PROGRAMS.keys())
-  for name in ['oscar-quake-wgpu','oscar-quake-session','oscar-quakeserver','oscar-wgpu-service']:
+  for name in ['oscar-quake-wgpu','oscar-quake-session','oscar-quakeserver']:
    self.assertIn(name,ship.PROGRAMS)
    recipe,output=ship.PROGRAMS[name]
    if recipe is not None:self.assertTrue(recipe.is_file())
@@ -29,10 +29,13 @@ class Packaging(unittest.TestCase):
    self.assertEqual(len(m['software_apps']),10)
    self.assertEqual(len(m['hardware_only_apps']),int(arch!='aarch64'))
    if arch!='aarch64':
-    if arch in ('x86_64','riscv64'):
+    if arch == 'riscv64':
      del programs['oscar-wgpu-service']
      with self.assertRaises(ValueError):app_catalog.manifest(programs,'a'*40,3,arch)
      programs['oscar-wgpu-service']=b'helper'
+    if arch=='x86_64':
+     del programs['oscar-wgpu-service']
+     app_catalog.manifest(programs,'a'*40,3,arch)
     del programs['oscar-quakeserver']
     with self.assertRaises(ValueError):app_catalog.manifest(programs,'a'*40,3,arch)
 if __name__=='__main__':unittest.main()

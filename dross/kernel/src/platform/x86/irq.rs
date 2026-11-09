@@ -9,6 +9,9 @@ use spin::Mutex;
 use crate::cpu::{self, MAX_CPUS};
 use crate::ipc::Notification;
 
+/// Whether `IRQ_BIND` and `IRQ_ACK` have wired lines to work on: x86 devices interrupt through MSI.
+pub const WIRED: bool = false;
+
 pub const FIRST_VECTOR: u8 = 0x40;
 pub const LAST_VECTOR: u8 = 0xdf;
 
@@ -39,6 +42,15 @@ impl Interrupt {
             msi_data: v as u32,
         })
     }
+}
+
+impl Interrupt {
+    /// Never called: `WIRED` is false.
+    pub fn bind(_: u32, _: u32, _: Arc<Notification>, _: u64) -> Result<Interrupt, Error> {
+        Err(Error::NotSupported)
+    }
+    /// Never called: `WIRED` is false.
+    pub fn ack(&self) {}
 }
 
 impl Drop for Interrupt {

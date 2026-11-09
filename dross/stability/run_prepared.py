@@ -121,20 +121,24 @@ def run_hardware(manifest_path, out, target):
     manifest = run_manifest.verify(json.loads(manifest_path.read_text()))
     expected_count = 2 if target == 'five' else 1
     profiles = {target+'-boot'}
+    if target == 'five': profiles.add('five-desktop')
     if target == 'deck': profiles.add('deck-observe-return')
     if target == 'enlight': profiles.add('enlight-boot-current')
     if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) != expected_count:
         raise ValueError(f'{target} requires a supported profile and {expected_count} artifact(s)')
+    if manifest['profile'] == 'five-desktop':
+        import five_desktop
+        five_desktop.validate(manifest)
     out = out.resolve()
     if 'target' in out.parts: raise ValueError('results must be outside target')
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (out/'inputs.json').write_text(json.dumps(manifest, indent=2)+'\n')
     if target == 'deck': names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'deck_remote.py', 'deck_inventory.py')
-    elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py', 'five_guard.py', 'ownership.py', 'controller_identity.py')
+    elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py', 'five_guard.py', 'five_desktop.py', 'ownership.py', 'controller_identity.py')
     else: names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'mac_run.py', 'mac_remote.py', 'mac_grub.py')
     names = tuple(dict.fromkeys((*names, 'ownership.py', 'controller_identity.py')))
     sources = [ROOT/'stability'/name for name in names]
-    if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py')]
+    if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py', 'boot_time.py', 'unmatched.cfg')]
     context = {'identity': identity, 'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
                'controller_source_sha256': {p.name: run_manifest.digest(p) for p in sources}}
     (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
@@ -143,15 +147,18 @@ def run_hardware(manifest_path, out, target):
         if target == 'five': stage_five(manifest, out)
         context['preparation_seconds'] = round(time.monotonic()-preparation_started, 3)
         (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
+        desktop_stop = out.parent/'STOP' if manifest['profile'] == 'five-desktop' else None
+        if desktop_stop and desktop_stop.exists(): raise RuntimeError('desktop stopped before lease request')
         minutes = math.ceil((manifest['duration_seconds']+900)/60)
-        label = 'Deck return/restoration observation' if manifest['profile'] == 'deck-observe-return' else 'finite '+target+' boot'
+        label = 'Five normal desktop' if manifest['profile'] == 'five-desktop' else 'Deck return/restoration observation' if manifest['profile'] == 'deck-observe-return' else 'finite '+target+' boot'
         request = subprocess.run(['gpuq', '--on', target, '--json', 'request', label,
                                   '--est', str(minutes), '--owner', 'dross prepared run'],
                                  capture_output=True, text=True, check=True, timeout=30)
         reply = json.loads(request.stdout)
         ticket = int(reply['ticket']['id'])
         (out/'ticket.json').write_text(json.dumps(reply, indent=2)+'\n')
-        await_lease(target, ticket, out)
+        if desktop_stop: await_lease(target, ticket, out, desktop_stop)
+        else: await_lease(target, ticket, out)
         current_identity = controller_identity.inspect(target)
         if current_identity != identity: raise RuntimeError('registered controller changed while waiting')
         if target == 'deck':
@@ -202,7 +209,7 @@ def run_hardware(manifest_path, out, target):
         raise
 
 
-def await_lease(target, ticket, out):
+def await_lease(target, ticket, out, stop_path=None):
     """Waits for as long as the ticket is queued: nothing is held before the grant. If the wait ends any other way,
     including a signal, cancels the ticket, so the queue doesn't grant the machine to a runner that has gone."""
     granted = False
@@ -211,9 +218,11 @@ def await_lease(target, ticket, out):
     try:
         with (out/'wait.log').open('a') as log:
             while True:
+                if stop_path and stop_path.exists(): raise RuntimeError('desktop stopped while queued')
                 # gpuq wait: 0 granted, 2 timed out (still queued), 3 ended.
-                wait = subprocess.run(['gpuq', '--on', target, 'wait', str(ticket), '--timeout', '3600'],
-                                      capture_output=True, text=True, timeout=3620)
+                seconds = 30 if stop_path else 3600
+                wait = subprocess.run(['gpuq', '--on', target, 'wait', str(ticket), '--timeout', str(seconds)],
+                                      capture_output=True, text=True, timeout=seconds+20)
                 log.write(wait.stdout+wait.stderr); log.flush()
                 if wait.returncode == 0: granted = True; return
                 if wait.returncode != 2:
@@ -242,6 +251,9 @@ def stage_five(manifest, out):
     bundle = runner.read_payload(staged/'desktop.bundle', runner.MAX_INITRD, 'initrd')
     runner.validate_bundle(bundle); runner.validate_layout(image, len(bundle))
     runner.netboot.check_public(image, 'Image'); runner.netboot.check_public(bundle, 'initrd')
+    if manifest['profile'] == 'five-desktop':
+        import five_desktop
+        five_desktop.save(out/'modules.json', five_desktop.normal_bundle(bundle))
 
 
 def run_deck(manifest_path, out):

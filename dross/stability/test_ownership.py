@@ -56,6 +56,8 @@ class OwnershipTests(unittest.TestCase):
     def test_five_guard_keeps_actual_legacy_lock_on_unsafe_child_exit(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);out=root/'out';out.mkdir();lock=root/'lock';calls=[]
+            (root/'manifest').write_text('{"profile":"five-desktop"}')
+            (out/'controller.json').write_text('{"identity":{"fixture":true}}')
             env={'GPUQ_TICKET':'77','UNMATCHED_BOARD_LOCK':str(lock),'UNMATCHED_BOARD_QUEUE':str(root/'queue'),
                  'UNMATCHED_BOARD_GATE':str(root/'gate')}
             class Child:
@@ -68,11 +70,23 @@ class OwnershipTests(unittest.TestCase):
                     with self.assertRaises(BlockingIOError):fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     calls.append(ticket)
                 finally:os.close(fd)
-            with patch.dict(os.environ,env),patch.object(five_guard.sys,'argv',['five_guard.py',str(root/'manifest'),str(out)]),patch.object(five_guard.subprocess,'Popen',Child),patch.object(five_guard,'hold_unsafe',side_effect=held):
+            with patch.dict(os.environ,env),patch.object(five_guard.sys,'argv',['five_guard.py',str(root/'manifest'),str(out)]),patch.object(five_guard.controller_identity,'inspect',return_value={'fixture':True}),patch.object(five_guard.subprocess,'Popen',Child),patch.object(five_guard,'hold_unsafe',side_effect=held):
                 self.assertEqual(five_guard.main(),1)
             self.assertEqual(calls,[77])
             fd=os.open(lock,os.O_RDWR)
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             finally:os.close(fd)
+
+    def test_five_guard_checks_identity_after_queue_before_hardware_child(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);out=root/'out';out.mkdir()
+            (root/'manifest').write_text('{"profile":"five-desktop"}')
+            (out/'controller.json').write_text('{"identity":{"fixture":true}}')
+            env={'GPUQ_TICKET':'77','UNMATCHED_BOARD_LOCK':str(root/'lock'),
+                 'UNMATCHED_BOARD_QUEUE':str(root/'queue'),'UNMATCHED_BOARD_GATE':str(root/'gate')}
+            with patch.dict(os.environ,env),patch.object(five_guard.sys,'argv',['five_guard.py',str(root/'manifest'),str(out)]),patch.object(five_guard.controller_identity,'inspect',return_value={'changed':True}),patch.object(five_guard.subprocess,'Popen') as child:
+                with self.assertRaisesRegex(RuntimeError,'registered controller changed'):
+                    five_guard.main()
+                child.assert_not_called()
 
 if __name__=='__main__':unittest.main()

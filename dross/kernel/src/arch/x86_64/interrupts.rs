@@ -98,6 +98,85 @@ pub struct Frame {
     pub ss: u64,
 }
 
+// SYSCALL: build the same frame an interrupt would, as if it had vector 0x100, and leave through isr_return.
+global_asm!(
+    r#"
+.global syscall_entry
+syscall_entry:
+    swapgs
+    mov gs:[16], rsp
+    mov rsp, gs:[8]
+    push 0x1b
+    push qword ptr gs:[16]
+    push r11
+    push 0x23
+    push rcx
+    push 0
+    push 0x100
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call syscall_dispatch
+    jmp isr_return
+"#
+);
+
+#[unsafe(no_mangle)]
+extern "C" fn syscall_dispatch(f: &mut Frame) {
+    crate::trap::handle_syscall(f);
+    crate::trap::return_to_user(f);
+}
+
+impl crate::trap::UserFrame for Frame {
+    fn syscall_number(&self) -> u64 {
+        self.rax
+    }
+    fn syscall_args(&self) -> [u64; 6] {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+    fn set_native_result(&mut self, status: u64, value: u64) {
+        self.rax = status;
+        self.rdx = value;
+    }
+    fn return_value(&self) -> u64 {
+        self.rax
+    }
+    fn set_return_value(&mut self, value: u64) {
+        self.rax = value;
+    }
+    fn save_original_syscall(&mut self) {
+        self.error = self.rax;
+    }
+    fn original_syscall_number(&self) -> u64 {
+        self.error
+    }
+    fn fault_number(&self) -> u64 {
+        self.vector
+    }
+    fn fault_error(&self) -> u64 {
+        self.error
+    }
+    fn user_tls(&self) -> u64 {
+        sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    /// FS base is a register the scheduler loads; the frame doesn't hold it.
+    fn return_tls(&mut self) {}
+}
+
 const EXCEPTIONS: [&str; 32] = [
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode", "device not available",
     "double fault", "coprocessor segment overrun", "invalid TSS", "segment not present", "stack fault",
@@ -155,10 +234,10 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
     }
     // Only interrupts that arrive in user mode or in the idle loop (the kernel runs with interrupts off) get here,
     // so switching threads is safe.
-    sched::preempt_point();
-    if from_user { crate::supervisor::user_return(f); }
-    if from_user && sched::current().killed() {
-        sched::exit_current();
+    if from_user {
+        crate::trap::return_to_user(f);
+    } else {
+        sched::preempt_point();
     }
 }
 

@@ -41,6 +41,14 @@ impl Drop for Allocation {
     }
 }
 
+/// Whether `DMA_BUFFER` works here: the board says on device-tree machines; x86 isolates DMA with IOMMU domains.
+pub fn supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return false;
+    #[cfg(not(target_arch = "x86_64"))]
+    return crate::board::physical_dma_supported();
+}
+
 pub fn allocate(size: u64) -> Result<Allocation, Error> {
     if size == 0 || size % 4096 != 0 || size > MAX_ALLOCATION {
         return Err(Error::InvalidArgs);

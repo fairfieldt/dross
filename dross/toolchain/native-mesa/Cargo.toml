@@ -1,0 +1,13 @@
+[package]
+name = "dross-native-mesa"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+links = "dross_native_mesa"
+[workspace]
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+dross-c-runtime = { path = "../c-runtime" }
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-abi = { path = "../../abi" }
+dross-host = { path = "../host" }

@@ -157,7 +157,9 @@ fn main() -> Result<()> {
     server.disconnect(2);
     frame.reset();
     server.paint(&mut frame).unwrap();
-    compare(gpu.render(&frame)?, server.render().pixels(), 0)?;
+    // The persistent taskbar clock still contains alpha-blended glyphs after
+    // the client windows close, with the same UNORM rounding as above.
+    compare(gpu.render(&frame)?, server.render().pixels(), 1)?;
     println!("ok: disconnect clears window content");
     drop(gpu);
     let mut gpu = Renderer::new_rotated(width, height, bus, library)?;

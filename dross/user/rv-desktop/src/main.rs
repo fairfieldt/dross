@@ -1658,11 +1658,14 @@ fn dma_checks(resources: rv_gpu::BootResources) {
         Err(Error::NotFound)
     );
     sys::close(ordinary).unwrap();
-    for iteration in 0..4 {
-        let before = sys::system_memory_info(resources.system)
-            .unwrap()
-            .physical_free;
+    for _ in 0..4 {
+        let before = sys::account_info(Handle(0)).unwrap()[0];
         let (memory, physical) = sys::dma_buffer_create(resource, 16384).unwrap();
+        assert_eq!(
+            sys::account_info(Handle(0)).unwrap()[0],
+            before + 16384,
+            "DMA allocation account charge"
+        );
         assert_eq!(physical % 4096, 0);
         assert!(physical >= 0x80000000 && physical + 16384 <= 1 << 32);
         assert_eq!(sys::mem_size(memory).unwrap(), 16384);
@@ -1684,6 +1687,11 @@ fn dma_checks(resources: rv_gpu::BootResources) {
             Err(Error::NotFound)
         );
         sys::close(memory).unwrap();
+        assert_eq!(
+            sys::account_info(Handle(0)).unwrap()[0],
+            before,
+            "DMA allocation reclaim"
+        );
         let status: i64;
         unsafe {
             core::arch::asm!("ecall",in("a7") dross_abi::sys::DMA_BUFFER|dross_abi::NATIVE,
@@ -1691,15 +1699,11 @@ fn dma_checks(resources: rv_gpu::BootResources) {
             in("a2") 8192u64,in("a3") 0u64,in("a4") 0u64,in("a5") 0u64,options(nostack));
         }
         assert_ne!(status, 0, "invalid DMA output pointer");
-        if iteration > 0 {
-            assert_eq!(
-                sys::system_memory_info(resources.system)
-                    .unwrap()
-                    .physical_free,
-                before,
-                "DMA allocation/failed-publication reclaim"
-            );
-        }
+        assert_eq!(
+            sys::account_info(Handle(0)).unwrap()[0],
+            before,
+            "DMA failed-publication reclaim"
+        );
     }
     println!("rv-desktop: trusted DMA allocation, rollback and reclamation PASS");
 }

@@ -24,12 +24,8 @@ fn main() -> Result<()> {
     for key in ["width", "height", "stride", "format", "offset", "gpu-bus", "rotation"] {
         if let Some(value) = b.value(key) { boot = boot.value(key, value); }
     }
-    let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES"]
-        .iter().filter_map(|k| b.value(k).map(|v| format!("{k}={v}"))).collect();
-    environment.push("DROSS_BOOTSTRAP=1".into());
-    let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
-    let child = native(native(dross_rt::protocol::gpu::connections(&b, boot))?.send())?;
-    let process = native(sys::spawn_linux(required("windowd-gpu")?, &["oscar-windowd-gpu"], &environment, Some(child)))?;
+    let child = native(dross_rt::protocol::gpu::connections(&b, boot))?;
+    let process = native(dross_rt::bootstrap::spawn(required("windowd-gpu")?, "oscar-windowd-gpu", child, u64::MAX))?;
     let mut a = native(Window::open(client1, 440, 300, "Terminal"))?;
     let mut c = native(Window::open(client2, 320, 200, "Notes"))?;
     let mut acknowledgements = 0;

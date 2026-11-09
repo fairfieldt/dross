@@ -277,18 +277,24 @@ impl End {
     pub fn unpoll(&self, thread: &Arc<dyn crate::sched::Waiter>) {
         self.pty.buffers.unregister(thread);
     }
+    fn set_attrs(&self, attrs: &[u8], flush: bool) {
+        self.pty.buffers.update(|s| {
+            let canonical = flag(s, 12) & 2 != 0;
+            s.attrs.copy_from_slice(attrs);
+            if flush {
+                s.input.clear();
+                s.line.clear();
+            } else if canonical && flag(s, 12) & 2 == 0 {
+                s.input.extend(s.line.drain(..));
+            }
+        });
+    }
     pub fn ioctl(&self, p: &Arc<Process>, request: u64, arg: u64) -> R {
         match request {
             0x5401 => write_user(p, arg, &self.pty.buffers.with(|s| s.attrs)).map(|_| 0),
             0x5402..=0x5404 => {
                 let attrs = read_user(p, arg, super::super::abi::KERNEL_TERMIOS_BYTES as u64)?;
-                self.pty.buffers.update(|s| {
-                    s.attrs.copy_from_slice(&attrs);
-                    if request == 0x5404 {
-                        s.input.clear();
-                        s.line.clear();
-                    }
-                });
+                self.set_attrs(&attrs, request == 0x5404);
                 Ok(0)
             }
             0x8004_5430 => write_u32(p, arg, self.pty.id).map(|_| 0),
@@ -472,4 +478,125 @@ pub fn open(p: &Process, path: &str, flags: u32) -> Option<Result<Arc<File>, Err
         Kind::Pty(Arc::new(End { pty, master: false })),
         flags & !0x80000,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn master() -> End {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        End {
+            pty: Arc::new(Pty::new(id, 0).unwrap()),
+            master: true,
+        }
+    }
+    fn attrs(end: &End, canonical: bool) -> [u8; super::super::super::abi::KERNEL_TERMIOS_BYTES] {
+        let mut attrs = end.pty.buffers.with(|s| s.attrs);
+        let mut local = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+        if canonical {
+            local |= 2;
+        } else {
+            local &= !2;
+        }
+        attrs[12..16].copy_from_slice(&local.to_le_bytes());
+        attrs
+    }
+    fn input(end: &End) -> Vec<u8> {
+        end.pty.buffers.with(|s| s.input.iter().copied().collect())
+    }
+
+    #[test]
+    fn disabling_canonical_mode_publishes_pending_input_once() {
+        let end = master();
+        assert_eq!(end.write(b"prefix-", true), Ok(7));
+        assert!(input(&end).is_empty());
+        let raw = attrs(&end, false);
+        end.set_attrs(&raw, false);
+        assert_eq!(input(&end), b"prefix-");
+        assert!(end.pty.buffers.with(|s| s.line.is_empty()));
+        end.set_attrs(&raw, false);
+        assert_eq!(input(&end), b"prefix-");
+    }
+
+    #[test]
+    fn mode_change_preserves_complete_pending_and_new_input_order() {
+        let end = master();
+        assert_eq!(end.write(b"first\nprefix-", true), Ok(13));
+        assert_eq!(input(&end), b"first\n");
+        end.set_attrs(&attrs(&end, false), false);
+        assert_eq!(end.write(b"suffix\n", true), Ok(7));
+        assert_eq!(input(&end), b"first\nprefix-suffix\n");
+        assert!(end.pty.buffers.with(|s| s.line.is_empty()));
+    }
+
+    #[test]
+    fn canonical_attribute_update_keeps_partial_input_pending() {
+        let end = master();
+        assert_eq!(end.write(b"pending", true), Ok(7));
+        let mut canonical = attrs(&end, true);
+        canonical[12] ^= 8;
+        end.set_attrs(&canonical, false);
+        assert!(input(&end).is_empty());
+        assert_eq!(end.pty.buffers.with(|s| s.line.clone()), b"pending");
+        end.set_attrs(&attrs(&end, false), false);
+        assert_eq!(input(&end), b"pending");
+    }
+
+    #[test]
+    fn enabling_canonical_mode_retains_previously_readable_raw_input() {
+        let end = master();
+        end.set_attrs(&attrs(&end, false), false);
+        assert_eq!(end.write(b"raw", true), Ok(3));
+        end.set_attrs(&attrs(&end, true), false);
+        assert_eq!(end.write(b"pending", true), Ok(7));
+        assert_eq!(input(&end), b"raw");
+        assert_eq!(end.pty.buffers.with(|s| s.line.clone()), b"pending");
+    }
+
+    #[test]
+    fn explicit_flush_discards_complete_and_pending_input() {
+        let end = master();
+        assert_eq!(end.write(b"complete\npending", true), Ok(16));
+        let output = end.pty.buffers.with(|s| s.output.clone());
+        end.set_attrs(&attrs(&end, false), true);
+        assert!(input(&end).is_empty());
+        assert!(end.pty.buffers.with(|s| s.line.is_empty()));
+        assert_eq!(end.pty.buffers.with(|s| s.output.clone()), output);
+        assert_eq!(end.write(b"next", true), Ok(4));
+        assert_eq!(input(&end), b"next");
+    }
+
+    #[test]
+    fn explicit_flush_discards_raw_input_without_releasing_old_bytes() {
+        let end = master();
+        end.set_attrs(&attrs(&end, false), false);
+        assert_eq!(end.write(b"discard", true), Ok(7));
+        end.set_attrs(&attrs(&end, false), true);
+        assert!(input(&end).is_empty());
+        end.set_attrs(&attrs(&end, true), false);
+        assert_eq!(end.write(b"next\n", true), Ok(5));
+        assert_eq!(input(&end), b"next\n");
+    }
+
+    #[test]
+    fn publishing_pending_input_notifies_a_registered_slave_reader() {
+        struct Counter(AtomicU32);
+        impl crate::sched::Waiter for Counter {
+            fn notify(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let end = master();
+        let slave = End { pty: end.pty.clone(), master: false };
+        assert_eq!(end.write(b"pending", true), Ok(7));
+        let counter = Arc::new(Counter(AtomicU32::new(0)));
+        let waiter: Arc<dyn crate::sched::Waiter> = counter.clone();
+        assert_eq!(slave.poll(&waiter, POLLIN), 0);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        end.set_attrs(&attrs(&end, false), false);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(slave.poll(&waiter, POLLIN), POLLIN);
+        slave.unpoll(&waiter);
+    }
 }

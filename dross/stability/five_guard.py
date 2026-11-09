@@ -15,11 +15,13 @@ import signal
 import subprocess
 import sys
 import time
+import controller_identity
 from ownership import hold_unsafe
 
 
 def main():
     manifest, out = Path(sys.argv[1]), Path(sys.argv[2])
+    desktop = json.loads(manifest.read_text()).get('profile') == 'five-desktop'
     ticket = int(os.environ['GPUQ_TICKET'])
     loader = importlib.machinery.SourceFileLoader('installed_unmatched_board', shutil.which('unmatched-board'))
     spec = importlib.util.spec_from_loader(loader.name, loader); board = importlib.util.module_from_spec(spec); loader.exec_module(board)
@@ -34,11 +36,17 @@ def main():
     fd = None; started = False; safe = False
     try:
         while fd is None:
-            if (out/'STOP').exists(): return 1
+            if (out/'STOP').exists() or desktop and (out.parent/'STOP').exists():
+                (out/'result.json').write_text(json.dumps({'status':'fail','safe_to_release':True,
+                    'restoration_verified':True,'phase':'stopped-before-board-lock'})+'\n')
+                return 1
             first=board.tickets()
             if first and first[0][0] == queued and not board.GATE.exists(): fd=board.try_lock()
             if fd is None: time.sleep(1)
         queued.unlink()
+        expected = json.loads((out/'controller.json').read_text())['identity']
+        if controller_identity.inspect('five') != expected:
+            raise RuntimeError('registered controller changed while waiting for board lock')
         (out/'legacy-lock.json').write_text(json.dumps({'class':'normal','lock':str(board.LOCK),'queue':str(board.QUEUE),
             'installed_controller_sha256':hashlib.sha256(Path(loader.path).read_bytes()).hexdigest(),'acquired_unix':time.time()},indent=2)+'\n')
         child=subprocess.Popen([sys.executable,str(Path(__file__).with_name('five_run.py')),str(manifest),str(out)])
