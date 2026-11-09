@@ -144,7 +144,8 @@ pub fn kill_new(cpu: u64, from: u64) -> u64 {
 }
 
 /// A thread spinning alone in user mode on `cpu` reads through FS while a thread on `from` points FS at another
-/// word. Returns the delay until it sees the new word.
+/// word. Returns the delay until it sees the new word, u64::MAX if not within `DEADLINE_MS`: nothing else enters the
+/// kernel there.
 #[cfg(target_arch = "x86_64")]
 pub fn tls_running(cpu: u64, from: u64) -> u64 {
     use core::sync::atomic::AtomicU32;

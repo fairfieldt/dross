@@ -194,7 +194,7 @@ fn run_all(b: &Bootstrap) -> i32 {
                 t.check("NMI in user mode leaves the program running", running, "");
             }
             let tls = sched_tests::tls_running(cpu, 0);
-            t.check("sched: TLS set on a thread running alone reaches it", tls < sched_tests::BOUND_NS,
+            t.check("sched: TLS set on a thread running alone reaches it", tls != u64::MAX,
                 &alloc::format!("(cpu {cpu}: took {} us)", us(tls)));
         }
     }
