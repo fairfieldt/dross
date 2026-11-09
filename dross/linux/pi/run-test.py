@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -36,7 +37,7 @@ if 'target' in a.out.parts:
 if a.out.exists() and any(a.out.iterdir()):
     p.error('--out must be empty so earlier failure evidence cannot be overwritten')
 a.out.mkdir(parents=True, exist_ok=True)
-(a.out / 'run.json').write_text(json.dumps({'pid': os.getpid(), 'runtime': str(a.runtime), 'source': a.source}, indent=2) + '\n')
+(a.out / 'run.json').write_text(json.dumps({'pid': os.getpid(), 'runtime': str(a.runtime), 'source': a.source, 'started': time.time(), 'host_load': os.getloadavg()}, indent=2) + '\n')
 
 def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), cwd=kwargs.pop('cwd', ROOT), check=True, **kwargs)

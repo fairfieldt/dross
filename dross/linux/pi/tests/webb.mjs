@@ -47,9 +47,9 @@ server.on('connection',socket=>{control=socket;socket.on('message',(bytes,binary
 const config=home+'/daemon.toml';fs.writeFileSync(config,`server="ws://127.0.0.1:${server.address().port}"\ntoken="hermetic-fixture-not-a-credential"\nauto_update=false\n[roots]\npi="${home}/pi"\n`);
 const provider=await fixtureProvider(home+'/pi',true);
 let daemon,pi;trace('daemon-log-open');const logs=fs.openSync(home+'/daemon.log','w');trace('daemon-log-ready');
-let daemonFailure;
+let daemonFailure,firstWrite=false;
 const observe=(child,name)=>{trace(name+'-spawn-return',{pid:child.pid});child.once('spawn',()=>trace(name+'-spawned',{pid:child.pid}));child.once('error',error=>{trace(name+'-error',{error:String(error)});if(name==='daemon')daemonFailure=error;});child.once('exit',(code,signal)=>{trace(name+'-exit',{code,signal});if(name==='daemon')daemonFailure=Error(`Daemon exited: code=${code}, signal=${signal}`);});};
-const wait=async(pred,label)=>{for(let n=0;n<300;n++){if(pred()){trace('ready',{label});return;}if(daemonFailure)throw daemonFailure;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out: '+label);};
+const wait=async(pred,label)=>{for(let n=0;n<300;n++){if(!firstWrite&&fs.statSync(home+'/daemon.log').size){firstWrite=true;trace('daemon-first-write');}if(pred()){trace('ready',{label});return;}if(daemonFailure)throw daemonFailure;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out: '+label);};
 try{
  trace('daemon-launch');daemon=spawn('/opt/pi/webb3-daemon',['run','--config',config],{env,stdio:['ignore',logs,logs]});
  observe(daemon,'daemon');
