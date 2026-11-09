@@ -1364,7 +1364,14 @@ impl Server {
     fn remove(&mut self, index: usize, out: &mut Vec<Delivery>) {
         let w = self.windows.remove(index);
         let selected = self.desktop.switcher.get(self.desktop.selected).copied();
-        self.desktop.switcher.retain(|id| *id != w.id);
+        if let Some(replacement) = self.windows.iter()
+            .find(|other| other.owner == w.owner && other.parent.is_none() && !other.popup)
+            .map(|other| other.id)
+        {
+            for id in &mut self.desktop.switcher { if *id == w.id { *id = replacement; } }
+        } else {
+            self.desktop.switcher.retain(|id| *id != w.id);
+        }
         self.desktop.selected = selected.and_then(|id| self.desktop.switcher.iter().position(|w| *w == id))
             .unwrap_or(self.desktop.selected.min(self.desktop.switcher.len().saturating_sub(1)));
         self.add_damage(self.screen.bounds());

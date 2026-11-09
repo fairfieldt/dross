@@ -201,3 +201,29 @@ fn right_meta_release_uses_the_trusted_seat_modifiers() {
     });
     assert_eq!(s.focused(), Some(a));
 }
+
+#[test]
+fn activation_restores_the_apps_modeless_child() {
+    let mut s = Server::new(640, 480).unwrap();
+    let parent = create(&mut s, 1, "App");
+    assert!(s.open_child(1, parent, 2, false, true));
+    let child = create(&mut s, 2, "Dialog");
+    create(&mut s, 3, "Other");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(child));
+    consistent(&mut s);
+}
+
+#[test]
+fn closing_one_top_level_window_keeps_its_app_in_the_switcher() {
+    let mut s = Server::new(640, 480).unwrap();
+    let first = create(&mut s, 1, "First");
+    let second = create(&mut s, 1, "Second");
+    create(&mut s, 2, "Other");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    s.request(1, Packet::new(2, second, Message::Close));
+    release(&mut s);
+    assert_eq!(s.focused(), Some(first));
+    consistent(&mut s);
+}

@@ -33,12 +33,16 @@ pub(super) struct Desktop {
 fn apps(windows: &[Window]) -> Vec<&Window> {
     // A dialog belongs to its top-level application. Popups never get a button.
     let mut result: Vec<&Window> = Vec::new();
-    for w in windows.iter().filter(|w| !w.popup && w.parent.is_none()) {
+    let mut roots: Vec<_> = windows
+        .iter()
+        .filter(|w| !w.popup && w.parent.is_none())
+        .collect();
+    roots.sort_by_key(|w| w.id);
+    for w in roots {
         if !result.iter().any(|other| other.owner == w.owner) {
             result.push(w);
         }
     }
-    result.sort_by_key(|w| w.id);
     result
 }
 fn switch_rect(bounds: Rect, count: usize) -> Rect {
@@ -133,7 +137,14 @@ impl Server {
         if let Some(id) = self
             .windows
             .iter()
-            .rfind(|w| Some(w.owner) == owner && !w.popup)
+            .rfind(|w| {
+                !w.popup
+                    && self
+                        .windows
+                        .iter()
+                        .find(|root| root.id == self.root_of(w.id))
+                        .is_some_and(|root| Some(root.owner) == owner)
+            })
             .map(|w| w.id)
         {
             let id = self.input_window(id);
