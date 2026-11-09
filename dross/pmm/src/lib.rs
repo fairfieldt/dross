@@ -13,6 +13,8 @@ pub struct Frames<'a> {
     free: u64,
     hint: u64,
     range_hint: u64,
+    /// A bounded interval proved to contain no free frame; invalidated by overlapping frees.
+    empty_range: (u64, u64),
 }
 
 impl<'a> Frames<'a> {
@@ -31,6 +33,7 @@ impl<'a> Frames<'a> {
             free: 0,
             hint: 0,
             range_hint: 0,
+            empty_range: (0, 0),
         }
     }
 
@@ -75,6 +78,13 @@ impl<'a> Frames<'a> {
         let last = (end / FRAME).min(self.frames);
         if first < last {
             self.free += self.fill(first, last, false);
+            self.invalidate_empty(first, last);
+        }
+    }
+
+    fn invalidate_empty(&mut self, first: u64, last: u64) {
+        if first < self.empty_range.1 && self.empty_range.0 < last {
+            self.empty_range = (0, 0);
         }
     }
 
@@ -94,13 +104,25 @@ impl<'a> Frames<'a> {
     }
 
     /// Like `alloc`, within [floor, ceiling). An unsuccessful search
-    /// leaves the bitmap and hint unchanged.
+    /// leaves the bitmap and allocation cursors unchanged.
     pub fn alloc_from(&mut self, count: u64, align: u64, floor: u64, ceiling: u64) -> Option<u64> {
+        assert!(align.is_power_of_two() && align >= FRAME && count > 0);
+        let range = (floor.div_ceil(FRAME), (ceiling / FRAME).min(self.frames));
+        if self.empty_range == range {
+            return None;
+        }
         // Keep the bounded-range cursor separate: alternating DMA and high-RAM
         // requests should not restart each other's search from the range start.
         core::mem::swap(&mut self.hint, &mut self.range_hint);
         let result = self.alloc_between(count, align, floor, ceiling);
         core::mem::swap(&mut self.hint, &mut self.range_hint);
+        // A failed unaligned/multi-frame request need not mean the interval is empty.
+        // A failed one-frame search with base alignment does prove that, until a
+        // release/free overlaps it. Ordinary low-page frees do not undo this fact.
+        // results/continuing-work-20261107/pmm-exhausted-range-20261109/
+        if result.is_none() && count == 1 && align == FRAME {
+            self.empty_range = range;
+        }
         result
     }
 
@@ -136,6 +158,7 @@ impl<'a> Frames<'a> {
             self.set(g, false);
         }
         self.free += count;
+        self.invalidate_empty(f, f + count);
     }
 }
 
@@ -143,6 +166,155 @@ impl<'a> Frames<'a> {
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn empty_range_recovers_on_free_and_release() {
+        const HIGH: u64 = 32 * FRAME;
+        let mut bits = [0; Frames::words_for(64 * FRAME)];
+        let mut f = Frames::new(&mut bits);
+        f.release(FRAME, 5 * FRAME);
+        f.release(HIGH, HIGH + 4 * FRAME);
+        for n in 0..4 {
+            assert_eq!(
+                f.alloc_from(1, FRAME, HIGH, u64::MAX),
+                Some(HIGH + n * FRAME)
+            );
+        }
+        assert_eq!(f.alloc_from(1, FRAME, HIGH, u64::MAX), None);
+        f.free(HIGH + FRAME, 1);
+        assert_eq!(f.alloc_from(1, FRAME, HIGH, u64::MAX), Some(HIGH + FRAME));
+        assert_eq!(f.alloc_from(1, FRAME, HIGH, u64::MAX), None);
+        f.release(HIGH + 2 * FRAME, HIGH + 3 * FRAME);
+        assert_eq!(
+            f.alloc_from(1, FRAME, HIGH, u64::MAX),
+            Some(HIGH + 2 * FRAME)
+        );
+        assert_eq!(f.free_frames(), 4);
+    }
+
+    #[test]
+    fn fragmented_or_unaligned_failure_does_not_hide_available_frames() {
+        const HIGH: u64 = 32 * FRAME;
+        let mut bits = [0; Frames::words_for(64 * FRAME)];
+        let mut f = Frames::new(&mut bits);
+        f.release(HIGH + FRAME, HIGH + 2 * FRAME);
+        f.release(HIGH + 3 * FRAME, HIGH + 4 * FRAME);
+        assert_eq!(f.alloc_from(2, FRAME, HIGH, u64::MAX), None);
+        assert_eq!(f.alloc_from(1, 2 * FRAME, HIGH, u64::MAX), None);
+        assert_eq!(f.alloc_from(1, FRAME, HIGH, u64::MAX), Some(HIGH + FRAME));
+        assert_eq!(
+            f.alloc_from(1, FRAME, HIGH, u64::MAX),
+            Some(HIGH + 3 * FRAME)
+        );
+    }
+
+    #[test]
+    fn empty_interval_does_not_hide_other_bounds_or_invalid_arguments() {
+        const HIGH: u64 = 32 * FRAME;
+        let mut bits = [0; Frames::words_for(64 * FRAME)];
+        let mut f = Frames::new(&mut bits);
+        assert_eq!(f.alloc_from(1, FRAME, HIGH, HIGH + 2 * FRAME), None);
+        f.release(HIGH + 3 * FRAME, HIGH + 4 * FRAME);
+        assert_eq!(
+            f.alloc_from(1, FRAME, HIGH, HIGH + 4 * FRAME),
+            Some(HIGH + 3 * FRAME)
+        );
+        assert_eq!(f.alloc_from(1, FRAME, HIGH, HIGH + 2 * FRAME), None);
+        let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.alloc_from(0, FRAME, HIGH, HIGH + 2 * FRAME)
+        }));
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn randomized_ranges_match_independent_boolean_first_fit() {
+        const N: usize = 128;
+        let mut bits = [0; Frames::words_for(N as u64 * FRAME)];
+        let mut f = Frames::new(&mut bits);
+        let mut used = [true; N];
+        let mut low_hint = 0u64;
+        let mut high_hint = 0u64;
+        let mut random = 0x67dacc29e14f508bu64;
+        let mut next = || {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            random
+        };
+        for _ in 0..10_000 {
+            let op = next() % 5;
+            let a = next() % (N as u64 + 1);
+            let b = next() % (N as u64 + 1);
+            let start = a.min(b) * FRAME + (next() % FRAME);
+            let end = a.max(b) * FRAME + (next() % FRAME);
+            match op {
+                0 | 1 => {
+                    let count = 1 + next() % 8;
+                    let step = 1u64 << (next() % 4);
+                    let (bottom, top, cursor) = if op == 0 {
+                        (
+                            start.div_ceil(FRAME),
+                            (end / FRAME).min(N as u64),
+                            &mut high_hint,
+                        )
+                    } else {
+                        (0, (end / FRAME).min(N as u64), &mut low_hint)
+                    };
+                    let mut expected = None;
+                    for from in [(*cursor).max(bottom), bottom] {
+                        let mut at = from.next_multiple_of(step);
+                        while at + count <= top {
+                            if used[at as usize..(at + count) as usize].iter().all(|v| !v) {
+                                expected = Some(at * FRAME);
+                                break;
+                            }
+                            at += step;
+                        }
+                        if expected.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(addr) = expected {
+                        let at = addr / FRAME;
+                        used[at as usize..(at + count) as usize].fill(true);
+                        *cursor = at + count;
+                    }
+                    let got = if op == 0 {
+                        f.alloc_from(count, step * FRAME, start, end)
+                    } else {
+                        f.alloc(count, step * FRAME, end)
+                    };
+                    assert_eq!(got, expected);
+                }
+                2 => {
+                    f.release(start, end);
+                    let lo = start.div_ceil(FRAME) as usize;
+                    let hi = ((end / FRAME) as usize).min(N);
+                    if lo < hi {
+                        used[lo..hi].fill(false);
+                    }
+                }
+                3 => {
+                    f.reserve(start, end);
+                    let lo = (start / FRAME) as usize;
+                    let hi = (end.div_ceil(FRAME) as usize).min(N);
+                    if lo < hi {
+                        used[lo..hi].fill(true);
+                    }
+                }
+                _ => {
+                    if let Some(at) = (a as usize..N)
+                        .chain(0..a.min(N as u64) as usize)
+                        .find(|&i| used[i])
+                    {
+                        f.free(at as u64 * FRAME, 1);
+                        used[at] = false;
+                    }
+                }
+            }
+            assert_eq!(f.free_frames(), used.iter().filter(|v| !**v).count() as u64);
+        }
+    }
 
     #[test]
     fn high_range_keeps_low_frames_available_for_dma_and_can_fall_back() {
