@@ -574,6 +574,15 @@ pins its ext4 UUID. It preserves USB input and optional dock networking without
 giving USB the block channel. The docked finite pilot below qualifies SD-backed
 storage with the full desktop startup; undocked boot remains a separate gate.
 
+For a full image installed at a captured named SD EFI entry, add
+`--boot-return-policy /absolute/results/frozen-return/boot.return` to the
+`--sd-data` build. Generate it with `stability/boot_return_policy.py` from the
+exact current/return EFI snapshot. This packages the freshly built init and
+frozen return policy without `boot.trace`; USB and check defaults are unchanged.
+`cargo xtask image deck ... -- --sd-data --boot-return-policy FILE ...` forwards
+the same input. See `stability/BOOT-TARGETS.md` for the complete command and
+controller binding. The builder does not install or select the named entry.
+
 On a Linux build host, `deck/sd-desktop.py` can package a retained, hash-verified
 production desktop and a pinned `sdhcid` module from the qualified storage source.
 It requires `--state` from `sd-state.py`: a clean, read-only stopped export of

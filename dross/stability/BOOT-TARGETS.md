@@ -14,6 +14,28 @@ and hands a token-bound status module to init for authenticated log capture.
 It never writes BootOrder or the ESP. A failed validation returns from the loader
 before entering the guest. The guest has no EFI runtime mapping or variable API.
 
+Build an armed full named-SD image through the canonical builder. First freeze
+its exact entries with `stability/boot_return_policy.py`, retaining both generated
+files outside `target/`. From `dross/`, pass the frozen module through xtask:
+
+```sh
+cargo xtask image deck --out RESULTS/armed-deck --source SOURCE_COMMIT -- \
+  --firmware FIRMWARE_DIR --host-key HOST_KEY --authorized-key CLIENT_PUBLIC_KEY \
+  --address DECK_ADDRESS/PREFIX --gateway GATEWAY \
+  --sd-data --six --quake-data QUAKE_DATA \
+  --boot-return-policy RESULTS/frozen-return/boot.return
+```
+
+Use absolute input/result paths. This builds init from the selected source and
+packages the frozen policy in the same bundle. The armed profile omits
+`boot.trace`; USB, unarmed SD and check defaults keep their existing behavior.
+The policy option rejects check, USB and Mac profiles. `manifest.json` records
+the exact init and policy hashes. Packaging rejects loader-owned
+`boot.return.status`, malformed policies, missing native init and policy/trace
+combinations. Bind the controller config's image/source fields to this build's
+EFI hash and source commit before staging; keep its frozen raw baseline and
+token unchanged. A changed EFI entry requires a newly captured policy.
+
 The installed image must have the frozen policy and rebuilt init. The controller
 verifies its exact SHA on the known SD through the existing card identity/GPT
 checks and a read-only ESP mount. The EFI path and GPT partition UUID come from

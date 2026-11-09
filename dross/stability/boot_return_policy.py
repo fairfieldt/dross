@@ -11,6 +11,7 @@ import struct
 
 GUID = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
 MAGIC = b'DRSRP001'
+MAX_OPTION = 16384
 
 
 def key(name):
@@ -18,7 +19,7 @@ def key(name):
 
 
 def option(raw):
-    if not 16 <= len(raw) <= 16384 or raw[:4] != struct.pack('<I', 7):
+    if not 16 <= len(raw) <= MAX_OPTION or raw[:4] != struct.pack('<I', 7):
         raise ValueError('invalid load option attributes or size')
     attrs, length = struct.unpack_from('<IH', raw, 4)
     if not attrs & 1: raise ValueError('inactive load option')
@@ -39,6 +40,27 @@ def option(raw):
     raise ValueError('invalid device path termination')
 
 
+def parse_policy(data):
+    """Validate the exact versioned module format accepted by the UEFI loader."""
+    if len(data)<36 or data[:8]!=MAGIC or not any(data[8:24]):
+        raise ValueError('invalid boot.return header')
+    current,target,a,b=struct.unpack_from('<HHII',data,24)
+    if current==target or a>MAX_OPTION or b>MAX_OPTION or 36+a+b!=len(data):
+        raise ValueError('invalid boot.return entries or lengths')
+    option(data[36:36+a]);option(data[36+a:])
+    token=data[8:24].hex()
+    return {'current':f'{current:04X}','target':f'{target:04X}','token':token,
+            'sha256':hashlib.sha256(data).hexdigest(),
+            'status_marker':f'boot-return-v1 {token} {current:04X} {target:04X} armed'}
+
+
+def read_policy(path):
+    if not path.is_file() or not 36<=path.stat().st_size<=36+2*MAX_OPTION:
+        raise ValueError('boot.return must be a bounded regular policy file')
+    data=path.read_bytes();parse_policy(data)
+    return data
+
+
 def freeze(snapshot, current, target, token=None):
     for number in (current, target):
         if not re.fullmatch('[0-9A-F]{4}', number): raise ValueError('entry must be four uppercase hex digits')
@@ -52,6 +74,7 @@ def freeze(snapshot, current, target, token=None):
     token = token or secrets.token_hex(16)
     if not re.fullmatch('[0-9a-f]{32}', token) or int(token, 16) == 0: raise ValueError('invalid token')
     policy = MAGIC+bytes.fromhex(token)+struct.pack('<HHII', int(current,16), int(target,16), len(a), len(b))+a+b
+    parse_policy(policy)
     config = {'format': 'dross-boot-target-v1', 'token': token, 'dross_entry': current,
               'steamos_entry': target, 'raw_base64': raw, 'snapshot_boot_id': snapshot['boot_id'],
               'policy_sha256': hashlib.sha256(policy).hexdigest(),
