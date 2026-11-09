@@ -45,6 +45,37 @@ struct Inner {
     mappings: BTreeMap<u64, Mapping>,
     /// Where `map` places mappings the caller doesn't place.
     next: u64,
+    /// MAPPING_BYTES per mapping, to the space's own account.
+    charge: crate::account::Charge,
+}
+
+/// Kernel memory a mapping costs: its `Mapping` and key (56 bytes), and its share of a B-tree leaf (11 slots, at
+/// least 5 used: up to 11 * 56 / 5 = 123 bytes plus the node header) and of the internal nodes above (an edge
+/// pointer per child, a node per 6 or more leaves). A tree at worst occupancy stays under 256 bytes per mapping.
+pub const MAPPING_BYTES: u64 = 256;
+const _: () = assert!(
+    (11 * (8 + core::mem::size_of::<Mapping>()) + 16) / 5 + 12 * 8 / 5 + (core::mem::size_of::<Mapping>() + 8)
+        <= MAPPING_BYTES as usize
+);
+/// Mappings a space may have, as Linux's default vm.max_map_count; past it, changes fail with NoMemory.
+pub const MAX_MAPPINGS: usize = 65530;
+
+impl Inner {
+    /// Before a change that leaves up to `extra` more mappings: within the limit, and charged. The charge is the
+    /// space's account's; exec moves it with the mappings, as it moves the tables' charges.
+    fn charge(&mut self, extra: usize) -> Result<(), Error> {
+        if self.mappings.len().saturating_add(extra) > MAX_MAPPINGS {
+            return Err(Error::NoMemory);
+        }
+        self.charge.grow(extra as u64 * MAPPING_BYTES)
+    }
+    /// After it: what the remaining mappings don't need goes back.
+    fn settle(&mut self) {
+        let need = self.mappings.len() as u64 * MAPPING_BYTES;
+        if self.charge.amount() > need {
+            drop(self.charge.split(self.charge.amount() - need));
+        }
+    }
 }
 
 pub struct AddressSpace {
@@ -78,6 +109,7 @@ impl AddressSpace {
         let charge = account.reserve(PAGE)?;
         let pml4 = mem::try_alloc_phys_zeroed(1)?;
         init_user_root(pml4);
+        let mappings = account.reserve(0)?;
         Ok(AddressSpace {
             pml4,
             _root_charge: charge,
@@ -86,6 +118,7 @@ impl AddressSpace {
             inner: Mutex::new(Inner {
                 mappings: BTreeMap::new(),
                 next: AUTO_BASE,
+                charge: mappings,
             }),
             cpus: AtomicU64::new(0),
         })
@@ -93,7 +126,12 @@ impl AddressSpace {
 
     /// Every thread has switched away. Only the root/status page remains.
     pub fn clear(&self) {
-        let mappings = core::mem::take(&mut self.inner.lock().mappings);
+        let mappings = {
+            let mut inner = self.inner.lock();
+            let mappings = core::mem::take(&mut inner.mappings);
+            inner.settle();
+            mappings
+        };
         table(self.pml4)[..USER_ROOT_ENTRIES].fill(0);
         let tables = core::mem::take(&mut *self.tables.lock());
         for allocation in tables {
@@ -225,6 +263,7 @@ impl AddressSpace {
         // cleanup, and the index then releases physical frames in bounded batches.
         let mut copies = crate::memory::PageCopies::new();
         let mut image = Self::new_in(table_account)?;
+        image.inner.get_mut().charge(snapshot.len())?;
         let result = (|| {
             for (addr, original) in &snapshot {
                 crate::memory::fork_checkpoint()?;
@@ -288,6 +327,7 @@ impl AddressSpace {
     /// Only an unpublished, exclusively owned copy may use this cleanup path.
     fn discard_copy(&mut self) {
         let mut mappings = core::mem::take(&mut self.inner.get_mut().mappings);
+        self.inner.get_mut().settle();
         while let Some((_, mut mapping)) = mappings.pop_first() {
             if let Some(memory) = mapping.mem.take() {
                 if let Ok(memory) = Arc::try_unwrap(memory) {
@@ -746,6 +786,7 @@ impl AddressSpace {
                     return Err(Error::Busy);
                 }
             }
+            inner.charge(1)?;
             let result = self.install(addr, &mapping);
             if result.is_ok() {
                 if automatic {
@@ -753,6 +794,7 @@ impl AddressSpace {
                 }
                 inner.mappings.insert(addr, mapping);
             }
+            inner.settle();
             drop(inner);
             if result.is_err() {
                 self.finish(addr, len, Vec::new());
@@ -762,18 +804,19 @@ impl AddressSpace {
 
         // Prepare both edge survivors before mutating any existing Mapping.
         // Range-owned anonymous backing can allocate metadata while slicing.
-        fn survivor(old: &Mapping, skip: u64, len: u64) -> Result<Mapping, Error> {
+        let account = &self.account;
+        let survivor = |old: &Mapping, skip: u64, len: u64| -> Result<Mapping, Error> {
             let mut mapping = old.clone();
             mapping.offset += skip;
             mapping.len = len;
             if let Some(memory) = &old.mem {
-                if let Some(view) = memory.slice(mapping.offset, len)? {
+                if let Some(view) = memory.slice_in(mapping.offset, len, account.clone())? {
                     mapping.mem = Some(Arc::new(view));
                     mapping.offset = 0;
                 }
             }
             Ok(mapping)
-        }
+        };
         let first = inner
             .mappings
             .range(..=addr)
@@ -804,7 +847,9 @@ impl AddressSpace {
             }
             previous.push((start, old.clone()));
         }
+        inner.charge((1 + survivors.len()).saturating_sub(previous.len()))?;
         if let Err(error) = self.prepare_tables(addr, &mapping) {
+            inner.settle();
             drop(inner);
             self.finish(addr, len, Vec::new());
             return Err(error);
@@ -822,6 +867,7 @@ impl AddressSpace {
                 self.install_pages(*start, old, (from - start) / PAGE, (stop - from) / PAGE)
                     .expect("retained tables restore original mapping");
             }
+            inner.settle();
             drop(inner);
             self.finish(addr, len, Vec::new());
             return Err(error);
@@ -836,6 +882,7 @@ impl AddressSpace {
         if automatic {
             inner.next = end.saturating_add(PAGE).min(USER_TOP);
         }
+        inner.settle();
         drop(inner);
         // Old backing survives until every CPU has invalidated old translations.
         self.finish(addr, len, Vec::new());
@@ -843,13 +890,48 @@ impl AddressSpace {
         Ok(addr)
     }
 
-    /// Splits the mapping containing `at` (if any) so that a mapping starts at `at`.
-    fn split(inner: &mut Inner, at: u64) -> Result<(), Error> {
-        let Some((&s, m)) = inner.mappings.range(..at).next_back() else {
+    /// Splits the mappings containing `addr` and `end` (if any) so that mappings start at both. Charged before
+    /// anything changes: on failure the tree is as it was.
+    fn split_range(&self, inner: &mut Inner, addr: u64, end: u64) -> Result<(), Error> {
+        let inside = |inner: &Inner, at: u64| {
+            inner
+                .mappings
+                .range(..at)
+                .next_back()
+                .is_some_and(|(&s, m)| s + m.len > at)
+        };
+        let count = inside(inner, addr) as usize + inside(inner, end) as usize;
+        if count == 0 {
             return Ok(());
+        }
+        inner.charge(count)?;
+        let first = match self.split(inner, addr) {
+            Ok(first) => first,
+            Err(e) => {
+                inner.settle();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.split(inner, end) {
+            // Put back the mapping the first split replaced.
+            if let Some((start, original)) = first {
+                inner.mappings.remove(&addr);
+                inner.mappings.insert(start, original);
+            }
+            inner.settle();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Splits the mapping containing `at` (if any) so that a mapping starts at `at`; returns the mapping it
+    /// replaced. The caller has charged for the extra mapping.
+    fn split(&self, inner: &mut Inner, at: u64) -> Result<Option<(u64, Mapping)>, Error> {
+        let Some((&s, m)) = inner.mappings.range(..at).next_back() else {
+            return Ok(None);
         };
         if s + m.len <= at {
-            return Ok(());
+            return Ok(None);
         }
         let mut right = m.clone();
         let left_len = at - s;
@@ -858,8 +940,8 @@ impl AddressSpace {
         let mut left = m.clone();
         left.len = left_len;
         if let Some(mem) = &m.mem {
-            let left_view = mem.slice(m.offset, left.len)?;
-            let right_view = mem.slice(right.offset, right.len)?;
+            let left_view = mem.slice_in(m.offset, left.len, self.account.clone())?;
+            let right_view = mem.slice_in(right.offset, right.len, self.account.clone())?;
             if let (Some(l), Some(r)) = (left_view, right_view) {
                 left.mem = Some(Arc::new(l));
                 left.offset = 0;
@@ -867,15 +949,14 @@ impl AddressSpace {
                 right.offset = 0;
             }
         }
-        inner.mappings.insert(s, left);
+        let original = inner.mappings.insert(s, left).unwrap();
         inner.mappings.insert(at, right);
-        Ok(())
+        Ok(Some((s, original)))
     }
 
     fn remove_locked(&self, inner: &mut Inner, addr: u64, len: u64) -> Result<Vec<Mapping>, Error> {
         let end = addr + len;
-        Self::split(inner, addr)?;
-        Self::split(inner, end)?;
+        self.split_range(inner, addr, end)?;
         let keys: Vec<u64> = inner.mappings.range(addr..end).map(|(&k, _)| k).collect();
         let mut out = Vec::new();
         for k in keys {
@@ -883,6 +964,7 @@ impl AddressSpace {
             self.uninstall(k, m.len);
             out.push(m);
         }
+        inner.settle();
         Ok(out)
     }
 
@@ -915,6 +997,7 @@ impl AddressSpace {
             drop(mapping);
             changed = true;
         }
+        inner.settle();
         drop(inner);
         if changed {
             self.finish(base, len, Vec::new());
@@ -980,8 +1063,7 @@ impl AddressSpace {
                 backing.push((start, len, Some(Arc::new(memory))));
             }
         };
-        Self::split(&mut inner, addr)?;
-        Self::split(&mut inner, end)?;
+        self.split_range(&mut inner, addr, end)?;
         let keys: Vec<u64> = inner.mappings.range(addr..end).map(|(&k, _)| k).collect();
         let mut prepared = Vec::new();
         for &k in &keys {
@@ -1470,6 +1552,66 @@ pub fn audit_test() {
     audit_policy();
     audit_resident_copy();
     audit_injection();
+    audit_accounting();
+}
+
+/// Each mapping charges MAPPING_BYTES to the space's account, before anything changes.
+#[cfg(feature = "audit-test")]
+fn audit_accounting() {
+    let count = |space: &AddressSpace| space.inner.lock().mappings.len();
+    // Room for the root and two mappings.
+    let account = crate::account::Account::new(PAGE + 2 * MAPPING_BYTES);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        space.reserve(3 * PAGE, 0x100000, false).unwrap();
+        assert_eq!(account.stats()[0], PAGE + MAPPING_BYTES);
+        // The middle page needs two more mappings: refused, with nothing split.
+        assert_eq!(space.protect(0x101000, PAGE, vm::READ), Err(Error::NoMemory));
+        assert_eq!(space.unmap_range(0x101000, PAGE), Err(Error::NoMemory));
+        assert_eq!(count(&space), 1);
+        assert_eq!(space.sizes(), (3 * PAGE, 0));
+        assert_eq!(account.stats()[0], PAGE + MAPPING_BYTES);
+        // One more fits: unmapping the first page leaves two.
+        space.unmap_range(0x100000, PAGE).unwrap();
+        assert_eq!(count(&space), 1);
+        space.protect(0x101000, PAGE, 0).unwrap();
+        assert_eq!(count(&space), 2);
+        assert_eq!(account.stats()[0], PAGE + 2 * MAPPING_BYTES);
+        assert_eq!(space.reserve(PAGE, 0x200000, false), Err(Error::NoMemory));
+        space.unmap_range(0x101000, 2 * PAGE).unwrap();
+        assert_eq!(account.stats()[0], PAGE);
+    }
+    assert_eq!(account.stats()[0], 0);
+    {
+        // A split of range-owned memory charges its views to the space, not to whoever runs.
+        let account = crate::account::Account::new(1 << 20);
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap());
+        space.map(memory.clone(), 0, 4 * PAGE, 0x400000, vm::READ).unwrap();
+        drop(memory);
+        let before = account.stats()[0];
+        let current = crate::account::current();
+        let elsewhere = current.stats()[0];
+        space.unmap_range(0x401000, PAGE).unwrap();
+        assert_eq!(current.stats()[0], elsewhere);
+        // Two views and a mapping more, a page less.
+        assert_eq!(account.stats()[0], before + 2 * crate::memory::VIEW_METADATA + MAPPING_BYTES - PAGE);
+    }
+    {
+        // The limit: MAX_MAPPINGS adjacent reservations, then NoMemory for another and for a split.
+        let space = AddressSpace::new_in(crate::account::Account::new(64 << 20)).unwrap();
+        space.reserve(3 * PAGE, 0x100000, false).unwrap();
+        for i in 1..MAX_MAPPINGS as u64 {
+            space.reserve(PAGE, 0x103000 + (i - 1) * PAGE, false).unwrap();
+        }
+        let end = 0x103000 + (MAX_MAPPINGS as u64 - 1) * PAGE;
+        assert_eq!(space.reserve(PAGE, end, false), Err(Error::NoMemory));
+        assert_eq!(space.protect(0x101000, PAGE, vm::READ), Err(Error::NoMemory));
+        assert_eq!(count(&space), MAX_MAPPINGS);
+        space.unmap_range(0x100000, end - 0x100000).unwrap();
+        assert_eq!(count(&space), 0);
+    }
+    crate::println!("paging: mappings charged to their space, limit {} and quota refuse cleanly", MAX_MAPPINGS);
 }
 
 #[cfg(feature = "audit-test")]
@@ -1621,7 +1763,8 @@ fn audit_resident_copy() {
 
 #[cfg(feature = "audit-test")]
 fn audit_reservation_account() {
-    let account = crate::account::Account::new(PAGE);
+    // The root and one mapping.
+    let account = crate::account::Account::new(PAGE + MAPPING_BYTES);
     {
         let space = AddressSpace::new_in(account.clone()).unwrap();
         space.reserve(PAGE, 0x100000, false).unwrap();
@@ -1631,7 +1774,7 @@ fn audit_reservation_account() {
         ));
         assert_eq!(space.sizes(), (PAGE, 0));
         assert!(space.lookup(0x100000).is_none());
-        assert_eq!(account.stats()[0], PAGE);
+        assert_eq!(account.stats()[0], PAGE + MAPPING_BYTES);
     }
     assert_eq!(account.stats()[0], 0);
     crate::println!("paging: reserved backing obeys controlled task account quota");

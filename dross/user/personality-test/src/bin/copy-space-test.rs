@@ -235,8 +235,8 @@ fn windowed(system: Handle, bounded: bool) {
     if bounded {
         assert_eq!(status, Ok(()));
         assert_eq!(byte(target, 0x400000, None), 0x3c);
-        // The root table, the copied page and the three tables below the root.
-        assert!(used <= 5 * PAGE, "window charged {} bytes", used);
+        // The root table, the copied page, the tables below the root and the mapping's 256 bytes.
+        assert!(used <= 5 * PAGE + 256, "window charged {} bytes", used);
     }
     let whole = process(Some(account), "whole-target");
     let source_whole = process(None, "whole-source");
