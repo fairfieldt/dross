@@ -23,7 +23,7 @@ pub fn acknowledge() {
 /// Cover all online CPUs, including CPUs between process switches.
 pub fn synchronize() -> Result<(), Error> {
     let deadline = crate::time::now_ns().saturating_add(5_000_000_000);
-    let _serial = loop {
+    let serial = loop {
         if let Some(lock) = SERIAL.try_lock() {
             break lock;
         }
@@ -42,8 +42,11 @@ pub fn synchronize() -> Result<(), Error> {
             crate::platform::reschedule(cpu as u32);
         }
     }
+    // Generations are published in order, and each CPU's acknowledgement only grows, so a later one covers this.
+    // Waiting needs no lock, and must hold none: progress() lets other threads run here.
+    drop(serial);
     acknowledge();
-    while (0..online).any(|cpu| COMPLETED[cpu].load(Ordering::Acquire) != generation) {
+    while (0..online).any(|cpu| COMPLETED[cpu].load(Ordering::Acquire) < generation) {
         progress(deadline)?;
     }
     fence(Ordering::SeqCst);
