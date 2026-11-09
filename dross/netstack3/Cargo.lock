@@ -899,6 +899,7 @@ dependencies = [
  "netstack3_udp",
  "oscar-netstack3-native",
  "packet",
+ "packet_formats",
 ]
 
 [[package]]
