@@ -215,18 +215,23 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     complete();
 }
 
-/// Return work shared by architecture trap entries.
+/// Work before every return to user mode: system calls, traps, and a new thread's first entry. A thread can be killed
+/// while it waits for the CPU, where a kill neither wakes nor interrupts it, so check again after every switch.
 pub(crate) fn complete() {
-    crate::ipc::reap_deferred();
-    crate::mem::reap_stack_tables();
-    crate::heap::reap_deferred();
-    let me = sched::current();
-    if me.killed() {
+    loop {
+        crate::ipc::reap_deferred();
+        crate::mem::reap_stack_tables();
+        crate::heap::reap_deferred();
+        let me = sched::current();
+        if me.killed() {
+            drop(me);
+            sched::exit_current();
+        }
         drop(me);
-        sched::exit_current();
+        if !sched::preempt_point() {
+            return;
+        }
     }
-    drop(me);
-    sched::preempt_point();
 }
 
 /// Copies for a forwarded call's stopped caller, with the authority of its reply channel.

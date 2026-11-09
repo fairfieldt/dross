@@ -809,8 +809,7 @@ pub fn schedule() {
 }
 
 /// Runs on the new thread right after a switch: frees a thread that exited.
-#[unsafe(no_mangle)]
-extern "C" fn after_switch() {
+fn after_switch() {
     let r = cpu::this().sched.rq.lock().reap.take();
     if let Some(t) = &r {
         t.release_execution_resources();
@@ -827,6 +826,13 @@ extern "C" fn after_switch() {
     crate::ipc::reap_deferred();
     crate::mem::reap_stack_tables();
     crate::heap::reap_deferred();
+}
+
+/// A new thread's first code: finish the switch, then return to user mode as a system call does.
+#[unsafe(no_mangle)]
+extern "C" fn thread_entry() {
+    after_switch();
+    crate::syscall::complete();
 }
 
 /// Programs this CPU's timer for the earliest of: the slice end (only when others wait), sleep deadlines.

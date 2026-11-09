@@ -21,7 +21,7 @@ switch_stack:
     ret
 .global thread_start
 thread_start:
-    bl after_switch
+    bl thread_entry
     b trap_return
 .arch_extension fp
 .arch_extension simd
