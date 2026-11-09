@@ -6,6 +6,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod seat_key;
 mod test_disk;
 
 use alloc::{format, string::String, vec};
@@ -339,7 +340,9 @@ fn send_input(channel: Handle, input: Input) {
     try_send_input(channel, input).expect("bootstrap seat input");
 }
 fn try_send_input(channel: Handle, input: Input) -> Result<(), Error> {
-    let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
+    let bytes = Packet::new(0, 0, Message::Input(input))
+        .encode()
+        .map_err(|_| Error::InvalidArgs)?;
     sys::channel_write(channel, &bytes, &[])
 }
 /// A closed compositor is a failed session, but its remaining services still
@@ -1480,10 +1483,11 @@ impl SeatLines {
         println!("seat {line}");
         let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
         let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
-        let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
         match command {
-            "d" => Self::key(input, usage, true)?,
-            "u" => Self::key(input, usage, false)?,
+            "d" | "u" => match seat_key::usage(rest) {
+                Some(usage) => Self::key(input, usage, command == "d")?,
+                None => println!("seat: invalid key usage"),
+            },
             "h" => {
                 for state in [KeyState::Press, KeyState::Release] {
                     try_send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 })?;
