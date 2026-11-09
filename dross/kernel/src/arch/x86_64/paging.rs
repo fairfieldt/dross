@@ -1415,7 +1415,7 @@ impl AddressSpace {
     ) -> Result<R, Error> {
         if len == 0 {
             let _inner = self.inner.lock();
-            return Ok(f(ptr as *mut u8));
+            return Ok(with_sum(|| f(ptr as *mut u8)));
         }
         let end = ptr.checked_add(len).ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
@@ -1461,7 +1461,7 @@ impl AddressSpace {
             if !covered {
                 return Err(Error::InvalidArgs);
             }
-            return Ok(f(ptr as *mut u8));
+            return Ok(with_sum(|| f(ptr as *mut u8)));
         }
     }
 
@@ -1811,6 +1811,20 @@ impl RemoteBuffer {
             }
         }
     }
+}
+
+/// Runs `f` with user pages accessible to the kernel: SMAP faults on any other kernel access to them. Interrupt
+/// entry clears AC and IRET restores it, so an exception here returns into `f` still able to.
+pub fn with_sum<T>(f: impl FnOnce() -> T) -> T {
+    if !cpu::smap() {
+        return f();
+    }
+    // SAFETY: sets RFLAGS.AC; a compiler barrier, so no user access moves out of the window.
+    unsafe { core::arch::asm!("stac", options(nostack)) };
+    let value = f();
+    // SAFETY: as above, clearing it.
+    unsafe { core::arch::asm!("clac", options(nostack)) };
+    value
 }
 
 /// x86 instruction and data caches are coherent; order preceding stores before return.
