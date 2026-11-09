@@ -11,6 +11,9 @@ unsafe extern "system" {
 pub fn initialize(boot: &Bootstrap) -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
+        // Mesa/ACO's C++ tables require .init_array constructors before any
+        // driver call, just as the native mesa-frame entrypoint does.
+        dross_c_runtime::link();
         let connections: Vec<Handle> = boot.handles.iter().filter_map(|(name, handle)| (name == "gpu").then_some(*handle)).collect();
         if connections.len() != 1 { return Err("native RADV requires one explicit GPU connection".into()); }
         let status = unsafe { dross_mesa_gpud_initialize(connections[0].0) };
