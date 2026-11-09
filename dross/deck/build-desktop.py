@@ -119,19 +119,23 @@ TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
-# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc, each attempt reported. ADDRESS is the
-# machine's own, besides loopback, to tell the network path from trashcan itself.
+# Asks trashcan once a second until it answers. This BusyBox's wget has no --header, its nc no -w, and timeout
+# needs fork, which unixd lacks; so plain HTTP/1.0 through nc, which returns when the server closes. A refused
+# connection returns at once; init's check-timeout bounds an answer that never comes.
 body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
-for i in $(seq 1 12); do
+for i in $(seq 1 90); do
     for host in 127.0.0.1 ADDRESS; do
-        reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "$host" "${#body}" "$body" | nc -w 20 "$host" 8000)
-        echo "trashcan-check: attempt $i to $host at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | head -c 160)"
-        case "$reply" in
-        *output_text*) echo "trashcan-check: answered: $(echo "$reply" | tail -c 300)"; exit 0 ;;
+        reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body" | nc $host 8000 2>&1)
+        code=$?
+        case "$reply" in *output_text*)
+            echo "trashcan-check: $host answered at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | tail -c 400)"
+            exit 0 ;;
         esac
+        [ $((i % 10)) = 1 ] && echo "trashcan-check: $host:8000 at $(cut -d' ' -f1 /proc/uptime) s: exit $code $(echo "$reply" | tail -c 200)"
     done
-    sleep 2
+    sleep 1
 done
+echo "trashcan-check: no answer"
 exit 1
 '''
 
@@ -165,7 +169,9 @@ def launcher_line(args, values):
 def check_observation_ms(args):
     # A cold8MiB Wi-Fi phase took46.8s in results/deck-20261104/boot113/host-proof/report.json.
     # Keep a finite window for the current ONET/SSH proof after desktop/PTY checks.
-    return 120000 if getattr(args, 'wifi_credentials', None) is not None else 5000
+    # Otherwise long enough that the runner's log poll (an SSH call of up to 8 s, then 2 s: stability/mac_run.py)
+    # sees the verdict before the reset.
+    return 120000 if getattr(args, 'wifi_credentials', None) is not None else 20000
 
 
 def main(profile="deck"):
@@ -463,7 +469,7 @@ def stage_mac(args, mesa, target):
     channels0, clients0 = gpu_clients(gpu0)
     channels1, clients1 = gpu_clients(gpu1)
     data = args.data or not args.check
-    conf = ['check-timeout 120000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
+    conf = ['check-timeout 240000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
             *channels0, *channels1,
