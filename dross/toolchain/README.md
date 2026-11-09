@@ -153,21 +153,15 @@ repeats that edit/build/run check. Do not use it on a running or shared volume.
 The fixture's generated root grants the launcher fresh `source`, `files` and
 `programs` connections through the existing service broker.
 
-Native build-tool hosting is deferred until the application work is ready.
-The next workload is Quake/wgpu with a native game executable talking to a
-native graphics-service API; the service may retain its existing unixd/Mesa
-backend. Native Mesa is explicitly deferred. Networking and the graphics
-client/service bridge remain application-port work; Quake is not yet a native
-build success.
+Quake now passes the larger build/run acceptance below. The native game uses
+the new std backend and a delegated graphics channel; Mesa remains hosted
+through unixd. Native Mesa is explicitly deferred. Native build-tool hosting
+comes after the native application work.
 
-The larger follow-up workload is Quake/wgpu. Its current native window/input
-integration can be reused, but the client/server are Linux-ABI executables.
-Richter needs filesystem access, UDP, threads, clocks and standard library
-support. The dedicated C server needs a native C runtime/toolchain. For this phase, Mesa remains in the existing graphics-service backend; the
-native game process must use a capability-based client interface. Validate fixed demo frames, input,
-resize/close and local client/server gameplay separately from compiling the
-source on dross. GPU validation ultimately needs supported hardware; the first
-compiler/runtime checks can stay in VMs.
+The dedicated C server still needs a native C runtime/toolchain. Fixed demo
+frames are validated separately from multiplayer gameplay and physical GPU
+execution. The default packaged session remains the compatibility session
+until its launcher integration and hardware path are validated.
 
 ## Validation
 
@@ -254,9 +248,12 @@ close successfully, and leave the filesystem clean. The evidence includes the
 binary hash, source/build records, screenshots and serial output. This is a
 correctness check, not a D700 performance result.
 
-The passing build/run records are under `results/native-apps/quake-build-3/` and
-`results/native-quake/guest-built-runtime-2/`: 60 frames, 51 world frames and 34
-distinct world hashes. The in-guest executable hash matches the tested image.
+The passing build/run records are under `results/native-apps/quake-build-5/` and
+`results/native-quake/verified-guest-built-2/`: ten native executables build through
+unixd, and Quake renders 60 frames with 51 world frames and 34 distinct world
+hashes. The in-guest executable hash matches the tested image. Both records
+retain source snapshots; the runtime record also copies the original guest
+build record and verifies its snapshot hash.
 AArch64 and RV64 cross-build the same native game; their native std/thread/TLS/
 console/boot-time smoke tests also pass. Full game runtime acceptance is x86 so
 far. Hardware Memory import and production launcher/session migration remain

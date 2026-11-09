@@ -64,12 +64,12 @@ run(['python3',DROSS/'stage-image.py','--out',vm,'--init-conf',conf,'--rootfs',v
 spec = importlib.util.spec_from_file_location('quake_ui_qemu',DROSS/'desktop/ui-native/test-qemu.py')
 ui = importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
 os.environ['TIMEOUT'] = str(a.seconds)
-machine = ui.NetworkedMachine(vm,['-net','none','-drive',f'if=none,id=stick,format=raw,cache=none,file={disk}','-device','usb-storage,bus=xhci.0,drive=stick'],memory='4G')
-record = snapshot(DROSS,a.out,a.game,machine.qemu.args)
+record = snapshot(DROSS,a.out,a.game,[],paths=['.'])
 # A supplied executable can have been built from an earlier source snapshot.
 # Keep its build record/source separate from the harness tree used to launch it.
 record['harness_source'] = record.pop('source')
 record['harness_source_files'] = record.pop('source_files')
+record['harness_source_snapshot_sha256'] = record.pop('source_snapshot_sha256')
 build_record = a.game.parent.parent/'run.json' if a.game.parent.name == 'built' else None
 if build_record is not None and build_record.exists():
     built = json.loads(build_record.read_text())
@@ -88,10 +88,21 @@ if build_record is not None and build_record.exists():
     else:
         subprocess.run(['git','archive','--format=tar.gz',f'--output={a.out}/game-source.tar.gz',built['source'],'--','dross'],cwd=DROSS.parent,check=True)
 record.update(native_elf=check(a.game,'x86_64'),service_sha256=hashlib.sha256(a.service.read_bytes()).hexdigest(),pak0_sha256=hashlib.sha256((a.data/'id1/pak0.pak').read_bytes()).hexdigest(),frames=a.frames)
+# Validate and freeze the supplied build before starting a process we must reap.
+machine = ui.NetworkedMachine(vm,['-net','none','-drive',f'if=none,id=stick,format=raw,cache=none,file={disk}','-device','usb-storage,bus=xhci.0,drive=stick'],memory='4G')
+record['command'] = machine.qemu.args
 log = lambda: machine.log.read_text(errors='replace')
 try:
     with socket.socket(socket.AF_UNIX) as monitor:
-        monitor.connect(str(machine.monitor))
+        monitor_deadline = min(machine.end,time.monotonic()+10)
+        while True:
+            try:
+                monitor.connect(str(machine.monitor))
+                break
+            except (FileNotFoundError,ConnectionRefusedError):
+                if machine.qemu.poll() is not None or time.monotonic() >= monitor_deadline:
+                    raise RuntimeError('QEMU monitor did not become ready')
+                time.sleep(0.01)
         saved = False
         while machine.qemu.poll() is None:
             text = log()
