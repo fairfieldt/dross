@@ -89,7 +89,7 @@ ARM and software-only VM profiles keep that existing software path; they do not
 advertise a hardware-only adapter as playable. The launcher's `gpu-hardware=1`
 bootstrap profile selects the additional entry, with explicit `gpu-backend` and,
 for Vulkan, `gpu-bus`. Mac uses bus06 for both windowd and native import;
-Deck uses bus04. Each Dross process receives its own delegated GPU channels;
+Deck uses bus04. Each Dross GPU client receives its own delegated channels;
 Unix sockets remain the Linux VFIO transport. RV uses GLES/r600 and GPU readback,
 with no Vulkan bus selector.
 This does not establish cross-D700 import or acceptance of a second GPU's work.
