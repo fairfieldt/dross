@@ -109,13 +109,24 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual((self.mount/'DROSS-BOOT.LOG').read_bytes(), b'original trace')
         self.assertEqual((self.mount/'EFI/DROSS/DROSS.EFI').read_bytes(), b'original EFI')
         self.assertFalse(folder.exists())
-    def test_firmware_pxe_entries_for_the_dock_are_removed(self):
+    def test_new_dock_pxe_entries_are_preserved_and_keep_the_lease(self):
         self.stage(); self.next = None
         mac = '(A0-CE-C8-6F-E7-2D)'
         self.pxe = {'0001': f'Boot0001* EFI PXE 0 for IPv4 {mac}\tPciRoot(0x0)/MAC\n      dp: 02\n    data: 52 43\n',
                     '0002': f'Boot0002* EFI PXE 0 for IPv6 {mac}\tPciRoot(0x0)/MAC\n'}
-        receipt = deck_remote.restore(self.config)
-        self.assertEqual(receipt['firmware_pxe_removed'], ['0001', '0002']); self.assertEqual(self.raw_state(), self.raw)
+        pxe = copy.deepcopy(self.pxe)
+        with self.assertRaisesRegex(ValueError, 'unrelated EFI settings differ'):
+            deck_remote.restore(self.config)
+        self.assertEqual(self.pxe, pxe)
+        self.assertIsNone(self.entry)  # Only the precisely owned run entry was removed.
+        self.assertTrue((self.mount/'EFI'/('dross-run-'+self.token)).exists())
+    def test_matching_pxe_label_does_not_authorize_an_unrelated_loader(self):
+        self.stage(); self.next = None
+        self.pxe = {'0007': 'Boot0007* EFI PXE 0 for IPv4 (A0-CE-C8-6F-E7-2D) custom user option\tHD(1,GPT,other)/\\EFI\\OTHER\\USER.EFI\n'}
+        before = copy.deepcopy(self.pxe)
+        with self.assertRaisesRegex(ValueError, 'unrelated EFI settings differ'):
+            deck_remote.restore(self.config)
+        self.assertEqual(self.pxe, before)
     def test_other_new_entries_still_keep_the_lease(self):
         self.stage(); self.next = None
         self.pxe = {'0003': 'Boot0003* EFI PXE 0 for IPv4 (00-11-22-33-44-55)\tPciRoot(0x0)/MAC\n'}

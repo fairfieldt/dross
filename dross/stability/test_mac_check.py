@@ -123,6 +123,27 @@ class BackendTests(unittest.TestCase):
             self.assertIn('-i', ran[0]); self.assertIn('root@192.168.0.66', ran[0])
             self.assertEqual((out/'during-memory.txt').read_bytes(), b'Mem: 1\n')
 
+    def test_failed_or_timed_out_steps_fail_even_after_their_expected_marker(self):
+        for exit_code in (7, 'timeout'):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp); out = root/'out'; out.mkdir()
+                options = {'required': ['all checks passed'], 'during': [
+                    {'name': 'probe', 'after': 'ready', 'host': ['probe'], 'expect': 'expected'}]}
+                backend = mac_check.CheckBackend(out, 'indite', 7, self.manifest(root, options))
+                (out/'netlog.txt').write_text(f'DROSS_SOURCE_SHA={SOURCE}\nready\nall checks passed\n')
+                def run(command, **kwargs):
+                    if command == ['probe']:
+                        if exit_code == 'timeout':
+                            raise subprocess.TimeoutExpired(command, 1, output=b'expected\n')
+                        return subprocess.CompletedProcess(command, exit_code, b'expected\n', b'')
+                    return subprocess.CompletedProcess(command, 0, 'indite\n'+'1'*8+'-1111-1111-1111-'+'1'*12+'\n', '')
+                with patch.object(mac_check.subprocess, 'run', run), patch.object(mac_check.time, 'sleep', lambda s: None):
+                    result = backend.observe('old', SOURCE, 30, lambda: False)
+                self.assertTrue(result['returned'] and result['source_matches'])
+                self.assertTrue(result['during'][0]['expected_seen'])
+                self.assertEqual(result['native_failures'], [f'step failed: probe (exit {exit_code})'])
+                self.assertEqual((out/'during-probe.txt').read_bytes(), b'expected\n')
+
     def test_execute_fails_on_log_failure_but_restores(self):
         class Fake:
             def action(self, name, config, image=None):

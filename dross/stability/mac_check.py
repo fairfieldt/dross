@@ -164,6 +164,7 @@ class CheckBackend(mac_run.Backend):
             self.stop_receiver()
         verdict = judge(self.netlog(), source, self.options)
         verdict['native_failures'] += ['step not run: '+s['name'] for i, s in enumerate(steps) if i not in {d['index'] for d in done}]
+        verdict['native_failures'] += [f"step failed: {d['name']} (exit {d['exit']})" for d in done if d['exit'] != 0]
         verdict['native_failures'] += ['step output lacks its expected text: '+d['name'] for d in done if d.get('expected_seen') is False]
         result = {'returned': returned is not None, 'old_linux_responsive': old_live, 'during': done, **verdict}
         if returned: result['boot_id'] = returned

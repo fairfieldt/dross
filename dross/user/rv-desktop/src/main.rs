@@ -293,7 +293,9 @@ impl Display {
         let stopped = sent.and_then(|()| sys::process_wait(driver.process, sys::after_ms(5000)));
         if stopped == Ok(0) { println!("rv-desktop: gpud stopped its rings PASS"); }
         else { println!("rv-desktop: gpud stop failed: {stopped:?}"); }
-        for handle in [driver.process, driver.present, driver.cursor, driver.staging] { let _ = sys::close(handle); }
+        // The CONNECT authority is owned here too; release it after the bounded stop,
+        // before dropping the process handle and the remaining delegated resources.
+        for handle in [driver.gpu, driver.process, driver.present, driver.cursor, driver.staging] { let _ = sys::close(handle); }
         stopped == Ok(0)
     }
 }

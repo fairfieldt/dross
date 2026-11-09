@@ -129,7 +129,7 @@ fn main() -> Result<()> {
         required("quake-image")?,
         &["oscar-quake-wgpu"],
         &env,
-        Some(n(qb.send())?),
+        Some(n(n(dross_rt::protocol::gpu::connections(&b, qb))?.send())?),
     ))?;
     let mut stage = 0;
     let mut stage_frame = 0;
