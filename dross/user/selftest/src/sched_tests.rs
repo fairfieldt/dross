@@ -11,8 +11,12 @@ const DEADLINE_MS: u64 = 1000;
 
 /// Lets the caller block first, so on one CPU it isn't waiting to run beside the test.
 fn settle() {
+    settle_for(5);
+}
+
+fn settle_for(ms: u64) {
     let n = sys::notify_create().unwrap();
-    let _ = sys::notify_wait(n, sys::after_ms(5));
+    let _ = sys::notify_wait(n, sys::after_ms(ms));
     sys::close(n).unwrap();
 }
 
@@ -49,11 +53,10 @@ pub fn join_wake(cpu: u64) -> u64 {
             let shared = Arc::new(Shared::default());
             let (sc, sb) = (shared.clone(), shared.clone());
             let c = thread::spawn(cpu, move || spin(&sc.stop, &sc.after, &sc.count)).unwrap();
+            // B sleeps rather than spinning, so it can't run out its time and exit before A waits for it: then C,
+            // queued ahead of A, would rightly run first.
             let b = thread::spawn(cpu, move || {
-                let end = sys::after_ms(20);
-                while sys::clock() < end {
-                    core::hint::spin_loop();
-                }
+                settle_for(20);
                 sb.after.store(true, Ordering::Release);
             })
             .unwrap();
