@@ -937,36 +937,38 @@ impl AddressSpace {
     /// ranges get zeroed memory when they first become accessible.
     pub fn protect(&self, addr: u64, len: u64, flags: u64) -> Result<(), Error> {
         let end = Self::check_range(addr, len)?;
-        let mut inner = self.inner.lock();
-        // Covered without holes?
-        let mut at = addr;
-        for (&s, m) in inner.mappings.range(..end) {
-            if s + m.len <= at {
-                continue;
+        // Backing for reservations is made before `inner` is taken: zeroing gigabytes takes a second, and this CPU
+        // keeps taking interrupts meanwhile. The range must then still hold the same reservations, or this tries
+        // again; backing that went unused is freed without the lock.
+        let mut backing: Vec<(u64, u64, Option<Arc<Memory>>)> = Vec::new();
+        let mut wanted: Vec<(u64, u64)> = Vec::new();
+        let mut inner = loop {
+            let inner = self.inner.lock();
+            Self::check_protect(&inner, addr, end, flags)?;
+            wanted.clear();
+            if flags != 0 {
+                for (&s, m) in inner.mappings.range(..end) {
+                    if s + m.len > addr && m.mem.is_none() {
+                        wanted.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                        wanted.push((s.max(addr), (s + m.len).min(end) - s.max(addr)));
+                    }
+                }
             }
-            if s > at {
-                return Err(Error::NotFound);
+            if wanted.len() == backing.len()
+                && wanted.iter().zip(&backing).all(|(w, b)| *w == (b.0, b.1))
+            {
+                break inner;
             }
-            at = s + m.len;
-            if at >= end {
-                break;
+            drop(inner);
+            backing.clear();
+            backing
+                .try_reserve_exact(wanted.len())
+                .map_err(|_| Error::NoMemory)?;
+            for &(start, len) in &wanted {
+                let memory = Memory::anonymous_paged_in(len, self.account.clone())?;
+                backing.push((start, len, Some(Arc::new(memory))));
             }
-        }
-        if at < end {
-            return Err(Error::NotFound);
-        }
-        // Validate every mapping's ceiling before changing any part of the range.
-        if flags & !(vm::READ | vm::WRITE | vm::EXECUTE) != 0 {
-            return Err(Error::InvalidArgs);
-        }
-        let effective = flags | if flags != 0 { vm::READ } else { 0 };
-        if inner.mappings.range(..end).any(|(&s, m)| {
-            s + m.len > addr
-                && (effective & !m.max_flags != 0
-                    || (flags & vm::WRITE != 0 && m.mem.as_ref().is_some_and(|mm| !mm.writable())))
-        }) {
-            return Err(Error::AccessDenied);
-        }
+        };
         Self::split(&mut inner, addr)?;
         Self::split(&mut inner, end)?;
         let keys: Vec<u64> = inner.mappings.range(addr..end).map(|(&k, _)| k).collect();
@@ -974,10 +976,12 @@ impl AddressSpace {
         for &k in &keys {
             let mut m = inner.mappings.get(&k).unwrap().clone();
             if m.mem.is_none() && flags != 0 {
-                m.mem = Some(Arc::new(Memory::anonymous_paged_in(
-                    m.len,
-                    self.account.clone(),
-                )?));
+                let made = backing
+                    .iter_mut()
+                    .find(|(start, len, _)| *start == k && *len == m.len)
+                    .and_then(|(_, _, memory)| memory.take())
+                    .expect("backing made for every reservation in the range");
+                m.mem = Some(made);
                 m.offset = 0;
             }
             m.flags = flags | (m.flags & FORK_SHARED);
@@ -1008,6 +1012,39 @@ impl AddressSpace {
         }
         drop(inner);
         self.finish(addr, len, Vec::new());
+        Ok(())
+    }
+
+    /// `protect`'s checks: [addr, end) covered without holes, and every mapping's ceiling allowing `flags`.
+    fn check_protect(inner: &Inner, addr: u64, end: u64, flags: u64) -> Result<(), Error> {
+        let mut at = addr;
+        for (&s, m) in inner.mappings.range(..end) {
+            if s + m.len <= at {
+                continue;
+            }
+            if s > at {
+                return Err(Error::NotFound);
+            }
+            at = s + m.len;
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            return Err(Error::NotFound);
+        }
+        // Validate every mapping's ceiling before changing any part of the range.
+        if flags & !(vm::READ | vm::WRITE | vm::EXECUTE) != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        let effective = flags | if flags != 0 { vm::READ } else { 0 };
+        if inner.mappings.range(..end).any(|(&s, m)| {
+            s + m.len > addr
+                && (effective & !m.max_flags != 0
+                    || (flags & vm::WRITE != 0 && m.mem.as_ref().is_some_and(|mm| !mm.writable())))
+        }) {
+            return Err(Error::AccessDenied);
+        }
         Ok(())
     }
 

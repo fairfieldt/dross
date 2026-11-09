@@ -366,12 +366,10 @@ impl Memory {
         Self::anonymous_paged_in(size, crate::account::current())
     }
 
+    /// For a caller that holds no spin lock, as with `anonymous_preemptible`: Linux maps gigabytes this way, and
+    /// this CPU keeps taking interrupts and running other threads while they are zeroed.
     pub fn anonymous_paged_in(size: u64, account: Arc<Account>) -> Result<Memory, Error> {
-        Self::paged_in(size, account, false)
-    }
-
-    fn paged_in(size: u64, account: Arc<Account>, preemptible: bool) -> Result<Memory, Error> {
-        let mut memory = Self::allocate_in(size, false, false, account, preemptible)?;
+        let mut memory = Self::allocate_in(size, false, false, account, true)?;
         let count = (size / PAGE) as usize;
         let mut pages = Vec::new();
         pages
@@ -380,8 +378,17 @@ impl Memory {
         let Kind::Pages(frames) = &memory.kind else {
             unreachable!()
         };
+        let window = |i: usize| {
+            if i % WINDOW_PAGES == WINDOW_PAGES - 1 {
+                crate::sched::preemption_window();
+            }
+        };
+        let frames = frames.iter().enumerate().map(|(i, &phys)| {
+            window(i);
+            phys
+        });
         // On failure `memory` still owns its frames and charge.
-        let set = match FrameSet::new(frames.iter().copied(), memory._charge.take().unwrap()) {
+        let set = match FrameSet::new(frames, memory._charge.take().unwrap()) {
             Ok(set) => set,
             Err(charge) => {
                 memory._charge = Some(charge);
@@ -389,7 +396,10 @@ impl Memory {
             }
         };
         memory.kind = Kind::Pages(Vec::new());
-        pages.extend((0..count).map(|i| set.page(i)));
+        pages.extend((0..count).map(|i| {
+            window(i);
+            set.page(i)
+        }));
         memory.kind = Kind::SharedPages(pages);
         Ok(memory)
     }
