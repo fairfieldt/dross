@@ -271,9 +271,9 @@ pub fn audit_test() {
     crate::println!("sched: stopped process rejects thread publication");
 }
 
-/// Turns the code running on this CPU (boot flow) into its idle thread.
-pub fn init_cpu() {
-    let pc = cpu::this();
+/// Makes `pc`'s idle thread, which runs on the stack the CPU starts on. Device-tree boards do this for each CPU
+/// before starting it, so that the CPU itself allocates nothing.
+pub fn prepare_cpu(pc: &cpu::PerCpu) {
     let idle = Arc::new(Thread {
         upcall: AtomicBool::new(false),
         tid: 0,
@@ -294,11 +294,20 @@ pub fn init_cpu() {
         killed: AtomicBool::new(false),
         xsave: AtomicU64::new(0),
     });
+    pc.sched.rq.lock().idle = Some(idle);
+}
+
+/// Turns the code running on this CPU (boot flow) into its idle thread.
+pub fn init_cpu() {
+    let pc = cpu::this();
+    if pc.sched.rq.lock().idle.is_none() {
+        prepare_cpu(pc);
+    }
+    let mut rq = pc.sched.rq.lock();
+    let idle = rq.idle.clone().expect("idle thread");
     // The idle thread runs on the CPU's boot stack, which is never freed: keep it out of `Drop`.
     core::mem::forget(idle.clone());
-    let mut rq = pc.sched.rq.lock();
-    rq.current = Some(idle.clone());
-    rq.idle = Some(idle);
+    rq.current = Some(idle);
     rq.cr3 = arch::page_root();
 }
 

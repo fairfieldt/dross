@@ -12,7 +12,7 @@ use crate::{
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 use crate::arch::StackBounds;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use fdt::{Fdt, node::FdtNode};
 
 /// What differs between boards once each has its console, its early page tables and the tree.
@@ -95,8 +95,9 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
     let (boot, hooks, stack) = unsafe { &*(state as *const (Boot<'_, '_>, &H, StackBounds)) };
     let fdt = boot.fdt;
     crate::time::init(boot.hz);
-    cpu::init(0, boot.cpu, *stack);
-    cpu::publish(cpu::this());
+    let pc = cpu::prepare(0, boot.cpu, *stack);
+    cpu::enter(pc);
+    cpu::publish(pc);
     sched::init_cpu();
     crate::irq::init(fdt);
     crate::irq::init_cpu();
@@ -135,15 +136,14 @@ const CLAIMED: u32 = 1;
 const READY: u32 = 2;
 const ABANDONED: u32 = 3;
 
-/// What a starting CPU finds at the top of its stack, where the boot CPU put it. A CPU given up on keeps both, so
-/// if it comes up later it reads its own, sees it's too late, and stops. Until the boot CPU publishes it, no other
-/// CPU can find it.
+/// What a starting CPU finds at the top of its stack, where the boot CPU put it: its state, and the block the boot
+/// CPU made for it, with its panic stack and idle thread, so that it allocates nothing itself. A CPU given up on
+/// keeps its stack, so if it comes up later it reads this, sees it's too late, and stops. Until the boot CPU
+/// publishes it, no other CPU can find it.
 #[repr(C, align(16))]
 struct Start {
-    index: u32,
     state: AtomicU32,
-    stack: u64,
-    cpu: AtomicU64,
+    cpu: u64,
 }
 
 /// Starts the other CPUs the tree enables, up to `cpu::MAX_CPUS`, one at a time. One that doesn't start within a
@@ -172,14 +172,17 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
         }
         let base = mem::alloc_stack(STACK_PAGES);
         let start = (base + (STACK_PAGES * 4096 - size_of::<Start>()) as u64) as *mut Start;
+        let pc = cpu::prepare(index, hooks.id(reg), StackBounds { limit: base, top: start as u64 });
+        sched::prepare_cpu(pc);
         // SAFETY: the top of a fresh stack nothing else uses yet.
         let start = unsafe {
-            start.write(Start { index, state: AtomicU32::new(WAITING), stack: base, cpu: AtomicU64::new(0) });
+            start.write(Start { state: AtomicU32::new(WAITING), cpu: &raw const *pc as u64 });
             &*start
         };
         if let Err(status) = hooks.start(reg, start as *const Start as u64) {
             // A phone with no console shouldn't die because one core refused.
             crate::println!("{}: CPU {reg:#x} refused to start: {} {status}", H::NAME, H::FIRMWARE);
+            cpu::discard(pc);
             mem::free_stack(base, STACK_PAGES);
             continue;
         }
@@ -192,15 +195,17 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
             READY => {}
             WAITING => {
                 crate::println!("{}: CPU {reg:#x} didn't start; going on without it", H::NAME);
+                // It never claimed its block, so it never will.
+                cpu::discard(pc);
                 continue;
             }
             _ => {
+                // Its block, panic stack and idle thread stay its own: it may be using them.
                 crate::println!("{}: CPU {reg:#x} didn't finish starting; going on without it", H::NAME);
                 continue;
             }
         }
-        // SAFETY: what it set up for itself before it said it was ready, and never frees.
-        cpu::publish(unsafe { &*(start.cpu.load(Ordering::Acquire) as *const cpu::PerCpu) });
+        cpu::publish(pc);
         crate::smp::set_online(index + 1);
     }
 }
@@ -213,10 +218,12 @@ pub fn ap(id: u32, start: u64) -> ! {
         // Given up on: its index may be another CPU's by now.
         cpu::halt_forever();
     }
-    cpu::init(start.index, id, StackBounds { limit: start.stack, top: start as *const Start as u64 });
+    // SAFETY: made for this CPU, and freed only if it never claims it.
+    let pc = unsafe { &*(start.cpu as *const cpu::PerCpu) };
+    debug_assert_eq!(pc.apic_id, id);
+    cpu::enter(pc);
     sched::init_cpu();
     crate::irq::init_cpu();
-    start.cpu.store(cpu::this() as *const cpu::PerCpu as u64, Ordering::Release);
     if start.state.compare_exchange(CLAIMED, READY, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // Too slow: nobody knows of this CPU, and another may have its index.
         cpu::halt_forever();

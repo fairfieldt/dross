@@ -62,8 +62,9 @@ impl PerCpu {
 pub fn mpidr_affinity(mpidr: u64) -> u32 {
     (mpidr & 0xff_ffff) as u32 | (((mpidr >> 32) & 0xff) as u32) << 24
 }
-/// Sets up this CPU, running on `stack`. Others find it once it's published.
-pub fn init(index: u32, affinity: u32, stack: crate::arch::StackBounds) {
+/// Makes a CPU's block, for the CPU that will run on `stack`, and its panic stack. The boot CPU does this for every
+/// CPU, so that one starting allocates nothing.
+pub fn prepare(index: u32, affinity: u32, stack: crate::arch::StackBounds) -> &'static mut PerCpu {
     let p = crate::mem::alloc_zeroed(size_of::<PerCpu>().div_ceil(4096), 4096) as *mut PerCpu;
     unsafe {
         p.write(PerCpu {
@@ -78,7 +79,21 @@ pub fn init(index: u32, affinity: u32, stack: crate::arch::StackBounds) {
             // Avoid a large runtime constructor frame on the bootstrap/AP stacks.
             sched: const { crate::sched::Cpu::new() },
         });
-        asm!("msr tpidr_el1, {}", in(reg) p);
+        &mut *p
+    }
+}
+/// Frees what `prepare` made for a CPU that never ran with it.
+pub fn discard(cpu: &'static mut PerCpu) {
+    let (block, panic_stack) = (cpu.self_ptr, cpu.panic_stack);
+    // SAFETY: nothing else refers to it: it was never entered or published.
+    unsafe { core::ptr::drop_in_place(&raw mut *cpu) };
+    crate::mem::free_stack(panic_stack - (PANIC_STACK_PAGES * 4096) as u64, PANIC_STACK_PAGES);
+    crate::mem::free_virt(block, size_of::<PerCpu>().div_ceil(4096));
+}
+/// Sets up this CPU, running on its block's stack, with that block. Others find it once it's published.
+pub fn enter(cpu: &PerCpu) {
+    unsafe {
+        asm!("msr tpidr_el1, {}", in(reg) cpu.self_ptr);
     }
     unsafe extern "C" {
         fn a64_vectors();
