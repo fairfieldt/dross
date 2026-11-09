@@ -17,6 +17,9 @@ copied through native channels in 48 KiB chunks, with a 32 MiB body limit and
 bounded assembly/send deadlines. Only the final chunk can attach one capability,
 used solely by the Memory-import request. Invalid framing, replies and uncertain
 transport outcomes retire the connection; commands are never replayed.
+Version 2 carries upload and readback byte vectors as raw byte regions;
+descriptors and command batches keep their JSON representation. Build the native
+client and hosted helper together: the framing rejects other wire versions.
 
 The client records encoder/pass commands locally and retains their resource
 references until the service creates a real command buffer. The service retains

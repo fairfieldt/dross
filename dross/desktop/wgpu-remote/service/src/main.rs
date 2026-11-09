@@ -16,7 +16,7 @@ fn main() -> Result<()> {
         transport::deadline(),
     )?;
     ensure!(attachment.is_none(), "unexpected graphics open attachment");
-    let first: Request = serde_json::from_slice(&bytes)?;
+    let first = oscar_wgpu_wire::codec::decode_request(&bytes)?;
     let Request::Open {
         features,
         ref limits,
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
         endpoint.as_handle(),
         transport::RESPONSE,
         1,
-        &serde_json::to_vec(&reply)?,
+        &oscar_wgpu_wire::codec::encode_response(&reply)?,
         None,
         transport::deadline(),
     )?;
@@ -88,8 +88,7 @@ fn main() -> Result<()> {
                 break;
             }
         };
-        let result = serde_json::from_slice::<Request>(&bytes)
-            .map_err(anyhow::Error::from)
+        let result = oscar_wgpu_wire::codec::decode_request(&bytes)
             .and_then(|request| service.handle(request, attachment));
         let failed = result.is_err();
         let reply = result.unwrap_or_else(|error| Response::Error(format!("{error:#}")));
@@ -97,7 +96,7 @@ fn main() -> Result<()> {
             endpoint.as_handle(),
             transport::RESPONSE,
             id,
-            &serde_json::to_vec(&reply)?,
+            &oscar_wgpu_wire::codec::encode_response(&reply)?,
             None,
             transport::deadline(),
         )?;

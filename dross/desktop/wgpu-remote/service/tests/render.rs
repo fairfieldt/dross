@@ -12,9 +12,13 @@ impl std::fmt::Debug for Loopback {
 impl oscar_wgpu_client::Rpc for Loopback {
     fn call(&self, request: Request, attachment: Option<OwnedHandle>) -> Result<Response> {
         assert!(attachment.is_none());
-        let request = serde_json::from_slice(&serde_json::to_vec(&request)?)?;
+        let request = oscar_wgpu_wire::codec::decode_request(
+            &oscar_wgpu_wire::codec::encode_request(&request)?,
+        )?;
         let response = self.0.lock().unwrap().handle(request, None)?;
-        Ok(serde_json::from_slice(&serde_json::to_vec(&response)?)?)
+        oscar_wgpu_wire::codec::decode_response(
+            &oscar_wgpu_wire::codec::encode_response(&response)?,
+        )
     }
 }
 #[test]

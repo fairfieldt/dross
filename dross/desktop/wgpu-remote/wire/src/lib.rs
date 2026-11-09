@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 pub use wgpu_types as w;
 pub mod transport;
+pub mod codec;
 pub type Id = u64;
 pub const MAX_BODY: usize = 32 << 20;
 pub const MAX_OBJECTS: usize = 65536;

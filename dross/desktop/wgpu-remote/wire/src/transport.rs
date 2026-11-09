@@ -44,7 +44,7 @@ pub fn send(
         let offset = index * CHUNK;
         let mut header = [0; HEADER];
         header[..4].copy_from_slice(b"OGFX");
-        header[4..6].copy_from_slice(&1u16.to_le_bytes());
+        header[4..6].copy_from_slice(&2u16.to_le_bytes());
         header[6..8].copy_from_slice(&kind.to_le_bytes());
         header[8..16].copy_from_slice(&id.to_le_bytes());
         header[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
@@ -72,7 +72,7 @@ impl Header {
             bytes.len() > HEADER
                 && bytes.len() <= HEADER + CHUNK
                 && &bytes[..4] == b"OGFX"
-                && bytes[4..6] == [1, 0],
+                && bytes[4..6] == [2, 0],
             "invalid graphics chunk header"
         );
         let h = Self {
@@ -157,7 +157,7 @@ impl Connection {
                 .as_ref()
                 .ok_or_else(|| anyhow!("graphics connection retired"))?
                 .as_handle();
-            let bytes = serde_json::to_vec(request)?;
+            let bytes = super::codec::encode_request(request)?;
             let end = deadline();
             send(endpoint, REQUEST, id, &bytes, attachment, end)?;
             let (bytes, attachment) = receive(endpoint, RESPONSE, id, end)?;
@@ -165,7 +165,7 @@ impl Connection {
                 attachment.is_none(),
                 "unexpected graphics response attachment"
             );
-            let response = serde_json::from_slice(&bytes)?;
+            let response = super::codec::decode_response(&bytes)?;
             match response {
                 super::Response::Error(e) => Err(anyhow!("graphics service: {e}")),
                 other => Ok(other),
@@ -184,7 +184,7 @@ mod tests {
     fn header(total: u32, offset: u32, n: usize) -> Vec<u8> {
         let mut bytes = vec![0; HEADER + n];
         bytes[..4].copy_from_slice(b"OGFX");
-        bytes[4] = 1;
+        bytes[4] = 2;
         bytes[6] = 1;
         bytes[8] = 1;
         bytes[16..20].copy_from_slice(&total.to_le_bytes());
@@ -205,7 +205,7 @@ mod tests {
             assert!(Header::parse(&bad).is_err());
         }
         let mut bad = header(10, 0, 10);
-        bad[4] = 2;
+        bad[4] = 1;
         assert!(Header::parse(&bad).is_err());
         for n in 0..HEADER + 10 {
             assert!(Header::parse(&header(10, 0, 10)[..n]).is_err());
