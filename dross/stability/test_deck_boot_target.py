@@ -105,7 +105,7 @@ class CustodyTests(unittest.TestCase):
     def test_dross_keeps_actual_legacy_lock_until_verified_return(self):
         cfg=config();states=[]
         with tempfile.TemporaryDirectory() as directory:
-            out=Path(directory)/'results';out.mkdir();lock=Path(directory)/'deck.lock'
+            out=Path(directory)/'results';out.mkdir();(out/'RETURN').touch();lock=Path(directory)/'deck.lock'
             def check_lock():
                 if shutil.which('lockf'):
                     return subprocess.run(['lockf','-k','-s','-t','0',str(lock),'true'],capture_output=True).returncode
@@ -113,11 +113,13 @@ class CustodyTests(unittest.TestCase):
                 return subprocess.run([sys.executable,'-c',code,str(lock)],capture_output=True).returncode
             def run(cfg,target,backend,path):
                 states.append((target,check_lock()))
+                if target=='steamos':self.assertEqual(path.name,'return-proof')
                 return {'status':'pass','target_verified':True,'safe_to_release':target=='steamos'}
             with patch.dict(os.environ,{'GPUQ_TICKET':'131'}),patch.object(deck_boot_target,'LEGACY_LOCK',lock), \
                  patch.object(deck_boot_target.controller_identity,'inspect',return_value={'fixture':True}), \
                  patch.object(deck_boot_target,'lease_state',return_value={'state':'running'}), \
-                 patch.object(deck_boot_target,'execute',side_effect=run):
+                 patch.object(deck_boot_target,'execute',side_effect=run), \
+                 patch.object(deck_boot_target,'hold_unsafe',side_effect=AssertionError('unexpected unsafe hold')):
                 result=deck_boot_target.worker(cfg,'dross',out,0)
             self.assertEqual([s[0] for s in states],['dross','steamos']);self.assertTrue(all(s[1]!=0 for s in states))
             self.assertTrue(result['safe_to_release']);self.assertEqual(check_lock(),0)

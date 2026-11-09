@@ -270,7 +270,7 @@ def worker(cfg,target,out,hold_seconds,receipt_path=None):
             while time.monotonic()<deadline and not any((out/name).exists() for name in ('RETURN','STOP')):
                 if lease_state(ticket).get('yield_requested'):break
                 time.sleep(min(2,max(0,deadline-time.monotonic())))
-            returned=out/'return';returned.mkdir(mode=0o700)
+            returned=out/'return-proof';returned.mkdir(mode=0o700)
             cleanup=execute(cfg,'steamos',Backend(returned,cfg,ticket,identity,receipt),returned)
             result={**result,'safe_to_release':cleanup['safe_to_release'],'return':cleanup,
                     'status':'pass' if cleanup['status']=='pass' else 'fail','phase':'returned' if cleanup['safe_to_release'] else 'recovery-required'}
