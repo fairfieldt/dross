@@ -44,6 +44,11 @@ static LOCAL_MMIO: AtomicU64 = AtomicU64::new(0);
 /// APIC timer counts (divide by 16) per 2^32 TSC ticks, for one-shot mode.
 static COUNTS_PER_TSC: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the local APICs run in x2APIC mode (32-bit IDs).
+pub fn x2apic() -> bool {
+    USE_X2.load(Ordering::Relaxed)
+}
+
 pub fn id() -> u32 {
     let id = read(X2_ID) as u32;
     if USE_X2.load(Ordering::Relaxed) { id } else { id >> 24 }

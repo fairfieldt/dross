@@ -1,6 +1,6 @@
 #!/bin/sh
 # Boots dross in QEMU (q35, OVMF) shaped like a Mac Pro 6,1: an Ivy Bridge CPU with 24 threads, an Intel
-# IOMMU without interrupt remapping, the kernel log on stdio (and in target/qemu.log), plus QEMU's edu test
+# IOMMU with interrupt remapping, the kernel log on stdio (and in target/qemu.log), plus QEMU's edu test
 # device for the driver path, and a USB keyboard and mouse on an xHCI controller (typed on through the
 # monitor). Exits 0 when init reports that every check passed and the IOMMU stopped the edu driver's deliberate
 # DMA to an unmapped address.
@@ -21,14 +21,14 @@ case "$IOMMU" in
     *) echo "IOMMU must be intel or amd" >&2; exit 1 ;;
 esac
 run_vm() {
+    # Interrupt remapping, as on the Deck and the Mac Pro; under KVM it needs the IOAPIC in QEMU (split irqchip).
+    split=""
+    case "$accel" in kvm*) split="-machine kernel-irqchip=split" ;; esac
     if [ "$IOMMU" = amd ]; then
-        # Interrupt remapping as on the Deck; under KVM it needs the IOAPIC in QEMU (split irqchip).
-        split=""
-        case "$accel" in kvm*) split="-machine kernel-irqchip=split" ;; esac
         python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
             -device amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi $split "$@"
     else
-        python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
+        python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device intel-iommu,intremap=on $split "$@"
     fi
 }
 case "${USB_HUBS:-0}" in

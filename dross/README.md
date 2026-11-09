@@ -170,7 +170,7 @@ cargo test -p acpi-tables -p pmm        # host tests, including the Mac Pro tabl
 ```
 
 `run-qemu.sh` boots a q35 machine shaped like the Mac Pro (Ivy Bridge CPU, 12 cores x 2 threads, an Intel
-IOMMU without interrupt remapping) plus QEMU's `edu` device and an xHCI controller with a full-speed keyboard and
+IOMMU with interrupt remapping) plus QEMU's `edu` device and an xHCI controller with a full-speed keyboard and
 a high-speed mouse. Once usbd reports its devices ready, the script types "ab", moves the mouse and clicks
 through QEMU's monitor. It exits 0 when init reports that every check passed (usbd saw the input) and the kernel
 logged the IOMMU fault for the edu driver's deliberate DMA to an unmapped address. The log is in
@@ -446,9 +446,10 @@ and the CPU kept reading stale data. Open: writes the IOMMU blocks log no fault 
 From the 12-core model's ACPI tables (`acpi/tests/macpro61`) and Linux on the same machine:
 
 - 24 CPUs, x2APIC IDs 0-11 and 16-27; two I/O APICs (GSIs 0-23 and 24-47); LINT1 is NMI on every CPU.
-- One VT-d unit for all devices, 46-bit DMA, **no interrupt remapping**: a device that can DMA can also
-  write MSIs, so drivers in userspace are isolated against faults, not against malice. One reserved region
-  (RMRR) for the USB controllers at 00:1a.0 and 00:1d.0.
+- One VT-d unit for all devices, 46-bit DMA. The DMAR table's INTR_REMAP flag is clear and it lists no IOAPIC,
+  so Linux runs without interrupt remapping, but the unit reports it (ECAP 0xf020de: IR, EIM, QI). dross keeps
+  the IOAPIC masked and turns remapping on, so a device can raise only the vectors given to it. One reserved
+  region (RMRR) for the USB controllers at 00:1a.0 and 00:1d.0.
 - ECAM at 0xe0000000 for buses 0-255; HPET at 0xfed00000; reset by writing 6 to I/O port 0xcf9; soft-off
   is SLP_TYP 7.
 - The TCO watchdog can't be used: the firmware locks its NO_REBOOT bit (Linux: "unable to reset NO_REBOOT

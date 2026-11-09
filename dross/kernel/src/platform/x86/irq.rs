@@ -1,8 +1,8 @@
 //! Device interrupts as notifications: an MSI vector on a chosen CPU signals bits on a notification. The driver
-//! (or pcid for it) writes the returned address and data into the device's MSI capability. With AMD-Vi interrupt
-//! remapping the data indexes the requesting device's remapping table, so a device can raise only the vectors
-//! allocated to it. Without remapping (the Mac Pro) the address names the CPU directly, and the MSI window
-//! reservation plus vector hardening (interrupts.rs) are what limit a device.
+//! (or pcid for it) writes the returned address and data into the device's MSI capability. With interrupt
+//! remapping (AMD-Vi on the Deck, VT-d on the Mac Pro) they name a remapping entry that accepts only the requesting
+//! function, so a device can raise only the vectors allocated to it. Without remapping the address names the CPU
+//! directly, and the MSI window reservation plus vector hardening (interrupts.rs) are what limit a device.
 
 use alloc::sync::Arc;
 use dross_abi::Error;
@@ -54,10 +54,10 @@ impl Interrupt {
         if remapping {
             let bdf = requester.unwrap();
             // Dropping `irq` on failure frees the vector.
-            let index = crate::iommu::remap_msi(bdf, pc.apic_id, v)?;
+            let (index, address, data) = crate::iommu::remap_msi(bdf, pc.apic_id, v)?;
             irq.remap = Some((bdf, index));
-            irq.msi_address = 0xfee0_0000;
-            irq.msi_data = index as u32;
+            irq.msi_address = address;
+            irq.msi_data = data;
         }
         Ok(irq)
     }

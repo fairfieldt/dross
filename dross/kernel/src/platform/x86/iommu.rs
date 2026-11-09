@@ -117,18 +117,24 @@ pub unsafe fn resume_for_pm() -> Result<(), Error> {
     if !amd::present() { return Err(Error::NotFound); }
     unsafe { amd::resume() }
 }
-/// Whether device MSIs are translated through per-device tables (AMD-Vi with an IOAPIC in IVRS).
+/// Whether device MSIs go through the IOMMU's interrupt remapping (AMD-Vi with an IOAPIC in IVRS, or VT-d with
+/// ECAP.IR and QI): a device can then raise only the vectors given to it.
 pub fn interrupt_remapping() -> bool {
-    amd::present() && amd::interrupt_remapping()
+    if amd::present() { amd::interrupt_remapping() } else { intel::interrupt_remapping() }
 }
 
-/// See amd::remap_msi: the MSI data `bdf` must send to raise `vector` on `apic_id`.
-pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<u16, Error> {
-    amd::remap_msi(bdf, apic_id, vector)
+/// A remapping entry delivering `vector` to `apic_id` for MSIs from requester `bdf`: its index and the MSI
+/// address and data the device must send.
+pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<(u16, u64, u32), Error> {
+    if amd::present() {
+        amd::remap_msi(bdf, apic_id, vector).map(|index| (index, 0xfee0_0000, index as u32))
+    } else {
+        intel::remap_msi(bdf, apic_id, vector)
+    }
 }
 
 pub fn unmap_msi(bdf: u16, index: u16) {
-    amd::unmap_msi(bdf, index)
+    if amd::present() { amd::unmap_msi(bdf, index) } else { intel::unmap_msi(index) }
 }
 
 pub fn fault_interrupt() {
@@ -200,12 +206,109 @@ fn audit_domain_ids() {
     crate::println!("iommu: {} domains created and freed, IDs reused", (1 << 16) + 18);
 }
 
+/// The edu device (00:02.0, bus mastering on) raises MSIs through the remapping table: an allocated entry
+/// delivers, an entry it was never given doesn't, and a freed entry stops delivering even once its vector and
+/// entry have a new owner (another requester).
+#[cfg(feature = "audit-test")]
+fn audit_interrupt_remapping(cfg: u64, regs: u64) {
+    use crate::{ipc::Notification, irq::Interrupt};
+    use alloc::sync::Arc;
+    if !interrupt_remapping() || crate::cpu::get(1).is_none() {
+        return;
+    }
+    let read8 = |off: u64| unsafe { ((cfg + off) as *const u8).read_volatile() };
+    let mut cap = read8(0x34) as u64 & !3;
+    while read8(cap) != 5 {
+        cap = read8(cap + 1) as u64 & !3;
+        assert!(cap >= 0x40, "edu MSI capability");
+    }
+    let control = (cfg + cap + 2) as *mut u16;
+    let old_control = unsafe { control.read_volatile() };
+    let data = cfg + cap + if old_control & 0x80 != 0 { 12 } else { 8 };
+    let old_address = unsafe { ((cfg + cap + 4) as *const u32).read_volatile() };
+    // Delivered to an idle AP: this CPU runs the audit with interrupts off.
+    let signalled = |n: &Notification| {
+        let deadline = crate::time::now_ns() + 100_000_000;
+        loop {
+            if let Ok(bits) = n.wait(0) {
+                return bits != 0;
+            }
+            if crate::time::now_ns() >= deadline {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+    };
+    let raise = |address: u64, value: u32| unsafe {
+        ((cfg + cap + 4) as *mut u32).write_volatile(address as u32);
+        ((data) as *mut u16).write_volatile(value as u16);
+        ((regs + 0x60) as *mut u32).write_volatile(1);
+    };
+    let lower = || unsafe { ((regs + 0x64) as *mut u32).write_volatile(1) };
+    let first = Arc::new(Notification::new().unwrap());
+    let irq = Interrupt::msi(1, first.clone(), 1, Some(0x10)).expect("edu remapped MSI");
+    unsafe {
+        if old_control & 0x80 != 0 {
+            ((cfg + cap + 8) as *mut u32).write_volatile(0);
+        }
+        control.write_volatile(old_control & !(7 << 4) | 1);
+    }
+    // The next entry, which nothing was given: AMD-Vi indexes by data, VT-d by the address's handle.
+    let (unallocated_address, unallocated_data) = if irq.msi_address & 1 << 4 == 0 {
+        (irq.msi_address, irq.msi_data + 1)
+    } else {
+        (irq.msi_address + (1 << 5), irq.msi_data)
+    };
+    raise(irq.msi_address, irq.msi_data);
+    assert!(signalled(&first), "remapped edu MSI not delivered");
+    lower();
+    raise(unallocated_address, unallocated_data);
+    assert!(!signalled(&first), "MSI through an unallocated remapping entry delivered");
+    lower();
+    let freed = (irq.msi_address, irq.msi_data);
+    drop(irq);
+    let second = Arc::new(Notification::new().unwrap());
+    // Any other requester the IOMMU will remap for (AMD-Vi: one that could hold a domain).
+    let reuse = (0x11..=0xffffu16).find_map(|bdf| Interrupt::msi(1, second.clone(), 1, Some(bdf)).ok())
+        .expect("second remapped MSI");
+    raise(freed.0, freed.1);
+    assert!(!signalled(&second) && !signalled(&first), "MSI delivered through a freed remapping entry");
+    lower();
+    drop(reuse);
+    unsafe { control.write_volatile(old_control) };
+    unsafe { ((cfg + cap + 4) as *mut u32).write_volatile(old_address) };
+    crate::println!("iommu: remapped MSI delivered; unallocated and freed entries refused");
+}
+
+/// The edu device's configuration and registers, bus mastering on, under QEMU.
+#[cfg(feature = "audit-test")]
+fn edu(acpi: &Acpi) -> Option<(u64, u64)> {
+    if !crate::cpu::Features::detect().hypervisor {
+        return None;
+    }
+    let phys = acpi.mcfg.as_ref().and_then(|t| acpi::mcfg::ranges(t).ok())?.next()?.function(0, 2, 0)?;
+    let cfg = crate::mem::map_mmio(phys, 4096);
+    // SAFETY: QEMU's edu function, owned by this audit before init starts.
+    unsafe {
+        if (cfg as *const u32).read_volatile() != 0x11e8_1234 {
+            return None;
+        }
+        let bar = ((cfg + 0x10) as *const u32).read_volatile() as u64 & !15;
+        let command = (cfg + 4) as *mut u16;
+        command.write_volatile(command.read_volatile() | 6);
+        Some((cfg, crate::mem::map_mmio(bar, 4096)))
+    }
+}
+
 #[cfg(feature = "audit-test")]
 pub fn audit_test(acpi: &Acpi) {
     if amd::present() {
         amd::audit_test(acpi);
     } else {
         intel::audit_test();
+        if let Some((cfg, regs)) = edu(acpi) {
+            audit_interrupt_remapping(cfg, regs);
+        }
     }
     // Last: its 65,000 page allocations move the frame allocator's cursor, and the edu device in the AMD
     // tests only reaches the low 256 MiB.

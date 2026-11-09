@@ -892,7 +892,7 @@ fn audit_unattached_dma(acpi: &Acpi) {
             "granted edu DMA did not reach its target"
         );
         audit_event_overflow(regs, frame);
-        audit_interrupt_remapping(cfg, regs);
+        super::audit_interrupt_remapping(cfg, regs);
         audit_retained_pm(acpi, &domain);
         // Exercise the original live domain again after translation was
         // disabled and restored. Recreating it would hide lost DTE state.
@@ -944,73 +944,6 @@ fn audit_event_overflow(regs: u64, frame: u64) {
     // The later checks start the edu DMA without reprogramming it: point it back at the granted frame.
     unsafe { ((regs + 0x88) as *mut u32).write_volatile(frame as u32) };
     println!("iommu: AMD event log overflow restarted and logging resumed");
-}
-
-/// The edu device (00:02.0) raises MSIs through its remapping table: an allocated entry delivers, an index
-/// it was never given doesn't, and a freed entry stops delivering even once its vector has a new owner.
-#[cfg(feature = "audit-test")]
-fn audit_interrupt_remapping(cfg: u64, regs: u64) {
-    use crate::{ipc::Notification, irq::Interrupt};
-    if !interrupt_remapping() || crate::cpu::get(1).is_none() {
-        return;
-    }
-    let read8 = |off: u64| unsafe { ((cfg + off) as *const u8).read_volatile() };
-    let mut cap = read8(0x34) as u64 & !3;
-    while read8(cap) != 5 {
-        cap = read8(cap + 1) as u64 & !3;
-        assert!(cap >= 0x40, "edu MSI capability");
-    }
-    let control = (cfg + cap + 2) as *mut u16;
-    let old_control = unsafe { control.read_volatile() };
-    let data = cfg + cap + if old_control & 0x80 != 0 { 12 } else { 8 };
-    // Delivered to an idle AP: this CPU runs the audit with interrupts off.
-    let signalled = |n: &Notification| {
-        let deadline = crate::time::now_ns() + 100_000_000;
-        loop {
-            if let Ok(bits) = n.wait(0) {
-                return bits != 0;
-            }
-            if crate::time::now_ns() >= deadline {
-                return false;
-            }
-            core::hint::spin_loop();
-        }
-    };
-    let raise = |value: u32| unsafe {
-        ((data) as *mut u16).write_volatile(value as u16);
-        ((regs + 0x60) as *mut u32).write_volatile(1);
-    };
-    let lower = || unsafe { ((regs + 0x64) as *mut u32).write_volatile(1) };
-    let first = Arc::new(Notification::new().unwrap());
-    let irq = Interrupt::msi(1, first.clone(), 1, Some(0x10)).expect("edu remapped MSI");
-    assert_eq!(irq.msi_address, 0xfee0_0000);
-    unsafe {
-        ((cfg + cap + 4) as *mut u32).write_volatile(irq.msi_address as u32);
-        if old_control & 0x80 != 0 {
-            ((cfg + cap + 8) as *mut u32).write_volatile(0);
-        }
-        control.write_volatile(old_control & !(7 << 4) | 1);
-    }
-    raise(irq.msi_data);
-    assert!(signalled(&first), "remapped edu MSI not delivered");
-    lower();
-    raise(irq.msi_data + 1);
-    assert!(!signalled(&first), "MSI with an unallocated remapping index delivered");
-    lower();
-    let freed = irq.msi_data;
-    drop(irq);
-    let other = without_interrupts(|| {
-        let g = UNIT.lock();
-        (0..=u16::MAX).find(|&bdf| bdf != 0x10 && g.as_ref().unwrap().covered[bdf as usize]).expect("second requester")
-    });
-    let second = Arc::new(Notification::new().unwrap());
-    let reuse = Interrupt::msi(1, second.clone(), 1, Some(other)).expect("second remapped MSI");
-    raise(freed);
-    assert!(!signalled(&second) && !signalled(&first), "MSI delivered through a freed remapping entry");
-    lower();
-    drop(reuse);
-    unsafe { control.write_volatile(old_control) };
-    println!("iommu: AMD remapped MSI delivered; unallocated and freed entries refused");
 }
 
 /// Early QEMU-only retained-domain check. No OS device driver has started;
