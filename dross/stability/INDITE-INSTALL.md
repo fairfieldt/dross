@@ -3,6 +3,10 @@
 `indite_install.py` supplies install/select/unselect/rollback operations to the
 normal Indite desktop controller. All require its existing running Indite gpuq
 lease and registered controller identity. They do not reboot or release it.
+Install/select reject a yield request; owned unselect/rollback remain available
+inside that same running lease so cleanup can finish before yielding. Transport
+ambiguity retains controller custody until the caller verifies state; cleanup
+must not start a fresh `gpuq run`.
 
 The complete EFI stays on Linux ext4 at
 `/var/lib/dross/indite/releases/TOKEN/DROSS.EFI`. Only

@@ -52,14 +52,14 @@ halt
 '''
 
 
-def leased(ticket):
+def leased(ticket, cleanup=False):
     if os.environ.get('GPUQ_TICKET') != str(ticket):
         raise RuntimeError('requires the existing Indite controller gpuq run lease')
     identity = controller_identity.inspect('indite')
     reply = subprocess.run(['gpuq','--on','indite','--json','status',str(ticket)],
                            capture_output=True, text=True, check=True, timeout=30)
     own = json.loads(reply.stdout).get('you') or {}
-    if own.get('id') != ticket or own.get('state') != 'running' or own.get('yield_requested'):
+    if own.get('id') != ticket or own.get('state') != 'running' or (own.get('yield_requested') and not cleanup):
         raise RuntimeError('Indite lease is not running or a yield is requested')
     return identity
 
@@ -190,7 +190,7 @@ def select(receipt, out, ticket):
 
 def rollback(receipt, out, ticket):
     if not isinstance(receipt, dict): receipt = json.loads(Path(receipt).read_text())
-    leased(ticket); out = output(out)
+    leased(ticket, cleanup=True); out = output(out)
     result = Remote(out).action('rollback', {'token':receipt['token'],'receipt':receipt})
     (out/'rollback.json').write_text(json.dumps(result,indent=2)+'\n')
     return result
@@ -199,7 +199,7 @@ def rollback(receipt, out, ticket):
 def unselect(receipt, selection, out, ticket):
     if not isinstance(receipt, dict): receipt = json.loads(Path(receipt).read_text())
     if not isinstance(selection, dict): selection = json.loads(Path(selection).read_text())
-    leased(ticket); out = output(out)
+    leased(ticket, cleanup=True); out = output(out)
     result = Remote(out).action('unselect', {'token':receipt['token'],'receipt':receipt,'selection':selection})
     (out/'unselected.json').write_text(json.dumps(result,indent=2)+'\n')
     return result

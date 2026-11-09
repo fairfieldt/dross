@@ -62,6 +62,28 @@ class Images(unittest.TestCase):
         with self.assertRaises(ValueError): indite_install.loader_config('a'*36,'a'*32,"bad'; reboot")
 
 
+class YieldCleanup(unittest.TestCase):
+    def test_yield_rejects_install_select_but_allows_owned_unselect_rollback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp); receipt = {'token':'a'*32}
+            status = SimpleNamespace(stdout=json.dumps({'you':{'id':12,'state':'running','yield_requested':True}}))
+            with patch.dict(indite_install.os.environ, GPUQ_TICKET='12'), \
+                 patch.object(indite_install.controller_identity,'inspect',return_value={'same':'controller'}), \
+                 patch.object(indite_install.subprocess,'run',return_value=status), \
+                 patch.object(indite_install.run_manifest,'artifact_info',return_value={'size':2<<20,'sha256':'c'*64}), \
+                 patch.object(indite_install,'output',return_value=out), \
+                 patch.object(indite_install.Remote,'action',return_value={'cleaned':True}) as action:
+                with self.assertRaisesRegex(RuntimeError,'yield'):
+                    indite_install.install('image','b'*40,'c'*64,out,12)
+                with self.assertRaisesRegex(RuntimeError,'yield'):
+                    indite_install.select(receipt,out,12)
+                action.assert_not_called()
+                self.assertTrue(indite_install.rollback(receipt,out,12)['cleaned'])
+                self.assertTrue(indite_install.unselect(receipt,{},out,12)['cleaned'])
+                self.assertEqual([call.args[0] for call in action.call_args_list],['rollback','unselect'])
+                with self.assertRaises(RuntimeError): indite_install.leased(13,cleanup=True)
+
+
 class Transactions(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
