@@ -1,7 +1,7 @@
 #if defined(__riscv) || defined(__aarch64__)
-enum { EXIT_GROUP=94,GETPID=172,GETTID=178,UNAME=160,MMAP=222,MREMAP=216,MUNMAP=215,CLONE=220,FORK=220,FORK_FLAGS=17,EXECVE=221,WAIT4=260 };
+enum { EXIT_GROUP=94,GETPID=172,GETTID=178,UNAME=160,SOCKETPAIR=199,PIPE2=59,FCNTL=25,CLOSE=57,MMAP=222,MREMAP=216,MUNMAP=215,CLONE=220,FORK=220,FORK_FLAGS=17,EXECVE=221,WAIT4=260 };
 #else
-enum { EXIT_GROUP=231,GETPID=39,GETTID=186,UNAME=63,MMAP=9,MREMAP=25,MUNMAP=11,CLONE=56,FORK=57,FORK_FLAGS=0,EXECVE=59,WAIT4=61 };
+enum { EXIT_GROUP=231,GETPID=39,GETTID=186,UNAME=63,SOCKETPAIR=53,PIPE2=293,FCNTL=72,CLOSE=3,MMAP=9,MREMAP=25,MUNMAP=11,CLONE=56,FORK=57,FORK_FLAGS=0,EXECVE=59,WAIT4=61 };
 #endif
 typedef unsigned long U;
 static long call(U n, U a, U b, U c, U d, U e, U f) {
@@ -103,6 +103,19 @@ void entry(U *stack) {
 #elif defined(__aarch64__)
     CHECK(call(226, 0x7ffffffff000UL, 4096, 3, 0, 0, 0) == -13);
 #endif
+    int pair[2];
+    CHECK(call(SOCKETPAIR, 1, 1, 0, (U)pair, 0, 0) == 0);
+    CHECK((call(FCNTL, pair[0], 3, 0, 0, 0, 0) & 3) == 2);
+    CHECK((call(FCNTL, pair[1], 3, 0, 0, 0, 0) & 3) == 2);
+    CHECK(call(FCNTL, pair[1], 4, 0x800, 0, 0, 0) == 0);
+    CHECK((call(FCNTL, pair[1], 3, 0, 0, 0, 0) & 0x803) == 0x802);
+    CHECK(call(CLOSE, pair[0], 0, 0, 0, 0, 0) == 0);
+    CHECK(call(CLOSE, pair[1], 0, 0, 0, 0, 0) == 0);
+    CHECK(call(PIPE2, (U)pair, 0, 0, 0, 0, 0) == 0);
+    CHECK((call(FCNTL, pair[0], 3, 0, 0, 0, 0) & 3) == 0);
+    CHECK((call(FCNTL, pair[1], 3, 0, 0, 0, 0) & 3) == 1);
+    CHECK(call(CLOSE, pair[0], 0, 0, 0, 0, 0) == 0);
+    CHECK(call(CLOSE, pair[1], 0, 0, 0, 0, 0) == 0);
     long map = call(MMAP, 0, 4096, 1, 0x22, (U)-1, 0);
     CHECK(map > 0); CHECK(call(UNAME, map, 0, 0, 0, 0, 0) == -14);
     CHECK(call(MUNMAP, map, 4096, 0, 0, 0, 0) == 0);
