@@ -34,6 +34,14 @@ const COMMAND_TAIL: usize = 0x2008;
 const EVENT_HEAD: usize = 0x2010;
 const EVENT_TAIL: usize = 0x2018;
 const STATUS: usize = 0x2020;
+const CONTROL_EVENT_LOG: u64 = 1 << 2;
+const CONTROL_EVENT_INT: u64 = 1 << 3;
+const EVENT_OVERFLOW: u64 = 1 << 0;
+const EVENT_INTERRUPT: u64 = 1 << 1;
+const EVENT_LOG_RUN: u64 = 1 << 3;
+/// At most this many device events are printed per window; the rest are counted.
+const EVENT_LOG_BURST: u32 = 16;
+const EVENT_LOG_WINDOW_NS: u64 = 1_000_000_000;
 
 struct Unit {
     bdf: u16,
@@ -48,6 +56,9 @@ struct Unit {
     msi: Cell<Option<EventMsi>>,
     saved_control: Cell<Option<u64>>,
     features: u64,
+    log_window: Cell<u64>,
+    logged: Cell<u32>,
+    suppressed: Cell<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,34 +153,90 @@ impl Unit {
                     at.add(3).read_volatile(),
                 ]
             };
-            let bdf = event[0] as u16;
-            let address = event[2] as u64 | (event[3] as u64) << 32;
-            println!(
-                "iommu: fault: {:02x}:{:02x}.{} {} at iova {:#x}, AMD event {:#x} domain {} flags {:#x}",
-                bdf >> 8,
-                bdf >> 3 & 31,
-                bdf & 7,
-                if event[1] & (1 << 21) != 0 {
-                    "write"
-                } else {
-                    "read"
-                },
-                address,
-                event[1] >> 28,
-                event[1] & 0xffff,
-                event[1] >> 16 & 0xfff
-            );
-            assert_eq!(
-                event[1] >> 28,
-                2,
-                "AMD IOMMU hardware/command error; retaining DMA backing"
-            );
+            self.event(event);
             head = (head + 16) % PAGE;
         }
         self.write(EVENT_HEAD, head);
         let status = self.read(STATUS);
-        assert!(status & 1 == 0, "AMD IOMMU event log overflow");
-        self.write(STATUS, status & 3);
+        if status & EVENT_OVERFLOW != 0 {
+            self.restart_event_log();
+        }
+        // EventLogInt is write-1-to-clear; the overflow bit was handled above.
+        self.write(STATUS, status & EVENT_INTERRUPT);
+    }
+
+    /// Classifies one event record (event types in spec 48882's event log). Only the
+    /// IOMMU's own command processing can report types 5-7; a hung or rejected
+    /// invalidation means mappings may still be live, so DMA backing cannot be
+    /// trusted to be unreachable. Every other type is raised by a device
+    /// request and is logged at a bounded rate.
+    fn event(&self, event: [u32; 4]) {
+        let kind = event[1] >> 28;
+        let address = event[2] as u64 | (event[3] as u64) << 32;
+        if matches!(kind, 5..=7) {
+            panic!(
+                "AMD IOMMU {} at {address:#x}; retaining DMA backing",
+                match kind {
+                    5 => "illegal command",
+                    6 => "command hardware error",
+                    _ => "IOTLB invalidation timeout",
+                }
+            );
+        }
+        FAULTS.fetch_add(1, Ordering::Relaxed);
+        let now = crate::time::now_ns();
+        if now.saturating_sub(self.log_window.get()) >= EVENT_LOG_WINDOW_NS {
+            if self.suppressed.get() != 0 {
+                println!("iommu: {} more AMD events not logged", self.suppressed.get());
+            }
+            self.log_window.set(now);
+            self.logged.set(0);
+            self.suppressed.set(0);
+        }
+        if self.logged.get() >= EVENT_LOG_BURST {
+            self.suppressed.set(self.suppressed.get() + 1);
+            return;
+        }
+        self.logged.set(self.logged.get() + 1);
+        let bdf = event[0] as u16;
+        println!(
+            "iommu: fault: {:02x}:{:02x}.{} {} at iova {:#x}, AMD event {:#x} domain {} flags {:#x}",
+            bdf >> 8,
+            bdf >> 3 & 31,
+            bdf & 7,
+            if event[1] & (1 << 21) != 0 {
+                "write"
+            } else {
+                "read"
+            },
+            address,
+            kind,
+            event[1] & 0xffff,
+            event[1] >> 16 & 0xfff
+        );
+    }
+
+    /// The unit stops logging once the log fills and sets EventOverflow.
+    /// Re-arm it as Linux amd_iommu_restart_log does: disable logging and
+    /// its interrupt, clear EventOverflow, then enable both again. The
+    /// caller has already consumed every entry, so head equals tail.
+    fn restart_event_log(&self) {
+        let control = self.read(CONTROL);
+        self.write(CONTROL, control & !(CONTROL_EVENT_LOG | CONTROL_EVENT_INT));
+        let deadline = crate::time::now_ns() + 100_000_000;
+        while self.read(STATUS) & EVENT_LOG_RUN != 0 {
+            assert!(crate::time::now_ns() < deadline, "AMD IOMMU event log did not stop");
+            core::hint::spin_loop();
+        }
+        // Every entry was consumed; start the empty log from offset 0 as
+        // initialization does, while logging is off.
+        self.write(EVENT_HEAD, 0);
+        self.write(EVENT_TAIL, 0);
+        self.write(STATUS, EVENT_OVERFLOW);
+        self.write(CONTROL, control & !CONTROL_EVENT_LOG);
+        self.write(CONTROL, control);
+        EVENT_RESTARTS.fetch_add(1, Ordering::Relaxed);
+        println!("iommu: AMD event log overflowed and was restarted");
     }
 }
 
@@ -224,6 +291,9 @@ pub fn init(acpi: &Acpi) {
         msi: Cell::new(None),
         saved_control: Cell::new(None),
         features: 0,
+        log_window: Cell::new(0),
+        logged: Cell::new(0),
+        suppressed: Cell::new(0),
     };
     assert_eq!(
         u.read(CONTROL) & 1,
@@ -715,6 +785,7 @@ fn audit_unattached_dma(acpi: &Acpi) {
             0,
             "granted edu DMA did not reach its target"
         );
+        audit_event_overflow(regs, frame);
         audit_retained_pm(acpi, &domain);
         // Exercise the original live domain again after translation was
         // disabled and restored. Recreating it would hide lost DTE state.
@@ -731,6 +802,41 @@ fn audit_unattached_dma(acpi: &Acpi) {
         command.write_volatile(old_command);
     }
     println!("iommu: AMD blocks unattached DMA and revokes domain teardown access");
+}
+
+/// Fills the 256-entry event log from the attached edu device with no drain in
+/// between, then checks the overflow is cleared and later faults are logged.
+/// Each edu DMA takes QEMU's 100 ms timer, so this costs about 30 s.
+#[cfg(feature = "audit-test")]
+fn audit_event_overflow(regs: u64, frame: u64) {
+    let unmapped: u64 = if frame == 0x7000_0000 { 0x7100_0000 } else { 0x7000_0000 };
+    let fault = || unsafe {
+        ((regs + 0x80) as *mut u32).write_volatile(0x40000);
+        ((regs + 0x88) as *mut u32).write_volatile(unmapped as u32);
+        ((regs + 0x90) as *mut u32).write_volatile(4);
+        ((regs + 0x98) as *mut u32).write_volatile(3);
+        let deadline = crate::time::now_ns() + 1_000_000_000;
+        while ((regs + 0x98) as *const u32).read_volatile() & 1 != 0 {
+            assert!(crate::time::now_ns() < deadline, "edu fault DMA timed out");
+            core::hint::spin_loop();
+        }
+    };
+    let drain = || without_interrupts(|| UNIT.lock().as_ref().unwrap().drain_events());
+    drain();
+    let restarts = EVENT_RESTARTS.load(Ordering::Relaxed);
+    for _ in 0..PAGE / 16 + 64 {
+        fault();
+    }
+    let overflowed = without_interrupts(|| UNIT.lock().as_ref().unwrap().read(STATUS) & EVENT_OVERFLOW != 0);
+    drain();
+    assert!(overflowed && EVENT_RESTARTS.load(Ordering::Relaxed) == restarts + 1, "AMD event log overflow not restarted");
+    let before = FAULTS.load(Ordering::Relaxed);
+    fault();
+    drain();
+    assert!(FAULTS.load(Ordering::Relaxed) > before, "AMD event log silent after overflow restart");
+    // The later checks start the edu DMA without reprogramming it: point it back at the granted frame.
+    unsafe { ((regs + 0x88) as *mut u32).write_volatile(frame as u32) };
+    println!("iommu: AMD event log overflow restarted and logging resumed");
 }
 
 /// Early QEMU-only retained-domain check. No OS device driver has started;
