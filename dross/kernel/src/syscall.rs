@@ -221,17 +221,19 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
         }
     };
     let (nb, nh) = (m.bytes.len(), m.handles.len());
+    let mut ids = [0u8; MSG_HANDLES * 4];
+    for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
+        out.copy_from_slice(&id.to_le_bytes());
+    }
+    if let Err(error) = copy_out(p, a[3], &m.bytes).and_then(|_| copy_out(p, a[5], &ids[..nh * 4])) {
+        service.unread(m, true);
+        return Err(error);
+    }
     if m.forwarded {
         if let Some(Object::Channel(reply)) = m.handles.first().map(|e| &e.object) {
             reply.accept();
         }
     }
-    copy_out(p, a[3], &m.bytes)?;
-    let mut ids = [0u8; MSG_HANDLES * 4];
-    for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
-        out.copy_from_slice(&id.to_le_bytes());
-    }
-    copy_out(p, a[5], &ids[..nh * 4])?;
     let forwarded = if m.forwarded { wire::NEXT_FORWARDED } else { 0 };
     let mut incoming = incoming;
     incoming.publish(m.handles)?;
@@ -1327,12 +1329,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let ch = get_obj!(p.handles.lock(), a[0] as u32, Channel, rights::READ)?;
             if a[2] > MSG_BYTES as u64 { return Err(Error::InvalidArgs); }
             if a[2] == 0 { return Ok(0); }
-            let message = match ch.read_bytes(a[2] as usize, sched::deadline_from_ns(a[3])) {
+            let (message, ended) = match ch.read_bytes(a[2] as usize, sched::deadline_from_ns(a[3])) {
                 Ok(message) => message,
                 Err(crate::ipc::ByteReadError::Wait(error)) => return Err(wait_err(error)),
                 Err(crate::ipc::ByteReadError::Operation(error)) => return Err(error),
             };
-            copy_out(&p, a[1], &message.bytes)?;
+            if let Err(error) = copy_out(&p, a[1], &message.bytes) {
+                ch.unread(message, ended);
+                return Err(error);
+            }
             Ok(message.bytes.len() as u64)
         }
         sys::CHANNEL_READ => {
@@ -1347,12 +1352,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 }
             };
             let (nb, nh) = (m.bytes.len(), m.handles.len());
-            copy_out(&p, a[1], &m.bytes)?;
             let mut ids = [0u8; MSG_HANDLES * 4];
             for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
                 out.copy_from_slice(&id.to_le_bytes());
             }
-            copy_out(&p, a[3], &ids[..nh * 4])?;
+            if let Err(error) = copy_out(&p, a[1], &m.bytes).and_then(|_| copy_out(&p, a[3], &ids[..nh * 4])) {
+                ch.unread(m, true);
+                return Err(error);
+            }
             incoming.publish(m.handles)?;
             Ok(nb as u64 | (nh as u64) << 32)
         }

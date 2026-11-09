@@ -409,6 +409,24 @@ fn run_all(b: &Bootstrap) -> i32 {
         sys::close(system).unwrap();
     }
 
+    // A read into a bad buffer fails without taking the message.
+    {
+        let mut buf = [0u8; 16];
+        let (x, y) = sys::channel_create().unwrap();
+        let (keep, other) = sys::channel_create().unwrap();
+        sys::channel_write(x, b"kept", &[keep]).unwrap();
+        sys::channel_write(x, b"bytes", &[]).unwrap();
+        let read = |n, buffer: u64, handles: u64| sys::raw(n, [y.0 as u64, buffer, 8, handles, 1, 0]);
+        let refused = read(dross_abi::sys::CHANNEL_READ, 0x1000, 0) == Err(Error::InvalidArgs)
+            && read(dross_abi::sys::CHANNEL_READ, buf.as_mut_ptr() as u64, 0x1000) == Err(Error::InvalidArgs);
+        let mut h = [Handle(0); 1];
+        let first = sys::channel_read(y, &mut buf, &mut h, 0) == Ok((4, 1)) && &buf[..4] == b"kept";
+        let bytes_refused = sys::raw(dross_abi::sys::CHANNEL_READ_BYTES, [y.0 as u64, 0x1000, 8, 0, 0, 0]) == Err(Error::InvalidArgs);
+        let second = sys::channel_read_bytes(y, &mut buf[..8], 0) == Ok(5) && &buf[..5] == b"bytes";
+        t.check("a read into a bad buffer keeps the message", refused && first && bytes_refused && second, "");
+        for handle in [x, y, h[0], other] { sys::close(handle).unwrap(); }
+    }
+
     // Malformed ELF segment ranges must not overflow or allocate from their claimed file size.
     let image = sys::mem_create(8192, 0).unwrap();
     let addr = sys::vm_map(image, 0, 8192, 0, vm::READ | vm::WRITE).unwrap();

@@ -369,9 +369,29 @@ impl ChannelEnd {
         }
     }
 
+    /// Puts back what `read` or `read_bytes` took when the reader couldn't take delivery (another thread unmapped
+    /// its buffer), as the next thing this end reads. `whole`: it ended a message, which then counted as read.
+    pub fn unread(&self, m: Message, whole: bool) {
+        let graph = self.pair.caller.is_none().then(|| GRAPH.lock());
+        let mut m = Some(m);
+        self.pair.sides[self.side].update_one(|s| {
+            if s.queue.try_reserve(1).is_ok() {
+                s.queue.push_front(m.take().unwrap());
+                if whole {
+                    s.read = s.read.wrapping_sub(1);
+                }
+                self.pair.signals[self.side].set(dross_abi::event::READABLE, dross_abi::event::READABLE);
+            }
+        });
+        drop(graph);
+        // Without memory even for that, it goes as it would have.
+        drop(m);
+    }
+
     /// Read one prefix without losing the rest of a data message. The cursor is
     /// kernel-owned: cloned readers cannot strand bytes in a task-local buffer.
-    pub fn read_bytes(&self, maximum: usize, deadline_tsc: u64) -> Result<Message, ByteReadError> {
+    /// Also says whether the prefix ended its message.
+    pub fn read_bytes(&self, maximum: usize, deadline_tsc: u64) -> Result<(Message, bool), ByteReadError> {
         let cell = &self.pair.sides[self.side];
         let mut more = false;
         let mut consumed = None;
@@ -408,7 +428,7 @@ impl ChannelEnd {
                 s.queue = VecDeque::new();
                 self.pair.signals[self.side].set(dross_abi::event::READABLE, 0);
             }
-            Some(Ok(chunk))
+            Some(Ok((chunk, consumed.is_some())))
         };
         let result = if self.pair.caller.is_some() {
             cell.wait(deadline_tsc, take)
