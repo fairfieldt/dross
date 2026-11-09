@@ -346,3 +346,35 @@ preflight rechecks after `_PTS`. These checks exclude new bus-master generation
 under an exclusive unused-fabric owner. They are not an integrated
 posted-transaction drain acknowledgement for arbitrary earlier firmware DMA;
 firmware remains trusted across EBS and the S3 handoff, as in Linux.
+
+## Moving the LPC policy out of the kernel (design, 2026-11-09; not implemented)
+
+Why the kernel holds it: 00:14.3 reads BME 1 permanently, and preflight and wake refuse any bus master but the
+IOMMU and an exact kernel owner. Someone must show that LPC's DMA paths (8237 via LDRQ0, ROM-copy DMA, the eSPI
+target's upstream memory) are excluded at two points where no userspace runs: with APs parked just before
+AMD-Vi stops, and at wake before it resumes. The 8237 ports, the eSPI page and the BDF must also be claimed before
+init can grant an I/O bitmap or pcid can inventory the function.
+
+Smallest kernel primitive that keeps those guarantees:
+
+- Before init, on the exact identity (config 0x00/0x08/0x2c) only: claim the 8237 ports, the eSPI page and the BDF.
+- A fixed snapshot: the reads `pm_fch_policy::observe` makes today, returned raw.
+- One eSPI transaction: GET_CONFIGURATION of slave registers 0x08 and 0x10 with today's bounded waits, IRQ 23 and
+  SMI 146 isolation and enable-bit restore, returning the status before and after and the responses.
+- The park writes (LDRQ0 gates, masks, master-clear) as a fixed list with readback.
+- An accepted state that userspace registers once and the kernel then freezes: expected snapshot values under
+  masks, accepted slave 0x08/0x10 values, and the historical statuses the transaction may acknowledge (today
+  done|NO_RESPONSE, and done|WAIT_TIMEOUT 0x10000012, the 2026-11-06 Deck S3 fix). At preflight and wake the
+  kernel compares and fail-stops or refuses on any difference, as now.
+
+Userspace (acpid, which already owns the platform's ACPI policy and starts before any driver) would hold the
+identity, decode and eSPI interpretation, the boot handoff decision and the diagnostics.
+
+Stopped after the design: the kernel would keep the mailbox transaction (bounded waits, interrupt isolation,
+quarantine), which is the riskiest part of `pm_espi_query.rs`, plus park, snapshot and a comparator, so roughly
+600-700 of the 1.7k lines would move while a registration ABI and a mask comparator whose correctness depends on
+userspace's masks are added. Every S3 fail-stop path changes, and the WAIT_TIMEOUT path occurs in about 1 boot of
+16, so acceptance needs dozens of Deck S3 boots to compare with the recorded pass rates. Today the only S3
+coordinator is the `system-pmcheck` development fixture; this move makes sense together with a production S3
+owner in acpid, not before.
+
