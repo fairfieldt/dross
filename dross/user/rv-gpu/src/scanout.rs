@@ -257,6 +257,14 @@ pub fn start(
     p[0] = 0x100;
     call!(35, p);
     call!(6, p); // CRTC and memory requests
+    // Five captures show corrupted rows with zero display priority despite
+    // completed GPU fences and flips. Give both watermark states priority:
+    // results/five-tearing-d560cf19-20261109/priority-comparison.json.
+    const PRIORITY_ALWAYS_ON: u32 = 1 << 20;
+    for register in [0x6b18, 0x6b1c] {
+        let priority = mmio.read(register);
+        mmio.write(register, priority | PRIORITY_ALWAYS_ON);
+    }
     call!(34, [0; 16]); // unblank
     let initial = mmio.read(0x6ea0);
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(50_000_000));
