@@ -125,8 +125,9 @@ TRASHCAN_CHECK = '''#!/bin/sh
 open=
 for i in $(seq 1 60); do
     for host in 127.0.0.1 ADDRESS; do
-        if error=$(nc -w 2 $host 8000 </dev/null 2>&1); then open=$host; break 2; fi
-        [ $i -le 2 ] && echo "trashcan-check: $host:8000 at $(cut -d' ' -f1 /proc/uptime) s: $error"
+        error=$(nc -w 2 $host 8000 </dev/null 2>&1); code=$?
+        [ $code = 0 ] && { open=$host; break 2; }
+        [ $((i % 10)) = 1 ] && echo "trashcan-check: $host:8000 at $(cut -d' ' -f1 /proc/uptime) s: exit $code $error"
     done
     sleep 1
 done
@@ -169,7 +170,9 @@ def launcher_line(args, values):
 def check_observation_ms(args):
     # A cold8MiB Wi-Fi phase took46.8s in results/deck-20261104/boot113/host-proof/report.json.
     # Keep a finite window for the current ONET/SSH proof after desktop/PTY checks.
-    return 120000 if getattr(args, 'wifi_credentials', None) is not None else 5000
+    # Otherwise long enough that the runner's log poll (an SSH call of up to 8 s, then 2 s: stability/mac_run.py)
+    # sees the verdict before the reset.
+    return 120000 if getattr(args, 'wifi_credentials', None) is not None else 20000
 
 
 def main(profile="deck"):
