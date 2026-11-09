@@ -709,6 +709,15 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             sys::close(sound).unwrap();
         }
     }
+    // Managed renderers need the compositor while they acknowledge close.
+    // Keep every display owner alive until the launcher proves its children drained.
+    if let Some(launcher) = launcher {
+        if !launcher.stop() {
+            core::mem::forget(display);
+            if mounted_files { recovery_hold(resources.system, "launcher stop unproved"); }
+            return 1;
+        }
+    }
     if let Err(error) = sys::close(control) {
         println!("rv-desktop: compositor control close {error:?}");
         session_failed = true;
@@ -735,13 +744,6 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             }
         }
         sys::close(bridge).unwrap();
-    }
-    if let Some(launcher) = launcher {
-        if !launcher.stop() {
-            core::mem::forget(display);
-            if mounted_files { recovery_hold(resources.system, "launcher stop unproved"); }
-            return 1;
-        }
     }
     // HDA ends before gpud/AFMT rollback; all Linux consumers end before root.
     if let Some(audio) = display.audio.take() {
