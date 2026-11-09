@@ -73,8 +73,12 @@ Implemented:
   keys and 128 participating threads per process. Exhaustion terminates the
   process; it never aliases another thread's TLS. Destructor reinitialization
   is bounded to eight rounds.
-- Monotonic Instant and duration arithmetic; SystemTime arithmetic and file
-  modification timestamps. Reading wall-clock time is not implemented.
+- Monotonic Instant and duration arithmetic; SystemTime uses the kernel's boot
+  Unix timestamp plus monotonic uptime. Native init and the launcher forward
+  `boot-epoch`; direct SDK supervisors must supply it (or the existing `epoch`
+  alias). Missing/zero boot time produces an explicit panic from SystemTime::now.
+  This is a boot-anchored clock with whole-second initial precision; wall-clock
+  adjustment is not implemented. File modification timestamps also work.
 - File create/open/read/write/seek/truncate/sync/permissions; shared cursors on
   clones; directory create/list/remove; file rename/copy/stat.
 - Process-local environment variables and snapshots, plus immutable arguments.
@@ -112,7 +116,7 @@ filesystem protocol; do not depend on POSIX behavior during concurrent type
 replacement.
 
 This is not yet a complete compiler-hosting std port. Subprocesses and captured
-streams, TCP/DNS, dynamic loading/procedural macros, wall-clock initialization,
+streams, TCP/DNS, dynamic loading/procedural macros,
 and the C/C++ runtime needed by LLVM/linker remain work. No successful native
 rustc/Cargo build is claimed. The console window fixture is not the Six acceptance
 target.
@@ -192,3 +196,70 @@ and one CPU respectively. Evidence is retained in
 `results/native-toolchain/udp-real-netstack-5/` and
 `results/native-toolchain/udp-no-authority/`. This is runtime/network validation;
 it does not establish that native Quake renders through the graphics service.
+
+## Native Quake acceptance
+
+The wgpu Quake client also builds with the existing unixd-hosted compiler. Its
+standard library uses native dross services; wgpu uses a native channel to the
+hosted graphics service in `desktop/wgpu-remote/`. Mesa stays in that service.
+The native client does not load Vulkan, GLES, X11 or Linux shared libraries.
+
+Cross-build and export the SDK with the matching Rust compiler:
+
+```sh
+python3 dross/toolchain/build.py dross/desktop/quake-wgpu/Cargo.toml --bin oscar-quake-wgpu
+python3 dross/toolchain/export-sdk.py
+python3 dross/toolchain/fixture-packages.py
+```
+
+The pinned fixture packages add glslc and the existing software Vulkan runtime.
+They are Linux host tools/backend dependencies, not libraries linked into the
+native game. SDK export includes only std's pinned dependency closure. Application
+rlibs, game executables and shader binaries are compiled in the guest.
+
+On the x86 KVM machine, from this checkout, prepare the offline source cache:
+
+```sh
+cargo vendor --locked --versioned-dirs --manifest-path dross/Cargo.toml \
+  --sync dross/desktop/Cargo.toml --sync dross/toolchain/window/Cargo.toml \
+  --sync dross/desktop/quake-wgpu/Cargo.toml --sync dross/desktop/wgpu-remote/Cargo.toml \
+  dross/target/native-quake-vendor
+python3 dross/toolchain/guest-tools.py
+python3 dross/toolchain/test-unix-build.py --quake --out results/native-apps/quake-build
+```
+
+`--quake` compiles Quake and its GLSL shaders through unixd, as well as the native
+counter, Notepad, Scrawl, Six, native terminal, Trash, Oscar chat, webb3 and
+Controls. The fixture records each executable's native ELF headers and hash. It
+uses a new Cargo output directory when the SDK libraries change. The C build
+flags disable compressed debug sections because the shipped musl rust-lld lacks
+zlib support. The fixture's regular-file QEMU disk uses direct host I/O; it still
+requires successful guest writes and a clean recovery/fsck check.
+
+To test the exact in-guest output, build the hosted graphics service against the
+matching packaged musl loader, then run:
+
+```sh
+python3 dross/desktop/wgpu-remote/build-hosted.py --libc PATH/TO/lib/ld-musl-x86_64.so.1
+python3 dross/toolchain/test-quake-vm.py --out results/native-quake/run \
+  --data PRIVATE_QUAKE_DIRECTORY \
+  --game results/native-apps/quake-build/built/oscar-quake-wgpu
+```
+
+The private data directory must contain `id1/pak0.pak`; the test never packages
+it in source control. The game starts through native init; only the Mesa graphics
+service starts through unixd. The service explicitly selects Mesa's CPU Vulkan
+adapter. The game must render changing, nonblack world frames, save its pixels,
+close successfully, and leave the filesystem clean. The evidence includes the
+binary hash, source/build records, screenshots and serial output. This is a
+correctness check, not a D700 performance result.
+
+The passing build/run records are under `results/native-apps/quake-build-3/` and
+`results/native-quake/guest-built-runtime-2/`: 60 frames, 51 world frames and 34
+distinct world hashes. The in-guest executable hash matches the tested image.
+AArch64 and RV64 cross-build the same native game; their native std/thread/TLS/
+console/boot-time smoke tests also pass. Full game runtime acceptance is x86 so
+far. Hardware Memory import and production launcher/session migration remain
+separate validation/integration work; the compatibility catalog is preserved.
+The existing local C server and compatibility games have not been converted by
+this acceptance. Native compiler hosting still comes after native applications.
