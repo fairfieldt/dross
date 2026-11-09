@@ -260,3 +260,58 @@ far. Hardware Memory import and production launcher/session migration remain
 separate validation/integration work; the compatibility catalog is preserved.
 The existing local C server and compatibility games have not been converted by
 this acceptance. Native compiler hosting still comes after native applications.
+
+## Native build-tool runtime
+
+`native/build-tools-x86_64` adds the subprocess foundation for native compiler,
+linker and Cargo processes. The compiler used to produce these binaries still
+runs on the host. This is not a self-hosted compiler acceptance yet.
+
+Native `std::io::pipe` uses bounded native channels with a kernel-owned byte
+cursor. Clones and endpoints transferred to children share that cursor. Data
+messages retain their queue slot until drained; writes up to 4096 bytes are
+atomic, and writers wait on native events when the queue fills. Byte reads reject
+handle-bearing messages without consuming them. Existing message reads can take
+the remaining bytes after a partial byte read.
+
+`std::process::Command` loads a native ELF from the delegated filesystem and
+starts it directly with the native kernel launcher. Args and environment use
+bounded, length-prefixed startup memory, preserving arbitrary non-NUL bytes.
+Children receive a fresh filesystem RPC connection and explicit stdio channels.
+They inherit the parent's filesystem authority; `current_dir` changes relative
+path resolution within that capability. Output capture drains stdout and stderr
+concurrently. PATH lookup, environment changes, cwd, wait, try_wait and kill use
+the native runtime. The new runtime requires a matching kernel with
+`CHANNEL_READ_BYTES` (113) and `PROCESS_SELF_ID` (114).
+
+Reproduce the x86 subprocess acceptance with no unixd in the boot manifest:
+
+```sh
+python3 dross/toolchain/build.py
+python3 dross/toolchain/test-vm.py --filesystem --audit --out results/native-build-tools/x86
+```
+
+The test copies the freshly built native executable onto its ext4 fixture and
+launches it from inside dross. It checks binary argv/env, stdin, five megabytes of
+concurrent output, status and process identity, cwd isolation, repeated kill and
+pipeline use, and a partial pipe cursor transferred across processes. It also
+checks the filesystem afterward. ARM64 and RV64 cross-build this std backend;
+their VM tests cover native pipe, thread/TLS and delegated console operations.
+Filesystem-backed subprocess runtime acceptance is x86_64 so far.
+
+The subprocess watchdog reproduced a kernel kill-before-park race at its
+kill/wait stage. `results/native-build-tools/watchdog-x86/` fails with that
+watchdog; `kill-fixed-x86/`, `kill-fixed-x86-2/` and `kill-fixed-single/` pass.
+The failing and first passing records use the same native executable
+(`fce7ddd7e003c21fe4f58d8b8493b38f9f36949587a75bb560f0b70ee4df1d7c`);
+their source snapshots differ only in `kernel/src/park.rs` and
+`kernel/src/sched.rs`. Killable waits now check death under the same run-queue
+lock used to register a block and wake it. The original unconditional path
+remains available for waits that must complete cleanup.
+
+Remaining work includes the native compiler/linker ports, Cargo, proc-macro and
+dynamic-library hosting, and broader filesystem semantics. File-backed Stdio is
+explicitly unsupported until file descriptions have a shared cross-process
+cursor. Symlinks and parent-directory components retain the filesystem backend's
+current restrictions. Network capabilities are not implicitly passed to
+children. The first compiler acceptance will use the offline source cache.

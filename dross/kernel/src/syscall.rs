@@ -1034,6 +1034,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             copy_out(&p, a[1], &bytes)?;
             Ok(0)
         }
+        sys::PROCESS_SELF_ID => Ok(p.pid() as u64),
         sys::PROCESS_VM => {
             let child = get_obj!(
                 p.handles.lock(),
@@ -1377,6 +1378,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                     Err(e)
                 }
             }
+        }
+        sys::CHANNEL_READ_BYTES => {
+            let ch = get_obj!(p.handles.lock(), a[0] as u32, Channel, rights::READ)?;
+            if a[2] > MSG_BYTES as u64 { return Err(Error::InvalidArgs); }
+            if a[2] == 0 { return Ok(0); }
+            let message = match ch.read_bytes(a[2] as usize, sched::deadline_from_ns(a[3])) {
+                Ok(message) => message,
+                Err(crate::ipc::ByteReadError::Wait(error)) => return Err(wait_err(error)),
+                Err(crate::ipc::ByteReadError::Operation(error)) => return Err(error),
+            };
+            copy_out(&p, a[1], &message.bytes)?;
+            Ok(message.bytes.len() as u64)
         }
         sys::CHANNEL_READ => {
             let ch = get_obj!(p.handles.lock(), a[0] as u32, Channel, rights::READ)?;

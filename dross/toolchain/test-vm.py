@@ -18,6 +18,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--out', type=Path, required=True, help='Evidence directory outside target/')
 parser.add_argument('--smp', type=int, default=4)
 parser.add_argument('--seconds', type=int, default=120)
+parser.add_argument('--audit', action='store_true', help='Run kernel allocation, IPC, wait and capability audit checks at boot')
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument('--filesystem', action='store_true')
 mode.add_argument('--window', action='store_true')
@@ -61,6 +62,8 @@ if args.filesystem:
     tree = args.out / 'tree'
     (tree / 'project').mkdir(parents=True, exist_ok=True)
     (tree / 'secret').write_text('outside the delegated root\n')
+    (tree / 'project/bin').mkdir(exist_ok=True)
+    shutil.copy2(HERE / 'target/build/x86_64-unknown-dross/release/dross-std-smoke', tree / 'project/bin/std-child')
     disk = args.out / 'disk.img'
     subprocess.run(['python3', str(DROSS / 'linux/mkroot.py'), str(disk), '64', str(tree)], check=True)
     sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
@@ -84,7 +87,7 @@ with tarfile.open(vm / 'empty.tar', 'w'): pass
 image = HERE / f'target/build/x86_64-unknown-dross/release/{name}'
 with (args.out / 'stage.log').open('w') as log:
     subprocess.run(['python3', str(DROSS / 'stage-image.py'), '--out', str(vm), '--init-conf', str(args.out / 'init.conf'),
-                    '--rootfs', str(vm / 'empty.tar'), '--features', '', '--native-only',
+                    '--rootfs', str(vm / 'empty.tar'), '--features', 'audit-test' if args.audit else '', '--native-only',
                     *omit, *extra_modules,
                     '--module', f'{name}={image}'], stdout=log, stderr=subprocess.STDOUT, check=True)
 manifest = json.loads((vm / 'manifest.json').read_text())
@@ -108,7 +111,8 @@ command = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel',
            '-drive', f'if=pflash,format=raw,file={vm}/vars.fd',
            '-drive', f'format=raw,file=fat:rw:{vm}/esp',
            '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', *extra_devices]
-record = snapshot(DROSS, args.out, image, command)
+record = snapshot(DROSS, args.out, image, command,
+                  paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'])
 record['elf'] = check(image, 'x86_64')
 start = time.monotonic()
 with (args.out / 'serial.log').open('w') as log:
@@ -153,6 +157,7 @@ if args.window:
     passed &= (args.out / 'before.ppm').read_bytes() != (args.out / 'after.ppm').read_bytes()
 if args.filesystem:
     passed &= 'std-smoke: filesystem' in serial
+    passed &= 'std-smoke: native subprocess' in serial
     fsck = subprocess.run([str(sbin / 'e2fsck'), '-fn', str(disk)], capture_output=True, text=True)
     (args.out / 'fsck.log').write_text(fsck.stdout + fsck.stderr)
     passed &= fsck.returncode == 0
