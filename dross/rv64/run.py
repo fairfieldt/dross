@@ -5,13 +5,16 @@ import os
 from pathlib import Path
 import selectors
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'rv64'))
+from fdt_entropy import with_seed
 p = argparse.ArgumentParser()
 p.add_argument('--program', choices=['rv-smoke', 'rv-desktop'], default='rv-smoke')
 p.add_argument('--machine', choices=['virt', 'sifive_u'], default='sifive_u')
-p.add_argument('--cpus', type=int, choices=range(1, 5), default=4, help='application harts')
+p.add_argument('--cpus', type=int, choices=range(1, 9), default=4, help='application harts (at most 4 on sifive_u)')
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
@@ -19,7 +22,10 @@ p.add_argument('--initrd', type=Path, help='module bundle, for rv-desktop with M
 p.add_argument('--memory', default='256M')
 p.add_argument('--require', action='append', default=[], help='another line the log must contain')
 p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
+p.add_argument('--overflow-test', action='store_true', help='overflow a kernel stack, which must be reported')
 a = p.parse_args()
+if a.machine == 'sifive_u' and a.cpus > 4:
+    p.error('sifive_u has 4 application harts')
 if not a.no_build:
     subprocess.run([str(ROOT / 'rv64/build.sh'), a.program], cwd=ROOT, check=True)
 cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',
@@ -28,9 +34,19 @@ cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',
        '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
 if a.initrd is not None:
     cmd += ['-initrd', str(a.initrd.resolve())]
+a.log.parent.mkdir(parents=True, exist_ok=True)
+seeded = None
 if a.dtb is not None:
     cmd += ['-dtb', str(a.dtb.resolve())]
-a.log.parent.mkdir(parents=True, exist_ok=True)
+elif a.machine == 'sifive_u':
+    # QEMU gives sifive_u no rng-seed, and the kernel starts no program without entropy: add this run's own.
+    seeded = a.log.with_suffix('.dtb')
+    dump = [f'{a.machine},dumpdtb={seeded}' if arg == a.machine else arg for arg in cmd[:cmd.index('-kernel')]]
+    subprocess.run(dump, check=True, capture_output=True)
+    seeded.write_bytes(with_seed(seeded.read_bytes(), os.urandom(32)))
+    cmd += ['-dtb', str(seeded)]
+if a.overflow_test:
+    cmd += ['-append', 'dross.overflow-test']
 required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'page-table allocation rollback and retry passed',
             b'all 4 partial ELF preparation failures reclaim account and retry',
@@ -46,6 +62,8 @@ if a.program == 'rv-desktop':
                 b'rv-desktop: compositor, terminal and surface reclamation PASS']
 required.append(b'physical DMA pin, rollback and quiescent reclamation passed')
 required += [line.encode() for line in a.require]
+if a.overflow_test:
+    required = [b'audit: overflowing a', b'panic on cpu 0', b'kernel stack overflow: sepc']
 with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector()
@@ -71,7 +89,8 @@ with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PI
             while b'\n' in pending:
                 line, _, pending = pending.partition(b'\n')
                 print(line.decode(errors='replace').rstrip('\r'), flush=True)
-                if b'rv64: shutdown unavailable; halted (success)' in line:
+                if b'rv64: shutdown unavailable; halted (success)' in line or (
+                        a.overflow_test and b'rv64: shutdown unavailable; halted (failure)' in line):
                     halted = True
                     child.terminate()
                 if sent < 2 and (b'UART RX ready' in line or b'UART RX received' in line):
@@ -81,13 +100,15 @@ with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PI
         code = child.wait(timeout=2)
         missing = [s.decode() for s in required if s not in output]
         failures = [s.decode() for s in [b'panic on cpu', b'panicked at', b'halted (failure)'] if s in output]
-        if failures:
+        if failures and not a.overflow_test:
             raise RuntimeError(f'Kernel/program failure: {failures}; see {a.log}')
-        if (code != 0 and not (halted and code == -15)) or missing:
+        if (code != 0 and not (halted and code == -15) and not a.overflow_test) or missing:
             raise RuntimeError(f'QEMU status {code}, missing checks: {missing}; see {a.log}')
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
         sel.close()
+        if seeded is not None:
+            seeded.unlink(missing_ok=True)
 print(f'PASS: {a.machine}, {a.cpus} application harts; {a.log}')

@@ -5,7 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::Error;
 use spin::Mutex;
 static BASE: AtomicU64 = AtomicU64::new(0);
-static CONTEXTS: Mutex<[(u32, u32); 64]> = Mutex::new([(u32::MAX, u32::MAX); 64]);
+/// Each hart's S-mode context, for up to 512 harts in the tree as QEMU's virt can have: more than the kernel starts.
+static CONTEXTS: Mutex<[(u32, u32); 512]> = Mutex::new([(u32::MAX, u32::MAX); 512]);
 struct Binding {
     cpu: u32,
     notification: Arc<Notification>,
@@ -39,6 +40,8 @@ fn enable(source: u32, cpu: u32, on: bool) {
         core::arch::asm!("fence iorw, iorw");
     }
 }
+/// The PLIC needs nothing from each hart.
+pub fn init_cpu() {}
 pub fn init(fdt: &fdt::Fdt<'_>) {
     let plic = fdt
         .find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])
@@ -62,9 +65,10 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
                 .any(|c| c.property("phandle").and_then(|p| p.as_usize()) == Some(phandle as usize))
             {
                 let hart = cpu.property("reg").unwrap().as_usize().unwrap() as u32;
-                assert!(used < contexts.len());
-                contexts[used] = (hart, index as u32);
-                used += 1;
+                if used < contexts.len() {
+                    contexts[used] = (hart, index as u32);
+                    used += 1;
+                }
                 write(0x20_0000 + index as u64 * 0x1000, 0);
                 // Do not inherit bootloader enables for an unowned source.
                 for word in 0..32 {

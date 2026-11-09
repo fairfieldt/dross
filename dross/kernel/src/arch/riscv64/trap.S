@@ -5,6 +5,21 @@ trap_entry:
     csrrw sp, sscratch, sp
     bnez sp, 1f
     csrrw sp, sscratch, sp
+    // From the kernel, on the stack it was using. If that ran into the guard page below, pushing the frame faults
+    // again, and so on until the frames reach whatever is mapped below, such as another stack. So look first.
+    // sscratch is zero in the kernel: it holds t0 meanwhile.
+    csrw sscratch, t0
+    beqz tp, 5f
+    ld t0, {STACK_LIMIT}(tp)
+    beqz t0, 5f
+    // Bytes of the frame that would land below the stack: 1 to 64 KiB is an overflow.
+    sub t0, t0, sp
+    addi t0, t0, 559
+    srli t0, t0, 16
+    beqz t0, kernel_stack_overflow
+5:
+    csrr t0, sscratch
+    csrw sscratch, zero
     addi sp, sp, -560
     sd t0, 40(sp)
     addi t0, sp, 560
@@ -173,3 +188,23 @@ trap_return:
     ld x31, 248(sp)
     ld sp, 16(sp)
     sret
+
+// Reports from this CPU's panic stack, which is the stack checked from then on. Nothing returns here; if the
+// report overflows that stack too, the CPU stops.
+kernel_stack_overflow:
+    csrw sscratch, zero
+    mv a2, sp
+    ld a4, {PANIC_STACK}(tp)
+    li a5, {PANIC_STACK_BYTES}
+    sub a5, a4, a5
+    ld a6, {STACK_LIMIT}(tp)
+    beq a5, a6, 6f
+    sd a5, {STACK_LIMIT}(tp)
+    mv sp, a4
+    csrr a0, sepc
+    csrr a1, stval
+    csrr a3, scause
+    call rv_kernel_stack_overflow
+6:
+    wfi
+    j 6b
