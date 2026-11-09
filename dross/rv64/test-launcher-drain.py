@@ -9,7 +9,6 @@ checkout's target/ is consulted. All inputs and UART are retained in RESULTS.
 """
 import argparse
 import hashlib
-import io
 import json
 from pathlib import Path
 import shlex
@@ -132,14 +131,17 @@ def main():
                           launcher_ack='owned renderer drained ACK0' in seen,
                           compositor='compositor ended Ok(0)' in seen,
                           terminal='terminal ended Ok(0)' in seen,
-                          pty='PTY bridge' in seen and 'PTY bridge stop unproved' not in seen,
-                          reclaimed='compositor, terminal and surface reclamation PASS' in seen)
+                          pty='PTY bridge ended Ok(0)' in seen,
+                          reclaimed='compositor, terminal and surface reclamation PASS' in seen,
+                          exit0='system: exit requested by init with code 0' in seen)
         else:
             checks.update(no_ack='owned renderer drained ACK0' not in seen,
-                          refused='retaining owner without shutdown ACK' in seen)
+                          exit1='system: exit requested by init with code 1' in seen)
             if args.expect == 'failed':
                 checks['reproduced'] = 'draincheck: FAILED PeerClosed' in seen
+                checks['launcher_failed'] = 'ack Err(PeerClosed)' in seen
             else:
+                checks['refused'] = 'retaining owner without shutdown ACK' in seen
                 checks['kept_compositor'] = 'rv-desktop: compositor ended' not in seen
                 checks['withheld'] = 'renderer close withheld' in seen
         result = {'passed': all(checks.values()), 'checks': checks, 'ssh_exit': child.returncode}
