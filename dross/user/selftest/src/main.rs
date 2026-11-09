@@ -390,7 +390,23 @@ fn run_all(b: &Bootstrap) -> i32 {
     if let Some(irq) = b.handle("resource/irq") {
         let notification = sys::notify_create().unwrap();
         t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32) == Err(Error::InvalidArgs), "");
+        // A resource covering one number allows one live MSI; closing it makes room again.
+        let one = sys::resource_sub(irq, 7, 1).unwrap();
+        let first = sys::irq_msi(one, notification, 1, 0);
+        let full = sys::irq_msi(one, notification, 1, 0) == Err(Error::NoResources);
+        let again = first.map(|(h, _, _)| sys::close(h).unwrap()).is_ok()
+            && sys::irq_msi(one, notification, 1, 0).map(|(h, _, _)| sys::close(h).unwrap()).is_ok();
+        t.check("an Irq resource's range bounds its live MSIs", full && again, "");
+        sys::close(one).unwrap();
         sys::close(notification).unwrap();
+    }
+    if let (Some(com1), Some(system)) = (b.handle("resource/com1"), b.handle("resource/system")) {
+        let (com1, system) = (sys::dup(com1, rights::READ).unwrap(), sys::dup(system, rights::READ).unwrap());
+        let ports = sys::ioport_enable(com1, 0x3f8, 8) == Err(Error::AccessDenied);
+        let exit = sys::raw(dross_abi::sys::SYSTEM_EXIT, [system.0 as u64, 0, 0, 0, 0, 0]) == Err(Error::AccessDenied);
+        t.check("IOPORT_ENABLE and SYSTEM_EXIT need WRITE", ports && exit, "");
+        sys::close(com1).unwrap();
+        sys::close(system).unwrap();
     }
 
     // Malformed ELF segment ranges must not overflow or allocate from their claimed file size.

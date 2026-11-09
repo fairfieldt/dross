@@ -1399,7 +1399,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             ))
         }
         sys::IOPORT_ENABLE => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             crate::arch::enable_ports(&p, &r, a[1], a[2]).map(|_| 0)
         }
         sys::IRQ_MSI => {
@@ -1407,18 +1407,18 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let r = get_obj!(t, a[0] as u32, Resource, 0)?;
             let n = get_obj!(t, a[1] as u32, Notification, rights::SIGNAL)?;
             drop(t);
-            r.check(Kind::Irq, 0, 1)?;
             let cpu = if a[3] == u64::MAX {
                 sched::pick_cpu()
             } else {
                 u32::try_from(a[3]).map_err(|_| Error::InvalidArgs)?
             };
-            let irq = Interrupt::msi(cpu, n, a[2])?;
+            let irq = Arc::new(Interrupt::msi(cpu, n, a[2])?);
+            r.charge_msi(&irq)?;
             let mut out = [0u8; 12];
             out[..8].copy_from_slice(&irq.msi_address.to_le_bytes());
             out[8..].copy_from_slice(&irq.msi_data.to_le_bytes());
             copy_out(&p, a[4], &out)?;
-            insert(&mut incoming, Object::Interrupt(Arc::new(irq)))
+            insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => {
             let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
@@ -1589,7 +1589,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             crate::pm::system_suspend(request)
         }
         sys::SYSTEM_EXIT => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
             println!("system: exit requested by {} with code {}", p.name, a[1]);
             crate::supervisor::unmount();

@@ -247,6 +247,20 @@ stops observation; it does not cancel the service operation being observed.
 Deadlines bound waiting, not scheduling latency or the completion time of device
 work. They are not a hard real-time guarantee.
 
+## Hardware resources
+
+A resource handle names a range of one kind of hardware: physical addresses, I/O
+ports, interrupts, the IOMMU, physical DMA or the system. `RESOURCE_SUB` derives a
+narrower one with the same rights. Calls that change hardware state require
+`WRITE`, including `IOPORT_ENABLE` and `SYSTEM_EXIT`.
+
+`IOPORT_ENABLE` lets the calling process use the ports for the rest of its life.
+Closing the resource handle doesn't take them back; they end when the process exits.
+
+On x86 an interrupt resource is also an MSI quota: it allows one live `IRQ_MSI`
+interrupt for each number its range covers. `IRQ_MSI` fails with `NoResources` when
+they are in use; closing an interrupt handle returns its number.
+
 ## Design references
 
 The event model draws on Fuchsia's
