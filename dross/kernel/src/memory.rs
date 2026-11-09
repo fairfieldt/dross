@@ -929,6 +929,36 @@ impl Memory {
             _lease: None,
         })
     }
+    /// Bytes [offset, offset+size) of `source` as an object that reaches nothing else: `source` itself when
+    /// that is all of it. Device registers and the framebuffer own no frames, so a narrower range is a new
+    /// object of the same kind; RAM becomes a slice.
+    pub fn window(source: Arc<Memory>, offset: u64, size: u64) -> Result<Arc<Memory>, Error> {
+        if offset == 0 && size == source.size() {
+            return Ok(source);
+        }
+        let kind = match source.kind {
+            Kind::Device(phys) => Kind::Device(phys + offset),
+            Kind::Display(phys) => Kind::Display(phys + offset),
+            _ => return Memory::sliced(source, offset, size).map(Arc::new),
+        };
+        if offset % PAGE != 0
+            || size == 0
+            || size % PAGE != 0
+            || offset.checked_add(size).is_none_or(|end| end > source.size())
+        {
+            return Err(Error::OutOfRange);
+        }
+        Ok(Arc::new(Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind,
+            writable: source.writable,
+            _charge: None,
+        }))
+    }
     pub fn composed(
         parts: Vec<Arc<Memory>>,
         lease: Option<Arc<crate::ipc::ChannelEnd>>,

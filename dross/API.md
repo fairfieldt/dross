@@ -54,8 +54,11 @@ Native CPU mappings require `MAP` and the requested access rights. On x86,
 accessible native mappings include read access: write-only and execute-only
 requests are rejected. A mapping records its maximum permissions so Linux
 `mprotect` cannot add authority later. Splitting or inheriting a mapping preserves
-that ceiling. A memory handle recovered through `VM_MEMORY` receives the mapping's
-current access rights. DMA permissions are checked independently for device reads
+that ceiling. A memory handle recovered through `VM_MEMORY` covers the mapping from
+the page holding the address to the mapping's end, not the rest of the object, and
+the returned offset is the address's offset in that range. It receives the mapping's
+current access rights, and `TRANSFER` and `DUPLICATE` only if the handle the mapping
+was made with had them. DMA permissions are checked independently for device reads
 and writes.
 
 Converting a memory handle to a Linux fd preserves its access rights. Shared

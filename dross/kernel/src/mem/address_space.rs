@@ -8,7 +8,7 @@ use crate::paging::{
 use crate::{mem, memory::Memory};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
-use dross_abi::{Error, USER_TOP, vm};
+use dross_abi::{Error, USER_TOP, rights, vm};
 use spin::Mutex;
 const PAGE: u64 = 4096;
 static NEXT_RETIREMENT: AtomicU64 = AtomicU64::new(1);
@@ -28,6 +28,8 @@ struct Mapping {
     flags: u64,
     /// Maximum permissions granted when backing entered this address space.
     max_flags: u64,
+    /// Rights of the handle the backing came through. `VM_MEMORY` and `PROCESS_LOOKUP` grant no more.
+    rights: u32,
     /// Held while the framebuffer is mapped: the kernel log stays off it.
     _display: Option<crate::fbcon::Claim>,
 }
@@ -494,7 +496,7 @@ impl AddressSpace {
                 // A changed/removed mapping or a live pager failure stays a fault.
                 let me = crate::sched::current();
                 if me.killed()
-                    && self.lookup_mapping(addr).is_some_and(|(mapped, off, flags, _)| {
+                    && self.lookup_mapping(addr).is_some_and(|(mapped, off, flags, ..)| {
                         Arc::ptr_eq(&mapped, &mem)
                             && off == offset + (addr - at)
                             && flags & need != 0
@@ -609,6 +611,7 @@ impl AddressSpace {
             addr,
             flags,
             vm::READ | vm::WRITE | vm::EXECUTE,
+            rights::ALL,
         )
     }
 
@@ -621,8 +624,9 @@ impl AddressSpace {
         addr: u64,
         flags: u64,
         max_flags: u64,
+        rights: u32,
     ) -> Result<u64, Error> {
-        self.map_with_limit(mem, offset, len, addr, flags, max_flags, false)
+        self.map_with_limit(mem, offset, len, addr, flags, max_flags, rights, false)
     }
 
     /// Reserves address space with nothing behind it (no access until `protect` gives it memory).
@@ -634,6 +638,7 @@ impl AddressSpace {
             addr,
             0,
             vm::READ | vm::WRITE | vm::EXECUTE,
+            rights::ALL,
             replace,
         )
     }
@@ -647,8 +652,9 @@ impl AddressSpace {
         addr: u64,
         flags: u64,
         max_flags: u64,
+        rights: u32,
     ) -> Result<u64, Error> {
-        self.map_with_limit(mem, offset, len, addr, flags, max_flags, true)
+        self.map_with_limit(mem, offset, len, addr, flags, max_flags, rights, true)
     }
 
     fn map_with_limit(
@@ -659,6 +665,7 @@ impl AddressSpace {
         addr: u64,
         flags: u64,
         mut max_flags: u64,
+        rights: u32,
         replace: bool,
     ) -> Result<u64, Error> {
         if len == 0
@@ -691,7 +698,7 @@ impl AddressSpace {
         if effective & !max_flags != 0 {
             return Err(Error::AccessDenied);
         }
-        self.insert(Some(mem), offset, len, addr, flags, max_flags, replace)
+        self.insert(Some(mem), offset, len, addr, flags, max_flags, rights, replace)
     }
 
     fn insert(
@@ -702,6 +709,7 @@ impl AddressSpace {
         addr: u64,
         flags: u64,
         max_flags: u64,
+        rights: u32,
         replace: bool,
     ) -> Result<u64, Error> {
         let mut inner = self.inner.lock();
@@ -722,6 +730,7 @@ impl AddressSpace {
             offset,
             flags,
             max_flags,
+            rights,
             _display,
         };
         if !replace {
@@ -1324,12 +1333,12 @@ impl AddressSpace {
 
     /// The memory object and offset behind a user address (for futexes keyed by memory, and checks).
     pub fn lookup(&self, addr: u64) -> Option<(Arc<Memory>, u64)> {
-        self.lookup_mapping(addr).map(|(m, off, _, _)| (m, off))
+        self.lookup_mapping(addr).map(|(m, off, ..)| (m, off))
     }
 
-    /// The memory object behind a user address, the offset there, the mapping's flags and how many bytes of the
-    /// mapping follow the address.
-    pub fn lookup_mapping(&self, addr: u64) -> Option<(Arc<Memory>, u64, u64, u64)> {
+    /// The memory object behind a user address, the offset there, the mapping's flags, how many bytes of the
+    /// mapping follow the address, and the rights of the handle it was mapped with.
+    pub fn lookup_mapping(&self, addr: u64) -> Option<(Arc<Memory>, u64, u64, u64, u32)> {
         let inner = self.inner.lock();
         let (&s, m) = inner.mappings.range(..=addr).next_back()?;
         if addr >= s + m.len {
@@ -1340,6 +1349,7 @@ impl AddressSpace {
             m.offset + (addr - s),
             m.flags,
             s + m.len - addr,
+            m.rights,
         ))
     }
 }
@@ -1429,6 +1439,7 @@ fn audit_policy() {
                 0x400000,
                 vm::READ | vm::WRITE,
                 vm::READ | vm::WRITE,
+                rights::ALL,
             )
             .unwrap();
         space
@@ -1478,7 +1489,7 @@ fn audit_policy() {
         let charged = account.stats()[0];
         let free = mem::free_bytes();
         mem::fail_after(0);
-        let result = space.map_replace_restricted(new, 0, 2 * PAGE, 0x1ff000, vm::READ, vm::READ);
+        let result = space.map_replace_restricted(new, 0, 2 * PAGE, 0x1ff000, vm::READ, vm::READ, rights::ALL);
         mem::fail_after(-1);
         assert!(matches!(result, Err(Error::NoMemory)));
         assert!(account.stats()[0] <= charged);

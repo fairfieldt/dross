@@ -229,6 +229,17 @@ pub(crate) fn complete() {
     sched::preempt_point();
 }
 
+/// The mapping at `addr` in `p`, as a handle may delegate it: its bytes from the page holding `addr` to the
+/// mapping's end (not the rest of the object behind it), `addr`'s offset in that window, the mapping's flags, the
+/// bytes from `addr` to the mapping's end, and the rights of the handle it was mapped with.
+fn mapping_window(p: &Process, addr: u64) -> Result<(Arc<Memory>, u64, u64, u64, u32), Error> {
+    let (memory, offset, flags, rest, held) = p.aspace.lookup_mapping(addr).ok_or(Error::NotFound)?;
+    let within_page = offset % 4096;
+    let size = rest.checked_add(within_page).ok_or(Error::OutOfRange)?;
+    let window = Memory::window(memory, offset - within_page, size)?;
+    Ok((window, within_page, flags, rest, held))
+}
+
 /// Copies for a forwarded call's stopped caller, with the authority of its reply channel.
 fn personality_copy(p: &Arc<Process>, a: [u64; 6], write: bool) -> R {
     if a[3] > dross_abi::personality::MAX_COPY as u64 {
@@ -1153,7 +1164,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let _construction = child.construction()?;
             child
                 .aspace
-                .map_restricted(memory, offset, length, address, flags, max_flags)
+                .map_restricted(memory, offset, length, address, flags, max_flags, r)
         }
         sys::PROCESS_START => {
             if a[1] < 4096
@@ -1208,11 +1219,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             p.aspace
-                .map_restricted(m, a[1], a[2], a[3], flags, max_flags)
+                .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }
         sys::VM_UNMAP => p.aspace.unmap(a[0], a[1]).map(|_| 0),
         sys::VM_MEMORY => {
-            let (m, offset, flags, rest) = p.aspace.lookup_mapping(a[0]).ok_or(Error::NotFound)?;
+            let (m, offset, flags, rest, held) = mapping_window(&p, a[0])?;
             let mut out = offset.to_le_bytes().to_vec();
             out.extend_from_slice(&rest.to_le_bytes());
             copy_out(&p, a[1], &out)?;
@@ -1235,7 +1246,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 } else {
                     0
                 };
-            incoming.one(Entry::with_rights(Object::Memory(m), r))
+            incoming.one(Entry::with_rights(Object::Memory(m), r & held))
         }
         sys::SPAWN => {
             let name = copy_in(&p, a[1], a[2].min(64))?;

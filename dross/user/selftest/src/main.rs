@@ -60,6 +60,7 @@ fn main(boot: Handle) -> i32 {
             sys::channel_read(reply, &mut [0u8; 1], &mut [], FOREVER).unwrap();
             0
         }
+        "vm-window" => vm_window(b.handle("memory").unwrap()),
         "page-fault" => {
             // SAFETY: deliberately touches an unmapped address.
             unsafe { (0x10 as *mut u64).write_volatile(1) };
@@ -93,6 +94,41 @@ fn main(boot: Handle) -> i32 {
         }
         _ => run_all(&b),
     }
+}
+
+/// Maps pages 4 to 7 of a 16-page object (page N holds N + 1) that came READ | MAP | TRANSFER; returns 0 when
+/// VM_MEMORY reaches only those pages with no more rights, else the number of the first failed check.
+fn vm_window(memory: Handle) -> i32 {
+    let at = sys::vm_map(memory, 4 << 12, 4 << 12, 0, vm::READ).unwrap();
+    sys::close(memory).unwrap();
+    let Ok((derived, offset, rest)) = sys::vm_memory(at + 4096 + 8) else { return 1 };
+    if (offset, rest) != (8, (3 << 12) - 8) {
+        return 2;
+    }
+    if sys::mem_size(derived) != Ok(3 << 12) {
+        return 3;
+    }
+    if sys::vm_map(derived, 0, 4 << 12, 0, vm::READ) != Err(Error::OutOfRange) {
+        return 4;
+    }
+    let Ok(view) = sys::vm_map(derived, 0, 3 << 12, 0, vm::READ) else { return 5 };
+    // SAFETY: three pages just mapped readable.
+    let seen = unsafe { [0, 1, 2].map(|page| ((view + (page << 12)) as *const u64).read_volatile()) };
+    if seen != [6, 7, 8] {
+        return 6;
+    }
+    if sys::vm_map(derived, 0, 4096, 0, vm::READ | vm::WRITE) != Err(Error::AccessDenied) {
+        return 7;
+    }
+    if sys::dup(derived, rights::READ) != Err(Error::AccessDenied) {
+        return 8;
+    }
+    let (x, y) = sys::channel_create().unwrap();
+    if sys::channel_write(x, b"", &[derived]).is_err() {
+        return 9;
+    }
+    let _ = (x, y);
+    0
 }
 
 /// One-way latencies (ns, sorted) of 1000 messages from cpu 0 to a thread on cpu 1 that waits for each blocked
@@ -257,6 +293,28 @@ fn run_all(b: &Bootstrap) -> i32 {
         && sys::vm_map(derived, 0, 4096, 0, vm::READ | vm::EXECUTE) == Err(Error::AccessDenied);
     t.check("native mapping rights and exact VM_MEMORY authority", denied && exact, "");
     for h in [no_read, no_execute, derived] { sys::close(h).unwrap(); }
+
+    // VM_MEMORY gives the mapping's window, not the object behind it, and no right its mapper lacked.
+    let object = sys::mem_create(16 << 12, 0).unwrap();
+    let at = sys::vm_map(object, 0, 16 << 12, 0, vm::READ | vm::WRITE).unwrap();
+    for page in 0..16u64 {
+        // SAFETY: the 16 pages just mapped writable.
+        unsafe { ((at + (page << 12)) as *mut u64).write_volatile(page + 1) };
+    }
+    sys::vm_unmap(at, 16 << 12).unwrap();
+    let grant = sys::dup(object, rights::READ | rights::MAP | rights::TRANSFER).unwrap();
+    let code = bootstrap::spawn(me, "vm-window", Builder::default().value("mode", "vm-window").handle("memory", grant), u64::MAX)
+        .and_then(|p| sys::process_wait(p, sys::after_ms(10_000)));
+    let sealed = sys::dup(object, rights::READ | rights::MAP | rights::DUPLICATE).unwrap();
+    let at = sys::vm_map(sealed, 0, 4096, 0, vm::READ).unwrap();
+    let (derived, _, _) = sys::vm_memory(at).unwrap();
+    let (x, y) = sys::channel_create().unwrap();
+    let kept_seal = sys::channel_write(x, b"", &[derived]) == Err(Error::AccessDenied);
+    let duplicable = sys::dup(derived, rights::READ).map(|h| sys::close(h).unwrap()).is_ok();
+    t.check("VM_MEMORY gives only the mapping's window and the mapper's rights",
+        code == Ok(0) && kept_seal && duplicable, &alloc::format!("(child exit {code:?})"));
+    sys::vm_unmap(at, 4096).unwrap();
+    for h in [derived, sealed, object, x, y] { sys::close(h).unwrap(); }
 
     if let Some(resource) = b.handle("resource/test-mmio") {
         // Only mapping permissions are tested; no device register is read or written.
