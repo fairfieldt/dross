@@ -14,6 +14,8 @@ isr_common:
     jz 1f
     swapgs
 1:
+    // Neither path may run on with the wrong GS under a mispredicted branch (CVE-2019-1125).
+    lfence
     push rax
     push rbx
     push rcx
