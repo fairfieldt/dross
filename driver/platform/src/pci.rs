@@ -117,7 +117,7 @@ pub trait PciDevice: Send + Sync {
 
     /// A descriptor through which another process of the driver's can map `region` (`mmap(fd, offset)`), with
     /// the offset and size: for handing a BAR to a trusted client.
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std",target_os="linux"))]
     fn export_region(&self, region: Region) -> Result<(std::os::fd::OwnedFd, u64, u64)> {
         Err(Error::Unsupported(format!("{}: exporting {region}", self.address())))
     }

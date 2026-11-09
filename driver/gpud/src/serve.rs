@@ -13,6 +13,7 @@ use gpud_platform::iova::IovaAllocator;
 use gpud_platform::{DmaAccess, DmaBuffer, DmaSpace, PciDevice};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_void};
+#[cfg(target_os="linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::{
@@ -184,12 +185,14 @@ enum Placement {
 
 /// The driver holds the exporter's object and its own CPU mapping of it, independently of the exporter.
 enum ImportedMapping {
+    #[cfg(target_os="linux")]
     Fd { _fd: OwnedFd, ptr: *mut c_void, size: usize },
     Native { _memory: Native, address: u64, size: u64 },
 }
 impl Drop for ImportedMapping {
     fn drop(&mut self) {
         match *self {
+            #[cfg(target_os="linux")]
             ImportedMapping::Fd { ptr, size, .. } => unsafe {
                 libc::munmap(ptr, size);
             },
@@ -219,6 +222,7 @@ struct Client {
     /// Null until HELLO.
     vm: *mut GpudVm,
     vmid: u32,
+    #[cfg(target_os="linux")]
     bo_file: Option<OwnedFd>,
     bo_map: *mut u8,
     bo_space: IovaAllocator,
@@ -232,6 +236,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
     // the GPU's state (for a stuck submission). They are blocked before any thread starts (Device::create starts the
     // interrupt thread): every thread inherits the mask, and only the waiter below sees them, after init.
     // SAFETY: signal mask calls on a local set.
+    #[cfg(target_os="linux")]
     let signals = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -262,6 +267,8 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
     crate::display::start(shared.clone());
     let watched = shared.clone();
     std::thread::spawn(move || watch_rings(watched));
+    #[cfg(target_os="linux")]
+    {
     let s = shared.clone();
     std::thread::spawn(move || {
         loop {
@@ -301,6 +308,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         }
     });
 
+    }
     crate::supervisor::start(shared.clone());
     eprintln!("[info] gpud serving {} pid={}", shared.pci.address(), std::process::id());
     let spawn = Spawn::new(move |conn, spawn| {
@@ -362,6 +370,7 @@ fn serve_client(shared: Arc<Shared>, conn: Connection, spawn: &Spawn) -> Result<
         native: conn.native(),
         vm: std::ptr::null_mut(),
         vmid: 0,
+        #[cfg(target_os="linux")]
         bo_file: None,
         bo_map: std::ptr::null_mut(),
         bo_space: IovaAllocator::new(std::slice::from_ref(&(0..bo_file_size()))),
@@ -478,6 +487,7 @@ impl Client {
             (self.vm, self.vmid) = (vm, vmid);
             eprintln!("[info] client connected: VMID {vmid}");
         }
+        #[cfg(target_os="linux")]
         if !self.native && self.bo_file.is_none() {
             let name = CString::new("gpud-buffers").unwrap();
             // SAFETY: memfd_create, ftruncate and mmap with checked results.
@@ -522,10 +532,13 @@ impl Client {
             subvendor_id: cfg16(0x2c),
             subdevice_id: cfg16(0x2e),
         };
+        #[cfg(target_os="linux")]
         let file = match &self.bo_file {
             Some(f) => Some(Attachment::Fd(f.try_clone().map_err(|_| libc::EMFILE)?)),
             None => None,
         };
+        #[cfg(not(target_os="linux"))]
+        let file=None;
         Ok((proto::bytes(&rep).to_vec(), file))
     }
 
@@ -612,6 +625,7 @@ impl Client {
                     .map_err(|_| libc::ENOMEM)?;
                 ImportedMapping::Native { _memory: memory, address, size: req.size }
             }
+            #[cfg(target_os="linux")]
             Attachment::Fd(fd) if !self.native && self.bo_file.is_some() => {
                 let mut stat: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 || stat.st_size < 0 || end > stat.st_size as u64 {
@@ -635,6 +649,7 @@ impl Client {
             _ => return Err(libc::EINVAL),
         };
         let ptr = match mapping {
+            #[cfg(target_os="linux")]
             ImportedMapping::Fd { ptr, .. } => ptr.cast::<u8>(),
             ImportedMapping::Native { address, .. } => address as *mut u8,
         };
@@ -681,6 +696,7 @@ impl Client {
             }
             Placement::Gtt { file_offset, dma } => {
                 drop(dma);
+                #[cfg(target_os="linux")]
                 if let Some(f) = &self.bo_file {
                     // SAFETY: returns the pages of a range nobody maps any more.
                     unsafe {
@@ -808,6 +824,7 @@ impl Client {
                 for handle in handles {
                     self.bo_free(handle).expect("completed fences cannot fail retirement");
                 }
+                #[cfg(target_os="linux")]
                 if !self.bo_map.is_null() {
                     unsafe { libc::munmap(self.bo_map.cast::<c_void>(), bo_file_size() as usize) };
                     self.bo_map = std::ptr::null_mut();

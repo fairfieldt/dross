@@ -25,7 +25,7 @@ static LINUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 /// dross starts Linux programs with `DROSS_BOOTSTRAP` naming their bootstrap channel (handle 1).
 #[cfg(feature = "std")]
 pub fn started_by_dross() -> bool {
-    std::env::var_os("DROSS_BOOTSTRAP").is_some()
+    cfg!(target_os="dross") || std::env::var_os("DROSS_BOOTSTRAP").is_some()
 }
 
 /// A handle named in this program's bootstrap message (read once; the program's other handles, such as an
@@ -42,8 +42,13 @@ pub fn bootstrap_handles(name: &str) -> Vec<Handle> {
 }
 
 #[cfg(feature = "std")]
+static BOOT: std::sync::OnceLock<Option<dross_rt::bootstrap::Bootstrap>> = std::sync::OnceLock::new();
+#[cfg(feature="std")]
+pub fn install_bootstrap(boot:dross_rt::bootstrap::Bootstrap) {
+    assert!(BOOT.set(Some(boot)).is_ok(),"driver bootstrap already installed");
+}
+#[cfg(feature="std")]
 fn bootstrap() -> Option<&'static dross_rt::bootstrap::Bootstrap> {
-    static BOOT: std::sync::OnceLock<Option<dross_rt::bootstrap::Bootstrap>> = std::sync::OnceLock::new();
     BOOT.get_or_init(|| {
         let h: u32 = std::env::var("DROSS_BOOTSTRAP").ok()?.parse().ok()?;
         dross_rt::bootstrap::Bootstrap::read(Handle(h)).ok()
@@ -57,7 +62,7 @@ pub fn open_from_env(address: PciAddress) -> Result<(DrossDevice, DrossDma)> {
     static PCI: std::sync::OnceLock<Option<Pci>> = std::sync::OnceLock::new();
     let pci = PCI.get_or_init(|| bootstrap_handle("pci").map(Pci::new));
     let pci = pci.as_ref().ok_or_else(|| Error::NotFound(String::from("no pcid connection in the bootstrap message")))?;
-    LINUX.store(true, core::sync::atomic::Ordering::Relaxed);
+    LINUX.store(cfg!(target_os="linux"), core::sync::atomic::Ordering::Relaxed);
     open(pci, address)
 }
 
@@ -219,7 +224,7 @@ impl PciDevice for DrossDevice {
         ResetCapability::None
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", target_os="linux"))]
     fn export_region(&self, region: Region) -> Result<(std::os::fd::OwnedFd, u64, u64)> {
         use std::os::fd::FromRawFd;
         let Region::Bar(n) = region else {

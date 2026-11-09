@@ -7,6 +7,7 @@ use crate::proto::{self, Rep, Req, CONNECT, MAX_MSG};
 use anyhow::{Result, anyhow, bail};
 use dross_rt::{Handle, sys};
 use std::ffi::CString;
+#[cfg(target_os="linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
@@ -31,12 +32,14 @@ impl Drop for Native {
 
 /// What a message carries besides its bytes: a buffer's memory, or a new connection.
 pub enum Attachment {
+    #[cfg(target_os="linux")]
     Fd(OwnedFd),
     Native(Native),
 }
 
 /// One client's connection.
 pub enum Connection {
+    #[cfg(target_os="linux")]
     Socket(OwnedFd),
     Channel(Native),
 }
@@ -66,6 +69,7 @@ impl Connection {
     /// The next request, or None once the client has gone.
     fn recv(&self, buf: &mut [u8]) -> Result<Option<(usize, Option<Attachment>)>> {
         match self {
+            #[cfg(target_os="linux")]
             Connection::Socket(fd) => match recv_socket(fd.as_raw_fd(), buf)? {
                 (0, _) => Ok(None),
                 (n, fd) => Ok(Some((n, fd.map(Attachment::Fd)))),
@@ -92,7 +96,9 @@ impl Connection {
         msg.extend_from_slice(proto::bytes(&Rep { status, len: payload.len() as u32 }));
         msg.extend_from_slice(payload);
         match (self, attachment) {
+            #[cfg(target_os="linux")]
             (Connection::Socket(fd), Some(Attachment::Fd(pass))) => send_socket(fd.as_raw_fd(), &msg, Some(pass.as_raw_fd())),
+            #[cfg(target_os="linux")]
             (Connection::Socket(fd), None) => send_socket(fd.as_raw_fd(), &msg, None),
             (Connection::Channel(channel), Some(Attachment::Native(pass))) => {
                 sys::channel_write(channel.handle(), &msg, &[pass.handle()]).map_err(|e| anyhow!("channel write: {e:?}"))?;
@@ -147,18 +153,20 @@ pub enum Clients<'a> {
 
 /// Serves every client, each on a thread of its own, and doesn't return.
 pub fn run(clients: Clients, spawn: Spawn) -> Result<()> {
-    let socket = match clients {
+    match clients {
         Clients::Channels(clients) => {
             eprintln!("[info] gpud serving {} clients from its bootstrap", clients.len());
-            for client in clients {
-                spawn.start(Connection::Channel(Native(client)));
-            }
-            loop {
-                std::thread::park();
-            }
+            for client in clients {spawn.start(Connection::Channel(Native(client)));}
+            loop {std::thread::park();}
         }
-        Clients::Socket(socket) => socket,
-    };
+        #[cfg(target_os="linux")]
+        Clients::Socket(socket) => run_socket(socket,spawn),
+        #[cfg(not(target_os="linux"))]
+        Clients::Socket(_) => bail!("this native driver accepts bootstrap channels"),
+    }
+}
+#[cfg(target_os="linux")]
+fn run_socket(socket:&str,spawn:Spawn)->Result<()> {
     let listener = listen(socket)?;
     eprintln!("[info] gpud serving on {socket} pid={}", std::process::id());
     loop {
@@ -173,6 +181,7 @@ pub fn run(clients: Clients, spawn: Spawn) -> Result<()> {
     }
 }
 
+#[cfg(target_os="linux")]
 fn listen(path: &str) -> Result<OwnedFd> {
     if let Some(dir) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(dir)?;
@@ -204,6 +213,7 @@ fn listen(path: &str) -> Result<OwnedFd> {
     }
 }
 
+#[cfg(target_os="linux")]
 fn recv_socket(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     let mut control = [0usize; 16];
@@ -235,6 +245,7 @@ fn recv_socket(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
     }
 }
 
+#[cfg(target_os="linux")]
 fn send_socket(fd: RawFd, msg: &[u8], pass_fd: Option<RawFd>) -> Result<()> {
     let mut iov = libc::iovec { iov_base: msg.as_ptr() as *mut _, iov_len: msg.len() };
     let mut cbuf = [0u8; 64];

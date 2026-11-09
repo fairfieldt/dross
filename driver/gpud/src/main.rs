@@ -2,32 +2,34 @@
 //! rendering/compute submission, through either VFIO or dross capabilities.
 
 // Off Linux only the tests use the probe.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", target_os = "dross")), allow(dead_code))]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod cedar;
+#[cfg(target_os="dross")]
+extern crate dross_c_runtime as libc;
 mod dma_smoke;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod hw;
 mod probe;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod proto;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod serve;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod transport;
 mod si;
 mod vangogh;
 mod dcn;
 mod dcn_status;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod soc15;
 mod client_va;
 mod stall;
 mod retirement;
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",target_os="dross"))]
 mod display;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 mod supervisor;
 
 use anyhow::Result;
@@ -43,6 +45,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(target_os="dross")]
+    /// Check the native C driver runtime without opening a PCI function.
+    RuntimeCheck,
     /// Check the Van Gogh SDMA ring, indirect buffer and MSI completion.
     DeckSdmaTest {
         address: String,
@@ -127,39 +132,52 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os="dross")]
+    {
+        libc::link();
+        gpud_platform::dross::install_bootstrap(dross_host::take_bootstrap().expect("native driver bootstrap"));
+    }
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(target_os="dross")]
+        Command::RuntimeCheck => {
+            unsafe extern "C"{fn dross_gpud_memory_check(argc:i32,argv:*mut *mut std::ffi::c_char)->i32;}
+            let code=unsafe{dross_gpud_memory_check(0,std::ptr::null_mut())};
+            anyhow::ensure!(code==0,"native C driver check failed: {code}");
+            println!("gpud-native: imported GMC address and C runtime checks passed");
+            Ok(())
+        }
         Command::DeckSdmaTest { address, discovery, firmware_dir, graphics } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "dross"))]
             {
                 anyhow::ensure!(gpud_platform::on_dross(), "SDMA acceptance requires dross");
                 let bytes = std::fs::read(discovery)?;
                 let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
                 hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, Some(&firmware_dir), graphics)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "dross")))]
             { let _ = (address, discovery, firmware_dir, graphics); anyhow::bail!("SDMA acceptance requires dross"); }
         }
         Command::DeckMemoryTest { address, discovery } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "dross"))]
             {
                 anyhow::ensure!(gpud_platform::on_dross(), "GMC acceptance requires dross");
                 let bytes = std::fs::read(discovery)?;
                 let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
                 hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, None, false)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "dross")))]
             { let _ = (address, discovery); anyhow::bail!("GMC acceptance requires dross"); }
         }
         Command::DeckDisplayTest { address, discovery } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "dross"))]
             {
                 anyhow::ensure!(gpud_platform::on_dross(), "display acceptance requires dross");
                 let bytes = std::fs::read(discovery)?;
                 let (_dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
                 vangogh::display_test(&*dev, &bytes)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "dross")))]
             { let _ = (address, discovery); anyhow::bail!("display acceptance requires dross"); }
         }
         Command::Discovery { path } => {
@@ -182,15 +200,15 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Init { address, firmware_dir, discovery } => run_init(&address, &firmware_dir, discovery.as_deref()),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "dross"))]
         Command::Cedar => cedar::run(),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "dross")))]
         Command::Cedar => anyhow::bail!("needs dross"),
         Command::Serve { address, firmware_dir, socket, discovery, display_core } => {
             let socket = socket.unwrap_or_else(|| format!("/run/gpud/{address}.sock"));
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "dross"))]
             hw::set_display_core(display_core);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "dross")))]
             let _ = display_core;
             run_serve(&address, &firmware_dir, &socket, discovery.as_deref())
         }
@@ -205,7 +223,7 @@ fn main() -> Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 fn run_init(address: &str, firmware_dir: &str, discovery: Option<&Path>) -> Result<()> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -232,7 +250,7 @@ fn run_init(address: &str, firmware_dir: &str, discovery: Option<&Path>) -> Resu
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 fn run_serve(address: &str, firmware_dir: &str, socket: &str, discovery: Option<&Path>) -> Result<()> {
     use std::sync::Arc;
 
@@ -241,30 +259,31 @@ fn run_serve(address: &str, firmware_dir: &str, socket: &str, discovery: Option<
     serve::run(Arc::from(dev), Arc::from(dma), firmware_dir, socket, discovery.as_deref())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "dross")))]
 fn run_serve(_: &str, _: &str, _: &str, _: Option<&Path>) -> Result<()> {
     anyhow::bail!("gpud serve needs Linux (VFIO)")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "dross")))]
 fn run_init(_: &str, _: &str, _: Option<&Path>) -> Result<()> {
     anyhow::bail!("gpud init needs Linux (VFIO)")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 fn run_dma_smoke(address: &str) -> Result<u32> {
     let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
     dma_smoke::run(&mut std::io::stdout().lock(), &*dev, &*dma)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "dross")))]
 fn run_dma_smoke(_: &str) -> Result<u32> {
     anyhow::bail!("gpud dma-smoke needs Linux (VFIO)")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "dross"))]
 fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_only: bool, discovery: Option<PathBuf>) -> Result<u32> {
-    use gpud_platform::{PciAddress, PciDevice, vfio};
+    use gpud_platform::{PciAddress, PciDevice};
+    #[cfg(target_os="linux")] use gpud_platform::vfio;
     use std::io::Write;
 
     let addr: PciAddress = address.parse()?;
@@ -276,6 +295,8 @@ fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_on
         let opts = probe::Options { vfct: std::fs::read(vfct).ok(), dump_vbios, read_only, discovery };
         return probe::probe(&mut out, &*dev, &*dma, &opts);
     }
+    #[cfg(target_os="linux")]
+    {
     let group = vfio::iommu_group(addr)?;
     writeln!(out, "driver     {}", vfio::driver(addr).as_deref().unwrap_or("none"))?;
     for (a, d) in vfio::group_devices(group)? {
@@ -304,9 +325,12 @@ fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_on
     }
     let opts = probe::Options { vfct: std::fs::read(vfct).ok(), dump_vbios, read_only, discovery };
     probe::probe(&mut out, &dev, &container, &opts)
+    }
+    #[cfg(not(target_os="linux"))]
+    anyhow::bail!("native gpud requires delegated PCI access")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "dross")))]
 fn run_probe(_: &str, _: &PathBuf, _: Option<PathBuf>, _: bool, _: Option<PathBuf>) -> Result<u32> {
     anyhow::bail!("gpud probe needs Linux (VFIO)")
 }

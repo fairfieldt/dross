@@ -287,11 +287,30 @@ extern "C" fn cb_config_write(ctx: *mut c_void, offset: c_int, size: c_int, valu
     }
 }
 
+/// Native supervisors delegate the exact VFCT table as read-only Memory named `vfct`.
+/// The Linux host keeps its existing sysfs source.
+fn vfct_table() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    { std::fs::read("/sys/firmware/acpi/tables/VFCT").ok() }
+    #[cfg(target_os = "dross")]
+    {
+        use dross_rt::sys;
+        let memory = gpud_platform::dross::bootstrap_handle("vfct")?;
+        let size = sys::mem_size(memory).ok()?;
+        // ACPI table lengths are u32. Do not map an unbounded supplied object.
+        if !(36..=16 * 1024 * 1024).contains(&size) { return None; }
+        let address = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
+        let table = unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) }.to_vec();
+        let _ = sys::vm_unmap(address, size);
+        Some(table)
+    }
+}
+
 /// The GPU's VBIOS: its image in the ACPI VFCT table, chosen by exact PCI address and ID as amdgpu does. Power
 /// management (clock and voltage tables, the SMC's settings) comes from it; without it gpud runs at boot clocks.
 fn vbios(pci: &dyn PciDevice) -> Option<Vec<u8>> {
     use gpud_platform::vbios::{vfct_images, vfct_select};
-    let table = std::fs::read("/sys/firmware/acpi/tables/VFCT").ok()?;
+    let table = vfct_table()?;
     let images = vfct_images(&table).ok()?;
     let (vendor, device) = (pci.config_u16(0).ok()?, pci.config_u16(2).ok()?);
     match vfct_select(&images, pci.address(), vendor, device) {
