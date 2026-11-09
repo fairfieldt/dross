@@ -2295,7 +2295,7 @@ impl super::Instance {
         };
         let mut workarounds = super::Workarounds::empty();
         #[cfg(target_os = "dross")]
-        eprintln!("native Vulkan adapter: name={} api={:#x} driver={:?} pci={:?}", info.name, phd_capabilities.device_api_version, phd_capabilities.driver, phd_capabilities.pci_bus_info);
+        std::eprintln!("native Vulkan adapter: name={} api={:#x} driver={:?} pci={:?}", info.name, phd_capabilities.device_api_version, phd_capabilities.driver, phd_capabilities.pci_bus_info);
         {
             // TODO: only enable for particular devices
             workarounds |= super::Workarounds::SEPARATE_ENTRY_POINTS;

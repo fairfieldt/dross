@@ -12,6 +12,9 @@ fn main() {
     assert_eq!(unsafe { mesa_init_constructed() }, 1);
     assert!(dross_native_mesa::initialize(&missing_gpu).is_err());
     assert_eq!(unsafe { mesa_init_constructed() }, 1);
+    let layers = unsafe { dross_native_mesa::entry().enumerate_instance_layer_properties() };
+    println!("native-mesa-layers: {layers:?}");
+    assert_eq!(layers.expect("native static layer enumeration").len(), 0);
     dross_c_runtime::finish();
     assert_eq!(unsafe { mesa_init_destroyed() }, 1);
     println!("native-mesa-init: shared initializer ran C++ constructor exactly once");

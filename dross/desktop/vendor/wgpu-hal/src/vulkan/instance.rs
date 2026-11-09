@@ -959,7 +959,7 @@ impl crate::Instance for super::Instance {
             }
         };
         #[cfg(target_os = "dross")]
-        eprintln!("native Vulkan physical devices: {}", raw_devices.len());
+        std::eprintln!("native Vulkan physical devices: {}", raw_devices.len());
 
         let mut exposed_adapters = raw_devices
             .into_iter()

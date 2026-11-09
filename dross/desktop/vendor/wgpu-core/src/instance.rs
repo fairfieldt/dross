@@ -137,7 +137,7 @@ impl Instance {
             }
             Err(err) => {
                 #[cfg(target_os = "dross")]
-                eprintln!("native wgpu backend {:?} initialization failed: {err:?}", A::VARIANT);
+                std::eprintln!("native wgpu backend {:?} initialization failed: {err:?}", A::VARIANT);
                 log::debug!(
                     "Instance::new: failed to create {:?} backend: {:?}",
                     A::VARIANT,
