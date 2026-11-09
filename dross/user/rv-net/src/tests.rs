@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use std::{collections::BTreeMap, vec, vec::Vec};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, VecDeque}, vec, vec::Vec};
 struct Mock {
     regs: BTreeMap<u32, u32>,
     phy: [u16; 32],
@@ -10,6 +10,10 @@ struct Mock {
     sync: Vec<&'static str>,
     busy: bool,
     physical: u64,
+    mdio_samples: RefCell<VecDeque<(u32, u64)>>,
+    poll_clock: Cell<Option<u64>>,
+    nsr_reads: Cell<usize>,
+    delays: usize,
 }
 impl Mock {
     fn new() -> Self {
@@ -22,6 +26,10 @@ impl Mock {
             sync: Vec::new(),
             busy: false,
             physical: 0x90000000,
+            mdio_samples: RefCell::new(VecDeque::new()),
+            poll_clock: Cell::new(None),
+            nsr_reads: Cell::new(0),
+            delays: 0,
         };
         m.regs.insert(reg::MID, 0x00070101);
         m.regs.insert(reg::DCFG1, 4 << 25);
@@ -39,6 +47,11 @@ impl Mock {
 impl Hardware for Mock {
     fn read(&self, r: u32) -> u32 {
         if r == reg::NSR {
+            self.nsr_reads.set(self.nsr_reads.get() + 1);
+            if let Some((status, clock)) = self.mdio_samples.borrow_mut().pop_front() {
+                self.poll_clock.set(Some(clock));
+                return status;
+            }
             return if self.busy { 0 } else { 4 };
         }
         *self.regs.get(&r).unwrap_or(&0)
@@ -63,10 +76,14 @@ impl Hardware for Mock {
         self.writes.push((0x100a0000, v));
     }
     fn now(&self) -> u64 {
-        self.clock
+        self.poll_clock.get().unwrap_or(self.clock)
     }
     fn delay_us(&mut self, us: u32) {
-        self.clock += us as u64 * 1000
+        self.clock += us as u64 * 1000;
+        self.delays += 1;
+        if let Some(clock) = self.poll_clock.get() {
+            self.poll_clock.set(Some(clock.saturating_add(us as u64 * 1000)));
+        }
     }
     fn physical(&self) -> u64 {
         self.physical
@@ -304,4 +321,75 @@ fn mii_speed_uses_phy_clock_and_full_duplex() {
     assert!(g.negotiated.full_duplex);
     assert_eq!(g.hardware().read(reg::NCFGR) & ((1 << 10) | 3), 3);
     assert!(g.hardware().writes.contains(&(0x100a0000, 1)));
+}
+
+// Each NSR read can let hardware complete or the polling thread lose CPU time.
+// The script controls that ordering without changing the production clock API.
+fn mdio_script(start: u64, samples: &[(u32, u64)]) -> Gem<Mock> {
+    let mut g = Gem::probe(Mock::new(), 125125000, None).unwrap();
+    let m = g.hardware_mut();
+    m.poll_clock.set(Some(start));
+    m.mdio_samples = RefCell::new(samples.iter().copied().collect());
+    m.nsr_reads.set(0);
+    m.delays = 0;
+    m.writes.clear();
+    g
+}
+#[test]
+fn mdio_final_read_accepts_ready_at_and_after_deadline() {
+    for checked in [MDIO_TIMEOUT, MDIO_TIMEOUT + 100_000_000] {
+        let mut g = mdio_script(0, &[(0, checked), (4, checked)]);
+        assert_eq!(g.wait_mdio(), Ok(()));
+        assert_eq!(g.hardware().nsr_reads.get(), 2);
+        assert_eq!(g.hardware().delays, 0);
+    }
+}
+#[test]
+fn mdio_final_read_still_busy_times_out_without_retry_or_delay() {
+    let mut g = mdio_script(0, &[(0, MDIO_TIMEOUT), (0, MDIO_TIMEOUT), (4, MDIO_TIMEOUT + 1)]);
+    assert_eq!(g.wait_mdio(), Err(Error::Timeout));
+    assert_eq!(g.hardware().nsr_reads.get(), 2);
+    assert_eq!(g.hardware().delays, 0);
+    assert_eq!(g.hardware().mdio_samples.borrow().len(), 1);
+    assert!(g.hardware().writes.is_empty());
+}
+#[test]
+fn mdio_before_deadline_keeps_normal_poll_delay() {
+    let mut g = mdio_script(0, &[(0, MDIO_TIMEOUT - 1), (4, MDIO_TIMEOUT + 9_999)]);
+    assert_eq!(g.wait_mdio(), Ok(()));
+    assert_eq!(g.hardware().nsr_reads.get(), 2);
+    assert_eq!(g.hardware().delays, 1);
+}
+#[test]
+fn mdio_ready_sample_does_not_need_a_final_read() {
+    let mut g = mdio_script(0, &[(4, MDIO_TIMEOUT + 1)]);
+    assert_eq!(g.wait_mdio(), Ok(()));
+    assert_eq!(g.hardware().nsr_reads.get(), 1);
+    assert_eq!(g.hardware().delays, 0);
+}
+#[test]
+fn mdio_final_read_handles_saturated_deadline() {
+    let mut g = mdio_script(u64::MAX - 1, &[(0, u64::MAX), (4, u64::MAX)]);
+    assert_eq!(g.wait_mdio(), Ok(()));
+    assert_eq!(g.hardware().nsr_reads.get(), 2);
+    assert_eq!(g.hardware().delays, 0);
+}
+#[test]
+fn mdio_read_and_write_use_final_condition_in_both_waits_without_reissuing() {
+    for before in [true, false] {
+        for writing in [true, false] {
+            let samples = if before {
+                vec![(0, MDIO_TIMEOUT), (4, MDIO_TIMEOUT), (4, MDIO_TIMEOUT)]
+            } else {
+                vec![(4, 0), (0, MDIO_TIMEOUT), (4, MDIO_TIMEOUT)]
+            };
+            let mut g = mdio_script(0, &samples);
+            if writing { assert_eq!(g.mdio_write(4, 0x01e1), Ok(())); }
+            else { assert_eq!(g.mdio_read(2), Ok(7)); }
+            let commands: Vec<_> = g.hardware().writes.iter().filter(|(r, _)| *r == reg::MAN).collect();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(g.hardware().nsr_reads.get(), 3);
+            assert_eq!(g.hardware().delays, 0);
+        }
+    }
 }
