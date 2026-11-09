@@ -74,6 +74,8 @@ impl Notification {
 pub struct Message {
     pub bytes: Vec<u8>,
     pub handles: Vec<Entry>,
+    /// Shared by byte readers of the endpoint, including readers in other tasks.
+    byte_offset: usize,
     _charge: Option<crate::account::Charge>,
     /// Written by the forwarding path; user messages can't set this.
     pub forwarded: bool,
@@ -83,6 +85,7 @@ impl Message {
         Self {
             bytes,
             handles,
+            byte_offset: 0,
             _charge: None,
             forwarded: false,
         }
@@ -159,6 +162,11 @@ pub enum ReadError {
     PeerClosed,
     /// Message bytes and handle count of the waiting message.
     TooSmall(usize, usize),
+}
+
+pub enum ByteReadError {
+    Wait(WaitError),
+    Operation(Error),
 }
 
 impl ChannelEnd {
@@ -321,12 +329,16 @@ impl ChannelEnd {
         // A write wakes one reader, which may leave more than it takes.
         let mut more = false;
         let take = |s: &mut Side| match s.queue.front() {
-            Some(m) if m.bytes.len() > max_bytes || m.handles.len() > max_handles => {
+            Some(m) if m.bytes.len() - m.byte_offset > max_bytes || m.handles.len() > max_handles => {
                 more = true;
-                Some(Err(ReadError::TooSmall(m.bytes.len(), m.handles.len())))
+                Some(Err(ReadError::TooSmall(m.bytes.len() - m.byte_offset, m.handles.len())))
             }
             Some(_) => {
-                let message = s.queue.pop_front().unwrap();
+                let mut message = s.queue.pop_front().unwrap();
+                if message.byte_offset != 0 {
+                    message.bytes.drain(..message.byte_offset);
+                    message.byte_offset = 0;
+                }
                 s.read = s.read.wrapping_add(1);
                 if s.queue.is_empty() {
                     s.queue = VecDeque::new();
@@ -355,6 +367,57 @@ impl ChannelEnd {
             Ok(r) => r,
             Err(e) => Err(ReadError::Wait(e)),
         }
+    }
+
+    /// Read one prefix without losing the rest of a data message. The cursor is
+    /// kernel-owned: cloned readers cannot strand bytes in a task-local buffer.
+    pub fn read_bytes(&self, maximum: usize, deadline_tsc: u64) -> Result<Message, ByteReadError> {
+        let cell = &self.pair.sides[self.side];
+        let mut more = false;
+        let mut consumed = None;
+        let take = |s: &mut Side| {
+            let Some(front) = s.queue.front_mut() else {
+                return self.peer_closed().then_some(Err(ByteReadError::Operation(Error::PeerClosed)));
+            };
+            if !front.handles.is_empty() {
+                more = true;
+                return Some(Err(ByteReadError::Operation(Error::WrongType)));
+            }
+            let count = maximum.min(front.bytes.len() - front.byte_offset);
+            let mut chunk = Message::new(Vec::new(), Vec::new());
+            if chunk.bytes.try_reserve_exact(count).is_err() {
+                more = true;
+                return Some(Err(ByteReadError::Operation(Error::NoMemory)));
+            }
+            if let Err(error) = chunk.fund(crate::account::current()) {
+                more = true;
+                return Some(Err(ByteReadError::Operation(error)));
+            }
+            chunk.bytes.extend_from_slice(&front.bytes[front.byte_offset..front.byte_offset + count]);
+            front.byte_offset += count;
+            if front.byte_offset == front.bytes.len() {
+                // Release sender storage outside the queue/ownership locks.
+                consumed = s.queue.pop_front();
+                s.read = s.read.wrapping_add(1);
+                if !self.peer_closed() {
+                    self.pair.signals[self.peer()].set(dross_abi::event::WRITABLE, dross_abi::event::WRITABLE);
+                }
+            }
+            more = !s.queue.is_empty();
+            if !more {
+                s.queue = VecDeque::new();
+                self.pair.signals[self.side].set(dross_abi::event::READABLE, 0);
+            }
+            Some(Ok(chunk))
+        };
+        let result = if self.pair.caller.is_some() {
+            cell.wait(deadline_tsc, take)
+        } else {
+            cell.wait_serialized(deadline_tsc, true, &GRAPH, take)
+        };
+        drop(consumed);
+        if more { cell.update_one(|_| ()); }
+        result.map_err(ByteReadError::Wait)?
     }
 
     /// Signals `bits` on `n` whenever a message arrives at this end or the peer closes (now too, if one waits).

@@ -43,6 +43,65 @@ fn root<T>(f: impl FnOnce(&mut fs::Directory) -> Result<T, FileError>) -> Result
     }
     f(root.as_mut().unwrap()).map_err(error)
 }
+fn native_error(code: i32) -> dross_rt::Error {
+    use dross_rt::Error::*;
+    match code {
+        1 => NotFound,
+        3 => AccessDenied,
+        8 => InvalidArgs,
+        9 => NoMemory,
+        _ => InvalidArgs,
+    }
+}
+pub(crate) fn delegate() -> Result<OwnedHandle, dross_rt::Error> {
+    root(|root| root.open_directory_endpoint("", true, deadline())).map_err(native_error)
+}
+pub(crate) fn check_directory(path: &str) -> Result<(), dross_rt::Error> {
+    root(|root| {
+        root.open_directory(path.trim_start_matches('/'), false, deadline())
+            .map(drop)
+    })
+    .map_err(native_error)
+}
+pub(crate) fn executable(path: &str) -> Result<dross_rt::owned::Memory, dross_rt::Error> {
+    use dross_rt::{abi::vm, owned::Memory};
+    let mut file = root(|root| {
+        root.open(
+            path.trim_start_matches('/'),
+            fs::open_flags::READ,
+            deadline(),
+        )
+    })
+    .map_err(native_error)?;
+    let size = file
+        .info(deadline())
+        .map_err(|e| native_error(error(e)))?
+        .size;
+    if size == 0 || size > 512 << 20 {
+        return Err(dross_rt::Error::BadElf);
+    }
+    let length = size.checked_add(4095).ok_or(dross_rt::Error::NoMemory)? & !4095;
+    let memory = Memory::create(length, 0)?;
+    let mapping = memory.map(0, length, vm::READ | vm::WRITE)?;
+    let mut offset = 0;
+    while offset < size {
+        let part = file
+            .read(offset, (size - offset).min(60 << 10) as usize, deadline())
+            .map_err(|e| native_error(error(e)))?;
+        if part.is_empty() || part.len() as u64 > size - offset {
+            return Err(dross_rt::Error::BadElf);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                part.as_ptr(),
+                mapping.as_mut_ptr().unwrap().add(offset as usize),
+                part.len(),
+            );
+        }
+        offset += part.len() as u64;
+    }
+    Ok(memory)
+}
 unsafe fn text<'a>(bytes: *const u8, len: usize) -> Result<&'a str, i32> {
     core::str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).map_err(|_| 8)
 }

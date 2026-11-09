@@ -235,6 +235,13 @@ pub fn channel_read(ch: Handle, bytes: &mut [u8], handles: &mut [Handle], deadli
         .map(|v| ((v & 0xffff_ffff) as usize, (v >> 32) as usize))
 }
 
+/// Read a data-message prefix with a cursor shared by all endpoint readers.
+/// Handle-bearing messages are rejected without consumption. Empty messages
+/// return zero; PeerClosed means that all queued bytes have been consumed.
+pub fn channel_read_bytes(ch: Handle, bytes: &mut [u8], deadline: u64) -> Result<usize> {
+    syscall(n::CHANNEL_READ_BYTES, [ch.0 as u64, bytes.as_mut_ptr() as u64, bytes.len() as u64, deadline, 0, 0]).map(|n| n as usize)
+}
+
 pub fn channel_bind(ch: Handle, notification: Handle, bits: u64) -> Result<()> {
     syscall(n::CHANNEL_BIND, [ch.0 as u64, notification.0 as u64, bits, 0, 0, 0]).map(|_| ())
 }
@@ -394,6 +401,9 @@ pub fn process_terminate(process: Handle, code: i64) -> Result<()> { syscall(n::
 pub fn thread_terminate(thread: Handle) -> Result<()> { syscall(n::THREAD_TERMINATE, [thread.0 as u64, 0, 0, 0, 0, 0]).map(|_|()) }
 pub fn process_info(process: Handle) -> Result<dross_abi::task::Info> {
     let mut info = dross_abi::task::Info::default(); syscall(n::PROCESS_INFO, [process.0 as u64, &mut info as *mut _ as u64, 0, 0, 0, 0])?; Ok(info)
+}
+pub fn process_self_id() -> u32 {
+    syscall(n::PROCESS_SELF_ID, [0; 6]).unwrap_or(0) as u32
 }
 pub fn process_vm(process: Handle, operation: u64, address: u64, length: u64, flags: u64) -> Result<u64> { syscall(n::PROCESS_VM, [process.0 as u64, operation, address, length, flags, 0]) }
 pub fn process_start_context(process: Handle, context: &dross_abi::task::Context, cpu: u64) -> Result<Handle> {

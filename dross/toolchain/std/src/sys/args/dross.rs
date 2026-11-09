@@ -13,10 +13,9 @@ pub fn args() -> Args {
         let mut bytes = vec![0; length as usize];
         let copied = unsafe { dross_host_arg(index, bytes.as_mut_ptr(), bytes.len()) };
         assert_eq!(copied, length, "argument changed during startup");
-        // The host passes UTF-8 bootstrap values.
-        args.push(OsString::from(
-            String::from_utf8(bytes).expect("UTF-8 argument"),
-        ));
+        // dross OsString uses the byte representation, including native child
+        // startup's binary-safe arguments.
+        args.push(unsafe { OsString::from_encoded_bytes_unchecked(bytes) });
     }
     Args::new(args)
 }

@@ -6,8 +6,18 @@ use crate::{
     sync::{LazyLock, Mutex},
 };
 // Process-local environment; there is no ambient system environment to inherit.
-static ENV: LazyLock<Mutex<BTreeMap<OsString, OsString>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static ENV: LazyLock<Mutex<BTreeMap<OsString, OsString>>> = LazyLock::new(|| {
+    let mut env = BTreeMap::new();
+    for index in 0.. {
+        let Some(key) = crate::sys::paths::startup(2, index) else {
+            break;
+        };
+        if let Some(value) = crate::sys::paths::startup(3, index) {
+            env.insert(key, value);
+        }
+    }
+    Mutex::new(env)
+});
 pub fn env() -> Env {
     Env::new(
         ENV.lock()

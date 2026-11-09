@@ -26,6 +26,7 @@ name = "dross-std-smoke"
 version = "0.1.0"
 dependencies = [
  "dross-host",
+ "dross-rt",
 ]
 
 [[package]]
