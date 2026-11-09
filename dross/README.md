@@ -148,7 +148,7 @@ cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 | `qemu` | x86 QEMU: `DIR/esp`, for `PREBUILT=1 ./run-qemu.sh` after copying it to `target/esp` | `--init-conf FILE` |
 | `indite` | Mac Pro desktop, `DIR/DROSS.EFI`: the whole runtime with the pinned Mesa ([FULL-IMAGES.md](desktop/tools/FULL-IMAGES.md)); `--check` for the GPU checks on both D700s | `-- ` the arguments of `desktop/tools/build-mac-desktop.py` |
 | `deck` | Steam Deck desktop, `DIR/DROSS.EFI`, with the same pinned Mesa; `--check` for the GPU checks | `-- ` the arguments of `deck/build-desktop.py` |
-| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console) |
+| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console); `-- ` the arguments of `rv64/build-desktop.py`, including `--six-tools DIR` |
 | `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
 
 `--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`;

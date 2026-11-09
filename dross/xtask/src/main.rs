@@ -17,7 +17,7 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   indite   Mac Pro desktop, DIR/DROSS.EFI: desktop/tools/build-mac-desktop.py with ARGS (--check: the GPU checks)
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check: the GPU checks)
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
-           bundle with a seat on the serial console
+           bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
@@ -235,7 +235,13 @@ fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &["linux/python/fetch-alpine.py", "--arch", "riscv64"], &[])?;
     let (mesa, data, source) = (mesa.display().to_string(), data.display().to_string(), b.o.source.clone());
     let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
-    b.run("python3", if b.o.test { &["rv64/build-desktop.py", "--test"] } else { &["rv64/build-desktop.py"] }, &env)?;
+    let mut args = vec!["rv64/build-desktop.py".to_string()];
+    if b.o.test {
+        args.push("--test".into());
+    }
+    args.extend(b.o.rest.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &env)?;
     let image = b.copy("target/dross-rv64-rv-desktop.Image", "kernel.Image")?;
     let bundle = b.copy(if b.o.test { "target/rv64-gl/desktop-board-test-bundle" } else { "target/rv64-gl/desktop-bundle" }, "desktop.bundle")?;
     Ok((json!("five-boot"), vec![image, bundle]))
