@@ -190,6 +190,9 @@ fn run_all(b: &Bootstrap) -> i32 {
             let killed = sched_tests::kill_new(cpu, 0);
             t.check("sched: kill ends a new thread on another CPU", killed < sched_tests::BOUND_NS,
                 &alloc::format!("(cpu {cpu}: worst of 16 took {} us)", us(killed)));
+            let tls = sched_tests::tls_running(cpu, 0);
+            t.check("sched: TLS set on a thread running alone reaches it", tls < sched_tests::BOUND_NS,
+                &alloc::format!("(cpu {cpu}: took {} us)", us(tls)));
         }
     }
     account_tests::run(&mut t, b);

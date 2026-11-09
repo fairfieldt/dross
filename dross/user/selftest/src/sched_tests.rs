@@ -133,3 +133,63 @@ pub fn kill_new(cpu: u64, from: u64) -> u64 {
     sys::close(k).unwrap();
     delay.load(Ordering::Relaxed)
 }
+
+/// A thread spinning alone in user mode on `cpu` reads through FS while a thread on `from` points FS at another
+/// word. Returns the delay until it sees the new word.
+#[cfg(target_arch = "x86_64")]
+pub fn tls_running(cpu: u64, from: u64) -> u64 {
+    use core::sync::atomic::AtomicU32;
+    static WORDS: [u64; 2] = [1, 2];
+    let handle = Arc::new(AtomicU32::new(0));
+    let ready = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let delay = Arc::new(AtomicU64::new(u64::MAX));
+    let (h, r, s, st, d) = (handle.clone(), ready.clone(), seen.clone(), stop.clone(), delay.clone());
+    let k = thread::spawn(from, move || {
+        let (h2, r2, s2, st2) = (h.clone(), r.clone(), s.clone(), st.clone());
+        let t = thread::spawn(cpu, move || {
+            while h2.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+            }
+            let me = h2.load(Ordering::Acquire) as u64;
+            sys::raw(dross_rt::abi::sys::THREAD_SETTINGS, [me, 0, &WORDS[0] as *const u64 as u64, 0, 0, 0]).unwrap();
+            r2.store(true, Ordering::Release);
+            loop {
+                let word: u64;
+                // SAFETY: FS points at one of WORDS.
+                unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) word) };
+                if word == 2 {
+                    s2.store(sys::clock(), Ordering::Release);
+                    return;
+                }
+                if st2.load(Ordering::Relaxed) {
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+        })
+        .unwrap();
+        h.store(t.0, Ordering::Release);
+        while !r.load(Ordering::Acquire) {
+            sys::yield_now();
+        }
+        let set = sys::clock();
+        sys::raw(dross_rt::abi::sys::THREAD_SETTINGS, [t.0 as u64, 0, &WORDS[1] as *const u64 as u64, 0, 0, 0]).unwrap();
+        let end = sys::after_ms(DEADLINE_MS);
+        while s.load(Ordering::Acquire) == 0 && sys::clock() < end {
+            sys::yield_now();
+        }
+        let at = s.load(Ordering::Acquire);
+        if at != 0 {
+            d.store(at.saturating_sub(set), Ordering::Relaxed);
+        }
+        st.store(true, Ordering::Relaxed);
+        sys::thread_wait(t, sys::after_ms(5000)).unwrap();
+        sys::close(t).unwrap();
+    })
+    .unwrap();
+    sys::thread_wait(k, sys::after_ms(10_000)).unwrap();
+    sys::close(k).unwrap();
+    delay.load(Ordering::Relaxed)
+}
