@@ -357,8 +357,6 @@ pub struct Renderer {
     shaders: Vec<vk::ShaderModule>,
     upload: Buffer,
     readback: Buffer,
-    upload_probe: Buffer,
-    upload_probed: bool,
     width: u32,
     height: u32,
     poisoned: bool,
@@ -526,8 +524,6 @@ impl Renderer {
             shaders: Vec::new(),
             upload: Buffer::default(),
             readback: Buffer::default(),
-            upload_probe: Buffer::default(),
-            upload_probed: false,
             width,
             height,
             poisoned: false,
@@ -749,14 +745,13 @@ impl Renderer {
         self.upload = self.buffer(
             pdev,
             (MAX_WORDS * 4) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
         self.readback = self.buffer(
             pdev,
             output_width as u64 * output_height as u64 * 4,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?;
-        self.upload_probe = self.buffer(pdev, 4096, vk::BufferUsageFlags::TRANSFER_DST)?;
         let binding = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -1067,6 +1062,7 @@ impl Renderer {
             "frame dimensions differ"
         );
         let (output_width, output_height) = self.output_dimensions();
+        let d = &self.device;
         // SAFETY: recording owns upload words; no preceding submission remains in flight.
         unsafe {
             if self.upload_state.full(frame) {
@@ -1076,13 +1072,6 @@ impl Renderer {
                     std::ptr::copy_nonoverlapping(frame.words.as_ptr().add(range.start), self.upload.mapped.cast::<u32>().add(range.start), range.len());
                 }
             }
-        }
-        if !self.upload_probed {
-            self.probe_upload(frame)?;
-            self.upload_probed = true;
-        }
-        let d = &self.device;
-        unsafe {
             d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
             d.begin_command_buffer(
                 self.cb,
@@ -1222,46 +1211,6 @@ impl Renderer {
         }
         Ok(())
     }
-
-    /// Temporary discriminator for the first native compositor stall in
-    /// results/native-production-20261109/indite-2df770eb/run-1. Check the actual
-    /// SSBO prefix through a bounded GPU copy before the unchanged draw path.
-    fn probe_upload(&mut self, frame: &Frame) -> Result<()> {
-        let expected = if frame.used == 0 {
-            // No SSBO words are live in this frame. Exercise its same allocation
-            // with a known pattern; the following frame uploads its own words.
-            let words: Vec<u32> = (0..1024).map(|n| 0x9e37_79b9u32.wrapping_mul(n + 1)).collect();
-            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.upload.mapped.cast(), words.len()); }
-            words
-        } else {
-            frame.words[..frame.used.min(1024)].to_vec()
-        };
-        eprintln!("windowd upload probe: live_words={} draws={} checked_words={}", frame.used, frame.draws.len(), expected.len());
-        let d = &self.device;
-        unsafe {
-            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
-            d.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-            d.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(), &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::HOST_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)], &[], &[]);
-            d.cmd_copy_buffer(self.cb, self.upload.handle, self.upload_probe.handle,
-                &[vk::BufferCopy::default().size((expected.len() * 4) as u64)]);
-            d.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(), &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)], &[], &[]);
-            d.end_command_buffer(self.cb)?;
-            d.reset_fences(&[self.fence])?;
-            if let Err(error) = d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[self.cb])], self.fence) {
-                self.poisoned = true;
-                return Err(error.into());
-            }
-            self.in_flight = true;
-        }
-        self.drain().context("first compositor upload copy completion")?;
-        let actual = unsafe { std::slice::from_raw_parts(self.upload_probe.mapped.cast::<u32>(), expected.len()) };
-        let hash = |words: &[u32]| words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, word| (h ^ u64::from(*word)).wrapping_mul(0x100_0000_01b3));
-        eprintln!("windowd upload probe: expected={:016x} readback={:016x} exact={}", hash(&expected), hash(actual), actual == expected);
-        ensure!(actual == expected, "native compositor upload GPU readback mismatch");
-        Ok(())
-    }
 }
 /// A window server's frames, one turn of its loop at a time, so a long job on the GPU costs frames and not its clients:
 /// input and presents go on being served while a frame is late. Only a stalled GPU ends the turns, with an error.
@@ -1357,7 +1306,7 @@ impl Drop for Renderer {
             if self.descriptor_layout != vk::DescriptorSetLayout::null() {
                 d.destroy_descriptor_set_layout(self.descriptor_layout, None);
             }
-            for b in [&self.upload, &self.readback, &self.upload_probe] {
+            for b in [&self.upload, &self.readback] {
                 if !b.imported && !b.mapped.is_null() {
                     d.unmap_memory(b.memory);
                 }
