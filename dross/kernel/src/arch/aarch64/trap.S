@@ -15,20 +15,50 @@ a64_vectors:
     vector 2
     vector 2
     vector 2
-    // Current EL with SP_EL1. A synchronous exception here is fatal, and may be the stack's own guard page, so its
-    // report goes on the CPU's panic stack. SP_EL0 is free as a scratch register: the kernel doesn't use it, and each
-    // return to user mode reloads it from that thread's frame. PerCpu.panic_stack is at offset 24.
+    // Current EL with SP_EL1. A synchronous exception here is fatal, and may be the stack's own guard page or past
+    // it, so its report goes on the CPU's panic stack, with the stack pointer it had above the frame for a64_trap.
+    // SP_EL0 is free as a scratch register: the kernel doesn't use it, and each return to user mode reloads it from
+    // that thread's frame.
     .balign 0x80
+a64_kernel_sync:
     msr sp_el0, x0
     mrs x0, tpidr_el1
-    ldr x0, [x0, #24]
-    mov sp, x0
+    ldr x0, [x0, #{PANIC_STACK}]
+    // Swap x0 and sp with no third register: sp becomes the panic stack's top, and x0 the stack pointer it had.
+    add sp, sp, x0
+    sub x0, sp, x0
+    sub sp, sp, x0
+    // A fault while reporting from the panic stack would start again over that report: stop instead.
+    sub x0, sp, x0
+    cmp x0, #{PANIC_STACK_BYTES}
+    b.ls a64_panic_stop
+    sub x0, sp, x0
+    str x0, [sp, #-16]!
     mrs x0, sp_el0
     sub sp, sp, #288
     stp x0, x1, [sp, #0]
     mov x1, #0
     b trap_common
-    vector 1
+    // An interrupt's frame must fit on the stack the kernel runs on, whose bounds change only with the stack
+    // pointer. If it doesn't, it's reported as a fatal exception is.
+    .balign 0x80
+    msr sp_el0, x0
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #{STACK_LIMIT}]
+    add x0, x0, #288
+    cmp sp, x0
+    b.lo 1f
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #{STACK_TOP}]
+    cmp sp, x0
+    b.hi 1f
+    mrs x0, sp_el0
+    sub sp, sp, #288
+    stp x0, x1, [sp, #0]
+    mov x1, #1
+    b trap_common
+1:  mrs x0, sp_el0
+    b a64_kernel_sync
     vector 2
     vector 2
     // Lower EL, AArch64.
@@ -92,6 +122,10 @@ trap_return:
     ldp x28, x29, [sp, #224]
     add sp, sp, #288
     eret
+
+a64_panic_stop:
+    wfe
+    b a64_panic_stop
 
 // Until cpu::init installs a64_vectors, which need per-CPU data.
 .balign 0x800
