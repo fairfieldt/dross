@@ -1274,7 +1274,7 @@ impl Six {
         if changed {
             self.mark_problems();
             if self.panel == Some(Panel::Problems) {
-                self.show_problems(ui);
+                self.refresh_problems(ui);
             }
         }
     }
@@ -1301,8 +1301,13 @@ impl Six {
 
     fn show_problems<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.show_panel(ui, Panel::Problems, m::problems(), "");
+        self.refresh_problems(ui);
+    }
+
+    fn refresh_problems<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let mut rows = Vec::new();
         self.panel_rows.clear();
+        self.panel_selected = 0;
         for (path, list) in &self.problems {
             for problem in list {
                 let first = problem.message.lines().next().unwrap_or("");

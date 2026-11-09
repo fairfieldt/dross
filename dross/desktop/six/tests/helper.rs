@@ -202,6 +202,58 @@ fn a_language_server_hears_the_file_and_what_it_says_marks_it() {
 }
 
 #[test]
+fn diagnostics_refresh_keeps_editing_focus_with_problems_open() {
+    fn publish(world: &mut World, process: u32, clear: bool) {
+        let diagnostics = if clear { "[]" } else {
+            r#"[{"range":{"start":{"line":0,"character":22},"end":{"line":0,"character":29}},"severity":1,"message":"mismatched types"}]"#
+        };
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///home/src/main.rs","diagnostics":{diagnostics}}}}}"#);
+        let bytes = format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes();
+        told(world, Tell::Output { process, error: false, bytes });
+    }
+    let mut world = World::sized(1274, 405, "en");
+    world.open("src/main.rs", "fn main(){ let n: u32 = \"wrong\"; println!(\"{n}\"); }\n");
+    world.keys(":set rootdir=/home<CR>:set rundir=/home<CR>:set lsp<CR>");
+    let (process, ..) = started(&world).unwrap();
+    publish(&mut world, process, false);
+    world.keys(":Problems<CR>");
+    assert!(world.ui.find(Role::List, "Results").unwrap().focused, "opening Problems selects its list");
+    publish(&mut world, process, false);
+    assert!(world.ui.find(Role::List, "Results").unwrap().focused);
+
+    let code = world.ui.find(Role::TextField, "Code").unwrap();
+    for down in [true, false] {
+        world.ui.input(oscar_ui::Input::Pointer { x: code.rect.x + 60, y: code.rect.y + 10, down });
+        world.settle();
+    }
+    world.keys("<Esc>");
+    assert!(world.ui.find(Role::List, "Results").is_some(), "the user keeps Problems visible while editing");
+    for (index, key) in oscar_six::vim::keys::parse("ggdGifn main(){ let n: u32 = 7; println!(\"{n}\"); }<Esc>:w<CR>").into_iter().enumerate() {
+        world.press(key);
+        let focus = world.ui.describe().into_iter().find(|info| info.focused).unwrap().id;
+        publish(&mut world, process, false);
+        world.ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize {
+            width: 1274, height: if index % 2 == 0 { 725 } else { 405 },
+        });
+        world.settle();
+        assert_eq!(world.ui.describe().into_iter().find(|info| info.focused).unwrap().id, focus,
+            "diagnostics and resize must leave Code or the command field focused after {key:?}");
+        assert_eq!(world.ui.find(Role::List, "Results").unwrap().items.len(), 1);
+    }
+    assert_eq!(world.disk["src/main.rs"], b"fn main(){ let n: u32 = 7; println!(\"{n}\"); }\n");
+    publish(&mut world, process, true);
+    assert!(world.ui.find(Role::List, "Results").unwrap().items.is_empty());
+    assert!(world.ui.find(Role::TextField, "Code").unwrap().focused);
+
+    world.keys(":Problems<CR>");
+    assert!(world.ui.find(Role::List, "Results").unwrap().focused);
+    world.keys("<Esc>");
+    publish(&mut world, process, false);
+    assert!(world.ui.find(Role::List, "Results").is_none(), "a refresh must not reopen a closed panel");
+    assert!(world.ui.find(Role::TextField, "Code").unwrap().focused);
+}
+
+#[test]
 fn a_long_file_goes_to_the_server_when_its_saved() {
     let mut world = World::new();
     world.open("big.rs", &"// A comment that's about this long.\n".repeat(10_000));
