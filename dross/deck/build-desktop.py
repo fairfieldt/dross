@@ -119,18 +119,18 @@ TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
-# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc, each attempt reported. ADDRESS is the
-# machine's own, besides loopback, to tell the network path from trashcan itself.
+# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc, whose input stays open while the reply
+# comes (BusyBox nc stops when its input ends). Each attempt is reported; ADDRESS is the machine's own, besides
+# loopback, to tell the network path from trashcan itself.
 body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
-for i in $(seq 1 12); do
+for i in 1 2 3; do
     for host in 127.0.0.1 ADDRESS; do
-        reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "$host" "${#body}" "$body" | nc -w 20 "$host" 8000)
+        reply=$( (printf 'POST /v1/responses HTTP/1.0\\r\\nHost: %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "$host" "${#body}" "$body"; sleep 15) | nc -w 15 "$host" 8000)
         echo "trashcan-check: attempt $i to $host at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | head -c 160)"
         case "$reply" in
         *output_text*) echo "trashcan-check: answered: $(echo "$reply" | tail -c 300)"; exit 0 ;;
         esac
     done
-    sleep 2
 done
 exit 1
 '''
