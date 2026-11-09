@@ -171,6 +171,15 @@ TRASHCAN_MODEL = 'models/qwen3.5-9b/Qwen3.5-9B-trashcan-Q4_0.gguf'
 TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 
+def mac_trashcan_enabled(args):
+    existing = getattr(args, 'trashcan_in_place', False)
+    supplied = getattr(args, 'trashcan', None)
+    if existing and (args.profile != 'indite' or args.check or not args.data or supplied):
+        raise ValueError('--trashcan-in-place requires a full Mac --data image without --trashcan DIR')
+    return args.profile == 'indite' and (existing or bool(supplied) or
+        (args.check and args.data and not getattr(args, 'full_check', False)))
+
+
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
 # Asks trashcan once a second until it answers. This BusyBox's wget has no --header, its nc no -w, and timeout
@@ -266,6 +275,8 @@ def main(profile="deck"):
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
     parser.add_argument('--trashcan', type=Path, help=f'Mac Pro: a directory holding {TRASHCAN}, {TRASHCAN_MODEL} and {TRASHCAN_MTP}, '
                         'for the data tree')
+    parser.add_argument('--trashcan-in-place', action='store_true',
+                        help='Mac Pro: start the verified server and models already installed on the data volume')
     args = parser.parse_args()
     args.profile = profile
     args.full_check = args.check and (args.data or args.sd_data) and args.quake_data is not None
@@ -275,6 +286,7 @@ def main(profile="deck"):
             parser.error('--sd-data needs the Deck profile and verified --source-sha')
     try:
         args.boot_return_data = load_boot_return_policy(args)
+        mac_trashcan_enabled(args)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if profile == 'indite':
@@ -543,7 +555,7 @@ def stage_mac(args, mesa, target):
     environment = ' '.join(f'{k}={v}' for k, v in graphics.items()) + ' GPUD_CHANNEL=bootstrap'
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %gpu-bus=6')
-    trashcan = args.check and args.data and not args.full_check or bool(getattr(args, 'trashcan', None))
+    trashcan = mac_trashcan_enabled(args)
     gpu0 = ['gpu0-vkcheck'] if args.check else []
     # No ray check: RADV offers no ray tracing on Tahiti (results/gpud-channels-1917/indite-full/run-1).
     gpu1 = (['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']

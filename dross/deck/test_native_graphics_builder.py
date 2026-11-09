@@ -13,6 +13,19 @@ builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 
 class NativeGraphicsBuilder(unittest.TestCase):
+    def test_existing_model_server_preserves_check_and_platform_admission(self):
+        def args(**overrides):
+            return types.SimpleNamespace(**dict(profile='indite', data=True, check=False,
+                full_check=False, trashcan=None, trashcan_in_place=False) | overrides)
+        self.assertFalse(builder.mac_trashcan_enabled(args()))
+        self.assertTrue(builder.mac_trashcan_enabled(args(trashcan_in_place=True)))
+        self.assertTrue(builder.mac_trashcan_enabled(args(check=True)))
+        self.assertFalse(builder.mac_trashcan_enabled(args(check=True, full_check=True)))
+        for overrides in [dict(profile='deck'), dict(data=False), dict(check=True),
+                          dict(trashcan=Path('/input'))]:
+            with self.assertRaises(ValueError):
+                builder.mac_trashcan_enabled(args(trashcan_in_place=True, **overrides))
+
     def test_native_deck_driver_has_exact_memory_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
