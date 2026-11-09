@@ -90,6 +90,8 @@ int c_runtime_check(void) {
   if (pthread_barrier_init(&barrier, 0, 4) ||
       pthread_key_create(&key, destructor))
     return 20;
+  snprintf(text,sizeof(text),"%#llx %lu %s",0xfeedbeefULL,123UL,"ok");
+  if(strcmp(text,"0xfeedbeef 123 ok"))return 23;
   pthread_t threads[4];
   for (uintptr_t i = 0; i < 4; i++)
     if (pthread_create(&threads[i], 0, worker, (void *)(i + 1)))
