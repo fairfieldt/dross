@@ -55,8 +55,11 @@ impl Gpu {
             "PCI bus selection requires Vulkan; select an EGL device using Mesa's DRI_PRIME environment"
         );
         let mut chosen = None;
-        for adapter in pollster::block_on(instance.enumerate_adapters(backends)) {
+        let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+        eprintln!("graphics adapter admission: enabled={:?} requested_bus={bus:?} enumerated={}", wgpu::Instance::enabled_backend_features(), adapters.len());
+        for adapter in adapters {
             let info = adapter.get_info();
+            eprintln!("graphics adapter admission: {info:?}");
             let renderer = info.name.to_ascii_lowercase();
             if info.device_type == wgpu::DeviceType::Cpu
                 || ["softpipe", "llvmpipe", "swiftshader", "software rasterizer"]
@@ -77,6 +80,7 @@ impl Gpu {
                             &mut vk::PhysicalDeviceProperties2::default().push_next(&mut pci),
                         );
                 }
+                eprintln!("graphics adapter PCI: actual={} requested={bus}", pci.pci_bus);
                 if pci.pci_bus != bus {
                     continue;
                 }
