@@ -32,7 +32,7 @@ The build needs the normal Rust/Zig toolchains, npm, cargo-zigbuild and network
 access to the locked public packages. Webb3's Cargo and plugin sources must
 match its HEAD; unrelated documentation changes are allowed. The acceptance
 runner additionally needs e2fsprogs, SSH/rsync, and an existing Linux KVM host
-(`--host voyage.tdf.sh` by default). It uses a private staging directory, no
+(`--host voyage.tdf.sh` by default, or `--host local` on that Linux KVM host). It uses a private staging directory, no
 physical devices, no GPU, and no external guest network. Run it serially within
 one checkout. Each VM has a 280-second bound.
 
