@@ -358,6 +358,7 @@ fn plic_churn(irq_resource: Handle, source: u32, mapped: u64, sifive: bool) {
         harts += 1;
     }
     assert!(harts > 0);
+    plic_deliveries(irq_resource, source, mapped, sifive, harts, "before churn");
     for i in 0..3000u32 {
         let irq = sys::irq_bind(irq_resource, source, notification, 1, i % harts).unwrap();
         uart_transmit_interrupt(mapped, sifive, true);
@@ -368,16 +369,26 @@ fn plic_churn(irq_resource: Handle, source: u32, mapped: u64, sifive: bool) {
         uart_transmit_interrupt(mapped, sifive, false);
     }
     sys::close(notification).unwrap();
+    plic_deliveries(irq_resource, source, mapped, sifive, harts, "after churn");
+    sys::log("rv-smoke: PLIC bind/close churn on a live interrupt passed");
+}
+
+/// Each hart in turn gets the source and must be told when the transmit interrupt rises.
+#[cfg(target_arch = "riscv64")]
+fn plic_deliveries(irq_resource: Handle, source: u32, mapped: u64, sifive: bool, harts: u32, when: &str) {
     let notification = sys::notify_create().unwrap();
     for hart in 0..harts {
         let irq = sys::irq_bind(irq_resource, source, notification, 1, hart).unwrap();
         uart_transmit_interrupt(mapped, sifive, true);
-        assert_eq!(sys::notify_wait(notification, sys::after_ms(2000)), Ok(1), "PLIC source dead after churn");
+        let got = sys::notify_wait(notification, sys::after_ms(2000));
         uart_transmit_interrupt(mapped, sifive, false);
         sys::close(irq).unwrap();
+        if got != Ok(1) {
+            sys::log(&alloc::format!("rv-smoke: PLIC hart {hart} got {got:?} {when}"));
+            panic!("PLIC source dead {when}");
+        }
     }
     sys::close(notification).unwrap();
-    sys::log("rv-smoke: PLIC bind/close churn on a live interrupt passed");
 }
 
 #[cfg(target_arch = "riscv64")]
