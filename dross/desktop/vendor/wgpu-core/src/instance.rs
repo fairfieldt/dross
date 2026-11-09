@@ -136,8 +136,6 @@ impl Instance {
                     .push((A::VARIANT, Box::new(instance)));
             }
             Err(err) => {
-                #[cfg(target_os = "dross")]
-                std::eprintln!("native wgpu backend {:?} initialization failed: {err:?}", A::VARIANT);
                 log::debug!(
                     "Instance::new: failed to create {:?} backend: {:?}",
                     A::VARIANT,
