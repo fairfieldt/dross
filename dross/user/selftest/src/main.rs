@@ -306,6 +306,9 @@ fn run_all(b: &Bootstrap) -> i32 {
     }
 
     if let Some(iommu) = b.handle("resource/iommu") {
+        let read_only = sys::dup(iommu, rights::ALL & !rights::WRITE).unwrap();
+        t.check("DMA domain creation requires write authority", sys::dma_domain_create(read_only) == Err(Error::AccessDenied), "");
+        sys::close(read_only).unwrap();
         if let Ok(domain) = sys::dma_domain_create(iommu) {
             let status: i64;
             // SAFETY: deliberately supplies a BDF wider than the native ABI permits.
@@ -335,6 +338,9 @@ fn run_all(b: &Bootstrap) -> i32 {
     if let Some(irq) = b.handle("resource/irq") {
         let notification = sys::notify_create().unwrap();
         t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32) == Err(Error::InvalidArgs), "");
+        let read_only = sys::dup(irq, rights::ALL & !rights::WRITE).unwrap();
+        t.check("interrupt allocation requires write authority", sys::irq_msi(read_only, notification, 1, 0) == Err(Error::AccessDenied), "");
+        sys::close(read_only).unwrap();
         sys::close(notification).unwrap();
     }
 

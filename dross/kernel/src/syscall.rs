@@ -1470,7 +1470,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::IRQ_MSI => {
             let t = p.handles.lock();
-            let r = get_obj!(t, a[0] as u32, Resource, 0)?;
+            let r = get_obj!(t, a[0] as u32, Resource, rights::WRITE)?;
             let n = get_obj!(t, a[1] as u32, Notification, rights::SIGNAL)?;
             drop(t);
             r.check(Kind::Irq, 0, 1)?;
@@ -1507,7 +1507,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
         }
         sys::DMA_DOMAIN_CREATE => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
                 return Err(Error::NotFound);
@@ -1516,8 +1516,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_ATTACH => {
             let t = p.handles.lock();
-            let d = get_obj!(t, a[0] as u32, Domain, 0)?;
-            let r = get_obj!(t, a[1] as u32, Resource, 0)?;
+            let d = get_obj!(t, a[0] as u32, Domain, rights::WRITE)?;
+            let r = get_obj!(t, a[1] as u32, Resource, rights::WRITE)?;
             drop(t);
             r.check(Kind::Iommu, 0, 1)?;
             let bdf = u16::try_from(a[2]).map_err(|_| Error::InvalidArgs)?;
