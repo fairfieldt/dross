@@ -54,9 +54,10 @@ pub fn join_wake(cpu: u64) -> u64 {
             let (sc, sb) = (shared.clone(), shared.clone());
             let c = thread::spawn(cpu, move || spin(&sc.stop, &sc.after, &sc.count)).unwrap();
             // B sleeps rather than spinning, so it can't run out its time and exit before A waits for it: then C,
-            // queued ahead of A, would rightly run first.
+            // queued ahead of A, would rightly run first. 50 ms is well past the slice C started when A blocked, so B
+            // wakes to a slice of its own, not the end of C's, which could run out between `after` and its exit.
             let b = thread::spawn(cpu, move || {
-                settle_for(20);
+                settle_for(50);
                 sb.after.store(true, Ordering::Release);
             })
             .unwrap();
