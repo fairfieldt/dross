@@ -80,7 +80,8 @@ def network(work, accel):
     image = disk(work)
     address = '127.0.0.1'
     if shutil.which('tailscale'):
-        address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10).strip().splitlines()[0]
+        address = subprocess.check_output(['tailscale', 'ip', '-4'], text=True, timeout=10,
+                                         env={**os.environ, 'TAILSCALE_BE_CLI': '1'}).strip().splitlines()[0]
     with socket.socket() as probe:
         probe.bind((address, 0))
         port = probe.getsockname()[1]

@@ -1,10 +1,12 @@
 import json
+import importlib.util
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +20,36 @@ REGISTERED = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ADDRESS, 0))]
 
 
 class ControllerIdentityTests(unittest.TestCase):
+    def test_vm_network_probe_forces_cli_before_binding_or_boot(self):
+        guest = types.ModuleType('guest')
+        guest.Guest, guest.ROOT, guest.UNIX, guest.VIRTIOD = object, Path('/fixture'), Path('/fixture'), ''
+        path = Path(__file__).parents[1]/'aarch64/test-virtio.py'
+        spec = importlib.util.spec_from_file_location('virtio_cli_probe', path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {'guest': guest}):
+            spec.loader.exec_module(module)
+
+        class ProbeStopped(Exception):
+            pass
+
+        def probe(command, **kwargs):
+            self.assertEqual(command, ['tailscale', 'ip', '-4'])
+            self.assertEqual(kwargs['env']['TAILSCALE_BE_CLI'], '1')
+            self.assertNotIn('TERM', kwargs['env'])
+            self.assertEqual(kwargs['timeout'], 10)
+            raise ProbeStopped
+
+        with patch.dict(os.environ, {'PATH': '/fixture', 'TAILSCALE_BE_CLI': '0'}, clear=True), \
+                patch.object(module, 'disk', return_value=Path('/fixture/disk.img')), \
+                patch.object(module.shutil, 'which', return_value='/fixture/tailscale'), \
+                patch.object(module.subprocess, 'check_output', side_effect=probe), \
+                patch.object(module.socket, 'socket') as bind, patch.object(module, 'Guest') as boot:
+            with self.assertRaises(ProbeStopped):
+                module.network(Path('/fixture'), 'hvf')
+            self.assertEqual(os.environ['TAILSCALE_BE_CLI'], '0')
+        bind.assert_not_called()
+        boot.assert_not_called()
+
     def test_background_process_forces_cli_and_preserves_child_environment(self):
         calls = []
 
