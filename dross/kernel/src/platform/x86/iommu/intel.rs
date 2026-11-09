@@ -340,7 +340,9 @@ impl Domain {
         if len == 0 || offset % PAGE != 0 || len % PAGE != 0 || iova % PAGE != 0 || flags & 3 == 0 {
             return Err(Error::InvalidArgs);
         }
-        if offset.checked_add(len).is_none_or(|e| e > m.size()) || iova.checked_add(len).is_none_or(|e| e > self.iova_limit()) {
+        if offset.checked_add(len).is_none_or(|e| e > m.size()) || iova.checked_add(len).is_none_or(|e| e > self.iova_limit())
+            || super::reserved_iova(iova, len, false)
+        {
             return Err(Error::OutOfRange);
         }
         let g = UNIT.lock();

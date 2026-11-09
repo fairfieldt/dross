@@ -551,6 +551,7 @@ impl Domain {
         }
         if offset.checked_add(len).is_none_or(|e| e > memory.size())
             || iova.checked_add(len).is_none_or(|e| e > self.iova_limit())
+            || super::reserved_iova(iova, len, true)
         {
             return Err(Error::OutOfRange);
         }

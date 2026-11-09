@@ -82,7 +82,7 @@ pub fn open(pci: &Pci, address: PciAddress) -> Result<(DrossDevice, DrossDma)> {
     let bdf = (address.bus as u16) << 8 | (address.device as u16) << 3 | address.function as u16;
     let dev = pci.open(bdf).map_err(os("pcid open"))?;
     let space = dev.dma_space().map_err(os("pcid domain"))?;
-    let iova = alloc::sync::Arc::new(Lock::new(crate::iova::IovaAllocator::new(&[dross_rt::pci::DmaSpace::FIRST..IOVA_END])));
+    let iova = alloc::sync::Arc::new(Lock::new(crate::iova::IovaAllocator::new(&dross_rt::pci::DmaSpace::usable(IOVA_END))));
     let dma = DrossDma { domain: space.domain(), iova };
     Ok((DrossDevice { address, dev, bars: Lock::new(Default::default()) }, dma))
 }
@@ -366,7 +366,7 @@ impl DmaSpace for DrossDma {
     }
 
     fn iova_ranges(&self) -> Vec<Range<u64>> {
-        vec![dross_rt::pci::DmaSpace::FIRST..IOVA_END]
+        dross_rt::pci::DmaSpace::usable(IOVA_END).to_vec()
     }
 
     fn page_sizes(&self) -> u64 {

@@ -319,6 +319,9 @@ fn run_all(b: &Bootstrap) -> i32 {
             let denied_read = sys::dma_map(domain, unreadable, 0, 4096, 0x100000, dma::READ) == Err(Error::AccessDenied);
             let invalid = sys::dma_map(domain, m, 0, 4096, 0x100000, 1 << 20) == Err(Error::InvalidArgs);
             t.check("DMA read authority and valid flags", denied_read && invalid, "");
+            let msi = [dma::MSI_WINDOW.start, dma::MSI_WINDOW.end - 4096].iter()
+                .all(|&iova| sys::dma_map(domain, m, 0, 4096, iova, dma::READ) == Err(Error::OutOfRange));
+            t.check("DMA refuses the MSI window", msi, "");
             sys::close(unreadable).unwrap();
             let readonly = sys::dup(m, rights::ALL & !rights::WRITE).unwrap();
             let denied = sys::dma_map(domain, readonly, 0, 4096, 0x100000, dma::WRITE) == Err(Error::AccessDenied)
