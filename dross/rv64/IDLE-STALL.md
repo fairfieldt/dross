@@ -21,10 +21,11 @@ available saved Image/initrd matches those RAM hashes. All five groups use initr
 | `a194bccf4208af57b285ac880f41b10e060302f5ef59f6cea07973a1c7272b49` | 0/15 |
 | `800c00701c81094a5f2e2da5809a8d341ae0f3827fb2037dc6414fd14e6d4d5c` | 4/11 |
 
-Keep these denominators separate. The original kernel's exact source and dirty
-diff remain unknown; `8c0c9bec` is a best baseline, not a source match. The archived
-rebuilt ELF differs in 31,827 bytes. Raw original Image disassembly independently
-confirms the saved h6 PC `0x8025218e` is `sd a5, 0(a4)`.
+Keep these denominators separate. The original build record and dirty diff remain
+unknown. The archived rebuilt Image differs in 31,827 bytes, all within its
+embedded init ELF. A clean exact kernel reproduction is now established below;
+the embedded init remains a retained binary input. Raw original Image disassembly
+independently confirms the saved h6 PC `0x8025218e` is `sd a5, 0(a4)`.
 
 The m/n archive is not 15 versus 11 strictly alternating pairs. Event mtimes show
 n1,n2; then m1/n3 through m9/n11; then m10 through m15. The alternating overlap
@@ -41,12 +42,42 @@ python3 results/five-idle-stall-audit-20261109/audit.py \
   results/rv64-gpu-20261106/stall2 results/five-idle-stall-audit-20261109
 ```
 
+## Clean exact kernel rebuild
+
+Clean source `8c0c9bec515e73387645de8dd13d2145f5b72734` now reproduces the entire
+original Image, SHA256 `511300b474137611bebec982aa6e32e119c666f0442ecae629ba98782bbdab47`.
+The input init ELF is extracted from the original initrd: 869,936 bytes, SHA256
+`67c407b3626e6ba768597d89945a6c171f4e4de0b7e0ec67085788a25737ecc2`.
+It also matches the original Image's embedded ELF at flat offset `0x5ad48`.
+Replacing that range in the old archived rebuild explains all 31,827 differences.
+
+The fresh build used rustc 1.99.1 (`58cf8f9c3`, 2026-10-13), `--release`, target
+`riscv64gc-unknown-none-elf`, package `dross`, feature `audit-test`, and
+`DROSS_RV_INIT` pointing to that retained ELF. Compiler path remapping reproduces
+the original Cargo/Rustup/source paths embedded in panic metadata. An initial
+unmapped Linux build did not match and is retained as a failed attempt; no output
+bytes were patched in the successful build.
+
+Both builds ran on Voyage under `nice -n 19 ionice -c3`, with four Cargo jobs,
+the required tools environment, and separate source/target trees. Comparing
+source contents against the archive after building found no differences; tar
+reported only the expected extracted-owner/group metadata differences. The successful
+ELF SHA256 is `f8a0e130182d4a78e68485d6bdabbe8e625a8c550e66a46af001df8e2bf7f307`.
+Local byte comparison confirms the entire rebuilt Image equals the hardware-tested
+binary. This establishes an exact kernel-source reproduction, with the retained
+init and complete initrd explicitly outside the source-rebuild claim.
+
+Commands, path maps, source archive, compiler output, artifacts and comparisons:
+`results/five-idle-stall-controls-20261109/{build-exact-remap.sh,exact-rebuild.json,artifacts/}`.
+The completed Voyage scratch tree was retired through `scripts/retire-scratch.py`,
+preserving its logs and results in `results/five-idle-exact-build-retired-20261109/`.
+
 ## Original-binary software-interrupt probe, 2026-11-09
 
 The retained original kernel `511300b4…` and initrd `3ae0d875…` ran twelve times.
 Every boot independently verifies both hashes in U-Boot RAM. Controller source
-is clean `489fa4252b860d396573b0922fee8df922b65098`; it does not identify the
-retained kernel's source. `provenance.json` pins the host runner and probe scripts.
+is clean `489fa4252b860d396573b0922fee8df922b65098`.
+`provenance.json` pins the host runner and probe scripts.
 The current RAM chain loader also differs from the historical run, so these
 trials remain a separate group.
 
@@ -105,12 +136,50 @@ instruction overhead, not production utilization, whole-board idle power or
 watts. The apparent WFI counter gating prevents a utilization claim from the
 cycle/wall-time ratio. Reaudit output: `idle-cost-reaudit.json`.
 
-## Next discriminating measurement
+## Same-address write-zero controls, 2026-11-09
 
-Before another interrupt-wake batch, add a same-address MSIP write of zero with
-readback and a bounded observation interval, then the write of one. Compare an
-idle-hart wake with a running or non-application-hart interrupt. Keep the same
-retained binaries, passive hart-0-only initialization and explicit thresholds.
-Use a new normal queue lease between batches; do not keep hardware while
-preparing controls. Source-matched reproduction remains necessary for a source
-fix, and a replacement needs repeated end-to-end benefit before retention.
+Seven additional native boots produced three >15 s stalls. These are a separate
+cohort from the preceding twelve boots and historical archive. The first finite
+run stopped conservatively after control02 did not complete; its continuation
+kept the same measurement windows and added checked recovery before continuing
+after a noncompletion. Both used new normal-class board queue leases (gpuq 159
+and 161), checked stock-U-Boot recovery and the exact original RAM hash pair.
+They stopped after the third reproduced stall, below the twelve-boot ceiling.
+
+Every reproduced stall received only hart-0 JTAG examination: two passive samples,
+a one-second pre-write window, MSIP write-zero/readback at a MAX-comparator target,
+three seconds of observation, another passive read and a one-second observation,
+then MSIP write-one to the same address. All three survived the write-zero controls.
+
+| Trial | Target hart | Write-zero session | Last no-marker poll before write-one | First serving marker window | Outcome |
+| --- | ---: | ---: | ---: | --- | --- |
+| control02 | 1 | 35.982–36.234 s | 40.417 s | none through 44.835 s | Overdue comparator changed to MAX; startup not completed within the bounded window |
+| control04 | 2 | 36.132–36.373 s | 40.556572 s | 40.556572–40.803606 s | Serving marker observed during write-one session |
+| control07 | 1 | 35.875–36.115 s | 40.334451 s | 40.334451–40.579914 s | Serving marker observed during write-one session |
+
+All MSIP zero readbacks were zero. Comparator state remained unchanged through
+the control windows. After write-one it advanced in control04/control07 and
+became MAX in control02. The unchanged future comparators in the successful
+cases had deadlines later than the write-one interval. The arrival windows
+include OpenOCD initialization, the write and readbacks; they are not precise
+interrupt latencies. A marker during any earlier control window would have
+prevented write-one and been classified in that earlier phase. Host-only mocked
+checks exercise that natural-recovery path and the bounded noncompletion path.
+
+This separates the observed write-one behavior from same-address write-zero
+traffic in these three events. It does not prove WFI state from a MAX comparator,
+identify the running/stuck application hart, or distinguish hardware, firmware
+and scheduler causes. No application hart was halted, and no interrupt was sent
+to a guessed running/stuck hart. control02 prevents a claim that one such wake
+always completes startup. The tick workaround remains untouched.
+
+Evidence: `results/five-idle-stall-controls-20261109/` and
+`results/five-idle-stall-controls-continued-20261109/`; the first contains
+`combined-control-trials.json`. Both `result.json` files have checked recovery
+and `safe_to_release: true` before lease release. These are successful experiment
+lifecycles, not a claim that every native startup completed.
+
+Further experiments should use the exact-source ELF to add passive scheduler/
+memory progress observations before comparing positively identified hart states.
+A replacement still needs repeated end-to-end benefit before retention. Use a
+new normal queue lease between batches; do not hold hardware while preparing them.
