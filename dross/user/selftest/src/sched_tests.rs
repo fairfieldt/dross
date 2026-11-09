@@ -193,3 +193,56 @@ pub fn tls_running(cpu: u64, from: u64) -> u64 {
     sys::close(k).unwrap();
     delay.load(Ordering::Relaxed)
 }
+
+/// Audit builds only: an NMI taken while a thread spins in user mode on `cpu` must leave it running. None when the
+/// kernel has no audit NMI, or no NMI found the thread in user mode in 50 tries.
+#[cfg(target_arch = "x86_64")]
+pub fn nmi_in_user_mode(cpu: u64, from: u64) -> Option<bool> {
+    let result = Arc::new(AtomicU64::new(u64::MAX));
+    let r = result.clone();
+    let k = thread::spawn(from, move || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicU64::new(0));
+        let (s, c) = (stop.clone(), count.clone());
+        let t = thread::spawn(cpu, move || {
+            while !s.load(Ordering::Relaxed) {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        while count.load(Ordering::Relaxed) == 0 {
+            sys::yield_now();
+        }
+        let mut outcome = None;
+        for _ in 0..50 {
+            match sys::raw(dross_rt::abi::sys::THREAD_SETTINGS, [t.0 as u64, 2, 0, 0, 0, 0]) {
+                Ok(2) => {
+                    outcome = Some(());
+                    break;
+                }
+                Ok(_) => sys::yield_now(),
+                Err(_) => break,
+            }
+        }
+        if outcome.is_some() {
+            let before = count.load(Ordering::Relaxed);
+            let end = sys::after_ms(20);
+            while sys::clock() < end {
+                sys::yield_now();
+            }
+            let running = count.load(Ordering::Relaxed) > before
+                && sys::thread_wait(t, 0) == Err(dross_rt::Error::TimedOut);
+            r.store(running as u64, Ordering::Relaxed);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = sys::thread_wait(t, sys::after_ms(5000));
+        sys::close(t).unwrap();
+    })
+    .unwrap();
+    sys::thread_wait(k, sys::after_ms(10_000)).unwrap();
+    sys::close(k).unwrap();
+    match result.load(Ordering::Relaxed) {
+        u64::MAX => None,
+        v => Some(v == 1),
+    }
+}

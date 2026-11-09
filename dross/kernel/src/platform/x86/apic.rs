@@ -37,6 +37,8 @@ const LVT_TIMER_TSC_DEADLINE: u64 = 2 << 17;
 
 pub const ICR_INIT: u64 = 5 << 8 | 1 << 14;
 pub const ICR_STARTUP: u64 = 6 << 8 | 1 << 14;
+#[cfg(feature = "audit-test")]
+pub const ICR_NMI: u64 = 4 << 8 | 1 << 14;
 
 static USE_DEADLINE: AtomicBool = AtomicBool::new(false);
 static USE_X2: AtomicBool = AtomicBool::new(false);
