@@ -60,6 +60,9 @@ if args.network:
 if args.filesystem:
     tree = args.out / 'tree'
     (tree / 'project').mkdir(parents=True, exist_ok=True)
+    (tree/'project/seeded/from/child').mkdir(parents=True,exist_ok=True)
+    (tree/'project/seeded/to').mkdir(parents=True,exist_ok=True)
+    (tree/'project/seeded/from/child/payload').write_bytes(b'moved directory\n')
     (tree / 'secret').write_text('outside the delegated root\n')
     disk = args.out / 'disk.img'
     subprocess.run(['python3', str(DROSS / 'linux/mkroot.py'), str(disk), '64', str(tree)], check=True)
