@@ -27,10 +27,15 @@ from ownership import hold_unsafe, handoff
 import controller_identity
 import run_prepared
 
-# Remote code has no media access. Its only writes select BootNext and narrowly
-# remove a firmware-reinserted owned entry from BootOrder after verified return.
+# Remote code has no media access. Its only writes select BootNext, narrowly
+# remove a firmware-reinserted owned entry from BootOrder after verified return,
+# and create or delete the owned Dross entry itself from its frozen bytes.
+#
+# The Deck firmware boots a full-path SD entry ahead of SteamOS on a plain reboot
+# whatever BootOrder says, so that entry exists only while a Dross session is being
+# selected or held (results/deck-bootorder-20261109/).
 REMOTE = r'''
-import base64,json,re,subprocess
+import base64,json,os,re,subprocess
 from pathlib import Path
 GUID='8be4df61-93ca-11d2-aa0d-00e098032b8c'
 def key(n):return n+'-'+GUID
@@ -71,6 +76,32 @@ def validate_receipt(receipt, config, ticket, identity, now=None):
     return receipt
 
 
+def boot_order(value):
+    """BootOrder's entry numbers from its efivarfs bytes (attributes first)."""
+    b=base64.b64decode(value,validate=True)
+    if len(b)<4 or len(b)%2:raise ValueError('invalid BootOrder')
+    return [int.from_bytes(b[i:i+2],'little') for i in range(4,len(b),2)]
+
+
+def idle_state(snapshot, entry):
+    """The frozen snapshot without the owned Dross entry, in its variables and its BootOrder."""
+    order_key=key('BootOrder');idle={k:v for k,v in snapshot.items() if k!=key('Boot'+entry)}
+    if order_key in snapshot:
+        b=base64.b64decode(snapshot[order_key],validate=True);owned=int(entry,16)
+        idle[order_key]=base64.b64encode(b[:4]+b''.join(w.to_bytes(2,'little') for w in boot_order(snapshot[order_key]) if w!=owned)).decode()
+    return idle
+
+
+def materialize_plan(actual, snapshot, entry):
+    """None if the entry already exists exactly; else the entry's bytes and any BootOrder to write. Anything else refuses."""
+    if actual == snapshot: return None
+    if actual != idle_state(snapshot, entry):raise ValueError('EFI is neither the frozen snapshot nor its idle form')
+    order=None
+    if key('BootOrder') in snapshot and snapshot[key('BootOrder')]!=actual.get(key('BootOrder')):
+        order=','.join(f'{w:04X}' for w in boot_order(snapshot[key('BootOrder')]))
+    return base64.b64decode(snapshot[key('Boot'+entry)],validate=True),order
+
+
 def repair_plan(actual, expected, entry):
     """Only one exact owned insertion may be removed; all other bytes must agree."""
     order_key=key('BootOrder')
@@ -86,24 +117,16 @@ def repair_plan(actual, expected, entry):
     return ','.join(f'{int.from_bytes(b[i:i+2],"little"):04X}' for i in range(4,len(b),2))
 
 
-class Backend:
-    def __init__(self, out, config, ticket=None, identity=None, receipt=None):
-        self.out=out;self.config=config;self.count=0;self.ticket=ticket;self.identity=identity;self.receipt=receipt
-    def verify_image(self):
-        if self.receipt is not None:
-            return validate_receipt(self.receipt,self.config,self.ticket,self.identity)
-        receipt=self.remote('verify-installed')
-        receipt.update(format='dross-installed-image-v1',gpuq_ticket=int(self.ticket),
-                       policy_sha256=self.config['policy_sha256'],controller_identity=self.identity,verified_unix=time.time())
-        validate_receipt(receipt,self.config,self.ticket,self.identity)
-        deck_run.save(self.out/f'{self.count:03d}-installed-receipt.json',receipt)
-        return receipt
-    def remote(self, action, number=None):
-        self.count+=1;code=REMOTE+'\ncfg='+repr(self.config)+'\n'
-        if action=='probe': code+='print(json.dumps(report()))\n'
-        elif action=='verify-installed':
-            card=(Path(__file__).resolve().parents[1]/'deck/sd-card.py').read_text().rsplit('if __name__',1)[0]
-            code+='\n'+card+'\nEFI_RELATIVE='+repr(media_target(self.config))+'''
+def remote_code(config, action, number=None):
+    """The Python program one remote action runs on SteamOS as root."""
+    code=REMOTE+'\ncfg='+repr(config)+'\n'
+    # The same pure, locally tested functions run on the remote snapshot.
+    import inspect
+    helpers='\n'+''.join(inspect.getsource(f) for f in (boot_order,idle_state,materialize_plan,repair_plan))
+    if action=='probe': code+='print(json.dumps(report()))\n'
+    elif action=='verify-installed':
+        card=(Path(__file__).resolve().parents[1]/'deck/sd-card.py').read_text().rsplit('if __name__',1)[0]
+        code+='\n'+card+'\nEFI_RELATIVE='+repr(media_target(config))+'''
 
 assert raw()==cfg['raw_base64'],'EFI baseline changed before media proof'
 # Permit only the known card's idle SteamOS automount, as in the SD staging controller.
@@ -135,25 +158,62 @@ finally:mount.rmdir()
 assert raw()==cfg['raw_base64'],'EFI changed during media proof'
 print(json.dumps(dict(**report(),installed_efi_sha256=actual,SD_CID=CID,exact_GPT=True,efi_relative_path=EFI_RELATIVE,ESP_read_only=True,unmounted_idle_SD_data=bool(rows))))
 '''
-        elif action=='select':
-            code+='''
-assert raw()==cfg['raw_base64'],'EFI preflight changed'
+    elif action=='select':
+        code+=helpers+'''
+base=raw();snapshot=cfg['raw_base64']
+# Dross needs its entry, materialized just before; SteamOS may be selected from either form.
+allowed=[snapshot] if NUMBER==cfg['dross_entry'] else [snapshot,idle_state(snapshot,cfg['dross_entry'])]
+assert base in allowed,'EFI preflight changed'
 number=NUMBER
 call(['efibootmgr','--bootnext',number])
-a=raw();e=dict(cfg['raw_base64']);e[key('BootNext')]=base64.b64encode(bytes.fromhex('07000000')+int(number,16).to_bytes(2,'little')).decode()
+a=raw();e=dict(base);e[key('BootNext')]=base64.b64encode(bytes.fromhex('07000000')+int(number,16).to_bytes(2,'little')).decode()
 assert a==e,'BootNext readback or unrelated variables changed'
 print(json.dumps(report()))
 '''.replace('NUMBER',repr(number))
-        elif action=='restore':
-            # Use the same pure, locally tested function on the remote snapshot.
-            import inspect
-            code+='\n'+inspect.getsource(repair_plan)+'''
-before=raw();plan=repair_plan(before,cfg['raw_base64'],cfg['dross_entry'])
-if plan is not None:call(['efibootmgr','--bootorder',plan])
-a=report();assert a['raw_base64']==cfg['raw_base64'],'exact EFI restoration failed'
-print(json.dumps(dict(**a,before_raw_base64=before,removed_sole_owned_BootOrder_inclusion=plan is not None)))
+    elif action=='materialize':
+        code+=helpers+'''
+before=raw();snapshot=cfg['raw_base64'];name=key('Boot'+cfg['dross_entry'])
+plan=materialize_plan(before,snapshot,cfg['dross_entry'])
+if plan is not None:
+ data,order=plan
+ # efivarfs takes attributes and load option in one write, creating the variable.
+ fd=os.open('/sys/firmware/efi/efivars/'+name,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644)
+ try:assert os.write(fd,data)==len(data),'short efivarfs write'
+ finally:os.close(fd)
+ if order is not None:call(['efibootmgr','--bootorder',order])
+a=report();assert a['raw_base64']==snapshot,'materialized entry differs from the frozen bytes'
+print(json.dumps(dict(**a,materialized=plan is not None)))
 '''
-        else: raise ValueError('unknown action')
+    elif action in ('restore','retire'):
+        # restore follows a verified return; retire undoes a materialization that was never selected.
+        code+=helpers+'''
+before=raw();snapshot=cfg['raw_base64'];entry=cfg['dross_entry'];idle=idle_state(snapshot,entry);plan=None
+if before!=idle:
+ plan=repair_plan(before,snapshot,entry)
+ if plan is not None:call(['efibootmgr','--bootorder',plan])
+ assert raw()==snapshot,'exact EFI restoration failed'
+ call(['efibootmgr','--bootnum',entry,'--delete-bootnum'])
+ if raw()!=idle:call(['efibootmgr','--bootorder',','.join(f'{w:04X}' for w in boot_order(idle[key('BootOrder')]))])
+a=report();assert a['raw_base64']==idle,'owned Dross entry was not retired exactly'
+print(json.dumps(dict(**a,before_raw_base64=before,removed_sole_owned_BootOrder_inclusion=plan is not None,retired_entry=before!=idle)))
+'''
+    else: raise ValueError('unknown action')
+    return code
+
+class Backend:
+    def __init__(self, out, config, ticket=None, identity=None, receipt=None):
+        self.out=out;self.config=config;self.count=0;self.ticket=ticket;self.identity=identity;self.receipt=receipt
+    def verify_image(self):
+        if self.receipt is not None:
+            return validate_receipt(self.receipt,self.config,self.ticket,self.identity)
+        receipt=self.remote('verify-installed')
+        receipt.update(format='dross-installed-image-v1',gpuq_ticket=int(self.ticket),
+                       policy_sha256=self.config['policy_sha256'],controller_identity=self.identity,verified_unix=time.time())
+        validate_receipt(receipt,self.config,self.ticket,self.identity)
+        deck_run.save(self.out/f'{self.count:03d}-installed-receipt.json',receipt)
+        return receipt
+    def remote(self, action, number=None):
+        self.count+=1;code=remote_code(self.config,action,number)
         command=shlex.join(['sudo','-n','python3','-c',code])
         r=subprocess.run(deck_run.STEAMOS+[command],capture_output=True,timeout=180 if action=='verify-installed' else 45)
         prefix=f'{self.count:03d}-{action}'
@@ -207,14 +267,25 @@ def execute(config, target, backend, out):
                 update(status='pass',safe_to_release=True,target_verified=True,phase='verified',boot_id=current['boot_id'],seconds=round(time.monotonic()-started,3));return state
         else:
             # Never repair unknown initial state; repair is restricted to an observed owned return.
-            if current['raw_base64']!=config['raw_base64']: raise ValueError('initial EFI baseline differs')
+            if current['raw_base64'] not in (config['raw_base64'],idle_state(config['raw_base64'],config['dross_entry'])):
+                raise ValueError('initial EFI baseline differs')
             update(route='direct')
         number=config['dross_entry'] if target=='dross' else config['steamos_entry']
-        if target=='dross':
-            update(phase='verify-installed-image')
-            installed=backend.verify_image();update(installed_image_evidence=installed)
-        update(phase='select-one-shot')
-        selected=backend.remote('select',number);update(selected=selected)
+        materialized=False
+        try:
+            if target=='dross':
+                update(phase='materialize-entry')
+                made=backend.remote('materialize');materialized=True;update(materialized=made.get('materialized'))
+                update(phase='verify-installed-image')
+                installed=backend.verify_image();update(installed_image_evidence=installed)
+            update(phase='select-one-shot')
+            selected=backend.remote('select',number);update(selected=selected)
+        except BaseException as error:
+            # Never leave the entry the firmware would boot by default behind an unselected Dross.
+            if materialized:
+                try:update(retired=backend.remote('retire'))
+                except BaseException as retire_error:update(retire_error=repr(retire_error))
+            raise error
         backend.reboot('steamos')
         update(phase='verify-target')
         final=backend.wait(target,current['boot_id'])
