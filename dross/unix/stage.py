@@ -37,7 +37,7 @@ def main():
     alpine = HERE / 'vendor-cache' / f'alpine-minirootfs-3.24.3-{arch.name}.tar.gz'
     required = [out / 'kernel' / arch.kernel / 'release/dross', *modules.values(), busybox / 'busybox_unstripped', busybox / 'busybox.links',
                 busybox / 'LICENSE', dropbear / 'LICENSE', *(dropbear / n for n in ['dropbear','dropbearkey','dropbearconvert','dbclient']),
-                out / 'sigwait-check', out / 'test-hostkey', out / 'test-client', out / 'test-stranger', out / 'test-client.pub', out / 'dyntest',
+                out / 'sigwait-check', out / 'teardown-check', out / 'test-hostkey', out / 'test-client', out / 'test-stranger', out / 'test-client.pub', out / 'dyntest',
                 out / 'libdrosstest.so', out / 'musl-COPYRIGHT', native / arch.linux / 'release/native-run', alpine]
     loader = out / 'kernel/x86_64-unknown-uefi/release/dross-boot.efi'
     if arch.name == 'x86_64': required.append(loader)
@@ -67,6 +67,7 @@ def main():
             data('bin/unix-probe',(out/'unix-probe').read_bytes(),0o755)
             if arch.name == 'x86_64': data('bin/gocheck',(out/'gocheck').read_bytes(),0o755)
             data('usr/bin/sigwait-check',(out/'sigwait-check').read_bytes(),0o755)
+            data('usr/bin/teardown-check',(out/'teardown-check').read_bytes(),0o755)
             if (out/'linux-abi').exists(): data('usr/bin/linux-abi',(out/'linux-abi').read_bytes(),0o755)
             data('usr/share/licenses/busybox/LICENSE',(busybox/'LICENSE').read_bytes())
             data('usr/share/licenses/dropbear/LICENSE',(dropbear/'LICENSE').read_bytes())
