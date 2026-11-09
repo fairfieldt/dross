@@ -88,6 +88,15 @@ pub struct Service {
     pending_writes: Vec<PendingWrite>,
 }
 impl Service {
+    fn completion_timeout(&self) -> Duration {
+        // The CPU adapter's first local-game submission exceeded 500 ms in
+        // results/native-quake/launcher-1. Hardware keeps its shorter bound.
+        if self.info.device_type == wgpu::DeviceType::Cpu {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(500)
+        }
+    }
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -185,7 +194,7 @@ impl Service {
             .clone();
         self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(index),
-            timeout: Some(Duration::from_millis(500)),
+            timeout: Some(self.completion_timeout()),
         })?;
         self.completed = serial;
         while self.submissions.front().is_some_and(|s| s.serial <= serial) {
@@ -329,9 +338,9 @@ impl Service {
                                 });
                             self.device.poll(wgpu::PollType::Wait {
                                 submission_index: None,
-                                timeout: Some(Duration::from_millis(500)),
+                                timeout: Some(self.completion_timeout()),
                             })?;
-                            receive.recv_timeout(Duration::from_millis(500))??;
+                            receive.recv_timeout(self.completion_timeout())??;
                             *mapped = Some(offset..end);
                         }
                         return Ok(Response::Bytes(
@@ -909,12 +918,12 @@ impl Drop for Service {
         // already complete: backend initialization may also have used the queue.
         if let Err(error) = self.device.poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(Duration::from_millis(500)),
+            timeout: Some(self.completion_timeout()),
         }) {
             eprintln!(
-                "graphics completion failed: {error}; aborting before Memory aliases are released"
+                "graphics completion failed: {error}; retaining Memory aliases until system recovery"
             );
-            std::process::abort();
+            loop { std::thread::park(); }
         }
     }
 }

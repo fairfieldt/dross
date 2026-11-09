@@ -82,7 +82,7 @@ def network_driver_lines(args):
             lines += ['channel fsadmin', 'channel fsready']
         lines += ['broker @netadmin=admin/net ' + ('@fsadmin=admin/files ' if data else '')
                   + '@services=view/desktop %rules/desktop='
-                  + ('files:files,source:files,' if data else '') + 'net/connect:network']
+                  + ('files:files,source:files,assets:files,' if data else '') + 'net/connect:network,net/datagram:network']
     sd = getattr(args, 'sd_data', False)
     if sd:
         lines.append(f'native sdhcid @disk=block @module/sdhcid=self-image %source={args.source_sha} '
@@ -91,7 +91,7 @@ def network_driver_lines(args):
               + '@seat=seat %width=1280 %height=800']
     if data:
         lines.append('native fsd @disk=block @data=service ' +
-                     ('@fsadmin=services @fsready=ready %files-root=/home %source-root=/src ' if full else '') +
+                     ('@fsadmin=services @fsready=ready %files-root=/home %source-root=/src %assets-root=/quake ' if full else '') +
                      ('%epoch=$boot-epoch ' if full else '') + '%writable=1' + (' %uuid=ea51d279-682c-45ac-bc9f-e19915151515' if sd else ''))
     if wifi:
         lines.append('native deck-wifi @ethernet=ethernet '
@@ -392,12 +392,12 @@ def stage_mac(args, mesa, target):
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-                '%rules/desktop=files:files,source:files,net/connect:network',
+                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network',
             'netservice network',
             'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
             'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
             'native fsd @disk=block @data=service @fsready=ready @fsadmin=services '
-                '%files-root=/home %source-root=/src %writable=1 %epoch=$boot-epoch',
+                '%files-root=/home %source-root=/src %assets-root=/quake %writable=1 %epoch=$boot-epoch',
             f'native unix-netd @ethernet=ethernet @network=service @netadmin=services @netready=ready '
                 f'%ip={args.address.ip} %prefix={args.address.network.prefixlen} %gateway={args.gateway}',
             'require fsready 60000 7265616479', 'wait netready 15000',

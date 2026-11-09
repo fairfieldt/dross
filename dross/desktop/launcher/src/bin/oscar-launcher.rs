@@ -57,6 +57,8 @@ struct Entry {
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
+const ASSETS: (&str, &str, u32) = ("files", "assets", PROTOCOL_FILES);
+const DATAGRAM: (&str, &str, u32) = ("network", "net/datagram", PROTOCOL_NETWORK);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,11 +132,11 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         command: "quake-wgpu",
-        module: "module/oscar-quake-wgpusession",
+        module: "module/oscar-quake-session",
         name: m::quake_wgpu,
         size: (640, 400),
-        environment: Environment::Linux,
-        services: &[],
+        environment: Environment::Native,
+        services: &[ASSETS, DATAGRAM],
         helper: None,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
@@ -218,7 +220,9 @@ impl App {
                 .filter_map(|reach| match reach {
                     Reach::Files => Some(FILES),
                     Reach::Source => Some(SOURCE),
+                    Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
+                    Reach::Datagram => Some(DATAGRAM),
                     Reach::Linux => None,
                 })
                 .collect(),
@@ -366,7 +370,7 @@ impl Desktop<'_> {
             let connection = match connection {
                 Ok(connection) => connection,
                 // No disk here yet: these programs run without files, and can't save.
-                Err(error) if *protocol == PROTOCOL_FILES => {
+                Err(error) if *protocol == PROTOCOL_FILES && *service != ASSETS.1 => {
                     println!("launcher: {service}: {error:?}");
                     continue;
                 }
@@ -448,7 +452,11 @@ impl Desktop<'_> {
                 .lines()
                 .filter_map(app_line)
                 .map(App::from_line)
-                .filter(|e| e.command != "quake-wgpu" || self.b.value("gpu-hardware") == Some("1"))
+                .filter(|e| {
+                    e.command != "quake-wgpu"
+                        || self.b.value("gpu-hardware") == Some("1")
+                        || self.b.value("gpu-software") == Some("1")
+                })
                 .collect();
             return;
         }
@@ -458,7 +466,11 @@ impl Desktop<'_> {
         self.available = ENTRIES
             .iter()
             .filter(|e| b.handle(e.module).is_some())
-            .filter(|e| e.command != "quake-wgpu" || b.value("gpu-hardware") == Some("1"))
+            .filter(|e| {
+                e.command != "quake-wgpu"
+                    || b.value("gpu-hardware") == Some("1")
+                    || b.value("gpu-software") == Some("1")
+            })
             .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
             .map(|e| App::from_entry(e, &intl))
             .collect();
@@ -518,6 +530,8 @@ impl Desktop<'_> {
             "map",
             "gpu-backend",
             "gpu-bus",
+            "gpu-software",
+            "demo",
             "LD_LIBRARY_PATH",
             "LD_PRELOAD",
             "VK_DRIVER_FILES",
@@ -528,6 +542,9 @@ impl Desktop<'_> {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }
+        }
+        for (_, value) in self.b.values.iter().filter(|(key, _)| key == "arg") {
+            boot = boot.value("arg", value);
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -570,10 +587,14 @@ impl Desktop<'_> {
             }
         }
         if entry.command == "quake-wgpu" {
-            for (name, program) in [
+            let mut helpers = vec![
                 ("server-image", "oscar-quakeserver"),
                 ("client-image", "oscar-quake-wgpu"),
-            ] {
+            ];
+            if entry.environment == Environment::Native {
+                helpers.push(("graphics-image", "oscar-wgpu-service"));
+            }
+            for (name, program) in helpers {
                 let shipped = self.shipped(program);
                 let image = shipped
                     .or(self.b.handle(&format!("module/{program}")))
@@ -653,7 +674,19 @@ impl Desktop<'_> {
             }
         };
         if entry.environment == Environment::Native {
-            let process = sys::spawn(image, program, Some(boot), u64::MAX)?;
+            let process = match sys::spawn(image, program, Some(boot), u64::MAX) {
+                Ok(process) => process,
+                Err(error) => {
+                    let _ = sys::close(boot);
+                    if let Some(control) = managed {
+                        let _ = sys::close(control);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(control) = managed {
+                self.managed.push((process, control));
+            }
             self.running.push(process);
             return Ok(());
         }

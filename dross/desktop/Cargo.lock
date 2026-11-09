@@ -1524,6 +1524,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-quake-session"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "oscar-quakegl"
 version = "0.1.0"
 dependencies = [

@@ -52,14 +52,23 @@ if not vendor.is_dir():
     raise SystemExit('Vendor the dross, desktop and toolchain/window workspaces first')
 source_tar = vm / 'source.tar'
 files = subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard','--','dross'],cwd=REPO,text=True).splitlines()
+source_digest = hashlib.sha256()
+def source_identity(name, file):
+    source_digest.update(name.encode()+b'\0'+str(file.lstat().st_mode & 0o777).encode()+b'\0')
+    if file.is_symlink(): source_digest.update(b'L'+os.readlink(file).encode()+b'\0')
+    else:
+        with file.open('rb') as stream: source_digest.update(b'F'+hashlib.file_digest(stream,'sha256').digest())
 with tarfile.open(source_tar,'w',format=tarfile.PAX_FORMAT) as packed:
     for name in sorted(set(files)):
         file = REPO / name
         if file.is_file() or file.is_symlink():
+            source_identity(name,file)
             packed.add(file,arcname='src/'+name,recursive=False)
     for file in sorted(vendor.rglob('*')):
         if file.is_file():
+            source_identity('dross/vendor/'+str(file.relative_to(vendor)),file)
             packed.add(file,arcname='src/dross/vendor/'+str(file.relative_to(vendor)),recursive=False)
+source_key = source_digest.hexdigest()
 # Preserve the packed project sources alongside evidence. Registry sources can
 # be fetched from Cargo.lock and are excluded from this smaller source archive.
 with tarfile.open(source_tar) as source, tarfile.open(a.out/'source.tar.gz','w:gz') as frozen:
@@ -67,9 +76,10 @@ with tarfile.open(source_tar) as source, tarfile.open(a.out/'source.tar.gz','w:g
         if not member.name.startswith('src/dross/vendor/'):
             frozen.addfile(member,source.extractfile(member) if member.isfile() else None)
 # Small generated root additions. The compiler and target libraries are separate.
-root = vm / 'root'
+root = vm / ('root-'+source_key[:16])
 for path in ['work','src/.config/six','src/dross/.cargo','oscar','sdk','usr/local/lib/rustlib']:
     (root/path).mkdir(parents=True,exist_ok=True)
+(root/'work/source-key').write_text(source_key+'\n')
 config = (DROSS/'.cargo/config.toml').read_text()
 config += '''\n[source.crates-io]
 replace-with = "vendored-sources"
@@ -116,7 +126,8 @@ if a.quake:
     extra = '''cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-chat --no-default-features --features gui --bin oscar-chat-gui
 cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-webb3 --no-default-features --features app --bin oscar-webb3
 cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-ui-native --features native --bin oscar-controls
-for program in oscar-chat-gui oscar-webb3 oscar-controls; do
+cargo build --offline --locked --release --manifest-path desktop/Cargo.toml --target x86_64-unknown-none -p oscar-quake-session --features native --bin oscar-quake-session
+for program in oscar-chat-gui oscar-webb3 oscar-controls oscar-quake-session; do
  cp "$CARGO_TARGET_DIR/x86_64-unknown-none/release/$program" /oscar/bin/VERSION/$program
 done
 '''.replace('VERSION',version)
@@ -141,6 +152,9 @@ tools = DROSS/'target/selfhost'
 disk = a.reuse_disk.resolve() if a.reuse_disk else a.out/'disk.img'
 if a.reuse_disk:
     if not disk.is_file(): raise SystemExit('The reused disk must be a stopped, regular fixture image')
+    receipt = subprocess.run(['/usr/sbin/debugfs','-R','cat /work/source-key',str(disk)],capture_output=True,text=True)
+    if receipt.returncode or receipt.stdout.strip() != source_key:
+        raise SystemExit('The fixture source/vendor cohort changed or has no receipt; use a fresh disk')
     recovery = subprocess.run(['/usr/sbin/e2fsck','-fy',str(disk)],capture_output=True,text=True)
     (a.out/'recovery.log').write_text(recovery.stdout+recovery.stderr)
     if recovery.returncode not in (0,1):
@@ -153,11 +167,10 @@ if a.reuse_disk:
     commands += [f'write {file} {guest_lib}/{file.name}' for file in sorted(sdk_lib.glob('*.rlib'))]
     update = a.out/'update-sdk.cmd'; update.write_text('\n'.join(commands)+'\n')
     run(['/usr/sbin/debugfs','-w','-f',update,disk],name='update-sdk')
-    # A stopped disposable disk can retain compiled artifacts, but each run
-    # starts its editable fixture at zero and makes the change through Six.
+    # Only the known edit/build exercise differs within an unchanged cohort.
     for command in ['rm /src/dross/toolchain/window/src/main.rs',
                     f'write {HERE}/window/src/main.rs /src/dross/toolchain/window/src/main.rs']:
-        run(['/usr/sbin/debugfs','-w','-R',command,disk], name='reset-'+('remove' if command.startswith('rm ') else 'write'))
+        run(['/usr/sbin/debugfs','-w','-R',command,disk],name='reset-'+('remove' if command.startswith('rm ') else 'write'))
     for name in ['native-apps.sh','native-build-body.sh']:
         for operation in [f'rm /work/{name}',f'write {root}/work/{name} /work/{name}']:
             run(['/usr/sbin/debugfs','-w','-R',operation,disk],name='reset-script-'+name+('-remove' if operation.startswith('rm ') else '-write'))
@@ -196,7 +209,7 @@ os.environ['TIMEOUT'] = str(a.seconds)
 machine = ui.NetworkedMachine(vm,['-net','none','-drive',f'if=none,id=stick,format=raw,cache=none,file={disk}',
     '-device','usb-storage,bus=xhci.0,drive=stick'],memory='16G')
 log = lambda: machine.log.read_text(errors='replace')
-record = {'source_snapshot_sha256': hashlib.sha256((a.out/'source.tar.gz').read_bytes()).hexdigest(), 'sdk_fingerprint': sdk_key, 'command':machine.qemu.args,'source':subprocess.check_output(['git','rev-parse','HEAD'],cwd=REPO,text=True).strip()}
+record = {'source_key':source_key,'source_snapshot_sha256': hashlib.sha256((a.out/'source.tar.gz').read_bytes()).hexdigest(), 'sdk_fingerprint': sdk_key, 'command':machine.qemu.args,'source':subprocess.check_output(['git','rev-parse','HEAD'],cwd=REPO,text=True).strip()}
 try:
     machine.until('Six',lambda: 'started oscar-six' in log())
     time.sleep(3)
@@ -256,7 +269,7 @@ verified = subprocess.run(['/usr/sbin/e2fsck','-fn',str(disk)],capture_output=Tr
 assert verified.returncode == 0
 built = a.out/'built'; built.mkdir(exist_ok=True)
 record['native_images'] = {}
-for name in ['native-counter','oscar-notepad','oscar-scrawl','oscar-six','oscar-terminal','trash'] + (['oscar-quake-wgpu','oscar-chat-gui','oscar-webb3','oscar-controls'] if a.quake else []):
+for name in ['native-counter','oscar-notepad','oscar-scrawl','oscar-six','oscar-terminal','trash'] + (['oscar-quake-wgpu','oscar-chat-gui','oscar-webb3','oscar-controls','oscar-quake-session'] if a.quake else []):
     image = built/name
     run(['/usr/sbin/debugfs','-R',f'dump /oscar/bin/{version}/{name} {image}',disk],name='dump-'+name)
     record['native_images'][name] = {**check(image,'x86_64'),'sha256':hashlib.sha256(image.read_bytes()).hexdigest()}

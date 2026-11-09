@@ -1,0 +1,326 @@
+//! Own a native Quake client, hosted graphics service and local CPU server.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String, vec::Vec};
+use dross_rt::{
+    Error, Handle,
+    bootstrap::{self, Bootstrap, Builder},
+    println, sys,
+};
+type Result<T> = core::result::Result<T, Error>;
+
+fn require(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::InvalidArgs) }
+}
+fn image(b: &Bootstrap, name: &str) -> Result<Handle> {
+    b.handle(name).ok_or(Error::NotFound)
+}
+fn hosted(image: Handle, name: &str, boot: Builder, environment: &[&str]) -> Result<Handle> {
+    let boot = boot.send()?;
+    match sys::spawn_linux(image, &[name], environment, Some(boot)) {
+        Ok(process) => Ok(process),
+        Err(error) => {
+            let _ = sys::close(boot);
+            Err(error)
+        }
+    }
+}
+fn hold(why: &str) -> ! {
+    println!("Quake session: {why}; retaining children until system recovery");
+    let word = core::sync::atomic::AtomicU32::new(0);
+    loop {
+        let _ = sys::park(&word, 0, dross_rt::FOREVER);
+    }
+}
+
+struct Server {
+    process: Handle,
+    control: Handle,
+}
+impl Server {
+    fn stop(&mut self) -> Result<()> {
+        if self.process.0 == 0 {
+            return Ok(());
+        }
+        let _ = sys::channel_write(self.control, b"stop", &[]);
+        let _ = sys::close(self.control);
+        self.control = Handle(0);
+        let result = sys::process_wait(self.process, sys::after_ms(5000));
+        if result.is_err() {
+            // The server owns only CPU state, never GPU backing.
+            let _ = sys::process_terminate(self.process, 1);
+            if sys::process_wait(self.process, sys::after_ms(2000)).is_err() {
+                hold("CPU server did not reap");
+            }
+        }
+        let _ = sys::close(self.process);
+        self.process = Handle(0);
+        require(result? == 0)
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            println!("Quake server cleanup: {e:?}");
+        }
+    }
+}
+
+struct Graphics {
+    process: Handle,
+}
+impl Graphics {
+    fn stop(&mut self) -> Result<()> {
+        if self.process.0 == 0 {
+            return Ok(());
+        }
+        // Client exit closes its sole endpoint. The service drains its GPU before
+        // exiting. Never kill it to make a launcher shutdown appear successful.
+        let status = sys::process_wait(self.process, sys::after_ms(35_000))
+            .unwrap_or_else(|_| hold("graphics service did not drain"));
+        let _ = sys::close(self.process);
+        self.process = Handle(0);
+        require(status == 0)
+    }
+}
+impl Drop for Graphics {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            println!("Quake graphics cleanup: {e:?}");
+        }
+    }
+}
+
+struct Client {
+    process: Handle,
+    control: Handle,
+}
+impl Client {
+    fn finish(&mut self, status: i64) -> Result<()> {
+        let _ = sys::close(self.process);
+        let _ = sys::close(self.control);
+        self.process = Handle(0);
+        self.control = Handle(0);
+        require(status == 0)
+    }
+    fn stop(&mut self) -> Result<()> {
+        if self.process.0 == 0 {
+            return Ok(());
+        }
+        let _ = sys::channel_write(self.control, b"quit", &[]);
+        let status = sys::process_wait(self.process, sys::after_ms(5000))
+            .unwrap_or_else(|_| hold("native client did not acknowledge close"));
+        self.finish(status)
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            println!("Quake client cleanup: {e:?}");
+        }
+    }
+}
+
+fn read(channel: Handle, packet: &mut [u8]) -> Result<Option<usize>> {
+    match sys::channel_read(channel, packet, &mut [], 0) {
+        Ok((n, 0)) => Ok(Some(n)),
+        Ok(_) => Err(Error::InvalidArgs),
+        Err(Error::TimedOut | Error::ShouldWait | Error::PeerClosed) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn run(bootstrap: Handle) -> Result<()> {
+    let b = Bootstrap::read(bootstrap)?;
+    sys::close(bootstrap)?;
+    for required in ["files", "window", "client-image", "graphics-image"] {
+        image(&b, required)?;
+    }
+    // The default path is a real local game. A demo is also useful for finite
+    // correctness acceptance, and doesn't need a dedicated server.
+    let mut server = None;
+    let mut address = None;
+    if b.value("demo").is_none() {
+        image(&b, "network")?;
+        let bind = b.value("server-bind").unwrap_or("127.0.0.1");
+        let ip: core::net::Ipv4Addr = bind.parse().map_err(|_| Error::InvalidArgs)?;
+        require(ip.is_loopback())?;
+        let (ready, send_ready) = sys::channel_create()?;
+        let (control, server_control) = sys::channel_create()?;
+        let process = hosted(
+            image(&b, "server-image")?,
+            "oscar-quakeserver",
+            Builder::default()
+                .handle("ready", send_ready)
+                .handle("control", server_control)
+                .value("quake", b.value("quake").unwrap_or("/root/quake"))
+                .value("bind", bind)
+                .value("port", "0")
+                .value("map", b.value("map").unwrap_or("start")),
+            &["DROSS_BOOTSTRAP=1"],
+        )?;
+        server = Some(Server { process, control });
+        let mut packet = [0; 16];
+        let response = sys::channel_read(ready, &mut packet, &mut [], sys::after_ms(8000));
+        let _ = sys::close(ready);
+        require(response? == (7, 0) && &packet[..5] == b"ready")?;
+        let port = u16::from_le_bytes([packet[5], packet[6]]);
+        require(port != 0)?;
+        address = Some(format!("{ip}:{port}"));
+    }
+    let (graphics_client, graphics_server) = sys::channel_create()?;
+    let mut graphics_boot = Builder::default().handle("graphics", graphics_server);
+    for key in ["gpu-backend", "gpu-bus"] {
+        if let Some(value) = b.value(key) {
+            graphics_boot = graphics_boot.value(key, value);
+        }
+    }
+    if b.value("gpu-software") == Some("1") {
+        graphics_boot = graphics_boot.value("software", "1");
+    }
+    let mut environment: Vec<String> = [
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "VK_DRIVER_FILES",
+        "GPUD_SOCKET",
+        "EGL_PLATFORM",
+        "LIBGL_ALWAYS_SOFTWARE",
+        "GALLIUM_DRIVER",
+    ]
+    .iter()
+    .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
+    .collect();
+    environment.push(String::from("DROSS_BOOTSTRAP=1"));
+    let env: Vec<&str> = environment.iter().map(String::as_str).collect();
+    let mut graphics = Graphics {
+        process: hosted(
+            image(&b, "graphics-image")?,
+            "oscar-wgpu-service",
+            graphics_boot,
+            &env,
+        )?,
+    };
+    let (control, client_control) = sys::channel_create()?;
+    let mut boot = Builder::default()
+        .handle("window", image(&b, "window")?)
+        .handle("graphics", graphics_client)
+        .handle("session", client_control)
+        .handle("files", image(&b, "files")?)
+        .value("program", "oscar-quake-wgpu")
+        .value("quake", "/");
+    if let Some(network) = b.handle("network") {
+        boot = boot.handle("network", network);
+    }
+    if let Some(observer) = b.handle("observer") {
+        boot = boot.handle("observer", observer);
+    }
+    for (key, value) in &b.values {
+        if matches!(
+            key.as_str(),
+            "boot-epoch"
+                | "epoch"
+                | "gpu-backend"
+                | "gpu-bus"
+                | "width"
+                | "height"
+                | "demo"
+                | "arg"
+        ) {
+            boot = boot.value(key, value);
+        }
+    }
+    if let Some(address) = address {
+        boot = boot.value("server", &address);
+    }
+    let mut client = Client {
+        process: bootstrap::spawn(
+            image(&b, "client-image")?,
+            "oscar-quake-wgpu",
+            boot,
+            u64::MAX,
+        )?,
+        control,
+    };
+    let mut packet = [0; 32];
+    let mut restarting = None;
+    let tick = sys::notify_create()?;
+    loop {
+        if let Some(server) = &server {
+            require(sys::process_wait(server.process, 0).is_err())?;
+        }
+        match sys::process_wait(client.process, 0) {
+            Ok(status) => {
+                let result = client.finish(status);
+                let drained = graphics.stop();
+                let stopped = server.as_mut().map_or(Ok(()), Server::stop);
+                result?;
+                drained?;
+                stopped?;
+                println!("ok: native Quake client, graphics service and local server closed");
+                return Ok(());
+            }
+            Err(Error::TimedOut | Error::ShouldWait) => {}
+            Err(e) => return Err(e),
+        }
+        let stopping = if let Some(launcher) = b.handle("session-control") {
+            let request = sys::channel_read(launcher, &mut packet, &mut [], 0);
+            match request {
+                Ok((4, 0)) if &packet[..4] == b"stop" => true,
+                Err(Error::PeerClosed) => true,
+                Err(Error::TimedOut | Error::ShouldWait) => false,
+                Ok(_) => return Err(Error::InvalidArgs),
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        if stopping {
+            let result = client.stop();
+            let drained = graphics.stop();
+            let stopped = server.as_mut().map_or(Ok(()), Server::stop);
+            result?;
+            drained?;
+            stopped?;
+            println!("ok: native Quake owned session stopped");
+            return Ok(());
+        }
+        continue_session(&mut client, &mut server, &mut packet, &mut restarting)?;
+        let _ = sys::notify_wait(tick, sys::after_ms(10));
+    }
+}
+fn continue_session(
+    client: &mut Client,
+    server: &mut Option<Server>,
+    packet: &mut [u8],
+    restarting: &mut Option<u64>,
+) -> Result<()> {
+    if let Some(n) = read(client.control, packet)? {
+        require(&packet[..n] == b"restart" && restarting.is_none())?;
+        sys::channel_write(
+            server.as_ref().ok_or(Error::InvalidArgs)?.control,
+            b"restart",
+            &[],
+        )?;
+        *restarting = Some(sys::after_ms(8000));
+    }
+    if let Some(deadline) = *restarting {
+        require(sys::clock() < deadline)?;
+        if let Some(n) = read(server.as_ref().ok_or(Error::InvalidArgs)?.control, packet)? {
+            require(&packet[..n] == b"restarted")?;
+            sys::channel_write(client.control, b"restarted", &[])?;
+            *restarting = None;
+        }
+    }
+    Ok(())
+}
+dross_rt::main!(main);
+fn main(bootstrap: Handle) -> i32 {
+    match run(bootstrap) {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("Quake session: {error:?}");
+            1
+        }
+    }
+}

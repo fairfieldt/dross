@@ -149,7 +149,10 @@ retains hashes, the edited source, guest compiler log and screenshots.
 cold build in the same fixture also passed; later runs reused its disposable
 disk to verify editing, rebuilding and launch without repeating the full build.
 `--reuse-disk PATH` recovers a stopped fixture, resets the counter source and
-repeats that edit/build/run check. Do not use it on a running or shared volume.
+repeats that edit/build/run check. A receipt hashes the complete source/vendor
+cohort; changed or older fixtures require a fresh disk. Reuse only this harness's
+stopped fixture, with no manual changes beyond its counter exercise. Do not use
+it on a running or shared volume.
 The fixture's generated root grants the launcher fresh `source`, `files` and
 `programs` connections through the existing service broker.
 
@@ -160,8 +163,10 @@ comes after the native application work.
 
 The dedicated C server still needs a native C runtime/toolchain. Fixed demo
 frames are validated separately from multiplayer gameplay and physical GPU
-execution. The default packaged session remains the compatibility session
-until its launcher integration and hardware path are validated.
+execution. The x86 desktop catalog starts a native session and native client.
+Mesa and the local C server stay hosted through unixd. RV64 retains its
+compatibility session while native asset provisioning is integrated; ARM has
+no packaged wgpu entry yet.
 
 ## Validation
 
@@ -223,8 +228,9 @@ python3 dross/toolchain/test-unix-build.py --quake --out results/native-apps/qua
 ```
 
 `--quake` compiles Quake and its GLSL shaders through unixd, as well as the native
-counter, Notepad, Scrawl, Six, native terminal, Trash, Oscar chat, webb3 and
-Controls. The fixture records each executable's native ELF headers and hash. It
+counter, Notepad, Scrawl, Six, native terminal, Trash, Oscar chat, webb3,
+Controls and the native Quake session. The fixture records each executable's
+native ELF headers and hash. It
 uses a new Cargo output directory when the SDK libraries change. The C build
 flags disable compressed debug sections because the shipped musl rust-lld lacks
 zlib support. The fixture's regular-file QEMU disk uses direct host I/O; it still
@@ -248,15 +254,39 @@ close successfully, and leave the filesystem clean. The evidence includes the
 binary hash, source/build records, screenshots and serial output. This is a
 correctness check, not a D700 performance result.
 
-The passing build/run records are under `results/native-apps/quake-build-5/` and
-`results/native-quake/verified-guest-built-2/`: ten native executables build through
-unixd, and Quake renders 60 frames with 51 world frames and 34 distinct world
-hashes. The in-guest executable hash matches the tested image. Both records
-retain source snapshots; the runtime record also copies the original guest
-build record and verifies its snapshot hash.
+To exercise the normal x86 launcher and a real local game, also build the hosted
+dedicated server and run:
+
+```sh
+DROSS_MUSL_LIBC=PATH/TO/lib/ld-musl-x86_64.so.1 sh dross/desktop/quake-wgpu/server/build-musl.sh
+python3 dross/toolchain/test-quake-vm.py --launcher --out results/native-quake/launcher \
+  --data PRIVATE_QUAKE_DIRECTORY \
+  --game results/native-apps/quake-build/built/oscar-quake-wgpu
+```
+
+It uses the real catalog, service broker, read-only assets and Netstack3 loopback.
+Two starts must render world frames and close through the launcher, which must
+reap the native game/session, hosted graphics process and local server. When the
+guest build includes `oscar-quake-session`, that exact session image is tested
+alongside the guest-built game. `--netd PATH` explicitly selects a retained
+matching Netstack3 image; otherwise it is built from this checkout.
+
+The final cold build record is `results/native-apps/quake-build-7/`; it builds
+eleven native executables through unixd. The exact guest-built game and session
+are used in `results/native-quake/launcher-final/`. Direct demo acceptance is in
+`results/native-quake/direct-final/`: 60 frames, 51 world frames and 34 distinct
+world hashes. The records retain source snapshots and matching executable hashes;
+runtime evidence copies the original guest build record and verifies its snapshot.
 AArch64 and RV64 cross-build the same native game; their native std/thread/TLS/
 console/boot-time smoke tests also pass. Full game runtime acceptance is x86 so
-far. Hardware Memory import and production launcher/session migration remain
-separate validation/integration work; the compatibility catalog is preserved.
+far. Physical GPU Memory import remains separate validation work. The normal
+x86 launch path is integrated and tested in the software-rendering VM.
 The existing local C server and compatibility games have not been converted by
 this acceptance. Native compiler hosting still comes after native applications.
+
+Source-refresh testing exposed a missing directory checksum update when lwext4
+moves an unindexed directory between parents. The fix has before/after adapter
+tests, independent e2fsck checks and a native Rust filesystem VM check in
+`results/native-files/`. Failed refresh/build fixtures are retained; they are not
+passing build evidence. Reuse now requires an unchanged source receipt instead
+of renaming or overlaying a source tree inside the live guest.
