@@ -25,7 +25,7 @@ fn main(bootstrap: Handle) -> i32 {
     }
     for name in [
         "width", "height", "stride", "format", "offset", "gpu-bus", "rotation", "layout", "scale",
-        "mobile",
+        "mobile", "boot-epoch",
     ] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);

@@ -29,6 +29,13 @@ Sstc, AIA, an IOMMU, or other newer hardware requirements. `virt` supplies a
 16550 UART instead of the SiFive UART. These are functional emulation tests,
 not U74 performance measurements or FU740 PCIe validation.
 
+QEMU's `sifive_u` tree has no `rng-seed`, and the kernel starts no program
+without entropy, so the runner gives each `sifive_u` run a fresh one in a copy
+of QEMU's tree. `virt` takes up to the kernel's 64 harts. `--overflow-test [fresh|boot|far|irq]`
+instead overflows a kernel stack and requires the kernel to report `kernel
+stack overflow`: a fresh guarded stack, the boot CPU's own, a jump past the
+guard page with a store there, or a jump 1 MiB away and a timer interrupt.
+
 The runner sends two `Z` bytes after the UART test's prompts. A pass requires
 all test markers and successful shutdown, or the explicit successful-halt
 marker on firmware without shutdown support. A timeout, panic, missing marker,

@@ -1,7 +1,7 @@
 #if defined(__riscv) || defined(__aarch64__)
-enum { EXIT_GROUP=94,GETPID=172,GETTID=178,UNAME=160,MMAP=222,MUNMAP=215,CLONE=220,FORK=220,FORK_FLAGS=17,EXECVE=221,WAIT4=260 };
+enum { EXIT_GROUP=94,GETPID=172,GETTID=178,UNAME=160,MMAP=222,MREMAP=216,MUNMAP=215,CLONE=220,FORK=220,FORK_FLAGS=17,EXECVE=221,WAIT4=260 };
 #else
-enum { EXIT_GROUP=231,GETPID=39,GETTID=186,UNAME=63,MMAP=9,MUNMAP=11,CLONE=56,FORK=57,FORK_FLAGS=0,EXECVE=59,WAIT4=61 };
+enum { EXIT_GROUP=231,GETPID=39,GETTID=186,UNAME=63,MMAP=9,MREMAP=25,MUNMAP=11,CLONE=56,FORK=57,FORK_FLAGS=0,EXECVE=59,WAIT4=61 };
 #endif
 typedef unsigned long U;
 static long call(U n, U a, U b, U c, U d, U e, U f) {
@@ -107,7 +107,12 @@ void entry(U *stack) {
     CHECK(map > 0); CHECK(call(UNAME, map, 0, 0, 0, 0, 0) == -14);
     CHECK(call(MUNMAP, map, 4096, 0, 0, 0, 0) == 0);
     map = call(MMAP, 0, 8192, 3, 0x22, (U)-1, 0);
-    CHECK(map > 0); CHECK(call(MUNMAP, map + 4096, 4096, 0, 0, 0, 0) == 0);
+    CHECK(map > 0);
+    // musl's initial-stack size probe must stop at an unmapped page.
+    CHECK(call(MREMAP, map, 4096, 8192, 0, 0, 0) == -12);
+    CHECK(call(MREMAP, map, 12288, 16384, 0, 0, 0) == -14);
+    CHECK(call(MUNMAP, map + 4096, 4096, 0, 0, 0, 0) == 0);
+    CHECK(call(MREMAP, map + 4096, 4096, 8192, 0, 0, 0) == -14);
     CHECK(call(UNAME, map + 4096 - 64, 0, 0, 0, 0, 0) == -14);
     CHECK(call(MUNMAP, map, 4096, 0, 0, 0, 0) == 0);
     if (stack[0] > 1 && (argv[1][0] == 'e' || argv[1][4] == '-')) quit(0);

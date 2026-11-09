@@ -195,6 +195,11 @@ impl PerCpu {
         self.kstack_top = top;
         self.tss.privilege_stack_table[0] = VirtAddr::new(top);
     }
+    /// A kernel stack overflow reaches the double-fault handler on its own stack here, so nothing records the
+    /// bounds: switch_stack ignores these.
+    pub fn next_stack(&mut self, kstack: crate::arch::StackBounds) -> (*mut crate::arch::StackBounds, crate::arch::StackBounds) {
+        (core::ptr::null_mut(), kstack)
+    }
 
     /// Loads `owner`'s port bitmap (None: no ports) unless it is already loaded.
     pub fn load_iomap(&mut self, owner: u64, map: Option<&[u8; 8192]>) {

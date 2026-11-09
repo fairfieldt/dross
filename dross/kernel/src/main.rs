@@ -158,7 +158,25 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     heap::init();
     mem::record_ram(&info.memory_map());
     cpu::init_bsp();
+    // The loader's stack has nothing unmapped below it. Go on, and later idle, on a guarded one like every other
+    // kernel stack, where an overflow faults into the double-fault handler's own stack.
+    let base = mem::alloc_stack(BOOT_STACK_PAGES);
+    let stack = arch::StackBounds { limit: base, top: base + (BOOT_STACK_PAGES * 4096) as u64 };
+    // SAFETY: a fresh stack of its own; nothing returns to the loader's.
+    unsafe { arch::run_on_stack(core::ptr::null_mut(), stack, kernel_main, info as *const BootInfo as u64) }
+}
+
+/// Pages of the boot CPU's stack, which becomes its idle thread's.
+#[cfg(target_arch = "x86_64")]
+const BOOT_STACK_PAGES: usize = 16;
+
+/// `kernel_entry` on the boot CPU's own guarded stack.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn kernel_main(info: u64) -> ! {
+    // SAFETY: the loader's BootInfo, which lives as long as the kernel.
+    let info: &'static BootInfo = unsafe { &*(info as *const BootInfo) };
     mem::reclaim_boot_services(&info.memory_map());
+    let features = cpu::Features::detect();
     let acpi = firmware::Acpi::find(info);
     time::init(&acpi);
     apic::init(&acpi);
