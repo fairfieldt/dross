@@ -88,7 +88,8 @@ with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PI
             while b'\n' in pending:
                 line, _, pending = pending.partition(b'\n')
                 print(line.decode(errors='replace').rstrip('\r'), flush=True)
-                if b'rv64: shutdown unavailable; halted (success)' in line:
+                if b'rv64: shutdown unavailable; halted (success)' in line or (
+                        a.overflow_test and b'rv64: shutdown unavailable; halted (failure)' in line):
                     halted = True
                     child.terminate()
                 if sent < 2 and (b'UART RX ready' in line or b'UART RX received' in line):
