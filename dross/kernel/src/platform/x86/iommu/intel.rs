@@ -9,7 +9,7 @@ use acpi::dmar::{scopes, Dmar, Remapping};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{dma, Error};
 use spin::Mutex;
 
@@ -140,7 +140,6 @@ impl Unit {
 }
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
-static NEXT_DOMAIN: AtomicU16 = AtomicU16::new(1);
 pub static FAULTS: AtomicU64 = AtomicU64::new(0);
 
 fn table(phys: u64) -> &'static mut [u64; 512] {
@@ -186,6 +185,8 @@ pub fn init(acpi: &Acpi) {
         u.caching_mode(),
         if u.r32(GSTS) & GCMD_TE != 0 { "already on" } else { "off" }
     );
+    // CAP.ND: 2^(4 + 2 * ND) domain IDs.
+    super::set_domain_ids(1 << (4 + 2 * (u.cap & 7)).min(16));
     u.root = mem::alloc_phys_zeroed(1);
     u.flush(mem::virt(u.root), PAGE);
     u.w64(RTADDR, u.root);
@@ -260,7 +261,7 @@ struct DomainInner {
 
 /// A device address space: second-level page tables plus what is mapped in them.
 pub struct Domain {
-    id: u16,
+    pub(super) id: u16,
     root: u64,
     levels: u32,
     inner: Mutex<DomainInner>,
@@ -270,9 +271,9 @@ impl Domain {
     pub fn new() -> Result<Domain, Error> {
         let levels = UNIT.lock().as_ref().map_or(4, |u| u.levels);
         let root = mem::try_alloc_phys_zeroed(1)?;
-        let id = match NEXT_DOMAIN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) {
+        let id = match super::alloc_domain_id() {
             Ok(id) => id,
-            Err(_) => { mem::free_phys(root, 1); return Err(Error::NoResources); }
+            Err(e) => { mem::free_phys(root, 1); return Err(e); }
         };
         Ok(Domain {
             id,
@@ -437,6 +438,7 @@ impl Drop for Domain {
             u.invalidate_all();
         }
         drop(g);
+        super::free_domain_id(self.id);
         fn free(t: u64, level: u32) {
             if level > 1 {
                 for &e in table(t).iter() {

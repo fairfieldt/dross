@@ -7,6 +7,49 @@ mod intel;
 use crate::{firmware::Acpi, memory::Memory};
 use alloc::sync::Arc;
 use dross_abi::Error;
+use spin::Mutex;
+
+/// Domain IDs in use. ID 0 stays reserved: VT-d with caching mode reserves it,
+/// and both drivers use it for "no domain".
+struct DomainIds {
+    used: [u64; 1024],
+    limit: u32,
+}
+static DOMAIN_IDS: Mutex<DomainIds> = Mutex::new(DomainIds { used: [0; 1024], limit: 0 });
+
+/// Called once by the active backend with the number of IDs its hardware supports.
+fn set_domain_ids(count: u32) {
+    DOMAIN_IDS.lock().limit = count.min(1 << 16);
+}
+
+fn alloc_domain_id() -> Result<u16, Error> {
+    let mut ids = DOMAIN_IDS.lock();
+    for id in 1..ids.limit {
+        let (word, bit) = (id as usize / 64, id % 64);
+        if ids.used[word] & 1 << bit == 0 {
+            ids.used[word] |= 1 << bit;
+            return Ok(id as u16);
+        }
+    }
+    Err(Error::NoResources)
+}
+
+/// A device write to the MSI window is an interrupt request, and AMD-Vi
+/// treats the HyperTransport range as interrupts and system management, so
+/// neither may ever reach memory through a domain.
+fn reserved_iova(iova: u64, len: u64, hypertransport: bool) -> bool {
+    let end = iova.saturating_add(len);
+    let overlaps = |r: core::ops::Range<u64>| iova < r.end && end > r.start;
+    overlaps(dross_abi::dma::MSI_WINDOW) || hypertransport && overlaps(dross_abi::dma::HYPERTRANSPORT)
+}
+
+/// Only after every cached translation tagged with `id` has been invalidated.
+fn free_domain_id(id: u16) {
+    let mut ids = DOMAIN_IDS.lock();
+    let (word, bit) = (id as usize / 64, id % 64);
+    assert!(ids.used[word] & 1 << bit != 0, "domain ID {id} freed twice");
+    ids.used[word] &= !(1 << bit);
+}
 
 pub fn init(acpi: &Acpi) {
     if acpi.dmar.is_some() {
@@ -62,6 +105,13 @@ impl Domain {
             intel::Domain::new().map(Self::Intel)
         }
     }
+    #[cfg(feature = "audit-test")]
+    fn id(&self) -> u16 {
+        match self {
+            Self::Intel(d) => d.id,
+            Self::Amd(d) => d.id,
+        }
+    }
     pub fn attach(&self, bdf: u16) -> Result<(), Error> {
         match self {
             Self::Intel(d) => d.attach(bdf),
@@ -89,11 +139,30 @@ impl Domain {
     }
 }
 
+/// IDs come back after teardown: more domains than the 16-bit ID space come
+/// and go, and the same lowest free ID is handed out again.
+#[cfg(feature = "audit-test")]
+fn audit_domain_ids() {
+    let first = Domain::new().expect("first audit domain");
+    let id = first.id();
+    drop(first);
+    for _ in 0..(1 << 16) + 16 {
+        drop(Domain::new().expect("domain IDs leaked"));
+    }
+    assert_eq!(Domain::new().expect("domain after churn").id(), id, "domain ID not reused");
+    crate::println!("iommu: {} domains created and freed, IDs reused", (1 << 16) + 18);
+}
+
 #[cfg(feature = "audit-test")]
 pub fn audit_test(acpi: &Acpi) {
     if amd::present() {
         amd::audit_test(acpi);
     } else {
         intel::audit_test();
+    }
+    // Last: its 65,000 page allocations move the frame allocator's cursor, and the edu device in the AMD
+    // tests only reaches the low 256 MiB.
+    if present() {
+        audit_domain_ids();
     }
 }

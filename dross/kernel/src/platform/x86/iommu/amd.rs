@@ -12,7 +12,7 @@ use acpi::ivrs::{Block, Hardware, Ivrs};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use dross_abi::{Error, dma};
 use spin::Mutex;
@@ -55,7 +55,9 @@ struct EventMsi { config: u64, cap: u64, control: u16, address: u32, data_offset
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
-static NEXT_DOMAIN: AtomicU16 = AtomicU16::new(1);
+/// Device-originated events seen, whether or not they were printed.
+pub static FAULTS: AtomicU64 = AtomicU64::new(0);
+static EVENT_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 fn table(phys: u64) -> &'static mut [u64; 512] {
     // SAFETY: page-table pages allocated and retained by this driver.
@@ -268,6 +270,7 @@ pub fn init(acpi: &Acpi) {
         h.kind,
         u.covered.iter().filter(|v| **v).count()
     );
+    super::set_domain_ids(1 << 16);
     *UNIT.lock() = Some(u);
     PRESENT.store(true, Ordering::Release);
 }
@@ -414,19 +417,24 @@ struct Inner {
 }
 
 pub struct Domain {
-    id: u16,
+    pub(super) id: u16,
     root: u64,
     inner: Mutex<Inner>,
 }
 
 impl Domain {
     pub fn new() -> Result<Self, Error> {
-        let id = NEXT_DOMAIN
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::NoResources)?;
+        let root = mem::try_alloc_phys_zeroed(1)?;
+        let id = match super::alloc_domain_id() {
+            Ok(id) => id,
+            Err(e) => {
+                mem::free_phys(root, 1);
+                return Err(e);
+            }
+        };
         Ok(Self {
             id,
-            root: mem::try_alloc_phys_zeroed(1)?,
+            root,
             inner: Mutex::new(Inner {
                 mappings: BTreeMap::new(),
                 devices: Vec::new(),
@@ -583,6 +591,8 @@ impl Drop for Domain {
                 }
                 u.invalidate_domain(self.id);
             }
+            drop(g);
+            super::free_domain_id(self.id);
             fn free(phys: u64, level: u32) {
                 if level > 1 {
                     for &entry in table(phys).iter() {
