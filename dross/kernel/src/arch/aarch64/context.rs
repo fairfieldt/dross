@@ -18,6 +18,19 @@ pub fn user_registers(entry: u64, stack: u64, arg: u64) -> UserRegisters {
     r[PC] = entry;
     r
 }
+/// `IOPORT_ENABLE`: there is no port I/O space.
+pub fn enable_ports(
+    _: &alloc::sync::Arc<crate::process::Process>,
+    _: &crate::resource::Resource,
+    _: u64,
+    _: u64,
+) -> Result<(), dross_abi::Error> {
+    Err(dross_abi::Error::NotSupported)
+}
+/// The thread pointer is an ordinary register: any value is valid.
+pub fn validate_tls(_: u64) -> Result<(), dross_abi::Error> {
+    Ok(())
+}
 pub fn disable_interrupts() {
     unsafe {
         asm!("msr daifset, #2");

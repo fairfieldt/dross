@@ -226,6 +226,9 @@ pub enum Error {
     BadElf = -13,
     NotFound = -14,
     NoResources = -15,
+    /// This machine has no hardware for the call: port I/O off x86, wired interrupts or physical DMA buffers on
+    /// x86. Every call exists on every architecture; this is how one says it can't be done here.
+    NotSupported = -16,
 }
 
 impl Error {
@@ -247,6 +250,7 @@ impl Error {
             -13 => BadElf,
             -14 => NotFound,
             -15 => NoResources,
+            -16 => NotSupported,
             _ => return None,
         })
     }

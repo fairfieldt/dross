@@ -27,6 +27,11 @@ language-neutral service framing, capability ownership, environment subsystems,
 process launch and service discovery. This page describes the implemented kernel
 interface.
 
+Every call has the same number and arguments on every architecture. Where the
+machine lacks the hardware a call needs, it fails with `NotSupported` after its
+handles are checked: `IOPORT_ENABLE` off x86, and `IRQ_BIND`, `IRQ_ACK` and
+`DMA_BUFFER` on x86. `BadSyscall` means only that no call has that number.
+
 ## Handles and authority
 
 A handle names one object in the calling process and carries rights. Its integer

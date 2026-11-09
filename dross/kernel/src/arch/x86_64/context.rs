@@ -11,6 +11,36 @@ pub fn user_registers(entry: u64, stack: u64, arg: u64) -> UserRegisters {
     r[20] = stack;
     r
 }
+/// `IOPORT_ENABLE`: lets `p` use ports [base, base+count) that `resource` covers, unless the kernel's power
+/// management owns them. They stay enabled until the process exits.
+pub fn enable_ports(
+    p: &alloc::sync::Arc<crate::process::Process>,
+    resource: &crate::resource::Resource,
+    base: u64,
+    count: u64,
+) -> Result<(), dross_abi::Error> {
+    resource.check(crate::resource::Kind::IoPort, base, count)?;
+    if count == 0 || base + count > 0x10000 {
+        return Err(dross_abi::Error::InvalidArgs);
+    }
+    if crate::pm::controller_io_owned(base, count) {
+        return Err(dross_abi::Error::AccessDenied);
+    }
+    p.enable_ports(base as u16, count as u32);
+    // Reload this CPU's bitmap now; other CPUs load it at their next switch.
+    let ports = p.ioports.lock();
+    let pc = crate::cpu::this();
+    pc.load_iomap(0, None);
+    pc.load_iomap(alloc::sync::Arc::as_ptr(p) as u64, ports.as_deref());
+    Ok(())
+}
+/// FS base is a linear address: it must be canonical, so below the user half's top.
+pub fn validate_tls(tls: u64) -> Result<(), dross_abi::Error> {
+    if tls >= dross_abi::USER_TOP {
+        return Err(dross_abi::Error::OutOfRange);
+    }
+    Ok(())
+}
 pub fn disable_interrupts() {
     x86_64::instructions::interrupts::disable();
 }

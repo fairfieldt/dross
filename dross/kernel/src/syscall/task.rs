@@ -550,13 +550,12 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Thread,
                 rights::WRITE
             )?;
-            if a[2] >= dross_abi::USER_TOP && (a[1] == 1 || cfg!(target_arch = "x86_64")) {
-                return Err(Error::OutOfRange);
-            }
             match a[1] {
                 0 => {
+                    crate::arch::validate_tls(a[2])?;
                     sched::set_thread_tls(&thread, a[2]);
                 }
+                1 if a[2] >= dross_abi::USER_TOP => return Err(Error::OutOfRange),
                 1 => thread
                     .clear_tid
                     .store(a[2], core::sync::atomic::Ordering::Relaxed),

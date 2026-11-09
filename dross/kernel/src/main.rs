@@ -75,7 +75,6 @@ mod memory;
 mod random;
 #[path = "mem/physical.rs"]
 mod physical;
-#[cfg(not(target_arch = "x86_64"))]
 mod physical_dma;
 mod object;
 #[cfg(target_arch = "x86_64")]

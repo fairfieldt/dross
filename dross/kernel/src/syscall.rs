@@ -18,7 +18,6 @@ use crate::process::{self, Process};
 use crate::resource::Kind;
 use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
-use crate::cpu;
 
 #[cfg(target_arch = "x86_64")]
 global_asm!(
@@ -347,7 +346,6 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_MSI
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE => 1,
-        #[cfg(not(target_arch = "x86_64"))]
         sys::DMA_BUFFER if a[1] == dma::physical::ALLOCATE => 1,
         _ => 0,
     };
@@ -475,19 +473,19 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     }
 
     match n {
-        #[cfg(not(target_arch = "x86_64"))]
         sys::IRQ_BIND => {
             let t=p.handles.lock();
             let resource=get_obj!(t,a[0] as u32,Resource,rights::WRITE)?;
-            resource.check(Kind::Irq,a[1],1)?;
             let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
             drop(t);
+            if !crate::irq::WIRED { return Err(Error::NotSupported); }
+            resource.check(Kind::Irq,a[1],1)?;
             let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
-        #[cfg(not(target_arch = "x86_64"))]
         sys::IRQ_ACK => {
             let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
+            if !crate::irq::WIRED { return Err(Error::NotSupported); }
             irq.ack();Ok(0)
         }
         sys::MEM_CREATE_PAGED => {
@@ -1463,23 +1461,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 held_rights,
             ))
         }
-        #[cfg(target_arch = "x86_64")]
         sys::IOPORT_ENABLE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
-            r.check(Kind::IoPort, a[1], a[2])?;
-            if a[2] == 0 || a[1] + a[2] > 0x10000 {
-                return Err(Error::InvalidArgs);
-            }
-            if crate::pm::controller_io_owned(a[1], a[2]) {
-                return Err(Error::AccessDenied);
-            }
-            p.enable_ports(a[1] as u16, a[2] as u32);
-            // Reload this CPU's bitmap now; other CPUs load it at their next switch.
-            let ports = p.ioports.lock();
-            let pc = cpu::this();
-            pc.load_iomap(0, None);
-            pc.load_iomap(Arc::as_ptr(&p) as u64, ports.as_deref());
-            Ok(0)
+            crate::arch::enable_ports(&p, &r, a[1], a[2]).map(|_| 0)
         }
         sys::IRQ_MSI => {
             let t = p.handles.lock();
@@ -1499,11 +1483,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             copy_out(&p, a[4], &out)?;
             insert(&mut incoming, Object::Interrupt(Arc::new(irq)))
         }
-        #[cfg(not(target_arch = "x86_64"))]
         sys::DMA_BUFFER => {
             let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
+            if !crate::physical_dma::supported() {return Err(Error::NotSupported);}
             resource.check(Kind::PhysicalDma,0,1)?;
-            if !crate::board::physical_dma_supported() {return Err(Error::NotFound);}
             match a[1] {
                 dma::physical::ALLOCATE => {
                     let allocation=crate::physical_dma::allocate(a[2])?;
