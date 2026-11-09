@@ -1,6 +1,9 @@
 # Prepared Deck boot targets
 
-This prototype needs repeated physical return/restoration evidence before adoption.
+The Deck LCD profile passed four headless Dross-to-SteamOS returns, including
+the public lease, legacy-lock, early-return and release lifecycle. Evidence is
+archived at `results/deck-boot-select-20261109/physical/QUALIFICATION.json`;
+it includes exact EFI restoration and closed SD data/image preservation checks.
 The loader and init opt in through a `boot.return` module; existing images keep
 their current behavior. Freeze exact current and target load-option bytes with
 `boot_return_policy.py`; never substitute a remembered entry number.
