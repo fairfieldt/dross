@@ -1,0 +1,161 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1677,9 +1677,9 @@
+ 
+ ld_args_build_id = cc.get_supported_link_arguments('-Wl,--build-id=sha1')
+ 
+-# check for dl support
++# Native dross links the driver statically and has no dynamic loader.
+ dep_dl = null_dep
+-if host_machine.system() != 'windows'
++if host_machine.system() not in ['windows', 'dross']
+   if not cc.has_function('dlopen')
+     dep_dl = cc.find_library('dl', required : true)
+   endif
+--- a/include/drm-uapi/drm.h
++++ b/include/drm-uapi/drm.h
+@@ -35,7 +35,7 @@
+ #ifndef _DRM_H_
+ #define _DRM_H_
+ 
+-#if   defined(__linux__)
++#if   defined(__linux__) || defined(__dross__)
+ 
+ #include <linux/types.h>
+ #include <asm/ioctl.h>
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -233,10 +233,9 @@
+   radv_flags += '-DRADV_BUILD_ID_OVERRIDE="' + radv_build_id + '"'
+ endif
+ 
+-libvulkan_radeon = shared_library(
++libvulkan_radeon = static_library(
+   'vulkan_radeon',
+   [libradv_files, radv_entrypoints, sha1_h, radix_sort_spv, bvh_spv, radv_annotate_layer],
+-  vs_module_defs : vulkan_api_def,
+   include_directories : [
+     inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,
+     inc_util, inc_virtio_gpu
+@@ -252,10 +251,6 @@
+   ],
+   c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
+   cpp_args : [radv_flags, cpp_msvc_compat_args],
+-  link_args : [
+-    ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
+-  ],
+-  link_depends : vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+   name_prefix : host_machine.system() == 'windows' ? '' : [],
+   install : true,
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -14,6 +14,10 @@
+ 
+ #ifndef DETECT_OS_H
+ #define DETECT_OS_H
++
++#if defined(__dross__)
++#define DETECT_OS_POSIX 1
++#endif
+ 
+ #if defined(__linux__)
+ #define DETECT_OS_LINUX 1
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -58,7 +58,7 @@
+ #  include <unistd.h>
+ #  include <log/log.h>
+ #  include <cutils/properties.h>
+-#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
++#elif defined(__dross__) || DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
+ #  include <unistd.h>
+ #elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+ #  include <sys/resource.h>
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -150,7 +150,7 @@
+ int64_t
+ util_thread_get_time_nano(thrd_t thread)
+ {
+-#if defined(HAVE_PTHREAD) && !defined(__APPLE__) && !defined(__HAIKU__) && !defined(__managarm__)
++#if defined(HAVE_PTHREAD) && !defined(__APPLE__) && !defined(__HAIKU__) && !defined(__managarm__) && !defined(__dross__)
+    struct timespec ts;
+    clockid_t cid;
+ 
+--- a/src/util/u_dl.c
++++ b/src/util/u_dl.c
+@@ -29,7 +29,7 @@
+ 
+ #include "detect_os.h"
+ 
+-#if DETECT_OS_POSIX_LITE
++#if DETECT_OS_POSIX_LITE && !defined(__dross__)
+ #include <dlfcn.h>
+ #endif
+ #if DETECT_OS_WINDOWS
+@@ -44,7 +44,7 @@
+ struct util_dl_library *
+ util_dl_open(const char *filename)
+ {
+-#if DETECT_OS_POSIX_LITE
++#if DETECT_OS_POSIX_LITE && !defined(__dross__)
+    return (struct util_dl_library *)dlopen(filename, RTLD_LAZY | RTLD_LOCAL);
+ #elif DETECT_OS_WINDOWS
+    return (struct util_dl_library *)LoadLibraryA(filename);
+@@ -58,7 +58,7 @@
+ util_dl_get_proc_address(struct util_dl_library *library,
+                          const char *procname)
+ {
+-#if DETECT_OS_POSIX_LITE
++#if DETECT_OS_POSIX_LITE && !defined(__dross__)
+    return (util_dl_proc) pointer_to_func(dlsym((void *)library, procname));
+ #elif DETECT_OS_WINDOWS
+    return (util_dl_proc)GetProcAddress((HMODULE)library, procname);
+@@ -104,7 +104,7 @@
+ void
+ util_dl_close(struct util_dl_library *library)
+ {
+-#if DETECT_OS_POSIX_LITE
++#if DETECT_OS_POSIX_LITE && !defined(__dross__)
+    dlclose((void *)library);
+ #elif DETECT_OS_WINDOWS
+    FreeLibrary((HMODULE)library);
+@@ -117,7 +117,7 @@
+ const char *
+ util_dl_error(void)
+ {
+-#if DETECT_OS_POSIX_LITE
++#if DETECT_OS_POSIX_LITE && !defined(__dross__)
+    return dlerror();
+ #elif DETECT_OS_WINDOWS
+    return "unknown error";
+--- a/src/amd/compiler/aco_print_asm.cpp
++++ b/src/amd/compiler/aco_print_asm.cpp
+@@ -100,7 +100,7 @@
+    }
+ }
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__dross__)
+ /**
+  * Determines the GPU type to use for CLRXdisasm
+  */
+@@ -180,7 +180,7 @@
+ print_asm_clrx(Program* program, enum radeon_family family, std::vector<uint32_t>& binary,
+                unsigned exec_size, FILE* output)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__dross__)
+    return true;
+ #else
+    char path[] = "/tmp/fileXXXXXX";
+@@ -424,7 +424,7 @@
+    }
+ #endif
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__dross__)
+    /* Check if CLRX disassembler binary is available and can disassemble the program */
+    return to_clrx_device_name(program->gfx_level, family) &&
+           system("clrxdisasm --version > /dev/null 2>&1") == 0;
