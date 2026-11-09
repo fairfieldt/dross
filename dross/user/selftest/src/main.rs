@@ -600,6 +600,21 @@ fn run_all(b: &Bootstrap) -> i32 {
     let fine = got == want && us.iter().all(|&u| (10_000..late).contains(&u));
     t.check("timers", fine, &alloc::format!("(10 ms on each cpu took {:?} us; 0 = never woke)", us));
 
+    // The cost of entering and leaving the kernel: THREAD_SELF does nothing else. Median of 21 runs, so a
+    // time slice lost to the host or another thread doesn't count.
+    let mut runs = alloc::vec::Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = sys::clock();
+        for _ in 0..20_000 {
+            core::hint::black_box(sys::thread_self());
+        }
+        runs.push(sys::clock() - start);
+    }
+    runs.sort_unstable();
+    let tenths = runs[10] / 2_000;
+    t.check("null system call", true, &alloc::format!("(median {}.{} ns per call, {}.{} to {}.{} over 21 runs of 20000)",
+        tenths / 10, tenths % 10, runs[0] / 2_000 / 10, runs[0] / 2_000 % 10, runs[20] / 2_000 / 10, runs[20] / 2_000 % 10));
+
     // Round trips to a thread on another CPU.
     if cpus > 1 {
         let (p, q) = sys::channel_create().unwrap();
