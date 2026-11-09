@@ -57,6 +57,8 @@ pub struct Boot<'a, 'b> {
     pub hz: u64,
     /// The boot CPU's hardware identity.
     pub cpu: u32,
+    /// The lowest address of the stack this runs on.
+    pub stack: u64,
 }
 
 /// Takes firmware's private entropy out of the tree before anything else can read it, and parses what's left.
@@ -78,7 +80,7 @@ pub fn run<H: Hooks>(boot: Boot<'_, '_>, hooks: &H) -> ! {
     super::memory::init(fdt, boot.tree, boot.image, boot.ram_limit);
     hooks.paging();
     crate::time::init(boot.hz);
-    cpu::init(0, boot.cpu);
+    cpu::init(0, boot.cpu, boot.stack);
     cpu::publish(cpu::this());
     sched::init_cpu();
     crate::irq::init(fdt);
@@ -118,6 +120,7 @@ const ABANDONED: u32 = 3;
 struct Start {
     index: u32,
     state: AtomicU32,
+    stack: u64,
     cpu: AtomicU64,
 }
 
@@ -149,7 +152,7 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
         let start = (base + (AP_STACK_PAGES * 4096 - size_of::<Start>()) as u64) as *mut Start;
         // SAFETY: the top of a fresh stack nothing else uses yet.
         let start = unsafe {
-            start.write(Start { index, state: AtomicU32::new(WAITING), cpu: AtomicU64::new(0) });
+            start.write(Start { index, state: AtomicU32::new(WAITING), stack: base, cpu: AtomicU64::new(0) });
             &*start
         };
         if let Err(status) = hooks.start(reg, start as *const Start as u64) {
@@ -188,7 +191,7 @@ pub fn ap(id: u32, start: u64) -> ! {
         // Given up on: its index may be another CPU's by now.
         cpu::halt_forever();
     }
-    cpu::init(start.index, id);
+    cpu::init(start.index, id, start.stack);
     sched::init_cpu();
     crate::irq::init_cpu();
     start.cpu.store(cpu::this() as *const cpu::PerCpu as u64, Ordering::Release);

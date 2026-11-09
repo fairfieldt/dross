@@ -7,6 +7,10 @@ const IRQ: u64 = 1;
 const EC_SVC: u64 = 0x15;
 const EC_INSTRUCTION_ABORT: u64 = 0x20;
 const EC_DATA_ABORT: u64 = 0x24;
+const EC_DATA_ABORT_KERNEL: u64 = 0x25;
+/// How far below its stack a kernel access counts as that stack's overflow: its guard page, and what a large frame
+/// can step over it into.
+const OVERFLOW_WINDOW: u64 = 64 << 10;
 /// The first REGISTER_WORDS are serialized for process controllers; `cause` (ESR_EL1) is private.
 #[repr(C)]
 pub struct Frame {
@@ -81,6 +85,11 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
             let value: u64;
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) value);
+            }
+            // trap.S already moved to the panic stack, as it does for any synchronous exception in the kernel.
+            let limit = crate::cpu::this().stack_limit;
+            if kind == SYNC && class == EC_DATA_ABORT_KERNEL && limit.wrapping_sub(value).wrapping_sub(1) < OVERFLOW_WINDOW {
+                panic!("kernel stack overflow: pc {:#x} far {:#x} esr {:#x}", f.pc, value, f.cause);
             }
             panic!(
                 "kernel exception kind {} esr {:#x} pc {:#x} far {:#x}",

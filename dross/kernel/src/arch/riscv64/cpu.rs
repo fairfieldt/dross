@@ -1,11 +1,19 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_CPUS: usize = 64;
+/// Pages of each CPU's panic stack, where a kernel stack overflow is reported from.
+pub const PANIC_STACK_PAGES: usize = 16;
 #[repr(C, align(4096))]
 pub struct PerCpu {
     pub self_ptr: u64,
     pub kstack_top: u64,
     pub user_rsp: u64,
+    /// Top of this CPU's panic stack.
+    pub panic_stack: u64,
+    /// The lowest address of the stack this CPU runs on. trap.S checks it.
+    pub stack_limit: u64,
+    /// The lowest address of the idle thread's stack, the one the CPU started on.
+    idle_stack_limit: u64,
     pub index: u32,
     pub apic_id: u32,
     pub sched: crate::sched::Cpu,
@@ -44,15 +52,22 @@ impl PerCpu {
         }
     }
     pub fn load_iomap(&mut self, _: u64, _: Option<&[u8; 8192]>) {}
+    /// Records the stack the next thread runs on: its kernel stack's base, or 0 for the idle thread.
+    pub fn set_stack_limit(&mut self, base: u64) {
+        self.stack_limit = if base != 0 { base } else { self.idle_stack_limit };
+    }
 }
-/// Sets up this CPU. Others find it once it's published.
-pub fn init(index: u32, hart: u32) {
+/// Sets up this CPU, running on the stack whose lowest address is `stack_base`. Others find it once it's published.
+pub fn init(index: u32, hart: u32, stack_base: u64) {
     let p = crate::mem::alloc_zeroed(size_of::<PerCpu>().div_ceil(4096), 4096) as *mut PerCpu;
     unsafe {
         p.write(PerCpu {
             self_ptr: p as u64,
             kstack_top: 0,
             user_rsp: 0,
+            panic_stack: crate::mem::alloc_stack(PANIC_STACK_PAGES) + (PANIC_STACK_PAGES * 4096) as u64,
+            stack_limit: stack_base,
+            idle_stack_limit: stack_base,
             index,
             apic_id: hart,
             // Avoid a large runtime constructor frame on the bootstrap/AP stacks.
