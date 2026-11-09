@@ -56,6 +56,33 @@ fn main() {
         sources.push(musl.join(format!("src/stdlib/{name}.c")));
     }
     sources.push(musl.join("src/ctype/tolower.c"));
+    let scanner = [
+        "stdio/sscanf.c",
+        "stdio/vsscanf.c",
+        "stdio/vfscanf.c",
+        "stdio/__uflow.c",
+        "stdio/__toread.c",
+        "internal/intscan.c",
+        "internal/floatscan.c",
+        "internal/shgetc.c",
+        "stdlib/strtol.c",
+    ];
+    for name in scanner {
+        sources.push(musl.join("src").join(name));
+    }
+    sources.push(root.join("c/scan.c"));
+    sources.push(musl.join("src/multibyte/mbsinit.c"));
+    for name in ["setjmp", "longjmp"] {
+        sources.push(musl.join(format!("src/setjmp/{arch}/{name}.s")));
+    }
+    for name in ["isalnum", "isblank", "isxdigit", "isspace"] {
+        sources.push(musl.join(format!("src/ctype/{name}.c")));
+    }
+    for name in ["scalbnl", "copysignl", "fabsl", "fmodl", "__fpclassifyl"] {
+        sources.push(musl.join(format!("src/math/{name}.c")));
+    }
+    sources.push(musl.join("src/time/__secs_to_tm.c"));
+    sources.push(root.join("c/clock.c"));
     let mut objects = Vec::new();
     for (index, src) in sources.iter().enumerate() {
         let object = out.join(format!("native-{index}.o"));
@@ -90,7 +117,21 @@ fn main() {
         .arg(src)
         .arg("-o")
         .arg(&object);
-        if src.starts_with(&musl) {
+        if scanner
+            .iter()
+            .any(|name| *src == musl.join("src").join(name))
+            || src.ends_with("c/scan.c")
+        {
+            cmd.arg("-include").arg(root.join("c/scan-internal.h"));
+            cmd.args([
+                "-Dvfscanf=dross_scan_file",
+                "-D__isoc99_vfscanf=dross_scan_file_iso",
+                "-D__lockfile=dross_scan_lockfile",
+                "-D__unlockfile=dross_scan_unlockfile",
+                "-Dmbrtowc=dross_scan_mbrtowc",
+            ]);
+        }
+        if src.starts_with(&musl) || src.ends_with("c/scan.c") {
             cmd.arg("-I").arg(musl.join("src/include"));
         }
         if arch == "x86_64" {

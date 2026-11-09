@@ -25,7 +25,8 @@ for arg in shlex.split(entry['command']):
     result.append(arg)
 output = Path(sys.argv[1])
 output.mkdir(parents=True, exist_ok=True)
-result += ['-c', str(ROOT/'mesa-smoke/check.cpp'), '-o', str(output/'check.o')]
+source = Path(sys.argv[2]) if len(sys.argv)>2 else ROOT/'mesa-smoke/check.cpp'
+result += ['-c', str(source), '-o', str(output/'check.o')]
 subprocess.run(result, cwd=entry['directory'], check=True)
 archive = output/'libmesa_check.a'
 archive.unlink(missing_ok=True)

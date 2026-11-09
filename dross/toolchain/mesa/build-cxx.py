@@ -11,7 +11,7 @@ OUT = ROOT/'target/native-graphics/cxx'
 OUT.mkdir(parents=True, exist_ok=True)
 zig = Path(json.loads(subprocess.check_output(['zig', 'env']))['lib_dir'])
 cpp = zig/'libcxx'
-names = ['new', 'new_handler', 'new_helpers', 'string', 'hash', 'vector', 'memory', 'algorithm', 'atomic', 'verbose_abort']
+names = ['new', 'new_handler', 'new_helpers', 'string', 'hash', 'vector', 'memory', 'algorithm', 'atomic', 'mutex', 'mutex_destructor', 'system_error', 'stdexcept', 'exception', 'verbose_abort']
 sources = [cpp/'src'/f'{name}.cpp' for name in names]
 sources.append(ROOT/'c-runtime/c/cxxabi.cpp')
 objects = []

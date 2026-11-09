@@ -25,6 +25,10 @@ thread_local! { static ERRNO: UnsafeCell<i32> = const { UnsafeCell::new(0) }; }
 pub extern "C" fn __errno_location() -> *mut i32 {
     ERRNO.with(|e| e.get())
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn ___errno_location() -> *mut i32 {
+    __errno_location()
+}
 pub(crate) fn error(e: std::io::Error) -> i32 {
     use std::io::ErrorKind::*;
     let n = match e.kind() {

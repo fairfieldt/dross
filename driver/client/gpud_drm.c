@@ -41,6 +41,11 @@
 #include <drm/radeon_drm.h>
 
 #include "gpud_proto.h"
+#ifdef DROSS_NATIVE_CLIENT
+/* Explicit process-local adapter; these descriptors name native Memory only. */
+extern int dross_mesa_memory_fd(uint32_t);
+extern void *dross_mesa_real_mmap(void *, size_t, int, int, int, off_t);
+#endif
 
 /* ---- libdrm's device description (xf86drm.h, stable ABI) ---- */
 #define DRM_NODE_PRIMARY 0
@@ -119,6 +124,16 @@ typedef int ioctl_req;
 #endif
 
 static int (*real_ioctl)(int, ioctl_req, ...);
+#ifdef DROSS_NATIVE_CLIENT
+static uint32_t explicit_channel;
+static int native_unhandled_ioctl(int fd, ioctl_req request, ...) { (void)fd; (void)request; errno=ENOTTY; return -1; }
+static void *native_next(const char *name) {
+    if (!strcmp(name,"mmap")) return (void *)dross_mesa_real_mmap;
+    if (!strcmp(name,"ioctl")) return (void *)native_unhandled_ioctl;
+    return NULL;
+}
+#define dlsym(ignored,name) native_next(name)
+#endif
 
 #define LOG(...) do { if (debug) fprintf(stderr, "gpud_drm: " __VA_ARGS__); } while (0)
 
@@ -189,7 +204,11 @@ static void native_close(uint32_t handle)
 
 static bool on_dross(void)
 {
-	return getenv("DROSS_BOOTSTRAP") != NULL;
+	#ifdef DROSS_NATIVE_CLIENT
+    return true;
+#else
+    return getenv("DROSS_BOOTSTRAP") != NULL;
+#endif
 }
 
 /* A Linux fd for a Memory handle, which stays the caller's; -1 if it can't have one. */
@@ -197,7 +216,11 @@ static int memory_fd(uint32_t memory)
 {
 	uint64_t fd;
 
-	return native_call(NATIVE_HANDLE_FD, memory, 0, &fd) ? -1 : (int)fd;
+	#ifdef DROSS_NATIVE_CLIENT
+    return dross_mesa_memory_fd(memory);
+#else
+    return native_call(NATIVE_HANDLE_FD, memory, 0, &fd) ? -1 : (int)fd;
+#endif
 }
 
 /* ---- the connection: a Unix socket to gpud on Linux, a channel of the client's own on dross ---- */
@@ -258,6 +281,10 @@ static int rpc_att(struct gdev *g, long att_in, uint32_t op, const void *req, ui
 				native_close(handles[i]);
 		}
 	} else {
+#ifdef DROSS_NATIVE_CLIENT
+        pthread_mutex_unlock(&g->conn_lock);
+        return -EIO;
+#else
 		char cbuf[CMSG_SPACE(sizeof(int))];
 		struct iovec iov = { buf, sizeof(*h) + h->len };
 		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = 0 };
@@ -292,6 +319,7 @@ static int rpc_att(struct gdev *g, long att_in, uint32_t op, const void *req, ui
 					close(*(int *)CMSG_DATA(c));
 			}
 		}
+#endif
 	}
 	if (n < (ssize_t)sizeof(*rh))
 		return -EIO;
@@ -309,7 +337,13 @@ static int rpc(struct gdev *g, uint32_t op, const void *req, uint32_t req_len, c
 static pthread_once_t connect_once = PTHREAD_ONCE_INIT;
 
 #define CEDAR_DEVICE_ID 0x68f9
-static bool radeon_device(const struct gdev *g) { return g->hello.device_id == CEDAR_DEVICE_ID; }
+static bool radeon_device(const struct gdev *g) {
+#ifdef DROSS_NATIVE_CLIENT
+    (void)g; return false; /* This native adapter targets RADV, not r600. */
+#else
+    return g->hello.device_id == CEDAR_DEVICE_ID;
+#endif
+}
 
 /* After the connection: HELLO, and the file Mesa takes for the render node. att is what HELLO sent: the buffer
  * file (Linux), Cedar's command window (dross), or nothing. */
@@ -358,7 +392,11 @@ static bool hello(struct gdev *g, const char *name)
 	fstat(g->bo_fd, &st);
 	g->bo_dev = st.st_dev;
 	g->bo_ino = st.st_ino;
-	snprintf(g->bo_path, sizeof(g->bo_path), "/proc/self/fd/%d", g->bo_fd);
+	#ifdef DROSS_NATIVE_CLIENT
+    snprintf(g->bo_path, sizeof(g->bo_path), "native-gpu:%d", g->bo_fd);
+#else
+    snprintf(g->bo_path, sizeof(g->bo_path), "/proc/self/fd/%d", g->bo_fd);
+#endif
 	if (radeon_device(g)) {
 		/* The window every command stream goes through. */
 		static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
@@ -469,6 +507,9 @@ static void connect_dross(void)
 /* Linux: every gpud socket, in PCI address order (their names), or GPUD_SOCKET's list. */
 static void do_connect(void)
 {
+#ifdef DROSS_NATIVE_CLIENT
+    if (explicit_channel && connect_channel(&devs[0],explicit_channel)) ndevs=1;
+#else
 	const char *env = getenv("GPUD_SOCKET");
 	glob_t gl = { 0 };
 
@@ -493,6 +534,7 @@ static void do_connect(void)
 	globfree(&gl);
 	if (!ndevs)
 		fprintf(stderr, "gpud_drm: no gpud in %s\n", GPUD_SOCKET_DIR);
+#endif
 }
 
 static bool connected(void)
@@ -537,6 +579,7 @@ static int native_clock(clockid_t id, struct timespec *ts)
 #endif
 }
 
+#ifndef DROSS_NATIVE_CLIENT
 int clock_gettime(clockid_t id, struct timespec *ts)
 {
 	static int (*real)(clockid_t, struct timespec *);
@@ -547,6 +590,8 @@ int clock_gettime(clockid_t id, struct timespec *ts)
 		real = dlsym(RTLD_NEXT, "clock_gettime");
 	return real(id, ts);
 }
+
+#endif
 
 static int64_t now_ns(void)
 {
@@ -2180,3 +2225,12 @@ int drmGetNodeTypeFromFd(int fd)
 NAME_FROM_FD(drmGetPrimaryDeviceNameFromFd)
 NAME_FROM_FD(drmGetRenderDeviceNameFromFd)
 NAME_FROM_FD(drmGetDeviceNameFromFd2)
+
+#ifdef DROSS_NATIVE_CLIENT
+/* The caller transfers one fresh gpud connection before any Vulkan operation. */
+int dross_mesa_gpud_initialize(uint32_t channel) {
+    if (!channel || explicit_channel || ndevs) return -EINVAL;
+    explicit_channel=channel;
+    return connected() ? 0 : -ENODEV;
+}
+#endif

@@ -19,7 +19,7 @@ args = [arg for arg in args if not arg.startswith('--target=')]
 # The target selects compile-time types and headers, never a Linux runtime.
 command = [
     'zig', 'c++' if cpp else 'cc', '-target', 'x86_64-linux-musl',
-    '-ffreestanding', '-fno-stack-protector', '-femulated-tls', '-fno-builtin',
+    '-ffreestanding', '-ffunction-sections', '-fdata-sections', '-fno-stack-protector', '-femulated-tls', '-fno-builtin',
     '-D_LIBCPP_HAS_THREAD_API_PTHREAD', '-U__linux__', '-D__dross__',
     '-isystem', str(ziglib/'libc/include/x86_64-linux-musl'),
     '-isystem', str(ziglib/'libc/include/generic-musl'),

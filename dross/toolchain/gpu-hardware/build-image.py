@@ -45,6 +45,7 @@ def main():
     p.add_argument('--runtime-sha256',required=True)
     p.add_argument('--firmware',type=Path,required=True)
     p.add_argument('--cpu-control',action='store_true')
+    p.add_argument('--mesa-frame',action='store_true')
     a=p.parse_args();out=a.out.resolve();out.mkdir(parents=True,exist_ok=True,mode=0o700);out.chmod(0o700)
     data=a.runtime_image.read_bytes()
     if digest(data)!=a.runtime_sha256:raise ValueError('retained runtime hash mismatch')
@@ -53,6 +54,9 @@ def main():
     def run(cmd,cwd=ROOT):subprocess.run([str(x) for x in cmd],cwd=cwd,env=env,check=True)
     for manifest,extra in [(ROOT.parent/'driver/gpud/Cargo.toml',['--bin','gpud']),(HERE/'Cargo.toml',[])]:
         run([sys.executable,ROOT/'toolchain/build.py',manifest,*extra])
+    if a.mesa_frame:
+        run([sys.executable,ROOT/'toolchain/build.py',ROOT/'toolchain/c-runtime/Cargo.toml'])
+        run([sys.executable,ROOT/'toolchain/build.py',ROOT/'toolchain/mesa-frame/Cargo.toml','--bin','dross-mesa-frame'])
     target=ROOT/'target/native-gpud-hardware/cargo'
     run(['cargo','build','--release','--target','x86_64-unknown-none','--target-dir',target,'--features','unix','-p','dross','-p','init','-p','pcid','-p','dross-unixd'])
     bins=target/'x86_64-unknown-none/release'
@@ -63,12 +67,16 @@ def main():
     objcopy=next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
     for name,source in [('gpud',ROOT/'toolchain/target/build/x86_64-unknown-dross/release/gpud'),('dross-gpu-hardware',ROOT/'toolchain/target/build/x86_64-unknown-dross/release/dross-gpu-hardware')]:
         dest=out/name;run([objcopy,'--strip-all',source,dest]);files[name]=dest.read_bytes()
+    if a.mesa_frame:
+        dest=out/'dross-mesa-frame';run([objcopy,'--strip-all',ROOT/'toolchain/target/build/x86_64-unknown-dross/release/dross-mesa-frame',dest]);files['dross-mesa-frame']=dest.read_bytes()
     grants=[]
-    for i,path in enumerate(sorted(a.firmware.rglob('*.bin'))):
+    if a.mesa_frame:grants += ['@module/dross-mesa-frame=mesa-frame',f'%mesa-frame-size={len(files["dross-mesa-frame"])}']
+    for i,path in enumerate(sorted(p for p in a.firmware.rglob('*.bin') if not p.name.startswith('._'))):
         name=str(path.relative_to(a.firmware));module=f'firmware-{i}'
         files[module]=path.read_bytes();grants += [f'@module/{module}=firmware/{name}',f'%firmware-size/{name}={path.stat().st_size}']
     files['VFCT']=(a.firmware/'VFCT').read_bytes();grants.append('@module/VFCT=vfct')
-    metadata={'source_sha':a.source_sha,'profile':'native-gpud-hardware','cpu_control':a.cpu_control,'runtime_input_sha256':a.runtime_sha256,'native_gpud_sha256':digest(files['gpud']),'native_supervisor_sha256':digest(files['dross-gpu-hardware'])}
+    metadata={'source_sha':a.source_sha,'profile':'native-gpud-hardware','cpu_control':a.cpu_control,'mesa_frame':a.mesa_frame,'runtime_input_sha256':a.runtime_sha256,'native_gpud_sha256':digest(files['gpud']),'native_supervisor_sha256':digest(files['dross-gpu-hardware'])}
+    if a.mesa_frame:metadata['native_mesa_sha256']=digest(files['dross-mesa-frame'])
     # Preserve the existing SSH identity; keep only the immutable runtime needed by
     # the controller. It does not host gpud or provide gpud's firmware/runtime.
     root=io.BytesIO()

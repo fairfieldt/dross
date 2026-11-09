@@ -20,3 +20,25 @@
  
  #include <linux/types.h>
  #include <asm/ioctl.h>
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -38,6 +38,19 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <ctype.h>
++#if defined(__dross__)
++/* The native gpud adapter supplies device discovery explicitly. */
++#pragma weak drmGetNodeTypeFromFd
++#pragma weak drmGetPrimaryDeviceNameFromFd
++#pragma weak drmGetRenderDeviceNameFromFd
++#pragma weak drmFreeDevice
++#pragma weak drmFreeDevices
++#pragma weak drmGetDevice2
++#pragma weak drmGetDevice
++#pragma weak drmGetDevices2
++#pragma weak drmGetDevices
++#pragma weak drmGetDeviceNameFromFd2
++#endif
+ #include <dirent.h>
+ #include <stddef.h>
+ #include <fcntl.h>

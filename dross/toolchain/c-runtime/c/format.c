@@ -99,3 +99,11 @@ void __assert_fail(const char *test, const char *file, unsigned line,
   fflush(stderr);
   abort();
 }
+int vasprintf(char **out,const char *fmt,va_list ap) {
+  va_list copy;va_copy(copy,ap);int n=vsnprintf(NULL,0,fmt,copy);va_end(copy);
+  *out=NULL;if(n<0)return -1;
+  char *p=malloc((size_t)n+1);if(!p)return -1;
+  int result=vsnprintf(p,(size_t)n+1,fmt,ap);
+  if(result<0){free(p);return -1;}*out=p;return result;
+}
+int asprintf(char **out,const char *fmt,...) {va_list ap;va_start(ap,fmt);int n=vasprintf(out,fmt,ap);va_end(ap);return n;}

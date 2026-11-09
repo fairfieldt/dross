@@ -190,6 +190,115 @@ fn exercise(root: Handle) -> Result<()> {
     os(sys::close(root))?;
     Ok(())
 }
+fn mesa_frame(boot: &Bootstrap, root: Handle) -> Result<()> {
+    let image = boot.handle("mesa-frame").ok_or("missing renderer ELF")?;
+    let image_size = boot
+        .value_u64("mesa-frame-size")
+        .ok_or("missing renderer length")?;
+    require(
+        image_size > 0 && image_size <= os(sys::mem_size(image))?,
+        "invalid renderer size",
+    )?;
+    let size = (image_size + 4095) & !4095;
+    let address = os(sys::vm_map(image, 0, size, 0, vm::READ))?;
+    let hash = Sha256::digest(unsafe {
+        std::slice::from_raw_parts(address as *const u8, image_size as usize)
+    });
+    os(sys::vm_unmap(address, size))?;
+    println!("native-gpu: loaded native Mesa ELF sha256={hash:x}");
+    let (_, gpu) = call(root, proto::CONNECT, &[])?;
+    let (result, child_result) = os(sys::channel_create())?;
+    let child = os(dross_rt::bootstrap::spawn(
+        image,
+        "native-mesa-renderer",
+        Builder::default()
+            .value("program", "dross-mesa-frame")
+            .value("boot-epoch", boot.value("boot-epoch").unwrap_or("0"))
+            .handle("gpu", gpu.ok_or("missing Mesa GPU channel")?)
+            .handle("result", child_result),
+        u64::MAX,
+    ))?;
+    let mut header = [0u8; 32];
+    let mut handles = [Handle(0); 1];
+    let (n, nh) = os(sys::channel_read(
+        result,
+        &mut header,
+        &mut handles,
+        sys::after_ms(45000),
+    ))?;
+    require(n == 32 && nh == 1, "invalid native frame transfer")?;
+    let offset = u64::from_le_bytes(header[0..8].try_into().unwrap());
+    let length = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    require(
+        header[16..]
+            == [64u32, 64, 256, 1]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        "invalid frame dimensions/format",
+    )?;
+    require(
+        length == 16384 && offset % 4096 == 0,
+        "invalid frame extent",
+    )?;
+    require(
+        offset
+            .checked_add(length)
+            .is_some_and(|end| end <= sys::mem_size(handles[0]).unwrap_or(0)),
+        "frame exceeds Memory",
+    )?;
+    // The transferred grant is read-only; enforce that at the independent consumer.
+    require(
+        sys::vm_map(handles[0], offset, length, 0, vm::READ | vm::WRITE).is_err(),
+        "frame grant allowed writes",
+    )?;
+    let address = os(sys::vm_map(handles[0], offset, length, 0, vm::READ))?;
+    let pixels = unsafe { std::slice::from_raw_parts(address as *const u8, length as usize) };
+    let mut inside = 0;
+    let mut outside = 0;
+    for y in 0..64 {
+        for x in 0..64 {
+            let p = &pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4];
+            let xf = x as f64 + 0.5;
+            let yf = y as f64 + 0.5;
+            let left = 8.0 + (yf - 8.0) * 0.5;
+            let right = 56.0 - (yf - 8.0) * 0.5;
+            // Omit a pixel-wide edge so rasterization fill rules cannot decide the test.
+            if yf > 9.0 && yf < 55.0 && xf > left + 1.0 && xf < right - 1.0 {
+                require(
+                    p[0] == 255 && (63..=64).contains(&p[1]) && p[2] == 0 && p[3] == 255,
+                    "triangle interior mismatch",
+                )?;
+                inside += 1;
+            } else if yf < 7.0 || yf > 57.0 || xf < left - 1.0 || xf > right + 1.0 {
+                require(p == [0, 0, 0, 255], "clear region mismatch")?;
+                outside += 1;
+            }
+        }
+    }
+    require(
+        inside > 900 && outside > 2500,
+        "insufficient independent pixel checks",
+    )?;
+    let hash = Sha256::digest(pixels);
+    println!(
+        "native-gpu: native Mesa frame imported read-only Memory, interior={inside} clear={outside} sha256={hash:x}"
+    );
+    os(sys::vm_unmap(address, length))?;
+    os(sys::close(handles[0]))?;
+    os(sys::channel_write(result, &[0; 4], &[]))?;
+    require(
+        os(sys::process_wait(child, sys::after_ms(10000)))? == 0,
+        "renderer did not exit cleanly",
+    )?;
+    os(sys::close(child))?;
+    os(sys::close(result))?;
+    os(sys::close(root))?;
+    println!(
+        "native-gpu: native Mesa render/fence/cross-process Memory import and renderer exit passed"
+    );
+    Ok(())
+}
 fn run(boot: Bootstrap) -> Result<()> {
     println!(
         "native-gpu: supervisor source {}",
@@ -290,7 +399,11 @@ fn run(boot: Bootstrap) -> Result<()> {
         n == 8 && nh == 0 && i64::from_le_bytes(ready) == 0,
         "native gpud not ready",
     )?;
-    exercise(gpu)?;
+    if boot.handle("mesa-frame").is_some() {
+        mesa_frame(&boot, gpu)?;
+    } else {
+        exercise(gpu)?;
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         os(sys::channel_write(control, &1u32.to_le_bytes(), &[]))?;

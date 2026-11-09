@@ -29,3 +29,24 @@ pub unsafe extern "C" fn modf(x: f64, i: *mut f64) -> f64 {
     *i = b;
     a
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn scalbn(x: f64, n: i32) -> f64 {
+    libm::scalbn(x, n)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frexpf(x: f32, exponent: *mut i32) -> f32 {
+    let (value, power) = libm::frexpf(x);
+    unsafe {
+        *exponent = power;
+    }
+    value
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn lrintf(x: f32) -> i64 {
+    libm::rintf(x) as i64
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn lroundf(x: f32) -> i64 {
+    libm::roundf(x) as i64
+}
