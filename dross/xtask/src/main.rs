@@ -220,6 +220,7 @@ fn indite(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     let efi = b.copy("target/mac-desktop/DROSS.EFI", "DROSS.EFI")?;
     b.copy("target/mac-desktop/manifest.json", "manifest.json")?;
     b.copy("target/mac-desktop/init.conf", "init.conf")?;
+    x86_pi_data(b, "target/mac-desktop")?;
     Ok((json!("indite-boot"), vec![efi]))
 }
 
@@ -230,7 +231,17 @@ fn deck(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &args, &[])?;
     let efi = b.copy("target/deck-desktop/DROSS.EFI", "DROSS.EFI")?;
     b.copy("target/deck-desktop/manifest.json", "manifest.json")?;
+    x86_pi_data(b, "target/deck-desktop")?;
     Ok((json!("deck-boot"), vec![efi]))
+}
+
+fn x86_pi_data(b: &Build, directory: &str) -> Result<()> {
+    if b.o.rest.iter().any(|arg| arg == "--pi-runtime" || arg.starts_with("--pi-runtime=")) {
+        for name in ["pi-runtime-data.tar", "pi-runtime-manifest.json"] {
+            b.copy(&format!("{directory}/{name}"), name)?;
+        }
+    }
+    Ok(())
 }
 
 fn five(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {

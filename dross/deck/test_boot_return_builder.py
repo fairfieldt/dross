@@ -66,6 +66,45 @@ class ReturnBuilderTests(unittest.TestCase):
             self.assertIsNone(desktop.load_boot_return_policy(args))
             self.assertEqual(desktop.boot_modules(args),{'boot.trace':b'1\n'})
 
+    def test_mac_normal_bundle_omits_trace_but_check_bundle_retains_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'dross';out=root/'target/mac-desktop';target=out/'cargo'
+            def put(path,data=b'fixture'):
+                path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
+            native=target/'x86_64-unknown-none/release'
+            for name in ['init','dross','pcid','usbd','unixd','fsd','serviced']:
+                put(native/name,native_init() if name=='init' else b'fixture')
+            for name in ['oscar-session','oscar-terminal','oscar-launcher','oscar-sessioncheck']:
+                put(root/'desktop/target/x86_64-unknown-none/release'/name)
+            for name in ['oscar-scanoutcheck','oscar-windowpowercheck']:
+                put(root/'desktop/target/gpu-musl/bin'/name)
+            for name in ['gpud','oscar-windowd-gpu']:
+                put(root/'toolchain/target/build/x86_64-unknown-dross/release'/name)
+            for name in desktop.FONTS:put(root/'desktop/fonts'/name)
+            put(root/'desktop/oscar/apps.conf')
+            put(root/'unix/target/native/x86_64-unknown-none/release/unix-netd')
+            put(root/'unix/target/native/x86_64-unknown-linux-musl/release/unix-terminal-bridge')
+            put(root/'unix/target/src/busybox-1.37.0/busybox')
+            put(out/'driver-cargo/x86_64-unknown-linux-musl/release/ethd')
+            put(root/'target/deck-mesa/manifest.json',b'{}')
+            put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
+            for path in desktop.mac_firmware(root/'firmware'):put(path)
+            for check in [False,True]:
+                args=types.SimpleNamespace(profile='indite',data=False,check=check,full_check=False,
+                    source_sha='a'*40,boot_return_data=None,trashcan=None,trashcan_in_place=False,
+                    programs={'fixture-app':b'app'},firmware=root/'firmware',address=ipaddress.IPv4Interface('192.0.2.2/24'),
+                    gateway=ipaddress.IPv4Address('192.0.2.1'))
+                with patch.object(desktop,'ROOT',root),patch.object(desktop,'OUT',out), \
+                     patch.object(desktop,'runtime_root',return_value=b'rootfs'),patch.object(build,'run'), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    desktop.stage_mac(args,root/'mesa',target)
+                files=read_bundle((out/'bundle').read_bytes())
+                manifest=json.loads((out/'manifest.json').read_text())
+                self.assertEqual('boot.trace' in files,check)
+                self.assertEqual('boot.trace' in manifest,check)
+                self.assertNotIn('boot.return',files)
+                self.assertEqual(desktop.boot_modules(args),{'boot.trace':b'1\n'} if check else {})
+
     def test_actual_bundle_and_manifest_contain_exact_init_and_frozen_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             out=Path(directory);target=out/'cargo';loader=target/'x86_64-unknown-uefi/release/dross-boot.efi'
