@@ -20,8 +20,6 @@ mod espi_query;
 mod platform;
 #[cfg(feature = "pm-platform-test")]
 pub use platform::audit_no_sleep;
-#[cfg(all(feature="pm-platform-test",feature="pm-no-sleep-write"))]
-pub use platform::audit_expired_no_write;
 pub use platform::{configure as configure_platform, system_suspend};
 pub use fch::{configuration_mmio_owned, controller_io_owned, owned_bdf as platform_owned_bdf};
 
