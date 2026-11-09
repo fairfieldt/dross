@@ -109,6 +109,14 @@ pub fn start(shared: Arc<Shared>) {
             }
             *accepting = false;
             shared.device.shutdown();
+            let live = shared.device.dma_live_allocations();
+            crate::hw::log("info", &format!("supervisor: engines stopped; C DMA allocations remaining={live}"));
+            if cfg!(target_os = "dross") && live != 0 {
+                crate::hw::log("error", "shutdown left DMA allocations; epoch and exclusion retained");
+                let _ = sys::channel_write(channel, &(-libc::EBUSY as i64).to_le_bytes(), &[]);
+                std::mem::forget(accepting);
+                loop { std::thread::park(); }
+            }
             let _ = sys::channel_write(channel, &0i64.to_le_bytes(), &[]);
             crate::hw::log("info", "supervisor: drained GPU stopped");
             std::process::exit(0);

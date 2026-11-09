@@ -14,6 +14,7 @@ use std::process::{Command, ExitCode, Stdio};
 const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
 
   qemu     x86 QEMU: target/esp as DIR/esp. --init-conf FILE (default the kernel's own)
+  native-gpu  Isolated native gpud hardware/CPU control image
   indite   Mac Pro desktop, DIR/DROSS.EFI: desktop/tools/build-mac-desktop.py with ARGS (--check: the GPU checks)
   deck     Steam Deck desktop, DIR/DROSS.EFI: deck/build-desktop.py with ARGS (--check: the GPU checks)
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
@@ -165,6 +166,7 @@ fn run(args: &[String]) -> Result<()> {
     let (profile, artifacts) = match b.o.platform.as_str() {
         "qemu" => qemu(&mut b)?,
         "indite" => indite(&mut b)?,
+        "native-gpu" => native_gpu(&mut b)?,
         "deck" => deck(&mut b)?,
         "five" => five(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
@@ -263,4 +265,12 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
     let image = b.o.out.join("image");
     Ok((json!("phone-boot"), ["kernel.Image", "desktop.bundle", "data.img", "manifest.json"].iter().map(|n| image.join(n)).collect()))
+}
+
+fn native_gpu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    let mut args=vec!["toolchain/gpu-hardware/build-image.py".into(),"--source-sha".into(),b.o.source.clone(),"--out".into(),b.o.out.display().to_string()];
+    args.extend(b.o.rest.clone());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[])?;
+    Ok((json!("native-gpud-hardware"),vec![b.o.out.join("DROSS.EFI")]))
 }

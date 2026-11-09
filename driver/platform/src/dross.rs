@@ -56,6 +56,10 @@ fn bootstrap() -> Option<&'static dross_rt::bootstrap::Bootstrap> {
     .as_ref()
 }
 
+/// Metadata paired with explicitly delegated bootstrap objects.
+#[cfg(feature = "std")]
+pub fn bootstrap_value_u64(name: &str) -> Option<u64> { bootstrap()?.value_u64(name) }
+
 /// Opens `address` through the pcid connection named `pci` in this program's bootstrap message.
 #[cfg(feature = "std")]
 pub fn open_from_env(address: PciAddress) -> Result<(DrossDevice, DrossDma)> {

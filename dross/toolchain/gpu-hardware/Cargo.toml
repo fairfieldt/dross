@@ -1,0 +1,13 @@
+[package]
+name = "dross-gpu-hardware"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+dross-host = {path="../host"}
+dross-rt = {path="../../user/rt",default-features=false}
+dross-abi = {path="../../abi"}
+sha2 = {version="0.10",default-features=false}
+[profile.release]
+panic="abort"

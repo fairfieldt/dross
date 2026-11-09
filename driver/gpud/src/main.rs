@@ -135,6 +135,7 @@ fn main() -> Result<()> {
     #[cfg(target_os="dross")]
     {
         libc::link();
+        println!("gpud-native: source {}",option_env!("DROSS_BUILD_SHA").unwrap_or("unrecorded"));
         gpud_platform::dross::install_bootstrap(dross_host::take_bootstrap().expect("native driver bootstrap"));
     }
     let cli = Cli::parse();
@@ -144,6 +145,7 @@ fn main() -> Result<()> {
             unsafe extern "C"{fn dross_gpud_memory_check(argc:i32,argv:*mut *mut std::ffi::c_char)->i32;}
             let code=unsafe{dross_gpud_memory_check(0,std::ptr::null_mut())};
             anyhow::ensure!(code==0,"native C driver check failed: {code}");
+            hw::delegated_firmware_check()?;
             println!("gpud-native: imported GMC address and C runtime checks passed");
             Ok(())
         }

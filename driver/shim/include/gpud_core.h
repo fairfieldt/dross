@@ -45,6 +45,8 @@ struct gpud_platform {
 	int (*config_write)(void *ctx, int offset, int size, uint32_t value);
 	/* CLOCK_MONOTONIC in ns if the host has it cheaper than clock_gettime(), or NULL. */
 	uint64_t (*clock_ns)(void);
+	/* Optional delegated firmware reader. Returned data uses this process's malloc/free. */
+	int (*firmware_read)(void *ctx, const char *name, void **data, size_t *size);
 };
 
 struct gpud_device_info {
