@@ -180,6 +180,9 @@ lease. Retained physical runs are listed in the qualification table above.
 A check image (`cargo xtask image indite|deck --out DIR -- ... --check`) prints init's verdict at its `reboot`
 line, before the last window: prepare its manifest with `--options` holding
 `{"required": ["all checks passed"]}`, which the Deck and Mac runners look for in what native SSH captured.
+A Deck S3 image adds `--display-core --s3-cycles N` (and `--pm-probe` for the CMOS stage marks,
+`deck/pm-marks.py`): after the checks, `system-pmcheck` takes the machine through N real S3 cycles before the
+verdict. Require `cycle N of N resumed` as well; USB after each wake shows as `xhci power:` lines.
 
 Prepare an image that emits `/etc/dross-build.json` with `source_sha`, serves
 `/usr/bin/logdump` through the configured test SSH identity, and returns to Linux
