@@ -227,8 +227,6 @@ struct Client {
     bo_map: *mut u8,
     bo_space: IovaAllocator,
     bos: HashMap<u32, Bo>,
-    diagnostic_va: Vec<(u64, u64, u64, u32)>,
-    diagnostic_submits: u32,
     next_handle: u32,
     last_fence: LastUse,
 }
@@ -377,8 +375,6 @@ fn serve_client(shared: Arc<Shared>, conn: Connection, spawn: &Spawn) -> Result<
         bo_map: std::ptr::null_mut(),
         bo_space: IovaAllocator::new(std::slice::from_ref(&(0..bo_file_size()))),
         bos: HashMap::new(),
-        diagnostic_va: Vec::new(),
-        diagnostic_submits: 0,
         next_handle: 1,
         last_fence: LastUse::default(),
     };
@@ -690,7 +686,6 @@ impl Client {
             std::thread::sleep(Duration::from_millis(1));
         }
         let bo = self.bos.remove(&handle).unwrap();
-        self.diagnostic_va.retain(|entry| entry.3 != handle);
         match bo.placement {
             // SAFETY: adev is valid; the range came from gpud_vram_alloc.
             Placement::Vram { offset } => unsafe { gpud_vram_free(self.adev(), offset, bo.rep.size) },
@@ -769,15 +764,7 @@ impl Client {
             }
             _ => return Err(libc::EINVAL),
         };
-        if r != 0 { return Err(-r); }
-        // Temporary CPU-only address/IB capture for the pre-draw transfer fault
-        // in results/native-production-20261109/indite-a6b81dd9/run-1.
-        self.diagnostic_va.retain(|&(base, length, _, _)| base + length <= req.va || req.va + size <= base);
-        if matches!(req.operation, VA_OP_MAP | VA_OP_REPLACE) && !prt {
-            self.diagnostic_va.push((req.va, size, req.offset, req.handle));
-            crate::hw::log("info", &format!("VA capture: VMID{} BO{} VA{:#x} size{:#x} offset{:#x}", self.vmid, req.handle, req.va, size, req.offset));
-        }
-        Ok(())
+        if r != 0 { Err(-r) } else { Ok(()) }
     }
 
     fn submit(&mut self, p: &[u8]) -> std::result::Result<u64, i32> {
@@ -812,32 +799,6 @@ impl Client {
             }
         }
         let mut seq = 0;
-        if self.diagnostic_submits < 8 {
-            self.diagnostic_submits += 1;
-            for ib in &ibs {
-                let bytes = u64::from(ib.size_dw) * 4;
-                let mapped = self.diagnostic_va.iter().rev().find(|&&(base, length, _, _)| ib.va >= base && ib.va.checked_add(bytes).is_some_and(|end| end <= base + length));
-                if let Some(&(base, _, offset, handle)) = mapped {
-                    if let Some(bo) = self.bos.get(&handle) {
-                        let at = offset + ib.va - base;
-                        let pointer = match &bo.placement {
-                            Placement::Gtt { dma, .. } | Placement::Memory { dma } | Placement::Imported { dma, .. } => Some(dma.as_ptr()),
-                            Placement::Vram { .. } => None,
-                        };
-                        if let Some(pointer) = pointer.filter(|_| at + bytes <= bo.rep.size) {
-                            let words: Vec<_> = (0..ib.size_dw.min(96)).map(|word| unsafe {
-                                let pointer = pointer.add(at as usize + word as usize * 4);
-                                u32::from_le_bytes(std::array::from_fn(|byte| pointer.add(byte).read_volatile()))
-                            }).collect();
-                            crate::hw::log("info", &format!("IB capture: VMID{} submit{} VA{:#x} BO{}+{:#x} words{} flags{:#x}", self.vmid, self.diagnostic_submits, ib.va, handle, at, ib.size_dw, ib.flags));
-                            for (chunk, words) in words.chunks(8).enumerate() {
-                                crate::hw::log("info", &format!("IB capture: +{:#x} {}", chunk * 32, words.iter().map(|word| format!("{word:08x}")).collect::<Vec<_>>().join(" ")));
-                            }
-                        }
-                    }
-                }
-            }
-        }
         // SAFETY: adev and vm are valid; ibs has num_ibs entries.
         let r = unsafe { gpud_submit(self.adev(), ring, self.vm, ibs.as_ptr(), ibs.len() as u32, &mut seq) };
         if r != 0 {
