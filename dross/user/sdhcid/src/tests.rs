@@ -32,12 +32,13 @@ struct Mock {
     written:[u8;512],media:BTreeMap<u32,[u8;512]>,completion_stuck:bool,
     programming:u32,status_error:u32,data_crc:bool,
     control:u8,block_count:u16,remaining:u16,block_index:u32,stall_block:Option<u32>,
+    read_final_stuck:bool,read_final_error:u32,remove_after_read:bool,read_crc_block:Option<u32>,
 }
 impl Default for Mock {
     fn default() -> Self { Self { now:0,status:0,clock:0,argument:0,transfer:0,response:[0;4],
         commands:Vec::new(),writes:Vec::new(),word:0,removed:Rc::new(Cell::new(false)),
         fail_command:None,timeout_command:None,reset_stuck:false,clock_stuck:false,
-        ifcond:0x1aa,voltage:true,high_capacity:true,csd:CSD,scr:0x0245848300000000u64.to_be_bytes(),block_size:512,current_command:0,write_enabled:true,written:[0;512],media:BTreeMap::new(),completion_stuck:false,programming:0,status_error:0,data_crc:false,control:0,block_count:1,remaining:0,block_index:0,stall_block:None } }
+        ifcond:0x1aa,voltage:true,high_capacity:true,csd:CSD,scr:0x0245848300000000u64.to_be_bytes(),block_size:512,current_command:0,write_enabled:true,written:[0;512],media:BTreeMap::new(),completion_stuck:false,programming:0,status_error:0,data_crc:false,control:0,block_count:1,remaining:0,block_index:0,stall_block:None,read_final_stuck:false,read_final_error:0,remove_after_read:false,read_crc_block:None } }
 }
 impl Host for Mock {
     fn read8(&mut self, offset: usize) -> u8 {
@@ -58,8 +59,13 @@ impl Host for Mock {
                 self.word+=1;
                 if self.word*4==u32::from(self.block_size){
                     if self.current_command==18 && self.remaining>1 {
+                        if self.read_crc_block==Some(self.block_index){self.status|=1<<21;}
                         self.remaining-=1;self.block_index+=1;self.word=0;
                         if self.stall_block!=Some(self.block_index){self.status|=reg::READ_READY;}
+                    } else if self.current_command==18 {
+                        if !self.read_final_stuck{self.status|=reg::DATA_DONE;}
+                        self.status|=self.read_final_error;
+                        if self.remove_after_read{self.removed.set(true);}
                     } else {self.status|=reg::DATA_DONE;}
                 }
                 value
@@ -176,6 +182,22 @@ fn multi_block_bounds_are_atomic_and_transfer_failures_poison_without_retry() {
         let result=c.read_range(20,&mut [0;2048]);assert!(result.is_err());assert!(c.host.now<=1_020);
         assert_eq!(c.host.commands[before..].iter().filter(|x|x.0==18).count(),1);
         let n=c.host.commands.len();assert_eq!(c.read_block(20,&mut [0;512]),Err(Error::Failed));assert_eq!(c.stop(),Err(Error::Failed));assert_eq!(c.host.commands.len(),n);
+    }
+}
+#[test]
+fn multi_block_final_completion_auto_cmd_crc_and_removal_fail_closed() {
+    for case in 0..4 {
+        let mut m=Mock::default();
+        let expected=match case {
+            0=>{m.read_final_stuck=true;Error::Timeout},
+            1=>{m.read_final_error=1<<24;Error::Controller(reg::DATA_DONE|1<<24)},
+            2=>{m.remove_after_read=true;Error::NoCard},
+            _=>{m.read_crc_block=Some(0);Error::Controller(reg::READ_READY|1<<21)},
+        };
+        let mut c=Controller::new(m);c.initialize().unwrap();let before=c.host.commands.len();
+        assert_eq!(c.read_range(20,&mut [0;1024]),Err(expected));assert!(c.host.now<=1_020);
+        assert_eq!(c.host.commands[before..].iter().filter(|x|x.0==18).count(),1);
+        let n=c.host.writes.len();assert_eq!(c.read_block(20,&mut [0;512]),Err(Error::Failed));assert_eq!(c.stop(),Err(Error::Failed));assert_eq!(c.host.writes.len(),n);
     }
 }
 #[test]
