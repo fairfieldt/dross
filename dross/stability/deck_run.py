@@ -190,6 +190,7 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
                 update(phase='restore')
                 receipt = backend.action('restore', config)
                 save(out/'restore.json', receipt)
+                if receipt.get('run_trace_base64'): (out/'run-trace.txt').write_bytes(base64.b64decode(receipt['run_trace_base64']))
                 if not receipt.get('restored'): raise RuntimeError('restoration was not verified')
                 update(restoration_verified=True, safe_to_release=True, return_restoration_verified=new_return)
             except BaseException as error:

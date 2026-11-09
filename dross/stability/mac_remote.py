@@ -214,11 +214,14 @@ def restore(config):
             image.unlink(missing_ok=True); owner.unlink(); folder.rmdir()
         trace = mount/'DROSS-BOOT.LOG'
         if trace.is_symlink() or (trace.exists() and not trace.is_file()): raise ValueError('unsafe trace')
+        # What the run's loader wrote, kept before the baseline's trace goes back.
+        run_trace = base64.b64encode(trace.read_bytes()[:32768]).decode() if trace.exists() else None
         if before['trace_base64'] is None: trace.unlink(missing_ok=True)
         else: trace.write_bytes(base64.b64decode(before['trace_base64']))
         if file_inventory(mount) != before['esp_files']: raise ValueError('EFI files differ from baseline')
     finally: finish_volume(mount, owned)
-    return {'restored': True, 'boot_id': current['boot_id'], 'efi_settings': current['efibootmgr'], 'grub_restored': True, 'files_restored': True}
+    return {'restored': True, 'boot_id': current['boot_id'], 'efi_settings': current['efibootmgr'], 'grub_restored': True, 'files_restored': True,
+            'run_trace_base64': run_trace}
 
 
 # Indite's Oscar disk, which a disk-root image boots from: a run's files go in DISK_FOLDER on it, and nothing else changes.

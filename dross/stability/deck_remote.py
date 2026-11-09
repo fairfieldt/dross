@@ -197,6 +197,8 @@ def restore(config):
             owner.unlink(); folder.rmdir()
         trace = mount/'DROSS-BOOT.LOG'
         if trace.is_symlink() or (trace.exists() and not trace.is_file()): raise ValueError('unsafe trace')
+        # What the run's loader wrote, kept before the baseline's trace goes back.
+        run_trace = base64.b64encode(trace.read_bytes()[:32768]).decode() if trace.exists() else None
         if before['trace_base64'] is None:
             trace.unlink(missing_ok=True)
         else:
@@ -208,7 +210,8 @@ def restore(config):
     if final['efibootmgr'] != before['efibootmgr'] or final['esp']['mounts'] or final['data']['mounts']:
         raise ValueError('final boot or mount state differs')
     return {'restored': True, 'boot_id': final['boot_id'], 'efi_settings': final['efibootmgr'],
-            'original_efi_sha256': before['old_efi_sha256'], 'trace_restored': True, 'firmware_pxe_removed': pxe}
+            'original_efi_sha256': before['old_efi_sha256'], 'trace_restored': True, 'firmware_pxe_removed': pxe,
+            'run_trace_base64': run_trace}
 
 
 def main():

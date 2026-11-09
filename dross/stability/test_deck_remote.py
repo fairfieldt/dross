@@ -105,6 +105,7 @@ class RemoteTests(unittest.TestCase):
         (self.mount/'DROSS-BOOT.LOG').write_bytes(b'new guest trace')
         receipt = deck_remote.restore(self.config)
         self.assertTrue(receipt['restored']); self.assertEqual(self.raw_state(), self.raw)
+        self.assertEqual(base64.b64decode(receipt['run_trace_base64']), b'new guest trace')
         self.assertEqual((self.mount/'DROSS-BOOT.LOG').read_bytes(), b'original trace')
         self.assertEqual((self.mount/'EFI/DROSS/DROSS.EFI').read_bytes(), b'original EFI')
         self.assertFalse(folder.exists())
