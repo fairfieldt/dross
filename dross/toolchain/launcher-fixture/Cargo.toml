@@ -1,0 +1,11 @@
+[package]
+name = "dross-quake-launcher-fixture"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+dross-rt = { path = "../../user/rt" }
+dross-abi = { path = "../../abi" }
+[profile.release]
+panic = "abort"

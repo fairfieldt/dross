@@ -1,0 +1,10 @@
+--- a/src/ext4.c
++++ b/src/ext4.c
+@@ -282,6 +282,7 @@
+ 				return EIO;
+ 
+ 			ext4_dir_en_set_inode(res.dentry, parent->index);
++			ext4_dir_set_csum(ch, (void *)res.block.data);
+ 			ext4_trans_set_block_dirty(res.block.buf);
+ 			r = ext4_dir_destroy_result(ch, &res);
+ 			if (r != EOK)

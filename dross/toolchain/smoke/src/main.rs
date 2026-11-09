@@ -23,6 +23,14 @@ fn files() {
         fs,
         io::{Read, Seek, SeekFrom, Write},
     };
+    // The fixture seeds this unindexed directory through mke2fs, like a packed
+    // source tree. Moving it must update '..' and its directory-block checksum.
+    fs::rename("seeded/from/child", "seeded/to/child").unwrap();
+    assert_eq!(
+        fs::read("seeded/to/child/payload").unwrap(),
+        b"moved directory\n"
+    );
+    assert!(!fs::exists("seeded/from/child").unwrap());
     fs::create_dir("made").unwrap();
     let mut file = fs::OpenOptions::new()
         .read(true)

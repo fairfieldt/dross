@@ -1,0 +1,18 @@
+[package]
+name = "oscar-quake-session"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dep:dross-rt", "dross-rt/runtime"]
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+
+[[bin]]
+name = "oscar-quake-session"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false

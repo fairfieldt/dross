@@ -66,6 +66,9 @@ that revision. Local changes are recorded in `patches/`:
   `ext4_mb_mark_context` does, and inserts one extent. It chooses the same blocks: compare `results/rv64-nvme-20261106/bitmap-runs/same-disk.txt`.
 - `0020-zero-new-cache-buffers.patch` zeroes a cache buffer when it's allocated. Journal descriptors and commits and new extent tree
   blocks are filled only in part, so the rest went to the disk as whatever the memory held: `tests/run-adapter.sh` checks with poison.
+- `0021-checksum-renamed-directory-parent.patch` updates a linear directory's checksum after moving its `..` entry to a new parent.
+  Without it, the next lookup detects a checksum failure and the mount stops accepting operations. Indexed directories already
+  refreshed their checksum. `tests/test-directory-rename.py` checks populated moves and independent e2fsck for both forms.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

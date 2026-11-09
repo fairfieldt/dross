@@ -130,6 +130,15 @@ int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity")));
+    if(!strcmp(argv[2],"directory-rename")){
+        ok(e);ok(oscar_create("/left",0040700,0,0));ok(oscar_create("/right",0040700,0,0));
+        ok(oscar_create("/left/child",0040700,0,0));ok(oscar_create("/left/child/payload",0100600,0,0));
+        size_t n;ok(oscar_write("/left/child/payload",0,"moved",5,&n));assert(n==5);
+        ok(oscar_rename("/left/child","/right/child",1));
+        char data[8];ok(oscar_read("/right/child/payload",0,data,sizeof data,&n));assert(n==5 && !memcmp(data,"moved",5));
+        struct oscar_stat gone;assert(oscar_stat("/left/child",&gone)==ENOENT);
+        ok(oscar_sync());ok(oscar_unmount());puts("directory rename: payload and new parent intact");return 0;
+    }
     if(!strcmp(argv[2],"integrity")){if(!e){char data[16];size_t n;assert(oscar_read("/many/file-0",0,data,sizeof data,&n)==EIO);}else assert(e==EIO);assert(oscar_error()==EIO);puts("detected metadata checksum failure: EIO");return 0;}
     if(!strcmp(argv[2],"runs")){ok(e);runs_model(strtoul(argv[3],0,10));ok(oscar_unmount());fflush(stdout);return 0;}
     if(!strcmp(argv[2],"run-insert")){ok(e);run_insert_fails();ok(oscar_unmount());fflush(stdout);return 0;}

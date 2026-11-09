@@ -41,13 +41,15 @@ rendering fallback.
 The hardware path delegates a writable native Memory handle, verifies/maps it in
 the service, and reuses the existing Vulkan import adapter. GPU buffer callbacks
 own separate Memory aliases. Completion must precede presentation and resource
-release. Failed completion aborts before those destructors; a supervisor must
-not forcibly terminate a renderer that still owns GPU backing.
+release. Failed completion retains the process and its aliases until system
+recovery; a supervisor must not forcibly terminate that ownership boundary.
 
 For VM acceptance, `%software=1` selects Mesa's actual CPU Vulkan adapter, pins
 its ICD and bounds its worker count. It uses real rendering plus readback instead
 of native GPU Memory import. This path needs no physical GPU. It makes no claim
 about D700 throughput or the untested hardware import boundary.
+The CPU adapter has a bounded five-second completion wait for first-use shader
+work; physical GPU waits keep their 500 ms bound.
 
 ```sh
 cargo test --manifest-path dross/desktop/wgpu-remote/Cargo.toml -p oscar-wgpu-wire --lib
@@ -62,8 +64,10 @@ completion. The KVM native Quake test in `toolchain/test-quake-vm.py` additional
 exercises the actual native channel transport and ordinary native Rust runtime.
 
 See `toolchain/README.md` for the SDK, in-dross build and native Quake VM commands.
-The default packaged Quake session remains the compatibility session; this
-acceptance launches the native client through native init. The local C dedicated
-server is still a separate compatibility program. Native client demoplay and
-native UDP have been validated; the production session/catalog switch and a
-physical GPU run remain follow-up work before replacing that shipped path.
+The x86 catalog now starts `oscar-quake-session`, a native supervisor which owns
+the native game, hosted graphics service and existing local C dedicated server.
+Only the graphics process receives Mesa's loader environment. Assets come from
+a read-only `assets` broker service; the game receives native UDP authority.
+Launcher close/reopen is tested with real local gameplay in a CPU-rendering VM.
+The RV64 packaged session still uses the earlier compatibility path; physical
+GPU validation of the new Memory-import boundary remains separate work.

@@ -28,25 +28,31 @@ Use `--bus N` to select an AMD PCI bus. `--check-input` with `--connect` and
 server player moves. Finite checks require a loaded world, textured world
 pixels above the HUD, and changing hashes of that world region.
 
-Build native images with `DROSS_MUSL_LIBC=/path/to/ld-musl-ARCH.so.1
-./build-musl.sh x86_64` (or `riscv64`). The server has its own
-[build instructions](server/README.md). Build output is regenerated under
-`target/bin` and must be staged with the matching native desktop protocol.
+Build the native game/session and hosted graphics helper with Rust 1.99.1,
+rust-src, Zig and the matching runtime loader:
 
-These are Unixd Linux-ABI executables using native window capabilities; they
-are not static native-ABI ELFs.
+```sh
+python3 dross/desktop/quake-wgpu/build-native.py --arch x86_64 --libc /path/to/ld-musl-x86_64.so.1
+```
 
-Native client bootstrap: `window` capability; `quake`, `gpu-bus`,
-`gpu-backend=vulkan|gles`, and either `demo` or `server` values. Mesa's loader
-environment must exist at process creation. Native Vulkan copies the GPU
-render target directly into imported shared window memory; GLES uses GPU
-rendering followed by CPU readback for presentation. Both backends use the
-same world renderer and single-sample pipeline.
+Output is under `target/native-ARCH/bin`. The game is a static native-ABI ELF
+using the new Rust std backend. `toolchain/README.md` also covers building it
+inside dross with the shipped unixd compiler. The local C server has its own
+[build instructions](server/README.md) and remains hosted through unixd.
 
-Native `oscar-quake-wgpusession` receives `window`, `server-image`, and
-`client-image` capabilities. It starts an ephemeral local server, waits for a
-loaded map, supplies its numeric endpoint to the client, and stops/reaps the
-server when the client exits. Optional `map` defaults to `start`.
+The native client receives `window`, `graphics`, `files` and, for gameplay,
+`network` capabilities, plus its arguments and boot time. The session supplies
+`quake=/` inside the delegated read-only asset directory. `demo` or a numeric
+`server` endpoint selects the workload. `gpu-backend=vulkan|gles` selects the
+renderer; the graphics service negotiates native Memory import or readback.
+Only that hosted service receives Mesa's loader/preload environment.
+
+Native `oscar-quake-session` receives `window`, `server-image`, `client-image`,
+`graphics-image`, read-only assets as `files`, and native UDP as `network`.
+It starts an ephemeral local server, waits for its loaded map, starts a hosted
+graphics service and a native client, and reaps them on close. Optional `map`
+defaults to `start`. The earlier Linux-ABI `oscar-quake-wgpusession` and
+`build-musl.sh` remain for the RV64 compatibility profile and its retained tests.
 The OS must provide its UDP-capable Netstack3 service; an older TCP-only netd
 cannot create the game's sockets.
 `oscar-quake-wgpuaccept` receives display/scanout/windowd/quake-image capabilities;
@@ -65,17 +71,20 @@ keys/buttons and resets pointer history.
 The current integration uses OSCR v3: physical reports drive held game controls,
 and committed `Text` events supply console characters after layout/composition.
 Key releases do not type characters. Earlier hardware results below used their
-retained matched desktop cohort; this OSCR v3 port requires combined acceptance.
+retained matched desktop cohort.
 
 Retained validation is under `results/wgpu-multigpu-20261107/quake`: D700
 Vulkan/GLES world screenshots, matched world-region comparison, original-server
 network gameplay, and native Oscar presentation/resize/input/close boot logs.
-These are feasibility results, not full game or backend conformance.
+These use the compatibility renderer and are feasibility results, not validation
+of the new native Memory-import boundary or full backend conformance.
 
 ## Packaged desktop
 
 Supported physical x86 Vulkan and RV64 GLES profiles ship a separate **Quake
-wgpu** entry. **Quake (classic)** remains the existing vkQuake/QuakeSpasm engine.
+wgpu** entry. x86 selects the native game/session and hosted graphics service;
+RV64 retains the compatibility session pending native asset provisioning.
+**Quake (classic)** remains the existing vkQuake/QuakeSpasm engine.
 ARM and software-only VM profiles keep that existing software path; they do not
 advertise a hardware-only adapter as playable. The launcher's `gpu-hardware=1`
 bootstrap profile selects the additional entry, with explicit `gpu-backend` and,
@@ -83,7 +92,7 @@ for Vulkan, `gpu-bus`. Mac uses bus06/gpu1.sock for both windowd and native impo
 Deck uses bus04. RV uses GLES/r600 and GPU readback, with no Vulkan bus selector.
 This does not establish cross-D700 import or acceptance of a second GPU's work.
 
-The launcher supplies client/server images and retains a private session-control
+The launcher supplies client/server/graphics images and retains a private session-control
 channel for each start. A normal close, Quit, launcher stop or lost launcher peer
 requests renderer exit first; the session waits/reaps it before stopping/reaping
 the CPU server. It never forcibly kills a renderer as GPU reclamation. A missing
@@ -99,6 +108,14 @@ keys and rejecting positional edits to scrollback. It is not an editable widget
 document. Its Quake bitmap font shows `?` for unsupported glyphs; UTF-8 input is
 not an assertion of Unicode font coverage. Focus/menu changes release held game
 bindings. Gamepad A selects menu items, B cancels and Start opens the menu.
+
+For x86, fsd's `assets-root` exposes the Quake directory as the read-only `assets`
+service, and the broker grants `assets` and `net/datagram` to the launcher. The
+packaged profiles configure this alongside the existing document/source roots.
+Existing installations need the matching boot image and updated broker/fsd
+profile before shipping this catalog. The VM acceptance exercises the normal
+catalog, real local UDP gameplay and launcher close/reopen with the exact
+guest-built game/session. Physical GPU validation remains separate.
 
 The exact packaged PAK and Mesa/shim/loader closure must be audited on every
 platform; frontend/session/server share one source pin/protocol. CPU host tests
