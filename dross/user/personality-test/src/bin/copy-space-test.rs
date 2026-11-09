@@ -113,7 +113,8 @@ fn invariants() {
     );
 }
 fn oom(system: Handle, bounded: bool) {
-    let account = sys::account_create(system, 6 * PAGE).unwrap();
+    // Room for the retry: the target's and the image's roots, a copy, its tables, and its mapping's 256 bytes.
+    let account = sys::account_create(system, 6 * PAGE + 256).unwrap();
     let p = process(None, "oom-source");
     let target = process(Some(account), "oom-target");
     let small = process(None, "retry-source");
@@ -224,7 +225,7 @@ fn paged_copy(bounded: bool) {
 fn windowed(system: Handle, bounded: bool) {
     const BIG: u64 = 256 << 20;
     let big = sys::mem_create(BIG, 0).unwrap();
-    let account = sys::account_create(system, 6 * PAGE).unwrap();
+    let account = sys::account_create(system, 6 * PAGE + 256).unwrap();
     let source = process(None, "window-source");
     let target = process(Some(account), "window-target");
     map(source, big, BIG / 2, PAGE, 0x400000, vm::READ | vm::WRITE);
@@ -461,8 +462,10 @@ fn workload(system: Handle, bounded: bool) {
     );
     if bounded {
         assert_eq!(partial, 0);
+        // A beat for each 10 ms time slice, up to three, and no wait of three slices: under HVF the whole copy
+        // takes about 20 ms, and with ten guests on the host one wait took 20.003 ms.
         assert!(
-            beats > 2 && gap < elapsed / 2,
+            beats > (elapsed / 10_000_000).min(2) && gap < (elapsed / 2).max(30_000_000),
             "copy must service its same-CPU runnable peer"
         );
     }
