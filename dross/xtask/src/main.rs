@@ -140,9 +140,16 @@ impl Build {
         Ok(())
     }
 
+    /// Copies an artifact into DIR whole or not at all: a partial copy (a full disk) leaves nothing a later step
+    /// could take for the artifact.
     fn copy(&self, from: &str, to: &str) -> Result<PathBuf> {
         let dest = self.o.out.join(to);
-        fs::copy(self.root.join(from), &dest).map_err(|e| format!("{from}: {e}"))?;
+        let partial = self.o.out.join(format!("{to}.partial"));
+        if let Err(e) = fs::copy(self.root.join(from), &partial) {
+            let _ = fs::remove_file(&partial);
+            return Err(format!("copying {from} to {}: {e}", dest.display()));
+        }
+        fs::rename(&partial, &dest).map_err(|e| e.to_string())?;
         Ok(dest)
     }
 }
