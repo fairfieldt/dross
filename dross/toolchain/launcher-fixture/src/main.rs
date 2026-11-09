@@ -1,4 +1,4 @@
-//! Actual desktop launcher + native client + hosted graphics/local server.
+//! Actual desktop launcher, native renderer and local server lifecycle.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -49,33 +49,43 @@ fn main(handle: Handle) -> i32 {
             .is_err()
     );
     dross_rt::println!("ok: launcher assets are readable, confined and read-only");
-    let (driver, ethernet) = sys::channel_create().unwrap();
-    sys::channel_write(
-        driver,
-        &[
-            b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0,
-        ],
-        &[],
-    )
-    .unwrap();
-    let (ready, report) = sys::channel_create().unwrap();
-    let netd = bootstrap::spawn(
-        required("netd-image"),
-        "launcher-loopback-netd",
-        Builder::default()
-            .handle("ethernet", ethernet)
-            .handle("service", required("net-service"))
-            .handle("services", required("net-admin"))
-            .handle("ready", report)
-            .value("ip", "10.0.0.1")
-            .value("prefix", "24"),
-        u64::MAX,
-    )
-    .unwrap();
+    let hardware = b.handle("gpu").is_some();
     let mut packet = [0; 64];
-    let (n, h) = sys::channel_read(ready, &mut packet, &mut [], sys::after_ms(10_000)).unwrap();
-    assert!(n > 0 && h == 0);
-    sys::close(ready).unwrap();
+    let private_network = if hardware {
+        None
+    } else {
+        Some({
+            let (driver, ethernet) = sys::channel_create().unwrap();
+            sys::channel_write(
+                driver,
+                &[
+                    b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232,
+                    3, 0, 0,
+                ],
+                &[],
+            )
+            .unwrap();
+            let (ready, report) = sys::channel_create().unwrap();
+            let netd = bootstrap::spawn(
+                required("netd-image"),
+                "launcher-loopback-netd",
+                Builder::default()
+                    .handle("ethernet", ethernet)
+                    .handle("service", required("net-service"))
+                    .handle("services", required("net-admin"))
+                    .handle("ready", report)
+                    .value("ip", "10.0.0.1")
+                    .value("prefix", "24"),
+                u64::MAX,
+            )
+            .unwrap();
+            let (n, h) =
+                sys::channel_read(ready, &mut packet, &mut [], sys::after_ms(10_000)).unwrap();
+            assert!(n > 0 && h == 0);
+            sys::close(ready).unwrap();
+            (driver, netd)
+        })
+    };
     for round in 0..2 {
         let (control, launcher_control) = sys::channel_create().unwrap();
         let (observe, game_observer) = sys::channel_create().unwrap();
@@ -89,10 +99,21 @@ fn main(handle: Handle) -> i32 {
             .handle("control", launcher_control)
             .handle("grant/oscar-quake-session/observer", game_observer)
             .value("start", "quake-wgpu")
-            .value("gpu-software", "1")
             .value("gpu-backend", "vulkan")
-            .value("quake", "/quake")
+            .value("quake", b.value("quake").unwrap_or("/quake"))
             .value("boot-epoch", b.value("boot-epoch").unwrap());
+        boot = if hardware {
+            let mut boot = dross_rt::protocol::gpu::connections(&b, boot)
+                .unwrap()
+                .value("gpu-hardware", "1");
+            if let Some(bus) = b.value("gpu-bus") {
+                boot = boot.value("gpu-bus", bus);
+            }
+            boot
+        } else {
+            boot.value("gpu-software", "1")
+        };
+
         for (name, h) in &b.handles {
             if name.starts_with("module/") || name.starts_with("file/") || name == "apps" {
                 boot = boot.handle(
@@ -140,14 +161,16 @@ fn main(handle: Handle) -> i32 {
         for h in [launcher, control, observe] {
             sys::close(h).unwrap();
         }
-        dross_rt::println!("ok: launcher round {round}: native game, graphics and server reaped");
+        dross_rt::println!("ok: launcher round {round}: native game and server reaped");
     }
-    sys::close(driver).unwrap();
-    if sys::process_wait(netd, sys::after_ms(3000)).is_err() {
-        sys::process_terminate(netd, 0).unwrap();
-        sys::process_wait(netd, sys::after_ms(2000)).unwrap();
+    if let Some((driver, netd)) = private_network {
+        sys::close(driver).unwrap();
+        if sys::process_wait(netd, sys::after_ms(3000)).is_err() {
+            sys::process_terminate(netd, 0).unwrap();
+            sys::process_wait(netd, sys::after_ms(2000)).unwrap();
+        }
+        sys::close(netd).unwrap();
     }
-    sys::close(netd).unwrap();
     dross_rt::println!("ok: native Quake launcher close/reopen acceptance");
     0
 }

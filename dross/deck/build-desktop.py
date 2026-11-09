@@ -75,15 +75,16 @@ def tool_library_path():
 def network_driver_lines(args):
     wifi = getattr(args, 'wifi_credentials', None) is not None
     data = getattr(args, 'data', False)
-    full = not getattr(args, 'check', False)
+    full = not getattr(args, 'check', False) or getattr(args, 'full_check', False)
     lines = ['channel disk', 'mount data /data'] if data else []
     if full:
         lines += ['channel services', 'channel netadmin']
         if data:
             lines += ['channel fsadmin', 'channel fsready']
+        lines += full_check_channels(args)
         lines += ['broker @netadmin=admin/net ' + ('@fsadmin=admin/files ' if data else '')
                   + '@services=view/desktop %rules/desktop='
-                  + ('files:files,source:files,assets:files,' if data else '') + 'net/connect:network,net/datagram:network']
+                  + ('files:files,source:files,assets:files,' if data else '') + 'net/connect:network,net/datagram:network' + full_check_views(args)]
     sd = getattr(args, 'sd_data', False)
     if sd:
         lines.append(f'native sdhcid @disk=block @module/sdhcid=self-image %source={args.source_sha} '
@@ -104,6 +105,44 @@ def network_driver_lines(args):
 
 def font_grants():
     return ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+
+
+def full_check_channels(args):
+    return ['channel check-probe', 'channel check-first', 'channel check-second'] if getattr(args, 'full_check', False) else []
+
+
+def full_check_views(args):
+    if not getattr(args, 'full_check', False):
+        return ''
+    return (' @check-probe=view/check-probe @check-first=view/check-first @check-second=view/check-second '
+            '%rules/check-probe=assets:files %rules/check-first=assets:files,net/datagram:network '
+            '%rules/check-second=assets:files,net/datagram:network')
+
+
+def full_check_lines(args, geometry, gpu):
+    if not getattr(args, 'full_check', False):
+        return []
+    modules = ' '.join(f'@module/{name}=module/{name}' for name in package_apps.ship.PROGRAMS)
+    return [
+        'require fsready 60000 7265616479',
+        f'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @{gpu}-windowd=gpu '
+        '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
+        f'{package_apps.font_grants()} %app=none {geometry}',
+        f'native-check dross-quake-launcher-fixture 0 @launch=windowd @{gpu}-launcher=gpu '
+        '@check-probe=probe @check-first=services1 @check-second=services2 '
+        '@module/oscar-launcher=launcher-image @module/apps.conf=apps '
+        f'{modules} {package_apps.font_grants()} %quake=/data/quake {geometry}',
+    ]
+
+
+def add_full_check_files(args, files):
+    if not getattr(args, 'full_check', False):
+        return
+    native = ROOT / 'desktop/target/x86_64-unknown-none/release'
+    files.update(args.programs)
+    files['apps.conf'] = (ROOT / 'desktop/oscar/apps.conf').read_bytes()
+    files['oscar-launcher'] = (native / 'oscar-launcher').read_bytes()
+    files['dross-quake-launcher-fixture'] = (ROOT / 'toolchain/launcher-fixture/target/x86_64-unknown-none/release/dross-quake-launcher-fixture').read_bytes()
 
 
 def native_gpu_grants(args):
@@ -213,6 +252,7 @@ def main(profile="deck"):
                         'for the data tree')
     args = parser.parse_args()
     args.profile = profile
+    args.full_check = args.check and (args.data or args.sd_data) and args.quake_data is not None
     if args.sd_data:
         args.data = True
         if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
@@ -236,11 +276,11 @@ def main(profile="deck"):
                 parser.error(f'--{name.replace("_", "-")} needs numeric IPv4:port')
     if not args.webb3 or any(c.isspace() for c in args.webb3):
         parser.error('--webb3 needs one server name and port')
-    if not args.check and not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
+    if (not args.check or args.full_check) and not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
         parser.error('the full desktop needs --source-sha from its verified source archive')
     if not args.check and (not args.data or not args.quake_data):
         parser.error('the full desktop needs --data and --quake-data')
-    if args.six and (not args.data or args.check):
+    if args.six and (not args.data or (args.check and not args.full_check)):
         parser.error('--six needs --data, and has no bounded check')
     if args.wifi_credentials:
         try:
@@ -296,7 +336,7 @@ def main(profile="deck"):
              '--bin', 'sdhcid', '--release', '--target', 'x86_64-unknown-none', '--target-dir', OUT / 'sd-cargo'],
             env={**os.environ, 'DROSS_BUILD_SHA': args.source_sha, 'DROSS_SOURCE_SHA': args.source_sha})
     # The Mac's network broker runs in its checks too.
-    if not args.check or profile == 'indite':
+    if not args.check or args.full_check or profile == 'indite':
         run(['cargo', 'build', '-p', 'dross-serviced', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
@@ -308,7 +348,7 @@ def main(profile="deck"):
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     if args.six:
         run(['python3', ROOT / 'linux/selfhost/fetch.py'])
-    if not args.check:
+    if not args.check or args.full_check:
         if profile == 'deck':
             run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-keyboard',
                  '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
@@ -321,6 +361,9 @@ def main(profile="deck"):
             for name in (TRASHCAN, TRASHCAN_MODEL, TRASHCAN_MTP):
                 (OUT / 'data-root' / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(args.trashcan / name, OUT / 'data-root' / name)
+    if args.full_check:
+        run(['cargo', 'build', '--release', '--manifest-path', ROOT / 'toolchain/launcher-fixture/Cargo.toml',
+             '--target', 'x86_64-unknown-none'])
     if profile == 'indite':
         subprocess.run(['cargo', 'build', '-p', 'ethd', '--release', '--target', 'x86_64-unknown-linux-musl',
                         '--target-dir', str(OUT / 'driver-cargo')], cwd=driver, check=True,
@@ -343,7 +386,7 @@ def stage(args, mesa, target):
         files['sdhcid'] = (OUT / 'sd-cargo/x86_64-unknown-none/release/sdhcid').read_bytes()
         args.sd_module_bytes = len(files['sdhcid'])
         args.sd_module_sha = hashlib.sha256(files['sdhcid']).hexdigest()
-    if not args.check:
+    if not args.check or args.full_check:
         files['serviced'] = (binaries / 'serviced').read_bytes()
         files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
     files['dross.elf'] = (binaries / 'dross').read_bytes()
@@ -363,6 +406,7 @@ def stage(args, mesa, target):
         files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
         files.update(args.programs)
         files['oscar-keyboard'] = (desktop / 'target/x86_64-unknown-none/release/oscar-keyboard').read_bytes()
+    add_full_check_files(args, files)
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
@@ -378,8 +422,9 @@ def stage(args, mesa, target):
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %rotation=90 %gpu-bus=4')
     gpu_channels, gpud_clients = gpu_clients(['gpu-vkcheck', 'gpu-vkshare', 'gpu-raycheck']
-        + (['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck'] if args.check else ['gpu-session', 'gpu-launcher']))
-    conf = ['check-timeout 45000', 'channel acpi-ready', *gpu_channels]
+        + (['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck'] if args.check else ['gpu-session', 'gpu-launcher'])
+        + (['gpu-check-windowd', 'gpu-check-launcher'] if args.full_check else []))
+    conf = ['check-timeout 240000' if args.full_check else 'check-timeout 45000', 'channel acpi-ready', *gpu_channels]
     acpi_args = ['@acpi=firmware', '@acpi-ready=ready', '%stage=initialize', '%cpu=0', '%ecam=$ecam']
     for i, (address, size) in enumerate(ACPI_PORTS):
         conf.append(f'ioport acpi-port{i} {address:#x} {size:#x}')
@@ -399,7 +444,7 @@ def stage(args, mesa, target):
         *network_driver_lines(args),
         'native usbd @seat=seat %controller=0x0404 %width=1280 %height=800',
         'native deck-power @i8042=i8042 @ec-mmio=ec-mmio',
-        f'native unix-netd @ethernet=ethernet @network=service @netready=ready ' + ('' if args.check else '@netadmin=services ') + f'%ip={args.address.ip} '
+        f'native unix-netd @ethernet=ethernet @network=service @netready=ready ' + ('' if args.check and not args.full_check else '@netadmin=services ') + f'%ip={args.address.ip} '
             f'%prefix={args.address.network.prefixlen} %gateway={args.gateway}',
         'wait netready 15000',
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
@@ -417,7 +462,8 @@ def stage(args, mesa, target):
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
-        conf += [session_check_line(geometry, values), 'reboot', f'sleep {check_observation_ms(args)}']
+        conf += [session_check_line(geometry, values)] + full_check_lines(args, geometry, 'gpu-check')
+        conf += ['reboot', f'sleep {check_observation_ms(args)}']
     else:
         conf += ['require fsready 60000 7265616479',
                  'check busybox 0 cat /etc/dross-build.json',
@@ -468,6 +514,7 @@ def stage_mac(args, mesa, target):
         files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
         for name in ['oscar-session', 'oscar-launcher']:
             files[name] = (native / name).read_bytes()
+    add_full_check_files(args, files)
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
                     VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
     values = ' '.join(f'%{key}={value}' for key, value in graphics.items())
@@ -475,11 +522,13 @@ def stage_mac(args, mesa, target):
     environment = ' '.join(f'{k}={v}' for k, v in graphics.items()) + ' GPUD_CHANNEL=bootstrap'
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %gpu-bus=6')
-    trashcan = args.check and args.data or bool(getattr(args, 'trashcan', None))
+    trashcan = args.check and args.data and not args.full_check or bool(getattr(args, 'trashcan', None))
     gpu0 = ['gpu0-vkcheck'] if args.check else []
     # No ray check: RADV offers no ray tracing on Tahiti (results/gpud-channels-1917/indite-full/run-1).
     gpu1 = (['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
             if args.check else ['gpu1-session', 'gpu1-launcher'])
+    if args.full_check:
+        gpu1 += ['gpu1-check-windowd', 'gpu1-check-launcher']
     if trashcan:
         gpu0.append('gpu0-trash')
         gpu1.append('gpu1-trash')
@@ -489,9 +538,9 @@ def stage_mac(args, mesa, target):
     conf = ['check-timeout 240000' if args.check else 'check-timeout 600000', *(['mount data /data'] if data else []),
             'channel disk', 'channel fsready', 'channel seat', 'channel scanout', 'channel launch',
             'channel ethernet', 'channel netready', 'channel netadmin', 'channel fsadmin', 'channel services',
-            *channels0, *channels1,
+            *channels0, *channels1, *full_check_channels(args),
             'broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop '
-                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network',
+                '%rules/desktop=files:files,source:files,assets:files,net/connect:network,net/datagram:network' + full_check_views(args),
             'netservice network',
             'start ethd serve 0000:0c:00.0 @ethernet=ethernet',
             'native usbd @seat=seat @disk=block %width=$display-width %height=$display-height',
@@ -514,6 +563,7 @@ def stage_mac(args, mesa, target):
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
         conf.append(session_check_line(geometry, values))
+        conf += full_check_lines(args, geometry, 'gpu1-check')
         if trashcan:
             # Loading the model from the disk takes a while; then one answer from the Responses API.
             conf.append('check busybox 0 sh /usr/share/dross/trashcan-check.sh')
@@ -594,12 +644,15 @@ def runtime_root(args, mesa):
             tar.addfile(info)
         if args.check and args.data and args.profile == 'indite':
             data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.replace('ADDRESS', str(args.address.ip)).encode(), 0o755)
-        if args.check:
+        if args.check and not args.full_check:
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
-        if not args.check:
+        if not args.check or args.full_check:
             package_apps.add_root_assets(tar)
-            data('etc/dross-build.json', (OUT / 'apps-manifest.json').read_bytes())
+            record = json.loads((OUT / 'apps-manifest.json').read_text())
+            if args.full_check:
+                record.update(check=True, full_native_graphics_check=True)
+            data('etc/dross-build.json', (json.dumps(record, indent=2) + '\n').encode())
             for name in ['tailscale', 'tailscaled']:
                 data('usr/bin/' + name, (OUT / 'tailnet' / name).read_bytes(), 0o755)
             # Available after the user's enrollment choice. State belongs on the writable data disk.

@@ -1,0 +1,44 @@
+"""Explicit native GPU authority and ordinary full-app check closure."""
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+spec = importlib.util.spec_from_file_location('native_desktop_builder', HERE/'build-desktop.py')
+builder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(builder)
+
+class NativeGraphicsBuilder(unittest.TestCase):
+    def test_native_deck_driver_has_exact_memory_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            for index, name in enumerate(builder.FW_NAMES):
+                (directory/f'vangogh_{name}.bin').write_bytes(bytes(index + 1))
+            grants = builder.native_gpu_grants(types.SimpleNamespace(profile='deck', firmware=directory))
+            self.assertIn('@acpi-vfct=vfct', grants)
+            self.assertIn('@/discovery.bin=discovery', grants)
+            for index, name in enumerate(builder.FW_NAMES):
+                self.assertIn(f'@/lib/firmware/amdgpu/vangogh_{name}.bin=firmware/amdgpu/vangogh_{name}.bin', grants)
+                self.assertIn(f'%firmware-size/amdgpu/vangogh_{name}.bin={index+1}', grants)
+
+    def test_full_check_uses_real_launcher_apps_and_private_gpu_connections(self):
+        args = types.SimpleNamespace(full_check=True)
+        lines = builder.full_check_lines(args, '%gpu-bus=4 %width=1280 %height=800', 'gpu-check')
+        text = '\n'.join(lines)
+        self.assertIn('native oscar-session ', text)
+        self.assertIn('native-check dross-quake-launcher-fixture 0 ', text)
+        self.assertIn('@gpu-check-windowd=gpu', text)
+        self.assertIn('@gpu-check-launcher=gpu', text)
+        self.assertIn('@module/oscar-quake-wgpu=module/oscar-quake-wgpu', text)
+        self.assertNotIn('oscar-wgpu-service', text)
+        self.assertIn('%quake=/data/quake', text)
+        self.assertEqual(len(builder.full_check_channels(args)), 3)
+        self.assertIn('%rules/check-first=assets:files,net/datagram:network', builder.full_check_views(args))
+        self.assertEqual(builder.full_check_lines(types.SimpleNamespace(full_check=False), '', ''), [])
+
+if __name__ == '__main__':
+    unittest.main()

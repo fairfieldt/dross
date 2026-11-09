@@ -71,3 +71,13 @@ Only acknowledged normal process exits permit reset. A failed or uncertain
 close retains custody and backing; no graphics owner is forcibly killed.
 The existing platform watchdog remains independent recovery, and a watchdog
 return is not checked native graphics shutdown acceptance.
+
+The ordinary `cargo xtask image deck` and `cargo xtask image indite` builders
+accept `--check --data --quake-data DIRECTORY` together. That builds the full
+application/data closure and runs the existing real launcher close/reopen test
+with the production native compositor, direct RADV Quake and local server.
+Each round requires 30 observed world frames before cooperative close and normal
+reap. The existing physical presentation/terminal checks also run; init then
+closes presentation and proves gpud DMA shutdown before normal return. Omitting
+Quake inputs preserves the narrower presentation-only check. Neither a built
+image nor this documented test contract is a passing hardware receipt.
