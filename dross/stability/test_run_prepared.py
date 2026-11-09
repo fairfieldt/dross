@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -125,6 +126,27 @@ class LeaseWaitTests(unittest.TestCase):
     def test_cancels_a_ticket_it_stops_waiting_for(self):
         calls = self.wait_with([2, 3])
         self.assertIn('cancel', calls[-1])
+
+    def assert_failed_wait_cancels(self, fail, error_type):
+        calls = []
+        original = signal.getsignal(signal.SIGTERM)
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if 'wait' in cmd: return fail()
+            if 'cancel' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+            raise AssertionError(cmd)
+        with tempfile.TemporaryDirectory() as temp, patch.object(run_prepared.subprocess, 'run', side_effect=run):
+            with self.assertRaises(error_type):
+                run_prepared.await_lease('indite', 5, Path(temp))
+        self.assertIn('cancel', calls[-1])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), original)
+
+    def test_sigterm_cancels_queued_ticket_and_restores_handler(self):
+        self.assert_failed_wait_cancels(lambda: signal.raise_signal(signal.SIGTERM), KeyboardInterrupt)
+
+    def test_wait_process_timeout_cancels_queued_ticket(self):
+        def timeout(): raise subprocess.TimeoutExpired(['gpuq', 'wait'], 3620)
+        self.assert_failed_wait_cancels(timeout, subprocess.TimeoutExpired)
 
 
 @patch.object(run_prepared.controller_identity, 'inspect', new=lambda target: {'test': True})
