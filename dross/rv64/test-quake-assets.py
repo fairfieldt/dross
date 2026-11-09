@@ -28,11 +28,11 @@ for i, command in enumerate(commands):
     with (a.out / f'build-{i}.log').open('w') as log:
         subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
 config = a.out / 'init.conf'
-config.write_text('check-timeout 60000\nnative-check rv-quake-assets-check 0 @module/fsd=module/fsd @module/quake-assets=module/quake-assets @module/serviced=module/serviced\nreboot\n')
+config.write_text('check-timeout 60000\nnative-check rv-quake-assets-check 0 @module/fsd=module/fsd @module/quake-assets=module/quake-assets @module/serviced=module/serviced @module/unix-netd=module/unix-netd\nreboot\n')
 native = ROOT / 'target/riscv64gc-unknown-none-elf/release'
 modules = {'init': native / 'init', 'fsd': native / 'fsd', 'serviced': native / 'serviced',
            'rv-quake-assets-check': ROOT / 'rv64/quake-assets-check/target/riscv64gc-unknown-none-elf/release/rv-quake-assets-check',
-           'quake-assets': a.assets, 'init.conf': config}
+           'unix-netd': ROOT / 'unix/target/riscv64/esp/modules/unix-netd', 'quake-assets': a.assets, 'init.conf': config}
 bundle = a.out / 'bundle'
 pack(bundle, list(modules.items()))
 kernel = ROOT / 'target/dross-rv64-plain.Image'
@@ -42,7 +42,7 @@ with (a.out / 'serial.log').open('w') as log:
     result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
 serial = (a.out / 'serial.log').read_text()
 markers = [f'quake-assets-check: source {source}', 'ok: native RAM assets round 0', 'ok: native RAM assets round 1',
-           'ok: RAM assets preserve home registration and reap fsd/block worker', 'init: all checks passed']
+           'ok: native Quake broker datagram grant exchanges loopback UDP', 'ok: RAM assets preserve home registration and reap fsd/block worker', 'init: all checks passed']
 def artifact(path):
     return {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
 record = {'source': source, 'command': command, 'build_commands': commands, 'returncode': result.returncode,
