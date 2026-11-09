@@ -22,6 +22,7 @@ p.add_argument('--initrd', type=Path, help='module bundle, for rv-desktop with M
 p.add_argument('--memory', default='256M')
 p.add_argument('--require', action='append', default=[], help='another line the log must contain')
 p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
+p.add_argument('--overflow-test', action='store_true', help='overflow a kernel stack, which must be reported')
 a = p.parse_args()
 if a.machine == 'sifive_u' and a.cpus > 4:
     p.error('sifive_u has 4 application harts')
@@ -44,6 +45,8 @@ elif a.machine == 'sifive_u':
     subprocess.run(dump, check=True, capture_output=True)
     seeded.write_bytes(with_seed(seeded.read_bytes(), os.urandom(32)))
     cmd += ['-dtb', str(seeded)]
+if a.overflow_test:
+    cmd += ['-append', 'dross.overflow-test']
 required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'page-table allocation rollback and retry passed',
             b'all 4 partial ELF preparation failures reclaim account and retry',
@@ -58,6 +61,8 @@ if a.program == 'rv-desktop':
                 b'rv-desktop: compositor, terminal and surface reclamation PASS']
 required.append(b'physical DMA pin, rollback and quiescent reclamation passed')
 required += [line.encode() for line in a.require]
+if a.overflow_test:
+    required = [b'audit: overflowing a', b'panic on cpu 0', b'kernel stack overflow: sepc']
 with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector()
@@ -93,9 +98,9 @@ with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PI
         code = child.wait(timeout=2)
         missing = [s.decode() for s in required if s not in output]
         failures = [s.decode() for s in [b'panic on cpu', b'panicked at', b'halted (failure)'] if s in output]
-        if failures:
+        if failures and not a.overflow_test:
             raise RuntimeError(f'Kernel/program failure: {failures}; see {a.log}')
-        if (code != 0 and not (halted and code == -15)) or missing:
+        if (code != 0 and not (halted and code == -15) and not a.overflow_test) or missing:
             raise RuntimeError(f'QEMU status {code}, missing checks: {missing}; see {a.log}')
     finally:
         if child.poll() is None:

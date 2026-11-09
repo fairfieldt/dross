@@ -97,6 +97,9 @@ pub fn run<H: Hooks>(boot: Boot<'_, '_>, hooks: &H) -> ! {
         crate::park::audit_test();
         crate::object::audit_test();
         crate::physical_dma::audit_test();
+        if fdt.chosen().bootargs().is_some_and(|args| args.split(' ').any(|arg| arg == "dross.overflow-test")) {
+            overflow_test();
+        }
     }
     start_cpus(fdt, hooks, boot.cpu, boot.hz);
     hooks.summary(crate::smp::online(), boot.hz);
@@ -237,6 +240,37 @@ fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
         .unwrap_or_else(|_| panic!("platform bootstrap"));
     process::spawn(H::INIT, &image, 0, Some(Entry::new(Object::Channel(theirs)))).unwrap();
     core::mem::forget(mine);
+}
+
+/// Recurses on a guarded kernel stack until it overflows, which must be reported as that: `dross.overflow-test`
+/// on the command line. The boot ends there.
+#[cfg(feature = "audit-test")]
+fn overflow_test() -> ! {
+    const PAGES: usize = 4;
+    #[inline(never)]
+    extern "C" fn deeper(depth: u64) -> u64 {
+        let mut frame = [depth; 16];
+        core::hint::black_box(&mut frame);
+        if core::hint::black_box(depth) == u64::MAX {
+            return 0;
+        }
+        deeper(depth + 1).wrapping_add(frame[depth as usize % 16])
+    }
+    extern "C" fn overflow() -> ! {
+        let depth = deeper(0);
+        panic!("overflow test returned from depth {depth}")
+    }
+    let base = mem::alloc_stack(PAGES);
+    let top = base + (PAGES * 4096) as u64;
+    crate::println!("audit: overflowing a {PAGES}-page kernel stack at {base:#x}");
+    cpu::this().stack_limit = base;
+    // SAFETY: a fresh stack of its own; nothing returns from it.
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("mv sp, {top}", "jalr {f}", top = in(reg) top, f = in(reg) overflow as extern "C" fn() -> ! as u64, options(noreturn));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov sp, {top}", "blr {f}", top = in(reg) top, f = in(reg) overflow as extern "C" fn() -> ! as u64, options(noreturn));
+    }
 }
 
 /// Starts init from the module bundle. Returns false when the firmware supplied none.
