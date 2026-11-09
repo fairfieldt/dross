@@ -33,7 +33,10 @@ if a.source and (len(a.source) != 40 or any(c not in '0123456789abcdef' for c in
 a.out = a.out.resolve()
 if 'target' in a.out.parts:
     p.error('--out must be outside target/')
+if a.out.exists() and any(a.out.iterdir()):
+    p.error('--out must be empty so earlier failure evidence cannot be overwritten')
 a.out.mkdir(parents=True, exist_ok=True)
+(a.out / 'run.json').write_text(json.dumps({'pid': os.getpid(), 'runtime': str(a.runtime), 'source': a.source}, indent=2) + '\n')
 
 def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), cwd=kwargs.pop('cwd', ROOT), check=True, **kwargs)
@@ -101,6 +104,7 @@ run(['python3', ROOT / 'linux/mkroot.py', out / 'root.img', '1024', out / 'base.
 remote = str(out) if local else '/storage/work/dross-pi-' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
 if not local:
     run(['ssh', a.host, 'mkdir -p ' + shlex.quote(remote + '/esp')])
+    run(['rsync', '-a', HERE / 'capture.py', a.host + ':' + remote + '/capture.py'])
     run(['rsync', '-a', str(esp) + '/', a.host + ':' + remote + '/esp/'])
     run(['rsync', '-az', '--sparse', str(out / 'root.img'), a.host + ':' + remote + '/root.img'])
 script = '''import pathlib,subprocess,sys
@@ -119,6 +123,12 @@ if local:
     shutil.copy(out / 'serial.log', a.out / 'serial.log')
 else:
     run(['rsync', '-a', a.host + ':' + remote + '/serial.log', a.out / 'serial.log'])
+# QEMU is stopped: retain small synthetic state, never a guest disk or a live account.
+if local:
+    run(['python3', HERE / 'capture.py', out / 'root.img', a.out / 'guest-state'])
+else:
+    run(['ssh', a.host, 'python3 ' + shlex.quote(remote + '/capture.py') + ' ' + shlex.quote(remote + '/root.img') + ' ' + shlex.quote(remote + '/guest-state')])
+    run(['rsync', '-a', a.host + ':' + remote + '/guest-state/', str(a.out / 'guest-state') + '/'])
 log = (a.out / 'serial.log').read_text(errors='replace')
 print('\n'.join(log.splitlines()[-30:]))
 source_sha = a.source or run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
