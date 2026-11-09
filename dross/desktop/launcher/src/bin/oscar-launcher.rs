@@ -248,6 +248,7 @@ struct Desktop<'a> {
     available: Vec<App>,
     running: Vec<Handle>,
     managed: Vec<(Handle, Handle)>,
+    graphics_owned: Vec<Handle>,
 }
 impl Desktop<'_> {
     fn stop_requested(&mut self) -> bool {
@@ -279,6 +280,13 @@ impl Desktop<'_> {
                 sys::process_info(*process)
             );
             if self.managed.iter().any(|(p, _)| p == process) {
+                continue;
+            }
+            if self.graphics_owned.contains(process) {
+                if sys::process_wait(*process, 0).is_err() {
+                    println!("launcher: graphics owner must close normally; custody retained");
+                    clean = false;
+                }
                 continue;
             }
             if sys::process_wait(*process, 0).is_err()
@@ -732,12 +740,14 @@ impl Desktop<'_> {
         if let Some(control) = managed {
             self.managed.push((process, control));
         }
+        if entry.command == "quake" { self.graphics_owned.push(process); }
         self.running.push(process);
         Ok(())
     }
 
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
+        self.graphics_owned.retain(|process| sys::process_wait(*process, 0).is_err());
         self.managed.retain(|(process, control)| {
             if sys::process_wait(*process, 0).is_ok() {
                 let _ = sys::close(*control);
@@ -872,6 +882,7 @@ fn main(bootstrap: Handle) -> i32 {
         available: Vec::new(),
         running: Vec::new(),
         managed: Vec::new(),
+        graphics_owned: Vec::new(),
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());

@@ -9,6 +9,9 @@ use dross_rt::bootstrap::{self, Bootstrap, Builder};
 use dross_rt::{println, sys, Handle};
 
 dross_rt::main!(main);
+// Private controls are held by init, never delegated to applications.
+static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
+
 
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("bootstrap");
@@ -24,11 +27,14 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
+    let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") && line.get(1) == Some(&"gpud"));
+    let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
         let (client, server) = sys::channel_create().expect("personality channel");
         let mut seed = Builder::default().handle("service", server).handle("resource/system", sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system")).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+        if let Some((_, client)) = shutdown { seed = seed.handle("native-shutdown", client); }
         if let Some(rootfs) = b.handle("module/rootfs.tar") { seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs")); }
         bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
         sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0]).expect("register unixd");
@@ -233,7 +239,7 @@ fn main(boot: Handle) -> i32 {
                 let Some(end) = words.get(1).and_then(|c| channels.iter_mut().find(|(n, _)| n == c)).and_then(|(_, e)| e.pop()) else {
                     println!("init.conf: wait: no free end of channel {:?}", words.get(1));
                     ok = false;
-                    if words[0]=="require" {sys::system_exit(system,1);}
+                    if words[0]=="require" {checked_exit(system, 1);}
                     continue;
                 };
                 let mut buf = [0u8; 64];
@@ -248,7 +254,7 @@ fn main(boot: Handle) -> i32 {
                 ok &= accepted;
                 if words[0]=="require" && !accepted {
                     println!("required service was not ready; stopping this boot");
-                    sys::system_exit(system,1);
+                    checked_exit(system, 1);
                 }
             }
             "root" if words.len() >= 3 => {
@@ -314,12 +320,59 @@ fn main(boot: Handle) -> i32 {
     if !test {
         println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
         if !reboot {
-            let n = sys::notify_create().unwrap();
-            let _ = sys::notify_wait(n, dross_rt::FOREVER);
+            if let Some((listener, _)) = shutdown {
+                loop {
+                    let mut request = [0u8; 4];
+                    let result = sys::channel_read(listener, &mut request, &mut [], dross_rt::FOREVER);
+                    if result != Ok((4, 0)) || &request != b"stop" { continue; }
+                    let status = if drain_graphics() { 0i64 } else { -16i64 };
+                    let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+                }
+            } else {
+                let n = sys::notify_create().unwrap();
+                let _ = sys::notify_wait(n, dross_rt::FOREVER);
+            }
         }
     }
     println!("{}", if ok { "all checks passed" } else { "checks FAILED" });
-    sys::system_exit(system, if ok { 0 } else { 1 })
+    checked_exit(system, if ok { 0 } else { 1 })
+}
+
+/// Stop applications and presentation before asking gpud to prove DMA drain.
+fn drain_graphics() -> bool {
+    GRAPHICS.with(|owners| {
+        for kind in ["oscar-launcher", "oscar-session", "gpud"] {
+            for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
+                let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
+                if sys::channel_write(*control, command, &[]).is_err() {
+                    println!("graphics shutdown: {name} control unavailable; custody retained");
+                    return false;
+                }
+                let mut reply = [0u8; 8];
+                if sys::channel_read(*control, &mut reply, &mut [], sys::after_ms(40_000)) != Ok((8, 0)) || i64::from_le_bytes(reply) != 0 {
+                    println!("graphics shutdown: {name} did not acknowledge drain; custody retained");
+                    return false;
+                }
+                if sys::process_wait(*process, sys::after_ms(5000)) != Ok(0) {
+                    println!("graphics shutdown: {name} did not exit normally; custody retained");
+                    return false;
+                }
+                let _ = sys::close(*process);
+                let _ = sys::close(*control);
+                *process = Handle(0);
+                *control = Handle(0);
+            }
+        }
+        println!("graphics shutdown: native applications, display and GPU drained");
+        true
+    })
+}
+fn checked_exit(system: Handle, status: u64) -> ! {
+    if !drain_graphics() {
+        let wait = sys::notify_create().expect("retained graphics epoch");
+        loop { let _ = sys::notify_wait(wait, dross_rt::FOREVER); }
+    }
+    sys::system_exit(system, status)
 }
 
 type Channels<'a> = alloc::vec::Vec<(&'a str, alloc::vec::Vec<Handle>)>;
@@ -397,6 +450,39 @@ fn include(b: &Bootstrap, channels: &mut Channels, path: &str) -> bool {
     ok
 }
 
+/// Copy the live platform's VFCT table from the already scoped ACPI maps.
+/// The driver receives only the table bytes, with no writable or physical grant.
+fn acpi_vfct(b: &Bootstrap) -> Option<Handle> {
+    let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>().ok(), |s| u64::from_str_radix(s, 16).ok());
+    let mut table = b.value("vfct")?.split_whitespace();
+    let physical = number(table.next()?)?;
+    let length = number(table.next()?)?;
+    if !(36..=16 * 1024 * 1024).contains(&length) || table.next().is_some() { return None; }
+    for (name, value) in &b.values {
+        let Some(index) = name.strip_prefix("acpi-map/") else { continue };
+        let mut map = value.split_whitespace();
+        let base = number(map.next()?)?;
+        let size = number(map.next()?)?;
+        if physical < base || physical.checked_add(length)? > base.checked_add(size)? { continue; }
+        let source = b.handle(&alloc::format!("acpi/{index}"))?;
+        let at = sys::vm_map(source, 0, size, 0, dross_abi::vm::READ).ok()?;
+        let bytes = unsafe { core::slice::from_raw_parts((at + physical - base) as *const u8, length as usize) };
+        let memory = sys::mem_create(length, 0).ok();
+        let result = memory.and_then(|memory| {
+            let result = sys::vm_map(memory, 0, length.next_multiple_of(4096), 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok().and_then(|dest| {
+                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()); }
+                sys::vm_unmap(dest, length.next_multiple_of(4096)).ok()?;
+                sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).ok()
+            });
+            let _ = sys::close(memory);
+            result
+        });
+        let _ = sys::vm_unmap(at, size);
+        return result;
+    }
+    None
+}
+
 /// A line's arguments: `@NAME=HANDLE` passes the next free end of channel NAME, or else a duplicate of init's
 /// own handle NAME (`module/...`, `display`), or for `@/PATH=HANDLE` a file on the root as memory, whose bytes
 /// mustn't be changed in place, as bootstrap handle HANDLE; `%KEY=VALUE` passes a value, and
@@ -417,6 +503,13 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
             };
             args.values.push((alloc::string::String::from(k), alloc::string::String::from(v)));
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
+            if (chan, name) == ("acpi-vfct", "vfct") {
+                match acpi_vfct(b) {
+                    Some(memory) => args.handles.push(("vfct".into(), memory)),
+                    None => println!("init.conf: exact VFCT capability unavailable"),
+                }
+                continue;
+            }
             if (chan,name)==("acpi","firmware") {
                 for (name,h) in b.handles.iter().filter(|(n,_)|n.starts_with("acpi/")) {
                     if let Ok(h)=sys::dup(*h,rights::ALL) {args.handles.push((name.clone(),h));}
@@ -549,6 +642,10 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 /// Starts a native program with explicit handles/values and an optional pcid connection.
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let img = image(b, &args.argv[0])?;
+    if args.argv[0] == "gpud" && !args.handles.iter().any(|(name, _)| name == "vfct") {
+        println!("native gpud requires the live platform VFCT grant");
+        return None;
+    }
     let cpu=args.values.iter().find(|(name,_)|name=="cpu").and_then(|(_,v)|v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     // Preserve joined legacy arguments alongside the SDK program/arg entries.
     let mut boot = builder(args, pci).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
@@ -562,9 +659,37 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         boot = boot.value("args", &args.argv[1..].join(" "));
     }
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
+    let owner = match name {
+        "gpud" if !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
+        "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => Some(("oscar-launcher", "control")),
+        "oscar-session" => Some(("oscar-session", "shutdown")),
+        _ => None,
+    };
+    let private = owner.map(|(_, name)| {
+        let (parent, child) = sys::channel_create().expect("graphics owner control");
+        boot = core::mem::take(&mut boot).handle(name, child);
+        parent
+    });
     match bootstrap::spawn(img, name, boot, cpu) {
-        Ok(process) => Some(process),
+        Ok(process) => {
+            if let Some((owner, _)) = owner {
+                let control = private.expect("owner control");
+                if owner == "gpud" {
+                    let mut ready = [0u8; 8];
+                    if sys::channel_read(control, &mut ready, &mut [], sys::after_ms(45_000)) != Ok((8, 0)) || i64::from_le_bytes(ready) != 0 {
+                        println!("native gpud did not acknowledge serving; custody retained");
+                        let wait = sys::notify_create().expect("retained driver epoch");
+                        loop { let _ = sys::notify_wait(wait, dross_rt::FOREVER); }
+                    }
+                }
+                GRAPHICS.with(|owners| owners.push((owner, process, control)));
+                // init retains its Process authority until checked shutdown.
+                return sys::dup(process, rights::ALL).ok();
+            }
+            Some(process)
+        },
         Err(e) => {
+            if let Some(control) = private { let _ = sys::close(control); }
             println!("{}: {e:?}", args.argv.join(" "));
             None
         }

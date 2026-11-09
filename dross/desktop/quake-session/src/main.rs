@@ -1,4 +1,4 @@
-//! Own a native Quake client, hosted graphics service and local CPU server.
+//! Own a native Quake client, the platform graphics service and local CPU server.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -182,6 +182,7 @@ fn run(bootstrap: Handle) -> Result<()> {
     if b.value("gpu-software") == Some("1") {
         graphics_boot = graphics_boot.value("software", "1");
     }
+    #[cfg(not(target_arch = "x86_64"))]
     let mut environment: Vec<String> = [
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
@@ -193,16 +194,15 @@ fn run(bootstrap: Handle) -> Result<()> {
     .iter()
     .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
     .collect();
+    #[cfg(not(target_arch = "x86_64"))]
     environment.push(String::from("DROSS_BOOTSTRAP=1"));
+    #[cfg(not(target_arch = "x86_64"))]
     let env: Vec<&str> = environment.iter().map(String::as_str).collect();
-    let mut graphics = Graphics {
-        process: hosted(
-            image(&b, "graphics-image")?,
-            "oscar-wgpu-service",
-            graphics_boot,
-            &env,
-        )?,
-    };
+    #[cfg(target_arch = "x86_64")]
+    let graphics_process = bootstrap::spawn(image(&b, "graphics-image")?, "oscar-wgpu-service", graphics_boot.value("program", "oscar-wgpu-service"), u64::MAX)?;
+    #[cfg(not(target_arch = "x86_64"))]
+    let graphics_process = hosted(image(&b, "graphics-image")?, "oscar-wgpu-service", graphics_boot, &env)?;
+    let mut graphics = Graphics { process: graphics_process };
     let (control, client_control) = sys::channel_create()?;
     let mut boot = Builder::default()
         .handle("window", image(&b, "window")?)

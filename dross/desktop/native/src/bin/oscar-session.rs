@@ -45,14 +45,19 @@ fn main(bootstrap: Handle) -> i32 {
             wb = wb.handle(n, *h);
         }
     }
-    // Supplying the GPU server image explicitly selects the Linux-compat adapter.
-    // Applications still receive the same native channel and surface capabilities.
+    // x86 uses the native static RADV compositor. Other architectures retain
+    // their supported platform adapter and the same window capabilities.
     let windowd = if let Some(image) = b.handle("module/oscar-windowd-gpu") {
+        #[cfg(not(target_arch = "x86_64"))]
         let environment = graphics_environment(&b);
+        #[cfg(not(target_arch = "x86_64"))]
         let env: alloc::vec::Vec<&str> = environment.iter().map(|s| s.as_str()).collect();
-        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpud connection").send().expect("windowd bootstrap");
-        sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(child))
-            .expect("spawn GPU windowd")
+        let child = dross_rt::protocol::gpu::connections(&b, wb).expect("gpud connection");
+        #[cfg(target_arch = "x86_64")]
+        let process = bootstrap::spawn(image, "oscar-windowd-gpu", child, u64::MAX);
+        #[cfg(not(target_arch = "x86_64"))]
+        let process = sys::spawn_linux(image, &["oscar-windowd-gpu"], &env, Some(child.send().expect("windowd bootstrap")));
+        process.expect("spawn GPU windowd")
     } else {
         bootstrap::spawn(
             b.handle("module/oscar-windowd").expect("windowd image"),
@@ -65,8 +70,10 @@ fn main(bootstrap: Handle) -> i32 {
     // With no program of its own, the session serves its `client/NAME` connections until it's told to end.
     if b.value("app") == Some("none") {
         let _ = sys::close(client);
-        let code = sys::process_wait(windowd, FOREVER).unwrap_or(1);
-        let _ = sys::close(control);
+        let closed = core::cell::Cell::new(false);
+        let code = wait_controlled(&b, windowd, control, &closed).unwrap_or(1);
+        if !closed.get() { let _ = sys::close(control); }
+        acknowledge(&b, code);
         return code as i32;
     }
     let doom = b.value("app") == Some("doom");
@@ -146,11 +153,35 @@ fn main(bootstrap: Handle) -> i32 {
             return 1;
         }
     };
-    oscar_desktop_native::session_finish::finish(
-        || sys::process_wait(app, FOREVER),
-        || sys::close(control),
+    let closed = core::cell::Cell::new(false);
+    let code = oscar_desktop_native::session_finish::finish(
+        || wait_controlled(&b, app, control, &closed),
+        || if closed.replace(true) { Ok(()) } else { sys::close(control) },
         || sys::process_wait(windowd, FOREVER),
-    )
+    );
+    acknowledge(&b, code as i64);
+    code
+}
+
+fn wait_controlled(b: &Bootstrap, process: Handle, lifetime: Handle, closed: &core::cell::Cell<bool>) -> Result<i64, dross_rt::Error> {
+    loop {
+        match sys::process_wait(process, sys::after_ms(100)) {
+            Ok(code) => return Ok(code),
+            Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {},
+            Err(error) => return Err(error),
+        }
+        if let Some(control) = b.handle("shutdown") {
+            let mut request = [0u8; 4];
+            if sys::channel_read(control, &mut request, &mut [], 0) == Ok((4, 0)) && &request == b"stop" && !closed.replace(true) {
+                sys::close(lifetime)?;
+            }
+        }
+    }
+}
+fn acknowledge(b: &Bootstrap, code: i64) {
+    if let Some(control) = b.handle("shutdown") {
+        let _ = sys::channel_write(control, &code.to_le_bytes(), &[]);
+    }
 }
 
 fn graphics_environment(b: &Bootstrap) -> alloc::vec::Vec<alloc::string::String> {

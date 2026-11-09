@@ -1,4 +1,14 @@
-//! Executes native graphics messages through the existing hosted wgpu backend.
+//! Executes native graphics messages using the platform GPU backend.
+#[cfg(target_os = "dross")]
+#[path = "../../../wgpu/src/gpu.rs"]
+pub mod gpu;
+#[cfg(target_os = "dross")]
+#[path = "../../../wgpu/src/native.rs"]
+pub mod native;
+#[cfg(not(target_os = "dross"))]
+pub use oscar_wgpu::{native, Backend, Gpu};
+#[cfg(target_os = "dross")]
+pub use gpu::{Backend, Gpu};
 use anyhow::{Result, anyhow, bail, ensure};
 use dross_rt::owned::OwnedHandle;
 use oscar_wgpu_wire::{self as wire, Command, Draw, Id, Request, Resource, Response};
@@ -426,7 +436,7 @@ impl Service {
                     )
                     .map_err(|e| anyhow!("graphics Memory map: {e:?}"))?;
                 let buffer = unsafe {
-                    oscar_wgpu::native::import(
+                    native::import(
                         &self.device,
                         mapping.as_mut_ptr().unwrap(),
                         bytes,

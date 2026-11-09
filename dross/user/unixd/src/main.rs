@@ -13,6 +13,7 @@ fn main(boot: Handle) -> i32 {
         dross_unixd::Environment::with_hostname(b.value("hostname").unwrap_or("dross").as_bytes())
             .expect("hostname");
     if let Some(system) = b.handle("resource/system") { dross_unixd::compat::initialize_system(system).expect("system capability"); }
+    if let Some(shutdown) = b.handle("native-shutdown") { dross_unixd::qemu::initialize_shutdown(shutdown); }
     dross_unixd::linux::set_clock(b.value_u64("boot-epoch").unwrap_or(1_767_225_600));
     if let Some(info) = b.handle("resource/system").and_then(|system| dross_rt::sys::system_memory_info(system).ok()) {
         dross_unixd::linux::unix::vfs::set_physical_memory(info.physical_free);

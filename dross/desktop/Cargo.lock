@@ -263,6 +263,34 @@ name = "dross-abi"
 version = "0.1.0"
 
 [[package]]
+name = "dross-c-runtime"
+version = "0.1.0"
+dependencies = [
+ "dross-host",
+ "dross-rt",
+ "libm",
+ "serde_json",
+]
+
+[[package]]
+name = "dross-host"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-mesa"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-abi",
+ "dross-c-runtime",
+ "dross-host",
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-rt"
 version = "0.1.0"
 dependencies = [
@@ -1389,6 +1417,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-native-mesa",
  "dross-rt",
  "noto-sans-mono-bitmap",
  "oscar-desktop",
@@ -2715,8 +2744,6 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "527ccdf43dd5b2e8676eed9984ce00e2bbb0a1b85b70c1969dcb6cd2eb55ab9e"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -2745,8 +2772,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14c018fce9b6270aa203c2fdd56f3cce996713534bd757e4ea58c8560b121f14"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -2789,8 +2814,6 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7586165fd5f6d881cb9ce4bb71f40d6caab2c0f1837e3fc1d9788a197fb6004f"
 dependencies = [
  "wgpu-hal",
 ]
@@ -2798,8 +2821,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58"
 dependencies = [
  "android_system_properties",
  "arrayvec",

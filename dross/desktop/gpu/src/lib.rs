@@ -392,11 +392,17 @@ impl Renderer {
             "invalid target dimensions"
         );
         // SAFETY: ash owns the dynamic library for the instance's whole lifetime.
+        #[cfg(not(target_os = "dross"))]
         let entry = unsafe {
             match library {
                 Some(p) => ash::Entry::load_from(p)?,
                 None => ash::Entry::load()?,
             }
+        };
+        #[cfg(target_os = "dross")]
+        let entry = {
+            ensure!(library.is_none(), "native compositor uses static RADV");
+            dross_native_mesa::entry()
         };
         let mut extensions = Vec::new();
         let mut flags = vk::InstanceCreateFlags::empty();

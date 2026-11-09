@@ -693,7 +693,6 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             }
             match a[2] as u32 {
                 0x0123_4567 => {
-                    unix::vfs::unmount_all();
                     crate::qemu::reset(&alloc::format!("reboot by {}", p.name), true, 300)
                 }
                 0x89ab_cdef | 0 => Ok(0),

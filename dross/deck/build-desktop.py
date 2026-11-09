@@ -106,6 +106,20 @@ def font_grants():
     return ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
 
 
+def native_gpu_grants(args):
+    if args.profile == 'deck':
+        firmware = [(args.firmware / f'vangogh_{name}.bin', f'amdgpu/vangogh_{name}.bin') for name in FW_NAMES]
+    else:
+        firmware = [(path, f'{path.parent.name}/{path.name}') for path in mac_firmware(args.firmware)]
+    grants = ['@acpi-vfct=vfct']
+    for path, name in firmware:
+        grants += [f'@/lib/firmware/{name}=firmware/{name}', f'%firmware-size/{name}={path.stat().st_size}']
+    if args.profile == 'deck':
+        discovery = ROOT.parent / 'driver/platform/tests/data/steamdeck-lcd-discovery.bin'
+        grants += ['@/discovery.bin=discovery', f'%discovery-size={discovery.stat().st_size}']
+    return ' '.join(grants)
+
+
 def gpu_clients(names):
     """A gpud connection for each program named: init.conf's channels, and gpud's ends of them. A program gets the
     other end as `gpu`, `@NAME=gpu`."""
@@ -254,10 +268,12 @@ def main(profile="deck"):
     # and Netstack3 service. Its test identities are not copied into this image.
     run(['python3', ROOT / 'unix/build.py'])
     driver = ROOT.parent / 'driver'
-    subprocess.run(['sh', 'gpud/build-musl.sh'], cwd=driver, check=True)
+    run(['python3', ROOT / 'toolchain/mesa/build.py', '--jobs', '4'])
+    run(['python3', ROOT / 'toolchain/build.py', driver / 'gpud/Cargo.toml', '--bin', 'gpud'])
     desktop = ROOT / 'desktop'
     environment = dict(os.environ, DROSS_MUSL_LIBC=str(mesa / 'lib/ld-musl-x86_64.so.1'))
     subprocess.run(['sh', 'gpu/build-musl.sh'], cwd=desktop, env=environment, check=True)
+    run(['python3', desktop / 'gpu/build-native.py'])
     subprocess.run(['sh', 'quake/build-musl.sh'], cwd=desktop, check=True)
     sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
     environment.update(CC=str(desktop / 'target/gpu-musl/tools/cc'),
@@ -331,13 +347,13 @@ def stage(args, mesa, target):
         files['serviced'] = (binaries / 'serviced').read_bytes()
         files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
     files['dross.elf'] = (binaries / 'dross').read_bytes()
-    files['gpud'] = (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes()
+    files['gpud'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes()
     files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()
     files['unix-terminal-bridge'] = (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes()
     for name in ['oscar-session', 'oscar-terminal']:
         files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
     for name in ['oscar-windowd-gpu', 'oscar-scanoutcheck']:
-        files[name] = (gpu / name).read_bytes()
+        files[name] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release' / name).read_bytes() if name == 'oscar-windowd-gpu' else (gpu / name).read_bytes()
     for name in FONTS:
         files[name] = (desktop / 'fonts' / name).read_bytes()
     if args.check:
@@ -389,7 +405,7 @@ def stage(args, mesa, target):
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
         f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
         *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
-        f'start gpud @scanout=display {gpud_clients} serve --discovery /discovery.bin'
+        f'native gpud @scanout=display {gpud_clients} {native_gpu_grants(args)} serve --discovery /discovery.bin'
             + (' --display-core' if args.display_core else '')
             + ' 0000:04:00.0',
         'sleep 1500',
@@ -433,11 +449,11 @@ def stage_mac(args, mesa, target):
     native = desktop / 'target/x86_64-unknown-none/release'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'fsd', 'unixd', 'serviced']}
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
-                  'gpud': (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes(),
+                  'gpud': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes(),
                   'ethd': (OUT / 'driver-cargo/x86_64-unknown-linux-musl/release/ethd').read_bytes(),
                   'unix-netd': (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes(),
                   'unix-terminal-bridge': (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes(),
-                  'oscar-windowd-gpu': (gpu / 'oscar-windowd-gpu').read_bytes(),
+                  'oscar-windowd-gpu': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-windowd-gpu').read_bytes(),
                   'busybox': (unix / 'src/busybox-1.37.0/busybox').read_bytes(),
                   'rootfs.tar': runtime_root(args, mesa)})
     if args.check:
@@ -486,8 +502,8 @@ def stage_mac(args, mesa, target):
             *(['require fsready 60000 7265616479'] if data else []), 'wait netready 15000',
             'check busybox 0 cat /etc/dross-build.json',
             f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
-            f'start gpud serve 0000:02:00.0 {clients0}',
-            f'start gpud serve 0000:06:00.0 @scanout=display {clients1}']
+            f'native gpud serve 0000:02:00.0 {clients0} {native_gpu_grants(args)}',
+            f'native gpud serve 0000:06:00.0 @scanout=display {clients1} {native_gpu_grants(args)}']
     if trashcan:
         conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu'))
     if args.check:

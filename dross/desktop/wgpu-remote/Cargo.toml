@@ -3,3 +3,9 @@ members = ["wire", "client", "service"]
 resolver = "2"
 [profile.release]
 panic = "abort"
+
+[patch.crates-io]
+wgpu = { path = "../vendor/wgpu" }
+wgpu-core = { path = "../vendor/wgpu-core" }
+wgpu-core-deps-windows-linux-android = { path = "../vendor/wgpu-core-deps-windows-linux-android" }
+wgpu-hal = { path = "../vendor/wgpu-hal" }

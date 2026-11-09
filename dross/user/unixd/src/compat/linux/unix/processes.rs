@@ -534,7 +534,6 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
                         return Err(1);
                     }
                     if sig == 15 {
-                        vfs::unmount_all();
                         crate::qemu::reset(&alloc::format!("reboot by {}", p.name), true, 300);
                     }
                     return Ok(0);
