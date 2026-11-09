@@ -213,15 +213,15 @@ and both successful one-command runs are retained in
 For an image whose root is Indite's Oscar disk, such as a GPU check that uses the
 disk's Mesa: the runner can put files the image needs in `/dross-run` on that disk,
 keeps the image's network log, judges the run by it, and runs steps while the image
-is up. `stability/mac_check.py` describes the options. On Voyage, in the tree:
+is up. `stability/mac_check.py` describes the options. On Voyage, from `dross/`:
 
 ```sh
-python3 dross/stability/check_image.py --source FULL_40_CHARACTER_COMMIT \
-  --init-conf my.conf --disk files/ --module NAME=FILE --out /storage/results/RUN
+cargo xtask image indite --init-conf my.conf --disk files/ --module NAME=FILE \
+  --out /storage/results/RUN
 ```
 
 The init.conf boots from the disk (a `root` line), reaches `/dross-run/NAME` for its
-files and ends with `reboot`; the tool adds the source marker after the root moves.
+files and ends with `reboot`; the build adds the source marker after the root moves.
 Then, on the controller:
 
 ```sh

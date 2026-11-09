@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "cargo xtask: builds dross images for each platform (README.md, Building images)"
+publish = false
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"

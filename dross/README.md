@@ -131,6 +131,28 @@ System calls take handles: per-process integers naming kernel objects, each with
   the IOMMU (creating DMA domains, attaching devices) and the system (ending a run). init narrows them with
   `RESOURCE_SUB` before handing them on.
 
+## Building images
+
+One command builds a platform's image, from `dross/`, with every step it needs:
+
+```bash
+cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
+```
+
+| Platform | Builds | Options |
+|---|---|---|
+| `qemu` | x86 QEMU: `DIR/esp`, for `PREBUILT=1 ./run-qemu.sh` after copying it to `target/esp` | `--init-conf FILE` |
+| `indite` | Mac Pro: the desktop's boot image (its programs go on the disk with `desktop/tools/ship.py`), or with `--init-conf` a finite check image that boots from the Oscar disk | `--init-conf FILE`, `--disk DIR` (files for `/dross-run` on the disk), `--module NAME=FILE` |
+| `deck` | Steam Deck desktop, `DIR/DROSS.EFI` | `-- ` the arguments of `deck/build-desktop.py` |
+| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console) |
+| `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
+
+`--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`
+(on Voyage, `/storage/results/NAME`); it gets the artifacts, `build.log` and `image.json`, the source and each
+artifact's SHA-256, which `stability/run_manifest.py prepare` takes for a hardware run ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md)).
+Build on Voyage, which has the tools (`~/claude-work/dross-tools/env.sh`: Rust, Zig, clang, glslc, Mesa's
+meson/ninja/flex/bison). The steps are the scripts it names in `build.log`.
+
 ## Building and running
 
 Needs the Rust targets `x86_64-unknown-uefi` and `x86_64-unknown-none`, Zig for fsd's freestanding lwext4 build,

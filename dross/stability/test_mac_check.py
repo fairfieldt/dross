@@ -7,7 +7,6 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
-import check_image
 import deck_run
 import mac_check
 import mac_remote
@@ -141,12 +140,6 @@ class BackendTests(unittest.TestCase):
 
 
 class ImageAndManifestTests(unittest.TestCase):
-    def test_source_marker_follows_the_root(self):
-        conf = 'channel a\nroot rootfs rootup 60000\nwait netready 15000\nreboot\n'
-        self.assertEqual(check_image.marked(conf, SOURCE).splitlines()[2], f'check /bin/busybox 0 echo DROSS_SOURCE_SHA={SOURCE}')
-        with self.assertRaises(ValueError): check_image.marked('root r r 1\nsleep 1\n', SOURCE)
-        with self.assertRaises(ValueError): check_image.marked('sleep 1\nreboot\n', SOURCE)
-
     def test_options_are_part_of_the_verified_manifest(self):
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp)/'BOOTX64.EFI'; p.write_bytes(b'efi')
