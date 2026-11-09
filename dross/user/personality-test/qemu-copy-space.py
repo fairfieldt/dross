@@ -18,7 +18,7 @@ native=out/'cargo/riscv64gc-unknown-none-elf/release'
 env['DROSS_RV_INIT']=str(native/'rv-smoke')
 run(['cargo','build','--offline','--release','--target','riscv64gc-unknown-none-elf','--jobs','4','-p','dross','--features','audit-test'])
 run([sys.executable,'rv64/image.py',str(native/'dross'),str(out/'kernel.Image')])
-conf=out/'init.conf';conf.write_text(f'native-check copy-space-test 1 @resource/system=system %expect={a.expect}\nreboot\n')
+conf=out/'init.conf';conf.write_text(f'native-check copy-space-test 0 @resource/system=system %cpu=1 %expect={a.expect}\nreboot\n')
 # Init's bootstrap values use key=value tokens; archive the exact config.
 modules=[('init',native/'init'),('copy-space-test',native/'copy-space-test'),('init.conf',conf)]
 command=['qemu-system-riscv64','-machine','virt','-cpu','sifive-u54','-smp','4','-m','2G','-kernel',str(out/'kernel.Image'),'-nographic','-monitor','none','-no-reboot','-nic','none']
@@ -39,7 +39,8 @@ with tempfile.TemporaryDirectory(prefix='.boot-',dir=out)as tmp:
     if b'panicked' in content or b'panic on cpu' in content or b'halted (failure)' in content:raise RuntimeError('guest failure')
     if b'rv64: shutdown unavailable; halted (success)' in content:proc.terminate();break
    proc.wait(timeout=5)
-   assert b'copy-space: all checks passed' in content
+   assert b'copy-space: all checks passed' in content and b'init: all checks passed' in content
+   assert proc.returncode in (0,-15), proc.returncode
   finally:
    sel.close()
    if proc.poll()is None:proc.kill();proc.wait()
