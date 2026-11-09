@@ -203,13 +203,13 @@ exit 1
 '''
 
 
-def trashcan_line(environment, channels):
+def trashcan_line(environment, channels, address):
     """trashcan on both D700s with the image's Mesa, its Responses API on port 8000."""
     # The SDK-aware engine consumes Bootstrap before DRM and retains its private
     # stop channel. Only legacy compatibility programs use the shim's reader.
     environment = ' '.join(word for word in environment.split() if word != 'GPUD_CHANNEL=bootstrap')
     return (f'start busybox {channels} %graphics-owner=trashcan env {environment} HOME=/root RUST_LOG=info /data/{TRASHCAN} serve /data/{TRASHCAN_MODEL} '
-            f'--mtp /data/{TRASHCAN_MTP} --host 0.0.0.0 --port 8000')
+            f'--mtp /data/{TRASHCAN_MTP} --host {address} --port 8000')
 
 
 def session_check_line(geometry, values, retain_seat=False):
@@ -226,11 +226,13 @@ def launcher_line(args, values):
     proxy = getattr(args, 'proxy', None)
     webb3 = getattr(args, 'webb3', WEBB3_SERVER)
     at = getattr(args, 'webb3_at', None)
+    server = f'%server={args.address.ip}:8000 ' if (getattr(args, 'profile', None) == 'indite'
+        and mac_trashcan_enabled(args)) else ''
     return (f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {modules} {package_apps.font_grants()} '
             '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca '
             f'%source-path={SOURCE_PATH} %iwad=/freedoom1.wad %quake=/data/quake %epoch=$boot-epoch '
             + f'%webb3={webb3} ' + (f'%webb3-at={at} ' if at else '')
-            + (f'%proxy={proxy} ' if proxy else '') + values)
+            + (f'%proxy={proxy} ' if proxy else '') + server + values)
 
 
 def check_observation_ms(args):
@@ -590,7 +592,7 @@ def stage_mac(args, mesa, target):
             f'native gpud serve 0000:02:00.0 {clients0} {native_gpu_grants(args)}',
             f'native gpud serve 0000:06:00.0 @scanout=display {clients1} {native_gpu_grants(args)}']
     if trashcan:
-        conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu'))
+        conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu', args.address.ip))
     if args.check:
         conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
                  f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',

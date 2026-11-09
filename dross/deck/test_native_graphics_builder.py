@@ -28,12 +28,17 @@ class NativeGraphicsBuilder(unittest.TestCase):
 
     def test_model_server_owns_its_bootstrap_and_private_stop_contract(self):
         environment = 'LD_LIBRARY_PATH=/usr/lib LD_PRELOAD=/usr/lib/libgpud_drm.so GPUD_CHANNEL=bootstrap'
-        line = builder.trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu')
+        line = builder.trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu', '192.168.0.66')
         self.assertIn('%graphics-owner=trashcan', line)
         self.assertIn('@gpu0-trash=gpu @gpu1-trash=gpu', line)
         self.assertIn('LD_PRELOAD=/usr/lib/libgpud_drm.so', line)
         self.assertNotIn('GPUD_CHANNEL=bootstrap', line)
         self.assertIn('GPUD_CHANNEL=bootstrap', environment)
+        self.assertIn('--host 192.168.0.66 --port 8000', line)
+        args = types.SimpleNamespace(profile='indite', data=True, check=False,
+            full_check=False, trashcan=None, trashcan_in_place=True,
+            address=types.SimpleNamespace(ip='192.168.0.66'))
+        self.assertIn('%server=192.168.0.66:8000', builder.launcher_line(args, ''))
 
     def test_native_deck_driver_has_exact_memory_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
