@@ -115,7 +115,7 @@ def full_check_views(args):
     if not getattr(args, 'full_check', False):
         return ''
     return (' @check-probe=view/check-probe @check-first=view/check-first @check-second=view/check-second '
-            '%rules/check-probe=assets:files %rules/check-first=assets:files,net/datagram:network '
+            '%rules/check-probe=assets:files,files:files %rules/check-first=assets:files,net/datagram:network '
             '%rules/check-second=assets:files,net/datagram:network')
 
 

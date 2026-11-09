@@ -147,7 +147,68 @@ fn main(handle: Handle) -> i32 {
                 break;
             }
         }
-        // Leave a bounded opportunity for the host to capture the displayed world.
+        if hardware && round == 0 {
+            sys::channel_write(observe, b"snap", &[]).unwrap();
+            let mut attachment = [Handle(0)];
+            let capture_deadline = sys::after_ms(10_000);
+            loop {
+                let (n, handles) =
+                    sys::channel_read(observe, &mut packet, &mut attachment, capture_deadline)
+                        .unwrap();
+                assert_eq!(n, 32);
+                if handles == 0 {
+                    continue;
+                }
+                assert_eq!(handles, 1);
+                let width = u32::from_le_bytes(packet[4..8].try_into().unwrap());
+                let height = u32::from_le_bytes(packet[8..12].try_into().unwrap());
+                assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
+                assert_eq!(&packet[12..20], &[1, 0, 0, 0, 1, 0, 0, 0]);
+                let memory = unsafe { OwnedHandle::from_raw(attachment[0]) }
+                    .try_into_memory()
+                    .unwrap();
+                let bytes = u64::from(width) * u64::from(height) * 4;
+                assert_eq!(memory.size().unwrap(), bytes.next_multiple_of(4096));
+                assert!(
+                    memory
+                        .map(0, bytes.next_multiple_of(4096), dross_abi::vm::WRITE)
+                        .is_err()
+                );
+                let mapping = memory
+                    .map(0, bytes.next_multiple_of(4096), dross_abi::vm::READ)
+                    .unwrap();
+                let pixels =
+                    unsafe { core::slice::from_raw_parts(mapping.as_ptr(), bytes as usize) };
+                let mut ppm = alloc::format!("P6\n{width} {height}\n255\n").into_bytes();
+                for pixel in pixels.chunks_exact(4) {
+                    ppm.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                }
+                let connection = broker
+                    .connect(
+                        "files",
+                        schema::PROTOCOL_FILES,
+                        directory::ENDPOINT_RIGHTS,
+                        deadline(),
+                    )
+                    .unwrap();
+                let mut files = Directory::new(connection.endpoint).unwrap();
+                let path = alloc::format!("native-game-{}.ppm", b.value("boot-epoch").unwrap());
+                let mut output = files
+                    .open(
+                        &path,
+                        open_flags::WRITE | open_flags::CREATE | open_flags::EXCLUSIVE,
+                        deadline(),
+                    )
+                    .unwrap();
+                output.write_all(0, &ppm, deadline()).unwrap();
+                output.sync(deadline()).unwrap();
+                dross_rt::println!(
+                    "ok: native game GPU readback saved: /data/home/{path} ({width}x{height})"
+                );
+                break;
+            }
+        }
+        // Leave a bounded opportunity to observe the displayed world.
         let pause = sys::notify_create().unwrap();
         let _ = sys::notify_wait(pause, sys::after_ms(500));
         sys::close(pause).unwrap();
