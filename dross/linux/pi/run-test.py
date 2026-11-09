@@ -15,8 +15,17 @@ ROOT = HERE.parents[1]
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--host', default='voyage.tdf.sh')
 p.add_argument('--out', type=Path, required=True, help='Evidence directory, outside target/')
-p.add_argument('--webb3-source', type=Path, required=True, help='Existing Webb3 source checkout; built into this fixture')
+p.add_argument('--webb3-source', type=Path, help='Existing Webb3 source checkout; built into this fixture')
+p.add_argument('--runtime', type=Path, help='Reuse an immutable runtime.tar while checking new OS services')
+p.add_argument('--runtime-sha256', help='Required SHA-256 of --runtime')
+p.add_argument('--source', help='Full source commit for an exported tree without .git')
 a = p.parse_args()
+if bool(a.runtime) == bool(a.webb3_source):
+    p.error('choose --webb3-source or --runtime')
+if a.runtime and (not a.runtime_sha256 or len(a.runtime_sha256) != 64):
+    p.error('--runtime needs its recorded --runtime-sha256')
+if a.source and (len(a.source) != 40 or any(c not in '0123456789abcdef' for c in a.source)):
+    p.error('--source must be a full commit')
 a.out = a.out.resolve()
 if 'target' in a.out.parts:
     p.error('--out must be outside target/')
@@ -26,8 +35,22 @@ def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), cwd=kwargs.pop('cwd', ROOT), check=True, **kwargs)
 
 out = ROOT / 'target/pi'
-from prepare import prepare
-runtime_archive = prepare(a.webb3_source)
+if a.runtime:
+    runtime_archive = a.runtime.resolve(strict=True)
+    with runtime_archive.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if digest != a.runtime_sha256:
+        raise SystemExit('runtime archive checksum mismatch')
+    with tarfile.open(runtime_archive) as package:
+        metadata = json.load(package.extractfile('opt/pi/build.json'))
+    for key, name in [('npmLockSha256', 'package-lock.json'), ('alpineLockSha256', 'packages.lock')]:
+        if metadata[key] != hashlib.sha256((HERE / name).read_bytes()).hexdigest():
+            raise SystemExit('runtime archive does not match ' + name)
+    (a.out / 'runtime-input.json').write_text(json.dumps({'sha256': digest, 'build': metadata}, indent=2) + '\n')
+    run(['python3', HERE / 'fetch-alpine.py'])
+else:
+    from prepare import prepare
+    runtime_archive = prepare(a.webb3_source)
 run(['python3', ROOT / 'netstack3/build-netd.py'])
 run(['cargo', 'build', '--locked', '-p', 'oscar-netstack3-engine', '--bin', 'keepalive-check', '--release', '--target', 'x86_64-unknown-none'], cwd=ROOT / 'netstack3', env=dict(os.environ, CARGO_TARGET_DIR=str(ROOT / 'netstack3/target/service-build')))
 run(['sh', ROOT / 'user/personality-test/build-fixture.sh'])
@@ -88,7 +111,8 @@ r = subprocess.run(['ssh', a.host, 'python3 -c ' + shlex.quote(script) + ' ' + s
 run(['rsync', '-a', a.host + ':' + remote + '/serial.log', a.out / 'serial.log'])
 log = (a.out / 'serial.log').read_text(errors='replace')
 print('\n'.join(log.splitlines()[-30:]))
-(a.out / 'source.txt').write_text(run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout + r.stdout + r.stderr)
+source_sha = a.source or run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+(a.out / 'source.txt').write_text(source_sha + '\n' + r.stdout + r.stderr)
 source = a.out / 'source'
 source.mkdir(exist_ok=True)
 for directory in [HERE, ROOT / 'user/unixd/src/compat/linux', ROOT / 'netstack3/engine/src', ROOT / 'netstack3/netd/src']:
@@ -104,7 +128,7 @@ for relative in ['user/fsd/c/adapter.c', 'netstack3/Cargo.lock', 'netstack3/engi
     shutil.copy(ROOT / relative, destination)
 shutil.copytree(extra / 'test', a.out / 'guest-tests', dirs_exist_ok=True)
 inputs = [esp / 'dross.elf', *[f for f in modules.iterdir() if f.is_file()], runtime_archive]
-(a.out / 'hashes.json').write_text(json.dumps({str(f.relative_to(ROOT)): hashlib.sha256(f.read_bytes()).hexdigest() for f in inputs}, indent=2) + '\n')
+(a.out / 'hashes.json').write_text(json.dumps({str(f.relative_to(ROOT)) if f.is_relative_to(ROOT) else str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in inputs}, indent=2) + '\n')
 if r.returncode:
     raise SystemExit(f'guest failed; see {a.out / 'serial.log'}')
 assert 'init: all checks passed' in log

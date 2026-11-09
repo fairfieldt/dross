@@ -16,6 +16,18 @@ python3 dross/linux/pi/run-test.py --webb3-source /path/to/webb3 \
   --out results/pi/acceptance
 ```
 
+To check updated OS services against a previously built, immutable runtime:
+
+```sh
+python3 dross/linux/pi/run-test.py --runtime /path/to/runtime.tar \
+  --runtime-sha256 RECORDED_SHA256 --out results/pi/integration
+```
+
+This verifies the archive and both package locks, then builds and tests the
+current kernel, Unixd, fsd and network service without rebuilding pi or silently
+selecting another Webb3 revision. An exported source tree without `.git` also
+needs `--source FULL_COMMIT`, as with the normal image builder.
+
 The build needs the normal Rust/Zig toolchains, npm, cargo-zigbuild and network
 access to the locked public packages. Webb3's Cargo and plugin sources must
 match its HEAD; unrelated documentation changes are allowed. The acceptance
