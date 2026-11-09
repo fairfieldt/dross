@@ -9,3 +9,11 @@ mod context;
 #[path = "aarch64/context.rs"]
 mod context;
 pub use context::*;
+
+/// A kernel stack: its lowest address, below which is its guard page, and its top.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct StackBounds {
+    pub limit: u64,
+    pub top: u64,
+}

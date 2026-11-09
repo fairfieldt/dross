@@ -259,7 +259,10 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
             ram_limit: 128 << 30,
             hz,
             cpu: hart as u32,
-            stack: core::ptr::addr_of!(BOOT_STACK) as u64,
+            stack: crate::arch::StackBounds {
+                limit: core::ptr::addr_of!(BOOT_STACK) as u64,
+                top: core::ptr::addr_of!(BOOT_STACK) as u64 + 65536,
+            },
         },
         &hooks,
     )

@@ -72,7 +72,9 @@ pub unsafe fn prepare_stack(top: u64, mut regs: UserRegisters) -> u64 {
     frame - 56
 }
 unsafe extern "C" {
-    pub fn switch_stack(save: *mut u64, next: u64);
+    /// Saves this thread's stack pointer at `save` and continues on `next`, recording `stack` at `slot` with it. x86
+    /// keeps no stack bounds and ignores the last two.
+    pub fn switch_stack(save: *mut u64, next: u64, slot: *mut crate::arch::StackBounds, limit: u64, top: u64);
     fn thread_start();
 }
 global_asm!(

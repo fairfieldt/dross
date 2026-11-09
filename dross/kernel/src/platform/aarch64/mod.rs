@@ -466,7 +466,10 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
             ram_limit: RAM_LIMIT,
             hz,
             cpu: cpu::mpidr_affinity(mpidr),
-            stack: core::ptr::addr_of!(A64_BOOT_STACK) as u64,
+            stack: crate::arch::StackBounds {
+                limit: core::ptr::addr_of!(A64_BOOT_STACK) as u64,
+                top: core::ptr::addr_of!(A64_BOOT_STACK) as u64 + 65536,
+            },
         },
         &hooks,
     )

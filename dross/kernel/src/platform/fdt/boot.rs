@@ -11,6 +11,7 @@ use crate::{
     sched,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
+use crate::arch::StackBounds;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use fdt::{Fdt, node::FdtNode};
 
@@ -57,8 +58,8 @@ pub struct Boot<'a, 'b> {
     pub hz: u64,
     /// The boot CPU's hardware identity.
     pub cpu: u32,
-    /// The lowest address of the stack this runs on.
-    pub stack: u64,
+    /// The stack this runs on.
+    pub stack: StackBounds,
 }
 
 /// Takes firmware's private entropy out of the tree before anything else can read it, and parses what's left.
@@ -97,8 +98,14 @@ pub fn run<H: Hooks>(boot: Boot<'_, '_>, hooks: &H) -> ! {
         crate::park::audit_test();
         crate::object::audit_test();
         crate::physical_dma::audit_test();
-        if fdt.chosen().bootargs().is_some_and(|args| args.split(' ').any(|arg| arg == "dross.overflow-test")) {
-            overflow_test();
+        let test = fdt.chosen().bootargs().and_then(|args| {
+            args.split(' ').find_map(|arg| match arg {
+                "dross.overflow-test" => Some("fresh"),
+                _ => arg.strip_prefix("dross.overflow-test="),
+            })
+        });
+        if let Some(test) = test {
+            overflow_test(test);
         }
     }
     start_cpus(fdt, hooks, boot.cpu, boot.hz);
@@ -194,7 +201,7 @@ pub fn ap(id: u32, start: u64) -> ! {
         // Given up on: its index may be another CPU's by now.
         cpu::halt_forever();
     }
-    cpu::init(start.index, id, start.stack);
+    cpu::init(start.index, id, StackBounds { limit: start.stack, top: start as *const Start as u64 });
     sched::init_cpu();
     crate::irq::init_cpu();
     start.cpu.store(cpu::this() as *const cpu::PerCpu as u64, Ordering::Release);
@@ -242,11 +249,16 @@ fn start_builtin<H: Hooks>(fdt: &Fdt<'_>, hooks: &H) {
     core::mem::forget(mine);
 }
 
-/// Recurses on a guarded kernel stack until it overflows, which must be reported as that: `dross.overflow-test`
-/// on the command line. The boot ends there.
+/// Overflows a guarded kernel stack, which must be reported as that. The boot ends there. `dross.overflow-test`
+/// on the command line recurses on a fresh stack; `=far` moves the stack pointer
+/// past the guard page at once, as a large frame does, and stores there; `=irq` moves it 1 MiB below the stack,
+/// which may be anything, and takes a timer interrupt there without touching it.
 #[cfg(feature = "audit-test")]
-fn overflow_test() -> ! {
+fn overflow_test(test: &str) -> ! {
     const PAGES: usize = 4;
+    /// From the top of the stack to 12 KiB under its limit: past the guard page, into the unused top of the 21-page
+    /// slot below, as kernel stacks there have at most 16 pages.
+    const FAR: u64 = (PAGES * 4096) as u64 + (12 << 10);
     #[inline(never)]
     extern "C" fn deeper(depth: u64) -> u64 {
         let mut frame = [depth; 16];
@@ -256,21 +268,42 @@ fn overflow_test() -> ! {
         }
         deeper(depth + 1).wrapping_add(frame[depth as usize % 16])
     }
-    extern "C" fn overflow() -> ! {
+    extern "C" fn overflow(_: u64) -> ! {
         let depth = deeper(0);
         panic!("overflow test returned from depth {depth}")
     }
-    let base = mem::alloc_stack(PAGES);
-    let top = base + (PAGES * 4096) as u64;
-    crate::println!("audit: overflowing a {PAGES}-page kernel stack at {base:#x}");
-    cpu::this().stack_limit = base;
-    // SAFETY: a fresh stack of its own; nothing returns from it.
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("mv sp, {top}", "jalr {f}", top = in(reg) top, f = in(reg) overflow as extern "C" fn() -> ! as u64, options(noreturn));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("mov sp, {top}", "blr {f}", top = in(reg) top, f = in(reg) overflow as extern "C" fn() -> ! as u64, options(noreturn));
+    extern "C" fn far(_: u64) -> ! {
+        // SAFETY: the store faults; the trap after it is in case it didn't.
+        unsafe {
+            #[cfg(target_arch = "riscv64")]
+            core::arch::asm!("sub sp, sp, {far}", "sd zero, 0(sp)", "ebreak", far = in(reg) FAR, options(noreturn));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("sub sp, sp, {far}", "str xzr, [sp]", "brk #0", far = in(reg) FAR, options(noreturn));
+        }
     }
+    const AWAY: u64 = 1 << 20;
+    extern "C" fn interrupt(_: u64) -> ! {
+        crate::platform::arm_timer(crate::platform::ticks());
+        // SAFETY: the interrupt is taken at once, and nothing returns from it.
+        unsafe {
+            #[cfg(target_arch = "riscv64")]
+            core::arch::asm!("sub sp, sp, {away}", "csrsi sstatus, 2", "1: wfi", "j 1b", away = in(reg) AWAY, options(noreturn));
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("sub sp, sp, {away}", "msr daifclr, #2", "1: wfi", "b 1b", away = in(reg) AWAY, options(noreturn));
+        }
+    }
+    let pc = cpu::this();
+    let entry: extern "C" fn(u64) -> ! = match test {
+        "fresh" => overflow,
+        "far" => far,
+        "irq" => interrupt,
+        _ => panic!("dross.overflow-test={test}: not fresh, far or irq"),
+    };
+    let base = mem::alloc_stack(PAGES);
+    let stack = StackBounds { limit: base, top: base + (PAGES * 4096) as u64 };
+    crate::println!("audit: overflowing a {PAGES}-page kernel stack at {base:#x} ({test})");
+    // SAFETY: a fresh stack of its own; nothing returns from it.
+    unsafe { crate::arch::run_on_stack(&raw mut pc.stack, stack, entry, 0) }
 }
 
 /// Starts init from the module bundle. Returns false when the firmware supplied none.
