@@ -129,8 +129,11 @@ and limits for the next run.
 ## Five finite boot profile (injected tests only)
 
 The two artifacts are the flat RISC-V Image followed by the seedless native
-module bundle. The profile requires a finite image that emits
-`rv-desktop: build FULL_COMMIT` and halts successfully.
+module bundle, as `cargo xtask image five` builds them. The image must emit
+`rv-desktop: build FULL_COMMIT` and halt successfully. A desktop that runs until
+Ctrl-D takes `--options FILE` (`five_run.py`): `expect`, the UART line to boot to;
+`type`, `TEXT=>MARKER` lines typed at the serial console, then Ctrl-D; and
+`required`/`failures`, UART lines the log must and must not have.
 
 ```sh
 python3 dross/stability/run_manifest.py prepare --target five \
