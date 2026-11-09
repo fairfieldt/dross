@@ -183,3 +183,62 @@ Further experiments should use the exact-source ELF to add passive scheduler/
 memory progress observations before comparing positively identified hart states.
 A replacement still needs repeated end-to-end benefit before retention. Use a
 new normal queue lease between batches; do not hold hardware while preparing them.
+
+## CIP-1293 vendor lead: bit-zero experiment
+
+The SiFive-authored November 12, 2024 errata notice describes L2TLB-search blocking
+after writes and prescribes disabling D-cache clock gating with Feature Disable
+CSR `0x7C1` bit 0. This is a specific vendor lead, not an identification of the
+startup-stall cause. [SiFive notice, mirrored copy](https://device.report/m/aa8710b3c7b33949478b80f0c35f9f2ae3c338406655f3c960d189d876d21a5f).
+OpenSBI's separate FU740 CIP-1200 handling uses global `SFENCE.VMA`; it does not
+establish the CIP-1293 workaround as a fix for this case.
+[OpenSBI FU740 source](https://github.com/riscv-software-src/opensbi/blob/master/platform/generic/sifive/fu740.c).
+
+Twelve new native boots used the unchanged original Image/initrd, with the idle
+tick absent. Bit 0 was clear/set in sequence `0,1,1,0` repeated three times.
+Both arms had identical preboot debug exposure: examine and halt all five harts,
+read the CSR, change only bit 0 on U74 harts 1–4, read back and resume. S7 hart 0
+was read and left unchanged. Hardware execution breakpoints at exact kernel
+entries `_start=0x80200000` and `rv_secondary=0x8020009a` verified each U74's full
+CSR value after firmware handoff. Each breakpoint was removed and its hart
+resumed at entry, before application startup. All 48 entry checks showed S-mode
+and the assigned full CSR value (`0` or `1`). There were no Image modifications
+or source-layout differences between arms.
+
+The entry debugger exited before gpud startup. During measured stalls only hart 0
+was declared to the CLINT reader; no application hart was halted or sampled.
+Entry checks prove the setting survived firmware handoff; they are not continuous
+CSR observations during a stall.
+
+| CSR bit 0 | Boots | >15 s stalls / supervisor startup failures | Completed CP-ready-to-serving latencies | Completed-only median |
+| --- | ---: | ---: | --- | ---: |
+| 0 | 6 | 3 | <0.1, 5.020, 5.057 s | 5.020 s |
+| 1 | 6 | 2 | 4.972, 5.035, 5.063, 5.079 s | 5.049 s |
+
+All five long stalls reached `gpud did not come up: Err(TimedOut)` at approximately
+30 s after CP-ready. They are startup failures, not successful trials omitted
+from the latency table. UART was polled every 100 ms, so the 29 ms difference
+between completed-only medians is below that observation resolution. Primary
+hart identity varied and is retained per trial in the entry logs and analysis.
+
+Bit 0 set did not prevent the startup failure in cip07 or cip10 and did not remove
+the familiar five-second gaps. This small cohort demonstrates no reliable
+end-to-end startup benefit. It does not identify or exclude the vendor erratum
+as an underlying mechanism in other conditions. Keep the idle tick; retain no
+production option or firmware change from this experiment.
+
+Evidence: `results/five-idle-cip1293-v2-20261109/`, including `analysis.json`, the
+protocol/scripts, all actual U-Boot RAM hashes, entry CSR checks, UART logs and
+hart-0-only CLINT samples. The original hashes matched in every trial. gpuq 166
+and the normal unmatched-board guard covered the run. Before release, fresh stock
+U-Boot serial/prompt recovery and CSR bit-zero restoration to zero on all U74s
+were verified; `result.json` records `safe_to_release` and `bit0_restored`.
+
+One earlier setup attempt is excluded separately in
+`results/five-idle-cip1293-20261109/SETUP-FAILURE.txt`. Its host hook also matched
+the RAM chainloader boot command, so no Dross kernel boot occurred. Its first
+automatic recovery overlapped the finishing OpenOCD process; the guard retained
+both exclusions until manual stock-U-Boot recovery and CSR restoration passed.
+The corrected hook is covered by a host-only two-command regression check and
+uses a wall-clock entry deadline. Failed logs remain archived. No firmware
+partition, persistent U-Boot environment, Linux boot, audio or video was involved.
