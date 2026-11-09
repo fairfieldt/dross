@@ -618,6 +618,21 @@ firmware's cause. Keep D032 outside BootOrder as in the qualified ticket117
 route, and retain device custody until a verified return or explicit handoff.
 Evidence: `results/deck-sd-e17-20261109/named-main-f1-run/`.
 
+A current-main trial from `489fa425` also returned to Dross after one normal
+`busybox reboot -f`, with D032 outside BootOrder before boot. All eleven captured
+raw boot variables matched the successful ticket117 baseline byte for byte;
+the x86 FADT reset implementation was unchanged. The running image, SD driver,
+mounted data, source hashes and fresh save passed, and the save survived that
+reboot. Automatic SteamOS return failed. After manual SteamOS recovery,
+independent closed readback passed, including the saved file, preserved home,
+source, tools, GPT and EFI images. Keeping D032 outside BootOrder alone therefore
+does not establish a reliable return.
+Firmware state outside those variables, changes during boot, runtime changes
+and card/controller state remain unseparated. Retain custody and do not repeat
+reboots without a recovery plan.
+Evidence: `results/deck-copy489-prep-20261109/named-copy489-run/ROOT-QUALIFICATION.json`
+and `BOOT-ROUTE-COMPARISON.json` in the same directory.
+
 A preceding removable-fallback trial booted the desktop but did not preserve
 the intended default route: after both recovery sequences, an automatic SD
 entry was found ahead of SteamOS in BootOrder. Removing it from BootOrder while
