@@ -297,6 +297,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
+            crate::log_ring::flush();
             crate::qemu::reset("supervisor reset", true, 300);
         }
         let endpoint = get_obj!(
@@ -749,11 +750,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::LOG => {
             let b = copy_in(&p, a[0], a[1].min(4096))?;
-            println!(
-                "{}: {}",
-                p.name,
-                core::str::from_utf8(&b).unwrap_or("(not utf-8)").trim_end()
-            );
+            if p.log_allowed(b.len() as u64 + 1) {
+                crate::log_ring::user_line(&p.name, &b);
+            }
             Ok(0)
         }
         sys::PROCESS_EXIT => {
@@ -1598,6 +1597,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
+            crate::log_ring::flush();
             println!("system: exit requested by {} with code {}", p.name, a[1]);
             crate::supervisor::unmount();
             crate::qemu::exit(a[1] == 0)

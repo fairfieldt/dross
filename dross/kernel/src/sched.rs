@@ -918,7 +918,10 @@ pub fn idle() -> ! {
         crate::ipc::reap_deferred();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
-        if crate::ipc::has_deferred()
+        // Programs' log lines, one at a time so that a woken thread runs between them.
+        crate::log_ring::drain(1);
+        if crate::log_ring::pending()
+            || crate::ipc::has_deferred()
             || crate::heap::has_retired()
             || crate::mem::stack_reclaim_pending()
             || !cpu::this().sched.rq.lock().queue.is_empty()

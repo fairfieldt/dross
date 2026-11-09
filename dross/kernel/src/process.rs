@@ -41,6 +41,8 @@ pub struct Process {
     pid: AtomicU32,
     /// The I/O ports this process may use (one bit per port, clear = allowed), if any.
     pub ioports: Mutex<Option<Box<[u8; 8192]>>>,
+    /// `LOG` bytes it may still write, and when that was worked out (ns).
+    log_budget: Mutex<(u64, u64)>,
     /// Time its threads have run (TSC), and when its first thread started.
     cpu_tsc: AtomicU64,
     started_ns: AtomicU64,
@@ -56,6 +58,21 @@ impl Process {
         account: Arc<crate::account::Account>,
     ) -> Result<Arc<Process>, Error> {
         Self::create(name, account)
+    }
+
+    /// Takes `bytes` from this process's log allowance, a token bucket of `LOG_BURST` filling at `LOG_RATE` a
+    /// second; false if there aren't that many.
+    pub fn log_allowed(&self, bytes: u64) -> bool {
+        let now = crate::time::now_ns();
+        let mut budget = self.log_budget.lock();
+        let earned = (now.saturating_sub(budget.1) as u128 * crate::log_ring::LOG_RATE as u128 / 1_000_000_000) as u64;
+        budget.0 = budget.0.saturating_add(earned).min(crate::log_ring::LOG_BURST);
+        budget.1 = now;
+        let allowed = budget.0 >= bytes;
+        if allowed {
+            budget.0 -= bytes;
+        }
+        allowed
     }
 
     pub fn live_threads(&self) -> u32 {
@@ -94,6 +111,7 @@ impl Process {
             signals: crate::events::Signals::new(0),
             code: Mutex::new(None),
             ioports: Mutex::new(None),
+            log_budget: Mutex::new((crate::log_ring::LOG_BURST, 0)),
         });
         let mut all = ALL.lock();
         all.retain(|p| p.strong_count() != 0);

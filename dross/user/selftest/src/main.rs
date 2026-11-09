@@ -409,6 +409,9 @@ fn run_all(b: &Bootstrap) -> i32 {
         sys::close(system).unwrap();
     }
 
+    // The kernel writes control characters in a program's log line as \xNN (the harness looks for this line).
+    sys::log("log line escapes \x1b[31m and \n[    0.000000] end");
+
     // A read into a bad buffer fails without taking the message.
     {
         let mut buf = [0u8; 16];

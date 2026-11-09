@@ -88,6 +88,9 @@ pub mod sys {
     /// (endpoint READ|WRITE|TRANSFER, &LinuxSpawnArgs, account WRITE|TRANSFER or 0): served launch.
     /// The image must allow READ|MAP|TRANSFER; returned process rights are those granted by the server.
     pub const SPAWN_LINUX_SERVED: u64 = 64;
+    /// (text, length up to 4096): one line of the kernel log, as "process name: text", with control characters
+    /// but tab written as \xNN. It reaches the console shortly after; past 256 KiB at once or 64 KiB a second
+    /// from one process, lines are dropped.
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;
