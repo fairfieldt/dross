@@ -10,13 +10,20 @@ image, out = map(Path, sys.argv[1:])
 out.mkdir(parents=True, exist_ok=False, mode=0o700)
 debugfs = shutil.which('debugfs') or '/usr/sbin/debugfs'
 commands = []
-for source, destination, directory in [
+files = [
     ('/root/webb-test/daemon.log', 'daemon.log', False),
     ('/root/webb-test/owned-pi.log', 'owned-pi.log', False),
     ('/root/webb-test/state/workers', 'workers', True),
     ('/root/webb-test/pi', 'webb-pi', True),
     ('/root/pi-test', 'pi-rpc', True),
-]:
+]
+for index in range(8):
+    base = f'/root/webb-test/startup-{index}'
+    files += [(base + '/daemon.log', f'startup-{index}-daemon.log', False),
+              (base + '/owned-pi.log', f'startup-{index}-owned-pi.log', False),
+              (base + '/state/workers', f'startup-{index}-workers', True),
+              (base + '/pi', f'startup-{index}-sessions', True)]
+for source, destination, directory in files:
     target = out / destination
     if directory:
         target.mkdir()

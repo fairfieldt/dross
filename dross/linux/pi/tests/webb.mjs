@@ -6,7 +6,7 @@ import {fixtureProvider} from './provider.mjs';
 import {zstdDecompressSync} from 'node:zlib';
 import {WebSocketServer} from '/opt/pi/node_modules/ws/wrapper.mjs';
 import {createInterface} from 'node:readline';
-const home='/root/webb-test';fs.mkdirSync(home+'/pi/sessions',{recursive:true});
+const home=process.env.DROSS_PI_FIXTURE_HOME||'/root/webb-test';fs.mkdirSync(home+'/pi/sessions',{recursive:true});
 // Ordinary daemon pairing installs this per-user extension; the launcher must not add a second instance.
 fs.mkdirSync(home+'/pi/extensions',{recursive:true});
 fs.writeFileSync(home+'/pi/extensions/webb3.ts',fs.readFileSync('/opt/pi/webb3.ts'));
