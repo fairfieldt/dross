@@ -6,7 +6,6 @@
 extern crate alloc;
 
 mod account;
-#[cfg(not(target_arch = "x86_64"))]
 #[path = "mem/address_space.rs"]
 mod address_space;
 mod barrier;

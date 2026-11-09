@@ -24,6 +24,9 @@ pub const USER_ROOT_ENTRIES: usize = 256;
 pub const ROOT_SHIFT: u32 = 39;
 pub const ROOT_LEVEL: u32 = 4;
 pub const FORK_SHARED: u64 = 1 << 63;
+/// Instruction fetch may miss data still in the data cache: executable pages are cleaned (`sync_executable`).
+pub const SYNC_EXECUTABLE: bool = true;
+pub use crate::board::device_memory_allowed;
 /// An alias of the first GiB of physical addresses with device attributes. All of QEMU virt's low MMIO is there.
 pub const DEVICE_MAP: u64 = 0xffff_8080_0000_0000;
 const DEVICE_MAP_BYTES: u64 = 1 << 30;
@@ -95,6 +98,15 @@ pub fn is_table(entry: u64) -> bool {
 pub fn child(entry: u64) -> u64 {
     entry & ADDRESS
 }
+#[cfg(feature = "audit-test")]
+pub fn leaf_writable(entry: u64) -> bool {
+    entry & AP_READ_ONLY == 0
+}
+/// The trap handler passes `fault` the access it decoded.
+#[cfg(feature = "audit-test")]
+pub const FAULT_READ: u64 = vm::READ;
+#[cfg(feature = "audit-test")]
+pub const FAULT_WRITE: u64 = vm::WRITE;
 pub fn user_leaf(phys: u64, flags: u64, uncached: bool) -> u64 {
     let attributes = if uncached { ATTR_DEVICE | UXN } else { SHAREABLE };
     phys | VALID
@@ -219,6 +231,13 @@ pub fn serve_shootdown() {
 pub fn shootdown(_: u64) {
     unsafe {
         asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
+    }
+}
+/// New entries must be visible to other CPUs' walks, and executable ones to instruction fetch.
+pub fn after_install(cpus: u64, executable: bool) {
+    shootdown(cpus);
+    if executable {
+        sync_icache();
     }
 }
 /// Break-before-make: a leaf may not change to another translation while the old one can still be cached.

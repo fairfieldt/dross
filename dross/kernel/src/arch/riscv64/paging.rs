@@ -15,6 +15,9 @@ pub const USER_ROOT_ENTRIES: usize = 2;
 pub const ROOT_SHIFT: u32 = 30;
 pub const ROOT_LEVEL: u32 = 3;
 pub const FORK_SHARED: u64 = 1 << 63;
+/// `sync_icache` covers instruction fetch; no page needs cleaning first.
+pub const SYNC_EXECUTABLE: bool = false;
+pub use crate::board::device_memory_allowed;
 static ROOT: AtomicU64 = AtomicU64::new(0);
 static STACK_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub fn stack_table_bytes() -> u64 {
@@ -51,6 +54,15 @@ pub fn is_table(entry: u64) -> bool {
 pub fn child(entry: u64) -> u64 {
     (entry >> 10) << 12
 }
+#[cfg(feature = "audit-test")]
+pub fn leaf_writable(entry: u64) -> bool {
+    entry & W != 0
+}
+/// Fault causes as `fault` takes them, for audits: a load and a store page fault.
+#[cfg(feature = "audit-test")]
+pub const FAULT_READ: u64 = 13;
+#[cfg(feature = "audit-test")]
+pub const FAULT_WRITE: u64 = 15;
 pub fn user_leaf(phys: u64, flags: u64, _uncached: bool) -> u64 {
     (phys >> 12) << 10
         | V
@@ -158,6 +170,13 @@ pub fn shootdown(_: u64) {
     if crate::smp::online() > 1 {
         let r = crate::board::sbi(0x52464e43, 1, [0, u64::MAX, 0, 0, 0, 0]);
         assert_eq!(r.0, 0, "SBI remote TLB fence");
+    }
+}
+/// An implementation may cache invalid entries: other harts must see new ones before using them.
+pub fn after_install(cpus: u64, executable: bool) {
+    shootdown(cpus);
+    if executable {
+        sync_icache();
     }
 }
 /// Sv39 allows replacing a leaf without first invalidating the old one.

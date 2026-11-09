@@ -1,9 +1,9 @@
 //! Native address spaces on hardware-walked tables. The table format and TLB
 //! maintenance are the architecture's `paging`; mapping policy is shared here.
 use crate::paging::{
-    FORK_SHARED, ROOT_LEVEL, ROOT_SHIFT, USER_ROOT_ENTRIES, child, fault_access, init_user_root, is_table,
-    is_valid, leaf_slot, remap_barrier, serve_shootdown, shootdown, sync_executable, sync_icache, table,
-    user_leaf, with_sum,
+    FORK_SHARED, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
+    device_memory_allowed, fault_access, init_user_root, is_table, is_valid, leaf_slot, remap_barrier,
+    serve_shootdown, shootdown, sync_executable, sync_icache, table, user_leaf, with_sum,
 };
 use crate::{mem, memory::Memory};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -12,6 +12,15 @@ use dross_abi::{Error, USER_TOP, vm};
 use spin::Mutex;
 const PAGE: u64 = 4096;
 static NEXT_RETIREMENT: AtomicU64 = AtomicU64::new(1);
+/// Audit fault injection: the next page table or leaf entry to fail after this many succeed (-1: none).
+#[cfg(feature = "audit-test")]
+static TABLES_BEFORE_FAILURE: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+#[cfg(feature = "audit-test")]
+static LEAVES_BEFORE_FAILURE: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(-1);
+#[cfg(feature = "audit-test")]
+fn inject(counter: &core::sync::atomic::AtomicI64) -> bool {
+    counter.load(Ordering::Relaxed) >= 0 && counter.fetch_sub(1, Ordering::Relaxed) == 0
+}
 struct TableAllocation {
     phys: u64,
     retired: u64,
@@ -61,6 +70,7 @@ impl Drop for PreparedCopy {
 const AUTO_BASE: u64 = dross_abi::layout::AUTO_BASE;
 
 impl AddressSpace {
+    #[cfg(feature = "audit-test")]
     pub fn new() -> Result<AddressSpace, Error> {
         Self::new_in(crate::account::current())
     }
@@ -180,23 +190,6 @@ impl AddressSpace {
                 index += 1;
             }
         }
-    }
-
-    /// Eager fork preserves private aliases and publishes only a complete image.
-    pub fn fork_into(
-        &self,
-        child: &Self,
-        account: Arc<crate::account::Account>,
-    ) -> Result<(), Error> {
-        let image = self.prepare_copy(account, child.account.clone(), false)?;
-        crate::memory::fork_checkpoint()?;
-        child.install_copy(image.aspace())
-    }
-    /// vfork keeps shared backing but still prepares independent tables privately.
-    pub fn vfork_into(&self, child: &Self) -> Result<(), Error> {
-        let image = self.prepare_copy(child.account.clone(), child.account.clone(), true)?;
-        crate::memory::fork_checkpoint()?;
-        child.install_copy(image.aspace())
     }
 
     /// Pin mapping metadata/backing, then release the source lock before copying.
@@ -351,6 +344,10 @@ impl AddressSpace {
     }
 
     fn allocate_table(&self) -> Result<u64, Error> {
+        #[cfg(feature = "audit-test")]
+        if inject(&TABLES_BEFORE_FAILURE) {
+            return Err(Error::NoMemory);
+        }
         let mut tables = self.tables.lock();
         tables.try_reserve(1).map_err(|_| Error::NoMemory)?;
         let charge = self.account.reserve(PAGE)?;
@@ -400,6 +397,11 @@ impl AddressSpace {
             if memory.is_paged() && phys == 0 {
                 continue;
             }
+            #[cfg(feature = "audit-test")]
+            if inject(&LEAVES_BEFORE_FAILURE) {
+                self.uninstall(addr + first * PAGE, (i - first) * PAGE);
+                return Err(Error::NoMemory);
+            }
             let slot = match leaf_slot(self.pml4, addr + i * PAGE, || self.allocate_table()) {
                 Ok(slot) => slot,
                 Err(error) => {
@@ -423,10 +425,7 @@ impl AddressSpace {
             }
         }
         if changed && published {
-            shootdown(self.cached_on());
-            if m.flags & vm::EXECUTE != 0 {
-                sync_icache();
-            }
+            after_install(self.cached_on(), m.flags & vm::EXECUTE != 0);
         }
         Ok(())
     }
@@ -552,12 +551,24 @@ impl AddressSpace {
     /// too, before anything unmapped is freed or this thread returns to user mode. Interrupts stay off here, so a
     /// leaf table is cleared in one go instead of walking from the root for each of a large mapping's pages.
     fn uninstall(&self, addr: u64, len: u64) {
-        for page in 0..len / PAGE {
-            if let Ok(slot) = leaf_slot(self.pml4, addr + page * PAGE, || Err(Error::NotFound)) {
-                unsafe {
-                    *slot = 0;
+        let end = addr + len;
+        let mut at = addr;
+        'next: while at < end {
+            let mut phys = self.pml4;
+            let mut shift = ROOT_SHIFT;
+            while shift > 12 {
+                let entry = table(phys)[(at >> shift & 511) as usize];
+                if !is_valid(entry) || !is_table(entry) {
+                    // Nothing mapped below this entry.
+                    at = ((at >> shift) + 1) << shift;
+                    continue 'next;
                 }
+                phys = child(entry);
+                shift -= 9;
             }
+            let stop = (((at >> 21) + 1) << 21).min(end);
+            table(phys)[(at >> 12 & 511) as usize..][..((stop - at) / PAGE) as usize].fill(0);
+            at = stop;
         }
     }
 
@@ -680,7 +691,7 @@ impl AddressSpace {
         }
         if mem.uncached()
             && (flags & vm::EXECUTE != 0
-                || !crate::board::device_memory_allowed(
+                || !device_memory_allowed(
                     mem.page_phys((offset / PAGE) as usize),
                     len,
                 ))
@@ -1336,6 +1347,11 @@ impl AddressSpace {
             }
             at = end.min(base + mapping.len);
         }
+        if !SYNC_EXECUTABLE {
+            drop(inner);
+            sync_icache();
+            return Ok(());
+        }
         // An empty range means everything executable.
         let (first, last) = if start == end { (0, USER_TOP) } else { (start, end) };
         for (&base, mapping) in inner.mappings.range(..last) {
@@ -1453,7 +1469,26 @@ pub fn audit_test() {
     audit_address_reuse();
     audit_policy();
     audit_resident_copy();
+    audit_injection();
 }
+
+#[cfg(feature = "audit-test")]
+impl AddressSpace {
+    /// Fork (`shared` false) or vfork into an empty `child`, as PROCESS_COPY_SPACE does.
+    fn copy_into(&self, child: &Self, account: Arc<crate::account::Account>, shared: bool) -> Result<(), Error> {
+        let image = self.prepare_copy(account, child.account.clone(), shared)?;
+        crate::memory::fork_checkpoint()?;
+        child.install_copy(image.aspace())
+    }
+    /// The leaf entry for `addr`, if it maps a page.
+    fn leaf(&self, addr: u64) -> Option<u64> {
+        let slot = leaf_slot(self.pml4, addr, || Err(Error::NotFound)).ok()?;
+        // SAFETY: a leaf of this space's tables, read while no other thread uses the space.
+        let entry = unsafe { *slot };
+        is_valid(entry).then_some(entry)
+    }
+}
+
 
 #[cfg(feature = "audit-test")]
 fn audit_policy() {
@@ -1488,12 +1523,12 @@ fn audit_policy() {
         space.protect(0x401000, PAGE, vm::READ).unwrap();
         assert!(space.copy_remote(0x401000, &mut [9], true).is_err());
         let child = AddressSpace::new_in(account.clone()).unwrap();
-        space.fork_into(&child, account.clone()).unwrap();
+        space.copy_into(&child, account.clone(), false).unwrap();
         child.copy_remote(0x400000, &mut [42], true).unwrap();
         space.copy_remote(0x400000, &mut check[..1], false).unwrap();
         assert_eq!(check[0], 0);
         let borrowed = AddressSpace::new_in(account.clone()).unwrap();
-        space.vfork_into(&borrowed).unwrap();
+        space.copy_into(&borrowed, account.clone(), true).unwrap();
         borrowed.copy_remote(0x400000, &mut [17], true).unwrap();
         space.copy_remote(0x400000, &mut check[..1], false).unwrap();
         assert_eq!(check[0], 17);
@@ -1638,4 +1673,267 @@ fn audit_address_reuse() {
     crate::println!(
         "paging: automatic mappings reuse holes after wrap, preserve failed cursors and reject full spaces"
     );
+}
+
+/// Fault injection on table and leaf entries, ported from the x86 VM; runs before user processes exist.
+#[cfg(feature = "audit-test")]
+fn audit_injection() {
+    use crate::paging::{FAULT_READ, FAULT_WRITE, leaf_writable};
+    let present = |space: &AddressSpace, addr| space.leaf(addr).is_some();
+    let read_only = |space: &AddressSpace, addr| space.leaf(addr).is_some_and(|e| !leaf_writable(e));
+    let writable = |space: &AddressSpace, addr| space.leaf(addr).is_some_and(leaf_writable);
+    // The range crosses a leaf table boundary: fail each table allocation below the root (ROOT_LEVEL of them),
+    // including the allocation after the first page has already been installed.
+    for fail_after in 0..ROOT_LEVEL as i64 {
+        let account = crate::account::Account::new(64 * PAGE);
+        let s = AddressSpace::new_in(account.clone()).unwrap();
+        let m = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let before = account.stats()[0];
+        TABLES_BEFORE_FAILURE.store(fail_after, Ordering::Relaxed);
+        let failed = s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ);
+        TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        assert!(!present(&s, 0x3ff000) && !present(&s, 0x400000));
+        assert!(s.lookup(0x3ff000).is_none() && s.lookup(0x400000).is_none());
+        assert_eq!(account.stats()[0], before);
+        s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ).unwrap();
+        assert!(present(&s, 0x3ff000) && present(&s, 0x400000));
+        s.unmap(0x3ff000, 2 * PAGE).unwrap();
+        assert_eq!(account.stats()[0], before);
+        drop(m);
+        drop(s);
+        assert_eq!(account.stats()[0], 0);
+    }
+    crate::println!(
+        "recovery: all {} page-table allocation failures roll back and retry",
+        ROOT_LEVEL
+    );
+    // Replace only the second half of an existing mapping, extending across a
+    // root boundary. Fail each new table of the branch, then each replacement
+    // leaf installation to exercise restoration after commit has started.
+    let branch = ROOT_LEVEL as i64 - 1;
+    for fail_after in 0..branch + 2 {
+        let account = crate::account::Account::new(64 * PAGE);
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let old = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let replacement =
+            Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        old.write(PAGE, &[0x31]).unwrap();
+        replacement.write(0, &[0x52]).unwrap();
+        let boundary = 1u64 << ROOT_SHIFT;
+        space
+            .map_restricted(
+                old.clone(),
+                0,
+                2 * PAGE,
+                boundary - 2 * PAGE,
+                vm::READ,
+                vm::READ,
+            )
+            .unwrap();
+        let before = account.stats()[0];
+        TABLES_BEFORE_FAILURE.store(
+            if fail_after < branch { fail_after } else { -1 },
+            Ordering::Relaxed,
+        );
+        LEAVES_BEFORE_FAILURE.store(
+            if fail_after >= branch { fail_after - branch } else { -1 },
+            Ordering::Relaxed,
+        );
+        let result = space.map_replace_restricted(
+            replacement.clone(),
+            0,
+            2 * PAGE,
+            boundary - PAGE,
+            vm::READ | vm::WRITE,
+            vm::READ | vm::WRITE,
+        );
+        TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+        LEAVES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+        assert!(matches!(result, Err(Error::NoMemory)));
+        let (original, offset, flags, remaining) =
+            space.lookup_mapping(boundary - 2 * PAGE).unwrap();
+        assert!(Arc::ptr_eq(&original, &old));
+        assert_eq!((offset, flags, remaining), (0, vm::READ, 2 * PAGE));
+        assert!(space.lookup(boundary).is_none());
+        assert!(!present(&space, boundary));
+        assert!(read_only(&space, boundary - PAGE));
+        let mut byte = [0];
+        space
+            .copy_remote(boundary - PAGE, &mut byte, false)
+            .unwrap();
+        assert_eq!(byte, [0x31]);
+        assert!(space.fault(boundary - PAGE, FAULT_READ));
+        assert!(!space.fault(boundary - PAGE, FAULT_WRITE));
+        assert_eq!(account.stats()[0], before);
+        space
+            .map_replace_restricted(
+                replacement.clone(),
+                0,
+                2 * PAGE,
+                boundary - PAGE,
+                vm::READ | vm::WRITE,
+                vm::READ | vm::WRITE,
+            )
+            .unwrap();
+        space
+            .copy_remote(boundary - PAGE, &mut byte, false)
+            .unwrap();
+        assert_eq!(byte, [0x52]);
+        assert!(present(&space, boundary));
+        assert!(read_only(&space, boundary - 2 * PAGE));
+        space.unmap_range(boundary - 2 * PAGE, 3 * PAGE).unwrap();
+        drop(original);
+        drop(old);
+        drop(replacement);
+        drop(space);
+        assert_eq!(account.stats()[0], 0);
+    }
+    crate::println!("paging: fixed replacement allocation failures preserve mappings and retry");
+
+    let s = AddressSpace::new().unwrap();
+    let m = Arc::new(Memory::anonymous(PAGE, false, false).unwrap());
+    s.map(m, 0, PAGE, 0x3ff000, vm::READ).unwrap();
+    s.reserve(PAGE, 0x400000, false).unwrap();
+    TABLES_BEFORE_FAILURE.store(0, Ordering::Relaxed);
+    assert!(matches!(
+        s.protect(0x3ff000, 2 * PAGE, vm::READ | vm::WRITE),
+        Err(Error::NoMemory)
+    ));
+    TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+    assert!(present(&s, 0x3ff000) && !present(&s, 0x400000));
+    assert_eq!(s.lookup_mapping(0x3ff000).unwrap().2, vm::READ);
+    assert!(read_only(&s, 0x3ff000));
+    assert!(s.lookup(0x400000).is_none());
+    s.protect(0x3ff000, 2 * PAGE, vm::READ | vm::WRITE).unwrap();
+    assert!(present(&s, 0x400000));
+    assert!(writable(&s, 0x3ff000));
+    let account = crate::account::Account::new(4 * PAGE);
+    let space = AddressSpace::new().unwrap();
+    let memory = Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap();
+    space
+        .map(
+            Arc::new(memory),
+            0,
+            4 * PAGE,
+            0x100000,
+            vm::READ | vm::WRITE,
+        )
+        .unwrap();
+    space.unmap_range(0x101000, 2 * PAGE).unwrap();
+    assert_eq!(account.stats()[0], 2 * PAGE);
+    assert!(space.lookup(0x100000).is_some() && space.lookup(0x103000).is_some());
+    assert!(space.lookup(0x101000).is_none());
+    space.clear();
+    assert_eq!(account.stats()[0], 0);
+    let explicit = Arc::new(Memory::anonymous_in(4 * PAGE, false, false, account.clone()).unwrap());
+    space
+        .map(explicit.clone(), 0, 4 * PAGE, 0x100000, vm::READ)
+        .unwrap();
+    space.unmap_range(0x101000, 2 * PAGE).unwrap();
+    assert_eq!(account.stats()[0], 4 * PAGE);
+    space.clear();
+    assert_eq!(account.stats()[0], 4 * PAGE);
+    drop(explicit);
+    assert_eq!(account.stats()[0], 0);
+    {
+        let a = AddressSpace::new().unwrap();
+        let child = AddressSpace::new().unwrap();
+        let parent_account = crate::account::Account::new(4 * PAGE);
+        let child_account = crate::account::Account::new(4 * PAGE);
+        let memory =
+            Arc::new(Memory::anonymous_paged_in(4 * PAGE, parent_account.clone()).unwrap());
+        a.map(memory.clone(), 0, 4 * PAGE, 0x100000, vm::READ | vm::WRITE)
+            .unwrap();
+        a.map(memory, 0, PAGE, 0x200000, vm::READ | vm::WRITE)
+            .unwrap();
+        a.unmap_range(0x102000, 2 * PAGE).unwrap();
+        a.copy_into(&child, child_account.clone(), false).unwrap();
+        let (first, off) = child.lookup(0x100000).unwrap();
+        let (alias, alias_off) = child.lookup(0x200000).unwrap();
+        assert_eq!(
+            first.page_phys((off / PAGE) as usize),
+            alias.page_phys((alias_off / PAGE) as usize)
+        );
+        // The two pages still mapped, once each: the unmapped half of the object isn't copied.
+        assert_eq!(child_account.stats()[0], 2 * PAGE);
+        child.clear();
+        drop(first);
+        drop(alias);
+        assert_eq!(child_account.stats()[0], 0);
+        a.clear();
+        assert_eq!(parent_account.stats()[0], 0);
+    }
+    let account = crate::account::Account::new(128 << 10);
+    let sparse = AddressSpace::new_in(account.clone()).unwrap();
+    let page = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
+    // Up to 16 root entries, each its own branch (RV64 has one beyond the first).
+    for index in 1..=16u64.min(USER_TOP.div_ceil(1 << ROOT_SHIFT) - 1) {
+        let addr = index << ROOT_SHIFT;
+        sparse.map(page.clone(), 0, PAGE, addr, vm::READ).unwrap();
+        assert!(account.stats()[0] > 2 * PAGE);
+        sparse.unmap(addr, PAGE).unwrap();
+        assert_eq!(account.stats()[0], 2 * PAGE);
+    }
+    drop(page);
+    drop(sparse);
+    assert_eq!(account.stats()[0], 0);
+    {
+        let account = crate::account::Account::new(128 << 10);
+        let running = AddressSpace::new_in(account.clone()).unwrap();
+        let image = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
+        running
+            .map(memory.clone(), 0, PAGE, 0x100000, vm::READ)
+            .unwrap();
+        image
+            .map(memory.clone(), 0, PAGE, 1 << ROOT_SHIFT, vm::READ)
+            .unwrap();
+        running.replace_from(&image);
+        drop(image);
+        assert!(present(&running, 1 << ROOT_SHIFT));
+        running.unmap(1 << ROOT_SHIFT, PAGE).unwrap();
+        assert_eq!(account.stats()[0], 2 * PAGE);
+        drop(memory);
+        drop(running);
+        assert_eq!(account.stats()[0], 0);
+        crate::println!("paging: exec replacement retains live table ownership");
+    }
+    crate::println!("paging: physical overhead charged and empty branches reclaimed");
+    crate::println!("paging: partial anonymous unmap reclamation tests passed");
+    let restricted = AddressSpace::new().unwrap();
+    let memory = Arc::new(Memory::anonymous(3 * PAGE, false, false).unwrap());
+    restricted
+        .map_restricted(memory, 0, 3 * PAGE, 0x100000, vm::READ, vm::READ)
+        .unwrap();
+    restricted.protect(0x101000, PAGE, 0).unwrap();
+    assert!(matches!(
+        restricted.protect(0x100000, 3 * PAGE, vm::READ | vm::WRITE),
+        Err(Error::AccessDenied)
+    ));
+    assert!(matches!(
+        restricted.protect(0x101000, PAGE, vm::EXECUTE),
+        Err(Error::AccessDenied)
+    ));
+    restricted.protect(0x100000, 3 * PAGE, vm::READ).unwrap();
+    {
+        let child = AddressSpace::new().unwrap();
+        restricted
+            .copy_into(&child, crate::account::Account::new(3 * PAGE), false)
+            .unwrap();
+        assert!(matches!(
+            child.protect(0x100000, PAGE, vm::READ | vm::WRITE),
+            Err(Error::AccessDenied)
+        ));
+        let borrowed = AddressSpace::new().unwrap();
+        restricted
+            .copy_into(&borrowed, borrowed.account.clone(), true)
+            .unwrap();
+        assert!(matches!(
+            borrowed.protect(0x101000, PAGE, vm::READ | vm::EXECUTE),
+            Err(Error::AccessDenied)
+        ));
+    }
+    crate::println!("paging: delegated mapping permission checks passed");
+    crate::println!("paging: allocation failure rollback tests passed");
 }
