@@ -119,24 +119,26 @@ TRASHCAN_MTP = 'models/qwen3.5-9b/mtp-Qwen3.5-9B-trashcan-Q4_0.gguf'
 
 # Once trashcan has read its model, one request to its Responses API; the reply goes to the log.
 TRASHCAN_CHECK = '''#!/bin/sh
-# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc.
+# BusyBox's wget has no --header here: a plain HTTP/1.0 request through nc, each attempt reported. ADDRESS is the
+# machine's own, besides loopback, to tell the network path from trashcan itself.
 body='{"input":"Name three colours of the rainbow.","max_output_tokens":24}'
-for i in $(seq 1 50); do
-    reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "${#body}" "$body" | nc -w 90 127.0.0.1 8000)
-    case "$reply" in
-    *output_text*) echo "trashcan-check: $reply" | tail -c 400; exit 0 ;;
-    *HTTP/*) echo "trashcan-check: $reply"; exit 1 ;;
-    esac
+for i in $(seq 1 12); do
+    for host in 127.0.0.1 ADDRESS; do
+        reply=$(printf 'POST /v1/responses HTTP/1.0\\r\\nHost: %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\n\\r\\n%s' "$host" "${#body}" "$body" | nc -w 20 "$host" 8000)
+        echo "trashcan-check: attempt $i to $host at $(cut -d' ' -f1 /proc/uptime) s: $(echo "$reply" | head -c 160)"
+        case "$reply" in
+        *output_text*) echo "trashcan-check: answered: $(echo "$reply" | tail -c 300)"; exit 0 ;;
+        esac
+    done
     sleep 2
 done
-echo 'trashcan-check: no answer in 100 s'
 exit 1
 '''
 
 
 def trashcan_line(environment, channels):
     """trashcan on both D700s with the image's Mesa, its Responses API on port 8000."""
-    return (f'start busybox {channels} env {environment} HOME=/root /data/{TRASHCAN} serve /data/{TRASHCAN_MODEL} '
+    return (f'start busybox {channels} env {environment} HOME=/root RUST_LOG=info /data/{TRASHCAN} serve /data/{TRASHCAN_MODEL} '
             f'--mtp /data/{TRASHCAN_MTP} --host 0.0.0.0 --port 8000')
 
 
@@ -568,7 +570,7 @@ def runtime_root(args, mesa):
             info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
             tar.addfile(info)
         if args.check and args.data and args.profile == 'indite':
-            data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.encode(), 0o755)
+            data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.replace('ADDRESS', str(args.address.ip)).encode(), 0o755)
         if args.check:
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
