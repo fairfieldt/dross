@@ -30,7 +30,10 @@ shutil.copy2(build / 'x86_64-unknown-uefi/release/dross-boot.efi', esp / 'EFI/BO
 shutil.copy2(build / 'x86_64-unknown-none/release/dross', esp / 'dross.elf')
 shutil.copy2(build / 'x86_64-unknown-none/release/init', esp / 'modules/init')
 (esp / 'modules/init.conf').write_bytes(b'reboot\n')
-for prefix in ['/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu']:
+# The firmware installed with the QEMU in use first (a private QEMU 11 build), then the usual places.
+qemu = shutil.which('qemu-system-x86_64')
+for prefix in [*([str(Path(qemu).resolve().parents[1] / 'share/qemu')] if qemu else []),
+               '/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu']:
     firmware = Path(prefix)
     if (firmware / 'edk2-x86_64-code.fd').exists():
         break
