@@ -195,6 +195,11 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     }).ok().flatten();
     if let Some(seed) = seed { let _ = crate::random::initialize_bytes(seed); }
     let fdt = unsafe { fdt::Fdt::from_ptr(dtb as *const u8) }.expect("FDT");
+    crate::random::set_seed_csr(fdt.cpus().all(|cpu| {
+        let isa = |name| cpu.properties().find(|p| p.name == name).map(|p| p.value).unwrap_or(&[]);
+        isa("riscv,isa-extensions").split(|&b| b == 0).any(|e| e == b"zkr" || e == b"zk")
+            || isa("riscv,isa").split(|&b| b == b'_' || b == 0).any(|e| e == b"zkr" || e == b"zk")
+    }));
     let hz = fdt
         .find_node("/cpus")
         .unwrap()

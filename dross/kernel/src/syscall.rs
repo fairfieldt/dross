@@ -514,7 +514,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             let mut bytes = alloc::vec![0; a[1] as usize];
             crate::random::fill(&mut bytes).map_err(|_| Error::ShouldWait)?;
-            copy_out(&p, a[0], &bytes).map(|_| a[1])
+            let result = copy_out(&p, a[0], &bytes).map(|_| a[1]);
+            crate::random::erase(&mut bytes);
+            result
         }
         sys::THREAD_START => {
             let cpu = if a[2] == u64::MAX {

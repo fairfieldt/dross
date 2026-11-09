@@ -681,6 +681,17 @@ impl Memory {
 
     /// Original ACPI RAM/NVS, pinned by the firmware memory map. Keep its WB
     /// attribute consistent with the direct map; only the shared FACS is writable.
+    /// Zeroes a boot module where the loader put it, for one only the kernel reads (the entropy seed).
+    pub fn erase_module(&self) {
+        let Kind::Module(phys) = self.kind else {
+            panic!("erasing memory that isn't a boot module");
+        };
+        for at in 0..self.size {
+            // SAFETY: the module's own bytes, in the direct map; nothing else holds this module.
+            unsafe { core::ptr::write_volatile(mem::virt(phys + at) as *mut u8, 0) };
+        }
+    }
+
     pub fn firmware(phys: u64, size: u64, writable: bool) -> Memory {
         assert!(phys.is_multiple_of(PAGE) && size.is_multiple_of(PAGE));
         Memory {
