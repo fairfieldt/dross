@@ -124,7 +124,7 @@ Its `stock-first.json` records a new SteamOS boot 74.835s after
 trace/settings restored. That demonstrates a return/restoration outcome, with
 native entry and app/SSH acceptance unproved. Its old observer's camera calls
 are not used by this adapter. Retain the current platform owner's actual fixture
-and limits for a future coordinated window.
+and limits for the next run.
 
 ## Five finite boot profile (injected tests only)
 
@@ -269,5 +269,5 @@ changes were executed during VM validation. Enlight was subsequently converted
 in the coordinated physical window recorded in that plan.
 
 The minimum owner-supplied hardware pilot contracts are in
-[HARDWARE-PILOTS.md](HARDWARE-PILOTS.md). These are requirements for a later
-coordinated window, not authorization to dispatch hardware now.
+[HARDWARE-PILOTS.md](HARDWARE-PILOTS.md). Hardware runs need no approval beyond
+their gpuq lease and the machine's lock.
