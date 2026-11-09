@@ -354,7 +354,7 @@ fn main(boot: Handle) -> i32 {
 /// Stop applications and presentation before asking gpud to prove DMA drain.
 fn drain_graphics() -> bool {
     GRAPHICS.with(|owners| {
-        for kind in ["oscar-launcher", "oscar-session", "gpud"] {
+        for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
                 // Driver channel-close cleanup is asynchronous. Busy may be
@@ -377,7 +377,7 @@ fn drain_graphics() -> bool {
                     }
                 };
                 let status = sys::process_wait(*process, sys::after_ms(5000));
-                if kind == "gpud" && (!acknowledged || status != Ok(0)) {
+                if matches!(kind, "gpud" | "trashcan") && (!acknowledged || status != Ok(0)) {
                     println!("graphics shutdown: {name} did not prove checked drain and normal exit; custody retained");
                     return false;
                 }
@@ -390,6 +390,9 @@ fn drain_graphics() -> bool {
                     // process is gone; the driver's display/VMID/fence gates
                     // below still must prove that every GPU owner retired.
                     println!("graphics shutdown: {name} exited with {status:?}; checking driver custody");
+                }
+                if kind == "trashcan" {
+                    println!("graphics shutdown: trashcan acknowledged close and exited normally");
                 }
                 let _ = sys::close(*process);
                 let _ = sys::close(*control);
@@ -661,14 +664,38 @@ fn read_module(h: Handle) -> alloc::string::String {
 fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
     let img = image(b, argv[0])?;
-    let boot = builder(args, pci).send().ok()?;
+    let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
+    if managed.is_some_and(|(_, name)| name != "trashcan"
+        || !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed)
+        || !argv.contains(&"/data/trashcan/trashcan") || !argv.contains(&"serve")
+        || args.handles.iter().any(|(name, _)| name == "control")) {
+        println!("managed hosted graphics owner requires the SDK server and private native control");
+        return None;
+    }
+    let private = if managed.is_some() { Some(sys::channel_create().ok()?) } else { None };
+    let mut seed = builder(args, pci);
+    if let Some((_, child)) = private { seed = seed.handle("control", child); }
+    let boot = match seed.send() {
+        Ok(boot) => boot,
+        Err(_) => {
+            if let Some((parent, child)) = private { let _ = sys::close(parent); let _ = sys::close(child); }
+            return None;
+        }
+    };
     let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
     let process = if let Some(endpoint) = b.handle("personality") {
         sys::spawn_linux_served(endpoint, img, &argv, &env, Some(boot), None)
     } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
     match process {
-        Ok(p) => Some(p),
+        Ok(p) => {
+            if let Some((control, _)) = private {
+                GRAPHICS.with(|owners| owners.push(("trashcan", p, control)));
+                return sys::dup(p, rights::ALL).ok();
+            }
+            Some(p)
+        },
         Err(e) => {
+            if let Some((control, _)) = private { let _ = sys::close(control); }
             println!("{}: {e:?}", argv.join(" "));
             None
         }

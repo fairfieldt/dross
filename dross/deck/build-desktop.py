@@ -205,7 +205,10 @@ exit 1
 
 def trashcan_line(environment, channels):
     """trashcan on both D700s with the image's Mesa, its Responses API on port 8000."""
-    return (f'start busybox {channels} env {environment} HOME=/root RUST_LOG=info /data/{TRASHCAN} serve /data/{TRASHCAN_MODEL} '
+    # The SDK-aware engine consumes Bootstrap before DRM and retains its private
+    # stop channel. Only legacy compatibility programs use the shim's reader.
+    environment = ' '.join(word for word in environment.split() if word != 'GPUD_CHANNEL=bootstrap')
+    return (f'start busybox {channels} %graphics-owner=trashcan env {environment} HOME=/root RUST_LOG=info /data/{TRASHCAN} serve /data/{TRASHCAN_MODEL} '
             f'--mtp /data/{TRASHCAN_MTP} --host 0.0.0.0 --port 8000')
 
 

@@ -22,6 +22,11 @@ use `--trashcan-in-place` instead of `--trashcan DIR`. This starts the installed
 it does not copy model files into the prepared data tree. Keep the existing data
 volume when installing that image. This option is for the full Mac desktop;
 the bounded graphics-only full check does not start the model server.
+The installed server must implement the Dross SDK lifecycle contract: read
+Bootstrap before DRM, preserve its private `control` channel, and on `stop`
+close model/GPU resources before acknowledging and exiting normally. Init
+retains that hosted Process and stops it before requesting driver drain.
+Older server binaries without this contract are not deployment inputs.
 
 The Mac output is `dross/target/mac-desktop/`; Deck uses
 `dross/target/deck-desktop/`. Each contains `DROSS.EFI`, the bundle, module and

@@ -26,6 +26,15 @@ class NativeGraphicsBuilder(unittest.TestCase):
             with self.assertRaises(ValueError):
                 builder.mac_trashcan_enabled(args(trashcan_in_place=True, **overrides))
 
+    def test_model_server_owns_its_bootstrap_and_private_stop_contract(self):
+        environment = 'LD_LIBRARY_PATH=/usr/lib LD_PRELOAD=/usr/lib/libgpud_drm.so GPUD_CHANNEL=bootstrap'
+        line = builder.trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu')
+        self.assertIn('%graphics-owner=trashcan', line)
+        self.assertIn('@gpu0-trash=gpu @gpu1-trash=gpu', line)
+        self.assertIn('LD_PRELOAD=/usr/lib/libgpud_drm.so', line)
+        self.assertNotIn('GPUD_CHANNEL=bootstrap', line)
+        self.assertIn('GPUD_CHANNEL=bootstrap', environment)
+
     def test_native_deck_driver_has_exact_memory_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
