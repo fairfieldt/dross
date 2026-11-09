@@ -39,6 +39,10 @@ class NativeGraphicsBuilder(unittest.TestCase):
         self.assertEqual(len(builder.full_check_channels(args)), 3)
         self.assertIn('%rules/check-first=assets:files,net/datagram:network', builder.full_check_views(args))
         self.assertEqual(builder.full_check_lines(types.SimpleNamespace(full_check=False), '', ''), [])
+        mac = builder.full_check_lines(types.SimpleNamespace(full_check=True, profile='indite'), '', 'gpu1-check')
+        self.assertNotIn('require fsready', '\n'.join(mac))
+        self.assertIn('@+seat=input', builder.session_check_line('', '', True))
+        self.assertIn('@seat=input', builder.session_check_line('', '', False))
 
 if __name__ == '__main__':
     unittest.main()

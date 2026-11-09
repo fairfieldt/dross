@@ -123,8 +123,8 @@ def full_check_lines(args, geometry, gpu):
     if not getattr(args, 'full_check', False):
         return []
     modules = ' '.join(f'@module/{name}=module/{name}' for name in package_apps.ship.PROGRAMS)
-    return [
-        'require fsready 60000 7265616479',
+    ready = [] if getattr(args, 'profile', 'deck') == 'indite' else ['require fsready 60000 7265616479']
+    return ready + [
         f'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @{gpu}-windowd=gpu '
         '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
         f'{package_apps.font_grants()} %app=none {geometry}',
@@ -200,8 +200,9 @@ def trashcan_line(environment, channels):
             f'--mtp /data/{TRASHCAN_MTP} --host 0.0.0.0 --port 8000')
 
 
-def session_check_line(geometry, values):
-    return ('native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input @gpu-sessioncheck=gpu '
+def session_check_line(geometry, values, retain_seat=False):
+    seat = '@+seat' if retain_seat else '@seat'
+    return (f'native-check oscar-sessioncheck 0 @display=display @+scanout=scanout {seat}=input @gpu-sessioncheck=gpu '
             '@module/oscar-session=session @module/oscar-terminal=terminal-image '
             '@module/oscar-windowd-gpu=windowd-gpu @module/unix-terminal-bridge=terminal-bridge '
             f'{font_grants()} {geometry} {values}')
@@ -462,7 +463,7 @@ def stage(args, mesa, target):
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
-        conf += [session_check_line(geometry, values)] + full_check_lines(args, geometry, 'gpu-check')
+        conf += [session_check_line(geometry, values, args.full_check)] + full_check_lines(args, geometry, 'gpu-check')
         conf += ['reboot', f'sleep {check_observation_ms(args)}']
     else:
         conf += ['require fsready 60000 7265616479',
@@ -562,7 +563,7 @@ def stage_mac(args, mesa, target):
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
-        conf.append(session_check_line(geometry, values))
+        conf.append(session_check_line(geometry, values, args.full_check))
         conf += full_check_lines(args, geometry, 'gpu1-check')
         if trashcan:
             # Loading the model from the disk takes a while; then one answer from the Responses API.
