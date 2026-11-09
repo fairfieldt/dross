@@ -104,7 +104,7 @@ class ReturnBuilderTests(unittest.TestCase):
             put(root/'target/deck-mesa/manifest.json',b'{}')
             put(target/'x86_64-unknown-uefi/release/dross-boot.efi',b'fixture-loader')
             path=root/'frozen.return';path.write_bytes(policy())
-            args=types.SimpleNamespace(profile='deck',data=True,sd_data=True,check=False,wifi_credentials=None,
+            args=types.SimpleNamespace(profile='deck',data=True,sd_data=True,check=False,full_check=False,wifi_credentials=None,
                 source_sha='a'*40,boot_return_policy=path,display_core=False,programs={'fixture-app':b'app'},
                 address=ipaddress.IPv4Interface('192.0.2.2/24'),gateway=ipaddress.IPv4Address('192.0.2.1'))
             args.boot_return_data=desktop.load_boot_return_policy(args)
