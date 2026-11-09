@@ -250,3 +250,18 @@
  }
  
  static void
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -543,6 +543,12 @@
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount, VkLayerProperties *pProperties)
+ {
++#if defined(__dross__)
++   /* The static native entry is application-facing, with no loader layers.
++    * Both count and non-null zero-capacity queries enumerate an empty list. */
++   *pPropertyCount = 0;
++   return VK_SUCCESS;
++#endif
+    if (pProperties == NULL) {
+       *pPropertyCount = 0;
+       return VK_SUCCESS;
