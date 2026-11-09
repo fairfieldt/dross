@@ -6,10 +6,18 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-ash = "0.38"
 pollster = "0.4"
-wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 oscar-desktop-native = { path = "../native" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 oscar-desktop = { path = "../core" }
+
+[target.'cfg(not(target_os = "dross"))'.dependencies]
+ash = "0.38"
+wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "gles"] }
+[target.'cfg(target_os = "dross")'.dependencies]
+oscar-wgpu-client = { path = "../wgpu-remote/client" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

@@ -1,0 +1,17 @@
+[package]
+name = "oscar-wgpu-service"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[dependencies]
+oscar-wgpu-wire = { path = "../wire" }
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "vulkan", "vulkan-portability", "gles", "wgsl", "spirv", "serde"] }
+oscar-wgpu = { path = "../../wgpu" }
+serde_json = "1"
+anyhow = "1"
+pollster = "0.4"
+dross-rt = { path = "../../../user/rt", default-features = false }
+[dev-dependencies]
+oscar-wgpu-client = { path = "../client" }
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+wgpu = { version = "=30.0.1", default-features = false, features = ["metal"] }

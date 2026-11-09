@@ -134,6 +134,7 @@ impl Gpu {
     }
     /// One bounded completion wait. A failure cannot establish that imported
     /// backing is no longer reachable, so stop before running its destructors.
+    pub fn supports_native_import(&self) -> bool { self.info.backend == wgpu::Backend::Vulkan }
     pub fn wait(&self, submission: wgpu::SubmissionIndex) {
         wait(&self.device, submission)
     }

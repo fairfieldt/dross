@@ -1,0 +1,12 @@
+[package]
+name = "oscar-wgpu-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[dependencies]
+oscar-wgpu-wire = { path = "../wire" }
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "custom", "wgsl", "spirv", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+dross-rt = { path = "../../../user/rt", default-features = false }

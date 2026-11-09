@@ -7,7 +7,9 @@ mod loading;
 mod menu;
 mod session_control;
 use anyhow::{Result, anyhow, ensure};
-use dross_rt::{Handle, bootstrap::Bootstrap, sys};
+use dross_rt::sys;
+#[cfg(not(target_os = "dross"))]
+use dross_rt::{Handle, bootstrap::Bootstrap};
 use oscar_desktop_native::window::{Event, Window};
 use oscar_wgpu::{Backend, Gpu, output::Output};
 use richter::{
@@ -36,6 +38,9 @@ fn main() -> Result<()> {
             .position(|a| a == key)
             .and_then(|i| args.get(i + 1))
     };
+    #[cfg(target_os = "dross")]
+    let bootstrap = dross_host::take_bootstrap();
+    #[cfg(not(target_os = "dross"))]
     let bootstrap = if std::env::var("DROSS_BOOTSTRAP").as_deref() == Ok("1") {
         let b = Bootstrap::read(Handle(1)).map_err(|e| anyhow!("bootstrap: {e:?}"))?;
         let _ = sys::close(Handle(1));
@@ -43,6 +48,8 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    #[cfg(target_os = "dross")]
+    oscar_wgpu::native::initialize(bootstrap.as_ref().ok_or_else(|| anyhow!("missing native bootstrap"))?)?;
     let observer = bootstrap.as_ref().and_then(|b| b.handle("observer"));
     let mut pending_report: Option<Vec<u8>> = None;
     let mut input_reports = 0u32;
@@ -165,7 +172,7 @@ fn main() -> Result<()> {
     let mut output = Output::new(&gpu.device, width, height)?;
     let mut destination = window
         .as_ref()
-        .filter(|_| backend == Backend::Vulkan)
+        .filter(|_| gpu.supports_native_import())
         .map(|window| {
             let (p, bytes) = window.shared_memory();
             unsafe { oscar_wgpu::native::import(&gpu.device, p, bytes, width, height) }
@@ -242,7 +249,7 @@ fn main() -> Result<()> {
                             graphics.update(Extent2d { width, height }, 1);
                             output = Output::new(&gpu.device, width, height)?;
                             let (p, bytes) = window.shared_memory();
-                            destination = if backend == Backend::Vulkan {
+                            destination = if gpu.supports_native_import() {
                                 Some(unsafe {
                                     oscar_wgpu::native::import(
                                         &gpu.device,
@@ -467,7 +474,7 @@ fn main() -> Result<()> {
             pending_report = Some(report);
         }
         if let Some(window) = window.as_mut() {
-            if backend == Backend::Vulkan {
+            if gpu.supports_native_import() {
                 window.present_ready()
             } else {
                 window.present(&output.readback(&gpu.device, &gpu.queue)?)
@@ -515,10 +522,11 @@ fn main() -> Result<()> {
 }
 fn save_ppm(path: &str, w: u32, h: u32, pixels: &[u32]) -> Result<()> {
     use std::io::Write;
-    let mut f = std::fs::File::create(path)?;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
     write!(f, "P6\n{w} {h}\n255\n")?;
     for p in pixels {
         f.write_all(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8])?;
     }
+    f.flush()?;
     Ok(())
 }
