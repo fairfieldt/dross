@@ -1,6 +1,6 @@
 # Native graphics
 
-The x86_64 desktop builder selects native gpud, the static RADV compositor and the native wgpu service. Native service/compositor builds pass; full desktop rendering, presentation and shutdown gates remain required before this replacement qualifies for deployment.
+The x86_64 desktop builder selects native gpud, the static RADV compositor and native applications linked directly to wgpu/RADV. Native backend/compositor builds pass; full desktop rendering, presentation and shutdown gates remain required before this replacement qualifies for deployment.
 
 | Component | Implemented and checked | Remaining |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ Native gpud reads its bootstrap once through dross-host and installs it in gpud-
 
 This is a partial C/C++ runtime, not a general POSIX environment or a stable native C SDK. Cancellation, process signals, C++ exceptions/RTTI, a dynamic loader, arbitrary fd/ioctl compatibility, and the complete C library are outside this prototype. Mesa's CLRX subprocess disassembler is unavailable; its existing IR diagnostic fallback is used. Per-thread CPU profiling is unavailable, rather than substituted with wall-clock time.
 
-The native gpud hardware gate is described in [hardware acceptance](../gpu-hardware/README.md), separately from these Mesa VM tests. It passed on one Enlight D700 with a normal Linux return and exact restoration; the native Mesa frame/import gate passed on the same D700 at source `6865b5fd`. Production compositor and Quake graphics service now link native Mesa; visible presentation and full-image Quake running on that replacement remain unproved. No clock-normalized throughput or frame-rate claim follows. x86_64 is the tested starting point. C runtime types use pointer-width definitions and native syscalls, but the Mesa build wrapper currently targets x86_64 explicitly; ARM/RV ports and tests remain required. Hardware validation must retain the existing bounded submissions and drain/quarantine rules before releasing DMA backing.
+The native gpud hardware gate is described in [hardware acceptance](../gpu-hardware/README.md), separately from these Mesa VM tests. It passed on one Enlight D700 with a normal Linux return and exact restoration; the native Mesa frame/import gate passed on the same D700 at source `6865b5fd`. Production compositor and Quake application now link native Mesa; visible presentation and full-image Quake running on that replacement remain unproved. No clock-normalized throughput or frame-rate claim follows. x86_64 is the tested starting point. C runtime types use pointer-width definitions and native syscalls, but the Mesa build wrapper currently targets x86_64 explicitly; ARM/RV ports and tests remain required. Hardware validation must retain the existing bounded submissions and drain/quarantine rules before releasing DMA backing.
 
 Inputs and licenses are recorded in [PROVENANCE.md](PROVENANCE.md).
 
@@ -52,8 +52,9 @@ The physical frame checker verified 1,012 interior pixels and 2,796 clear pixels
 
 `desktop/tools/build-mac-desktop.py` and `deck/build-desktop.py` build the native
 `gpud` and `oscar-windowd-gpu` executables through `toolchain/build.py`.
-`desktop/quake-wgpu/build-native.py` builds the native x86 wgpu service through
-`desktop/wgpu-remote/build-native.py`. `toolchain/native-mesa` owns the shared
+`desktop/quake-wgpu/build-native.py` links native x86 Quake directly against
+wgpu and static RADV, with its own gpud connection. The x86 app manifest contains
+no graphics service executable and the session creates no graphics RPC channel. `toolchain/native-mesa` owns the shared
 static RADV/Memory adapter; the retained frame fixture imports its descriptor
 implementation. The vendored wgpu patches enable dross Vulkan and use static
 RADV entrypoints, without a dynamic loader or software fallback.

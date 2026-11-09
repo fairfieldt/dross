@@ -24,7 +24,7 @@ def manifest(programs,source,protocol,arch='x86_64'):
     for row in rows:
         if row[0]=='quake-wgpu':
             required.update(['oscar-quake-wgpu','oscar-quakeserver'])
-            if row[2]=='native':required.add('oscar-wgpu-service')
+            if row[2]=='native' and arch!='x86_64':required.add('oscar-wgpu-service')
         if row[0]=='six':required.add('six-run')
         if row[0]=='python':required.add('oscar-terminal')
     missing=required-programs.keys()

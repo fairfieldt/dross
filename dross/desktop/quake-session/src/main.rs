@@ -1,8 +1,10 @@
-//! Own a native Quake client, the platform graphics service and local CPU server.
+//! Own a native Quake renderer and local CPU server.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, string::String, vec::Vec};
+use alloc::format;
+#[cfg(not(target_arch = "x86_64"))]
+use alloc::{string::String, vec::Vec};
 use dross_rt::{
     Error, Handle,
     bootstrap::{self, Bootstrap, Builder},
@@ -67,9 +69,11 @@ impl Drop for Server {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 struct Graphics {
     process: Handle,
 }
+#[cfg(not(target_arch = "x86_64"))]
 impl Graphics {
     fn stop(&mut self) -> Result<()> {
         if self.process.0 == 0 {
@@ -84,6 +88,7 @@ impl Graphics {
         require(status == 0)
     }
 }
+#[cfg(not(target_arch = "x86_64"))]
 impl Drop for Graphics {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
@@ -134,9 +139,11 @@ fn read(channel: Handle, packet: &mut [u8]) -> Result<Option<usize>> {
 fn run(bootstrap: Handle) -> Result<()> {
     let b = Bootstrap::read(bootstrap)?;
     sys::close(bootstrap)?;
-    for required in ["files", "window", "client-image", "graphics-image"] {
+    for required in ["files", "window", "client-image"] {
         image(&b, required)?;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    image(&b, "graphics-image")?;
     // The default path is a real local game. A demo is also useful for finite
     // correctness acceptance, and doesn't need a dedicated server.
     let mut server = None;
@@ -169,48 +176,61 @@ fn run(bootstrap: Handle) -> Result<()> {
         require(port != 0)?;
         address = Some(format!("{ip}:{port}"));
     }
-    let (graphics_client, graphics_server) = sys::channel_create()?;
-    let mut graphics_boot = dross_rt::protocol::gpu::connections(
-        &b,
-        Builder::default().handle("graphics", graphics_server),
-    )?;
-    for key in ["gpu-backend", "gpu-bus"] {
-        if let Some(value) = b.value(key) {
-            graphics_boot = graphics_boot.value(key, value);
+    #[cfg(not(target_arch = "x86_64"))]
+    let (graphics_client, mut graphics) = {
+        let (graphics_client, graphics_server) = sys::channel_create()?;
+        let mut graphics_boot = dross_rt::protocol::gpu::connections(
+            &b,
+            Builder::default().handle("graphics", graphics_server),
+        )?;
+        for key in ["gpu-backend", "gpu-bus"] {
+            if let Some(value) = b.value(key) {
+                graphics_boot = graphics_boot.value(key, value);
+            }
         }
-    }
-    if b.value("gpu-software") == Some("1") {
-        graphics_boot = graphics_boot.value("software", "1");
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut environment: Vec<String> = [
-        "LD_LIBRARY_PATH",
-        "LD_PRELOAD",
-        "VK_DRIVER_FILES",
-        "EGL_PLATFORM",
-        "LIBGL_ALWAYS_SOFTWARE",
-        "GALLIUM_DRIVER",
-    ]
-    .iter()
-    .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
-    .collect();
-    #[cfg(not(target_arch = "x86_64"))]
-    environment.push(String::from("DROSS_BOOTSTRAP=1"));
-    #[cfg(not(target_arch = "x86_64"))]
-    let env: Vec<&str> = environment.iter().map(String::as_str).collect();
-    #[cfg(target_arch = "x86_64")]
-    let graphics_process = bootstrap::spawn(image(&b, "graphics-image")?, "oscar-wgpu-service", graphics_boot.value("program", "oscar-wgpu-service"), u64::MAX)?;
-    #[cfg(not(target_arch = "x86_64"))]
-    let graphics_process = hosted(image(&b, "graphics-image")?, "oscar-wgpu-service", graphics_boot, &env)?;
-    let mut graphics = Graphics { process: graphics_process };
+        if b.value("gpu-software") == Some("1") {
+            graphics_boot = graphics_boot.value("software", "1");
+        }
+        let mut environment: Vec<String> = [
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "VK_DRIVER_FILES",
+            "EGL_PLATFORM",
+            "LIBGL_ALWAYS_SOFTWARE",
+            "GALLIUM_DRIVER",
+        ]
+        .iter()
+        .filter_map(|key| b.value(key).map(|value| format!("{key}={value}")))
+        .collect();
+        environment.push(String::from("DROSS_BOOTSTRAP=1"));
+        let env: Vec<&str> = environment.iter().map(String::as_str).collect();
+        let graphics_process = hosted(
+            image(&b, "graphics-image")?,
+            "oscar-wgpu-service",
+            graphics_boot,
+            &env,
+        )?;
+        let graphics = Graphics {
+            process: graphics_process,
+        };
+        (graphics_client, graphics)
+    };
     let (control, client_control) = sys::channel_create()?;
     let mut boot = Builder::default()
         .handle("window", image(&b, "window")?)
-        .handle("graphics", graphics_client)
         .handle("session", client_control)
         .handle("files", image(&b, "files")?)
         .value("program", "oscar-quake-wgpu")
         .value("quake", "/");
+    #[cfg(target_arch = "x86_64")]
+    {
+        boot = dross_rt::protocol::gpu::connections(&b, boot)?;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        boot = boot.handle("graphics", graphics_client);
+    }
+
     if let Some(network) = b.handle("network") {
         boot = boot.handle("network", network);
     }
@@ -254,12 +274,14 @@ fn run(bootstrap: Handle) -> Result<()> {
         match sys::process_wait(client.process, 0) {
             Ok(status) => {
                 let result = client.finish(status);
+                #[cfg(not(target_arch = "x86_64"))]
                 let drained = graphics.stop();
                 let stopped = server.as_mut().map_or(Ok(()), Server::stop);
                 result?;
+                #[cfg(not(target_arch = "x86_64"))]
                 drained?;
                 stopped?;
-                println!("ok: native Quake client, graphics service and local server closed");
+                println!("ok: native Quake renderer and local server closed");
                 return Ok(());
             }
             Err(Error::TimedOut | Error::ShouldWait) => {}
@@ -279,9 +301,11 @@ fn run(bootstrap: Handle) -> Result<()> {
         };
         if stopping {
             let result = client.stop();
+            #[cfg(not(target_arch = "x86_64"))]
             let drained = graphics.stop();
             let stopped = server.as_mut().map_or(Ok(()), Server::stop);
             result?;
+            #[cfg(not(target_arch = "x86_64"))]
             drained?;
             stopped?;
             println!("ok: native Quake owned session stopped");

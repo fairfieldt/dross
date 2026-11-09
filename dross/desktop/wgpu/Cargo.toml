@@ -16,7 +16,11 @@ oscar-desktop = { path = "../core" }
 [target.'cfg(not(target_os = "dross"))'.dependencies]
 ash = "0.38"
 wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "gles"] }
-[target.'cfg(target_os = "dross")'.dependencies]
+[target.'cfg(all(target_os = "dross", target_arch = "x86_64"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan"] }
+dross-native-mesa = { path = "../../toolchain/native-mesa" }
+[target.'cfg(all(target_os = "dross", not(target_arch = "x86_64")))'.dependencies]
 oscar-wgpu-client = { path = "../wgpu-remote/client" }
 
 [lints.rust]

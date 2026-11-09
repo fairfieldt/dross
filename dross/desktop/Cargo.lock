@@ -1739,6 +1739,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-native-mesa",
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",

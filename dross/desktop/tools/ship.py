@@ -26,7 +26,6 @@ PROGRAMS = {
     'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
     'oscar-quake-wgpu': (desktop / 'quake-wgpu/build-native.py', desktop / 'quake-wgpu/target/native-x86_64/bin'),
     'oscar-quake-session': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
-    'oscar-wgpu-service': (None, desktop / 'quake-wgpu/target/native-x86_64/bin'),
     'oscar-quakeserver': (desktop / 'quake-wgpu/server/build-musl.sh', desktop / 'quake-wgpu/server/target/musl-x86_64/bin'),
     'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
     'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),

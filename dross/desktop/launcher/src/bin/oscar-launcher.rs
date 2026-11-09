@@ -599,13 +599,18 @@ impl Desktop<'_> {
             }
         }
         if entry.command == "quake-wgpu" {
-            let mut helpers = vec![
+            let helpers = vec![
                 ("server-image", "oscar-quakeserver"),
                 ("client-image", "oscar-quake-wgpu"),
             ];
-            if entry.environment == Environment::Native {
-                helpers.push(("graphics-image", "oscar-wgpu-service"));
-            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let helpers = {
+                let mut helpers = helpers;
+                if entry.environment == Environment::Native {
+                    helpers.push(("graphics-image", "oscar-wgpu-service"));
+                }
+                helpers
+            };
             for (name, program) in helpers {
                 let shipped = self.shipped(program);
                 let image = shipped
