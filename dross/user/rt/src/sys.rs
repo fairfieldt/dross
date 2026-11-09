@@ -189,6 +189,32 @@ pub fn mem_physical(resource: Handle, phys: u64, size: u64) -> Result<Handle> {
     syscall(n::MEM_PHYSICAL, [resource.0 as u64, phys, size, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// Maps the physical range `phys..phys + size` from `resource` with `flags`, leaving out any pages the kernel
+/// keeps for itself (`MEM_PHYSICAL` refuses them with `AccessDenied`, such as the configuration space of a
+/// kernel-owned PCI function). Returns each mapped run as (physical base, length, address), in order.
+pub fn map_physical_runs(resource: Handle, phys: u64, size: u64, flags: u64) -> Result<alloc::vec::Vec<(u64, u64, u64)>> {
+    fn map(resource: Handle, phys: u64, size: u64, flags: u64, runs: &mut alloc::vec::Vec<(u64, u64, u64)>) -> Result<()> {
+        match mem_physical(resource, phys, size) {
+            Ok(memory) => {
+                let mapped = vm_map(memory, 0, size, 0, flags);
+                let _ = close(memory);
+                runs.push((phys, size, mapped?));
+                Ok(())
+            }
+            Err(Error::AccessDenied) if size > 4096 => {
+                let half = (size / 2).next_multiple_of(4096).min(size - 4096);
+                map(resource, phys, half, flags, runs)?;
+                map(resource, phys + half, size - half, flags, runs)
+            }
+            Err(Error::AccessDenied) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    let mut runs = alloc::vec::Vec::new();
+    map(resource, phys, size, flags, &mut runs)?;
+    Ok(runs)
+}
+
 /// Returns the address (`addr` 0: the kernel chooses).
 pub fn vm_map(mem: Handle, offset: u64, len: u64, addr: u64, flags: u64) -> Result<u64> {
     syscall(n::VM_MAP, [mem.0 as u64, offset, len, addr, flags, 0])

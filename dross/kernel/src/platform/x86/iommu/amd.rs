@@ -278,6 +278,8 @@ pub fn init(acpi: &Acpi) {
         "unaligned AMD IOMMU base"
     );
     let covered = coverage(h); // Validate all firmware requirements before changing hardware.
+    // 16 KiB of control registers, and up to 512 KiB with performance counters (Linux's MMIO_CNTR_CONF_OFFSET).
+    super::reserve_registers(h.base, 0x80000);
     let mut u = Unit {
         bdf: h.bdf,
         regs: mem::map_mmio(h.base, 0x4000),

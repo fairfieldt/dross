@@ -884,7 +884,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
-            if crate::pm::configuration_mmio_owned(phys, size) {
+            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) {
                 return Err(Error::AccessDenied);
             }
             if mem::overlaps_ram(phys, size) {
@@ -1521,6 +1521,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             drop(t);
             r.check(Kind::Iommu, 0, 1)?;
             let bdf = u16::try_from(a[2]).map_err(|_| Error::InvalidArgs)?;
+            if crate::iommu::bdf_kernel_owned(bdf) {
+                return Err(Error::AccessDenied);
+            }
             d.attach(bdf).map(|_| 0)
         }
         sys::DMA_MAP => {

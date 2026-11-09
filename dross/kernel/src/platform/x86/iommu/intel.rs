@@ -172,6 +172,7 @@ pub fn init(acpi: &Acpi) {
     // One unit covers every device whether it says include-all (the Mac Pro) or lists scopes (QEMU 11).
     assert!(units.len() == 1, "iommu: only one remapping unit is supported: {:x?}", units);
     let regs = mem::map_mmio(base, 0x1000);
+    super::reserve_registers(base, 0x1000);
     let mut u = Unit { regs, cap: 0, ecap: 0, levels: 0, root: 0, context: [0; 256] };
     u.cap = u.r64(CAP);
     u.ecap = u.r64(ECAP);

@@ -51,7 +51,40 @@ fn free_domain_id(id: u16) {
     ids.used[word] &= !(1 << bit);
 }
 
+/// Physical ranges `MEM_PHYSICAL` never hands out: IOMMU register windows. With the configuration pages of
+/// kernel-owned PCI functions (found through ECAM, segment 0) they make up `kernel_mmio_owned`.
+static REGISTERS: Mutex<alloc::vec::Vec<(u64, u64)>> = Mutex::new(alloc::vec::Vec::new());
+static ECAM: Mutex<alloc::vec::Vec<(u64, u8, u8)>> = Mutex::new(alloc::vec::Vec::new());
+
+fn reserve_registers(base: u64, len: u64) {
+    REGISTERS.lock().push((base, len));
+}
+
+/// Whether the kernel keeps this PCI function: neither its configuration space nor DMA domain go to userspace.
+pub fn bdf_kernel_owned(bdf: u16) -> bool {
+    kernel_owned_bdf() == Some(bdf) || crate::pm::platform_owned_bdf() == Some(bdf)
+}
+
+/// Whether `phys..phys + size` overlaps an IOMMU's registers or a kernel-owned function's configuration page.
+pub fn kernel_mmio_owned(phys: u64, size: u64) -> bool {
+    let Some(end) = phys.checked_add(size) else { return true };
+    let overlaps = |base: u64, len: u64| phys < base.saturating_add(len) && end > base;
+    if REGISTERS.lock().iter().any(|&(base, len)| overlaps(base, len)) {
+        return true;
+    }
+    let ecam = ECAM.lock();
+    [kernel_owned_bdf(), crate::pm::platform_owned_bdf()].into_iter().flatten().any(|bdf| {
+        let bus = (bdf >> 8) as u8;
+        ecam.iter().any(|&(base, first, last)| {
+            (first..=last).contains(&bus) && overlaps(base + (((bus - first) as u64) << 20 | ((bdf & 0xff) as u64) << 12), 4096)
+        })
+    })
+}
+
 pub fn init(acpi: &Acpi) {
+    if let Some(ranges) = acpi.mcfg.as_ref().and_then(|t| acpi::mcfg::ranges(t).ok()) {
+        ECAM.lock().extend(ranges.filter(|r| r.segment == 0).map(|r| (r.base, r.start_bus, r.end_bus)));
+    }
     if acpi.dmar.is_some() {
         intel::init(acpi);
     } else if acpi.ivrs.is_some() {
