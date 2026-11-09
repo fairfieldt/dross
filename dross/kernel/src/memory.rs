@@ -538,7 +538,10 @@ impl Memory {
             frames: zeros(pages)?,
             requested: zeros(words)?,
             failed: zeros(words)?,
-            pager,
+            pager: {
+                pager.hold();
+                pager
+            },
             id,
             answered: crate::sched::WaitCell::new(()),
         };
@@ -877,6 +880,12 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if let Some(lease) = &self._lease {
+            lease.release();
+        }
+        if let Kind::Paged(paged) = &self.kind {
+            paged.pager.release();
+        }
         match &self.kind {
             Kind::Slice(_, _) => {}
             Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
@@ -1005,7 +1014,7 @@ impl Memory {
             kind: Kind::View(parts),
             writable,
             _charge: None,
-            _lease: lease,
+            _lease: lease.inspect(|end| end.hold()),
         })
     }
 }

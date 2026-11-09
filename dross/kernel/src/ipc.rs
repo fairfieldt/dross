@@ -8,7 +8,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use dross_abi::{CHANNEL_DEPTH, Error};
 use spin::Mutex;
 
@@ -155,6 +155,10 @@ struct Pair {
 pub struct ChannelEnd {
     pair: Arc<Pair>,
     side: usize,
+    /// References to this end that aren't handles in a process's table: in queued messages, memory objects (leases
+    /// and pagers) and processes' supervisor links. Only while there are some can closing a handle to it leave it
+    /// where only a cycle reaches it.
+    held: core::sync::atomic::AtomicU32,
 }
 
 pub enum ReadError {
@@ -169,7 +173,27 @@ pub enum ByteReadError {
     Operation(Error),
 }
 
+/// Counts the channel ends in `m` as held (`count` true) or no longer held by a queue.
+fn queued(m: &Message, count: bool) {
+    for entry in &m.handles {
+        if let Object::Channel(end) = &entry.object {
+            if count { end.hold() } else { end.release() }
+        }
+    }
+}
+
 impl ChannelEnd {
+    fn new(pair: Arc<Pair>, side: usize) -> Self {
+        Self { pair, side, held: core::sync::atomic::AtomicU32::new(0) }
+    }
+    /// Something other than a handle now keeps this end (see `held`); `release` when it stops.
+    pub fn hold(&self) {
+        self.held.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn release(&self) {
+        self.held.fetch_sub(1, Ordering::Relaxed);
+    }
+
     pub fn try_pair() -> Result<(Arc<ChannelEnd>, Arc<ChannelEnd>), Error> {
         Self::try_pair_in(crate::account::current())
     }
@@ -197,14 +221,8 @@ impl ChannelEnd {
             caller: None,
             accepted: AtomicBool::new(false),
         });
-        let a = Arc::new(ChannelEnd {
-            pair: pair.clone(),
-            side: 0,
-        });
-        let b = Arc::new(ChannelEnd {
-            pair: pair.clone(),
-            side: 1,
-        });
+        let a = Arc::new(ChannelEnd::new(pair.clone(), 0));
+        let b = Arc::new(ChannelEnd::new(pair.clone(), 1));
         *pair.ends.lock() = [Arc::downgrade(&a), Arc::downgrade(&b)];
         registry.push(Arc::downgrade(&pair));
         Ok((a, b))
@@ -230,11 +248,8 @@ impl ChannelEnd {
             caller: Some(caller),
             accepted: AtomicBool::new(false),
         });
-        let a = Arc::new(ChannelEnd {
-            pair: pair.clone(),
-            side: 0,
-        });
-        let b = Arc::new(ChannelEnd { pair, side: 1 });
+        let a = Arc::new(ChannelEnd::new(pair.clone(), 0));
+        let b = Arc::new(ChannelEnd::new(pair, 1));
         Ok((a, b))
     }
     /// The caller stopped behind this reply channel, while it is.
@@ -297,6 +312,7 @@ impl ChannelEnd {
                 return Err(Error::ShouldWait);
             }
             s.queue.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            queued(m.as_ref().unwrap(), true);
             s.queue.push_back(m.take().unwrap());
             self.pair.signals[self.peer()]
                 .set(dross_abi::event::READABLE, dross_abi::event::READABLE);
@@ -335,6 +351,7 @@ impl ChannelEnd {
             }
             Some(_) => {
                 let mut message = s.queue.pop_front().unwrap();
+                queued(&message, false);
                 if message.byte_offset != 0 {
                     message.bytes.drain(..message.byte_offset);
                     message.byte_offset = 0;
@@ -376,6 +393,7 @@ impl ChannelEnd {
         let mut m = Some(m);
         self.pair.sides[self.side].update_one(|s| {
             if s.queue.try_reserve(1).is_ok() {
+                queued(m.as_ref().unwrap(), true);
                 s.queue.push_front(m.take().unwrap());
                 if whole {
                     s.read = s.read.wrapping_sub(1);
@@ -463,12 +481,14 @@ impl Drop for ChannelEnd {
                 dross_abi::event::PEER_CLOSED,
             );
             // Nothing can reach this end now, and the peer may stay open for a long time.
-            (core::mem::take(&mut s.queue), s.bound.take())
+            let left = core::mem::take(&mut s.queue);
+            left.iter().for_each(|m| queued(m, false));
+            (left, s.bound.take())
         });
         drop(own_binding);
         drop(graph);
         if left.iter().any(|m| m.handles.iter().any(traced)) {
-            COLLECTION_REQUESTED.store(true, Ordering::Release);
+            request_collection();
         }
         drop(left);
         let bound = self.pair.sides[self.peer()].update(|s| s.bound.clone());
@@ -488,9 +508,38 @@ static COLLECTING: AtomicBool = AtomicBool::new(false);
 static EDGES_CHANGED: AtomicBool = AtomicBool::new(false);
 fn traced(entry: &Entry) -> bool {
     match &entry.object {
-        Object::Channel(_) => true,
+        Object::Channel(_) | Object::Process(_) => true,
         Object::Memory(memory) => memory.has_children(),
         _ => false,
+    }
+}
+/// When the oldest unserved request was made, and when the last collection began (ns; 0 for none).
+static REQUESTED_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_COLLECTION: AtomicU64 = AtomicU64::new(0);
+/// Updated as each collection ends, for closes waiting for it.
+static COLLECTION_DONE: WaitCell<()> = WaitCell::new(());
+/// Requests are served together, by an idle CPU, at most once in this long: a trace locks every channel in the
+/// system, and a program that keeps asking for one must not be able to keep them locked.
+const COLLECT_INTERVAL_NS: u64 = 10_000_000;
+/// Unless no CPU has gone idle for this long since the request: then the next return to user mode serves it.
+const STARVED_NS: u64 = 100_000_000;
+/// Something dropped references a cycle could have run through: a collection is due.
+pub fn request_collection() {
+    let _ = REQUESTED_AT.compare_exchange(0, crate::time::now_ns().max(1), Ordering::AcqRel, Ordering::Relaxed);
+    COLLECTION_REQUESTED.store(true, Ordering::Release);
+}
+/// When a requested collection may run (ns), if one is wanted and none is running.
+pub fn collection_due() -> Option<u64> {
+    if !COLLECTION_REQUESTED.load(Ordering::Acquire) || COLLECTING.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(LAST_COLLECTION.load(Ordering::Relaxed).saturating_add(COLLECT_INTERVAL_NS))
+}
+/// For an idle CPU: collects if a collection is due now.
+pub fn collect_idle() -> usize {
+    match collection_due() {
+        Some(due) if crate::time::now_ns() >= due => collect_cycles(),
+        _ => 0,
     }
 }
 /// Every cycle passes through a queued channel or composed memory, and only the
@@ -499,9 +548,11 @@ fn traced(entry: &Entry) -> bool {
 /// The request is served before the closing system call returns.
 pub fn closing(entry: &Entry) {
     let orphans = match &entry.object {
-        Object::Channel(end) => Arc::strong_count(end) > 1,
+        // A dup closed beside its twin doesn't qualify: only an end something else keeps can be left to a cycle.
+        Object::Channel(end) => end.held.load(Ordering::Relaxed) != 0,
         Object::Memory(memory) => memory.has_children(),
-        Object::Process(process) => Arc::strong_count(process) == 1,
+        // One that never ran can hold handles (and a supervisor) leading back to it.
+        Object::Process(process) => Arc::strong_count(process) == 1 || process.unstarted(),
         Object::Thread(thread) => Arc::strong_count(thread) == 1,
         Object::Execution(_)
         | Object::Charge(_)
@@ -511,14 +562,15 @@ pub fn closing(entry: &Entry) {
         _ => true,
     };
     if EDGES_CHANGED.swap(false, Ordering::AcqRel) || orphans {
-        COLLECTION_REQUESTED.store(true, Ordering::Release);
+        request_collection();
     }
 }
-pub fn has_deferred() -> bool {
-    COLLECTION_REQUESTED.load(Ordering::Acquire) && !COLLECTING.load(Ordering::Acquire)
-}
+/// For the way back to user mode: collects only a request no idle CPU has served for `STARVED_NS`.
 pub fn reap_deferred() -> usize {
-    if has_deferred() { collect_cycles() } else { 0 }
+    let Some(due) = collection_due() else { return 0 };
+    let now = crate::time::now_ns();
+    let asked = REQUESTED_AT.load(Ordering::Relaxed);
+    if now >= due && asked != 0 && now.saturating_sub(asked) >= STARVED_NS { collect_cycles() } else { 0 }
 }
 pub fn collect_cycles() -> usize {
     try_collect_cycles().map_or(0, |(count, _)| count)
@@ -532,11 +584,8 @@ pub fn closed(was_collected_channel: bool) {
         return;
     }
     core::sync::atomic::fence(Ordering::SeqCst);
-    while COLLECTING.load(Ordering::SeqCst) {
-        if crate::sched::sleep_ns(20_000).is_err() {
-            return;
-        }
-    }
+    // Killed: then the thread is leaving anyway.
+    let _ = COLLECTION_DONE.wait(u64::MAX, |_| (!COLLECTING.load(Ordering::SeqCst)).then_some(()));
 }
 /// Whether a collection could hold this handle's channel.
 pub fn collected(entry: &Entry) -> bool {
@@ -547,14 +596,20 @@ pub fn collected(entry: &Entry) -> bool {
 pub fn collect_cycles_settled() -> usize {
     let mut total = 0;
     loop {
-        if let Some((count, traced)) = try_collect_cycles() {
-            total += count;
-            if traced {
-                return total;
+        match try_collect_cycles() {
+            Some((count, true)) => return total + count,
+            Some((count, false)) => {
+                total += count;
+                // The graph lock is held only briefly.
+                if crate::sched::sleep_ns(20_000).is_err() {
+                    return total;
+                }
             }
-        }
-        if crate::sched::sleep_ns(20_000).is_err() {
-            return total;
+            None => {
+                if COLLECTION_DONE.wait(u64::MAX, |_| (!COLLECTING.load(Ordering::SeqCst)).then_some(())).is_err() {
+                    return total;
+                }
+            }
         }
     }
 }
@@ -567,9 +622,11 @@ fn try_collect_cycles() -> Option<(usize, bool)> {
     {
         return None;
     }
+    LAST_COLLECTION.store(crate::time::now_ns(), Ordering::Relaxed);
     let mut count = 0;
     let mut traced = false;
     for _ in 0..2 {
+        REQUESTED_AT.store(0, Ordering::Relaxed);
         COLLECTION_REQUESTED.store(false, Ordering::Release);
         traced = false;
         count += collect_once(&mut traced);
@@ -578,6 +635,7 @@ fn try_collect_cycles() -> Option<(usize, bool)> {
         }
     }
     COLLECTING.store(false, Ordering::Release);
+    COLLECTION_DONE.update(|_| ());
     Some((count, traced))
 }
 fn collect_once(traced: &mut bool) -> usize {
@@ -625,7 +683,7 @@ fn collect_once(traced: &mut bool) -> usize {
     let mut memories: Vec<MemoryNode> = Vec::new();
     let mut drained: Vec<VecDeque<Message>> = Vec::new();
     let Some(graph) = GRAPH.try_lock() else {
-        COLLECTION_REQUESTED.store(true, Ordering::Release);
+        request_collection();
         return 0;
     };
     *traced = true;
@@ -650,6 +708,40 @@ fn collect_once(traced: &mut bool) -> usize {
             }
         }
     }
+    // Processes without a thread can only be reached through handles. Each whose handle table and supervisor
+    // link are free is frozen (both locks held) until the trace ends, so that what it holds is an edge like a
+    // queued handle; a busy one counts as reached from outside. Locks are only tried: writers take them before
+    // GRAPH.
+    let mut processes: Vec<Arc<crate::process::Process>> = Vec::new();
+    if crate::process::Process::threadless(&mut processes).is_err() {
+        return 0;
+    }
+    processes.sort_unstable_by_key(|p| Arc::as_ptr(p) as usize);
+    let mut frozen = Vec::new();
+    let mut process_marked = Vec::new();
+    let mut process_incoming = Vec::new();
+    if frozen.try_reserve_exact(processes.len()).is_err()
+        || process_marked.try_reserve_exact(processes.len()).is_err()
+        || process_incoming.try_reserve_exact(processes.len()).is_err()
+    {
+        return 0;
+    }
+    for process in &processes {
+        let locks = match (process.handles.try_lock(), process.supervisor.try_lock()) {
+            (Some(handles), Some(supervisor)) => Some((handles, supervisor)),
+            _ => None,
+        };
+        // Not frozen: a root, so never cleared, and what it holds is never counted.
+        process_marked.push(locks.is_none());
+        process_incoming.push(0usize);
+        frozen.push(locks);
+    }
+    let find_process = |process: &Arc<crate::process::Process>| {
+        processes
+            .binary_search_by_key(&(Arc::as_ptr(process) as usize), |p| Arc::as_ptr(p) as usize)
+            .ok()
+            .filter(|&i| frozen[i].is_some())
+    };
     let mut pointers = Vec::new();
     let mut memory_pointers = Vec::new();
     let mut work = Vec::new();
@@ -702,6 +794,11 @@ fn collect_once(traced: &mut bool) -> usize {
                                     Err(()) => failed.set(true),
                                 }
                             }
+                            Object::Process(process) => {
+                                if let Some(id) = find_process(process) {
+                                    process_incoming[id] += 1;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -710,6 +807,37 @@ fn collect_once(traced: &mut bool) -> usize {
             if failed.get() {
                 return 0;
             }
+        }
+    }
+    // What frozen processes hold: their handles and supervisor channel.
+    for index in 0..processes.len() {
+        let Some((handles, supervisor)) = &frozen[index] else { continue };
+        for entry in handles.entries() {
+            match &entry.object {
+                Object::Channel(end) => {
+                    if let Some(id) = find(end) {
+                        nodes[id / 2].incoming[id % 2] += 1;
+                    }
+                }
+                Object::Memory(memory) if edge() => match memory_id(&mut memories, &mut memory_pointers, memory) {
+                    Ok(id) => memories[id].incoming += 1,
+                    Err(()) => failed.set(true),
+                },
+                Object::Process(process) => {
+                    if let Some(id) = find_process(process) {
+                        process_incoming[id] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = supervisor.as_ref() {
+            if let Some(id) = find(end) {
+                nodes[id / 2].incoming[id % 2] += 1;
+            }
+        }
+        if failed.get() {
+            return 0;
         }
     }
     // Count each immutable Memory edge once, regardless of duplicate paths.
@@ -747,9 +875,12 @@ fn collect_once(traced: &mut bool) -> usize {
         memory_pointers[position].1
     };
     let channel_count = nodes.len() * 2;
+    let process_base = channel_count + memories.len();
+    let mut released = Vec::new();
     if work
-        .try_reserve_exact(channel_count + memories.len())
+        .try_reserve_exact(process_base + processes.len())
         .is_err()
+        || released.try_reserve_exact(processes.len()).is_err()
     {
         return 0;
     }
@@ -770,8 +901,50 @@ fn collect_once(traced: &mut bool) -> usize {
             work.push(channel_count + index);
         }
     }
+    for index in 0..processes.len() {
+        if frozen[index].is_some() && Arc::strong_count(&processes[index]) > process_incoming[index] + 1 {
+            process_marked[index] = true;
+            work.push(process_base + index);
+        }
+    }
     while let Some(id) = work.pop() {
-        if id < channel_count {
+        if id >= process_base {
+            let (handles, supervisor) = frozen[id - process_base].as_ref().unwrap();
+            for object in handles.entries().map(|e| &e.object) {
+                match object {
+                    Object::Channel(end) => {
+                        if let Some(next) = find(end) {
+                            if !nodes[next / 2].marked[next % 2] {
+                                nodes[next / 2].marked[next % 2] = true;
+                                work.push(next);
+                            }
+                        }
+                    }
+                    Object::Memory(memory) => {
+                        let next = find_memory(memory);
+                        if !memories[next].marked {
+                            memories[next].marked = true;
+                            work.push(channel_count + next);
+                        }
+                    }
+                    Object::Process(process) => {
+                        if let Some(next) = find_process(process) {
+                            if !process_marked[next] {
+                                process_marked[next] = true;
+                                work.push(process_base + next);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(next) = supervisor.as_ref().and_then(|end| find(end)) {
+                if !nodes[next / 2].marked[next % 2] {
+                    nodes[next / 2].marked[next % 2] = true;
+                    work.push(next);
+                }
+            }
+        } else if id < channel_count {
             let pair = nodes[id / 2].pair.clone();
             pair.sides[id % 2].with(|state| {
                 for message in &state.queue {
@@ -790,6 +963,14 @@ fn collect_once(traced: &mut bool) -> usize {
                                 if !memories[next].marked {
                                     memories[next].marked = true;
                                     work.push(channel_count + next);
+                                }
+                            }
+                            Object::Process(process) => {
+                                if let Some(next) = find_process(process) {
+                                    if !process_marked[next] {
+                                        process_marked[next] = true;
+                                        work.push(process_base + next);
+                                    }
                                 }
                             }
                             _ => {}
@@ -824,6 +1005,7 @@ fn collect_once(traced: &mut bool) -> usize {
         for side in 0..2 {
             if !node.marked[side] {
                 let queue = node.pair.sides[side].with(|state| core::mem::take(&mut state.queue));
+                queue.iter().for_each(|m| queued(m, false));
                 if !queue.is_empty() {
                     count += queue.len();
                     drained.push(queue);
@@ -836,10 +1018,26 @@ fn collect_once(traced: &mut bool) -> usize {
             }
         }
     }
+    // Nothing reached a frozen process that isn't marked, and nothing can reach it now: what it holds goes.
+    for (index, locks) in frozen.iter_mut().enumerate() {
+        if let Some((handles, supervisor)) = locks.as_mut().filter(|_| !process_marked[index]) {
+            if handles.entries().next().is_some() || supervisor.is_some() {
+                count += 1;
+                let supervisor = supervisor.take();
+                if let Some(end) = &supervisor {
+                    end.release();
+                }
+                released.push((handles.clear(), supervisor));
+            }
+        }
+    }
+    drop(frozen);
     drop(graph);
     drop(drained);
+    drop(released);
     drop(memories);
     drop(nodes);
+    drop(processes);
     {
         let mut registry = PAIRS.lock();
         registry.retain(|p| p.strong_count() != 0);

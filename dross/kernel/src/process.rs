@@ -178,10 +178,43 @@ impl Process {
             last
         };
         if last {
-            let dropped = self.handles.lock().clear();
-            drop(dropped);
-            crate::ipc::collect_cycles();
+            self.release_references();
         }
+    }
+
+    /// Drops what the process holds that can lead back to it, its handles and its supervisor channel, once no thread
+    /// of it can use them: otherwise a process whose handle sits in a channel only it can reach is never freed.
+    fn release_references(&self) {
+        let dropped = self.handles.lock().clear();
+        let supervisor = self.set_supervisor(None);
+        drop(dropped);
+        drop(supervisor);
+        crate::ipc::request_collection();
+    }
+
+    /// Replaces the channel its Linux calls go to, returning the old one to drop outside the lock.
+    pub fn set_supervisor(&self, endpoint: Option<Arc<crate::ipc::ChannelEnd>>) -> Option<Arc<crate::ipc::ChannelEnd>> {
+        if let Some(end) = &endpoint {
+            end.hold();
+        }
+        let old = core::mem::replace(&mut *self.supervisor.lock(), endpoint);
+        if let Some(end) = &old {
+            end.release();
+        }
+        old
+    }
+
+    /// Every process that has no live thread, for the cycle collector.
+    pub fn threadless(out: &mut Vec<Arc<Process>>) -> Result<(), ()> {
+        let all = ALL.lock();
+        out.try_reserve(all.len()).map_err(|_| ())?;
+        out.extend(all.iter().filter_map(Weak::upgrade).filter(|p| p.live_threads() == 0));
+        Ok(())
+    }
+
+    /// Never had a thread.
+    pub fn unstarted(&self) -> bool {
+        self.pid() == 0 && self.live_threads() == 0
     }
 
     /// Called only after a dead thread has switched to another stack and address space.
@@ -193,6 +226,7 @@ impl Process {
             let threads = core::mem::take(&mut *self.threads.lock());
             drop(threads);
             self.ioports.lock().take();
+            drop(self.set_supervisor(None));
             let code = self.code.lock().unwrap_or(0);
             self.exit.update(|c| {
                 *c = Some(code);
@@ -205,9 +239,14 @@ impl Process {
     /// Ends the process: every thread leaves at its next return from the kernel.
     pub fn kill(&self, code: i64) {
         self.code.lock().get_or_insert(code);
-        {
+        let idle = {
             let _threads = self.threads.lock();
             self.dying.store(true, Ordering::Relaxed);
+            self.live.load(Ordering::Acquire) == 0
+        };
+        // No thread will exit to do it.
+        if idle {
+            self.release_references();
         }
         // Publication is closed, so the list cannot grow or be compacted. Visit
         // without allocating, and release the process lock before waking a CPU.
@@ -246,6 +285,14 @@ impl Process {
         let map = p.get_or_insert_with(|| Box::new([0xff; 8192]));
         for port in first as u32..first as u32 + count {
             map[(port / 8) as usize] &= !(1 << (port % 8));
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(end) = self.supervisor.get_mut() {
+            end.release();
         }
     }
 }

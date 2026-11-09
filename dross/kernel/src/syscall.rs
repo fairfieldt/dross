@@ -1047,7 +1047,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if endpoint.is_some() {
                 *child.service_budget.lock() = Some(p.account.clone());
             }
-            *child.supervisor.lock() = endpoint;
+            drop(child.set_supervisor(endpoint));
             if a[4] != 0 {
                 let mut t = p.handles.lock();
                 let boot = t
