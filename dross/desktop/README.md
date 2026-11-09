@@ -27,7 +27,9 @@ cargo run -p oscar-desktop-host -- --headless target/desktop.ppm help "echo 'Osc
 Drag the title bar to move a window. Click its close box to close it. Click the
 terminal to type. Ctrl-Tab moves between the terminal and the controls; Tab and
 Shift-Tab move between controls and on to the terminal, and Enter or Space activates a
-button. Alt-Tab cycles windows when more than one connection is provisioned. Page
+button. Meta-Tab previews running applications in the center of the screen. Keep Meta held and press Tab again to cycle;
+Shift-Tab goes back, releasing Meta activates the selection, and Escape cancels. The taskbar buttons activate
+running applications; dialogs stay with their app. Alt-Tab keeps its immediate window cycling behavior. Page
 Up/Down, the Older/Newer buttons, the wheel and the scrollbar move through terminal
 history. `%layout=` on `oscar-session` names the keyboard layouts (`us`, `us-intl`, `ar`), separated by
 commas, and Super-Shift-Space goes to the next.
@@ -42,6 +44,15 @@ other than its fonts.
 There are no invented filesystem entries. Pipes, redirection, expansion, and
 external commands are not part of Trash's initial command language. Use `--exec`
 for an existing shell and its normal process semantics.
+
+The desktop taskbar uses the existing theme, reserves an empty tray area on the left, and shows the OS wall clock
+in UTC on the right (or `--:--` when unavailable). Mobile profiles keep their existing navigation. Shared windows
+that request the full screen and pointer resizing respect the taskbar's work area. Both shell surfaces use the
+trusted `Server::set_app_icon` interface for 16×16 artwork, falling back to a placeholder.
+
+`ui-native/test-qemu.py --desktop-shell` checks held Meta, forward/reverse cycling, release activation and taskbar
+focus using real USB input in an isolated QEMU guest. `OSCAR_UI_QEMU_OUT` can name a short output path on hosts
+with a small Unix socket path limit.
 
 ## Structure
 
