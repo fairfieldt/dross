@@ -5,9 +5,9 @@
 //! GTT buffers are explicit coherent physical pins and nothing falls back to
 //! pretending otherwise. Evergreen has no per-process GPU VM either: Linux's
 //! command checker is what confines a client to the buffers it names.
-use crate::proto::{self, MAX_MSG, Req};
-use crate::serve::{listen, recv, send};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::proto;
+use crate::transport::{self, Attachment, Connection, Native, Spawn};
+use anyhow::{Context, Result, anyhow};
 use cedar_engine::{Cursor, Engine, Io, Memory, Reloc};
 use dross_abi::vm;
 use dross_rt::{
@@ -16,7 +16,6 @@ use dross_rt::{
     sys,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
@@ -43,7 +42,7 @@ const FLIP_BOUND: Duration = Duration::from_millis(1500);
 const GFX: usize = 0;
 const DMA: usize = 1;
 
-// Operations after amdgpu's, on the same socket framing as gpud_proto.h.
+// Operations after amdgpu's, in the same framing as gpud_proto.h.
 pub const R_INFO: u32 = 32;
 pub const R_GEM_INFO: u32 = 33;
 pub const R_GEM_CREATE: u32 = 34;
@@ -330,19 +329,16 @@ impl Device {
             tiling: 0, pitch: 0, busy: [0; 2],
         })
     }
-    /// A file descriptor for mapping this buffer's CPU view.
-    fn map_fd(&self, bo: &Bo) -> std::result::Result<OwnedFd, i32> {
+    /// A Memory handle for mapping this buffer's CPU view.
+    fn map_memory(&self, bo: &Bo) -> std::result::Result<Native, i32> {
         let memory = match bo.placement {
-            Placement::Gtt { memory, .. } => sys::dup(memory, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER).map_err(|_| libc::ENOMEM)?,
+            Placement::Gtt { memory, .. } => sys::dup(memory, CLIENT_MEMORY).map_err(|_| libc::ENOMEM)?,
             Placement::Vram { offset } | Placement::Scanout { offset } => {
                 if offset + bo.size > self.vram_visible { return Err(libc::EINVAL); }
                 sys::mem_physical(self.vram_resource, self.vram_cpu + offset, bo.size).map_err(|_| libc::ENOMEM)?
             }
         };
-        let fd = sys::handle_fd(memory).map_err(|_| libc::ENOMEM);
-        let _ = sys::close(memory);
-        // SAFETY: handle_fd returned a new descriptor this process owns.
-        fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        Ok(Native::new(memory))
     }
     fn info(&self, request: InfoReq) -> std::result::Result<u64, i32> {
         let info = &self.info;
@@ -430,18 +426,28 @@ struct Client {
     device: Arc<Device>,
     bos: HashMap<u32, Bo>,
     next_handle: u32,
-    window: *const u32,
-    window_fd: OwnedFd,
+    /// From HELLO: where the client writes command streams for R_CS, mapped here read-only.
+    window: Option<(Native, *const u32)>,
 }
-type Reply = std::result::Result<(Vec<u8>, Option<OwnedFd>), i32>;
+use transport::Reply;
 fn reply<T: Copy>(value: &T) -> Reply {
     Ok((proto::bytes(value).to_vec(), None))
 }
+/// Rights of a Memory handle a client maps.
+const CLIENT_MEMORY: u32 = dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER;
 impl Client {
-    fn handle(&mut self, op: u32, payload: &[u8]) -> Reply {
+    fn handle(&mut self, op: u32, payload: &[u8], incoming: Option<Attachment>) -> Reply {
         let device = self.device.clone();
+        if incoming.is_some() || op != proto::HELLO && self.window.is_none() {
+            return Err(libc::EINVAL);
+        }
         match op {
             proto::HELLO => {
+                if self.window.is_none() {
+                    let memory = Native::new(sys::mem_create(WINDOW_BYTES as u64, 0).map_err(|_| libc::ENOMEM)?);
+                    let address = sys::vm_map(memory.handle(), 0, WINDOW_BYTES as u64, 0, vm::READ).map_err(|_| libc::ENOMEM)?;
+                    self.window = Some((memory, address as *const u32));
+                }
                 let hello = proto::HelloRep {
                     version: proto::VERSION,
                     bo_file_size: WINDOW_BYTES as u64,
@@ -450,8 +456,9 @@ impl Client {
                     pci_bus: 7,
                     ..Default::default()
                 };
-                let duplicate = self.window_fd.try_clone().map_err(|_| libc::ENOMEM)?;
-                Ok((proto::bytes(&hello).to_vec(), Some(duplicate)))
+                let memory = &self.window.as_ref().unwrap().0;
+                let duplicate = sys::dup(memory.handle(), CLIENT_MEMORY).map_err(|_| libc::ENOMEM)?;
+                Ok((proto::bytes(&hello).to_vec(), Some(Attachment::Native(Native::new(duplicate)))))
             }
             R_INFO => {
                 let request = proto::read::<InfoReq>(payload, 0).ok_or(libc::EINVAL)?;
@@ -480,8 +487,8 @@ impl Client {
             R_GEM_MAP => {
                 let request = proto::read::<HandleMsg>(payload, 0).ok_or(libc::EINVAL)?;
                 let bo = self.bos.get(&request.handle).ok_or(libc::ENOENT)?;
-                let fd = device.map_fd(bo)?;
-                Ok((proto::bytes(&MapRep { size: bo.size }).to_vec(), Some(fd)))
+                let memory = device.map_memory(bo)?;
+                Ok((proto::bytes(&MapRep { size: bo.size }).to_vec(), Some(Attachment::Native(memory))))
             }
             R_GEM_BUSY => {
                 let request = proto::read::<HandleMsg>(payload, 0).ok_or(libc::EINVAL)?;
@@ -525,7 +532,7 @@ impl Client {
             R_CS => {
                 let request = proto::read::<CsReq>(payload, 0).ok_or(libc::EINVAL)?;
                 // SAFETY: the window is mapped for this client's life; submit copies before use.
-                let window = unsafe { std::slice::from_raw_parts(self.window, WINDOW_BYTES / 4) };
+                let window = unsafe { std::slice::from_raw_parts(self.window.as_ref().unwrap().1, WINDOW_BYTES / 4) };
                 device.submit(&mut self.bos, window, request)?;
                 Ok((Vec::new(), None))
             }
@@ -534,45 +541,19 @@ impl Client {
     }
 }
 
-fn serve_client(device: Arc<Device>, connection: OwnedFd) -> Result<()> {
-    let window_fd = unsafe {
-        let fd = libc::memfd_create(c"gpud-cedar".as_ptr(), libc::MFD_CLOEXEC);
-        if fd < 0 { bail!("memfd: {}", std::io::Error::last_os_error()); }
-        let fd = OwnedFd::from_raw_fd(fd);
-        if libc::ftruncate(fd.as_raw_fd(), WINDOW_BYTES as _) < 0 { bail!("window size"); }
-        fd
-    };
-    // SAFETY: a fresh shared mapping of the descriptor just created, for this client.
-    let window = unsafe {
-        libc::mmap(std::ptr::null_mut(), WINDOW_BYTES, libc::PROT_READ, libc::MAP_SHARED, window_fd.as_raw_fd(), 0)
-    };
-    if window == libc::MAP_FAILED { bail!("window map"); }
-    let mut client = Client { device: device.clone(), bos: HashMap::new(), next_handle: 1, window: window.cast(), window_fd };
-    let mut buffer = vec![0u8; MAX_MSG];
-    let result = loop {
-        let (n, _) = match recv(connection.as_raw_fd(), &mut buffer) {
-            Ok((0, _)) => break Ok(()),
-            Ok(v) => v,
-            Err(error) => break Err(error),
-        };
-        let Some(request) = proto::read::<Req>(&buffer[..n], 0) else { break Err(anyhow!("short request")) };
-        if n != 8 + request.len as usize { break Err(anyhow!("invalid request length")); }
-        let (status, payload, fd) = match client.handle(request.op, &buffer[8..n]) {
-            Ok((payload, fd)) => (0, payload, fd),
-            Err(errno) => (-errno, Vec::new(), None),
-        };
-        if let Err(error) = send(connection.as_raw_fd(), status, &payload, fd.as_ref().map(|fd| fd.as_raw_fd() as RawFd)) {
-            break Err(error);
-        }
-    };
+fn serve_client(device: Arc<Device>, connection: Connection, spawn: &Spawn) -> Result<()> {
+    let mut client = Client { device: device.clone(), bos: HashMap::new(), next_handle: 1, window: None };
+    let result = transport::serve_client(&connection, spawn, |op, payload, incoming| client.handle(op, payload, incoming));
     let mut pools = device.pools.lock().unwrap();
     for (_, bo) in client.bos.drain() {
         let busy = bo.busy;
         pools.retired.push((bo, busy));
     }
     drop(pools);
-    // SAFETY: nothing else refers to this client's window mapping.
-    unsafe { libc::munmap(window, WINDOW_BYTES) };
+    if let Some((_, window)) = client.window.take() {
+        // Nothing else refers to this client's window mapping.
+        let _ = sys::vm_unmap(window as u64, WINDOW_BYTES as u64);
+    }
     result
 }
 
@@ -664,7 +645,7 @@ fn flip(device: &Device, address: u64) -> i32 {
 }
 
 /// Everything the display supervisor delegates, named in the bootstrap message.
-pub fn run(socket: &str) -> Result<()> {
+pub fn run() -> Result<()> {
     let boot = Bootstrap::read(Handle(1)).map_err(|e| anyhow!("bootstrap: {e:?}"))?;
     let handle = |name: &str| boot.handle(name).with_context(|| format!("bootstrap handle {name}"));
     let value = |name: &str| boot.value_u64(name).with_context(|| format!("bootstrap value {name}"));
@@ -822,13 +803,11 @@ pub fn run(socket: &str) -> Result<()> {
             }
         });
     }
-    let listener = listen(socket)?;
     // Tell the supervisor the driver is up and give it the staging RAM for the compositor.
     let control = handle("control")?;
     let staging_share = sys::dup(staging, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER | dross_abi::rights::DUPLICATE)
         .map_err(|e| anyhow!("staging handle: {e:?}"))?;
     sys::channel_write(control, &0i64.to_le_bytes(), &[staging_share]).map_err(|e| anyhow!("ready message: {e:?}"))?;
-    eprintln!("[cedar] serving on {socket}");
     if let Some(present) = boot.handle("present") {
         let device = device.clone();
         let scanout_gpu = vram_gpu + scanout_offset;
@@ -836,20 +815,14 @@ pub fn run(socket: &str) -> Result<()> {
         let (width, height) = (value("width")? as u32, value("height")? as u32);
         std::thread::spawn(move || serve_present(device, present, staging_gpu, staging_bytes, scanout_gpu, width, height));
     }
-    loop {
-        // SAFETY: accept on our listening socket.
-        let connection = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
-        if connection < 0 {
-            eprintln!("[cedar] accept: {}", std::io::Error::last_os_error());
-            continue;
-        }
-        // SAFETY: accept returned a new descriptor.
-        let connection = unsafe { OwnedFd::from_raw_fd(connection) };
+    let clients = boot.handles.iter().filter(|(name, _)| name == "client").map(|(_, h)| *h).collect();
+    let spawn = Spawn::new(move |connection, spawn| {
         let device = device.clone();
         std::thread::spawn(move || {
-            if let Err(error) = serve_client(device, connection) {
+            if let Err(error) = serve_client(device, connection, &spawn) {
                 eprintln!("[cedar] client: {error:#}");
             }
         });
-    }
+    });
+    transport::run(transport::Clients::Channels(clients), spawn)
 }

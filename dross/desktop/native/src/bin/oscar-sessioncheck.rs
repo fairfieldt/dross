@@ -250,12 +250,12 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
     ] {
         if let Some(value) = b.value(key) {
             builder = builder.value(key, value);
         }
     }
+    let builder = dross_rt::protocol::gpu::connections(b, builder)?;
     owner.diagnostic.at(Site::SessionImage, 0);
     let image = required(b, "session")?;
     owner.diagnostic.trace.session.image = image.0;

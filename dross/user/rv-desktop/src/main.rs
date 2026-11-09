@@ -49,6 +49,8 @@ fn image(bytes: &[u8]) -> Handle {
 /// in-process presenter, and it allocates the staging RAM the compositor gets.
 struct Driver {
     process: Handle,
+    /// A connection to gpud, from which each program on OpenGL gets one of its own.
+    gpu: Handle,
     present: Handle,
     cursor: Handle,
     staging: Handle,
@@ -70,6 +72,7 @@ fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Boots
     let (present, present_server) = sys::channel_create().unwrap();
     let (control, control_server) = sys::channel_create().unwrap();
     let (cursor, cursor_server) = sys::channel_create().unwrap();
+    let (gpud, gpud_server) = sys::channel_create().unwrap();
     let dma = boot.handle("resource/dma-physical").expect("physical DMA authority");
     let handover = Builder::default()
         .handle("mmio", grant.mmio)
@@ -84,6 +87,7 @@ fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Boots
         .handle("control", control_server)
         .handle("present", present_server)
         .handle("cursor", cursor_server)
+        .handle("client", gpud_server)
         .value("staging-bytes", &format!("{:#x}", grant.staging_bytes))
         .value("scanout-offset", &format!("{:#x}", grant.scanout_offset))
         .value("scanout-bytes", &format!("{:#x}", grant.staging_bytes))
@@ -101,7 +105,7 @@ fn start_driver(gpu: &mut rv_gpu::Framebuffer, boot: &dross_rt::bootstrap::Boots
         other => panic!("gpud did not come up: {other:?}"),
     }
     println!("rv-desktop: gpud serves Cedar PASS");
-    Some(Driver { process, present, cursor, staging: handles[0], scanout_token })
+    Some(Driver { process, gpu: gpud, present, cursor, staging: handles[0], scanout_token })
 }
 struct Display {
     _gpu: Option<rv_gpu::Framebuffer>,
@@ -538,7 +542,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         let admin = services.as_mut().and_then(|services| services.files.take());
         files = start_files(resources.platform, display.pci.clone(), admin);
     }
-    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some(), network.as_mut()));
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.as_ref().map(|d| d.gpu), network.as_mut()));
     let launched = launcher.is_some();
     let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
     // Runs on the board too, where it ends the boot in place of the serial loop.
@@ -830,22 +834,31 @@ fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap,
         return None;
     }
     let image = boot.handle("module/oscar-windowd-gl")?;
+    let gpu = match &display.driver {
+        Some(driver) => match dross_rt::protocol::gpu::connect(driver.gpu) {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                println!("rv-desktop: no gpud connection for the GL compositor: {error:?}; using the CPU compositor");
+                return None;
+            }
+        },
+        None => None,
+    };
     let (ready, ready_child) = sys::channel_create().unwrap();
     // Only now: its duplicates of the clients' channels would keep them open if this returned first.
     let setup = setup().handle("ready", ready_child);
-    let (setup, environment): (_, &[&str]) = match &display.driver {
-        Some(driver) => (
-            setup.value("scanout-token", &format!("{:#x}", driver.scanout_token)),
+    let (setup, environment): (_, &[&str]) = match (&display.driver, gpu) {
+        (Some(driver), Some(gpu)) => (
+            setup.value("scanout-token", &format!("{:#x}", driver.scanout_token)).handle("gpu", gpu),
             &[
                 "LD_PRELOAD=/usr/lib/libgpud_drm.so",
                 "LD_LIBRARY_PATH=/usr/lib",
-                "GPUD_SOCKET=/run/gpud/cedar.sock",
                 "EGL_PLATFORM=surfaceless",
                 "MESA_SHADER_CACHE_DISABLE=true",
                 "DROSS_BOOTSTRAP=1",
             ],
         ),
-        None => (
+        _ => (
             setup.value("pixel-check", &format!("{}", u64::MAX)),
             &["LD_LIBRARY_PATH=/usr/lib", "EGL_PLATFORM=surfaceless", "GALLIUM_DRIVER=softpipe", "MESA_SHADER_CACHE_DISABLE=true", "DROSS_BOOTSTRAP=1"],
         ),
@@ -868,15 +881,15 @@ fn start_gl_compositor(display: &Display, boot: &dross_rt::bootstrap::Bootstrap,
 /// The OpenGL acceptance program, when the bundle carries one: a Linux program
 /// on unmodified Mesa r600 through gpud. Its own output reports the pixels.
 fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window: Handle) {
-    let (Some(_), Some(image)) = (&display.driver, boot.handle("module/oscar-glcheck")) else { return };
+    let (Some(driver), Some(image)) = (&display.driver, boot.handle("module/oscar-glcheck")) else { return };
     let environment = [
         "LD_PRELOAD=/usr/lib/libgpud_drm.so",
         "LD_LIBRARY_PATH=/usr/lib",
-        "GPUD_SOCKET=/run/gpud/cedar.sock",
         "EGL_PLATFORM=surfaceless",
         "DROSS_BOOTSTRAP=1",
     ];
-    let handover = Builder::default().handle("window", window).send().expect("window handover");
+    let gpu = dross_rt::protocol::gpu::connect(driver.gpu).expect("gpud connection");
+    let handover = Builder::default().handle("window", window).handle("gpu", gpu).send().expect("window handover");
     let process = sys::spawn_linux(image, &["oscar-glcheck"], &environment, Some(handover)).expect("spawn oscar-glcheck");
     // Shaded, shaded and cleared cells of the checked pattern, on the display
     // itself rather than only in the program's own readback.
@@ -1178,7 +1191,8 @@ impl LauncherProcess {
         true
     }
 }
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> LauncherProcess {
+/// `gpu`: a connection to gpud, when it runs, from which the launcher gets its own.
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: Option<Handle>, network: Option<&mut Network>) -> LauncherProcess {
     // Chat's server is indite's, as in desktop-indite.conf. If it's down, chat says so instead of waiting for it.
     let (control, child_control) = sys::channel_create().unwrap();
     let mut seed = Builder::default()
@@ -1199,8 +1213,12 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     }
     let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
     // What a program on OpenGL needs: gpud on the board, and Mesa's software rasterizer where there's no GPU.
+    if let Some(gpu) = gpu {
+        seed = seed.handle("gpu", dross_rt::protocol::gpu::connect(gpu).expect("gpud connection"));
+    }
+    let gpu = gpu.is_some();
     let graphics: &[(&str, &str)] = if gpu {
-        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LD_PRELOAD", "/usr/lib/libgpud_drm.so"), ("GPUD_SOCKET", "/run/gpud/cedar.sock"), ("EGL_PLATFORM", "surfaceless")]
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LD_PRELOAD", "/usr/lib/libgpud_drm.so"), ("EGL_PLATFORM", "surfaceless")]
     } else {
         &[("LD_LIBRARY_PATH", "/usr/lib"), ("LIBGL_ALWAYS_SOFTWARE", "1"), ("GALLIUM_DRIVER", "softpipe"), ("EGL_PLATFORM", "surfaceless")]
     };

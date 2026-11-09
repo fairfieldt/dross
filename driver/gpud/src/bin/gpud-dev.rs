@@ -25,6 +25,8 @@ struct Driver {
     process: Handle,
     control: Handle,
     scanout: Option<Handle>,
+    /// A connection to gpud, from which each application gets one of its own.
+    gpu: Handle,
 }
 struct Dev {
     pci_handle: Handle,
@@ -42,29 +44,31 @@ impl Dev {
         ensure!(self.driver.is_none(), "driver already exists");
         let (control, child_control) = native(sys::channel_create())?;
         let (scanout_child, scanout) = native(sys::channel_create())?;
+        let (gpu_child, gpu) = native(sys::channel_create())?;
         let boot = native(
             Builder::default()
                 .handle("pci", native(sys::dup(self.pci_handle, rights::ALL))?)
                 .handle("supervisor", child_control)
                 .handle("display", scanout_child)
+                .handle("client", gpu_child)
                 .send(),
         )?;
         let address = format!("0000:{:02x}:{:02x}.{}", self.bdf >> 8, self.bdf >> 3 & 31, self.bdf & 7);
         let process = match sys::spawn_linux(
             self.images["driver"],
-            &["gpud", "serve", &address, "--socket", "/run/gpud/gpu1.sock"],
+            &["gpud", "serve", &address],
             &["DROSS_BOOTSTRAP=1"],
             Some(boot),
         ) {
             Ok(process) => process,
             Err(error) => {
-                for h in [boot, control, scanout] {
+                for h in [boot, control, scanout, gpu] {
                     let _ = sys::close(h);
                 }
                 bail!("spawn driver: {error:?}");
             }
         };
-        self.driver = Some(Driver { process, control, scanout: Some(scanout) });
+        self.driver = Some(Driver { process, control, scanout: Some(scanout), gpu });
         let mut status = [0u8; 8];
         let (n, nh) = native(sys::channel_read(control, &mut status, &mut [], sys::after_ms(15000)))?;
         ensure!(n == 8 && nh == 0 && i64::from_le_bytes(status) == 0, "driver ready failed; epoch retained");
@@ -101,7 +105,7 @@ impl Dev {
         // mastering/MSIs and dropping its retained DMA domain. Never force kill.
         native(self.pci.release(self.bdf, driver.process))?;
         let driver = self.driver.take().unwrap();
-        for h in [Some(driver.process), Some(driver.control), driver.scanout].into_iter().flatten() {
+        for h in [Some(driver.process), Some(driver.control), driver.scanout, Some(driver.gpu)].into_iter().flatten() {
             let _ = sys::close(h);
         }
         eprintln!("gpud-dev: driver stopped; PCI/DMA epoch released");
@@ -116,8 +120,10 @@ impl Dev {
             self.start()?;
         }
         let scanout = self.driver.as_mut().unwrap().scanout.take().unwrap();
+        let gpu = native(dross_rt::protocol::gpu::connect(self.driver.as_ref().unwrap().gpu))?;
         let mut boot = Builder::default()
             .handle("scanout", scanout)
+            .handle("gpu", gpu)
             .handle("display", native(sys::dup(self.framebuffer, rights::ALL))?);
         for (role, name) in [("windowd", "windowd-gpu"), ("doom", "doom"), ("vkdraw", "vkdraw")] {
             if let Some(&image) = self.images.get(role) {
@@ -171,8 +177,10 @@ impl Dev {
             self.start()?;
         }
         let scanout = self.driver.as_mut().unwrap().scanout.take().unwrap();
+        let gpu = native(dross_rt::protocol::gpu::connect(self.driver.as_ref().unwrap().gpu))?;
         let mut boot = Builder::default()
             .value("app", "doom")
+            .handle("gpu", gpu)
             .handle("scanout", scanout)
             .handle("display", native(sys::dup(self.framebuffer, rights::ALL))?)
             .handle("input", native(sys::dup(input, rights::ALL))?);
@@ -219,7 +227,7 @@ impl Dev {
                 Ok(format!("ok: {role} image staged"))
             }
             ["set", key, value]
-                if ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET", "iwad"].contains(key) =>
+                if ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "iwad"].contains(key) =>
             {
                 self.values.insert((*key).into(), (*value).into());
                 Ok("ok: launch value updated".into())

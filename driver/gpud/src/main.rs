@@ -14,6 +14,8 @@ mod probe;
 mod proto;
 #[cfg(target_os = "linux")]
 mod serve;
+#[cfg(target_os = "linux")]
+mod transport;
 mod si;
 mod vangogh;
 mod dcn;
@@ -91,18 +93,17 @@ enum Command {
         /// PCI address, e.g. 0000:02:00.0
         address: String,
     },
-    /// Bring the GPU up and serve clients (RADV through libgpud_drm.so) on a Unix socket.
-    /// Serve Cedar's Radeon interface. The display supervisor starts this.
-    Cedar {
-        #[arg(long, default_value = "/run/gpud/cedar.sock")]
-        socket: String,
-    },
+    /// Serve Cedar's Radeon interface, to the `client` channels of the bootstrap message. The display
+    /// supervisor starts this.
+    Cedar,
+    /// Bring the GPU up and serve clients (RADV through libgpud_drm.so): on dross the `client` channels of the
+    /// bootstrap message, on Linux a Unix socket.
     Serve {
         /// PCI address, e.g. 0000:02:00.0
         address: String,
         #[arg(long, default_value = "/lib/firmware")]
         firmware_dir: String,
-        /// Default: /run/gpud/ADDRESS.sock, where libgpud_drm.so looks for every GPU.
+        /// On Linux. Default: /run/gpud/ADDRESS.sock, where libgpud_drm.so looks for every GPU.
         #[arg(long)]
         socket: Option<String>,
         /// Captured IP discovery metadata required by Van Gogh.
@@ -182,9 +183,9 @@ fn main() -> Result<()> {
         }
         Command::Init { address, firmware_dir, discovery } => run_init(&address, &firmware_dir, discovery.as_deref()),
         #[cfg(target_os = "linux")]
-        Command::Cedar { socket } => cedar::run(&socket),
+        Command::Cedar => cedar::run(),
         #[cfg(not(target_os = "linux"))]
-        Command::Cedar { .. } => anyhow::bail!("needs dross"),
+        Command::Cedar => anyhow::bail!("needs dross"),
         Command::Serve { address, firmware_dir, socket, discovery, display_core } => {
             let socket = socket.unwrap_or_else(|| format!("/run/gpud/{address}.sock"));
             #[cfg(target_os = "linux")]

@@ -164,12 +164,12 @@ pub unsafe fn import(
 
 /// Environment for spawning a Linux-compat graphics process. Loader variables
 /// must be present at process creation, before musl loads its shared libraries.
+/// Its gpud connections go in its bootstrap (`dross_rt::protocol::gpu::connections`).
 pub fn graphics_environment(bootstrap: &dross_rt::bootstrap::Bootstrap) -> Vec<String> {
     let mut environment: Vec<String> = [
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
         "EGL_PLATFORM",
         "DRI_PRIME",
     ]

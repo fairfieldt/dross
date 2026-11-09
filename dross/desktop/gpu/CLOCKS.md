@@ -38,10 +38,11 @@ binaries/images remain separate. Exact compiler versions, generated hashes,
 CPU checks and integrated musl build results are archived in
 `results/deck-20261104/gpu-clock-source-repro-1/`.
 
-On the Deck's existing gpud/RADV root filesystem, use:
+On the Deck's existing gpud/RADV root filesystem, from an init.conf line that
+gives it a gpud channel as `@NAME=gpu` (see `../../README.md`), use:
 
 ```sh
-env GPUD_SOCKET=/tmp/gpud.sock LD_PRELOAD=/usr/lib/libgpud_drm.so \
+env GPUD_CHANNEL=bootstrap LD_PRELOAD=/usr/lib/libgpud_drm.so \
     LD_LIBRARY_PATH=/usr/lib:/lib \
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
     /usr/bin/oscar-clockcheck --bus 4

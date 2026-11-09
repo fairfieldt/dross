@@ -1,18 +1,19 @@
-//! `gpud serve`: the driver server. Brings the GPU up, then serves clients on a SOCK_SEQPACKET Unix socket
-//! (driver/shim/include/gpud_proto.h). Each client gets its own GPU VM (VMID), a buffer file (memfd) whose pages
-//! back its host-visible buffers, and a thread. Buffers never move: VRAM buffers come from the client VRAM range,
-//! host buffers are pages of the buffer file pinned in the IOMMU, and both are mapped into the client's VM where
-//! it asks.
+//! `gpud serve`: the driver server. Brings the GPU up, then serves clients (`transport`,
+//! driver/shim/include/gpud_proto.h). Each client gets its own GPU VM (VMID) at HELLO, and a thread. Buffers never
+//! move: VRAM buffers come from the client VRAM range, host buffers are pinned in the IOMMU, and both are mapped
+//! into the client's VM where it asks. On dross each host buffer is a Memory object of its own, which the client
+//! maps from the handle it gets with it; on Linux host buffers are pages of the client's buffer file (a memfd).
 
 use crate::hw::{AmdgpuDevice, Device};
 use crate::proto::{self, *};
 use crate::retirement::LastUse;
-use anyhow::{Context, Result, bail};
+use crate::transport::{self, Attachment, Connection, Native, Reply, Spawn};
+use anyhow::{Result, bail};
 use gpud_platform::iova::IovaAllocator;
 use gpud_platform::{DmaAccess, DmaBuffer, DmaSpace, PciDevice};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::{
     Arc, Mutex, RwLock, RwLockWriteGuard,
@@ -176,21 +177,34 @@ impl ResumedGpu<'_> {pub(crate) fn release(self) {self.held.release();}}
 enum Placement {
     Vram { offset: u64 },
     Gtt { file_offset: u64, dma: DmaBuffer },
+    /// A host buffer in a Memory object of its own (dross).
+    Memory { dma: DmaBuffer },
     Imported { dma: DmaBuffer, mapping: ImportedMapping },
 }
 
-/// The driver owns both an fd and its CPU mapping independently of the exporter.
-struct ImportedMapping {
-    _fd: OwnedFd,
-    ptr: *mut c_void,
-    size: usize,
+/// The driver holds the exporter's object and its own CPU mapping of it, independently of the exporter.
+enum ImportedMapping {
+    Fd { _fd: OwnedFd, ptr: *mut c_void, size: usize },
+    Native { _memory: Native, address: u64, size: u64 },
 }
 impl Drop for ImportedMapping {
     fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.ptr, self.size);
+        match *self {
+            ImportedMapping::Fd { ptr, size, .. } => unsafe {
+                libc::munmap(ptr, size);
+            },
+            ImportedMapping::Native { address, size, .. } => {
+                let _ = dross_rt::sys::vm_unmap(address, size);
+            }
         }
     }
+}
+
+/// Rights of the Memory handle a client gets with a buffer: enough to map it, not to resize or share it on.
+const CLIENT_MEMORY: u32 = dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::MAP | dross_abi::rights::TRANSFER;
+/// A host buffer's mmap offset on dross: a name for the buffer, not a place in a file.
+fn memory_token(handle: u32) -> u64 {
+    (handle as u64) << 32
 }
 
 struct Bo {
@@ -200,6 +214,9 @@ struct Bo {
 
 struct Client {
     shared: Arc<Shared>,
+    /// Buffers are Memory handles (a native connection), not ranges of the buffer file.
+    native: bool,
+    /// Null until HELLO.
     vm: *mut GpudVm,
     vmid: u32,
     bo_file: Option<OwnedFd>,
@@ -284,116 +301,22 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         }
     });
 
-    let listener = listen(socket)?;
     crate::supervisor::start(shared.clone());
-    eprintln!("[info] gpud serving {} on {socket} pid={}", shared.pci.address(), std::process::id());
-    loop {
-        // SAFETY: accept on our listening socket.
-        let fd = unsafe {
-            libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
-        };
-        if fd < 0 {
-            eprintln!("[error] accept: {}", std::io::Error::last_os_error());
-            continue;
-        }
-        // SAFETY: a fresh descriptor.
-        let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+    eprintln!("[info] gpud serving {} pid={}", shared.pci.address(), std::process::id());
+    let spawn = Spawn::new(move |conn, spawn| {
         let shared = shared.clone();
         std::thread::spawn(move || {
-            if let Err(e) = serve_client(shared, conn) {
+            if let Err(e) = serve_client(shared, conn, &spawn) {
                 eprintln!("[warning] client: {e:#}");
             }
         });
-    }
-}
-
-pub(crate) fn listen(path: &str) -> Result<OwnedFd> {
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let _ = std::fs::remove_file(path);
-    // SAFETY: plain socket calls with checked results.
-    unsafe {
-        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            bail!("socket: {}", std::io::Error::last_os_error());
-        }
-        let fd = OwnedFd::from_raw_fd(fd);
-        let mut addr: libc::sockaddr_un = std::mem::zeroed();
-        addr.sun_family = libc::AF_UNIX as _;
-        for (i, b) in path.bytes().enumerate().take(addr.sun_path.len() - 1) {
-            addr.sun_path[i] = b as _;
-        }
-        if libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_un).cast(), size_of::<libc::sockaddr_un>() as _)
-            < 0
-        {
-            bail!("bind {path}: {}", std::io::Error::last_os_error());
-        }
-        let c = CString::new(path)?;
-        libc::chmod(c.as_ptr(), 0o666);
-        if libc::listen(fd.as_raw_fd(), 16) < 0 {
-            bail!("listen: {}", std::io::Error::last_os_error());
-        }
-        Ok(fd)
-    }
-}
-
-pub(crate) fn recv(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    let mut control = [0usize; 16];
-    unsafe {
-        let mut hdr: libc::msghdr = std::mem::zeroed();
-        hdr.msg_iov = &mut iov;
-        hdr.msg_iovlen = 1;
-        hdr.msg_control = control.as_mut_ptr().cast();
-        hdr.msg_controllen = size_of_val(&control) as _;
-        let n = libc::recvmsg(fd, &mut hdr, libc::MSG_CMSG_CLOEXEC);
-        if n < 0 {
-            bail!("recvmsg: {}", std::io::Error::last_os_error());
-        }
-        let mut fds = Vec::new();
-        let mut c = libc::CMSG_FIRSTHDR(&hdr);
-        while !c.is_null() {
-            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let bytes = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                for i in 0..bytes / size_of::<RawFd>() {
-                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>().add(i))));
-                }
-            }
-            c = libc::CMSG_NXTHDR(&hdr, c);
-        }
-        if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || fds.len() > 1 {
-            bail!("oversized GPU request/ancillary data");
-        }
-        Ok((n as usize, fds.pop()))
-    }
-}
-
-pub(crate) fn send(fd: RawFd, status: i32, payload: &[u8], pass_fd: Option<RawFd>) -> Result<()> {
-    let mut msg = Vec::with_capacity(8 + payload.len());
-    msg.extend_from_slice(proto::bytes(&Rep { status, len: payload.len() as u32 }));
-    msg.extend_from_slice(payload);
-    let mut iov = libc::iovec { iov_base: msg.as_mut_ptr().cast(), iov_len: msg.len() };
-    let mut cbuf = [0u8; 64];
-    // SAFETY: a msghdr over our buffers; the control message carries one fd when asked.
-    unsafe {
-        let mut hdr: libc::msghdr = std::mem::zeroed();
-        hdr.msg_iov = &mut iov;
-        hdr.msg_iovlen = 1;
-        if let Some(pfd) = pass_fd {
-            hdr.msg_control = cbuf.as_mut_ptr().cast();
-            hdr.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as _;
-            let c = libc::CMSG_FIRSTHDR(&hdr);
-            (*c).cmsg_level = libc::SOL_SOCKET;
-            (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), pfd);
-        }
-        if libc::sendmsg(fd, &hdr, libc::MSG_NOSIGNAL) < 0 {
-            bail!("sendmsg: {}", std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    });
+    let clients = if gpud_platform::on_dross() {
+        transport::Clients::Channels(gpud_platform::dross::bootstrap_handles("client"))
+    } else {
+        transport::Clients::Socket(socket)
+    };
+    transport::run(clients, spawn)
 }
 
 /// Reports rings that stop finishing their clients' work. It reads fences from memory, and registers only for a report.
@@ -430,27 +353,15 @@ fn watch_rings(shared: Arc<Shared>) -> ! {
     }
 }
 
-fn serve_client(shared: Arc<Shared>, conn: OwnedFd) -> Result<()> {
-    let accepting = shared.accepting.read().unwrap();
-    if !*accepting {
+fn serve_client(shared: Arc<Shared>, conn: Connection, spawn: &Spawn) -> Result<()> {
+    if !*shared.accepting.read().unwrap() {
         bail!("GPU is draining");
-    }
-    let vmid = {
-        let mut v = shared.vmids.lock().unwrap();
-        let id = (1..8).find(|&i| !v[i]).context("no free VMID")?;
-        v[id] = true;
-        id as u32
-    };
-    // SAFETY: adev is valid; the VM lives as long as the client.
-    let vm = unsafe { gpud_vm_create(shared.adev(), vmid) };
-    if vm.is_null() {
-        shared.vmids.lock().unwrap()[vmid as usize] = false;
-        bail!("VM {vmid}: out of page table memory");
     }
     let mut client = Client {
         shared: shared.clone(),
-        vm,
-        vmid,
+        native: conn.native(),
+        vm: std::ptr::null_mut(),
+        vmid: 0,
         bo_file: None,
         bo_map: std::ptr::null_mut(),
         bo_space: IovaAllocator::new(std::slice::from_ref(&(0..bo_file_size()))),
@@ -458,32 +369,20 @@ fn serve_client(shared: Arc<Shared>, conn: OwnedFd) -> Result<()> {
         next_handle: 1,
         last_fence: LastUse::default(),
     };
-    drop(accepting);
-    eprintln!("[info] client connected: VMID {vmid}");
-    let mut buf = vec![0u8; MAX_MSG];
-    let r = loop {
-        let (n, incoming) = match recv(conn.as_raw_fd(), &mut buf) {
-            Ok((0, _)) => break Ok(()),
-            Ok(v) => v,
-            Err(e) => break Err(e),
-        };
-        let Some(req) = proto::read::<Req>(&buf[..n], 0) else { break Err(anyhow::anyhow!("short request")) };
-        if n != 8 + req.len as usize {
-            break Err(anyhow::anyhow!("invalid GPU request length"));
-        }
-        let payload = &buf[8..n];
-        let (status, reply, fd) = match client.handle(req.op, payload, incoming) {
-            Ok((reply, fd)) => (0, reply, fd),
-            Err(errno) => (-errno, Vec::new(), None),
-        };
-        if let Err(e) = send(conn.as_raw_fd(), status, &reply, fd) {
-            break Err(e);
-        }
-    };
-    client.close();
-    shared.vmids.lock().unwrap()[vmid as usize] = false;
-    eprintln!("[info] client on VMID {vmid} gone");
+    let r = transport::serve_client(&conn, spawn, |op, payload, incoming| client.handle(op, payload, incoming));
+    if !client.vm.is_null() {
+        client.close();
+        shared.vmids.lock().unwrap()[client.vmid as usize] = false;
+        eprintln!("[info] client on VMID {} gone", client.vmid);
+    }
     r
+}
+
+/// A handle to a buffer's Memory object for its client, which maps the buffer with it.
+fn client_memory(dma: &DmaBuffer) -> std::result::Result<Native, i32> {
+    let (memory, _, _) = dross_rt::sys::vm_memory(dma.as_ptr() as u64).map_err(|_| libc::ENOMEM)?;
+    let memory = Native::new(memory);
+    dross_rt::sys::dup(memory.handle(), CLIENT_MEMORY).map(Native::new).map_err(|_| libc::ENOMEM)
 }
 
 impl Client {
@@ -491,18 +390,13 @@ impl Client {
         self.shared.adev()
     }
 
-    fn handle(
-        &mut self,
-        op: u32,
-        p: &[u8],
-        incoming: Option<OwnedFd>,
-    ) -> std::result::Result<(Vec<u8>, Option<RawFd>), i32> {
+    fn handle(&mut self, op: u32, p: &[u8], incoming: Option<Attachment>) -> Reply {
         let shared = self.shared.clone();
         let accepting = shared.accepting.read().unwrap();
         if !*accepting {
             return Err(libc::ESHUTDOWN);
         }
-        if op != BO_IMPORT && incoming.is_some() {
+        if op != BO_IMPORT && incoming.is_some() || op != HELLO && self.vm.is_null() {
             return Err(libc::EINVAL);
         }
         match op {
@@ -522,7 +416,7 @@ impl Client {
                 if r != 0 { Err(-r) } else { Ok((out, None)) }
             }
             BO_CREATE => {
-                self.bo_create(proto::read(p, 0).ok_or(libc::EINVAL)?).map(|r| (proto::bytes(&r).to_vec(), None))
+                self.bo_create(proto::read(p, 0).ok_or(libc::EINVAL)?).map(|(r, memory)| (proto::bytes(&r).to_vec(), memory))
             }
             BO_FREE => {
                 let h: BoHandle = proto::read(p, 0).ok_or(libc::EINVAL)?;
@@ -566,8 +460,25 @@ impl Client {
         }
     }
 
-    fn hello(&mut self) -> std::result::Result<(Vec<u8>, Option<RawFd>), i32> {
-        if self.bo_file.is_none() {
+    fn hello(&mut self) -> Reply {
+        if self.vm.is_null() {
+            let vmid = {
+                let mut v = self.shared.vmids.lock().unwrap();
+                let id = (1..8).find(|&i| !v[i]).ok_or(libc::EBUSY)?;
+                v[id] = true;
+                id as u32
+            };
+            // SAFETY: adev is valid; the VM lives as long as the client.
+            let vm = unsafe { gpud_vm_create(self.adev(), vmid) };
+            if vm.is_null() {
+                self.shared.vmids.lock().unwrap()[vmid as usize] = false;
+                eprintln!("[error] VM {vmid}: out of page table memory");
+                return Err(libc::ENOMEM);
+            }
+            (self.vm, self.vmid) = (vm, vmid);
+            eprintln!("[info] client connected: VMID {vmid}");
+        }
+        if !self.native && self.bo_file.is_none() {
             let name = CString::new("gpud-buffers").unwrap();
             // SAFETY: memfd_create, ftruncate and mmap with checked results.
             unsafe {
@@ -600,7 +511,7 @@ impl Client {
         let rep = HelloRep {
             version: VERSION,
             vmid: self.vmid,
-            bo_file_size: bo_file_size(),
+            bo_file_size: if self.native { 0 } else { bo_file_size() },
             pci_domain: a.domain,
             pci_bus: a.bus,
             pci_dev: a.device,
@@ -611,11 +522,16 @@ impl Client {
             subvendor_id: cfg16(0x2c),
             subdevice_id: cfg16(0x2e),
         };
-        Ok((proto::bytes(&rep).to_vec(), self.bo_file.as_ref().map(|f| f.as_raw_fd())))
+        let file = match &self.bo_file {
+            Some(f) => Some(Attachment::Fd(f.try_clone().map_err(|_| libc::EMFILE)?)),
+            None => None,
+        };
+        Ok((proto::bytes(&rep).to_vec(), file))
     }
 
-    fn bo_create(&mut self, req: BoCreateReq) -> std::result::Result<BoRep, i32> {
-        if self.bo_file.is_none() || req.size == 0 {
+    /// The buffer and, for a host buffer on dross, the Memory handle the client maps it with.
+    fn bo_create(&mut self, req: BoCreateReq) -> std::result::Result<(BoRep, Option<Attachment>), i32> {
+        if req.size == 0 {
             return Err(libc::EINVAL);
         }
         let size = req.size.checked_add(PAGE - 1).ok_or(libc::EINVAL)? & !(PAGE - 1);
@@ -636,6 +552,18 @@ impl Client {
                 placement = Some(Placement::Vram { offset: off });
             }
         }
+        if placement.is_none() && self.native {
+            if req.domains & (DOMAIN_GTT | DOMAIN_VRAM) == 0 {
+                return Err(libc::EINVAL);
+            }
+            match self.shared.dma.alloc(size as usize, DmaAccess::ReadWrite) {
+                Ok(dma) => placement = Some(Placement::Memory { dma }),
+                Err(e) => {
+                    eprintln!("[error] a {size}-byte buffer: {e}");
+                    return Err(libc::ENOMEM);
+                }
+            }
+        }
         if placement.is_none() {
             if req.domains & (DOMAIN_GTT | DOMAIN_VRAM) == 0 {
                 return Err(libc::EINVAL);
@@ -654,52 +582,65 @@ impl Client {
             }
         }
         let placement = placement.unwrap();
-        let (domain, mmap_offset) = match &placement {
-            Placement::Vram { .. } => (DOMAIN_VRAM as u32, NO_MMAP),
-            Placement::Gtt { file_offset, .. } => (DOMAIN_GTT as u32, *file_offset),
+        let handle = self.next_handle;
+        let (domain, mmap_offset, memory) = match &placement {
+            Placement::Vram { .. } => (DOMAIN_VRAM as u32, NO_MMAP, None),
+            Placement::Gtt { file_offset, .. } => (DOMAIN_GTT as u32, *file_offset, None),
+            Placement::Memory { dma } => match client_memory(dma) {
+                Ok(memory) => (DOMAIN_GTT as u32, memory_token(handle), Some(Attachment::Native(memory))),
+                Err(errno) => return Err(errno),
+            },
             Placement::Imported { .. } => unreachable!(),
         };
-        let handle = self.next_handle;
         self.next_handle += 1;
         let rep = BoRep { handle, domain, size, mmap_offset, alignment: align, domains: req.domains, flags: req.flags };
         self.bos.insert(handle, Bo { placement, rep });
-        Ok(rep)
+        Ok((rep, memory))
     }
 
-    fn bo_import(&mut self, req: BoImportReq, fd: OwnedFd) -> std::result::Result<BoRep, i32> {
-        if self.bo_file.is_none()
-            || req.size == 0
-            || req.size > 64 << 20
-            || !req.offset.is_multiple_of(PAGE)
-            || !req.size.is_multiple_of(PAGE)
-        {
+    fn bo_import(&mut self, req: BoImportReq, incoming: Attachment) -> std::result::Result<BoRep, i32> {
+        if req.size == 0 || req.size > 64 << 20 || !req.offset.is_multiple_of(PAGE) || !req.size.is_multiple_of(PAGE) {
             return Err(libc::EINVAL);
         }
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0
-            || stat.st_size < 0
-            || req.offset.checked_add(req.size).is_none_or(|end| end > stat.st_size as u64)
-        {
-            return Err(libc::EINVAL);
-        }
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                req.size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                req.offset as libc::off_t,
-            )
+        let end = req.offset.checked_add(req.size).ok_or(libc::EINVAL)?;
+        let mapping = match incoming {
+            Attachment::Native(memory) if self.native => {
+                if dross_rt::sys::mem_size(memory.handle()).map_err(|_| libc::EINVAL)? < end {
+                    return Err(libc::EINVAL);
+                }
+                let address = dross_rt::sys::vm_map(memory.handle(), req.offset, req.size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE)
+                    .map_err(|_| libc::ENOMEM)?;
+                ImportedMapping::Native { _memory: memory, address, size: req.size }
+            }
+            Attachment::Fd(fd) if !self.native && self.bo_file.is_some() => {
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 || stat.st_size < 0 || end > stat.st_size as u64 {
+                    return Err(libc::EINVAL);
+                }
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        req.size as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd.as_raw_fd(),
+                        req.offset as libc::off_t,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    return Err(libc::ENOMEM);
+                }
+                ImportedMapping::Fd { _fd: fd, ptr, size: req.size as usize }
+            }
+            _ => return Err(libc::EINVAL),
         };
-        if ptr == libc::MAP_FAILED {
-            return Err(libc::ENOMEM);
-        }
-        let mapping = ImportedMapping { _fd: fd, ptr, size: req.size as usize };
-        let dma = unsafe {
-            self.shared.dma.map_external(NonNull::new(ptr.cast()).unwrap(), req.size as usize, DmaAccess::ReadWrite)
-        }
-        .map_err(|_| libc::ENOMEM)?;
+        let ptr = match mapping {
+            ImportedMapping::Fd { ptr, .. } => ptr.cast::<u8>(),
+            ImportedMapping::Native { address, .. } => address as *mut u8,
+        };
+        // SAFETY: the mapping stays until the buffer is freed, after its DMA mapping.
+        let dma = unsafe { self.shared.dma.map_external(NonNull::new(ptr).unwrap(), req.size as usize, DmaAccess::ReadWrite) }
+            .map_err(|_| libc::ENOMEM)?;
         let handle = self.next_handle;
         self.next_handle = handle.checked_add(1).ok_or(libc::ENOMEM)?;
         let rep = BoRep {
@@ -733,6 +674,7 @@ impl Client {
         match bo.placement {
             // SAFETY: adev is valid; the range came from gpud_vram_alloc.
             Placement::Vram { offset } => unsafe { gpud_vram_free(self.adev(), offset, bo.rep.size) },
+            Placement::Memory { dma } => drop(dma),
             Placement::Imported { dma, mapping } => {
                 drop(dma);
                 drop(mapping);
@@ -796,7 +738,7 @@ impl Client {
                 }
                 let addr = match &bo.placement {
                     Placement::Vram { offset } => offset + req.offset,
-                    Placement::Gtt { dma, .. } | Placement::Imported { dma, .. } => {
+                    Placement::Gtt { dma, .. } | Placement::Memory { dma } | Placement::Imported { dma, .. } => {
                         flags |= PTE_SYSTEM | PTE_SNOOPED;
                         dma.iova() + req.offset
                     }

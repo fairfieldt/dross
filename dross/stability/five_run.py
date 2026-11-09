@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run a finite Five RAM boot under gpuq and unmatched-board's normal lock."""
+"""Run a finite Five RAM boot under gpuq and unmatched-board's normal lock.
+
+The image must print `rv-desktop: build SOURCE` and halt. A desktop that runs until Ctrl-D takes the manifest's
+options: `expect`, the UART line to boot to (default the build line); `type`, lines `TEXT=>MARKER` to type at the
+serial console after it, each waited for, then Ctrl-D and the halt; `required` and `failures`, UART lines the run
+must and must not have (failures default to panics, kernel faults and checks FAILED)."""
 import fcntl
 import importlib.util
 import json
@@ -60,10 +65,12 @@ class Backend:
         runner.netboot.Console = RestoringConsole
         old_args = sys.argv
         try:
+            options = self.manifest.get('options') or {}
             sys.argv = [str(RV64/'run-unmatched.py'), str(self.out/'artifacts/kernel.Image'),
                         '--initrd', str(self.out/'artifacts/desktop.bundle'), '--port', '/dev/cu.usbserial-211201',
-                        '--log', str(self.out/'uart.log'), '--expect', 'rv-desktop: build '+self.manifest['source_commit_claimed'],
+                        '--log', str(self.out/'uart.log'), '--expect', options.get('expect', build_marker(self.manifest)),
                         '--timeout', str(self.manifest['duration_seconds'])]
+            for line in options.get('type', []): sys.argv += ['--type', line]
             runner.main()
         finally: sys.argv = old_args
     def warm_reset(self, name):
@@ -83,6 +90,20 @@ class Backend:
     def recover(self): return self.warm_reset('recovery')
 
 
+def build_marker(manifest):
+    return 'rv-desktop: build '+manifest['source_commit_claimed']
+
+
+DEFAULT_FAILURES = ['panic', 'kernel fault', 'checks FAILED']
+
+
+def judge(text, manifest):
+    """What the UART log lacks or has that fails the run."""
+    options = manifest.get('options') or {}
+    missing = [m for m in [build_marker(manifest), *options.get('required', [])] if m not in text]
+    return ['missing: '+m for m in missing]+[m for m in options.get('failures', DEFAULT_FAILURES) if m in text]
+
+
 def execute(manifest, out, backend, interrupted=lambda: False):
     state = {'target': 'five', 'profile': 'five-boot', 'status': 'fail', 'safe_to_release': False,
              'restoration_verified': False, 'source_commit_claimed': manifest['source_commit_claimed'],
@@ -100,6 +121,10 @@ def execute(manifest, out, backend, interrupted=lambda: False):
             raise RuntimeError('initial board identity not verified')
         if interrupted(): raise InterruptedError('interrupted before boot')
         backend.run()
+        uart = out/'uart.log'
+        problems = judge(uart.read_text(errors='replace') if uart.exists() else '', manifest)
+        save(uart_problems=problems)
+        if problems: raise RuntimeError('UART log: '+'; '.join(problems))
         if interrupted(): raise InterruptedError('interrupted during boot')
     except BaseException as error:
         problem = error; save(error=repr(error))

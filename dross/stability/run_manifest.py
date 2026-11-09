@@ -52,7 +52,7 @@ def artifact_info(value):
     return {'path': str(path), 'size': path.stat().st_size, 'sha256': digest(path)}
 
 
-def prepare(target, source, profile, seconds, paths):
+def prepare(target, source, profile, seconds, paths, options=None):
     if target not in TARGETS or not re.fullmatch(r'[0-9a-f]{40}', source):
         raise ValueError('target and full source commit are required')
     if not profile.strip() or seconds < 1:
@@ -62,8 +62,13 @@ def prepare(target, source, profile, seconds, paths):
     files = [artifact_info(p) for p in paths]
     if len({p['path'] for p in files}) != len(files):
         raise ValueError('duplicate artifact')
-    return {'version': 1, 'target': target, 'source_commit_claimed': source,
-            'profile': profile, 'duration_seconds': seconds, 'artifacts': files}
+    manifest = {'version': 1, 'target': target, 'source_commit_claimed': source,
+                'profile': profile, 'duration_seconds': seconds, 'artifacts': files}
+    # The profile's settings (indite-check: network log, markers, steps), recorded with the inputs.
+    if options is not None:
+        if not isinstance(options, dict): raise ValueError('options must be a JSON object')
+        manifest['options'] = options
+    return manifest
 
 
 def verify(manifest):
@@ -71,7 +76,7 @@ def verify(manifest):
         raise ValueError('unsupported manifest version')
     entries = manifest['artifacts']
     current = prepare(manifest['target'], manifest['source_commit_claimed'], manifest['profile'],
-                      manifest['duration_seconds'], [e['path'] for e in entries])
+                      manifest['duration_seconds'], [e['path'] for e in entries], manifest.get('options'))
     if current != manifest:
         raise ValueError('manifest or artifact changed')
     return current
@@ -86,6 +91,7 @@ def main():
     new.add_argument('--profile', required=True)
     new.add_argument('--seconds', required=True, type=int)
     new.add_argument('--artifact', required=True, action='append')
+    new.add_argument('--options', type=Path, help="the profile's settings, a JSON file (indite-check: see mac_check.py)")
     new.add_argument('--out', required=True, type=Path)
     check = sub.add_parser('verify')
     check.add_argument('manifest', type=Path)
@@ -94,7 +100,8 @@ def main():
         if args.command == 'prepare':
             if 'target' in args.out.resolve().parts:
                 raise ValueError('manifest must be retained outside target')
-            value = prepare(args.target, args.source, args.profile, args.seconds, args.artifact)
+            options = json.loads(args.options.read_text()) if args.options else None
+            value = prepare(args.target, args.source, args.profile, args.seconds, args.artifact, options)
             with args.out.open('x') as stream:
                 json.dump(value, stream, indent=2)
                 stream.write('\n')

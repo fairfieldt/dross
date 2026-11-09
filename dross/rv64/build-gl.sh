@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 : "${MESA:?set MESA to the Mesa install root, holding usr/lib}"
 : "${ROOTFS:?set ROOTFS to a riscv64 rootfs.tar holding lib/ld-musl-riscv64.so.1}"
 output=target/rv64-gl
-mkdir -p "$output/root/usr/lib" "$output/root/lib" "$output/root/run/gpud"
+mkdir -p "$output/root/usr/lib" "$output/root/lib"
 ./rv64/build.sh rv-desktop
 CC_riscv64gc_unknown_none_elf=${CC_riscv64gc_unknown_none_elf:-$(brew --prefix llvm)/bin/clang} \
 AR_riscv64gc_unknown_none_elf=${AR_riscv64gc_unknown_none_elf:-$(brew --prefix llvm)/bin/llvm-ar} \

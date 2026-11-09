@@ -115,7 +115,11 @@ def main():
         except (OSError,ValueError,subprocess.SubprocessError):stopped[0]=True
         return stopped[0]
     result=None
-    try:result=deck_run.execute(manifest,manifest['artifacts'][0]['path'],out,Backend(out,target,ticket),interrupted)
+    if manifest['profile']=='indite-check':
+        import mac_check
+        backend=mac_check.CheckBackend(out,target,ticket,manifest)
+    else:backend=Backend(out,target,ticket)
+    try:result=deck_run.execute(manifest,manifest['artifacts'][0]['path'],out,backend,interrupted)
     finally:
         if result is None or not result['safe_to_release']:hold_unsafe(out,ticket)
     return 0 if result['status']=='pass' else 1

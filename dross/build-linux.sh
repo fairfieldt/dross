@@ -4,6 +4,7 @@
 #   gpud, tbd, ethd                    the drivers (driver/), with gpud-platform's dross backend
 #   test-*                             the drivers' unit tests
 #   dyntest                            a dynamically linked C program (linux/dyntest)
+#   gpud-channel-test                  libgpud_drm.so's dross transport against a stand-in gpud
 # and target/linux/rootfs.tar from linux/rootfs (plus /lib/firmware from FIRMWARE, a directory, if set), with
 # musl's dynamic linker from Alpine's minirootfs (downloaded once into target/alpine, checked by its SHA-256) and
 # dyntest's library.
@@ -74,6 +75,8 @@ ln -s oscar-chat "$stage/usr/bin/ocsar-chat"
 mkdir -p "$stage/usr/lib"
 zig cc -target x86_64-linux-musl -O2 -shared -fPIC linux/dyntest/lib.c -o "$stage/usr/lib/libdrosstest.so"
 zig build-exe -target x86_64-linux-musl -dynamic -lc -O ReleaseSmall linux/dyntest/main.c -femit-bin="$out/dyntest"
+zig build-exe -target x86_64-linux-musl -dynamic -lc -O ReleaseSmall -D__user= -I../driver/linux/include/uapi \
+    -I../driver/shim/include ../driver/client/test_channel.c -femit-bin="$out/gpud-channel-test"
 if [ -n "${FIRMWARE:-}" ]; then
     mkdir -p "$stage/lib/firmware"
     cp -R "$FIRMWARE"/. "$stage/lib/firmware/"

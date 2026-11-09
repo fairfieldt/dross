@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * gpud's client protocol: one request and one reply per message on a SOCK_SEQPACKET Unix socket. Requests start
- * with struct gpud_req, replies with struct gpud_rep (status 0 or -errno), each followed by the op's payload. The
- * HELLO reply carries one file descriptor (SCM_RIGHTS): the client's buffer file, a memfd whose pages back every
- * host-memory buffer object at the offset the server reports, so the client maps buffers with mmap(fd, offset).
+ * gpud's client protocol: one request and one reply per message, on a native channel of the client's own (dross)
+ * or a SOCK_SEQPACKET Unix socket (Linux). Requests start with struct gpud_req, replies with struct gpud_rep (status
+ * 0 or -errno), each followed by the op's payload. On dross the BO_CREATE reply for a host buffer carries its Memory
+ * handle, which the client maps; its mmap_offset only names the buffer. On Linux the HELLO reply carries one file
+ * descriptor (SCM_RIGHTS): the client's buffer file, a memfd whose pages back every host-memory buffer object at the
+ * offset the server reports, so the client maps buffers with mmap(fd, offset).
  *
  * Fences are 64-bit ids: ring index in the top 8 bits, the ring's sequence number below.
  * The structs are mirrored in gpud's Rust server (driver/gpud/src/proto.rs) with the same layout.
@@ -31,7 +33,8 @@ enum gpud_op {
 	GPUD_SUBMIT,	 /* gpud_submit_req, ibs[num_ibs], deps[num_deps] (fence ids) -> gpud_fence_rep */
 	GPUD_WAIT,	 /* gpud_wait_req */
 	GPUD_RING,	 /* gpud_ring_req -> gpud_ring_rep */
-	GPUD_BO_IMPORT, /* gpud_bo_import_req + one fd -> gpud_bo_rep */
+	GPUD_BO_IMPORT, /* gpud_bo_import_req + one fd (dross: Memory handle) -> gpud_bo_rep */
+	GPUD_CONNECT,	 /* dross: -> a new connection's channel handle */
 	/* Cedar, the classic Radeon interface. HELLO's device id tells the client. */
 	GPUD_R_INFO = 32,	/* gpud_r_info -> gpud_r_value */
 	GPUD_R_GEM_INFO,	/* -> gpud_r_gem_info */
@@ -99,7 +102,7 @@ struct gpud_bo_rep {
 	uint32_t handle;
 	uint32_t domain;      /* where it went */
 	uint64_t size;
-	uint64_t mmap_offset; /* in the buffer file, or GPUD_NO_MMAP */
+	uint64_t mmap_offset; /* in the buffer file, its name on dross (with its Memory handle), or GPUD_NO_MMAP */
 	uint64_t alignment;
 	uint64_t domains;     /* as requested */
 	uint64_t flags;

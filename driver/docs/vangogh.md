@@ -398,10 +398,11 @@ it is not a before/after throughput measurement. Exact evidence is
 `results/deck-20261104/boot51/dpm-sensors-load.txt`, with source and image
 archives in the same directory. Tahiti hardware was not retested.
 
-Read-only bounded sampling through the existing DRM client is available as:
+Read-only bounded sampling through the existing DRM client, from an init.conf line that gives it a gpud
+channel as `@NAME=gpu`, is available as:
 
 ```
-GPUD_SOCKET=/tmp/gpud.sock LD_PRELOAD=/usr/lib/libgpud_drm.so drminfo gpud sensors 120 250
+GPUD_CHANNEL=bootstrap LD_PRELOAD=/usr/lib/libgpud_drm.so drminfo gpud sensors 120 250
 ```
 
 The columns identify MHz, millidegrees C, percent, whole watts and millivolts;

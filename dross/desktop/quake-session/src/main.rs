@@ -170,7 +170,10 @@ fn run(bootstrap: Handle) -> Result<()> {
         address = Some(format!("{ip}:{port}"));
     }
     let (graphics_client, graphics_server) = sys::channel_create()?;
-    let mut graphics_boot = Builder::default().handle("graphics", graphics_server);
+    let mut graphics_boot = dross_rt::protocol::gpu::connections(
+        &b,
+        Builder::default().handle("graphics", graphics_server),
+    )?;
     for key in ["gpu-backend", "gpu-bus"] {
         if let Some(value) = b.value(key) {
             graphics_boot = graphics_boot.value(key, value);
@@ -183,7 +186,6 @@ fn run(bootstrap: Handle) -> Result<()> {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
         "EGL_PLATFORM",
         "LIBGL_ALWAYS_SOFTWARE",
         "GALLIUM_DRIVER",

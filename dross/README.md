@@ -135,6 +135,28 @@ System calls take handles: per-process integers naming kernel objects, each with
   the IOMMU (creating DMA domains, attaching devices) and the system (ending a run). init narrows them with
   `RESOURCE_SUB` before handing them on.
 
+## Building images
+
+One command builds a platform's image, from `dross/`, with every step it needs:
+
+```bash
+cargo xtask image PLATFORM --out DIR [OPTIONS] [-- ARGS]
+```
+
+| Platform | Builds | Options |
+|---|---|---|
+| `qemu` | x86 QEMU: `DIR/esp`, for `PREBUILT=1 ./run-qemu.sh` after copying it to `target/esp` | `--init-conf FILE` |
+| `indite` | Mac Pro: the desktop's boot image (its programs go on the disk with `desktop/tools/ship.py`), or with `--init-conf` a finite check image that boots from the Oscar disk | `--init-conf FILE`, `--disk DIR` (files for `/dross-run` on the disk), `--module NAME=FILE` |
+| `deck` | Steam Deck desktop, `DIR/DROSS.EFI` | `-- ` the arguments of `deck/build-desktop.py` |
+| `five` | HiFive Unmatched desktop: `DIR/kernel.Image`, `DIR/desktop.bundle`; builds Mesa r600 once per tree | `--quake-data DIR` (`pak0.pak`), `--test` (a seat on the serial console) |
+| `aarch64` | AArch64 QEMU virt or OnePlus 6T desktop | `-- ` the arguments of `aarch64/build-desktop.py` |
+
+`--source SHA` names the tree's commit where it has no `.git`. `DIR` is new for each build and outside `target/`
+(on Voyage, `/storage/results/NAME`); it gets the artifacts, `build.log` and `image.json`, the source and each
+artifact's SHA-256, which `stability/run_manifest.py prepare` takes for a hardware run ([RUN-MANIFEST.md](stability/RUN-MANIFEST.md)).
+Build on Voyage, which has the tools (`~/claude-work/dross-tools/env.sh`: Rust, Zig, clang, glslc, Mesa's
+meson/ninja/flex/bison). The steps are the scripts it names in `build.log`.
+
 ## Building and running
 
 Needs the Rust targets `x86_64-unknown-uefi` and `x86_64-unknown-none`, Zig for fsd's freestanding lwext4 build,
@@ -323,14 +345,18 @@ Mac Pro, from a SanDisk Extreme Pro on the FL1100's SuperSpeed port, formatted o
 `gpud serve` runs under dross on both D700s, and Alpine's musl builds of the Vulkan loader and Mesa's RADV (from
 an Alpine root on the ext4 disk) reach them through `libgpud_drm.so`, as on Linux: `vulkaninfo` lists both GPUs
 (RADV TAHITI, Mesa 26.1.6). Run with `LD_LIBRARY_PATH` naming the Alpine root's `lib` and `usr/lib`,
-`VK_DRIVER_FILES` an ICD file whose `library_path` is relative to it, `LD_PRELOAD` the shim (built for musl with
-`zig cc -target x86_64-linux-musl -shared`) and `GPUD_SOCKET` gpud's sockets (`--socket` paths without colons,
-which separate the list). What it took: memory objects behind an address for DMA (`VM_MEMORY`, so gpud's
-memfd-backed buffers map for the GPU); `open` and `stat` of `/proc/self/fd/N`; one inode per open file in
-`fstat`, the same through every descriptor (the shim finds its device's memfd by it); copies between memory
-objects page by page and kernel buffers sized by programs allocated fallibly (mapping LLVM's 182 MB library
-asked the 64 MiB heap for all of it); and a 4 GiB buffer file per gpud client instead of 32 GiB, since dross
-allocates a memfd's memory up front.
+`VK_DRIVER_FILES` an ICD file whose `library_path` is relative to it and `LD_PRELOAD` the shim (built for musl
+with `zig cc -target x86_64-linux-musl -shared`). gpud serves the channels its bootstrap message names `client`,
+and a program reaches it through one named `gpu` in its own: `start gpud serve ADDRESS @NAME=client` and
+`@NAME=gpu` on the program's line, through an init.conf `channel NAME`. A program that reads its bootstrap
+message with dross_rt has the shim find the channel there; one that doesn't (trashcan, the Vulkan checks) runs
+with `GPUD_CHANNEL=bootstrap`, and the shim reads the message itself. A parent with a `gpu` channel gives each
+program it starts a connection of its own (`dross_rt::protocol::gpu::connections`). Each host buffer is a
+Memory object of its own, which the client maps through its handle. What it took: memory objects behind an
+address for DMA (`VM_MEMORY`); `open` and `stat` of `/proc/self/fd/N`; one inode per open file in `fstat`, the
+same through every descriptor (the shim finds its device's file by it); and copies between memory objects page
+by page and kernel buffers sized by programs allocated fallibly (mapping LLVM's 182 MB library asked the 64 MiB
+heap for all of it).
 
 ### trashcan on Oscar
 

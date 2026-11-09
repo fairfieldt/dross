@@ -39,8 +39,8 @@ def root(data):
         seen.add(name)
         return True
     with tarfile.open(path, 'w', format=tarfile.PAX_FORMAT) as tar:
-        # Mesa, what reaches gpud, the directory for gpud's socket, and the player's data.
-        for local, inside in [(OUTPUT / 'root/usr/lib', 'usr/lib'), (OUTPUT / 'root/run', 'run'), (Path(data), 'root/quake/id1')]:
+        # Mesa, what reaches gpud, and the player's data.
+        for local, inside in [(OUTPUT / 'root/usr/lib', 'usr/lib'), (Path(data), 'root/quake/id1')]:
             for file in [Path(local), *sorted(Path(local).rglob('*'))]:
                 name = str(Path(inside) / file.relative_to(local))
                 if keep(name):

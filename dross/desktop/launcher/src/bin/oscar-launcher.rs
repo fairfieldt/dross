@@ -3,7 +3,8 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
-//! at once, and `locale`.
+//! at once, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
+//! its own.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
@@ -535,7 +536,6 @@ impl Desktop<'_> {
             "LD_LIBRARY_PATH",
             "LD_PRELOAD",
             "VK_DRIVER_FILES",
-            "GPUD_SOCKET",
             "EGL_PLATFORM",
             "DRI_PRIME",
         ] {
@@ -545,6 +545,10 @@ impl Desktop<'_> {
         }
         for (_, value) in self.b.values.iter().filter(|(key, _)| key == "arg") {
             boot = boot.value("arg", value);
+        }
+        // The native Quake supervisor mints a separate connection for its hosted renderer.
+        if entry.environment == Environment::Linux || entry.program == "oscar-quake-session" {
+            boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
         }
         for (name, handle) in &self.b.handles {
             if name.starts_with("file/") {
@@ -819,7 +823,6 @@ fn graphics_environment(b: &Bootstrap) -> Vec<String> {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
         "EGL_PLATFORM",
         "LIBGL_ALWAYS_SOFTWARE",
         "GALLIUM_DRIVER",

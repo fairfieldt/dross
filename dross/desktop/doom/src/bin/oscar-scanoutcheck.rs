@@ -82,14 +82,13 @@ fn main() {
         "LD_LIBRARY_PATH",
         "LD_PRELOAD",
         "VK_DRIVER_FILES",
-        "GPUD_SOCKET",
     ]
     .iter()
     .filter_map(|name| b.value(name).map(|value| format!("{name}={value}")))
     .collect();
     environment.push("DROSS_BOOTSTRAP=1".into());
     let env: Vec<_> = environment.iter().map(String::as_str).collect();
-    let boot = boot.send().unwrap();
+    let boot = dross_rt::protocol::gpu::connections(&b, boot).unwrap().send().unwrap();
     let windowd = sys::spawn_linux(
         b.handle("windowd-gpu").unwrap(),
         &["oscar-windowd-gpu"],
@@ -184,7 +183,8 @@ fn main() {
     let vulkan = vulkan.map(|(image, (_, client))| {
         let (check, observer) = sys::channel_create().unwrap();
         let boot = Builder::default().handle("window", client).handle("check", observer)
-            .value("gpu-bus", b.value("gpu-bus").unwrap_or("6")).send().unwrap();
+            .value("gpu-bus", b.value("gpu-bus").unwrap_or("6"));
+        let boot = dross_rt::protocol::gpu::connections(&b, boot).unwrap().send().unwrap();
         let process = sys::spawn_linux(image, &["oscar-vkdraw"], &env, Some(boot)).unwrap();
         let read = |deadline| {
             let mut bytes = [0u8; 20]; let mut handles = [Handle(0); 64];

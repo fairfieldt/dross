@@ -31,9 +31,9 @@ frequency. See [CLOCKS.md](CLOCKS.md) for commands, limits and native evidence.
 
 A session supervisor selects the GPU server when explicitly supplied
 `@module/oscar-windowd-gpu`; it otherwise uses native `@module/oscar-windowd`.
-It forwards bootstrap values `LD_LIBRARY_PATH`, `LD_PRELOAD`, `VK_DRIVER_FILES`
-and `GPUD_SOCKET` as the GPU server's environment, plus `gpu-bus` as a device
-selection value. The normal gpud/RADV setup is documented in `../../README.md`.
+It forwards bootstrap values `LD_LIBRARY_PATH`, `LD_PRELOAD` and `VK_DRIVER_FILES`
+as the GPU server's environment, `gpu-bus` as a device selection value, and a gpud
+connection of its own from each of its `gpu` channels. The normal gpud/RADV setup is documented in `../../README.md`.
 Both adapters receive the same exclusive display and trusted input capabilities.
 
 ## Validation and display handover

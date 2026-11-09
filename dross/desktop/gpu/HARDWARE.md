@@ -39,8 +39,10 @@ must be staged alongside the old preload until the matching new gpud is running.
     LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib
     LD_PRELOAD=/usr/lib/libgpud-new.so
     VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json
-    GPUD_SOCKET=/run/gpud/gpu1.sock
     DROSS_BOOTSTRAP=1
+
+and a gpud channel: `channel gpuwin`, `@gpuwin=client` on gpud's line and
+`@gpuwin=gpu` on the program's.
 
 Bus 6 is the display D700 on this machine. Verify the mapping in each boot log.
 
@@ -54,7 +56,7 @@ firmware address. Keep existing network, USB and disk services.
 The checker has its own trusted synthetic seat. It does not receive physical
 seat input:
 
-    check oscar-windowcheck 0 @display=display @module/oscar-windowd-gpu=windowd-gpu @module/oscar-doom=doom %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 %iwad=/disk/.oscar-hardware-20261103/freedoom1.wad %LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib %LD_PRELOAD=/usr/lib/libgpud-new.so %VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json %GPUD_SOCKET=/run/gpud/gpu1.sock
+    check oscar-windowcheck 0 @display=display @module/oscar-windowd-gpu=windowd-gpu @module/oscar-doom=doom %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 %iwad=/disk/.oscar-hardware-20261103/freedoom1.wad %LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib %LD_PRELOAD=/usr/lib/libgpud-new.so %VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json @gpuwin=gpu
 
 For bounded private-scanout acceptance, substitute `oscar-scanoutcheck` for
 `oscar-windowcheck` and add `@scanout=scanout`; pass the other channel end to gpud
@@ -74,8 +76,9 @@ For the interactive session, keep the existing physical seat channel (`seat` in
 this example) and add exclusive display handover:
 
     channel scanout
-    start gpud serve 0000:06:00.0 --socket /run/gpud/gpu1.sock @scanout=display
-    native oscar-session @display=display @seat=input @scanout=scanout @module/oscar-windowd-gpu=module/oscar-windowd-gpu @module/oscar-doom=module/oscar-doom %app=doom %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 %iwad=/disk/.oscar-hardware-20261103/freedoom1.wad %LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib %LD_PRELOAD=/usr/lib/libgpud-new.so %VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json %GPUD_SOCKET=/run/gpud/gpu1.sock
+    channel gpuwin
+    start gpud serve 0000:06:00.0 @scanout=display @gpuwin=client
+    native oscar-session @display=display @seat=input @scanout=scanout @module/oscar-windowd-gpu=module/oscar-windowd-gpu @module/oscar-doom=module/oscar-doom %app=doom %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 %iwad=/disk/.oscar-hardware-20261103/freedoom1.wad %LD_LIBRARY_PATH=/disk/alpine-3.22/lib:/disk/alpine-3.22/usr/lib %LD_PRELOAD=/usr/lib/libgpud-new.so %VK_DRIVER_FILES=/disk/alpine-3.22/radeon_icd.json @gpuwin=gpu
 
 The source channel `scanout` is named `display` inside gpud. The separate physical
 `display` Memory goes to the session/windowd and remains reserved for firmware
