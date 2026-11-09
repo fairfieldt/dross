@@ -18,18 +18,30 @@ Inputs and manifest must be outside `target/`; no image bytes or keys are copied
 into the repository. An input on another machine is `HOST:/absolute/path`, read
 with `ssh HOST`. Source provenance is explicitly a claim, not a build proof.
 
-The Enlight current-kernel profile has two physical headless validations with
-retained d99 R5 inputs. Indite's current-kernel profile passed a finite f869
-full-app boot and exact return/restoration, with app acceptance recorded separately.
-Deck and Five adapters remain validated through injected tests only. The phone boot profile has two isolated HVF validations on Pinkerton using retained db99fec3 inputs. The RV64
-desktop lifecycle profile has two real Voyage VM validations using the retained
-mixed-source cohort described below. These do not validate current release images. Do not use the old stability controller as a
-generic adapter: it has fixed boot-device and entry assumptions and its cleanup
-does not verify the complete current baseline.
+Validation is specific to the retained image, controller and acceptance scope:
+
+| Profile | Retained physical or VM evidence | What it establishes |
+| --- | --- | --- |
+| `indite-boot` | Finite f869 full-app boot; combined `6ba5935d` native Quake run460; `a56da322` checks468 | Authenticated source, normal Linux return and exact restoration; the separate `6ba5935d` fixture also checks native D700 Memory import, world rendering and child cleanup. |
+| `enlight-boot-current` | R5/d99 tickets235/236 | Headless native SSH/source, return to the running s2 Linux kernel and exact restoration. |
+| `deck-boot` | `results/gpud-channels-1917/deck/run-3/result.json`, source `13fa4028` | Native SSH/source, normal SteamOS return and exact restoration. Apps and full-boot acceptance are explicitly unproved by that receipt. |
+| `five-boot` | `6ba5935d` canonical run83; `a56da322` canonical run90 | Matched image/source, finite desktop interaction, normal halt and stock U-Boot restoration. Additional app/tool tests have their own receipts. |
+| `phone-boot` | Two retained db99 HVF boots | Bounded boot/host-stop and unchanged input disks, rather than guest shutdown or app acceptance. |
+| `cohort-desktop-lifecycle` | Two retained mixed-source Voyage VM runs | The fixture's required render/child/DMA/account cleanup and guest completion markers. |
+
+Combined `6ba5935d` app evidence is indexed in
+`results/continuing-work-20261107/native-stack-6ba5935d-20261109/RELEASE-QUALIFICATION.json`.
+The `a56da322` native-process cut has separate build and VM records. Do not relabel
+older evidence as a current-source run. The SD native-Quake product test92 uses a
+separate SD controller; its world/input/cleanup and user-file preservation checks
+do not expand the generic `deck-boot` adapter's acceptance scope.
+
+Use the prepared runner for new runs. The older stability controller has fixed
+boot-device/entry assumptions and incomplete exact-baseline restoration checks.
 
 ## Phone VM boot profile (bounded HVF validation)
 
-The first runnable adapter uses the existing AArch64 desktop runner, with a
+This adapter uses the existing AArch64 desktop runner, with a
 private copy of the prepared disk and a finite host deadline. Prepare the four
 files from a retained 6T desktop directory once:
 
@@ -51,10 +63,10 @@ claim is not independent proof of build origin. Two isolated HVF runs passed the
 disk remained unchanged and both private disks were closed after stop. Evidence:
 `/Volumes/Green/dross-shared-phone-validation-20261108/REPORT.md`.
 
-## Deck finite boot profile (injected tests only)
+## Deck finite boot profile
 
-Run on the Deck controller host after a validation window is coordinated. The
-image must already contain a finite native run and its hardware watchdog. This
+Run on the Deck’s registered controller host; the runner handles the queue and
+lock. The image must already contain a finite native run and its hardware watchdog. This
 controller does not prove a watchdog is present by reading the EFI image.
 
 ```sh
@@ -80,15 +92,15 @@ state is rejected. If a remote stage command times out or disconnects, SteamOS
 fails to return, or restoration is uncertain, the ticket is retained. Inspect
 `result.json`, `supervisor-error.json`, and the ticket before intervening; never
 repeat the boot blindly. Interruption writes `STOP`, stops further native probes,
-and waits for the finite guest to return before restoration. The implementation
-is mock-tested only; physical operation and preparation time are unverified.
+and waits for the finite guest to return before restoration. The focused recovery
+tests also cover injected failures; a successful physical boot does not establish real SSH-loss or interruption recovery for every image.
 
 Booting through the dock can add Ethernet PXE boot entries. Restore preserves every
 unrelated entry, including additions with the dock's MAC in their label. An EFI
 difference keeps the lease for reviewed recovery. `cargo xtask image deck -- ... --check`
 builds a check image with the source report this profile reads.
 
-## Deck observational return profile (injected tests only)
+## Deck observational return profile
 
 Use `deck-observe-return` for an already finite diagnostic EFI that deliberately
 has no native SSH or apps. This profile performs the same reviewed artifact
@@ -120,7 +132,8 @@ result and `observation.json`; they do not expand this profile's acceptance scop
 A missing new boot, stage error, interruption or failed restoration is still a
 failed run. Unsafe results retain the ticket and legacy lock until recovery or
 explicit handoff. Artifact identity and declared source are retained even when
-the guest reports no source marker. Physical qualification remains pending.
+the guest reports no source marker. The retained observational run establishes
+return/restoration only, as described below; native execution still needs its own evidence.
 
 Concrete reference: `results/continuing-work-20261107/deck-release-788748ec/`
 `physical-ticket26-cpu-control/finite-fixture.json` declares
@@ -132,7 +145,7 @@ native entry and app/SSH acceptance unproved. Its old observer's camera calls
 are not used by this adapter. Retain the current platform owner's actual fixture
 and limits for the next run.
 
-## Five finite boot profile (injected tests only)
+## Five finite boot profile
 
 The two artifacts are the flat RISC-V Image followed by the seedless native
 module bundle, as `cargo xtask image five` builds them. The image must emit
@@ -160,7 +173,7 @@ the existing RAM-only runner, captures UART/JTAG logs and source marker, then
 warm-resets to the verified stock prompt again. It never performs an AC cycle,
 firmware write or persistent U-Boot environment write. UART settings are
 restored after each console. Failure to verify the final prompt retains the
-lease. It has not been physically tested.
+lease. Retained physical runs are listed in the qualification table above.
 
 ## Indite and Enlight finite boot profiles
 
@@ -206,8 +219,9 @@ environment change is restored byte for byte. Before release, exact prior EFI
 settings, kernel/root, GRUB state, trace and EFI file inventory are checked or
 restored. No automatic power cycle is attempted. A disconnected staging command,
 missing Linux return, unexpected boot change or failed restoration retains the
-lease for investigation. Indite and Enlight's default-return profile have not
-been physically tested. The explicit Enlight current-kernel profile passed two
+lease for investigation. Indite's current-kernel profile has physical results
+listed above. Enlight's strict default-return profile has no physical qualification
+record here. The explicit Enlight current-kernel profile passed two
 headless runs on 2026-11-08, tickets235/236, with the unchanged retained R5 EFI
 SHA256849d1713… and declared d99 runtime. Commands returned0 in390.019/383.737s;
 automatic baseline/staging before reboot took147.537/148.032s. Both proved native
@@ -224,9 +238,10 @@ and both successful one-command runs are retained in
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
 The first artifact is the RV64 kernel Image; the second is the seedless cohort
-bundle. Both must be retained on Voyage under `/storage`. This uses the existing
-cohort QEMU virt geometry on Voyage and a private, bounded QEMU process; it never
-uses Mac TCG.
+bundle. Both must be retained on one SSH host with the required QEMU binary. The adapter
+runs there using the existing cohort virt geometry and a private, bounded QEMU
+process. Voyage is the validated host; its `/home` and `/storage` paths are both
+supported. Never run this RISC-V emulation on the Mac.
 
 ```sh
 python3 dross/stability/run_manifest.py prepare --target cohort-vm \
