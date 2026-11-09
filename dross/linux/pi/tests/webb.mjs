@@ -7,6 +7,9 @@ import {zstdDecompressSync} from 'node:zlib';
 import {WebSocketServer} from '/opt/pi/node_modules/ws/wrapper.mjs';
 import {createInterface} from 'node:readline';
 const home='/root/webb-test';fs.mkdirSync(home+'/pi/sessions',{recursive:true});
+// Ordinary daemon pairing installs this per-user extension; the launcher must not add a second instance.
+fs.mkdirSync(home+'/pi/extensions',{recursive:true});
+fs.copyFileSync('/opt/pi/webb3.ts',home+'/pi/extensions/webb3.ts');
 const env={HOME:home,PATH:'/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/pi',WEBB3_STATE_DIR:home+'/state',PI_TELEMETRY_DISABLED:'1'};
 let gotHello=false,gotTools=false,gotToolCall=false,gotConversation=false,gotOwnedConversation=false,control,ownedStatus;
 const ownedPids=new Set();const shipped=new Map();

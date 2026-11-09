@@ -35,6 +35,7 @@ def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), cwd=kwargs.pop('cwd', ROOT), check=True, **kwargs)
 
 out = ROOT / 'target/pi'
+run(['python3', HERE / 'test-launcher.py'])
 if a.runtime:
     runtime_archive = a.runtime.resolve(strict=True)
     with runtime_archive.open('rb') as stream:
