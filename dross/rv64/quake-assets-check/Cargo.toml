@@ -1,0 +1,11 @@
+[package]
+name = "rv-quake-assets-check"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+dross-rt = { path = "../../user/rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }
+rv-storage = { path = "../../user/rv-storage" }
+[profile.release]
+panic = "abort"

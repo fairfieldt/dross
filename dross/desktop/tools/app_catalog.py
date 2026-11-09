@@ -10,8 +10,6 @@ def catalog(arch='x86_64'):
         if not words or line.startswith('#'):
             lines.append(line);continue
         if arch=='aarch64' and words[0]=='quake-wgpu':continue
-        if arch=='riscv64' and words[0]=='quake-wgpu':
-            words[1]='oscar-quake-wgpusession';words[2]='linux';words[4]='-';line=' '.join(words)
         if arch in ('riscv64','aarch64') and words[0]=='quake':
             words[1]='oscar-quakegl';words[3]='640x400';line=' '.join(words)
         lines.append(line)

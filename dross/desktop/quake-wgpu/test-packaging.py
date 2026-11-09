@@ -22,13 +22,14 @@ class Packaging(unittest.TestCase):
  def test_target_catalogs_preserve_classic_and_software_subset(self):
   for arch,classic,count in [('x86_64','oscar-quake',11),('riscv64','oscar-quakegl',11),('aarch64','oscar-quakegl',10)]:
    rows=app_catalog.entries(app_catalog.catalog(arch));self.assertEqual(len(rows),count)
+   if arch=='riscv64':self.assertEqual(next(r[1:5] for r in rows if r[0]=='quake-wgpu'),['oscar-quake-session','native','640x400','assets,datagram'])
    self.assertEqual(next(r[1]for r in rows if r[0]=='quake'),classic)
    programs={r[1]:b'ELF fixture'for r in rows};programs.update({n:b'helper'for n in ['six-run','oscar-terminal','oscar-quake-wgpu','oscar-quakeserver','oscar-wgpu-service']})
    m=app_catalog.manifest(programs,'a'*40,3,arch)
    self.assertEqual(len(m['software_apps']),10)
    self.assertEqual(len(m['hardware_only_apps']),int(arch!='aarch64'))
    if arch!='aarch64':
-    if arch=='x86_64':
+    if arch in ('x86_64','riscv64'):
      del programs['oscar-wgpu-service']
      with self.assertRaises(ValueError):app_catalog.manifest(programs,'a'*40,3,arch)
      programs['oscar-wgpu-service']=b'helper'

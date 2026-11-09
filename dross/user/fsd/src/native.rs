@@ -374,7 +374,7 @@ impl Objects {
     /// `programs` is a directory that clients of `programs` can read, which `files` needn't reach. `source` is one that clients of
     /// `source` can read and write, for a code editor; on a disk without it, they get what `files` reaches.
     /// `assets` is a separate read-only directory of application data.
-    fn register(&mut self, admin: Handle, writable: bool, programs: Option<&str>, source: Option<&str>, assets: Option<&str>) -> Result<(), String> {
+    fn register(&mut self, admin: Handle, writable: bool, programs: Option<&str>, source: Option<&str>, assets: Option<&str>, assets_only: bool) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
         let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
         let root = self.root.clone();
@@ -384,7 +384,7 @@ impl Objects {
             let is_directory = CString::new(source).is_ok_and(|name| stat_mode(&name).is_ok_and(|mode| mode & S_IFMT == S_IFDIR));
             ("source", if is_directory { source.trim_end_matches('/') } else { root.as_str() }, writable)
         });
-        for (name, root, may_write) in [("files", root.as_str(), writable), ("files-read", root.as_str(), false)].into_iter().chain(programs).chain(source).chain(assets) {
+        for (name, root, may_write) in [("files", root.as_str(), writable), ("files-read", root.as_str(), false)].into_iter().filter(|_| !assets_only).chain(programs.filter(|_| !assets_only)).chain(source.filter(|_| !assets_only)).chain(assets) {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
             let ours = ours.into_untyped();
             sys::channel_bind(ours.as_handle().as_raw(), self.notify, 1).map_err(|e| format!("services: {e:?}"))?;
@@ -559,7 +559,7 @@ fn file_request(ordinal: u32, request: &[u8], fd: i32, writable: bool, mapped: &
 
 /// Starts from the capability on `channel` and the broker's admin connection on `services`, if the bootstrap has
 /// them, each reaching `root`. A root that isn't a directory is an error for the boot's log.
-pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, programs: Option<&str>, source: Option<&str>, assets: Option<&str>, writable: bool, notify: Handle) -> Result<Option<Objects>, String> {
+pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, programs: Option<&str>, source: Option<&str>, assets: Option<&str>, assets_only: bool, writable: bool, notify: Handle) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
         return Ok(None);
     }
@@ -570,7 +570,8 @@ pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, prog
     }
     let mut objects = Objects::new(channel, root, writable, notify).map_err(|e| format!("files: {e}"))?;
     if let Some(admin) = services {
-        objects.register(admin, writable, programs, source, assets)?;
+        if assets_only && assets.is_none() { return Err(String::from("assets-only requires assets-root")); }
+        objects.register(admin, writable, programs, source, assets, assets_only)?;
     }
     Ok(Some(objects))
 }

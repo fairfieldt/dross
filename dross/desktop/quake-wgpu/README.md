@@ -52,7 +52,7 @@ Native `oscar-quake-session` receives `window`, `server-image`, `client-image`,
 It starts an ephemeral local server, waits for its loaded map, starts a hosted
 graphics service and a native client, and reaps them on close. Optional `map`
 defaults to `start`. The earlier Linux-ABI `oscar-quake-wgpusession` and
-`build-musl.sh` remain for the RV64 compatibility profile and its retained tests.
+`build-musl.sh` remain for retained compatibility tests.
 The OS must provide its UDP-capable Netstack3 service; an older TCP-only netd
 cannot create the game's sockets.
 `oscar-quake-wgpuaccept` receives display/scanout/windowd/quake-image capabilities;
@@ -82,8 +82,7 @@ of the new native Memory-import boundary or full backend conformance.
 ## Packaged desktop
 
 Supported physical x86 Vulkan and RV64 GLES profiles ship a separate **Quake
-wgpu** entry. x86 selects the native game/session and hosted graphics service;
-RV64 retains the compatibility session pending native asset provisioning.
+wgpu** entry. x86 and RV64 select the native game/session and hosted graphics service.
 **Quake (classic)** remains the existing vkQuake/QuakeSpasm engine.
 ARM and software-only VM profiles keep that existing software path; they do not
 advertise a hardware-only adapter as playable. The launcher's `gpu-hardware=1`
@@ -118,6 +117,17 @@ Existing installations need the matching boot image and updated broker/fsd
 profile before shipping this catalog. The VM acceptance exercises the normal
 catalog, real local UDP gameplay and launcher close/reopen with the exact
 guest-built game/session. Physical GPU validation remains separate.
+
+RV64 packages a separate read-only RAM ext4 asset image, served by the existing
+fsd block protocol. Its asset fsd registers only `assets`; the NVMe home fsd keeps
+its existing `files`/`source` names and data. The local hosted server reads the
+matching PAK in the packaged RAM runtime root. `rv64/build-desktop.py` writes
+`quake-native-manifest.json` with native/hosted ELF ABIs and the PAK/Mesa/shim/loader
+hashes. `rv64/test-quake-assets.py` checks the real native asset service under
+RV64 QEMU, including confinement, read-only access, home registration and cleanup.
+The `--nvme-root` variant requires a separate audit of the existing on-disk
+loader/Mesa/PAK; the manifest marks that its prepared RAM runtime is not shipped.
+This CPU gate does not qualify physical rendering or gameplay.
 
 The exact packaged PAK and Mesa/shim/loader closure must be audited on every
 platform; frontend/session/server share one source pin/protocol. CPU host tests
