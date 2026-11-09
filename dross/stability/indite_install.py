@@ -136,7 +136,10 @@ with (p/'build.log').open('wb') as log:subprocess.run(command,check=True,stdout=
 image=p/'BOOTX64.EFI'
 print(json.dumps({'path':str(image),'size':image.stat().st_size,'sha256':hashlib.file_digest(image.open('rb'),'sha256').hexdigest()}))
 '''
-    command = run_manifest.ssh(builder)+[shlex.join(['python3','-c',script,destination,MODULES])]
+    build = shlex.join(['python3','-c',script,destination,MODULES])
+    shell = ('. "$HOME/claude-work/dross-tools/env.sh"\n'
+             'export PATH="$HOME/claude-work/dross-tools/gbin:$PATH"\nexec '+build)
+    command = run_manifest.ssh(builder)+[shlex.join(['bash','-c',shell])]
     result = subprocess.run(command, input=cfg.encode(), capture_output=True, check=True, timeout=90)
     (out/'loader-build.stderr').write_bytes(result.stderr)
     built = json.loads(result.stdout); (out/'loader-build.json').write_text(json.dumps(built,indent=2)+'\n')
