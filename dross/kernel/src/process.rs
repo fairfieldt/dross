@@ -115,6 +115,15 @@ impl Process {
             .map_err(|_| Error::PeerClosed)?;
         Ok(Construction(&self.construction))
     }
+    /// Construction is held by the controller. Serialize termination and first
+    /// thread publication with the final checked address-space commit.
+    pub fn install_copy(&self, image: &AddressSpace) -> Result<(), Error> {
+        let _threads = self.threads.lock();
+        if self.dying.load(Ordering::Relaxed) || self.live.load(Ordering::Relaxed) != 0 {
+            return Err(Error::Busy);
+        }
+        self.aspace.install_copy(image)
+    }
     pub fn add_thread_with(
         &self,
         t: &Arc<Thread>,

@@ -14,6 +14,16 @@ const MAX_VIEW_DEPTH: u8 = 16;
 const VIEW_METADATA: u64 = 256;
 /// Long allocations take interrupts every 2 MiB, about 200 us of zeroing.
 const WINDOW_PAGES: usize = 512;
+/// A fork owns its unpublished work; release every shared guard before this checkpoint.
+pub(crate) const FORK_WINDOW_PAGES: usize = 256;
+pub(crate) fn fork_checkpoint() -> Result<(), Error> {
+    crate::sched::preemption_window();
+    if crate::sched::current().killed() {
+        Err(Error::PeerClosed)
+    } else {
+        Ok(())
+    }
+}
 
 enum Kind {
     /// Owned frames, one per page.
@@ -116,6 +126,20 @@ impl PageCopies {
         Self(alloc::collections::BTreeMap::new())
     }
 }
+impl Drop for PageCopies {
+    fn drop(&mut self) {
+        // This index belongs to fork preparation, which holds no address-space
+        // lock. Its per-page references can be numerous even after copying ends.
+        let mut done = 0;
+        while let Some((_, page)) = self.0.pop_first() {
+            drop(page);
+            done += 1;
+            if done % FORK_WINDOW_PAGES == 0 {
+                crate::sched::preemption_window();
+            }
+        }
+    }
+}
 
 /// Frames allocated together, each freed when its last reference goes. A kernel heap object per page would make a
 /// gigabyte a quarter of a million allocations in a first-fit list, with the heap lock held and interrupts off (15 s
@@ -151,6 +175,28 @@ impl FrameSet {
             references: AtomicU32::new(0),
         }));
         Ok(Arc::new(FrameSet {
+            frames: v,
+            charge: spin::Mutex::new(charge),
+        }))
+    }
+
+    fn new_for_fork(
+        frames: impl ExactSizeIterator<Item = u64>,
+        charge: Charge,
+    ) -> Result<Arc<Self>, Error> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(frames.len())
+            .map_err(|_| Error::NoMemory)?;
+        for (index, phys) in frames.enumerate() {
+            if index % FORK_WINDOW_PAGES == 0 {
+                fork_checkpoint()?;
+            }
+            v.push(Frame {
+                phys,
+                references: AtomicU32::new(0),
+            });
+        }
+        Ok(Arc::new(Self {
             frames: v,
             charge: spin::Mutex::new(charge),
         }))
@@ -349,6 +395,7 @@ impl Memory {
     }
 
     /// Eager fork copies each physical page once, preserving aliases across views.
+    /// The caller owns its preparation state and holds no spin lock.
     pub fn copy_for_fork(
         &self,
         account: Arc<Account>,
@@ -366,14 +413,20 @@ impl Memory {
         struct Fresh(Vec<(u64, u64)>);
         impl Drop for Fresh {
             fn drop(&mut self) {
-                for &(_, phys) in &self.0 {
+                for (index, &(_, phys)) in self.0.iter().enumerate() {
                     mem::free_phys(phys, 1);
+                    if (index + 1) % FORK_WINDOW_PAGES == 0 {
+                        crate::sched::preemption_window();
+                    }
                 }
             }
         }
         let mut fresh = Fresh(Vec::new());
         let mut seen = alloc::collections::BTreeSet::new();
         for index in 0..count {
+            if index % FORK_WINDOW_PAGES == 0 {
+                fork_checkpoint()?;
+            }
             let source = self.page_phys(index);
             if !copies.0.contains_key(&source) && seen.insert(source) {
                 fresh.0.try_reserve(1).map_err(|_| Error::NoMemory)?;
@@ -390,13 +443,22 @@ impl Memory {
             }
         }
         let charge = account.reserve(fresh.0.len() as u64 * PAGE)?;
-        let set = FrameSet::new(fresh.0.iter().map(|&(_, phys)| phys), charge)
-            .map_err(|_| Error::NoMemory)?;
+        let set = FrameSet::new_for_fork(fresh.0.iter().map(|&(_, phys)| phys), charge)?;
         let made: Vec<(u64, u64)> = core::mem::take(&mut fresh.0);
         for (i, &(source, _)) in made.iter().enumerate() {
+            // Once ownership moved to FrameSet, every fresh frame needs a
+            // reference before cancellation can drop the set. Defer the killed
+            // check until publication into the local index is complete.
+            if i % FORK_WINDOW_PAGES == 0 {
+                crate::sched::preemption_window();
+            }
             copies.0.insert(source, set.page(i));
         }
+        fork_checkpoint()?;
         for index in 0..count {
+            if index % FORK_WINDOW_PAGES == 0 {
+                fork_checkpoint()?;
+            }
             pages.push(copies.0[&self.page_phys(index)].clone());
         }
         Ok(Memory {
@@ -409,6 +471,16 @@ impl Memory {
             writable: self.writable,
             _charge: None,
         })
+    }
+
+    /// Release owned, unpublished copied backing in bounded reference batches.
+    pub(crate) fn discard_copy(mut self) {
+        if let Kind::SharedPages(pages) = &mut self.kind {
+            while !pages.is_empty() {
+                pages.truncate(pages.len().saturating_sub(FORK_WINDOW_PAGES));
+                crate::sched::preemption_window();
+            }
+        }
     }
 
     /// Returns an independent view for range-owned backing; explicit native objects

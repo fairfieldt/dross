@@ -931,14 +931,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if target.live_threads() != 0 || target.aspace.sizes().0 != 0 {
                 return Err(Error::Busy);
             }
-            match a[2] {
-                0 => source
-                    .aspace
-                    .fork_into(&target.aspace, target.account.clone()),
-                1 => source.aspace.vfork_into(&target.aspace),
-                _ => Err(Error::InvalidArgs),
-            }
-            .map(|_| 0)
+            if a[2] > 1 { return Err(Error::InvalidArgs); }
+            let image = source.aspace.prepare_copy(target.account.clone(), target.account.clone(), a[2] == 1)?;
+            crate::memory::fork_checkpoint()?;
+            target.install_copy(image.aspace()).map(|_| 0)
         }
         sys::PROCESS_START_SNAPSHOT => {
             let context = crate::control::decode(&copy_in(&p, a[2], dross_abi::task::CONTEXT_BYTES as u64)?)?;

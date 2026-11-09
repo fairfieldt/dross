@@ -121,6 +121,16 @@ pub struct AddressSpace {
     cpus: AtomicU64,
 }
 
+/// Owns an unpublished copy until commit; all abandonment paths clean it up
+/// without holding shared mapping locks, including cancellation before commit.
+pub struct PreparedCopy(AddressSpace);
+impl PreparedCopy {
+    pub fn aspace(&self) -> &AddressSpace { &self.0 }
+}
+impl Drop for PreparedCopy {
+    fn drop(&mut self) { self.0.discard_copy(); }
+}
+
 const AUTO_BASE: u64 = dross_abi::layout::AUTO_BASE;
 
 /// Fault injection runs before user processes exist and is absent from normal kernels.
@@ -516,54 +526,131 @@ impl AddressSpace {
         }
     }
 
-    /// Eager fork for small Unix processes. Shared mappings keep their memory object;
-    /// private aliases of the same object share one copy in the child.
+    /// Eager fork preserves private aliases and publishes only a complete image.
     pub fn fork_into(
         &self,
         child: &Self,
         account: Arc<crate::account::Account>,
     ) -> Result<(), Error> {
-        let inner = self.inner.lock();
-        let mut copies = crate::memory::PageCopies::new();
-        for (&addr, m) in &inner.mappings {
-            match &m.mem {
-                None => {
-                    child.reserve(m.len, addr, false)?;
-                }
-                Some(mem) => {
-                    if !mem.is_ram() {
-                        return Err(Error::AccessDenied);
-                    }
-                    // A private mapping of a file's memory is read-only, so a copy would hold the same bytes.
-                    let backing = if m.flags & FORK_SHARED != 0 {
-                        mem.clone()
-                    } else {
-                        Arc::new(mem.copy_for_fork(account.clone(), &mut copies)?)
-                    };
-                    child.map_restricted(backing, m.offset, m.len, addr, m.flags, m.max_flags)?;
-                }
+        let image = self.prepare_copy(account, child.account.clone(), false)?;
+        crate::memory::fork_checkpoint()?;
+        child.install_copy(image.aspace())
+    }
+    /// vfork keeps shared backing but still prepares independent tables privately.
+    pub fn vfork_into(&self, child: &Self) -> Result<(), Error> {
+        let image = self.prepare_copy(child.account.clone(), child.account.clone(), true)?;
+        crate::memory::fork_checkpoint()?;
+        child.install_copy(image.aspace())
+    }
+
+    /// Pin mapping metadata/backing, then release the source lock before copying.
+    /// This preserves lifetime, not a coherent byte snapshot against concurrent
+    /// user stores or writes through another memory capability.
+    pub fn prepare_copy(
+        &self,
+        account: Arc<crate::account::Account>,
+        table_account: Arc<crate::account::Account>,
+        shared: bool,
+    ) -> Result<PreparedCopy, Error> {
+        let mut snapshot = Vec::new();
+        let next = loop {
+            let count = self.inner.lock().mappings.len();
+            snapshot
+                .try_reserve_exact(count)
+                .map_err(|_| Error::NoMemory)?;
+            let inner = self.inner.lock();
+            if inner.mappings.len() > snapshot.capacity() {
+                drop(inner);
+                crate::memory::fork_checkpoint()?;
+                continue;
             }
+            for (&addr, mapping) in &inner.mappings {
+                if mapping.mem.as_ref().is_some_and(|m| !m.is_ram()) {
+                    return Err(Error::AccessDenied);
+                }
+                snapshot.push((addr, mapping.clone()));
+            }
+            break inner.next;
+        };
+        // Declared before image: on failure its page references outlive image
+        // cleanup, and the index then releases physical frames in bounded batches.
+        let mut copies = crate::memory::PageCopies::new();
+        let mut image = Self::new_in(table_account)?;
+        let result = (|| {
+            for (addr, original) in &snapshot {
+                crate::memory::fork_checkpoint()?;
+                let mut mapping = original.clone();
+                if let Some(memory) = &original.mem {
+                    mapping.mem = Some(if shared || original.flags & FORK_SHARED != 0 {
+                        memory.clone()
+                    } else {
+                        Arc::new(memory.copy_for_fork(account.clone(), &mut copies)?)
+                    });
+                }
+                // The image is exclusively owned here, never loaded or exposed
+                // through a Process handle. No mapping lock spans installation.
+                let addr = *addr;
+                let mut first = 0;
+                while first < mapping.len / PAGE {
+                    let count =
+                        (mapping.len / PAGE - first).min(crate::memory::FORK_WINDOW_PAGES as u64);
+                    image.install_pages(addr, &mapping, first, count)?;
+                    first += count;
+                    crate::memory::fork_checkpoint()?;
+                }
+                image.inner.get_mut().mappings.insert(addr, mapping);
+            }
+            image.inner.get_mut().next = next;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            image.discard_copy();
+            return Err(error);
         }
-        child.inner.lock().next = inner.next;
+        Ok(PreparedCopy(image))
+    }
+
+    /// Target emptiness is checked under the same lock as the ownership swap.
+    /// The process layer separately excludes live/dying targets and thread start.
+    pub fn install_copy(&self, image: &Self) -> Result<(), Error> {
+        let mut old = self.inner.lock();
+        if !old.mappings.is_empty() || self.cached_on() != 0 {
+            return Err(Error::Busy);
+        }
+        let mut new = image.inner.lock();
+        for index in 0..256 {
+            core::mem::swap(&mut table(self.pml4)[index], &mut table(image.pml4)[index]);
+        }
+        core::mem::swap(&mut *old, &mut *new);
+        core::mem::swap(&mut *self.tables.lock(), &mut *image.tables.lock());
+        drop(new);
+        drop(old);
+        x86_64::instructions::tlb::flush_all();
+        shootdown(self.cached_on());
         Ok(())
     }
 
-    /// vfork shares backing pages while the parent is suspended. The child may
-    /// only exec/exit; its independent page tables let exec detach transactionally.
-    pub fn vfork_into(&self, child: &Self) -> Result<(), Error> {
-        let inner = self.inner.lock();
-        for (&addr, m) in &inner.mappings {
-            if let Some(mem) = &m.mem {
-                if !mem.is_ram() {
-                    return Err(Error::AccessDenied);
+    /// Only an unpublished, exclusively owned copy may use this cleanup path.
+    fn discard_copy(&mut self) {
+        let mut mappings = core::mem::take(&mut self.inner.get_mut().mappings);
+        while let Some((_, mut mapping)) = mappings.pop_first() {
+            if let Some(memory) = mapping.mem.take() {
+                if let Ok(memory) = Arc::try_unwrap(memory) {
+                    memory.discard_copy();
                 }
-                child.map_restricted(mem.clone(), m.offset, m.len, addr, m.flags, m.max_flags)?;
-            } else {
-                child.reserve(m.len, addr, false)?;
+            }
+            drop(mapping);
+            crate::sched::preemption_window();
+        }
+        table(self.pml4)[..256].fill(0);
+        let mut tables = core::mem::take(self.tables.get_mut());
+        while let Some(allocation) = tables.pop() {
+            mem::free_phys(allocation.phys, 1);
+            drop(allocation);
+            if tables.len() % crate::memory::FORK_WINDOW_PAGES == 0 {
+                crate::sched::preemption_window();
             }
         }
-        child.inner.lock().next = inner.next;
-        Ok(())
     }
 
     /// Install a fully validated exec image without changing this process's CR3.
@@ -602,7 +689,7 @@ impl AddressSpace {
     }
 
     fn mapper(&self) -> OffsetPageTable<'static> {
-        // SAFETY: this space's PML4 in the direct map; callers hold `inner`.
+        // SAFETY: `inner` serializes this root, or it is exclusively owned during unpublished fork preparation.
         unsafe {
             OffsetPageTable::new(
                 &mut *(virt(self.pml4) as *mut PageTable),
