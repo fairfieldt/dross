@@ -14,7 +14,8 @@ mkdir -p "$output/root/usr/lib" "$output/root/lib"
 CC_riscv64gc_unknown_none_elf=${CC_riscv64gc_unknown_none_elf:-$(brew --prefix llvm)/bin/clang} \
 AR_riscv64gc_unknown_none_elf=${AR_riscv64gc_unknown_none_elf:-$(brew --prefix llvm)/bin/llvm-ar} \
     cargo build --release --target riscv64gc-unknown-none-elf -p dross-unixd --config profile.release.debug=0
-GPUD_ARCH=riscv64 ../driver/gpud/build-musl.sh
+python3 toolchain/build.py --arch riscv64 ../driver/gpud/Cargo.toml --bin gpud
+python3 rv64/module.py toolchain/target/build/riscv64-unknown-dross/release/gpud "$output/gpud.elf"
 CC='zig cc -target riscv64-linux-musl' ../driver/client/build.sh "$PWD/$output/client" >/dev/null
 for lib in libgallium-25.1.9.so libEGL.so.1 libGLESv2.so.2 libdrm.so.2 libz.so.1 libgbm.so.1; do
     [ -e "$MESA/usr/lib/$lib" ] && cp -L "$MESA/usr/lib/$lib" "$output/root/usr/lib/$lib"
@@ -50,7 +51,7 @@ python3 rv64/pack.py --external-entropy "$output/bundle" \
     init=target/rv64-modules/rv-desktop.elf \
     unixd="$output/unixd.elf" \
     rootfs.tar="$output/rootfs.tar" \
-    gpud=../driver/target/gpud-musl/bin/gpud \
+    gpud="$output/gpud.elf" \
     oscar-glcheck="$GLCHECK" \
     oscar-windowd-gl="$WINDOWD"
 ls -la "$output/bundle" target/dross-rv64-rv-desktop.Image
