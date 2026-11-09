@@ -7,7 +7,7 @@ ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 here = Path(__file__).resolve().parent
 desktop = here.parent
 dross = desktop.parent
-out = desktop / 'target/ui-qemu'
+out = Path(os.environ['OSCAR_UI_QEMU_OUT']) if 'OSCAR_UI_QEMU_OUT' in os.environ else desktop / 'target/ui-qemu'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
          'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf']
 # Where Notepad's frame is, cascaded from the terminal's, on the screen in --apps.
@@ -156,6 +156,63 @@ def driver(log, monitor, mark, keys):
         except BrokenPipeError:
             return
         time.sleep(1)
+
+
+def desktop_driver(log, monitor, mark, keys):
+    """Send independent key transitions: QEMU's HMP sendkey delays chord members."""
+    for _ in range(2400):
+        time.sleep(.05)
+        if log.exists() and mark in log.read_text(errors='replace'):
+            break
+    else:
+        return
+    time.sleep(1)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect(str(monitor) + '.qmp')
+        stream = sock.makefile('rwb', buffering=0)
+        json.loads(stream.readline())
+        def command(name, arguments=None):
+            stream.write(json.dumps({'execute': name, 'arguments': arguments or {}}).encode() + b'\n')
+            while True:
+                reply = json.loads(stream.readline())
+                if 'error' in reply:
+                    raise RuntimeError(reply)
+                if 'return' in reply:
+                    return reply['return']
+        command('qmp_capabilities')
+        def key(code, down):
+            command('input-send-event', {'events': [{'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': code}}}]})
+            time.sleep(.12)
+        def tap(code):
+            key(code, True)
+            key(code, False)
+        def shot(name):
+            time.sleep(.3)
+            command('screendump', {'filename': str(out / (name + '.ppm'))})
+        shot('windows')
+        for code in ['tab', 'h', 'i']:
+            tap(code)
+        key('meta_l', True)
+        tap('tab')
+        shot('switcher')
+        tap('tab')
+        key('shift', True)
+        tap('tab')
+        key('shift', False)
+        key('meta_l', False)
+        for code in ['o', 'k', 'ret']:
+            tap(code)
+        command('human-monitor-command', {'command-line': 'mouse_move -3000 -3000'})
+        time.sleep(.2)
+        command('human-monitor-command', {'command-line': 'mouse_move 400 784'})
+        time.sleep(.2)
+        for down in [True, False]:
+            command('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': 'left'}}]})
+            time.sleep(.2)
+        tap('end')
+        tap('j')
+        shot('taskbar')
+        shot('typed')
 
 
 def play():
@@ -2239,7 +2296,8 @@ def main():
     mark, keys = ('input ready', ['t', 'y', 'p', 'e', 'd']) if chat else ('uicheck: windows open', KEYS)
     if demo:
         mark, keys = 'demo: windows open', ['h', 'i', 'alt-tab', 'alt-tab', 'o', 'k', 'ret']
-    threading.Thread(target=driver, args=(log, monitor, mark, keys), daemon=True).start()
+    desktop_shell = '--desktop-shell' in sys.argv
+    threading.Thread(target=desktop_driver if desktop_shell else driver, args=(log, monitor, mark, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
             ['timeout', os.getenv('TIMEOUT', '400'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
@@ -2247,13 +2305,14 @@ def main():
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={out}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
-             '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
+             '-monitor', f'unix:{monitor},server,nowait', *(['-qmp', f'unix:{monitor}.qmp,server=on,wait=off'] if desktop_shell else []),
+             '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
             stdout=stream, stderr=subprocess.STDOUT).returncode
     text = log.read_text(errors='replace')
     for line in text.splitlines():
         if 'uicheck' in line or 'demo:' in line or 'oscar-chat' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
-    for name in ['windows', 'typed']:
+    for name in ['windows', 'typed', 'switcher', 'taskbar']:
         if (out / f'{name}.ppm').exists():
             to_png(out / f'{name}.ppm', out / f'{name}.png')
     if demo:
@@ -2266,6 +2325,10 @@ def main():
             raise SystemExit(f'chat failed: QEMU status {status}; see {log}')
         return
     wanted = ['uicheck: ok', 'uicheck: requests [Send("ok")]', 'uicheck: form name Some("hi")', 'init: all checks passed']
+    if desktop_shell:
+        wanted[2] = 'uicheck: form name Some("hij")'
+        if color_pixels('switcher', (536, 352, 744, 448), bytes.fromhex('f3c54d')) < 1000:
+            raise SystemExit('Meta-Tab overlay did not appear while Meta was held')
     missing = missing_any(text, wanted)
     if status != 33 or missing:
         raise SystemExit(f'toolkit check failed: QEMU status {status}, missing {missing}; see {log}')

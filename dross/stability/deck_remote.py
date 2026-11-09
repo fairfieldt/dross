@@ -85,7 +85,31 @@ def next_boot(raw):
     return match.group(1) if match else None
 
 
+def firmware_default_dross(raw):
+    """Dross entries with a full PciRoot device path, which this firmware boots ahead of SteamOS."""
+    return re.findall(r'^Boot([0-9A-Fa-f]{4})\*? +Dross\b[^\t\n]*\t\s*PciRoot\(', raw, re.M)
+
+
+def dross_insertion(before, after):
+    """The baseline BootOrder, if the only change is firmware moving one existing Dross entry into it."""
+    def split(raw):
+        lines = raw.splitlines(); orders = [l for l in lines if l.startswith('BootOrder: ')]
+        return (orders[0][len('BootOrder: '):].split(',') if len(orders) == 1 else None), [l for l in lines if not l.startswith('BootOrder: ')]
+    old, rest = split(before); new, rest_after = split(after)
+    if old is None or new is None or rest != rest_after or len(new) != len(old)+1: return None
+    added = [w for w in new if w not in old]
+    if len(added) != 1 or [w for w in new if w != added[0]] != old: return None
+    if not re.search(r'^Boot'+re.escape(added[0])+r'\*? +Dross\b', before, re.M): return None
+    return ','.join(old)
+
+
 def baseline(config):
+    # A plain reboot would land in that Dross, not SteamOS, so the run could never return
+    # (results/deck-bootorder-20261109/). Short HD() entries, like this runner's, are not promoted.
+    found = firmware_default_dross(cmd(['efibootmgr', '-v']))
+    if found:
+        raise ValueError('full-path Dross boot entry '+','.join(found)+' exists; the Deck firmware boots it ahead of '
+                         'SteamOS on a plain reboot. Remove it with deck_boot_target.py CONFIG steamos OUT first')
     info = inventory_unmounted()
     if not re.fullmatch(r'[0-9a-f-]{36}', info['boot_id']):
         raise ValueError('invalid boot ID')
@@ -162,6 +186,10 @@ def restore(config):
     if n == number: cmd(['efibootmgr', '--delete-bootnext'])
     if entry: cmd(['efibootmgr', '--bootnum', number, '--delete-bootnum'])
     info = inventory_unmounted()
+    order = dross_insertion(before['efibootmgr'], info['efibootmgr'])
+    if order is not None:
+        cmd(['efibootmgr', '--bootorder', order])
+        info = inventory_unmounted()
     if info['efibootmgr'] != before['efibootmgr']:
         raise ValueError('unrelated EFI settings differ; retain lease')
     for key in ('hostname', 'usb_serial', 'usb_ptuuid'):

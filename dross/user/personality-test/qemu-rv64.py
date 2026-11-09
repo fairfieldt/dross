@@ -28,14 +28,17 @@ def sha(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--machine', choices=['virt', 'sifive_u'], default='virt')
-    parser.add_argument('--smp', type=int, choices=range(1, 5), default=4,
-                        help='application harts (the sifive_u management hart is excluded)')
+    parser.add_argument('--smp', type=int, choices=range(1, 65), default=4, metavar='1-64',
+                        help="application harts, up to the kernel's 64 (the sifive_u management hart is excluded; "
+                             'that machine has 4)')
     parser.add_argument('--profile', choices=['release', 'debug'], default='release')
     parser.add_argument('--audit', action='store_true')
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--output', type=Path, default=ROOT / 'target/personality-rv64/controller')
     parser.add_argument('--no-build', action='store_true')
     args = parser.parse_args()
+    if args.machine == 'sifive_u' and args.smp > 4:
+        parser.error('sifive_u has 4 application harts')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     target = output / 'cargo'

@@ -568,10 +568,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
                 .file_copies
                 .lock()
                 .retain(|&start, length| start + *length <= a[0] || a[0].saturating_add(len) <= start);
+            // Unmapping the middle of a mapping splits it, which can pass the kernel's mapping limit or quota.
             p.aspace
                 .unmap_range(a[0], len)
                 .map(|_| 0)
-                .map_err(|_| EINVAL)
+                .map_err(|e| match e {
+                    dross_abi::Error::NoMemory => ENOMEM,
+                    _ => EINVAL,
+                })
         }
         // brk: no heap that way (musl falls back to mmap).
         12 => Ok(0),
@@ -592,12 +596,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
                 }
                 return Ok(a[0]);
             }
-            if a[3] & MREMAP_MAYMOVE == 0 {
-                return Err(ENOMEM);
-            }
+            // musl probes the initial stack with nonmoving growth requests.
+            // An unmapped source is EFAULT even when growth cannot move.
             let (memory, offset, flags, following) = p.aspace.lookup_mapping(a[0]).ok_or(EFAULT)?;
             if following < old {
                 return Err(EFAULT);
+            }
+            if a[3] & MREMAP_MAYMOVE == 0 {
+                return Err(ENOMEM);
             }
             if flags & crate::paging::FORK_SHARED != 0 {
                 return Err(ENOMEM);

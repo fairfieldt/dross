@@ -319,8 +319,8 @@ fn a_child_opens_centered_over_its_parent_and_on_the_screen() {
     assert_eq!(huge[0].packet.message, Message::Error(Fault::Geometry));
     assert!(s.open_child(1, page, 5, true, true));
     let fitted = s.request(5, Packet::new(1, 0, Message::CreateShared { width: 3000, height: 2000, title: "Big".into() }));
-    assert_eq!(fitted[0].packet.message, Message::CreatedShared { width: 1914, height: 1053 });
-    assert_eq!(s.window_rect(fitted[0].packet.window).unwrap(), (0, 0, 1920, 1080));
+    assert_eq!(fitted[0].packet.message, Message::CreatedShared { width: 1914, height: 1021 });
+    assert_eq!(s.window_rect(fitted[0].packet.window).unwrap(), (0, 0, 1920, 1048));
     // Too small is still too small.
     assert!(s.open_child(1, page, 6, true, true));
     let small = s.request(6, Packet::new(1, 0, Message::Create { width: 40, height: 40, title: "Small".into() }));
@@ -1659,7 +1659,7 @@ fn resizing_stops_at_the_minimum_the_screen_and_the_budget() {
     s.present_configured(7, id, 3, 1, |_| {}).unwrap();
     // Bigger than the screen: the frame stops at its edges.
     let moved = pointer(&mut s, 5000, 5000, true);
-    assert_eq!(configures(&moved), [(2, 1280 - 78 - 6, 800 - 42 - 24 - 3)]);
+    assert_eq!(configures(&moved), [(2, 1280 - 78 - 6, 800 - 32 - 42 - 24 - 3)]);
     s.present_configured(7, id, 3, 2, |_| {}).unwrap();
     pointer(&mut s, 5000, 5000, false);
 
@@ -3623,7 +3623,8 @@ fn every_renderer_gets_the_same_masks_and_cursors() {
     s.request(7, Packet::new(2, id, mask_message(30, 10, 9)));
     let mut painter = Count::default();
     s.paint(&mut painter).unwrap();
-    assert_eq!(painter.masks, [(30, 10, 300, Theme::INK)]);
+    // The same shaped title appears on the frame and its taskbar button.
+    assert_eq!(painter.masks, [(30, 10, 300, Theme::INK); 2]);
     assert!(painter.fills > 0);
 }
 /// Damage repaints skip what's covered and join what moved: they must still give exactly what a full repaint does.

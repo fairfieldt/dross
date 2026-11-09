@@ -1,0 +1,337 @@
+use oscar_desktop::{canvas::Canvas, protocol::*, server::Server};
+fn create(s: &mut Server, client: u32, title: &str) -> u32 {
+    s.request(
+        client,
+        Packet::new(
+            1,
+            0,
+            Message::Create {
+                width: 160,
+                height: 100,
+                title: title.into(),
+            },
+        ),
+    )
+    .iter()
+    .find(|d| matches!(d.packet.message, Message::Created { .. }))
+    .unwrap()
+    .packet
+    .window
+}
+fn key(s: &mut Server, logical: Key, mods: u8) {
+    s.input(Input::press(logical, Mods(mods)));
+}
+fn release(s: &mut Server) {
+    s.input(Input::KeyboardState {
+        modifiers: 0,
+        keys: [0; 6],
+    });
+}
+fn consistent(s: &mut Server) {
+    let (w, h) = s.dimensions();
+    let mut expected = Canvas::new(w, h).unwrap();
+    s.paint_reference(&mut expected);
+    assert_eq!(s.render().pixels(), expected.pixels());
+}
+#[test]
+fn meta_tab_previews_cycles_backwards_and_commits_on_release() {
+    let mut s = Server::new(640, 480).unwrap();
+    let a = create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    let c = create(&mut s, 3, "Three");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    assert_eq!(s.focused(), Some(c));
+    consistent(&mut s);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(b));
+    consistent(&mut s);
+    key(&mut s, Key::Tab, Mods::SUPER);
+    key(&mut s, Key::Tab, Mods::SUPER);
+    assert_eq!(s.focused(), Some(b));
+    release(&mut s);
+    assert_eq!(s.focused(), Some(a));
+    key(&mut s, Key::Tab, Mods::SUPER | Mods::SHIFT);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(c));
+    key(&mut s, Key::Tab, Mods::SUPER);
+    key(&mut s, Key::Escape, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(c));
+    consistent(&mut s);
+}
+#[test]
+fn closed_apps_leave_the_switcher_and_taskbar_and_empty_switching_is_safe() {
+    let mut s = Server::new(640, 480).unwrap();
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    create(&mut s, 3, "Three");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    s.disconnect(2);
+    consistent(&mut s);
+    release(&mut s);
+    assert_ne!(s.focused(), Some(b));
+    s.disconnect(1);
+    s.disconnect(3);
+    consistent(&mut s);
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), None);
+}
+#[test]
+fn buttons_activate_apps_and_route_to_modal_children() {
+    let mut s = Server::new(640, 480).unwrap();
+    let a = create(&mut s, 1, "One");
+    create(&mut s, 2, "Two");
+    assert!(s.open_child(1, a, 3, true, true));
+    let child = create(&mut s, 3, "Dialog");
+    let last = create(&mut s, 4, "Other");
+    s.input(Input::Pointer {
+        x: 70,
+        y: 460,
+        down: true,
+    });
+    assert_eq!(s.focused(), Some(child));
+    s.input(Input::Pointer {
+        x: 70,
+        y: 460,
+        down: false,
+    });
+    consistent(&mut s);
+    // A click on the last app's button changes actual keyboard focus.
+    s.input(Input::Pointer {
+        x: 400,
+        y: 460,
+        down: true,
+    });
+    assert_eq!(s.focused(), Some(last));
+    consistent(&mut s);
+}
+#[test]
+fn clock_title_changes_and_many_apps_repaint_without_stale_pixels() {
+    let mut s = Server::new(640, 480).unwrap();
+    let a = create(&mut s, 1, "One");
+    s.render();
+    s.set_wall_time(Some(23 * 3600 + 59 * 60));
+    consistent(&mut s);
+    s.set_wall_time(Some(24 * 3600));
+    consistent(&mut s);
+    s.request(1, Packet::new(2, a, Message::SetTitle("Renamed".into())));
+    consistent(&mut s);
+    for client in 2..=16 {
+        create(&mut s, client, "App");
+    }
+    key(&mut s, Key::Tab, Mods::SUPER);
+    consistent(&mut s);
+    release(&mut s);
+    consistent(&mut s);
+}
+#[test]
+fn full_size_shared_window_respects_taskbar_and_mobile_keeps_its_navigation() {
+    let mut s = Server::new(640, 480).unwrap();
+    assert_eq!(s.work_size(), (634, 421));
+    let out = s.request(
+        1,
+        Packet::new(
+            1,
+            0,
+            Message::CreateShared {
+                width: 640,
+                height: 480,
+                title: "Full".into(),
+            },
+        ),
+    );
+    assert!(out.iter().any(|d| matches!(
+        d.packet.message,
+        Message::CreatedShared {
+            width: 634,
+            height: 421,
+            ..
+        }
+    )));
+    consistent(&mut s);
+    let mut mobile = Server::new(360, 780).unwrap();
+    mobile.set_input_service(99, true);
+    assert_eq!(mobile.work_size(), (354, 705));
+}
+
+#[test]
+fn switcher_click_activates_the_entry_without_clicking_through() {
+    let mut s = Server::new(640, 480).unwrap();
+    let a = create(&mut s, 1, "One");
+    create(&mut s, 2, "Two");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    // Two entries in MRU order, centered: the second belongs to One.
+    let out = s.input(Input::Pointer {
+        x: 350,
+        y: 220,
+        down: true,
+    });
+    assert_eq!(s.focused(), Some(a));
+    assert!(
+        !out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Pointer { .. })))
+    );
+    release(&mut s);
+    consistent(&mut s);
+}
+
+#[test]
+fn right_meta_release_uses_the_trusted_seat_modifiers() {
+    let mut s = Server::new(640, 480).unwrap();
+    let a = create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 0x80,
+    });
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Release,
+        modifiers: 0x80,
+    });
+    assert_eq!(s.focused(), Some(b));
+    s.input(Input::SeatKey {
+        usage: 0xe7,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    assert_eq!(s.focused(), Some(a));
+}
+
+#[test]
+fn activation_restores_the_apps_modeless_child() {
+    let mut s = Server::new(640, 480).unwrap();
+    let parent = create(&mut s, 1, "App");
+    assert!(s.open_child(1, parent, 2, false, true));
+    let child = create(&mut s, 2, "Dialog");
+    create(&mut s, 3, "Other");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(child));
+    consistent(&mut s);
+}
+
+#[test]
+fn closing_one_top_level_window_keeps_its_app_in_the_switcher() {
+    let mut s = Server::new(640, 480).unwrap();
+    let first = create(&mut s, 1, "First");
+    let second = create(&mut s, 1, "Second");
+    create(&mut s, 2, "Other");
+    key(&mut s, Key::Tab, Mods::SUPER);
+    s.request(1, Packet::new(2, second, Message::Close));
+    release(&mut s);
+    assert_eq!(s.focused(), Some(first));
+    consistent(&mut s);
+}
+
+#[test]
+fn physical_meta_tab_also_previews_on_a_scaled_mobile_seat() {
+    let mut s = Server::new(360, 780).unwrap();
+    s.set_input_service(99, true);
+    let a = create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    let before = s.render().pixels().to_vec();
+    key(&mut s, Key::Tab, Mods::SUPER);
+    assert_eq!(s.focused(), Some(b));
+    assert_ne!(s.render().pixels(), before);
+    consistent(&mut s);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(a));
+    consistent(&mut s);
+}
+
+#[test]
+fn switching_from_the_desktop_starts_with_the_most_recent_app() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    let b = create(&mut s, 2, "Two");
+    s.input(Input::Pointer {
+        x: 630,
+        y: 420,
+        down: true,
+    });
+    s.input(Input::Pointer {
+        x: 630,
+        y: 420,
+        down: false,
+    });
+    assert_eq!(s.focused(), None);
+    key(&mut s, Key::Tab, Mods::SUPER);
+    release(&mut s);
+    assert_eq!(s.focused(), Some(b));
+}
+
+#[test]
+fn releasing_meta_before_tab_does_not_send_repeats_to_the_new_app() {
+    let mut s = Server::new(640, 480).unwrap();
+    create(&mut s, 1, "One");
+    create(&mut s, 2, "Two");
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 8,
+    });
+    s.input(Input::SeatKey {
+        usage: 0xe3,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    let out = s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Repeat,
+        modifiers: 0,
+    });
+    assert!(
+        !out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Key { .. })))
+    );
+    s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Release,
+        modifiers: 0,
+    });
+    let out = s.input(Input::SeatKey {
+        usage: 0x2b,
+        state: KeyState::Press,
+        modifiers: 0,
+    });
+    assert!(
+        out.iter()
+            .any(|d| matches!(d.packet.message, Message::Input(Input::Key { .. })))
+    );
+}
+
+#[test]
+fn every_switcher_entry_shows_its_name() {
+    use oscar_desktop::canvas::{Painter, Rect};
+    #[derive(Default)]
+    struct Names(Vec<String>);
+    impl Painter for Names {
+        fn bounds(&self) -> Rect {
+            Rect::new(0, 0, 640, 480)
+        }
+        fn fill(&mut self, _: Rect, _: u32) {}
+        fn blit(&mut self, _: &Canvas, _: i32, _: i32) {}
+        fn text(&mut self, _: i32, y: i32, text: &str, _: u32, _: Rect) {
+            if (200..280).contains(&y) && text.starts_with("App") {
+                self.0.push(text.into());
+            }
+        }
+        fn mask(&mut self, _: i32, _: i32, _: u32, _: u32, _: &[u8], _: u32, _: Rect) {}
+    }
+    let mut s = Server::new(640, 480).unwrap();
+    for (client, name) in [(1, "App One"), (2, "App Two"), (3, "App Three")] {
+        create(&mut s, client, name);
+    }
+    key(&mut s, Key::Tab, Mods::SUPER);
+    let mut names = Names::default();
+    s.paint(&mut names).unwrap();
+    assert_eq!(names.0.len(), 3);
+    for name in ["App One", "App Two", "App Three"] {
+        assert!(names.0.iter().any(|n| n == name));
+    }
+}

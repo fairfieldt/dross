@@ -14,6 +14,11 @@ isr_common:
     jz 1f
     swapgs
 1:
+    // A user program can set RFLAGS.AC, which would lift SMAP in the kernel; IRET restores it.
+    cmp byte ptr [rip + SMAP_ON], 0
+    je 3f
+    clac
+3:
     push rax
     push rbx
     push rcx

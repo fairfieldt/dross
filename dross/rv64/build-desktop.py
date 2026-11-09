@@ -89,7 +89,7 @@ def main():
     subprocess.run(['python3','desktop/quake-wgpu/build-native.py','--arch','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
     subprocess.run(['sh','desktop/quake-wgpu/server/build-musl.sh','riscv64'],cwd=ROOT,check=True,env=wgpu_env)
     modules, _ = cohort.desktop()
-    modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=ROOT / '../driver/target/gpud-musl/bin/gpud')
+    modules = dict(modules, unixd=OUTPUT / 'unixd.elf', gpud=OUTPUT / 'gpud.elf')
     # Keep the full RAM tools profile within the loader bound. Static program
     # loading uses program headers; module.compact verifies all loaded bytes.
     import module
