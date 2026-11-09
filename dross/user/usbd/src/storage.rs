@@ -16,6 +16,16 @@ const EIO: i64 = -5;
 const EINVAL: i64 = -22;
 /// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
 const USB2_TRANSFER: usize = 120 << 10;
+/// How long one command may take, all its phases together, before it is reset and sent again: Linux sd's
+/// SD_TIMEOUT, and twice that for SYNCHRONIZE CACHE (SD_FLUSH_TIMEOUT_MULTIPLIER). Slow is not stuck: QEMU's
+/// stick answers a flush when the host's fdatasync returns, which on a loaded host took 7.02 s and then
+/// succeeded, after the 5 s this used to allow per phase (results/usb-disk-flush-20261109/logs/diagb-diag-1).
+const COMMAND_MS: u64 = 30_000;
+const FLUSH_MS: u64 = 60_000;
+/// A command slower than this is logged, so a disk near its limit shows in the log before it is lost.
+const SLOW_MS: u64 = 5_000;
+/// How long a disk being brought up has to report ready.
+const READY_MS: u64 = 5_000;
 
 pub struct Storage {
     slot: u8,
@@ -38,6 +48,17 @@ pub struct Storage {
     max_transfer: usize,
     /// The bulk endpoints' max packet size.
     max_packet: u32,
+    /// The interface number, for the bulk-only reset request.
+    iface: u8,
+}
+
+/// Why a bulk transfer ended without completing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ended {
+    /// Its command's time ran out with the TD still queued: the disk may be slow, or stuck.
+    TimedOut,
+    /// An error completion, a removal, or a transfer that can't be described.
+    Failed,
 }
 
 /// A bulk-only mass storage interface's endpoints, from the configuration descriptor: (OUT, IN), each as
@@ -93,7 +114,7 @@ impl Xhci {
     }
 
     /// Brings the disk up: waits until it is ready and reads its capacity.
-    pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, max_packet: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
+    pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, max_packet: u32, iface: u8, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
         // After a removal or controller reset the client still maps the old window, so reads and writes must use it.
         // results/deck-20261105-power/usb-s3-a: written, read and fsck'd across real S3 on the Deck.
         let (window, known) = match self.storage_kept.take() {
@@ -109,7 +130,7 @@ impl Xhci {
         let view = window.view();
         let small = self.space.alloc(4096).ok();
         let started = small.and_then(|small| {
-            let s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, poisoned: false, block_size: 0, blocks: 0, identity: None, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
+            let s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, poisoned: false, block_size: 0, blocks: 0, identity: None, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet, iface };
             self.storage_bring_up(s, known.as_ref())
         });
         if started.is_none() {self.storage_kept = Some((view, known));}
@@ -118,14 +139,15 @@ impl Xhci {
 
     fn storage_bring_up(&mut self, mut s: Storage, known: Option<&Identity>) -> Option<Storage> {
         // A disk can take a while to spin up or report ready.
-        let end = sys::after_ms(5000);
-        while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
+        let end = sys::after_ms(READY_MS);
+        // Each probe keeps that limit too, so a disk that never answers is given up on as soon as before (HOTPLUG.md).
+        while self.scsi_transfer(&mut s, &[0x00, 0, 0, 0, 0, 0], 0, 0, true, Some(sys::after_ms(READY_MS))).is_none() {
             if s.poisoned { return None; }
             if sys::clock() > end {
                 println!("disk: not ready");
                 return None;
             }
-            let _ = self.scsi(&mut s, &[0x03, 0, 0, 0, 18, 0], 18);
+            let _ = self.scsi_transfer(&mut s, &[0x03, 0, 0, 0, 18, 0], 0, 18, true, Some(sys::after_ms(READY_MS)));
             self.delay_ms(100);
         }
         self.scsi(&mut s, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;
@@ -178,12 +200,25 @@ impl Xhci {
 
     /// One SCSI command with `len` bytes coming back into the window; None if it failed.
     fn scsi(&mut self, s: &mut Storage, cdb: &[u8], len: usize) -> Option<()> {
-        self.scsi_transfer(s, cdb, 0, len, true)
+        self.scsi_transfer(s, cdb, 0, len, true, None)
     }
 
-    /// A command whose data is `len` bytes at `at` in the window.
-    fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], at: usize, len: usize, input: bool) -> Option<()> {
-        if s.poisoned || cdb.is_empty() || cdb.len()>16 || at.checked_add(len).is_none_or(|end|end>WINDOW) {return None;}
+    /// A command whose data is `len` bytes at `at` in the window, given until `by` if that is sooner than its own limit.
+    /// One that times out is sent once more after a reset, as Linux's SCSI error handling does; bring-up commands
+    /// (those with `by`) are not, so a disk that never answers is given up on as soon as before.
+    fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], at: usize, len: usize, input: bool, by: Option<u64>) -> Option<()> {
+        match self.scsi_once(s, cdb, at, len, input, by) {
+            Err(Ended::TimedOut) if by.is_none() && self.storage_recover(s) => {
+                println!("disk: reset; sending command {:02x} again", cdb[0]);
+                self.scsi_once(s, cdb, at, len, input, None).ok().flatten()
+            }
+            result => result.ok().flatten(),
+        }
+    }
+
+    /// One try of a command: Ok(None) if the disk failed it, Err if the transport did, which poisons the disk.
+    fn scsi_once(&mut self, s: &mut Storage, cdb: &[u8], at: usize, len: usize, input: bool, by: Option<u64>) -> Result<Option<()>, Ended> {
+        if s.poisoned || cdb.is_empty() || cdb.len()>16 || at.checked_add(len).is_none_or(|end|end>WINDOW) {return Err(Ended::Failed);}
         s.tag = s.tag.wrapping_add(1);
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
@@ -194,14 +229,26 @@ impl Xhci {
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
         s.small.slice()[..31].copy_from_slice(&cbw);
         let small = s.small.iova;
-        if self.bulk(s.slot, &mut s.out, s.out_dci, small, 31, s.max_packet).is_none() {s.poisoned=true;return None;}
+        let start = sys::clock();
+        let end = sys::after_ms(if cdb[0] == 0x35 { FLUSH_MS } else { COMMAND_MS }).min(by.unwrap_or(u64::MAX));
+        let lost = |x: &Self, s: &mut Storage, phase: &str, ended: Ended| {
+            println!("disk: command {:02x} of {len} bytes {} in its {phase} phase after {} ms; USBSTS {:#x}", cdb[0],
+                if ended == Ended::TimedOut { "timed out" } else { "failed" }, (sys::clock() - start) / 1_000_000, x.opr(USBSTS));
+            s.poisoned = true;
+            Err(ended)
+        };
+        if let Err(e) = self.bulk(s.slot, &mut s.out, s.out_dci, small, 31, s.max_packet, end) {return lost(self, s, "command", e);}
         if len > 0 {
             let window = s.window.iova + at as u64;
-            let result=if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len, s.max_packet) }
-                else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len, s.max_packet) };
-            if result.is_none() {s.poisoned=true;return None;}
+            let result=if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len, s.max_packet, end) }
+                else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len, s.max_packet, end) };
+            if let Err(e) = result {return lost(self, s, "data", e);}
         }
-        if self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13, s.max_packet).is_none() {s.poisoned=true;return None;}
+        if let Err(e) = self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13, s.max_packet, end) {return lost(self, s, "status", e);}
+        let took = (sys::clock() - start) / 1_000_000;
+        if took >= SLOW_MS {
+            println!("disk: command {:02x} of {len} bytes took {took} ms", cdb[0]);
+        }
         let csw = &s.small.slice()[512..525];
         let residue = u32::from_le_bytes(csw[8..12].try_into().unwrap());
         let framed = u32::from_le_bytes(csw[0..4].try_into().unwrap()) == CSW_SIGNATURE
@@ -215,7 +262,71 @@ impl Xhci {
         if !ok {
             println!("disk: command {:02x} of {len} bytes failed: status {}", cdb[0], csw[12]);
         }
-        ok.then_some(())
+        Ok(ok.then_some(()))
+    }
+
+    /// Bulk-only reset recovery after a command timed out, as Linux does it: usb_stor_Bulk_reset tells the disk to
+    /// drop the command and clears both endpoints' halts, and xhci_endpoint_reset resets the controller's side of
+    /// each, by Stop Endpoint and a Configure Endpoint that drops and adds it. Here that also restarts both rings
+    /// past the abandoned TDs. True if the disk can take a command again; otherwise it stays poisoned.
+    fn storage_recover(&mut self, s: &mut Storage) -> bool {
+        let slot = s.slot;
+        let Some(output) = self.contexts.get(slot as usize).and_then(Option::as_ref).map(DmaBuffer::view) else { return false };
+        let size = self.ctx_size;
+        let state = |dci: u8| output.read32(dci as usize * size) & 7;
+        // A running endpoint is stopped, which cancels its TD; a halted or stopped one already is.
+        for dci in [s.in_dci, s.out_dci] {
+            if state(dci) != 1 { continue; }
+            let stop = self.try_command([0, 0, 0, 15 << 10 | (dci as u32) << 16 | (slot as u32) << 24], 5000);
+            if stop.is_none_or(|e| code(&e) != 1 && state(dci) == 1) {
+                println!("disk: reset: endpoint {dci} did not stop ({:?})", stop.map(|e| code(&e)));
+                return false;
+            }
+        }
+        // The disk forgets the command; Linux then gives it 6 s to recover before clearing the halts (usb_stor_reset_common).
+        let reset = self.control(slot, [0x21, 0xff, 0, 0, s.iface, 0, 0, 0], None);
+        if !reset {
+            println!("disk: reset: the disk refused the bulk-only reset");
+            return false;
+        }
+        self.delay_ms(6000);
+        for address in [0x80 | s.in_dci / 2, s.out_dci / 2] {
+            if !self.control(slot, [0x02, 0x01, 0, 0, address, 0, 0, 0], None) {
+                println!("disk: reset: clearing endpoint {address:#x}'s halt failed");
+                return false;
+            }
+        }
+        // Drop and add both endpoints, from the controller's own contexts, each starting where its ring is now.
+        let Ok(input) = self.space.alloc(4096) else { return false };
+        let mut both = 0;
+        for (dci, ring) in [(s.in_dci, &s.inp), (s.out_dci, &s.out)] {
+            both |= 1u32 << dci;
+            for dw in 0..5 {
+                self.ctx_w(&input, dci as usize + 1, dw, output.read32(dci as usize * size + dw * 4));
+            }
+            let dequeue = ring.buf.iova + ring.idx as u64 * 16;
+            self.ctx_w(&input, dci as usize + 1, 0, output.read32(dci as usize * size) & !7);
+            self.ctx_w(&input, dci as usize + 1, 2, dequeue as u32 | ring.cycle);
+            self.ctx_w(&input, dci as usize + 1, 3, (dequeue >> 32) as u32);
+        }
+        for dw in 0..4 {
+            self.ctx_w(&input, 1, dw, output.read32(dw * 4));
+        }
+        self.ctx_w(&input, 0, 0, both);
+        self.ctx_w(&input, 0, 1, both | 1);
+        if self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24]).is_none() {
+            println!("disk: reset: the endpoints were not reconfigured");
+            return false;
+        }
+        for (dci, ring) in [(s.in_dci, &s.inp), (s.out_dci, &s.out)] {
+            let dequeue = output.read32(dci as usize * size + 8) as u64 | (output.read32(dci as usize * size + 12) as u64) << 32;
+            if state(dci) != 1 || dequeue & !15 != ring.buf.iova + ring.idx as u64 * 16 {
+                println!("disk: reset: endpoint {dci} came back in state {} at {dequeue:#x}", state(dci));
+                return false;
+            }
+        }
+        s.poisoned = false;
+        true
     }
 
     /// The write cache enable bit of the caching mode page (MODE SENSE (6)): the header first, for the length.
@@ -234,21 +345,35 @@ impl Xhci {
         None
     }
 
-    /// One transfer on a bulk endpoint, split into TRBs that don't cross 64 KiB; None on an error or timeout.
-    fn bulk(&mut self, slot: u8, ring: &mut Ring, dci: u8, iova: u64, len: usize, max_packet: u32) -> Option<()> {
+    /// One transfer on a bulk endpoint, split into TRBs that don't cross 64 KiB, done by `end`.
+    fn bulk(&mut self, slot: u8, ring: &mut Ring, dci: u8, iova: u64, len: usize, max_packet: u32, end: u64) -> Result<(), Ended> {
         let mut addrs = Vec::new();
-        for trb in crate::bulk_td::trbs(iova, len, max_packet)? {
+        for trb in crate::bulk_td::trbs(iova, len, max_packet).ok_or(Ended::Failed)? {
             addrs.push(ring.push(trb));
         }
         self.doorbell(slot, dci);
-        let ev = self.try_wait_event(sys::after_ms(5000), |e| {
-            trb_type(e) == EV_TRANSFER && addrs.contains(&(e[0] as u64 | (e[1] as u64) << 32))
-        })?;
+        // A removal ends no TD by itself (QEMU's xhci_detach_slot posts nothing; Linux kills the URBs), so watch the
+        // root port the disk hangs from: pulled, the command fails now rather than at its limit. Behind a hub, the
+        // limit still applies.
+        let root = self.devices.get(slot as usize).and_then(Option::as_ref).map(|d| d.path.root as usize);
+        let want = |e: &Trb| trb_type(e) == EV_TRANSFER && addrs.contains(&(e[0] as u64 | (e[1] as u64) << 32));
+        let ev = loop {
+            if let Some(ev) = self.try_wait_event(sys::after_ms(100).min(end), want) {
+                break ev;
+            }
+            if sys::clock() > end {
+                return Err(Ended::TimedOut);
+            }
+            if root.is_some_and(|port| self.portsc(port) & PORT_CONNECTED == 0) {
+                println!("disk: removed during a transfer");
+                return Err(Ended::Failed);
+            }
+        };
         let ok = matches!(code(&ev), 1 | 13) && ev[2]&0xff_ffff==0;
         if !ok {
             println!("disk: endpoint {dci}: transfer of {len} bytes ended with code {}", code(&ev));
         }
-        ok.then_some(())
+        if ok { Ok(()) } else { Err(Ended::Failed) }
     }
 
     fn storage_rw(&mut self,s:&mut Storage,lba:u64,count:u32,input:bool)->i64 {
@@ -267,7 +392,7 @@ impl Xhci {
                 v.extend_from_slice(&at.to_be_bytes());v.extend_from_slice(&n.to_be_bytes());v.extend_from_slice(&[0,0]);v
             };
             let bytes=s.block_size as usize;
-            if self.scsi_transfer(s,&cdb,done as usize*bytes,n as usize*bytes,input).is_none(){return EIO;}
+            if self.scsi_transfer(s,&cdb,done as usize*bytes,n as usize*bytes,input,None).is_none(){return EIO;}
             done+=n;
         }
         0
@@ -276,6 +401,9 @@ impl Xhci {
         if s.poisoned {return EIO;}
         if s.no_flush || self.scsi(s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() {
                     0i64
+                } else if s.poisoned {
+                    // The transport failed, and scsi_transfer said where: the disk rejected nothing.
+                    EIO
                 } else {
                     // Illegal request, and no cache for it to flush. Asked only now, so disks that flush never see it.
                     let sense = self.scsi(s, &[0x03, 0, 0, 0, 18, 0], 18).map(|()| s.window.slice()[2] & 0xf);
