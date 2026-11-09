@@ -164,6 +164,7 @@ fn main(bootstrap: Handle) -> i32 {
 }
 
 fn wait_controlled(b: &Bootstrap, process: Handle, lifetime: Handle, closed: &core::cell::Cell<bool>) -> Result<i64, dross_rt::Error> {
+    if b.handle("shutdown").is_none() { return sys::process_wait(process, FOREVER); }
     loop {
         match sys::process_wait(process, sys::after_ms(100)) {
             Ok(code) => return Ok(code),

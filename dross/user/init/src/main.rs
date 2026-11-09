@@ -10,6 +10,7 @@ use dross_rt::{println, sys, Handle};
 
 dross_rt::main!(main);
 // Private controls are held by init, never delegated to applications.
+static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
 
 
@@ -28,6 +29,7 @@ fn main(boot: Handle) -> i32 {
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
     let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") && line.get(1) == Some(&"gpud"));
+    NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
     let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
@@ -344,12 +346,26 @@ fn drain_graphics() -> bool {
         for kind in ["oscar-launcher", "oscar-session", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
-                if sys::channel_write(*control, command, &[]).is_err() {
-                    println!("graphics shutdown: {name} control unavailable; custody retained");
-                    return false;
-                }
-                let mut reply = [0u8; 8];
-                if sys::channel_read(*control, &mut reply, &mut [], sys::after_ms(40_000)) != Ok((8, 0)) || i64::from_le_bytes(reply) != 0 {
+                // Driver channel-close cleanup is asynchronous. Busy may be
+                // retried within the same finite drain window; all other errors
+                // retain the epoch. CPU owners acknowledge only after close.
+                let until = sys::after_ms(if kind == "gpud" { 5000 } else { 40_000 });
+                let acknowledged = loop {
+                    // An owner may already have queued its clean-exit proof.
+                    let _ = sys::channel_write(*control, command, &[]);
+                    let mut reply = [0u8; 8];
+                    if sys::channel_read(*control, &mut reply, &mut [], until) != Ok((8, 0)) { break false; }
+                    match i64::from_le_bytes(reply) {
+                        0 => break true,
+                        -16 if kind == "gpud" && sys::clock() < until => {
+                            let timer = sys::notify_create().expect("driver drain timer");
+                            let _ = sys::notify_wait(timer, sys::after_ms(100).min(until));
+                            let _ = sys::close(timer);
+                        }
+                        _ => break false,
+                    }
+                };
+                if !acknowledged {
                     println!("graphics shutdown: {name} did not acknowledge drain; custody retained");
                     return false;
                 }
@@ -659,12 +675,12 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         boot = boot.value("args", &args.argv[1..].join(" "));
     }
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
-    let owner = match name {
+    let owner = if !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed) { None } else { match name {
         "gpud" if !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
         "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => Some(("oscar-launcher", "control")),
         "oscar-session" => Some(("oscar-session", "shutdown")),
         _ => None,
-    };
+    }};
     let private = owner.map(|(_, name)| {
         let (parent, child) = sys::channel_create().expect("graphics owner control");
         boot = core::mem::take(&mut boot).handle(name, child);

@@ -17,3 +17,6 @@ noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = 
 ash = { version = "0.38", features = ["loaded"] }
 [target.'cfg(target_os = "dross")'.dependencies]
 dross-native-mesa = { path = "../../toolchain/native-mesa" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }
