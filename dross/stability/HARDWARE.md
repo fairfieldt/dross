@@ -29,6 +29,13 @@ power-test evidence before any writable mount or root installation; see
 `results/continuing-work-20261107/STORAGE-PROGRESS.md`.
 
 On the Deck, use only the removable USB identified in [its recovery notes](../deck/README.md#hardware-and-recovery).
+
+While a Dross boot entry with a full device path exists (the SD desktop's `Dross SD`), the
+Deck firmware boots it instead of SteamOS on a plain reboot, whatever BootOrder says
+(`results/deck-bootorder-20261109/`). That entry exists only during a `deck_boot_target.py`
+Dross session; a prepared run refuses to start while one exists, and remove it with
+`deck_boot_target.py CONFIG steamos OUT`. If a run still lands in an armed Dross that is not
+its own, the runner reboots it once, which returns through its armed BootNext to SteamOS.
 Do not use its NVMe or unplug its hub while dross runs. Start with a finite image
 and verify a changed SteamOS boot ID, consumed BootNext, unchanged BootOrder and
 restored USB image before promoting a longer test. The 2026-11-07 CPU pilot
