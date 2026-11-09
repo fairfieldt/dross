@@ -394,17 +394,28 @@ impl Memory {
         Ok(memory)
     }
 
-    /// Eager fork copies each physical page once, preserving aliases across views.
-    /// The caller owns its preparation state and holds no spin lock.
+    /// Eager fork copies each physical page of [offset, offset+len) once, preserving aliases across views and
+    /// mappings; the copy is `len` bytes long. The caller owns its preparation state and holds no spin lock: pages a
+    /// pager hasn't filled yet are brought in first, which can wait for the pager.
     pub fn copy_for_fork(
         &self,
+        offset: u64,
+        len: u64,
         account: Arc<Account>,
         copies: &mut PageCopies,
     ) -> Result<Memory, Error> {
         if !self.is_ram() {
             return Err(Error::AccessDenied);
         }
-        let count = (self.size / PAGE) as usize;
+        if offset % PAGE != 0
+            || len % PAGE != 0
+            || len == 0
+            || offset.checked_add(len).is_none_or(|end| end > self.size)
+        {
+            return Err(Error::OutOfRange);
+        }
+        let first = (offset / PAGE) as usize;
+        let count = (len / PAGE) as usize;
         let mut pages = Vec::new();
         pages
             .try_reserve_exact(count)
@@ -423,26 +434,62 @@ impl Memory {
         }
         let mut fresh = Fresh(Vec::new());
         let mut seen = alloc::collections::BTreeSet::new();
-        for index in 0..count {
-            if index % FORK_WINDOW_PAGES == 0 {
-                fork_checkpoint()?;
+        // Charged a window at a time, before that window's frames are taken: a fork the account can't pay for
+        // fails without first drawing on the machine's free memory.
+        let mut charge: Option<Charge> = None;
+        let mut sources = Vec::new();
+        sources
+            .try_reserve_exact(FORK_WINDOW_PAGES.min(count))
+            .map_err(|_| Error::NoMemory)?;
+        let mut window = 0;
+        while window < count {
+            fork_checkpoint()?;
+            let n = (count - window).min(FORK_WINDOW_PAGES);
+            let at = (first + window) as u64 * PAGE;
+            // A page a pager hasn't filled has no frame (`page_phys` is 0): copying that would copy physical page 0.
+            self.fault_in(at, n as u64 * PAGE)?;
+            sources.clear();
+            for index in first + window..first + window + n {
+                let source = self.page_phys(index);
+                if source == 0 && self.paged {
+                    // Published frames never change, so this is a pager that answered without one.
+                    return Err(Error::PeerClosed);
+                }
+                if !copies.0.contains_key(&source) && seen.insert(source) {
+                    sources.push(source);
+                }
             }
-            let source = self.page_phys(index);
-            if !copies.0.contains_key(&source) && seen.insert(source) {
-                fresh.0.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                let phys = allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
-                // SAFETY: both frames are resident RAM, the destination is fresh.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        mem::virt(source) as *const u8,
-                        mem::virt(phys) as *mut u8,
-                        PAGE as usize,
-                    )
-                };
-                fresh.0.push((source, phys));
+            if !sources.is_empty() {
+                let bytes = sources.len() as u64 * PAGE;
+                let more = account.reserve(bytes)?;
+                match &mut charge {
+                    Some(charge) => charge.absorb(more),
+                    None => charge = Some(more),
+                }
+                ensure_free(bytes)?;
+                fresh
+                    .0
+                    .try_reserve(sources.len())
+                    .map_err(|_| Error::NoMemory)?;
+                for &source in &sources {
+                    let phys = allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
+                    // SAFETY: both frames are resident RAM, the destination is fresh.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            mem::virt(source) as *const u8,
+                            mem::virt(phys) as *mut u8,
+                            PAGE as usize,
+                        )
+                    };
+                    fresh.0.push((source, phys));
+                }
             }
+            window += n;
         }
-        let charge = account.reserve(fresh.0.len() as u64 * PAGE)?;
+        let charge = match charge {
+            Some(charge) => charge,
+            None => account.reserve(0)?,
+        };
         let set = FrameSet::new_for_fork(fresh.0.iter().map(|&(_, phys)| phys), charge)?;
         let made: Vec<(u64, u64)> = core::mem::take(&mut fresh.0);
         for (i, &(source, _)) in made.iter().enumerate() {
@@ -459,14 +506,14 @@ impl Memory {
             if index % FORK_WINDOW_PAGES == 0 {
                 fork_checkpoint()?;
             }
-            pages.push(copies.0[&self.page_phys(index)].clone());
+            pages.push(copies.0[&self.page_phys(first + index)].clone());
         }
         Ok(Memory {
             paged: false,
             depth: 0,
             _metadata: None,
             _lease: None,
-            size: self.size,
+            size: len,
             kind: Kind::SharedPages(pages),
             writable: self.writable,
             _charge: None,
@@ -1075,5 +1122,35 @@ pub fn audit_test() {
         assert!(matches!(view.read(PAGE, &mut byte), Err(Error::OutOfRange)));
     }
     assert_eq!(account.stats()[0], baseline);
+    {
+        // Fork copies only the mapped window of an object, and charges the child before it takes any frame.
+        let source = Memory::anonymous(64 * PAGE, false, false).unwrap();
+        source.write(5 * PAGE, &[0x77]).unwrap();
+        let child = Account::new(4 * PAGE);
+        let mut copies = PageCopies::new();
+        let copy = source
+            .copy_for_fork(4 * PAGE, 2 * PAGE, child.clone(), &mut copies)
+            .unwrap();
+        assert_eq!(copy.size(), 2 * PAGE);
+        assert_eq!(child.stats()[0], 2 * PAGE);
+        let mut byte = [0];
+        copy.read(PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [0x77]);
+        drop(copy);
+        drop(copies);
+        assert_eq!(child.stats()[0], 0);
+        let budget = 1 << 20;
+        mem::fail_after(budget);
+        let mut copies = PageCopies::new();
+        let failed = source.copy_for_fork(0, 64 * PAGE, child.clone(), &mut copies);
+        let left = mem::fail_after(-1);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        // Only the kernel heap may have grown meanwhile; the copy would take 64 frames.
+        assert!(budget - left < 64, "fork took {} frames before charging", budget - left);
+        drop(copies);
+        assert_eq!(child.stats()[0], 0);
+    }
+    assert_eq!(account.stats()[0], baseline);
+    crate::println!("memory: fork copies the mapped window and charges before it allocates");
     crate::println!("memory: charged bounded views and RAM range confinement passed");
 }

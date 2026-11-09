@@ -237,11 +237,16 @@ impl AddressSpace {
                 crate::memory::fork_checkpoint()?;
                 let mut mapping = original.clone();
                 if let Some(memory) = &original.mem {
-                    mapping.mem = Some(if shared || original.flags & FORK_SHARED != 0 {
-                        memory.clone()
-                    } else {
-                        Arc::new(memory.copy_for_fork(account.clone(), &mut copies)?)
-                    });
+                    if !shared && original.flags & FORK_SHARED == 0 {
+                        // Only the mapped window: the rest of the object isn't the child's.
+                        mapping.mem = Some(Arc::new(memory.copy_for_fork(
+                            original.offset,
+                            original.len,
+                            account.clone(),
+                            &mut copies,
+                        )?));
+                        mapping.offset = 0;
+                    }
                 }
                 // The image is exclusively owned here, never loaded or exposed
                 // through a Process handle. No mapping lock spans installation.
