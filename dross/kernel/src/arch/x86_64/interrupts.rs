@@ -112,6 +112,14 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         // An audit NMI that found the kernel: touch nothing (GS may still be the user's) and let it try again.
         #[cfg(feature = "audit-test")]
         2 if !from_user && AUDIT_NMI.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire).is_ok() => return,
+        // Not the program's doing. Return at once: this runs on the NMI stack, where nothing may switch threads.
+        2 if from_user => {
+            #[cfg(feature = "audit-test")]
+            let _ = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+            println!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip);
+            return;
+        }
+        18 => machine_check(f),
         14 if from_user && sched::current_process().aspace.fault(x86_64::registers::control::Cr2::read_raw(), f.error) => {}
         v @ 0..32 if from_user => user_fault(f, EXCEPTIONS[v as usize]),
         v @ 0..32 => fatal(f, EXCEPTIONS[v as usize]),
@@ -192,6 +200,28 @@ fn user_fault(f: &mut Frame, name: &str) {
         p.name, name, f.vector, f.error, f.rip, cr2, f.rsp
     );
     p.kill(-(f.vector as i64) - 1000);
+}
+
+/// Logs every bank holding an error, then stops the kernel: the hardware state can't be trusted.
+fn machine_check(f: &Frame) -> ! {
+    const MCG_CAP: u32 = 0x179;
+    const MCG_STATUS: u32 = 0x17a;
+    const MC0_STATUS: u32 = 0x401;
+    crate::log::emergency(format_args!(
+        "cpu{}: machine check at {:#x} (cs {:#x}), MCG_STATUS {:#x}",
+        cpu::index(), f.rip, f.cs, cpu::rdmsr(MCG_STATUS)
+    ));
+    let banks = cpu::rdmsr(MCG_CAP) & 0xff;
+    for bank in 0..banks as u32 {
+        let status = cpu::rdmsr(MC0_STATUS + 4 * bank);
+        if status >> 63 == 0 {
+            continue;
+        }
+        let addr = if status >> 58 & 1 != 0 { cpu::rdmsr(MC0_STATUS + 4 * bank + 1) } else { 0 };
+        let misc = if status >> 59 & 1 != 0 { cpu::rdmsr(MC0_STATUS + 4 * bank + 2) } else { 0 };
+        crate::log::emergency(format_args!("  bank {bank}: status {status:#018x} addr {addr:#x} misc {misc:#x}"));
+    }
+    panic!("machine check on cpu {}", cpu::index())
 }
 
 fn fatal(f: &Frame, name: &str) -> ! {

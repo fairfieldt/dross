@@ -261,7 +261,8 @@ pub fn xsave_mask() -> u64 {
 fn init_fpu(index:u32) {
     // SAFETY: enabling FXSR/XMM exceptions/XSAVE in CR4, then XCR0 with the components the CPU has.
     unsafe {
-        Cr4::update(|f| *f |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
+        // MCE: a machine check is reported (and logged) rather than shutting the CPU down.
+        Cr4::update(|f| *f |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE | Cr4Flags::MACHINE_CHECK_EXCEPTION);
         let mask = if Features::detect().avx { 0b111 } else { 0b11 };
         XSAVE_MASK.store(mask, Ordering::Relaxed);
         core::arch::asm!("xsetbv", in("ecx") 0, in("eax") mask as u32, in("edx") (mask >> 32) as u32);
