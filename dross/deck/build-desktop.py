@@ -108,7 +108,12 @@ def font_grants():
 
 
 def full_check_channels(args):
-    return ['channel check-probe', 'channel check-first', 'channel check-second'] if getattr(args, 'full_check', False) else []
+    if not getattr(args, 'full_check', False):
+        return []
+    channels = ['channel check-probe', 'channel check-first', 'channel check-second']
+    if getattr(args, 'profile', 'deck') == 'deck':
+        channels.append('channel launch')
+    return channels
 
 
 def full_check_views(args):
