@@ -36,7 +36,8 @@ required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'all 4 partial ELF preparation failures reclaim account and retry',
             b'all 4 partial thread failures reclaim account and scheduler count', b'FP, FCSR and untrusted TP preservation passed', b'native process and bootstrap passed', b'timer deadlines and event queue passed',
             b'threads and cross-core wakeups passed', b'process IPC, handle transfer and account reclamation passed',
-            b'user fault containment and reclamation passed', b'wired IRQ authority, ACK and UART RX passed', b'rv-smoke: PASS']
+            b'user fault containment and reclamation passed', b'wired IRQ authority, ACK and UART RX passed',
+            b'PLIC bind/close churn on a live interrupt passed', b'rv-smoke: PASS']
 if a.program == 'rv-smoke':
     required.append(b'rv-smoke: native RANDOM boundary and oversized output passed')
 if a.program == 'rv-desktop':
