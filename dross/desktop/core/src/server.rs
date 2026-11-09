@@ -1529,7 +1529,10 @@ impl Server {
                 self.taken.retain(|held| *held != usage);
                 return;
             }
-        } else if self.window_key(key, state, mods, out) || self.composing_key(usage, key, state, mods, out) {
+        } else if self.window_key(key, state, mods, out)
+            || self.composing_key(usage, key, state, mods, out)
+            || (state == KeyState::Repeat && key == Key::Tab && self.taken.contains(&usage))
+        {
             if state == KeyState::Press {
                 self.taken.push(usage);
             }

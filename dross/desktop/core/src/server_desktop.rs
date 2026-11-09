@@ -45,14 +45,43 @@ fn apps(windows: &[Window]) -> Vec<&Window> {
     }
     result
 }
-fn switch_rect(bounds: Rect, count: usize) -> Rect {
-    let width = (count as u32 * 64 + 16).min(bounds.w - 24);
-    Rect::new(
-        (bounds.w - width) as i32 / 2,
-        (bounds.h as i32 - 96) / 2,
-        width,
-        96,
-    )
+struct SwitchLayout {
+    panel: Rect,
+    columns: usize,
+    cell_width: u32,
+}
+impl SwitchLayout {
+    fn entry(&self, index: usize) -> Rect {
+        Rect::new(
+            self.panel.x + 8 + (index % self.columns) as i32 * self.cell_width as i32,
+            self.panel.y + 8 + (index / self.columns) as i32 * 64,
+            self.cell_width.saturating_sub(4),
+            60,
+        )
+    }
+    fn hit(&self, x: i32, y: i32, count: usize) -> Option<usize> {
+        (0..count).find(|i| self.entry(*i).contains(x, y))
+    }
+}
+fn switch_layout(bounds: Rect, count: usize) -> SwitchLayout {
+    let count = count.max(1);
+    let max_rows = ((bounds.h - 40) / 64).max(1) as usize;
+    let columns = (((bounds.w - 40) / 128).max(1) as usize)
+        .max(count.div_ceil(max_rows))
+        .min(count);
+    let rows = count.div_ceil(columns);
+    let width = (columns as u32 * 128 + 16).min(bounds.w - 24);
+    let height = rows as u32 * 64 + 16;
+    SwitchLayout {
+        panel: Rect::new(
+            (bounds.w - width) as i32 / 2,
+            (bounds.h - height) as i32 / 2,
+            width,
+            height,
+        ),
+        columns,
+        cell_width: (width - 16) / columns as u32,
+    }
 }
 fn task_rect(bounds: Rect, index: usize, count: usize) -> Rect {
     let available = bounds.w.saturating_sub(TRAY_W + CLOCK_W + 12);
@@ -154,7 +183,8 @@ impl Server {
     }
     pub(super) fn cycle_apps(&mut self, reverse: bool, modifier: u8, out: &mut Vec<Delivery>) {
         self.dismiss_popup(out);
-        if self.desktop.switcher.is_empty() {
+        let starting = self.desktop.switcher.is_empty();
+        if starting {
             let mut order: Vec<u32> = Vec::new();
             for w in self.windows.iter().rev().filter(|w| !w.popup) {
                 let root = self.root_of(w.id);
@@ -173,8 +203,11 @@ impl Server {
         }
         let count = self.desktop.switcher.len();
         if count != 0 {
-            self.desktop.selected =
-                (self.desktop.selected + if reverse { count - 1 } else { 1 }) % count;
+            self.desktop.selected = if starting && self.focus.is_none() {
+                if reverse { count - 1 } else { 0 }
+            } else {
+                (self.desktop.selected + if reverse { count - 1 } else { 1 }) % count
+            };
             self.add_damage(self.screen.bounds());
         }
     }
@@ -197,12 +230,10 @@ impl Server {
         out: &mut Vec<Delivery>,
     ) -> bool {
         if !self.desktop.switcher.is_empty() && down && !self.down {
-            let panel = switch_rect(self.screen.bounds(), self.desktop.switcher.len());
-            if panel.contains(x, y) {
-                let cell = (panel.w - 16) / self.desktop.switcher.len() as u32;
-                if x >= panel.x + 8 && y >= panel.y + 8 && y < panel.y + 50 {
-                    self.desktop.selected = ((x - panel.x - 8) as usize / cell as usize)
-                        .min(self.desktop.switcher.len() - 1);
+            let layout = switch_layout(self.screen.bounds(), self.desktop.switcher.len());
+            if layout.panel.contains(x, y) {
+                if let Some(index) = layout.hit(x, y, self.desktop.switcher.len()) {
+                    self.desktop.selected = index;
                 }
                 self.finish_switch(true, out);
                 self.down = down;
@@ -293,35 +324,27 @@ pub(super) fn paint(
         return;
     }
     let count = desktop.switcher.len();
-    let panel = switch_rect(bounds, count);
-    let width = panel.w;
-    bevel(c, panel, Theme::FACE, false);
-    let cell = (width - 16) / count as u32;
+    let layout = switch_layout(bounds, count);
+    bevel(c, layout.panel, Theme::FACE, false);
     for (i, id) in desktop.switcher.iter().enumerate() {
-        let r = Rect::new(
-            panel.x + 8 + i as i32 * cell as i32,
-            panel.y + 8,
-            cell.saturating_sub(2),
-            42,
-        );
+        let r = layout.entry(i);
         if i == desktop.selected {
             bevel(c, r, Theme::TAB, true);
         }
         if let Some(w) = windows.iter().find(|w| w.id == *id) {
             desktop
                 .icon(w.owner)
-                .paint(c, r.x + (r.w as i32 - 16) / 2, r.y + 12);
-        }
-        if i == desktop.selected
-            && let Some(w) = windows.iter().find(|w| w.id == *id)
-        {
-            title(
-                c,
-                w,
-                panel.x + 10,
-                panel.y + 65,
-                Rect::new(panel.x + 10, panel.y + 60, width - 20, 28),
-            );
+                .paint(c, r.x + (r.w as i32 - 16) / 2, r.y + 8);
+            let clip = Rect::new(r.x + 4, r.y + 36, r.w.saturating_sub(8), 20);
+            let width = w
+                .title_mask
+                .as_ref()
+                .map_or_else(
+                    || w.title.chars().count() as u32 * crate::canvas::char_w() as u32,
+                    |mask| mask.width,
+                )
+                .min(clip.w);
+            title(c, w, clip.x + (clip.w - width) as i32 / 2, clip.y, clip);
         }
     }
 }
