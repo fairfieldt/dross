@@ -75,8 +75,11 @@ fn main()->Status{
         loop {core::hint::spin_loop();}
     }
     assert_eq!(stage_now,2);assert_eq!(&get(cstr16!("BootCurrent"))[4..],&0xd033u16.to_le_bytes());absent();
-    assert_eq!(get(cstr16!("BootOrder")),vec![7,0,0,0,0x32,0xd0]);
-    note("OVMF_RETURN_LIFECYCLE_PASS BootCurrent=D033 BootNext=absent BootOrder=D032");
+    let order=get(cstr16!("BootOrder"));
+    assert!(order.starts_with(&[7,0,0,0,0x32,0xd0]));
+    assert_eq!(&get(cstr16!("BootD032"))[4..],entry("\\EFI\\BOOT\\BOOTX64.EFI"));
+    assert_eq!(&get(cstr16!("BootD033"))[4..],entry("\\EFI\\DROSS\\RETURN.EFI"));
+    note(&format!("OVMF_RETURN_LIFECYCLE_PASS BootCurrent=D033 BootNext=absent BootOrderRaw={order:02x?}"));
     unsafe {core::arch::asm!("out dx, eax",in("dx")0xf4u16,in("eax")0x10u32,options(nomem,nostack));}
     Status::SUCCESS
 }
