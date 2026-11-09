@@ -10,8 +10,11 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'stability'))
+import boot_return_policy
 OUT = ROOT / 'target/deck-smoke'
 
 def run(args, **kwargs):
@@ -45,8 +48,27 @@ def main():
     package(files, target, OUT)
 
 
+def validate_boot_modules(files):
+    """Only the loader can manufacture the authenticated return-status handoff."""
+    for name in files:
+        effective=name.encode()[:31].split(b'\0',1)[0]
+        if effective==b'boot.return.status':
+            raise ValueError('boot.return.status is reserved for the loader')
+        if effective==b'boot.return' and name!='boot.return':
+            raise ValueError('boot.return requires its exact module name')
+    if 'boot.return' in files:
+        boot_return_policy.parse_policy(files['boot.return'])
+        image=files.get('init',b'')
+        if (len(image)<64 or image[:7]!=b'\x7fELF\x02\x01\x01'
+                or struct.unpack_from('<HH',image,16)!=(2,62)):
+            raise ValueError('boot.return requires the native x86-64 init image')
+        if 'boot.trace' in files:
+            raise ValueError('boot.return cannot be packaged with boot.trace')
+
+
 def package(files, target, out, private_names=()):
     """Package prebuilt kernel/modules with the same loader and hash manifest."""
+    validate_boot_modules(files)
     private_names = frozenset(private_names)
     private = bool(private_names)
     if not private_names.issubset(files):
