@@ -141,9 +141,14 @@ impl Directory {
 
     /// A capability for a directory below this one, read-only unless `writable` and this one is writable.
     pub fn open_directory(&mut self, path: &str, writable: bool, deadline: Deadline) -> Result<Directory, FileError> {
+        Directory::new(self.open_directory_endpoint(path, writable, deadline)?)
+    }
+
+    /// A fresh, unused directory connection for delegation to another process.
+    pub fn open_directory_endpoint(&mut self, path: &str, writable: bool, deadline: Deadline) -> Result<OwnedHandle, FileError> {
         let flag = u32::from(writable).to_le_bytes();
         let (_, handle) = self.call(directory_ops::OPEN_DIRECTORY, &[&flag, path.as_bytes()], deadline)?;
-        Directory::new(handle.ok_or(FileError::Failed)?)
+        handle.ok_or(FileError::Failed)
     }
 
     /// What is in this directory, from `cursor` (0 to start). The second value is the next cursor, or 0 at the end.

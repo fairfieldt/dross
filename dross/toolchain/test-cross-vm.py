@@ -39,7 +39,8 @@ command = [f'qemu-system-{args.arch}', '-machine', 'virt,gic-version=3' if args.
            '-accel', 'tcg,thread=multi', '-cpu', 'cortex-a72' if args.arch == 'aarch64' else 'sifive-u54',
            '-smp', str(args.smp), '-m', '512M', '-kernel', str(out / 'kernel.Image'),
            '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
-record = snapshot(DROSS, args.out, app, command)
+record = snapshot(DROSS, args.out, app, command,
+                  paths=['toolchain', 'abi', 'kernel', 'user/rt', 'stage-image.py'])
 record['elf'] = check(app, args.arch)
 start = time.monotonic()
 with (args.out / 'serial.log').open('w') as log:

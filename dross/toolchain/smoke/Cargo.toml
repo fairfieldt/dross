@@ -8,6 +8,7 @@ license = "MIT"
 
 [dependencies]
 dross-host = { path = "../host" }
+dross-rt = { path = "../../user/rt", default-features = false }
 
 [profile.dev]
 panic = "abort"

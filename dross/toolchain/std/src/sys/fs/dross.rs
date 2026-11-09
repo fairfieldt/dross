@@ -63,6 +63,7 @@ fn count(n: isize) -> io::Result<usize> {
     }
 }
 fn native_path(path: &Path) -> io::Result<String> {
+    let path = crate::sys::paths::resolve(path)?;
     let mut parts = Vec::new();
     for component in path.components() {
         match component {

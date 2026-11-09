@@ -143,7 +143,7 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
         let t = g.next;
         g.next += 1;
         g.waiters.push_back((t, me.clone()));
-        sched::prepare_block(&me, deadline_tsc);
+        sched::prepare_block_unless_killed(&me, deadline_tsc);
         t
     };
     loop {
@@ -166,6 +166,6 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
             return Err(ParkError::Interrupted);
         }
         // Woken for something else (a timer of an earlier wait): wait again.
-        sched::prepare_block(&me, deadline_tsc);
+        sched::prepare_block_unless_killed(&me, deadline_tsc);
     }
 }

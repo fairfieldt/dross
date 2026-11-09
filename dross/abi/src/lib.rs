@@ -13,6 +13,12 @@ pub mod io;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// Read up to MSG_BYTES bytes from a channel, preserving an unread message
+    /// tail for every reader. Rejects messages carrying handles. A zero-length
+    /// message returns zero; PeerClosed is reported only after queued data.
+    pub const CHANNEL_READ_BYTES: u64 = 113;
+    /// The caller's process ID; grants no handle authority.
+    pub const PROCESS_SELF_ID: u64 = 114;
     /// Read bytes of an immutable target-native execution snapshot.
     pub const EXECUTION_READ: u64 = 105;
     /// Synchronize instruction caches for an executable user address range.

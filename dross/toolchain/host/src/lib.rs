@@ -3,6 +3,8 @@
 extern crate alloc;
 mod files;
 mod network;
+mod pipes;
+mod process;
 use core::{
     alloc::{GlobalAlloc, Layout},
     sync::atomic::{AtomicU32, AtomicU64},
@@ -46,15 +48,18 @@ extern "C" fn _start(bootstrap: u64) -> ! {
             .unwrap_or(0),
         core::sync::atomic::Ordering::Release,
     );
-    ARGS.with(|args| {
-        args.push(boot.value("program").unwrap_or("app").as_bytes().to_vec());
-        args.extend(
-            boot.values
-                .iter()
-                .filter(|(key, _)| key == "arg")
-                .map(|(_, value)| value.as_bytes().to_vec()),
-        );
-    });
+    let child_startup = process::initialize(&mut boot).unwrap_or_else(|_| sys::exit(126));
+    if !child_startup {
+        ARGS.with(|args| {
+            args.push(boot.value("program").unwrap_or("app").as_bytes().to_vec());
+            args.extend(
+                boot.values
+                    .iter()
+                    .filter(|(key, _)| key == "arg")
+                    .map(|(_, value)| value.as_bytes().to_vec()),
+            );
+        });
+    }
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "files") {
         files::initialize(boot.handles.swap_remove(index).1);
     }

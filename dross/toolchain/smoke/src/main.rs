@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 extern crate dross_host;
+mod pipes;
+mod process;
 thread_local! { static LOCAL: Cell<usize> = const { Cell::new(0) }; }
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
 struct OnDrop;
@@ -201,10 +203,13 @@ fn udp() {
     );
 }
 fn main() {
+    process::child();
+    assert!(std::process::id() > 0);
     if dross_host::has_console() {
         use std::io::Write;
         std::io::stdout().write_all(b"BIN\xff\0END").unwrap();
     }
+    pipes::check();
     udp();
     if dross_host::has_wall_clock() {
         let before = std::time::SystemTime::now()
@@ -253,6 +258,7 @@ fn main() {
     assert!(std::env::var("DROSS_STD_TEST").is_err());
     if dross_host::has_files() {
         files();
+        process::check();
     } else {
         assert_eq!(
             std::fs::read("unavailable").unwrap_err().kind(),
