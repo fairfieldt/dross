@@ -222,7 +222,8 @@ def main():
     parser.add_argument('--batch', choices=BATCHES, default='probe')
     parser.add_argument('--label', help='new evidence directory name when repeating a focused run')
     parser.add_argument('--case', action='append', default=[], help='dotted unittest name for --batch one')
-    parser.add_argument('--cpus', type=int, choices=range(1, 5), default=4)
+    parser.add_argument('--cpus', type=int, choices=range(1, 65), default=4, metavar='1-64',
+                        help="harts, up to the kernel's 64")
     parser.add_argument('--memory', default='2G')
     parser.add_argument('--timeout', type=float, default=7200)
     args = parser.parse_args()

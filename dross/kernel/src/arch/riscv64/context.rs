@@ -28,10 +28,11 @@ pub fn idle_wait() {
     // of 100 wakes a second per idle hart. 4 stalls in 11 boots without, none in 15 with, boots alternating:
     // results/rv64-gpu-20261106/stall2/{n,m}*.log.
     crate::platform::arm_timer_by(crate::platform::ticks() + crate::time::ns_to_tsc(10_000_000));
-    // WFI wakes for an interrupt enabled in sie even while SIE is clear; it is taken in the window after, and the idle
-    // loop checks again. With SIE set at the WFI, one already pending would be taken first and return to the WFI.
     unsafe {
-        asm!("wfi", "csrsi sstatus, 2", "nop", "csrci sstatus, 2");
+        // WFI resumes for locally enabled interrupts with SIE clear. Handle them after WFI so a local wake
+        // during interrupt-time thread reaping returns to the idle loop's queue check, not another WFI.
+        // Reproduction and ordering control: results/five-idle-reap{,-control}-20261109/.
+        asm!("wfi", "csrsi sstatus, 2", "csrci sstatus, 2");
     }
 }
 pub fn page_root() -> u64 {
@@ -71,8 +72,22 @@ pub unsafe fn prepare_stack(top: u64, mut regs: UserRegisters) -> u64 {
     }
     sw
 }
+/// Continues in `f(arg)` on `stack`, never to return, recording `stack` at `slot` with the stack pointer unless
+/// `slot` is null.
+/// SAFETY: `stack` is mapped and nothing else uses it.
+pub unsafe fn run_on_stack(slot: *mut crate::arch::StackBounds, stack: crate::arch::StackBounds, f: extern "C" fn(u64) -> !, arg: u64) -> ! {
+    unsafe {
+        asm!(
+            "beqz {slot}, 1f", "sd {limit}, 0({slot})", "sd {top}, 8({slot})", "1:", "mv sp, {top}", "jalr {f}",
+            slot = in(reg) slot, limit = in(reg) stack.limit, top = in(reg) stack.top, f = in(reg) f, in("a0") arg,
+            options(noreturn)
+        )
+    }
+}
 unsafe extern "C" {
-    pub fn switch_stack(save: *mut u64, next: u64);
+    /// Saves this thread's stack pointer at `save` and continues on `next`, recording `stack` at `slot` with it. x86
+    /// keeps no stack bounds and ignores the last two.
+    pub fn switch_stack(save: *mut u64, next: u64, slot: *mut crate::arch::StackBounds, limit: u64, top: u64);
     fn thread_start();
     fn save_fp(at: u64);
     fn restore_fp(at: u64);

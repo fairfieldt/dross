@@ -901,6 +901,7 @@ fn run_common(
         logical_height,
         scale
     );
+    let boot_epoch = b.value_u64("boot-epoch").filter(|v| *v != 0);
     let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
     if let Some(layouts) = b.value("layout") {
@@ -1317,6 +1318,7 @@ fn run_common(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
+        server.set_wall_time(boot_epoch.map(|epoch| epoch.saturating_add(sys::clock() / 1_000_000_000)));
         if render(&mut server, &mut display).is_err() {
             return 1;
         }

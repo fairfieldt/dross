@@ -14,7 +14,8 @@ from fdt_entropy import with_seed
 p = argparse.ArgumentParser()
 p.add_argument('--program', choices=['rv-smoke', 'rv-desktop'], default='rv-smoke')
 p.add_argument('--machine', choices=['virt', 'sifive_u'], default='sifive_u')
-p.add_argument('--cpus', type=int, choices=range(1, 9), default=4, help='application harts (at most 4 on sifive_u)')
+p.add_argument('--cpus', type=int, choices=range(1, 65), default=4, metavar='1-64',
+               help='application harts, up to the kernel\'s 64 (at most 4 on sifive_u)')
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
@@ -22,7 +23,9 @@ p.add_argument('--initrd', type=Path, help='module bundle, for rv-desktop with M
 p.add_argument('--memory', default='256M')
 p.add_argument('--require', action='append', default=[], help='another line the log must contain')
 p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
-p.add_argument('--overflow-test', action='store_true', help='overflow a kernel stack, which must be reported')
+p.add_argument('--overflow-test', nargs='?', const='fresh', choices=['fresh', 'boot', 'far', 'irq'],
+               help='overflow a kernel stack, which must be reported: a fresh one (default), the boot CPU\'s own, '
+                    'by a jump past the guard page, or by an interrupt after that jump')
 a = p.parse_args()
 if a.machine == 'sifive_u' and a.cpus > 4:
     p.error('sifive_u has 4 application harts')
@@ -46,7 +49,7 @@ elif a.machine == 'sifive_u':
     seeded.write_bytes(with_seed(seeded.read_bytes(), os.urandom(32)))
     cmd += ['-dtb', str(seeded)]
 if a.overflow_test:
-    cmd += ['-append', 'dross.overflow-test']
+    cmd += ['-append', f'dross.overflow-test={a.overflow_test}']
 required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'page-table allocation rollback and retry passed',
             b'all 4 partial ELF preparation failures reclaim account and retry',
@@ -62,7 +65,7 @@ if a.program == 'rv-desktop':
 required.append(b'physical DMA pin, rollback and quiescent reclamation passed')
 required += [line.encode() for line in a.require]
 if a.overflow_test:
-    required = [b'audit: overflowing a', b'panic on cpu 0', b'kernel stack overflow: sepc']
+    required = [b'audit: overflowing ', b'panic on cpu 0', b'kernel stack overflow: sepc']
 with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector()

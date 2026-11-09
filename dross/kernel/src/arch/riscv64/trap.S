@@ -5,18 +5,17 @@ trap_entry:
     csrrw sp, sscratch, sp
     bnez sp, 1f
     csrrw sp, sscratch, sp
-    // From the kernel, on the stack it was using. If that ran into the guard page below, pushing the frame faults
-    // again, and so on until the frames reach whatever is mapped below, such as another stack. So look first.
-    // sscratch is zero in the kernel: it holds t0 meanwhile.
+    // From the kernel, on the stack it was using. If that ran into the guard page below, or past it, pushing the
+    // frame faults again, and so on until the frames reach whatever is mapped below, such as another stack. So look
+    // first: the frame must fit between the stack's limit and its top, which change only with the stack pointer.
+    // sscratch is zero in the kernel: it holds t0 meanwhile. tp is zero only before cpu::init.
     csrw sscratch, t0
     beqz tp, 5f
     ld t0, {STACK_LIMIT}(tp)
-    beqz t0, 5f
-    // Bytes of the frame that would land below the stack: 1 to 64 KiB is an overflow.
-    sub t0, t0, sp
-    addi t0, t0, 559
-    srli t0, t0, 16
-    beqz t0, kernel_stack_overflow
+    addi t0, t0, 560
+    bltu sp, t0, kernel_stack_overflow
+    ld t0, {STACK_TOP}(tp)
+    bltu t0, sp, kernel_stack_outside
 5:
     csrr t0, sscratch
     csrw sscratch, zero
@@ -190,8 +189,13 @@ trap_return:
     sret
 
 // Reports from this CPU's panic stack, which is the stack checked from then on. Nothing returns here; if the
-// report overflows that stack too, the CPU stops.
+// report goes wrong on that stack too, the CPU stops.
 kernel_stack_overflow:
+    li a7, 0
+    j 7f
+kernel_stack_outside:
+    li a7, 1
+7:
     csrw sscratch, zero
     mv a2, sp
     ld a4, {PANIC_STACK}(tp)
@@ -200,11 +204,14 @@ kernel_stack_overflow:
     ld a6, {STACK_LIMIT}(tp)
     beq a5, a6, 6f
     sd a5, {STACK_LIMIT}(tp)
+    sd a4, {STACK_TOP}(tp)
     mv sp, a4
+    mv a4, a7
+    mv a5, a6
     csrr a0, sepc
     csrr a1, stval
     csrr a3, scause
-    call rv_kernel_stack_overflow
+    call rv_kernel_stack_fault
 6:
     wfi
     j 6b

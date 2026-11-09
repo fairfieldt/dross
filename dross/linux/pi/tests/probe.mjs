@@ -1,0 +1,23 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import tls from 'node:tls';
+import {createRequire} from 'node:module';
+import { spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+assert.match(fs.readFileSync('/proc/version', 'utf8'), /dross/);
+console.log('DROSS-NODE', process.version, process.platform, process.arch);
+fs.writeFileSync('/tmp/pi-probe', 'real fs');
+assert.equal(fs.readFileSync('/tmp/pi-probe', 'utf8'), 'real fs');
+assert.equal(crypto.randomBytes(32).length, 32);
+assert.equal(spawnSync('/bin/sh', ['-c', 'printf subprocess'], {encoding:'utf8'}).stdout, 'subprocess');
+await new Promise((resolve, reject) => {
+ const w = new Worker('require("node:worker_threads").parentPort.postMessage(42)', {eval:true});
+ w.on('message', n => {assert.equal(n, 42); resolve();}); w.on('error', reject);
+});
+assert.ok(tls.rootCertificates.length>100);
+assert.ok(new RegExp('^\\p{RGI_Emoji}$','v').test('😀'));
+const photon=createRequire(import.meta.url)('/opt/pi/node_modules/@silvia-odwyer/photon-node');
+const image=new photon.PhotonImage(new Uint8Array([255,0,0,255]),1,1);
+assert.equal(image.get_width(),1);image.free();
+console.log('DROSS-NODE-PROBE PASS fs, crypto, processes, workers, trust roots and pi WASM image addon');

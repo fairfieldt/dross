@@ -14,7 +14,7 @@ DROSS = HERE.parent
 parser = argparse.ArgumentParser()
 parser.add_argument('--arch', choices=['aarch64', 'riscv64'], required=True)
 parser.add_argument('--out', type=Path, required=True)
-parser.add_argument('--smp', type=int, choices=range(1, 5), default=4)
+parser.add_argument('--smp', type=int, choices=range(1, 65), default=4, metavar='1-64', help="CPUs, up to the kernel's 64")
 args = parser.parse_args()
 args.out = args.out.resolve()
 args.out.mkdir(parents=True, exist_ok=True)

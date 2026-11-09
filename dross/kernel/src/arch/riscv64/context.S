@@ -16,7 +16,10 @@ switch_stack:
     sd s10, 88(sp)
     sd s11, 96(sp)
     sd sp, 0(a0)
+    // The stack pointer and the bounds trap.S checks it against change together: nothing between can trap.
     mv sp, a1
+    sd a3, 0(a2)
+    sd a4, 8(a2)
     ld ra, 0(sp)
     ld s0, 8(sp)
     ld s1, 16(sp)

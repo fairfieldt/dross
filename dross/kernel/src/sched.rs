@@ -274,9 +274,9 @@ pub fn audit_test() {
     crate::println!("sched: stopped process rejects thread publication");
 }
 
-/// Turns the code running on this CPU (boot flow) into its idle thread.
-pub fn init_cpu() {
-    let pc = cpu::this();
+/// Makes `pc`'s idle thread, which runs on the stack the CPU starts on. Device-tree boards do this for each CPU
+/// before starting it, so that the CPU itself allocates nothing.
+pub fn prepare_cpu(pc: &cpu::PerCpu) {
     let idle = Arc::new(Thread {
         upcall: AtomicBool::new(false),
         tid: 0,
@@ -299,11 +299,20 @@ pub fn init_cpu() {
         killed: AtomicBool::new(false),
         xsave: AtomicU64::new(0),
     });
+    pc.sched.rq.lock().idle = Some(idle);
+}
+
+/// Turns the code running on this CPU (boot flow) into its idle thread.
+pub fn init_cpu() {
+    let pc = cpu::this();
+    if pc.sched.rq.lock().idle.is_none() {
+        prepare_cpu(pc);
+    }
+    let mut rq = pc.sched.rq.lock();
+    let idle = rq.idle.clone().expect("idle thread");
     // The idle thread runs on the CPU's boot stack, which is never freed: keep it out of `Drop`.
     core::mem::forget(idle.clone());
-    let mut rq = pc.sched.rq.lock();
-    rq.current = Some(idle.clone());
-    rq.idle = Some(idle);
+    rq.current = Some(idle);
     rq.cr3 = arch::page_root();
 }
 
@@ -818,17 +827,19 @@ pub fn schedule() {
     let save = cur.ksp.get();
     // SAFETY: next's ksp was saved when it left its CPU (this one) or prepared by spawn_user.
     let next_sp = unsafe { *next.ksp.get() };
-    let next_stack = next.kstack.load(Ordering::Relaxed);
+    let next_stack = match next.kstack.load(Ordering::Relaxed) {
+        0 => crate::arch::StackBounds::default(),
+        limit => crate::arch::StackBounds { limit, top: next.kstack_top() },
+    };
     drop(next);
     drop(cur);
     MutexGuard::leak(rq);
     // SAFETY: the guard was leaked above; release the lock before leaving this stack. Interrupts are off, so
     // nothing on this CPU can take it in between; other CPUs only queue threads here.
     unsafe { pc.sched.rq.force_unlock() };
-    // As late as it can be: a trap between here and the switch is checked against the next thread's stack.
-    cpu::this().set_stack_limit(next_stack);
+    let (slot, stack) = cpu::this().next_stack(next_stack);
     // SAFETY: switches stacks; `save` stays valid (the thread is referenced from the run queue or reap slot).
-    unsafe { arch::switch_stack(save, next_sp) };
+    unsafe { arch::switch_stack(save, next_sp, slot, stack.limit, stack.top) };
     after_switch();
 }
 

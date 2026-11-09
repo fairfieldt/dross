@@ -71,8 +71,22 @@ pub unsafe fn prepare_stack(top: u64, regs: UserRegisters) -> u64 {
     }
     sw
 }
+/// Continues in `f(arg)` on `stack`, never to return, recording `stack` at `slot` with the stack pointer unless
+/// `slot` is null.
+/// SAFETY: `stack` is mapped and nothing else uses it.
+pub unsafe fn run_on_stack(slot: *mut crate::arch::StackBounds, stack: crate::arch::StackBounds, f: extern "C" fn(u64) -> !, arg: u64) -> ! {
+    unsafe {
+        core::arch::asm!(
+            "cbz {slot}, 1f", "stp {limit}, {top}, [{slot}]", "1:", "mov sp, {top}", "blr {f}",
+            slot = in(reg) slot, limit = in(reg) stack.limit, top = in(reg) stack.top, f = in(reg) f, in("x0") arg,
+            options(noreturn)
+        )
+    }
+}
 unsafe extern "C" {
-    pub fn switch_stack(save: *mut u64, next: u64);
+    /// Saves this thread's stack pointer at `save` and continues on `next`, recording `stack` at `slot` with it. x86
+    /// keeps no stack bounds and ignores the last two.
+    pub fn switch_stack(save: *mut u64, next: u64, slot: *mut crate::arch::StackBounds, limit: u64, top: u64);
     fn thread_start();
     fn save_fp(at: u64);
     fn restore_fp(at: u64);
