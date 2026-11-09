@@ -88,8 +88,10 @@ RV64 retains the compatibility session pending native asset provisioning.
 ARM and software-only VM profiles keep that existing software path; they do not
 advertise a hardware-only adapter as playable. The launcher's `gpu-hardware=1`
 bootstrap profile selects the additional entry, with explicit `gpu-backend` and,
-for Vulkan, `gpu-bus`. Mac uses bus06/gpu1.sock for both windowd and native import;
-Deck uses bus04. RV uses GLES/r600 and GPU readback, with no Vulkan bus selector.
+for Vulkan, `gpu-bus`. Mac uses bus06 for both windowd and native import;
+Deck uses bus04. Each Dross process receives its own delegated GPU channels;
+Unix sockets remain the Linux VFIO transport. RV uses GLES/r600 and GPU readback,
+with no Vulkan bus selector.
 This does not establish cross-D700 import or acceptance of a second GPU's work.
 
 The launcher supplies client/server/graphics images and retains a private session-control
