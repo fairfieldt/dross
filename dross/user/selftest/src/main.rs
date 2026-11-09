@@ -652,6 +652,50 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("null system call", true, &alloc::format!("(median {}.{} ns per call, {}.{} to {}.{} over 21 runs of 20000)",
         tenths / 10, tenths % 10, runs[0] / 2_000 / 10, runs[0] / 2_000 % 10, runs[20] / 2_000 / 10, runs[20] / 2_000 % 10));
 
+    // Duplicating and closing a channel handle: this once asked for a trace of every channel at each close.
+    {
+        let (x, y) = sys::channel_create().unwrap();
+        let start = sys::clock();
+        for _ in 0..20_000 {
+            sys::close(sys::dup(x, rights::ALL).unwrap()).unwrap();
+        }
+        let ns = (sys::clock() - start) / 20_000;
+        t.check("dup and close", true, &alloc::format!("({ns} ns per pair over 20000)"));
+        sys::close(x).unwrap();
+        sys::close(y).unwrap();
+    }
+    // Messages streamed to a thread on another CPU, as fast as the queue takes them.
+    if cpus > 1 {
+        const COUNT: u64 = 50_000;
+        let (p, q) = sys::channel_create().unwrap();
+        let received = Arc::new(AtomicU64::new(0));
+        let counted = received.clone();
+        let reader = thread::spawn_joinable(1, move || {
+            let mut b = [0u8; 256];
+            while counted.load(Ordering::Relaxed) < COUNT && sys::channel_read(q, &mut b, &mut [], FOREVER).is_ok() {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        let payload = [7u8; 256];
+        let start = sys::clock();
+        let mut sent = 0;
+        while sent < COUNT {
+            match sys::channel_write(p, &payload, &[]) {
+                Ok(()) => sent += 1,
+                Err(Error::ShouldWait) => sys::yield_now(),
+                Err(_) => break,
+            }
+        }
+        reader.join().unwrap();
+        let ns = sys::clock() - start;
+        let got = received.load(Ordering::Relaxed);
+        t.check("channel stream", got == COUNT, &alloc::format!("({} messages of 256 bytes a second, cpu 0 -> 1)",
+            COUNT * 1_000_000_000 / ns.max(1)));
+        sys::close(p).unwrap();
+        sys::close(q).unwrap();
+    }
+
     // Round trips to a thread on another CPU.
     if cpus > 1 {
         let (p, q) = sys::channel_create().unwrap();
