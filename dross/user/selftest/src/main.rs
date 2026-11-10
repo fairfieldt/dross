@@ -446,6 +446,21 @@ fn run_all(b: &Bootstrap) -> i32 {
     // The kernel writes control characters in a program's log line as \xNN (the harness looks for this line).
     sys::log("log line escapes \x1b[31m and \n[    0.000000] end");
 
+    // A line written to the log in pieces as a stream (as eprintln! does) is logged whole, once its newline comes;
+    // an unfinished one waits, and is logged whole too after its time limit.
+    if let Some(system) = b.handle("resource/system") {
+        for piece in ["log stream: CRTC", "0", " ends at frame", "1357", ", ", "482", " completed flips\npartial ", "line"] {
+            sys::log_stream(piece.as_bytes());
+        }
+        let whole = log_has(system, "selftest: log stream: CRTC0 ends at frame1357, 482 completed flips");
+        let pieces = log_has(system, "selftest: 482") || log_has(system, "selftest:  completed flips");
+        let waiting = !log_has(system, "selftest: partial line");
+        thread::sleep(dross_rt::deadline::Duration::from_millis(300));
+        let timed_out = log_has(system, "selftest: partial line");
+        t.check("log stream pieces make whole lines", whole && !pieces && waiting && timed_out,
+            &alloc::format!("(whole {whole}, pieces {pieces}, waiting {waiting}, after the limit {timed_out})"));
+    }
+
     // A read into a bad buffer fails without taking the message.
     {
         let mut buf = [0u8; 16];
@@ -836,6 +851,24 @@ fn run_all(b: &Bootstrap) -> i32 {
 
     println!("{} passed, {} failed", t.passed, t.failed);
     if t.failed == 0 { 0 } else { 1 }
+}
+
+/// Whether a kernel log record (LOG_READ) ends with exactly `line`.
+fn log_has(system: Handle, line: &str) -> bool {
+    let mut cursor = 0u64;
+    let mut record = alloc::vec![0u8; 16 << 10];
+    while let Ok(n) = sys::raw(dross_abi::sys::LOG_READ,
+        [system.0 as u64, &mut cursor as *mut u64 as u64, record.as_mut_ptr() as u64, record.len() as u64, 0, 0])
+    {
+        let text = &record[..n as usize];
+        let text = text.strip_suffix(b"\n").unwrap_or(text);
+        if let Some(at) = text.iter().position(|&b| b == b';') {
+            if &text[at + 1..] == line.as_bytes() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn backing_bytes() -> u64 {

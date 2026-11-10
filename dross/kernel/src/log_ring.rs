@@ -295,3 +295,111 @@ pub fn flush() {
 pub fn before_kernel_line(write: Piece) {
     write_out(None, write);
 }
+
+/// Bytes a process has written to the log as a stream (`log::STREAM`, a program's stderr) after its last newline.
+/// They become a line at the next newline, at `MAX_PARTIAL` bytes, `PARTIAL_NS` after the first of them, or when the
+/// process ends: a program that writes a line in pieces (Rust's eprintln! writes each formatted piece) logs it whole.
+pub struct Partial {
+    bytes: alloc::vec::Vec<u8>,
+    /// When the first of `bytes` came (ns).
+    since_ns: u64,
+}
+impl Partial {
+    pub const fn new() -> Self {
+        Self { bytes: alloc::vec::Vec::new(), since_ns: 0 }
+    }
+}
+const MAX_PARTIAL: usize = 4096;
+pub const PARTIAL_NS: u64 = 100_000_000;
+/// Processes that may have bytes in `Partial`, for the idle loop to finish after `PARTIAL_NS`.
+static PARTIALS: Mutex<alloc::vec::Vec<alloc::sync::Weak<crate::process::Process>>> =
+    Mutex::new(alloc::vec::Vec::new());
+
+fn stream_line(p: &crate::process::Process, line: &[u8]) {
+    if p.log_allowed(line.len() as u64 + 1) {
+        user_line(&p.name, line);
+    }
+}
+
+/// `LOG` with `log::STREAM`: adds `data` to `p`'s stream, logging each line it completes.
+pub fn stream(p: &alloc::sync::Arc<crate::process::Process>, data: &[u8]) {
+    let mut lines = alloc::vec::Vec::new();
+    let started = {
+        let mut partial = p.log_partial.lock();
+        let was_empty = partial.bytes.is_empty();
+        for &b in data {
+            if b == b'\n' {
+                lines.push(core::mem::take(&mut partial.bytes));
+            } else {
+                if partial.bytes.try_reserve(1).is_err() {
+                    break;
+                }
+                partial.bytes.push(b);
+                if partial.bytes.len() >= MAX_PARTIAL {
+                    lines.push(core::mem::take(&mut partial.bytes));
+                }
+            }
+        }
+        // A newly started remainder waits at most PARTIAL_NS from now.
+        let started = !partial.bytes.is_empty() && (was_empty || !lines.is_empty());
+        if started {
+            partial.since_ns = crate::time::now_ns();
+        }
+        started
+    };
+    if started {
+        let mut partials = PARTIALS.lock();
+        if partials.try_reserve(1).is_ok() {
+            partials.push(alloc::sync::Arc::downgrade(p));
+        }
+    }
+    for line in lines {
+        stream_line(p, &line);
+    }
+}
+
+/// Logs what `p` has written since its last newline, if anything.
+pub fn flush_partial(p: &crate::process::Process) {
+    let bytes = core::mem::take(&mut p.log_partial.lock().bytes);
+    if !bytes.is_empty() {
+        stream_line(p, &bytes);
+    }
+}
+
+/// When the oldest unfinished stream line is due to be logged anyway (ns), if there is one.
+pub fn partial_due() -> Option<u64> {
+    let mut partials = PARTIALS.lock();
+    let mut due = None::<u64>;
+    partials.retain(|weak| match weak.upgrade() {
+        Some(p) => {
+            let partial = p.log_partial.lock();
+            let keep = !partial.bytes.is_empty();
+            if keep {
+                let at = partial.since_ns.saturating_add(PARTIAL_NS);
+                due = Some(due.map_or(at, |d| d.min(at)));
+            }
+            keep
+        }
+        None => false,
+    });
+    due
+}
+
+/// For the idle loop: logs every unfinished stream line older than `PARTIAL_NS`.
+pub fn flush_due_partials() {
+    let now = crate::time::now_ns();
+    let due: alloc::vec::Vec<_> = {
+        let partials = PARTIALS.lock();
+        partials.iter().filter_map(alloc::sync::Weak::upgrade).collect()
+    };
+    for p in due {
+        let bytes = {
+            let mut partial = p.log_partial.lock();
+            if partial.bytes.is_empty() || now.saturating_sub(partial.since_ns) < PARTIAL_NS {
+                continue;
+            }
+            core::mem::take(&mut partial.bytes)
+        };
+        stream_line(&p, &bytes);
+    }
+}
