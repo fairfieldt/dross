@@ -115,6 +115,14 @@ if [ $status -eq 33 ] && ! grep -q "$fault_pattern" "$log"; then
     echo "qemu: no IOMMU fault for the edu device's unmapped DMA" >&2
     exit 1
 fi
+# selftest's log-wait child logs part of a line, waits with LOG WAIT, then writes straight to COM1: the line must be on
+# the console before the wait returned.
+logged=$(grep -abo 'log wait: partial line' "$log" | head -1 | cut -d: -f1 || true)
+returned=$(grep -abo 'log wait returned' "$log" | head -1 | cut -d: -f1 || true)
+if [ -n "$logged$returned" ] && { [ -z "$logged" ] || [ -z "$returned" ] || [ "$logged" -gt "$returned" ]; }; then
+    echo "qemu: selftest's partial log line was not on the console when LOG WAIT returned" >&2
+    exit 1
+fi
 # isa-debug-exit: (value << 1) | 1; the kernel writes 0x10 for success.
 case $status in
 33) echo "qemu: boot ok"; exit 0 ;;

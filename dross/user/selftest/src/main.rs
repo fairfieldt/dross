@@ -83,18 +83,31 @@ fn main(boot: Handle) -> i32 {
             0
         }
         "serial" => {
-            let r = b.handle("resource/com1").expect("com1");
-            sys::ioport_enable(r, 0x3f8, 8).expect("ioport_enable");
-            for &c in b"selftest: this line went straight to COM1 from user mode\r\n" {
-                // SAFETY: COM1, which this process was given.
-                unsafe {
-                    while { let s: u8; core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") s); s } & 0x20 == 0 {}
-                    core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") c);
-                }
-            }
+            com1_write(&b, b"selftest: this line went straight to COM1 from user mode\r\n");
+            0
+        }
+        // Part of a line to the log as a stream, then LOG WAIT, then a line straight to COM1: run-qemu.sh checks that
+        // the log line came out first.
+        "log-wait" => {
+            sys::log_stream(b"log wait: partial line");
+            sys::log_written();
+            com1_write(&b, b"\r\nlog wait returned\r\n");
             0
         }
         _ => run_all(&b),
+    }
+}
+
+/// Writes `text` to COM1 from user mode, past the kernel's console.
+fn com1_write(b: &Bootstrap, text: &[u8]) {
+    let r = b.handle("resource/com1").expect("com1");
+    sys::ioport_enable(r, 0x3f8, 8).expect("ioport_enable");
+    for &c in text {
+        // SAFETY: COM1, which this process was given.
+        unsafe {
+            while { let s: u8; core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") s); s } & 0x20 == 0 {}
+            core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") c);
+        }
     }
 }
 
@@ -840,9 +853,11 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("preemption", got == 0b11 && c0 > 0 && c1 > 0, &alloc::format!("({c0} and {c1} loops)"));
 
     // Children: exit codes, and faults that end only the child.
-    for (mode, want) in [("exit42", 42), ("page-fault", -1014), ("port-denied", -1013), ("read-only", -1014), ("serial", 0)] {
+    for (mode, want) in
+        [("exit42", 42), ("page-fault", -1014), ("port-denied", -1013), ("read-only", -1014), ("serial", 0), ("log-wait", 0)]
+    {
         let mut bb = Builder::default().value("mode", mode);
-        if mode == "serial" {
+        if mode == "serial" || mode == "log-wait" {
             bb = bb.handle("resource/com1", sys::dup(b.handle("resource/com1").unwrap(), rights::ALL).unwrap());
         }
         let img = sys::dup(me, rights::ALL).unwrap();
