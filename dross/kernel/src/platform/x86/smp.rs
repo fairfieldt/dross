@@ -227,7 +227,7 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
             for _ in 0..2 {
                 apic::send_ipi(apic_id, apic::ICR_STARTUP | page >> 12);
                 // Up to 500 ms per STARTUP (an AP takes microseconds; QEMU's TCG longer).
-                let wait = if audit_late_start(index, try_) { 0 } else { time::tsc_hz() / 2 };
+                let wait = if audit_late_start(index, try_) { 0 } else { time::tick_hz() / 2 };
                 if reported(wait) {
                     up = true;
                     break;
@@ -245,7 +245,7 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
             }
             // It claimed the slot and runs on its stack: it is starting, only late.
             println!("smp: cpu with apic id {apic_id} started late (try {})", try_ + 1);
-            up = reported(time::tsc_hz());
+            up = reported(time::tick_hz());
             assert!(up, "smp: cpu with apic id {apic_id} claimed its slot but never reported");
             break;
         }

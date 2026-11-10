@@ -124,9 +124,9 @@ pub fn wake(p: &Process, addr: u64, n: u64) -> Result<u64, ParkError> {
     Ok(k as u64)
 }
 
-/// Sleeps while `*addr == val`, until a wake, the deadline (TSC), a kill, or `interrupted` says so. Whatever makes it
-/// say so wakes the thread, so asking after `prepare_block` can't miss one.
-pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: impl Fn() -> bool) -> Result<(), ParkError> {
+/// Sleeps while `*addr == val`, until a wake, the deadline (platform ticks), a kill, or `interrupted` says so.
+/// Whatever makes it say so wakes the thread, so asking after `prepare_block` can't miss one.
+pub fn wait(p: &Process, addr: u64, val: u32, deadline_ticks: u64, interrupted: impl Fn() -> bool) -> Result<(), ParkError> {
     let word = word_at(p, addr)?;
     let me = sched::current();
     let ticket = {
@@ -143,7 +143,7 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
         let t = g.next;
         g.next += 1;
         g.waiters.push_back((t, me.clone()));
-        sched::prepare_block_unless_killed(&me, deadline_tsc);
+        sched::prepare_block_unless_killed(&me, deadline_ticks);
         t
     };
     loop {
@@ -156,7 +156,7 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
             g.woken.swap_remove(i);
             return Ok(());
         }
-        let timed_out = crate::platform::ticks() >= deadline_tsc;
+        let timed_out = crate::platform::ticks() >= deadline_ticks;
         if timed_out || me.killed() {
             g.waiters.retain(|(t, _)| *t != ticket);
             return Err(if timed_out { ParkError::TimedOut } else { ParkError::Killed });
@@ -166,6 +166,6 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
             return Err(ParkError::Interrupted);
         }
         // Woken for something else (a timer of an earlier wait): wait again.
-        sched::prepare_block_unless_killed(&me, deadline_tsc);
+        sched::prepare_block_unless_killed(&me, deadline_ticks);
     }
 }

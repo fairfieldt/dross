@@ -59,8 +59,8 @@ impl Notification {
         self.bits.unregister(me);
     }
 
-    pub fn wait(&self, deadline_tsc: u64) -> Result<u64, WaitError> {
-        self.bits.wait(deadline_tsc, |b| {
+    pub fn wait(&self, deadline_ticks: u64) -> Result<u64, WaitError> {
+        self.bits.wait(deadline_ticks, |b| {
             if *b != 0 {
                 self.signals.set(dross_abi::event::PENDING, 0);
                 Some(core::mem::take(b))
@@ -338,7 +338,7 @@ impl ChannelEnd {
         &self,
         max_bytes: usize,
         max_handles: usize,
-        deadline_tsc: u64,
+        deadline_ticks: u64,
     ) -> Result<Message, ReadError> {
         let closed = &self.pair.closed[self.peer()];
         let cell = &self.pair.sides[self.side];
@@ -373,9 +373,9 @@ impl ChannelEnd {
             None => None,
         };
         let r = if self.pair.caller.is_some() {
-            cell.wait(deadline_tsc, take)
+            cell.wait(deadline_ticks, take)
         } else {
-            cell.wait_serialized(deadline_tsc, true, &GRAPH, take)
+            cell.wait_serialized(deadline_ticks, true, &GRAPH, take)
         };
         if more {
             cell.update_one(|_| ());
@@ -409,7 +409,7 @@ impl ChannelEnd {
     /// Read one prefix without losing the rest of a data message. The cursor is
     /// kernel-owned: cloned readers cannot strand bytes in a task-local buffer.
     /// Also says whether the prefix ended its message.
-    pub fn read_bytes(&self, maximum: usize, deadline_tsc: u64) -> Result<(Message, bool), ByteReadError> {
+    pub fn read_bytes(&self, maximum: usize, deadline_ticks: u64) -> Result<(Message, bool), ByteReadError> {
         let cell = &self.pair.sides[self.side];
         let mut more = false;
         let mut consumed = None;
@@ -449,9 +449,9 @@ impl ChannelEnd {
             Some(Ok((chunk, consumed.is_some())))
         };
         let result = if self.pair.caller.is_some() {
-            cell.wait(deadline_tsc, take)
+            cell.wait(deadline_ticks, take)
         } else {
-            cell.wait_serialized(deadline_tsc, true, &GRAPH, take)
+            cell.wait_serialized(deadline_ticks, true, &GRAPH, take)
         };
         drop(consumed);
         if more { cell.update_one(|_| ()); }

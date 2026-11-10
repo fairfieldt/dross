@@ -973,7 +973,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let words = [
                 child.pid() as u64,
                 child.live_threads() as u64,
-                time::tsc_to_ns(child.cpu_tsc()),
+                time::ticks_to_ns(child.cpu_ticks()),
                 child.started_ns(),
                 virtual_bytes,
                 mapped_bytes,

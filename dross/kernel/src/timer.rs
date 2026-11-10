@@ -43,7 +43,7 @@ impl Timer {
         let deadline = if deadline_ns == FOREVER {
             FOREVER
         } else {
-            time::tsc_at_ns(deadline_ns)
+            time::ticks_at_ns(deadline_ns)
         };
         let expired = deadline != FOREVER && deadline <= crate::platform::ticks();
         state.generation = generation;

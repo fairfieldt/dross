@@ -43,8 +43,8 @@ pub struct Process {
     pub ioports: Mutex<Option<Box<[u8; 8192]>>>,
     /// `LOG` bytes it may still write, and when that was worked out (ns).
     log_budget: Mutex<(u64, u64)>,
-    /// Time its threads have run (TSC), and when its first thread started.
-    cpu_tsc: AtomicU64,
+    /// Time its threads have run (platform ticks), and when its first thread started.
+    cpu_ticks: AtomicU64,
     started_ns: AtomicU64,
 }
 
@@ -78,11 +78,11 @@ impl Process {
     pub fn live_threads(&self) -> u32 {
         self.live.load(Ordering::Acquire)
     }
-    pub fn add_cpu_tsc(&self, tsc: u64) {
-        self.cpu_tsc.fetch_add(tsc, Ordering::Relaxed);
+    pub fn add_cpu_ticks(&self, ticks: u64) {
+        self.cpu_ticks.fetch_add(ticks, Ordering::Relaxed);
     }
-    pub fn cpu_tsc(&self) -> u64 {
-        self.cpu_tsc.load(Ordering::Relaxed)
+    pub fn cpu_ticks(&self) -> u64 {
+        self.cpu_ticks.load(Ordering::Relaxed)
     }
     pub fn started_ns(&self) -> u64 {
         self.started_ns.load(Ordering::Relaxed)
@@ -103,7 +103,7 @@ impl Process {
             construction: WaitCell::new(false),
             dying: AtomicBool::new(false),
             live: AtomicU32::new(0),
-            cpu_tsc: AtomicU64::new(0),
+            cpu_ticks: AtomicU64::new(0),
             started_ns: AtomicU64::new(0),
             stopping: AtomicU32::new(0),
             account,
@@ -331,7 +331,7 @@ pub fn snapshot_after(after: u64) -> Option<dross_abi::task::Snapshot> {
     Some(dross_abi::task::Snapshot {
         pid: p.pid() as u64,
         threads: p.live_threads() as u64,
-        cpu_ns: crate::time::tsc_to_ns(p.cpu_tsc()),
+        cpu_ns: crate::time::ticks_to_ns(p.cpu_ticks()),
         started_ns: p.started_ns(),
         virtual_bytes,
         mapped_bytes,

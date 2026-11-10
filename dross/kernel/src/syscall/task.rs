@@ -119,7 +119,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             if cpu >= crate::smp::online() as usize {
                 return Err(Error::OutOfRange);
             }
-            Ok(time::tsc_to_ns(sched::busy_tsc(cpu)))
+            Ok(time::ticks_to_ns(sched::busy_ticks(cpu)))
         }
         sys::PROCESS_STOP_OTHERS => {
             let t = p.handles.lock();
@@ -462,7 +462,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 &[
                     thread.tid as u64,
                     thread.cpu as u64,
-                    time::tsc_to_ns(thread.cpu_tsc.load(core::sync::atomic::Ordering::Relaxed)),
+                    time::ticks_to_ns(thread.cpu_ticks.load(core::sync::atomic::Ordering::Relaxed)),
                     thread.fs_base.load(core::sync::atomic::Ordering::Relaxed),
                     thread.clear_tid.load(core::sync::atomic::Ordering::Relaxed),
                     thread.process.as_ref().map_or(0, |p| p.pid() as u64),

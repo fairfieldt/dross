@@ -107,7 +107,7 @@ pub fn send_ipi(apic_id: u32, icr: u64) {
         } else {
             assert!(apic_id <= 255 && icr <= u32::MAX as u64, "xAPIC IPI destination/control");
             let wait_idle = || {
-                let end = rdtsc() + time::tsc_hz() / 10;
+                let end = rdtsc() + time::tick_hz() / 10;
                 while read(X2_ICR) & (1 << 12) != 0 {
                     assert!(rdtsc() < end, "xAPIC ICR delivery timed out");
                     core::hint::spin_loop();
@@ -226,7 +226,7 @@ pub fn timer_selftest() -> Option<u64> {
     let me = crate::cpu::index() as usize;
     let c0 = TIMER_IRQS[me].load(Ordering::Relaxed);
     let t0 = rdtsc();
-    let hz = time::tsc_hz();
+    let hz = time::tick_hz();
     timer_arm(t0 + hz / 1000);
     // Spin with interrupts on (halting would hang this CPU if the timer is broken).
     x86_64::instructions::interrupts::enable();

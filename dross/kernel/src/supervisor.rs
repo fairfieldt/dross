@@ -53,7 +53,7 @@ fn forward(
     // Bounded even when a live server stops answering. A private reply channel
     // prevents late replies from being mistaken for a subsequent syscall.
     let deadline_ns = crate::time::now_ns().saturating_add(5_000_000_000);
-    let deadline = crate::time::tsc_at_ns(deadline_ns);
+    let deadline = crate::time::ticks_at_ns(deadline_ns);
     let mut accepted = false;
     loop {
         accepted = accepted || mine.accepted();
@@ -329,7 +329,7 @@ pub fn spawn_remote(
     endpoint
         .write(Message::new(bytes, handles))
         .map_err(|(e, _)| e)?;
-    let deadline = crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
+    let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     let mut reply = mine.read(8, 1, deadline).map_err(|_| Error::PeerClosed)?;
     let status = i64::from_le_bytes(
         reply
@@ -435,7 +435,7 @@ pub fn adapter(
     endpoint
         .write(Message::new(bytes, handles))
         .map_err(|(e, _)| e)?;
-    let deadline = crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
+    let deadline = crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
     mine.read(8, 1, deadline).map_err(|_| Error::PeerClosed)
 }
 pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {

@@ -210,8 +210,8 @@ extern "C" fn kernel_main(info: u64) -> ! {
         "boot ok: {} cpus, {} MiB free, tsc {}.{:03} MHz, {:.1} ms since loader",
         cpus,
         mem::free_bytes() >> 20,
-        time::tsc_hz() / 1_000_000,
-        time::tsc_hz() / 1_000 % 1_000,
+        time::tick_hz() / 1_000_000,
+        time::tick_hz() / 1_000 % 1_000,
         time::ms_since(info.tsc_at_entry)
     );
     for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {

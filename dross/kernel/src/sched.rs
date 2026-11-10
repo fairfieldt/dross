@@ -64,7 +64,7 @@ pub struct Thread {
     user_stack: Mutex<Option<UserStack>>,
     kernel_charge: Mutex<Option<crate::account::Charge>>,
     /// How long this thread has run, as of its last switch (platform ticks).
-    pub cpu_tsc: AtomicU64,
+    pub cpu_ticks: AtomicU64,
     /// User TLS base; RV64 live TP is observed at each user trap.
     pub fs_base: AtomicU64,
     #[cfg(not(target_arch = "x86_64"))]
@@ -284,7 +284,7 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         exited: WaitCell::new(false),
         user_stack: Mutex::new(None),
         kernel_charge: Mutex::new(None),
-        cpu_tsc: AtomicU64::new(0),
+        cpu_ticks: AtomicU64::new(0),
         fs_base: AtomicU64::new(0),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
@@ -456,7 +456,7 @@ fn spawn_with_stack(
         exited: WaitCell::new(false),
         user_stack: Mutex::new(user_stack),
         kernel_charge: Mutex::new(Some(kernel_charge)),
-        cpu_tsc: AtomicU64::new(0),
+        cpu_ticks: AtomicU64::new(0),
         fs_base: AtomicU64::new(fs_base),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
@@ -616,25 +616,25 @@ pub fn kick(t: &Arc<Thread>) {
     }
 }
 
-/// Registers the current thread as about to block, with a deadline (TSC, `u64::MAX` for none). Then either
+/// Registers the current thread as about to block, with a deadline (platform ticks, `u64::MAX` for none). Then either
 /// `schedule()` (blocks unless woken meanwhile) or `cancel_block()`.
-pub fn prepare_block(me: &Arc<Thread>, deadline_tsc: u64) {
-    prepare_block_inner(me, deadline_tsc, false);
+pub fn prepare_block(me: &Arc<Thread>, deadline_ticks: u64) {
+    prepare_block_inner(me, deadline_ticks, false);
 }
 
 /// Register a killable wait atomically with wake's run-queue transaction. A kill
 /// before registration may have found a Running thread and had nothing to wake;
 /// checking under this same lock prevents subsequently putting it to sleep.
-pub fn prepare_block_unless_killed(me: &Arc<Thread>, deadline_tsc: u64) {
-    prepare_block_inner(me, deadline_tsc, true);
+pub fn prepare_block_unless_killed(me: &Arc<Thread>, deadline_ticks: u64) {
+    prepare_block_inner(me, deadline_ticks, true);
 }
 
-fn prepare_block_inner(me: &Arc<Thread>, deadline_tsc: u64, killable: bool) {
+fn prepare_block_inner(me: &Arc<Thread>, deadline_ticks: u64, killable: bool) {
     let mut rq = cpu::this().sched.rq.lock();
     if killable && me.killed() { return; }
     me.set(State::Blocking);
-    if deadline_tsc != u64::MAX {
-        rq.timers.push((deadline_tsc, me.clone()));
+    if deadline_ticks != u64::MAX {
+        rq.timers.push((deadline_ticks, me.clone()));
     }
 }
 
@@ -743,7 +743,7 @@ pub fn timer_interrupt() {
 
 /// Picks the next thread on this CPU and switches to it.
 /// How long threads have run on a CPU (platform ticks).
-pub fn busy_tsc(index: usize) -> u64 {
+pub fn busy_ticks(index: usize) -> u64 {
     cpu::get(index).map_or(0, |pc| pc.sched.busy.load(Ordering::Relaxed))
 }
 
@@ -755,9 +755,9 @@ pub fn schedule() {
     let is_idle = cur.process.is_none();
     let now = platform::ticks();
     let ran = now.saturating_sub(pc.sched.counted.swap(now, Ordering::Relaxed));
-    cur.cpu_tsc.fetch_add(ran, Ordering::Relaxed);
+    cur.cpu_ticks.fetch_add(ran, Ordering::Relaxed);
     if let Some(p) = &cur.process {
-        p.add_cpu_tsc(ran);
+        p.add_cpu_ticks(ran);
         pc.sched.busy.fetch_add(ran, Ordering::Relaxed);
     }
     match cur.state() {
@@ -789,7 +789,7 @@ pub fn schedule() {
     // Two threads handing the CPU to each other, like a caller and its server, stay at the front of the queue. The
     // slice runs on through their switches, so that it ends for whoever else waits here.
     if rq.queue.is_empty() || now >= rq.slice_end {
-        rq.slice_end = now + time::ns_to_tsc(SLICE_NS);
+        rq.slice_end = now + time::ns_to_ticks(SLICE_NS);
     }
     arm_timer(&mut rq);
     if cur.state() == State::Dead {
@@ -977,7 +977,7 @@ pub fn idle() -> ! {
         }
         // Wake when the collection may run.
         if let Some(due) = collection {
-            crate::platform::timer::arm_by(crate::time::tsc_at_ns(due));
+            crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
         arch::idle_wait();
     }
@@ -1097,23 +1097,23 @@ impl<T> WaitCell<T> {
             .retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(me)));
     }
 
-    /// Blocks until `f` returns `Some`, the deadline (TSC) passes or the thread is killed.
+    /// Blocks until `f` returns `Some`, the deadline (platform ticks) passes or the thread is killed.
     pub fn wait<R>(
         &self,
-        deadline_tsc: u64,
+        deadline_ticks: u64,
         f: impl FnMut(&mut T) -> Option<R>,
     ) -> Result<R, WaitError> {
-        self.wait_inner(deadline_tsc, f, true, None)
+        self.wait_inner(deadline_ticks, f, true, None)
     }
 
     /// Kernel transactions defer ordinary signals until their reply is consumed.
     /// Process death and the deadline still interrupt the wait.
     pub fn wait_uninterruptible<R>(
         &self,
-        deadline_tsc: u64,
+        deadline_ticks: u64,
         f: impl FnMut(&mut T) -> Option<R>,
     ) -> Result<R, WaitError> {
-        self.wait_inner(deadline_tsc, f, false, None)
+        self.wait_inner(deadline_ticks, f, false, None)
     }
 
     /// Serialize a state transaction with an external ownership graph, but
@@ -1121,27 +1121,27 @@ impl<T> WaitCell<T> {
     /// remain atomic with writers.
     pub fn wait_serialized<R>(
         &self,
-        deadline_tsc: u64,
+        deadline_ticks: u64,
         interruptible: bool,
         serial: &Mutex<()>,
         f: impl FnMut(&mut T) -> Option<R>,
     ) -> Result<R, WaitError> {
-        self.wait_inner(deadline_tsc, f, interruptible, Some(serial))
+        self.wait_inner(deadline_ticks, f, interruptible, Some(serial))
     }
 
     fn wait_inner<R>(
         &self,
-        deadline_tsc: u64,
+        deadline_ticks: u64,
         f: impl FnMut(&mut T) -> Option<R>,
         interruptible: bool,
         serial: Option<&Mutex<()>>,
     ) -> Result<R, WaitError> {
-        self.wait_inner_killable(deadline_tsc, f, interruptible, serial, true)
+        self.wait_inner_killable(deadline_ticks, f, interruptible, serial, true)
     }
 
     fn wait_inner_killable<R>(
         &self,
-        deadline_tsc: u64,
+        deadline_ticks: u64,
         mut f: impl FnMut(&mut T) -> Option<R>,
         _interruptible: bool,
         serial: Option<&Mutex<()>>,
@@ -1157,14 +1157,14 @@ impl<T> WaitCell<T> {
             if killable && me.killed() {
                 return Err(WaitError::Killed);
             }
-            if platform::ticks() >= deadline_tsc {
+            if platform::ticks() >= deadline_ticks {
                 return Err(WaitError::TimedOut);
             }
             g.1.push(me.clone());
             if killable {
-                prepare_block_unless_killed(&me, deadline_tsc);
+                prepare_block_unless_killed(&me, deadline_ticks);
             } else {
-                prepare_block(&me, deadline_tsc);
+                prepare_block(&me, deadline_ticks);
             }
             drop(g);
             drop(serial);
@@ -1180,7 +1180,7 @@ impl<T> WaitCell<T> {
 /// Sleeps `ns` nanoseconds (or until killed).
 pub fn sleep_ns(ns: u64) -> Result<(), WaitError> {
     static NOTHING: WaitCell<()> = WaitCell::new(());
-    let deadline = time::tsc_at_ns(time::now_ns().saturating_add(ns));
+    let deadline = time::ticks_at_ns(time::now_ns().saturating_add(ns));
     match NOTHING.wait(deadline, |_| None::<()>) {
         Err(WaitError::TimedOut) => Ok(()),
         Err(e) => Err(e),
@@ -1188,12 +1188,12 @@ pub fn sleep_ns(ns: u64) -> Result<(), WaitError> {
     }
 }
 
-/// A TSC deadline from a deadline in ns of `time::now_ns` (`u64::MAX` stays forever).
+/// A deadline in platform ticks from a deadline in ns of `time::now_ns` (`u64::MAX` stays forever).
 pub fn deadline_from_ns(ns: u64) -> u64 {
     if ns == u64::MAX {
         u64::MAX
     } else {
-        time::tsc_at_ns(ns)
+        time::ticks_at_ns(ns)
     }
 }
 

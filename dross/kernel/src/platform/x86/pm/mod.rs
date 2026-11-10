@@ -288,7 +288,7 @@ pub fn idle_safe_point() {
         asm!("xrstor64 [{}]",in(reg)(*c).xsave,in("eax")mask as u32,in("edx")(mask>>32) as u32);
     }
     STATES[index].store(RUNNING, Ordering::Release);
-    apic::timer_arm(cpu::rdtsc() + time::tsc_hz() / 1000);
+    apic::timer_arm(cpu::rdtsc() + time::tick_hz() / 1000);
 }
 unsafe extern "C" fn ap_wait(index: u64) -> u64 {
     apic::timer_disarm();
@@ -452,7 +452,7 @@ pub unsafe fn checkpoint_bsp(
         capture(&mut *c);
     }
     let resumed = unsafe { pm_checkpoint(c, callback, arg) } != 0;
-    apic::timer_arm(cpu::rdtsc() + time::tsc_hz() / 1000);
+    apic::timer_arm(cpu::rdtsc() + time::tick_hz() / 1000);
     Ok(resumed)
 }
 

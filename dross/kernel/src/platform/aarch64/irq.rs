@@ -35,7 +35,7 @@ fn dist() -> u64 {
     DIST.load(Ordering::Relaxed)
 }
 fn wait_dist() {
-    let until = crate::platform::ticks().saturating_add(crate::time::tsc_hz());
+    let until = crate::platform::ticks().saturating_add(crate::time::tick_hz());
     while io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
         assert!(crate::platform::ticks() < until, "GIC distributor write pending");
         core::hint::spin_loop();
@@ -109,7 +109,7 @@ pub fn init_cpu() {
     };
     let waker = io::read32(frame + GICR_WAKER);
     io::write32(frame + GICR_WAKER, waker & !2);
-    let until = crate::platform::ticks().saturating_add(crate::time::tsc_hz());
+    let until = crate::platform::ticks().saturating_add(crate::time::tick_hz());
     while io::read32(frame + GICR_WAKER) & 4 != 0 {
         assert!(crate::platform::ticks() < until, "GIC redistributor asleep");
         core::hint::spin_loop();
