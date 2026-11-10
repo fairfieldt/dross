@@ -310,7 +310,7 @@ fn overflow_test(test: &str) -> ! {
             #[cfg(target_arch = "riscv64")]
             core::arch::asm!("sub sp, sp, {away}", "csrsi sstatus, 2", "1: wfi", "j 1b", away = in(reg) AWAY, options(noreturn));
             #[cfg(target_arch = "aarch64")]
-            core::arch::asm!("sub sp, sp, {away}", "msr daifclr, #2", "1: wfi", "b 1b", away = in(reg) AWAY, options(noreturn));
+            core::arch::asm!("sub sp, sp, {away}", "msr daifclr, #3", "1: wfi", "b 1b", away = in(reg) AWAY, options(noreturn));
         }
     }
     let pc = cpu::this();

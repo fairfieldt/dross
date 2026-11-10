@@ -33,18 +33,18 @@ pub fn validate_tls(_: u64) -> Result<(), dross_abi::Error> {
 }
 pub fn disable_interrupts() {
     unsafe {
-        asm!("msr daifset, #2");
+        asm!("msr daifset, #3");
     }
 }
 pub fn preemption_window() {
     unsafe {
-        asm!("msr daifclr, #2", "isb", "msr daifset, #2");
+        asm!("msr daifclr, #3", "isb", "msr daifset, #3");
     }
 }
 /// WFI wakes for a pending interrupt even while masked, so one arriving after the idle loop's checks isn't missed.
 pub fn idle_wait() {
     unsafe {
-        asm!("wfi", "msr daifclr, #2", "isb", "msr daifset, #2");
+        asm!("wfi", "msr daifclr, #3", "isb", "msr daifset, #3");
     }
 }
 pub fn page_root() -> u64 {

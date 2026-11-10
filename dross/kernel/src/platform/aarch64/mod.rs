@@ -130,10 +130,11 @@ a64_to_el1:
     mrs x9, currentel
     cmp x9, #8
     b.ne 1f
-    // EL1 runs AArch64 and doesn't trap to EL2, keeping whichever way E2H has to be.
+    // No stage 2, virtual exceptions or routing of EL1's IRQ/FIQ/SError to EL2. Preserve E2H and PAuth permissions.
     mrs x9, hcr_el2
+    ldr x10, =((1 << 41) | (1 << 40) | (1 << 34))
+    and x9, x9, x10
     orr x9, x9, #(1 << 31)
-    bic x9, x9, #(1 << 27)
     msr hcr_el2, x9
     // The physical counter and timer, in both of the register's layouts.
     mrs x9, cnthctl_el2
@@ -145,12 +146,24 @@ a64_to_el1:
     // Apple AIC CPUs have no GIC system registers. Check the architectural feature before touching ICC_SRE_EL2.
     mrs x9, id_aa64pfr0_el1
     ubfx x9, x9, #24, #4
-    cbz x9, 2f
+    cbz x9, 3f
     // ICC_SRE_EL2: the GIC's system registers, for EL1 too.
     mrs x9, s3_4_c12_c9_5
     orr x9, x9, #1
     orr x9, x9, #8
     msr s3_4_c12_c9_5, x9
+    b 2f
+3:  // Only Apple CPUs have these FIQ controls; an ordinary CPU with no GIC interface must still reach diagnostics.
+    mrs x9, midr_el1
+    lsr x9, x9, #24
+    cmp x9, #0x61
+    b.ne 2f
+    mov x9, #2
+    msr cntp_ctl_el0, x9
+    msr cntv_ctl_el0, x9
+    // Route the EL1 virtual timer to FIQ. The unused EL1 physical timer stays disabled.
+    mov x9, #1
+    msr s3_5_c15_c1_3, x9
 2:  isb
     // EL1h with everything masked.
     mov x9, #0x3c5

@@ -203,6 +203,7 @@ pub mod sys {
     /// this end's wait for it, in the low 32. A writer can then hold back what would only go stale in the queue.
     pub const CHANNEL_PROGRESS: u64 = 112;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
+    /// Controllers without per-CPU routing accept CPU 0 for the controller's default routing.
     pub const IRQ_BIND: u64 = 102;
     /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
     pub const IRQ_ACK: u64 = 103;

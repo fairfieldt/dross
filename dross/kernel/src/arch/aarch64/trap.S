@@ -7,6 +7,27 @@
     mov x1, #\kind
     b trap_common
 .endm
+// IRQ and FIQ use the same guarded stack check. Both remain masked throughout the handler.
+.macro kernel_interrupt kind
+    .balign 0x80
+    msr sp_el0, x0
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #{STACK_LIMIT}]
+    add x0, x0, #288
+    cmp sp, x0
+    b.lo 1f
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #{STACK_TOP}]
+    cmp sp, x0
+    b.hi 1f
+    mrs x0, sp_el0
+    sub sp, sp, #288
+    stp x0, x1, [sp, #0]
+    mov x1, #\kind
+    b trap_common
+1:  mrs x0, sp_el0
+    b a64_kernel_sync
+.endm
 .balign 0x800
 .global a64_vectors
 a64_vectors:
@@ -41,30 +62,13 @@ a64_kernel_sync:
     b trap_common
     // An interrupt's frame must fit on the stack the kernel runs on, whose bounds change only with the stack
     // pointer. If it doesn't, it's reported as a fatal exception is.
-    .balign 0x80
-    msr sp_el0, x0
-    mrs x0, tpidr_el1
-    ldr x0, [x0, #{STACK_LIMIT}]
-    add x0, x0, #288
-    cmp sp, x0
-    b.lo 1f
-    mrs x0, tpidr_el1
-    ldr x0, [x0, #{STACK_TOP}]
-    cmp sp, x0
-    b.hi 1f
-    mrs x0, sp_el0
-    sub sp, sp, #288
-    stp x0, x1, [sp, #0]
-    mov x1, #1
-    b trap_common
-1:  mrs x0, sp_el0
-    b a64_kernel_sync
-    vector 2
+    kernel_interrupt 1
+    kernel_interrupt 3
     vector 2
     // Lower EL, AArch64.
     vector 0
     vector 1
-    vector 2
+    vector 3
     vector 2
     // Lower EL, AArch32: never entered.
     vector 2

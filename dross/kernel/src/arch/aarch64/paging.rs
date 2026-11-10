@@ -34,9 +34,10 @@ pub const HEAP_END: u64 = 0xffff_fff0_4000_0000;
 /// Entries of that GiB's table are what `mem/guarded.rs` may unlink once empty.
 pub const GUARDED_TABLE_SHIFT: u32 = 21;
 pub use crate::board::device_memory_allowed;
-/// An alias of the first GiB of physical addresses with device attributes. All of QEMU virt's low MMIO is there.
+/// Physical-address-indexed device window. The first GiB is available before the frame allocator exists.
 pub const DEVICE_MAP: u64 = 0xffff_8080_0000_0000;
 const DEVICE_MAP_BYTES: u64 = 1 << 30;
+static MMIO_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 static EMPTY_ROOT: AtomicU64 = AtomicU64::new(0);
 static PAN: AtomicBool = AtomicBool::new(false);
@@ -59,7 +60,21 @@ pub fn kernel_map_root() -> u64 {
     kernel_root()
 }
 pub fn map_mmio(phys: u64, len: u64) -> u64 {
-    assert!(phys.checked_add(len).is_some_and(|end| end <= DEVICE_MAP_BYTES), "MMIO outside the device map");
+    let end = phys.checked_add(len).filter(|&end| len != 0 && end <= 1 << 39).expect("MMIO outside the device window");
+    if end > DEVICE_MAP_BYTES {
+        assert!(ready(), "high MMIO requires the frame allocator");
+        let _guard = MMIO_LOCK.lock();
+        let first = phys.max(DEVICE_MAP_BYTES) & !4095;
+        let end = end.next_multiple_of(4096);
+        assert!(!mem::overlaps_ram(first, end - first), "device mapping overlaps RAM");
+        for page in (first..end).step_by(4096) {
+            let entry = leaf_slot(kernel_map_root(), DEVICE_MAP + page, || mem::try_alloc_phys_zeroed(1)).expect("MMIO page table");
+            let value = page | VALID | TABLE | ACCESSED | ATTR_DEVICE | PXN | UXN;
+            // SAFETY: only this lock changes mappings in the device window; a duplicate must have identical attributes.
+            unsafe { assert!(*entry == 0 || *entry == value, "conflicting device mapping"); *entry = value; }
+        }
+        after_install(0, false);
+    }
     DEVICE_MAP + phys
 }
 pub fn init(kernel_root: u64, empty_root: u64) {

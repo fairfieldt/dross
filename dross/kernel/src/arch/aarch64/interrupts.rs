@@ -3,6 +3,7 @@ use dross_abi::vm;
 pub const RESCHED: u8 = 1;
 const SYNC: u64 = 0;
 const IRQ: u64 = 1;
+const FIQ: u64 = 3;
 const EC_SVC: u64 = 0x15;
 const EC_INSTRUCTION_ABORT: u64 = 0x20;
 const EC_DATA_ABORT: u64 = 0x24;
@@ -43,6 +44,7 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
     let class = f.cause >> 26;
     match kind {
         IRQ => crate::irq::dispatch(),
+        FIQ => crate::irq::dispatch_fiq(),
         SYNC if user && class == EC_SVC => crate::trap::handle_syscall(f),
         SYNC if user => {
             let value: u64;
