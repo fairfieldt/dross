@@ -45,8 +45,10 @@ const MSG_DONTWAIT: u64 = 0x40;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 /// Bytes a socket may hold unread before writers wait, and the most a pipe may be given.
 const RX_LIMIT: usize = 8 << 20;
-/// A new pipe's capacity, and the most one write puts in whole, as on Linux (pipe(7)).
-const PIPE_DEFAULT: usize = 64 << 10;
+/// A new pipe's capacity: 1 MiB, the most Linux lets an unprivileged program ask for. Linux starts at 64 KiB, but here a
+/// writer and reader then meet in unixd every 64 KiB, which cut throughput 3.6 times (results/linux-regr-20261109/pipebench).
+const PIPE_DEFAULT: usize = 1 << 20;
+/// The most one write puts in whole, as on Linux (pipe(7)).
 const PIPE_BUF: usize = 4096;
 /// Linux's per-message descriptor limit (include/net/scm.h).
 pub(super) const MAX_RIGHTS: usize = 253;
