@@ -12,6 +12,7 @@ use dross_abi::{dma, rights, vm, Error};
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
 use dross_rt::{println, sys, thread, Handle, FOREVER};
 
+mod bench;
 mod event_tests;
 mod race_tests;
 mod timer_tests;
@@ -34,6 +35,8 @@ fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     match b.value("mode").unwrap_or("main") {
         "exit42" => 42,
+        "bench" => bench::run(&b, false),
+        "clock" => bench::run(&b, true),
         "sdk-exhaustion" => sdk_tests::exhaustion(),
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
@@ -702,15 +705,7 @@ fn run_all(b: &Bootstrap) -> i32 {
 
     // The cost of entering and leaving the kernel: THREAD_SELF does nothing else. Median of 21 runs, so a
     // time slice lost to the host or another thread doesn't count.
-    let mut runs = alloc::vec::Vec::with_capacity(21);
-    for _ in 0..21 {
-        let start = sys::clock();
-        for _ in 0..20_000 {
-            core::hint::black_box(sys::thread_self());
-        }
-        runs.push(sys::clock() - start);
-    }
-    runs.sort_unstable();
+    let runs = bench::null_syscall_runs();
     let tenths = runs[10] / 2_000;
     t.check("null system call", true, &alloc::format!("(median {}.{} ns per call, {}.{} to {}.{} over 21 runs of 20000)",
         tenths / 10, tenths % 10, runs[0] / 2_000 / 10, runs[0] / 2_000 % 10, runs[20] / 2_000 / 10, runs[20] / 2_000 % 10));
@@ -761,33 +756,10 @@ fn run_all(b: &Bootstrap) -> i32 {
 
     // Round trips to a thread on another CPU.
     if cpus > 1 {
-        let (p, q) = sys::channel_create().unwrap();
-        thread::spawn(1, move || {
-            let mut b = [0u8; 8];
-            let mut h = [Handle(0); 1];
-            while let Ok((n, _)) = sys::channel_read(q, &mut b, &mut h, FOREVER) {
-                if sys::channel_write(q, &b[..n], &[]).is_err() {
-                    break;
-                }
-            }
-            sys::thread_exit();
-        })
-        .unwrap();
-        const N: u64 = 2000;
-        let mut ok = true;
-        let mut each = alloc::vec::Vec::with_capacity(N as usize);
-        for i in 0..N {
-            let t0 = sys::clock();
-            sys::channel_write(p, &i.to_le_bytes(), &[]).unwrap();
-            let (n, _) = sys::channel_read(p, &mut buf, &mut hs, FOREVER).unwrap();
-            each.push(sys::clock() - t0);
-            ok &= n == 8 && buf[..8] == i.to_le_bytes();
-        }
+        let (ok, each) = bench::round_trips();
         // The median: a mean would be dominated by the odd time slice lost to another thread on the CPU.
-        each.sort_unstable();
         let ns = each[each.len() / 2];
         t.check("round trips", ok, &alloc::format!("(cpu 0 <-> cpu 1: median {}.{} us)", ns / 1000, ns % 1000 / 100));
-        sys::close(p).unwrap();
         let pct = |l: &alloc::vec::Vec<u64>| alloc::format!("min {} p50 {} p99 {} max {} ns", l[0], l[l.len() / 2], l[l.len() * 99 / 100], l[l.len() - 1]);
         for (blocking, pause) in [(true, true), (false, true), (true, false)] {
             let (there, back, rt) = one_way(blocking, pause);

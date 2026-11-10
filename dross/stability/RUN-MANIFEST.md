@@ -305,6 +305,44 @@ sync; no acceptance predicate or command deadline was relaxed. Failure evidence
 and both successful one-command runs are retained in
 `results/continuing-work-20261107/enlight-shared-run-physical-20261108/REPORT.md`.
 
+## Mac Pro benchmark
+
+`--check --bench` (with `--quake-data DIR`, holding `id1/pak0.pak`) builds a Mac image that boots, runs a fixed set
+of workloads, logs each result as a `BENCH` line and returns to Linux, with no data volume read or written. In order:
+each CPU's clock (MHz from chains of dependent adds, each CPU alone, then all at once; the kernel asks for no
+P-state), the self-test's null system call and cpu 0 <-> cpu 1 round trip timings five times
+(`user/selftest/src/bench.rs`), a BusyBox shell starting `/bin/true` 1000 times, three times, 1 GiB from `dd` through a pipe to `cat`, three times, 1, 24 and 36 BusyBox shells each counting to 300000 at once, three
+times each, then both gpuds and
+Quake's `timedemo demo1` (969 frames, the desktop's own session, launcher and vkQuake, data on the RAM root) while
+`drminfo gpud sensors` samples 06:00.0's clocks every 250 ms (02:00.0's, idle, for a second before), then the CPU
+clocks again. SSH starts first, so a boot that resets midway still leaves the
+runner its log (two of five boots of an image that started it last reset with nothing to show why); the runner's log
+polls showed no clear effect on the numbers. The timedemo holds at the display's 60 Hz, as Oscar's swapchain offers
+only FIFO, so it shows only regressions that drop frames. Build it on Voyage, where the tree has no `.git`:
+
+```sh
+cargo xtask image indite --source SHA --out DIR -- --firmware /lib/firmware \
+  --host-key ~/.config/dross/deck-ssh/hostkey --authorized-key ~/.config/dross/deck-ssh/client.pub \
+  --address 192.168.0.66/24 --gateway 192.168.0.1 --check --bench --quake-data /storage/results/hallow-games-20261107/data
+```
+
+Voyage's `~/claude-work/dross-tools` has no `glslc`, which the Mac build needs: put one on `PATH` first (Debian's, unpacked without root: `apt download glslc libshaderc1 ...; dpkg -x`). After an
+rsync into an existing tree, `touch` the files that changed, or Cargo keeps the old objects (rsync restores the
+source's older modification times). Then, from Pinkerton, boot it N times, one lease each, and reduce the logs:
+
+```sh
+python3 dross/stability/mac_bench.py run voyage.tdf.sh:DIR --boots 3 --out results/NAME
+```
+
+`OUT/manifest.json` is the `indite-boot` manifest (it also requires the last workload's lines), `OUT/boot-N` each
+boot's run_prepared.py result and `OUT/summary.json` the numbers per boot and their median across passed boots:
+null system call and round trip (ns, the median of five medians), fork/exec (us per start), the pipe (MiB/s), the parallel shells (s for 1, 24 and 36), Quake fps, the CPU clocks
+and the D700s' sclk/mclk/temperature (06:00.0's over the timedemo). Running `run` again with the same OUT boots only the missing
+boots; `mac_bench.py summary OUT` recomputes the summary. A boot whose lease is kept stops the series. Compare
+trees over several boots each, interleaved. Four boots of main `8108d6a0` with this bench
+(results/kernel-perf-20261109/mac-baseline) gave null system call 368.5-376.1 ns, round trip 6676-6737 ns, fork/exec
+4450-4490 us, Quake 60.0-60.1 fps, CPUs at 3499 MHz alone and 3049 all at once, 06:00.0 at 850/1370 MHz.
+
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
 The first artifact is the RV64 kernel Image; the second is the seedless cohort
