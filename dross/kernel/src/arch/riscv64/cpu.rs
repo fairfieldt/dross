@@ -21,7 +21,8 @@ pub struct PerCpu {
     pub sched: crate::sched::Cpu,
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-pub fn rdtsc() -> u64 {
+/// The `time` CSR, which counts at the timebase frequency.
+pub fn rdtime() -> u64 {
     let v;
     unsafe {
         asm!("rdtime {}", out(reg) v, options(nomem, nostack));

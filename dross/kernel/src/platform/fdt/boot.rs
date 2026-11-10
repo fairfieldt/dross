@@ -188,8 +188,8 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
             mem::free_stack(base, STACK_PAGES);
             continue;
         }
-        let until = cpu::rdtsc().saturating_add(hz);
-        while start.state.load(Ordering::Acquire) != READY && cpu::rdtsc() < until {
+        let until = crate::platform::ticks().saturating_add(hz);
+        while start.state.load(Ordering::Acquire) != READY && crate::platform::ticks() < until {
             core::hint::spin_loop();
         }
         // It may still come up, on the stack it keeps: whatever it reaches next, it finds this and stops.

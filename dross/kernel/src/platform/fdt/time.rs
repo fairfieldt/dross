@@ -5,7 +5,7 @@ static ZERO: AtomicU64 = AtomicU64::new(0);
 pub fn init(hz: u64) {
     assert!(hz > 0);
     HZ.store(hz, Ordering::Relaxed);
-    ZERO.store(crate::cpu::rdtsc(), Ordering::Relaxed);
+    ZERO.store(crate::platform::ticks(), Ordering::Relaxed);
 }
 pub fn tsc_hz() -> u64 {
     HZ.load(Ordering::Relaxed)
@@ -25,15 +25,15 @@ pub fn now_ns() -> u64 {
     if tsc_hz() == 0 {
         0
     } else {
-        tsc_to_ns(crate::cpu::rdtsc().saturating_sub(ZERO.load(Ordering::Relaxed)))
+        tsc_to_ns(crate::platform::ticks().saturating_sub(ZERO.load(Ordering::Relaxed)))
     }
 }
 pub fn ms_since(t: u64) -> f64 {
-    tsc_to_ns(crate::cpu::rdtsc().saturating_sub(t)) as f64 / 1_000_000.0
+    tsc_to_ns(crate::platform::ticks().saturating_sub(t)) as f64 / 1_000_000.0
 }
 pub fn delay_us(us: u64) {
-    let until = crate::cpu::rdtsc().saturating_add(ns_to_tsc(us.saturating_mul(1000)));
-    while crate::cpu::rdtsc() < until {
+    let until = crate::platform::ticks().saturating_add(ns_to_tsc(us.saturating_mul(1000)));
+    while crate::platform::ticks() < until {
         core::hint::spin_loop();
     }
 }

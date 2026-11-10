@@ -21,7 +21,8 @@ pub struct PerCpu {
     pub sched: crate::sched::Cpu,
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-pub fn rdtsc() -> u64 {
+/// The virtual counter, CNTVCT_EL0.
+pub fn cntvct() -> u64 {
     let v;
     unsafe {
         asm!("isb", "mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack));

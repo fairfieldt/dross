@@ -284,7 +284,7 @@ pub fn uart_put(b: u8) {
         return;
     }
     let budget = UART_WAIT_TICKS.load(Ordering::Relaxed);
-    let started = cpu::rdtsc();
+    let started = crate::platform::ticks();
     if UART_GENI.load(Ordering::Relaxed) {
         return geni_put(base, b, started, budget);
     }
@@ -294,7 +294,7 @@ pub fn uart_put(b: u8) {
             io::write32(base, b as u32);
             return;
         }
-        if cpu::rdtsc().wrapping_sub(started) >= budget {
+        if crate::platform::ticks().wrapping_sub(started) >= budget {
             return;
         }
         core::hint::spin_loop();
@@ -314,7 +314,7 @@ fn geni_put(base: u64, b: u8, started: u64, budget: u64) {
     const START_TX: u32 = 1 << 27;
     let waiting = |register: u64, bits: u32, set: bool| {
         while (io::read32(base + register) & bits != 0) != set {
-            if cpu::rdtsc().wrapping_sub(started) >= budget {
+            if crate::platform::ticks().wrapping_sub(started) >= budget {
                 return false;
             }
             core::hint::spin_loop();
@@ -378,8 +378,8 @@ pub mod qemu {
         unsafe {
             asm!("mrs {}, cntfrq_el0", out(reg) hz);
         }
-        let started = cpu::rdtsc();
-        while cpu::rdtsc().wrapping_sub(started) < RESULT_HOLD_S.saturating_mul(hz) {
+        let started = crate::platform::ticks();
+        while crate::platform::ticks().wrapping_sub(started) < RESULT_HOLD_S.saturating_mul(hz) {
             core::hint::spin_loop();
         }
         restart()

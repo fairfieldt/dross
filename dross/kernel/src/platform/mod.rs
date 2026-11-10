@@ -1,7 +1,12 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
 /// Monotonic counter ticks. Units are converted by `time`, never assumed to be CPU cycles.
 pub fn ticks() -> u64 {
-    crate::cpu::rdtsc()
+    #[cfg(target_arch = "x86_64")]
+    return crate::cpu::rdtsc();
+    #[cfg(target_arch = "riscv64")]
+    return crate::cpu::rdtime();
+    #[cfg(target_arch = "aarch64")]
+    return crate::cpu::cntvct();
 }
 /// This CPU's timer interrupt, at a deadline in `ticks`: the local APIC on x86, SBI on rv64, the generic timer on aarch64.
 pub mod timer {
