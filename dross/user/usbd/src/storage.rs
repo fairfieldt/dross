@@ -141,13 +141,17 @@ impl Xhci {
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(READY_MS);
         // Each probe keeps that limit too, so a disk that never answers is given up on as soon as before (HOTPLUG.md).
-        while self.scsi_transfer(&mut s, &[0x00, 0, 0, 0, 0, 0], 0, 0, true, Some(sys::after_ms(READY_MS))).is_none() {
+        while self.scsi_transfer(&mut s, &[0x00, 0, 0, 0, 0, 0], 0, 0, true, Some(end)).is_none() {
             if s.poisoned { return None; }
             if sys::clock() > end {
                 println!("disk: not ready");
                 return None;
             }
-            let _ = self.scsi_transfer(&mut s, &[0x03, 0, 0, 0, 18, 0], 0, 18, true, Some(sys::after_ms(READY_MS)));
+            if self.scsi_transfer(&mut s, &[0x03, 0, 0, 0, 18, 0], 0, 18, true, Some(end)).is_some()
+                && crate::storage_sense::no_medium(&s.window.slice()[..18]) {
+                println!("disk: no medium; skipping empty reader");
+                return None;
+            }
             self.delay_ms(100);
         }
         self.scsi(&mut s, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;

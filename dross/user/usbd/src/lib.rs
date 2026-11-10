@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 mod bulk_td;
+mod storage_sense;
 pub mod topology;
 pub mod ecm;
 pub mod ecm_pm;
