@@ -1344,7 +1344,8 @@ impl<B: Backend> Ui<B> {
         Ok(())
     }
 
-    fn layout(&mut self) {
+    /// Updates control geometry without painting or presenting a frame.
+    pub fn layout(&mut self) {
         let proposal = Proposal {
             width: Some(self.width),
             height: Some(self.height),

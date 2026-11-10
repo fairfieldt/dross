@@ -590,9 +590,9 @@ impl Scrawl {
                 self.requests.push(Request::ReadPicture(path));
             }
         }
-        ui.update(self.page, |page, _| {
-            page.set_sheet(sheet_of(&page_size));
-            page.set_blocks(blocks);
+        ui.update_in_place(self.page, |page, cx| {
+            page.set_sheet_in_place(cx, sheet_of(&page_size));
+            page.replace_blocks(cx, blocks);
         });
         if self.pane_shown {
             self.refresh_pane(ui);
@@ -855,9 +855,15 @@ impl Scrawl {
         let font = font.and_then(|name| self.fonts.iter().position(|f| *f == name));
         let size = style.size.unwrap_or(base_size);
         let size = SIZES.iter().position(|s| *s == size);
-        ui.update(self.style, |s, _| s.set_chosen(Some(level)));
-        ui.update(self.font, |s, _| s.set_chosen(font));
-        ui.update(self.size, |s, _| s.set_chosen(size));
+        if ui.get(self.style).is_some_and(|s| s.chosen() != Some(level)) {
+            ui.update(self.style, |s, _| s.set_chosen(Some(level)));
+        }
+        if ui.get(self.font).is_some_and(|s| s.chosen() != font) {
+            ui.update(self.font, |s, _| s.set_chosen(font));
+        }
+        if ui.get(self.size).is_some_and(|s| s.chosen() != size) {
+            ui.update(self.size, |s, _| s.set_chosen(size));
+        }
         for tool in &self.tools {
             let on = match tool.command {
                 BOLD => style.bold,
@@ -952,7 +958,7 @@ impl Scrawl {
         self.note_change(ui);
         self.refresh(ui);
         let (anchor, focus) = selection;
-        ui.update(self.page, |page, _| page.set_selection(anchor, focus));
+        ui.update_in_place(self.page, |page, cx| page.select_in_place(cx, anchor, focus));
         self.show_after_edit(ui);
     }
     /// Starts the wait before autosaving. Undone back to what's saved, there's nothing to keep.
@@ -971,7 +977,7 @@ impl Scrawl {
     fn show_after_edit<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.sync_selection(ui);
         self.reveal = true;
-        let _ = ui.frame();
+        ui.layout();
         self.reveal_caret(ui);
         self.sync_status(ui);
     }
@@ -980,14 +986,14 @@ impl Scrawl {
             return;
         }
         let target = if self.in_pane { self.pane } else { self.page };
-        ui.update(target, |editor, cx| editor.reveal(cx));
+        ui.update_in_place(target, |editor, cx| editor.reveal(cx));
         if self.pane_shown && !self.in_pane {
-            ui.update(self.pane, |pane, cx| pane.reveal(cx));
+            ui.update_in_place(self.pane, |pane, cx| pane.reveal(cx));
         }
     }
 
     fn apply_page_edits<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        let edits = ui.update(self.page, |page, _| page.take_edits()).unwrap_or_default();
+        let edits = ui.update_in_place(self.page, |page, _| page.take_edits()).unwrap_or_default();
         for edit in edits {
             self.in_pane = false;
             let selection = match edit {

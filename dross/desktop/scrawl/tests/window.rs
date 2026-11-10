@@ -1686,3 +1686,16 @@ fn menu_letters_work_by_where_their_latin_letter_is_on_arabic() {
     world.press(Key::Escape, 0);
     assert_eq!(world.app.text(), "word");
 }
+
+#[test]
+fn ordinary_typing_presents_once_and_matches_a_full_redraw() {
+    let mut world = World::new();
+    world.type_text("hello");
+    let frames = world.ui.backend().frames;
+    world.type_text("x");
+    assert_eq!(world.ui.backend().frames - frames, 1);
+    let partial = world.ui.backend().pixels.clone();
+    world.ui.backend_mut().pending.push_back(BackendEvent::Resize { width: WIDTH, height: HEIGHT });
+    world.settle();
+    assert_eq!(partial, world.ui.backend().pixels);
+}

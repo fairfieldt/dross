@@ -312,6 +312,83 @@ impl RichEditor {
         self.anchor = self.clamped(self.anchor);
         self.focus = self.clamped(self.focus);
     }
+    /// Updates a sheet only when its geometry changed. Use with `Ui::update_in_place`.
+    pub fn set_sheet_in_place(&mut self, cx: &mut Cx, sheet: Sheet) {
+        if self.sheet != Some(sheet) {
+            self.sheet = Some(sheet);
+            cx.relayout();
+            cx.repaint();
+        }
+    }
+
+    fn block_band(&self, cx: &mut Cx, index: usize) -> Rect {
+        let slot = &self.slots[index];
+        let scale = self.scale.max(1) as i32;
+        let mut top = slot.y as i32 - slot.block.above as i32 - 4;
+        let mut bottom = slot.y as i32 + slot.height as i32 + slot.block.below as i32;
+        let mut extend = |y: i32, height: u32| {
+            top = top.min(slot.y as i32 + y.div_euclid(scale));
+            bottom = bottom.max(slot.y as i32 + (y + height as i32 + scale-1).div_euclid(scale));
+        };
+        if let Some(layout) = &slot.layout {
+            cx.text_system().paint_rich(layout, 0, 0, None, |mark| match mark {
+                oscar_text::Mark::Glyph { mask, .. } => extend(mask.y, mask.height),
+                oscar_text::Mark::Line { bounds, .. } => extend(bounds.y, bounds.height),
+            });
+        }
+        if let Some(marker) = &slot.marker {
+            cx.text_system().paint(marker, 0, 0, |mask| extend(mask.y, mask.height));
+        }
+        Rect::new(0, top, self.width, (bottom-top).max(0) as u32)
+    }
+
+    /// Reuses block layouts and redraws changed blocks when their geometry stays put.
+    /// Reflow, structural edits and composition retain a full redraw. Use with `Ui::update_in_place`.
+    pub fn replace_blocks(&mut self, cx: &mut Cx, blocks: Vec<RichBlock>) {
+        let local = self.width != 0 && blocks.len() == self.slots.len()
+            && self.anchor == self.focus && self.composing.is_none();
+        if !local {
+            self.set_blocks(blocks);
+            cx.relayout();
+            cx.repaint();
+            return;
+        }
+        let changed: Vec<usize> = self.slots.iter().zip(&blocks).enumerate()
+            .filter_map(|(i, (slot, block))| (slot.block != *block).then_some(i)).collect();
+        if changed.is_empty() { return; }
+        let old_geometry: Vec<_> = self.slots.iter().map(|s| (s.y, s.height)).collect();
+        let old_breaks = self.breaks.clone();
+        let old_height = self.height;
+        let mut bands: Vec<_> = changed.iter().map(|i| self.block_band(cx, *i)).collect();
+        let old_caret = self.caret_rect();
+        self.set_blocks(blocks);
+        self.lay_out_at(cx, self.width);
+        let stayed = self.height == old_height && self.breaks == old_breaks
+            && self.slots.iter().zip(old_geometry).all(|(s, geometry)| (s.y, s.height) == geometry);
+        if !stayed {
+            cx.relayout();
+            cx.repaint();
+            return;
+        }
+        bands.extend(changed.iter().map(|i| self.block_band(cx, *i)));
+        for band in bands { cx.repaint_rect(band); }
+        if let Some(caret) = old_caret { cx.repaint_rect(caret); }
+        if let Some(caret) = self.caret_rect() { cx.repaint_rect(caret); }
+    }
+
+    /// Moves the selection without invalidating the control's measured size.
+    pub fn select_in_place(&mut self, cx: &mut Cx, anchor: Place, focus: Place) {
+        let (from, to) = self.ordered();
+        for i in from.block..=to.block.min(self.slots.len().saturating_sub(1)) {
+            if i < self.slots.len() { let band = self.block_band(cx, i); cx.repaint_rect(band); }
+        }
+        self.set_selection(anchor, focus);
+        let (from, to) = self.ordered();
+        for i in from.block..=to.block.min(self.slots.len().saturating_sub(1)) {
+            if i < self.slots.len() { let band = self.block_band(cx, i); cx.repaint_rect(band); }
+        }
+    }
+
     fn clamped(&self, place: Place) -> Place {
         let Some(last) = self.slots.len().checked_sub(1) else {
             return Place::default();
