@@ -1,6 +1,6 @@
 mod harness;
 use oscar_intl::Intl;
-use oscar_ui::{Headless, Ui, UiOptions, widgets::{Place, RichBlock, RichEditor, Sheet}};
+use oscar_ui::{Headless, Ui, UiOptions, widgets::{Place, RichBlock, RichContent, RichEditor, Sheet}};
 use oscar_ui_gallery::m;
 
 #[test]
@@ -36,5 +36,11 @@ fn changed_block_damage_matches_full_redraw_including_overhangs_and_reflow() {
         check(&mut ui);
         ui.update_in_place(id, |editor, cx| editor.replace_blocks(cx, vec![RichBlock::text("", 30)]));
         check(&mut ui);
+        for name in ["caption", "changed caption"] {
+            let mut block = RichBlock::text("", 16);
+            block.content = RichContent::Picture { picture: None, width: 40, height: 8, name: name.into() };
+            ui.update_in_place(id, |editor, cx| editor.replace_blocks(cx, vec![block]));
+            check(&mut ui);
+        }
     }
 }

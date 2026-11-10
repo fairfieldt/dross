@@ -16,7 +16,7 @@ fn main(bootstrap: Handle) -> i32 {
     };
     if let Some(channel) = b.handle("window") {
         println!(
-            "typing-cost native window backend: CPU compositor acknowledgement, no USB or scanout measurement"
+            "typing-cost native window backend: acknowledgement timing, no USB or scanout measurement"
         );
         let parent = WindowBackend::open(channel, 800, 600, "Typing measurement").unwrap();
         if let Some(ready) = b.handle("ready") {

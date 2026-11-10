@@ -356,6 +356,13 @@ impl RichEditor {
         let changed: Vec<usize> = self.slots.iter().zip(&blocks).enumerate()
             .filter_map(|(i, (slot, block))| (slot.block != *block).then_some(i)).collect();
         if changed.is_empty() { return; }
+        if changed.iter().any(|i| !matches!((&self.slots[*i].block.content, &blocks[*i].content),
+            (RichContent::Text { .. }, RichContent::Text { .. }))) {
+            self.set_blocks(blocks);
+            cx.relayout();
+            cx.repaint();
+            return;
+        }
         let old_geometry: Vec<_> = self.slots.iter().map(|s| (s.y, s.height)).collect();
         let old_breaks = self.breaks.clone();
         let old_height = self.height;
