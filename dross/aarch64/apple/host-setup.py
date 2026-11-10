@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -77,10 +79,15 @@ def main():
     run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', source / 'requirements.txt')
     # Homebrew LLVM can be installed without its separate lld package. Rust supplies the ELF linker we need.
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
-    linker = sysroot / 'lib/rustlib/aarch64-apple-darwin/bin/rust-lld'
+    linker = sysroot / 'lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld.lld'
     if not linker.is_file():
         parser.error(f'Missing Rust ELF linker: {linker}')
-    run('make', '-j4', f'LD={linker} -flavor gnu', cwd=source)
+    run('make', '-j4', f'LD={linker}', cwd=source)
+    proxy_env = dict(os.environ, LLDDIR=str(linker.parent) + '/', PYTHONPATH=str(source / 'proxyclient'))
+    run(python, '-c', 'from m1n1.asm import ARMAsm; '
+        'stub = ARMAsm("ldr x1, =0x8020bc800; br x1", 0x800000000); '
+        'assert len(stub.data) >= 16; print("Proxy assembly/link check passed")', env=proxy_env)
+    (out / 'host-tools.env').write_text('export LLDDIR=' + shlex.quote(proxy_env['LLDDIR']) + '\n')
     image = source / 'build/m1n1.bin'
     manifest = {
         'm1n1_revision': revision,
@@ -88,10 +95,11 @@ def main():
         'requirements_sha256': hashlib.sha256((source / 'requirements.txt').read_bytes()).hexdigest(),
         'python': str(python),
         'linker': str(linker),
+        'proxy_linker_dir': proxy_env['LLDDIR'],
         **build_dtb(out),
     }
     (out / 'host-tools.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    run(python, source / 'proxyclient/tools/linux.py', '--help')
+    run(python, source / 'proxyclient/tools/linux.py', '--help', env=proxy_env)
     print(f'Host tools ready: {out}')
 
 

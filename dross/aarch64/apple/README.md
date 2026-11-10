@@ -41,8 +41,10 @@ python3 dross/aarch64/apple/host-setup.py
 
 The default output is `dross/target/apple-m2/`; `--out` selects a task-owned build
 directory. The script pins m1n1, its Python requirements and the upstream Linux
-J413 device-tree sources, builds m1n1 and the DTB, checks the loader command,
-and writes `host-tools.json` with hashes. The DTB must still be personalized by
+J413 device-tree sources, builds m1n1 and the DTB, compiles a proxy assembly stub,
+checks the loader command, and writes `host-tools.json` with hashes. Source
+`host-tools.env` from that output directory before running proxy tools; it sets
+`LLDDIR` to Rust's bundled ELF linker. The DTB must still be personalized by
 m1n1 on the target. Its source, venv and
 binaries are disposable build output. Retain the manifest and build logs in the
 primary checkout's `results/` before cleanup.
