@@ -263,11 +263,11 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
             apic::eoi();
         }
     }
-    // Only interrupts that arrive in user mode or in the idle loop (the kernel runs with interrupts off) get here,
-    // so switching threads is safe.
+    // Reset also enables interrupts during its final delay. It is still kernel work: only the idle thread may
+    // switch away from a kernel-mode interrupt, not an arbitrary interrupted syscall or shutdown path.
     if from_user {
         crate::trap::return_to_user(f);
-    } else {
+    } else if sched::current().process.is_none() {
         sched::preempt_point();
     }
 }
