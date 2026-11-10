@@ -29,9 +29,9 @@ class OfflinePi(unittest.TestCase):
             self.assertEqual(run.call_count,1)
 
     def test_success_requires_actual_default_entrypoints_and_complete_owned_task(self):
-        source='a'*40;calls=[]
+        source='a'*40;calls=[];timeouts=[]
         def run(command,**kwargs):
-            calls.append(command[-1])
+            calls.append(command[-1]);timeouts.append(kwargs['timeout'])
             if len(calls)==1:return subprocess.CompletedProcess(command,0,json.dumps({'source_sha':source}).encode()+b'\ndross kernel\n',b'')
             if len(calls)==2:return subprocess.CompletedProcess(command,0,b'',b'')
             if len(calls)==3:return subprocess.CompletedProcess(command,0,b'DROSS-PI-DEFAULT-ENV PASS\n1.3.0\n',b'')
@@ -40,7 +40,8 @@ class OfflinePi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp,patch.object(pi_qualify,'lease'),patch.object(pi_qualify.subprocess,'run',side_effect=run):
             receipt=pi_qualify.qualify(['ssh','native'],Path(temp)/'out',source,'indite',42)
         self.assertTrue(receipt['offline_owned_task_verified']);self.assertFalse(receipt['live_provider_calls'])
-        self.assertIn('env -i',calls[-2]);self.assertIn('timeout',calls[-2]);self.assertEqual(len(calls),6)
+        self.assertIn('env -i',calls[-2]);self.assertIn('/opt/pi/node',calls[-2]);self.assertNotIn('busybox timeout',calls[-2])
+        self.assertEqual(timeouts[-2],220);self.assertEqual(len(calls),6)
         self.assertIn('work/owned-pi.log',calls[-1]);self.assertNotIn('/data/home',calls[-1])
 
     def test_entrypoint_timeout_preserves_phase_and_partial_output(self):

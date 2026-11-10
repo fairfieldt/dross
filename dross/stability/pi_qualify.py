@@ -126,7 +126,7 @@ def qualify(native_ssh_argv,out,source,target,ticket):
         raise RuntimeError('native Pi/daemon default state directories differ')
     lease(target,ticket)
     command=shlex.join(['env','-i','HOME='+base+'/work','PATH=/usr/bin:/bin','DROSS_PI_QUAL_HOME='+base+'/work',
-                       'PI_TELEMETRY_DISABLED=1','busybox','timeout','-s','TERM','200','/opt/pi/node',base+'/run.mjs'])
+                       'PI_TELEMETRY_DISABLED=1','/opt/pi/node',base+'/run.mjs'])
     task_error=None
     try:
         result=subprocess.run(native+[command],capture_output=True,timeout=220)
