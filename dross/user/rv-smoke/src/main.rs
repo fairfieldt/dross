@@ -245,6 +245,8 @@ fn main(boot: Handle) -> i32 {
     ));
     assert!(joined == 0 && killed == 0 && new != u64::MAX);
     sys::log("rv-smoke: same-CPU wake and kill latency passed");
+    assert!(sched_tests::affinity_timer());
+    sys::log("rv-smoke: CPU affinity and timed-wait migration passed");
     let account = sys::account_create(system, 32 << 20).unwrap();
     let limited = sys::account_create(system, 1024).unwrap();
     assert_eq!(

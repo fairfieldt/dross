@@ -143,6 +143,14 @@ pub fn mem_create_in(account: Handle, size: u64, flags: u64) -> Result<Handle> {
 pub fn thread_start(entry: u64, arg: u64, cpu: u64, stack_bytes: u64) -> Result<Handle> {
     syscall(n::THREAD_START, [entry, arg, cpu, stack_bytes, 0, 0]).map(|h| Handle(h as u32))
 }
+/// Restrict a thread to the nonempty intersection of `mask` and online CPUs (WRITE capability).
+pub fn thread_set_affinity(thread: Handle, mask: u64) -> Result<()> {
+    syscall(n::THREAD_SETTINGS, [thread.0 as u64, 3, mask, 0, 0, 0]).map(|_| ())
+}
+/// Read a thread's allowed CPUs (READ capability).
+pub fn thread_affinity(thread: Handle) -> Result<u64> {
+    syscall(n::THREAD_SETTINGS, [thread.0 as u64, 4, 0, 0, 0, 0])
+}
 pub fn thread_wait(thread: Handle, deadline_ns: u64) -> Result<()> {
     syscall(n::THREAD_WAIT, [thread.0 as u64, deadline_ns, 0, 0, 0, 0]).map(|_| ())
 }

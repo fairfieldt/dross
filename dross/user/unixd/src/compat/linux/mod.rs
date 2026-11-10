@@ -723,17 +723,33 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             sched::request_resched();
             Ok(0)
         }
-        // sched_setaffinity: placement is decided at creation (threads are pinned); accept.
-        203 => Ok(0),
-        204 => {
-            let n = crate::smp::online() as usize;
-            let len = (a[1] as usize).min(128);
-            let mut mask = alloc::vec![0u8; len];
-            for c in 0..n.min(len * 8) {
-                mask[c / 8] |= 1 << (c % 8);
+        203 | 204 => {
+            let id = a[0] as u32;
+            let thread = if id == 0 { Some(sched::current()) }
+                else if id == p.pid() { p.first_thread() }
+                else { sched::known(id).or_else(|| crate::process::find(id).and_then(|p| p.first_thread())) }
+                .filter(|t| !t.killed()).ok_or(3i64)?;
+            if n == 203 {
+                let target = thread.process.as_ref().ok_or(3i64)?;
+                let uid = unix::state(p).credentials.lock().uid[1];
+                let owner = unix::state(target).credentials.lock().uid;
+                if uid != 0 && uid != owner[0] && uid != owner[1] { return Err(1); }
+                if a[1] == 0 { return Err(EINVAL); }
+                let bytes = read_user(p, a[2], a[1].min(8))?;
+                let mut mask = [0u8; 8];
+                mask[..bytes.len()].copy_from_slice(&bytes);
+                thread.set_affinity(u64::from_le_bytes(mask)).map_err(|e| match e {
+                    dross_abi::Error::NoMemory => ENOMEM,
+                    dross_abi::Error::NotFound => 3,
+                    _ => EINVAL,
+                })?;
+                Ok(0)
+            } else {
+                if a[1] < 8 { return Err(EINVAL); }
+                let mask = thread.affinity().map_err(|_| 3i64)?;
+                write_user(p, a[2], &mask.to_le_bytes())?;
+                Ok(8)
             }
-            write_user(p, a[2], &mask)?;
-            Ok(len as u64)
         }
         309 => {
             let c = cpu::this().index as u32;

@@ -55,6 +55,9 @@ impl Drop for UserStack {
     }
 }
 
+mod affinity;
+pub use affinity::{online_mask, set_thread_affinity, thread_affinity};
+
 pub struct Thread {
     pub upcall: AtomicBool,
     /// Stable native thread identity.
@@ -81,6 +84,8 @@ pub struct Thread {
     cpu: AtomicU32,
     /// The kernel chose its CPU (`ANY_CPU`): an idle CPU may take it from a busy one.
     movable: bool,
+    affinity: AtomicU64,
+    migrate_to: AtomicU32,
     /// On the CPU it last ran on: from being picked until the switch away from it has saved its state.
     on_cpu: AtomicBool,
     /// Queued because its time slice ended while it still had work: waiting for a CPU. Not set when a woken thread
@@ -321,6 +326,8 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         process: None,
         cpu: AtomicU32::new(pc.index),
         movable: false,
+        affinity: AtomicU64::new(1u64 << pc.index),
+        migrate_to: AtomicU32::new(ANY_CPU),
         on_cpu: AtomicBool::new(false),
         preempted: AtomicBool::new(false),
         kstack: AtomicU64::new(0),
@@ -440,8 +447,10 @@ fn spawn_with_stack(
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: Option<&crate::control::Execution>,
 ) -> Result<Arc<Thread>, Error> {
+    if cpu_index != ANY_CPU && cpu_index >= 64 { return Err(Error::InvalidArgs); }
     let movable = cpu_index == ANY_CPU;
-    let cpu_index = if movable { pick_cpu() } else { cpu_index };
+    let mask = if movable { snapshot.map_or_else(online_mask, |s| s.affinity) & online_mask() } else { 1u64 << cpu_index };
+    let cpu_index = if movable { affinity::pick(mask) } else { cpu_index };
     arch::validate_registers(&regs, tls)?;
     arch::sanitize_registers(&mut regs, tls);
     let _construction = process.construction()?;
@@ -498,6 +507,8 @@ fn spawn_with_stack(
         process: Some(process.clone()),
         cpu: AtomicU32::new(cpu_index),
         movable,
+        affinity: AtomicU64::new(mask),
+        migrate_to: AtomicU32::new(ANY_CPU),
         on_cpu: AtomicBool::new(false),
         preempted: AtomicBool::new(false),
         kstack: AtomicU64::new(kstack),
@@ -517,6 +528,7 @@ fn spawn_with_stack(
     // blocking then use at most one slot per live thread without allocation.
     let reserved = {
         let mut rq = cpu::get(cpu_index as usize).unwrap().sched.rq.lock();
+        let count = count + affinity::INCOMING[cpu_index as usize].load(Ordering::Relaxed) as usize;
         let queue_extra = (count + 1).saturating_sub(rq.queue.len());
         let timer_extra = (count + 1).saturating_sub(rq.timers.len());
         rq.queue
@@ -707,9 +719,11 @@ pub fn exit_current() -> ! {
 /// a thread here, which only sets the flag again; leaving with it set would let the current thread run on in user mode,
 /// with no slice timer armed if the queue was empty when it was picked. Says whether it switched.
 pub fn preempt_point() -> bool {
-    let pc = cpu::this();
     let mut switched = false;
-    while pc.sched.need_resched.swap(false, Ordering::AcqRel) {
+    loop {
+        // A switch may resume this stack on another CPU.
+        let pc = cpu::this();
+        if !pc.sched.need_resched.swap(false, Ordering::AcqRel) { break; }
         let asked = pc.sched.resched_at.swap(0, Ordering::Relaxed);
         if asked != 0 && time::ms_since(asked) > 5.0 {
             let me = current();
@@ -810,6 +824,10 @@ pub fn schedule() {
         }
         State::Running => {}
         State::Blocking => cur.set(State::Blocked),
+        State::Woken if cur.migrate_to.load(Ordering::Acquire) != ANY_CPU => {
+            cur.set(State::Runnable);
+            rq.queue.push_back(cur.clone());
+        }
         State::Woken => {
             cur.set(State::Running);
             arm_timer(&mut rq);
@@ -820,10 +838,8 @@ pub fn schedule() {
     }
     // Whoever asked for this is at the front of the queue.
     pc.sched.need_resched.store(false, Ordering::Release);
-    let next = rq
-        .queue
-        .pop_front()
-        .unwrap_or_else(|| rq.idle.clone().unwrap());
+    let at = rq.queue.iter().position(|t| t.migrate_to.load(Ordering::Acquire) == ANY_CPU);
+    let next = at.and_then(|at| rq.queue.remove(at)).unwrap_or_else(|| rq.idle.clone().unwrap());
     next.set(State::Running);
     if next.preempted.swap(false, Ordering::Relaxed) {
         STEALABLE.fetch_sub(1, Ordering::AcqRel);
@@ -841,7 +857,7 @@ pub fn schedule() {
     arm_timer(&mut rq);
     if cur.state() == State::Dead {
         rq.reap = Some(cur.clone());
-    } else if cur.movable {
+    } else if !is_idle {
         rq.prev = Some(cur.clone());
     }
     rq.current = Some(next.clone());
@@ -900,12 +916,15 @@ fn after_switch() {
     };
     if let Some(prev) = prev {
         prev.on_cpu.store(false, Ordering::Release);
+        affinity::finish(&prev);
         // Left waiting for this CPU: a halted one can take it.
         if prev.preempted.load(Ordering::Relaxed) && prev.state() == State::Runnable {
             call_idle_cpu();
         }
     }
     if let Some(t) = &r {
+        t.on_cpu.store(false, Ordering::Release);
+        affinity::finish(t);
         t.release_execution_resources();
         t.exited.update(|exited| {
             *exited = true;
@@ -1089,7 +1108,7 @@ fn steal() -> bool {
         if !rq.queue.is_empty() {
             return true;
         }
-        let want = THREADS[here].load(Ordering::Relaxed) as usize + 2;
+        let want = THREADS[here].load(Ordering::Relaxed) as usize + affinity::INCOMING[here].load(Ordering::Relaxed) as usize + 2;
         let (queued, timers) = (rq.queue.len(), rq.timers.len());
         if rq.queue.try_reserve(want.saturating_sub(queued)).is_err()
             || rq.timers.try_reserve(want.saturating_sub(timers)).is_err()
@@ -1101,7 +1120,8 @@ fn steal() -> bool {
         let from = (here + step) % n;
         let Some(pc) = cpu::get(from) else { continue };
         let Some(mut rq) = pc.sched.rq.try_lock() else { continue };
-        let Some(at) = rq.queue.iter().rposition(|t| t.preempted.load(Ordering::Relaxed) && !t.on_cpu.load(Ordering::Acquire))
+        let Some(at) = rq.queue.iter().rposition(|t| t.preempted.load(Ordering::Relaxed) && !t.on_cpu.load(Ordering::Acquire)
+            && t.migrate_to.load(Ordering::Acquire) == ANY_CPU && thread_affinity(t) & (1u64 << here) != 0)
         else {
             continue;
         };

@@ -1,4 +1,4 @@
-//! Threads, which stay on one CPU. Kernel-owned user stacks are reaped after exit,
+//! Threads, whose placement and movement obey their CPU affinity. Kernel-owned user stacks are reaped after exit,
 //! including detached threads and threads whose status handles remain open.
 use alloc::boxed::Box;
 use core::sync::atomic::AtomicU32;

@@ -549,7 +549,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 p.handles.lock(),
                 u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
                 Thread,
-                rights::WRITE
+                if a[1] == 4 { rights::READ } else { rights::WRITE }
             )?;
             match a[1] {
                 0 => {
@@ -562,6 +562,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                     .store(a[2], core::sync::atomic::Ordering::Relaxed),
                 #[cfg(all(feature = "audit-test", target_arch = "x86_64"))]
                 2 => return Ok(crate::interrupts::audit_nmi(&thread)),
+                3 => sched::set_thread_affinity(&thread, a[2])?,
+                4 => return Ok(sched::thread_affinity(&thread)),
                 _ => return Err(Error::InvalidArgs),
             }
             Ok(0)

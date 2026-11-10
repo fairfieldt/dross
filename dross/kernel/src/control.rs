@@ -8,6 +8,7 @@ use dross_abi::{
 #[repr(align(64))]
 struct Fpu([u8; 4096]);
 pub struct Execution {
+    pub affinity: u64,
     fpu: Box<Fpu>,
     _charge: crate::account::Charge,
 }
@@ -20,6 +21,7 @@ impl Execution {
             arch::capture_extended(fpu.0.as_mut_ptr() as u64);
         }
         Ok(Self {
+            affinity: crate::sched::thread_affinity(&crate::sched::current()),
             fpu,
             _charge: charge,
         })
@@ -52,6 +54,7 @@ impl Execution {
                 );
             }
             Ok(Self {
+            affinity: crate::sched::thread_affinity(&crate::sched::current()),
                 fpu,
                 _charge: charge,
             })

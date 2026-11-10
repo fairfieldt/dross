@@ -2,7 +2,7 @@ pub fn rdtsc() -> u64 {
     crate::time::now_ns()
 }
 pub fn index() -> u32 {
-    crate::sched::try_current().map_or(0, |t| t.cpu)
+    crate::sched::try_current().map_or(0, |t| t.cpu_index())
 }
 pub struct Cpu {
     pub index: usize,
