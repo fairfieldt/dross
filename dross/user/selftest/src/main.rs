@@ -226,6 +226,7 @@ fn run_all(b: &Bootstrap) -> i32 {
     timer_tests::run(&mut t);
     sync_tests::run(&mut t);
     join_tests::run(&mut t);
+    t.check("sched: affinity moves a parked thread and its deadline", sched_tests::affinity_timer(), "");
     {
         // The last CPU, where pick_cpu puts unpinned threads last.
         let cpu = (cpus - 1) as u64;

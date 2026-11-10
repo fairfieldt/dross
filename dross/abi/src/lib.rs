@@ -58,7 +58,7 @@ pub mod sys {
     pub const PROCESS_WAKE: u64 = 89;
     pub const LOG_READ: u64 = 90;
     pub const SYSTEM_INFO: u64 = 91;
-    /// (thread WRITE, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask, 4 get CPU mask.
+    /// (thread, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask (WRITE), 4 get CPU mask (READ).
     /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
     pub const THREAD_SETTINGS: u64 = 92;
     pub const PERSONALITY_REGISTER: u64 = 93;

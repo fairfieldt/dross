@@ -549,7 +549,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 p.handles.lock(),
                 u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
                 Thread,
-                rights::WRITE
+                if a[1] == 4 { rights::READ } else { rights::WRITE }
             )?;
             match a[1] {
                 0 => {

@@ -281,3 +281,33 @@ pub fn nmi_in_user_mode(cpu: u64, from: u64) -> Option<bool> {
         v => Some(v == 1),
     }
 }
+
+/// Moving a parked native thread carries its finite wait to the new CPU. Also checks that a read-only capability
+/// can inspect but cannot change affinity. The waiter must finish by its deadline without an explicit wake.
+pub fn affinity_timer() -> bool {
+    use dross_rt::{abi::{rights, Error}, Handle};
+    let started = Arc::new(AtomicBool::new(false));
+    let ready = started.clone();
+    let mut waiter = thread::spawn_joinable(0, move || {
+        ready.store(true, Ordering::Release);
+        settle_for(300);
+    }).unwrap();
+    let until = sys::after_ms(1000);
+    while !started.load(Ordering::Acquire) && sys::clock() < until { sys::yield_now(); }
+    settle_for(10);
+    let handle = waiter.as_handle();
+    let cpu = sys::cpu_count() - 1;
+    let mask = 1u64 << cpu;
+    let readonly: Handle = sys::dup(handle, rights::READ).unwrap();
+    let ok = sys::thread_affinity(readonly) == Ok(1)
+        && sys::thread_set_affinity(readonly, mask) == Err(Error::AccessDenied)
+        && sys::thread_set_affinity(handle, 0) == Err(Error::InvalidArgs)
+        && sys::thread_set_affinity(handle, mask).is_ok()
+        && sys::thread_affinity(readonly) == Ok(mask);
+    let mut info = [0u64; 6];
+    let moved = sys::raw(dross_rt::abi::sys::THREAD_INFO, [handle.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0]).is_ok() && info[1] == cpu as u64;
+    sys::close(readonly).unwrap();
+    let ended = waiter.wait_until(until).is_ok();
+    if !ended { let _ = sys::thread_terminate(handle); let _ = waiter.join(); }
+    ok && moved && ended
+}

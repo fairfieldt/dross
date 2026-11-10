@@ -117,10 +117,10 @@ impl Thread {
         }
     }
     pub fn affinity(&self) -> Result<u64, Error> {
-        sys::raw(dross_abi::sys::THREAD_SETTINGS, [self.handle.0 as u64, 4, 0, 0, 0, 0])
+        sys::thread_affinity(self.handle)
     }
     pub fn set_affinity(&self, mask: u64) -> Result<(), Error> {
-        sys::raw(dross_abi::sys::THREAD_SETTINGS, [self.handle.0 as u64, 3, mask, 0, 0, 0]).map(|_| ())
+        sys::thread_set_affinity(self.handle, mask)
     }
     pub fn cpu_index(&self) -> u32 {
         let mut info = [0; 6];
