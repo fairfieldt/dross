@@ -77,6 +77,10 @@ def main():
         env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
                  AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
     run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
+         '--target', 'aarch64-unknown-none', '-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess'],
+        env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
+                 AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
+    run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
          '--target', 'aarch64-unknown-none', '-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bin', 'oscar-chat-gui'],
         env=dict(os.environ, CC_aarch64_unknown_none=str(ROOT / 'desktop/tools/cc-native-aarch64'),
                  AR_aarch64_unknown_none=str(ROOT / 'desktop/tools/ar-native')))
@@ -100,7 +104,7 @@ def main():
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
-    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3',
+    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
                  'oscar-chat-gui', 'oscar-python', 'oscar-doom', 'oscar-quakegl', 'six-run', 'oscar-terminal']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     conf = f'''channel disk
@@ -123,7 +127,7 @@ check /bin/busybox 0 mkdir -p /disk/.tailscale
 check /bin/busybox 0 chmod 700 /disk/.tailscale
 start /bin/busybox sh /etc/tailscale.sh
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
@@ -138,7 +142,7 @@ reboot
     (out / 'init.conf').write_text(conf)
     modules = [(n, native / n) for n in ['init', 'unixd', 'virtiod', 'fsd', 'serviced']]
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
-                                          'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3',
+                                          'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-lichess',
                                           'oscar-chat-gui', 'oscar-terminal']]
     if display:
         modules += [('oscar-keyboard', desktop / 'oscar-keyboard')]
@@ -203,7 +207,8 @@ reboot
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
-    modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
+    modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem'),
+                ('lichess-ca', ROOT / 'desktop/lichess/ca/roots.pem')]
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'

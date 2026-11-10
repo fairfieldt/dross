@@ -43,8 +43,13 @@ const MSG_PEEK: u64 = 2;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
-/// Bytes a socket may hold unread before writers wait.
+/// Bytes a socket may hold unread before writers wait, and the most a pipe may be given.
 const RX_LIMIT: usize = 8 << 20;
+/// A new pipe's capacity: 1 MiB, the most Linux lets an unprivileged program ask for. Linux starts at 64 KiB, but here a
+/// writer and reader then meet in unixd every 64 KiB, which cut throughput 3.6 times (results/linux-regr-20261109/pipebench).
+const PIPE_DEFAULT: usize = 1 << 20;
+/// The most one write puts in whole, as on Linux (pipe(7)).
+const PIPE_BUF: usize = 4096;
 /// Linux's per-message descriptor limit (include/net/scm.h).
 pub(super) const MAX_RIGHTS: usize = 253;
 
@@ -197,7 +202,7 @@ impl Endpoint {
         let mut charge = crate::account::current()
             .reserve(1024)
             .map_err(|_| ENOMEM)?;
-        let capacity = Arc::new(AtomicUsize::new(RX_LIMIT));
+        let capacity = Arc::new(AtomicUsize::new(PIPE_DEFAULT));
         let r = Arc::new(Endpoint::new(
             SOCK_STREAM,
             true,
@@ -241,6 +246,9 @@ impl Endpoint {
     pub fn send(&self, data: &[u8], fds: Vec<Arc<File>>, nonblock: bool) -> Result<usize, Errno> {
         if self.pipe && !self.writer {
             return Err(EBADF);
+        }
+        if self.pipe && fds.is_empty() {
+            return self.send_pipe(data, nonblock);
         }
         let _collect = CollectOnReturn;
         // Stream control messages need a byte; otherwise they can never be
@@ -317,6 +325,85 @@ impl Endpoint {
                     }
                 })?;
         }
+    }
+
+    /// A write to a pipe, as Linux makes it (pipe(7)): up to PIPE_BUF bytes go in whole once there is room for them;
+    /// a larger write takes what room there is and waits for more. If the reader goes, or the wait ends, after some
+    /// of it went in, the write returns how much did.
+    fn send_pipe(&self, data: &[u8], nonblock: bool) -> Result<usize, Errno> {
+        let peer = self.peer.lock().clone();
+        let deadline = if nonblock {
+            0
+        } else {
+            wait_deadline(&self.write_timeout)
+        };
+        let atomic = data.len() <= PIPE_BUF;
+        let mut sent = 0;
+        while sent < data.len() {
+            let rest = data.len() - sent;
+            let Some(reader) = peer.upgrade() else {
+                return if sent > 0 { Ok(sent) } else { Err(EPIPE) };
+            };
+            let limit = reader.capacity.load(Ordering::Relaxed);
+            let rx = reader.rx.clone();
+            drop(reader);
+            // The most this round can put in; the charge and copy are made before the queue is locked.
+            let most = rest.min(limit);
+            let charge = crate::account::current()
+                .reserve((core::mem::size_of::<Packet>() + most) as u64)
+                .map_err(|_| ENOMEM)?;
+            let mut copied = Vec::new();
+            copied.try_reserve_exact(most).map_err(|_| ENOMEM)?;
+            copied.extend_from_slice(&data[sent..sent + most]);
+            let mut item = Some((charge, copied));
+            let graph = gc::mutation();
+            let put = rx.with(|rx| {
+                if rx.closed {
+                    return Err(EPIPE);
+                }
+                let room = limit.saturating_sub(rx.bytes);
+                let take = if atomic && room < rest { 0 } else { room.min(most) };
+                if take == 0 || rx.packets.len() >= 4096 {
+                    return Ok(0);
+                }
+                rx.packets.try_reserve(1).map_err(|_| ENOMEM)?;
+                let (charge, mut copied) = item.take().unwrap();
+                copied.truncate(take);
+                rx.bytes += take;
+                rx.packets.push_back(Packet {
+                    _charge: charge,
+                    data: copied,
+                    off: 0,
+                    fds: Vec::new(),
+                });
+                Ok(take)
+            });
+            drop(graph);
+            match put {
+                Ok(0) => {}
+                Ok(take) => {
+                    rx.update(|_| {});
+                    sent += take;
+                    continue;
+                }
+                Err(_) if sent > 0 => return Ok(sent),
+                Err(error) => return Err(error),
+            }
+            drop(item);
+            // A blocked writer owns the wait cell, not the reader: closing the last reader closes the queue and wakes it.
+            let need = if atomic { rest } else { 1 };
+            let waited = rx.wait(deadline, |rx| {
+                (rx.closed || (limit.saturating_sub(rx.bytes) >= need && rx.packets.len() < 4096))
+                    .then_some(())
+            });
+            match waited {
+                Ok(()) => {}
+                Err(_) if sent > 0 => return Ok(sent),
+                Err(WaitError::TimedOut) => return Err(EAGAIN),
+                Err(error) => return Err(wait_errno(error)),
+            }
+        }
+        Ok(sent)
     }
 
     /// Receives up to `max` bytes and the fds of the packet they come from. Returns (data, fds, full length of
@@ -457,9 +544,11 @@ impl Endpoint {
         let peer = self.peer.lock().upgrade();
         if let Some(peer) = peer {
             if !self.pipe || self.writer {
+                // A pipe is writable when a write of PIPE_BUF bytes would go in at once.
                 let limit = peer.capacity.load(Ordering::Relaxed);
+                let need = if self.pipe { PIPE_BUF } else { 1 };
                 r |= peer.rx.poll(me, |rx| {
-                    if rx.closed || (rx.bytes < limit && rx.packets.len() < 4096) {
+                    if rx.closed || (limit.saturating_sub(rx.bytes) >= need && rx.packets.len() < 4096) {
                         POLLOUT & asked
                     } else {
                         0

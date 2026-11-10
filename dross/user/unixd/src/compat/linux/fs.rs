@@ -19,6 +19,7 @@ use crate::sched::WaitCell;
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
 const O_NONBLOCK: u32 = 0o4000;
+const O_APPEND: u32 = 0o2000;
 const O_DIRECTORY: u32 = 0o200000;
 const O_CLOEXEC: u32 = 0o2000000;
 const AT_FDCWD: i32 = -100;
@@ -160,6 +161,7 @@ pub enum Kind {
     Listener(Arc<Listener>),
     /// The counter, and whether a read takes one at a time (`EFD_SEMAPHORE`).
     EventFd(WaitCell<u64>, bool),
+    TimerFd(Arc<super::unix::timerfd::TimerFd>),
     Notify(Arc<Notification>),
     /// Reading /dev/kmsg: the kernel log from the oldest record kept, one record per read.
     Kmsg(Mutex<u64>),
@@ -434,6 +436,7 @@ impl File {
                     & (events | POLLERR | POLLHUP)
             }),
             Kind::Notify(n) => n.poll(me),
+            Kind::TimerFd(t) => t.poll(me, events),
             Kind::Socket(_) => POLLOUT & events,
             _ => (POLLIN | POLLOUT) & events,
         }
@@ -458,6 +461,7 @@ impl File {
             Kind::Listener(l) => l.unpoll(me),
             Kind::EventFd(c, _) => c.unregister(me),
             Kind::Notify(n) => n.unpoll(me),
+            Kind::TimerFd(t) => t.unpoll(me),
             _ => {}
         }
     }
@@ -576,6 +580,12 @@ impl File {
                     Err(e) => Err(wait_errno(e)),
                 }
             }
+            Kind::TimerFd(t) => {
+                if buf_len < 8 {
+                    return Err(EINVAL);
+                }
+                t.read(self.nonblocking()).map(|count| count.to_le_bytes().to_vec())
+            }
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
             Kind::Kmsg(cursor) => loop {
                 // The log has no waiters to wake (it is written from anywhere, with any lock held): poll it.
@@ -685,6 +695,7 @@ impl File {
             // it through an fd must not amplify a WAIT-only native capability.
             Kind::Notify(_) => Err(EBADF),
             Kind::Data(_) | Kind::Dir(_) | Kind::Kmsg(_) => Err(EBADF),
+            Kind::TimerFd(_) => Err(EINVAL),
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
         }
     }
@@ -1155,11 +1166,198 @@ fn poll(p: &Process, ptr: u64, n: u64, deadline: u64) -> R {
     }
 }
 
+/// The most one sendfile, copy_file_range or splice copies, so that a call stays short; Linux may also copy less than asked.
+const COPY_MOST: u64 = 16 << 20;
+
+/// Whether reads of the file can be made at any offset: what sendfile and copy_file_range take data from.
+fn seekable(f: &File) -> bool {
+    matches!(&f.kind, Kind::Node(_) | Kind::Data(_) | Kind::Memfd(_))
+}
+
+/// A regular file, for copy_file_range and splice: EISDIR for a directory.
+fn regular(f: &File) -> Result<(), Errno> {
+    match f.mode() & 0o170000 {
+        S_IFREG if seekable(f) => Ok(()),
+        S_IFDIR => Err(EISDIR),
+        _ => Err(EINVAL),
+    }
+}
+
+/// A pipe end (or FIFO's), for splice.
+fn pipe_end(f: &File) -> Option<&Arc<Endpoint>> {
+    match &f.kind {
+        Kind::Stream(end) if end.is_pipe() => Some(end),
+        _ => None,
+    }
+}
+
+/// Writes all of `data` to `dst` (at `at`, or its position), as far as it will go. Returns how much went, and the error
+/// that stopped it short.
+fn write_all(dst: &File, data: &[u8], at: Option<u64>) -> (usize, Option<Errno>) {
+    let mut put = 0;
+    while put < data.len() {
+        let end = data.len().min(put.saturating_add(dst.most_written() as usize));
+        match dst.write(&data[put..end], at.map(|at| at + put as u64)) {
+            Ok(0) => return (put, None),
+            Ok(n) => put += n,
+            Err(error) => return (put, Some(error)),
+        }
+    }
+    (put, None)
+}
+
+/// Copies up to `len` bytes from the seekable `src` at `from` to `dst` (at `to`, or its position), a chunk at a time, for
+/// sendfile and copy_file_range. Stops at the end of `src`; an error after some was copied ends the copy there.
+fn copy_range(p: &Process, src: &File, from: u64, dst: &File, to: Option<u64>, len: u64) -> R {
+    let len = len.min(COPY_MOST);
+    let mut done = 0u64;
+    while done < len {
+        let data = match src.read(p, (len - done).min(1 << 20) as usize, Some(from + done)) {
+            Ok(data) => data,
+            Err(_) if done > 0 => break,
+            Err(error) => return Err(error),
+        };
+        if data.is_empty() {
+            break;
+        }
+        let (put, error) = write_all(dst, &data, to.map(|to| to + done));
+        done += put as u64;
+        if let Some(error) = error {
+            return if done > 0 { Ok(done) } else { Err(error) };
+        }
+        if put < data.len() {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// An `loff_t *` argument: None for NULL, EINVAL for a negative offset.
+fn read_offset(p: &Process, at: u64) -> Result<Option<u64>, Errno> {
+    if at == 0 {
+        return Ok(None);
+    }
+    let offset = read_u64(p, at)? as i64;
+    if offset < 0 {
+        return Err(EINVAL);
+    }
+    Ok(Some(offset as u64))
+}
+
+/// Where a copy reads `src`: the offset given, or its position, which the copy then moves past what it copied.
+fn copy_from(p: &Process, src: &File, offset_at: u64, copy: impl FnOnce(u64) -> R) -> R {
+    match read_offset(p, offset_at)? {
+        Some(offset) => {
+            let done = copy(offset)?;
+            write_u64(p, offset_at, offset + done)?;
+            Ok(done)
+        }
+        None => {
+            // Not under the position guard, which each read takes.
+            let offset = *src.pos.lock();
+            let done = copy(offset)?;
+            *src.pos.lock() = offset + done;
+            Ok(done)
+        }
+    }
+}
+
+/// splice(2) between a pipe and a regular file. Sockets, other pipes and other files can't (EINVAL, as Linux says of a file
+/// system that can't): Go's io.Copy between sockets falls back to a plain copy on EINVAL, and on nothing else.
+fn splice(p: &Process, a: [u64; 6]) -> R {
+    const SPLICE_F_NONBLOCK: u64 = 2;
+    let files = &linux(p).files;
+    let (src, dst) = (files.get(a[0] as i32)?, files.get(a[2] as i32)?);
+    let len = a[4].min(COPY_MOST);
+    if a[5] & !0xf != 0 {
+        return Err(EINVAL);
+    }
+    let nonblocking = |f: &File| a[5] & SPLICE_F_NONBLOCK != 0 || f.nonblocking();
+    if let Some(input) = pipe_end(&src) {
+        if a[1] != 0 {
+            return Err(ESPIPE);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        regular(&dst)?;
+        let to = read_offset(p, a[3])?;
+        let (data, _, _) = input.recv(len.min(1 << 20) as usize, 0, nonblocking(&src), false)?;
+        let (put, error) = write_all(&dst, &data, to);
+        if let Some(to) = to {
+            write_u64(p, a[3], to + put as u64)?;
+        }
+        return match error {
+            Some(error) if put == 0 => Err(error),
+            _ => Ok(put as u64),
+        };
+    }
+    let Some(output) = pipe_end(&dst) else {
+        return Err(EINVAL);
+    };
+    if a[3] != 0 {
+        return Err(ESPIPE);
+    }
+    regular(&src)?;
+    copy_from(p, &src, a[1], |from| {
+        let data = src.read(p, len.min(output.pipe_capacity() as u64) as usize, Some(from))?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        output.send(&data, Vec::new(), nonblocking(&dst)).map(|n| n as u64)
+    })
+}
+
 pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     let _collect = sock::CollectOnReturn;
     let files = &linux(p).files;
     let fd = a[0] as i32;
     match n {
+        // sendfile(out, in, offset, count): from a file that can be read at any offset, to anything written to.
+        40 => {
+            let (dst, src) = (files.get(fd)?, files.get(a[1] as i32)?);
+            if !seekable(&src) || dst.flags.load(Ordering::Relaxed) & O_APPEND != 0 {
+                return Err(EINVAL);
+            }
+            copy_from(p, &src, a[2], |from| copy_range(p, &src, from, &dst, None, a[3]))
+        }
+        // copy_file_range(in, off_in, out, off_out, len, flags), between regular files.
+        326 => {
+            let (src, dst) = (files.get(fd)?, files.get(a[2] as i32)?);
+            if a[5] != 0 {
+                return Err(EINVAL);
+            }
+            regular(&src)?;
+            regular(&dst)?;
+            let flags = dst.flags.load(Ordering::Relaxed);
+            if flags & O_ACCMODE == 0 || flags & O_APPEND != 0 {
+                return Err(EBADF);
+            }
+            let to = read_offset(p, a[3])?;
+            copy_from(p, &src, a[1], |from| {
+                // Overlapping ranges of one file are EINVAL.
+                if let (Kind::Node(a_node), Kind::Node(b_node)) = (&src.kind, &dst.kind) {
+                    let at = to.unwrap_or(*dst.pos.lock());
+                    if Arc::ptr_eq(a_node, b_node) && from < at.saturating_add(a[4]) && at < from.saturating_add(a[4]) {
+                        return Err(EINVAL);
+                    }
+                }
+                let done = match to {
+                    Some(to) => copy_range(p, &src, from, &dst, Some(to), a[4])?,
+                    None => {
+                        let at = *dst.pos.lock();
+                        let done = copy_range(p, &src, from, &dst, Some(at), a[4])?;
+                        *dst.pos.lock() = at + done;
+                        done
+                    }
+                };
+                if let Some(to) = to {
+                    write_u64(p, a[3], to + done)?;
+                }
+                Ok(done)
+            })
+        }
+        275 => splice(p, a),
         // read, pread64
         0 | 17 => {
             let f = files.get(fd)?;

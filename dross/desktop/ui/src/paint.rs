@@ -249,6 +249,16 @@ impl PaintCx<'_> {
         let (px, py) = (self.origin.0.saturating_add(x), self.origin.1.saturating_add(y));
         self.canvas.mask(px, py, width, height, coverage, color, self.clip);
     }
+    /// Draws transparent pixels into a logical rectangle, clipped and scaled for this display.
+    pub fn rgba_image(&mut self, image: &crate::widgets::RgbaPicture, target: Rect) {
+        self.canvas.rgba_scaled(
+            image.pixels(),
+            image.width(),
+            image.height(),
+            self.physical(target),
+            self.clip,
+        );
+    }
     /// Draws pixels at their own size, with their corner at a logical position.
     pub fn image(&mut self, image: &Canvas, x: i32, y: i32) {
         let (px, py) = self.text_origin(x, y);

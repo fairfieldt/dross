@@ -24,15 +24,12 @@ ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh
 
 ## Results
 
-14 modules, SMP 4, under KVM, in 2 min 45 s: 1,672 tests, 278 skipped, 3 failures, 41 errors, of which 10 modules pass.
+14 modules, SMP 4, under KVM, in 2 min 22 s: 1,656 tests, 260 skipped, 1 failure, 4 errors, of which 13 modules pass.
 
 | Module | Result | What's left |
 |---|---|---|
-| `test_threading`, `test_thread`, `test_mmap`, `test_fork1`, `test_select`, `test_selectors`, `test_tempfile`, `test_fcntl`, `test_pty`, `test_time` | pass | |
-| `test_subprocess` | 1 failure | Writes 4 MiB + 1 to overflow any pipe; ours hold 8 MiB |
-| `test_signal` | 4 errors | `ITIMER_VIRTUAL`, `ITIMER_PROF` |
-| `test_shutil` | 5 errors | `copy_file_range` |
-| `test_os` | 21 errors, 2 failures | timerfd, `sendfile`, non-UTF-8 file names, priorities, `sched_setaffinity` |
+| `test_threading`, `test_thread`, `test_signal`, `test_subprocess`, `test_mmap`, `test_fork1`, `test_select`, `test_selectors`, `test_tempfile`, `test_shutil`, `test_fcntl`, `test_pty`, `test_time` | pass | |
+| `test_os` | 4 errors, 1 failure | Non-UTF-8 file names (`Pep383Tests`): unixd keeps paths as UTF-8 strings and says EINVAL to any other. `sched_setaffinity` (`test_process_cpu_count_affinity`): a thread never leaves the CPU it started on, so a mask isn't kept |
 
 `test_socket` runs separately, 749 tests in 1 min 51 s: 401 ok, 322 skipped, 17 errors, 13 failures. What's left is
 `sendfile`, netlink, `/etc/services` (the root has none), `sethostname`, `SO_REUSEPORT`, `TCP_QUICKACK`, abstract socket
@@ -53,4 +50,4 @@ On another (`indite`) with the desktop up, an epoll server with 300 connections 
 616 µs and receives 26 MB/s, from one run. Before this server could wait on published readiness, with a poll server, those
 were 111 ms and 0.3 MB/s. `results/stability/indite-sweep-20261105/`
 
-Python falls back without `sendfile`, `copy_file_range` or `splice`. `selectors.DefaultSelector` is `EpollSelector`.
+`selectors.DefaultSelector` is `EpollSelector`.
