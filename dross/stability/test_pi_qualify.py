@@ -1,0 +1,44 @@
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import pi_qualify
+
+
+class OfflinePi(unittest.TestCase):
+    def test_fixture_uses_private_state_and_only_owned_cooperative_cleanup(self):
+        files=pi_qualify.fixture();text=files['webb.mjs'].decode()
+        self.assertNotIn('/root/webb-test',text);self.assertNotIn("if(msg.t==='presence')",text)
+        self.assertNotIn('SIGKILL',text);self.assertIn("spawn('/usr/bin/webb3-daemon'",text)
+        self.assertIn("const workers=home+'/state/workers'",text)
+        self.assertIn("'SIGTERM'",text);self.assertIn('DROSS-PI-CLEANUP PASS',text)
+        with tempfile.TemporaryDirectory() as temp:
+            for name,body in files.items():
+                path=Path(temp)/name;path.write_bytes(body)
+                subprocess.run(['node','--check',str(path)],check=True,capture_output=True)
+
+    def test_source_mismatch_stops_before_creating_guest_fixture(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(pi_qualify,'lease'), \
+             patch.object(pi_qualify.subprocess,'run',return_value=subprocess.CompletedProcess([],0,b'{"source_sha":"wrong"}\ndross kernel\n',b'')) as run:
+            with self.assertRaisesRegex(ValueError,'requested native cohort'):
+                pi_qualify.qualify(['ssh','native'],Path(temp)/'out','a'*40,'indite',42)
+            self.assertEqual(run.call_count,1)
+
+    def test_success_requires_actual_default_entrypoints_and_complete_owned_task(self):
+        source='a'*40;calls=[]
+        def run(command,**kwargs):
+            calls.append(command[-1])
+            if len(calls)==1:return subprocess.CompletedProcess(command,0,json.dumps({'source_sha':source}).encode()+b'\ndross kernel\n',b'')
+            if len(calls)==2:return subprocess.CompletedProcess(command,0,b'',b'')
+            if len(calls)==3:return subprocess.CompletedProcess(command,0,b'DROSS-PI-DEFAULT-ENV PASS\n1.3.0\nwebb3-daemon 0.1.0\n',b'+ export PI_CODING_AGENT_DIR=/data/home/.pi/agent\n+ export WEBB3_STATE_DIR=/data/home/.local/state/webb3\n')
+            return subprocess.CompletedProcess(command,0,'\n'.join(pi_qualify.MARKERS).encode(),b'')
+        with tempfile.TemporaryDirectory() as temp,patch.object(pi_qualify,'lease'),patch.object(pi_qualify.subprocess,'run',side_effect=run):
+            receipt=pi_qualify.qualify(['ssh','native'],Path(temp)/'out',source,'indite',42)
+        self.assertTrue(receipt['offline_owned_task_verified']);self.assertFalse(receipt['live_provider_calls'])
+        self.assertIn('env -i',calls[-1]);self.assertIn('timeout',calls[-1]);self.assertEqual(len(calls),4)
+
+
+if __name__=='__main__':unittest.main()
