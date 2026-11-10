@@ -524,3 +524,49 @@ fn shift_enter_on_one_line_is_left_to_the_program() {
     assert!(!heard.iter().any(|event| matches!(event, Event::Submitted(_))), "{heard:?}");
     assert_eq!(ui.get(id).unwrap().text(), "");
 }
+
+#[test]
+fn narrow_damage_matches_full_redraw_for_unicode_selection_wrapping_and_preedit() {
+    use oscar_intl::Intl;
+    use oscar_ui::{Input, Preedit, UiOptions};
+    for scale in [1, 2] {
+        for locale in ["en", "ar"] {
+            let mut ui = Ui::open(Headless::default(), UiOptions {
+                width: 360, height: 240, scale, text: harness::text(), intl: Intl::new(&[locale]),
+            }).unwrap();
+            let id = field(&mut ui, TextArea::document());
+            ui.set_flex(id, 1);
+            ui.update(id, |a, cx| a.set_text(cx, "a e\u{301} אבג مرحبا"));
+            ui.frame().unwrap();
+            let check = |ui: &mut Ui<Headless>| {
+                drain(ui);
+                let partial = ui.backend().pixels.clone();
+                ui.update(id, |_, _| {});
+                ui.frame().unwrap();
+                assert_eq!(partial, ui.backend().pixels, "scale {scale}, locale {locale}");
+            };
+            for text in ["x", "\u{301}", " more words to wrap across a line", "\nnext line"] {
+                ui.type_text(text);
+                check(&mut ui);
+            }
+            for key in [Key::Backspace, Key::Home, Key::Delete] {
+                ui.input(Input::press(key, Mods::default()));
+                check(&mut ui);
+            }
+            ui.input(Input::press(Key::Home, Mods(Mods::SHIFT)));
+            check(&mut ui);
+            ui.type_text("replacement");
+            check(&mut ui);
+            ui.preedit(&Preedit { utf8: "e\u{301}".into(), cursor: Some(3), segments: Vec::new() });
+            check(&mut ui);
+            ui.type_text("é");
+            check(&mut ui);
+            ui.backend_mut().pending.push_back(BackendEvent::Resize { width: 240, height: 120 });
+            check(&mut ui);
+            ui.type_text(&"a long line ".repeat(100));
+            check(&mut ui);
+            ui.input(Input::press(Key::Home, Mods(Mods::CTRL)));
+            check(&mut ui);
+        }
+    }
+}

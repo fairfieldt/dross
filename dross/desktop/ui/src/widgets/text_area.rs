@@ -3,7 +3,7 @@ use crate::{
     PreeditSegment, Proposal, Rect, Role, Semantics, Size, TextInput, Widget,
 };
 use alloc::{string::String, vec::Vec};
-use core::ops::Range;
+use core::{cell::Cell, ops::Range};
 use oscar_text::{EditOp, Editor, TextLayout, clean};
 
 #[path = "text_area_input.rs"]
@@ -46,6 +46,7 @@ struct Composing {
 
 /// Editable text. Single-line unless given `lines`.
 pub struct TextArea {
+    painted_text: Cell<Option<Rect>>,
     input_options: Option<oscar_desktop::input::InputOptions>,
     label: Option<Msg>,
     name: String,
@@ -104,6 +105,7 @@ impl TextArea {
     /// One line.
     pub fn field() -> Self {
         Self {
+            painted_text: Cell::new(None),
             input_options: None,
             label: None,
             name: String::new(),
@@ -588,6 +590,36 @@ impl TextArea {
         cx.set_timer(BLINK);
     }
 
+    // Actual masks include overhangs that a line's typographic bounds need not contain.
+    // Keep scrolling/overflow/composition on the full-control path.
+    fn text_damage(&self, text: &mut oscar_text::TextSystem, height: u32) -> Option<Rect> {
+        let editor = self.editor.as_ref()?;
+        let scale = self.scale.max(1) as i32;
+        if self.composing.is_some()
+            || (editor.raw_text().is_empty() && self.placeholder_layout.is_some())
+            || editor.height() + self.top_shift() > height.saturating_sub(PAD * 2) * scale as u32
+            || editor.width() > self.field_width
+            || self.scroll_x != 0 || self.scroll_y != 0
+        { return None; }
+        let (x, y) = (self.text_left() * scale, PAD as i32 * scale + self.text_shift().div_euclid(scale) * scale);
+        let mut area = None;
+        let mut add = |rect: Rect| {
+            if rect.w != 0 && rect.h != 0 {
+                area = Some(area.map_or(rect, |old| crate::widget::union(old, rect)));
+            }
+        };
+        editor.paint(text, x, y, |mask| add(Rect::new(mask.x, mask.y, mask.width, mask.height)));
+        for rect in editor.selection_rects().into_iter().chain(editor.caret()) {
+            add(Rect::new(x + rect.x, y + rect.y, rect.width.max(scale as u32), rect.height));
+        }
+        area.map(|r| {
+            let (left, top) = (r.x.div_euclid(scale), r.y.div_euclid(scale));
+            let right = (r.x + r.w as i32 + scale - 1).div_euclid(scale);
+            let bottom = (r.y + r.h as i32 + scale - 1).div_euclid(scale);
+            Rect::new(left, top, (right-left) as u32, (bottom-top) as u32)
+        })
+    }
+
     fn edited(&mut self, cx: &mut Cx, changed: bool) {
         self.show_caret(cx);
         if let Some(editor) = &mut self.editor {
@@ -600,7 +632,17 @@ impl TextArea {
             cx.emit(Event::Changed(id));
             cx.relayout();
         }
-        cx.repaint();
+        let height = cx.size().height;
+        match (self.painted_text.get(), self.text_damage(cx.text_system(), height)) {
+            (Some(old), Some(new)) => {
+                cx.repaint_rect(crate::widget::union(old, new));
+                if self.fill {
+                    let start = if self.rtl { 0 } else { cx.size().width.saturating_sub(self.bar_width) as i32 };
+                    cx.repaint_rect(Rect::new(start, 0, self.bar_width, height));
+                }
+            }
+            _ => cx.repaint(),
+        }
     }
 
     /// Shows what's being composed, in place of what's selected.
@@ -995,6 +1037,7 @@ impl Widget for TextArea {
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
+        self.painted_text.set(self.text_damage(cx.text, h));
         let paper = cx.theme().paper;
         cx.bevel(Rect::new(0, 0, w, h), paper, true);
         let Some(editor) = &self.editor else {

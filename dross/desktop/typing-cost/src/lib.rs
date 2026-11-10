@@ -355,13 +355,14 @@ mod tests {
         assert_ne!(ui.backend().inner.pixels, original);
         let first = ui.backend().sample;
         assert_eq!(first.frames, 1);
-        assert_eq!(first.pixels, 800 * 600);
+        assert!(first.pixels < 800 * 600 / 4);
         assert!(first.layout > 0 && first.paint > 0 && first.copy > 0);
         ui.input(Input::press(Key::Backspace, Mods::default()));
         settle(&mut ui, &mut app, clock);
         assert_eq!(ui.get(id).unwrap().text(), "abc");
         assert_eq!(ui.backend().inner.pixels, original);
         assert_eq!(ui.backend().sample.frames, 2);
-        assert_eq!(ui.backend().sample.pixels, 2 * 800 * 600);
+        assert!(ui.backend().sample.pixels > first.pixels);
+        assert!(ui.backend().sample.pixels < 800 * 600 / 2);
     }
 }
