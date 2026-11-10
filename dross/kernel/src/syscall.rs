@@ -405,7 +405,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 alloc::vec![
                     entry,
                     Entry::new(Object::Process(p.clone())),
-                    Entry::new(Object::Thread(sched::current())),
+                    Entry::new(Object::Thread(Arc::clone(&sched::current()))),
                     Entry::new(Object::Account(p.account.clone()))
                 ],
             )?;
