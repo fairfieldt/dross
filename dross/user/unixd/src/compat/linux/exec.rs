@@ -135,7 +135,9 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
         {
             return Err(Error::BadElf);
         }
-        let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
+        // Demand-zero: what the image doesn't fill (bss, the rest of the last page's neighbours) gets a frame only
+        // when the program touches it, and a fork copies only what is there.
+        let seg = Memory::anonymous_paged_in(end - start, p.account.clone())?;
         seg.copy_from(va - start, image, offset, filesz)
             .map_err(|_| Error::BadElf)?;
         let mut f = vm::READ;
@@ -243,12 +245,8 @@ pub(super) fn load(
     }
 
     // The stack, built in a supervisor buffer and copied into its top page(s).
-    let stack = Arc::new(Memory::anonymous_in(
-        STACK_SIZE,
-        false,
-        false,
-        p.account.clone(),
-    )?);
+    // Demand-zero, as Linux's is: 8 MiB of zeroed frames at every exec, copied at every fork, was most of their cost.
+    let stack = Arc::new(Memory::anonymous_paged_in(STACK_SIZE, p.account.clone())?);
     p.aspace.map(
         stack.clone(),
         0,
