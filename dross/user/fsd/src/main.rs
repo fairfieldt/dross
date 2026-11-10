@@ -46,6 +46,9 @@ struct Disk {
     /// once `flushed >= N`.
     flushes: u64,
     flushed: u64,
+    /// When the last flush ended and the last other command did (clock ns): reads get a turn between flushes.
+    flush_ended: u64,
+    commanded: u64,
 }
 
 impl Disk {
@@ -87,6 +90,8 @@ impl Disk {
             flushing: false,
             flushes: 0,
             flushed: 0,
+            flush_ended: 0,
+            commanded: 0,
         })
     }
 
@@ -218,6 +223,7 @@ impl Disk {
         true
     }
     fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
+        self.flush_ended = sys::clock();
         let status = if framed { i64::from_le_bytes(reply) } else { -5 };
         if status < 0 {
             unsafe { lwext4::oscar_flush_failed(-status as i32) };
@@ -228,6 +234,7 @@ impl Disk {
     }
     fn command(&mut self, op: u8, lba: u64, count: u32) -> Result<(), i64> {
         self.settle()?;
+        self.commanded = sys::clock();
         let mut request = alloc::vec![op];
         if op != 3 {
             request.extend_from_slice(&lba.to_le_bytes());
@@ -964,6 +971,10 @@ impl Mapped {
     }
 }
 const COMMIT_MS: u64 = 5000;
+/// After a flush, programs reading the disk keep it while their requests come within READ_GAP_MS of each other, for
+/// up to READ_TURN_MS, before the next stage or commit takes it.
+const READ_TURN_MS: u64 = 250;
+const READ_GAP_MS: u64 = 10;
 const CHECKPOINT_MS: u64 = 30_000;
 /// What programs stored in files' memory, to the file system.
 fn write_back(mapped: &mut [Mapped]) -> Result<(), i64> {
@@ -1776,9 +1787,17 @@ fn main(boot: Handle) -> i32 {
                 break;
             }
         }
-        // The disk's next writes and flush wait until the requests above have had it: a read that needs the disk gets it
-        // between two flushes, rather than after the next.
-        {
+        // The disk's next writes and flush wait while programs are reading it, for up to READ_TURN_MS after a flush: a
+        // program reading files gets the disk between two flushes, not one read per flush.
+        // SAFETY: as in fsd_blocks.
+        let reading_until = {
+            let disk = unsafe { &*disk };
+            let (now, turn, gap) = (sys::clock(), READ_TURN_MS * 1_000_000, READ_GAP_MS * 1_000_000);
+            (disk.commanded > disk.flush_ended && now < disk.commanded + gap && now < disk.flush_ended + turn)
+                .then(|| (disk.commanded + gap).min(disk.flush_ended + turn))
+        };
+        let reading = reading_until.is_some();
+        if !reading {
             // SAFETY: as in fsd_blocks.
             let disk = unsafe { &mut *disk };
             if unsafe { lwext4::oscar_flight() } != 0 && !disk.flushing {
@@ -1796,7 +1815,7 @@ fn main(boot: Handle) -> i32 {
         // loses no more. The clocks start when there is something to do. While the disk flushes, they wait: its reply
         // wakes this loop.
         // SAFETY: as in fsd_blocks.
-        let disk_busy = busy(unsafe { &*disk });
+        let disk_busy = reading || busy(unsafe { &*disk });
         let (uncommitted, unfinished) = {
             let now = sys::clock();
             let dirty = unsafe { lwext4::oscar_dirty() };
@@ -1810,7 +1829,7 @@ fn main(boot: Handle) -> i32 {
             }
             if dirty & 2 == 0 {
                 checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
-            } else if now >= checkpoint_at && !busy(unsafe { &*disk }) {
+            } else if now >= checkpoint_at && !disk_busy && !busy(unsafe { &*disk }) {
                 let _ = write_back(&mut mapped);
                 let _ = unsafe { lwext4::oscar_checkpoint_begin() };
                 checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
@@ -1844,6 +1863,7 @@ fn main(boot: Handle) -> i32 {
                 }
             }
             let deadline = if failing { deadline.min(sys::after_ms(200)) } else { deadline };
+            let deadline = reading_until.map_or(deadline, |at| deadline.min(at));
             match sys::notify_wait(ready, deadline) {
                 Ok(bits) => pending |= bits,
                 Err(dross_rt::Error::TimedOut) => {}

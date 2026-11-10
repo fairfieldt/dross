@@ -173,10 +173,13 @@ with a flush after each step:
 2. commit blocks: if one is lost, replay stops there and ignores later transactions.
 
 Metadata for its home location and the journal's tail stay in the queue, where reads
-see them. A checkpoint commits and then sends those:
+see them. A checkpoint sends what isn't committed yet in those two steps, and then:
 
 3. metadata in its home location, the last version of each block;
 4. the journal's tail.
+
+When a block going home has file data queued under it (freed and taken for metadata), the
+checkpoint commits that first, waiting for the commit's flushes.
 
 So replay can see every transaction since the last checkpoint. fsync, fdatasync, syncfs
 and sync commit and are answered once the flush after the commit blocks has finished: two
@@ -189,10 +192,17 @@ the write it belongs to.
 
 fsd doesn't wait for a flush. The next stage waits for it, and so does any command to the
 device, which takes one at a time; meanwhile requests that need nothing from the disk are
-answered, and writes join the queue for the next commit. With 2 s flushes, a small read
-beside a program that appends and fsyncs without a pause took at most 0.2 ms, against up
-to 8 s when fsd waited (`linux/rwfs/stall-test.py`, results/storage-serialization-20261109).
-Syncs that arrive while the disk flushes share the next commit.
+answered, writes join the queue for the next commit, and a read of blocks the queue holds
+is answered from it. After a flush, programs reading the disk keep it while their requests
+follow each other within 10 ms, for up to 250 ms, before the next stage or commit takes it.
+Syncs that arrive while the disk flushes share the next commit, and a mount-wide sync
+(SYNC_ON) is answered on a channel of its own, so lookups go on meanwhile.
+
+With 2 s flushes (`linux/rwfs/stall-test.py`, results/storage-serialization-20261109): beside a
+program appending and fsyncing without a pause, a small stat or open+read took at most 0.2 ms,
+against up to 8 s when fsd waited; beside one that also fsyncs its directory, 0.2 ms against
+4 s; beside unsynced writes, whose commits and checkpoints the timers start, 13 ms against 8 s.
+64 KiB reads of a file not yet read went at 32 MiB in 1.2 s, against 832 KiB in 20 s.
 
 A run of writes to open files shares one transaction, whichever files they go to. Any
 other operation that isn't a read ends it, as does a sync, the 5 s timer, or a transaction of
