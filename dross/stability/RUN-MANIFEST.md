@@ -322,7 +322,7 @@ cargo xtask image indite --source SHA --out DIR -- --firmware /lib/firmware \
   --address 192.168.0.66/24 --gateway 192.168.0.1 --check --bench --quake-data /storage/results/hallow-games-20261107/data
 ```
 
-Voyage's `~/claude-work/dross-tools` has no `glslc`, which the Mac build needs: put one on `PATH` first. After an
+Voyage's `~/claude-work/dross-tools` has no `glslc`, which the Mac build needs: put one on `PATH` first (Debian's, unpacked without root: `apt download glslc libshaderc1 ...; dpkg -x`). After an
 rsync into an existing tree, `touch` the files that changed, or Cargo keeps the old objects (rsync restores the
 source's older modification times). Then, from Pinkerton, boot it N times, one lease each, and reduce the logs:
 
@@ -334,8 +334,10 @@ python3 dross/stability/mac_bench.py run voyage.tdf.sh:DIR --boots 3 --out resul
 boot's run_prepared.py result and `OUT/summary.json` the numbers per boot and their median across passed boots:
 null system call and round trip (ns, the median of five medians), fork/exec (us per start), Quake fps, the CPU clocks
 and the D700s' sclk/mclk/temperature (06:00.0's over the timedemo). Running `run` again with the same OUT boots only the missing
-boots; `mac_bench.py summary OUT` recomputes the summary. A boot whose lease is kept stops the series. Quake fps
-varies between boots by a few percent, so compare trees over several boots each, interleaved.
+boots; `mac_bench.py summary OUT` recomputes the summary. A boot whose lease is kept stops the series. Compare
+trees over several boots each, interleaved. Four boots of main `8108d6a0` with this bench
+(results/kernel-perf-20261109/mac-baseline) gave null system call 368.5-376.1 ns, round trip 6676-6737 ns, fork/exec
+4450-4490 us, Quake 60.0-60.1 fps, CPUs at 3499 MHz alone and 3049 all at once, 06:00.0 at 850/1370 MHz.
 
 ## RV64 cohort VM profiles (bounded Voyage validation)
 
