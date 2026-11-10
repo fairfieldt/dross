@@ -6,7 +6,8 @@ Both `origin/main` (GitHub) and `forgejo/main` were fetched and agreed at
 `ab1e97ef338ec3eb32e7043712bcf6fe161d3b0c`. Work was prepared on
 `plan/apple-m2-bringup-20261110` in a dedicated worktree. Implementation continues
 on `port/apple-m2-20261110`; the original review preceded any kernel, firmware,
-boot-policy or disk changes. See the [companion questions](APPLE-M2-QUESTIONS.md).
+boot-policy or disk changes. See the [companion questions](APPLE-M2-QUESTIONS.md)
+and the current [hardware checklist and architecture questions](apple/HARDWARE.md).
 
 ## Summary
 

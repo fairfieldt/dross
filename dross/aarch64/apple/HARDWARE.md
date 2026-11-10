@@ -1,0 +1,254 @@
+# M2 Air hardware checklist
+
+Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
+at `9868e48b` on `port/apple-m2-20261110`. Status below describes native dross on
+this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
+records implementation phases. A checked item covers the stated test, not every
+feature of that subsystem.
+
+The next priority is accelerated rendering, including our wgpu API and shared
+OpenGL/GLES support. Power management, audio, internal storage and Wi-Fi follow
+in that order. Minimal GPU power and memory-protection work belongs in the GPU
+track rather than waiting for complete laptop power management.
+
+## Working baseline
+
+- [x] Tethered iBoot → m1n1 → native dross at EL1, preserving macOS. Native CPU
+  paging remains 4 KiB.
+- [x] AICv2, timer/FIQ, all eight CPU cores and cross-cluster IPIs. Native kernel
+  checks cover user faults, scheduling, IPC and reclamation.
+- [x] Oscar on the inherited 2560×1600 panel at scale 2, with 10-bit scanout
+  conversion. All eleven packaged application entries have launched.
+- [x] Built-in keyboard and trackpad initialization and owner interaction. The
+  owner reported that the input test felt good; a camera capture shows an
+  interactively launched Quake window.
+- [x] Attached USB2 hub, RTL8153 Ethernet and SanDisk Cruzer through DWC3/xHCI
+  with translated DART mappings.
+- [x] USB ext4 write/read/rename/sync/removal, followed by an independent boot
+  and exact 64 KiB readback. Temporary fixtures were removed. The delegated
+  native file service uses `/dross-m2/home`; existing Deck files remain.
+- [x] Wired ARP/ICMP, authenticated SSH, exact binary transfers, DNS and an
+  internet HTTP download.
+- [x] Scoped SMC reset operations for input, read-only temperature discovery,
+  watchdog recovery, and bounded desktop sessions. The mixed two-minute run
+  reported 112 temperature sensors, with the highest values 50.17–52.49.
+
+Remaining baseline acceptance:
+
+- [ ] Complete the key/layout, modifier, repeat, two-finger scroll, click/drag
+  and external USB HID matrix. Haptics and keyboard backlight are separate below.
+- [ ] Exercise save/open and restart persistence from real applications.
+- [ ] Trace shutdown with QuakeGL open. The last session returned to m1n1, but
+  its final clean display/filesystem drain was not captured.
+- [ ] Test repeated cold/warm boots and longer mixed application, file and
+  network sessions; measure resource growth, latency, idle power and temperatures.
+- [ ] Complete unmapped/neighbor/cross-domain DMA fault tests. One denied MTP
+  firmware write was contained while USB/SSH continued; that is a partial gate.
+- [ ] Prove driver restart after quiescence. Current DART teardown quarantines
+  mappings until reboot.
+
+## Accelerated rendering
+
+- [ ] Inventory the actual GPU and firmware state, register ranges, interrupts,
+  power dependencies and reserved memory in the personalized handoff.
+- [ ] Implement the AGX hardware owner: firmware transport, initialization,
+  command queues, events, fences, faults and bounded reset/drain.
+- [ ] Enforce GPU address spaces and native Memory ownership through UAT, the
+  GPU translation mechanism. Do not assume the existing USB/MTP DART authority
+  alone protects AGX. See architecture questions 1 and 3.
+- [ ] Build native AArch64 Mesa/Honeykrisp and prove a hardware-rendered target
+  with checked pixels before exposing the backend to general applications.
+- [ ] Run the existing native wgpu device/output API and its texture, depth,
+  resize, synchronization and close fixtures; then real wgpu applications.
+- [ ] Extend the shared native GL/Surfman path for M2 and run GL/GLES shader,
+  framebuffer, threaded-context, resize and drain fixtures, then Servo workloads.
+- [ ] Accelerate Oscar composition and presentation. Measure the complete
+  render-to-display path before retaining performance options or extra backends.
+- [ ] Test rejected work, client death, GPU faults and recovery without releasing
+  memory that hardware may still reference.
+
+The current Servo shell reference is `port/servo-browser-shell-20261110` at
+`7c0644df`. Its `toolchain/native-gl`, `toolchain/gl` and Surfman adapter are
+shared infrastructure. The D700 candidate uses Zink over RADV; those commits are
+not integrated into this M2 branch. The first M2 candidate is the same context
+boundary over Honeykrisp. Direct Asahi Gallium GL remains an alternative to
+evaluate if needed, rather than an additional unproven supported backend.
+[Zink](https://docs.mesa3d.org/drivers/zink.html) supplies GL over Vulkan;
+[Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
+
+## Power management
+
+- [ ] Battery capacity, state of charge, charging status, AC/MagSafe/USB-C power
+  source and charge/discharge reporting through a restricted service.
+- [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
+- [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
+- [ ] Lid state, power-button events, wake sources and user-visible power policy.
+- [ ] Coordinated suspend/resume across cores, timers, interrupts, memory
+  translation, firmware services and all active device owners.
+- [ ] Real shutdown/power-off and normal restart. The current watchdog reset
+  is a development recovery path, not power-off support.
+- [ ] RTC-backed UTC and time continuity across sleep and independent boot.
+  Tethered loading currently supplies UTC from pinkerton.
+
+## Audio
+
+- [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
+  audio services rather than the existing Intel HDA hardware backend.
+- [ ] Headphone output, jack detection/routing and volume.
+- [ ] Internal speaker feedback, protection and DSP, including a fail-closed
+  amplifier path when protection stops responding.
+- [ ] Internal microphone capture and the AOP/processing path.
+- [ ] Continuous playback/capture, mixing, cancellation, latency and application
+  integration. Current native audio has a finite-clip bring-up protocol.
+
+Speaker protection is part of the hardware contract. Asahi's
+[audio documentation](https://asahilinux.org/docs/sw/audio-userspace/)
+describes amplifier feedback, thermal protection and interlocks. A low-volume
+test alone does not establish the protection path.
+
+## Internal storage
+
+- [ ] Native ANS owner with RTKit, NVMMU/SART controls and bounded queues/reset.
+  The internal SSD is not an ordinary PCI NVMe device for driver integration.
+- [ ] Read-only device/partition identification and hash verification.
+- [ ] Partition-bounded block authority and an agreed dross data layout that
+  preserves macOS, boot policy and Recovery.
+- [ ] Writes, flush, reboot readback, independent filesystem checks and controlled
+  interruption recovery on designated dross storage.
+- [ ] Decide whether APFS access or storage encryption belongs in scope. Neither
+  follows automatically from implementing the ANS/block path.
+
+## Wi-Fi
+
+- [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
+- [ ] Chip/board firmware, calibration and regulatory configuration.
+- [ ] Scan, join, authentication, credentials and radio control; verify supported
+  security modes rather than infer them from another machine's driver.
+- [ ] Existing OETH/Netstack3 data path, DNS/TCP/TLS and exact transfers.
+- [ ] Reconnect, radio disable, power management and Bluetooth coexistence.
+
+The [Deck Wi-Fi driver](../../../driver/wifi/README.md) targets Realtek RTL8822CE.
+Its native services and network integration are references; it is not the M2
+Broadcom hardware implementation.
+
+## Other hardware and deployment
+
+| Item | Current position and remaining work |
+| --- | --- |
+| Panel and DCP | Inherited scanout works. Add owned display control, brightness, blanking, mode/scale changes and recovery. GPU rendering and display ownership are separate tracks. |
+| External displays | USB-C DisplayPort, detection, routing, modes and audio; define the initial monitor/dock combination. |
+| USB3 and hotplug | Only the attached USB2 path has acceptance. Add PHY/ATC/role handling, hotplug/removal and both-port tests. |
+| USB-C power and USB4/Thunderbolt | Power negotiation, roles, controllers and tunneled-device isolation need separate work. Preserve the development cable's role during tests. |
+| Bluetooth | Confirm transport/firmware and provide pairing, reconnect and a capability-based service. HID and audio profiles have separate acceptance. |
+| Webcam | Native ISP/firmware and camera service, capture formats and permissions. Pinkerton's C922 observes the screen; it does not exercise hallow's camera. |
+| Video codecs | Decoder, encoder and ProRes are separate hardware/API tracks. Encoding is not implied by decoding. |
+| Input refinements | Keyboard backlight, function/media keys, trackpad haptics, gestures, palm rejection and accessibility behavior. |
+| Sensors | Ambient light, lid and other board sensors; inventory each before choosing interfaces. |
+| Shared SoC buses | Reusable owners for clocks/PMGR, GPIO, I²C, SPI and SPMI as consumers require them. Avoid multiple drivers independently controlling shared register banks. |
+| Independent boot and updates | Boot without pinkerton; versioned kernel/modules/firmware, update rollback and recovery. Keep macOS available. |
+| Additional compute | ANE and AMX are later candidates if a supported workload needs them; not prerequisites for graphics or the desktop. |
+| Touch ID and SEP | Separate security/firmware investigation. No biometric support is implied by the working power button or macOS installation. |
+| Other M-series machines | Board-specific trees, firmware and physical acceptance. J413 results do not establish J415 or other SoCs. |
+
+The [Asahi M2 feature inventory](https://asahilinux.org/docs/platform/feature-support/m2/)
+is a reference for hardware blocks, not dross acceptance or a promise that every
+listed feature has a reusable implementation.
+
+## Architecture questions
+
+Questions 1, 2 and 6 set the initial trust boundary and feature scope. The others
+are shared architecture work; several answers depend on hardware experiments.
+
+### 1 GPU trust and enforcement
+
+**Does the AGX hardware owner remain a trusted userspace component, as the D700
+stack does, while applications receive restricted GPU connections?** That is the
+proposed starting point. Identify which UAT, firmware and reset operations must
+remain trusted and which mappings the kernel can independently enforce before
+claiming driver isolation. Native applications should receive device/queue/buffer
+capabilities, not GPU registers or arbitrary physical addresses.
+
+### 2 Vulkan and shared OpenGL
+
+**Can the first acceleration gate use hardware wgpu and GL with the inherited
+panel, before full DCP scanout control?** Proposed answer: yes. Reuse the existing
+wgpu API and the shared native GL/Surfman boundary. Port the hardware backend and
+native ARM dependency closure; do not introduce a Servo-specific graphics service
+or expose AMD/DRM details as a new application ABI. A private Mesa compatibility
+adapter can differ from the public native API.
+
+### 3 GPU memory and presentation
+
+**How do ordinary native Memory objects become safe GPU and display resources?**
+Keep 4 KiB CPU pages, but require complete device translation granules, account
+for padding and retain independent mappings until hardware completes. Prove
+Honeykrisp's import requirements instead of assuming the D700 host-memory import
+extension works unchanged. Start with checked output and copies; promote import
+or direct presentation only after correctness and end-to-end benefit are shown.
+The current D700 private CRTC protocol also needs a portable display boundary
+before DCP can implement it cleanly.
+
+### 4 System sleep and shared power ownership
+
+The existing [PM request](../../abi/src/pm.rs) contains ACPI PM1 register values;
+the [FDT backend](../../kernel/src/platform/fdt/pm.rs) rejects suspend. **What is
+the portable suspend transaction, with platform-specific execution underneath?**
+Use one coordinator to quiesce device owners, preserve DMA lifetimes, enter sleep
+and restore or roll back in a defined order. Keep raw SMC/PMGR ownership singular;
+battery readers and performance-policy clients receive restricted operations.
+Lid, docked operation and idle policy then sit above that mechanism.
+
+### 5 Audio service and protection
+
+The current [audio API](../../user/audiod/README.md) handles finite clips and an
+HDA backend. **What shared stream/capture API and service ownership do we want
+before adding Apple audio?** Keep the public client contract hardware-neutral.
+Speaker protection needs authority to silence the amplifiers independently of
+an application's behavior, and must participate in suspend and recovery.
+
+### 6 Internal storage authority and data layout
+
+**Is the initial goal a dedicated dross filesystem, or also access to macOS
+files?** A separate dross filesystem is the proposed first target. ANS/NVMMU/SART
+ownership may require a trusted controller component; expose only approved block
+ranges to filesystems. Determine the enforceable register/reset boundaries before
+calling that owner untrusted. Review actual partition sizes and the concrete
+layout before any future disk allocation; this checklist selects no partition.
+
+### 7 Wireless control and credentials
+
+**Where should scan/join/radio policy and credentials live across Wi-Fi drivers?**
+Reuse OETH for data, with a separate shared control service and restricted
+credential access. Keep Apple firmware details private. The Deck's Realtek
+station machinery does not settle the Broadcom control or authentication split.
+
+### 8 Firmware and device recovery
+
+**What is the common lifecycle for firmware owners and reusable device authority?**
+The current [DART backend](../../kernel/src/platform/aarch64/dart.rs) retains
+backing until reboot after teardown. Transparent restart needs a proven device
+stop/reset, revoked old capabilities and a fresh ownership generation. Shared
+buses and coprocessors also need explicit dependency ownership. Keep firmware
+cohorts, extraction hashes and compatibility in deployment metadata; never reset
+a shared coprocessor opportunistically from an unrelated driver.
+
+The session watchdog currently proves that its feeder is alive, not that every
+desktop service is healthy. Driver-health policy and escalation from local
+recovery to machine reset remain part of this lifecycle work.
+
+### 9 Independent boot and platform services
+
+**Which boot and platform contracts replace host-provided state?** Package the
+kernel, native services and pinned firmware for independent loading; provide
+trusted time, entropy, persistent settings and update rollback. Device discovery
+currently includes J413-specific resource extraction in the kernel. Extend
+scoped device/bus providers as real consumers arrive rather than turning init
+into a second Linux device model or exposing whole SoC address ranges.
+
+## Evidence and review
+
+Primary evidence is `results/apple-m2/20261110-preflight/`: `apps-native-1/`
+through `apps-native-3/`, `usb-write-native-1/`, `watchdog-native-3/`,
+`persistent-native-1/` and `persistent-native-2/`. Source, firmware and artifact
+hashes accompany individual runs. The owner input response is recorded in
+`RUN.json`; it does not establish a complete key or gesture matrix.

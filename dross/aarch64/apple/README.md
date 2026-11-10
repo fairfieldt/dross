@@ -1,5 +1,8 @@
 # M2 Air development setup
 
+See the [hardware checklist](HARDWARE.md) for priorities, remaining acceptance and
+architecture questions to resolve before the next device tracks.
+
 ## Native progress
 
 On hallow, the EL1 kernel with 4 KiB CPU pages passes `rv-smoke` on one and
@@ -232,5 +235,5 @@ The screen showed 37 memory regions, about 23 GiB usable RAM, a 4 MiB initial he
 and the expected stop in interrupt initialization. The firmware surface uses
 `x2r10g10b10`; the 10-bit console conversion is also covered by QEMU framebuffer
 readback tests. Subsequent runs established AIC/FIQ, high MMIO, spin-table SMP and userspace
-display, as recorded above. Complete local input and application acceptance
-remain open.
+display, full application batches and owner-tested input, as recorded above.
+The hardware checklist distinguishes those results from remaining acceptance.
