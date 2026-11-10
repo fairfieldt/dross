@@ -283,6 +283,25 @@ pub fn pending() -> bool {
     pending.tail != pending.head || PARTIAL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Waits until every program line queued so far has reached the console, writing them out itself when no other CPU
+/// is, with interrupts taken between pieces. Gives up after `WAIT_MS`, so a stuck console can't hold the caller.
+pub fn wait_written() {
+    const WAIT_MS: u64 = 1000;
+    let target = PENDING.lock().tail;
+    let end = crate::time::now_ns().saturating_add(WAIT_MS * 1_000_000);
+    loop {
+        drain(usize::MAX);
+        if PENDING.lock().head >= target && !PARTIAL.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if crate::time::now_ns() > end {
+            return;
+        }
+        // Another CPU is writing them out.
+        crate::sched::preemption_window();
+    }
+}
+
 /// Writes every queued program line now, before the machine stops.
 pub fn flush() {
     while pending() {

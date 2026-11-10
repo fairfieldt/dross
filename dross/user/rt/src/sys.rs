@@ -37,6 +37,11 @@ pub fn log(s: &str) {
     let _ = syscall(n::LOG, [s.as_ptr() as u64, s.len() as u64, 0, 0, 0, 0]);
 }
 
+/// Waits until the lines logged so far, by anyone, are on the console.
+pub fn log_written() {
+    let _ = syscall(n::LOG, [0, 0, dross_abi::log::WAIT, 0, 0, 0]);
+}
+
 pub fn exit(code: i64) -> ! {
     let _ = syscall(n::PROCESS_EXIT, [code as u64, 0, 0, 0, 0, 0]);
     loop {

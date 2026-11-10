@@ -24,14 +24,31 @@ On Voyage, source `~/claude-work/dross-tools/env.sh` before builds. Add
 expose these tools by default. Use your own source/build tree under `/storage`.
 
 Everything under a `target/` directory may be deleted at any time, so keep there only what a build can regenerate. Keys go in
-`~/.config/dross/`; fixtures, images under test and anything to read later go in `results/`. Don't make a script read another
-checkout's `target/`.
+`~/.config/dross/`; unique fixtures and logs go in the primary checkout's `results/`. Keep images under test in the task's
+build directory and delete them after use. Don't make a script read another checkout's `target/`.
 
-When a branch is merged or dropped, remove its worktree with `git worktree remove`. `scripts/clean-builds.py` deletes any `target/` in
-this repo's worktrees that has been idle for 3 days, and runs daily on pinkerton. To keep a build longer, copy what matters to `results/`.
+# Worktrees and cleanup (mandatory)
+
+- Reuse the worktree provided by the harness or already owned by your task. Do not create a new worktree for each experiment,
+  build, test, revision, or integration attempt. Additional worktrees require an actual concurrent use that one tree cannot serve.
+- Put manually created worktrees under `~/.local/state/dross/worktrees/TASK/`, not alongside repositories in `~/dev`.
+- A task is not finished until it has deleted its disposable build output and inactive worktrees. This applies when work is
+  merged, handed off, abandoned, or stopped; an unmerged branch or an idle agent session does not justify keeping a checkout.
+- Put generated artifacts under `target/` or one task-owned build directory. Delete task-owned Cargo targets, build trees,
+  temporary dependency/source copies, executables, EFI/kernel/rootfs images, disk images, bundles, and test VMs when their last
+  build, test, or deployment consumer finishes. Clean failed and superseded attempts as you go. Never delete a running guest's
+  backing files or another active task's artifacts; name the live consumer and retain responsibility for cleanup when it exits.
+- Keep source in Git and retain only necessary logs, measurements, commands, source SHAs, and non-reproducible fixtures in the
+  primary checkout's `results/`. Do not move rebuildable binaries, images, build trees, or source snapshots into `results/` to
+  avoid deleting them. A fixture or disk containing unique user data is not disposable build output.
+- Before removing a worktree, preserve uncommitted source and detached commits in Git, move unique evidence to the primary
+  `results/`, and check live task activity plus running processes/open files. Remove the checkout with `git worktree remove`
+  from outside it. Keep the branch/commits; do not retain the checkout merely because the branch has not been merged.
+- Verify cleanup before reporting completion: list remaining task-owned worktrees and generated artifacts, and explain any
+  still in active use. `scripts/clean-builds.py` is a three-day fallback, not a substitute for cleanup by the task that built them.
 
 Retire a scratch tree on another machine with `scripts/retire-scratch.py`, never with `rm -rf`, and only when you finish with it. Name
-each folder a build can regenerate with `--drop`; run it without `--delete` first. Logs, and whatever you didn't name, go to `results/`
+each rebuildable source/build folder and generated image with `--drop`; run it without `--delete` first. Logs, and whatever you didn't name, go to `results/`
 with a record of what was dropped. A merge, a passing summary or a request to clean up doesn't make a log disposable: another task may
 need it later, to compare a run or to explain a failure. To remove a log, ask the user.
 
