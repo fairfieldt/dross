@@ -14,6 +14,7 @@ mod procfs;
 pub mod pty;
 mod ramfs_quota;
 pub mod signals;
+pub mod timerfd;
 pub mod vfs;
 
 pub use signals::ThreadSignals;
@@ -120,6 +121,9 @@ pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Opt
         return Some(result);
     }
     if let Some(result) = epoll::dispatch(p, n, a) {
+        return Some(result);
+    }
+    if let Some(result) = timerfd::dispatch(p, n, a) {
         return Some(result);
     }
     files::dispatch(p, n, a)

@@ -160,6 +160,7 @@ pub enum Kind {
     Listener(Arc<Listener>),
     /// The counter, and whether a read takes one at a time (`EFD_SEMAPHORE`).
     EventFd(WaitCell<u64>, bool),
+    TimerFd(Arc<super::unix::timerfd::TimerFd>),
     Notify(Arc<Notification>),
     /// Reading /dev/kmsg: the kernel log from the oldest record kept, one record per read.
     Kmsg(Mutex<u64>),
@@ -434,6 +435,7 @@ impl File {
                     & (events | POLLERR | POLLHUP)
             }),
             Kind::Notify(n) => n.poll(me),
+            Kind::TimerFd(t) => t.poll(me, events),
             Kind::Socket(_) => POLLOUT & events,
             _ => (POLLIN | POLLOUT) & events,
         }
@@ -458,6 +460,7 @@ impl File {
             Kind::Listener(l) => l.unpoll(me),
             Kind::EventFd(c, _) => c.unregister(me),
             Kind::Notify(n) => n.unpoll(me),
+            Kind::TimerFd(t) => t.unpoll(me),
             _ => {}
         }
     }
@@ -576,6 +579,12 @@ impl File {
                     Err(e) => Err(wait_errno(e)),
                 }
             }
+            Kind::TimerFd(t) => {
+                if buf_len < 8 {
+                    return Err(EINVAL);
+                }
+                t.read(self.nonblocking()).map(|count| count.to_le_bytes().to_vec())
+            }
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
             Kind::Kmsg(cursor) => loop {
                 // The log has no waiters to wake (it is written from anywhere, with any lock held): poll it.
@@ -685,6 +694,7 @@ impl File {
             // it through an fd must not amplify a WAIT-only native capability.
             Kind::Notify(_) => Err(EBADF),
             Kind::Data(_) | Kind::Dir(_) | Kind::Kmsg(_) => Err(EBADF),
+            Kind::TimerFd(_) => Err(EINVAL),
             Kind::Socket(_) | Kind::Listener(_) => Err(ENOTCONN),
         }
     }
