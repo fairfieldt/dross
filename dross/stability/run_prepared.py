@@ -124,11 +124,15 @@ def run_hardware(manifest_path, out, target):
     if target == 'five': profiles.add('five-desktop')
     if target == 'deck': profiles.add('deck-observe-return')
     if target == 'enlight': profiles.add('enlight-boot-current')
+    if target == 'indite': profiles.add('indite-installed')
     if manifest['target'] != target or manifest['profile'] not in profiles or len(manifest['artifacts']) != expected_count:
         raise ValueError(f'{target} requires a supported profile and {expected_count} artifact(s)')
     if manifest['profile'] == 'five-desktop':
         import five_desktop
         five_desktop.validate(manifest)
+    if manifest['profile'] == 'indite-installed':
+        import mac_installed
+        mac_installed.receipt_for(manifest)
     out = out.resolve()
     if 'target' in out.parts: raise ValueError('results must be outside target')
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -137,6 +141,7 @@ def run_hardware(manifest_path, out, target):
     elif target == 'five': names = ('run_prepared.py', 'run_manifest.py', 'five_run.py', 'five_guard.py', 'five_desktop.py', 'ownership.py', 'controller_identity.py')
     else: names = ('run_prepared.py', 'run_manifest.py', 'deck_run.py', 'mac_run.py', 'mac_remote.py', 'mac_grub.py')
     names = tuple(dict.fromkeys((*names, 'ownership.py', 'controller_identity.py')))
+    if manifest['profile']=='indite-installed': names += ('mac_installed.py','indite_install.py','indite_install_remote.py')
     sources = [ROOT/'stability'/name for name in names]
     if target == 'five': sources += [ROOT/'rv64'/name for name in ('run-unmatched.py', 'netboot.py', 'private_dtb.py', 'fdt_entropy.py', 'boot_time.py', 'unmatched.cfg')]
     context = {'identity': identity, 'hostname': platform.node(), 'platform': platform.platform(), 'cwd': os.getcwd(),
@@ -147,10 +152,10 @@ def run_hardware(manifest_path, out, target):
         if target == 'five': stage_five(manifest, out)
         context['preparation_seconds'] = round(time.monotonic()-preparation_started, 3)
         (out/'controller.json').write_text(json.dumps(context, indent=2)+'\n')
-        desktop_stop = out.parent/'STOP' if manifest['profile'] == 'five-desktop' else None
+        desktop_stop = out.parent/'STOP' if manifest['profile'] in ('five-desktop','indite-installed') else None
         if desktop_stop and desktop_stop.exists(): raise RuntimeError('desktop stopped before lease request')
         minutes = math.ceil((manifest['duration_seconds']+900)/60)
-        label = 'Five normal desktop' if manifest['profile'] == 'five-desktop' else 'Deck return/restoration observation' if manifest['profile'] == 'deck-observe-return' else 'finite '+target+' boot'
+        label = 'Indite installed desktop' if manifest['profile']=='indite-installed' else 'Five normal desktop' if manifest['profile'] == 'five-desktop' else 'Deck return/restoration observation' if manifest['profile'] == 'deck-observe-return' else 'finite '+target+' boot'
         request = subprocess.run(['gpuq', '--on', target, '--json', 'request', label,
                                   '--est', str(minutes), '--owner', 'dross prepared run'],
                                  capture_output=True, text=True, check=True, timeout=30)

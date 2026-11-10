@@ -104,7 +104,7 @@ def main():
     def stop(signum,frame):stopped[0]=True
     signal.signal(signal.SIGINT,stop);signal.signal(signal.SIGTERM,stop)
     def interrupted():
-        if stopped[0] or (out/'STOP').exists():return True
+        if stopped[0] or (out/'STOP').exists() or (manifest.get('profile')=='indite-installed' and (out.parent/'STOP').exists()):return True
         if time.monotonic()-last[0]<15:return False
         last[0]=time.monotonic()
         try:
@@ -114,8 +114,13 @@ def main():
         except (OSError,ValueError,subprocess.SubprocessError):stopped[0]=True
         return stopped[0]
     result=None
-    backend=Backend(out,target,ticket)
-    try:result=deck_run.execute(manifest,manifest['artifacts'][0]['path'],out,backend,interrupted)
+    if manifest.get('profile')=='indite-installed':
+        import mac_installed
+        backend=mac_installed.Backend(out,ticket,mac_installed.receipt_for(manifest),manifest['duration_seconds'])
+        check=lambda:interrupted() and not backend.session_stopped_normally
+    else:
+        backend=Backend(out,target,ticket);check=interrupted
+    try:result=deck_run.execute(manifest,manifest['artifacts'][0]['path'],out,backend,check)
     finally:
         if result is None or not result['safe_to_release']:hold_unsafe(out,ticket)
     return 0 if result['status']=='pass' else 1

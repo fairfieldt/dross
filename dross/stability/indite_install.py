@@ -17,6 +17,7 @@ import sys
 import threading
 import uuid
 import zlib
+from deck_run import RemoteUncertain
 
 import controller_identity
 import run_manifest
@@ -107,6 +108,7 @@ class Remote:
             try:
                 if sender: sender.start()
                 code = process.wait(timeout=240)
+                if code == 255: raise RemoteUncertain(action+' SSH disconnected; retain custody for inspection')
                 if code: raise RuntimeError(action+' failed; inspect '+str(self.out/(action+'.stderr')))
                 if sender:
                     sender.join(timeout=20)

@@ -47,6 +47,21 @@ new Linux boot, altered receipt/files, or a foreign raw GRUB environment.
 previous stub and installation pointer while retaining the full staged image.
 The CLI exposes the same operations with `--ticket` and fresh `--out` paths.
 
+After installation, boot a finite proof without copying the full image again:
+
+```sh
+python3 dross/stability/mac_installed.py --receipt INSTALL/receipt.json --seconds 30 --out results/indite-installed-proof
+```
+
+After that proof passes, start the ordinary session with the same command and
+`--seconds 3600 --out results/indite-installed-session`. Each command uses the
+normal queue and one whole-run controller lease. Readiness is recorded in
+`OUT/run/READY.json` after authenticated source, compositor/launcher startup and
+a real model response. `touch OUT/STOP` requests normal shutdown and checked
+Linux return; the controller then verifies both GPU drains and exact restoration
+before releasing/yielding. The persistent stub and complete image remain installed.
+These readiness checks do not establish app interaction or Pi workload acceptance.
+
 Offline evidence is retained at
 `results/indite-persistent-install-20261109/` locally and Voyage's
 `/storage/claude-work/indite-persistent-install-20261109/results/`.
