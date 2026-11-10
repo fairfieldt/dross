@@ -147,7 +147,7 @@ switch_stack:
     ret
 .global thread_start
 thread_start:
-    call after_switch
+    call thread_entry
     jmp isr_return
 "#
 );

@@ -16,6 +16,7 @@ mod event_tests;
 mod race_tests;
 mod timer_tests;
 mod join_tests;
+mod sched_tests;
 mod account_tests;
 mod recovery_tests;
 mod soak;
@@ -211,6 +212,28 @@ fn run_all(b: &Bootstrap) -> i32 {
     timer_tests::run(&mut t);
     sync_tests::run(&mut t);
     join_tests::run(&mut t);
+    {
+        // The last CPU, where pick_cpu puts unpinned threads last.
+        let cpu = (cpus - 1) as u64;
+        let us = |ns: u64| if ns == u64::MAX { u64::MAX } else { ns / 1000 };
+        let joined = sched_tests::join_wake(cpu);
+        t.check("sched: join wakes a thread on a CPU busy in user mode", joined == 0,
+            &alloc::format!("(cpu {cpu}: the spinner ran {joined} loops first)"));
+        let killed = sched_tests::kill_preempted(cpu);
+        t.check("sched: kill ends a thread switched out on its way to user mode", killed == 0,
+            &alloc::format!("(cpu {cpu}: it ran {killed} loops after the kill)"));
+        if cpus > 1 {
+            let killed = sched_tests::kill_new(cpu, 0);
+            t.check("sched: kill ends a new thread on another CPU", killed != u64::MAX,
+                &alloc::format!("(cpu {cpu}: worst of 16 took {} us)", us(killed)));
+            if let Some(running) = sched_tests::nmi_in_user_mode(cpu, 0) {
+                t.check("NMI in user mode leaves the program running", running, "");
+            }
+            let tls = sched_tests::tls_running(cpu, 0);
+            t.check("sched: TLS set on a thread running alone reaches it", tls != u64::MAX,
+                &alloc::format!("(cpu {cpu}: took {} us)", us(tls)));
+        }
+    }
     account_tests::run(&mut t, b);
     recovery_tests::run(&mut t, b);
     channel_cycles::run(&mut t, b);
