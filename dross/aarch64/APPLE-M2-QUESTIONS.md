@@ -44,6 +44,10 @@ The first target is J413/T8112; J415 is a separate board-validation task.
    mappings. The owner chose “Trusted AGX owner; isolate applications.” Full
    isolation of the hardware owner is not an initial port requirement; verify
    the UAT/firmware enforcement boundary and application isolation explicitly.
+8. **First accelerated milestone:** the owner chose “Accelerate apps first;
+   retain current scanout.” Target hardware wgpu and OpenGL/GLES applications on
+   the inherited panel path. Full DCP display ownership, brightness/modes and
+   optimized presentation are follow-up work.
 
 ## Setup evidence and remaining checks
 

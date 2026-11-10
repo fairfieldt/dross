@@ -9,7 +9,9 @@ feature of that subsystem.
 The next priority is accelerated rendering, including our wgpu API and shared
 OpenGL/GLES support. Power management, audio, internal storage and Wi-Fi follow
 in that order. Minimal GPU power and memory-protection work belongs in the GPU
-track rather than waiting for complete laptop power management.
+track rather than waiting for complete laptop power management. The first
+acceleration gate retains inherited panel scanout; full DCP control follows
+separately.
 
 ## Working baseline
 
@@ -156,7 +158,7 @@ listed feature has a reusable implementation.
 
 ## Architecture decisions and questions
 
-Decision 1 is confirmed. Questions 2 and 6 set the initial rendering and storage
+Decisions 1 and 2 are confirmed. Question 6 sets the initial internal-storage
 scope. The others are shared architecture work; several answers depend on
 hardware experiments.
 
@@ -178,12 +180,17 @@ before accepting untrusted GPU workloads.
 
 ### 2 Vulkan and shared OpenGL
 
-**Can the first acceleration gate use hardware wgpu and GL with the inherited
-panel, before full DCP scanout control?** Proposed answer: yes. Reuse the existing
-wgpu API and the shared native GL/Surfman boundary. Port the hardware backend and
-native ARM dependency closure; do not introduce a Servo-specific graphics service
-or expose AMD/DRM details as a new application ABI. A private Mesa compatibility
-adapter can differ from the public native API.
+**Confirmed by the owner, 2026-11-10: “Accelerate apps first; retain current
+scanout.”** The first acceleration milestone runs hardware-rendered wgpu and
+OpenGL/GLES applications through the inherited panel path. Full DCP ownership,
+brightness/modes and optimized presentation are follow-up work.
+
+Reuse the existing wgpu API and the shared native GL/Surfman boundary. Port the
+hardware backend and native ARM dependency closure; do not introduce a
+Servo-specific graphics service or expose AMD/DRM details as a new application
+ABI. A private Mesa compatibility adapter can differ from the public native API.
+Acceptance still requires real GPU work, checked output, synchronization and
+safe resize/close; retaining inherited scanout does not relax those gates.
 
 ### 3 GPU memory and presentation
 

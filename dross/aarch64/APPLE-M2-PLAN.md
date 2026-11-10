@@ -82,6 +82,9 @@ The owner confirmed these choices on 2026-11-10:
   Applications receive restricted GPU connections and authorized buffer mappings;
   application isolation remains an acceptance requirement. Full isolation of the
   hardware owner is not a prerequisite for the initial GPU port.
+- The first acceleration milestone targets hardware wgpu and OpenGL/GLES
+  applications using inherited panel scanout. Full DCP ownership, brightness,
+  mode control and optimized presentation follow separately.
 
 The [Deck hardware notes](../deck/README.md#hardware-and-recovery) identify the
 hub's RTL8153 (`0bda:8153`) and the Cruzer serial `4C530000270104204405`, FAT UUID
