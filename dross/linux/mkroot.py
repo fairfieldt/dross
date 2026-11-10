@@ -98,7 +98,17 @@ class Root:
             self.run()
 
     def add_tar(self, source):
-        # Extract one member at a time: nothing is written to the host under a name from the archive.
+        # Staging names come from our counter, never archive paths. Keep them distinct until debugfs has consumed
+        # the batch: opening/closing the image for every member forces thousands of host journal commits.
+        staged = []
+        staged_bytes = 0
+        def flush():
+            nonlocal staged_bytes
+            self.run()
+            for path in staged:
+                path.unlink()
+            staged.clear()
+            staged_bytes = 0
         with tarfile.open(source) as tar:
             for member in tar:
                 name = os.path.normpath(member.name).lstrip('/')
@@ -111,14 +121,17 @@ class Root:
                 elif member.islnk():
                     self.hardlink(name, os.path.normpath(member.linkname).lstrip('/'))
                 elif member.isfile():
-                    temporary = self.scratch / 'member'
+                    temporary = self.scratch / f'member-{self.count}'
                     with open(temporary, 'wb') as out, tar.extractfile(member) as data:
                         while chunk := data.read(1 << 20):
                             out.write(chunk)
                     self.file(name, temporary, member.mode & 0o7777)
-                    # debugfs reads the file when it runs, so each goes before the next replaces it.
-                    self.run()
-            self.run()
+                    staged.append(temporary)
+                    staged_bytes += member.size
+                    # Bound temporary space to this batch plus one large member.
+                    if len(staged) >= 512 or staged_bytes >= 64 << 20:
+                        flush()
+            flush()
 
 
 def main():
