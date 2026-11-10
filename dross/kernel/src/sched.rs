@@ -165,6 +165,8 @@ struct RunQueue {
 
 pub struct Cpu {
     rq: Mutex<RunQueue>,
+    /// The run queue's `current`, for `current()` to read without its lock.
+    current: core::sync::atomic::AtomicPtr<Thread>,
     need_resched: AtomicBool,
     /// When the timer last asked for a reschedule (platform ticks; 0 once served), to report long non-preemptible stretches.
     resched_at: AtomicU64,
@@ -180,6 +182,7 @@ pub struct Cpu {
 impl Cpu {
     pub const fn new() -> Self {
         Cpu {
+            current: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             rq: Mutex::new(RunQueue {
                 current: None,
                 idle: None,
@@ -204,29 +207,40 @@ fn cpu_of(t: &Thread) -> &'static PerCpu {
     cpu::get(t.cpu as usize).expect("thread on a CPU that is not up")
 }
 
+/// A reference to something the running thread keeps, without counting it: the thread itself, which its run queue
+/// keeps while it runs, or its process. Only the thread can see it, and only while it runs, so it can't outlive what
+/// it refers to. Clone the `Arc` to keep it longer.
+pub struct Running<T>(core::mem::ManuallyDrop<Arc<T>>, core::marker::PhantomData<*const ()>);
+impl<T> core::ops::Deref for Running<T> {
+    type Target = Arc<T>;
+    fn deref(&self) -> &Arc<T> {
+        &self.0
+    }
+}
+impl<T> Running<T> {
+    /// SAFETY: `p` came from `Arc::as_ptr` of an `Arc` that lives while this thread runs.
+    unsafe fn new(p: *const T) -> Self {
+        Running(core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(p) }), core::marker::PhantomData)
+    }
+}
+
 /// The thread running on this CPU.
-pub fn current() -> Arc<Thread> {
-    cpu::this()
-        .sched
-        .rq
-        .lock()
-        .current
-        .clone()
-        .expect("no current thread")
+pub fn current() -> Running<Thread> {
+    let p = cpu::this().sched.current.load(Ordering::Relaxed);
+    assert!(!p.is_null(), "no current thread");
+    // SAFETY: the run queue's `current` holds it until another thread runs here, which can't happen while this one
+    // runs.
+    unsafe { Running::new(p) }
 }
 
-pub fn current_process() -> Arc<Process> {
-    current().process.clone().expect("not in a process")
+pub fn current_process() -> Running<Process> {
+    try_current_process().expect("not in a process")
 }
 
-pub fn try_current_process() -> Option<Arc<Process>> {
-    cpu::this()
-        .sched
-        .rq
-        .lock()
-        .current
-        .as_ref()
-        .and_then(|t| t.process.clone())
+pub fn try_current_process() -> Option<Running<Process>> {
+    let me = current();
+    // SAFETY: the thread keeps its process.
+    me.process.as_ref().map(|p| unsafe { Running::new(Arc::as_ptr(p)) })
 }
 
 #[cfg(feature = "audit-test")]
@@ -312,6 +326,7 @@ pub fn init_cpu() {
     let idle = rq.idle.clone().expect("idle thread");
     // The idle thread runs on the CPU's boot stack, which is never freed: keep it out of `Drop`.
     core::mem::forget(idle.clone());
+    pc.sched.current.store(Arc::as_ptr(&idle) as *mut Thread, Ordering::Relaxed);
     rq.current = Some(idle);
     rq.page_root = arch::page_root();
 }
@@ -795,6 +810,7 @@ pub fn schedule() {
     if cur.state() == State::Dead {
         rq.reap = Some(cur.clone());
     }
+    pc.sched.current.store(Arc::as_ptr(&next) as *mut Thread, Ordering::Relaxed);
     rq.current = Some(next.clone());
 
     // Address space, kernel stack, ports, extended state.
