@@ -28,8 +28,8 @@ RV64 Unmatched and AArch64 virt profiles share kernel/runtime services with
 platform-specific devices. QEMU provides repeatable CPU tests; physical device
 checks retain their own exact source and hardware evidence.
 
-Status: dross boots from UEFI, brings up all CPUs and the IOMMU, and runs user programs: processes, threads pinned
-to CPUs, channels and notifications, memory objects, and handles as capabilities, including device memory, I/O
+Status: dross boots from UEFI, brings up all CPUs and the IOMMU, and runs user programs: processes, threads with
+CPU affinity, channels and notifications, memory objects, and handles as capabilities, including device memory, I/O
 ports, MSIs and DMA domains. init runs a self-test of all of that at boot, then starts pcid and drivers; a driver
 for QEMU's `edu` device checks the whole driver path (BAR, MSI, DMA through the IOMMU, and a blocked DMA), and
 usbd drives USB keyboards and mice on an xHCI controller.
@@ -119,8 +119,9 @@ user mode end the process.
 System calls take handles: per-process integers naming kernel objects, each with rights (`abi/src/lib.rs`).
 
 - **Processes and threads.** `SPAWN` loads a static ELF from a memory object and passes one handle (a bootstrap
-  channel). Threads are pinned: each CPU has its own run queue, a time slice runs only when others wait, and a
-  CPU with nothing to do and no deadlines takes no timer interrupts. FPU/SSE/AVX state is saved with XSAVE.
+  channel). Each CPU has its own run queue; idle CPUs can take eligible threads whose time slice ended elsewhere.
+  Affinity masks constrain placement and migration. A CPU with nothing to do and no deadlines takes no timer
+  interrupts. FPU/SSE/AVX state is saved with XSAVE.
 - **Memory objects.** Pinned and zeroed at creation, mapped with `VM_MAP` (read/write/execute) into any number
   of places, and into DMA domains. `MEM_PHYSICAL` makes one from device memory (uncached), only outside RAM.
 - **Channels** carry bytes and handles (which move); writes don't block, reads wait with a deadline.
@@ -200,7 +201,8 @@ capabilities for memory, threads, execution contexts and process control:
 - memory: anonymous and memfd mappings, files mapped by copying them (private, or shared read-only), `munmap`
   and `mprotect` of any range (mappings split), reservations, `membarrier`;
 - threads: `clone` for threads, futexes (waking the oldest waiters), TLS (the FS base is part of a thread's
-  state), clear-tid on exit; every thread is pinned where it was created (`sched_setaffinity` is accepted);
+  state), clear-tid on exit; `sched_setaffinity` and `sched_getaffinity` enforce and report inherited CPU masks,
+  and `getcpu` reports the thread's current CPU;
 - files: a read-only tree from the `rootfs.tar` module, the ACPI tables in `/sys/firmware/acpi/tables` (gpud
   reads the VFCT there), `/dev/null`, `/dev/zero`, `/dev/urandom`, stdout and stderr into the kernel log;
 - Unix sockets (stream, datagram, seqpacket) with `SCM_RIGHTS`, pipes, memfd, eventfd, poll;
