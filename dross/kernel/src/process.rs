@@ -43,6 +43,8 @@ pub struct Process {
     pub ioports: Mutex<Option<Box<[u8; 8192]>>>,
     /// `LOG` bytes it may still write, and when that was worked out (ns).
     log_budget: Mutex<(u64, u64)>,
+    /// What it has written to the log as a stream since its last newline (`log_ring::stream`).
+    pub log_partial: Mutex<crate::log_ring::Partial>,
     /// Time its threads have run (platform ticks), and when its first thread started.
     cpu_ticks: AtomicU64,
     started_ns: AtomicU64,
@@ -112,6 +114,7 @@ impl Process {
             code: Mutex::new(None),
             ioports: Mutex::new(None),
             log_budget: Mutex::new((crate::log_ring::LOG_BURST, 0)),
+            log_partial: Mutex::new(crate::log_ring::Partial::new()),
         });
         let mut all = ALL.lock();
         all.retain(|p| p.strong_count() != 0);
@@ -185,6 +188,8 @@ impl Process {
     /// Drops what the process holds that can lead back to it, its handles and its supervisor channel, once no thread
     /// of it can use them: otherwise a process whose handle sits in a channel only it can reach is never freed.
     fn release_references(&self) {
+        // What it wrote without a newline is still its last line.
+        crate::log_ring::flush_partial(self);
         let dropped = self.handles.lock().clear();
         let supervisor = self.set_supervisor(None);
         drop(dropped);

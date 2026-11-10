@@ -965,9 +965,12 @@ pub fn idle() -> ! {
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
         // Programs' log lines, a slice at a time so that a woken thread runs between them.
+        crate::log_ring::flush_due_partials();
         crate::log_ring::drain(1);
         let collection = crate::ipc::collection_due();
+        let partial = crate::log_ring::partial_due();
         if collection.is_some_and(|due| crate::time::now_ns() >= due)
+            || partial.is_some_and(|due| crate::time::now_ns() >= due)
             || crate::log_ring::pending()
             || crate::heap::has_retired()
             || crate::mem::stack_reclaim_pending()
@@ -975,8 +978,8 @@ pub fn idle() -> ! {
         {
             continue;
         }
-        // Wake when the collection may run.
-        if let Some(due) = collection {
+        // Wake when the collection may run, and when a program's unfinished log line is due.
+        for due in [collection, partial].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
         arch::idle_wait();
