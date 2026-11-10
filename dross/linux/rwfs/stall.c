@@ -3,6 +3,7 @@
  *   fsync:   one program appends 4 KiB and fsyncs, 8 times, alone;
  *   idle:    stat and open+read+close of files read before, every 20 ms, alone;
  *   fsyncs:  the same reads while another program appends and fsyncs without a pause;
+ *   dirsyncs: the same, with the directory fsynced after each file, as a program replacing files atomically does;
  *   commits: the same reads while another program writes 4 KiB every 100 ms and never syncs.
  * Each phase prints its latencies, in ms, and their percentiles. */
 #define _GNU_SOURCE
@@ -69,7 +70,8 @@ static void reads(const char *phase, double seconds, pid_t other) {
 }
 static volatile sig_atomic_t stop;
 static void on_term(int s) { (void)s; stop = 1; }
-/* Appends 4 KiB to `name`, then fsyncs if `sync`, else sleeps 100 ms, until told to stop. */
+/* Appends 4 KiB to `name`, then fsyncs it if `sync`, and its directory too if `sync` is 2, else sleeps 100 ms, until told
+ * to stop. */
 static pid_t writer(const char *phase, const char *name, int sync) {
     fflush(stdout);
     pid_t pid = fork();
@@ -80,6 +82,8 @@ static pid_t writer(const char *phase, const char *name, int sync) {
     snprintf(path, sizeof path, "%s/%s", dir, name);
     int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0) die("open writer");
+    int directory = open(dir, O_RDONLY | O_DIRECTORY);
+    if (directory < 0) die("open directory");
     static double ms[MOST];
     int n = 0;
     while (!stop && n < MOST) {
@@ -87,6 +91,7 @@ static pid_t writer(const char *phase, const char *name, int sync) {
         if (sync) {
             double t0 = now();
             if (fsync(fd)) die("fsync");
+            if (sync == 2 && fsync(directory)) die("fsync directory");
             ms[n++] = (now() - t0) * 1e3;
         } else {
             usleep(100000);
@@ -140,6 +145,10 @@ int main(int argc, char **argv) {
     printf("ST begin fsyncs\n");
     reads("fsyncs", seconds, writer("fsyncs", "synced", 1));
     printf("ST end fsyncs\n");
+    sleep(7);
+    printf("ST begin dirsyncs\n");
+    reads("dirsyncs", seconds, writer("dirsyncs", "dirsynced", 2));
+    printf("ST end dirsyncs\n");
     sleep(7);
     printf("ST begin commits\n");
     reads("commits", seconds + 15, writer("commits", "unsynced", 0));

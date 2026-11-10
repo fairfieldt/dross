@@ -3,7 +3,7 @@
 --flush-ms (a sleep in nbddisk.py, inside this test: nothing else on the machine is loaded), runs stall.c, and places
 the disk's flushes among the guest's phases. Prints each phase's latencies and how many flushes it caused.
 usage: stall-test.py OUT [--flush-ms N] [--seconds N] [--max-read-ms N]
-With --max-read-ms, fails if a small read in the fsyncs or commits phase took longer than that."""
+With --max-read-ms, fails if a small read beside the writers (fsyncs, dirsyncs, commits) took longer than that."""
 import argparse, os, re, subprocess, sys, threading, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
@@ -63,7 +63,7 @@ for at, line in lines:
     m = re.search(r'ST (\w+ \S+ (n |none).*)', line)
     if m and 'ST raw' not in line:
         summary.append(m[1])
-for phase in ['fsync', 'idle', 'fsyncs', 'commits']:
+for phase in ['fsync', 'idle', 'fsyncs', 'dirsyncs', 'commits']:
     if phase not in begins or phase not in ends:
         summary.append(f'{phase}: did not finish')
         continue
@@ -80,7 +80,7 @@ print('e2fsck', fsck.returncode, fsck.stdout.strip().splitlines()[-1] if fsck.st
 image.unlink()
 worst = 0.0
 for _, line in lines:
-    m = re.search(r'ST (fsyncs|commits) (stat|open-read) n \d+ .* max ([\d.]+)', line)
+    m = re.search(r'ST (fsyncs|dirsyncs|commits) (stat|open-read) n \d+ .* max ([\d.]+)', line)
     if m:
         worst = max(worst, float(m[3]))
 ok = code == 0 and fsck.returncode == 0 and any('ST done' in l for _, l in lines)
