@@ -76,6 +76,35 @@ def validate_receipt(receipt, config, ticket, identity, now=None):
     return receipt
 
 
+def native_boot_status(text, config, ticket, identity, receipt=None, now=None):
+    """Bind the observed armed loader to this controller and the same live boot."""
+    now=time.time() if now is None else now
+    if not str(ticket).isdigit() or not isinstance(identity,dict) or not identity:
+        raise ValueError('armed boot requires an identified lease controller')
+    build,rest=text.split('\nDROSS_BOOT_STAT\n',1)
+    stat,rest=rest.split('\nDROSS_BOOT_UPTIME\n',1)
+    uptime,log=rest.split('\nDROSS_BOOT_LOG\n',1)
+    source=json.loads(build)['source_sha']
+    epochs=re.findall(r'^btime ([0-9]+)$',stat,re.M)
+    up=float(uptime.split()[0])
+    if source!=config['native_source_commit'] or len(epochs)!=1 or int(epochs[0])<=0 or not math.isfinite(up) or up<0:
+        raise ValueError('native source or boot identity differs')
+    if any(x in log for x in ('panic on cpu','kernel fault','checks FAILED','BadElf')):
+        raise ValueError('native failure marker')
+    bound=dict(format='dross-armed-boot-v1',gpuq_ticket=int(ticket),controller_identity=identity,
+               source_commit=source,boot_epoch=int(epochs[0]),installed_efi_sha256=config['installed_efi_sha256'],
+               policy_sha256=config['policy_sha256'],loader_status=config['status_marker'])
+    if receipt is not None:
+        if any(receipt.get(k)!=v for k,v in bound.items()):
+            raise ValueError('armed boot receipt differs from current lease, image or boot')
+        elapsed=now-receipt['observed_unix']
+        if not 0<=elapsed<=7200 or up<receipt['uptime'] or abs(up-receipt['uptime']-elapsed)>15:
+            raise ValueError('armed boot receipt has no continuous uptime')
+    elif config['status_marker'] not in log:
+        raise ValueError('native loader-armed status missing without startup receipt')
+    return dict(**bound,uptime=up,observed_unix=now)
+
+
 def boot_order(value):
     """BootOrder's entry numbers from its efivarfs bytes (attributes first)."""
     b=base64.b64decode(value,validate=True)
@@ -201,8 +230,8 @@ print(json.dumps(dict(**a,before_raw_base64=before,removed_sole_owned_BootOrder_
     return code
 
 class Backend:
-    def __init__(self, out, config, ticket=None, identity=None, receipt=None):
-        self.out=out;self.config=config;self.count=0;self.ticket=ticket;self.identity=identity;self.receipt=receipt
+    def __init__(self, out, config, ticket=None, identity=None, receipt=None, native_receipt=None):
+        self.out=out;self.config=config;self.count=0;self.ticket=ticket;self.identity=identity;self.receipt=receipt;self.native_receipt=native_receipt
     def verify_image(self):
         if self.receipt is not None:
             return validate_receipt(self.receipt,self.config,self.ticket,self.identity)
@@ -221,15 +250,13 @@ class Backend:
         r.check_returncode();return json.loads(r.stdout)
     def native(self):
         self.count+=1
-        r=subprocess.run(deck_run.NATIVE+['cat /etc/dross-build.json; /usr/bin/logdump'],capture_output=True,timeout=12)
+        command="cat /etc/dross-build.json; printf '\\nDROSS_BOOT_STAT\\n'; cat /proc/stat; printf '\\nDROSS_BOOT_UPTIME\\n'; cat /proc/uptime; printf '\\nDROSS_BOOT_LOG\\n'; /usr/bin/logdump"
+        r=subprocess.run(deck_run.NATIVE+[command],capture_output=True,timeout=12)
         (self.out/f'{self.count:03d}-native.log').write_bytes(r.stdout+r.stderr)
-        r.check_returncode();text=r.stdout.decode(errors='replace')
-        source=json.JSONDecoder().raw_decode(text.lstrip())[0]['source_sha']
-        if source!=self.config['native_source_commit'] or self.config['status_marker'] not in text:
-            raise ValueError('native source or loader-armed status missing')
-        if any(x in text for x in ('panic on cpu','kernel fault','checks FAILED','BadElf')):
-            raise ValueError('native failure marker')
-        return {'source_commit':source,'loader_status':self.config['status_marker']}
+        r.check_returncode()
+        self.native_receipt=native_boot_status(r.stdout.decode(errors='replace'),self.config,self.ticket,self.identity,self.native_receipt)
+        deck_run.save(self.out/'armed-boot-receipt.json',self.native_receipt)
+        return self.native_receipt
     def reboot(self, system):
         self.count+=1
         cmd=['sudo -n systemctl reboot'] if system=='steamos' else ['busybox reboot -f']
@@ -333,7 +360,8 @@ def worker(cfg,target,out,hold_seconds,receipt_path=None):
         deck_run.save(out/'custody.json',{'ticket':int(ticket),'identity':identity,'legacy_lock':'/tmp/deck.lock','lock_owner_pid':os.getpid(),'acquired_unix':time.time()})
         receipt=json.loads(receipt_path.read_text()) if receipt_path else None
         if receipt:validate_receipt(receipt,cfg,ticket,identity)
-        result=execute(cfg,target,Backend(out,cfg,ticket,identity,receipt),out)
+        backend=Backend(out,cfg,ticket,identity,receipt)
+        result=execute(cfg,target,backend,out)
         if target=='dross' and result.get('target_verified'):
             deck_run.save(out/'TARGET-VERIFIED.json',result)
             deadline=time.monotonic()+hold_seconds
@@ -342,7 +370,7 @@ def worker(cfg,target,out,hold_seconds,receipt_path=None):
                 if lease_state(ticket).get('yield_requested'):break
                 time.sleep(min(2,max(0,deadline-time.monotonic())))
             returned=out/'return-proof';returned.mkdir(mode=0o700)
-            cleanup=execute(cfg,'steamos',Backend(returned,cfg,ticket,identity,receipt),returned)
+            cleanup=execute(cfg,'steamos',Backend(returned,cfg,ticket,identity,receipt,backend.native_receipt),returned)
             result={**result,'safe_to_release':cleanup['safe_to_release'],'return':cleanup,
                     'status':'pass' if cleanup['status']=='pass' else 'fail','phase':'returned' if cleanup['safe_to_release'] else 'recovery-required'}
             deck_run.save(out/'result.json',result)

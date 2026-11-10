@@ -72,8 +72,8 @@ class InstalledTests(unittest.TestCase):
         self.manifest['source_commit_claimed']='e'*40
         with self.assertRaisesRegex(ValueError,'source mismatch'):mac_installed.receipt_for(self.manifest)
 
-    def observer(self, shutdown=DRAIN, stop=False):
-        backend=mac_installed.Backend(self.out,42,RECEIPT,1); clock=[0.0]; calls=[]
+    def observer(self, shutdown=DRAIN, stop=False, qualify=None):
+        backend=mac_installed.Backend(self.out,42,RECEIPT,1,qualify); clock=[0.0]; calls=[]
         deck_run.save(self.out/'result.json',{'status':'running'})
         class Live:
             def wait(self,timeout):return 0
@@ -103,6 +103,22 @@ class InstalledTests(unittest.TestCase):
         backend,result,calls=self.observer(shutdown=DRAIN.replace('supervisor: drained GPU stopped\n','',1))
         self.assertFalse(result['normal_drain_verified']);self.assertFalse(backend.session_stopped_normally)
         self.assertIn('both native GPUs did not report drained stop',result['native_failures'])
+
+    def test_offline_pi_runs_before_ready_receipt(self):
+        calls=[]
+        def qualify(*args):
+            self.assertFalse((self.out/'READY.json').exists());calls.append(args);return {'passed':True,'live_provider_calls':False}
+        backend,result,_=self.observer(stop=True,qualify=qualify)
+        self.assertEqual(len(calls),1);self.assertEqual(calls[0][2:],(SOURCE,'indite',42))
+        self.assertTrue(json.loads((self.out/'READY.json').read_text())['offline_pi_verified'])
+        self.assertTrue(result['offline_pi_qualification']['passed'])
+
+    def test_failed_offline_task_never_publishes_ready_and_still_returns_normally(self):
+        def qualify(*args):raise RuntimeError('fixture failure')
+        backend,result,calls=self.observer(qualify=qualify)
+        self.assertFalse((self.out/'READY.json').exists());self.assertIn('busybox reboot -f',calls)
+        self.assertTrue(result['returned']);self.assertIn('offline Pi qualification failed',result['native_failures'])
+        self.assertFalse(backend.session_stopped_normally)
 
     def test_ready_session_observes_live_failure_without_more_ssh_polls(self):
         backend,result,calls=self.observer(shutdown='kernel fault\n'+DRAIN)

@@ -42,11 +42,12 @@ def drain_problems(text):
 
 
 class Backend(mac_run.Backend):
-    def __init__(self, out, ticket, receipt, seconds):
+    def __init__(self, out, ticket, receipt, seconds, qualify=None):
         super().__init__(out, 'indite', ticket)
         self.receipt, self.seconds = receipt, seconds
         self.selection = None; self.reboot_requested = False; self.observation = None
         self.session_stopped_normally = False
+        self.qualify = qualify; self.offline_qualification = None
 
     def action(self, action, config, image=None):
         if action == 'baseline':
@@ -121,10 +122,19 @@ class Backend(mac_run.Backend):
                         if failures: break
                         if ready_at is None and all(marker in text for marker in
                             ('launcher: ', ' programs', 'windowd graphics:', 'trusted control ready')) and self.model_response():
+                            if self.qualify:
+                                try:
+                                    self.offline_qualification = self.qualify(self.native,self.out/'pi-offline',source,self.target,self.ticket)
+                                    if not self.offline_qualification.get('passed'): raise RuntimeError('offline Pi check did not pass')
+                                except Exception as error:
+                                    deck_run.save(self.out/'pi-offline-error.json',{'error':repr(error)})
+                                    failures.add('offline Pi qualification failed');break
                             ready_at = time.monotonic()
                             state = self.progress(phase='ready', status='running', ready_unix=time.time(),
                                 installed_image_sha256=self.receipt['sha256'], native_source_report=source,
                                 native_desktop_ready=True, actual_model_response=True, heartbeat_unix=time.time())
+                            if self.offline_qualification:
+                                state['offline_pi_verified'] = True
                             deck_run.save(self.out/'READY.json', state)
                     if live_stream:
                         with (self.out/'live-kmsg.log').open('rb') as stream:
@@ -163,6 +173,7 @@ class Backend(mac_run.Backend):
                       native_desktop_ready=ready_at is not None, actual_model_response=ready_at is not None,
                       normal_drain_verified=result.get('returned',False) and not problems,
                       installed_image_sha256=self.receipt['sha256'], stop_reason=stop_reason)
+        if self.offline_qualification: result['offline_pi_qualification'] = self.offline_qualification
         self.session_stopped_normally = bool(ready_at is not None and result.get('returned') and not failures)
         return result
 

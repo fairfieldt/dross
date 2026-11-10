@@ -1,0 +1,126 @@
+"""Bounded native Pi/daemon checks using only a private loopback protocol fixture."""
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tarfile
+import uuid
+
+import controller_identity
+import deck_run
+import run_manifest
+
+HERE = Path(__file__).resolve().parent
+TESTS = HERE.parent/'linux/pi/tests'
+MARKERS = ('DROSS-PI-SELECTION PASS', 'DROSS-WEBB-OWNED PASS', 'DROSS-WEBB-PI PASS', 'DROSS-PI-CLEANUP PASS')
+
+SELECTION = r'''import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+const home=process.env.DROSS_PI_QUAL_HOME+'/selection';fs.mkdirSync(home,{recursive:true});
+const env={HOME:home,PATH:'/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/agent',WEBB3_STATE_DIR:home+'/webb',PI_TELEMETRY_DISABLED:'1',WEBB3_AGENT_TOOLS:'0'};
+const child=spawn('/usr/bin/pi',['--mode','rpc','--provider','openai-codex','--model','gpt-6.1-sol','--session-dir',home+'/sessions','--no-extensions','--no-skills'],{env,cwd:home,stdio:['pipe','pipe','pipe']});
+let errors='';child.stderr.on('data',data=>{errors=(errors+data).slice(-65536);});
+const state=new Promise((resolve,reject)=>{
+ const timer=setTimeout(()=>reject(Error('model selection RPC timed out')),30000);
+ createInterface({input:child.stdout}).on('line',line=>{try{const value=JSON.parse(line);if(value.id==='selection'){clearTimeout(timer);value.success?resolve(value.data):reject(Error('model selection refused'));}}catch{}});
+ child.once('error',error=>{clearTimeout(timer);reject(error);});child.stdin.write(JSON.stringify({id:'selection',type:'get_state'})+'\n');
+});
+try{const value=await state;assert.equal(value.model?.id,'gpt-6.1-sol');assert.equal(value.model?.provider,'openai-codex');console.log('DROSS-PI-SELECTION PASS openai-codex/gpt-6.1-sol without a provider turn');}
+finally{if(child.exitCode===null&&child.signalCode===null){await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('selection child did not stop')),10000);child.once('exit',()=>{clearTimeout(timer);resolve();});child.kill('SIGTERM');});}}
+'''
+
+CLEANUP = r'''}finally{
+ const stop=async(child,label)=>{
+  if(!child||child.exitCode!==null||child.signalCode!==null)return;
+  await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error(label+' did not stop')),10000);child.once('exit',()=>{clearTimeout(timer);resolve();});child.kill('SIGTERM');});
+ };
+ // Only endpoint PIDs written under this new private fixture directory are owned.
+ const workers=home+'/state/workers';
+ if(fs.existsSync(workers))for(const entry of fs.readdirSync(workers)){
+  const endpoint=workers+'/'+entry+'/endpoint.json';
+  if(fs.existsSync(endpoint))ownedPids.add(JSON.parse(fs.readFileSync(endpoint,'utf8')).pid);
+ }
+ for(const pid of ownedPids){
+  assert.ok(Number.isInteger(pid)&&pid>1,'invalid private worker PID');
+  if(pid===process.pid||pid===pi?.pid||pid===daemon?.pid)continue;
+  try{process.kill(pid,'SIGTERM');}catch(error){if(error.code!=='ESRCH')throw error;}
+  let stopped=false;
+  for(let n=0;n<100;n++){try{process.kill(pid,0);}catch(error){if(error.code==='ESRCH'){stopped=true;break;}throw error;}await new Promise(r=>setTimeout(r,100));}
+  assert.ok(stopped,'private owned worker did not stop');
+ }
+ await stop(pi,'private pi');await provider.close();await stop(daemon,'private daemon');
+ for(const client of server.clients)client.terminate();await new Promise(r=>server.close(r));fs.closeSync(logs);
+ console.log('DROSS-PI-CLEANUP PASS only private workers and direct children stopped');
+}
+'''
+
+
+def fixture():
+    text=(TESTS/'webb.mjs').read_text()
+    changes={"const home='/root/webb-test';":"const home=process.env.DROSS_PI_QUAL_HOME;assert.ok(home?.startsWith('/tmp/dross-pi-'));",
+             " if(msg.t==='presence')for(const entry of msg.sessions)if(entry.pid)ownedPids.add(entry.pid);\n":'',
+             "daemon=spawn('/opt/pi/webb3-daemon'":"daemon=spawn('/usr/bin/webb3-daemon'"}
+    for before,after in changes.items():
+        if text.count(before)!=1: raise ValueError('review changed canonical Pi fixture before physical use')
+        text=text.replace(before,after,1)
+    if text.count('}finally{')!=1: raise ValueError('canonical fixture cleanup changed')
+    text=text.split('}finally{',1)[0]+CLEANUP
+    return {'provider.mjs':(TESTS/'provider.mjs').read_bytes(),'webb.mjs':text.encode(),
+            'selection.mjs':SELECTION.encode(),'run.mjs':b"await import('./selection.mjs');await import('./webb.mjs');\n"}
+
+
+def lease(target,ticket):
+    if os.environ.get('GPUQ_TICKET')!=str(ticket):raise RuntimeError('offline Pi check requires existing whole-device lease')
+    controller_identity.inspect(target)
+    result=subprocess.run(['gpuq','--on',target,'--json','status',str(ticket)],capture_output=True,text=True,check=True,timeout=30)
+    own=json.loads(result.stdout).get('you') or {}
+    if own.get('id')!=ticket or own.get('state')!='running' or own.get('yield_requested'):
+        raise RuntimeError('offline Pi check cannot start after lease yield')
+
+
+def qualify(native_ssh_argv,out,source,target,ticket):
+    lease(target,ticket);out=Path(out);out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    native=list(native_ssh_argv)
+    result=subprocess.run(native+['cat /etc/dross-build.json; cat /proc/version'],capture_output=True,timeout=12,check=True)
+    text=result.stdout.decode().lstrip();report,end=json.JSONDecoder().raw_decode(text)
+    if report.get('source_sha')!=source or 'dross' not in text[end:]:
+        raise ValueError('offline Pi check is not running the requested native cohort')
+    (out/'native-source.log').write_bytes(result.stdout)
+    token=uuid.uuid4().hex;base='/tmp/dross-pi-'+token;files=fixture()
+    files['env.cjs']=("const a=require('node:assert/strict');a.equal(process.env.HOME,'/root');"
+        "a.equal(process.env.PI_CODING_AGENT_DIR,'/data/home/.pi/agent');"
+        "a.equal(process.env.WEBB3_STATE_DIR,'/data/home/.local/state/webb3');"
+        "console.log('DROSS-PI-DEFAULT-ENV PASS');\n").encode()
+    stream=io.BytesIO()
+    with tarfile.open(fileobj=stream,mode='w') as archive:
+        for name,data in files.items():
+            (out/name).write_bytes(data);info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o600
+            archive.addfile(info,io.BytesIO(data))
+    command='mkdir -m 700 '+shlex.quote(base)+' && busybox tar -x -C '+shlex.quote(base)
+    result=subprocess.run(native+[command],input=stream.getvalue(),capture_output=True,timeout=20)
+    (out/'upload.log').write_bytes(result.stdout+result.stderr);result.check_returncode()
+    versions=('set -e\nenv -i HOME=/root PATH=/usr/bin:/bin NODE_OPTIONS='+shlex.quote('--require='+base+'/env.cjs')+
+              ' /usr/bin/pi --version\n'+
+              'env -i HOME=/root PATH=/usr/bin:/bin /bin/sh -x /usr/bin/webb3-daemon --version')
+    result=subprocess.run(native+[versions],capture_output=True,timeout=30)
+    (out/'entrypoints.log').write_bytes(result.stdout+result.stderr);result.check_returncode()
+    if (b'DROSS-PI-DEFAULT-ENV PASS' not in result.stdout or b'1.3.0' not in result.stdout or
+        b'/data/home/.pi/agent' not in result.stderr or b'/data/home/.local/state/webb3' not in result.stderr):
+        raise RuntimeError('native Pi/daemon default state directories differ')
+    lease(target,ticket)
+    command=shlex.join(['env','-i','HOME='+base+'/work','PATH=/usr/bin:/bin','DROSS_PI_QUAL_HOME='+base+'/work',
+                       'PI_TELEMETRY_DISABLED=1','busybox','timeout','-s','TERM','200','/opt/pi/node',base+'/run.mjs'])
+    result=subprocess.run(native+[command],capture_output=True,timeout=220)
+    (out/'offline-task.log').write_bytes(result.stdout+result.stderr)
+    result.check_returncode();text=result.stdout.decode(errors='replace')
+    missing=[marker for marker in MARKERS if marker not in text]
+    if missing:raise RuntimeError('offline Pi task missing proof: '+', '.join(missing))
+    receipt={'passed':True,'source':source,'target':target,'guest_private_root':base,
+             'default_entrypoints_verified':True,'offline_owned_task_verified':True,
+             'requested_model_selected_without_provider_turn':True,'live_provider_calls':False,
+             'private_child_cleanup_verified':True,'fixture_sources':{name:run_manifest.digest(out/name) for name in files}}
+    deck_run.save(out/'receipt.json',receipt);return receipt

@@ -62,6 +62,23 @@ Linux return; the controller then verifies both GPU drains and exact restoration
 before releasing/yielding. The persistent stub and complete image remain installed.
 These readiness checks do not establish app interaction or Pi workload acceptance.
 
+For the first Pi installation, the caller stays inside the same controller
+lease and calls `pi_data.install('indite', ticket, out, backend.host,
+runtime_source, runtime_sha256)` before reboot. The shared
+`pi_data_remote.install_tree(runtime, tree, token)` also works inside the Deck
+controller's existing identity-checked SD data mount. It rejects existing Pi
+destinations, stages and verifies the immutable package, commits only `opt/pi`,
+`usr/bin/pi` and `usr/bin/webb3-daemon`, and rolls partial commits back. Home,
+models, authentication/state and the installed model server stay unchanged.
+
+Pass `qualify=pi_qualify.qualify` to `mac_installed.Backend` for the finite Pi
+proof. Before writing READY, it verifies both real entrypoints, matching default
+state directories, `openai-codex/gpt-6.1-sol` selection without a provider turn,
+and a real daemon-owned task with a private loopback protocol fixture. Tests use
+fresh guest `/tmp` state, no user authentication and no live provider. Cleanup
+signals only direct children and worker PIDs from that private state directory;
+a failed check prevents READY and still takes the normal return/restoration path.
+
 Offline evidence is retained at
 `results/indite-persistent-install-20261109/` locally and Voyage's
 `/storage/claude-work/indite-persistent-install-20261109/results/`.
