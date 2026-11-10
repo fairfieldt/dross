@@ -1,6 +1,6 @@
-//! Threads and the scheduler. Every thread is pinned to one CPU; each CPU has its own run queue, timers and
-//! idle thread, so scheduling never touches another CPU's state except to wake a thread there (its run queue
-//! lock, then a reschedule IPI). The kernel runs with interrupts off; a thread enters the scheduler when it
+//! Threads and the scheduler. Each CPU has its own run queue, timers and idle thread, so scheduling never touches
+//! another CPU's state except to wake a thread there (its run queue lock, then a reschedule IPI), or, idle, to take a
+//! thread waiting there (`steal`). A thread stays on one CPU unless the kernel chose it and it waits preempted. The kernel runs with interrupts off; a thread enters the scheduler when it
 //! blocks, yields or exits, or at the end of an interrupt (timer, reschedule IPI) taken in user mode or idle.
 //!
 //! A CPU arms its timer only when something needs it: the end of the running thread's time slice when others
@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use crate::arch;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use dross_abi::Error;
 use spin::{Mutex, MutexGuard};
 
@@ -76,7 +76,15 @@ pub struct Thread {
     pub clear_tid: AtomicU64,
     /// None for the idle threads.
     pub process: Option<Arc<Process>>,
-    pub cpu: u32,
+    /// The CPU whose run queue holds the thread. It changes only under that run queue's lock, while the thread waits
+    /// there off every CPU (`steal`).
+    cpu: AtomicU32,
+    /// The kernel chose its CPU (`ANY_CPU`): an idle CPU may take it from a busy one.
+    movable: bool,
+    /// On the CPU it last ran on: from being picked until the switch away from it has saved its state.
+    on_cpu: AtomicBool,
+    /// Queued because it was preempted (its slice ended, or a woken thread took the CPU), not woken: waiting for a CPU.
+    preempted: AtomicBool,
     kstack: AtomicU64,
     ksp: UnsafeCell<u64>,
     /// Changed only under the run queue lock of `cpu`.
@@ -91,6 +99,9 @@ unsafe impl Sync for Thread {}
 unsafe impl Send for Thread {}
 
 impl Thread {
+    pub fn cpu_index(&self) -> u32 {
+        self.cpu.load(Ordering::Acquire)
+    }
     pub fn runnable(&self) -> bool {
         matches!(
             self.state(),
@@ -158,6 +169,8 @@ struct RunQueue {
     object_timers: [Option<ObjectTimer>; dross_abi::TIMER_LIMIT],
     /// A thread that exited on this CPU, freed once the CPU is off its stack.
     reap: Option<Arc<Thread>>,
+    /// The thread this CPU switched away from, off it once the switch is done (`Thread::on_cpu`).
+    prev: Option<Arc<Thread>>,
     /// The page table root loaded on this CPU.
     page_root: u64,
     slice_end: u64,
@@ -175,6 +188,8 @@ pub struct Cpu {
     counted: AtomicU64,
     /// Set by another CPU asking this one to flush its TLB.
     pub flush_pending: AtomicBool,
+    /// How many threads wait in the run queue, for an idle CPU looking for one to take.
+    queued: AtomicU32,
 }
 
 impl Cpu {
@@ -187,6 +202,7 @@ impl Cpu {
                 timers: Vec::new(),
                 object_timers: [const { None }; dross_abi::TIMER_LIMIT],
                 reap: None,
+                prev: None,
                 page_root: 0,
                 slice_end: 0,
             }),
@@ -196,12 +212,24 @@ impl Cpu {
             busy: AtomicU64::new(0),
             counted: AtomicU64::new(0),
             flush_pending: AtomicBool::new(false),
+            queued: AtomicU32::new(0),
         }
     }
 }
 
 fn cpu_of(t: &Thread) -> &'static PerCpu {
-    cpu::get(t.cpu as usize).expect("thread on a CPU that is not up")
+    cpu::get(t.cpu_index() as usize).expect("thread on a CPU that is not up")
+}
+
+/// The run queue that holds `t`, locked: until it is, the thread can move.
+fn lock_queue_of(t: &Thread) -> (&'static PerCpu, MutexGuard<'static, RunQueue>) {
+    loop {
+        let pc = cpu_of(t);
+        let rq = pc.sched.rq.lock();
+        if t.cpu_index() == pc.index {
+            return (pc, rq);
+        }
+    }
 }
 
 /// The thread running on this CPU.
@@ -292,7 +320,10 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         tls_changed: AtomicBool::new(false),
         clear_tid: AtomicU64::new(0),
         process: None,
-        cpu: pc.index,
+        cpu: AtomicU32::new(pc.index),
+        movable: false,
+        on_cpu: AtomicBool::new(false),
+        preempted: AtomicBool::new(false),
         kstack: AtomicU64::new(0),
         ksp: UnsafeCell::new(0),
         state: AtomicU8::new(State::Running as u8),
@@ -337,7 +368,7 @@ pub fn spawn_owned(
     arg: u64,
     size: u64,
 ) -> Result<Arc<Thread>, Error> {
-    if cpu::get(cpu_index as usize).is_none() || size < 4096 || size > 16 << 20 || size % 4096 != 0
+    if (cpu_index != ANY_CPU && cpu::get(cpu_index as usize).is_none()) || size < 4096 || size > 16 << 20 || size % 4096 != 0
     {
         return Err(Error::InvalidArgs);
     }
@@ -410,6 +441,8 @@ fn spawn_with_stack(
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: Option<&crate::control::Execution>,
 ) -> Result<Arc<Thread>, Error> {
+    let movable = cpu_index == ANY_CPU;
+    let cpu_index = if movable { pick_cpu() } else { cpu_index };
     arch::validate_registers(&regs, tls)?;
     arch::sanitize_registers(&mut regs, tls);
     let _construction = process.construction()?;
@@ -464,7 +497,10 @@ fn spawn_with_stack(
         tls_changed: AtomicBool::new(false),
         clear_tid: AtomicU64::new(actions.exit_word),
         process: Some(process.clone()),
-        cpu: cpu_index,
+        cpu: AtomicU32::new(cpu_index),
+        movable,
+        on_cpu: AtomicBool::new(false),
+        preempted: AtomicBool::new(false),
         kstack: AtomicU64::new(kstack),
         ksp: UnsafeCell::new(initial_sp),
         state: AtomicU8::new(State::Blocked as u8),
@@ -574,8 +610,11 @@ pub fn return_user_tls(observed: u64) -> u64 {
 static THREADS: [core::sync::atomic::AtomicU32; cpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; cpu::MAX_CPUS];
 
+/// A spawn's CPU when its creator doesn't choose: `pick_cpu`'s, and the thread may move later (`steal`).
+pub const ANY_CPU: u32 = u32::MAX;
+
 /// The CPU for a thread whose creator doesn't choose: the one with the fewest threads, the highest-numbered on a
-/// tie (CPU 0 takes the boot work and most interrupts). Threads never move, so this decides for their lifetime.
+/// tie (CPU 0 takes the boot work and most interrupts).
 pub fn pick_cpu() -> u32 {
     let n = crate::smp::online() as usize;
     (0..n)
@@ -586,8 +625,7 @@ pub fn pick_cpu() -> u32 {
 
 /// Makes `t` runnable (or keeps it running if it hasn't left its CPU yet).
 pub fn wake(t: &Arc<Thread>) {
-    let pc = cpu_of(t);
-    let mut rq = pc.sched.rq.lock();
+    let (pc, mut rq) = lock_queue_of(t);
     match t.state() {
         State::Blocking => {
             t.set(State::Woken);
@@ -597,8 +635,9 @@ pub fn wake(t: &Arc<Thread>) {
             t.set(State::Runnable);
             rq.timers.retain(|(_, w)| !Arc::ptr_eq(w, t));
             rq.queue.push_front(t.clone());
+            pc.sched.queued.store(rq.queue.len() as u32, Ordering::Relaxed);
             drop(rq);
-            if t.cpu == cpu::this().index {
+            if pc.index == cpu::this().index {
                 pc.sched.need_resched.store(true, Ordering::Release);
             } else {
                 platform::ipi::reschedule(pc.index);
@@ -611,8 +650,9 @@ pub fn wake(t: &Arc<Thread>) {
 /// Interrupt a remote running thread so it observes termination or pending signals.
 /// A thread on this CPU has already entered the kernel.
 pub fn kick(t: &Arc<Thread>) {
-    if t.cpu != cpu::this().index && t.state() == State::Running {
-        platform::ipi::reschedule(t.cpu);
+    let at = t.cpu_index();
+    if at != cpu::this().index && t.state() == State::Running {
+        platform::ipi::reschedule(at);
     }
 }
 
@@ -657,7 +697,7 @@ pub fn exit_current() -> ! {
             let _ = crate::park::wake(p, word, u64::MAX);
         }
         p.thread_exited(&me);
-        THREADS[me.cpu as usize].fetch_sub(1, Ordering::Relaxed);
+        THREADS[me.cpu_index() as usize].fetch_sub(1, Ordering::Relaxed);
     }
     me.set(State::Dead);
     drop(me);
@@ -763,6 +803,7 @@ pub fn schedule() {
     match cur.state() {
         State::Running if !is_idle => {
             cur.set(State::Runnable);
+            cur.preempted.store(true, Ordering::Relaxed);
             rq.queue.push_back(cur.clone());
         }
         State::Running => {}
@@ -781,7 +822,10 @@ pub fn schedule() {
         .queue
         .pop_front()
         .unwrap_or_else(|| rq.idle.clone().unwrap());
+    pc.sched.queued.store(rq.queue.len() as u32, Ordering::Relaxed);
     next.set(State::Running);
+    next.preempted.store(false, Ordering::Relaxed);
+    next.on_cpu.store(true, Ordering::Relaxed);
     if Arc::ptr_eq(&next, &cur) {
         arm_timer(&mut rq);
         return;
@@ -794,6 +838,8 @@ pub fn schedule() {
     arm_timer(&mut rq);
     if cur.state() == State::Dead {
         rq.reap = Some(cur.clone());
+    } else if cur.movable {
+        rq.prev = Some(cur.clone());
     }
     rq.current = Some(next.clone());
 
@@ -845,7 +891,17 @@ pub fn schedule() {
 
 /// Runs on the new thread right after a switch: frees a thread that exited.
 fn after_switch() {
-    let r = cpu::this().sched.rq.lock().reap.take();
+    let (r, prev) = {
+        let mut rq = cpu::this().sched.rq.lock();
+        (rq.reap.take(), rq.prev.take())
+    };
+    if let Some(prev) = prev {
+        prev.on_cpu.store(false, Ordering::Release);
+        // Left waiting for this CPU: a halted one can take it.
+        if prev.preempted.load(Ordering::Relaxed) && prev.state() == State::Runnable {
+            call_idle_cpu();
+        }
+    }
     if let Some(t) = &r {
         t.release_execution_resources();
         t.exited.update(|exited| {
@@ -978,13 +1034,92 @@ pub fn idle() -> ! {
         {
             continue;
         }
+        // Halted from here: a CPU that leaves a thread waiting calls one of these (`call_idle_cpu`). Then one last
+        // look, for a thread left waiting before this one said so.
+        let bit = 1u64 << cpu::this().index;
+        HALTED.fetch_or(bit, Ordering::AcqRel);
+        if steal() {
+            HALTED.fetch_and(!bit, Ordering::AcqRel);
+            continue;
+        }
         // Wake when the collection may run, and when a program's unfinished log line is due.
         for due in [collection, partial].into_iter().flatten() {
             crate::platform::timer::arm_by(crate::time::ticks_at_ns(due));
         }
         arch::idle_wait();
+        HALTED.fetch_and(!bit, Ordering::AcqRel);
     }
 }
+
+/// CPUs halted in `idle`.
+static HALTED: AtomicU64 = AtomicU64::new(0);
+
+/// Wakes one halted CPU, to take a thread left waiting here (`steal`).
+fn call_idle_cpu() {
+    let me = 1u64 << cpu::this().index;
+    let halted = HALTED.load(Ordering::Acquire) & !me;
+    if halted == 0 {
+        return;
+    }
+    let chosen = halted.trailing_zeros();
+    // Claimed, so that one waiting thread wakes one CPU.
+    if HALTED.fetch_and(!(1 << chosen), Ordering::AcqRel) & (1 << chosen) != 0 {
+        platform::ipi::reschedule(chosen);
+    }
+}
+
+/// On an idle CPU: takes a thread that the kernel placed and that waits preempted on another CPU, off it, into this
+/// CPU's queue. Its CPU changes under the run queue lock it leaves, so `wake` finds it either way. True if it took one.
+fn steal() -> bool {
+    let me = cpu::this();
+    let n = crate::smp::online() as usize;
+    let here = me.index as usize;
+    if (0..n).all(|c| c == here || cpu::get(c).is_none_or(|pc| pc.sched.queued.load(Ordering::Relaxed) == 0)) {
+        return false;
+    }
+    // Room for one more first: waking and blocking never allocate (`spawn_with_stack`).
+    {
+        let mut rq = me.sched.rq.lock();
+        if !rq.queue.is_empty() {
+            return true;
+        }
+        let want = THREADS[here].load(Ordering::Relaxed) as usize + 2;
+        let (queued, timers) = (rq.queue.len(), rq.timers.len());
+        if rq.queue.try_reserve(want.saturating_sub(queued)).is_err()
+            || rq.timers.try_reserve(want.saturating_sub(timers)).is_err()
+        {
+            return false;
+        }
+    }
+    for step in 1..n {
+        let from = (here + step) % n;
+        let Some(pc) = cpu::get(from) else { continue };
+        if pc.sched.queued.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let Some(mut rq) = pc.sched.rq.try_lock() else { continue };
+        let Some(at) = rq.queue.iter().rposition(|t| {
+            t.movable && t.preempted.load(Ordering::Relaxed) && !t.on_cpu.load(Ordering::Acquire)
+        }) else {
+            continue;
+        };
+        let t = rq.queue.remove(at).unwrap();
+        pc.sched.queued.store(rq.queue.len() as u32, Ordering::Relaxed);
+        t.cpu.store(me.index, Ordering::Release);
+        THREADS[from].fetch_sub(1, Ordering::Relaxed);
+        THREADS[here].fetch_add(1, Ordering::Relaxed);
+        drop(rq);
+        let mut mine = me.sched.rq.lock();
+        mine.queue.push_back(t);
+        me.sched.queued.store(mine.queue.len() as u32, Ordering::Relaxed);
+        STOLEN.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// Threads taken by idle CPUs since boot.
+pub static STOLEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitError {
@@ -1010,7 +1145,7 @@ impl Waiter for Thread {
         wake(&self);
     }
     fn cpu(&self) -> Option<u32> {
-        Some(self.cpu)
+        Some(self.cpu_index())
     }
 }
 
