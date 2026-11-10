@@ -200,9 +200,25 @@ fn ui() -> Ui<Headless> {
     .unwrap()
 }
 #[test]
+fn connection_error_blocks_online_moves() {
+    let mut ui = ui();
+    let mut app = App::build(&mut ui);
+    app.game.apply(&full(""), "alice", 0).unwrap();
+    app.news(&mut ui, News::Failed("Connection lost.".into()), 1);
+    assert!(!app.game.connected);
+    app.game.choose(Square::E2, Piece::Queen);
+    assert!(app.game.choose(Square::E4, Piece::Queen).is_none());
+    assert_eq!(app.game.board.piece_on(Square::E2), Some(Piece::Pawn));
+}
+#[test]
 fn board_click_drag_rotation_keyboard_and_pixels() {
     let mut ui = ui();
     let mut app = App::build(&mut ui);
+    app.news(&mut ui, News::Failed("No trusted certificates.".into()), 0);
+    assert!(
+        app.game.connected,
+        "offline practice survives connection errors"
+    );
     ui.frame().unwrap();
     let info = ui.find(Role::List, "Chess board").unwrap();
     assert_eq!(info.items.len(), 64);

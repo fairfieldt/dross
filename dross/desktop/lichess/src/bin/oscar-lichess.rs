@@ -85,6 +85,7 @@ fn main(bootstrap: Handle) -> i32 {
         );
     }
     let mut second = 0;
+    println!("lichess: ready");
     loop {
         let event = match ui.wait(sys::clock() + 50_000_000) {
             Ok(e) => e,

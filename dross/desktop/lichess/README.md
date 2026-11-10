@@ -80,17 +80,26 @@ cargo test --manifest-path desktop/Cargo.toml -p oscar-lichess
 cargo run --manifest-path desktop/Cargo.toml -p oscar-lichess \
   --example snapshot -- /path/to/output.ppm
 cargo run --manifest-path desktop/Cargo.toml -p oscar-lichess --example public_probe
+python3 desktop/lichess/test-qemu.py
 ```
 
 Tests use fragmented in-memory HTTP fixtures and the real headless toolkit.
 The public probe only reads `/api/user/lichess`; no credentials or game actions.
-Source inspected against canonical main `71bf56a5`; implementation starts from
-assigned worktree baseline `489fa425`. Actual x86-64 native linking and host
-fixture/render tests passed. Live direct HTTPS from this build machine timed
-out; native guest execution, live account login/gameplay, and ARM/RV native
-builds remain unverified. The existing gallery golden and input suites need the missing CJK
-font download; the other behavior suites that ran before them passed. Local logs/renders are in `results/lichess/`,
-outside the committed branch.
+Integrated with canonical main `71bf56a5`, including the subsequent artwork and
+coordinate changes. The combined x86-64 client and launcher build, eight client
+tests, two RGBA tests, serif-font test and four packaging checks passed.
+`test-qemu.py` uses the existing isolated image/firmware workflow with no network,
+no private disk and no visible display. It verifies board rendering, e2-e4 with
+pointer and keyboard input, and normal window close within a bounded guest run.
+A startup connection error now leaves local practice usable.
+
+The host client TLS public probe still timed out at TCP connection establishment;
+a separate curl read succeeded. Native online connectivity, account login/play,
+and ARM/RV execution remain unverified. The release is the native client plus
+launcher, catalog, fonts, trust roots and artwork notices; it does not install or
+boot an image. Evidence is in the primary checkout's
+`results/lichess-integration-1970/`. The gallery CJK suites remain outside this
+focused integration check.
 
 API contract: https://lichess.org/api and the official specifications:
 https://github.com/lichess-org/api/tree/master/doc/specs/tags/board

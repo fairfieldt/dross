@@ -264,7 +264,8 @@ impl App {
                 }
             }
             News::Failed(why) => {
-                self.game.connected = false;
+                // A failed online request must not disable the local practice board.
+                self.game.connected = self.game.id.is_none();
                 self.game.pending = false;
                 self.searching = false;
                 self.say(ui, &why);
