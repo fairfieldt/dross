@@ -17,6 +17,7 @@ from build import ROOT, package, run, boot_return_policy
 sys.path.insert(0, str(ROOT / 'desktop/tools'))
 import package_apps
 import x86_tools
+import pi_runtime
 
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
@@ -258,8 +259,12 @@ def load_boot_return_policy(args):
 
 def boot_modules(args):
     data=getattr(args,'boot_return_data',None)
-    # The armed named-SD profile has no ESP/NVRAM trace writes. Other profiles keep their existing trace.
-    return {'boot.trace':b'1\n'} if data is None else {'boot.return':data}
+    if data is not None:
+        return {'boot.return':data}
+    # A normal Mac image can be chainloaded from ext4 without firmware filesystem access.
+    if getattr(args, 'profile', 'deck') == 'indite' and not args.check:
+        return {}
+    return {'boot.trace':b'1\n'}
 
 
 def main(profile="deck"):
@@ -275,6 +280,8 @@ def main(profile="deck"):
     parser.add_argument('--boot-return-policy', type=Path, help='frozen boot.return from stability/boot_return_policy.py; full named-SD image only')
     parser.add_argument('--sd-data', action='store_true', help='mount the prepared microSD data partition at /data')
     parser.add_argument('--six', action='store_true', help='include compiler, Git and language tools in the prepared data tree')
+    parser.add_argument('--pi-runtime', type=Path, help='immutable Pi runtime.tar for the prepared data tree')
+    parser.add_argument('--pi-runtime-sha256', help='recorded SHA-256 of --pi-runtime')
     parser.add_argument('--quake-data', type=Path, help='private directory containing id1/pak0.pak')
     parser.add_argument('--source-tree', type=Path, help='source to copy into the prepared /src; defaults to this checkout')
     parser.add_argument('--source-sha', default=os.getenv('DROSS_SOURCE_SHA'), help='verified 40-character commit of the source archive')
@@ -294,6 +301,14 @@ def main(profile="deck"):
         args.data = True
         if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
             parser.error('--sd-data needs the Deck profile and verified --source-sha')
+    args.pi = None
+    if args.pi_runtime or args.pi_runtime_sha256:
+        if not args.pi_runtime or not args.pi_runtime_sha256 or not args.data or (args.check and not args.full_check):
+            parser.error('Pi needs --pi-runtime, --pi-runtime-sha256 and a full --data or --sd-data image')
+        try:
+            args.pi = pi_runtime.PiRuntime(args.pi_runtime, args.pi_runtime_sha256)
+        except (OSError, ValueError, tarfile.TarError) as error:
+            parser.error(str(error))
     try:
         args.boot_return_data = load_boot_return_policy(args)
         mac_trashcan_enabled(args)
@@ -398,7 +413,12 @@ def main(profile="deck"):
                                           musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
         package_apps.data_tree(OUT, quake=args.quake_data,
                                source=args.source_tree or ROOT.parent, tools=args.six,
-                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1')
+                               musl_libc=mesa / 'lib/ld-musl-x86_64.so.1', pi=args.pi)
+        if args.pi is not None:
+            shutil.copyfile(args.pi.path, OUT / 'pi-runtime-data.tar')
+            if pi_runtime.digest(OUT / 'pi-runtime-data.tar') != args.pi.sha256:
+                raise ValueError('copied Pi data archive checksum mismatch')
+            (OUT / 'pi-runtime-manifest.json').write_text(json.dumps(args.pi.record, indent=2) + '\n')
         if args.trashcan:
             for name in (TRASHCAN, TRASHCAN_MODEL, TRASHCAN_MTP):
                 (OUT / 'data-root' / name).parent.mkdir(parents=True, exist_ok=True)
@@ -621,7 +641,10 @@ def stage_mac(args, mesa, target):
                      f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                      f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
                  launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
-    files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32), 'boot.trace': b'1\n'})
+    files.update({'init.conf': ('\n'.join(conf) + '\n').encode()})
+    if args.check:
+        files['entropy.seed'] = os.urandom(32)
+    files.update(boot_modules(args))
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
     package(files, target, OUT)
@@ -693,6 +716,8 @@ def runtime_root(args, mesa):
         if not args.check or args.full_check:
             package_apps.add_root_assets(tar)
             record = json.loads((OUT / 'apps-manifest.json').read_text())
+            if args.pi is not None:
+                record['pi_runtime'] = args.pi.record
             if args.full_check:
                 record.update(check=True, full_native_graphics_check=True)
             data('etc/dross-build.json', (json.dumps(record, indent=2) + '\n').encode())
@@ -709,6 +734,8 @@ def runtime_root(args, mesa):
                     names += tools.getnames()
             x86_tools.configure_root(tar, tool_links(names, set(tar.getnames())), SOURCE_PATH)
             data('etc/ld-musl-x86_64.path', tool_library_path())
+        if getattr(args, 'pi', None) is not None:
+            args.pi.add_root(tar)
     return rootfs.getvalue()
 
 

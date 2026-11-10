@@ -140,7 +140,7 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
     profile = manifest.get('profile', target+'-boot')
     observational = profile == 'deck-observe-return'
     if observational and target != 'deck': raise ValueError('return-only profile is Deck-specific')
-    observation_budget = manifest['duration_seconds'] if observational else manifest['duration_seconds']+360
+    observation_budget = manifest['duration_seconds'] if observational else manifest['duration_seconds']+(600 if profile=='indite-installed' else 360)
     evidence = {'native_entry': 'unproved', 'native_ssh': 'unproved', 'guest_source': 'unproved', 'apps': 'unproved', 'full_boot_acceptance': 'unproved'}
     new_return = False
     state = {'started_unix': time.time(), 'target': manifest.get('target', 'deck'), 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,

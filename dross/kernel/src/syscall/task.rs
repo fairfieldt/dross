@@ -179,7 +179,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                     m.size(),
                     u64::from(m.writable() && e.rights & rights::WRITE != 0)
                         | (u64::from(m.is_ram()) << 2)
-                        | (u64::from(m.is_paged()) << 1)
+                        // Pager-backed: a fault there is a failed read (SIGBUS); demand-zero memory reads as zeroes.
+                        | (u64::from(m.has_pager()) << 1)
                         | (u64::from(m.is_immutable()) << 3),
                 ),
                 Object::Channel(_) => (2, 0, 0),
