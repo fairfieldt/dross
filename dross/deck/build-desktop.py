@@ -308,13 +308,13 @@ for rep in $(seq 1 $reps); do
     echo "BENCH fork-exec rep=$rep n=$n centiseconds=$cs us_each=$((cs * 10000 / n))"
 done
 '''
-# Quake's `timedemo demo1` at the display's refresh (the desktop's setting), then again with vid_vsync 0, each given
-# 1300 frames (the demo is 969, and Quake runs its commands' `wait` once a frame), then `quit`. Quake must exit by
-# itself before the reboot, as init's graphics drain refuses to end a running graphics owner (the launcher's
-# `custody retained`), which would keep the machine in dross.
+# Quake's `timedemo demo1`, then `quit` 1300 frames later: the demo is 969 frames, and Quake runs its commands' `wait`
+# once a frame. It holds at the display's 60 Hz: Oscar's swapchain offers only FIFO, so vid_vsync 0 changes nothing
+# (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync). Quake must exit by itself before the reboot, as
+# init's graphics drain refuses to end a running graphics owner (the launcher's `custody retained`), which would keep
+# the machine in dross.
 BENCH_QUAKE_CFG = ('alias w10 "' + '; '.join(['wait'] * 10) + '"\n'
                    + 'alias w100 "' + '; '.join(['w10'] * 10) + '"\n'
-                   + 'timedemo demo1\n' + 'w100\n' * 13 + 'vid_vsync 0\n'
                    + 'timedemo demo1\n' + 'w100\n' * 13 + 'quit\n')
 # Before the reboot: whether Quake ended by itself; if not, it's stopped, so the drain can still prove the GPUs idle.
 BENCH_QUAKE_DONE = '''#!/bin/sh
@@ -329,13 +329,14 @@ fi
 # The fork/exec loop's size: N starts, REPS times.
 BENCH_FORK_EXEC_N, BENCH_FORK_EXEC_REPS = 1000, 3
 # How long Quake has from the launcher's start to its quit, and the GPU clock samples (ms apart) over that time.
-BENCH_QUAKE_MS, BENCH_SENSOR_MS = 60000, 250
+BENCH_QUAKE_MS, BENCH_SENSOR_MS = 50000, 250
 
 
 def bench_lines(environment, geometry, values, gpuds, ssh):
-    """--bench's init.conf, after the network and the source report: the kernel's timings, the fork/exec loop, then
-    both gpuds and Quake's timedemo through the desktop's own session and launcher, with D700 clock samples, and the
-    CPU clocks again. SSH starts only then, so the runner's log polls don't run during the workloads."""
+    """--bench's init.conf, after the network and the source report: SSH, the kernel's timings, the fork/exec loop,
+    then both gpuds and Quake's timedemo through the desktop's own session and launcher, with D700 clock samples, and
+    the CPU clocks again. SSH starts first so that a boot which resets midway leaves the runner its log; its polls
+    showed no clear effect on the numbers (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync)."""
     sensors = BENCH_QUAKE_MS // BENCH_SENSOR_MS
     return [
         ssh,

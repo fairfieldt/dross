@@ -28,7 +28,6 @@ LOG = '''DROSS_NONCE_339
 6,114,16000000,-;unixd: busybox: 15.900 850 1370 47000 err22 err22
 6,115,30000000,-;unixd: busybox: 29.900 850 1370 49000 err22 err22
 6,116,32000000,-;unixd: oscar-quake: 969 frames  16.2 seconds  59.8 fps
-6,1160,36000000,-;unixd: oscar-quake: 969 frames   4.0 seconds 242.2 fps
 6,117,40000000,-;unixd: sh: BENCH quake-exit self=1
 '''
 LATER = '''DROSS_NONCE_339
@@ -52,8 +51,6 @@ class MacBench(unittest.TestCase):
         self.assertEqual(b['fork_exec_us']['each'], [1500.0, 1700.0])
         self.assertEqual((b['fork_exec_us']['n'], b['fork_exec_us']['starts']), (2, 1000))
         self.assertEqual({k: b['quake'][k] for k in ('frames', 'seconds', 'fps')}, {'frames': 969, 'seconds': 16.2, 'fps': 59.8})
-        self.assertEqual(b['quake_novsync']['fps'], 242.2)
-        self.assertNotIn('gpu1_clocks', b['quake_novsync'])
         self.assertTrue(b['quake_exited_itself'])
         self.assertEqual(b['cpu_mhz']['pass1']['alone']['median'], 3500)
         self.assertEqual(b['cpu_mhz']['pass2']['alone']['min'], 3300)

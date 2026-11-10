@@ -311,8 +311,10 @@ P-state), the self-test's null system call and cpu 0 <-> cpu 1 round trip timing
 (`user/selftest/src/bench.rs`), a BusyBox shell starting `/bin/true` 1000 times, three times, then both gpuds and
 Quake's `timedemo demo1` (969 frames, the desktop's own session, launcher and vkQuake, data on the RAM root) while
 `drminfo gpud sensors` samples 06:00.0's clocks every 250 ms (02:00.0's, idle, for a second before), then the CPU
-clocks again. SSH starts after the workloads, so the
-runner's log polls don't run during them. Build it on Voyage, where the tree has no `.git`:
+clocks again. SSH starts first, so a boot that resets midway still leaves the
+runner its log (two of five boots of an image that started it last reset with nothing to show why); the runner's log
+polls showed no clear effect on the numbers. The timedemo holds at the display's 60 Hz, as Oscar's swapchain offers
+only FIFO, so it shows only regressions that drop frames. Build it on Voyage, where the tree has no `.git`:
 
 ```sh
 cargo xtask image indite --source SHA --out DIR -- --firmware /lib/firmware \

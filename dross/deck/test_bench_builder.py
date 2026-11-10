@@ -33,9 +33,9 @@ class BenchBuilder(unittest.TestCase):
     def test_workloads_run_in_order_before_ssh_and_the_reboot(self):
         lines = desktop.bench_lines('ENV', 'GEO', 'VALUES', ['native gpud serve A', 'native gpud serve B'], 'start SSH')
         at = lambda text: next(i for i, line in enumerate(lines) if text in line)
-        order = [at('%mode=bench'), at('fork-exec.sh'), at('native gpud serve A'), at('native gpud serve B'),
+        order = [at('start SSH'), at('%mode=bench'), at('fork-exec.sh'), at('native gpud serve A'), at('native gpud serve B'),
                  at('@gpu0-sensors=gpu'), at('@gpu1-sensors=gpu'), at('native oscar-session'), at('native oscar-launcher'), at('quake-done.sh'),
-                 at('%mode=clock'), at('start SSH'), lines.index('reboot')]
+                 at('%mode=clock'), lines.index('reboot')]
         self.assertEqual(order, sorted(order))
         self.assertEqual(lines[-2:], ['reboot', 'sleep 30000'])
         self.assertIn('%start=quake', lines[at('native oscar-launcher')])
@@ -49,7 +49,7 @@ class BenchBuilder(unittest.TestCase):
         self.assertLess(count0 * interval0, pause)
         self.assertLessEqual(count1 * interval1, desktop.BENCH_QUAKE_MS)
 
-    def test_quake_quits_well_after_both_timedemos(self):
+    def test_quake_quits_well_after_the_timedemo(self):
         cfg = desktop.BENCH_QUAKE_CFG.splitlines()
         aliases = {line.split()[1]: line.split('"')[1] for line in cfg if line.startswith('alias ')}
         def frames(word):
@@ -57,12 +57,10 @@ class BenchBuilder(unittest.TestCase):
         body = [line for line in cfg if not line.startswith('alias ')]
         self.assertEqual(body[0], 'timedemo demo1')
         self.assertEqual(body[-1], 'quit')
-        second = body.index('timedemo demo1', 1)
-        self.assertEqual(body[second - 1], 'vid_vsync 0')
+        waits = sum(frames(word) for word in body[1:-1])
         # demo1 is 969 frames; a margin covers loading, and quitting late costs only seconds at the console.
-        for waits in [body[1:second - 1], body[second + 1:-1]]:
-            self.assertGreaterEqual(sum(frames(word) for word in waits), 969 + 200)
-            self.assertLessEqual(sum(frames(word) for word in waits), 1500)
+        self.assertGreaterEqual(waits, 969 + 200)
+        self.assertLessEqual(waits, 1500)
 
     def test_fork_exec_script_reports_each_repetition(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -118,10 +116,10 @@ class BenchBuilder(unittest.TestCase):
         self.assertIn('@gpu1-sensors=client @gpu1-session=client @gpu1-launcher=client', gpuds[1])
         for channel in ['gpu0-sensors', 'gpu1-sensors', 'gpu1-session', 'gpu1-launcher']:
             self.assertIn(f'channel {channel}', conf)
-        # One SSH server, after the workloads; the boot is still a bounded check.
+        # One SSH server, before the workloads; the boot is still a bounded check.
         ssh = [i for i, line in enumerate(conf) if 'dropbear' in line]
         self.assertEqual(len(ssh), 1)
-        self.assertGreater(ssh[0], conf.index('native-check selftest-bench 0 %mode=clock %pass=2 %cpu=0'))
+        self.assertLess(ssh[0], conf.index('native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0'))
         self.assertEqual(conf[0], 'check-timeout 240000')
         self.assertIn('boot.trace', files)
 
