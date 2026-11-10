@@ -156,6 +156,8 @@ struct RunQueue {
     /// Sleeping threads with a deadline (platform ticks), unordered: few at a time.
     timers: Vec<(u64, Arc<Thread>)>,
     object_timers: [Option<ObjectTimer>; dross_abi::TIMER_LIMIT],
+    /// The earliest of their deadlines, so that a switch needn't look through every slot.
+    object_earliest: u64,
     /// A thread that exited on this CPU, freed once the CPU is off its stack.
     reap: Option<Arc<Thread>>,
     /// The page table root loaded on this CPU.
@@ -189,6 +191,7 @@ impl Cpu {
                 queue: VecDeque::new(),
                 timers: Vec::new(),
                 object_timers: [const { None }; dross_abi::TIMER_LIMIT],
+                object_earliest: u64::MAX,
                 reap: None,
                 page_root: 0,
                 slice_end: 0,
@@ -721,19 +724,25 @@ pub fn timer_interrupt() {
     for _ in 0..32 {
         let due = {
             let mut rq = pc.sched.rq.lock();
+            if rq.object_earliest > now {
+                break;
+            }
             let Some(entry) = rq
                 .object_timers
                 .iter_mut()
                 .flatten()
                 .find(|e| e.deadline != u64::MAX && e.deadline <= now)
             else {
+                rq.object_earliest = earliest_object(&rq);
                 break;
             };
             let deadline = core::mem::replace(&mut entry.deadline, u64::MAX);
-            entry
+            let due = entry
                 .owner
                 .upgrade()
-                .map(|timer| (timer, entry.generation, deadline))
+                .map(|timer| (timer, entry.generation, deadline));
+            rq.object_earliest = earliest_object(&rq);
+            due
         };
         if let Some((timer, generation, deadline)) = due {
             timer.expire(generation, deadline, now);
@@ -892,15 +901,19 @@ fn arm_timer(rq: &mut RunQueue) {
         .timers
         .iter()
         .map(|(d, _)| *d)
-        .chain(rq.object_timers.iter().flatten().map(|e| e.deadline))
         .min()
-        .unwrap_or(u64::MAX);
+        .unwrap_or(u64::MAX)
+        .min(rq.object_earliest);
     if !rq.queue.is_empty() {
         at = at.min(rq.slice_end);
     }
     if at != u64::MAX {
         platform::timer::arm_by(at);
     }
+}
+
+fn earliest_object(rq: &RunQueue) -> u64 {
+    rq.object_timers.iter().flatten().map(|e| e.deadline).min().unwrap_or(u64::MAX)
 }
 
 /// Timer slots are reserved once. Arm/reset/expiry never allocate entries.
@@ -911,11 +924,14 @@ pub fn register_timer(timer: &Arc<crate::timer::Timer>) -> Result<usize, Error> 
         .iter_mut()
         .position(|entry| entry.as_ref().is_none_or(|e| e.owner.strong_count() == 0))
         .ok_or(Error::NoResources)?;
-    rq.object_timers[slot] = Some(ObjectTimer {
+    let old = rq.object_timers[slot].replace(ObjectTimer {
         owner: Arc::downgrade(timer),
         deadline: u64::MAX,
         generation: 0,
     });
+    if old.is_some_and(|e| e.deadline == rq.object_earliest) {
+        rq.object_earliest = earliest_object(&rq);
+    }
     Ok(slot)
 }
 pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
@@ -926,7 +942,12 @@ pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
         let entry = rq.object_timers[slot].as_mut().unwrap();
         assert_eq!(entry.owner.as_ptr(), timer as *const _);
         entry.generation = generation;
-        entry.deadline = deadline;
+        let old = core::mem::replace(&mut entry.deadline, deadline);
+        if deadline <= rq.object_earliest {
+            rq.object_earliest = deadline;
+        } else if old == rq.object_earliest {
+            rq.object_earliest = earliest_object(&rq);
+        }
         if pc.index == cpu::index() {
             arm_timer(&mut rq);
         }
@@ -947,7 +968,10 @@ pub fn unregister_timer(timer: &crate::timer::Timer) {
             .as_ref()
             .is_some_and(|e| core::ptr::eq(e.owner.as_ptr(), timer))
         {
-            rq.object_timers[slot] = None;
+            let old = rq.object_timers[slot].take().map_or(u64::MAX, |e| e.deadline);
+            if old == rq.object_earliest {
+                rq.object_earliest = earliest_object(&rq);
+            }
         }
         if pc.index == cpu::index() {
             arm_timer(&mut rq);
