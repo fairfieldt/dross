@@ -308,6 +308,17 @@ for rep in $(seq 1 $reps); do
     echo "BENCH fork-exec rep=$rep n=$n centiseconds=$cs us_each=$((cs * 10000 / n))"
 done
 '''
+# MIB MiB from dd through a pipe to cat, REPS times over: a system-call and wake-heavy Linux workload.
+BENCH_PIPE = '''#!/bin/sh
+mib=$1 reps=$2
+now() { read up rest < /proc/uptime; s=${up%.*} f=${up#*.}; echo $((s * 100 + ${f#0})); }
+for rep in $(seq 1 $reps); do
+    start=$(now)
+    /bin/dd if=/dev/zero bs=65536 count=$((mib * 16)) 2>/dev/null | /bin/cat > /dev/null
+    cs=$(($(now) - start))
+    echo "BENCH pipe rep=$rep mib=$mib centiseconds=$cs"
+done
+'''
 # Quake's `timedemo demo1`, then `quit` 1300 frames later: the demo is 969 frames, and Quake runs its commands' `wait`
 # once a frame. It holds at the display's 60 Hz: Oscar's swapchain offers only FIFO, so vid_vsync 0 changes nothing
 # (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync). Quake must exit by itself before the reboot, as
@@ -328,13 +339,15 @@ fi
 '''
 # The fork/exec loop's size: N starts, REPS times.
 BENCH_FORK_EXEC_N, BENCH_FORK_EXEC_REPS = 1000, 3
+# The pipe's size and repetitions.
+BENCH_PIPE_MIB, BENCH_PIPE_REPS = 1024, 3
 # How long Quake has from the launcher's start to its quit, and the GPU clock samples (ms apart) over that time.
 BENCH_QUAKE_MS, BENCH_SENSOR_MS = 50000, 250
 
 
 def bench_lines(environment, geometry, values, gpuds, ssh):
     """--bench's init.conf, after the network and the source report: SSH, the kernel's timings, the fork/exec loop,
-    then both gpuds and Quake's timedemo through the desktop's own session and launcher, with D700 clock samples, and
+    the pipe, then both gpuds and Quake's timedemo through the desktop's own session and launcher, with D700 clock samples, and
     the CPU clocks again. SSH starts first so that a boot which resets midway leaves the runner its log; its polls
     showed no clear effect on the numbers (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync)."""
     sensors = BENCH_QUAKE_MS // BENCH_SENSOR_MS
@@ -342,6 +355,7 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
         ssh,
         'native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0',
         f'check busybox 0 sh /{BENCH_DIR}/fork-exec.sh {BENCH_FORK_EXEC_N} {BENCH_FORK_EXEC_REPS}',
+        f'check busybox 0 sh /{BENCH_DIR}/pipe.sh {BENCH_PIPE_MIB} {BENCH_PIPE_REPS}',
         *gpuds,
         'sleep 3000',
         # A Linux program's lines carry the name of the image it started as, here busybox, so the D700s take turns:
@@ -865,6 +879,7 @@ def runtime_root(args, mesa):
             data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.replace('ADDRESS', str(args.address.ip)).encode(), 0o755)
         if getattr(args, 'bench', False):
             data(f'{BENCH_DIR}/fork-exec.sh', BENCH_FORK_EXEC.encode(), 0o755)
+            data(f'{BENCH_DIR}/pipe.sh', BENCH_PIPE.encode(), 0o755)
             data(f'{BENCH_DIR}/quake-done.sh', BENCH_QUAKE_DONE.encode(), 0o755)
             # The launcher's default Quake directory, on the RAM root: no data volume is read or written.
             data('root/quake/id1/pak0.pak', (args.quake_data / 'id1/pak0.pak').read_bytes())

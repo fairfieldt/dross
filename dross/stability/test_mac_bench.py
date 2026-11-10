@@ -18,6 +18,8 @@ LOG = '''DROSS_NONCE_339
 6,104,5200001,-;selftest-bench: BENCH round-trip pass=1 rep=2 median_ns=5100 p10_ns=4900 p90_ns=5200 min_ns=4800 max_ns=9000 ok=1
 6,105,9000000,-;unixd: sh: BENCH fork-exec rep=1 n=1000 centiseconds=150 us_each=1500
 6,106,10000000,-;unixd: sh: BENCH fork-exec rep=2 n=1000 centiseconds=170 us_each=1700
+6,1060,10500000,-;unixd: sh: BENCH pipe rep=1 mib=1024 centiseconds=400
+6,1061,11000000,-;unixd: sh: BENCH pipe rep=2 mib=1024 centiseconds=512
 6,107,12000000,-;unixd: busybox: device /proc/self/fd/1000
 6,108,12000001,-;unixd: busybox: monotonic_s sclk_MHz mclk_MHz temp_mC load_pct apu_avg_W apu_input_W vddgfx_mV vddnb_mV
 6,109,12000002,-;unixd: busybox: 12.000 300 150 38000 err22 err22
@@ -49,6 +51,7 @@ class MacBench(unittest.TestCase):
         self.assertEqual(b['round_trip_ns']['median'], 5050)
         self.assertNotIn('round_trip_errors', b)
         self.assertEqual(b['fork_exec_us']['each'], [1500.0, 1700.0])
+        self.assertEqual(b['pipe_mib_s']['each'], [256.0, 200.0])
         self.assertEqual((b['fork_exec_us']['n'], b['fork_exec_us']['starts']), (2, 1000))
         self.assertEqual({k: b['quake'][k] for k in ('frames', 'seconds', 'fps')}, {'frames': 969, 'seconds': 16.2, 'fps': 59.8})
         self.assertTrue(b['quake_exited_itself'])
