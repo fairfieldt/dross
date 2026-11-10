@@ -292,6 +292,69 @@ def check_observation_ms(args):
     return 120000 if getattr(args, 'wifi_credentials', None) is not None else 20000
 
 
+# --bench: the Mac Pro benchmark set (stability/RUN-MANIFEST.md, "Mac Pro benchmark"). Each result is a `BENCH` line in
+# the log, or Quake's own `N frames T seconds F fps`, for stability/mac_bench.py.
+BENCH_DIR = 'usr/share/dross/bench'
+# The shell starts /bin/true by its path (so not the builtin) N times, REPS times over, timed with /proc/uptime's
+# hundredths of a second. This BusyBox's date has no %N.
+BENCH_FORK_EXEC = '''#!/bin/sh
+n=$1 reps=$2
+now() { read up rest < /proc/uptime; s=${up%.*} f=${up#*.}; echo $((s * 100 + ${f#0})); }
+for rep in $(seq 1 $reps); do
+    start=$(now)
+    i=0
+    while [ $i -lt $n ]; do /bin/true; i=$((i + 1)); done
+    cs=$(($(now) - start))
+    echo "BENCH fork-exec rep=$rep n=$n centiseconds=$cs us_each=$((cs * 10000 / n))"
+done
+'''
+# Quake's `timedemo demo1`, then `quit` 1300 frames later: the demo is 969 frames, and Quake runs its commands' `wait`
+# once a frame. Quake must exit by itself before the reboot, as init's graphics drain refuses to end a running
+# graphics owner (the launcher's `custody retained`), which would keep the machine in dross.
+BENCH_QUAKE_CFG = ('alias w10 "' + '; '.join(['wait'] * 10) + '"\n'
+                   + 'alias w100 "' + '; '.join(['w10'] * 10) + '"\n'
+                   + 'timedemo demo1\n' + 'w100\n' * 13 + 'quit\n')
+# Before the reboot: whether Quake ended by itself; if not, it's stopped, so the drain can still prove the GPUs idle.
+BENCH_QUAKE_DONE = '''#!/bin/sh
+if pidof oscar-quake > /dev/null; then
+    echo "BENCH quake-exit self=0"
+    killall oscar-quake
+    sleep 3
+else
+    echo "BENCH quake-exit self=1"
+fi
+'''
+# The fork/exec loop's size: N starts, REPS times.
+BENCH_FORK_EXEC_N, BENCH_FORK_EXEC_REPS = 1000, 3
+# How long Quake has from the launcher's start to its quit, and the GPU clock samples (ms apart) over that time.
+BENCH_QUAKE_MS, BENCH_SENSOR_MS = 50000, 250
+
+
+def bench_lines(environment, geometry, values, gpuds, ssh):
+    """--bench's init.conf, after the network and the source report: the kernel's timings, the fork/exec loop, then
+    both gpuds and Quake's timedemo through the desktop's own session and launcher, with D700 clock samples, and the
+    CPU clocks again. SSH starts only then, so the runner's log polls don't run during the workloads."""
+    sensors = BENCH_QUAKE_MS // BENCH_SENSOR_MS
+    return [
+        'native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0',
+        f'check busybox 0 sh /{BENCH_DIR}/fork-exec.sh {BENCH_FORK_EXEC_N} {BENCH_FORK_EXEC_REPS}',
+        *gpuds,
+        'sleep 3000',
+        f'start busybox @gpu0-sensors=gpu env {environment} /{BENCH_DIR}/drminfo-gpu0 gpud sensors {sensors // 4} '
+            f'{BENCH_SENSOR_MS * 4}',
+        f'start busybox @gpu1-sensors=gpu env {environment} /{BENCH_DIR}/drminfo-gpu1 gpud sensors {sensors} {BENCH_SENSOR_MS}',
+        'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
+            f'@module/oscar-windowd-gpu=module/oscar-windowd-gpu {font_grants()} %app=none {geometry} {values}',
+        'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps @module/oscar-quake=module/oscar-quake '
+            f'{font_grants()} %start=quake {values} @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6',
+        f'sleep {BENCH_QUAKE_MS}',
+        f'check busybox 0 sh /{BENCH_DIR}/quake-done.sh',
+        'native-check selftest-bench 0 %mode=clock %pass=2 %cpu=0',
+        ssh,
+        # The runner polls the log over SSH every few seconds, so this gives it several polls.
+        'reboot', 'sleep 30000']
+
+
 def load_boot_return_policy(args):
     path=getattr(args,'boot_return_policy',None)
     if path is None:return None
@@ -319,6 +382,8 @@ def main(profile="deck"):
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
+    parser.add_argument('--bench', action='store_true',
+                        help='Mac Pro, with --check and --quake-data: the benchmark set instead of the checks, then reboot')
     parser.add_argument('--s3-cycles', type=int, metavar='N',
                         help='with --check --display-core: N real S3 cycles through system-pmcheck after the checks, then reboot')
     parser.add_argument('--pm-probe', action='store_true', help='kernel with pm-probe: S3 stages and log lines in CMOS (deck/pm-marks.py)')
@@ -346,6 +411,9 @@ def main(profile="deck"):
     if args.s3_cycles is not None and (profile != 'deck' or not args.check or not args.display_core
                                        or not 1 <= args.s3_cycles <= 10 or args.data or args.wifi_credentials):
         parser.error('--s3-cycles N (1-10) is for a Deck --check --display-core image without --data or Wi-Fi')
+    if args.bench and (profile != 'indite' or not args.check or args.data or args.sd_data or not args.quake_data
+                       or args.trashcan or args.trashcan_in_place or args.six or args.pi_runtime):
+        parser.error('--bench is for a Mac --check image with --quake-data and no data volume')
     if args.sd_data:
         args.data = True
         if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
@@ -435,6 +503,8 @@ def main(profile="deck"):
             cwd=driver / 'wifi', check=True)
     run(['cargo', 'build', '-p', 'dross', '--features', 'unix,pm-probe' if args.pm_probe else 'unix', '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', target])
+    if args.bench:
+        run(['cargo', 'build', '-p', 'selftest', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     if args.s3_cycles:
         run(['cargo', 'build', '-p', 'system-pmcheck', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
         run(['cargo', 'build', '-p', 'deck-park', '--features', 'native', '--release',
@@ -616,6 +686,7 @@ def stage_mac(args, mesa, target):
     """A standalone immutable runtime plus explicitly prepared writable /data. With --check: the GPU checks on both
     D700s instead of the desktop, then a reboot; with --data too, trashcan from /data answering one request."""
     binaries = target / 'x86_64-unknown-none/release'
+    bench = getattr(args, 'bench', False)
     desktop = ROOT / 'desktop'
     unix = ROOT / 'unix/target'
     gpu = desktop / 'target/gpu-musl/bin'
@@ -629,7 +700,15 @@ def stage_mac(args, mesa, target):
                   'oscar-windowd-gpu': (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/oscar-windowd-gpu').read_bytes(),
                   'busybox': (unix / 'src/busybox-1.37.0/busybox').read_bytes(),
                   'rootfs.tar': runtime_root(args, mesa)})
-    if args.check:
+    if bench:
+        files['selftest-bench'] = (binaries / 'selftest').read_bytes()
+        files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
+        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+        for name in ['oscar-session', 'oscar-launcher']:
+            files[name] = (native / name).read_bytes()
+        for name in FONTS:
+            files[name] = (desktop / 'fonts' / name).read_bytes()
+    elif args.check:
         for name in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             files[name] = (gpu / name).read_bytes()
         for name in ['oscar-session', 'oscar-terminal', 'oscar-sessioncheck']:
@@ -650,9 +729,10 @@ def stage_mac(args, mesa, target):
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %gpu-bus=6')
     trashcan = mac_trashcan_enabled(args)
-    gpu0 = ['gpu0-vkcheck'] if args.check else []
+    gpu0 = ['gpu0-sensors'] if bench else ['gpu0-vkcheck'] if args.check else []
     # No ray check: RADV offers no ray tracing on Tahiti (results/gpud-channels-1917/indite-full/run-1).
-    gpu1 = (['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
+    gpu1 = (['gpu1-sensors', 'gpu1-session', 'gpu1-launcher'] if bench else
+            ['gpu1-vkcheck', 'gpu1-vkshare', 'gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck']
             if args.check else ['gpu1-session', 'gpu1-launcher'])
     if args.full_check:
         gpu1 += ['gpu1-check-windowd', 'gpu1-check-launcher']
@@ -676,13 +756,17 @@ def stage_mac(args, mesa, target):
             f'native unix-netd @ethernet=ethernet @network=service @netadmin=services @netready=ready '
                 f'%ip={args.address.ip} %prefix={args.address.network.prefixlen} %gateway={args.gateway}',
             *(['require fsready 60000 7265616479'] if data else []), 'wait netready 15000',
-            'check busybox 0 cat /etc/dross-build.json',
-            f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
-            f'native gpud serve 0000:02:00.0 {clients0} {native_gpu_grants(args)}',
-            f'native gpud serve 0000:06:00.0 @scanout=display {clients1} {native_gpu_grants(args)}']
+            'check busybox 0 cat /etc/dross-build.json']
+    ssh = f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222'
+    gpuds = [f'native gpud serve 0000:02:00.0 {clients0} {native_gpu_grants(args)}',
+             f'native gpud serve 0000:06:00.0 @scanout=display {clients1} {native_gpu_grants(args)}']
+    if bench:
+        conf += bench_lines(environment, geometry, values, gpuds, ssh)
+    else:
+        conf += [ssh, *gpuds]
     if trashcan:
         conf.append(trashcan_line(environment, '@gpu0-trash=gpu @gpu1-trash=gpu', args.address.ip))
-    if args.check:
+    if args.check and not bench:
         conf += [f'check busybox 0 @gpu1-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 6',
                  f'check busybox 0 @gpu0-vkcheck=gpu env {environment} /usr/bin/oscar-vkcheck --bus 2',
                  f'check busybox 0 @gpu1-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 6']
@@ -696,7 +780,7 @@ def stage_mac(args, mesa, target):
             conf.append('check busybox 0 sh /usr/share/dross/trashcan-check.sh')
         # `reboot` first: init reports the checks' verdict there, and reboots after the window.
         conf += ['reboot', f'sleep {check_observation_ms(args)}']
-    else:
+    elif not args.check:
         conf += ['sleep 3000',
                  'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
                  'channel terminal',
@@ -774,6 +858,17 @@ def runtime_root(args, mesa):
             tar.addfile(info)
         if args.check and args.data and args.profile == 'indite':
             data('usr/share/dross/trashcan-check.sh', TRASHCAN_CHECK.replace('ADDRESS', str(args.address.ip)).encode(), 0o755)
+        if getattr(args, 'bench', False):
+            data(f'{BENCH_DIR}/fork-exec.sh', BENCH_FORK_EXEC.encode(), 0o755)
+            data(f'{BENCH_DIR}/quake-done.sh', BENCH_QUAKE_DONE.encode(), 0o755)
+            # Its own name for each D700's sampler, as a program's log lines carry only its name.
+            for name in ['drminfo-gpu0', 'drminfo-gpu1']:
+                info = tarfile.TarInfo(f'{BENCH_DIR}/{name}')
+                info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/usr/bin/drminfo', 0o777
+                tar.addfile(info)
+            # The launcher's default Quake directory, on the RAM root: no data volume is read or written.
+            data('root/quake/id1/pak0.pak', (args.quake_data / 'id1/pak0.pak').read_bytes())
+            data('root/quake/id1/autoexec.cfg', BENCH_QUAKE_CFG.encode())
         if args.check and not args.full_check:
             # The source a check image reports, which the hardware runner requires (stability/deck_run.py).
             data('etc/dross-build.json', (json.dumps({'source_sha': args.source_sha, 'profile': args.profile, 'check': True}) + '\n').encode())
