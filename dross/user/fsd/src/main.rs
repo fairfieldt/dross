@@ -965,6 +965,8 @@ impl Mapped {
 }
 const COMMIT_MS: u64 = 5000;
 const CHECKPOINT_MS: u64 = 30_000;
+/// Commits that fly ahead of a checkpoint before it commits and waits.
+const CHECKPOINT_TRIES: u32 = 2;
 /// What programs stored in files' memory, to the file system.
 fn write_back(mapped: &mut [Mapped]) -> Result<(), i64> {
     let mut result = Ok(());
@@ -993,6 +995,11 @@ struct Parked {
     ch: Handle,
     need: Option<u64>,
 }
+impl Parked {
+    fn answer(self, status: i64) {
+        let _ = sys::channel_write(self.ch, &status.to_le_bytes(), &[]);
+    }
+}
 /// Answers the syncs whose flushes are done, or all of them with the file system's error.
 fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
     if parked.iter().any(|p| p.need.is_none()) && !busy(disk) {
@@ -1008,9 +1015,7 @@ fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
                     parked[i].need = Some(need);
                     i += 1;
                 }
-                Err(e) => {
-                    let _ = sys::channel_write(parked.swap_remove(i).ch, &e.to_le_bytes(), &[]);
-                }
+                Err(e) => parked.swap_remove(i).answer(e),
             }
         }
     }
@@ -1025,7 +1030,7 @@ fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
                 continue;
             }
         };
-        let _ = sys::channel_write(parked.swap_remove(i).ch, &status.to_le_bytes(), &[]);
+        parked.swap_remove(i).answer(status);
     }
 }
 /// Whether the disk is flushing, or something waits for a flush to write more. Writing now would wait for the flush, so
@@ -1475,7 +1480,7 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     let mut commit_at = sys::after_ms(COMMIT_MS);
     let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
-    let mut checkpoint_deferred = false;
+    let mut checkpoint_deferred = 0;
     let mut pending = 0;
     let mut parked: Vec<Parked> = Vec::new();
     loop {
@@ -1516,17 +1521,18 @@ fn main(boot: Handle) -> i32 {
             if dirty & 2 == 0 {
                 checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
             } else if now >= checkpoint_at && !busy(unsafe { &*disk }) {
-                // A checkpoint commits first, and waits for that commit's flushes. Once, let the commit fly instead.
+                // A checkpoint commits first and waits for that commit's flushes. A commit that flies instead usually
+                // leaves it nothing to commit; under writes that never pause, the third try waits.
                 let uncommitted = unsafe { lwext4::oscar_dirty() } & 1 != 0 || mapped.iter().any(|m| m.writes);
-                if uncommitted && !checkpoint_deferred {
+                if uncommitted && checkpoint_deferred < CHECKPOINT_TRIES {
                     // SAFETY: as in fsd_blocks.
                     let _ = sync_begin(&mut mapped, unsafe { &*disk });
-                    checkpoint_deferred = true;
+                    checkpoint_deferred += 1;
                 } else {
                     let _ = write_back(&mut mapped);
                     let _ = unsafe { lwext4::oscar_checkpoint_begin() };
                     checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
-                    checkpoint_deferred = false;
+                    checkpoint_deferred = 0;
                 }
             }
             let dirty = unsafe { lwext4::oscar_dirty() };
@@ -1826,7 +1832,7 @@ fn main(boot: Handle) -> i32 {
     if !parked.is_empty() {
         let status = check(unsafe { lwext4::oscar_sync() }).err().unwrap_or(0);
         for p in parked {
-            let _ = sys::channel_write(p.ch, &status.to_le_bytes(), &[]);
+            p.answer(status);
         }
     }
     for client in clients {
