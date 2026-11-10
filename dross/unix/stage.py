@@ -34,7 +34,7 @@ def main():
     if (out / 'linux-abi').exists(): modules['linux-abi'] = out / 'linux-abi'
     busybox = sources / 'busybox-1.37.0'
     dropbear = sources / 'dropbear-2026.94'
-    alpine = HERE / 'vendor-cache' / f'alpine-minirootfs-3.24.3-{arch.name}.tar.gz'
+    alpine = out / 'vendor-cache' / f'alpine-minirootfs-3.24.3-{arch.name}.tar.gz'
     required = [out / 'kernel' / arch.kernel / 'release/dross', *modules.values(), busybox / 'busybox_unstripped', busybox / 'busybox.links',
                 busybox / 'LICENSE', dropbear / 'LICENSE', *(dropbear / n for n in ['dropbear','dropbearkey','dropbearconvert','dbclient']),
                 out / 'sigwait-check', out / 'teardown-check', out / 'test-hostkey', out / 'test-client', out / 'test-stranger', out / 'test-client.pub', out / 'dyntest',

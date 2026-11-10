@@ -12,7 +12,7 @@ cpu=os.cpu_count() or 2
 jobs=int(os.getenv('CARGO_BUILD_JOBS',str(min(cpu,8))))
 if jobs == 0:parser.error('CARGO_BUILD_JOBS must not be zero')
 if jobs < 0:jobs=max(1,cpu+jobs)
-out=arch.output(here);cache=here/'vendor-cache';sources=out/'src'
+out=arch.output(here);cache=out/'vendor-cache';sources=out/'src'
 os.environ['DROSS_LINUX_ARCH']=arch.name
 out.mkdir(parents=True,exist_ok=True);cache.mkdir(exist_ok=True);sources.mkdir(exist_ok=True)
 for tool in ['cargo','zig','make','cc','ssh-keygen']:
