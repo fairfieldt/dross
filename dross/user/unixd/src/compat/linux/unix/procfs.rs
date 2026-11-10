@@ -182,13 +182,15 @@ fn stat_text(p: &Process) -> String {
     } else {
         0
     };
+    let nice = if is_linux(p) { state(p).nice.load(Ordering::Relaxed) } else { 0 };
     alloc::format!(
-        "{} ({}) {} {} {group} {session} {tty} -1 0 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {vsize} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        "{} ({}) {} {} {group} {session} {tty} -1 0 0 0 0 0 {} 0 0 0 {} {nice} {} 0 {} {vsize} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         p.pid(),
         comm(p),
         p.state_letter(),
         parent(p),
         tsc_ticks(p.cpu_tsc()),
+        20 + nice,
         p.live_threads(),
         ticks(p.started_ns()),
         rss / 4096,

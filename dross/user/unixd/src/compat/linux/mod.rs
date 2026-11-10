@@ -541,7 +541,7 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 32 | 33 | 72 | 77
         | 78 | 79 | 80 | 83 | 89 | 90 | 91 | 92 | 93 | 95 | 217 | 257 | 258 | 260 | 262 | 263
         | 267 | 268 | 269 | 284 | 285 | 290 | 292 | 293 | 295 | 296 | 319 | 327 | 328 | 332
-        | 439 | 7 | 271 | 87 => fs::syscall(p, n, a),
+        | 439 | 7 | 271 | 87 | 40 | 275 | 326 => fs::syscall(p, n, a),
         // Sockets.
         41..=55 | 288 => sock::syscall(p, n, a),
         9 => mmap(p, a[0], a[1], a[2], a[3], a[4], a[5]),
@@ -630,6 +630,7 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         298 => Err(ENOSYS),
         60 => exit_thread(),
         231 => {
+            unix::state(p).exit_called.store(true, core::sync::atomic::Ordering::Release);
             sched::current_call()
                 .exit(a[0] as i32 as i64, true)
                 .map_err(call_errno)?;
@@ -845,8 +846,6 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(time::now_ns() / 10_000_000)
         }
         157 => Ok(0),
-        // splice: no file here can. Go's `io.Copy` between two sockets falls back to a plain copy on EINVAL, and on nothing else.
-        275 => Err(EINVAL),
         // Extended attributes: no filesystem here keeps any, which programs handle as ENOTSUP and not as ENOSYS.
         188..=199 => Err(95),
         318 => {

@@ -37,6 +37,7 @@ fn main(boot: Handle) -> i32 {
         "sdk-exhaustion" => sdk_tests::exhaustion(),
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
+        "oom-touch" => account_tests::oom_touch(),
         "admission-probe" => recovery_tests::admission_probe(&b),
         "churn-worker" => soak::worker(&b),
         "churn" => soak::run(&b),

@@ -208,6 +208,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 | Kind::Pty(_)
                 | Kind::Channel(_)
                 | Kind::EventFd(..)
+                | Kind::TimerFd(_)
                 | Kind::Notify(_) => true,
                 // Waiting on an epoll is what poll is for: this keeps cycles of them out.
                 Kind::Epoll(_) => return Err(EINVAL),
