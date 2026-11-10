@@ -99,6 +99,22 @@ fn empty_account(account: Handle) {
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
 }
 
+fn settled_memory(system: Handle, timer: Handle) -> sys::SystemMemoryInfo {
+    // Match the churn test's quiescence rule: account zero can precede the last cross-CPU heap/stack retirement.
+    let deadline = sys::after_ms(2000);
+    let mut previous = sys::system_memory_info(system).unwrap();
+    let mut stable = 0;
+    while sys::clock() < deadline {
+        assert_eq!(sys::notify_wait(timer, sys::after_ms(10)), Err(Error::TimedOut));
+        sys::channel_collect(system).unwrap();
+        let now = sys::system_memory_info(system).unwrap();
+        if now == previous && !now.reclaim_pending { stable += 1; } else { stable = 0; }
+        if stable == 3 { return now; }
+        previous = now;
+    }
+    panic!("global memory did not settle: {previous:?}");
+}
+
 static DONE: AtomicU32 = AtomicU32::new(0);
 // A PL011: receive interrupt mask, then data. Reading the data clears its interrupt.
 #[cfg(target_arch = "aarch64")]
@@ -255,8 +271,10 @@ fn main(boot: Handle) -> i32 {
     );
     assert_eq!(sys::account_info(limited).unwrap()[0], 0);
     sys::close(limited).unwrap();
-    let mut free = 0;
-    for iteration in 0..16 {
+    let timer = sys::notify_create().unwrap();
+    let mut baseline = None;
+    // Warm the exact workload before measuring sixteen more repetitions, as in the bounded churn suite.
+    for iteration in 0..24 {
         let memory = sys::mem_create(4096, 0).unwrap();
         let at = sys::vm_map(memory, 0, 4096, 0, 3).unwrap();
         unsafe {
@@ -282,13 +300,14 @@ fn main(boot: Handle) -> i32 {
         sys::close(memory).unwrap();
         empty_account(account);
         sys::close(mine).unwrap();
-        let physical = sys::system_memory_info(system).unwrap().physical_free;
-        if iteration == 0 {
-            free = physical;
-        } else {
-            assert_eq!(physical, free);
+        let memory = settled_memory(system, timer);
+        if iteration == 7 {
+            baseline = Some(memory);
+        } else if iteration > 7 {
+            assert_eq!(Some(memory), baseline);
         }
     }
+    sys::close(timer).unwrap();
     sys::log("rv-smoke: process IPC, handle transfer and account reclamation passed");
     let (mine, theirs) = sys::channel_create().unwrap();
     sys::channel_write(mine, b"F", &[]).unwrap();

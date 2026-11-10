@@ -86,8 +86,6 @@ fn main() {
     let mut t = Tally(0, 0);
     memory_rights::check();
     t.check("native memory rights through Linux adapters", true, "mapping ceilings, descriptor rights, private copies".into());
-    memory_rights::deadline_saturation();
-    t.check("large relative deadline saturates", true, "ppoll wakes for data instead of overflowing".into());
     let args: Vec<String> = std::env::args().collect();
     t.check("args and environment", args.get(1).map(String::as_str) == Some("--check") && std::env::var("DROSS_BOOTSTRAP").as_deref() == Ok("1"), format!("{args:?}"));
 
@@ -119,6 +117,11 @@ fn main() {
     t.check("anonymous memory is demand-zero", lazy, detail);
     let (limited, detail) = mapping_limit::check();
     t.check("mapping limit and quota fail with ENOMEM", limited, detail);
+
+    // The worker's final native bookkeeping can retire after join returns. Keep it after the checks that compare
+    // account charges with a baseline, so its cleanup cannot look like negative demand-zero allocation.
+    memory_rights::deadline_saturation();
+    t.check("large relative deadline saturates", true, "ppoll wakes for data instead of overflowing".into());
 
     // Threads.
     let sum: u64 = (0..8u64).map(|i| std::thread::spawn(move || (0..1000).map(|j| i * j).sum::<u64>())).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).sum();
