@@ -114,13 +114,33 @@ def qualify(native_ssh_argv,out,source,target,ticket):
     lease(target,ticket)
     command=shlex.join(['env','-i','HOME='+base+'/work','PATH=/usr/bin:/bin','DROSS_PI_QUAL_HOME='+base+'/work',
                        'PI_TELEMETRY_DISABLED=1','busybox','timeout','-s','TERM','200','/opt/pi/node',base+'/run.mjs'])
-    result=subprocess.run(native+[command],capture_output=True,timeout=220)
-    (out/'offline-task.log').write_bytes(result.stdout+result.stderr)
+    task_error=None
+    try:
+        result=subprocess.run(native+[command],capture_output=True,timeout=220)
+        (out/'offline-task.log').write_bytes(result.stdout+result.stderr)
+    except subprocess.TimeoutExpired as error:
+        task_error=error
+        (out/'offline-task.log').write_bytes((error.stdout or b'')+(error.stderr or b''))
+    # Preserve private diagnostics before normal Linux return clears guest RAM,
+    # including a failed worker's stderr and readable synthetic conversations.
+    collect=('cd '+shlex.quote(base)+'\nset --\n'
+        'for name in work/daemon.log work/owned-pi.log work/agent.txt work/pi/sessions work/selection; do\n'
+        '  if [ -e "$name" ]; then set -- "$@" "$name"; fi\ndone\n'
+        '[ "$#" -gt 0 ] && busybox tar -c "$@"')
+    collected=False
+    with (out/'private-fixture-logs.tar').open('xb') as output,(out/'private-fixture-logs.stderr').open('wb') as errors:
+        try:
+            saved=subprocess.run(native+[collect],stdout=output,stderr=errors,timeout=30)
+            collected=saved.returncode==0
+        except subprocess.TimeoutExpired as error: errors.write(str(error).encode())
+    if task_error: raise task_error
     result.check_returncode();text=result.stdout.decode(errors='replace')
     missing=[marker for marker in MARKERS if marker not in text]
     if missing:raise RuntimeError('offline Pi task missing proof: '+', '.join(missing))
+    if not collected:raise RuntimeError('private offline-task diagnostics were not retained')
     receipt={'passed':True,'source':source,'target':target,'guest_private_root':base,
              'default_entrypoints_verified':True,'offline_owned_task_verified':True,
              'requested_model_selected_without_provider_turn':True,'live_provider_calls':False,
              'private_child_cleanup_verified':True,'fixture_sources':{name:run_manifest.digest(out/name) for name in files}}
+    receipt['private_fixture_logs_sha256']=run_manifest.digest(out/'private-fixture-logs.tar')
     deck_run.save(out/'receipt.json',receipt);return receipt

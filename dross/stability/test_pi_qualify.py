@@ -39,7 +39,8 @@ class OfflinePi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp,patch.object(pi_qualify,'lease'),patch.object(pi_qualify.subprocess,'run',side_effect=run):
             receipt=pi_qualify.qualify(['ssh','native'],Path(temp)/'out',source,'indite',42)
         self.assertTrue(receipt['offline_owned_task_verified']);self.assertFalse(receipt['live_provider_calls'])
-        self.assertIn('env -i',calls[-1]);self.assertIn('timeout',calls[-1]);self.assertEqual(len(calls),4)
+        self.assertIn('env -i',calls[-2]);self.assertIn('timeout',calls[-2]);self.assertEqual(len(calls),5)
+        self.assertIn('work/owned-pi.log',calls[-1]);self.assertNotIn('/data/home',calls[-1])
 
 
 if __name__=='__main__':unittest.main()
