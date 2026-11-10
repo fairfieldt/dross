@@ -51,6 +51,23 @@ cp "$d/orphan.img" "$d/independent-replay.img"
 E2FSCK="$fsck" python3 tests/check-recovery.py "$d/independent-replay.img"
 "$d/adapter-test" "$d/orphan.img" recover
 "$fsck" -fn "$d/orphan.img"
+# Commits in flight: requests served while one waits for its flush, then cut at writes through the run.
+cp "$d/base.img" "$d/flight.img"
+"$d/adapter-test" "$d/flight.img" flight
+"$fsck" -fn "$d/flight.img"
+"$d/adapter-test" "$d/flight.img" flight-verify
+"$fsck" -fn "$d/flight.img"
+for cut in 1 5 10 20 40 80 120 160 200 230; do
+    cp "$d/base.img" "$d/flight-cut.img"
+    status=0
+    "$d/adapter-test" "$d/flight-cut.img" flight-cut "$cut" || status=$?
+    [ "$status" = 77 ] || [ "$status" = 78 ]
+    cp "$d/flight-cut.img" "$d/independent-replay.img"
+    E2FSCK="$fsck" python3 tests/check-recovery.py "$d/independent-replay.img" > /dev/null
+    "$d/adapter-test" "$d/flight-cut.img" recover
+    "$fsck" -fn "$d/flight-cut.img" > /dev/null
+done
+echo "flight: served during flushes, read back, and every cut replays clean"
 cp "$d/base.img" "$d/rw.img"
 "$d/adapter-test" "$d/rw.img" write
 "$d/adapter-test" "$d/rw.img" verify

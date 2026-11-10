@@ -658,8 +658,30 @@ impl Mount {
         req.extend_from_slice(path.as_bytes());
         self.rpc(req).map(|_| ())
     }
+    /// The answer comes on a channel of its own, so lookups on this mount go on while the disk flushes.
     pub fn sync(&self) -> Result<(), Errno> {
-        self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ())
+        let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
+        match rpc(
+            &self.endpoint,
+            &self.busy,
+            21u32.to_le_bytes().to_vec(),
+            alloc::vec![Entry::new(Object::Channel(server))],
+        ) {
+            // As SYNC did, through rpc.
+            Ok(_) => self.changes.fetch_add(1, Ordering::Release),
+            // An fsd from before this request: the sync holds up the mount.
+            Err(22) => return self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()),
+            Err(e) => return Err(e),
+        };
+        let reply = endpoint
+            .read_transaction(dross_abi::MSG_BYTES, 0, u64::MAX)
+            .map_err(|_| 5)?;
+        let status = reply
+            .bytes
+            .get(..8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .ok_or(5)?;
+        if status < 0 { Err(-status) } else { Ok(()) }
     }
     /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
     pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {

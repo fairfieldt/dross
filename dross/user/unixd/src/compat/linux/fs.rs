@@ -1483,6 +1483,11 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 }
             }
             match a[1] {
+                // TCSBRK, as tcdrain sends it: on the console, wait until what was written is out.
+                0x5409 if matches!(f.kind, Kind::Log(_)) => {
+                    dross_rt::sys::log_written();
+                    Ok(0)
+                }
                 // FIONBIO
                 0x5421 => {
                     let on = read_u32(p, a[2])? != 0;
