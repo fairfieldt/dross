@@ -304,7 +304,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         if n == sys::SYSTEM_RESET {
             drop(t);
             crate::log_ring::flush();
-            crate::qemu::reset("supervisor reset", true, 300);
+            crate::power::reset();
         }
         let endpoint = get_obj!(
             t,
@@ -1617,7 +1617,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             crate::log_ring::flush();
             println!("system: exit requested by {} with code {}", p.name, a[1]);
             crate::supervisor::unmount();
-            crate::qemu::exit(a[1] == 0)
+            crate::power::off(a[1] == 0)
         }
         _ => Err(Error::BadSyscall),
     }

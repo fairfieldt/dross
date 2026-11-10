@@ -91,6 +91,9 @@ mod pm;
 mod process;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/power.rs"]
+mod power;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/qemu.rs"]
 mod qemu;
 mod resource;
 mod sched;
@@ -118,7 +121,7 @@ mod board;
 #[path = "platform/aarch64/mod.rs"]
 mod board;
 #[cfg(not(target_arch = "x86_64"))]
-use board::{log, pm, qemu};
+use board::{log, pm, power};
 
 #[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;
@@ -227,7 +230,7 @@ extern "C" fn kernel_main(info: u64) -> ! {
 fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let Some(m) = info.modules().iter().find(|m| m.name() == "init") else {
         println!("no init module: nothing to run");
-        qemu::exit(false);
+        power::off(false);
     };
     random::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
     let image = Memory::module(m.phys, m.size);
@@ -310,5 +313,5 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
 fn panic(p: &core::panic::PanicInfo) -> ! {
     arch::disable_interrupts();
     log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
-    qemu::exit(false);
+    power::off(false);
 }

@@ -165,9 +165,11 @@ pub fn uart_put(b: u8) {
 #[macro_export]
 #[cfg(target_arch = "riscv64")]
 macro_rules! println {($($a:tt)*)=>{$crate::log::print(format_args!($($a)*))};}
-pub mod qemu {
-    pub fn reset(_: &str, ok: bool, _: u64) -> ! { exit(ok) }
-    pub fn exit(ok: bool) -> ! {
+pub mod power {
+    /// Restarts the machine for the supervisor: SBI system reset as for a passed run.
+    pub fn reset() -> ! { off(true) }
+    /// Ends the run, which passed if `ok`.
+    pub fn off(ok: bool) -> ! {
         let _ = super::sbi(0x53525354, 0, [0, if ok { 0 } else { 1 }, 0, 0, 0, 0]);
         crate::println!(
             "rv64: shutdown unavailable; halted ({})",

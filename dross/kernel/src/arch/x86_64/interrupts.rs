@@ -353,5 +353,5 @@ fn fatal(f: &Frame, name: &str) -> ! {
         cpu::index(), name, f.vector, f.error, f.rip, cr2, f.rsp, f.rflags,
         f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15
     ));
-    crate::qemu::exit(false)
+    crate::power::off(false)
 }
