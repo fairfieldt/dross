@@ -57,6 +57,8 @@ class Disk:
         self.overlay = {}
         self.log = log
         self.flush_delay = flush_delay
+        # When each flush began and ended (time.monotonic()), for a test to place them among the guest's lines.
+        self.flush_times = []
         self.lock = threading.Lock()
         self.writes = self.flushes = self.written = self.read_bytes = 0
         # What costs a flash stick or a disk: a write not following the last, and how many places a flush covers.
@@ -148,7 +150,11 @@ class Disk:
                 self.log.add(LOG_WRITE, offset, data)
 
     def flush(self):
-        if self.flush_delay:
+        began = time.monotonic()
+        if self.flush_delay >= 0.1:
+            # A slow disk: a sleep, which loads nothing.
+            time.sleep(self.flush_delay)
+        elif self.flush_delay:
             # time.sleep(0.002) takes 12 ms here: macOS stretches a background process's timers.
             end = time.perf_counter() + self.flush_delay
             while time.perf_counter() < end:
@@ -159,6 +165,7 @@ class Disk:
             self.pending = []
             self.overlay = {}
             self.flushes += 1
+            self.flush_times.append((began, time.monotonic()))
             self.regions += len(self.touched)
             self.touched = set()
             if self.log:
