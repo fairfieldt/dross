@@ -98,13 +98,18 @@ class Backend(mac_run.Backend):
         deadline = time.monotonic()+seconds; startup = min(deadline, time.monotonic()+240)
         ready_at = None; native_source = None; logs = []; failures = set(); index = 0
         live = None; live_stream = None; stop_reason = 'session deadline'
+        live_offset = 0; live_tail = b''
         try:
             while time.monotonic() < deadline:
                 if interrupted(): stop_reason = 'STOP, signal, or lease yield'; break
                 if ready_at is None and time.monotonic() >= startup: break
                 if ready_at is not None and time.monotonic()-ready_at >= self.seconds: break
                 try:
-                    sample = self.sample(index); index += 1
+                    # Readiness needs one source/desktop report. After READY the
+                    # existing kernel stream covers failures and final drain;
+                    # repeatedly copying logdump would load an otherwise idle guest.
+                    sample = self.sample(index) if ready_at is None else None
+                    index += 1
                     if sample:
                         native_source, text = sample; logs.append(text)
                         if native_source != source:
@@ -121,6 +126,14 @@ class Backend(mac_run.Backend):
                                 installed_image_sha256=self.receipt['sha256'], native_source_report=source,
                                 native_desktop_ready=True, actual_model_response=True, heartbeat_unix=time.time())
                             deck_run.save(self.out/'READY.json', state)
+                    if live_stream:
+                        with (self.out/'live-kmsg.log').open('rb') as stream:
+                            stream.seek(live_offset)
+                            chunk = live_tail + stream.read()
+                            live_offset = stream.tell()
+                        failures.update(marker for marker in FAILURES if marker.encode() in chunk)
+                        live_tail = chunk[-128:]
+                        if failures: break
                 except (OSError, ValueError, subprocess.SubprocessError): pass
                 self.progress(heartbeat_unix=time.time())
                 time.sleep(min(2, max(0, deadline-time.monotonic())))
@@ -141,6 +154,7 @@ class Backend(mac_run.Backend):
             if live_stream: live_stream.close()
         text = '\n'.join(logs)
         if (self.out/'live-kmsg.log').exists(): text += '\n'+(self.out/'live-kmsg.log').read_text(errors='replace')
+        failures.update(marker for marker in FAILURES if marker in text)
         problems = drain_problems(text) if result.get('returned') else []
         failures.update(problems); failures.update(result.get('native_failures',[]))
         seen_source = result.get('native_source') or native_source

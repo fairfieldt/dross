@@ -83,12 +83,13 @@ class InstalledTests(unittest.TestCase):
             calls.append(command[-1]);return subprocess.CompletedProcess(command,0,b'',b'')
         def returned(*args):return {'returned':True,'boot_id':'new','native_seen':False,'native_failures':[]}
         def interrupted():return stop and (self.out/'READY.json').exists()
-        with patch.object(backend,'sample',return_value=(SOURCE,READY)),patch.object(backend,'model_response',return_value=True), \
+        with patch.object(backend,'sample',return_value=(SOURCE,READY)) as sample,patch.object(backend,'model_response',return_value=True), \
              patch.object(mac_installed.subprocess,'Popen',side_effect=live),patch.object(mac_installed.subprocess,'run',side_effect=run), \
              patch.object(mac_run.Backend,'observe',side_effect=returned), \
              patch.object(mac_installed.time,'monotonic',side_effect=lambda:clock[0]), \
              patch.object(mac_installed.time,'sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)):
             result=backend.observe('old',SOURCE,601,interrupted)
+        self.assertEqual(sample.call_count,1, 'ready session must not keep polling the guest log')
         return backend,result,calls
 
     def test_ready_stop_observes_normal_close_and_both_drains(self):
@@ -102,6 +103,11 @@ class InstalledTests(unittest.TestCase):
         backend,result,calls=self.observer(shutdown=DRAIN.replace('supervisor: drained GPU stopped\n','',1))
         self.assertFalse(result['normal_drain_verified']);self.assertFalse(backend.session_stopped_normally)
         self.assertIn('both native GPUs did not report drained stop',result['native_failures'])
+
+    def test_ready_session_observes_live_failure_without_more_ssh_polls(self):
+        backend,result,calls=self.observer(shutdown='kernel fault\n'+DRAIN)
+        self.assertIn('kernel fault',result['native_failures'])
+        self.assertFalse(backend.session_stopped_normally)
 
 
 if __name__=='__main__':unittest.main()
