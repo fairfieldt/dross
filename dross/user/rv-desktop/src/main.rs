@@ -1249,6 +1249,9 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     if let Some(ca) = b.handle("module/webb3-ca") {
         seed = seed.handle("grant/oscar-webb3/ca", sys::dup(ca, delegated).unwrap());
     }
+    if let Some(ca) = b.handle("module/lichess-ca") {
+        seed = seed.handle("grant/oscar-lichess/ca", sys::dup(ca, delegated).unwrap());
+    }
     // An optional bundled device key chooses the initial server.
     if let Some(key) = b.handle("module/webb3-key") {
         seed = seed

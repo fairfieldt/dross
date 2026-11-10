@@ -69,7 +69,8 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertTrue(on_the_disk.endswith('%VK_DRIVER_FILES=/x'))
 
     def test_wifi_remote_observation_is_finite_without_a_new_option(self):
-        self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=None)), 5000)
+        # Wired: one runner log poll (an SSH call of up to 8 s, then 2 s) must see the verdict before the reset.
+        self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=None)), 20000)
         self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=Path('/private/profile'))), 120000)
         # Four45s graphics gates +45s PTY check +1.5s GPU startup +120s
         # observation fit the finite390s feeder, with43.5s margin.

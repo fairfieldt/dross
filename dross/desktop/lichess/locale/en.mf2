@@ -1,0 +1,15 @@
+title = {{Lichess}}
+token = {{Access token}}
+login = {{Log in}}
+logout = {{Log out}}
+login_help = {{Create a token at lichess.org/account/oauth/token with “Play with the Board API”.}}
+time_control = {{Time control}}
+play = {{Find casual game}}
+cancel = {{Cancel search}}
+flip = {{Flip board}}
+promotion = {{Promote to}}
+resign = {{Resign…}}
+confirm_resign = {{Confirm resignation}}
+reconnect = {{Reconnect}}
+practice = {{Practice locally}}
+board = {{Chess board}}

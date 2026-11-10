@@ -180,8 +180,8 @@ display/input handoff; a terminal client does not receive those capabilities.
   stacks, `sigsuspend`, `sigtimedwait`, handler return, XSAVE preservation, process
   groups and terminal signals. A signal sent to a process goes to its first thread,
   or another that doesn't block it if the first does. `SA_SIGINFO` handlers get a
-  siginfo and a ucontext that are read-only: changing one doesn't change what the thread resumes with. `alarm` and
-  `ITIMER_REAL` work; `ITIMER_VIRTUAL` and `ITIMER_PROF` return EINVAL. Synchronous
+  siginfo and a ucontext that are read-only: changing one doesn't change what the thread resumes with. `alarm`, `ITIMER_REAL`
+  and timerfd work; `ITIMER_VIRTUAL` and `ITIMER_PROF` both count all of a process's CPU time. Synchronous
   user faults still end the process, so a handler for one doesn't run.
 * A thread killed during a request to fsd or netd waits for the answer, as a Linux
   thread waits for a disk, so killing a process can take as long as its request.
@@ -190,8 +190,8 @@ display/input handoff; a terminal client does not receive those capabilities.
   software flow control and every tty ioctl are not implemented.
 * `AF_NETLINK` sockets, `NETLINK_ROUTE` only, answer dumps of links and IPv4 addresses from what netd says (`user/unixd/.../unix/netlink.rs`),
   which is what Go's `net.Interfaces` and `getifaddrs` read. Every other request gets EOPNOTSUPP. A socket can't listen for changes: binding to
-  a group fails the same way, and `tailscaled` then looks again every 10 s. `recvmmsg` and `sendmmsg` work on network sockets. `splice` says
-  EINVAL, as nothing here can, which is what lets Go's `io.Copy` between sockets fall back. Go's own checks are `linux/gocheck`, in the probe.
+  a group fails the same way, and `tailscaled` then looks again every 10 s. `recvmmsg` and `sendmmsg` work on network sockets. `splice` works
+  between a pipe and a regular file, and says EINVAL between sockets, which is what lets Go's `io.Copy` between them fall back. Go's own checks are `linux/gocheck`, in the probe.
 * Dropbear is built with public-key authentication and without password/PAM auth,
   compression or forwarding. It uses upstream cryptography and static linking;
   there is no custom SSH protocol or crypto implementation. The first guest account

@@ -405,7 +405,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 alloc::vec![
                     entry,
                     Entry::new(Object::Process(p.clone())),
-                    Entry::new(Object::Thread(Arc::clone(&sched::current()))),
+                    Entry::new(Object::Thread(sched::current())),
                     Entry::new(Object::Account(p.account.clone()))
                 ],
             )?;
@@ -758,11 +758,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             // With WAIT and no text, only the wait.
             if a[1] != 0 || a[2] & dross_abi::log::WAIT == 0 {
                 let b = copy_in(&p, a[0], a[1].min(4096))?;
-                if p.log_allowed(b.len() as u64 + 1) {
+                if a[2] & dross_abi::log::STREAM != 0 {
+                    crate::log_ring::stream(&p, &b);
+                } else if p.log_allowed(b.len() as u64 + 1) {
                     crate::log_ring::user_line(&p.name, &b);
                 }
             }
             if a[2] & dross_abi::log::WAIT != 0 {
+                // A stderr fragment written before the wait is part of what the caller waits for.
+                crate::log_ring::flush_partial(&p);
                 crate::log_ring::wait_written();
             }
             Ok(0)

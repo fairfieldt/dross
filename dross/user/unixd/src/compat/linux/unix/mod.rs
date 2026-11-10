@@ -14,6 +14,7 @@ mod procfs;
 pub mod pty;
 mod ramfs_quota;
 pub mod signals;
+pub mod timerfd;
 pub mod vfs;
 
 pub use signals::ThreadSignals;
@@ -45,15 +46,22 @@ pub struct State {
     pub sid: AtomicU32,
     pub pending: AtomicU64,
     pub term_signal: AtomicU32,
+    /// It ended itself with exit_group, so its code is its exit status. Otherwise it was ended from outside: by the
+    /// kernel for memory it couldn't be given on a fault, or by a native service, with SIGKILL's code.
+    pub exit_called: AtomicBool,
     pub wait_event: AtomicU32,
     pub stopped: WaitCell<bool>,
     pub ctty: Mutex<Option<Arc<pty::Pty>>>,
     pub alarm: Mutex<signals::Alarm>,
+    /// `ITIMER_VIRTUAL` and `ITIMER_PROF`.
+    pub cpu_timers: Mutex<[signals::CpuTimer; 2]>,
     /// What it was started as, for /proc: NUL-separated arguments, and the program's path.
     pub cmdline: Mutex<Vec<u8>>,
     /// The exact auxiliary vector installed by exec, including AT_NULL.
     pub auxv: Mutex<Vec<u8>>,
     pub exe: Mutex<String>,
+    /// The nice value setpriority gave it, -20 to 19. The kernel's scheduler has no priorities, so nothing else reads it.
+    pub nice: core::sync::atomic::AtomicI32,
 }
 #[derive(Clone)]
 pub struct Credentials {
@@ -82,13 +90,16 @@ impl State {
             sid: AtomicU32::new(0),
             pending: AtomicU64::new(0),
             term_signal: AtomicU32::new(0),
+            exit_called: AtomicBool::new(false),
             wait_event: AtomicU32::new(0),
             stopped: WaitCell::new(false),
             ctty: Mutex::new(None),
             alarm: Mutex::new(signals::Alarm::new()),
+            cpu_timers: Mutex::new([signals::CpuTimer::new(), signals::CpuTimer::new()]),
             cmdline: Mutex::new(Vec::new()),
             auxv: Mutex::new(Vec::new()),
             exe: Mutex::new(String::new()),
+            nice: core::sync::atomic::AtomicI32::new(0),
         }
     }
 }
@@ -120,6 +131,9 @@ pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Opt
         return Some(result);
     }
     if let Some(result) = epoll::dispatch(p, n, a) {
+        return Some(result);
+    }
+    if let Some(result) = timerfd::dispatch(p, n, a) {
         return Some(result);
     }
     files::dispatch(p, n, a)

@@ -235,7 +235,7 @@ def launcher_line(args, values):
     server = f'%server={args.address.ip}:8000 ' if (getattr(args, 'profile', None) == 'indite'
         and mac_trashcan_enabled(args)) else ''
     return (f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {modules} {package_apps.font_grants()} '
-            '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca '
+            '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca @/usr/share/dross/lichess-ca.pem=grant/oscar-lichess/ca '
             f'%source-path={SOURCE_PATH} %iwad=/freedoom1.wad %quake=/data/quake %epoch=$boot-epoch '
             + f'%webb3={webb3} ' + (f'%webb3-at={at} ' if at else '')
             + (f'%proxy={proxy} ' if proxy else '') + server + values)
@@ -259,7 +259,7 @@ def s3_lines(conf, args, geometry, values):
     power('native usbd ', '@ethernet=ethernet', 'usb-power0', 'power')
     power('native usbd ', '%controller=0x0404', 'usb-power1', 'power')
     power('native deck-input ', '', 'touch-power', 'power')
-    power('start gpud ', '', 'gpu-supervisor', 'supervisor')
+    power('native gpud ', '', 'gpu-supervisor', 'supervisor')
     seconds = 390 + 120 * args.s3_cycles
     conf[:] = [f'native deck-watchdog @watchdog=resource/physical %seconds={seconds}'
                if line.startswith('native deck-watchdog') else line for line in conf]
@@ -488,49 +488,8 @@ def main(profile="deck"):
         stage(args, mesa, target)
 
 
-def stage(args, mesa, target):
-    binaries = target / 'x86_64-unknown-none/release'
-    desktop = ROOT / 'desktop'
-    unix = ROOT / 'unix/target'
-    gpu = desktop / 'target/gpu-musl/bin'
-    busybox = unix / 'src/busybox-1.37.0'
-    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
-    if args.s3_cycles:
-        files.update({name: (binaries / name).read_bytes() for name in ['system-pmcheck', 'deck-park', 'acpi-nvscheck']})
-    if args.data:
-        files['fsd'] = (binaries / 'fsd').read_bytes()
-    if getattr(args, 'sd_data', False):
-        files['sdhcid'] = (OUT / 'sd-cargo/x86_64-unknown-none/release/sdhcid').read_bytes()
-        args.sd_module_bytes = len(files['sdhcid'])
-        args.sd_module_sha = hashlib.sha256(files['sdhcid']).hexdigest()
-    if not args.check or args.full_check:
-        files['serviced'] = (binaries / 'serviced').read_bytes()
-        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
-    files['dross.elf'] = (binaries / 'dross').read_bytes()
-    files['gpud'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes()
-    files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()
-    files['unix-terminal-bridge'] = (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes()
-    for name in ['oscar-session', 'oscar-terminal']:
-        files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
-    for name in ['oscar-windowd-gpu', 'oscar-scanoutcheck']:
-        files[name] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release' / name).read_bytes() if name == 'oscar-windowd-gpu' else (gpu / name).read_bytes()
-    for name in FONTS:
-        files[name] = (desktop / 'fonts' / name).read_bytes()
-    if args.check:
-        files['oscar-windowpowercheck'] = (gpu / 'oscar-windowpowercheck').read_bytes()
-        files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
-    else:
-        files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
-        files.update(args.programs)
-        files['oscar-keyboard'] = (desktop / 'target/x86_64-unknown-none/release/oscar-keyboard').read_bytes()
-    add_full_check_files(args, files)
-    files['busybox'] = (busybox / 'busybox').read_bytes()
-    wifi = getattr(args, 'wifi_credentials', None) is not None
-    if wifi:
-        files['deck-wifi'] = (OUT / 'wifi-cargo/x86_64-unknown-none/release/deck-wifi').read_bytes()
-        files['rtw8822c_fw.bin'] = (args.firmware / 'rtw8822c_fw.bin').read_bytes()
-        files['wifi.credentials'] = args.wifi_credentials.read_bytes()
-    files['rootfs.tar'] = runtime_root(args, mesa)
+def deck_conf(args):
+    """The Deck image's init.conf lines for these arguments (no build products needed)."""
     graphics = dict(LD_LIBRARY_PATH='/usr/lib:/lib', LD_PRELOAD='/usr/lib/libgpud_drm.so',
         VK_DRIVER_FILES='/usr/share/vulkan/icd.d/radeon_icd.x86_64.json')
     # The checks below don't read their bootstrap messages: libgpud_drm.so takes its channel from it.
@@ -604,6 +563,53 @@ def stage(args, mesa, target):
                  f'%client-width=800 %client-height=500 {geometry} {values}',
                  'native oscar-keyboard @keyboard=window %width=1280 %screen-height=800',
                  launcher_line(args, values + " @gpu-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=4")]
+    return conf
+
+
+def stage(args, mesa, target):
+    binaries = target / 'x86_64-unknown-none/release'
+    desktop = ROOT / 'desktop'
+    unix = ROOT / 'unix/target'
+    gpu = desktop / 'target/gpu-musl/bin'
+    busybox = unix / 'src/busybox-1.37.0'
+    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
+    if args.s3_cycles:
+        files.update({name: (binaries / name).read_bytes() for name in ['system-pmcheck', 'deck-park', 'acpi-nvscheck']})
+    if args.data:
+        files['fsd'] = (binaries / 'fsd').read_bytes()
+    if getattr(args, 'sd_data', False):
+        files['sdhcid'] = (OUT / 'sd-cargo/x86_64-unknown-none/release/sdhcid').read_bytes()
+        args.sd_module_bytes = len(files['sdhcid'])
+        args.sd_module_sha = hashlib.sha256(files['sdhcid']).hexdigest()
+    if not args.check or args.full_check:
+        files['serviced'] = (binaries / 'serviced').read_bytes()
+        files['apps.conf'] = (desktop / 'oscar/apps.conf').read_bytes()
+    files['dross.elf'] = (binaries / 'dross').read_bytes()
+    files['gpud'] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release/gpud').read_bytes()
+    files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()
+    files['unix-terminal-bridge'] = (unix / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge').read_bytes()
+    for name in ['oscar-session', 'oscar-terminal']:
+        files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
+    for name in ['oscar-windowd-gpu', 'oscar-scanoutcheck']:
+        files[name] = (ROOT / 'toolchain/target/build/x86_64-unknown-dross/release' / name).read_bytes() if name == 'oscar-windowd-gpu' else (gpu / name).read_bytes()
+    for name in FONTS:
+        files[name] = (desktop / 'fonts' / name).read_bytes()
+    if args.check:
+        files['oscar-windowpowercheck'] = (gpu / 'oscar-windowpowercheck').read_bytes()
+        files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
+    else:
+        files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
+        files.update(args.programs)
+        files['oscar-keyboard'] = (desktop / 'target/x86_64-unknown-none/release/oscar-keyboard').read_bytes()
+    add_full_check_files(args, files)
+    files['busybox'] = (busybox / 'busybox').read_bytes()
+    wifi = getattr(args, 'wifi_credentials', None) is not None
+    if wifi:
+        files['deck-wifi'] = (OUT / 'wifi-cargo/x86_64-unknown-none/release/deck-wifi').read_bytes()
+        files['rtw8822c_fw.bin'] = (args.firmware / 'rtw8822c_fw.bin').read_bytes()
+        files['wifi.credentials'] = args.wifi_credentials.read_bytes()
+    files['rootfs.tar'] = runtime_root(args, mesa)
+    conf = deck_conf(args)
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n'})
     files.update(boot_modules(args))
