@@ -6,9 +6,10 @@ Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton
 Recheck the online node and machine model before using it.
 
 The [plan](../APPLE-M2-PLAN.md) and [companion](../APPLE-M2-QUESTIONS.md) describe
-the later kernel and Oscar acceptance gates. This directory currently prepares
-the development host and records the native machine inventory. It does not
-establish a native dross boot.
+the kernel and Oscar acceptance gates. On 2026-11-10, two native dross probes
+reached EL1, 4 KiB translation, memory initialization, the allocator and the
+firmware framebuffer console. They stopped at the expected unsupported GICv3
+controller diagnostic. AIC, scheduling, SMP and Oscar remain to be brought up.
 
 ## Reserve and inspect
 
@@ -73,6 +74,64 @@ Stop the active backup before clearing local Time Machine snapshots needed to
 free the bootstrap space, and recheck the limits before resizing. Keep the backup
 destination and macOS system snapshots.
 
+The completed installation shrank the macOS physical store to 991,663,489,024
+bytes, freeing 2,999,095,296 bytes. The APFS check passed. Three blocking local
+Time Machine snapshots were removed; the backup destination and system snapshots
+were retained. The new stub's volume-group UUID is
+`9E9EFADF-6F2C-4202-AE43-7D91B8FAE3AD`; the original macOS volume group is
+`EC920CB0-9E76-4A84-8FBC-2E361A771BA9`. Recovery owner authorization completed.
+Installed m1n1 is v1.6.1, with the installer's macOS 13.5 firmware cohort.
+
+## Native entry probe
+
+Build the existing `rv-smoke` Image with `sh aarch64/build.sh rv-smoke` from
+`dross/`. Start hallow's **Dross development** boot volume and identify the
+m1n1 serial ports on pinkerton. The tested primary port was
+`/dev/cu.usbmodemRP40JV9R5W1`, USB `1209:316d`; do not assume that path is stable.
+The installed proxy identifies as `m1n1 uartproxy v1.6.1`.
+
+The following commands assume the host builder's default output directory and
+an active hallow lease. Chainload the pinned m1n1 into RAM to match its Python
+tools, then load the Image and upstream J413 DTB. m1n1 personalizes the DTB with
+firmware memory reservations, entropy and framebuffer state before handoff.
+
+```sh
+export M1N1DEVICE=/dev/cu.usbmodemRP40JV9R5W1
+source dross/target/apple-m2/host-tools.env
+gpuq --on hallow run TICKET -- dross/target/apple-m2/venv/bin/python \
+  dross/target/apple-m2/vendor/m1n1/proxyclient/tools/chainload.py -r \
+  dross/target/apple-m2/vendor/m1n1/build/m1n1.bin
+gpuq --on hallow run TICKET -- dross/target/apple-m2/venv/bin/python \
+  dross/aarch64/apple/probe.py dross/target/dross-aarch64.Image
+```
+
+`probe.py` checks the Image header, local tool hashes, T8112 chip ID and watchdog
+address. It arms the 24 MHz hardware watchdog for 60 seconds immediately before
+handoff. Its exit means that m1n1 accepted the handoff; acceptance requires a
+physical-screen capture and observed recovery. Ordinary m1n1 USB service ends
+during native execution. The panel should show dross's allocator initialization
+and then the missing GICv3 diagnostic. The second run returned to the installed
+v1.6.1 proxy 66.8 seconds after arming, including firmware startup.
+
+Each new native run starts from a fresh installed proxy and RAM-chainloads the
+pinned m1n1 again. Restart after a failed chainload or a proxy exception; do not
+reuse partially modified boot-argument/ADT state. If software reset is trapped,
+hold power to turn off, release it, wait five seconds, then press power normally.
+This does not require repeating Recovery authorization.
+
+To return to the existing OS, hold power from shutdown until Startup Options
+appears and choose **Macintosh HD**. Holding Option changes **Continue** to
+**Always Use**, which restores that volume as the default. See
+[Apple's startup-volume instructions](https://support.apple.com/guide/mac-help/mchl82829c17/mac).
+Keep the installed Dross development stub for later testing.
+
+After the two probes, the owner booted Macintosh HD and LAN SSH verified macOS
+26.5.1, the original volume group, Nix Store, the sealed system snapshot and
+both Recovery containers. **Dross development remains the default** because
+Always Use was not selected. The temporary `/tmp/dross-m2-bootstrap-20261110`
+installer tree had already been removed by the reboot; installer logs were
+retained in the primary checkout before shutdown.
+
 ## Attached devices and observation
 
 The Anker A8380 hub exposes RTL8153 Ethernet (`0bda:8153`), currently configuration
@@ -91,9 +150,9 @@ gpuq --on hallow run TICKET -- sh scripts/deck-camera.sh \
   /Users/fairfieldt/dev/dross/results/apple-m2/RUN/screen.jpg
 ```
 
-The cable connection is visible to macOS as an Apple USB device. Its m1n1 proxy
-and DFU behavior still need physical validation. Power and recovery access must
-remain available during native iteration.
+The cable carried the installed and RAM-chainloaded m1n1 USB proxies and two
+native kernel transfers. DFU restore has not been exercised. Power and recovery
+access must remain available during native iteration.
 
 ## Initial validation
 
@@ -106,5 +165,12 @@ TCG boot tests passed with GICv3 at EL2 (four CPUs), and without GIC system
 registers (one CPU reaching the expected unsupported-controller diagnostic).
 The latter configuration hung before any diagnostic on the original kernel.
 
-These checks establish the entry fix and host setup. AIC/FIQ, high MMIO, spin-table
-SMP, Apple display/input and native boot remain hardware acceptance work.
+Both native runs used the same 770,464-byte Image at different physical addresses
+(`0x80d200000` and `0x80ce00000`), with personalized FDTs at `0x805010000` and
+`0x804bdc000`. The kernel's entry checks EL1 before enabling its 4 KiB page tables.
+The screen showed 37 memory regions, about 23 GiB usable RAM, a 4 MiB initial heap
+and the expected stop in interrupt initialization. The firmware surface uses
+`x2r10g10b10`; the 10-bit console conversion is also covered by QEMU framebuffer
+readback tests. The full initial phase gate is still open: deliberate exception
+tests, high MMIO, normalized EL2 interrupt routing, AIC/FIQ, spin-table SMP and
+userspace display/input have not been demonstrated on hallow.

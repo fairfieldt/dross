@@ -20,10 +20,11 @@ The first target is J413/T8112; J415 is a separate board-validation task.
    interactive Oscar milestone still includes the internal display and built-in
    keyboard/trackpad, while USB work can proceed in parallel after protection
    and power foundations are ready.
-3. **Installation:** no custom-OS boot environment is installed. The owner
+3. **Installation:** initially no custom-OS boot environment was installed. The owner
    authorizes the small internal bootstrap modification while preserving the
    existing macOS installation and user data. Inspect the disk and prepare the
-   exact allocation/recovery procedure before applying it. This decision does
+   exact allocation/recovery procedure before applying it. The tethered m1n1
+   bootstrap and owner Recovery authorization are now complete. This decision does
    not designate a macOS partition for destructive driver tests.
 4. **Peripherals:** reuse the Deck's Anker A8380 USB/Ethernet hub and, if suitable,
    its SanDisk Cruzer. The [Deck notes](../deck/README.md#hardware-and-recovery)
@@ -39,27 +40,32 @@ The first target is J413/T8112; J415 is a separate board-validation task.
    as needed. No persistent EL2 monitor is required. Native EL1 execution does
    not imply running as a virtual machine.
 
-## Setup facts still to inspect
+## Setup evidence and remaining checks
 
 - The [initial inventory and host setup](apple/README.md) confirm J413/Mac14,2,
   24 GiB RAM, 1 TB internal SSD, macOS 26.5.1 and firmware `mBoot-18000.120.36`.
   The macOS APFS physical store is `disk0s2`, initially 994.66 GB with about
-  189 GB free. Its snapshot-constrained minimum equals its current size.
+  189 GB free. The initially snapshot-constrained minimum equaled its current size.
 - The owner authenticated the installer, approved deleting the blocking local
   snapshot, then instructed us to stop waiting for the backup and proceed.
-  Stop the backup and clear the local Time Machine snapshots needed for the
-  bootstrap, preserving the backup destination and system snapshots. The
-  bootstrap allocation and Recovery authorization still need to be completed.
+  The backup was stopped and three blocking local snapshots were removed.
+  The physical store was shrunk by 2,999,095,296 bytes; its APFS check passed.
+  The 2.5 GB Dross development stub and Recovery authorization are complete.
+  The backup destination and macOS system snapshots were retained.
 - Pinkerton runs macOS 27.0.1. The data cable and C922 camera are visible and a
-  physical-screen capture succeeded. Actual m1n1 proxy and DFU recovery behavior
-  still need verification before native payload testing.
+  physical-screen capture succeeded. The USB m1n1 proxy, RAM chainloading and two
+  native dross probes worked. The second probe returned to the installed proxy
+  in 66.8 seconds with a 60-second watchdog. DFU restore remains untested.
 - The owner moved the Deck peripherals to hallow. The expected Cruzer serial
   is present with 8.6 GB EFI and 119.4 GB Linux partitions, and RTL8153 is using
   configuration 2. Read-only filesystem inspection over SSH was restricted by
   macOS Files and Folders permissions; inspect through an authorized local
   Terminal before changing any files. Existing contents still need review.
 - `hallow` is registered in gpuq as a controller resource on `ms.tdf.sh`. Use its
-  lease for native boot and storage changes; prove the bounded recovery path.
+  lease for native boot and storage changes. The watchdog recovery path is proven;
+  the owner returned to macOS 26.5.1 and LAN SSH verified the original volume group,
+  Nix Store, system snapshot and both Recovery containers. Dross development
+  remains the default boot choice; the owner did not select Always Use for macOS.
 
 Resolve these through inventory and experiments, using available evidence before
 asking the owner for facts the machines can provide. The minimal bootstrap scope
@@ -70,11 +76,11 @@ is already authorized; preserve macOS and user data throughout installation.
 | Unknown | Proposed starting point | Evidence needed / consequence |
 | --- | --- | --- |
 | Actual boot state | Linux Image + loader-personalized FDT, fresh entropy and module bundle | Capture primary and secondary EL/cache/MMU state and relevant system registers. Verify the J413 firmware/m1n1 combination, rather than assume any upstream head is compatible. |
-| EL1 with 4 KiB CPU pages | Keep existing VM/ABI initially | Test both TTBRs, faults, cache/TLB operations, FIQ routing and timers. Resolve failures before driver work; a 16 KiB CPU-page migration would also affect allocator, user ABI, unixd/ELF loading and toolchain assumptions. |
+| EL1 with 4 KiB CPU pages | Basic native entry, kernel translations and allocator demonstrated twice; keep existing VM/ABI | Still test user translations, deliberate faults, cache/TLB operations, FIQ routing and timers. A 16 KiB CPU-page migration would also affect allocator, user ABI, unixd/ELF loading and toolchain assumptions. |
 | Apple-specific EL2 setup | Guard all GIC accesses; explicit Apple entry path | Check E2H/HCR behavior, timer permissions, FIQ routing and implementation-defined registers. No unsupported-system-register access may precede observable diagnostics. |
 | Secondary handoff | Use FDT spin tables and MPIDR rendezvous | Confirm entry state, reserved holding-pen lifetime, cache publication and zero argument convention. Test a delayed secondary and partial startup without reusing its live stack. |
 | Surviving debug channel | Firmware framebuffer plus an identified UART route and bounded memory log | m1n1 shuts down ordinary USB I/O before handoff. Verify what can be captured after a fault/reset; hypervisor-assisted experiments are separate from native boot acceptance. |
-| Display format and lifetime | Keep inherited scanout; software composition | Capture width/height/stride/format and reserved mappings. Handle 10-bit pixels if present. Determine whether scanout/backlight remain stable without DCP; if not, minimal DCP work becomes a prerequisite. |
+| Display format and lifetime | Native console works with inherited `x2r10g10b10` scanout; keep software composition | Firmware reports 2560×1664 with 10240-byte stride; m1n1 provides the notchless handoff. Verify long-term scanout/backlight stability and userspace ownership. If DCP is necessary, minimal DCP work becomes a prerequisite. |
 | DMA granules and authority | Dedicated complete-granule buffers; no arbitrary physical DMA grant | Read each DART's parameters and stream relationships; prove 4 KiB CPU allocation cannot expose neighboring memory through larger device mappings. Account for multiple DARTs/streams serving one controller. |
 | Device coherency and MMIO ordering | Follow each binding, not one board-wide assumption | Prove CPU/device visibility under stress; use required device/nonposted attributes and cache synchronization. |
 | Firmware ownership | Preserve inherited firmware state until explicit takeover | Record which coprocessors/mappings remain active, what must be quiesced and which endpoint/version protocols apply. Avoid blanket DART, PMGR or coprocessor resets. |
@@ -89,11 +95,12 @@ is already authorized; preserve macOS and user data throughout installation.
   current firmware compatibility or authorize importing every referenced driver.
 - AIC is necessary, but FIQ masking and vectors are equally necessary; merely
   replacing GIC register accesses will not make scheduling reliable.
-- Native EL1 operation with 4 KiB CPU pages and safe larger-granule DMA is the
-  recommended experiment, not an already validated M2 configuration.
+- Native EL1 entry with 4 KiB CPU pages is demonstrated for the initial kernel
+  path. Userspace VM, interrupts, SMP and larger-granule DMA remain unvalidated.
 - A first framebuffer demo can precede DCP/AGX. Built-in input cannot be assumed
   from U-Boot keyboard support; the kernel must own its post-handoff driver.
 - No estimate for AGX, suspend, Wi-Fi or broad M-series coverage follows from
   successful J413 kernel bring-up. Define each claim by its hardware gate.
-- The only changes in this planning branch are the plan and this companion.
-  No new runtime options or unvalidated candidate driver code were retained.
+- `port/apple-m2-20261110` extends the original planning branch with the guarded
+  EL2 entry, 10-bit console, host tools and bounded probe. It is an initial-entry
+  milestone, not the full single-core or Oscar acceptance gate.

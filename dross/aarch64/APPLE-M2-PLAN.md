@@ -1,10 +1,12 @@
 # Apple M2 Air bring-up plan
 
-Review date: 2026-11-10. This is a source-based plan, not hardware acceptance.
+Review date: 2026-11-10. This is a source-based plan; subsequent initial-entry
+hardware evidence is recorded in the [setup runbook](apple/README.md).
 Both `origin/main` (GitHub) and `forgejo/main` were fetched and agreed at
 `ab1e97ef338ec3eb32e7043712bcf6fe161d3b0c`. Work was prepared on
-`plan/apple-m2-bringup-20261110` in a dedicated worktree. No kernel, firmware,
-boot policy, or disk was changed. See the [companion questions](APPLE-M2-QUESTIONS.md).
+`plan/apple-m2-bringup-20261110` in a dedicated worktree. Implementation continues
+on `port/apple-m2-20261110`; the original review preceded any kernel, firmware,
+boot-policy or disk changes. See the [companion questions](APPLE-M2-QUESTIONS.md).
 
 ## Summary
 
@@ -32,7 +34,7 @@ The owner confirmed these choices on 2026-11-10:
 - Target: `hallow`, the 13-inch M2 Air; development and recovery host: `pinkerton`.
 - Start the kernel at EL1 with RAM-loaded apps. Loader-side EL2 setup remains
   necessary; a persistent EL2 monitor is not a product requirement.
-- No custom-OS boot environment is installed. A small internal bootstrap
+- Initially no custom-OS boot environment was installed. A small internal bootstrap
   installation is authorized, while preserving the existing macOS installation
   and user data. Inspect the actual layout before choosing its allocation.
 - Reuse the Deck's Anker A8380 USB/Ethernet hub and, if suitable after inspecting

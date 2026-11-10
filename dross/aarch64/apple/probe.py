@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Load the J413 kernel entry probe with a 60-second watchdog reset."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import struct
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', type=Path, help='dross Linux-format AArch64 Image')
+    parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
+    args = parser.parse_args()
+    tools = args.tools.resolve()
+    image = args.image.resolve()
+    header = image.read_bytes()[:64]
+    if len(header) != 64 or header[56:60] != b'ARM\x64':
+        parser.error('Provide a Linux-format AArch64 Image.')
+    if struct.unpack_from('<Q', header, 24)[0] >> 1 & 3 != 1:
+        parser.error('The entry probe requires a 4 KiB page Image.')
+    if not os.environ.get('M1N1DEVICE'):
+        parser.error('Set M1N1DEVICE to the verified m1n1 proxy port.')
+    manifest = json.loads((tools / 'host-tools.json').read_text())
+    dtb = tools / 't8112-j413.dtb'
+    source = tools / 'vendor/m1n1'
+    for path, key in [(dtb, 'dtb_sha256'), (source / 'build/m1n1.bin', 'm1n1_sha256')]:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != manifest[key]:
+            parser.error(f'{path} differs from the host tools manifest.')
+    os.environ['LLDDIR'] = manifest['proxy_linker_dir']
+    sys.path.insert(0, str(source / 'proxyclient'))
+    from m1n1.proxy import M1N1Proxy
+    original_boot = M1N1Proxy.kboot_boot
+
+    def guarded_boot(proxy, kernel):
+        from m1n1.setup import u
+        if proxy.get_chipid() != 0x8112:
+            raise RuntimeError('This probe requires T8112.')
+        base, _ = u.adt['/arm-io/wdt'].get_reg(0)
+        if base != 0x23d2b0000:
+            raise RuntimeError(f'Unexpected T8112 watchdog at {base:#x}')
+        # m1n1 src/wdt.c register layout; the T8112 DTS supplies its 24 MHz reference clock.
+        # Arm only after the Image and personalized FDT are ready, immediately before handoff.
+        proxy.write32(base + 0x14, 24_000_000 * 60)
+        proxy.write32(base + 0x10, 0)
+        proxy.write32(base + 0x1c, 4)
+        print(f'Watchdog reset armed for 60 seconds; host-monotonic={time.monotonic():.6f}', flush=True)
+        original_boot(proxy, kernel)
+        # Bare-metal handoff ends proxy service; observe the panel and watchdog instead of entering a USB terminal.
+        print('Kernel handoff accepted.', flush=True)
+        raise SystemExit(0)
+
+    M1N1Proxy.kboot_boot = guarded_boot
+    loader = source / 'proxyclient/tools/linux.py'
+    sys.argv = [str(loader), '--compression', 'none', str(image), str(dtb)]
+    runpy.run_path(str(loader), run_name='__main__')
+
+
+if __name__ == '__main__':
+    main()
