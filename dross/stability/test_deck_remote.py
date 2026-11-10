@@ -112,17 +112,47 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual((self.mount/'DROSS-BOOT.LOG').read_bytes(), b'original trace')
         self.assertEqual((self.mount/'EFI/DROSS/DROSS.EFI').read_bytes(), b'original EFI')
         self.assertFalse(folder.exists())
-    def test_new_dock_pxe_entries_are_preserved_and_keep_the_lease(self):
+    # The firmware's own lines from results/hw-round-20261109/deck/cold-1/recovery/efi-before-recovery.txt.
+    DOCK4 = ('Boot0001* EFI PXE 0 for IPv4 (A0-CE-C8-6F-E7-2D) \tPciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x3)/USB(1,0)/USB(2,0)/'
+             'MAC(a0cec86fe72d,0)/IPv4(0.0.0.0,0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)RC\n      dp: 02 01 0c 00\n    data: 52 43\n')
+    DOCK6 = ('Boot0002* EFI PXE 0 for IPv6 (A0-CE-C8-6F-E7-2D) \tPciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x3)/USB(1,0)/USB(2,0)/'
+             'MAC(a0cec86fe72d,0)/IPv6([::],0,Static,[::],[::],64)RC\n      dp: 02 01 0c 00\n    data: 52 43\n')
+    def test_new_dock_pxe_entries_are_kept_and_tolerated(self):
         self.stage(); self.next = None
-        mac = '(A0-CE-C8-6F-E7-2D)'
-        self.pxe = {'0001': f'Boot0001* EFI PXE 0 for IPv4 {mac}\tPciRoot(0x0)/MAC\n      dp: 02\n    data: 52 43\n',
-                    '0002': f'Boot0002* EFI PXE 0 for IPv6 {mac}\tPciRoot(0x0)/MAC\n'}
+        self.pxe = {'0001': self.DOCK4, '0002': self.DOCK6}
         pxe = copy.deepcopy(self.pxe)
+        receipt = deck_remote.restore(self.config)
+        self.assertTrue(receipt['restored'])
+        self.assertEqual(receipt['dock_pxe_kept'], ['0001', '0002'])
+        self.assertEqual(self.pxe, pxe)  # Kept: the firmware adds them again anyway.
+        self.assertIsNone(self.entry)
+        self.assertFalse((self.mount/'EFI'/('dross-run-'+self.token)).exists())
+    def test_dock_pxe_lookalikes_keep_the_lease(self):
+        dock4 = self.DOCK4
+        for entry in [dock4.replace('a0cec86fe72d', '001122334455'),           # another adapter's path
+                      dock4.replace('(A0-CE-C8-6F-E7-2D) ', '(A0-CE-C8-6F-E7-2D) custom '),
+                      dock4.replace('MAC(a0cec86fe72d,0)/IPv4(', 'MAC(a0cec86fe72d,0)/IPv6('),  # label and path disagree
+                      dock4.replace('IPv4(0.0.0.0,0,DHCP,0.0.0.0,0.0.0.0,0.0.0.0)RC', 'HD(1,GPT,x)/\\EFI\\X.EFI')]:
+            self.setUp(); self.stage(); self.next = None
+            self.pxe = {'0001': entry}
+            with self.assertRaisesRegex(ValueError, 'unrelated EFI settings differ'):
+                deck_remote.restore(self.config)
+            self.assertEqual(self.pxe, {'0001': entry})
+            self.assertTrue((self.mount/'EFI'/('dross-run-'+self.token)).exists())
+    def test_dock_pxe_in_boot_order_keeps_the_lease(self):
+        self.stage(); self.next = None
+        self.pxe = {'0001': self.DOCK4}
+        self.raw = self.raw.replace('BootOrder: 0000,2001', 'BootOrder: 0001,0000,2001')
         with self.assertRaisesRegex(ValueError, 'unrelated EFI settings differ'):
             deck_remote.restore(self.config)
-        self.assertEqual(self.pxe, pxe)
-        self.assertIsNone(self.entry)  # Only the precisely owned run entry was removed.
-        self.assertTrue((self.mount/'EFI'/('dross-run-'+self.token)).exists())
+    def test_dock_pxe_and_a_firmware_boot_order_move_of_a_dross_entry(self):
+        self.raw = 'BootCurrent: 0000\nBootOrder: 0000,2001\nBootD030* Dross Deck test\tHD(1)\n'
+        self.stage(); self.next = None
+        self.raw = self.raw.replace('BootOrder: 0000,2001', 'BootOrder: D030,0000,2001')
+        self.pxe = {'0001': self.DOCK4, '0002': self.DOCK6}
+        self.assertTrue(deck_remote.restore(self.config)['restored'])
+        self.assertIn('BootOrder: 0000,2001\n', self.raw)
+        self.assertEqual(set(self.pxe), {'0001', '0002'})
     def test_matching_pxe_label_does_not_authorize_an_unrelated_loader(self):
         self.stage(); self.next = None
         self.pxe = {'0007': 'Boot0007* EFI PXE 0 for IPv4 (A0-CE-C8-6F-E7-2D) custom user option\tHD(1,GPT,other)/\\EFI\\OTHER\\USER.EFI\n'}
