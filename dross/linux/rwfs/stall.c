@@ -4,7 +4,9 @@
  *   idle:    stat and open+read+close of files read before, every 20 ms, alone;
  *   fsyncs:  the same reads while another program appends and fsyncs without a pause;
  *   dirsyncs: the same, with the directory fsynced after each file, as a program replacing files atomically does;
- *   commits: the same reads while another program writes 4 KiB every 100 ms and never syncs.
+ *   commits: the same reads while another program writes 4 KiB every 100 ms and never syncs;
+ *   cold:    64 KiB reads along a file no one has read since it was written, which have to ask the disk, while
+ *            another program appends and fsyncs without a pause.
  * Each phase prints its latencies, in ms, and their percentiles. */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -49,6 +51,30 @@ static void read_one(int i, double *stat_ms, double *read_ms) {
     close(fd);
     *stat_ms = (t1 - t0) * 1e3;
     *read_ms = (now() - t1) * 1e3;
+}
+#define COLD_MIB 32
+/* 64 KiB reads along `cold`, for `seconds`, while `other` runs. */
+static void cold_reads(double seconds, pid_t other) {
+    static double ms[MOST];
+    static char chunk[64 << 10];
+    char path[256];
+    snprintf(path, sizeof path, "%s/cold", dir);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die("open cold");
+    int n = 0;
+    double start = now(), end = start + seconds;
+    while (now() < end && n < MOST && n < COLD_MIB * 16) {
+        double t0 = now();
+        if (pread(fd, chunk, sizeof chunk, (off_t)n * sizeof chunk) != (ssize_t)sizeof chunk) die("read cold");
+        ms[n++] = (now() - t0) * 1e3;
+    }
+    double took = now() - start;
+    close(fd);
+    kill(other, SIGTERM);
+    int status;
+    waitpid(other, &status, 0);
+    printf("ST cold read %d KiB in %.1f s\n", n * 64, took);
+    report("cold", "read64k", ms, n);
 }
 /* Small reads of files read before, every 20 ms for `seconds`, while `other` (if not 0) runs. */
 static void reads(const char *phase, double seconds, pid_t other) {
@@ -116,6 +142,13 @@ int main(int argc, char **argv) {
         if (fd < 0 || write(fd, block, sizeof block) != (ssize_t)sizeof block) die("create");
         close(fd);
     }
+    /* Written, synced and never read: its reads go to the disk. */
+    snprintf(path, sizeof path, "%s/cold", dir);
+    int cold = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (cold < 0) die("create cold");
+    for (int i = 0; i < COLD_MIB * 256; i++)
+        if (write(cold, block, sizeof block) != (ssize_t)sizeof block) die("write cold");
+    close(cold);
     sync();
     double ignore[2];
     for (int i = 0; i < FILES; i++) read_one(i, &ignore[0], &ignore[1]);
@@ -153,6 +186,10 @@ int main(int argc, char **argv) {
     printf("ST begin commits\n");
     reads("commits", seconds + 15, writer("commits", "unsynced", 0));
     printf("ST end commits\n");
+    sleep(7);
+    printf("ST begin cold\n");
+    cold_reads(seconds, writer("cold", "coldsynced", 1));
+    printf("ST end cold\n");
     printf("ST done\n");
     return 0;
 }

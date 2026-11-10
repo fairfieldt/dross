@@ -60,10 +60,10 @@ for at, line in lines:
         (begins if m[1] == 'begin' else ends)[m[2]] = at
 summary = []
 for at, line in lines:
-    m = re.search(r'ST (\w+ \S+ (n |none).*)', line)
+    m = re.search(r'ST (\w+ \S+ (n |none).*|cold read \d+ KiB in .*)', line)
     if m and 'ST raw' not in line:
         summary.append(m[1])
-for phase in ['fsync', 'idle', 'fsyncs', 'dirsyncs', 'commits']:
+for phase in ['fsync', 'idle', 'fsyncs', 'dirsyncs', 'commits', 'cold']:
     if phase not in begins or phase not in ends:
         summary.append(f'{phase}: did not finish')
         continue
