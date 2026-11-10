@@ -34,6 +34,7 @@ def parse(text):
 
 def summarize(text):
     rows,frames=parse(text)
+    if frames: assert 'compositor-cost all rows flushed' in text, 'incomplete compositor trace'
     assert len(rows)==1200,f'expected 1200 samples; got {len(rows)}'
     assert 'typing-cost all checks passed' in text
     groups=[]
