@@ -291,6 +291,61 @@ impl Canvas {
             }
         }
     }
+    /// Resamples straight RGBA pixels into `target`, averaging premultiplied colors so
+    /// transparent edges keep their color over any destination. All coordinates are physical.
+    pub fn rgba_scaled(
+        &mut self,
+        source: &[u8],
+        width: u32,
+        height: u32,
+        target: Rect,
+        clip: Rect,
+    ) {
+        let Some(bytes) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        if width == 0 || height == 0 || target.w == 0 || target.h == 0 || source.len() != bytes {
+            return;
+        }
+        let area = target.intersect(clip.intersect(self.bounds()));
+        if area.w == 0 || area.h == 0 { return; }
+        let canvas_width = self.width as usize;
+        let pixels = &mut *self.pixels;
+        for y in area.y..area.y + area.h as i32 {
+            let top = (y as i64 - target.y as i64) as u64 * height as u64 / target.h as u64;
+            let bottom = (((y as i64 - target.y as i64) as u64 + 1) * height as u64
+                / target.h as u64)
+                .max(top + 1)
+                .min(height as u64);
+            for x in area.x..area.x + area.w as i32 {
+                let left = (x as i64 - target.x as i64) as u64 * width as u64 / target.w as u64;
+                let right = (((x as i64 - target.x as i64) as u64 + 1) * width as u64
+                    / target.w as u64)
+                    .max(left + 1)
+                    .min(width as u64);
+                let (mut alpha, mut red, mut green, mut blue) = (0u64, 0u64, 0u64, 0u64);
+                for sy in top..bottom {
+                    for sx in left..right {
+                        let i = ((sy * width as u64 + sx) * 4) as usize;
+                        let a = source[i + 3] as u64;
+                        alpha += a;
+                        red += source[i] as u64 * a;
+                        green += source[i + 1] as u64 * a;
+                        blue += source[i + 2] as u64 * a;
+                    }
+                }
+                if alpha != 0 {
+                    let color = ((red / alpha) << 16 | (green / alpha) << 8 | blue / alpha) as u32;
+                    let coverage = (alpha / ((bottom - top) * (right - left))) as u32;
+                    let at = y as usize * canvas_width + x as usize;
+                    pixels[at] = blend(pixels[at], color, coverage);
+                }
+            }
+        }
+    }
     pub fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         self.blit_clipped(source, x, y, self.bounds());
     }
