@@ -143,9 +143,10 @@ qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 2
 
 ## How it is put together
 
-- **Boot.** A Linux-format Image, loaded at physical `0x40200000` and linked at `0xffffffff80200000`. QEMU enters at EL1 with
-  the device tree's address in x0. `/chosen/rng-seed` seeds the kernel's generator. Other load addresses and entry at EL2
-  aren't supported.
+- **Boot.** A Linux-format Image, linked at `0xffffffff80200000` and relocatable to any 4 KiB-aligned physical load
+  address. Firmware enters at EL1 or EL2 with the device tree's address in x0; EL2 entry configures EL1 and drops to it.
+  GIC system registers are accessed only when the CPU advertises that interface. `/chosen/rng-seed` seeds the
+  kernel's generator. These entry mechanisms still require a supported interrupt controller to run the kernel.
 - **Memory.** 48-bit addresses and 4 KiB pages. User space is TTBR0, below `USER_TOP`, as on x86; the kernel is TTBR1.
   `DIRECT_MAP` covers the RAM window. Device registers have a second alias with device attributes, the first GiB of
   physical addresses at `0xffff808000000000`. `mem/address_space.rs` is shared with RV64; `arch/aarch64/paging.rs` has the

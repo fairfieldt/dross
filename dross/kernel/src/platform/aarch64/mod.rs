@@ -142,12 +142,16 @@ a64_to_el1:
     msr cnthctl_el2, x9
     msr cntvoff_el2, xzr
     msr vttbr_el2, xzr
+    // Apple AIC CPUs have no GIC system registers. Check the architectural feature before touching ICC_SRE_EL2.
+    mrs x9, id_aa64pfr0_el1
+    ubfx x9, x9, #24, #4
+    cbz x9, 2f
     // ICC_SRE_EL2: the GIC's system registers, for EL1 too.
     mrs x9, s3_4_c12_c9_5
     orr x9, x9, #1
     orr x9, x9, #8
     msr s3_4_c12_c9_5, x9
-    isb
+2:  isb
     // EL1h with everything masked.
     mov x9, #0x3c5
     msr spsr_el2, x9

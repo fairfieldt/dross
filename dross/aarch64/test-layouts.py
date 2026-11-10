@@ -299,6 +299,17 @@ def el2_entry(name):
     return 'entered at EL2; 4 CPUs up over smc'
 
 
+def el2_without_gic_sysregs(name):
+    """A CPU without the GIC system interface must reach diagnostics rather than fault at EL2 before vectors exist."""
+    output = boot(name, ['-kernel', str(IMAGE), '-smp', '1', '-m', '512M'], seconds=15,
+                  machine='virt,gic-version=2,virtualization=on')
+    expected = [b'aarch64: ', b'boot, image at ', b'GICv3', b'aarch64: shutdown (failure)']
+    missing = [marker.decode() for marker in expected if marker not in output]
+    if missing or b'fault during early boot' in output:
+        raise AssertionError(f'{name}: missing {missing} or an early exception; see {WORK / name}.log')
+    return 'EL2 entry reached the unsupported-controller diagnostic without accessing absent GIC system registers'
+
+
 def refused_cpu(name):
     """A CPU firmware won't start must not stop the others."""
     source = tree(name, 4, '1G').replace('cpu@3 {', 'cpu@7700 {').replace('reg = <0x03>;', 'reg = <0x7700>;', 1)
@@ -350,13 +361,14 @@ def main():
     parser.add_argument('--tcg', action='store_true')
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()
-    # phone-cpus takes 64 vCPUs, which TCG can't run in time.
-    args.names = args.names or [name for name in TESTS if not (args.tcg and name == 'phone-cpus')]
     if args.tcg:
         global BASE, MACHINE, SECONDS
         BASE = ['-accel', 'tcg', '-cpu', 'cortex-a72', *BASE[4:]]
         MACHINE = 'virt,secure=on,gic-version=3'
         SECONDS = 300
+        TESTS['el2-no-gic'] = el2_without_gic_sysregs
+    # phone-cpus takes 64 vCPUs, which TCG can't run in time.
+    args.names = args.names or [name for name in TESTS if not (args.tcg and name == 'phone-cpus')]
     WORK.mkdir(parents=True, exist_ok=True)
     def run(name):
         try:
