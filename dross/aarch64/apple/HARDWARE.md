@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-at `9868e48b` on `port/apple-m2-20261110`. Status below describes native dross on
+through `efdde45d` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -34,14 +34,17 @@ separately.
 - [x] Scoped SMC reset operations for input, read-only temperature discovery,
   watchdog recovery, and bounded desktop sessions. The mixed two-minute run
   reported 112 temperature sensors, with the highest values 50.17–52.49.
+- [x] Normal application close, checked launcher/session exit and clean external
+  filesystem unmount with software QuakeGL running. A VM regression also proves
+  that a departed launcher with a live renderer blocks the shutdown claim.
+- [x] A bounded 30-minute desktop session and automatic return to m1n1. This does
+  not establish a sustained file/network workload or resource-growth limits.
 
 Remaining baseline acceptance:
 
 - [ ] Complete the key/layout, modifier, repeat, two-finger scroll, click/drag
   and external USB HID matrix. Haptics and keyboard backlight are separate below.
 - [ ] Exercise save/open and restart persistence from real applications.
-- [ ] Trace shutdown with QuakeGL open. The last session returned to m1n1, but
-  its final clean display/filesystem drain was not captured.
 - [ ] Test repeated cold/warm boots and longer mixed application, file and
   network sessions; measure resource growth, latency, idle power and temperatures.
 - [ ] Complete unmapped/neighbor/cross-domain DMA fault tests. One denied MTP
@@ -51,8 +54,12 @@ Remaining baseline acceptance:
 
 ## Accelerated rendering
 
-- [ ] Inventory the actual GPU and firmware state, register ranges, interrupts,
-  power dependencies and reserved memory in the personalized handoff.
+- [x] Identify T8112/G14G and firmware ABI 13.5.0; validate the six personalized
+  reserved-memory regions through read-only native Memory handles. All 64 UAT
+  context pairs and the handoff region were zero; calibration sizes match the
+  pinned reference. Write mappings are denied. No GPU startup occurred.
+- [ ] Delegate scoped GPU register, interrupt and power controls, and provide
+  complete private 16 KiB backing pinned across owner failure.
 - [ ] Implement the AGX hardware owner: firmware transport, initialization,
   command queues, events, fences, faults and bounded reset/drain.
 - [ ] Enforce GPU address spaces and native Memory ownership through UAT, the
@@ -70,7 +77,7 @@ Remaining baseline acceptance:
   memory that hardware may still reference.
 
 The current Servo shell reference is `port/servo-browser-shell-20261110` at
-`7c0644df`. Its `toolchain/native-gl`, `toolchain/gl` and Surfman adapter are
+`0da6d452`. Its `toolchain/native-gl`, `toolchain/gl` and Surfman adapter are
 shared infrastructure. The D700 candidate uses Zink over RADV; those commits are
 not integrated into this M2 branch. The first M2 candidate is the same context
 boundary over Honeykrisp. Direct Asahi Gallium GL remains an alternative to

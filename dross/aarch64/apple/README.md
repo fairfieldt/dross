@@ -1,7 +1,7 @@
 # M2 Air development setup
 
 See the [hardware checklist](HARDWARE.md) for priorities, remaining acceptance and
-architecture questions to resolve before the next device tracks.
+recorded architecture decisions and remaining engineering work.
 
 ## Native progress
 
@@ -48,6 +48,20 @@ sensors; the highest reported value during the two-minute mixed app/input run
 ranged from 50.17 to 52.49. These are sensor observations, not an idle-power or
 thermal-soak acceptance. DFU restore and suspend remain untested.
 
+A 30-minute native desktop session completed and returned to m1n1. The QuakeGL
+shutdown retest now captures checked application/display drain, clean unmount
+and successful shutdown. Launcher asks applications to close normally; init
+requires both acknowledgment and normal supervisor exit. A VM regression keeps
+a renderer alive after launcher failure and verifies that shutdown is withheld.
+
+The first native AGX probe validates read-only Memory grants for UAT root pairs,
+inherited tables, handoff and m1n1's three calibrated firmware blobs. Firmware
+ABI is 13.5.0; payload sizes are `0x421c`, `0x1884` and `0x12394`. All 64 root
+pairs and the handoff region were zero. The probe checks denied write mappings
+and records payload SHA-256 values; it neither starts firmware nor modifies GPU
+state. Native submission, application isolation and accelerated pixels remain
+open.
+
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
 evidence, while longer mixed-use and recovery acceptance remain open. The second is Wi-Fi and accelerated graphics, neither
@@ -62,6 +76,10 @@ app-data directory; and `persistent-native-1/` records the writable desktop,
 initial persistence fixture and internet check. `persistent-native-2/` records
 cold readback/removal, extended SSH, SMC telemetry and owner input acceptance. Each run records source and
 artifact hashes independently of acceptance.
+`interactive-native-1/` records the 30-minute session;
+`gpu-native-inventory-1/` records the native GPU-input check and QuakeGL shutdown
+retest. `shutdown-audit/` records the positive and negative VM lifecycle checks;
+`agx-protocol/` records boundary tests and 494 passive encoding comparisons.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was
