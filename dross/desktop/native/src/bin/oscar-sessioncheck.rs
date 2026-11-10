@@ -6,7 +6,7 @@ extern crate alloc;
 mod session_diagnostic;
 #[path = "../session_spawn.rs"]
 mod session_spawn;
-use alloc::{collections::VecDeque, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use dross_rt::{
     Error, Handle,
     bootstrap::{Bootstrap, Builder},
@@ -80,6 +80,48 @@ fn keys(queue: &mut Queue, bytes: &[u8]) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Milliseconds since `start`, for the outcome's step times.
+fn since(start: u64) -> u64 {
+    sys::clock().saturating_sub(start) / 1_000_000
+}
+/// The last bytes the shell wrote, printable, with the nonce replaced so the
+/// log never holds it. A cut-off nonce at the front is dropped with the first
+/// 32 bytes when older output was discarded.
+fn shown(tail: &VecDeque<u8>, truncated: bool, nonce: &[u8; 16]) -> String {
+    let mut hex = Vec::new();
+    for byte in nonce {
+        hex.extend_from_slice(alloc::format!("{byte:02x}").as_bytes());
+    }
+    let bytes: Vec<u8> = tail.iter().copied().collect();
+    let mut redacted = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(&hex) {
+            redacted.extend_from_slice(b"NONCE");
+            i += hex.len();
+        } else {
+            redacted.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let skip = if truncated { hex.len().min(redacted.len()) } else { 0 };
+    let mut text = String::new();
+    for &byte in &redacted[skip..] {
+        match byte {
+            b'\r' => text.push_str("\\r"),
+            b'\n' => text.push_str("\\n"),
+            0x1b => text.push_str("\\e"),
+            b'\\' | b'"' => {
+                text.push('\\');
+                text.push(byte as char);
+            }
+            0x20..=0x7e => text.push(byte as char),
+            _ => text.push_str(&alloc::format!("\\x{byte:02x}")),
+        }
+    }
+    text
+}
+const TAIL: usize = 256;
 fn required(b: &Bootstrap, name: &str) -> Result<Handle, Error> {
     b.handle(name).ok_or(Error::BadHandle)
 }
@@ -288,6 +330,10 @@ fn interaction(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
     diag.at(Site::Entropy, 0);
     sys::random(&mut nonce)?;
     let mut check = Check::new(nonce);
+    let start = sys::clock();
+    let (mut focus_ms, mut command_ms, mut reply_ms) = (None, None, None);
+    let mut tail = VecDeque::with_capacity(TAIL);
+    let mut truncated = false;
     diag.at(Site::TimerCreate, 0);
     let timer = sys::notify_create()?;
     for (channel, bit, site) in [
@@ -343,6 +389,12 @@ fn interaction(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
                         app_bytes = app_bytes.saturating_add(n as u64);
                         diag.at(Site::AppCheck, app.0);
                         check.app(&bytes[..n]).map_err(|_| Error::InvalidArgs)?;
+                        if check.focused && focus_ms.is_none() {
+                            focus_ms = Some(since(start));
+                        }
+                        if check.command_complete() && command_ms.is_none() {
+                            command_ms = Some(since(start));
+                        }
                         diag.at(Site::AppQueue, app.0);
                         to_bridge.push(bytes[..n].to_vec())?;
                     }
@@ -357,7 +409,17 @@ fn interaction(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
                         Ok(n) => {
                             pty_bytes = pty_bytes.saturating_add(n as u64);
                             diag.at(Site::BridgeCheck, bridge.0);
+                            for &byte in &bytes[..n] {
+                                if tail.len() == TAIL {
+                                    tail.pop_front();
+                                    truncated = true;
+                                }
+                                tail.push_back(byte);
+                            }
                             check.pty(&bytes[..n]).map_err(|_| Error::InvalidArgs)?;
+                            if check.replied && reply_ms.is_none() {
+                                reply_ms = Some(since(start));
+                            }
                             diag.at(Site::BridgeQueue, bridge.0);
                             to_app.push(bytes[..n].to_vec())?;
                         }
@@ -414,7 +476,17 @@ fn interaction(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
             }
         }
     })();
+    // Times are ms after the first probe: the terminal's first Enter, the
+    // last byte of the command reaching the PTY, and the shell's reply.
+    println!(
+        "sessioncheck: steps focus={focus_ms:?} command={command_ms:?} reply={reply_ms:?} end={} ms",
+        since(start)
+    );
     if result.is_err() {
+        println!(
+            "sessioncheck: PTY output tail \"{}\"",
+            shown(&tail, truncated, &nonce)
+        );
         diag.snapshot = Snapshot {
             physical_packets,
             app_bytes,
