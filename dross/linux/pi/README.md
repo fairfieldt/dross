@@ -105,3 +105,7 @@ live provider calls. A live-provider turn, account pairing, external guest
 connectivity, the graphical desktop and pi's interactive TUI need separate
 acceptance. The test preserves serial output, source snapshots and image hashes
 under `--out`. No authenticated-provider success is implied by these checks.
+
+Each `--out` must be empty. After the private VM stops, the runner preserves
+the synthetic daemon log, owned-worker logs and session state there, including
+on failure. Startup timestamps and child exit details are in the serial log.

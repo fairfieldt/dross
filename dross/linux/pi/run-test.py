@@ -108,6 +108,7 @@ if not local:
     run(['rsync', '-a', HERE / 'capture.py', a.host + ':' + remote + '/capture.py'])
     run(['rsync', '-a', str(esp) + '/', a.host + ':' + remote + '/esp/'])
     run(['rsync', '-az', '--sparse', str(out / 'root.img'), a.host + ':' + remote + '/root.img'])
+remote_guest_state = remote + '/guest-state-' + hashlib.sha256(str(a.out).encode()).hexdigest()[:12]
 script = '''import pathlib,subprocess,sys
 p=pathlib.Path(sys.argv[1]); p.mkdir(exist_ok=True)
 subprocess.run(['cp','/usr/share/OVMF/OVMF_VARS_4M.fd',str(p/'vars.fd')],check=True)
@@ -128,8 +129,8 @@ else:
 if local:
     run(['python3', HERE / 'capture.py', out / 'root.img', a.out / 'guest-state'])
 else:
-    run(['ssh', a.host, 'python3 ' + shlex.quote(remote + '/capture.py') + ' ' + shlex.quote(remote + '/root.img') + ' ' + shlex.quote(remote + '/guest-state')])
-    run(['rsync', '-a', a.host + ':' + remote + '/guest-state/', str(a.out / 'guest-state') + '/'])
+    run(['ssh', a.host, 'python3 ' + shlex.quote(remote + '/capture.py') + ' ' + shlex.quote(remote + '/root.img') + ' ' + shlex.quote(remote_guest_state)])
+    run(['rsync', '-a', a.host + ':' + remote_guest_state + '/', str(a.out / 'guest-state') + '/'])
 log = (a.out / 'serial.log').read_text(errors='replace')
 print('\n'.join(log.splitlines()[-30:]))
 source_sha = a.source or run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
