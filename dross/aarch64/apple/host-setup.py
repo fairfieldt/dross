@@ -45,9 +45,12 @@ def build_dtb(out):
     dtb = out / 't8112-j413.dtb'
     run(llvm / 'bin/clang', '-E', '-P', '-nostdinc', '-undef', '-D__DTS__', '-x', 'assembler-with-cpp',
         '-I', source / 'include', source / top, '-o', preprocessed)
+    input_nodes = Path(__file__).with_name('j413-input.dtsi')
+    with preprocessed.open('a') as file:
+        file.write('\n' + input_nodes.read_text())
     run('dtc', '-I', 'dts', '-O', 'dtb', '-o', dtb, preprocessed)
     return {'linux_revision': LINUX, 'dtb_sha256': hashlib.sha256(dtb.read_bytes()).hexdigest(),
-            'dtb_inputs': sorted(map(str, seen)), 'personalized': False}
+            'dtb_inputs': sorted(map(str, seen)), 'input_nodes_sha256': hashlib.sha256(input_nodes.read_bytes()).hexdigest(), 'personalized': False}
 
 
 def main():
@@ -56,7 +59,7 @@ def main():
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('This host setup currently supports Apple Silicon macOS.')
-    for tool in ('git', 'make', 'magick', 'rustc', 'brew', 'dtc'):
+    for tool in ('git', 'make', 'magick', 'rustc', 'brew', 'dtc', 'fdtput'):
         if not shutil.which(tool):
             parser.error(f'Missing {tool}; see aarch64/apple/README.md.')
     out = args.out.resolve()

@@ -20,8 +20,7 @@ use dross_rt::{println, sys, Error, Handle};
 use crate::topology::{Path, port_plan};
 use crate::ep0;
 
-#[path = "seat.rs"]
-mod seat;
+use crate::seat;
 #[path = "storage.rs"]
 mod storage;
 #[path = "hub.rs"]
@@ -1341,6 +1340,16 @@ fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
         if x.portsc(port) & PORT_CONNECTED != 0 {
             x.enumerate(port);
         }
+    }
+    // A DWC3 role change can publish its root-port connection after the first scan.
+    // Process those events before declaring an attached hub's Ethernet absent.
+    // Undocked boots still reach the local-only network service after this bound.
+    let enumeration_end = sys::after_ms(2000);
+    while x.ethernet.is_some() && x.network.is_none() && sys::clock() < enumeration_end {
+        while let Some(event) = x.pending.pop_front().or_else(|| x.poll_event()) {
+            x.event(&event);
+        }
+        if x.network.is_none() { let _ = x.irq.wait(sys::after_ms(50).min(enumeration_end)); }
     }
     if x.network.is_none() {
         if let Some(ch) = x.ethernet.take() {

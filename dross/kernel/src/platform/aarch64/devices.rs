@@ -43,6 +43,8 @@ const GPU_DEVICE: u32 = 16;
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     usb_resources(fdt, text, handles);
+    mtp_resources(fdt, text, handles);
+    smc_resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
         let page = fb.base & !4095;
         let offset = fb.base - page;
@@ -117,6 +119,71 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
             Err(error) => crate::println!("aarch64: no framebuffer: {error:?}"),
         }
     }
+}
+
+/// The SMC service owns only its mailbox and firmware SRAM. Clients receive a restricted GPIO protocol.
+fn smc_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let Some(smc)=fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s|s=="apple,t8112-smc"))) else {return;};
+    let mailbox=smc.property("mboxes").and_then(|p|p.as_usize()).and_then(|p|fdt.find_phandle(p as u32)).expect("SMC mailbox");
+    assert!(mailbox.compatible().is_some_and(|c|c.all().any(|s|s=="apple,asc-mailbox-v4")));
+    let sram=smc.reg().unwrap().nth(1).expect("SMC SRAM");
+    let mailbox=mailbox.reg().unwrap().next().unwrap();
+    for (name,reg) in [("mailbox",mailbox),("sram",sram)] {
+        let base=reg.starting_address as u64;let size=reg.size.unwrap() as u64;
+        assert!(base%4096==0 && size%4096==0 && !crate::mem::overlaps_ram(base,size));
+        WINDOWS.lock().push((base,size));
+        text.push_str(&format!("@resource/apple-smc-{name}\napple-smc-{name}-base {base}\napple-smc-{name}-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource {kind:Kind::Physical,base,size}))));
+    }
+}
+
+/// MTP's dedicated ASC, SRAM and FIFO. DART registers stay in the kernel; no other coprocessor is delegated.
+fn mtp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let find = |compatible| fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == compatible))
+        && n.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok"));
+    let Some(mtp) = find("apple,t8112-mtp") else { return; };
+    // The mailbox is selected by the MTP phandle, rather than the first ASC on the machine.
+    let mailbox = mtp.property("mboxes").and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32)).expect("MTP mailbox phandle");
+    assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
+    let Some(dock) = find("apple,t8112-dockchannel") else { return; };
+    let Some(hid) = dock.children().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,dockchannel-hid"))) else { return; };
+    let mut registers = mtp.reg().expect("MTP registers");
+    let asc = registers.next().expect("MTP ASC");
+    let sram = registers.next().expect("MTP SRAM");
+    let iommu = mtp.property("iommus").expect("MTP DART").value;
+    assert_eq!(iommu.len(), 8);
+    let dart = fdt.find_phandle(u32::from_be_bytes(iommu[..4].try_into().unwrap())).expect("MTP DART phandle");
+    assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
+    let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
+    let sid = u32::from_be_bytes(iommu[4..].try_into().unwrap());
+    let group = crate::iommu::register_asc(asc.starting_address as u64 + 0x44, (dart_base, sid), interrupt_of(&dart).expect("MTP fault IRQ"));
+    let mut physical = |name: &str, base: u64, size: u64| {
+        assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-mtp-{name}\napple-mtp-{name}-base {base}\napple-mtp-{name}-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    };
+    physical("asc", asc.starting_address as u64, asc.size.unwrap() as u64);
+    physical("sram", sram.starting_address as u64, sram.size.unwrap() as u64);
+    let mailbox = mailbox.reg().unwrap().next().unwrap();
+    physical("mailbox", mailbox.starting_address as u64, mailbox.size.unwrap() as u64);
+    let irq_register = dock.reg().unwrap().next().unwrap();
+    physical("dockirq", irq_register.starting_address as u64, irq_register.size.unwrap() as u64);
+    // One child-address cell, two parent-address cells, one size cell in the T8112 DockChannel binding.
+    let ranges = dock.property("ranges").expect("DockChannel ranges").value;
+    assert_eq!(ranges.len(), 16);
+    assert_eq!(&ranges[..4], &[0; 4]);
+    let parent = u64::from_be_bytes(ranges[4..12].try_into().unwrap());
+    let mut regs = hid.reg().unwrap();
+    let config = regs.next().unwrap();
+    let data = regs.next().unwrap();
+    assert_eq!(data.starting_address as u64, config.starting_address as u64 + 0x4000);
+    assert!(data.starting_address as u64 + data.size.unwrap() as u64 <= u32::from_be_bytes(ranges[12..].try_into().unwrap()) as u64);
+    physical("fifo", parent + config.starting_address as u64, 0x8000);
+    let irq = interrupt_of(&dock).expect("MTP DockChannel IRQ");
+    text.push_str(&format!("@resource/apple-mtp-irq\n@resource/apple-mtp-dma\napple-mtp-irq {irq}\napple-mtp-dma {group}\napple-mtp-granule 16384\n"));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: irq as u64, size: 1 }))));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.

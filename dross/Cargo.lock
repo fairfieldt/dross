@@ -25,6 +25,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-mtp"
+version = "0.1.0"
+dependencies = [
+ "apple-rtkit",
+ "dross-abi",
+ "dross-rt",
+ "usbd",
+]
+
+[[package]]
+name = "apple-rtkit"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "apple-smc"
+version = "0.1.0"
+dependencies = [
+ "apple-rtkit",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-usbd"
 version = "0.1.0"
 dependencies = [

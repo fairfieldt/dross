@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! J413's native MTP transport. Register and protocol reference: Asahi Linux Contributors,
+//! m1n1 cf37927d6bf47c502136e7d2c9e61f946b0b8745 and Linux fc0a069587a6588426d9d9a87b6ad45389ef629d.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{string::String, vec::Vec};
+use apple_mtp::{
+    MAX_FRAME, Pointer, decode, encode, firmware_payload, frame_size, keyboard_report, trackpad,
+};
+use apple_rtkit::Rtkit;
+use dross_abi::{dma, io, vm};
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    pci::{DmaBuffer, DmaSpace, IrqEvent},
+    println, sys,
+};
+dross_rt::main!(main);
+fn pause() {
+    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
+}
+fn map(b: &Bootstrap, name: &str) -> u64 {
+    let base = b
+        .value_u64(&alloc::format!("{name}-base"))
+        .expect("MTP register base");
+    let size = b
+        .value_u64(&alloc::format!("{name}-size"))
+        .expect("MTP register size");
+    let memory = sys::mem_physical(b.handle(name).expect("MTP register authority"), base, size)
+        .expect("MTP register memory");
+    sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE).expect("MTP register mapping")
+}
+fn write32(address: u64, value: u32) {
+    io::write32(address, value);
+    io::device_fence();
+}
+struct Interface {
+    name: String,
+    seq: u8,
+    enabled: bool,
+    ready: bool,
+    descriptor: Vec<u8>,
+    gpio: Option<(u8, u8)>,
+}
+struct Command {
+    iface: u8,
+    seq: u8,
+    report: u8,
+    until: u64,
+}
+struct Mtp {
+    rt: Rtkit,
+    fifo: u64,
+    irq_regs: u64,
+    irq: IrqEvent,
+    interfaces: Vec<Interface>,
+    receive: Vec<u8>,
+    seat: Option<usbd::seat::Seat>,
+    keyboard: [u8; 8],
+    pending: Vec<(u8, Vec<u8>)>,
+    command: Option<Command>,
+    firmware: Option<Vec<u8>>,
+    firmware_buffer: Option<DmaBuffer>,
+    gpio: Option<Handle>,
+    pointer: Pointer,
+}
+impl Mtp {
+    fn upload(&mut self, iface: u8) {
+        let payload = firmware_payload(self.firmware.as_ref().unwrap(), iface)
+            .expect("J413 HIDF firmware bounds");
+        // MTP uses the upload as working storage, matching Linux's coherent read/write buffer.
+        let buffer = self.rt.allocate(payload.len(), dma::READ | dma::WRITE);
+        buffer.slice()[..payload.len()].copy_from_slice(&payload);
+        dross_rt::io::dma_release();
+        let mut command = alloc::vec![0x95, 2, 0, iface];
+        command.extend_from_slice(&buffer.iova.to_le_bytes());
+        command.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.firmware_buffer = Some(buffer);
+        self.pending.push((0, command));
+        self.pending.push((0, alloc::vec![0x40, 1, iface, 0]));
+        self.pending.push((0, alloc::vec![0x40, 1, iface, 2]));
+        println!("MTP trackpad firmware queued, {} bytes", payload.len());
+    }
+    fn send(&mut self, iface: u8, payload: &[u8]) {
+        assert!(self.command.is_none());
+        let seq = self.interfaces[iface as usize].seq;
+        let bytes = encode(iface, seq, 0x80, payload).expect("MTP command bounds");
+        self.interfaces[iface as usize].seq = seq.wrapping_add(1);
+        let until = sys::after_ms(1000);
+        self.command = Some(Command {
+            iface,
+            seq,
+            report: payload[0],
+            until,
+        });
+        for word in bytes.chunks_exact(4) {
+            while io::read32(self.fifo + 0x4014) < 4 {
+                assert!(sys::clock() < until, "MTP FIFO transmit timeout");
+                self.rt.work();
+                pause();
+            }
+            write32(
+                self.fifo + 0x4010,
+                u32::from_le_bytes(word.try_into().unwrap()),
+            );
+        }
+    }
+    fn frame(&mut self, bytes: &[u8]) {
+        let frame = decode(bytes).expect("MTP frame checksum and bounds");
+        if frame.channel == 0x11 {
+            let command = self.command.as_ref().expect("unsolicited MTP ACK");
+            assert!(
+                frame.iface == command.iface
+                    && frame.seq == command.seq
+                    && frame.flags == 0x80
+                    && frame.payload.first() == Some(&command.report),
+                "MTP ACK identity"
+            );
+            assert_eq!(frame.retcode, 0, "MTP command failed");
+            self.command = None;
+            return;
+        }
+        if frame.iface != 0 {
+            let name = &self.interfaces[frame.iface as usize].name;
+            if name == "keyboard" {
+                if let Some(report) = keyboard_report(frame.payload) {
+                    if let Some(seat) = self.seat.as_mut() {
+                        seat.keyboard(&report, &self.keyboard);
+                    }
+                    self.keyboard = report;
+                }
+            } else if name == "multi-touch" {
+                if let Some((buttons, contacts)) = trackpad(frame.payload) {
+                    let (dx, dy, wheel) = self.pointer.update(&contacts);
+                    if let Some(seat) = self.seat.as_mut() {
+                        seat.mouse(buttons, dx, dy, wheel);
+                    }
+                }
+            }
+            return;
+        }
+        let payload = frame.payload;
+        match payload.first().copied() {
+            Some(0xf0) => {
+                assert!(payload.len() >= 22, "MTP init header");
+                let iface = payload[3] as usize;
+                assert!((1..16).contains(&iface));
+                let end = payload[4..20].iter().position(|b| *b == 0).unwrap_or(16);
+                let name = core::str::from_utf8(&payload[4..4 + end]).expect("MTP interface name");
+                self.interfaces[iface].name = String::from(name);
+                let mut rest = &payload[22..];
+                while rest.len() >= 4 {
+                    let kind = u16::from_le_bytes(rest[..2].try_into().unwrap());
+                    let len = u16::from_le_bytes(rest[2..4].try_into().unwrap()) as usize;
+                    assert!(len <= rest.len() - 4, "MTP init block length");
+                    let block = &rest[4..4 + len];
+                    if kind == 0 {
+                        self.interfaces[iface].descriptor = block.to_vec();
+                    }
+                    if kind == 1 {
+                        assert!(block.len() >= 36, "MTP GPIO declaration");
+                        let id = u16::from_le_bytes(block[2..4].try_into().unwrap());
+                        assert!(id <= 255);
+                        let end = block[4..36].iter().position(|b| *b == 0).unwrap_or(32);
+                        let gpio_name = core::str::from_utf8(&block[4..4 + end]).unwrap();
+                        let pin = match (name, gpio_name) {
+                            ("multi-touch", "afe-reset") => 8,
+                            ("stm", "stm-reset") => 24,
+                            _ => panic!("unsupported MTP GPIO declaration"),
+                        };
+                        self.interfaces[iface].gpio = Some((id as u8, pin));
+                    }
+                    rest = &rest[4 + len..];
+                    if kind == 2 {
+                        break;
+                    }
+                }
+                if payload[20] == 0
+                    && !self.interfaces[iface].enabled
+                    && (matches!(name, "keyboard" | "stm")
+                        || name == "multi-touch" && self.firmware.is_some() && self.gpio.is_some())
+                {
+                    self.interfaces[iface].enabled = true;
+                    println!(
+                        "MTP interface {iface}: {name}, {} descriptor bytes",
+                        self.interfaces[iface].descriptor.len()
+                    );
+                    self.pending.push((0, alloc::vec![0xb4, iface as u8]));
+                    if name == "multi-touch" {
+                        self.upload(iface as u8);
+                    }
+                }
+            }
+            Some(0xf1) => {
+                assert!(payload.len() >= 2 && (payload[1] as usize) < 16);
+                let iface = &mut self.interfaces[payload[1] as usize];
+                iface.ready = true;
+                println!("MTP {} ready", iface.name);
+            }
+            Some(0xa0) => {
+                assert!(
+                    payload.len() >= 5 && (payload[1] as usize) < 16,
+                    "MTP GPIO request length"
+                );
+                let (id, pin) = self.interfaces[payload[1] as usize]
+                    .gpio
+                    .expect("MTP GPIO was not declared");
+                assert!(
+                    id == payload[2] && payload[4] == 3,
+                    "unsupported MTP GPIO operation"
+                );
+                let gpio = self.gpio.expect("MTP reset service");
+                sys::channel_write(gpio, &[pin], &[]).expect("MTP GPIO pulse");
+                let mut reply = [0u8; 4];
+                let mut handles = [Handle(0); 1];
+                let (length, count) =
+                    sys::channel_read(gpio, &mut reply, &mut handles, sys::after_ms(1000))
+                        .expect("MTP GPIO response");
+                for handle in &handles[..count] {
+                    let _ = sys::close(*handle);
+                }
+                assert!(
+                    length == 4 && count == 0 && i32::from_le_bytes(reply) == 0,
+                    "MTP GPIO rejected"
+                );
+                let mut ack = alloc::vec![0xa1, 0, 0, 0, 0];
+                ack.extend_from_slice(payload);
+                self.pending.insert(0, (0, ack));
+                println!("MTP reset GPIO {pin} pulsed");
+            }
+            _ => println!("MTP comm report: {payload:02x?}"),
+        }
+    }
+    fn work(&mut self) {
+        self.rt.work();
+        while io::read32(self.fifo + 0x402c) >= 4 {
+            self.receive
+                .extend_from_slice(&io::read32(self.fifo + 0x4028).to_le_bytes());
+            assert!(self.receive.len() <= MAX_FRAME, "MTP frame limit");
+            if self.receive.len() >= 8 {
+                let size = frame_size(&self.receive).expect("MTP FIFO framing");
+                if self.receive.len() == size {
+                    let frame = core::mem::take(&mut self.receive);
+                    self.frame(&frame);
+                }
+            }
+        }
+        if let Some(command) = self.command.as_ref() {
+            assert!(
+                sys::clock() < command.until,
+                "MTP command acknowledgement timeout"
+            );
+        }
+        if self.command.is_none() && !self.pending.is_empty() {
+            let (iface, payload) = self.pending.remove(0);
+            self.send(iface, &payload);
+        }
+        if let Some(seat) = self.seat.as_mut() {
+            seat.repeat();
+        }
+    }
+}
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).expect("MTP bootstrap");
+    let asc = map(&b, "asc");
+    let mailbox = map(&b, "mailbox");
+    let fifo = map(&b, "fifo");
+    let irq_regs = map(&b, "dockirq");
+    assert_eq!(
+        io::read32(asc + 0x44) & 16,
+        0,
+        "MTP already running; no retained-session contract"
+    );
+    let space = DmaSpace::platform(
+        b.handle("dma").expect("MTP DMA authority"),
+        b.value_u64("device").unwrap(),
+        16384,
+    )
+    .expect("MTP isolated DART");
+    let sram = (
+        b.value_u64("sram-base").unwrap(),
+        b.value_u64("sram-size").unwrap(),
+    );
+    let notification = sys::notify_create().unwrap();
+    let irq = IrqEvent::wired(
+        b.handle("irq").unwrap(),
+        b.value_u64("irq").unwrap() as u32,
+        notification,
+        1,
+        0,
+    )
+    .unwrap();
+    write32(irq_regs, 0);
+    write32(irq_regs + 4, 12);
+    let seat = b.handle("seat").map(|h| {
+        usbd::seat::Seat::new(
+            h,
+            b.value_u64("width").unwrap() as u32,
+            b.value_u64("height").unwrap() as u32,
+        )
+    });
+    let rt = Rtkit::new(mailbox, Some(space), sram);
+    let firmware = b.handle("firmware").map(|h| {
+        let size = sys::mem_size(h).unwrap();
+        assert!(size <= 1 << 20, "MTP firmware module limit");
+        let at = sys::vm_map(h, 0, size, 0, vm::READ).unwrap();
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
+        sys::vm_unmap(at, size).unwrap();
+        bytes
+    });
+    let mut mtp = Mtp {
+        rt,
+        fifo,
+        irq_regs,
+        irq,
+        interfaces: (0..16)
+            .map(|_| Interface {
+                name: String::new(),
+                seq: 0,
+                enabled: false,
+                ready: false,
+                descriptor: Vec::new(),
+                gpio: None,
+            })
+            .collect(),
+        receive: Vec::new(),
+        seat,
+        keyboard: [0; 8],
+        pending: Vec::new(),
+        command: None,
+        firmware,
+        firmware_buffer: None,
+        gpio: b.handle("gpio"),
+        pointer: Pointer::default(),
+    };
+    write32(asc + 0x44, 16);
+    mtp.rt.send(0, (6 << 52) | 0x220);
+    let until = sys::after_ms(5000);
+    while mtp.rt.ap != 0x20 || mtp.rt.iop != 0x20 {
+        assert!(sys::clock() < until, "RTKit startup timeout");
+        mtp.work();
+        pause();
+    }
+    println!("MTP RTKit running");
+    loop {
+        mtp.work();
+        write32(mtp.fifo + 4, 8);
+        write32(mtp.irq_regs + 4, 12);
+        write32(mtp.irq_regs, 8);
+        // One millisecond bounds management/log work while the data FIFO can wake immediately.
+        let _ = mtp.irq.wait(sys::after_ms(1));
+    }
+}

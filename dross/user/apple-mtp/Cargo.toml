@@ -1,0 +1,16 @@
+[package]
+name = "apple-mtp"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "apple-mtp"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt" }
+dross-abi = { path = "../../abi" }
+usbd = { path = "../usbd" }
+apple-rtkit = { path = "../apple-rtkit" }
