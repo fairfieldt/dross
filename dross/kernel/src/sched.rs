@@ -83,7 +83,9 @@ pub struct Thread {
     movable: bool,
     /// On the CPU it last ran on: from being picked until the switch away from it has saved its state.
     on_cpu: AtomicBool,
-    /// Queued because it was preempted (its slice ended, or a woken thread took the CPU), not woken: waiting for a CPU.
+    /// Queued because its time slice ended while it still had work: waiting for a CPU. Not set when a woken thread
+    /// takes the CPU, as when a pipe's reader wakes its writer: the two hand the CPU back and forth, and are best left
+    /// together (a pipe on the Mac Pro lost 13-19% when such a thread could move).
     preempted: AtomicBool,
     kstack: AtomicU64,
     ksp: UnsafeCell<u64>,
@@ -803,7 +805,7 @@ pub fn schedule() {
     match cur.state() {
         State::Running if !is_idle => {
             cur.set(State::Runnable);
-            cur.preempted.store(true, Ordering::Relaxed);
+            cur.preempted.store(now >= rq.slice_end, Ordering::Relaxed);
             rq.queue.push_back(cur.clone());
         }
         State::Running => {}
