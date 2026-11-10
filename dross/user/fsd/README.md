@@ -199,10 +199,12 @@ Syncs that arrive while the disk flushes share the next commit, and a mount-wide
 (SYNC_ON) is answered on a channel of its own, so lookups go on meanwhile.
 
 With 2 s flushes (`linux/rwfs/stall-test.py`, results/storage-serialization-20261109): beside a
-program appending and fsyncing without a pause, a small stat or open+read took at most 0.2 ms,
-against up to 8 s when fsd waited; beside one that also fsyncs its directory, 0.2 ms against
-4 s; beside unsynced writes, whose commits and checkpoints the timers start, 13 ms against 8 s.
-64 KiB reads of a file not yet read went at 32 MiB in 1.2 s, against 832 KiB in 20 s.
+program appending and fsyncing without a pause, a small stat or open+read took at most 1.1 ms,
+against up to 8 s when fsd waited; beside one that also fsyncs its directory, 0.8 ms against
+4 s; beside unsynced writes, whose commits and checkpoints the timers start, one of 1676 took
+1 s and the rest at most 1 ms, against up to 8 s. 64 KiB reads of a file not yet read went at
+32 MiB in 2.1 s, against 832 KiB in 20 s. A read the caches can't answer still waits for the flush
+in progress, and fsync still costs two flushes.
 
 A run of writes to open files shares one transaction, whichever files they go to. Any
 other operation that isn't a read ends it, as does a sync, the 5 s timer, or a transaction of
