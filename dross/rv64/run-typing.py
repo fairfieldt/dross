@@ -35,6 +35,10 @@ if a.port:
                 console.write(b'\x04')
                 console.until(b'rv64: shutdown unavailable; halted (success)',60)
             finally: console.close()
+    if a.initrd:
+        text=(a.out/'uart.log').read_bytes()
+        assert b'windowd graphics: AMD CEDAR' in text, 'GL run did not use Cedar'
+        assert b'using the CPU compositor' not in text and b'GPU stalled' not in text
     # run-unmatched preserves an immutable boot snapshot beside its logs.
     # The guest is now halted; retain hashes/logs and remove rebuildable images.
     for suffix in ('.Image', '.initrd'):

@@ -88,3 +88,24 @@ Preserve logs, commands and hashes in `results/`; delete task-owned build output
 and images after the runner and any VM have stopped. The build manifest contains
 image/module hashes. Preserve the tested source in Git as well: the base HEAD
 alone does not identify uncommitted diagnostic additions.
+
+## OpenGL comparison
+
+After building the CPU image, provide a Mesa SDK and matching RISC-V musl loader:
+
+```
+python3 dross/rv64/measure-typing-gl.py --out target/typing-measurement --evidence results/typing-gl-build --mesa /path/to/mesa-sdk --loader /path/to/ld-musl-riscv64.so.1
+```
+
+Inside the granted Five lease and board lock:
+
+```
+python3 dross/rv64/run-typing.py --image target/typing-measurement/typing.Image --initrd target/typing-measurement/gl/bundle --completion-marker 'typing-cost all checks passed' --out results/typing-gl-five --port /dev/cu.usbserial-211201 --seconds 900
+```
+
+This builds the production GL compositor, gpud and Unix server, with a minimal
+read-only root containing their libraries. The runner rejects CPU fallback and
+requires the AMD CEDAR renderer. Compare client builds using identical GL modules
+and Mesa/loader inputs. GL runs do not emit the diagnostic CPU compositor's frame
+trace; publication/acknowledgement still do not establish physical visibility.
+Use a new evidence/output directory for every run; existing logs are preserved.
