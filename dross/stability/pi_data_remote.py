@@ -103,7 +103,9 @@ def install_tree(runtime, tree, token):
                 'protected_before':before,'protected_after':after,'protected_unchanged':True}
     except BaseException:
         # The original destinations were absent. Move only our committed roots back.
-        for name in reversed(moved): (tree/name).replace(stage/name)
+        for name in reversed(moved):
+            destination = stage/name; destination.parent.mkdir(parents=True,exist_ok=True)
+            (tree/name).replace(destination)
         for parent in reversed(parents):
             if not any(parent.iterdir()): parent.rmdir()
         if protected(tree) != before: raise RuntimeError('protected data changed; keep controller custody')

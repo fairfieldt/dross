@@ -61,6 +61,19 @@ class PreservedPiData(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'differs'):pi_data_remote.install_tree(self.runtime,self.tree,'a'*32)
         self.assertFalse((self.tree/'opt/pi').exists());self.assertEqual(pi_data_remote.protected(self.tree),self.before)
 
+    def test_cleanup_failure_recreates_private_parents_and_rolls_back_all_roots(self):
+        stage=self.tree/('.dross-pi-'+'a'*32);actual=Path.rmdir;failed=[False]
+        def rmdir(path):
+            if path==stage/'usr' and not failed[0]:
+                failed[0]=True;raise OSError('injected staging cleanup failure')
+            return actual(path)
+        with patch.object(Path,'rmdir',rmdir):
+            with self.assertRaisesRegex(OSError,'staging cleanup'):pi_data_remote.install_tree(self.runtime,self.tree,'a'*32)
+        self.assertTrue(failed[0])
+        for name in pi_data_remote.ROOTS:self.assertFalse((self.tree/name).exists() or (self.tree/name).is_symlink())
+        pi_data_remote.verify_package(stage,pi_data_remote.package_manifest(self.runtime))
+        self.assertEqual(pi_data_remote.protected(self.tree),self.before)
+
     def test_source_program_is_bounded_below_linux_argument_limit(self):
         program=pi_data.program();compile(program,'remote','exec')
         self.assertLess(len(program.encode()),120000)
