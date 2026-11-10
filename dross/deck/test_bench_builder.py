@@ -49,7 +49,7 @@ class BenchBuilder(unittest.TestCase):
         self.assertLess(count0 * interval0, pause)
         self.assertLessEqual(count1 * interval1, desktop.BENCH_QUAKE_MS)
 
-    def test_quake_quits_well_after_the_timedemo(self):
+    def test_quake_quits_well_after_both_timedemos(self):
         cfg = desktop.BENCH_QUAKE_CFG.splitlines()
         aliases = {line.split()[1]: line.split('"')[1] for line in cfg if line.startswith('alias ')}
         def frames(word):
@@ -57,10 +57,12 @@ class BenchBuilder(unittest.TestCase):
         body = [line for line in cfg if not line.startswith('alias ')]
         self.assertEqual(body[0], 'timedemo demo1')
         self.assertEqual(body[-1], 'quit')
-        waits = sum(frames(word) for word in body[1:-1])
+        second = body.index('timedemo demo1', 1)
+        self.assertEqual(body[second - 1], 'vid_vsync 0')
         # demo1 is 969 frames; a margin covers loading, and quitting late costs only seconds at the console.
-        self.assertGreaterEqual(waits, 969 + 200)
-        self.assertLessEqual(waits, 2000)
+        for waits in [body[1:second - 1], body[second + 1:-1]]:
+            self.assertGreaterEqual(sum(frames(word) for word in waits), 969 + 200)
+            self.assertLessEqual(sum(frames(word) for word in waits), 1500)
 
     def test_fork_exec_script_reports_each_repetition(self):
         with tempfile.TemporaryDirectory() as directory:

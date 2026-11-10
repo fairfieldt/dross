@@ -90,15 +90,15 @@ def boot(directory):
                 'temp_c': spread([r[3] / 1000 for r in rows])}
     if 'gpu0' in samples:
         out['gpu0_clocks_idle'] = clocks(samples['gpu0'])
-    demo = [(us, m) for _, us, message in log for m in [TIMEDEMO.search(message)] if m and 'quake' in message]
-    if demo:
-        end, m = demo[-1]
-        out['quake'] = {'frames': int(m[1]), 'seconds': float(m[2]), 'fps': float(m[3])}
+    # The timedemos in order: at the display's refresh, then with vid_vsync 0.
+    demos = [(us, m) for _, us, message in log for m in [TIMEDEMO.search(message)] if m and 'quake' in message]
+    for (end, m), key in zip(demos, ['quake', 'quake_novsync']):
+        out[key] = {'frames': int(m[1]), 'seconds': float(m[2]), 'fps': float(m[3])}
         # gpu1's clocks while the timedemo ran: samples logged between its start and its result.
         start = end - float(m[2]) * 1e6
         rows = [r for r in samples.get('gpu1', []) if start <= r[0] <= end]
         if rows:
-            out['gpu1_clocks_during_timedemo'] = clocks(rows)
+            out[key]['gpu1_clocks'] = clocks(rows)
     return out
 
 
@@ -115,8 +115,10 @@ def summary(out):
                        ('round_trip_ns', lambda b: b['round_trip_ns']['median']),
                        ('fork_exec_us', lambda b: b['fork_exec_us']['median']),
                        ('quake_fps', lambda b: b['quake']['fps']),
+                       ('quake_novsync_fps', lambda b: b['quake_novsync']['fps']),
                        ('cpu0_mhz_alone', lambda b: b['cpu_mhz']['pass1']['alone']['median']),
-                       ('gpu1_sclk_mhz', lambda b: b['gpu1_clocks_during_timedemo']['sclk_mhz']['median'])]:
+                       ('gpu1_sclk_mhz', lambda b: b['quake']['gpu1_clocks']['sclk_mhz']['median']),
+                       ('gpu1_sclk_mhz_novsync', lambda b: b['quake_novsync']['gpu1_clocks']['sclk_mhz']['median'])]:
         values = []
         for b in passed:
             try:
