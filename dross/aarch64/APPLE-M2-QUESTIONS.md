@@ -53,6 +53,12 @@ The first target is J413/T8112; J415 is a separate board-validation task.
    concrete partition sizes/layout separately before allocation. This decision
    does not select a partition or encryption policy. The initial implementation
    can reuse the existing native `fsd`/ext4 path.
+10. **Power architecture:** the owner chose “Shared power service with platform
+    backends.” Common policy and driver coordination belong in userspace;
+    ACPI/Apple mechanisms remain platform-specific.
+11. **Speaker safety:** the owner confirmed that speaker protection is required.
+12. **Source integration:** useful committed Servo work may be pulled into the
+    M2 branch when it helps. This does not require a separate confirmation.
 
 ## Setup evidence and remaining checks
 

@@ -88,6 +88,10 @@ The owner confirmed these choices on 2026-11-10:
 - Initial internal-SSD support targets a dedicated dross filesystem. APFS file
   access is deferred. Preserve macOS and Recovery; review the concrete partition
   layout separately before any allocation.
+- Use one shared userspace power service with platform-specific backends,
+  retaining the existing Deck coordination/failure rules where applicable.
+- Speaker protection is required for internal speaker support.
+- Integrating useful committed Servo work into this branch is authorized.
 
 The [Deck hardware notes](../deck/README.md#hardware-and-recovery) identify the
 hub's RTL8153 (`0bda:8153`) and the Cruzer serial `4C530000270104204405`, FAT UUID

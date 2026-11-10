@@ -159,8 +159,9 @@ listed feature has a reusable implementation.
 
 ## Architecture decisions and questions
 
-Decisions 1, 2 and 6 are confirmed. The remaining items are shared architecture
-work; several answers depend on hardware experiments.
+Decisions 1, 2, 4 and 6 are confirmed, and speaker protection in item 5 is
+required. Items 3 and the remaining audio API work are engineering tasks.
+Items 7, 8 and 9 below state the remaining baseline questions explicitly.
 
 ### 1 GPU trust and enforcement
 
@@ -194,14 +195,17 @@ safe resize/close; retaining inherited scanout does not relax those gates.
 
 ### 3 GPU memory and presentation
 
-**How do ordinary native Memory objects become safe GPU and display resources?**
-Keep 4 KiB CPU pages, but require complete device translation granules, account
-for padding and retain independent mappings until hardware completes. Prove
-Honeykrisp's import requirements instead of assuming the D700 host-memory import
-extension works unchanged. Start with checked output and copies; promote import
-or direct presentation only after correctness and end-to-end benefit are shown.
-The current D700 private CRTC protocol also needs a portable display boundary
-before DCP can implement it cleanly.
+**Engineering work; no additional owner decision is needed for the baseline.**
+Preserve the native Memory/window and wgpu interfaces, with 4 KiB CPU pages.
+The AGX backend must safely accommodate the GPU's translation granules, account
+for padding and keep buffers alive until hardware finishes. Prove Honeykrisp's
+import requirements rather than assuming the D700 import path works unchanged.
+
+The accepted initial display path permits checked output and copies. Promote
+import or direct presentation only after correctness and end-to-end benefit are
+shown. A concrete application ABI change or an unexpected hardware constraint
+would come back for review. The later DCP work also needs a portable display
+boundary in place of the D700-specific private CRTC protocol.
 
 ### 4 System sleep and shared power ownership
 
@@ -212,8 +216,10 @@ carrying ACPI PM1 values, not a public application power API. The
 pause/restore and models failures, but it is a hardware acceptance fixture with
 fixed participants and ACPI stages.
 
-**Proposed direction: one shared userspace power service, with platform-specific
-entry/wake backends.** Reuse the existing retention and failure rules. Add a
+**Confirmed by the owner, 2026-11-10: “Shared power service with platform
+backends.”** One userspace service owns common policy and coordinates driver
+quiesce/resume; platform backends implement ACPI or Apple entry/wake details.
+Reuse the existing retention and failure rules. Add a
 portable participant/dependency contract for quiesce, retained resources,
 restore and thaw. Keep ACPI register values private to the x86 path and add an
 Apple mechanism without changing the accepted x86 contract opportunistically.
@@ -228,11 +234,17 @@ require hardware experiments.
 
 ### 5 Audio service and protection
 
+**Confirmed by the owner: speaker protection is required.** It needs authority
+to silence the amplifiers independently of an application's behavior, and must
+participate in suspend and recovery.
+
+The remaining point is engineering work, not another safety-policy decision.
 The current [audio API](../../user/audiod/README.md) handles finite clips and an
-HDA backend. **What shared stream/capture API and service ownership do we want
-before adding Apple audio?** Keep the public client contract hardware-neutral.
-Speaker protection needs authority to silence the amplifiers independently of
-an application's behavior, and must participate in suspend and recovery.
+HDA backend. Extend shared native audio toward continuous playback, capture,
+mixing, cancellation and bounded buffer ownership, with hardware-specific
+backends. Apple audio should use that common client contract. Concrete format,
+latency and routing requirements can be established with the application and
+hardware fixtures; they do not require choosing a separate Apple audio API.
 
 ### 6 Internal storage authority and data layout
 
@@ -251,20 +263,29 @@ implementation question.
 
 ### 7 Wireless control and credentials
 
-**Where should scan/join/radio policy and credentials live across Wi-Fi drivers?**
-Reuse OETH for data, with a separate shared control service and restricted
-credential access. Keep Apple firmware details private. The Deck's Realtek
-station machinery does not settle the Broadcom control or authentication split.
+**Question: should Settings use one Wi-Fi control API for all supported radios,
+including the Deck and M2, for scan, join, disconnect and radio enable/disable?**
+Recommended baseline: yes. A shared control service owns policy and restricted
+credential access; each hardware backend implements the chip/firmware-specific
+operations and authentication split required by its hardware. Ordinary
+applications continue using the existing network service, without receiving
+Wi-Fi credentials or raw radio controls. Reuse OETH for packet data.
 
 ### 8 Firmware and device recovery
 
-**What is the common lifecycle for firmware owners and reusable device authority?**
-The current [DART backend](../../kernel/src/platform/aarch64/dart.rs) retains
-backing until reboot after teardown. Transparent restart needs a proven device
-stop/reset, revoked old capabilities and a fresh ownership generation. Shared
-buses and coprocessors also need explicit dependency ownership. Keep firmware
-cohorts, extraction hashes and compatibility in deployment metadata; never reset
-a shared coprocessor opportunistically from an unrelated driver.
+**Question: after a driver fails, should normal operation try safe local recovery,
+leave a noncritical device offline if that fails, and reboot only when a critical
+device cannot be safely recovered?** That is the recommended baseline. Critical
+dependencies must be defined in the platform graph; this is not an automatic
+whole-machine reboot for every peripheral failure.
+
+Memory safety and retained ownership are engineering requirements. The current
+[DART backend](../../kernel/src/platform/aarch64/dart.rs) retains backing until
+reboot after teardown. Local restart needs a proven device stop/reset, revoked
+old capabilities and a fresh ownership generation. Shared buses and coprocessors
+need explicit dependency ownership. Uncertain DMA backing stays pinned even
+when the affected device is left offline. The initial M2 implementation may
+still need reboot recovery where local reset has not been proven.
 
 The session watchdog currently proves that its feeder is alive, not that every
 desktop service is healthy. Driver-health policy and escalation from local
@@ -272,12 +293,18 @@ recovery to machine reset remain part of this lifecycle work.
 
 ### 9 Independent boot and platform services
 
-**Which boot and platform contracts replace host-provided state?** Package the
-kernel, native services and pinned firmware for independent loading; provide
-trusted time, entropy, persistent settings and update rollback. Device discovery
-currently includes J413-specific resource extraction in the kernel. Extend
-scoped device/bus providers as real consumers arrive rather than turning init
-into a second Linux device model or exposing whole SoC address ranges.
+**Question: should the normal installed system boot from Startup Options without
+pinkerton or a USB development cable, while keeping macOS available?**
+Recommended baseline: yes; an external data disk can remain attached during
+early development. Tethered m1n1 remains a development/debugging route.
+
+Packaging, boot protocols and platform services are engineering work: provide
+the kernel, native services, pinned firmware, trusted time, entropy, persistent
+settings and update rollback. Keep firmware cohorts, extraction hashes and
+compatibility in deployment metadata. Device discovery currently includes
+J413-specific resource extraction in the kernel. Extend scoped device/bus
+providers as consumers arrive. The permission to integrate useful Servo work is
+recorded in the plan; integrate committed source with a matching tested build.
 
 ## Evidence and review
 
