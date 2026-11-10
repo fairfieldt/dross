@@ -96,6 +96,14 @@ pub fn audit_test() {
     for size in [0, 1, MAX_ALLOCATION + 4096] {
         assert!(allocate(size).is_err());
     }
+    if !crate::mem::overlaps_ram(0, 1 << 32) {
+        // Apple RAM starts above the identity DMA API's 32-bit aperture. Its unavailable allocation must still roll back.
+        assert!(matches!(allocate(8192), Err(Error::NoMemory)));
+        assert_eq!(BYTES.load(Ordering::Acquire), 0);
+        assert_eq!(account.stats()[0], baseline, "unavailable physical DMA rollback");
+        crate::println!("dma: no RAM below 4 GiB; unavailable physical DMA rollback passed");
+        return;
+    }
     {
         let allocation = allocate(8192).unwrap();
         assert_eq!(allocation.physical() % 4096, 0);
