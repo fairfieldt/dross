@@ -109,9 +109,17 @@ pub fn child(entry: u64) -> u64 {
 pub fn kernel_leaf(pa: u64) -> u64 {
     pa | VALID | TABLE | ACCESSED | SHAREABLE | ATTR_NORMAL | PXN | UXN
 }
-#[cfg(feature = "audit-test")]
 pub fn leaf_writable(entry: u64) -> bool {
     entry & AP_READ_ONLY == 0
+}
+/// The same leaf, read-only.
+pub fn leaf_read_only(entry: u64) -> u64 {
+    entry | AP_READ_ONLY
+}
+/// Drops this CPU's translation of the page at `va`, in every address space.
+pub fn flush_page(va: u64) {
+    // SAFETY: invalidates one page's translations on this CPU.
+    unsafe { core::arch::asm!("dsb nshst", "tlbi vaale1, {}", "dsb nsh", "isb", in(reg) va >> 12) };
 }
 /// The trap handler passes `fault` the access it decoded.
 #[cfg(feature = "audit-test")]

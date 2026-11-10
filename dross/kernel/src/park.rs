@@ -57,7 +57,8 @@ impl Drop for WordRef {
     }
 }
 fn word_in_memory(mem: Arc<Memory>, off: u64) -> WordRef {
-    let key = (mem.page_phys((off / 4096) as usize) as usize, off % 4096);
+    // By the page's frame, not its physical address, which a copy-on-write break changes under a waiter.
+    let key = (mem.page_identity((off / 4096) as usize), off % 4096);
     let cell = WORDS.lock().entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(Word { waiters: Default::default(), woken: Vec::new(), next: 0 })))
         .clone();
