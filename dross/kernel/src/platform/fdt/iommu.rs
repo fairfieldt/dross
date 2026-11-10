@@ -5,6 +5,12 @@ use dross_abi::Error;
 pub fn present() -> bool {
     false
 }
+pub fn bdf_kernel_owned(_: u16) -> bool {
+    false
+}
+pub fn kernel_mmio_owned(_: u64, _: u64) -> bool {
+    false
+}
 pub enum Domain {}
 impl Domain {
     pub fn new() -> Result<Self, Error> {

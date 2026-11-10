@@ -31,7 +31,8 @@ struct Function {
 }
 
 struct Pcid {
-    ecam: u64,
+    /// Mapped runs of the ECAM window: (offset from its base, length, address), in order.
+    ecam: Vec<(u64, u64, u64)>,
     first_bus: u8,
     last_bus: u8,
     physical: Handle,
@@ -78,16 +79,21 @@ impl Pcid {
         for &handle in handles { let _ = sys::close(handle); }
         reply.map(|r| r.to_vec())
     }
-    fn cfg(&self, bdf: u16, off: u16) -> u64 {
-        self.ecam + ((((bdf >> 8) as u64) - self.first_bus as u64) << 20 | ((bdf & 0xff) as u64) << 12) + off as u64
+    /// The mapped address of a function's configuration register, or None for a function the kernel keeps
+    /// (its page was refused, so it reads as absent and ignores writes).
+    fn cfg(&self, bdf: u16, off: u16) -> Option<u64> {
+        let at = ((((bdf >> 8) as u64) - self.first_bus as u64) << 20 | ((bdf & 0xff) as u64) << 12) + off as u64;
+        let i = self.ecam.partition_point(|&(start, _, _)| start <= at).checked_sub(1)?;
+        let (start, len, mapped) = self.ecam[i];
+        (at < start + len).then(|| mapped + at - start)
     }
     fn r32(&self, bdf: u16, off: u16) -> u32 {
-        // SAFETY: inside the mapped ECAM window.
-        unsafe { (self.cfg(bdf, off & !3) as *const u32).read_volatile() }
+        // SAFETY: inside a mapped run of the ECAM window.
+        self.cfg(bdf, off & !3).map_or(u32::MAX, |at| unsafe { (at as *const u32).read_volatile() })
     }
     fn w32(&self, bdf: u16, off: u16, v: u32) {
         // SAFETY: as above.
-        unsafe { (self.cfg(bdf, off & !3) as *mut u32).write_volatile(v) }
+        if let Some(at) = self.cfg(bdf, off & !3) { unsafe { (at as *mut u32).write_volatile(v) } }
     }
     fn read(&self, bdf: u16, off: u16, size: u8) -> u32 {
         let v = self.r32(bdf, off) >> ((off & 3) * 8);
@@ -99,7 +105,7 @@ impl Pcid {
     }
     fn write(&self, bdf: u16, off: u16, size: u8, value: u32) {
         // Adjacent status may contain W1C bits; use the actual bus width.
-        unsafe { pcid::ecam::write(self.cfg(bdf,off),size,value); }
+        if let Some(at) = self.cfg(bdf, off) { unsafe { pcid::ecam::write(at,size,value); } }
     }
 
     fn capability(&self, bdf: u16, id: u8) -> Option<u16> {
@@ -171,7 +177,8 @@ impl Pcid {
                     let bdf = (bus as u16) << 8 | dev << 3 | f;
                     let id = self.r32(bdf, 0);
                     if id & 0xffff == 0xffff {
-                        if f == 0 {
+                        // A kernel-kept function 0 still leaves its siblings to look for.
+                        if f == 0 && self.cfg(bdf, 0).is_some() {
                             break;
                         }
                         continue;
@@ -313,7 +320,7 @@ impl Pcid {
                 let i = self.owned(r.bdf, client)?;
                 let notification = *sent.first().ok_or(Error::InvalidArgs)?;
                 let bdf = self.functions[i].info.bdf;
-                let (irq, addr, data) = sys::irq_msi(self.irq, notification, r.a, r.b)?;
+                let (irq, addr, data) = sys::irq_msi(self.irq, notification, r.a, r.b, Some(bdf))?;
                 let _ = sys::close(notification);
                 if let Some(cap) = self.functions[i].msi_cap {
                     for old in self.functions[i].irqs.drain(..) {
@@ -542,8 +549,14 @@ fn main(boot: Handle) -> i32 {
     let buses: Vec<u8> = b.value("ecam-buses").unwrap_or("0 0").split(' ').filter_map(|v| v.parse().ok()).collect();
     let (first, last) = (buses[0], buses[1]);
     let size = ((last - first) as u64 + 1) << 20;
-    let mem = sys::mem_physical(ecam_res, base, size).expect("ecam memory");
-    let ecam = sys::vm_map(mem, 0, size, 0, vm::READ | vm::WRITE).expect("ecam map");
+    // The kernel refuses the AMD IOMMU function's page: map around it. Kernel-owned functions still mapped (the
+    // Deck's LPC bridge) are filtered through kernel-owned-bdfs as before.
+    let ecam: Vec<_> = sys::map_physical_runs(ecam_res, base, size, vm::READ | vm::WRITE).expect("ecam map")
+        .into_iter().map(|(phys, len, at)| (phys - base, len, at)).collect();
+    let refused = (size - ecam.iter().map(|r| r.1).sum::<u64>()) / 4096;
+    if refused != 0 {
+        println!("{refused} configuration pages kept by the kernel");
+    }
     let mut p = Pcid {
         ecam,
         first_bus: first,

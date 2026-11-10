@@ -40,8 +40,16 @@ fn enable(source: u32, cpu: u32, on: bool) {
         core::arch::asm!("fence iorw, iorw");
     }
 }
-/// The PLIC needs nothing from each hart.
-pub fn init_cpu() {}
+/// Opens this hart's S-mode context. OpenSBI's warm init of a hart started later through HSM sets its S-mode
+/// threshold to 7, masking every source, after `init` set it to 0 (OpenSBI lib/utils/irqchip/plic.c,
+/// plic_warm_irqchip_init), so sources bound to any hart but the boot hart were never delivered.
+pub fn init_cpu() {
+    let hart = crate::cpu::this().apic_id;
+    let index = CONTEXTS.lock().iter().find(|&&(h, _)| h == hart).map(|c| c.1);
+    if let Some(index) = index {
+        write(0x20_0000 + index as u64 * 0x1000, 0);
+    }
+}
 pub fn init(fdt: &fdt::Fdt<'_>) {
     let plic = fdt
         .find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])
@@ -87,7 +95,7 @@ pub struct Interrupt {
 /// Whether `IRQ_BIND` and `IRQ_ACK` have wired lines to work on.
 pub const WIRED: bool = true;
 impl Interrupt {
-    pub fn msi(_: u32, _: Arc<Notification>, _: u64) -> Result<Self, Error> {
+    pub fn msi(_: u32, _: Arc<Notification>, _: u64, _: Option<u16>) -> Result<Self, Error> {
         Err(Error::NotFound)
     }
     pub fn bind(
@@ -150,6 +158,18 @@ impl Drop for Interrupt {
         sources[self.source as usize] = None;
     }
 }
+/// Completes a claim this context took for a source it no longer owns: closed, or rebound to another hart
+/// while the claim was in flight. The PLIC ignores a completion for a source that isn't enabled for the
+/// context, which would leave the gateway in service and the line dead, so enable it for this context just
+/// long enough to complete, as Drop does. The caller holds SOURCES, which serializes enable updates.
+fn complete_foreign(source: u32, cpu: u32) {
+    enable(source, cpu, true);
+    write(0x20_0004 + context(cpu) as u64 * 0x1000, source);
+    unsafe {
+        core::arch::asm!("fence iorw, iorw");
+    }
+    enable(source, cpu, false);
+}
 pub fn dispatch() {
     let cpu = crate::cpu::index();
     let claim = 0x20_0004 + context(cpu) as u64 * 0x1000;
@@ -161,22 +181,24 @@ pub fn dispatch() {
         let mut delivery = None;
         {
             let mut sources = SOURCES.lock();
-            if let Some(Some(b)) = sources.get_mut(source as usize) {
-                assert_eq!(cpu, b.cpu);
-                assert!(!b.claimed, "PLIC source claimed twice without completion");
-                b.claimed = true;
-                enable(source, cpu, false);
-                delivery = Some((b.notification.clone(), b.bits));
+            match sources.get_mut(source as usize) {
+                Some(Some(b)) if b.cpu == cpu && !b.claimed => {
+                    b.claimed = true;
+                    enable(source, cpu, false);
+                    delivery = Some((b.notification.clone(), b.bits));
+                }
+                Some(Some(b)) => {
+                    // Rebound to another hart mid-claim (or a second claim, which the masking after a
+                    // claim should prevent). Release the gateway so a level still asserted reaches the
+                    // owner, and tell the owner in case this was an edge.
+                    delivery = Some((b.notification.clone(), b.bits));
+                    complete_foreign(source, cpu);
+                }
+                _ => complete_foreign(source, cpu),
             }
         }
         if let Some((n, bits)) = delivery {
             n.signal(bits);
-        } else {
-            // An unexpected enabled source still needs completion before it is
-            // masked; otherwise its gateway could remain in service forever.
-            let _sources = SOURCES.lock();
-            write(claim, source);
-            enable(source, cpu, false);
         }
     }
 }

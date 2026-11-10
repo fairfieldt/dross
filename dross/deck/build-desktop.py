@@ -241,6 +241,49 @@ def launcher_line(args, values):
             + (f'%proxy={proxy} ' if proxy else '') + server + values)
 
 
+# ACPI NVS pages the S3 fixture's ACPI checks read (results/deck-20261105-power/dc-m-cycles/init-cycles.conf).
+NVS_CPNV = 0x7cf78000
+NVS_CPM = 0x7cf7a000
+
+
+def s3_lines(conf, args, geometry, values):
+    """--s3-cycles: give the drivers private power channels, park storage, start the session, then let system-pmcheck
+    take the machine through N real S3 cycles (user/system-pmcheck/POWER.md) before the reboot."""
+    def power(head, match, channel, grant):
+        """Grants `channel` as `grant` to the one line starting with `head` and containing `match`."""
+        lines = [i for i, line in enumerate(conf) if line.startswith(head) and match in line]
+        if len(lines) != 1:
+            raise ValueError(f'expected one {head!r} line with {match!r}')
+        conf[lines[0]] = conf[lines[0]].replace(head, f'{head}@{channel}={grant} ', 1)
+        conf.insert(lines[0], f'channel {channel}')
+    power('native usbd ', '@ethernet=ethernet', 'usb-power0', 'power')
+    power('native usbd ', '%controller=0x0404', 'usb-power1', 'power')
+    power('native deck-input ', '', 'touch-power', 'power')
+    power('start gpud ', '', 'gpu-supervisor', 'supervisor')
+    seconds = 390 + 120 * args.s3_cycles
+    conf[:] = [f'native deck-watchdog @watchdog=resource/physical %seconds={seconds}'
+               if line.startswith('native deck-watchdog') else line for line in conf]
+    conf += [
+        'channel storage-ready', 'native deck-park @storage-ready=ready',
+        'require storage-ready 45000 6465636b2d7061726b2073746f726167652d72656164790a',
+        'native-check acpi-nvscheck 0 @nvs-cpnv=cpnv @nvs-cpm=cpm',
+        f'check oscar-scanoutcheck 0 @display=display @+scanout=scanout @gpu-scanoutcheck=gpu '
+        f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}',
+        'channel window-power',
+        'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
+        'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal @window-power=power '
+        '@gpu-session=gpu @module/oscar-windowd-gpu=module/oscar-windowd-gpu @module/oscar-terminal=module/oscar-terminal '
+        f'{font_grants()} %app=terminal %client-width=800 %client-height=500 {geometry} {values}',
+        'sleep 15000',
+        'channel platform-ready',
+        'native system-pmcheck @platform-ready=ready @touch-power=touch @window-power=window @gpu-supervisor=gpu '
+        '@usb-power0=usb0 @usb-power1=usb1 @acpi-power=acpi @pcid-power=pci-power @resource/system=system '
+        f'%stage=sleep %cycles={args.s3_cycles} %cpu=0',
+        f'require platform-ready {120000 + 60000 * args.s3_cycles} 73797374656d2d706d636865636b2072656164790a',
+        'check busybox 0 cat /etc/dross-build.json',
+        'reboot', f'sleep {check_observation_ms(args)}']
+
+
 def check_observation_ms(args):
     # A cold8MiB Wi-Fi phase took46.8s in results/deck-20261104/boot113/host-proof/report.json.
     # Keep a finite window for the current ONET/SSH proof after desktop/PTY checks.
@@ -276,6 +319,9 @@ def main(profile="deck"):
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
+    parser.add_argument('--s3-cycles', type=int, metavar='N',
+                        help='with --check --display-core: N real S3 cycles through system-pmcheck after the checks, then reboot')
+    parser.add_argument('--pm-probe', action='store_true', help='kernel with pm-probe: S3 stages and log lines in CMOS (deck/pm-marks.py)')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
     parser.add_argument('--boot-return-policy', type=Path, help='frozen boot.return from stability/boot_return_policy.py; full named-SD image only')
     parser.add_argument('--sd-data', action='store_true', help='mount the prepared microSD data partition at /data')
@@ -297,6 +343,9 @@ def main(profile="deck"):
     args = parser.parse_args()
     args.profile = profile
     args.full_check = args.check and (args.data or args.sd_data) and args.quake_data is not None
+    if args.s3_cycles is not None and (profile != 'deck' or not args.check or not args.display_core
+                                       or not 1 <= args.s3_cycles <= 10 or args.data or args.wifi_credentials):
+        parser.error('--s3-cycles N (1-10) is for a Deck --check --display-core image without --data or Wi-Fi')
     if args.sd_data:
         args.data = True
         if profile != 'deck' or not re.fullmatch('[0-9a-f]{40}', args.source_sha or ''):
@@ -384,8 +433,12 @@ def main(profile="deck"):
         subprocess.run(['cargo', 'build', '--release', '--features', 'native',
             '--target', 'x86_64-unknown-none', '--target-dir', str(OUT / 'wifi-cargo')],
             cwd=driver / 'wifi', check=True)
-    run(['cargo', 'build', '-p', 'dross', '--features', 'unix', '--release',
+    run(['cargo', 'build', '-p', 'dross', '--features', 'unix,pm-probe' if args.pm_probe else 'unix', '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', target])
+    if args.s3_cycles:
+        run(['cargo', 'build', '-p', 'system-pmcheck', '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
+        run(['cargo', 'build', '-p', 'deck-park', '--features', 'native', '--release',
+             '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd', '-p', 'fsd',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     if args.sd_data:
@@ -442,6 +495,8 @@ def stage(args, mesa, target):
     gpu = desktop / 'target/gpu-musl/bin'
     busybox = unix / 'src/busybox-1.37.0'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
+    if args.s3_cycles:
+        files.update({name: (binaries / name).read_bytes() for name in ['system-pmcheck', 'deck-park', 'acpi-nvscheck']})
     if args.data:
         files['fsd'] = (binaries / 'fsd').read_bytes()
     if getattr(args, 'sd_data', False):
@@ -484,7 +539,8 @@ def stage(args, mesa, target):
     geometry = ('%width=$display-width %height=$display-height %stride=$display-stride '
                 '%format=$display-format %offset=0 %rotation=90 %gpu-bus=4')
     gpu_channels, gpud_clients = gpu_clients(['gpu-vkcheck', 'gpu-vkshare', 'gpu-raycheck']
-        + (['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck'] if args.check else ['gpu-session', 'gpu-launcher'])
+        + (['gpu-scanoutcheck', 'gpu-session'] if args.s3_cycles else
+           ['gpu-scanoutcheck', 'gpu-windowpowercheck', 'gpu-sessioncheck'] if args.check else ['gpu-session', 'gpu-launcher'])
         + (['gpu-check-windowd', 'gpu-check-launcher'] if args.full_check else []))
     conf = ['check-timeout 240000' if args.full_check else 'check-timeout 45000', 'channel acpi-ready', *gpu_channels]
     acpi_args = ['@acpi=firmware', '@acpi-ready=ready', '%stage=initialize', '%cpu=0', '%ecam=$ecam']
@@ -494,6 +550,12 @@ def stage(args, mesa, target):
     for i, (address, size) in enumerate(ACPI_REGIONS):
         conf.append(f'physical acpi-region{i} {address:#x} {size:#x}')
         acpi_args.append(f'@acpi-region{i}=region/{address:#x}/{size:#x}')
+    if args.s3_cycles:
+        conf[1:1] = ['channel pcid-power']
+        conf += ['channel acpi-power', 'ioport acpi-rtc 0x70 0x2',
+                 f'physical nvs-cpnv {NVS_CPNV:#x} 0x1000', f'physical nvs-cpm {NVS_CPM:#x} 0x1000']
+        acpi_args += ['@acpi-power=control', '@acpi-rtc=ports/0x70/0x2', '%wake-vector=$pm-wake-vector',
+                      '%rtc-nmi-mask=0', f'@+nvs-cpm=region-ro/{NVS_CPM:#x}/0x1000/{NVS_CPM + 0x38:#x}/0x93']
     conf += ['native acpid ' + ' '.join(acpi_args),
              'require acpi-ready 15000 41435031000000000100000001000000']
     conf += [
@@ -520,7 +582,9 @@ def stage(args, mesa, target):
         f'check busybox 0 @gpu-vkshare=gpu env {environment} /usr/bin/oscar-vkshare --bus 4',
         f'check busybox 0 @gpu-raycheck=gpu env {environment} /usr/bin/oscar-raycheck --bus 4',
     ]
-    if args.check:
+    if args.s3_cycles:
+        s3_lines(conf, args, geometry, values)
+    elif args.check:
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout @gpu-{fixture[6:]}=gpu '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')

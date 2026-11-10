@@ -833,7 +833,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
-            if crate::pm::configuration_mmio_owned(phys, size) {
+            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) {
                 return Err(Error::AccessDenied);
             }
             if mem::overlaps_ram(phys, size) {
@@ -1410,7 +1410,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::IRQ_MSI => {
             let t = p.handles.lock();
-            let r = get_obj!(t, a[0] as u32, Resource, 0)?;
+            let r = get_obj!(t, a[0] as u32, Resource, rights::WRITE)?;
             let n = get_obj!(t, a[1] as u32, Notification, rights::SIGNAL)?;
             drop(t);
             let cpu = if a[3] == u64::MAX {
@@ -1418,7 +1418,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             } else {
                 u32::try_from(a[3]).map_err(|_| Error::InvalidArgs)?
             };
-            let irq = Arc::new(Interrupt::msi(cpu, n, a[2])?);
+            let requester = match a[5] {
+                0 => None,
+                r if r & !(dross_abi::irq::REQUESTER | 0xffff) == 0 && r & dross_abi::irq::REQUESTER != 0 => Some(r as u16),
+                _ => return Err(Error::InvalidArgs),
+            };
+            if requester.is_some_and(crate::iommu::bdf_kernel_owned) {
+                return Err(Error::AccessDenied);
+            }
+            let irq = Arc::new(Interrupt::msi(cpu, n, a[2], requester)?);
             r.charge_msi(&irq)?;
             let mut out = [0u8; 12];
             out[..8].copy_from_slice(&irq.msi_address.to_le_bytes());
@@ -1446,7 +1454,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
         }
         sys::DMA_DOMAIN_CREATE => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
                 return Err(Error::NotFound);
@@ -1455,11 +1463,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_ATTACH => {
             let t = p.handles.lock();
-            let d = get_obj!(t, a[0] as u32, Domain, 0)?;
-            let r = get_obj!(t, a[1] as u32, Resource, 0)?;
+            let d = get_obj!(t, a[0] as u32, Domain, rights::WRITE)?;
+            let r = get_obj!(t, a[1] as u32, Resource, rights::WRITE)?;
             drop(t);
             r.check(Kind::Iommu, 0, 1)?;
             let bdf = u16::try_from(a[2]).map_err(|_| Error::InvalidArgs)?;
+            if crate::iommu::bdf_kernel_owned(bdf) {
+                return Err(Error::AccessDenied);
+            }
             d.attach(bdf).map(|_| 0)
         }
         sys::DMA_MAP => {

@@ -479,17 +479,25 @@ fn sdhci(io: &mut impl Io, report: &mut Report) -> Result<()> {
     }
     // Version4.00 is distinct from the opt-in v4 operating mode (Linux
     // sdhci_enable_v4_mode). Exact O2 SEABIRD1 uses common sdhci_reset, with
-    // no CQE/SD Express setup. Qualify only an empty, unpowered legacy-mode
-    // instance without advertised extended engines, never a live v4 engine.
+    // no CQE/SD Express setup. Qualify only a legacy-mode instance without
+    // advertised extended engines, never a live v4 engine. Firmware leaves a
+    // present card powered (3.3 V bus, SD clock on, SDMA or 32-bit ADMA2
+    // selected); that is accepted only if nothing is in flight right now:
+    // no command or data inhibit, no transfer, card not busy (DAT0 high).
+    // Reset-all then turns bus power and clock off without a card command,
+    // as removing the card would.
     let legacy_v4 = version & 0xff == 3;
     if legacy_v4 {
         let extended_caps = (1 << 3) | (1 << 27) | (1 << 28) | (1 << 31); // UHS2/ADMA3/VDD2/HS400
+        let dma_select = snapshot.host_control & 0x18;
+        let busy = state & SD_ACTIVE != 0 || state & SD_CARD_PRESENT != 0 && power & 1 != 0 && state & SD_DAT0 == 0;
         if snapshot.capabilities2 & extended_caps != 0
             || host_control2 != 0
-            || snapshot.host_control & 0xd8 != 0
-            || state & (SD_CARD_PRESENT | SD_ACTIVE | 0xf8000000) != 0
-            || power != 0
-            || clock & 0x0d != 0
+            || snapshot.host_control & 0xc0 != 0
+            || !matches!(dma_select, 0 | 0x10)
+            || state & 0xf8000000 != 0
+            || busy
+            || power & !0x0f != 0
             || (snapshot.interrupt_status | snapshot.interrupt_enable | snapshot.signal_enable)
                 & 0x4000
                 != 0

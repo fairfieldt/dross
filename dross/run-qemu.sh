@@ -1,13 +1,13 @@
 #!/bin/sh
 # Boots dross in QEMU (q35, OVMF) shaped like a Mac Pro 6,1: an Ivy Bridge CPU with 24 threads, an Intel
-# IOMMU without interrupt remapping, the kernel log on stdio (and in target/qemu.log), plus QEMU's edu test
+# IOMMU with interrupt remapping, the kernel log on stdio (and in target/qemu.log), plus QEMU's edu test
 # device for the driver path, and a USB keyboard and mouse on an xHCI controller (typed on through the
 # monitor). Exits 0 when init reports that every check passed and the IOMMU stopped the edu driver's deliberate
 # DMA to an unmapped address.
 # NETBOOT=1 boots the network-boot loader (kernel and modules built in) from an otherwise empty volume.
 # KVM where there is one; ACCEL chooses otherwise.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
-#   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi and an AMD CPU.
+#   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi (with interrupt remapping) and an AMD CPU.
 #   CPU=host replaces the CPU model (KVM only).
 #   USB_HUBS=1 or 2 puts the keyboard and mouse behind hubs instead of on root ports.
 set -eu
@@ -24,11 +24,15 @@ esac
 # CPU=host under KVM covers what Ivy Bridge lacks, such as SMAP.
 cpu=${CPU:-$cpu}
 run_vm() {
+    # Interrupt remapping (the Deck's AMD-Vi; QEMU's VT-d declares it in DMAR); under KVM it needs the IOAPIC in
+    # QEMU (split irqchip).
+    split=""
+    case "$accel" in kvm*) split="-machine kernel-irqchip=split" ;; esac
     if [ "$IOMMU" = amd ]; then
         python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
-            -device amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi "$@"
+            -device amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi $split "$@"
     else
-        python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
+        python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device intel-iommu,intremap=on $split "$@"
     fi
 }
 case "${USB_HUBS:-0}" in

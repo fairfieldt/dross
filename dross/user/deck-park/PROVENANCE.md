@@ -69,9 +69,13 @@ The exact O2 SEABIRD1 may report SDHCI4.00 while operating in the legacy mode.
 Linux `sdhci_enable_v4_mode` explicitly sets HOST_CONTROL2.V4_MODE; its
 `sdhci_pci_o2_ops` still calls common `sdhci_reset` and does not install CQE or
 opt into v4 mode. SD-Express setup in that source applies to other GG8 IDs.
-A qualified4.00 park therefore requires host2 zero, SDMA/card-detect-test
-selection inactive, no card or bus power, no active command/data/clocks, no
-UHS2/ADMA3/VDD2/HS400 capabilities and no CQE interrupt state before any writes.
+A qualified4.00 park therefore requires host2 zero, SDMA or 32-bit ADMA2
+selected, card-detect test off, no UHS2/ADMA3/VDD2/HS400 capabilities and no CQE
+interrupt state before any writes. A card may be present and powered with its clock
+running (firmware leaves it so when the card is in: present `01ff0000`, power `0f`,
+clock `0407`, host `12`, boot pf-s3-1 of 2026-11-09), but only with no command/data
+inhibit, no transfer and DAT0 high at that moment; RESET_ALL then turns bus power and
+clocks off without a card command.
 It then requires the same reset/interrupt/BME proofs plus repeated mode checks.
 This does not support active v4 engines or a new storage data path.
 

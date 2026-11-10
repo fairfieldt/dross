@@ -109,6 +109,9 @@ impl Mock {
             .iter()
             .any(|e| matches!(e, Event::Config(4,2,v) if v & BME == 0))
     }
+    fn mmio_writes(&self) -> Vec<usize> {
+        self.events.iter().filter_map(|e| match e { Event::Mmio(o, _, _) => Some(*o), _ => None }).collect()
+    }
     fn writes(&self) -> bool {
         self.events
             .iter()
@@ -158,6 +161,10 @@ impl Io for Mock {
             self.mmio[SD_RESET] = 0;
             self.mmio[SD_POWER] = 0;
             self.mmio[SD_CLOCK] = 0;
+            // Reset-all returns host control and host control 2 to their defaults too.
+            self.mmio[0x28] = 0;
+            self.mmio[0x3e] = 0;
+            self.mmio[0x3f] = 0;
             self.m32(SD_PRESENT, SD_CARD_PRESENT);
             self.m32(SD_INT_ENABLE, 0);
             self.m32(SD_SIGNAL, 0);
@@ -417,7 +424,7 @@ fn unsupported_sd_slots_versions_or_modes_are_untouched() {
         let mut m = Mock::new(Kind::Sd);
         match case {
             0 => m.cfg[0x40] = 0x10,
-            1 => m.mmio[0xfe] = 3,
+            1 => m.mmio[0xfe] = 4,
             2 => m.mmio[SD_POWER] |= 0x10,
             _ => m.mmio[0x3e] = 7,
         }
@@ -586,6 +593,44 @@ fn exact_deck_v400_empty_legacy_mode_still_requires_full_reset_irq_bme_proofs() 
     assert!(m.events.contains(&Event::Stage(Stage::SdReset)));
     assert!(m.events.contains(&Event::Stage(Stage::BmeOff)));
 }
+/// The Deck's controller as firmware leaves it with the user's card in (boot pf-s3-1, 2026-11-09): card present,
+/// 3.3 V bus on, SD clock running, 4-bit bus with 32-bit ADMA2 selected, idle.
+fn deck_v4_card() -> Mock {
+    let mut m = deck_v4();
+    m.m32(SD_PRESENT, 0x01ff0000);
+    m.mmio[SD_POWER] = 0x0f;
+    m.mmio[SD_CLOCK] = 0x07;
+    m.mmio[SD_CLOCK + 1] = 0x04;
+    m.mmio[0x28] = 0x12;
+    m
+}
+#[test]
+fn idle_powered_card_in_v400_legacy_mode_is_reset_without_card_commands() {
+    let mut m = deck_v4_card();
+    m.run().unwrap();
+    assert!(m.events.contains(&Event::Stage(Stage::SdReset)));
+    assert!(m.events.contains(&Event::Stage(Stage::BmeOff)));
+    assert_eq!((m.mmio[SD_POWER], m.mmio[SD_CLOCK]), (0, 0));
+    // Only interrupt, wake, reset and interrupt-status (write-1-to-clear) registers are written: no command,
+    // argument or transfer register.
+    assert!(m.mmio_writes().iter().all(|&o| [SD_SIGNAL, SD_INT_ENABLE, SD_WAKE, SD_RESET, SD_STATUS].contains(&o)),
+        "{:x?}", m.mmio_writes());
+}
+#[test]
+fn powered_card_in_flight_is_refused_untouched() {
+    for case in 0..5 {
+        let mut m = deck_v4_card();
+        match case {
+            0 => m.m32(SD_PRESENT, 0x01ff0001),        // command inhibit
+            1 => m.m32(SD_PRESENT, 0x01ff0002),        // data inhibit
+            2 => m.m32(SD_PRESENT, 0x01ff0004),        // DAT line active
+            3 => m.m32(SD_PRESENT, 0x01ff0200),        // read transfer active
+            _ => m.m32(SD_PRESENT, 0x01ef0000),        // card busy: DAT0 low
+        }
+        assert_eq!(m.run(), Err(Error::UnsupportedState), "case{case}");
+        assert!(!m.writes(), "case{case}");
+    }
+}
 #[test]
 fn v400_active_extended_modes_or_capabilities_are_not_silently_parked() {
     for case in 0..10 {
@@ -595,10 +640,10 @@ fn v400_active_extended_modes_or_capabilities_are_not_silently_parked() {
             1 => m.mmio[0x3f] = 1,
             2 => m.m32(0x44, 0x08002077),
             3 => m.m32(0x44, 0x207f),
-            4 => m.m32(SD_PRESENT, SD_CARD_PRESENT | SD_DAT0),
-            5 => m.mmio[SD_POWER] = 0x0f,
-            6 => m.mmio[SD_CLOCK] = 7,
-            7 => m.mmio[0x28] = 0x10,
+            4 => m.mmio[0x28] = 0x18,
+            5 => m.mmio[SD_POWER] = 0x1f,
+            6 => m.mmio[0x28] = 0x40,
+            7 => m.mmio[0x28] = 0x08,
             8 => m.m32(SD_INT_ENABLE, 0x4000),
             _ => m.mmio[0xfe] = 4,
         }

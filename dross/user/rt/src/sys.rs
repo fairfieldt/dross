@@ -189,6 +189,32 @@ pub fn mem_physical(resource: Handle, phys: u64, size: u64) -> Result<Handle> {
     syscall(n::MEM_PHYSICAL, [resource.0 as u64, phys, size, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// Maps the physical range `phys..phys + size` from `resource` with `flags`, leaving out any pages the kernel
+/// keeps for itself (`MEM_PHYSICAL` refuses them with `AccessDenied`, such as the configuration space of a
+/// kernel-owned PCI function). Returns each mapped run as (physical base, length, address), in order.
+pub fn map_physical_runs(resource: Handle, phys: u64, size: u64, flags: u64) -> Result<alloc::vec::Vec<(u64, u64, u64)>> {
+    fn map(resource: Handle, phys: u64, size: u64, flags: u64, runs: &mut alloc::vec::Vec<(u64, u64, u64)>) -> Result<()> {
+        match mem_physical(resource, phys, size) {
+            Ok(memory) => {
+                let mapped = vm_map(memory, 0, size, 0, flags);
+                let _ = close(memory);
+                runs.push((phys, size, mapped?));
+                Ok(())
+            }
+            Err(Error::AccessDenied) if size > 4096 => {
+                let half = (size / 2).next_multiple_of(4096).min(size - 4096);
+                map(resource, phys, half, flags, runs)?;
+                map(resource, phys + half, size - half, flags, runs)
+            }
+            Err(Error::AccessDenied) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    let mut runs = alloc::vec::Vec::new();
+    map(resource, phys, size, flags, &mut runs)?;
+    Ok(runs)
+}
+
 /// Returns the address (`addr` 0: the kernel chooses).
 pub fn vm_map(mem: Handle, offset: u64, len: u64, addr: u64, flags: u64) -> Result<u64> {
     syscall(n::VM_MAP, [mem.0 as u64, offset, len, addr, flags, 0])
@@ -284,10 +310,12 @@ pub fn ioport_enable(r: Handle, port: u16, count: u32) -> Result<()> {
 }
 
 /// An MSI vector that signals `bits` on `notification`. Returns the interrupt and the (address, data) to
-/// program into the device.
-pub fn irq_msi(irq: Handle, notification: Handle, bits: u64, cpu: u64) -> Result<(Handle, u64, u32)> {
+/// program into the device. `requester`: the PCI function that sends it (required where the IOMMU remaps
+/// interrupts; the data then works only from that function).
+pub fn irq_msi(irq: Handle, notification: Handle, bits: u64, cpu: u64, requester: Option<u16>) -> Result<(Handle, u64, u32)> {
     let mut out = [0u8; 12];
-    let h = syscall(n::IRQ_MSI, [irq.0 as u64, notification.0 as u64, bits, cpu, out.as_mut_ptr() as u64, 0])?;
+    let requester = requester.map_or(0, |bdf| dross_abi::irq::REQUESTER | bdf as u64);
+    let h = syscall(n::IRQ_MSI, [irq.0 as u64, notification.0 as u64, bits, cpu, out.as_mut_ptr() as u64, requester])?;
     Ok((Handle(h as u32), u64::from_le_bytes(out[..8].try_into().unwrap()), u32::from_le_bytes(out[8..].try_into().unwrap())))
 }
 
