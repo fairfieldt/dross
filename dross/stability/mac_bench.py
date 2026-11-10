@@ -80,6 +80,11 @@ def boot(directory):
     pipe = [int(f['mib']) * 100 / max(int(f['centiseconds']), 1) for _, f in lines.get('pipe', [])]
     if pipe:
         out['pipe_mib_s'] = {**spread(pipe), 'each': pipe}
+    parallel = {}
+    for _, f in lines.get('parallel', []):
+        parallel.setdefault(int(f['procs']), []).append(int(f['centiseconds']) / 100)
+    if parallel:
+        out['parallel_s'] = {str(procs): {**spread(each), 'each': each} for procs, each in sorted(parallel.items())}
     for _, f in lines.get('quake-exit', []):
         out['quake_exited_itself'] = f.get('self') == '1'
     samples, gpu = {}, -1
@@ -117,6 +122,9 @@ def summary(out):
                        ('round_trip_ns', lambda b: b['round_trip_ns']['median']),
                        ('fork_exec_us', lambda b: b['fork_exec_us']['median']),
                        ('pipe_mib_s', lambda b: b['pipe_mib_s']['median']),
+                       ('parallel1_s', lambda b: b['parallel_s']['1']['median']),
+                       ('parallel24_s', lambda b: b['parallel_s']['24']['median']),
+                       ('parallel36_s', lambda b: b['parallel_s']['36']['median']),
                        ('quake_fps', lambda b: b['quake']['fps']),
                        ('cpu0_mhz_alone', lambda b: b['cpu_mhz']['pass1']['alone']['median']),
                        ('gpu1_sclk_mhz', lambda b: b['quake']['gpu1_clocks']['sclk_mhz']['median'])]:

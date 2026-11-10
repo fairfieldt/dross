@@ -33,7 +33,7 @@ class BenchBuilder(unittest.TestCase):
     def test_workloads_run_in_order_before_ssh_and_the_reboot(self):
         lines = desktop.bench_lines('ENV', 'GEO', 'VALUES', ['native gpud serve A', 'native gpud serve B'], 'start SSH')
         at = lambda text: next(i for i, line in enumerate(lines) if text in line)
-        order = [at('start SSH'), at('%mode=bench'), at('fork-exec.sh'), at('pipe.sh'), at('native gpud serve A'), at('native gpud serve B'),
+        order = [at('start SSH'), at('%mode=bench'), at('fork-exec.sh'), at('pipe.sh'), at('parallel.sh'), at('native gpud serve A'), at('native gpud serve B'),
                  at('@gpu0-sensors=gpu'), at('@gpu1-sensors=gpu'), at('native oscar-session'), at('native oscar-launcher'), at('quake-done.sh'),
                  at('%mode=clock'), lines.index('reboot')]
         self.assertEqual(order, sorted(order))
@@ -77,6 +77,14 @@ class BenchBuilder(unittest.TestCase):
             script = desktop.BENCH_PIPE.replace('/proc/uptime', str(uptime)).replace('/bin/dd', 'dd').replace('/bin/cat', 'cat')
             out = subprocess.run(['sh', '-c', script, 'sh', '1', '2'], capture_output=True, text=True, check=True).stdout
         self.assertEqual(out.splitlines(), [f'BENCH pipe rep={r} mib=1 centiseconds=0' for r in (1, 2)])
+
+    def test_parallel_script_reports_each_count_and_repetition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uptime = Path(directory) / 'uptime'
+            uptime.write_text('12.08 0.00\n')
+            script = desktop.BENCH_PARALLEL.replace('/proc/uptime', str(uptime)).replace('/bin/busybox sh', 'sh')
+            out = subprocess.run(['sh', '-c', script, 'sh', '10', '2', '1', '3'], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.splitlines(), [f'BENCH parallel rep={r} procs={p} iters=10 centiseconds=0' for p in (1, 3) for r in (1, 2)])
 
     def test_bench_bundle_has_its_programs_not_the_whole_selftest(self):
         with tempfile.TemporaryDirectory() as directory:

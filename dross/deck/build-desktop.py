@@ -319,6 +319,25 @@ for rep in $(seq 1 $reps); do
     echo "BENCH pipe rep=$rep mib=$mib centiseconds=$cs"
 done
 '''
+# PROCS shells each counting to ITERS at once, REPS times over: CPU-bound processes against the CPU count, where it shows
+# how evenly the kernel spreads them. One shell alone first, for the time each would take with a CPU to itself.
+BENCH_PARALLEL = '''#!/bin/sh
+iters=$1 reps=$2
+shift 2
+now() { read up rest < /proc/uptime; s=${up%.*} f=${up#*.}; echo $((s * 100 + ${f#0})); }
+for procs in "$@"; do
+    for rep in $(seq 1 $reps); do
+        start=$(now)
+        i=0
+        while [ $i -lt $procs ]; do
+            /bin/busybox sh -c "j=0; while [ \\$j -lt $iters ]; do j=\\$((j + 1)); done" &
+            i=$((i + 1))
+        done
+        wait
+        echo "BENCH parallel rep=$rep procs=$procs iters=$iters centiseconds=$(($(now) - start))"
+    done
+done
+'''
 # Quake's `timedemo demo1`, then `quit` 1300 frames later: the demo is 969 frames, and Quake runs its commands' `wait`
 # once a frame. It holds at the display's 60 Hz: Oscar's swapchain offers only FIFO, so vid_vsync 0 changes nothing
 # (results/kernel-perf-20261109/mac-experiments/early-ssh-novsync). Quake must exit by itself before the reboot, as
@@ -341,6 +360,8 @@ fi
 BENCH_FORK_EXEC_N, BENCH_FORK_EXEC_REPS = 1000, 3
 # The pipe's size and repetitions.
 BENCH_PIPE_MIB, BENCH_PIPE_REPS = 1024, 3
+# Each parallel shell's count, the repetitions, and the numbers of shells: one, the Mac Pro's 24 CPUs, and half again.
+BENCH_PARALLEL_ITERS, BENCH_PARALLEL_REPS, BENCH_PARALLEL_PROCS = 300000, 3, (1, 24, 36)
 # How long Quake has from the launcher's start to its quit, and the GPU clock samples (ms apart) over that time.
 BENCH_QUAKE_MS, BENCH_SENSOR_MS = 50000, 250
 
@@ -356,6 +377,8 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
         'native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0',
         f'check busybox 0 sh /{BENCH_DIR}/fork-exec.sh {BENCH_FORK_EXEC_N} {BENCH_FORK_EXEC_REPS}',
         f'check busybox 0 sh /{BENCH_DIR}/pipe.sh {BENCH_PIPE_MIB} {BENCH_PIPE_REPS}',
+        f'check busybox 0 sh /{BENCH_DIR}/parallel.sh {BENCH_PARALLEL_ITERS} {BENCH_PARALLEL_REPS} '
+        + ' '.join(map(str, BENCH_PARALLEL_PROCS)),
         *gpuds,
         'sleep 3000',
         # A Linux program's lines carry the name of the image it started as, here busybox, so the D700s take turns:
@@ -880,6 +903,7 @@ def runtime_root(args, mesa):
         if getattr(args, 'bench', False):
             data(f'{BENCH_DIR}/fork-exec.sh', BENCH_FORK_EXEC.encode(), 0o755)
             data(f'{BENCH_DIR}/pipe.sh', BENCH_PIPE.encode(), 0o755)
+            data(f'{BENCH_DIR}/parallel.sh', BENCH_PARALLEL.encode(), 0o755)
             data(f'{BENCH_DIR}/quake-done.sh', BENCH_QUAKE_DONE.encode(), 0o755)
             # The launcher's default Quake directory, on the RAM root: no data volume is read or written.
             data('root/quake/id1/pak0.pak', (args.quake_data / 'id1/pak0.pak').read_bytes())
