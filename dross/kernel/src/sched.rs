@@ -66,10 +66,10 @@ pub struct Thread {
     /// How long this thread has run, as of its last switch (platform ticks).
     pub cpu_ticks: AtomicU64,
     /// User TLS base; RV64 live TP is observed at each user trap.
-    pub fs_base: AtomicU64,
+    pub tls: AtomicU64,
     #[cfg(not(target_arch = "x86_64"))]
     pending_tls: Mutex<Option<u64>>,
-    /// `fs_base` changed while the thread may be running: load it before returning to user mode.
+    /// `tls` changed while the thread may be running: load it before returning to user mode.
     #[cfg(target_arch = "x86_64")]
     tls_changed: AtomicBool,
     /// Optional user word zeroed and woken when the thread exits.
@@ -285,7 +285,7 @@ pub fn prepare_cpu(pc: &cpu::PerCpu) {
         user_stack: Mutex::new(None),
         kernel_charge: Mutex::new(None),
         cpu_ticks: AtomicU64::new(0),
-        fs_base: AtomicU64::new(0),
+        tls: AtomicU64::new(0),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
         #[cfg(target_arch = "x86_64")]
@@ -365,29 +365,29 @@ pub fn spawn_owned(
 }
 
 /// Creates a user thread that starts with the registers `regs` (`interrupts::Frame` layout; segment selectors
-/// and flags are set here) and FS base `fs_base`.
+/// and flags are set here) and TLS base `tls`.
 pub fn spawn_with(
     process: Arc<Process>,
     cpu_index: u32,
     regs: arch::UserRegisters,
-    fs_base: u64,
+    tls: u64,
 ) -> Result<Arc<Thread>, Error> {
-    spawn_with_stack(process, cpu_index, regs, fs_base, None, None, None)
+    spawn_with_stack(process, cpu_index, regs, tls, None, None, None)
 }
 pub fn spawn_with_actions(
     process: Arc<Process>,
     cpu_index: u32,
     regs: arch::UserRegisters,
-    fs_base: u64,
+    tls: u64,
     actions: Option<dross_abi::task::StartupActions>,
 ) -> Result<Arc<Thread>, Error> {
-    spawn_with_stack(process, cpu_index, regs, fs_base, None, actions, None)
+    spawn_with_stack(process, cpu_index, regs, tls, None, actions, None)
 }
 pub fn spawn_snapshot(
     process: Arc<Process>,
     cpu_index: u32,
     regs: arch::UserRegisters,
-    fs_base: u64,
+    tls: u64,
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: &crate::control::Execution,
 ) -> Result<Arc<Thread>, Error> {
@@ -395,7 +395,7 @@ pub fn spawn_snapshot(
         process,
         cpu_index,
         regs,
-        fs_base,
+        tls,
         None,
         actions,
         Some(snapshot),
@@ -405,13 +405,13 @@ fn spawn_with_stack(
     process: Arc<Process>,
     cpu_index: u32,
     mut regs: arch::UserRegisters,
-    fs_base: u64,
+    tls: u64,
     user_stack: Option<UserStack>,
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: Option<&crate::control::Execution>,
 ) -> Result<Arc<Thread>, Error> {
-    arch::validate_registers(&regs, fs_base)?;
-    arch::sanitize_registers(&mut regs, fs_base);
+    arch::validate_registers(&regs, tls)?;
+    arch::sanitize_registers(&mut regs, tls);
     let _construction = process.construction()?;
     let actions = actions.unwrap_or_default();
     if actions.flags & !3 != 0 || actions.exit_word >= dross_abi::USER_TOP {
@@ -457,7 +457,7 @@ fn spawn_with_stack(
         user_stack: Mutex::new(user_stack),
         kernel_charge: Mutex::new(Some(kernel_charge)),
         cpu_ticks: AtomicU64::new(0),
-        fs_base: AtomicU64::new(fs_base),
+        tls: AtomicU64::new(tls),
         #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
         #[cfg(target_arch = "x86_64")]
@@ -512,9 +512,9 @@ fn spawn_with_stack(
 static NEXT_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
 
 /// Records current user TLS alongside an architecture-specific context update.
-pub fn set_fs_base(v: u64) {
-    current().fs_base.store(v, Ordering::Relaxed);
-    // SAFETY: IA32_FS_BASE; user code reads it through FS.
+pub fn set_tls(v: u64) {
+    current().tls.store(v, Ordering::Relaxed);
+    // SAFETY: the user TLS register (FS base on x86); user code reads TLS through it.
     arch::set_tls(v);
 }
 
@@ -526,11 +526,11 @@ pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
         // change without a syscall and must not overwrite a pending update.
         let mut pending = thread.pending_tls.lock();
         *pending = Some(value);
-        thread.fs_base.store(value, Ordering::Release);
+        thread.tls.store(value, Ordering::Release);
     }
     #[cfg(target_arch = "x86_64")]
     {
-        thread.fs_base.store(value, Ordering::Release);
+        thread.tls.store(value, Ordering::Release);
         if Arc::ptr_eq(thread, &current()) {
             arch::set_tls(value);
         } else {
@@ -547,7 +547,7 @@ pub fn load_changed_tls() {
     {
         let me = current();
         if me.tls_changed.swap(false, Ordering::AcqRel) {
-            arch::set_tls(me.fs_base.load(Ordering::Acquire));
+            arch::set_tls(me.tls.load(Ordering::Acquire));
         }
     }
 }
@@ -557,7 +557,7 @@ pub fn observe_user_tls(observed: u64) {
     let thread = current();
     let pending = thread.pending_tls.lock();
     if pending.is_none() {
-        thread.fs_base.store(observed, Ordering::Release);
+        thread.tls.store(observed, Ordering::Release);
     }
 }
 
@@ -566,7 +566,7 @@ pub fn return_user_tls(observed: u64) -> u64 {
     let thread = current();
     let mut pending = thread.pending_tls.lock();
     let value = pending.take().unwrap_or(observed);
-    thread.fs_base.store(value, Ordering::Release);
+    thread.tls.store(value, Ordering::Release);
     value
 }
 
@@ -815,8 +815,8 @@ pub fn schedule() {
         }
     }
     if let Some(p) = &next.process {
-        // SAFETY: IA32_FS_BASE, the next thread's TLS pointer.
-        arch::set_tls(next.fs_base.load(Ordering::Relaxed));
+        // SAFETY: the user TLS register (FS base on x86), the next thread's TLS pointer.
+        arch::set_tls(next.tls.load(Ordering::Relaxed));
         let me = cpu::this();
         me.set_kernel_stack(next.kstack_top());
         let ports = p.ioports.lock();

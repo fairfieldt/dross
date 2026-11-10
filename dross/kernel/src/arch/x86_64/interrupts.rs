@@ -175,7 +175,7 @@ impl crate::trap::UserFrame for Frame {
         self.error
     }
     fn user_tls(&self) -> u64 {
-        sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed)
+        sched::current().tls.load(core::sync::atomic::Ordering::Relaxed)
     }
     /// FS base is a register the scheduler loads; the frame doesn't hold it.
     fn return_tls(&mut self) {}
