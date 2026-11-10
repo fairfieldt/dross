@@ -157,11 +157,11 @@ The [Asahi M2 feature inventory](https://asahilinux.org/docs/platform/feature-su
 is a reference for hardware blocks, not dross acceptance or a promise that every
 listed feature has a reusable implementation.
 
-## Architecture decisions and questions
+## Architecture baseline and engineering work
 
-Decisions 1, 2, 4 and 6 are confirmed, and speaker protection in item 5 is
-required. Items 3 and the remaining audio API work are engineering tasks.
-Items 7, 8 and 9 below state the remaining baseline questions explicitly.
+The owner has confirmed the baseline in items 1, 2, 4, 5, 6, 7, 8 and 9.
+Item 3 and the remaining implementation details are engineering work; concrete
+hardware constraints or application ABI changes will come back for review.
 
 ### 1 GPU trust and enforcement
 
@@ -263,9 +263,9 @@ implementation question.
 
 ### 7 Wireless control and credentials
 
-**Question: should Settings use one Wi-Fi control API for all supported radios,
-including the Deck and M2, for scan, join, disconnect and radio enable/disable?**
-Recommended baseline: yes. A shared control service owns policy and restricted
+**Confirmed by the owner: a common Wi-Fi control API across supported radios.**
+Settings uses the common API for scan, join, disconnect and radio enable/disable,
+including on the Deck and M2. A shared control service owns policy and restricted
 credential access; each hardware backend implements the chip/firmware-specific
 operations and authentication split required by its hardware. Ordinary
 applications continue using the existing network service, without receiving
@@ -273,11 +273,11 @@ Wi-Fi credentials or raw radio controls. Reuse OETH for packet data.
 
 ### 8 Firmware and device recovery
 
-**Question: after a driver fails, should normal operation try safe local recovery,
-leave a noncritical device offline if that fails, and reboot only when a critical
-device cannot be safely recovered?** That is the recommended baseline. Critical
-dependencies must be defined in the platform graph; this is not an automatic
-whole-machine reboot for every peripheral failure.
+**Confirmed by the owner: attempt safe local recovery after a driver failure,
+leave a noncritical device offline if recovery fails, and reboot when a critical
+device cannot be safely recovered.** Critical dependencies must be defined in
+the platform graph. Ordinary peripheral failures do not automatically reboot
+the whole machine.
 
 Memory safety and retained ownership are engineering requirements. The current
 [DART backend](../../kernel/src/platform/aarch64/dart.rs) retains backing until
@@ -293,10 +293,10 @@ recovery to machine reset remain part of this lifecycle work.
 
 ### 9 Independent boot and platform services
 
-**Question: should the normal installed system boot from Startup Options without
-pinkerton or a USB development cable, while keeping macOS available?**
-Recommended baseline: yes; an external data disk can remain attached during
-early development. Tethered m1n1 remains a development/debugging route.
+**Confirmed by the owner: normal installed boot must work without pinkerton or
+the USB development cable.** Keep macOS available. Start with an external data
+disk; internal installation is a later target. Tethered m1n1 remains a
+development/debugging route.
 
 Packaging, boot protocols and platform services are engineering work: provide
 the kernel, native services, pinned firmware, trusted time, entropy, persistent

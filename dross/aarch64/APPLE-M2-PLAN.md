@@ -92,6 +92,13 @@ The owner confirmed these choices on 2026-11-10:
   retaining the existing Deck coordination/failure rules where applicable.
 - Speaker protection is required for internal speaker support.
 - Integrating useful committed Servo work into this branch is authorized.
+- Wi-Fi scan/join/disconnect/radio control uses a common API across supported
+  hardware, with restricted credential access and private hardware backends.
+- Attempt safe local recovery after driver failure. Leave a noncritical device
+  offline if that fails; reboot when a critical device cannot safely recover.
+- Normal installed boot must work without pinkerton or the development cable,
+  preserving macOS. Start with external data storage; internal installation is
+  a later target.
 
 The [Deck hardware notes](../deck/README.md#hardware-and-recovery) identify the
 hub's RTL8153 (`0bda:8153`) and the Cruzer serial `4C530000270104204405`, FAT UUID

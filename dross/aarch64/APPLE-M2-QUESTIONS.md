@@ -59,6 +59,14 @@ The first target is J413/T8112; J415 is a separate board-validation task.
 11. **Speaker safety:** the owner confirmed that speaker protection is required.
 12. **Source integration:** useful committed Servo work may be pulled into the
     M2 branch when it helps. This does not require a separate confirmation.
+13. **Wi-Fi control:** use a common scan/join/disconnect/radio API across supported
+    hardware, with restricted credential access and private driver backends.
+14. **Driver recovery:** attempt safe local recovery, leave a noncritical device
+    offline if that fails, and reboot when a critical device cannot safely
+    recover. Retain uncertain DMA backing until quiescence is proven.
+15. **Independent boot:** normal installed dross must boot without pinkerton or
+    the development cable while macOS remains available. Start with an external
+    data disk; internal installation is a later target.
 
 ## Setup evidence and remaining checks
 
