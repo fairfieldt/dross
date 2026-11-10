@@ -489,7 +489,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         rights::WAIT
                     )?)
                 };
-                let me: Arc<dyn sched::Waiter> = Arc::<sched::Thread>::clone(&sched::current());
+                let me: Arc<dyn sched::Waiter> = sched::current();
                 if let Some(cancel) = &cancel {
                     cancel.poll(&me);
                 }

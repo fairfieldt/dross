@@ -156,8 +156,6 @@ struct RunQueue {
     /// Sleeping threads with a deadline (platform ticks), unordered: few at a time.
     timers: Vec<(u64, Arc<Thread>)>,
     object_timers: [Option<ObjectTimer>; dross_abi::TIMER_LIMIT],
-    /// The earliest of their deadlines, so that a switch needn't look through every slot.
-    object_earliest: u64,
     /// A thread that exited on this CPU, freed once the CPU is off its stack.
     reap: Option<Arc<Thread>>,
     /// The page table root loaded on this CPU.
@@ -167,8 +165,6 @@ struct RunQueue {
 
 pub struct Cpu {
     rq: Mutex<RunQueue>,
-    /// The run queue's `current`, for `current()` to read without its lock.
-    current: core::sync::atomic::AtomicPtr<Thread>,
     need_resched: AtomicBool,
     /// When the timer last asked for a reschedule (platform ticks; 0 once served), to report long non-preemptible stretches.
     resched_at: AtomicU64,
@@ -184,14 +180,12 @@ pub struct Cpu {
 impl Cpu {
     pub const fn new() -> Self {
         Cpu {
-            current: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             rq: Mutex::new(RunQueue {
                 current: None,
                 idle: None,
                 queue: VecDeque::new(),
                 timers: Vec::new(),
                 object_timers: [const { None }; dross_abi::TIMER_LIMIT],
-                object_earliest: u64::MAX,
                 reap: None,
                 page_root: 0,
                 slice_end: 0,
@@ -210,40 +204,29 @@ fn cpu_of(t: &Thread) -> &'static PerCpu {
     cpu::get(t.cpu as usize).expect("thread on a CPU that is not up")
 }
 
-/// A reference to something the running thread keeps, without counting it: the thread itself, which its run queue
-/// keeps while it runs, or its process. Only the thread can see it, and only while it runs, so it can't outlive what
-/// it refers to. Clone the `Arc` to keep it longer.
-pub struct Running<T>(core::mem::ManuallyDrop<Arc<T>>, core::marker::PhantomData<*const ()>);
-impl<T> core::ops::Deref for Running<T> {
-    type Target = Arc<T>;
-    fn deref(&self) -> &Arc<T> {
-        &self.0
-    }
-}
-impl<T> Running<T> {
-    /// SAFETY: `p` came from `Arc::as_ptr` of an `Arc` that lives while this thread runs.
-    unsafe fn new(p: *const T) -> Self {
-        Running(core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(p) }), core::marker::PhantomData)
-    }
-}
-
 /// The thread running on this CPU.
-pub fn current() -> Running<Thread> {
-    let p = cpu::this().sched.current.load(Ordering::Relaxed);
-    assert!(!p.is_null(), "no current thread");
-    // SAFETY: the run queue's `current` holds it until another thread runs here, which can't happen while this one
-    // runs.
-    unsafe { Running::new(p) }
+pub fn current() -> Arc<Thread> {
+    cpu::this()
+        .sched
+        .rq
+        .lock()
+        .current
+        .clone()
+        .expect("no current thread")
 }
 
-pub fn current_process() -> Running<Process> {
-    try_current_process().expect("not in a process")
+pub fn current_process() -> Arc<Process> {
+    current().process.clone().expect("not in a process")
 }
 
-pub fn try_current_process() -> Option<Running<Process>> {
-    let me = current();
-    // SAFETY: the thread keeps its process.
-    me.process.as_ref().map(|p| unsafe { Running::new(Arc::as_ptr(p)) })
+pub fn try_current_process() -> Option<Arc<Process>> {
+    cpu::this()
+        .sched
+        .rq
+        .lock()
+        .current
+        .as_ref()
+        .and_then(|t| t.process.clone())
 }
 
 #[cfg(feature = "audit-test")]
@@ -329,7 +312,6 @@ pub fn init_cpu() {
     let idle = rq.idle.clone().expect("idle thread");
     // The idle thread runs on the CPU's boot stack, which is never freed: keep it out of `Drop`.
     core::mem::forget(idle.clone());
-    pc.sched.current.store(Arc::as_ptr(&idle) as *mut Thread, Ordering::Relaxed);
     rq.current = Some(idle);
     rq.page_root = arch::page_root();
 }
@@ -724,25 +706,19 @@ pub fn timer_interrupt() {
     for _ in 0..32 {
         let due = {
             let mut rq = pc.sched.rq.lock();
-            if rq.object_earliest > now {
-                break;
-            }
             let Some(entry) = rq
                 .object_timers
                 .iter_mut()
                 .flatten()
                 .find(|e| e.deadline != u64::MAX && e.deadline <= now)
             else {
-                rq.object_earliest = earliest_object(&rq);
                 break;
             };
             let deadline = core::mem::replace(&mut entry.deadline, u64::MAX);
-            let due = entry
+            entry
                 .owner
                 .upgrade()
-                .map(|timer| (timer, entry.generation, deadline));
-            rq.object_earliest = earliest_object(&rq);
-            due
+                .map(|timer| (timer, entry.generation, deadline))
         };
         if let Some((timer, generation, deadline)) = due {
             timer.expire(generation, deadline, now);
@@ -819,7 +795,6 @@ pub fn schedule() {
     if cur.state() == State::Dead {
         rq.reap = Some(cur.clone());
     }
-    pc.sched.current.store(Arc::as_ptr(&next) as *mut Thread, Ordering::Relaxed);
     rq.current = Some(next.clone());
 
     // Address space, kernel stack, ports, extended state.
@@ -901,19 +876,15 @@ fn arm_timer(rq: &mut RunQueue) {
         .timers
         .iter()
         .map(|(d, _)| *d)
+        .chain(rq.object_timers.iter().flatten().map(|e| e.deadline))
         .min()
-        .unwrap_or(u64::MAX)
-        .min(rq.object_earliest);
+        .unwrap_or(u64::MAX);
     if !rq.queue.is_empty() {
         at = at.min(rq.slice_end);
     }
     if at != u64::MAX {
         platform::timer::arm_by(at);
     }
-}
-
-fn earliest_object(rq: &RunQueue) -> u64 {
-    rq.object_timers.iter().flatten().map(|e| e.deadline).min().unwrap_or(u64::MAX)
 }
 
 /// Timer slots are reserved once. Arm/reset/expiry never allocate entries.
@@ -924,14 +895,11 @@ pub fn register_timer(timer: &Arc<crate::timer::Timer>) -> Result<usize, Error> 
         .iter_mut()
         .position(|entry| entry.as_ref().is_none_or(|e| e.owner.strong_count() == 0))
         .ok_or(Error::NoResources)?;
-    let old = rq.object_timers[slot].replace(ObjectTimer {
+    rq.object_timers[slot] = Some(ObjectTimer {
         owner: Arc::downgrade(timer),
         deadline: u64::MAX,
         generation: 0,
     });
-    if old.is_some_and(|e| e.deadline == rq.object_earliest) {
-        rq.object_earliest = earliest_object(&rq);
-    }
     Ok(slot)
 }
 pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
@@ -942,12 +910,7 @@ pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
         let entry = rq.object_timers[slot].as_mut().unwrap();
         assert_eq!(entry.owner.as_ptr(), timer as *const _);
         entry.generation = generation;
-        let old = core::mem::replace(&mut entry.deadline, deadline);
-        if deadline <= rq.object_earliest {
-            rq.object_earliest = deadline;
-        } else if old == rq.object_earliest {
-            rq.object_earliest = earliest_object(&rq);
-        }
+        entry.deadline = deadline;
         if pc.index == cpu::index() {
             arm_timer(&mut rq);
         }
@@ -968,10 +931,7 @@ pub fn unregister_timer(timer: &crate::timer::Timer) {
             .as_ref()
             .is_some_and(|e| core::ptr::eq(e.owner.as_ptr(), timer))
         {
-            let old = rq.object_timers[slot].take().map_or(u64::MAX, |e| e.deadline);
-            if old == rq.object_earliest {
-                rq.object_earliest = earliest_object(&rq);
-            }
+            rq.object_timers[slot] = None;
         }
         if pc.index == cpu::index() {
             arm_timer(&mut rq);
