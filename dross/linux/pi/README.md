@@ -116,3 +116,6 @@ in-memory MCP stages as `pi/mcp-diagnostic.json`, if it can still handle signals
 There are no per-call trace writes. This instrumentation applies only to the
 fixture's extension copy and is excluded from the runtime package. Passing
 instrumented runs do not resolve an intermittent failure.
+
+Add `--startup` to run the bounded eight-cycle startup reproducer instead of
+the full suite. It uses the same real pi, daemon and hermetic protocol peer.
