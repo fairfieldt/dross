@@ -261,8 +261,8 @@ fn windowed(system: Handle, bounded: bool) {
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
     sys::close(account).unwrap();
 }
-/// Linux's anonymous mmap (paged anonymous memory) and mprotect of a reservation zero gigabytes: the CPU doing it
-/// must keep running its other threads.
+/// Linux's anonymous mmap (paged anonymous memory) and mprotect of a reservation of a gigabyte: demand-zero, so
+/// neither zeroes anything, and the CPU doing it keeps running its other threads.
 fn large_anonymous(system: Handle, bounded: bool) {
     const BYTES: u64 = 1 << 30;
     let account = sys::account_create(system, 2 * BYTES).unwrap();
@@ -319,12 +319,13 @@ fn large_anonymous(system: Handle, bounded: bool) {
             kind, BYTES, elapsed, gap, beats
         );
         if bounded {
-            assert!(beats > 2, "zeroing must service its same-CPU runnable peer");
-            // protect then writes the whole range's page table entries under the address space's lock, which
-            // under RV64 TCG takes most of the time (results/kernel-memory-fixes-20261109).
+            // Demand-zero: creating or opening up a gigabyte zeroes nothing, so it is over within a time slice;
+            // the peer needs a beat per 10 ms slice (up to three) and no wait of three slices.
             assert!(
-                kind == "protect" || gap < elapsed / 2,
-                "zeroing must service its same-CPU runnable peer"
+                elapsed < 100_000_000
+                    && beats > (elapsed / 10_000_000).min(2)
+                    && gap < (elapsed / 2).max(30_000_000),
+                "a gigabyte of anonymous memory must cost no zeroing and keep its CPU responsive"
             );
         }
     }
@@ -365,6 +366,35 @@ fn large_split(system: Handle, gib: u64) {
     );
     sys::process_vm(space, task::UNMAP, at, bytes, 0).unwrap();
     sys::close(space).unwrap();
+    sys::close(account).unwrap();
+}
+/// Touching four pages of a gigabyte of anonymous memory takes four frames, through the page fault path.
+fn demand_zero_touch(system: Handle) {
+    const BYTES: u64 = 1 << 30;
+    let account = sys::account_create(system, 64 << 20).unwrap();
+    let m = sys::mem_create_in(account, BYTES, vm::PAGED).unwrap();
+    let empty = sys::account_info(account).unwrap()[0];
+    let at = sys::vm_map(m, 0, BYTES, 0, vm::READ | vm::WRITE).unwrap();
+    let offsets = [0, BYTES / 2 + 3 * PAGE + 17, BYTES - 1];
+    for (i, &offset) in offsets.iter().enumerate() {
+        unsafe { ((at + offset) as *mut u8).write_volatile(0x70 + i as u8) };
+    }
+    let untouched = unsafe { ((at + BYTES / 4) as *const u8).read_volatile() };
+    let touched = sys::account_info(account).unwrap()[0] - empty;
+    for (i, &offset) in offsets.iter().enumerate() {
+        assert_eq!(unsafe { ((at + offset) as *const u8).read_volatile() }, 0x70 + i as u8);
+    }
+    println!(
+        "copy-space: demand-zero touched 4 pages of {} bytes, charged {} bytes more",
+        BYTES, touched
+    );
+    assert_eq!(untouched, 0);
+    // Four pages (a read fills a page too: there is no shared zero page) and the metadata of the four 2 MiB
+    // chunks they are in (16 KiB each).
+    assert_eq!(touched, 4 * PAGE + 4 * (16 << 10));
+    sys::vm_unmap(at, BYTES).unwrap();
+    sys::close(m).unwrap();
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
     sys::close(account).unwrap();
 }
 struct Trial {
@@ -564,6 +594,7 @@ fn main(boot: Handle) -> i32 {
     oom(b.handle("system").unwrap(), bounded);
     windowed(b.handle("system").unwrap(), bounded);
     large_anonymous(b.handle("system").unwrap(), bounded);
+    demand_zero_touch(b.handle("system").unwrap());
     workload(b.handle("system").unwrap(), bounded);
     println!(
         "copy-space: all checks passed expect={}",

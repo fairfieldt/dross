@@ -264,6 +264,12 @@ impl AddressSpace {
         // Declared before image: on failure its page references outlive image
         // cleanup, and the index then releases physical frames in bounded batches.
         let mut copies = crate::memory::PageCopies::new();
+        // Untouched demand-zero memory that two copied mappings share must stay shared in the copy.
+        if !shared {
+            copies.note_mappings(snapshot.iter().filter_map(|(_, mapping)| {
+                mapping.mem.as_deref().filter(|_| mapping.flags & FORK_SHARED == 0)
+            }))?;
+        }
         let mut image = Self::new_in(table_account)?;
         image.inner.get_mut().charge(snapshot.len())?;
         let result = (|| {
@@ -551,6 +557,17 @@ impl AddressSpace {
                         "paging: page-in cancelled pid {} tid {} address {:#x} access {:#x} error {:?}; mapping retained",
                         crate::sched::current_process().pid(), me.tid, addr, need, _error
                     );
+                    return true;
+                }
+                // Demand-zero memory the account or the machine can't pay for: the process is killed, as Linux's
+                // out-of-memory killer would (SIGKILL's status, 137), rather than shown a fault it didn't cause.
+                if _error == Error::NoMemory && !mem.has_pager() {
+                    let p = crate::sched::current_process();
+                    crate::println!(
+                        "paging: out of memory for a page of pid {} ({}) at {:#x}; killed",
+                        p.pid(), p.name, addr
+                    );
+                    p.kill(137);
                     return true;
                 }
                 return false;
@@ -1313,8 +1330,10 @@ impl AddressSpace {
         while at < end {
             let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
             let offset = mapping.offset + at - start;
-            if mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize) == 0 {
-                return Err(Error::WrongType);
+            let memory = mapping.mem.as_ref().unwrap();
+            // A demand-zero page gets its frame here: that doesn't wait. A pager's would, so the caller does it.
+            if memory.page_phys((offset / PAGE) as usize) == 0 {
+                memory.fill_zero(offset & !(PAGE - 1), PAGE)?;
             }
             at += (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at);
         }
@@ -1598,14 +1617,19 @@ fn audit_accounting() {
         let space = AddressSpace::new_in(account.clone()).unwrap();
         let memory = Arc::new(Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap());
         space.map(memory.clone(), 0, 4 * PAGE, 0x400000, vm::READ).unwrap();
+        // Demand-zero: touched, so that each page has a frame to free.
+        memory.write(0, &[1; 4 * PAGE as usize]).unwrap();
         drop(memory);
         let before = account.stats()[0];
         let current = crate::account::current();
         let elsewhere = current.stats()[0];
         space.unmap_range(0x401000, PAGE).unwrap();
         assert_eq!(current.stats()[0], elsewhere);
-        // Two views and a mapping more, a page less.
-        assert_eq!(account.stats()[0], before + 2 * crate::memory::VIEW_METADATA + MAPPING_BYTES - PAGE);
+        // Two views and a mapping more; a page, and the whole object's metadata (the views replaced it), less.
+        assert_eq!(
+            account.stats()[0],
+            before + 2 * crate::memory::VIEW_METADATA + MAPPING_BYTES - PAGE - (crate::memory::VIEW_METADATA + 8)
+        );
     }
     {
         // The limit: MAX_MAPPINGS adjacent reservations, then NoMemory for another and for a split.
@@ -1951,7 +1975,10 @@ fn audit_injection() {
     let s = AddressSpace::new().unwrap();
     let m = Arc::new(Memory::anonymous(PAGE, false, false).unwrap());
     s.map(m, 0, PAGE, 0x3ff000, vm::READ).unwrap();
-    s.reserve(PAGE, 0x400000, false).unwrap();
+    // Resident memory with no access yet: making it accessible installs it, in a leaf table not there yet. (A
+    // reservation's backing is demand-zero now, and installs nothing.)
+    let hidden = Arc::new(Memory::anonymous(PAGE, false, false).unwrap());
+    s.map(hidden, 0, PAGE, 0x400000, 0).unwrap();
     TABLES_BEFORE_FAILURE.store(0, Ordering::Relaxed);
     assert!(matches!(
         s.protect(0x3ff000, 2 * PAGE, vm::READ | vm::WRITE),
@@ -1961,13 +1988,16 @@ fn audit_injection() {
     assert!(present(&s, 0x3ff000) && !present(&s, 0x400000));
     assert_eq!(s.lookup_mapping(0x3ff000).unwrap().2, vm::READ);
     assert!(read_only(&s, 0x3ff000));
-    assert!(s.lookup(0x400000).is_none());
+    assert_eq!(s.lookup_mapping(0x400000).unwrap().2, 0);
     s.protect(0x3ff000, 2 * PAGE, vm::READ | vm::WRITE).unwrap();
     assert!(present(&s, 0x400000));
     assert!(writable(&s, 0x3ff000));
-    let account = crate::account::Account::new(4 * PAGE);
+    // The object's metadata and its one chunk's, besides its pages once touched.
+    let chunk = crate::memory::CHUNK_METADATA;
+    let account = crate::account::Account::new(4 * PAGE + crate::memory::VIEW_METADATA + 8 + chunk);
     let space = AddressSpace::new().unwrap();
     let memory = Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap();
+    memory.write(0, &[1; 4 * PAGE as usize]).unwrap();
     space
         .map(
             Arc::new(memory),
@@ -1978,7 +2008,7 @@ fn audit_injection() {
         )
         .unwrap();
     space.unmap_range(0x101000, 2 * PAGE).unwrap();
-    assert_eq!(account.stats()[0], 2 * PAGE);
+    assert_eq!(account.stats()[0], 2 * PAGE + chunk);
     assert!(space.lookup(0x100000).is_some() && space.lookup(0x103000).is_some());
     assert!(space.lookup(0x101000).is_none());
     space.clear();
@@ -1996,10 +2026,12 @@ fn audit_injection() {
     {
         let a = AddressSpace::new().unwrap();
         let child = AddressSpace::new().unwrap();
-        let parent_account = crate::account::Account::new(4 * PAGE);
+        let parent_account =
+            crate::account::Account::new(4 * PAGE + crate::memory::VIEW_METADATA + 8 + chunk);
         let child_account = crate::account::Account::new(4 * PAGE);
         let memory =
             Arc::new(Memory::anonymous_paged_in(4 * PAGE, parent_account.clone()).unwrap());
+        memory.write(0, &[1; 4 * PAGE as usize]).unwrap();
         a.map(memory.clone(), 0, 4 * PAGE, 0x100000, vm::READ | vm::WRITE)
             .unwrap();
         a.map(memory, 0, PAGE, 0x200000, vm::READ | vm::WRITE)

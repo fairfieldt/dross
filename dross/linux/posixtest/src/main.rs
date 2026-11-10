@@ -14,6 +14,7 @@ mod socket_cycles;
 mod socket_timeouts;
 mod account_budget;
 mod mapping_limit;
+mod demand_zero;
 
 struct Tally(u32, u32);
 
@@ -101,16 +102,21 @@ fn main() {
         assert_ne!(p, libc::MAP_FAILED);
         let first = p.cast::<u8>();
         let last = first.add(size - 4096);
+        // Demand-zero: every page is touched, so that each has a frame; a chunk's metadata (16 KiB) comes with them.
+        for page in (0..size).step_by(4096) { first.add(page).write_volatile(1); }
         first.write_volatile(17); last.write_volatile(93);
-        let allocated = charged() >= baseline + size as u64 && charged() <= baseline + size as u64 + 3 * 4096;
+        let slack = 4 * 4096 + 3 * 4096;
+        let allocated = charged() >= baseline + size as u64 && charged() <= baseline + size as u64 + slack;
         assert_eq!(libc::munmap(first.add(4096).cast(), size - 8192), 0);
-        let partial = charged() >= baseline + 8192 && charged() <= baseline + 8192 + 3 * 4096
+        let partial = charged() >= baseline + 8192 && charged() <= baseline + 8192 + slack
             && first.read_volatile() == 17 && last.read_volatile() == 93;
         assert_eq!(libc::munmap(first.cast(), 4096), 0);
         assert_eq!(libc::munmap(last.cast(), 4096), 0);
         allocated && partial && charged() == baseline
     };
     t.check("partial unmap releases backing", reclaimed, String::new());
+    let (lazy, detail) = demand_zero::check();
+    t.check("anonymous memory is demand-zero", lazy, detail);
     let (limited, detail) = mapping_limit::check();
     t.check("mapping limit and quota fail with ENOMEM", limited, detail);
 
