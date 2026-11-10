@@ -16,6 +16,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -97,7 +98,9 @@ def boot(name, arguments, seconds=None, machine=None, wait_for_exit=True, monito
     seconds = seconds or SECONDS
     machine = machine or (MACHINE if '-kernel' in arguments else stub_machine())
     command = [QEMU, '-machine', machine, *BASE, *arguments]
-    socket_path = WORK / f'{name}.sock'
+    # macOS Unix socket names are limited to 104 bytes; a worktree's build path can already exceed that.
+    socket_dir = tempfile.TemporaryDirectory(prefix='dross-a64-') if monitor else None
+    socket_path = Path(socket_dir.name) / 'qmp.sock' if socket_dir else WORK / f'{name}.sock'
     if monitor:
         socket_path.unlink(missing_ok=True)
         command += ['-monitor', 'none', '-qmp', f'unix:{socket_path},server,nowait', '-no-shutdown']
@@ -118,7 +121,7 @@ def boot(name, arguments, seconds=None, machine=None, wait_for_exit=True, monito
             child.stdin.flush()
             sent += 1
     if monitor:
-        return child, socket_path, output
+        return child, socket_path, output, socket_dir
     timed_out = child.poll() is None
     if timed_out:
         child.kill()
@@ -252,18 +255,18 @@ def console_options(name):
     return 'console named by an alias with options'
 
 
-def framebuffer_console(name):
+def framebuffer_console(name, pixel_format='a8r8g8b8'):
     """No UART it can use, as on a phone with its case closed: the only output is the framebuffer, found as the phone's tree
     gives it, through memory-region. Reads it back once done."""
     base, width, height = FRAMEBUFFER
     node = (f'framebuffer@{base:x} {{\n\t\t\tcompatible = "simple-framebuffer";\n\t\t\tmemory-region = <0x7777>;\n'
-            f'\t\t\twidth = <{width}>;\n\t\t\theight = <{height}>;\n\t\t\tstride = <{width * 4}>;\n\t\t\tformat = "a8r8g8b8";\n\t\t}};\n')
+            f'\t\t\twidth = <{width}>;\n\t\t\theight = <{height}>;\n\t\t\tstride = <{width * 4}>;\n\t\t\tformat = "{pixel_format}";\n\t\t}};\n')
     source = re.sub(r'stdout-path = "[^"]*";', 'stdout-path = "serial0:115200n8";', tree(name, 4, '4G'))
     source = source.replace('compatible = "arm,pl011", "arm,primecell";', 'compatible = "qcom,geni-debug-uart";')
     source = re.sub(r'(\tchosen \{.*?)(\n\t\};)', lambda m: m.group(1) + '\n\n\t\t' + node.rstrip() + m.group(2), source, count=1, flags=re.S)
     dtb = compiled(name, with_no_map(source).replace('splash@9d400000 {', 'splash@9d400000 {\n\t\t\tphandle = <0x7777>;', 1))
     arguments = ['-smp', '4', '-m', '4G'] + enter(name, 0x40200000, dtb, 0x48000000, 0x40100000)
-    child, socket_path, output = boot(name, arguments, seconds=SECONDS // 5, monitor=True)
+    child, socket_path, output, socket_dir = boot(name, arguments, seconds=SECONDS // 5, monitor=True)
     dump = WORK / f'{name}.raw'
     dump.unlink(missing_ok=True)
     try:
@@ -281,7 +284,10 @@ def framebuffer_console(name):
             execute('pmemsave', val=base, size=width * height * 4, filename=str(dump))
             execute('quit')
     finally:
+        if child.poll() is None:
+            child.kill()
         child.wait(timeout=10)
+        socket_dir.cleanup()
     (WORK / f'{name}.log').write_bytes(output)
     if output:
         raise AssertionError(f'{name}: it wrote to a UART it was told not to touch: {bytes(output[:80])}')
@@ -289,6 +295,11 @@ def framebuffer_console(name):
     lit = sum(1 for at in range(0, len(pixels), 4) if pixels[at:at + 3] != b'\0\0\0')
     if lit < 5000:
         raise AssertionError(f'{name}: only {lit} pixels lit; see {dump}')
+    if pixel_format == 'x2r10g10b10':
+        for (pixel,) in struct.iter_unpack('<I', pixels):
+            red, green, blue = pixel >> 20 & 1023, pixel >> 10 & 1023, pixel & 1023
+            if pixel >> 30 or not red == green == blue:
+                raise AssertionError(f'{name}: grey console pixel {pixel:#x} has incorrect 10-bit components')
     return f'{lit} pixels of text, nothing on the UART'
 
 
@@ -347,6 +358,7 @@ TESTS = {
     'qemu-dtb': qemu_dtb,
     'console-options': console_options,
     'framebuffer': framebuffer_console,
+    'framebuffer-10bit': lambda name: framebuffer_console(name, 'x2r10g10b10'),
     'el2': el2_entry,
     'refused-cpu': refused_cpu,
     'no-entropy': no_entropy,

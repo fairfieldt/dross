@@ -130,10 +130,7 @@ impl Console {
         let l = level as u32;
         // A light grey on black.
         let (r, g, b) = (l * 0xd0 / 255, l * 0xd0 / 255, l * 0xd0 / 255);
-        let v = match self.format {
-            PixelFormat::Bgr => r << 16 | g << 8 | b,
-            PixelFormat::Rgb => b << 16 | g << 8 | r,
-        };
+        let v = self.format.pixel(r as u8, g as u8, b as u8);
         // SAFETY: x < width, y < height, inside the framebuffer.
         unsafe { self.base.add(y * self.stride + x).write_volatile(v) };
     }

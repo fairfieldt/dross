@@ -58,6 +58,41 @@ impl Region {
 pub enum PixelFormat {
     Rgb = 0,
     Bgr = 1,
+    /// Little-endian x2r10g10b10, as supplied by m1n1 on Apple Silicon.
+    Bgr10 = 2,
+}
+
+impl PixelFormat {
+    /// Encode 8-bit RGB components for the physical scanout surface.
+    pub const fn pixel(self, red: u8, green: u8, blue: u8) -> u32 {
+        let (r, g, b) = (red as u32, green as u32, blue as u32);
+        match self {
+            Self::Rgb => b << 16 | g << 8 | r,
+            Self::Bgr => r << 16 | g << 8 | b,
+            Self::Bgr10 => ((r << 2 | r >> 6) << 20) | ((g << 2 | g >> 6) << 10) | (b << 2 | b >> 6),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pixel_tests {
+    use super::PixelFormat;
+
+    #[test]
+    fn eight_bit_channel_order_is_preserved() {
+        assert_eq!(PixelFormat::Rgb.pixel(0x12, 0x34, 0x56), 0x0056_3412);
+        assert_eq!(PixelFormat::Bgr.pixel(0x12, 0x34, 0x56), 0x0012_3456);
+    }
+
+    #[test]
+    fn ten_bit_channels_fill_their_fields_without_setting_padding() {
+        assert_eq!(PixelFormat::Bgr10.pixel(255, 0, 0), 0x3ff0_0000);
+        assert_eq!(PixelFormat::Bgr10.pixel(0, 255, 0), 0x000f_fc00);
+        assert_eq!(PixelFormat::Bgr10.pixel(0, 0, 255), 0x0000_03ff);
+        assert_eq!(PixelFormat::Bgr10.pixel(255, 255, 255), 0x3fff_ffff);
+        assert_eq!(PixelFormat::Bgr10.pixel(0, 0, 0), 0);
+        assert_eq!(PixelFormat::Bgr10.pixel(128, 0, 0), 0x2020_0000);
+    }
 }
 
 #[repr(C)]
@@ -83,11 +118,9 @@ impl Framebuffer {
         if self.base == 0 || self.width < 128 || self.height < 128 || !(1..=4).contains(&stage) {
             return;
         }
-        let colors = [0x00008000, 0x00000080, 0x00800080, 0x00808000];
-        let color = colors[stage as usize - 1];
-        let color = if self.format == PixelFormat::Rgb {
-            (color & 255) << 16 | color & 0xff00 | color >> 16
-        } else { color };
+        let colors = [(0, 128, 0), (0, 0, 128), (128, 0, 128), (128, 128, 0)];
+        let (red, green, blue) = colors[stage as usize - 1];
+        let color = self.format.pixel(red, green, blue);
         for y in (self.height - stage * 32)..(self.height - (stage - 1) * 32) {
             for x in self.width - 128..self.width {
                 let pixel = (y as u64 * self.stride as u64 + x as u64) * 4;

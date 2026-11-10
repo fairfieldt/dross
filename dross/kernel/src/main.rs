@@ -286,7 +286,11 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     // The firmware's framebuffer, for a display server: `display` and its geometry.
     let fb = info.framebuffer;
     if fb.base != 0 && fb.width != 0 && fb.base % 4096 == 0 {
-        let format = if matches!(fb.format, bootinfo::PixelFormat::Bgr) { "bgr" } else { "rgb" };
+        let format = match fb.format {
+            bootinfo::PixelFormat::Rgb => "rgb",
+            bootinfo::PixelFormat::Bgr => "bgr",
+            bootinfo::PixelFormat::Bgr10 => "x2r10g10b10",
+        };
         println!("display: {}x{} (stride {}, {format}) at {:#x}", fb.width, fb.height, fb.stride, fb.base);
         add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
         text.push_str(&alloc::format!("display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));

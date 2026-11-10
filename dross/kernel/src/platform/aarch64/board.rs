@@ -127,6 +127,7 @@ fn framebuffer(fdt: &Fdt<'_>) -> Option<Framebuffer> {
     let format = match node.property("format")?.as_str()? {
         "a8r8g8b8" | "x8r8g8b8" => PixelFormat::Bgr,
         "a8b8g8r8" | "x8b8g8r8" => PixelFormat::Rgb,
+        "x2r10g10b10" => PixelFormat::Bgr10,
         _ => return None,
     };
     let (width, height, stride) = (number("width")?, number("height")?, number("stride")?);
