@@ -32,7 +32,9 @@ void oscar_flush_failed(int e){if(!io_error)io_error=e;}
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
 static int q_on_read(void *buf,uint64_t at,uint32_t n);
-static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
+static int q_covers(uint64_t at,uint32_t n);
+/* A read the queue holds all of needs nothing from the device, which may be flushing: appending to a file reads its last block. */
+static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;if(q_covers(at,n))return q_on_read(buf,at,n);int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
 static unsigned char physical[4096];
 static struct ext4_blockdev_iface iface;
 static struct ext4_blockdev device={.bdif=&iface};
@@ -199,12 +201,27 @@ static int q_metadata_over_data(uint64_t at,uint32_t n){
     for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0 && q_class[s]==EXT4_WRITE_DATA)return q_commit_keeping_freed();}
     return io_error;
 }
+/* Whether a block the checkpoint will write home has file data waiting in the queue: freed since and taken for
+ * metadata. Writing home over it would drop that data, so it must reach the disk with a commit first. */
+static int q_home_over_data(struct jbd_journal *journal){
+    struct jbd_trans *trans;
+    TAILQ_FOREACH(trans,&journal->cp_queue,trans_node){
+        struct jbd_buf *b;
+        TAILQ_FOREACH(b,&trans->buf_queue,buf_node)
+            for(uint32_t u=0;u<q_units;u++){int64_t s=q_find(b->block_rec->lba*q_units+u);if(s>=0 && q_class[s]==EXT4_WRITE_DATA)return 1;}
+    }
+    return 0;
+}
 static int q_checkpoint_begin(int fly){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
-    if(q_commit() || !q_on || q_draining)return io_error;
+    if(!q_on || q_draining || io_error)return io_error;
+    if(q_flight){int e=q_land();if(e)return e;}
     struct jbd_journal *journal=mp?mp->fs.jbd_journal:NULL;
+    /* What isn't committed yet goes out in this checkpoint's first two stages, in a commit's order, before any metadata
+     * home. Only data under a block going home needs a commit, waited for, before. */
+    if(journal && q_home_over_data(journal) && q_commit())return io_error;
     q_draining=1;
-    /* Every transaction is committed: finish them. Their blocks join what is still to be written. */
+    /* Every transaction is in the queue: finish them. Their blocks join what is still to be written. */
     if(journal && !TAILQ_EMPTY(&journal->cp_queue)){int e=jbd_journal_checkpoint(journal);if(e && !io_error)io_error=e;}
     q_draining=0;
     if(io_error)return io_error;
@@ -320,6 +337,11 @@ static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_
     (void)b;if(discarding)return 0;if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
     int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
+}
+static int q_covers(uint64_t at,uint32_t n){
+    if(!q_on || !q_count)return 0;
+    for(uint32_t i=0;i<n;i++)if(q_find(at+i)<0)return 0;
+    return 1;
 }
 static int q_on_read(void *buf,uint64_t at,uint32_t n){
     if(q_count)for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0)memcpy((unsigned char*)buf+i*(size_t)q_block,q_data+(size_t)s*q_block,q_block);}

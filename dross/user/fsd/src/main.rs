@@ -965,8 +965,6 @@ impl Mapped {
 }
 const COMMIT_MS: u64 = 5000;
 const CHECKPOINT_MS: u64 = 30_000;
-/// Commits that fly ahead of a checkpoint before it commits and waits.
-const CHECKPOINT_TRIES: u32 = 2;
 /// What programs stored in files' memory, to the file system.
 fn write_back(mapped: &mut [Mapped]) -> Result<(), i64> {
     let mut result = Ok(());
@@ -1005,8 +1003,8 @@ impl Parked {
         }
     }
 }
-/// Answers the syncs whose flushes are done, or all of them with the file system's error.
-fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
+/// Starts the commit that the syncs waiting for an idle disk share.
+fn start_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
     if parked.iter().any(|p| p.need.is_none()) && !busy(disk) {
         let started = sync_begin(mapped, disk);
         let mut i = 0;
@@ -1024,6 +1022,9 @@ fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
             }
         }
     }
+}
+/// Answers the syncs whose flushes are done, or all of them with the file system's error.
+fn answer_parked(parked: &mut Vec<Parked>, disk: &Disk) {
     let error = unsafe { lwext4::oscar_error() };
     let mut i = 0;
     while i < parked.len() {
@@ -1485,7 +1486,6 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     let mut commit_at = sys::after_ms(COMMIT_MS);
     let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
-    let mut checkpoint_deferred = 0;
     let mut pending = 0;
     let mut parked: Vec<Parked> = Vec::new();
     loop {
@@ -1496,53 +1496,13 @@ fn main(boot: Handle) -> i32 {
             // SAFETY: as in fsd_blocks, this thread is the disk's one user.
             let disk = unsafe { &mut *disk };
             disk.poll_flush();
-            if unsafe { lwext4::oscar_flight() } != 0 && !disk.flushing {
-                let _ = unsafe { lwext4::oscar_land() };
-                progress = true;
-            }
             if !parked.is_empty() {
                 let before = parked.len();
-                answer_parked(&mut parked, &mut mapped, disk);
+                answer_parked(&mut parked, disk);
                 progress |= parked.len() != before;
             }
         }
-        // SAFETY: as in fsd_blocks.
-        let disk_busy = busy(unsafe { &*disk });
         let _ = unsafe { lwext4::oscar_maintain() };
-        // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, however busy this is, and a crash
-        // loses no more. The clocks start when there is something to do.
-        let (uncommitted, unfinished) = {
-            let now = sys::clock();
-            let dirty = unsafe { lwext4::oscar_dirty() };
-            let uncommitted = dirty & 1 != 0 || mapped.iter().any(|m| m.writes);
-            // While the disk flushes, the timers wait: its reply wakes this loop.
-            if !uncommitted {
-                commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
-            } else if now >= commit_at && !disk_busy {
-                // SAFETY: as in fsd_blocks.
-                let _ = sync_begin(&mut mapped, unsafe { &*disk });
-                commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
-            }
-            if dirty & 2 == 0 {
-                checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
-            } else if now >= checkpoint_at && !busy(unsafe { &*disk }) {
-                // A checkpoint commits first and waits for that commit's flushes. A commit that flies instead usually
-                // leaves it nothing to commit; under writes that never pause, the third try waits.
-                let uncommitted = unsafe { lwext4::oscar_dirty() } & 1 != 0 || mapped.iter().any(|m| m.writes);
-                if uncommitted && checkpoint_deferred < CHECKPOINT_TRIES {
-                    // SAFETY: as in fsd_blocks.
-                    let _ = sync_begin(&mut mapped, unsafe { &*disk });
-                    checkpoint_deferred += 1;
-                } else {
-                    let _ = write_back(&mut mapped);
-                    let _ = unsafe { lwext4::oscar_checkpoint_begin() };
-                    checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
-                    checkpoint_deferred = 0;
-                }
-            }
-            let dirty = unsafe { lwext4::oscar_dirty() };
-            (dirty & 1 != 0 || mapped.iter().any(|m| m.writes), dirty & 2 != 0)
-        };
         // A megabyte of one large read at a time, then whatever else has come in.
         if !background.is_empty() {
             for _ in 0..background.len() {
@@ -1816,9 +1776,51 @@ fn main(boot: Handle) -> i32 {
                 break;
             }
         }
+        // The disk's next writes and flush wait until the requests above have had it: a read that needs the disk gets it
+        // between two flushes, rather than after the next.
+        {
+            // SAFETY: as in fsd_blocks.
+            let disk = unsafe { &mut *disk };
+            if unsafe { lwext4::oscar_flight() } != 0 && !disk.flushing {
+                let _ = unsafe { lwext4::oscar_land() };
+                progress = true;
+            }
+            if !parked.is_empty() {
+                let before = parked.len();
+                start_parked(&mut parked, &mut mapped, disk);
+                answer_parked(&mut parked, disk);
+                progress |= parked.len() != before;
+            }
+        }
+        // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, however busy this is, and a crash
+        // loses no more. The clocks start when there is something to do. While the disk flushes, they wait: its reply
+        // wakes this loop.
+        // SAFETY: as in fsd_blocks.
+        let disk_busy = busy(unsafe { &*disk });
+        let (uncommitted, unfinished) = {
+            let now = sys::clock();
+            let dirty = unsafe { lwext4::oscar_dirty() };
+            let uncommitted = dirty & 1 != 0 || mapped.iter().any(|m| m.writes);
+            if !uncommitted {
+                commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
+            } else if now >= commit_at && !disk_busy {
+                // SAFETY: as in fsd_blocks.
+                let _ = sync_begin(&mut mapped, unsafe { &*disk });
+                commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
+            }
+            if dirty & 2 == 0 {
+                checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
+            } else if now >= checkpoint_at && !busy(unsafe { &*disk }) {
+                let _ = write_back(&mut mapped);
+                let _ = unsafe { lwext4::oscar_checkpoint_begin() };
+                checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
+            }
+            let dirty = unsafe { lwext4::oscar_dirty() };
+            (dirty & 1 != 0 || mapped.iter().any(|m| m.writes), dirty & 2 != 0)
+        };
         if !progress {
-            // While the disk flushes, its reply wakes this, and the timers wait for it.
-            let (uncommitted, unfinished) = if disk_busy { (false, false) } else { (uncommitted, unfinished) };
+            // SAFETY: as in fsd_blocks.
+            let (uncommitted, unfinished) = if busy(unsafe { &*disk }) { (false, false) } else { (uncommitted, unfinished) };
             let deadline = match (uncommitted, unfinished) {
                 (false, false) => dross_rt::FOREVER,
                 (true, false) => commit_at,
