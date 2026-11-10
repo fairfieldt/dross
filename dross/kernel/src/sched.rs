@@ -190,8 +190,6 @@ pub struct Cpu {
     counted: AtomicU64,
     /// Set by another CPU asking this one to flush its TLB.
     pub flush_pending: AtomicBool,
-    /// How many threads wait in the run queue, for an idle CPU looking for one to take.
-    queued: AtomicU32,
 }
 
 impl Cpu {
@@ -214,7 +212,6 @@ impl Cpu {
             busy: AtomicU64::new(0),
             counted: AtomicU64::new(0),
             flush_pending: AtomicBool::new(false),
-            queued: AtomicU32::new(0),
         }
     }
 }
@@ -637,7 +634,6 @@ pub fn wake(t: &Arc<Thread>) {
             t.set(State::Runnable);
             rq.timers.retain(|(_, w)| !Arc::ptr_eq(w, t));
             rq.queue.push_front(t.clone());
-            pc.sched.queued.store(rq.queue.len() as u32, Ordering::Relaxed);
             drop(rq);
             if pc.index == cpu::this().index {
                 pc.sched.need_resched.store(true, Ordering::Release);
@@ -805,7 +801,11 @@ pub fn schedule() {
     match cur.state() {
         State::Running if !is_idle => {
             cur.set(State::Runnable);
-            cur.preempted.store(now >= rq.slice_end, Ordering::Relaxed);
+            // Its slice ran out with work left: another CPU can take it.
+            if now >= rq.slice_end && cur.movable {
+                cur.preempted.store(true, Ordering::Relaxed);
+                STEALABLE.fetch_add(1, Ordering::AcqRel);
+            }
             rq.queue.push_back(cur.clone());
         }
         State::Running => {}
@@ -824,9 +824,10 @@ pub fn schedule() {
         .queue
         .pop_front()
         .unwrap_or_else(|| rq.idle.clone().unwrap());
-    pc.sched.queued.store(rq.queue.len() as u32, Ordering::Relaxed);
     next.set(State::Running);
-    next.preempted.store(false, Ordering::Relaxed);
+    if next.preempted.swap(false, Ordering::Relaxed) {
+        STEALABLE.fetch_sub(1, Ordering::AcqRel);
+    }
     next.on_cpu.store(true, Ordering::Relaxed);
     if Arc::ptr_eq(&next, &cur) {
         arm_timer(&mut rq);
@@ -1055,6 +1056,9 @@ pub fn idle() -> ! {
 
 /// CPUs halted in `idle`.
 static HALTED: AtomicU64 = AtomicU64::new(0);
+/// Threads queued with their slice run out (`Thread::preempted`), that an idle CPU may take: while there are none, as
+/// when threads only hand the CPU to each other, an idle CPU looks no further than this.
+static STEALABLE: AtomicU32 = AtomicU32::new(0);
 
 /// Wakes one halted CPU, to take a thread left waiting here (`steal`).
 fn call_idle_cpu() {
@@ -1073,12 +1077,12 @@ fn call_idle_cpu() {
 /// On an idle CPU: takes a thread that the kernel placed and that waits preempted on another CPU, off it, into this
 /// CPU's queue. Its CPU changes under the run queue lock it leaves, so `wake` finds it either way. True if it took one.
 fn steal() -> bool {
+    if STEALABLE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let me = cpu::this();
     let n = crate::smp::online() as usize;
     let here = me.index as usize;
-    if (0..n).all(|c| c == here || cpu::get(c).is_none_or(|pc| pc.sched.queued.load(Ordering::Relaxed) == 0)) {
-        return false;
-    }
     // Room for one more first: waking and blocking never allocate (`spawn_with_stack`).
     {
         let mut rq = me.sched.rq.lock();
@@ -1096,24 +1100,21 @@ fn steal() -> bool {
     for step in 1..n {
         let from = (here + step) % n;
         let Some(pc) = cpu::get(from) else { continue };
-        if pc.sched.queued.load(Ordering::Relaxed) == 0 {
-            continue;
-        }
         let Some(mut rq) = pc.sched.rq.try_lock() else { continue };
-        let Some(at) = rq.queue.iter().rposition(|t| {
-            t.movable && t.preempted.load(Ordering::Relaxed) && !t.on_cpu.load(Ordering::Acquire)
-        }) else {
+        let Some(at) = rq.queue.iter().rposition(|t| t.preempted.load(Ordering::Relaxed) && !t.on_cpu.load(Ordering::Acquire))
+        else {
             continue;
         };
         let t = rq.queue.remove(at).unwrap();
-        pc.sched.queued.store(rq.queue.len() as u32, Ordering::Relaxed);
+        // Here it is only waiting: it was preempted to wait for a CPU, and it has one.
+        t.preempted.store(false, Ordering::Relaxed);
+        STEALABLE.fetch_sub(1, Ordering::AcqRel);
         t.cpu.store(me.index, Ordering::Release);
         THREADS[from].fetch_sub(1, Ordering::Relaxed);
         THREADS[here].fetch_add(1, Ordering::Relaxed);
         drop(rq);
         let mut mine = me.sched.rq.lock();
         mine.queue.push_back(t);
-        me.sched.queued.store(mine.queue.len() as u32, Ordering::Relaxed);
         let taken = STOLEN.fetch_add(1, Ordering::Relaxed) + 1;
         drop(mine);
         if taken.is_power_of_two() && taken >= 64 {
