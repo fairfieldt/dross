@@ -60,6 +60,13 @@ QEMU lacks the Mac PCI devices, so subsequent board-service failures are
 expected. This proves the loader mechanism, not physical installation,
 desktop/app acceptance or performance.
 
+The final API-generated loader includes its failure-message command and is
+1,146,880 bytes. `vm-return-cycle-2` also verifies the complete one-shot sequence
+with a synthetic EFI target: upstream GRUB consumes `dross`, the persistent
+loader arms the exact Linux selector, the target reboots, and upstream GRUB
+consumes and clears that selector. The VM then powers off. This is selection
+mechanism evidence; its synthetic target does not establish a real Linux return.
+
 Focused checks:
 
 ```sh
