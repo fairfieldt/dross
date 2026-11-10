@@ -27,6 +27,11 @@ language-neutral service framing, capability ownership, environment subsystems,
 process launch and service discovery. This page describes the implemented kernel
 interface.
 
+Every call has the same number and arguments on every architecture. Where the
+machine lacks the hardware a call needs, it fails with `NotSupported` after its
+handles are checked: `IOPORT_ENABLE` off x86, and `IRQ_BIND`, `IRQ_ACK` and
+`DMA_BUFFER` on x86. `BadSyscall` means only that no call has that number.
+
 ## Handles and authority
 
 A handle names one object in the calling process and carries rights. Its integer
@@ -54,8 +59,11 @@ Native CPU mappings require `MAP` and the requested access rights. On x86,
 accessible native mappings include read access: write-only and execute-only
 requests are rejected. A mapping records its maximum permissions so Linux
 `mprotect` cannot add authority later. Splitting or inheriting a mapping preserves
-that ceiling. A memory handle recovered through `VM_MEMORY` receives the mapping's
-current access rights. DMA permissions are checked independently for device reads
+that ceiling. A memory handle recovered through `VM_MEMORY` covers the mapping from
+the page holding the address to the mapping's end, not the rest of the object, and
+the returned offset is the address's offset in that range. It receives the mapping's
+current access rights, and `TRANSFER` and `DUPLICATE` only if the handle the mapping
+was made with had them. DMA permissions are checked independently for device reads
 and writes.
 
 Converting a memory handle to a Linux fd preserves its access rights. Shared
@@ -238,6 +246,20 @@ Event-queue wait timeout leaves registrations intact. Cancelling a subscription
 stops observation; it does not cancel the service operation being observed.
 Deadlines bound waiting, not scheduling latency or the completion time of device
 work. They are not a hard real-time guarantee.
+
+## Hardware resources
+
+A resource handle names a range of one kind of hardware: physical addresses, I/O
+ports, interrupts, the IOMMU, physical DMA or the system. `RESOURCE_SUB` derives a
+narrower one with the same rights. Calls that change hardware state require
+`WRITE`, including `IOPORT_ENABLE` and `SYSTEM_EXIT`.
+
+`IOPORT_ENABLE` lets the calling process use the ports for the rest of its life.
+Closing the resource handle doesn't take them back; they end when the process exits.
+
+On x86 an interrupt resource is also an MSI quota: it allows one live `IRQ_MSI`
+interrupt for each number its range covers. `IRQ_MSI` fails with `NoResources` when
+they are in use; closing an interrupt handle returns its number.
 
 ## Design references
 

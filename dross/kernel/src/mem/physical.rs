@@ -210,8 +210,9 @@ static ALLOCATIONS_BEFORE_FAILURE: core::sync::atomic::AtomicI64 =
 
 /// Boot-only failure injection: never enabled while user threads can allocate.
 #[cfg(feature = "audit-test")]
-pub fn fail_after(allocations: i64) {
-    ALLOCATIONS_BEFORE_FAILURE.store(allocations, Ordering::Relaxed);
+/// Returns the count it replaces: how many more allocations would have succeeded.
+pub fn fail_after(allocations: i64) -> i64 {
+    ALLOCATIONS_BEFORE_FAILURE.swap(allocations, Ordering::Relaxed)
 }
 
 /// Zeroed pages, returned as their direct-map address. Panics when memory runs out.

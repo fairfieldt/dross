@@ -32,7 +32,7 @@ The build needs the normal Rust/Zig toolchains, npm, cargo-zigbuild and network
 access to the locked public packages. Webb3's Cargo and plugin sources must
 match its HEAD; unrelated documentation changes are allowed. The acceptance
 runner additionally needs e2fsprogs, SSH/rsync, and an existing Linux KVM host
-(`--host voyage.tdf.sh` by default). It uses a private staging directory, no
+(`--host voyage.tdf.sh` by default, or `--host local` on that Linux KVM host). It uses a private staging directory, no
 physical devices, no GPU, and no external guest network. Run it serially within
 one checkout. Each VM has a 280-second bound.
 
@@ -46,6 +46,25 @@ Use the matching kernel, unixd, fsd and Netstack3 service from this branch. The 
 BusyBox or equivalent shell tools, a writable home, and the normal network
 service. Do not place the dependency tree in the boot RAM archive: it exceeds
 that backend's 4,096-node limit. `target/` output is regenerable.
+
+The normal Deck and Mac builders accept the immutable archive directly:
+
+```sh
+cargo xtask image indite --source FULL_COMMIT --out results/indite-pi -- \
+  OTHER_DESKTOP_INPUTS --data --pi-runtime /retained/runtime.tar \
+  --pi-runtime-sha256 RECORDED_RUNTIME_SHA256
+```
+
+The builder checks the archive and package locks, adds its dependencies to the
+new `data-root`, and places only `/opt/pi` and small command entrypoints in the
+boot archive. `cargo xtask image` retains `pi-runtime-data.tar` and its manifest
+beside the EFI image. Provision those package-owned data paths before booting;
+an existing Pi installation must be preserved or replaced explicitly. Home,
+accounts, shell, loader and system libraries are not copied from the add-on.
+With the profile's default `HOME=/root`, the command entrypoints keep Pi state
+at `/data/home/.pi/agent` and daemon state at `/data/home/.local/state/webb3`.
+Explicit state variables or a custom home are preserved. No daemon is started,
+paired or signed in by image packaging.
 
 In the Dross terminal, `pi` starts the genuine CLI with the Webb3 extension.
 `/opt/pi/node` starts its private Node runtime. Node descendants inherit the
@@ -86,3 +105,7 @@ live provider calls. A live-provider turn, account pairing, external guest
 connectivity, the graphical desktop and pi's interactive TUI need separate
 acceptance. The test preserves serial output, source snapshots and image hashes
 under `--out`. No authenticated-provider success is implied by these checks.
+
+Each `--out` must be empty. After the private VM stops, the runner preserves
+the synthetic daemon log, owned-worker logs and session state there, including
+on failure. Startup timestamps and child exit details are in the serial log.

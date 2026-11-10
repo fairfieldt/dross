@@ -40,7 +40,7 @@ def build(out, source_sha, *, musl_libc=None):
     return programs
 
 
-def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None):
+def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None, pi=None):
     """A regenerable initial ext4 tree; the caller decides how and where to install it."""
     loader = None
     if tools:
@@ -88,6 +88,8 @@ def data_tree(out, quake=None, source=None, tools=False, *, musl_libc=None):
             raise ValueError('tool archive loader differs from the selected runtime')
         shutil.copy2(loader, destination)
         x86_tools.prepare_data(tree)
+    if pi is not None:
+        pi.install(tree)
     return tree
 
 

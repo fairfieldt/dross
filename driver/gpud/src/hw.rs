@@ -347,12 +347,13 @@ fn vfct_table() -> Option<Vec<u8>> {
     {
         use dross_rt::sys;
         let memory = gpud_platform::dross::bootstrap_handle("vfct")?;
-        let size = sys::mem_size(memory).ok()?;
-        // ACPI table lengths are u32. Do not map an unbounded supplied object.
-        if !(36..=16 * 1024 * 1024).contains(&size) { return None; }
-        let address = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
-        let table = unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) }.to_vec();
-        let _ = sys::vm_unmap(address, size);
+        let backing = sys::mem_size(memory).ok()?;
+        let length = gpud_platform::dross::bootstrap_value_u64("vfct-size").unwrap_or(backing);
+        // The payload is exact, while native anonymous Memory is page-aligned.
+        if !(36..=16 * 1024 * 1024).contains(&length) || length > backing || backing > 16 * 1024 * 1024 { return None; }
+        let address = sys::vm_map(memory, 0, backing, 0, dross_abi::vm::READ).ok()?;
+        let table = unsafe { std::slice::from_raw_parts(address as *const u8, length as usize) }.to_vec();
+        let _ = sys::vm_unmap(address, backing);
         Some(table)
     }
 }

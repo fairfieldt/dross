@@ -8,18 +8,23 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
+import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('--host', default='voyage.tdf.sh')
+p.add_argument('--host', default='voyage.tdf.sh', help='Linux KVM host, or local when building on it')
 p.add_argument('--out', type=Path, required=True, help='Evidence directory, outside target/')
 p.add_argument('--webb3-source', type=Path, help='Existing Webb3 source checkout; built into this fixture')
 p.add_argument('--runtime', type=Path, help='Reuse an immutable runtime.tar while checking new OS services')
 p.add_argument('--runtime-sha256', help='Required SHA-256 of --runtime')
 p.add_argument('--source', help='Full source commit for an exported tree without .git')
 a = p.parse_args()
+local = a.host == 'local'
+if local and (not sys.platform.startswith('linux') or not os.access('/dev/kvm', os.W_OK)):
+    p.error('--host local requires this Linux host to have writable /dev/kvm')
 if bool(a.runtime) == bool(a.webb3_source):
     p.error('choose --webb3-source or --runtime')
 if a.runtime and (not a.runtime_sha256 or len(a.runtime_sha256) != 64):
@@ -29,12 +34,16 @@ if a.source and (len(a.source) != 40 or any(c not in '0123456789abcdef' for c in
 a.out = a.out.resolve()
 if 'target' in a.out.parts:
     p.error('--out must be outside target/')
+if a.out.exists() and any(a.out.iterdir()):
+    p.error('--out must be empty so earlier failure evidence cannot be overwritten')
 a.out.mkdir(parents=True, exist_ok=True)
+(a.out / 'run.json').write_text(json.dumps({'pid': os.getpid(), 'runtime': str(a.runtime), 'source': a.source, 'started': time.time(), 'host_load': os.getloadavg()}, indent=2) + '\n')
 
 def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), cwd=kwargs.pop('cwd', ROOT), check=True, **kwargs)
 
 out = ROOT / 'target/pi'
+run(['python3', HERE / 'test-launcher.py'])
 if a.runtime:
     runtime_archive = a.runtime.resolve(strict=True)
     with runtime_archive.open('rb') as stream:
@@ -93,10 +102,13 @@ runtime_tree = out / 'runtime-tree'
 if runtime_tree.exists(): shutil.rmtree(runtime_tree)
 with tarfile.open(runtime_archive) as package: package.extractall(runtime_tree, filter='data')
 run(['python3', ROOT / 'linux/mkroot.py', out / 'root.img', '1024', out / 'base.tar', runtime_tree, extra])
-remote = '/storage/work/dross-pi-' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
-run(['ssh', a.host, 'mkdir -p ' + shlex.quote(remote + '/esp')])
-run(['rsync', '-a', str(esp) + '/', a.host + ':' + remote + '/esp/'])
-run(['rsync', '-az', '--sparse', str(out / 'root.img'), a.host + ':' + remote + '/root.img'])
+remote = str(out) if local else '/storage/work/dross-pi-' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
+if not local:
+    run(['ssh', a.host, 'mkdir -p ' + shlex.quote(remote + '/esp')])
+    run(['rsync', '-a', HERE / 'capture.py', a.host + ':' + remote + '/capture.py'])
+    run(['rsync', '-a', str(esp) + '/', a.host + ':' + remote + '/esp/'])
+    run(['rsync', '-az', '--sparse', str(out / 'root.img'), a.host + ':' + remote + '/root.img'])
+remote_guest_state = remote + '/guest-state-' + hashlib.sha256(str(a.out).encode()).hexdigest()[:12]
 script = '''import pathlib,subprocess,sys
 p=pathlib.Path(sys.argv[1]); p.mkdir(exist_ok=True)
 subprocess.run(['cp','/usr/share/OVMF/OVMF_VARS_4M.fd',str(p/'vars.fd')],check=True)
@@ -107,8 +119,18 @@ except subprocess.TimeoutExpired: status=124
 print(status)
 sys.exit(0 if status==33 else 1)
 '''
-r = subprocess.run(['ssh', a.host, 'python3 -c ' + shlex.quote(script) + ' ' + shlex.quote(remote)], capture_output=True, text=True)
-run(['rsync', '-a', a.host + ':' + remote + '/serial.log', a.out / 'serial.log'])
+command = [sys.executable, '-c', script, remote] if local else ['ssh', a.host, 'python3 -c ' + shlex.quote(script) + ' ' + shlex.quote(remote)]
+r = subprocess.run(command, capture_output=True, text=True)
+if local:
+    shutil.copy(out / 'serial.log', a.out / 'serial.log')
+else:
+    run(['rsync', '-a', a.host + ':' + remote + '/serial.log', a.out / 'serial.log'])
+# QEMU is stopped: retain small synthetic state, never a guest disk or a live account.
+if local:
+    run(['python3', HERE / 'capture.py', out / 'root.img', a.out / 'guest-state'])
+else:
+    run(['ssh', a.host, 'python3 ' + shlex.quote(remote + '/capture.py') + ' ' + shlex.quote(remote + '/root.img') + ' ' + shlex.quote(remote_guest_state)])
+    run(['rsync', '-a', a.host + ':' + remote_guest_state + '/', str(a.out / 'guest-state') + '/'])
 log = (a.out / 'serial.log').read_text(errors='replace')
 print('\n'.join(log.splitlines()[-30:]))
 source_sha = a.source or run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()

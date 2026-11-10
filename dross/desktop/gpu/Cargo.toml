@@ -6,9 +6,17 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-ash = { version = "0.38", features = ["loaded"] }
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
 oscar-desktop = { path = "../core" }
 oscar-desktop-native = { path = "../native" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
+
+[target.'cfg(not(target_os = "dross"))'.dependencies]
+ash = { version = "0.38", features = ["loaded"] }
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-native-mesa = { path = "../../toolchain/native-mesa" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

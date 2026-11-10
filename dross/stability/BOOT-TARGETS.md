@@ -29,7 +29,9 @@ cargo xtask image deck --out RESULTS/armed-deck --source SOURCE_COMMIT -- \
 Use absolute input/result paths. This builds init from the selected source and
 packages the frozen policy in the same bundle. The armed profile omits
 `boot.trace`; USB, unarmed SD and check defaults keep their existing behavior.
-The policy option rejects check, USB and Mac profiles. `manifest.json` records
+The policy option also admits a full native app check (`--check --sd-data
+--quake-data DIR`) through that same named SD entry. Standalone checks, USB and
+Mac profiles are rejected. `manifest.json` records
 the exact init and policy hashes. Packaging rejects loader-owned
 `boot.return.status`, malformed policies, missing native init and policy/trace
 combinations. Bind the controller config's image/source fields to this build's
@@ -62,6 +64,17 @@ To reboot directly into SteamOS, use `steamos` with a new results directory.
 A Dross-to-Dross selection is explicitly reported as `via-steamos`: return to
 SteamOS, verify/restore the baseline, select Dross again, and verify its status.
 There are no automatic reboot retries. Every observation has a distinct filename.
+
+The Deck firmware boots a Dross entry with a full device path (the SD entry's
+`PciRoot(...)/SD(0)/HD(...)`) ahead of SteamOS on every plain reboot, whatever
+BootOrder says, and moves it back to the front of BootOrder when it does. With
+the entry deleted, a plain reboot returns to SteamOS; short `HD()` entries, like
+the prepared runner's, are never promoted (`results/deck-bootorder-20261109/`).
+So the entry exists only during a Dross session. The idle state is the frozen
+snapshot without it. Selecting Dross first writes its exact frozen bytes back to
+efivarfs and verifies the full snapshot; every verified return to SteamOS, and
+any failure before selection, deletes it again and verifies the idle state.
+The initial state must be the snapshot or its idle form, nothing else.
 
 After an observed owned return, cleanup may remove exactly one selected Dross
 entry reinserted into BootOrder. Every other captured variable must match, and

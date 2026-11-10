@@ -80,7 +80,7 @@ def prepare(webb3_source):
             icu_data = [m.name for m in alpine if m.name.endswith('.dat') and m.name.startswith('usr/share/icu/')]
         if len(icu_data) != 1: raise RuntimeError('Expected one pinned ICU data file')
         data('opt/pi/node', ('#!/bin/sh\nexport LD_LIBRARY_PATH="/opt/pi/native/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexport NODE_ICU_DATA="/opt/pi/native/' + str(Path(icu_data[0]).parent) + '"\nexec /opt/pi/native/usr/bin/node "$@"\n').encode(), 0o755)
-        data('usr/bin/pi', b'#!/bin/sh\nexec /opt/pi/node /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --extension /opt/pi/webb3.ts "$@"\n', 0o755)
+        data('usr/bin/pi', b'#!/bin/sh\nif [ ! -f "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/webb3.ts" ]; then\n  set -- --extension /opt/pi/webb3.ts "$@"\nfi\nexec /opt/pi/node /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"\n', 0o755)
         m = tarfile.TarInfo('usr/bin/webb3-daemon'); m.type = tarfile.SYMTYPE; m.linkname = '../../opt/pi/webb3-daemon'; packed.addfile(m)
         data('opt/pi/build.json', json.dumps({'webb3': version, 'adaptations': ['notify PollWatcher at 500 ms', 'updates through the Dross build'], 'pi': '1.3.0', 'npmLockSha256': hashlib.sha256((HERE / 'package-lock.json').read_bytes()).hexdigest(), 'alpineLockSha256': hashlib.sha256((HERE / 'packages.lock').read_bytes()).hexdigest()}).encode() + b'\n')
     return archive

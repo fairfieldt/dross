@@ -64,6 +64,12 @@ impl Charge {
         self.bytes = self.bytes.checked_add(other.bytes).expect("charge overflow");
         other.bytes = 0;
     }
+    /// Charges `bytes` more to the same account.
+    pub fn grow(&mut self, bytes: u64) -> Result<(), Error> {
+        let more = self.account.reserve(bytes)?;
+        self.absorb(more);
+        Ok(())
+    }
     pub fn split(&mut self, bytes: u64) -> Charge {
         assert!(bytes <= self.bytes); self.bytes -= bytes;
         Charge { account: self.account.clone(), bytes }

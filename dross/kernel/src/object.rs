@@ -174,6 +174,11 @@ impl HandleTable {
         } else { entry }
     }
 
+    /// Every handle in the table.
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.slots.iter().filter_map(|slot| match slot { Slot::Occupied(entry) => Some(entry), _ => None })
+    }
+
     /// Drops every handle (process exit); returns them so they are dropped outside the table's lock.
     pub fn clear(&mut self) -> ClosedHandles {
         ClosedHandles { _slots: core::mem::take(&mut self.slots), _storage: self.storage.take() }

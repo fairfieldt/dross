@@ -113,7 +113,8 @@ fn invariants() {
     );
 }
 fn oom(system: Handle, bounded: bool) {
-    let account = sys::account_create(system, 6 * PAGE).unwrap();
+    // Room for the retry: the target's and the image's roots, a copy, its tables, and its mapping's 256 bytes.
+    let account = sys::account_create(system, 6 * PAGE + 256).unwrap();
     let p = process(None, "oom-source");
     let target = process(Some(account), "oom-target");
     let small = process(None, "retry-source");
@@ -139,6 +140,260 @@ fn oom(system: Handle, bounded: bool) {
     for h in [p, target, small, m, n] {
         sys::close(h).unwrap();
     }
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+}
+/// A private mapping of paged memory whose pages the pager hasn't filled: the copy must bring them in and copy
+/// each page's own contents, not physical page 0 for all of them.
+fn paged_copy(bounded: bool) {
+    const SIZE: u64 = 3 * dross_rt::abi::PAGER_CLUSTER;
+    let (pager, requests) = sys::channel_create().unwrap();
+    let paged = sys::mem_create_paged(SIZE, pager, 9).unwrap();
+    sys::close(pager).unwrap();
+    let source = process(None, "paged-source");
+    let child = process(None, "paged-child");
+    // A window that starts and ends inside clusters.
+    let (offset, len, at) = (PAGE, SIZE - 2 * PAGE, 0x1000000);
+    map(source, paged, offset, len, at, vm::READ | vm::WRITE);
+    let done = Arc::new(AtomicBool::new(false));
+    let supplied = Arc::new(AtomicU64::new(0));
+    let (stop, count) = (done.clone(), supplied.clone());
+    let mut answering = thread::spawn_joinable(0, move || {
+        let cluster_bytes = dross_rt::abi::PAGER_CLUSTER as usize;
+        let mut contents = alloc::vec![0u8; cluster_bytes];
+        while !stop.load(Ordering::Acquire) {
+            let mut request = [0u8; 16];
+            match sys::channel_read_bytes(requests, &mut request, sys::after_ms(20)) {
+                Ok(16) => {}
+                Ok(_) => panic!("short pager request"),
+                Err(Error::TimedOut) => continue,
+                Err(e) => panic!("pager read {:?}", e),
+            }
+            assert_eq!(u64::from_le_bytes(request[..8].try_into().unwrap()), 9);
+            let cluster = u64::from_le_bytes(request[8..].try_into().unwrap());
+            let base = cluster * cluster_bytes as u64;
+            for (i, page) in contents.chunks_exact_mut(PAGE as usize).enumerate() {
+                page.fill(0xa5);
+                page[..8].copy_from_slice(&((base / PAGE) + i as u64 + 1).to_le_bytes());
+            }
+            sys::mem_supply(paged, base, &contents).unwrap();
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        sys::close(requests).unwrap();
+    })
+    .unwrap();
+    assert_eq!(supplied.load(Ordering::Relaxed), 0);
+    let status = sys::process_copy_space(source, child, false);
+    let mut wrong = 0;
+    if status.is_ok() {
+        for page in 0..len / PAGE {
+            let mut word = [0u8; 8];
+            sys::raw(
+                dross_rt::abi::sys::PROCESS_READ,
+                [child.0 as u64, at + page * PAGE, word.as_mut_ptr() as u64, 8, 0, 0],
+            )
+            .unwrap();
+            if u64::from_le_bytes(word) != (offset / PAGE) + page + 1 {
+                wrong += 1;
+            }
+        }
+        byte(child, at, Some(0x11));
+        // The first word of the source's first page: page 1 of the object, so 2; the child's write isn't there.
+        assert_eq!(byte(source, at, None), 2);
+    }
+    println!(
+        "copy-space: paged status={:?} pages={} wrong={} clusters_supplied={}",
+        status,
+        len / PAGE,
+        wrong,
+        supplied.load(Ordering::Relaxed)
+    );
+    if bounded {
+        assert_eq!(status, Ok(()));
+        assert_eq!(wrong, 0);
+        assert_eq!(supplied.load(Ordering::Relaxed), 3);
+        assert_eq!(sys::process_info(child).unwrap().virtual_bytes, len);
+    }
+    done.store(true, Ordering::Release);
+    answering.wait_until(sys::after_ms(10_000)).unwrap();
+    for h in [source, child, paged] {
+        sys::close(h).unwrap();
+    }
+}
+/// Only the mapped window of an object is the child's to pay for, and a copy its account can't pay for fails
+/// before it takes the machine's memory.
+fn windowed(system: Handle, bounded: bool) {
+    const BIG: u64 = 256 << 20;
+    let big = sys::mem_create(BIG, 0).unwrap();
+    let account = sys::account_create(system, 6 * PAGE + 256).unwrap();
+    let source = process(None, "window-source");
+    let target = process(Some(account), "window-target");
+    map(source, big, BIG / 2, PAGE, 0x400000, vm::READ | vm::WRITE);
+    byte(source, 0x400000, Some(0x3c));
+    let status = sys::process_copy_space(source, target, false);
+    let used = sys::account_info(account).unwrap()[0];
+    println!("copy-space: window status={:?} account_used={}", status, used);
+    if bounded {
+        assert_eq!(status, Ok(()));
+        assert_eq!(byte(target, 0x400000, None), 0x3c);
+        // The root table, the copied page, the tables below the root and the mapping's 256 bytes.
+        assert!(used <= 5 * PAGE + 256, "window charged {} bytes", used);
+    }
+    let whole = process(Some(account), "whole-target");
+    let source_whole = process(None, "whole-source");
+    map(source_whole, big, 0, BIG, 0x40000000, vm::READ | vm::WRITE);
+    let started = sys::clock();
+    let status = sys::process_copy_space(source_whole, whole, false);
+    let elapsed = sys::clock() - started;
+    println!(
+        "copy-space: over quota status={:?} target_bytes={} elapsed_ns={}",
+        status,
+        sys::process_info(whole).unwrap().virtual_bytes,
+        elapsed
+    );
+    assert_eq!(status, Err(Error::NoMemory));
+    if bounded {
+        assert_eq!(sys::process_info(whole).unwrap().virtual_bytes, 0);
+    }
+    for h in [source, target, whole, source_whole, big] {
+        sys::close(h).unwrap();
+    }
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+}
+/// Linux's anonymous mmap (paged anonymous memory) and mprotect of a reservation of a gigabyte: demand-zero, so
+/// neither zeroes anything, and the CPU doing it keeps running its other threads.
+fn large_anonymous(system: Handle, bounded: bool) {
+    const BYTES: u64 = 1 << 30;
+    let account = sys::account_create(system, 2 * BYTES).unwrap();
+    let space = process(Some(account), "large-anonymous");
+    for kind in ["create", "protect"] {
+        let state = Arc::new(Trial::new());
+        let observer = state.clone();
+        let mut heartbeat = thread::spawn_joinable(0, move || {
+            let mut last = sys::clock();
+            observer.ready.store(true, Ordering::Release);
+            loop {
+                sys::yield_now();
+                let now = sys::clock();
+                if observer.started.load(Ordering::Acquire) {
+                    observer.gap.fetch_max(now - last, Ordering::Relaxed);
+                    observer.beats.fetch_add(1, Ordering::Relaxed);
+                }
+                last = now;
+                if observer.done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        let working = state.clone();
+        let mut worker = thread::spawn_joinable(0, move || {
+            while !working.ready.load(Ordering::Acquire) {
+                sys::yield_now();
+            }
+            working.start.store(sys::clock(), Ordering::Relaxed);
+            working.started.store(true, Ordering::Release);
+            if kind == "create" {
+                let m = sys::mem_create_in(account, BYTES, vm::PAGED).unwrap();
+                working.end.store(sys::clock(), Ordering::Relaxed);
+                sys::close(m).unwrap();
+            } else {
+                // Placed by the kernel: RV64's user half is 2 GiB.
+                let at = sys::process_vm(space, task::RESERVE, 0, BYTES, 0).unwrap();
+                sys::process_vm(space, task::PROTECT, at, BYTES, vm::READ | vm::WRITE).unwrap();
+                working.end.store(sys::clock(), Ordering::Relaxed);
+                sys::process_vm(space, task::UNMAP, at, BYTES, 0).unwrap();
+            }
+            working.done.store(true, Ordering::Release);
+        })
+        .unwrap();
+        let deadline = sys::after_ms(120_000);
+        worker.wait_until(deadline).unwrap();
+        heartbeat.wait_until(deadline).unwrap();
+        let elapsed = state.end.load(Ordering::Relaxed) - state.start.load(Ordering::Relaxed);
+        let gap = state.gap.load(Ordering::Relaxed);
+        let beats = state.beats.load(Ordering::Relaxed);
+        println!(
+            "copy-space: anonymous {} bytes={} elapsed_ns={} max_same_cpu_gap_ns={} beats={}",
+            kind, BYTES, elapsed, gap, beats
+        );
+        if bounded {
+            // Demand-zero: creating or opening up a gigabyte zeroes nothing, so it is over within a time slice;
+            // the peer needs a beat per 10 ms slice (up to three) and no wait of three slices.
+            assert!(
+                elapsed < 100_000_000
+                    && beats > (elapsed / 10_000_000).min(2)
+                    && gap < (elapsed / 2).max(30_000_000),
+                "a gigabyte of anonymous memory must cost no zeroing and keep its CPU responsive"
+            );
+        }
+    }
+    sys::close(space).unwrap();
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+}
+/// mprotect of one page in the middle of a large anonymous mapping: it splits the mapping in three. Off unless the
+/// bootstrap asks (`%split_gib=N`), since the guest needs that much memory.
+fn large_split(system: Handle, gib: u64) {
+    let bytes = gib << 30;
+    let account = sys::account_create(system, bytes + (64 << 20)).unwrap();
+    let space = process(Some(account), "large-split");
+    let memory = sys::mem_create_in(account, bytes, vm::PAGED).unwrap();
+    let at = sys::process_map(
+        space,
+        memory,
+        task::Map {
+            offset: 0,
+            length: bytes,
+            address: 0,
+            flags: vm::READ | vm::WRITE,
+        },
+    )
+    .unwrap();
+    // As Linux does: only the mapping holds the memory.
+    sys::close(memory).unwrap();
+    let middle = at + bytes / 2;
+    let started = sys::clock();
+    sys::process_vm(space, task::PROTECT, middle, PAGE, vm::READ).unwrap();
+    let protect = sys::clock() - started;
+    let started = sys::clock();
+    sys::process_vm(space, task::UNMAP, middle, PAGE, 0).unwrap();
+    let unmap = sys::clock() - started;
+    println!(
+        "copy-space: split of {} GiB: protect one page {} ns, unmap it {} ns",
+        gib, protect, unmap
+    );
+    sys::process_vm(space, task::UNMAP, at, bytes, 0).unwrap();
+    sys::close(space).unwrap();
+    sys::close(account).unwrap();
+}
+/// Touching four pages of a gigabyte of anonymous memory takes four frames, through the page fault path.
+fn demand_zero_touch(system: Handle) {
+    const BYTES: u64 = 1 << 30;
+    let account = sys::account_create(system, 64 << 20).unwrap();
+    let m = sys::mem_create_in(account, BYTES, vm::PAGED).unwrap();
+    let empty = sys::account_info(account).unwrap()[0];
+    let at = sys::vm_map(m, 0, BYTES, 0, vm::READ | vm::WRITE).unwrap();
+    let offsets = [0, BYTES / 2 + 3 * PAGE + 17, BYTES - 1];
+    for (i, &offset) in offsets.iter().enumerate() {
+        unsafe { ((at + offset) as *mut u8).write_volatile(0x70 + i as u8) };
+    }
+    let untouched = unsafe { ((at + BYTES / 4) as *const u8).read_volatile() };
+    let touched = sys::account_info(account).unwrap()[0] - empty;
+    for (i, &offset) in offsets.iter().enumerate() {
+        assert_eq!(unsafe { ((at + offset) as *const u8).read_volatile() }, 0x70 + i as u8);
+    }
+    println!(
+        "copy-space: demand-zero touched 4 pages of {} bytes, charged {} bytes more",
+        BYTES, touched
+    );
+    assert_eq!(untouched, 0);
+    // Four pages (a read fills a page too: there is no shared zero page) and the metadata of the four 2 MiB
+    // chunks they are in (16 KiB each).
+    assert_eq!(touched, 4 * PAGE + 4 * (16 << 10));
+    sys::vm_unmap(at, BYTES).unwrap();
+    sys::close(m).unwrap();
     assert_eq!(sys::account_info(account).unwrap()[0], 0);
     sys::close(account).unwrap();
 }
@@ -237,8 +492,10 @@ fn workload(system: Handle, bounded: bool) {
     );
     if bounded {
         assert_eq!(partial, 0);
+        // A beat for each 10 ms time slice, up to three, and no wait of three slices: under HVF the whole copy
+        // takes about 20 ms, and with ten guests on the host one wait took 20.003 ms.
         assert!(
-            beats > 2 && gap < elapsed / 2,
+            beats > (elapsed / 10_000_000).min(2) && gap < (elapsed / 2).max(30_000_000),
             "copy must service its same-CPU runnable peer"
         );
     }
@@ -256,7 +513,9 @@ fn workload(system: Handle, bounded: bool) {
     while !started.load(Ordering::Acquire) {
         sys::yield_now();
     }
-    let kill_at = sys::after_ms(20);
+    // Halfway through a copy as long as the one just measured: 20 ms was after the end under HVF.
+    let midway = elapsed / 2;
+    let kill_at = sys::clock() + midway;
     thread::sleep_until(dross_rt::deadline::Deadline::at_monotonic_ns(kill_at));
     sys::thread_terminate(copier.as_handle()).unwrap();
     copier.wait_until(sys::after_ms(120_000)).unwrap();
@@ -301,7 +560,7 @@ fn workload(system: Handle, bounded: bool) {
         sys::yield_now();
     }
     thread::sleep_until(dross_rt::deadline::Deadline::at_monotonic_ns(
-        sys::after_ms(20),
+        sys::clock() + midway,
     ));
     sys::process_terminate(target, 0).unwrap();
     copier.wait_until(sys::after_ms(120_000)).unwrap();
@@ -326,9 +585,16 @@ fn workload(system: Handle, bounded: bool) {
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     let bounded = b.value("expect") == Some("bounded");
+    if let Some(gib) = b.value("split_gib").and_then(|v| v.parse().ok()) {
+        large_split(b.handle("system").unwrap(), gib);
+    }
     assert!(sys::cpu_count() >= 2);
     invariants();
+    paged_copy(bounded);
     oom(b.handle("system").unwrap(), bounded);
+    windowed(b.handle("system").unwrap(), bounded);
+    large_anonymous(b.handle("system").unwrap(), bounded);
+    demand_zero_touch(b.handle("system").unwrap());
     workload(b.handle("system").unwrap(), bounded);
     println!(
         "copy-space: all checks passed expect={}",

@@ -103,13 +103,7 @@ pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    #[cfg(target_arch = "riscv64")]
-    let tls = frame.x[4];
-    #[cfg(target_arch = "aarch64")]
-    let tls = frame.tls;
-    #[cfg(target_arch = "x86_64")]
-    let tls = crate::sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed);
-    bytes.extend_from_slice(&tls.to_le_bytes());
+    bytes.extend_from_slice(&crate::trap::UserFrame::user_tls(frame).to_le_bytes());
 }
 pub fn apply(frame: &mut Frame, context: &Context) {
     let mut registers = context.registers;

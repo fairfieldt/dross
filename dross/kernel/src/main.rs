@@ -6,7 +6,6 @@
 extern crate alloc;
 
 mod account;
-#[cfg(not(target_arch = "x86_64"))]
 #[path = "mem/address_space.rs"]
 mod address_space;
 mod barrier;
@@ -65,17 +64,12 @@ mod supervisor;
 #[cfg(target_arch = "x86_64")]
 mod log;
 mod log_ring;
-#[cfg(target_arch = "x86_64")]
-#[path = "arch/x86_64/mem.rs"]
-mod mem;
-#[cfg(not(target_arch = "x86_64"))]
 #[path = "mem/guarded.rs"]
 mod mem;
 mod memory;
 mod random;
 #[path = "mem/physical.rs"]
 mod physical;
-#[cfg(not(target_arch = "x86_64"))]
 mod physical_dma;
 mod object;
 #[cfg(target_arch = "x86_64")]
@@ -111,6 +105,7 @@ mod time;
 #[path = "platform/fdt/time.rs"]
 mod time;
 mod timer;
+mod trap;
 mod arch;
 mod platform;
 #[cfg(target_arch = "riscv64")]
@@ -175,7 +170,6 @@ const BOOT_STACK_PAGES: usize = 16;
 extern "C" fn kernel_main(info: u64) -> ! {
     // SAFETY: the loader's BootInfo, which lives as long as the kernel.
     let info: &'static BootInfo = unsafe { &*(info as *const BootInfo) };
-    mem::reclaim_boot_services(&info.memory_map());
     let features = cpu::Features::detect();
     let acpi = firmware::Acpi::find(info);
     time::init(&acpi);
@@ -191,12 +185,17 @@ extern "C" fn kernel_main(info: u64) -> ! {
     #[cfg(feature="pm-s3-test")]
     pm_qemu::s3_test(info,&acpi);
     #[cfg(feature = "audit-test")]
+    interrupts::audit_stray_vectors();
+    #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
     { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); memory::audit_test(); ipc::audit_test(); sched::audit_test(); park::audit_test(); events::audit_lifetimes(); }
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
+    // Firmware drivers (USB, network, storage) may still be doing DMA into their boot services buffers: hand those
+    // pages out only once the IOMMU blocks every unattached device. Until then only conventional memory is used.
+    mem::reclaim_boot_services(&info.memory_map());
     pm::configure_platform(&acpi);
     #[cfg(feature = "pm-platform-test")]
     pm_qemu::platform_test(info, &acpi);
@@ -246,13 +245,16 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         text.push('\n');
         handles.push(Entry::new(o));
     };
-    for m in info.modules().iter().filter(|m| m.name() != "init") {
+    // As on device-tree boots: the seed is the kernel's alone, and the epoch is in the text below.
+    let given = || info.modules().iter().filter(|m| !matches!(m.name(), "init" | "entropy.seed" | "boot-epoch"));
+    for m in given() {
         add(&alloc::format!("module/{}", m.name()), Object::Memory(Arc::new(Memory::module(m.phys, m.size))), &mut text);
     }
     for (name, kind, size) in [
         ("physical", Kind::Physical, 1u64 << 52),
         ("ioport", Kind::IoPort, 0x10000),
-        ("irq", Kind::Irq, 1),
+        // One MSI per vector a CPU has for devices.
+        ("irq", Kind::Irq, (irq::LAST_VECTOR - irq::FIRST_VECTOR + 1) as u64 * smp::online() as u64),
         ("iommu", Kind::Iommu, 1),
         ("system", Kind::System, 1),
     ] {
@@ -260,7 +262,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     }
     // Give the platform service actual firmware tables, with page-rounded
     // mappings and exact subrange metadata. Avoid exposing unrelated RAM.
-    let module_handles=info.modules().iter().filter(|m|m.name()!="init").count();
+    let module_handles=given().count();
     let f=info.framebuffer;
     let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
     let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);

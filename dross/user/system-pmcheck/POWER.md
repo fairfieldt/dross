@@ -155,7 +155,7 @@ full-graph failure produces no final acknowledgement. The retained driver
 quarantines ownership if the factory/OETH peer disappears during a transition.
 
 The accepted boot113 image is based on the vetted boot110 full-graph bundle, with
-its no-sleep-write kernel unchanged and mode strictly `acpi-abort`. Existing
+its no-sleep-write kernel (a diagnostic feature since removed) unchanged and mode strictly `acpi-abort`. Existing
 cold GPU/window, storage, input and scoped ACPI gates stay intact. Wired.206
 is the sole ONET/dropbear service; Wi-Fi.94 is native LISTEN-only. No canonical
 builder change or system sleep acceptance is implied.

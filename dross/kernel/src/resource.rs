@@ -1,7 +1,15 @@
 //! Resources: the right to reach a range of something the kernel guards. init gets one root of each kind and
 //! hands out narrower ones (`RESOURCE_SUB`).
 
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use dross_abi::Error;
+use spin::Mutex;
+
+/// Live MSIs by their number in the Irq resource space, sorted: a resource lets its holders have one live MSI per
+/// number it covers, so `RESOURCE_SUB` hands out a quota. An entry goes with its interrupt, noticed at the next
+/// allocation.
+static MSIS: Mutex<Vec<(u64, Weak<crate::irq::Interrupt>)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -40,6 +48,29 @@ impl Resource {
             return Err(Error::OutOfRange);
         }
         Ok(Resource { kind: self.kind, base, size })
+    }
+
+    /// Counts `irq` against this Irq resource's range: `NoResources` once it has one live MSI per number it covers.
+    pub fn charge_msi(&self, irq: &Arc<crate::irq::Interrupt>) -> Result<(), Error> {
+        if self.kind != Kind::Irq {
+            return Err(Error::WrongType);
+        }
+        let mut msis = MSIS.lock();
+        msis.retain(|(_, live)| live.strong_count() != 0);
+        let end = self.base + self.size;
+        let first = msis.partition_point(|&(number, _)| number < self.base);
+        let mut number = self.base;
+        let mut at = first;
+        while at < msis.len() && msis[at].0 == number {
+            number += 1;
+            at += 1;
+        }
+        if number >= end {
+            return Err(Error::NoResources);
+        }
+        msis.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        msis.insert(at, (number, Arc::downgrade(irq)));
+        Ok(())
     }
 
     pub fn check(&self, kind: Kind, base: u64, size: u64) -> Result<(), Error> {

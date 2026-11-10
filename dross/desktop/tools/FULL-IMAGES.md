@@ -16,6 +16,18 @@ puts trashcan and its model in the Mac's data tree; the desktop starts it on bot
 `radeon/TAHITI_{ce,mc,mc2,me,pfp,rlc,smc}.bin`. Deck uses its captured
 `vangogh_*.bin` directory. No existing desktop root is an input.
 
+For an existing Mac data volume whose server and model files have been verified,
+use `--trashcan-in-place` instead of `--trashcan DIR`. This starts the installed
+`/data/trashcan/trashcan` with the model paths above and the image's pinned Mesa;
+it does not copy model files into the prepared data tree. Keep the existing data
+volume when installing that image. This option is for the full Mac desktop;
+the bounded graphics-only full check does not start the model server.
+The installed server must implement the Dross SDK lifecycle contract: read
+Bootstrap before DRM, preserve its private `control` channel, and on `stop`
+close model/GPU resources before acknowledging and exiting normally. Init
+retains that hosted Process and stops it before requesting driver drain.
+Older server binaries without this contract are not deployment inputs.
+
 The Mac output is `dross/target/mac-desktop/`; Deck uses
 `dross/target/deck-desktop/`. Each contains `DROSS.EFI`, the bundle, module and
 app hash manifests, generated `init.conf`, pinned Mesa provenance and a new

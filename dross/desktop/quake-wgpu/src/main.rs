@@ -52,6 +52,8 @@ fn main() -> Result<()> {
     oscar_wgpu::native::initialize(bootstrap.as_ref().ok_or_else(|| anyhow!("missing native bootstrap"))?)?;
     let observer = bootstrap.as_ref().and_then(|b| b.handle("observer"));
     let mut pending_report: Option<Vec<u8>> = None;
+    let mut snapshot_requested = false;
+    let mut snapshot_sent = false;
     let mut input_reports = 0u32;
     let basedir = PathBuf::from(
         value("--base-dir")
@@ -323,6 +325,15 @@ fn main() -> Result<()> {
         if let (Some(observer), Some(report)) = (observer, pending_report.take()) {
             let _ = sys::channel_write(observer, &report, &[]);
         }
+        if let Some(observer) = observer {
+            let mut request = [0; 4];
+            if !snapshot_sent
+                && sys::channel_read(observer, &mut request, &mut [], sys::after_ms(0)) == Ok((4, 0))
+                && request == *b"snap"
+            {
+                snapshot_requested = true;
+            }
+        }
         let now = Instant::now();
         let dt = if frames.is_some() {
             chrono::Duration::milliseconds(16)
@@ -437,6 +448,32 @@ fn main() -> Result<()> {
                 .filter(|p| *p != 0)
                 .collect();
             frame_visible = game.world_loaded() && world_colors.len() > 32;
+            if snapshot_requested && frame_visible {
+                // A private observer may retain one already-fenced readback.
+                // Only CPU snapshot backing leaves the renderer, never GPU BOs.
+                let bytes = (pixels.len() * 4) as u64;
+                ensure!(bytes <= 4096 * 4096 * 4, "observer snapshot too large");
+                let memory = dross_rt::owned::Memory::create(bytes.next_multiple_of(4096), 0)
+                    .map_err(|e| anyhow!("snapshot allocation: {e:?}"))?;
+                let mapping = memory.map(0, bytes.next_multiple_of(4096), dross_rt::abi::vm::READ | dross_rt::abi::vm::WRITE)
+                    .map_err(|e| anyhow!("snapshot mapping: {e:?}"))?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(pixels.as_ptr().cast::<u8>(), mapping.as_mut_ptr().unwrap(), bytes as usize);
+                }
+                drop(mapping);
+                let grant = memory.try_duplicate(dross_rt::abi::rights::READ | dross_rt::abi::rights::MAP | dross_rt::abi::rights::TRANSFER)
+                    .map_err(|e| anyhow!("snapshot grant: {e:?}"))?.into_raw();
+                let mut report = Vec::new();
+                for value in [rendered + 1, output.width, output.height, 1, 1, input_reports, 0, 0] {
+                    report.extend_from_slice(&value.to_le_bytes());
+                }
+                if sys::channel_write(observer.unwrap(), &report, &[grant]).is_ok() {
+                    snapshot_requested = false;
+                    snapshot_sent = true;
+                } else {
+                    let _ = sys::close(grant);
+                }
+            }
             visible_world_frames += u32::from(frame_visible);
             let hash = pixels[..(output.width * (output.height * 2 / 3)) as usize]
                 .iter()

@@ -1,13 +1,22 @@
 //! Linux-compat windowd adapter using native OSCR channels and Vulkan/RADV.
 //! A supplied scanout capability imports native staging memory and page-flips;
 //! otherwise completed graphics copy to the firmware framebuffer.
+#[cfg(not(target_os = "dross"))]
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS, Turns};
 #[path = "../power.rs"]
 mod power;
 fn main() {
-    let b = Bootstrap::read(Handle(1)).expect("windowd bootstrap");
-    let _ = sys::close(Handle(1));
+    #[cfg(target_os = "dross")]
+    let b = dross_native_mesa::take_bootstrap().expect("windowd bootstrap");
+    #[cfg(not(target_os = "dross"))]
+    let b = {
+        let b = Bootstrap::read(Handle(1)).expect("windowd bootstrap");
+        let _ = sys::close(Handle(1));
+        b
+    };
+    #[cfg(target_os = "dross")]
+    dross_native_mesa::initialize(&b).expect("native compositor GPU connection");
     let width = b
         .value_u64("width")
         .and_then(|v| u32::try_from(v).ok())
@@ -39,10 +48,23 @@ fn main() {
     if let Some(output) = &scanout {
         assert_eq!(output.dimensions(), (width, height));
         let (pointer, bytes, pitch) = output.shared_memory();
-        unsafe {
-            renderer
-                .import_output(pointer, bytes, pitch)
-                .expect("native GPU scanout memory import");
+        if let Err(error) = unsafe { renderer.import_output(pointer, bytes, pitch) } {
+            eprintln!("windowd initialization: native scanout import failed: {error:#}");
+            // No compositor submit has occurred. Still require the renderer's
+            // bounded drain before dropping its device and restoring scanout.
+            if let Err(error) = renderer.drain() {
+                eprintln!("windowd initialization: drain uncertain: {error:#}; custody retained");
+                loop { std::thread::park(); }
+            }
+            drop(renderer);
+            if let Some(output) = &mut scanout {
+                if let Err(error) = output.release() {
+                    eprintln!("windowd initialization: firmware restore uncertain: {error:?}; custody retained");
+                    loop { std::thread::park(); }
+                }
+            }
+            drop(scanout);
+            std::process::exit(1);
         }
         eprintln!(
             "windowd scanout: CRTC{} starts at frame{}",
@@ -69,7 +91,10 @@ fn main() {
         );
     }
     // What's in flight is left to finish, briefly: a renderer dropped with it keeps all it may touch until exit.
-    let _ = renderer.drain();
+    if let Err(error) = renderer.drain() {
+        eprintln!("windowd shutdown: graphics completion uncertain: {error:#}; custody retained");
+        loop { std::thread::park(); }
+    }
     drop(renderer);
     if let Some(output) = &mut scanout {
         if let Err(error) = output.release() {

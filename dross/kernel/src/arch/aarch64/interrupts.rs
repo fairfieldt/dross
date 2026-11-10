@@ -44,20 +44,7 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
     let class = f.cause >> 26;
     match kind {
         IRQ => crate::irq::dispatch(),
-        SYNC if user && class == EC_SVC => {
-            let nr = f.x[8];
-            crate::cpu::this().sched.last_syscall.store(nr, core::sync::atomic::Ordering::Relaxed);
-            let supervised = crate::sched::current_process().supervisor.lock().is_some();
-            if supervised && nr & dross_abi::NATIVE == 0 {
-                f.x[0] = crate::supervisor::syscall(f);
-            } else {
-                match crate::syscall::dispatch(nr & !dross_abi::NATIVE,
-                    [f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]]) {
-                    Ok(v) => { f.x[0] = 0; f.x[1] = v; }
-                    Err(e) => { f.x[0] = e as i64 as u64; f.x[1] = 0; }
-                }
-            }
-        }
+        SYNC if user && class == EC_SVC => crate::trap::handle_syscall(f),
         SYNC if user => {
             let value: u64;
             unsafe {
@@ -118,8 +105,41 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
         crate::sched::preempt_point();
     }
 }
-fn return_to_user(f: &mut Frame) {
-    crate::supervisor::user_return(f);
-    crate::syscall::complete();
-    f.tls = crate::sched::return_user_tls(f.tls);
+use crate::trap::return_to_user;
+impl crate::trap::UserFrame for Frame {
+    fn syscall_number(&self) -> u64 {
+        self.x[8]
+    }
+    fn syscall_args(&self) -> [u64; 6] {
+        self.x[..6].try_into().unwrap()
+    }
+    fn set_native_result(&mut self, status: u64, value: u64) {
+        self.x[0] = status;
+        self.x[1] = value;
+    }
+    fn return_value(&self) -> u64 {
+        self.x[0]
+    }
+    fn set_return_value(&mut self, value: u64) {
+        self.x[0] = value;
+    }
+    fn save_original_syscall(&mut self) {
+        self.cause = self.x[8];
+    }
+    fn original_syscall_number(&self) -> u64 {
+        self.cause
+    }
+    fn fault_number(&self) -> u64 {
+        self.cause
+    }
+    /// ESR_EL1's instruction-specific syndrome.
+    fn fault_error(&self) -> u64 {
+        self.cause & 0x1ff_ffff
+    }
+    fn user_tls(&self) -> u64 {
+        self.tls
+    }
+    fn return_tls(&mut self) {
+        self.tls = crate::sched::return_user_tls(self.tls);
+    }
 }

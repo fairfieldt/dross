@@ -248,16 +248,21 @@ impl Platform {
                 let (base, size) = info.split_once('/').expect("MMIO range name");
                 let base = number(base).expect("MMIO base");
                 let size = number(size).expect("MMIO length");
-                let memory = sys::mem_physical(*handle, base, size).expect("ACPI scoped MMIO");
-                let at = sys::vm_map(memory, 0, size, 0, 3).expect("ACPI MMIO mapping");
-                let _ = sys::close(memory);
+                // Pages the kernel keeps (the AMD IOMMU function's configuration space) stay unmapped, and AML
+                // that reaches them is reported as a missing mapping. The Deck's LPC page stays mappable for AML.
+                let runs = sys::map_physical_runs(*handle, base, size, 3).expect("ACPI scoped MMIO");
                 let _ = sys::close(*handle);
-                regions.push(Region {
-                    base,
-                    len: size,
-                    at,
-                    writable: true,
-                });
+                if runs.iter().map(|r| r.1).sum::<u64>() != size {
+                    println!("acpid: {base:#x}+{size:#x} mapped around kernel-kept pages");
+                }
+                for (base, len, at) in runs {
+                    regions.push(Region {
+                        base,
+                        len,
+                        at,
+                        writable: true,
+                    });
+                }
             } else if let Some(info) = name.strip_prefix("ports/") {
                 let (base, size) = info.split_once('/').expect("IO range name");
                 let base = number(base).expect("IO base");

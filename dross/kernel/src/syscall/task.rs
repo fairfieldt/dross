@@ -179,7 +179,8 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                     m.size(),
                     u64::from(m.writable() && e.rights & rights::WRITE != 0)
                         | (u64::from(m.is_ram()) << 2)
-                        | (u64::from(m.is_paged()) << 1)
+                        // Pager-backed: a fault there is a failed read (SIGBUS); demand-zero memory reads as zeroes.
+                        | (u64::from(m.has_pager()) << 1)
                         | (u64::from(m.is_immutable()) << 3),
                 ),
                 Object::Channel(_) => (2, 0, 0),
@@ -328,7 +329,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             if e.rights & rights::MAP == 0 || w[4] & !limit != 0 || w[5] > 1 {
                 return Err(Error::AccessDenied);
             }
-            let m = m.clone();
+            let (m, held) = (m.clone(), e.rights);
             drop(t);
             if w[3] & !(vm::READ | vm::WRITE | vm::EXECUTE | vm::INHERIT_SHARED) != 0 {
                 return Err(Error::InvalidArgs);
@@ -343,11 +344,11 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             if w[5] != 0 {
                 target
                     .aspace
-                    .map_replace_restricted(m, w[0], w[1], w[2], flags, w[4])
+                    .map_replace_restricted(m, w[0], w[1], w[2], flags, w[4], held)
             } else {
                 target
                     .aspace
-                    .map_restricted(m, w[0], w[1], w[2], flags, w[4])
+                    .map_restricted(m, w[0], w[1], w[2], flags, w[4], held)
             }
         }
         sys::PROCESS_LOOKUP => {
@@ -361,19 +362,15 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
             };
             let (target, authority) = (target.clone(), entry.rights);
             drop(t);
-            let (memory, offset, internal, rest) =
-                target.aspace.lookup_mapping(a[1]).ok_or(Error::NotFound)?;
+            // A process capability delegates its mapped range, not unrelated
+            // bytes which happen to share the same backing object.
+            let (memory, within_page, internal, rest, held) = super::mapping_window(&target, a[1])?;
             let flags = (internal & !crate::paging::FORK_SHARED)
                 | if internal & crate::paging::FORK_SHARED != 0 {
                     vm::INHERIT_SHARED
                 } else {
                     0
                 };
-            // A process capability delegates its mapped range, not unrelated
-            // bytes which happen to share the same backing object.
-            let within_page = offset % 4096;
-            let view_size = rest.checked_add(within_page).ok_or(Error::OutOfRange)?;
-            let memory = Arc::new(Memory::sliced(memory, offset - within_page, view_size)?);
             output(p, a[2], &[within_page, flags, rest])?;
             let r = rights::MAP
                 | rights::TRANSFER
@@ -393,7 +390,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 } else {
                     0
                 };
-            incoming.one(Entry::with_rights(Object::Memory(memory), r))
+            incoming.one(Entry::with_rights(Object::Memory(memory), r & held))
         }
 
         sys::PROCESS_READ | sys::PROCESS_WRITE => {
@@ -554,13 +551,12 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Thread,
                 rights::WRITE
             )?;
-            if a[2] >= dross_abi::USER_TOP && (a[1] == 1 || cfg!(target_arch = "x86_64")) {
-                return Err(Error::OutOfRange);
-            }
             match a[1] {
                 0 => {
+                    crate::arch::validate_tls(a[2])?;
                     sched::set_thread_tls(&thread, a[2]);
                 }
+                1 if a[2] >= dross_abi::USER_TOP => return Err(Error::OutOfRange),
                 1 => thread
                     .clear_tid
                     .store(a[2], core::sync::atomic::Ordering::Relaxed),

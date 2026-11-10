@@ -6,8 +6,16 @@ import {fixtureProvider} from './provider.mjs';
 import {zstdDecompressSync} from 'node:zlib';
 import {WebSocketServer} from '/opt/pi/node_modules/ws/wrapper.mjs';
 import {createInterface} from 'node:readline';
-const home='/root/webb-test';fs.mkdirSync(home+'/pi/sessions',{recursive:true});
-const env={HOME:home,PATH:'/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/pi',WEBB3_STATE_DIR:home+'/state',PI_TELEMETRY_DISABLED:'1'};
+const home=process.env.DROSS_PI_FIXTURE_HOME||'/root/webb-test';fs.mkdirSync(home+'/pi/sessions',{recursive:true});
+// Ordinary daemon pairing installs this per-user extension; the launcher must not add a second instance.
+fs.mkdirSync(home+'/pi/extensions',{recursive:true});
+fs.writeFileSync(home+'/pi/extensions/webb3.ts',fs.readFileSync('/opt/pi/webb3.ts'));
+const started=Date.now();
+const trace=(event,detail={})=>console.log('WEBB-FIXTURE '+JSON.stringify({ms:Date.now()-started,event,...detail}));
+// Only this synthetic fixture adds stderr capture; the package and real daemon stay unchanged.
+fs.mkdirSync(home+'/fixture-bin',{recursive:true});
+fs.writeFileSync(home+'/fixture-bin/pi',`#!/bin/sh\nexec /usr/bin/pi "$@" 2>>${home}/owned-pi.log\n`,{mode:0o755});
+const env={HOME:home,PATH:home+'/fixture-bin:/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/pi',WEBB3_STATE_DIR:home+'/state',PI_TELEMETRY_DISABLED:'1'};
 let gotHello=false,gotTools=false,gotToolCall=false,gotConversation=false,gotOwnedConversation=false,control,ownedStatus;
 const ownedPids=new Set();const shipped=new Map();
 const server=new WebSocketServer({host:'127.0.0.1',port:0});
@@ -23,9 +31,9 @@ server.on('connection',socket=>{control=socket;socket.on('message',(bytes,binary
   socket.send(JSON.stringify({t:'ack',source:h.source.key,gen:h.gen,end:h.off+h.len}));return;
  }
  const msg=JSON.parse(bytes);
- if(msg.t==='commandStatus'&&msg.commandId==='dross-owned-start')ownedStatus=msg;
+ if(msg.t==='commandStatus'&&msg.commandId==='dross-owned-start'){ownedStatus=msg;trace('owned-status',{state:msg.state,error:msg.error});}
  if(msg.t==='presence')for(const entry of msg.sessions)if(entry.pid)ownedPids.add(entry.pid);
- if(msg.t==='hello'){gotHello=true;assert.equal(msg.os,'linux');socket.send(JSON.stringify({t:'welcome',v:1,machineId:'dross-fixture',heads:{}}));}
+ if(msg.t==='hello'){trace('daemon-hello');gotHello=true;assert.equal(msg.os,'linux');socket.send(JSON.stringify({t:'welcome',v:1,machineId:'dross-fixture',heads:{}}));}
  if(msg.t==='projectPaths')socket.send(JSON.stringify({t:'resolveProjects',paths:[]}));
  if(msg.t==='mcp'){
   gotTools=gotTools||msg.request.method==='tools/list';
@@ -38,13 +46,17 @@ server.on('connection',socket=>{control=socket;socket.on('message',(bytes,binary
 });});
 const config=home+'/daemon.toml';fs.writeFileSync(config,`server="ws://127.0.0.1:${server.address().port}"\ntoken="hermetic-fixture-not-a-credential"\nauto_update=false\n[roots]\npi="${home}/pi"\n`);
 const provider=await fixtureProvider(home+'/pi',true);
-let daemon,pi;const logs=fs.openSync(home+'/daemon.log','w');
-const wait=async(pred,label)=>{for(let n=0;n<300;n++){if(pred())return;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out: '+label);};
+let daemon,pi;trace('daemon-log-open');const logs=fs.openSync(home+'/daemon.log','w');trace('daemon-log-ready');
+let daemonFailure,firstWrite=false;
+const observe=(child,name)=>{trace(name+'-spawn-return',{pid:child.pid});child.once('spawn',()=>trace(name+'-spawned',{pid:child.pid}));child.once('error',error=>{trace(name+'-error',{error:String(error)});if(name==='daemon')daemonFailure=error;});child.once('exit',(code,signal)=>{trace(name+'-exit',{code,signal});if(name==='daemon')daemonFailure=Error(`Daemon exited: code=${code}, signal=${signal}`);});};
+const wait=async(pred,label)=>{for(let n=0;n<300;n++){if(!firstWrite&&fs.statSync(home+'/daemon.log').size){firstWrite=true;trace('daemon-first-write');}if(pred()){trace('ready',{label});return;}if(daemonFailure)throw daemonFailure;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out: '+label);};
 try{
- daemon=spawn('/opt/pi/webb3-daemon',['run','--config',config],{env,stdio:['ignore',logs,logs]});
+ trace('daemon-launch');daemon=spawn('/opt/pi/webb3-daemon',['run','--config',config],{env,stdio:['ignore',logs,logs]});
+ observe(daemon,'daemon');
  await wait(()=>gotHello,'real daemon hello');
  const sessionDir=home+'/pi/sessions';
  pi=spawn('/usr/bin/pi',['--mode','rpc','--provider','dross-fixture','--model','fixture','--session-dir',sessionDir,'--no-skills'],{env,cwd:home,stdio:['pipe','pipe',logs]});
+ observe(pi,'direct-pi');
  let ended=false;const replies=new Map();createInterface({input:pi.stdout}).on('line',line=>{try{const m=JSON.parse(line);if(m.type==='response')replies.set(m.id,m);if(m.type==='agent_end')ended=true;}catch{}});
  pi.stdin.write(JSON.stringify({id:'state',type:'get_state'})+'\n');
  await wait(()=>replies.has('state'),'real pi RPC');assert.equal(replies.get('state').success,true);
@@ -58,7 +70,7 @@ try{
  await wait(()=>gotConversation,'daemon ships readable real pi conversation');
  const before=provider.turns();
  const now=Date.now();
- control.send(JSON.stringify({t:'command',id:'dross-owned-start',machineId:'dross-fixture',clientMessageId:'dross-owned-message',state:'queued',createdAt:now,updatedAt:now,kind:'startSession',payload:{harness:'pi',cwd:home,prompt:[{type:'text',text:'DROSS-PI-CONVERSATION DROSS-WEBB-OWNED: bounded protocol fixture.'}],model:'dross-fixture/fixture'}}));
+ trace('owned-launch');control.send(JSON.stringify({t:'command',id:'dross-owned-start',machineId:'dross-fixture',clientMessageId:'dross-owned-message',state:'queued',createdAt:now,updatedAt:now,kind:'startSession',payload:{harness:'pi',cwd:home,prompt:[{type:'text',text:'DROSS-PI-CONVERSATION DROSS-WEBB-OWNED: bounded protocol fixture.'}],model:'dross-fixture/fixture'}}));
  await wait(()=>(ownedStatus?.state==='accepted'&&ownedStatus.session)||ownedStatus?.state==='failed','daemon-owned task launch');
  assert.equal(ownedStatus.state,'accepted',ownedStatus.error);
  assert.match(ownedStatus.session,/^pi:/);
@@ -66,6 +78,7 @@ try{
  console.log('DROSS-WEBB-OWNED PASS daemon launched real pi worker and shipped its task conversation');
  console.log('DROSS-WEBB-PI PASS real daemon, extension, MCP discovery/call and readable conversation shipping');
 }finally{
+ trace('cleanup');
  // These are only this isolated fixture's guest processes, never host tasks.
  const workers=home+'/state/workers';
  if(fs.existsSync(workers))for(const entry of fs.readdirSync(workers)){

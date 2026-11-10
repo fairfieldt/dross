@@ -77,9 +77,10 @@ class Backend:
             return {'exit_code': r.returncode, 'ambiguous': r.returncode != 0}
         except subprocess.TimeoutExpired:
             return {'timeout': True, 'ambiguous': True}
-    def observe(self, before_id, source, seconds, interrupted):
+    def observe(self, before_id, source, seconds, interrupted, steamos_entry=None):
         deadline = time.monotonic()+seconds
         native = False; native_source = None; probe = 0; last_old = False; failures = set(); native_attempts = 0
+        armed_reboot = None
         while time.monotonic() < deadline:
             try:
                 if not self.native_probe or interrupted(): raise InterruptedError('skip native probes')
@@ -93,6 +94,13 @@ class Backend:
                     try: native_source = json.JSONDecoder().raw_decode('\n'.join(lines[1:]).lstrip())[0].get('source_sha')
                     except (ValueError, IndexError, AttributeError): native_source = None
                     native = True
+                    # Another Dross whose loader armed BootNext back to this SteamOS (the SD desktop, booted by
+                    # firmware ahead of SteamOS): one forced reboot returns there. results/deck-bootorder-20261109/.
+                    armed = re.search(r'boot-return-v1 [0-9a-f]{32} ([0-9A-F]{4}) ([0-9A-F]{4}) armed', output)
+                    if armed_reboot is None and native_source != source and armed and steamos_entry and armed.group(2) == steamos_entry.upper():
+                        armed_reboot = {'dross_entry': armed.group(1), 'steamos_entry': armed.group(2), 'native_source': native_source}
+                        try: subprocess.run(NATIVE+['busybox reboot -f'], capture_output=True, timeout=8)
+                        except subprocess.TimeoutExpired: pass
             except (subprocess.TimeoutExpired, InterruptedError): pass
             remaining = deadline-time.monotonic()
             if remaining <= 0: break
@@ -102,14 +110,21 @@ class Backend:
                 if r.returncode == 0 and len(lines) == 2 and re.fullmatch('[0-9a-f-]{36}', lines[1]):
                     if lines[1] != before_id:
                         return {'returned': True, 'boot_id': lines[1], 'native_seen': native,
-                                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures), 'native_ssh_attempts': native_attempts}
+                                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures), 'native_ssh_attempts': native_attempts,
+                                'armed_return_reboot': armed_reboot}
                     last_old = True
                 else: last_old = False
             except subprocess.TimeoutExpired: last_old = False
             probe += 1
             time.sleep(min(2, max(0, deadline-time.monotonic())))
         return {'returned': False, 'old_linux_responsive': last_old, 'native_seen': native,
-                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures), 'native_ssh_attempts': native_attempts}
+                'native_source': native_source, 'source_matches': native_source == source, 'native_failures': sorted(failures), 'native_ssh_attempts': native_attempts,
+                'armed_return_reboot': armed_reboot}
+
+
+def boot_current(before):
+    match = re.search(r'^BootCurrent: ([0-9A-Fa-f]{4})$', before.get('efibootmgr', ''), re.M)
+    return match.group(1).upper() if match else None
 
 
 def choose_entry(raw):
@@ -125,7 +140,8 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
     profile = manifest.get('profile', target+'-boot')
     observational = profile == 'deck-observe-return'
     if observational and target != 'deck': raise ValueError('return-only profile is Deck-specific')
-    observation_budget = manifest['duration_seconds'] if observational else manifest['duration_seconds']+360
+    observation_budget = manifest['duration_seconds'] if observational else manifest['duration_seconds']+(600 if profile=='indite-installed' else 360)
+    if profile=='indite-installed' and getattr(backend,'qualify',None): observation_budget += 240
     evidence = {'native_entry': 'unproved', 'native_ssh': 'unproved', 'guest_source': 'unproved', 'apps': 'unproved', 'full_boot_acceptance': 'unproved'}
     new_return = False
     state = {'started_unix': time.time(), 'target': manifest.get('target', 'deck'), 'status': 'fail', 'phase': 'preflight', 'restoration_verified': False,
@@ -153,9 +169,12 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
         rebooted = True; update(phase='reboot-requested')
         save(out/'reboot.json', backend.reboot())
         update(phase='waiting-for-return')
+        # Only the Deck has an armed SD desktop the firmware may boot instead of SteamOS.
+        armed_return = {'steamos_entry': boot_current(before)} if target == 'deck' else {}
         observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'],
-                                      observation_budget, interrupted)
+                                      observation_budget, interrupted, **armed_return)
         save(out/'observation.json', observation)
+        if observation.get('armed_return_reboot'): update(armed_return_reboot=observation['armed_return_reboot'])
         # The manifest's `required` lines (a check image's "all checks passed"), in anything native SSH captured.
         captured = ''.join(p.read_text(errors='replace') for p in sorted(out.glob('native-*.log')))
         missing = ['missing: '+m for m in (manifest.get('options') or {}).get('required', []) if m not in captured]
@@ -186,7 +205,8 @@ def execute(manifest, image, out, backend, interrupted=lambda: False):
                 if isinstance(problem, (subprocess.TimeoutExpired, RemoteUncertain)) and not rebooted:
                     raise RuntimeError('staging command timed out; lease retained for inspection')
                 if rebooted and observation is None:
-                    observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'], manifest['duration_seconds'] if observational else 360, interrupted)
+                    observation = backend.observe(before['boot_id'], manifest['source_commit_claimed'], manifest['duration_seconds'] if observational else 360, interrupted,
+                                                  **({'steamos_entry': boot_current(before)} if target == 'deck' else {}))
                     save(out/'observation.json', observation)
                 if rebooted and not observation['returned'] and not observation.get('old_linux_responsive'):
                     raise RuntimeError('SteamOS unreachable; lease retained for recovery')

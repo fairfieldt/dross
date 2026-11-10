@@ -18,6 +18,11 @@ isr_common:
 1:
     // Neither path may run on with the wrong GS under a mispredicted branch (CVE-2019-1125).
     lfence
+    // A user program can set RFLAGS.AC, which would lift SMAP in the kernel; IRET restores it.
+    cmp byte ptr [rip + SMAP_ON], 0
+    je 3f
+    clac
+3:
     push rax
     push rbx
     push rcx
@@ -97,6 +102,85 @@ pub struct Frame {
     pub ss: u64,
 }
 
+// SYSCALL: build the same frame an interrupt would, as if it had vector 0x100, and leave through isr_return.
+global_asm!(
+    r#"
+.global syscall_entry
+syscall_entry:
+    swapgs
+    mov gs:[16], rsp
+    mov rsp, gs:[8]
+    push 0x1b
+    push qword ptr gs:[16]
+    push r11
+    push 0x23
+    push rcx
+    push 0
+    push 0x100
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call syscall_dispatch
+    jmp isr_return
+"#
+);
+
+#[unsafe(no_mangle)]
+extern "C" fn syscall_dispatch(f: &mut Frame) {
+    crate::trap::handle_syscall(f);
+    crate::trap::return_to_user(f);
+}
+
+impl crate::trap::UserFrame for Frame {
+    fn syscall_number(&self) -> u64 {
+        self.rax
+    }
+    fn syscall_args(&self) -> [u64; 6] {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+    fn set_native_result(&mut self, status: u64, value: u64) {
+        self.rax = status;
+        self.rdx = value;
+    }
+    fn return_value(&self) -> u64 {
+        self.rax
+    }
+    fn set_return_value(&mut self, value: u64) {
+        self.rax = value;
+    }
+    fn save_original_syscall(&mut self) {
+        self.error = self.rax;
+    }
+    fn original_syscall_number(&self) -> u64 {
+        self.error
+    }
+    fn fault_number(&self) -> u64 {
+        self.vector
+    }
+    fn fault_error(&self) -> u64 {
+        self.error
+    }
+    fn user_tls(&self) -> u64 {
+        sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    /// FS base is a register the scheduler loads; the frame doesn't hold it.
+    fn return_tls(&mut self) {}
+}
+
 const EXCEPTIONS: [&str; 32] = [
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode", "device not available",
     "double fault", "coprocessor segment overrun", "invalid TSS", "segment not present", "stack fault",
@@ -105,10 +189,26 @@ const EXCEPTIONS: [&str; 32] = [
     "reserved", "reserved", "hypervisor injection", "VMM communication", "security", "reserved",
 ];
 
+/// Set by an error-code stub (build.rs) when the CPU pushed no error code: the vector came from a device or IPI.
+const EXTERNAL: u64 = 1 << 8;
+static STRAY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A device wrote an MSI (or a CPU sent an IPI) with a vector the CPU reserves for exceptions. The local APIC
+/// accepted it like any interrupt, so it takes an EOI; it is never treated as the exception.
+fn stray(vector: u8) {
+    let n = STRAY.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        println!("cpu{}: interrupt on exception vector {vector} ignored ({n} so far)", cpu::index());
+    }
+    apic::eoi();
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn isr_dispatch(f: &mut Frame) {
     let from_user = f.cs & 3 != 0;
     match f.vector as u8 {
+        v if f.vector & EXTERNAL != 0 => stray(v),
+        v @ 16..32 if apic::in_service(v) => stray(v),
         // An audit NMI that found the kernel: touch nothing (GS may still be the user's) and let it try again.
         #[cfg(feature = "audit-test")]
         2 if !from_user && AUDIT_NMI.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire).is_ok() => return,
@@ -165,10 +265,10 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
     }
     // Only interrupts that arrive in user mode or in the idle loop (the kernel runs with interrupts off) get here,
     // so switching threads is safe.
-    sched::preempt_point();
     if from_user {
-        crate::supervisor::user_return(f);
-        crate::syscall::complete();
+        crate::trap::return_to_user(f);
+    } else {
+        sched::preempt_point();
     }
 }
 
@@ -222,6 +322,26 @@ fn machine_check(f: &Frame) -> ! {
         crate::log::emergency(format_args!("  bank {bank}: status {status:#018x} addr {addr:#x} misc {misc:#x}"));
     }
     panic!("machine check on cpu {}", cpu::index())
+}
+
+/// Sends this CPU fixed IPIs on exception vectors, with and without a CPU error code; each must be taken as an
+/// interrupt and acknowledged.
+#[cfg(feature = "audit-test")]
+pub fn audit_stray_vectors() {
+    use core::sync::atomic::Ordering;
+    for vector in [17u8, 19, 30] {
+        let before = STRAY.load(Ordering::Relaxed);
+        apic::send_ipi(apic::id(), vector as u64);
+        let end = crate::time::now_ns() + 100_000_000;
+        x86_64::instructions::interrupts::enable();
+        while STRAY.load(Ordering::Relaxed) == before && crate::time::now_ns() < end {
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::interrupts::disable();
+        assert_eq!(STRAY.load(Ordering::Relaxed), before + 1, "IPI on exception vector {vector} not handled");
+        assert!(!apic::in_service(vector), "exception vector {vector} left in service");
+    }
+    println!("interrupts: IPIs on exception vectors 17, 19 and 30 acknowledged and ignored");
 }
 
 fn fatal(f: &Frame, name: &str) -> ! {

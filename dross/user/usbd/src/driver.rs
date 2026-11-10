@@ -832,6 +832,8 @@ impl Xhci {
         let mut report_lengths: Vec<(u8, u16)> = Vec::new();
         // And a bulk-only SCSI mass storage interface (class 8, subclass 6, protocol 0x50): its bulk OUT and IN.
         let (mut msc, mut bulk_out, mut bulk_in, mut last_in) = (false, None, None, None);
+        // Its interface number, which its reset request names.
+        let mut msc_iface = 0;
         let mut i = 0;
         let mut current: Option<(u8, Hid)> = None;
         while i + 2 <= cfg.len() && cfg[i] >= 2 {
@@ -845,6 +847,7 @@ impl Xhci {
                     _ => None,
                 };
                 msc = self.storage_enabled && (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
+                if msc && bulk_out.zip(bulk_in).is_none() { msc_iface = cfg[i + 2]; }
             }
             // A HID descriptor, right after its interface: the first descriptor it lists is the report's.
             if kind == 0x21 && i + 9 <= cfg.len() && cfg[i + 6] == 0x22 {
@@ -949,7 +952,7 @@ impl Xhci {
             let (out, inp) = self.storage_endpoints(&input, b);
             add |= 1 << out.1 | 1 << inp.1;
             max_dci = max_dci.max(out.1).max(inp.1);
-            (out, inp, b.1.1 as u32)
+            (out, inp, b.1.1 as u32, msc_iface)
         });
         // Temporary cold oracle for the exact leaf that STALLed the mandatory
         // resume GET_STATUS in results/deck-20261104/boot88/camera/frame-0340.jpg.
@@ -988,8 +991,8 @@ impl Xhci {
             self.doorbell(s, d);
             println!("port {port}: {} ready", match kind {Hid::Keyboard=>"keyboard",Hid::DeckController=>"controller",_=>"mouse"});
         }
-        if let Some((out, inp, max_packet)) = storage {
-            self.storage = self.storage_start(slot, speed, max_packet, out, inp);
+        if let Some((out, inp, max_packet, iface)) = storage {
+            self.storage = self.storage_start(slot, speed, max_packet, iface, out, inp);
         }
         true
     }

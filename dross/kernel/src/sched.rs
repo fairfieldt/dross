@@ -961,15 +961,23 @@ pub fn idle() -> ! {
         schedule();
         // Post-switch reclamation can publish process exit and wake a waiter on
         // this CPU after schedule selected idle. Run it before halting.
-        crate::ipc::reap_deferred();
+        crate::ipc::collect_idle();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
-        if crate::ipc::has_deferred()
+        // Programs' log lines, one at a time so that a woken thread runs between them.
+        crate::log_ring::drain(1);
+        let collection = crate::ipc::collection_due();
+        if collection.is_some_and(|due| crate::time::now_ns() >= due)
+            || crate::log_ring::pending()
             || crate::heap::has_retired()
             || crate::mem::stack_reclaim_pending()
             || !cpu::this().sched.rq.lock().queue.is_empty()
         {
             continue;
+        }
+        // Wake when the collection may run.
+        if let Some(due) = collection {
+            crate::platform::arm_timer_by(crate::time::tsc_at_ns(due));
         }
         arch::idle_wait();
     }

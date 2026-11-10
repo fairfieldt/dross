@@ -276,7 +276,15 @@ impl<H: Hardware> Gem<H> {
                 return Ok(());
             }
             if self.hw.now() >= end {
-                return Err(Error::Timeout);
+                // A scheduling gap after the busy sample can outlast MDIO completion.
+                // Idle on this final read succeeds even if completion was late; busy times out
+                // without a delay or a renewed 10 ms budget.
+                // Controlled hardware comparison: results/five-mdio-observer-repair-20261109/.
+                return if self.hw.read(reg::NSR) & 4 != 0 {
+                    Ok(())
+                } else {
+                    Err(Error::Timeout)
+                };
             }
             self.hw.delay_us(10)
         }

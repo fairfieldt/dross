@@ -27,8 +27,17 @@ impl Write for Serial<'_> {
 }
 pub fn print(a: fmt::Arguments) {
     let mut screen = SCREEN.lock();
+    // Programs' queued lines come first: they were said before this.
+    crate::log_ring::before_kernel_line(|_, text| {
+        let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", text);
+    });
     let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
     if let Some(mut ring) = crate::log_ring::RING.try_lock() { ring.record(crate::time::now_ns()/1000,a); }
+}
+/// A line already in the ring to the serial port and screen only. (The serial log carries no time stamp here.)
+pub fn console(_us: u64, text: &str) {
+    let mut screen = SCREEN.lock();
+    let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", text);
 }
 /// For panics and fatal faults: doesn't wait for a lock another CPU may hold forever.
 pub fn emergency(a: fmt::Arguments) {
@@ -39,6 +48,10 @@ pub fn emergency(a: fmt::Arguments) {
             if first && crate::fbcon::claimed() {
                 if let Some(screen) = screen.as_mut() { screen.clear(); }
             }
+            // What programs said before this, unless another CPU is in the middle of it.
+            crate::log_ring::before_kernel_line(|_, text| {
+                let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", text);
+            });
             let _ = writeln!(Serial { screen: screen.as_mut() }, "{}", a);
         }
         None => {

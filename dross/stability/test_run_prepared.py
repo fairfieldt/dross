@@ -108,6 +108,23 @@ class DeckSupervisorTests(unittest.TestCase):
 
 
 class LeaseWaitTests(unittest.TestCase):
+    def test_desktop_stop_cancels_while_queued_without_waiting_an_hour(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); stop = root/'STOP'
+            def run(cmd, **kwargs):
+                calls.append(cmd)
+                if 'wait' in cmd:
+                    self.assertEqual(cmd[-1], '30'); stop.touch()
+                    return subprocess.CompletedProcess(cmd, 2, '', '')
+                if 'cancel' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+                raise AssertionError(cmd)
+            with patch.object(run_prepared.subprocess, 'run', side_effect=run):
+                with self.assertRaisesRegex(RuntimeError, 'stopped while queued'):
+                    run_prepared.await_lease('five', 5, root, stop)
+        self.assertEqual(sum('wait' in c for c in calls), 1)
+        self.assertIn('cancel', calls[-1])
+
     def wait_with(self, codes):
         calls = []
         def run(cmd, **kwargs):
@@ -175,6 +192,27 @@ class FiveSupervisorTests(unittest.TestCase):
             command = next(c for c in calls if any(str(x).endswith('five_guard.py') for x in c))
             self.assertIn('five_guard.py', ' '.join(command))
             self.assertEqual(result['lease_action'], 'released')
+
+    def test_unsafe_desktop_result_never_releases_or_yields_gpuq(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); a = root/'kernel'; b = root/'bundle'; a.write_bytes(b'a'); b.write_bytes(b'b')
+            manifest = root/'prepared.json'
+            manifest.write_text(json.dumps(run_manifest.prepare('five', 'a'*40, 'five-desktop', 60, [a, b])))
+            calls = []
+            def run(cmd, **kwargs):
+                calls.append(cmd)
+                if 'request' in cmd: return subprocess.CompletedProcess(cmd, 0, json.dumps({'ticket': {'id': 9}}), '')
+                if 'wait' in cmd: return subprocess.CompletedProcess(cmd, 0, '', '')
+                raise AssertionError(cmd)
+            class Process:
+                def __init__(self, command, **kwargs):
+                    calls.append(command)
+                    (root/'out/result.json').write_text(json.dumps({'status': 'fail', 'safe_to_release': False}))
+                def wait(self): return 1
+            with patch.object(run_prepared, 'stage_five'), patch.object(run_prepared.subprocess, 'run', side_effect=run), patch.object(run_prepared.subprocess, 'Popen', Process), patch.object(run_prepared.platform, 'platform', return_value='test'):
+                with self.assertRaisesRegex(RuntimeError, 'restoration not verified; retain ticket 9'):
+                    run_prepared.run_five(manifest, root/'out')
+            self.assertFalse(any('release' in c or 'yield' in c for c in calls))
 
 
 if __name__ == '__main__': unittest.main()

@@ -1,0 +1,12 @@
+[package]
+name = "dross-native-mesa-check"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace]
+[dependencies]
+dross-native-mesa = { path = "../native-mesa" }
+dross-c-runtime = { path = "../c-runtime" }
+dross-rt = { path = "../../user/rt", default-features = false }
+[profile.release]
+panic = "abort"

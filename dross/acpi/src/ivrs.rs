@@ -189,6 +189,13 @@ impl<'a> Hardware<'a> {
         Ok(policy)
     }
 
+    /// Whether a special-device entry names an IOAPIC behind this unit. Firmware lists it only where the
+    /// unit remaps interrupts (Linux requires it before enabling remapping; QEMU emits it only with
+    /// `intremap=on`).
+    pub fn describes_ioapic(&self) -> bool {
+        self.devices().flatten().any(|e| e.kind == 0x48 && e.bytes[7] == 1)
+    }
+
     pub fn devices(&self) -> impl Iterator<Item = Result<Device<'a>, Error>> + 'a {
         let mut bytes = self.entries;
         core::iter::from_fn(move || {

@@ -455,6 +455,12 @@ impl DmaSpace {
     /// IOVAs start above 1 MiB (a zero or tiny device address is more often a bug than a buffer).
     pub const FIRST: u64 = 1 << 20;
 
+    /// Device addresses from `FIRST` up to `end` that a domain can map: the
+    /// kernel refuses the x86 MSI window (and the HyperTransport range, above any `end` used here).
+    pub fn usable(end: u64) -> [core::ops::Range<u64>; 2] {
+        [Self::FIRST..dma::MSI_WINDOW.start.min(end), dma::MSI_WINDOW.end..end]
+    }
+
     /// Pinned, zeroed memory mapped for the CPU and at a fresh device address, readable and writable by the
     /// device.
     pub fn alloc(&mut self, size: usize) -> sys::Result<DmaBuffer> {
@@ -480,7 +486,10 @@ impl DmaSpace {
         let mem = sys::mem_create(size, 0)?;
         let ptr = sys::vm_map(mem, 0, size, 0, vm::READ | vm::WRITE)?;
         let align = if size >= 2 << 20 { 2 << 20 } else { 4096 };
-        let iova = self.next.next_multiple_of(align);
+        let mut iova = self.next.next_multiple_of(align);
+        if iova < dma::MSI_WINDOW.end && iova + size > dma::MSI_WINDOW.start {
+            iova = dma::MSI_WINDOW.end.next_multiple_of(align);
+        }
         sys::dma_map(self.domain, mem, 0, size, iova, access)?;
         self.next = iova + size + 4096;
         self.track(mem, ptr, iova, size);
