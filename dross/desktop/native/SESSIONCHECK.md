@@ -129,6 +129,8 @@ rustc --edition=2024 --test dross/desktop/native/src/session_diagnostic.rs -o /t
 ```
 
 The diagnostic records fixed-size launch/peer/counter state only on the first
-error before cleanup. It contains no typed text, shell output or nonce. It
-polls the bridge process without waiting only for an actual bridge read/write
-failure. Successful runs keep the diagnostic path silent.
+error before cleanup. It polls the bridge process without waiting only for an
+actual bridge read/write failure. Every run also prints a `steps` line: the
+milliseconds after the first probe at which the terminal's Enter, the last
+command byte and the shell's reply reached the fixture. A failed run prints the
+last 256 bytes the shell wrote, escaped, with the nonce shown as `NONCE`.
