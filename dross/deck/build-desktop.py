@@ -861,11 +861,9 @@ def runtime_root(args, mesa):
         if getattr(args, 'bench', False):
             data(f'{BENCH_DIR}/fork-exec.sh', BENCH_FORK_EXEC.encode(), 0o755)
             data(f'{BENCH_DIR}/quake-done.sh', BENCH_QUAKE_DONE.encode(), 0o755)
-            # Its own name for each D700's sampler, as a program's log lines carry only its name.
+            # Its own copy for each D700's sampler, as a program's log lines carry only its name.
             for name in ['drminfo-gpu0', 'drminfo-gpu1']:
-                info = tarfile.TarInfo(f'{BENCH_DIR}/{name}')
-                info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/usr/bin/drminfo', 0o777
-                tar.addfile(info)
+                tar.add(OUT / 'client/drminfo', arcname=f'{BENCH_DIR}/{name}')
             # The launcher's default Quake directory, on the RAM root: no data volume is read or written.
             data('root/quake/id1/pak0.pak', (args.quake_data / 'id1/pak0.pak').read_bytes())
             data('root/quake/id1/autoexec.cfg', BENCH_QUAKE_CFG.encode())
