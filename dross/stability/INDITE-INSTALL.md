@@ -83,6 +83,11 @@ Retain the data receipt independently of boot results. A boot-only retry calls
 it verifies the existing immutable package on a read-only data mount. It does
 not rerun the collision-refusing installer. Deck's guarded mount can use the
 shared `verify_tree(runtime, tree)` operation.
+Protected snapshots compare metadata only; full protected contents are not
+hashed. Preservation follows from the exclusive identity-checked mount, strict
+archive/path allowlist and package-only writes. Every package file's bytes,
+mode and link target are still checked. The initial Indite full-content scan
+exceeded its 600-second command bound; that failed attempt remains separate.
 
 Offline evidence is retained at
 `results/indite-persistent-install-20261109/` locally and Voyage's

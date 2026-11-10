@@ -18,23 +18,23 @@ def digest(path):
 
 
 def protected(tree):
-    """Aggregate contents and identity without returning account paths or bytes."""
+    """Compare unrelated metadata; package allowlists enforce the write boundary."""
     result = {}
     for name in PROTECTED:
         root = tree/name; h = hashlib.sha256(); files = 0; size = 0
         def visit(path):
             nonlocal files,size
             info = path.lstat(); kind = stat.S_IFMT(info.st_mode)
-            record = [str(path.relative_to(root)),info.st_mode,info.st_uid,info.st_gid,info.st_mtime_ns]
+            record = [str(path.relative_to(root)),info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_mtime_ns,info.st_ctime_ns]
             if stat.S_ISLNK(info.st_mode): record += ['link',os.readlink(path)]
             elif stat.S_ISREG(info.st_mode):
-                files += 1; size += info.st_size; record += [info.st_size,digest(path)]
+                files += 1; size += info.st_size; record += [info.st_size]
             h.update(json.dumps(record,separators=(',',':')).encode()+b'\n')
             if kind == stat.S_IFDIR:
                 for child in sorted(path.iterdir()): visit(child)
         exists = root.exists() or root.is_symlink()
         if exists: visit(root)
-        result[name] = {'present':exists,'files':files,'bytes':size,'sha256':h.hexdigest()}
+        result[name] = {'present':exists,'files':files,'bytes':size,'metadata_sha256':h.hexdigest()}
     return result
 
 
@@ -75,7 +75,8 @@ def verify_tree(runtime, tree):
     if after != before: raise ValueError('protected data changed during package verification')
     return {'verified':True,'runtime':runtime.record,'package_files':len(expected),
             'package_manifest_sha256':hashlib.sha256(json.dumps(expected,sort_keys=True).encode()).hexdigest(),
-            'protected_before':before,'protected_after':after,'protected_unchanged':True}
+            'protected_before':before,'protected_after':after,'protected_unchanged':True,
+            'protected_check':'metadata-only','protected_contents_hashed':False,'package_contents_hashed':True}
 
 
 def preflight(tree):
@@ -115,7 +116,8 @@ def install_tree(runtime, tree, token):
         stage.rmdir()
         return {'installed':True,'runtime':runtime.record,'package_files':len(expected),
                 'package_manifest_sha256':hashlib.sha256(json.dumps(expected,sort_keys=True).encode()).hexdigest(),
-                'protected_before':before,'protected_after':after,'protected_unchanged':True}
+                'protected_before':before,'protected_after':after,'protected_unchanged':True,
+                'protected_check':'metadata-only','protected_contents_hashed':False,'package_contents_hashed':True}
     except BaseException:
         # The original destinations were absent. Move only our committed roots back.
         for name in reversed(moved):

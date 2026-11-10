@@ -88,5 +88,18 @@ class PreservedPiData(unittest.TestCase):
         self.assertEqual((self.tree/'opt/pi/node').read_bytes(),b'foreign package change')
         self.assertEqual(pi_data_remote.protected(self.tree),self.before)
 
+    def test_install_and_verify_never_open_protected_file_contents(self):
+        actual=Path.open
+        def open_file(path,*args,**kwargs):
+            if any(path.is_relative_to(self.tree/name) for name in pi_data_remote.PROTECTED):
+                raise AssertionError('protected contents must not be read')
+            return actual(path,*args,**kwargs)
+        with patch.object(Path,'open',open_file):
+            installed=pi_data_remote.install_tree(self.runtime,self.tree,'a'*32)
+            verified=pi_data_remote.verify_tree(self.runtime,self.tree)
+        for result in (installed,verified):
+            self.assertEqual(result['protected_check'],'metadata-only')
+            self.assertFalse(result['protected_contents_hashed']);self.assertTrue(result['package_contents_hashed'])
+
 
 if __name__=='__main__':unittest.main()
