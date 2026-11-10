@@ -235,7 +235,7 @@ def launcher_line(args, values):
     server = f'%server={args.address.ip}:8000 ' if (getattr(args, 'profile', None) == 'indite'
         and mac_trashcan_enabled(args)) else ''
     return (f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {modules} {package_apps.font_grants()} '
-            '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca @/usr/share/dross/webb3-ca.pem=grant/oscar-lichess/ca '
+            '@/usr/share/dross/en-words.txt=file/en-words.txt @/usr/share/dross/webb3-ca.pem=grant/oscar-webb3/ca @/usr/share/dross/lichess-ca.pem=grant/oscar-lichess/ca '
             f'%source-path={SOURCE_PATH} %iwad=/freedoom1.wad %quake=/data/quake %epoch=$boot-epoch '
             + f'%webb3={webb3} ' + (f'%webb3-at={at} ' if at else '')
             + (f'%proxy={proxy} ' if proxy else '') + server + values)

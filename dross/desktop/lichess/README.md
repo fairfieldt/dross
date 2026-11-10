@@ -70,7 +70,7 @@ existing `proxy` supplies a SOCKS5 endpoint with remote DNS. `width` and `height
 come from the launcher. TLS always verifies `lichess.org` and fails without
 trust roots or a valid clock.
 
-The existing ISRG public root bundle is granted separately to this app in the
+The dedicated GTS Root R4 public root bundle is granted to this app in the
 x86/Deck/AArch64/RV desktop configurations. Some existing images supply neither
 a DNS resolver nor a SOCKS proxy: they cannot reach hostname-based services
 until their network configuration supplies one. Merely adding an app to the
@@ -99,9 +99,13 @@ no private disk and no visible display. It verifies board rendering, e2-e4 with
 pointer and keyboard input, and normal window close within a bounded guest run.
 A startup connection error now leaves local practice usable.
 
-The host client TLS public probe still timed out at TCP connection establishment;
-a separate curl read succeeded. Native online connectivity, account login/play,
-and ARM/RV execution remain unverified. The release is the native client plus
+The host Rust public probe timed out before TLS, independently reproduced by a
+minimal Rust TCP program. The isolated Dross public probe reached Lichess and
+exposed `UnknownIssuer` with the former Webb3 CA grant. After supplying the
+Lichess GTS Root R4 grant, native DNS, TCP, verified TLS and
+`GET /api/user/lichess` returned HTTP 200 and the expected public account ID.
+No credentials or game commands were used. Account login/play and ARM/RV
+execution remain unverified. The release is the native client plus
 launcher, catalog, fonts, trust roots and artwork notices; it does not install or
 boot an image. Evidence is in the primary checkout's
 `results/lichess-integration-1970/`. The gallery CJK suites remain outside this
@@ -113,3 +117,23 @@ The event stream is opened before seeking; searches stay alive only while
 connected. HTTP 429 drops outstanding connections and blocks new requests for
 at least one minute. NDJSON lines/bodies have size bounds and each poll reads
 at most eight lines per connection. Stream stalls time out after 45 seconds.
+
+## Isolated public HTTPS check
+
+`oscar-lichess-public-probe` is a finite, credential-free native program. Build it
+with the same `app` feature and native target as the client. Give it fresh
+`network` and `resolver` factory channels, the dedicated `ca` PEM memory grant,
+and `%epoch=$boot-epoch`. It reads only `/api/user/lichess`, checks HTTP 200 and
+the public account ID, then exits. Certificate verification stays enabled.
+
+The existing `ui-native/test-qemu.py` network fixture uses an e1000 on QEMU's
+private user network. For a direct public check, use `-netdev user,id=net0
+-device e1000,netdev=net0`; configure netd with `%ip=10.0.2.15 %prefix=24
+%gateway=10.0.2.2 %dns-server=10.0.2.3`. These are QEMU's private guest addresses.
+The check needs `unix-nic` and `unix-netd` modules; build the latter with
+`python3 netstack3/build-netd.py`, or explicitly select a verified archived
+module and record its source/hash. No SOCKS service, host firewall exception,
+private disk or visible guest is needed. The successful check used archived
+x86 netd source `d93394d7`, SHA-256
+`a3b4af12db5d3e31edca76027863cbdfe5740987b58b36bb05cf05d58d80a1bf`,
+with the current native runtime/client libraries and a fresh NIC build.

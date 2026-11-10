@@ -9,7 +9,7 @@ fn now() -> Option<u64> {
         .map(|t| t.as_secs())
 }
 fn main() {
-    let config = oscar_tls::config(include_bytes!("../../webb3/ca/roots.pem"), now).unwrap();
+    let config = oscar_tls::config(include_bytes!("../ca/roots.pem"), now).unwrap();
     let mut connector = TlsConnector {
         inner: HostNetwork,
         config,

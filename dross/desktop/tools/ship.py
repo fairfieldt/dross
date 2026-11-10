@@ -41,6 +41,7 @@ CORE = {
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem',
+        'lichess-ca.pem': desktop / 'lichess/ca/roots.pem',
         'lichess-pieces-attribution.md': desktop / 'lichess/assets/cburnett/ATTRIBUTION.md',
         'lichess-pieces-license.txt': desktop / 'lichess/assets/cburnett/LICENSE.txt'}
 KEY = Path.home() / '.config/oscar-webb3/key'

@@ -119,6 +119,7 @@ def main():
     # Scrawl's spelling.
     modules['en-words.txt'] = ROOT / 'desktop/scrawl/data/en-words.txt'
     modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
+    modules['lichess-ca'] = ROOT / 'desktop/lichess/ca/roots.pem'
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
     # Match the actual RV module names, and distinguish the hardware-only app

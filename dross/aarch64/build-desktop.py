@@ -127,7 +127,7 @@ check /bin/busybox 0 mkdir -p /disk/.tailscale
 check /bin/busybox 0 chmod 700 /disk/.tailscale
 start /bin/busybox sh /etc/tailscale.sh
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/webb3-ca=grant/oscar-lichess/ca %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
@@ -207,7 +207,8 @@ reboot
             archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
-    modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
+    modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem'),
+                ('lichess-ca', ROOT / 'desktop/lichess/ca/roots.pem')]
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'

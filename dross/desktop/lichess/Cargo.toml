@@ -32,3 +32,10 @@ path = "src/bin/oscar-lichess.rs"
 required-features = ["app"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-lichess-public-probe"
+path = "src/bin/oscar-lichess-public-probe.rs"
+required-features = ["app"]
+test = false
+bench = false

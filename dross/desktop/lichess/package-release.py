@@ -32,7 +32,7 @@ def main():
         'oscar/fonts/texgyretermes-regular.otf': DESKTOP / 'fonts/texgyretermes-regular.otf',
         'licenses/OFL.txt': DESKTOP / 'fonts/OFL.txt',
         'licenses/LICENSE-TeXGyre.txt': DESKTOP / 'fonts/LICENSE-TeXGyre.txt',
-        'oscar/data/webb3-ca.pem': DESKTOP / 'webb3/ca/roots.pem',
+        'oscar/data/lichess-ca.pem': HERE / 'ca/roots.pem',
         'oscar/data/lichess-pieces-attribution.md': HERE / 'assets/cburnett/ATTRIBUTION.md',
         'oscar/data/lichess-pieces-license.txt': HERE / 'assets/cburnett/LICENSE.txt',
     }
