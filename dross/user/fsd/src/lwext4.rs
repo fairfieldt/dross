@@ -62,7 +62,11 @@ unsafe extern "C" {
     pub fn oscar_remount(block_size: u32, blocks: u64, readonly: c_int) -> c_int;
     pub fn oscar_mount(size: u32, blocks: u64, readonly: c_int) -> c_int;
     pub fn oscar_sync() -> c_int;
-    pub fn oscar_checkpoint() -> c_int;
+    pub fn oscar_sync_begin() -> c_int;
+    pub fn oscar_flight() -> c_int;
+    pub fn oscar_land() -> c_int;
+    pub fn oscar_checkpoint_begin() -> c_int;
+    pub fn oscar_flush_failed(e: c_int);
     pub fn oscar_end_run() -> c_int;
     pub fn oscar_statfs(out: *mut u64) -> c_int;
     pub fn oscar_dirty() -> c_int;

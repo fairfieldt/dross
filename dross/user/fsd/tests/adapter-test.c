@@ -8,9 +8,14 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <assert.h>
-static int disk,failed,flush_failed;
+static int disk,failed,flush_failed,flush_pending;
 static long stop_after=-1,writes;
+extern void oscar_flush_failed(int);
+/* As in fsd: a flush begun is done before the next command, or when waited for. */
+int fsd_flush_wait(void) {if(!flush_pending)return 0;flush_pending=0;return flush_failed || fsync(disk)?EIO:0;}
+int fsd_flush_begin(void) {int e=fsd_flush_wait();if(e)oscar_flush_failed(e);else flush_pending=1;return e;}
 int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
+    int e=fsd_flush_wait();if(e){oscar_flush_failed(e);return e;}
     if(write && failed)return EIO;
     size_t len=(size_t)count*512;
     if(write && stop_after>=0){if(getenv("TRACE_WRITES"))fprintf(stderr,"write %ld at %llu count %u\n",writes,(unsigned long long)at,count);if(writes++==stop_after)_exit(77);}
@@ -18,12 +23,11 @@ int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
     if(done!=(ssize_t)len){if(write)failed=1;return EIO;}return 0;
 }
 void fsd_integrity(const char *file,unsigned line){fprintf(stderr,"metadata checksum failed at %s:%u\n",file,line);}
-int fsd_flush(void) {return flush_failed || fsync(disk)?EIO:0;}
 void *fsd_queue_memory(size_t bytes) {return calloc(1,bytes);}
 uint64_t fsd_now_ns(void) {return 1793750000000000000ULL;}
 extern void ext4_dmask_set(uint32_t);
 extern int oscar_error(void);
-extern int oscar_mount(uint32_t,uint64_t,int),oscar_unmount(void),oscar_sync(void);
+extern int oscar_mount(uint32_t,uint64_t,int),oscar_unmount(void),oscar_sync(void),oscar_sync_begin(void),oscar_flight(void),oscar_land(void),oscar_checkpoint_begin(void);
 extern int oscar_create(const char*,uint32_t,uint32_t,uint32_t),oscar_write(const char*,uint64_t,const void*,size_t,size_t*),oscar_read(const char*,uint64_t,void*,size_t,size_t*),oscar_rename(const char*,const char*,int),oscar_remove(const char*,int),oscar_truncate(const char*,uint64_t);
 struct oscar_stat { uint64_t size; uint32_t mode,uid,gid,mtime; };
 extern int oscar_stat(const char*,struct oscar_stat*);
@@ -239,7 +243,51 @@ int main(int argc,char **argv){
         ok(oscar_create("/source",0100644,0,0));ok(oscar_write("/source",0,"new",3,&n));ok(oscar_write("/old",0,"target",6,&n));ok(oscar_open("/old",O_RDWR,&fd));ok(oscar_rename("/source","/old",0));ok(oscar_fd_read(fd,0,data,sizeof data,&n));assert(n==6 && !memcmp(data,"target",6));ok(oscar_close(fd));ok(oscar_read("/old",0,data,sizeof data,&n));assert(n==3 && !memcmp(data,"new",3));
         ok(oscar_sync());ok(oscar_unmount());puts("POSIX inode lifetime: ok");return 0;
     }
-    if(!strcmp(argv[2],"write") || !strcmp(argv[2],"crash")){
+    if(!strcmp(argv[2],"flight") || !strcmp(argv[2],"flight-cut")){
+        /* Requests served while a commit waits for its flush: new files, writes over what it is writing, renames and
+         * removals. Each must read back at once, and every cut must leave a disk that replays clean. */
+        if(argc>3)stop_after=strtol(argv[3],0,10);
+        ok(e);unsigned char data[40000],back[40000];size_t n;int flights=0,checkpoints=0;
+        for(unsigned round=0;round<12;round++){
+            char a[32],b[32],c[32];snprintf(a,sizeof a,"/a%u",round);snprintf(b,sizeof b,"/b%u",round);snprintf(c,sizeof c,"/c%u",round);
+            for(size_t i=0;i<sizeof data;i++)data[i]=(unsigned char)(i*7+round);
+            ok(oscar_create(a,0100644,0,0));ok(oscar_write(a,0,data,sizeof data,&n));assert(n==sizeof data);
+            ok(oscar_sync_begin());flights+=oscar_flight();
+            /* Meanwhile: another file, then over the one being committed, then names. */
+            ok(oscar_create(b,0100644,0,0));ok(oscar_write(b,0,data,sizeof data/2,&n));
+            if(round%2){for(size_t i=0;i<4096;i++)data[i]^=0x5a;ok(oscar_write(a,0,data,4096,&n));}
+            ok(oscar_read(a,0,back,sizeof back,&n));assert(n==sizeof data && !memcmp(back,data,sizeof data));
+            ok(oscar_rename(b,c,0));
+            if(round%3==1){
+                /* A checkpoint in flight, and a new file meanwhile. */
+                char d[32];snprintf(d,sizeof d,"/d%u",round);
+                ok(oscar_checkpoint_begin());checkpoints+=oscar_flight();
+                ok(oscar_create(d,0100644,0,0));ok(oscar_write(d,0,data,4096,&n));
+            }
+            if(round%3==0){ok(oscar_create("/gone",0100644,0,0));ok(oscar_remove("/gone",0));}
+            if(round%4==3)ok(oscar_remove(a,0));
+            if(round%2)ok(oscar_land());
+        }
+        ok(oscar_sync());
+        printf("flight: %d of 12 commits and %d of 4 checkpoints flew\n",flights,checkpoints);assert(flights>0 && checkpoints>0);
+        for(unsigned round=0;round<12;round++){
+            char a[32],c[32];snprintf(a,sizeof a,"/a%u",round);snprintf(c,sizeof c,"/c%u",round);struct oscar_stat st;
+            assert(oscar_stat(a,&st)==(round%4==3?ENOENT:0));ok(oscar_stat(c,&st));assert(st.size==sizeof data/2);
+        }
+        if(stop_after>=0)_exit(78);
+    }else if(!strcmp(argv[2],"flight-verify")){
+        unsigned char data[40000],back[40000];size_t n;
+        for(unsigned round=0;round<12;round++){
+            char a[32],c[32];snprintf(a,sizeof a,"/a%u",round);snprintf(c,sizeof c,"/c%u",round);struct oscar_stat st;
+            for(size_t i=0;i<sizeof data;i++)data[i]=(unsigned char)(i*7+round);
+            if(round%2)for(size_t i=0;i<4096;i++)data[i]^=0x5a;
+            if(round%4==3)assert(oscar_stat(a,&st)==ENOENT);
+            else{ok(oscar_read(a,0,back,sizeof back,&n));assert(n==sizeof data && !memcmp(back,data,sizeof data));}
+            ok(oscar_read(c,0,back,sizeof back,&n));assert(n==sizeof data/2);
+            char d[32];snprintf(d,sizeof d,"/d%u",round);assert(oscar_stat(d,&st)==(round%3==1?0:ENOENT));
+        }
+        puts("flight: everything read back after remount");
+    }else if(!strcmp(argv[2],"write") || !strcmp(argv[2],"crash")){
         if(argc>3)stop_after=strtol(argv[3],0,10);
         ok(oscar_create("/persistent",0100644,0,0));
         unsigned char data[60000];for(size_t i=0;i<sizeof data;i++)data[i]=(i*13+7)%251;

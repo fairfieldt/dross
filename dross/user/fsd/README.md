@@ -179,12 +179,20 @@ see them. A checkpoint commits and then sends those:
 4. the journal's tail.
 
 So replay can see every transaction since the last checkpoint. fsync, fdatasync, syncfs
-and sync commit and wait, which is two flushes. Otherwise a commit comes within 5 s, or
+and sync commit and are answered once the flush after the commit blocks has finished: two
+flushes. Otherwise a commit comes within 5 s, or
 when the queue fills, so as on ext4 a crash can lose the last seconds of operations that
 weren't synced, and leaves the filesystem consistent with those operations in order. A
 checkpoint comes within 30 s, when half the journal is used, when the queue is full of
 metadata, and at unmount. An error reported by a commit may arrive on a later call than
 the write it belongs to.
+
+fsd doesn't wait for a flush. The next stage waits for it, and so does any command to the
+device, which takes one at a time; meanwhile requests that need nothing from the disk are
+answered, and writes join the queue for the next commit. With 2 s flushes, a small read
+beside a program that appends and fsyncs without a pause took at most 0.2 ms, against up
+to 8 s when fsd waited (`linux/rwfs/stall-test.py`, results/storage-serialization-20261109).
+Syncs that arrive while the disk flushes share the next commit.
 
 A run of writes to open files shares one transaction, whichever files they go to. Any
 other operation that isn't a read ends it, as does a sync, the 5 s timer, or a transaction of

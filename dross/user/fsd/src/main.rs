@@ -40,6 +40,12 @@ struct Disk {
     len: u64,
     failed: bool,
     cache: cache::Cache,
+    /// A flush is outstanding: the next command waits for it, and meanwhile fsd serves what needs no disk.
+    flushing: bool,
+    /// Flushes begun, and how many of them have finished well: everything written before flush N is on stable storage
+    /// once `flushed >= N`.
+    flushes: u64,
+    flushed: u64,
 }
 
 impl Disk {
@@ -78,6 +84,9 @@ impl Disk {
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
             cache: cache::Cache::new(),
+            flushing: false,
+            flushes: 0,
+            flushed: 0,
         })
     }
 
@@ -101,6 +110,7 @@ impl Disk {
                     req[1..9].copy_from_slice(&lba.to_le_bytes());
                     req[9..13].copy_from_slice(&(count as u32).to_le_bytes());
                     self.cached = None;
+                    self.settle().map_err(|e| -e)?;
                     sys::channel_write(self.ch, &req, &[]).map_err(|_| -5)?;
                     let mut reply = [0u8; 8];
                     sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER)
@@ -167,13 +177,57 @@ static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 impl Disk {
     /// How many times this disk has come up, for a server that can lose it and get it back.
     fn generation(&mut self) -> Option<u64> {
+        let _ = self.settle();
         sys::channel_write(self.ch, &[4], &[]).ok()?;
         let mut reply = [0u8; 16];
         let (n, _) = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).ok()?;
         (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
             .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
     }
+    /// Starts a flush. It covers every write finished before it, and the device takes nothing else until it is done.
+    fn flush_begin(&mut self) -> Result<(), i64> {
+        self.settle()?;
+        sys::channel_write(self.ch, &[3], &[]).map_err(|_| 5)?;
+        self.flushing = true;
+        self.flushes += 1;
+        Ok(())
+    }
+    /// Waits for the outstanding flush, if there is one. A failure is latched by the file system, as a flush that was
+    /// waited for is.
+    fn settle(&mut self) -> Result<(), i64> {
+        if !self.flushing {
+            return Ok(());
+        }
+        let mut reply = [0u8; 8];
+        let read = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER);
+        self.flushing = false;
+        self.flush_done(matches!(read, Ok((8, _))), reply)
+    }
+    /// The outstanding flush, if it has finished. True if it just did.
+    fn poll_flush(&mut self) -> bool {
+        if !self.flushing {
+            return false;
+        }
+        let mut reply = [0u8; 8];
+        let read = sys::channel_read(self.ch, &mut reply, &mut [], 0);
+        if matches!(read, Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait)) {
+            return false;
+        }
+        self.flushing = false;
+        let _ = self.flush_done(matches!(read, Ok((8, _))), reply);
+        true
+    }
+    fn flush_done(&mut self, framed: bool, reply: [u8; 8]) -> Result<(), i64> {
+        let status = if framed { i64::from_le_bytes(reply) } else { -5 };
+        if status < 0 {
+            unsafe { lwext4::oscar_flush_failed(-status as i32) };
+            return Err(-status);
+        }
+        self.flushed = self.flushes;
+        Ok(())
+    }
     fn command(&mut self, op: u8, lba: u64, count: u32) -> Result<(), i64> {
+        self.settle()?;
         let mut request = alloc::vec![op];
         if op != 3 {
             request.extend_from_slice(&lba.to_le_bytes());
@@ -265,6 +319,8 @@ impl Disk {
             let n = (len - at).min(self.window.len());
             let count = (n / size as usize) as u32;
             if write {
+                // The window doesn't change under a command.
+                self.settle()?;
                 // SAFETY: lwext4 supplies a readable buffer of `len` bytes.
                 // Do not create a mutable slice for write-source memory.
                 unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
@@ -342,12 +398,20 @@ extern "C" fn fsd_now_ns() -> u64 {
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn fsd_flush() -> i32 {
+unsafe extern "C" fn fsd_flush_begin() -> i32 {
     let disk = DISK.load(Ordering::Relaxed);
     if disk.is_null() {
         return 19;
     }
-    unsafe { &mut *disk }.command(3, 0, 0).err().unwrap_or(0) as i32
+    unsafe { &mut *disk }.flush_begin().err().unwrap_or(0) as i32
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fsd_flush_wait() -> i32 {
+    let disk = DISK.load(Ordering::Relaxed);
+    if disk.is_null() {
+        return 19;
+    }
+    unsafe { &mut *disk }.settle().err().unwrap_or(0) as i32
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {
@@ -901,14 +965,81 @@ impl Mapped {
 }
 const COMMIT_MS: u64 = 5000;
 const CHECKPOINT_MS: u64 = 30_000;
-/// What reaches the disk at a sync: everything programs stored, then the file system's own queue.
-fn sync_all(mapped: &mut [Mapped]) -> Result<(), i64> {
+/// What programs stored in files' memory, to the file system.
+fn write_back(mapped: &mut [Mapped]) -> Result<(), i64> {
     let mut result = Ok(());
     for m in mapped.iter_mut() {
         if let Err(e) = m.write_back() { result = Err(e); }
     }
+    result
+}
+/// What reaches the disk at a sync: everything programs stored, then the file system's own queue.
+fn sync_all(mapped: &mut [Mapped]) -> Result<(), i64> {
+    let result = write_back(mapped);
     check(unsafe { lwext4::oscar_sync() })?;
     result
+}
+/// Starts a sync without waiting for the disk: it is done once `disk.flushed` reaches the number returned.
+fn sync_begin(mapped: &mut [Mapped], disk: &Disk) -> Result<u64, i64> {
+    let result = write_back(mapped);
+    check(unsafe { lwext4::oscar_sync_begin() })?;
+    result?;
+    // In flight, its commit blocks go out when it lands, and the flush after them is the next one begun.
+    Ok(disk.flushes + (unsafe { lwext4::oscar_flight() } != 0) as u64)
+}
+/// A sync's reply, held until the disk has what it covers. `need` is the flush it waits for; None waits until nothing
+/// is in flight or flushing and then starts a commit, which every sync waiting then shares.
+struct Parked {
+    ch: Handle,
+    need: Option<u64>,
+}
+/// Answers the syncs whose flushes are done, or all of them with the file system's error.
+fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
+    if parked.iter().any(|p| p.need.is_none()) && !busy(disk) {
+        let started = sync_begin(mapped, disk);
+        let mut i = 0;
+        while i < parked.len() {
+            if parked[i].need.is_some() {
+                i += 1;
+                continue;
+            }
+            match started {
+                Ok(need) => {
+                    parked[i].need = Some(need);
+                    i += 1;
+                }
+                Err(e) => {
+                    let _ = sys::channel_write(parked.swap_remove(i).ch, &e.to_le_bytes(), &[]);
+                }
+            }
+        }
+    }
+    let error = unsafe { lwext4::oscar_error() };
+    let mut i = 0;
+    while i < parked.len() {
+        let status = match parked[i].need {
+            _ if error != 0 => -(error as i64),
+            Some(need) if disk.flushed >= need => 0,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let _ = sys::channel_write(parked.swap_remove(i).ch, &status.to_le_bytes(), &[]);
+    }
+}
+/// Whether the disk is flushing, or something waits for a flush to write more. Writing now would wait for the flush, so
+/// commits and checkpoints of fsd's own choosing start once it is done (the flush's reply wakes the loop).
+fn busy(disk: &Disk) -> bool {
+    disk.flushing || unsafe { lwext4::oscar_flight() } != 0
+}
+/// A sync from Unix, on a file's channel (op 7) or the mount's (op 9): held while the disk flushes, and answered by
+/// answer_parked. Meanwhile this serves other requests.
+fn park_sync(ch: Handle, parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) -> Result<(), i64> {
+    parked.try_reserve(1).map_err(|_| -12)?;
+    let need = if busy(disk) { None } else { Some(sync_begin(mapped, disk)?) };
+    parked.push(Parked { ch, need });
+    Ok(())
 }
 /// A request for a file's memory, on the file's channel. `ch` gets the answer, and is held open until nothing uses it.
 fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u64, pager: Handle, next_uid: &mut u64) -> Result<(), i64> {
@@ -1307,6 +1438,10 @@ fn main(boot: Handle) -> i32 {
     if service.is_some_and(|service| sys::channel_bind(service, ready, 1).is_err()) {
         return 1;
     }
+    // A flush's reply wakes the loop, which lands the commit waiting for it and answers the syncs it covers.
+    if sys::channel_bind(block, ready, 1).is_err() {
+        return 1;
+    }
     let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), b.value("source-root"), b.value("assets-root"), b.value("assets-only") == Some("1"), !readonly, ready) {
         Ok(native) => native,
         Err(e) => {
@@ -1340,11 +1475,29 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     let mut commit_at = sys::after_ms(COMMIT_MS);
     let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
+    let mut checkpoint_deferred = false;
     let mut pending = 0;
+    let mut parked: Vec<Parked> = Vec::new();
     loop {
         let mut progress = false;
         // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
         let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
+        {
+            // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+            let disk = unsafe { &mut *disk };
+            disk.poll_flush();
+            if unsafe { lwext4::oscar_flight() } != 0 && !disk.flushing {
+                let _ = unsafe { lwext4::oscar_land() };
+                progress = true;
+            }
+            if !parked.is_empty() {
+                let before = parked.len();
+                answer_parked(&mut parked, &mut mapped, disk);
+                progress |= parked.len() != before;
+            }
+        }
+        // SAFETY: as in fsd_blocks.
+        let disk_busy = busy(unsafe { &*disk });
         let _ = unsafe { lwext4::oscar_maintain() };
         // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, however busy this is, and a crash
         // loses no more. The clocks start when there is something to do.
@@ -1352,18 +1505,29 @@ fn main(boot: Handle) -> i32 {
             let now = sys::clock();
             let dirty = unsafe { lwext4::oscar_dirty() };
             let uncommitted = dirty & 1 != 0 || mapped.iter().any(|m| m.writes);
+            // While the disk flushes, the timers wait: its reply wakes this loop.
             if !uncommitted {
                 commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
-            } else if now >= commit_at {
-                let _ = sync_all(&mut mapped);
+            } else if now >= commit_at && !disk_busy {
+                // SAFETY: as in fsd_blocks.
+                let _ = sync_begin(&mut mapped, unsafe { &*disk });
                 commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
             }
             if dirty & 2 == 0 {
                 checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
-            } else if now >= checkpoint_at {
-                let _ = sync_all(&mut mapped);
-                let _ = unsafe { lwext4::oscar_checkpoint() };
-                checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
+            } else if now >= checkpoint_at && !busy(unsafe { &*disk }) {
+                // A checkpoint commits first, and waits for that commit's flushes. Once, let the commit fly instead.
+                let uncommitted = unsafe { lwext4::oscar_dirty() } & 1 != 0 || mapped.iter().any(|m| m.writes);
+                if uncommitted && !checkpoint_deferred {
+                    // SAFETY: as in fsd_blocks.
+                    let _ = sync_begin(&mut mapped, unsafe { &*disk });
+                    checkpoint_deferred = true;
+                } else {
+                    let _ = write_back(&mut mapped);
+                    let _ = unsafe { lwext4::oscar_checkpoint_begin() };
+                    checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
+                    checkpoint_deferred = false;
+                }
             }
             let dirty = unsafe { lwext4::oscar_dirty() };
             (dirty & 1 != 0 || mapped.iter().any(|m| m.writes), dirty & 2 != 0)
@@ -1470,6 +1634,20 @@ fn main(boot: Handle) -> i32 {
                     if !matches!(op, Some(1..=3)) {
                         let _ = unsafe { lwext4::oscar_end_run() };
                     }
+                    if op == Some(7) && !readonly {
+                        for h in hs.into_iter().take(nh) {
+                            let _ = sys::close(h);
+                        }
+                        // SAFETY: as in fsd_blocks.
+                        if let Err(e) = park_sync(ch, &mut parked, &mut mapped, unsafe { &*disk }) {
+                            if sys::channel_write(ch, &e.to_le_bytes(), &[]).is_err() {
+                                close_client(clients.swap_remove(i), &mut mapped);
+                                continue;
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
                     let result = if op == Some(9) && nh == 1 && !readonly {
                         let parse = || -> Option<(bool, u64)> {
                             Some((u32::from_le_bytes(req.get(4..8)?.try_into().ok()?) != 0, u64::from_le_bytes(req.get(8..16)?.try_into().ok()?)))
@@ -1497,6 +1675,8 @@ fn main(boot: Handle) -> i32 {
                 Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
                 Err(_) => {
                     progress = true;
+                    // Its handle may be reused once closed: a held reply mustn't reach whatever gets it.
+                    parked.retain(|p| p.ch != ch);
                     close_client(clients.swap_remove(i), &mut mapped);
                     continue;
                 }
@@ -1520,6 +1700,22 @@ fn main(boot: Handle) -> i32 {
                 if op == Some(19) {
                     unmounting = true;
                     break;
+                }
+                if op == Some(9) && !readonly {
+                    for h in hs.into_iter().take(nh) {
+                        let _ = sys::close(h);
+                    }
+                    // SAFETY: as in fsd_blocks.
+                    match park_sync(service, &mut parked, &mut mapped, unsafe { &*disk }) {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            if let Err(e) = sys::channel_write(service, &e.to_le_bytes(), &[]) {
+                                println!("stopping: can't answer the kernel: {e:?}");
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let result = if op == Some(20) {
                     for h in hs.into_iter().take(nh) {
@@ -1591,6 +1787,8 @@ fn main(boot: Handle) -> i32 {
             }
         }
         if !progress {
+            // While the disk flushes, its reply wakes this, and the timers wait for it.
+            let (uncommitted, unfinished) = if disk_busy { (false, false) } else { (uncommitted, unfinished) };
             let deadline = match (uncommitted, unfinished) {
                 (false, false) => dross_rt::FOREVER,
                 (true, false) => commit_at,
@@ -1602,6 +1800,7 @@ fn main(boot: Handle) -> i32 {
             if failing {
                 // SAFETY: as in fsd_blocks, this thread is the disk's one user.
                 let disk = unsafe { &mut *disk };
+                let _ = disk.settle();
                 if let Some(now) = disk.generation().filter(|&now| Some(now) != generation) {
                     generation = Some(now);
                     disk.failed = false;
@@ -1621,6 +1820,13 @@ fn main(boot: Handle) -> i32 {
                     break;
                 }
             }
+        }
+    }
+    // Syncs still held finish before their channels close.
+    if !parked.is_empty() {
+        let status = check(unsafe { lwext4::oscar_sync() }).err().unwrap_or(0);
+        for p in parked {
+            let _ = sys::channel_write(p.ch, &status.to_le_bytes(), &[]);
         }
     }
     for client in clients {
