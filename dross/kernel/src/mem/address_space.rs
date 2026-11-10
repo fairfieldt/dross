@@ -708,6 +708,11 @@ impl AddressSpace {
         }
     }
 
+    /// Whether a page is mapped at `addr`, for a fault that may be on an entry another CPU has since installed.
+    pub fn present(&self, addr: u64) -> bool {
+        leaf_slot(self.root, addr, || Err(Error::NotFound)).is_ok_and(|slot| unsafe { is_valid(*slot) })
+    }
+
     /// A user-mode fault on a page not present. True if it is now there and the program can go on.
     pub fn fault(&self, addr: u64, error: u64) -> bool {
         const WINDOW: u64 = dross_abi::PAGER_CLUSTER;

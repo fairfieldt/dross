@@ -158,12 +158,24 @@ pub fn shootdown(_: u64) {
         assert_eq!(r.0, 0, "SBI remote TLB fence");
     }
 }
-/// An implementation may cache invalid entries: other harts must see new ones before using them.
-pub fn after_install(cpus: u64, executable: bool) {
-    shootdown(cpus);
+/// A hart may cache an entry that was invalid, so one that runs into it after another hart installed it faults; the
+/// fault then finds it present and flushes there (`fault`, `kernel_fault`). Only this hart's TLB is flushed here, as
+/// a fence to every hart for each page a program touches first costs a round of interrupts through SBI.
+pub fn after_install(_cpus: u64, executable: bool) {
+    serve_shootdown();
     if executable {
         sync_icache();
     }
+}
+/// A kernel access to a user page another hart installed while this one held its old, invalid entry: true if the
+/// page is there now, so that the access can be repeated.
+pub fn kernel_fault(address: u64) -> bool {
+    let present = address < dross_abi::USER_TOP
+        && crate::sched::try_current_process().is_some_and(|p| p.aspace.present(address));
+    if present {
+        flush_page(address);
+    }
+    present
 }
 pub fn after_kernel_map() {
     shootdown(0);
@@ -171,5 +183,10 @@ pub fn after_kernel_map() {
 /// Sv39 allows replacing a leaf without first invalidating the old one.
 pub fn remap_barrier(_: u64) {}
 pub fn fault(address: u64, cause: u64) -> bool {
-    crate::sched::current_process().aspace.fault(address, cause)
+    let present = crate::sched::current_process().aspace.fault(address, cause);
+    // Another hart may have installed it, with this one's old entry left in its TLB.
+    if present {
+        flush_page(address);
+    }
+    present
 }

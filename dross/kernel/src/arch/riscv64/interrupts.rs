@@ -112,6 +112,9 @@ extern "C" fn rv_trap(f: &mut Frame) {
             unsafe {
                 asm!("csrr {}, stval",out(reg) value);
             }
+            if matches!(f.cause, 13 | 15) && crate::paging::kernel_fault(value) {
+                return;
+            }
             panic!(
                 "supervisor trap {} pc {:#x} stval {:#x}",
                 f.cause, f.pc, value

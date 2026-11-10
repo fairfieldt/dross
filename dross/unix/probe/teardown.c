@@ -21,6 +21,8 @@
 
 static int report = -1, epoll_fd = -1, idle[2];
 static int word;
+// Threads of this child that have started.
+static int started;
 
 static void sleep_ms(long ms) {
     struct timespec t = {ms / 1000, (ms % 1000) * 1000000};
@@ -31,6 +33,7 @@ static void *blocker(void *arg) {
     long kind = (long)arg % 3;
     char byte = 'R';
     write(report, &byte, 1);
+    __atomic_add_fetch(&started, 1, __ATOMIC_RELEASE);
     for (;;) {
         long r;
         char buffer;
@@ -62,6 +65,9 @@ static int run_child(int how) {
             if (pthread_create(&thread, NULL, blocker, (void *)i) != 0) _exit(91);
         }
         if (how == 0) {
+            // Every thread started (a fixed wait alone lost one that was slow to start), then long enough for each to
+            // be blocked in its call.
+            while (__atomic_load_n(&started, __ATOMIC_ACQUIRE) < THREADS) sleep_ms(1);
             sleep_ms(30);
             syscall(SYS_exit_group, 0);
         }

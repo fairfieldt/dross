@@ -213,9 +213,12 @@ pub fn shootdown(_: u64) {
         asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
     }
 }
-/// New entries must be visible to other CPUs' walks, and executable ones to instruction fetch.
-pub fn after_install(cpus: u64, executable: bool) {
-    shootdown(cpus);
+/// New entries must be visible to every CPU's walks, and executable ones to instruction fetch. A TLB never holds an
+/// entry that faulted, so nothing needs invalidating.
+pub fn after_install(_cpus: u64, executable: bool) {
+    unsafe {
+        asm!("dsb ishst", "isb");
+    }
     if executable {
         sync_icache();
     }

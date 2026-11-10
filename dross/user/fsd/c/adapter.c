@@ -11,7 +11,8 @@
 #define EMFILE 24
 #endif
 extern int fsd_blocks(int write, uint64_t block, uint32_t count, void *buffer);
-extern int fsd_flush(void);
+/* A flush starts here and is waited for by the next device command, or by fsd_flush_wait. */
+extern int fsd_flush_begin(void),fsd_flush_wait(void);
 static int io_error;
 static int device_readonly;
 extern void fsd_integrity(const char *file,unsigned line);
@@ -21,11 +22,19 @@ void ext4_port_trans_error(int error) { if(!io_error)io_error=error; }
 static int recover_orphans(void);
 /* Set while a mount that lost its disk is taken down: what it still wants to write mustn't reach the disk. */
 static int discarding;
-static int flush_device(void) {if(discarding)return 0;int e=fsd_flush();if(e)io_error=e;return e?e:io_error;}
+static int q_land(void);
+static int q_flight;
+/* A flush that whatever reaches the device next waits for. */
+static int flush_begin(void){if(discarding)return 0;int e=fsd_flush_begin();if(e)io_error=e;return e?e:io_error;}
+static int flush_device(void) {if(discarding)return 0;if(q_flight)q_land();int e=fsd_flush_begin();if(!e)e=fsd_flush_wait();if(e)io_error=e;return e?e:io_error;}
+/* fsd found that a flush it started failed. */
+void oscar_flush_failed(int e){if(!io_error)io_error=e;}
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
 static int q_on_read(void *buf,uint64_t at,uint32_t n);
-static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
+static int q_covers(uint64_t at,uint32_t n);
+/* A read the queue holds all of needs nothing from the device, which may be flushing: appending to a file reads its last block. */
+static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;if(q_covers(at,n))return q_on_read(buf,at,n);int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
 static unsigned char physical[4096];
 static struct ext4_blockdev_iface iface;
 static struct ext4_blockdev device={.bdif=&iface};
@@ -47,7 +56,8 @@ extern void *fsd_queue_memory(size_t bytes);
 static unsigned char *q_data,*q_run;
 static uint64_t *q_lba;
 static uint32_t *q_hash,*q_at,*q_order;
-static unsigned char *q_class;
+static unsigned char *q_class,*q_inflight;
+static uint32_t q_side_count;
 static uint32_t q_slots,q_limit,q_mask,q_count,q_block,q_journal;
 static int q_on,q_draining,q_uncommitted;
 static struct {uint64_t start,count;} q_freed[QUEUE_FREED];
@@ -61,14 +71,14 @@ static int q_journaled_lost;
 static int queue_init(uint32_t block){
     q_block=block;q_slots=QUEUE_BYTES/block;q_limit=q_slots/4*3;
     uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
-    size_t bytes=QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1)+table*(size_t)4;
+    size_t bytes=QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1+1)+table*(size_t)4;
     static unsigned char *memory;
     if(!memory)memory=fsd_queue_memory(bytes);
     unsigned char *m=memory;if(!m)return ENOMEM;
-    q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;
-    memset(m+QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots);
+    q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;q_flight=0;q_side_count=0;
+    memset(m+QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots*(size_t)2);
     q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_journaled=(void*)m;m+=Q_JOURNALED*(size_t)8;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
-    q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;
+    q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;m+=q_slots;q_inflight=m;
     return 0;
 }
 static uint32_t q_probe(uint64_t lba){return (uint32_t)((lba*0x9e3779b97f4a7c15ull)>>32)&q_mask;}
@@ -104,36 +114,90 @@ static void q_sort(uint32_t from,uint32_t to){
     for(uint32_t i=n/2;i-->0;)q_sift(o,i,n);
     for(uint32_t i=n;i-->1;){uint32_t t=o[0];o[0]=o[i];o[i]=t;q_sift(o,0,i);}
 }
-static int q_flush_if(int wrote){if(wrote && !io_error)flush_device();return io_error;}
-/* After a commit: only what waits for a checkpoint stays. */
-static void q_keep_unfinished(void){
+/* Every device command waits for a flush begun before it, so a flush begun here orders what follows as one waited for. */
+static int q_flush_if(int wrote){if(wrote && !io_error)flush_begin();return io_error;}
+/* After a commit: what it wrote leaves, and what waits for a checkpoint or the next commit stays. */
+static void q_drop_written(void){
     for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;
     uint32_t kept=0;
     for(uint32_t i=0;i<q_count;i++){
-        if(q_stage(i)<2)continue;
+        if(q_inflight[i]){q_inflight[i]=0;continue;}
         if(kept!=i){memcpy(q_data+(size_t)kept*q_block,q_data+(size_t)i*q_block,q_block);q_lba[kept]=q_lba[i];q_class[kept]=q_class[i];}
         uint32_t h=q_probe(q_lba[kept]);while(q_hash[h])h=(h+1)&q_mask;
         q_hash[h]=kept+1;q_at[kept]=h;kept++;
     }
     q_count=kept;
 }
-static int q_commit_keeping_freed(void){
+/* A commit or checkpoint in flight: one of its stages is written and flushing, and the next waits for that flush while
+ * fsd serves other requests. Its blocks are marked in q_inflight; writing one of them, committing, checkpointing or a
+ * flush waited for lands it first (q_land), writing the rest. What is written meanwhile joins the queue for the next
+ * commit, which lands this first, so the order on the disk is the same as when each flush was waited for. */
+static int q_flight_stage,q_flight_last,q_flight_checkpoint,q_flight_keep_freed,q_flight_freed_lost;
+static uint32_t q_flight_at,q_flight_freed,q_flight_frees,q_frees,q_flight_journal;
+/* Metadata for its home, or the journal's superblock, written again while a checkpoint in flight has yet to write the
+ * earlier version: the new one waits here and joins the queue when the flight lands, so it reaches the disk with the next
+ * checkpoint, after what covers it, as it would have if this checkpoint had been waited for. Reads see it. */
+#define Q_SIDE 64
+static uint64_t q_side_lba[Q_SIDE];
+static unsigned char q_side_class[Q_SIDE];
+static unsigned char q_side_data[Q_SIDE][4096];
+static int q_side_room(uint64_t at,uint32_t n){
+    uint32_t more=0;
+    for(uint32_t i=0;i<n;i++){int found=0;for(uint32_t t=0;t<q_side_count;t++)found|=q_side_lba[t]==at+i;more+=!found;}
+    return q_side_count+more<=Q_SIDE;
+}
+static void q_side_put(uint64_t lba,int class,const unsigned char *data){
+    uint32_t t=0;while(t<q_side_count && q_side_lba[t]!=lba)t++;
+    if(t==q_side_count){q_side_lba[t]=lba;q_side_count++;}
+    q_side_class[t]=class;
+    memcpy(q_side_data[t],data,q_block);
+}
+/* The frees this commit carried are committed; those recorded since wait for the next. */
+static void q_forget_freed(void){
+    uint32_t later=q_freed_count-q_flight_freed;
+    memmove(q_freed,q_freed+q_flight_freed,later*sizeof *q_freed);q_freed_count=later;
+    q_freed_lost=(q_freed_lost && !q_flight_freed_lost) || (q_flight_freed_lost && q_frees!=q_flight_frees);
+}
+/* Writes the stages of q_order from q_flight_stage to q_flight_last, a flush after each. With `fly`, returns in flight
+ * after a flush that something still waits for. */
+static int q_stages(int fly){
+    while(q_flight_stage<=q_flight_last){
+        uint32_t next=q_write_stage(q_flight_at,q_flight_stage);int wrote=next>q_flight_at;
+        q_flush_if(wrote);q_flight_at=next;q_flight_stage++;
+        if(io_error)return io_error;
+        if(fly && wrote && next<q_order_end){q_flight=1;return 0;}
+    }
+    if(q_order_end)q_drop_written();
+    for(uint32_t t=0;t<q_side_count;t++){
+        int64_t s=q_find(q_side_lba[t]);
+        if(s<0){if(q_count==q_slots){io_error=EIO;break;}s=q_add(q_side_lba[t],q_side_class[t]);}
+        else q_class[s]=q_side_class[t];
+        memcpy(q_data+(size_t)s*q_block,q_side_data[t],q_block);
+    }
+    q_side_count=0;
+    /* Journal blocks counted since the checkpoint began are the next one's. */
+    if(q_flight_checkpoint)q_journal-=q_flight_journal;
+    else if(!q_flight_keep_freed)q_forget_freed();
+    return 0;
+}
+static int q_land(void){if(!q_flight)return io_error;q_flight=0;return q_stages(0);}
+/* A commit; with `fly`, it may return in flight. */
+static int q_commit_begin(int keep_freed,int fly){
     if(!q_on || q_draining || io_error)return io_error;
-    uint32_t n=0;for(uint32_t i=0;i<q_count;i++)if(q_stage(i)<2)q_order[n++]=i;
+    if(q_flight){int e=q_land();if(e)return e;}
+    uint32_t n=0;for(uint32_t i=0;i<q_count;i++)if(q_stage(i)<2){q_order[n++]=i;q_inflight[i]=1;}
     q_sort(0,n);
     q_order_end=n;
-    uint32_t at=0,next=q_write_stage(0,0);q_flush_if(next>at);at=next;
-    next=q_write_stage(at,1);q_flush_if(next>at);
-    if(io_error)return io_error;
-    if(n)q_keep_unfinished();
+    q_flight_checkpoint=0;q_flight_keep_freed=keep_freed;q_flight_freed=q_freed_count;q_flight_freed_lost=q_freed_lost;q_flight_frees=q_frees;
     q_uncommitted=0;
-    return 0;
+    q_flight_at=0;q_flight_stage=0;q_flight_last=1;
+    return q_stages(fly);
 }
-static int q_commit(void){
-    int e=q_commit_keeping_freed();if(e || !q_on || q_draining)return e;
-    q_freed_count=0;q_freed_lost=0;
-    return 0;
-}
+static int q_commit_keeping_freed(void){return q_commit_begin(1,0);}
+static int q_commit(void){return q_commit_begin(0,0);}
+/* For fsd's loop: whether something is in flight, and the next stage once its flush is done. */
+int oscar_flight(void){return q_flight;}
+int oscar_land(void){if(!q_flight)return io_error;q_flight=0;return q_stages(1);}
 /* Metadata for a block whose data still waits: the block was freed and taken for metadata, and a transaction waiting to
  * commit may still say the data is a file's. Writing the data first keeps that true at every commit block, and this may
  * come from inside a commit, whose own frees aren't committed yet. */
@@ -141,28 +205,46 @@ static int q_metadata_over_data(uint64_t at,uint32_t n){
     for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0 && q_class[s]==EXT4_WRITE_DATA)return q_commit_keeping_freed();}
     return io_error;
 }
-int oscar_checkpoint(void){
+/* Whether a block the checkpoint will write home has file data waiting in the queue: freed since and taken for
+ * metadata. Writing home over it would drop that data, so it must reach the disk with a commit first. */
+static int q_home_over_data(struct jbd_journal *journal){
+    struct jbd_trans *trans;
+    TAILQ_FOREACH(trans,&journal->cp_queue,trans_node){
+        struct jbd_buf *b;
+        TAILQ_FOREACH(b,&trans->buf_queue,buf_node)
+            for(uint32_t u=0;u<q_units;u++){int64_t s=q_find(b->block_rec->lba*q_units+u);if(s>=0 && q_class[s]==EXT4_WRITE_DATA)return 1;}
+    }
+    return 0;
+}
+static int q_checkpoint_begin(int fly){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
-    if(q_commit() || !q_on || q_draining)return io_error;
+    if(!q_on || q_draining || io_error)return io_error;
+    if(q_flight){int e=q_land();if(e)return e;}
     struct jbd_journal *journal=mp?mp->fs.jbd_journal:NULL;
+    /* What isn't committed yet goes out in this checkpoint's first two stages, in a commit's order, before any metadata
+     * home. Only data under a block going home needs a commit, waited for, before. */
+    if(journal && q_home_over_data(journal) && q_commit())return io_error;
     q_draining=1;
-    /* Every transaction is committed: finish them. Their blocks join what is still to be written. */
+    /* Every transaction is in the queue: finish them. Their blocks join what is still to be written. */
     if(journal && !TAILQ_EMPTY(&journal->cp_queue)){int e=jbd_journal_checkpoint(journal);if(e && !io_error)io_error=e;}
-    for(uint32_t i=0;i<q_count;i++)q_order[i]=i;
+    q_draining=0;
+    if(io_error)return io_error;
+    for(uint32_t i=0;i<q_count;i++){q_order[i]=i;q_inflight[i]=1;}
     q_sort(0,q_count);
     q_order_end=q_count;
+    /* What is journaled from now on is the next checkpoint's to finish. Data written meanwhile waits in the queue for a
+     * commit, which lands this first, so it reaches the disk after this checkpoint's tail. */
+    q_flight_journal=q_journal;
+    if(q_journaled_count){memset(q_journaled,0,Q_JOURNALED*(size_t)8);q_journaled_count=0;}
+    q_journaled_lost=0;
     /* A dirty block outside any transaction may have joined them too: that goes first, as in a commit. */
-    uint32_t at=0;
-    for(int stage=0;stage<4;stage++){uint32_t next=q_write_stage(at,stage);q_flush_if(next>at);at=next;}
-    if(!io_error){
-        for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;
-        q_count=0;q_journal=0;
-        if(q_journaled_count){memset(q_journaled,0,Q_JOURNALED*(size_t)8);q_journaled_count=0;}
-        q_journaled_lost=0;
-    }
-    q_draining=0;
-    return io_error;
+    q_flight_checkpoint=1;q_flight_at=0;q_flight_stage=0;q_flight_last=3;
+    return q_stages(fly);
 }
+int oscar_checkpoint(void){return q_checkpoint_begin(0);}
+int oscar_end_run(void);
+/* For fsd's loop: a checkpoint that returns in flight. As a sync does, it ends the run and takes the cache's blocks first. */
+int oscar_checkpoint_begin(void){int e=oscar_end_run();if(!e)e=ext4_cache_flush("/");return e?e:q_checkpoint_begin(1);}
 /* Half the journal used since the last checkpoint. lwext4 moves the journal's start as soon as metadata reaches this
  * queue, so it can't say what is really in use. */
 static uint32_t q_journal_size(void){
@@ -172,9 +254,10 @@ static uint32_t q_journal_size(void){
     return jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
 }
 static int q_journal_half_used(void){return q_journal/q_units>q_journal_size()/2;}
-int oscar_end_run(void);
 static int run_open;
 static int q_make_room(uint32_t n){
+    /* A checkpoint in flight frees its part of the journal and queue when it lands. */
+    if(q_flight && q_flight_checkpoint && (q_journal_half_used() || q_count+n>q_limit)){int e=q_land();if(e)return e;}
     if(q_journal_half_used())return oscar_checkpoint();
     if(q_count+n<=q_limit)return io_error;
     int e=q_commit();if(e)return e;
@@ -210,11 +293,23 @@ static int q_freed_overlaps(uint64_t at,uint32_t n){
 }
 void ext4_port_blocks_freed(uint64_t lba,uint32_t count){
     if(!q_on)return;
+    q_frees++;
     if(q_freed_count==QUEUE_FREED){q_freed_lost=1;return;}
     q_freed[q_freed_count].start=lba*q_units;q_freed[q_freed_count].count=(uint64_t)count*q_units;q_freed_count++;
 }
 static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     int class=ext4_write_class;
+    /* A block the flight has still to write keeps what it holds until the flight lands. One it has written is free:
+     * what it holds from now on waits for the next commit or checkpoint. Metadata for its home and the journal's
+     * superblock wait beside the versions a checkpoint in flight has yet to write (q_side_data). */
+    if(q_flight)for(uint32_t i=0;i<n;i++){
+        int64_t s=q_find(at+i);
+        if(s<0 || !q_inflight[s])continue;
+        if(q_stage(s)<q_flight_stage && class!=EXT4_WRITE_JOURNAL && class!=EXT4_WRITE_COMMIT){q_inflight[s]=0;continue;}
+        if((class==EXT4_WRITE_HOME || class==EXT4_WRITE_TAIL) && q_class[s]==class && q_side_room(at,n))continue;
+        int e=q_land();if(e)return e;
+        break;
+    }
     /* Only file data may wait here: the other writes come from inside a commit, whose buffers a checkpoint would change
      * under it. oscar_maintain keeps room for them between requests. */
     if(class==EXT4_WRITE_DATA && !q_draining){
@@ -228,6 +323,7 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     for(uint32_t i=0;i<n;i++){
         int64_t s=q_find(at+i);
         if(s>=0 && (class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT))return io_error=EIO; /* The journal wrapped onto its own queue. */
+        if(s>=0 && q_inflight[s]){q_side_put(at+i,class,buf+i*(size_t)q_block);continue;}
         if(s<0){
             if(q_count==q_slots){
                 /* Everything is committed in a checkpoint, so its own writes may go straight out. Elsewhere, stop: this order can't be kept. */
@@ -246,8 +342,14 @@ static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_
     if(q_on)return q_write(at,n,buf);
     int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
 }
+static int q_covers(uint64_t at,uint32_t n){
+    if(!q_on || !q_count)return 0;
+    for(uint32_t i=0;i<n;i++)if(q_find(at+i)<0)return 0;
+    return 1;
+}
 static int q_on_read(void *buf,uint64_t at,uint32_t n){
     if(q_count)for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0)memcpy((unsigned char*)buf+i*(size_t)q_block,q_data+(size_t)s*q_block,q_block);}
+    for(uint32_t t=0;t<q_side_count;t++)if(q_side_lba[t]>=at && q_side_lba[t]<at+n)memcpy((unsigned char*)buf+(q_side_lba[t]-at)*q_block,q_side_data[t],q_block);
     return 0;
 }
 int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
@@ -277,7 +379,10 @@ int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
     }
     return e?e:io_error;
 }
-int oscar_sync(void) { int e=oscar_end_run();if(e)return e;e=ext4_cache_flush("/");if(e)return e;if(q_on)return q_commit();return flush_device(); }
+/* Starts a sync and returns without waiting for its flushes: it is done when its commit has landed (oscar_flight) and
+ * the flush begun after that has finished. */
+int oscar_sync_begin(void) { int e=oscar_end_run();if(e)return e;e=ext4_cache_flush("/");if(e)return e;if(q_on)return q_commit_begin(0,1);return flush_begin(); }
+int oscar_sync(void) { int e=oscar_sync_begin();if(!e)e=q_land();if(!e){e=fsd_flush_wait();if(e)io_error=e;}return e?e:io_error; }
 /* Whether anything waits for a commit (1) and for a checkpoint (2). */
 int oscar_dirty(void) {
     if(!q_on)return 0;
@@ -504,7 +609,7 @@ int oscar_close(int fd){oscar_end_run();ext4_file *f=file_of(fd);if(!f)return EB
 /* The disk left and came back. What this mount holds in memory describes a past the disk never saw: drop it, and mount
  * what the disk has, replaying its journal as after a power cut. Open files are gone and their descriptors stop working. */
 int oscar_remount(uint32_t block_size,uint64_t blocks,int readonly) {
-    discarding=1;io_error=0;
+    discarding=1;io_error=0;q_flight=0;
     oscar_end_run();
     q_on=0;
     if(!readonly)ext4_journal_stop("/");

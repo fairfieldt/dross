@@ -91,8 +91,9 @@ pub mod sys {
     /// (text, length up to 4096, flags): one line of the kernel log, as "process name: text", with control
     /// characters but tab written as \xNN. With `log::STREAM`, the text is part of a byte stream instead (a
     /// program's stderr): it is kept until a newline makes a line of it, or 4096 bytes, or 100 ms, or the process
-    /// ends. It reaches the console shortly after; past 256 KiB at once or 64 KiB a second from one process, lines
-    /// are dropped.
+    /// ends. Lines reach the console shortly after; with `log::WAIT`, the caller's unfinished stream line is logged
+    /// as it stands and the call returns once the lines logged so far, by anyone, are on the console (up to 1 s).
+    /// WAIT with no text only waits. Past 256 KiB at once or 64 KiB a second from one process, lines are dropped.
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;
@@ -261,13 +262,15 @@ impl Error {
     }
 }
 
-/// Rights a handle carries. `HANDLE_DUP` can only remove rights.
 /// `LOG` flags.
 pub mod log {
     /// The text continues a stream; lines end at newlines.
-    pub const STREAM: u64 = 1;
+    pub const STREAM: u64 = 1 << 0;
+    /// LOG returns once the caller's unfinished stream line and the lines logged so far are on the console.
+    pub const WAIT: u64 = 1 << 1;
 }
 
+/// Rights a handle carries. `HANDLE_DUP` can only remove rights.
 pub mod rights {
     pub const READ: u32 = 1 << 0;
     pub const WRITE: u32 = 1 << 1;
