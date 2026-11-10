@@ -22,6 +22,7 @@ p.add_argument('--runtime', type=Path, help='Reuse an immutable runtime.tar whil
 p.add_argument('--runtime-sha256', help='Required SHA-256 of --runtime')
 p.add_argument('--source', help='Full source commit for an exported tree without .git')
 p.add_argument('--startup', action='store_true', help='Run the bounded eight-cycle hermetic startup reproducer')
+p.add_argument('--script', help='Run tests/SCRIPT instead of the suite (a measurement such as spawnbench.mjs); only its exit status is checked')
 a = p.parse_args()
 local = a.host == 'local'
 if local and (not sys.platform.startswith('linux') or not os.access('/dev/kvm', os.W_OK)):
@@ -78,7 +79,7 @@ for name in ['init', 'pcid', 'unixd', 'usbd', 'fsd']:
 shutil.copy(ROOT / 'unix/target/native/x86_64-unknown-none/release/unix-netd', modules / 'unix-netd')
 shutil.copy(ROOT / 'netstack3/target/service-build/x86_64-unknown-none/release/keepalive-check', modules / 'keepalive-check')
 (modules / 'entropy.seed').write_bytes(os.urandom(32))
-(modules / 'init.conf').write_text(f'check-timeout 240000\nchannel netready\nnetservice net\nnative unix-netd @net=service @netready=ready\nchannel disk\nchannel rootup\nnative usbd @disk=block\nnative fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch\nroot rootfs rootup 30000\nwait netready 30000\ncheck /bin/busybox 0 --install -s\nnative-check keepalive-check 0\ncheck /test/mremap-check 0 init-exec\ncheck /test/ipc-check 0\ncheck /bin/sh 0 /usr/bin/node --version\ncheck /bin/sh 0 /usr/bin/node /test/{'startup' if a.startup else 'suite'}.mjs\nreboot\n')
+(modules / 'init.conf').write_text(f'check-timeout 240000\nchannel netready\nnetservice net\nnative unix-netd @net=service @netready=ready\nchannel disk\nchannel rootup\nnative usbd @disk=block\nnative fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch\nroot rootfs rootup 30000\nwait netready 30000\ncheck /bin/busybox 0 --install -s\nnative-check keepalive-check 0\ncheck /test/mremap-check 0 init-exec\ncheck /test/ipc-check 0\ncheck /bin/sh 0 /usr/bin/node --version\ncheck /bin/sh 0 /usr/bin/node /test/{a.script or ('startup.mjs' if a.startup else 'suite.mjs')}\nreboot\n')
 extra = out / 'fixture-extra'
 if extra.exists(): shutil.rmtree(extra)
 shutil.copytree(HERE / 'tests', extra / 'test', dirs_exist_ok=True)
@@ -155,6 +156,9 @@ inputs = [esp / 'dross.elf', *[f for f in modules.iterdir() if f.is_file()], run
 if r.returncode:
     raise SystemExit(f'guest failed; see {a.out / 'serial.log'}')
 assert 'init: all checks passed' in log
+if a.script:
+    print('PASS ' + a.script)
+    raise SystemExit(0)
 if a.startup:
     assert 'DROSS-STARTUP PASS' in log
 else:
