@@ -152,6 +152,15 @@ const ENTRIES: &[Entry] = &[
         helper: None,
     },
     Entry {
+        command: "lichess",
+        module: "module/oscar-lichess",
+        name: m::lichess,
+        size: (720, 800),
+        environment: Environment::Native,
+        services: &[NETWORK],
+        helper: None,
+    },
+    Entry {
         command: "webb3",
         module: "module/oscar-webb3",
         name: m::webb3,

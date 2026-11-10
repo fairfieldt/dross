@@ -1,0 +1,34 @@
+[package]
+name = "oscar-lichess"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Lichess Board API client"
+
+[features]
+default = ["std"]
+std = ["serde_json/std", "oscar-http/std"]
+app = ["oscar-http/native", "oscar-tls/native", "dep:dross-rt", "dep:dross-abi", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-http = { path = "../http" }
+oscar-tls = { path = "../tls" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+cozy-chess = { version = "0.3.4", default-features = false }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-lichess"
+path = "src/bin/oscar-lichess.rs"
+required-features = ["app"]
+test = false
+bench = false

@@ -1,5 +1,6 @@
 //! The standard controls.
 mod button;
+mod tile_board;
 mod check;
 mod document;
 mod flex;
@@ -25,6 +26,7 @@ mod tool;
 mod type_ahead;
 
 pub use button::Button;
+pub use tile_board::{TileBoard, Tile, TileMask};
 pub use check::{Checkbox, RadioGroup};
 pub use document::{Activated, Block, BlockRow, Cell, Document, DocumentPlace, Section, THUMB_HEIGHT, THUMB_WIDTH};
 pub use flex::{Align, Column, Row};
