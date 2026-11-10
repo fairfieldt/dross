@@ -31,7 +31,7 @@ def program():
         "h['main']();[(p/name).unlink() for name in locks];p.rmdir()")
 
 
-def install(target,ticket,out,ssh_argv,runtime_source,runtime_sha256):
+def operate(target,ticket,out,ssh_argv,runtime_source,runtime_sha256,mode):
     if target != 'indite': raise ValueError('use install_tree within the existing guarded Deck SD mount')
     if os.environ.get('GPUQ_TICKET') != str(ticket): raise RuntimeError('requires existing controller lease')
     controller_identity.inspect(target)
@@ -43,7 +43,7 @@ def install(target,ticket,out,ssh_argv,runtime_source,runtime_sha256):
     if artifact['sha256'] != runtime_sha256 or not 1 <= artifact['size'] <= 512<<20:
         raise ValueError('Pi runtime source hash/size mismatch')
     out = Path(out); out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    config = {'target':target,'token':uuid.uuid4().hex,'size':artifact['size'],'sha256':runtime_sha256}
+    config = {'target':target,'token':uuid.uuid4().hex,'size':artifact['size'],'sha256':runtime_sha256,'mode':mode}
     deck_run.save(out/'inputs.json',{'config':config,'runtime':artifact,
         'sources':{str(path):run_manifest.digest(path) for path in (HERE/'pi_data.py',HERE/'pi_data_remote.py',TOOLS/'pi_runtime.py')}})
     command = list(ssh_argv)+[shlex.join(['sudo','-n','python3','-c',program(),json.dumps(config,separators=(',',':'))])]
@@ -62,7 +62,19 @@ def install(target,ticket,out,ssh_argv,runtime_source,runtime_sha256):
         finally:
             if producer and producer.poll() is None: producer.kill(); producer.wait()
     receipt = json.loads((out/'install.stdout').read_text())
-    if not receipt.get('installed') or not receipt.get('protected_unchanged') or not receipt.get('unmounted'):
+    if not receipt.get('installed' if mode=='install' else 'verified') or not receipt.get('protected_unchanged') or not receipt.get('unmounted'):
         raise RuntimeError('Pi data transaction did not prove preservation/unmount')
     deck_run.save(out/'receipt.json',receipt)
     return receipt
+
+
+def install(target,ticket,out,ssh_argv,runtime_source,runtime_sha256):
+    return operate(target,ticket,out,ssh_argv,runtime_source,runtime_sha256,'install')
+
+
+def verify(target,ticket,out,ssh_argv,runtime_source,runtime_sha256,installed_receipt):
+    if not isinstance(installed_receipt,dict): installed_receipt=json.loads(Path(installed_receipt).read_text())
+    if (not installed_receipt.get('installed') or installed_receipt.get('target')!=target or
+        installed_receipt.get('runtime',{}).get('sha256')!=runtime_sha256):
+        raise ValueError('data receipt does not identify this installed immutable runtime')
+    return operate(target,ticket,out,ssh_argv,runtime_source,runtime_sha256,'verify')
