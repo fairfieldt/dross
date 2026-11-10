@@ -399,12 +399,14 @@ fn run_all(b: &Bootstrap) -> i32 {
         let read_only = sys::dup(irq, rights::ALL & !rights::WRITE).unwrap();
         t.check("interrupt allocation requires write authority", sys::irq_msi(read_only, notification, 1, 0, None) == Err(Error::AccessDenied), "");
         sys::close(read_only).unwrap();
-        // A resource covering one number allows one live MSI; closing it makes room again.
+        // A resource covering one number allows one live MSI; closing it makes room again. Where the IOMMU remaps
+        // interrupts an MSI needs its sending function: name QEMU's edu device (00:02.0), which is ignored otherwise.
+        let edu = Some(0x0010);
         let one = sys::resource_sub(irq, 7, 1).unwrap();
-        let first = sys::irq_msi(one, notification, 1, 0, None);
-        let full = sys::irq_msi(one, notification, 1, 0, None) == Err(Error::NoResources);
+        let first = sys::irq_msi(one, notification, 1, 0, edu);
+        let full = sys::irq_msi(one, notification, 1, 0, edu) == Err(Error::NoResources);
         let again = first.map(|(h, _, _)| sys::close(h).unwrap()).is_ok()
-            && sys::irq_msi(one, notification, 1, 0, None).map(|(h, _, _)| sys::close(h).unwrap()).is_ok();
+            && sys::irq_msi(one, notification, 1, 0, edu).map(|(h, _, _)| sys::close(h).unwrap()).is_ok();
         t.check("an Irq resource's range bounds its live MSIs", full && again, "");
         sys::close(one).unwrap();
         sys::close(notification).unwrap();
