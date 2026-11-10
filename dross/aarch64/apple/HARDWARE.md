@@ -205,13 +205,26 @@ before DCP can implement it cleanly.
 
 ### 4 System sleep and shared power ownership
 
-The existing [PM request](../../abi/src/pm.rs) contains ACPI PM1 register values;
-the [FDT backend](../../kernel/src/platform/fdt/pm.rs) rejects suspend. **What is
-the portable suspend transaction, with platform-specific execution underneath?**
-Use one coordinator to quiesce device owners, preserve DMA lifetimes, enter sleep
-and restore or roll back in a defined order. Keep raw SMC/PMGR ownership singular;
-battery readers and performance-policy clients receive restricted operations.
-Lid, docked operation and idle policy then sit above that mechanism.
+The existing [PM request](../../abi/src/pm.rs) is a privileged x86 S3 boundary
+carrying ACPI PM1 values, not a public application power API. The
+[FDT backend](../../kernel/src/platform/fdt/pm.rs) rejects suspend. The Deck's
+[private coordinator](../../user/system-pmcheck/POWER.md) already orders driver
+pause/restore and models failures, but it is a hardware acceptance fixture with
+fixed participants and ACPI stages.
+
+**Proposed direction: one shared userspace power service, with platform-specific
+entry/wake backends.** Reuse the existing retention and failure rules. Add a
+portable participant/dependency contract for quiesce, retained resources,
+restore and thaw. Keep ACPI register values private to the x86 path and add an
+Apple mechanism without changing the accepted x86 contract opportunistically.
+The kernel remains responsible for CPU, interrupt and translation transitions;
+device owners resume only after checked platform restoration. An uncertain
+transition retains backing and capabilities until proven recovery or reset.
+
+Keep raw SMC/PMGR ownership singular; battery readers and performance-policy
+clients receive restricted operations. Lid, docked operation and idle policy sit
+above that mechanism. Exact Apple wake sources and sleep-entry mechanics still
+require hardware experiments.
 
 ### 5 Audio service and protection
 
@@ -231,8 +244,10 @@ selects no partition or size.
 
 ANS/NVMMU/SART ownership may require a trusted controller component; expose only
 approved block ranges to filesystems. Determine the enforceable register/reset
-boundaries before calling that owner untrusted. Filesystem format and encryption
-policy remain implementation and product questions separate from the ANS driver.
+boundaries before calling that owner untrusted. Reuse the existing native
+`fsd`/ext4 path as the initial implementation; a new filesystem is not required
+for this hardware port. Storage encryption remains a separate policy and
+implementation question.
 
 ### 7 Wireless control and credentials
 
