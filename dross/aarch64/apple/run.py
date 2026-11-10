@@ -23,6 +23,9 @@ def main():
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
     args = parser.parse_args()
+    for path in [args.image, *([args.initrd] if args.initrd else [])]:
+        if not path.is_file():
+            parser.error(f'Missing input: {path}')
     out = args.out.resolve()
     if 'results' not in out.parts or 'target' in out.parts or out.exists():
         parser.error('--out must be a new directory under results/, outside target/.')
@@ -49,6 +52,7 @@ def main():
         return subprocess.run(['gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', *map(str, command)], env=env, check=True, **kwargs)
 
     try:
+        preparing = time.monotonic()
         with (out / 'chainload.log').open('w') as log:
             target([python, '-u', source / 'proxyclient/tools/chainload.py', '-r', source / 'build/m1n1.bin'],
                    stdout=log, stderr=subprocess.STDOUT, timeout=40)
@@ -61,6 +65,7 @@ def main():
         if not armed: raise RuntimeError('No watchdog arming timestamp in the handoff log')
         started = float(armed[1])
         metadata['watchdog_armed_monotonic'] = started
+        metadata['preparation_seconds'] = started - preparing
         print('Native handoff accepted; observing the panel and watchdog.', flush=True)
         captures = iter([3, 12, 30, 50])
         capture_at = next(captures, None)

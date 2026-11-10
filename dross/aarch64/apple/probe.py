@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import runpy
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +43,12 @@ def main():
     os.environ['LLDDIR'] = manifest['proxy_linker_dir']
     sys.path.insert(0, str(source / 'proxyclient'))
     from m1n1.proxy import M1N1Proxy
+    from m1n1.setup import p, u
+    if p.get_chipid() != 0x8112:
+        raise RuntimeError('This probe requires T8112.')
+    wdt, _ = u.adt['/arm-io/wdt'].get_reg(0)
+    if wdt != 0x23d2b0000:
+        raise RuntimeError('Unexpected T8112 watchdog')
     original_boot = M1N1Proxy.kboot_boot
 
     def guarded_boot(proxy, kernel):
@@ -63,10 +71,18 @@ def main():
 
     M1N1Proxy.kboot_boot = guarded_boot
     loader = source / 'proxyclient/tools/linux.py'
-    sys.argv = [str(loader), '--compression', 'none', str(image), str(dtb)]
-    if args.initrd:
-        sys.argv.append(str(args.initrd.resolve()))
-    runpy.run_path(str(loader), run_name='__main__')
+    # Keep the pinned template intact; this field records this load's UTC, not bundle packaging time.
+    with tempfile.TemporaryDirectory(prefix='boot-dtb-', dir=tools) as directory:
+        boot_dtb = Path(directory) / 'j413.dtb'
+        boot_dtb.write_bytes(dtb.read_bytes())
+        epoch = int(time.time())
+        subprocess.run(['fdtput', '-tx', str(boot_dtb), '/chosen', 'dross,boot-epoch',
+                        f'{epoch >> 32:x}', f'{epoch & 0xffffffff:x}'], check=True)
+        print(f'Per-boot DTB: UTC {epoch}, SHA-256 {hashlib.sha256(boot_dtb.read_bytes()).hexdigest()}', flush=True)
+        sys.argv = [str(loader), '--compression', 'none', str(image), str(boot_dtb)]
+        if args.initrd:
+            sys.argv.append(str(args.initrd.resolve()))
+        runpy.run_path(str(loader), run_name='__main__')
 
 
 if __name__ == '__main__':

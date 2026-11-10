@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Compose the full AArch64 application build with J413 drivers and the existing USB disk mounted read-only."""
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'rv64'))
+from module import compact
+from pack import pack
+from firmware import FIRMWARE_SHA256
+
+
+def configuration(base, address, gateway, dns, start):
+    lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
+    result = []
+    usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
+           '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
+           '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
+           '%width=$display-width %height=$display-height')
+    smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
+           '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
+           '%sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready')
+    mtp = ['native apple-mtp']
+    for name in ['asc', 'mailbox', 'dockirq', 'fifo']:
+        mtp += [f'@resource/apple-mtp-{name}={name}', f'%{name}-base=$apple-mtp-{name}-base',
+                f'%{name}-size=$apple-mtp-{name}-size']
+    mtp += ['@resource/apple-mtp-dma=dma', '@resource/apple-mtp-irq=irq', '%device=$apple-mtp-dma',
+            '%irq=$apple-mtp-irq', '%sram-base=$apple-mtp-sram-base', '%sram-size=$apple-mtp-sram-size',
+            '@smc=gpio', '@module/tpmtfw-j413.bin=firmware', '@seat=seat',
+            '%width=$display-width', '%height=$display-height']
+    for line in lines:
+        if 'tailscale' in line or 'DROSS_SOURCE_SHA=' in line:
+            continue
+        if line.startswith('native virtiod '):
+            result += [usb, smc, 'require smcready 5000 7265616479', ' '.join(mtp)]
+            continue
+        if line.startswith('native fsd '):
+            line = line.replace('%writable=1 ', '').replace('%files-root=/home %source-root=/home',
+                                                          '%partition=2 %files-root=/ %source-root=/')
+        if line.startswith('native unix-netd '):
+            line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
+        if line.startswith('native oscar-session '):
+            result += ['require netready 30000 7265616479',
+                       'check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey',
+                       f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
+                       'check /usr/bin/kmsg 0 /tmp/boot.log']
+            line += ' %offset=$display-offset %scale=2'
+        if line.startswith('native oscar-launcher '):
+            line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', '%source-path=/disk')
+            line = line.replace(' %proxy=127.0.0.1:1055', '')
+        result.append(line)
+    text = '\n'.join(result) + '\n'
+    if text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1 or '%writable=' in text:
+        raise ValueError('Unexpected base desktop service graph')
+    return text
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--inputs', type=Path, required=True, help='this checkout\'s completed aarch64/build-desktop.py output')
+    parser.add_argument('--firmware', type=Path, required=True, help='J413 13.5 tpmtfw from apple/firmware.py')
+    parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='wired development address and prefix')
+    parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
+    parser.add_argument('--dns', type=ipaddress.IPv4Address)
+    parser.add_argument('--start', choices=['terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake'], default='terminal')
+    parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
+    args = parser.parse_args()
+    inputs, out = args.inputs.resolve(), args.out.resolve()
+    if not inputs.is_relative_to(ROOT / 'target') or not out.is_relative_to(ROOT / 'target'):
+        parser.error('Inputs and output must be under this checkout\'s target/.')
+    if args.gateway not in args.address.network:
+        parser.error('Gateway must be on the selected wired subnet.')
+    if hashlib.sha256(args.firmware.read_bytes()).hexdigest() != FIRMWARE_SHA256:
+        parser.error('Firmware differs from the validated J413 13.5 cohort.')
+    manifest = json.loads((inputs / 'manifest.json').read_text())
+    source = inputs / 'desktop.bundle'
+    if manifest['architecture'] != 'aarch64' or hashlib.sha256(source.read_bytes()).hexdigest() != manifest['files']['desktop.bundle']['sha256']:
+        parser.error('Base desktop bundle does not match its AArch64 manifest.')
+    data = source.read_bytes()
+    if data[:8] != b'DROSSRV1':
+        parser.error('Invalid base module bundle.')
+    count = struct.unpack_from('<Q', data, 8)[0]
+    if not 0 < count <= 48:
+        parser.error('Invalid base module count.')
+    modules = {}
+    out.mkdir(parents=True, exist_ok=True)
+    directory = out / 'modules'
+    directory.mkdir(exist_ok=True)
+    for index in range(count):
+        at = 16 + index * 80
+        name = data[at:at + 64].split(b'\0', 1)[0].decode('ascii')
+        offset, size = struct.unpack_from('<QQ', data, at + 64)
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', name) or offset < 4096 or size == 0 or offset + size > len(data):
+            parser.error('Invalid base module entry.')
+        if name in ['init.conf', 'entropy.seed', 'boot-epoch', 'virtiod']:
+            continue
+        payload = data[offset:offset + size]
+        if payload[:4] == b'\x7fELF':
+            if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
+                parser.error(f'{name}: expected AArch64 ELF')
+            # QuakeGL uses the Unix dynamic interpreter and is already stripped; preserve it unchanged.
+            if struct.unpack_from('<H', payload, 16)[0] == 2:
+                payload = compact(payload)
+        target = directory / name
+        target.write_bytes(payload)
+        modules[name] = target
+    native = ROOT / 'target/aarch64-unknown-none/release'
+    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp']:
+        target = directory / name
+        target.write_bytes(compact((native / name).read_bytes()))
+        modules[name] = target
+    # A nonblocking snapshot is also usable from SSH after windowd owns the screen.
+    helper = out / 'kmsg'
+    subprocess.run([str(ROOT / 'unix/cc'), '-O2', '-static', str(ROOT / 'unix/probe/kmsg.c'), '-o', str(helper)],
+                   env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
+    with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
+        archive.add(helper, arcname='usr/bin/kmsg')
+    conf = out / 'init.conf'
+    conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
+                                  args.dns or args.gateway, args.start))
+    modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
+    pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
+    shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
+    provenance = {
+        'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+        'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
+        'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
+        'usb_writable': False, 'network': str(args.address), 'start': args.start,
+        'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                    for name, path in modules.items()},
+        'files': {name: {'bytes': (out / name).stat().st_size, 'sha256': hashlib.sha256((out / name).read_bytes()).hexdigest()}
+                  for name in ['kernel.Image', 'desktop.bundle']},
+    }
+    (out / 'manifest.json').write_text(json.dumps(provenance, indent=2) + '\n')
+    print(out)
+
+
+if __name__ == '__main__':
+    main()
