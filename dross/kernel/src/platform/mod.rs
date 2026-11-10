@@ -3,17 +3,33 @@
 pub fn ticks() -> u64 {
     crate::cpu::rdtsc()
 }
-pub fn arm_timer(deadline: u64) {
-    crate::apic::timer_arm(deadline);
+/// This CPU's timer interrupt, at a deadline in `ticks`: the local APIC on x86, SBI on rv64, the generic timer on aarch64.
+pub mod timer {
+    #[cfg(target_arch = "x86_64")]
+    use crate::apic::{timer_arm as backend_arm, timer_arm_by as backend_arm_by, timer_disarm as backend_disarm};
+    #[cfg(target_arch = "aarch64")]
+    use crate::generic_timer::{arm as backend_arm, arm_by as backend_arm_by, disarm as backend_disarm};
+    #[cfg(target_arch = "riscv64")]
+    use crate::sbi_timer::{arm as backend_arm, arm_by as backend_arm_by, disarm as backend_disarm};
+    pub fn arm(deadline: u64) {
+        backend_arm(deadline);
+    }
+    /// Keep an earlier timer armed; one obsolete deadline may fire before the next one.
+    pub fn arm_by(deadline: u64) {
+        backend_arm_by(deadline);
+    }
+    pub fn disarm() {
+        backend_disarm();
+    }
 }
-/// Keep an earlier timer armed; one obsolete deadline may fire before the next one.
-pub fn arm_timer_by(deadline: u64) {
-    crate::apic::timer_arm_by(deadline);
-}
-pub fn disarm_timer() {
-    crate::apic::timer_disarm();
-}
-pub fn reschedule(cpu: u32) {
-    let pc = crate::cpu::get(cpu as usize).expect("online target CPU");
-    crate::apic::send_ipi(pc.apic_id, crate::interrupts::RESCHED as u64);
+/// Interrupts between CPUs, through each platform's interrupt controller.
+pub mod ipi {
+    #[cfg(target_arch = "x86_64")]
+    use crate::apic::send_ipi;
+    #[cfg(not(target_arch = "x86_64"))]
+    use crate::irq::send_ipi;
+    pub fn reschedule(cpu: u32) {
+        let pc = crate::cpu::get(cpu as usize).expect("online target CPU");
+        send_ipi(pc.apic_id, crate::interrupts::RESCHED as u64);
+    }
 }

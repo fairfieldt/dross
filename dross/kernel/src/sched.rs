@@ -601,7 +601,7 @@ pub fn wake(t: &Arc<Thread>) {
             if t.cpu == cpu::this().index {
                 pc.sched.need_resched.store(true, Ordering::Release);
             } else {
-                platform::reschedule(pc.index);
+                platform::ipi::reschedule(pc.index);
             }
         }
         _ => {}
@@ -612,7 +612,7 @@ pub fn wake(t: &Arc<Thread>) {
 /// A thread on this CPU has already entered the kernel.
 pub fn kick(t: &Arc<Thread>) {
     if t.cpu != cpu::this().index && t.state() == State::Running {
-        platform::reschedule(t.cpu);
+        platform::ipi::reschedule(t.cpu);
     }
 }
 
@@ -883,7 +883,7 @@ fn arm_timer(rq: &mut RunQueue) {
         at = at.min(rq.slice_end);
     }
     if at != u64::MAX {
-        platform::arm_timer_by(at);
+        platform::timer::arm_by(at);
     }
 }
 
@@ -916,7 +916,7 @@ pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
         }
     }
     if pc.index != cpu::index() {
-        platform::reschedule(pc.index);
+        platform::ipi::reschedule(pc.index);
     }
 }
 pub fn unregister_timer(timer: &crate::timer::Timer) {
@@ -938,7 +938,7 @@ pub fn unregister_timer(timer: &crate::timer::Timer) {
         }
     }
     if pc.index != cpu::index() {
-        platform::reschedule(pc.index);
+        platform::ipi::reschedule(pc.index);
     }
 }
 
@@ -977,7 +977,7 @@ pub fn idle() -> ! {
         }
         // Wake when the collection may run.
         if let Some(due) = collection {
-            crate::platform::arm_timer_by(crate::time::tsc_at_ns(due));
+            crate::platform::timer::arm_by(crate::time::tsc_at_ns(due));
         }
         arch::idle_wait();
     }

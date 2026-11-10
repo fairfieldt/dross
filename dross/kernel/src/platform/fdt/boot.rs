@@ -304,7 +304,7 @@ fn overflow_test(test: &str) -> ! {
     }
     const AWAY: u64 = 1 << 20;
     extern "C" fn interrupt(_: u64) -> ! {
-        crate::platform::arm_timer(crate::platform::ticks());
+        crate::platform::timer::arm(crate::platform::ticks());
         // SAFETY: the interrupt is taken at once, and nothing returns from it.
         unsafe {
             #[cfg(target_arch = "riscv64")]

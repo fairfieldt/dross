@@ -40,7 +40,7 @@ pub fn idle_wait() {
     // every other hart here in wfi, until something woke one of them. Waking every 10 ms bounds that, at the cost
     // of 100 wakes a second per idle hart. 4 stalls in 11 boots without, none in 15 with, boots alternating:
     // results/rv64-gpu-20261106/stall2/{n,m}*.log.
-    crate::platform::arm_timer_by(crate::platform::ticks() + crate::time::ns_to_tsc(10_000_000));
+    crate::platform::timer::arm_by(crate::platform::ticks() + crate::time::ns_to_tsc(10_000_000));
     unsafe {
         // WFI resumes for locally enabled interrupts with SIE clear. Handle them after WFI so a local wake
         // during interrupt-time thread reaping returns to the idle loop's queue check, not another WFI.

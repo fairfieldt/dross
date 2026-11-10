@@ -13,11 +13,11 @@ mod barrier;
 #[path = "platform/x86/apic.rs"]
 mod apic;
 #[cfg(target_arch = "riscv64")]
-#[path = "platform/rv64/apic.rs"]
-mod apic;
+#[path = "platform/rv64/sbi_timer.rs"]
+mod sbi_timer;
 #[cfg(target_arch = "aarch64")]
-#[path = "platform/aarch64/apic.rs"]
-mod apic;
+#[path = "platform/aarch64/generic_timer.rs"]
+mod generic_timer;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/cpu.rs"]
 mod cpu;

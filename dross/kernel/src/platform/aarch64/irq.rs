@@ -147,7 +147,7 @@ pub fn init_cpu() {
         // ICC_IGRPEN1_EL1: on.
         asm!("msr s3_0_c12_c12_7, {on}", "isb", on = in(reg) 1u64);
     }
-    crate::apic::timer_disarm();
+    crate::generic_timer::disarm();
 }
 /// An interrupt firmware took and never finished would hold back everything of its priority or lower. How many of these
 /// registers exist depends on how many priority bits the CPU implements, and the others aren't there to write.
@@ -248,7 +248,7 @@ pub fn dispatch() {
             crate::barrier::acknowledge();
             crate::sched::request_resched();
         } else if id == TIMER.load(Ordering::Relaxed) {
-            crate::apic::timer_fired();
+            crate::generic_timer::fired();
             eoi(id);
             crate::sched::timer_interrupt();
         } else {
@@ -266,5 +266,16 @@ pub fn dispatch() {
                 n.signal(bits);
             }
         }
+    }
+}
+/// A software-generated interrupt to the CPU with MPIDR affinity `affinity` (packed Aff3.Aff2.Aff1.Aff0).
+pub fn send_ipi(affinity: u32, sgi: u64) {
+    let value = (affinity as u64 >> 8 & 0xff) << 16
+        | (affinity as u64 >> 16 & 0xff) << 32
+        | (affinity as u64 >> 24 & 0xff) << 48
+        | sgi << 24
+        | 1 << (affinity & 15);
+    unsafe {
+        asm!("dsb ishst", "msr s3_0_c12_c11_5, {}", "isb", in(reg) value);
     }
 }

@@ -202,3 +202,8 @@ pub fn dispatch() {
         }
     }
 }
+/// An IPI to hart `hart` through SBI's IPI extension, which raises its supervisor software interrupt.
+pub fn send_ipi(hart: u32, _: u64) {
+    let r = crate::board::sbi(0x735049, 0, [1, hart as u64, 0, 0, 0, 0]);
+    assert_eq!(r.0, 0, "SBI IPI");
+}
