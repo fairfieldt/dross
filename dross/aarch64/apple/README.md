@@ -1,15 +1,74 @@
 # M2 Air development setup
 
+## Native progress
+
+On hallow, the EL1 kernel with 4 KiB CPU pages passes `rv-smoke` on one and
+all eight physical cores, including user faults, timers, IPC and cross-cluster
+IPIs. Oscar uses the inherited 2560×1600 framebuffer at scale 2. All eleven
+packaged app entries have launched in native batches: Terminal, Notepad, Six,
+Scrawl, Controls, Chat, Webb3, Lichess, Python, Doom and QuakeGL. Quake renders
+through Mesa softpipe; this is not accelerated graphics. Logged-out services
+have not been authenticated.
+
+USB1 hosts the attached Anker hub through DWC3/xHCI and translated 16 KiB DART
+mappings. RTL8153 CDC-ECM passes ARP and exact ICMP payload echoes from 60 through
+1514 bytes. Netstack3 supports key-authenticated SSH and hash-checked downloads
+of 4 KiB, 64 KiB and 441,376 bytes. A native DNS lookup and HTTP download from
+`example.com` also passed. No throughput claim follows from these checks.
+
+The existing Cruzer partition 2 mounts as ext4. A scoped 16 KiB write, readback,
+rename, fsync and removal passed, followed by a fresh read-only mount confirming
+that the test directory was gone. The writable app profile pins filesystem UUID
+`5427c868-97ce-40d8-8ada-0cab94b35735`; native app capabilities are confined to the
+new `/dross-m2/home` directory. Existing Deck files remain in place. A 64 KiB
+persistence fixture passed an independent boot/readback with its exact SHA-256,
+then its temporary file and directory were removed. USB3/ATC takeover and hub hotplug remain open.
+
+MTP negotiates RTKit and reports keyboard, STM and multi-touch ready. J413
+trackpad firmware is extracted locally from Apple's 13.5 restore archive and
+checked against its BuildManifest digest and the expected output hash. Physical
+input was exercised by the owner, who reported “felt great, well done”; the
+physical capture also shows an interactively launched Quake window. Keyboard
+layout, repeat, special keys, scrolling and haptics still need focused acceptance. The device-tree subset
+is pinned in `j413-input.dtsi`. USB and MTP use separate DART domains. A deliberately
+read-only trackpad upload caused a contained MTP DART fault while USB/SSH kept
+working; the corrected read/write upload succeeds. Complete negative DMA tests
+and recoverable driver restart remain open.
+
+The native runner defaults to the loader's 60-second watchdog. Full desktop
+bundles also support `--runtime SECONDS`: a narrowly scoped service feeds that
+same watchdog, then asks init to stop applications, release the display and
+unmount filesystems. Native captures prove this clean shutdown sequence; the
+T8112 watchdog resets the machine without PSCI. Extended operation and SSH past
+one minute have been demonstrated. Read-only SMC discovery found 112 temperature
+sensors; the highest reported value during the two-minute mixed app/input run
+ranged from 50.17 to 52.49. These are sensor observations, not an idle-power or
+thermal-soak acceptance. DFU restore and suspend remain untested.
+
+These are intermediate results. The owner's first milestone is the full desktop
+with applications, USB and wired Ethernet; its core functions now have hardware
+evidence, while longer mixed-use and recovery acceptance remain open. The second is Wi-Fi and accelerated graphics, neither
+implemented yet. Keep the active checkout and its builds while development
+continues.
+
+Evidence is in the primary checkout's `results/apple-m2/20261110-preflight/`.
+`apps-native-1/` through `apps-native-3/` record the app batches;
+`usb-write-native-1/` records the scoped USB write; `watchdog-native-3/` shows
+application drain, clean unmount and reset; `appdata-native-1/` records the new
+app-data directory; and `persistent-native-1/` records the writable desktop,
+initial persistence fixture and internet check. `persistent-native-2/` records
+cold readback/removal, extended SSH, SMC telemetry and owner input acceptance. Each run records source and
+artifact hashes independently of acceptance.
+
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was
 `hallow-1.camel-vibes.ts.net`; `hallow.tdf.sh` resolved to an offline identity.
 Recheck the online node and machine model before using it.
 
 The [plan](../APPLE-M2-PLAN.md) and [companion](../APPLE-M2-QUESTIONS.md) describe
-the kernel and Oscar acceptance gates. On 2026-11-10, two native dross probes
-reached EL1, 4 KiB translation, memory initialization, the allocator and the
-firmware framebuffer console. They stopped at the expected unsupported GICv3
-controller diagnostic. AIC, scheduling, SMP and Oscar remain to be brought up.
+the acceptance gates. The initial two probes stopped at the then-unsupported
+AIC diagnostic; the platform, desktop and peripheral work above supersedes that
+early checkpoint.
 
 ## Reserve and inspect
 
@@ -109,9 +168,11 @@ gpuq --on hallow run TICKET -- dross/target/apple-m2/venv/bin/python \
 address. It arms the 24 MHz hardware watchdog for 60 seconds immediately before
 handoff. Its exit means that m1n1 accepted the handoff; acceptance requires a
 physical-screen capture and observed recovery. Ordinary m1n1 USB service ends
-during native execution. The panel should show dross's allocator initialization
-and then the missing GICv3 diagnostic. The second run returned to the installed
-v1.6.1 proxy 66.8 seconds after arming, including firmware startup.
+during native execution. The kernel-only Image runs `rv-smoke`; the initial
+pre-AIC probe stopped at the missing GICv3 diagnostic. The original second run
+returned to the installed v1.6.1 proxy 66.8 seconds after arming, including firmware
+startup. Full desktop sessions use the same recovery watchdog and can request a
+longer lifetime as described below.
 
 Each new native run starts from a fresh installed proxy and RAM-chainloads the
 pinned m1n1 again. Restart after a failed chainload or a proxy exception; do not
@@ -139,9 +200,8 @@ The Anker A8380 hub exposes RTL8153 Ethernet (`0bda:8153`), currently configurat
 found a 128 GB Cruzer, an 8.6 GB `DROSSBOOT` EFI partition and a 119.4 GB Linux
 partition. Identify it afresh before any future write; preserve the Deck files
 and user data. A read-only mount attempt over SSH failed; `diskutil verifyVolume`
-reported a macOS Files and Folders sandbox restriction. Inspect the filesystem
-through an authorized local Terminal before diagnosing it or attempting repairs.
-USB2/PHY/DART/xHCI work is still required for native dross access.
+reported a macOS Files and Folders sandbox restriction. The later native read-only mount and directory listing succeeded; no repair
+or formatting was performed. USB3/ATC takeover and hub hotplug remain open.
 
 The C922 on pinkerton provides physical-screen evidence:
 
@@ -171,6 +231,6 @@ Both native runs used the same 770,464-byte Image at different physical addresse
 The screen showed 37 memory regions, about 23 GiB usable RAM, a 4 MiB initial heap
 and the expected stop in interrupt initialization. The firmware surface uses
 `x2r10g10b10`; the 10-bit console conversion is also covered by QEMU framebuffer
-readback tests. The full initial phase gate is still open: deliberate exception
-tests, high MMIO, normalized EL2 interrupt routing, AIC/FIQ, spin-table SMP and
-userspace display/input have not been demonstrated on hallow.
+readback tests. Subsequent runs established AIC/FIQ, high MMIO, spin-table SMP and userspace
+display, as recorded above. Complete local input and application acceptance
+remain open.

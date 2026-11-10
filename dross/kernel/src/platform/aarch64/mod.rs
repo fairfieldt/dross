@@ -2,6 +2,7 @@
 mod board;
 mod devices;
 mod map;
+mod watchdog;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]
@@ -409,6 +410,7 @@ pub mod power {
     }
     /// PSCI SYSTEM_RESET, saying nothing.
     pub(super) fn psci_reset() -> ! {
+        super::watchdog::reboot_if_present();
         psci(SYSTEM_RESET, 0, 0, 0);
         cpu::halt_forever()
     }

@@ -60,7 +60,9 @@ The first target is J413/T8112; J415 is a separate board-validation task.
   is present with 8.6 GB EFI and 119.4 GB Linux partitions, and RTL8153 is using
   configuration 2. Read-only filesystem inspection over SSH was restricted by
   macOS Files and Folders permissions; inspect through an authorized local
-  Terminal before changing any files. Existing contents still need review.
+  Terminal before changing any files. Native read-only listing and scoped write
+  verification subsequently passed. The app profile uses a new `/dross-m2/home`
+  directory and pins the ext4 filesystem UUID; existing Deck files remain.
 - `hallow` is registered in gpuq as a controller resource on `ms.tdf.sh`. Use its
   lease for native boot and storage changes. The watchdog recovery path is proven;
   the owner returned to macOS 26.5.1 and LAN SSH verified the original volume group,
@@ -76,7 +78,7 @@ is already authorized; preserve macOS and user data throughout installation.
 | Unknown | Proposed starting point | Evidence needed / consequence |
 | --- | --- | --- |
 | Actual boot state | Linux Image + loader-personalized FDT, fresh entropy and module bundle | Capture primary and secondary EL/cache/MMU state and relevant system registers. Verify the J413 firmware/m1n1 combination, rather than assume any upstream head is compatible. |
-| EL1 with 4 KiB CPU pages | Basic native entry, kernel translations and allocator demonstrated twice; keep existing VM/ABI | Still test user translations, deliberate faults, cache/TLB operations, FIQ routing and timers. A 16 KiB CPU-page migration would also affect allocator, user ABI, unixd/ELF loading and toolchain assumptions. |
+| EL1 with 4 KiB CPU pages | Basic native entry, kernel translations and allocator demonstrated twice; keep existing VM/ABI | User translations/fault containment, timer/FIQ scheduling and SMP now pass the native suite; retain the existing VM/ABI and extend stress/recovery tests. A 16 KiB CPU-page migration would also affect allocator, user ABI, unixd/ELF loading and toolchain assumptions. |
 | Apple-specific EL2 setup | Guard all GIC accesses; explicit Apple entry path | Check E2H/HCR behavior, timer permissions, FIQ routing and implementation-defined registers. No unsupported-system-register access may precede observable diagnostics. |
 | Secondary handoff | Use FDT spin tables and MPIDR rendezvous | Confirm entry state, reserved holding-pen lifetime, cache publication and zero argument convention. Test a delayed secondary and partial startup without reusing its live stack. |
 | Surviving debug channel | Firmware framebuffer plus an identified UART route and bounded memory log | m1n1 shuts down ordinary USB I/O before handoff. Verify what can be captured after a fault/reset; hypervisor-assisted experiments are separate from native boot acceptance. |
@@ -84,7 +86,7 @@ is already authorized; preserve macOS and user data throughout installation.
 | DMA granules and authority | Dedicated complete-granule buffers; no arbitrary physical DMA grant | Read each DART's parameters and stream relationships; prove 4 KiB CPU allocation cannot expose neighboring memory through larger device mappings. Account for multiple DARTs/streams serving one controller. |
 | Device coherency and MMIO ordering | Follow each binding, not one board-wide assumption | Prove CPU/device visibility under stress; use required device/nonposted attributes and cache synchronization. |
 | Firmware ownership | Preserve inherited firmware state until explicit takeover | Record which coprocessors/mappings remain active, what must be quiesced and which endpoint/version protocols apply. Avoid blanket DART, PMGR or coprocessor resets. |
-| MTP input | DockChannel HID with ASC/RTKit, DART and SMC reset support | Capture firmware version and the J413 `apple/tpmtfw-j413.bin` provisioning route; verify initialization, keyboard layout, trackpad reports and restart. Host-generated seat events do not settle this. |
+| MTP input | DockChannel HID with ASC/RTKit, DART and SMC reset support | The pinned 13.5 firmware is extracted and digest-checked locally; keyboard/STM/multi-touch initialize, and owner interaction passed. Verify layout, repeat, special keys, scrolling, haptics and restart. Host-generated seat events do not settle this. |
 | USB development link | Boot-attached Anker A8380 RTL8153 CDC-ECM and identified Cruzer, starting with USB2 | Prove M2 port role/PHY/power initialization, DART/xHCI adaptation and descriptors at the chosen speed. Deck evidence establishes a reusable device protocol, not the Apple host path. USB4 and hub hotplug are not initial dependencies. |
 | Internal storage isolation, deferred | ANS2 with privileged SART/NVMMU enforcement | Determine enforceable register ownership and firmware memory lifetime. If full untrusted-driver isolation is not feasible initially, classify ANS as trusted and restrict its block clients to an explicitly designated scratch partition. |
 | Reset, idle and thermal behavior | Bounded tests, watchdog/reset, SMC reporting; no deep suspend initially | Prove recovery from failed payloads, counter consistency across P/E cores, bounded idle wakeup and acceptable temperatures. Treat suspend/lid resume as a separate dependency graph. |
@@ -95,12 +97,15 @@ is already authorized; preserve macOS and user data throughout installation.
   current firmware compatibility or authorize importing every referenced driver.
 - AIC is necessary, but FIQ masking and vectors are equally necessary; merely
   replacing GIC register accesses will not make scheduling reliable.
-- Native EL1 entry with 4 KiB CPU pages is demonstrated for the initial kernel
-  path. Userspace VM, interrupts, SMP and larger-granule DMA remain unvalidated.
+- Native EL1, 4 KiB userspace VM/faults, AIC/FIQ, all eight cores and translated
+  16 KiB USB/MTP DMA now have physical evidence. Negative DMA tests and
+  recoverable driver restart remain open.
 - A first framebuffer demo can precede DCP/AGX. Built-in input cannot be assumed
   from U-Boot keyboard support; the kernel must own its post-handoff driver.
 - No estimate for AGX, suspend, Wi-Fi or broad M-series coverage follows from
   successful J413 kernel bring-up. Define each claim by its hardware gate.
 - `port/apple-m2-20261110` extends the original planning branch with the guarded
-  EL2 entry, 10-bit console, host tools and bounded probe. It is an initial-entry
-  milestone, not the full single-core or Oscar acceptance gate.
+  EL2 entry, 10-bit console, host tools and bounded probe. It now includes the native kernel/SMP, framebuffer desktop, USB and initial
+  MTP transport work. All eleven packaged apps have launched; the owner exercised
+  built-in input successfully. Focused layout/repeat/scroll/haptic tests and longer
+  stability/recovery acceptance remain open.

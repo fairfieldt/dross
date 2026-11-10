@@ -4,6 +4,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+use alloc::vec::Vec;
 use apple_rtkit::Rtkit;
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
@@ -38,19 +39,14 @@ impl Smc {
             sleep(1);
         }
     }
-    fn write_gpio(&mut self, pin: u8, value: u32) {
-        assert!(matches!(pin, 8 | 24));
-        let key = if pin == 8 {
-            u32::from_be_bytes(*b"gP08")
-        } else {
-            u32::from_be_bytes(*b"gP18")
-        };
-        io::write32(self.shared, value);
-        io::device_fence();
+    fn command(&mut self, argument: u32, operation: u8, length: u16) -> Result<u64, u8> {
         self.id = self.id.wrapping_add(1) & 15;
         self.rt.send(
             0x20,
-            ((key as u64) << 32) | (4 << 16) | ((self.id as u64) << 12) | 0x11,
+            ((argument as u64) << 32)
+                | ((length as u64) << 16)
+                | ((self.id as u64) << 12)
+                | operation as u64,
         );
         let reply = self.receive();
         assert_eq!(
@@ -58,7 +54,56 @@ impl Smc {
             self.id as u64,
             "SMC transaction identity"
         );
-        assert_eq!(reply & 255, 0, "SMC GPIO write rejected");
+        if reply & 255 != 0 {
+            Err(reply as u8)
+        } else {
+            Ok(reply)
+        }
+    }
+    fn read32(&mut self, key: [u8; 4]) -> Option<u32> {
+        self.command(u32::from_be_bytes(key), 0x10, 4)
+            .ok()
+            .map(|r| (r >> 32) as u32)
+    }
+    fn write_gpio(&mut self, pin: u8, value: u32) {
+        assert!(matches!(pin, 8 | 24));
+        let key = if pin == 8 { *b"gP08" } else { *b"gP18" };
+        io::write32(self.shared, value);
+        io::device_fence();
+        self.command(u32::from_be_bytes(key), 0x11, 4)
+            .expect("SMC GPIO write rejected");
+    }
+    fn temperature_key(&mut self, index: u32) -> Option<[u8; 4]> {
+        let key = ((self.command(index, 0x12, 0).ok()? >> 32) as u32).to_le_bytes();
+        if key[0] != b'T' || !key.iter().all(u8::is_ascii_graphic) {
+            return None;
+        }
+        self.command(u32::from_be_bytes(key), 0x13, 0).ok()?;
+        io::device_fence();
+        let info: [u8; 5] = core::array::from_fn(|i| io::read8(self.shared + i as u64));
+        (info == [4, b'f', b'l', b't', b' ']).then_some(key)
+    }
+    fn temperatures(&mut self, keys: &[[u8; 4]]) {
+        let mut hottest: Option<([u8; 4], f32)> = None;
+        let mut valid = 0;
+        for &key in keys {
+            let Some(raw) = self.read32(key) else {
+                continue;
+            };
+            let value = f32::from_bits(raw);
+            if value.is_finite() && value > 0.0 && value < 150.0 {
+                valid += 1;
+                if hottest.is_none_or(|(_, old)| value > old) {
+                    hottest = Some((key, value));
+                }
+            }
+        }
+        if let Some((key, value)) = hottest {
+            println!(
+                "SMC: {valid} temperature sensors, highest {}={value:.2}",
+                core::str::from_utf8(&key).unwrap()
+            );
+        }
     }
 }
 fn main(boot: Handle) -> i32 {
@@ -93,6 +138,16 @@ fn main(boot: Handle) -> i32 {
     );
     smc.shared = sram + address - region.0;
     println!("SMC GPIO service ready, shared SRAM {address:#x}");
+    // Read-only metadata discovery stays within this owner; clients still receive only the two reset operations.
+    let count = smc
+        .read32(*b"#KEY")
+        .map(u32::swap_bytes)
+        .filter(|&n| n <= 8192)
+        .unwrap_or(0);
+    let mut index = 0;
+    let mut temperatures = Vec::new();
+    let mut sample_at = 0;
+    println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
     }
@@ -118,6 +173,16 @@ fn main(boot: Handle) -> i32 {
             }
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
             Err(_) => return 1,
+        }
+        // One enumeration step between client requests keeps reset latency bounded during input startup.
+        if index < count {
+            if let Some(key) = smc.temperature_key(index) {
+                temperatures.push(key);
+            }
+            index += 1;
+        } else if sys::clock() >= sample_at {
+            smc.temperatures(&temperatures);
+            sample_at = sys::after_ms(30_000);
         }
     }
 }

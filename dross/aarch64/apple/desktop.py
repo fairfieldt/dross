@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compose the full AArch64 application build with J413 drivers and the existing USB disk mounted read-only."""
+"""Compose the full AArch64 application build with J413 drivers and external USB app storage."""
 import argparse
 import hashlib
 import ipaddress
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
@@ -28,9 +30,9 @@ def startup(value):
     return ','.join('oscar-chat-gui' if entry == 'chat' else entry for entry in entries)
 
 
-def configuration(base, address, gateway, dns, start):
+def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
-    result = []
+    result = ['channel sessiondone']
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
@@ -50,11 +52,20 @@ def configuration(base, address, gateway, dns, start):
         if 'tailscale' in line or 'DROSS_SOURCE_SHA=' in line:
             continue
         if line.startswith('native virtiod '):
-            result += [usb, smc, 'require smcready 5000 7265616479', ' '.join(mtp)]
+            result += ['native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
+                       '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
+                       usb, smc, 'require smcready 5000 7265616479', ' '.join(mtp)]
+            continue
+        if line.startswith('sleep '):
+            result.append('require sessiondone 90000000 646f6e65')
             continue
         if line.startswith('native fsd '):
             line = line.replace('%writable=1 ', '').replace('%files-root=/home %source-root=/home',
-                                                          '%partition=2 %files-root=/ %source-root=/')
+                                                          f'%partition=2 %files-root={writable_root or "/"} %source-root={writable_root or "/"}')
+            if filesystem_uuid:
+                line += f' %uuid={filesystem_uuid}'
+            if writable_root:
+                line += ' %writable=1'
         if line.startswith('native unix-netd '):
             line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
         if line.startswith('native oscar-session '):
@@ -64,11 +75,12 @@ def configuration(base, address, gateway, dns, start):
                        'check /usr/bin/kmsg 0 /tmp/boot.log']
             line += ' %offset=$display-offset %scale=2'
         if line.startswith('native oscar-launcher '):
-            line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', '%source-path=/disk')
+            line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
             line = line.replace(' %proxy=127.0.0.1:1055', '')
         result.append(line)
     text = '\n'.join(result) + '\n'
-    if text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1 or '%writable=' in text:
+    if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
+            or text.count('%writable=1') != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
 
@@ -81,6 +93,8 @@ def main():
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--dns', type=ipaddress.IPv4Address)
     parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
+    parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='required ext4 identity on USB partition 2')
+    parser.add_argument('--writable-files-root', help='existing app directory within the external filesystem; requires --filesystem-uuid')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
@@ -88,6 +102,11 @@ def main():
         parser.error('Inputs and output must be under this checkout\'s target/.')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
+    if args.writable_files_root is not None:
+        parts = args.writable_files_root.split('/')[1:]
+        if (not args.filesystem_uuid or not args.writable_files_root.startswith('/') or not parts
+                or any(not re.fullmatch(r'[A-Za-z0-9._-]+', part) or part in {'.', '..'} for part in parts)):
+            parser.error('Writable storage needs --filesystem-uuid and an absolute directory below the filesystem root.')
     if hashlib.sha256(args.firmware.read_bytes()).hexdigest() != FIRMWARE_SHA256:
         parser.error('Firmware differs from the validated J413 13.5 cohort.')
     manifest = json.loads((inputs / 'manifest.json').read_text())
@@ -123,7 +142,7 @@ def main():
         target.write_bytes(payload)
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
-    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp']:
+    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog']:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
         modules[name] = target
@@ -133,9 +152,13 @@ def main():
                    env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'), check=True)
     with tarfile.open(modules['rootfs.tar'], 'a', format=tarfile.USTAR_FORMAT) as archive:
         archive.add(helper, arcname='usr/bin/kmsg')
+        resolv = f'nameserver {args.dns or args.gateway}\noptions timeout:2 attempts:2\n'.encode()
+        entry = tarfile.TarInfo('etc/resolv.conf')
+        entry.mode, entry.size = 0o644, len(resolv)
+        archive.addfile(entry, io.BytesIO(resolv))
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
-                                  args.dns or args.gateway, args.start))
+                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
@@ -143,7 +166,9 @@ def main():
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
-        'usb_writable': False, 'network': str(args.address), 'start': args.start,
+        'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
+        'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
+        'network': str(args.address), 'start': args.start,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},
         'files': {name: {'bytes': (out / name).stat().st_size, 'sha256': hashlib.sha256((out / name).read_bytes()).hexdigest()}

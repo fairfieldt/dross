@@ -18,11 +18,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--initrd', type=Path)
+    parser.add_argument('--runtime', type=int, default=0, help='interactive desktop lifetime in seconds, followed by clean shutdown')
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
     args = parser.parse_args()
+    if not 0 <= args.runtime <= 86400:
+        parser.error('--runtime must be between 0 and 86400 seconds')
+    if args.runtime:
+        if not args.initrd:
+            parser.error('--runtime needs an application bundle with apple-watchdog')
+        with args.initrd.open('rb') as file:
+            header = file.read(4096)
+        names = [header[16 + index * 80:80 + index * 80].split(b'\0', 1)[0]
+                 for index in range(min(int.from_bytes(header[8:12], 'little'), 48))]
+        if b'apple-watchdog' not in names:
+            parser.error('Interactive bundle lacks apple-watchdog')
     for path in [args.image, *([args.initrd] if args.initrd else [])]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
@@ -43,6 +55,7 @@ def main():
                   for path in [args.image, *([args.initrd] if args.initrd else [])]},
         'native_result': 'Screen review required; handoff and recovery alone are not kernel/app acceptance.',
         'recovered': False,
+        'requested_runtime_seconds': args.runtime,
     }
     env = dict(os.environ, M1N1DEVICE=args.port, LLDDIR=manifest['proxy_linker_dir'])
     python = str(tools / 'venv/bin/python')
@@ -58,6 +71,7 @@ def main():
                    stdout=log, stderr=subprocess.STDOUT, timeout=40)
         time.sleep(2)
         command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
+        if args.runtime: command += ['--runtime', str(args.runtime)]
         if args.initrd: command += ['--initrd', args.initrd.resolve()]
         with (out / 'native.log').open('w') as log:
             target(command, stdout=log, stderr=subprocess.STDOUT, timeout=180)
@@ -67,9 +81,9 @@ def main():
         metadata['watchdog_armed_monotonic'] = started
         metadata['preparation_seconds'] = started - preparing
         print('Native handoff accepted; observing the panel and watchdog.', flush=True)
-        captures = iter([3, 12, 30, 50])
+        captures = iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
         capture_at = next(captures, None)
-        while time.monotonic() < started + 100:
+        while time.monotonic() < started + args.runtime + 100:
             elapsed = time.monotonic() - started
             if capture_at is not None and elapsed >= capture_at:
                 target(['sh', ROOT.parent / 'scripts/deck-camera.sh', out / f'screen-{capture_at}s.jpg'],
@@ -79,6 +93,8 @@ def main():
             ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
             if elapsed > 5 and any(name == args.port and desc == 'm1n1 uartproxy v1.6.1' for name, desc in ports):
                 metadata.update(recovered=True, recovery_seconds=time.monotonic() - started, recovered_ports=ports)
+                if metadata['recovery_seconds'] < args.runtime:
+                    raise RuntimeError('The desktop reset before the requested session lifetime')
                 print(f'Installed m1n1 returned after {metadata["recovery_seconds"]:.1f}s', flush=True)
                 break
             time.sleep(1)

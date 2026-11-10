@@ -20,7 +20,10 @@ def main():
     parser.add_argument('image', type=Path, help='dross Linux-format AArch64 Image')
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
     parser.add_argument('--initrd', type=Path, help='DROSSRV1 RAM-loaded application bundle')
+    parser.add_argument('--runtime', type=int, default=0, help='interactive watchdog session in seconds; requires apple-watchdog in the desktop')
     args = parser.parse_args()
+    if not 0 <= args.runtime <= 86400:
+        parser.error('--runtime must be between 0 and 86400 seconds')
     tools = args.tools.resolve()
     image = args.image.resolve()
     header = image.read_bytes()[:64]
@@ -75,10 +78,25 @@ def main():
     with tempfile.TemporaryDirectory(prefix='boot-dtb-', dir=tools) as directory:
         boot_dtb = Path(directory) / 'j413.dtb'
         boot_dtb.write_bytes(dtb.read_bytes())
-        epoch = int(time.time())
-        subprocess.run(['fdtput', '-tx', str(boot_dtb), '/chosen', 'dross,boot-epoch',
-                        f'{epoch >> 32:x}', f'{epoch & 0xffffffff:x}'], check=True)
-        print(f'Per-boot DTB: UTC {epoch}, SHA-256 {hashlib.sha256(boot_dtb.read_bytes()).hexdigest()}', flush=True)
+        def chosen(name, value):
+            subprocess.run(['fdtput', '-tx', str(boot_dtb), '/chosen', name,
+                            f'{value >> 32:x}', f'{value & 0xffffffff:x}'], check=True)
+        chosen('dross,boot-epoch', 1)
+        chosen('dross,watchdog-seconds', args.runtime)
+        prepared_size = boot_dtb.stat().st_size
+        original_prepare = M1N1Proxy.kboot_prepare_dt
+
+        def fresh_prepare(proxy, address):
+            # Refresh after the potentially large RAM upload. Replacing the fixed-width field cannot grow the allocation.
+            epoch = int(time.time())
+            chosen('dross,boot-epoch', epoch)
+            if boot_dtb.stat().st_size != prepared_size:
+                raise RuntimeError('Per-boot DTB changed size')
+            proxy.iface.writemem(address, boot_dtb.read_bytes())
+            print(f'Per-boot DTB: UTC {epoch}, SHA-256 {hashlib.sha256(boot_dtb.read_bytes()).hexdigest()}', flush=True)
+            return original_prepare(proxy, address)
+
+        M1N1Proxy.kboot_prepare_dt = fresh_prepare
         sys.argv = [str(loader), '--compression', 'none', str(image), str(boot_dtb)]
         if args.initrd:
             sys.argv.append(str(args.initrd.resolve()))

@@ -1,6 +1,6 @@
 # Apple M2 Air bring-up plan
 
-Review date: 2026-11-10. This is a source-based plan; subsequent initial-entry
+Review date: 2026-11-10. This is a source-based plan; subsequent native
 hardware evidence is recorded in the [setup runbook](apple/README.md).
 Both `origin/main` (GitHub) and `forgejo/main` were fetched and agreed at
 `ab1e97ef338ec3eb32e7043712bcf6fe161d3b0c`. Work was prepared on
@@ -26,6 +26,40 @@ and Wi-Fi. A usable laptop additionally requires power, thermal and recovery
 acceptance. Other M-series boards, AGX, suspend, audio,
 camera, Thunderbolt/USB4 and SEP are subsequent milestones, each requiring its
 own physical evidence.
+
+## Current priorities and remaining work
+
+Owner update, 2026-11-10: accelerated rendering is the next priority. The first
+milestone now has physical evidence for the eight-core EL1 kernel, Oscar and all
+eleven packaged app entries, built-in keyboard/trackpad interaction, USB storage
+and wired Ethernet. USB data survives a reboot with its exact SHA-256; native
+DNS/HTTP and authenticated SSH work. Longer stability, failure recovery and
+application-specific acceptance remain open. See the runbook for exact evidence.
+
+| Priority | Work | Acceptance |
+| --- | --- | --- |
+| 1 | AGX firmware/service, UAT/address-space protection, queues and synchronization; native AArch64 Mesa Vulkan; existing wgpu API; shared GL/GLES and accelerated composition | Hardware-checked rendering, textures/depth/compute as required by actual clients, imported native Memory lifetime, resize/close and fault containment; real wgpu apps and Servo GL fixtures. No software adapter may satisfy an acceleration gate. |
+| 2 | Battery/charging, CPU/GPU clocks, idle, lid and sleep/wake, shutdown | Measured power/temperature behavior, correct battery state, repeated clean suspend/resume and recovery. Minimal GPU power prerequisites belong in priority 1; broad laptop PM does not block its first offscreen render. |
+| 3 | Audio output/input, headphone routing and speaker protection | Checked audio service integration, playback/capture and recovery on each actual endpoint. Speaker drive requires the protection path. |
+| 4 | Internal ANS storage with RTKit, NVMMU/SART and bounded block access | Read-only identity/hash first; designated test storage for write, flush, reboot readback and interruption recovery. Preserve macOS/APFS. |
+| 5 | Wi-Fi PCIe/firmware/driver and Netstack3 integration | Association/authentication, DNS/TCP/TLS, reconnect and sustained transfers; coexistence/power tests follow. |
+
+The graphics integration reference is the current Servo shell branch
+`port/servo-browser-shell-20261110`, reviewed at `7c0644df`. Its shared native GL
+and Surfman interfaces are separate from Servo. D700's candidate hardware path
+uses Zink over RADV with explicitly delegated GPU authority and checked drain.
+Investigate the same boundary over Mesa's Honeykrisp for M2; direct Asahi Gallium
+GL is a separate candidate if that integration does not meet the workloads.
+Retain only demonstrated paths. The D700 work is reference code, not M2 hardware
+acceptance, and its ARM64 native GPU closure still needs porting.
+
+Additional platform tracks: brightness/backlight and external displays; USB3,
+hotplug and USB-C roles/power; Bluetooth; webcam; video decode/encode; keyboard
+backlight/function keys and trackpad haptics; autonomous boot/update packaging;
+and repeatable stability, DMA-fault and driver-recovery tests. GPU rendering and
+DCP display control are distinct: use the inherited panel for the first checked
+GPU output, then prove accelerated presentation separately. Internal ANS, Wi-Fi
+and a complete DCP implementation are not prerequisites for that first render.
 
 ## Confirmed setup
 
