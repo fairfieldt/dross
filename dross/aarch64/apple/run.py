@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Run a watchdog-bounded native test, retaining panel captures and the observed proxy recovery."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from serial.tools import list_ports
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', type=Path)
+    parser.add_argument('--initrd', type=Path)
+    parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
+    parser.add_argument('--ticket', type=int, required=True)
+    parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
+    parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
+    args = parser.parse_args()
+    out = args.out.resolve()
+    if 'results' not in out.parts or 'target' in out.parts or out.exists():
+        parser.error('--out must be a new directory under results/, outside target/.')
+    tools = args.tools.resolve()
+    manifest = json.loads((tools / 'host-tools.json').read_text())
+    port = next((p for p in list_ports.comports() if p.device == args.port), None)
+    if port is None or port.vid != 0x1209 or port.pid != 0x316d or port.description != 'm1n1 uartproxy v1.6.1':
+        parser.error('Start from the fresh installed v1.6.1 proxy on the verified port.')
+    out.mkdir(parents=True)
+    metadata = {
+        'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+        'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
+        'port': args.port, 'ticket': args.ticket, 'host_tools': manifest,
+        'files': {str(path.resolve()): {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                  for path in [args.image, *([args.initrd] if args.initrd else [])]},
+        'native_result': 'Screen review required; handoff and recovery alone are not kernel/app acceptance.',
+        'recovered': False,
+    }
+    env = dict(os.environ, M1N1DEVICE=args.port, LLDDIR=manifest['proxy_linker_dir'])
+    python = str(tools / 'venv/bin/python')
+    source = tools / 'vendor/m1n1'
+
+    def target(command, **kwargs):
+        return subprocess.run(['gpuq', '--on', 'hallow', 'run', str(args.ticket), '--', *map(str, command)], env=env, check=True, **kwargs)
+
+    try:
+        with (out / 'chainload.log').open('w') as log:
+            target([python, '-u', source / 'proxyclient/tools/chainload.py', '-r', source / 'build/m1n1.bin'],
+                   stdout=log, stderr=subprocess.STDOUT, timeout=40)
+        time.sleep(2)
+        command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
+        if args.initrd: command += ['--initrd', args.initrd.resolve()]
+        with (out / 'native.log').open('w') as log:
+            target(command, stdout=log, stderr=subprocess.STDOUT, timeout=180)
+        armed = re.search(r'host-monotonic=([0-9.]+)', (out / 'native.log').read_text())
+        if not armed: raise RuntimeError('No watchdog arming timestamp in the handoff log')
+        started = float(armed[1])
+        metadata['watchdog_armed_monotonic'] = started
+        print('Native handoff accepted; observing the panel and watchdog.', flush=True)
+        captures = iter([3, 12, 30, 50])
+        capture_at = next(captures, None)
+        while time.monotonic() < started + 100:
+            elapsed = time.monotonic() - started
+            if capture_at is not None and elapsed >= capture_at:
+                target(['sh', ROOT.parent / 'scripts/deck-camera.sh', out / f'screen-{capture_at}s.jpg'],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+                print(f'Captured at {capture_at}s', flush=True)
+                capture_at = next(captures, None)
+            ports = [(p.device, p.description) for p in list_ports.comports() if p.vid == 0x1209]
+            if elapsed > 5 and any(name == args.port and desc == 'm1n1 uartproxy v1.6.1' for name, desc in ports):
+                metadata.update(recovered=True, recovery_seconds=time.monotonic() - started, recovered_ports=ports)
+                print(f'Installed m1n1 returned after {metadata["recovery_seconds"]:.1f}s', flush=True)
+                break
+            time.sleep(1)
+        if not metadata['recovered']: raise RuntimeError('Installed m1n1 did not return within the observation window')
+    finally:
+        (out / 'run.json').write_text(json.dumps(metadata, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()
