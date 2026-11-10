@@ -42,6 +42,7 @@ class OfflinePi(unittest.TestCase):
         self.assertTrue(receipt['offline_owned_task_verified']);self.assertFalse(receipt['live_provider_calls'])
         self.assertIn('env -i',calls[-2]);self.assertIn('/opt/pi/node',calls[-2]);self.assertNotIn('busybox timeout',calls[-2])
         self.assertEqual(timeouts[-2],220);self.assertEqual(len(calls),6)
+        self.assertEqual(timeouts[2:4],[30,30])
         self.assertIn('work/owned-pi.log',calls[-1]);self.assertNotIn('/data/home',calls[-1])
 
     def test_entrypoint_timeout_preserves_phase_and_partial_output(self):
@@ -57,6 +58,9 @@ class OfflinePi(unittest.TestCase):
             self.assertIn(b'private partial stderr',(out/'entrypoints-pi.log').read_bytes())
             self.assertIn(b'BEGIN pi TIMEOUT',(out/'entrypoints.log').read_bytes())
             self.assertFalse((out/'entrypoints-daemon.log').exists());self.assertEqual(len(calls),3)
+            timing=json.loads((out/'entrypoints-timing.json').read_text())
+            self.assertEqual(timing['pi']['status'],'timeout');self.assertEqual(timing['pi']['limit_seconds'],30)
+            self.assertGreaterEqual(timing['pi']['elapsed_seconds'],0)
 
 
 if __name__=='__main__':unittest.main()
