@@ -1200,6 +1200,7 @@ impl<B: Backend> Ui<B> {
     /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
     /// coalesce until it has been.
     pub fn frame(&mut self) -> Result<(), BackendError> {
+        self.backend.frame_mark(crate::backend::FrameMark::Start);
         self.since_frame = 0;
         if self.shared.needs_layout {
             self.layout();
@@ -1208,6 +1209,7 @@ impl<B: Backend> Ui<B> {
         if self.shared.needs_layout {
             self.layout();
         }
+        self.backend.frame_mark(crate::backend::FrameMark::LayoutDone);
         self.send_text_state()?;
         self.sync_text_input()?;
         self.settle_overlay();
@@ -1221,8 +1223,11 @@ impl<B: Backend> Ui<B> {
         }
         self.sort_damage();
         // The window first, as what a popup leaves out of its rectangle shows it.
+        self.backend.frame_mark(crate::backend::FrameMark::Prepared);
         self.present_window()?;
-        self.present_popup()
+        self.present_popup()?;
+        self.backend.frame_mark(crate::backend::FrameMark::End);
+        Ok(())
     }
 
     fn present_window(&mut self) -> Result<(), BackendError> {
@@ -1232,6 +1237,7 @@ impl<B: Backend> Ui<B> {
         let damage = core::mem::take(&mut self.window_damage);
         let scale = self.shared.scale;
         let mut physical = Vec::with_capacity(damage.len());
+        self.backend.frame_mark(crate::backend::FrameMark::PaintStart);
         for rect in &damage {
             let clip = Rect::new(
                 rect.x * scale as i32,
@@ -1246,6 +1252,7 @@ impl<B: Backend> Ui<B> {
             }
             self.paint_tip(clip);
         }
+        self.backend.frame_mark(crate::backend::FrameMark::PaintDone);
         self.backend
             .present(self.canvas.pixels(), self.canvas.width(), &physical)
     }

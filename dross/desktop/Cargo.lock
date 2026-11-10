@@ -1643,6 +1643,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-typing-cost"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-notepad",
+ "oscar-scrawl",
+ "oscar-six",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-ui"
 version = "0.1.0"
 dependencies = [

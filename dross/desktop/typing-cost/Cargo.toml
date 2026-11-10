@@ -1,0 +1,25 @@
+[package]
+name = "oscar-typing-cost"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dep:dross-rt", "dep:oscar-text-native", "dep:oscar-ui-native", "oscar-ui-native/native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-text = { path = "../text" }
+oscar-intl = { path = "../intl" }
+oscar-scrawl = { path = "../scrawl" }
+oscar-notepad = { path = "../notepad" }
+oscar-six = { path = "../six" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+
+[[bin]]
+name = "oscar-typing-cost"
+required-features = ["native"]
+test = false
+bench = false

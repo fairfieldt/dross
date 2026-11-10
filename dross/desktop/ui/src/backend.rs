@@ -50,7 +50,20 @@ pub enum Relation {
     Beside,
 }
 
+/// Diagnostic frame boundaries. Ordinary backends leave the observer empty.
+#[derive(Clone, Copy, Debug)]
+pub enum FrameMark {
+    Start,
+    LayoutDone,
+    Prepared,
+    PaintStart,
+    PaintDone,
+    End,
+}
+
 pub trait Backend {
+    fn frame_mark(&mut self, _mark: FrameMark) {}
+
     fn show_input_panel(&mut self, _visible: bool) -> Result<(), BackendError> {
         Ok(())
     }
