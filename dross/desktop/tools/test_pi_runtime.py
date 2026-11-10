@@ -121,8 +121,11 @@ class PiRuntimeTest(unittest.TestCase):
                 env = {'HOME': '/root', 'PATH': '/bin:/usr/bin'}
                 seen = subprocess.check_output(['/bin/sh', script, 'argument with spaces'], env=env).decode().splitlines()
                 self.assertEqual(seen[0], '/data/home/.pi/agent')
-                self.assertEqual(seen[1], '/data/home/.local/state/webb3' if command == 'webb3-daemon' else 'unset')
+                self.assertEqual(seen[1], '/data/home/.local/state/webb3')
                 self.assertEqual(seen[2:], ['/root', 'argument with spaces'])
+                xdg = {'HOME': '/root', 'PATH': '/bin:/usr/bin', 'XDG_STATE_HOME': '/custom/xdg'}
+                seen = subprocess.check_output(['/bin/sh', script], env=xdg).decode().splitlines()
+                self.assertEqual(seen[1], '/custom/xdg/webb3')
                 env.update(PI_CODING_AGENT_DIR='/custom/pi', WEBB3_STATE_DIR='/custom/webb')
                 seen = subprocess.check_output(['/bin/sh', script], env=env).decode().splitlines()
                 self.assertEqual(seen[:3], ['/custom/pi', '/custom/webb', '/root'])

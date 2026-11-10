@@ -132,9 +132,8 @@ class PiRuntime:
 def entrypoint(command):
     if command not in ('pi', 'webb3-daemon'):
         raise ValueError('unknown Pi entrypoint')
-    state = ('  export WEBB3_STATE_DIR="${WEBB3_STATE_DIR:-/data/home/.local/state/webb3}"\n'
-             if command == 'webb3-daemon' else '')
     return ('#!/bin/sh\n'
             'if [ "${HOME:-/root}" = /root ]; then\n'
             '  export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-/data/home/.pi/agent}"\n'
-            + state + 'fi\nexec /data/usr/bin/' + command + ' "$@"\n').encode()
+            '  export WEBB3_STATE_DIR="${WEBB3_STATE_DIR:-${XDG_STATE_HOME:-/data/home/.local/state}/webb3}"\n'
+            'fi\nexec /data/usr/bin/' + command + ' "$@"\n').encode()
