@@ -1,5 +1,5 @@
 extern crate alloc;
-#[path = "../../kernel/src/firmware_regions.rs"]
+#[path = "../../kernel/src/platform/x86/acpi_regions.rs"]
 mod firmware_regions;
 use firmware_regions::plan;
 

@@ -1,6 +1,6 @@
 //! Bounded eSPI slave configuration reads through the host command mailbox:
 //! the boot-only handoff and the Owned and FirmwareWake validations behind the
-//! Deck's LPC owner (pm_fch.rs), on every boot and S3 cycle. It never disables
+//! Deck's LPC owner (fch.rs), on every boot and S3 cycle. It never disables
 //! bus mastering or claims an upstream-memory drain acknowledgement.
 //! PPR55772-A1 DN_TXHDR/SLAVE0_INT_STS and coreboot's AMD espi_util.c are
 //! archived in results/deck-20261104/{lpc-dma-reference,espi-review}/.
