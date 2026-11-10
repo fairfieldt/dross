@@ -55,6 +55,8 @@ pub struct State {
     /// The exact auxiliary vector installed by exec, including AT_NULL.
     pub auxv: Mutex<Vec<u8>>,
     pub exe: Mutex<String>,
+    /// The nice value setpriority gave it, -20 to 19. The kernel's scheduler has no priorities, so nothing else reads it.
+    pub nice: core::sync::atomic::AtomicI32,
 }
 #[derive(Clone)]
 pub struct Credentials {
@@ -90,6 +92,7 @@ impl State {
             cmdline: Mutex::new(Vec::new()),
             auxv: Mutex::new(Vec::new()),
             exe: Mutex::new(String::new()),
+            nice: core::sync::atomic::AtomicI32::new(0),
         }
     }
 }

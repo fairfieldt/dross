@@ -53,6 +53,27 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     *dst.auxv.lock() = src.auxv.lock().clone();
     *dst.exe.lock() = src.exe.lock().clone();
     *dst.file_copies.lock() = src.file_copies.lock().clone();
+    dst.nice.store(src.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+/// The processes that getpriority and setpriority name: PRIO_PROCESS, PRIO_PGRP or PRIO_USER, and who (0 for the caller's).
+fn priority_targets(p: &Arc<Process>, which: u64, who: u64) -> Result<Vec<Arc<Process>>, Errno> {
+    const ESRCH: Errno = 3;
+    let who = u32::try_from(who).map_err(|_| ESRCH)?;
+    let all = || -> Vec<Arc<Process>> { PROCESSES.lock().values().filter_map(Weak::upgrade).collect() };
+    let targets: Vec<_> = match which {
+        0 if who == 0 => alloc::vec![p.clone()],
+        0 => all().into_iter().filter(|q| q.pid() == who).collect(),
+        1 => {
+            let group = if who == 0 { pgid(p) } else { who };
+            all().into_iter().filter(|q| pgid(q) == group).collect()
+        }
+        2 => {
+            let user = if who == 0 { state(p).credentials.lock().uid[0] } else { who };
+            all().into_iter().filter(|q| state(q).credentials.lock().uid[0] == user).collect()
+        }
+        _ => return Err(EINVAL),
+    };
+    if targets.is_empty() { Err(ESRCH) } else { Ok(targets) }
 }
 fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
     // Only the calling thread goes on in the child, as on Linux. Memory other threads are changing meanwhile is as
@@ -383,7 +404,7 @@ pub fn dispatch(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> Option<
     if n == 157 && !matches!(a[0], PR_SET_NAME | PR_GET_NAME) {
         return None;
     }
-    if !matches!(n, 56..=59 | 61 | 62 | 109..=112 | 121 | 124 | 157 | 200 | 234 | 247) {
+    if !matches!(n, 56..=59 | 61 | 62 | 109..=112 | 121 | 124 | 140 | 141 | 157 | 200 | 234 | 247) {
         return None;
     }
     Some(inner(p, f, n, a))
@@ -410,6 +431,29 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
                 name[..length].copy_from_slice(&program.as_bytes()[..length]);
             }
             write_user(p, a[1], &name)?;
+            Ok(0)
+        }
+        // getpriority: the lowest nice value among them, as 20 - nice, which libc turns back.
+        140 => {
+            track(p);
+            let targets = priority_targets(p, a[0], a[1])?;
+            let nice = targets.iter().map(|q| state(q).nice.load(Ordering::Relaxed)).min().unwrap();
+            Ok((20 - nice) as u64)
+        }
+        // setpriority: only root may lower a nice value, or change another user's.
+        141 => {
+            track(p);
+            let targets = priority_targets(p, a[0], a[1])?;
+            let nice = (a[2] as i32).clamp(-20, 19);
+            let euid = state(p).credentials.lock().uid[1];
+            for q in &targets {
+                if euid != 0 && (state(q).credentials.lock().uid[0] != euid || nice < state(q).nice.load(Ordering::Relaxed)) {
+                    return Err(if nice < state(q).nice.load(Ordering::Relaxed) { EACCES } else { 1 });
+                }
+            }
+            for q in &targets {
+                state(q).nice.store(nice, Ordering::Relaxed);
+            }
             Ok(0)
         }
         57 => fork(p, f, 0, false),
