@@ -23,7 +23,8 @@ It requests no optional wgpu features and uses downlevel device limits.
 - `oscar-wgpudraw`: interactive Oscar shared-window application, with resize and
   close support. Receives `window`, optional `gpu-bus` for Vulkan, and
   `gpu-backend=vulkan` (default) or `gpu-backend=gles` bootstrap values. Vulkan
-  imports native Memory; GLES explicitly reads back pixels for Window::present.
+  imports native Memory when supported; other devices use completed readback
+  for Window::present.
 - `oscar-wgpuaccept`: finite hardware fixture. Receives `display`, private
   `scanout` and `windowd` image capabilities, display geometry, `gpu-bus` and the
   usual Mesa environment values. Launches GPU windowd, checks pixels in imported
@@ -64,7 +65,7 @@ require a lease.
 
 `Gpu::new(Backend, bus)` supplies a public wgpu Device and Queue.
 `Gpu::request` accepts an application's required features and limits, which
-are checked against the selected adapter. Vulkan enables host-memory import;
+are checked against the selected adapter. Vulkan enables host-memory import when available;
 GLES uses the public wgpu device request without that extension. Software
 renderers are rejected. `output::Output` supplies a BGRA render target, padded
 GPU transfer, optional native destination and explicit CPU readback. Existing
@@ -82,8 +83,8 @@ window protocol, and no wgpu fork or X11/Wayland surface is needed.
 
 A padded GPU transfer buffer handles wgpu's 256-byte texture-copy row alignment.
 GPU buffer copies repack rows into the window's tightly packed BGRA surface.
-The Vulkan interactive demo never maps or copies frame pixels on the CPU. The
-GLES presentation adapter uses explicit CPU readback/native-window transfer.
+The interactive demo selects import only when the created device enabled it.
+Other Vulkan devices and GLES use explicit CPU readback/native-window transfer.
 The checkers also read pixels for verification. This still involves GPU copies and windowd's
 existing composition/presentation path; it is not a zero-copy scanout claim.
 

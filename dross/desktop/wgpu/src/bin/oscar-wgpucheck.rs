@@ -40,6 +40,7 @@ fn main() -> Result<()> {
     let start = std::time::Instant::now();
     for cycle in 0..3 {
         let mut gpu = Renderer::new_backend(backend, bus)?;
+        println!("native Memory import: {}", gpu.supports_native_import());
         for (width, height) in [(480, 320), (513, 337), (320, 480), (480, 320)] {
             gpu.resize(width, height)?;
             for _ in 0..8 {

@@ -4,6 +4,14 @@ use ash::vk;
 use dross_rt::{Handle, sys};
 use wgpu::hal::api::Vulkan;
 
+pub fn supports_native_import(device: &wgpu::Device) -> bool {
+    // SAFETY: inspect enabled extensions of the live device without changing it.
+    unsafe { device.as_hal::<Vulkan>() }.is_some_and(|hal| {
+        hal.enabled_device_extensions()
+            .contains(&ash::ext::external_memory_host::NAME)
+    })
+}
+
 /// Native applications own one gpud capability and execute static RADV directly.
 #[cfg(all(target_os = "dross", target_arch = "x86_64"))]
 pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
@@ -54,6 +62,10 @@ pub unsafe fn import(
     width: u32,
     height: u32,
 ) -> Result<wgpu::Buffer> {
+    ensure!(
+        supports_native_import(device),
+        "native host-memory import is unavailable on this device"
+    );
     ensure!(
         width > 0 && height > 0 && bytes >= width as u64 * height as u64 * 4 && bytes <= 64 << 20,
         "invalid output size"

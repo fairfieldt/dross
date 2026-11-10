@@ -25,6 +25,7 @@ pub struct Renderer {
     params: wgpu::Buffer,
     indices: wgpu::Buffer,
     target: output::Output,
+    native_import: bool,
     depth: wgpu::Texture,
     pub width: u32,
     pub height: u32,
@@ -37,6 +38,7 @@ impl Renderer {
         Self::with_gpu(Gpu::new(backend, bus)?)
     }
     pub fn with_gpu(gpu: Gpu) -> Result<Self> {
+        let native_import = gpu.supports_native_import();
         let Gpu { device, queue, .. } = gpu;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("textured depth scene"),
@@ -138,6 +140,7 @@ impl Renderer {
             params,
             indices,
             target,
+            native_import,
             depth,
             width: 480,
             height: 320,
@@ -221,6 +224,9 @@ impl Renderer {
     }
     pub fn readback(&self) -> Result<Vec<u32>> {
         self.target.readback(&self.device, &self.queue)
+    }
+    pub fn supports_native_import(&self) -> bool {
+        self.native_import
     }
     /// Exact interior samples avoid rasterization edges. Together these detect
     /// channel/row errors, shader/texture failures and disabled/reversed depth.

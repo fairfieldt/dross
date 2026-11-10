@@ -80,7 +80,10 @@ impl Gpu {
                 if pci.pci_bus != bus {
                     continue;
                 }
-                println!("adapter PCI: {:04x}:{:02x}:{:02x}.{} (requested bus {bus})",pci.pci_domain,pci.pci_bus,pci.pci_device,pci.pci_function);
+                println!(
+                    "adapter PCI: {:04x}:{:02x}:{:02x}.{} (requested bus {bus})",
+                    pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function
+                );
             }
             chosen = Some(adapter);
             break;
@@ -97,27 +100,31 @@ impl Gpu {
             "adapter limits are below requested graphics limits"
         );
         let (device, queue) = if backend == Backend::Vulkan {
-            // Enable the existing Oscar host-memory import mechanism on wgpu's device.
-            // SAFETY: the callback only adds an extension after checking availability.
+            // Host import is optional. Devices such as AGX present through completed
+            // staging readback until native Memory sharing is implemented.
+            // SAFETY: the callback only adds an advertised extension.
             let opened = unsafe {
                 let hal = adapter.as_hal::<Vulkan>().context("Vulkan adapter")?;
                 let extensions = hal
                     .shared_instance()
                     .raw_instance()
                     .enumerate_device_extension_properties(hal.raw_physical_device())?;
-                ensure!(
-                    extensions
-                        .iter()
-                        .any(|e| CStr::from_ptr(e.extension_name.as_ptr())
-                            == ash::ext::external_memory_host::NAME),
-                    "VK_EXT_external_memory_host required"
-                );
+                let host_import = extensions.iter().any(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr())
+                        == ash::ext::external_memory_host::NAME
+                });
                 hal.open_with_callback(
                     desc.required_features,
                     &desc.required_limits,
                     &desc.memory_hints,
-                    Some(Box::new(|args| {
-                        args.extensions.push(ash::ext::external_memory_host::NAME);
+                    Some(Box::new(move |args| {
+                        if host_import
+                            && !args
+                                .extensions
+                                .contains(&ash::ext::external_memory_host::NAME)
+                        {
+                            args.extensions.push(ash::ext::external_memory_host::NAME);
+                        }
                     })),
                 )?
             };
@@ -132,9 +139,12 @@ impl Gpu {
             info: adapter.get_info(),
         })
     }
+    /// True only when this device enabled Oscar's native host-memory import path.
+    pub fn supports_native_import(&self) -> bool {
+        crate::native::supports_native_import(&self.device)
+    }
     /// One bounded completion wait. A failure cannot establish that imported
     /// backing is no longer reachable, so stop before running its destructors.
-    pub fn supports_native_import(&self) -> bool { self.info.backend == wgpu::Backend::Vulkan }
     pub fn wait(&self, submission: wgpu::SubmissionIndex) {
         wait(&self.device, submission)
     }

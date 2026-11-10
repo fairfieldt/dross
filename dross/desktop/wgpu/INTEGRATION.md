@@ -67,9 +67,11 @@ Rebuild the platform and Unixd from the integration baseline, including its
 shared-memfd growth fix. Historical binaries from another desktop protocol
 cohort are evidence inputs, not binaries to mix into a current image.
 
-Vulkan needs the existing RADV/Mesa/gpud runtime, real loader environment at
-process creation and external-memory-host support. It imports native Memory;
-completion is bounded before resize/close retires GPU backing. D700 uses bus 6,
+Vulkan needs the platform's Mesa/GPU runtime and real loader environment at
+process creation. Native Memory import requires enabled external-memory-host
+support; devices without it use completed staging readback. Import and readback
+both retain bounded completion before resize/close retires GPU backing.
+D700 uses bus 6,
 LCD Deck bus 4 and windowd rotation 90. GLES needs the existing classic Radeon
 preload, Mesa r600, EGL_PLATFORM=surfaceless and gpu-backend=gles; omit gpu-bus.
 GLES presentation explicitly reads pixels back to CPU memory. CEDAR.md lists

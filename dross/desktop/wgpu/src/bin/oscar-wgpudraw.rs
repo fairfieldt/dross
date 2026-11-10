@@ -1,10 +1,10 @@
-//! Native window demo: Vulkan imports Memory; GLES explicitly reads back pixels.
+//! Native window demo: import Memory when supported, otherwise present completed readback.
 use anyhow::{Result, anyhow};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event, Window};
 use oscar_wgpu::{Backend, Renderer, native};
-fn output(gpu: &Renderer, window: &Window, backend: Backend) -> Result<Option<wgpu::Buffer>> {
-    if backend == Backend::Gles {
+fn output(gpu: &Renderer, window: &Window) -> Result<Option<wgpu::Buffer>> {
+    if !gpu.supports_native_import() {
         return Ok(None);
     }
     let (pointer, bytes) = window.shared_memory();
@@ -40,7 +40,7 @@ fn main() -> Result<()> {
         None
     };
     let mut gpu = Renderer::new_backend(backend, bus)?;
-    let mut destination = output(&gpu, &window, backend)?;
+    let mut destination = output(&gpu, &window)?;
     let start = std::time::Instant::now();
     loop {
         for _ in 0..32 {
@@ -48,7 +48,7 @@ fn main() -> Result<()> {
                 Ok(Some(Event::Close)) => return Ok(()),
                 Ok(Some(Event::Resized { width, height })) => {
                     gpu.resize(width, height)?;
-                    destination = output(&gpu, &window, backend)?;
+                    destination = output(&gpu, &window)?;
                     println!("resized: {width}x{height}");
                 }
                 Ok(_) => {}
