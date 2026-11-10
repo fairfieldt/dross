@@ -86,7 +86,7 @@ pub fn flush_page(va: u64) {
 pub const FAULT_READ: u64 = 13;
 #[cfg(feature = "audit-test")]
 pub const FAULT_WRITE: u64 = 15;
-pub fn user_leaf(phys: u64, flags: u64, _uncached: bool) -> u64 {
+pub fn user_leaf(phys: u64, flags: u64, _uncached: bool, _display: bool) -> u64 {
     (phys >> 12) << 10
         | V
         | U

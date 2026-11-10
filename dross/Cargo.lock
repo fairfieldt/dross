@@ -389,6 +389,7 @@ dependencies = [
 name = "oscar-desktop-native"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",

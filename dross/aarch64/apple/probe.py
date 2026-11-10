@@ -17,6 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path, help='dross Linux-format AArch64 Image')
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
+    parser.add_argument('--initrd', type=Path, help='DROSSRV1 RAM-loaded application bundle')
     args = parser.parse_args()
     tools = args.tools.resolve()
     image = args.image.resolve()
@@ -27,6 +28,10 @@ def main():
         parser.error('The entry probe requires a 4 KiB page Image.')
     if not os.environ.get('M1N1DEVICE'):
         parser.error('Set M1N1DEVICE to the verified m1n1 proxy port.')
+    if args.initrd:
+        with args.initrd.open('rb') as bundle:
+            if bundle.read(8) != b'DROSSRV1':
+                parser.error('Provide a DROSSRV1 application bundle.')
     manifest = json.loads((tools / 'host-tools.json').read_text())
     dtb = tools / 't8112-j413.dtb'
     source = tools / 'vendor/m1n1'
@@ -59,6 +64,8 @@ def main():
     M1N1Proxy.kboot_boot = guarded_boot
     loader = source / 'proxyclient/tools/linux.py'
     sys.argv = [str(loader), '--compression', 'none', str(image), str(dtb)]
+    if args.initrd:
+        sys.argv.append(str(args.initrd.resolve()))
     runpy.run_path(str(loader), run_name='__main__')
 
 

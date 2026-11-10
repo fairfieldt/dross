@@ -142,7 +142,7 @@ impl Board {
 }
 
 /// A linear framebuffer left running by firmware. Its stride here is in bytes, and the kernel's in pixels of four bytes.
-fn framebuffer(fdt: &Fdt<'_>) -> Option<Framebuffer> {
+pub(super) fn framebuffer(fdt: &Fdt<'_>) -> Option<Framebuffer> {
     let node = fdt.find_compatible(&["simple-framebuffer"]).filter(enabled)?;
     // The phone's tree names a reserved region instead of giving a reg.
     let region = node.reg().and_then(|mut regions| regions.next()).or_else(|| {

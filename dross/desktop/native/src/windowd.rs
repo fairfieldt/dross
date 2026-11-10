@@ -678,7 +678,7 @@ pub struct Display {
     bytes: u64,
     at: *mut u32,
     stride: usize,
-    rgb: bool,
+    format: bootinfo::PixelFormat,
     width: u32,
     height: u32,
     scale: u32,
@@ -687,7 +687,11 @@ impl Display {
     /// Where a compositor can draw directly: an uploaded staging surface, which is cached memory. A real
     /// framebuffer is uncached, so reading it to blend would cost more than the copy this saves.
     pub fn compose_memory(&self) -> Option<*mut u32> {
-        (self.present.is_some() && !self.rgb && self.stride == self.width as usize).then_some(self.at)
+        (self.present.is_some() && self.format == bootinfo::PixelFormat::Bgr && self.stride == self.width as usize).then_some(self.at)
+    }
+    fn scanout_pixel(&self, pixel: u32) -> u32 {
+        if self.format == bootinfo::PixelFormat::Bgr { return pixel; }
+        self.format.pixel((pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8)
     }
     pub fn present(&mut self, canvas: &Canvas) {
         self.present_damage(canvas, &[canvas.bounds()]);
@@ -708,11 +712,7 @@ impl Display {
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
                 let start = y * width + rect.x as usize;
                 for (i, &pixel) in pixels[start..start + rect.w as usize].iter().enumerate() {
-                    let pixel = if self.rgb {
-                        ((pixel & 255) << 16) | (pixel & 0xff00) | ((pixel >> 16) & 255)
-                    } else {
-                        pixel
-                    };
+                    let pixel = self.scanout_pixel(pixel);
                     let scale = self.scale as usize;
                     for dy in 0..scale {
                         for dx in 0..scale {
@@ -784,11 +784,7 @@ impl Display {
         dross_rt::io::device_fence();
         for (y, line) in pixels.chunks(width as usize).enumerate() {
             for (x, &pixel) in line.iter().enumerate() {
-                let pixel = if self.rgb {
-                    ((pixel & 255) << 16) | (pixel & 0xff00) | ((pixel >> 16) & 255)
-                } else {
-                    pixel
-                };
+                let pixel = self.scanout_pixel(pixel);
                 // SAFETY: main validated stride, height and mapping size. This is
                 // the exclusive display capability; writes to MMIO are volatile.
                 unsafe {
@@ -875,9 +871,10 @@ fn run_common(
         .try_into()
         .expect("height");
     let stride = b.value_u64("stride").expect("display stride");
-    let rgb = match b.value("format").expect("display format") {
-        "rgb" => true,
-        "bgr" => false,
+    let format = match b.value("format").expect("display format") {
+        "rgb" => bootinfo::PixelFormat::Rgb,
+        "bgr" => bootinfo::PixelFormat::Bgr,
+        "x2r10g10b10" => bootinfo::PixelFormat::Bgr10,
         _ => return 1,
     };
     // The CPU compositor uses logical surfaces and integer replication for a high-density panel.
@@ -937,7 +934,7 @@ fn run_common(
         bytes: len,
         at: (at + offset) as *mut u32,
         stride: stride as usize,
-        rgb,
+        format,
         width,
         height,
         scale,
@@ -1394,7 +1391,7 @@ mod seat_tests {
             bytes: (pixels.len() * 4) as u64,
             at: pixels.as_mut_ptr(),
             stride: 8,
-            rgb: true,
+            format: bootinfo::PixelFormat::Rgb,
             width: 6,
             height: 6,
             scale: 3,
@@ -1412,6 +1409,18 @@ mod seat_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ten_bit_scanout_preserves_channel_order_and_stride_padding() {
+        let mut pixels = [0xdead_beef; 4];
+        let mut display = Display {
+            notify: Handle(0), frames: HeldFrames::default(), present: None,
+            offset: 0, bytes: 16, at: pixels.as_mut_ptr(), stride: 4,
+            format: bootinfo::PixelFormat::Bgr10, width: 3, height: 1, scale: 1,
+        };
+        display.present_pixels(&[0xff0000, 0x00ff00, 0x0000ff], 3);
+        assert_eq!(pixels, [0x3ff00000, 0x000ffc00, 0x000003ff, 0xdead_beef]);
     }
 
     use super::*;

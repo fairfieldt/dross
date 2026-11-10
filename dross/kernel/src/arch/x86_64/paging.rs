@@ -99,7 +99,7 @@ pub fn child(entry: u64) -> u64 {
     entry & ADDRESS
 }
 /// A user page. Uncached memory (device registers) gets PCD|PWT, which with the firmware's PAT is UC.
-pub fn user_leaf(phys: u64, flags: u64, uncached: bool) -> u64 {
+pub fn user_leaf(phys: u64, flags: u64, uncached: bool, _display: bool) -> u64 {
     phys | PRESENT
         | USER
         | if flags & vm::WRITE != 0 { WRITABLE } else { 0 }

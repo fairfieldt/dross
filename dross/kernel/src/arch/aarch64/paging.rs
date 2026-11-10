@@ -141,8 +141,9 @@ pub fn flush_page(va: u64) {
 pub const FAULT_READ: u64 = vm::READ;
 #[cfg(feature = "audit-test")]
 pub const FAULT_WRITE: u64 = vm::WRITE;
-pub fn user_leaf(phys: u64, flags: u64, uncached: bool) -> u64 {
-    let attributes = if uncached { ATTR_DEVICE | UXN } else { SHAREABLE };
+pub fn user_leaf(phys: u64, flags: u64, uncached: bool, display: bool) -> u64 {
+    // Inherited scanout is normal non-cacheable memory, matching the kernel console's alias.
+    let attributes = if uncached { ATTR_DEVICE | UXN } else if display { ATTR_NONCACHED | UXN } else { SHAREABLE };
     phys | VALID
         | TABLE
         | ACCESSED

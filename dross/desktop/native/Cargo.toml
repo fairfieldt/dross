@@ -11,6 +11,7 @@ native = ["dross-rt/runtime"]
 oscar-desktop = { path = "../core" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
+bootinfo = { path = "../../bootinfo" }
 
 [[bin]]
 name = "oscar-windowd"

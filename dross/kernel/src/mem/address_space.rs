@@ -534,7 +534,7 @@ impl AddressSpace {
                 // A page shared copy-on-write is read-only until a write makes it private.
                 let index = ((m.offset + i * PAGE) / PAGE) as usize;
                 let flags = if m.flags & vm::WRITE != 0 && memory.cow_page(index) { m.flags & !vm::WRITE } else { m.flags };
-                *slot = user_leaf(phys, flags, memory.uncached());
+                *slot = user_leaf(phys, flags, memory.uncached(), memory.is_display());
                 changed = true;
             }
         }
@@ -625,7 +625,7 @@ impl AddressSpace {
         }
         let phys = memory.page_phys(index);
         // SAFETY: as above.
-        unsafe { *slot = user_leaf(phys, m.flags, memory.uncached()) };
+        unsafe { *slot = user_leaf(phys, m.flags, memory.uncached(), memory.is_display()) };
         drop(inner);
         flush_page(at);
         Ok(Some(true))
@@ -658,7 +658,7 @@ impl AddressSpace {
             if m.flags & vm::EXECUTE != 0 {
                 sync_executable(phys);
             }
-            *slot = user_leaf(phys, m.flags, memory.uncached());
+            *slot = user_leaf(phys, m.flags, memory.uncached(), memory.is_display());
             is_valid(old)
         };
         drop(inner);

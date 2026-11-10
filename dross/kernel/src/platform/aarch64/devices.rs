@@ -40,6 +40,19 @@ const GPU_DEVICE: u32 = 16;
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
+        let page = fb.base & !4095;
+        let offset = fb.base - page;
+        let size = (offset + fb.size).next_multiple_of(4096);
+        let format = match fb.format {
+            bootinfo::PixelFormat::Rgb => "rgb",
+            bootinfo::PixelFormat::Bgr => "bgr",
+            bootinfo::PixelFormat::Bgr10 => "x2r10g10b10",
+        };
+        handles.push(Entry::new(Object::Memory(Arc::new(crate::memory::Memory::display(page, size)))));
+        text.push_str(&format!("@display\ndisplay-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-offset {offset}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));
+        true
+    } else { false };
     let mut transports: Vec<(u64, u32)> = Vec::new();
     for node in fdt.all_nodes().filter(|n| {
         n.compatible()
@@ -84,7 +97,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(Kind::PhysicalDma, 1)))));
         COHERENT_DMA.store(true, Ordering::Release);
     }
-    if (0..count).any(|index| device(index) == Some(GPU_DEVICE)) {
+    if !firmware_display && (0..count).any(|index| device(index) == Some(GPU_DEVICE)) {
         let (width, height) =
             display::geometry(fdt.chosen().bootargs().unwrap_or("")).unwrap_or(display::DEFAULT);
         // As in a firmware framebuffer's description, the stride counts pixels.

@@ -99,6 +99,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootinfo"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1456,6 +1463,7 @@ dependencies = [
 name = "oscar-desktop-native"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
