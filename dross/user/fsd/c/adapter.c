@@ -291,6 +291,19 @@ static int q_freed_overlaps(uint64_t at,uint32_t n){
     for(uint32_t i=0;i<q_freed_count;i++)if(at<q_freed[i].start+q_freed[i].count && q_freed[i].start<at+n)return 1;
     return 0;
 }
+uint64_t ext4_port_block_settled(uint64_t block){
+    if(!q_on || q_freed_lost || q_journaled_lost)return block;
+    for(;;){
+        uint64_t next=block;
+        for(uint32_t i=0;i<q_freed_count;i++){
+            uint64_t start=q_freed[i].start/q_units,end=(q_freed[i].start+q_freed[i].count)/q_units;
+            if(start<=block && block<end && end>next)next=end;
+        }
+        if(next==block && q_was_journaled(block*q_units,q_units))next=block+1;
+        if(next==block)return block;
+        block=next;
+    }
+}
 void ext4_port_blocks_freed(uint64_t lba,uint32_t count){
     if(!q_on)return;
     q_frees++;

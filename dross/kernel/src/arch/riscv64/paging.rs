@@ -69,9 +69,17 @@ pub fn child(entry: u64) -> u64 {
 pub fn kernel_leaf(pa: u64) -> u64 {
     (pa >> 12) << 10 | V | R | W | A | D
 }
-#[cfg(feature = "audit-test")]
 pub fn leaf_writable(entry: u64) -> bool {
     entry & W != 0
+}
+/// The same leaf, read-only.
+pub fn leaf_read_only(entry: u64) -> u64 {
+    entry & !W
+}
+/// Drops this hart's translation of the page at `va`.
+pub fn flush_page(va: u64) {
+    // SAFETY: invalidates one page's translations, for every address space.
+    unsafe { core::arch::asm!("sfence.vma {}, zero", in(reg) va) };
 }
 /// Fault causes as `fault` takes them, for audits: a load and a store page fault.
 #[cfg(feature = "audit-test")]
@@ -158,10 +166,6 @@ pub fn after_install(_cpus: u64, executable: bool) {
     if executable {
         sync_icache();
     }
-}
-fn flush_page(address: u64) {
-    // SAFETY: invalidates this hart's translations of one page, for every address space.
-    unsafe { core::arch::asm!("sfence.vma {}, zero", in(reg) address) };
 }
 /// A kernel access to a user page another hart installed while this one held its old, invalid entry: true if the
 /// page is there now, so that the access can be repeated.

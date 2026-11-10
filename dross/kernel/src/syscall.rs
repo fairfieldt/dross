@@ -1507,8 +1507,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             let m = m.clone();
             drop(t);
-            // A device can't wait for a page: everything it may touch comes first.
+            // A device can't wait for a page: everything it may touch comes first. It writes frames themselves, so
+            // they must be the memory's own, not shared copy-on-write.
             m.fault_in(a[2], a[3])?;
+            if a[5] & dma::WRITE != 0 {
+                m.ensure_private(a[2], a[3])?;
+            }
             d.map(m, a[2], a[3], a[4], a[5]).map(|_| 0)
         }
         sys::DMA_UNMAP => {
