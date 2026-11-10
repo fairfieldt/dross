@@ -48,6 +48,17 @@ static void fill(uint8_t *out, uint64_t off, size_t n, uint64_t seed) {
     for (size_t i = 0; i < n; i++) { uint64_t at = off + i; out[i] = (uint8_t)((seed * 31 + (at / 4096) * 7 + at % 4096 + 1) & 255); }
 }
 static uint8_t buffer[1 << 20];
+/* All of it, or -1 with why: a write cut short (the disk filled) is followed by one that fails and says. */
+static int write_all(int fd, const uint8_t *data, size_t n) {
+    while (n) {
+        errno = 0;
+        ssize_t w = write(fd, data, n);
+        if (w <= 0) return -1;
+        data += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
 static int put(int fd, uint64_t seed, uint64_t size) {
     struct header h = { MAGIC, 0, seed, size };
     uint64_t at = 0;
@@ -56,7 +67,7 @@ static int put(int fd, uint64_t seed, uint64_t size) {
         if (n > size - at) n = size - at;
         fill(buffer, at, n, seed);
         if (at < sizeof h) memcpy(buffer, (char *)&h + at, n < sizeof h - at ? n : sizeof h - at);
-        if (write(fd, buffer, n) != (ssize_t)n) return -1;
+        if (write_all(fd, buffer, n)) return -1;
         at += n;
     }
     return 0;
@@ -106,7 +117,7 @@ static void log_append(int durable) {
     if (fstat(fd, &st)) die("fstat log", name);
     size_t n = 1 + rnd() % (durable ? 8192 : (128 << 10));
     fill(buffer, st.st_size, n, 7);
-    if (write(fd, buffer, n) != (ssize_t)n) die("append", name);
+    if (write_all(fd, buffer, n)) die("append", name);
     if (durable) {
         if (fsync(fd)) die("fsync log", name);
         say("CW logack %s %llu", shown, (unsigned long long)st.st_size + n);
