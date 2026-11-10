@@ -5,16 +5,47 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
+LINUX = '067c5c24cef23d913b67eaaf71ae67e7169a6620'
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def run(*args, **kwargs):
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
+
+
+def build_dtb(out):
+    source = out / 'vendor/linux-dt'
+    top = Path('arch/arm64/boot/dts/apple/t8112-j413.dts')
+    seen = set()
+
+    def fetch(path):
+        if path in seen:
+            return
+        seen.add(path)
+        # All includes come from this pinned upstream tree; keep downloaded inputs in the build directory.
+        data = urllib.request.urlopen(f'https://raw.githubusercontent.com/torvalds/linux/{LINUX}/{path}', timeout=30).read()
+        dest = source / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        for bracket, name in re.findall(r'^\s*#include\s*([<"])([^>"]+)[>"]', data.decode(), re.M):
+            fetch(Path('include') / name if bracket == '<' else path.parent / name)
+
+    fetch(top)
+    llvm = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip())
+    preprocessed = out / 't8112-j413.preprocessed.dts'
+    dtb = out / 't8112-j413.dtb'
+    run(llvm / 'bin/clang', '-E', '-P', '-nostdinc', '-undef', '-D__DTS__', '-x', 'assembler-with-cpp',
+        '-I', source / 'include', source / top, '-o', preprocessed)
+    run('dtc', '-I', 'dts', '-O', 'dtb', '-o', dtb, preprocessed)
+    return {'linux_revision': LINUX, 'dtb_sha256': hashlib.sha256(dtb.read_bytes()).hexdigest(),
+            'dtb_inputs': sorted(map(str, seen)), 'personalized': False}
 
 
 def main():
@@ -23,7 +54,7 @@ def main():
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('This host setup currently supports Apple Silicon macOS.')
-    for tool in ('git', 'make', 'magick', 'rustc'):
+    for tool in ('git', 'make', 'magick', 'rustc', 'brew', 'dtc'):
         if not shutil.which(tool):
             parser.error(f'Missing {tool}; see aarch64/apple/README.md.')
     out = args.out.resolve()
@@ -57,6 +88,7 @@ def main():
         'requirements_sha256': hashlib.sha256((source / 'requirements.txt').read_bytes()).hexdigest(),
         'python': str(python),
         'linker': str(linker),
+        **build_dtb(out),
     }
     (out / 'host-tools.json').write_text(json.dumps(manifest, indent=2) + '\n')
     run(python, source / 'proxyclient/tools/linux.py', '--help')

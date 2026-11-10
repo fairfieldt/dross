@@ -45,10 +45,11 @@ The first target is J413/T8112; J415 is a separate board-validation task.
   24 GiB RAM, 1 TB internal SSD, macOS 26.5.1 and firmware `mBoot-18000.120.36`.
   The macOS APFS physical store is `disk0s2`, initially 994.66 GB with about
   189 GB free. Its snapshot-constrained minimum equals its current size.
-- The owner authenticated the installer and approved deleting local snapshot
-  `com.apple.TimeMachine.2026-11-07-105316.local` after the active backup finishes,
-  then rechecking limits. No other snapshot deletion is authorized. The bootstrap
-  allocation and Recovery authorization still need to be completed.
+- The owner authenticated the installer, approved deleting the blocking local
+  snapshot, then instructed us to stop waiting for the backup and proceed.
+  Stop the backup and clear the local Time Machine snapshots needed for the
+  bootstrap, preserving the backup destination and system snapshots. The
+  bootstrap allocation and Recovery authorization still need to be completed.
 - Pinkerton runs macOS 27.0.1. The data cable and C922 camera are visible and a
   physical-screen capture succeeded. Actual m1n1 proxy and DFU recovery behavior
   still need verification before native payload testing.

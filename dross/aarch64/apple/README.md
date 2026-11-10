@@ -31,7 +31,7 @@ state and selected USB properties. It does not modify disks or snapshots.
 
 ## Prepare pinkerton
 
-The host needs Python, Git, Make, Homebrew LLVM and ImageMagick, and Rust with
+The host needs Python, Git, Make, Homebrew LLVM, ImageMagick and dtc, and Rust with
 `aarch64-unknown-none-softfloat`. The builder uses Rust's ELF linker so a separate
 Homebrew `lld` installation is unnecessary.
 
@@ -40,8 +40,10 @@ python3 dross/aarch64/apple/host-setup.py
 ```
 
 The default output is `dross/target/apple-m2/`; `--out` selects a task-owned build
-directory. The script pins m1n1 and its Python requirements, builds it, checks the
-loader command, and writes `host-tools.json` with hashes. Its source, venv and
+directory. The script pins m1n1, its Python requirements and the upstream Linux
+J413 device-tree sources, builds m1n1 and the DTB, checks the loader command,
+and writes `host-tools.json` with hashes. The DTB must still be personalized by
+m1n1 on the target. Its source, venv and
 binaries are disposable build output. Retain the manifest and build logs in the
 primary checkout's `results/` before cleanup.
 
@@ -63,10 +65,11 @@ An autonomous U-Boot path can be added after native kernel entry is accepted.
 
 At initial inspection, APFS reported that no shrink was possible despite about
 189 GB free. Local snapshot `com.apple.TimeMachine.2026-11-07-105316.local` pinned
-the container. The owner authorized deleting only that local restore point,
-after the active backup finishes, then rechecking resize limits. Keep the other
-snapshots and the backup destination. Record each resulting limit before any
-partition change.
+the container. The owner initially approved deleting that local restore point
+after the backup, then instructed us to stop waiting for the backup and proceed.
+Stop the active backup before clearing local Time Machine snapshots needed to
+free the bootstrap space, and recheck the limits before resizing. Keep the backup
+destination and macOS system snapshots.
 
 ## Attached devices and observation
 
