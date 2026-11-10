@@ -269,6 +269,7 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | RENAME (7) | `u32 directory, u32 old_len, old, new` | none |
 | SYMLINK (8) | `u32 path_len, path, target` | none |
 | SYNC (9) | none | none |
+| SYNC_ON (21) | one transferred channel | none; SYNC's reply follows on that channel, and the mount serves other requests meanwhile |
 | READ (10) | `u64 offset, u32 length, path` | bytes; at most 60 KiB |
 | INFO (11) | none | `u8 writable` |
 | SETATTR (12) | `u32 mode, uid, gid, path` | none; max fields mean unchanged |

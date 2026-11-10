@@ -994,10 +994,15 @@ fn sync_begin(mapped: &mut [Mapped], disk: &Disk) -> Result<u64, i64> {
 struct Parked {
     ch: Handle,
     need: Option<u64>,
+    /// A channel of its own (SYNC_ON), closed once answered; otherwise the client's.
+    owned: bool,
 }
 impl Parked {
     fn answer(self, status: i64) {
         let _ = sys::channel_write(self.ch, &status.to_le_bytes(), &[]);
+        if self.owned {
+            let _ = sys::close(self.ch);
+        }
     }
 }
 /// Answers the syncs whose flushes are done, or all of them with the file system's error.
@@ -1038,12 +1043,12 @@ fn answer_parked(parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) {
 fn busy(disk: &Disk) -> bool {
     disk.flushing || unsafe { lwext4::oscar_flight() } != 0
 }
-/// A sync from Unix, on a file's channel (op 7) or the mount's (op 9): held while the disk flushes, and answered by
-/// answer_parked. Meanwhile this serves other requests.
-fn park_sync(ch: Handle, parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) -> Result<(), i64> {
+/// A sync from Unix, on a file's channel (op 7), the mount's (op 9) or one of its own (SYNC_ON, op 21): held while the
+/// disk flushes, and answered by answer_parked. Meanwhile this serves other requests.
+fn park_sync(ch: Handle, owned: bool, parked: &mut Vec<Parked>, mapped: &mut [Mapped], disk: &Disk) -> Result<(), i64> {
     parked.try_reserve(1).map_err(|_| -12)?;
     let need = if busy(disk) { None } else { Some(sync_begin(mapped, disk)?) };
-    parked.push(Parked { ch, need });
+    parked.push(Parked { ch, need, owned });
     Ok(())
 }
 /// A request for a file's memory, on the file's channel. `ch` gets the answer, and is held open until nothing uses it.
@@ -1645,7 +1650,7 @@ fn main(boot: Handle) -> i32 {
                             let _ = sys::close(h);
                         }
                         // SAFETY: as in fsd_blocks.
-                        if let Err(e) = park_sync(ch, &mut parked, &mut mapped, unsafe { &*disk }) {
+                        if let Err(e) = park_sync(ch, false, &mut parked, &mut mapped, unsafe { &*disk }) {
                             if sys::channel_write(ch, &e.to_le_bytes(), &[]).is_err() {
                                 close_client(clients.swap_remove(i), &mut mapped);
                                 continue;
@@ -1712,7 +1717,7 @@ fn main(boot: Handle) -> i32 {
                         let _ = sys::close(h);
                     }
                     // SAFETY: as in fsd_blocks.
-                    match park_sync(service, &mut parked, &mut mapped, unsafe { &*disk }) {
+                    match park_sync(service, false, &mut parked, &mut mapped, unsafe { &*disk }) {
                         Ok(()) => continue,
                         Err(e) => {
                             if let Err(e) = sys::channel_write(service, &e.to_le_bytes(), &[]) {
@@ -1723,7 +1728,26 @@ fn main(boot: Handle) -> i32 {
                         }
                     }
                 }
-                let result = if op == Some(20) {
+                // A sync answered on a channel of its own, so the mount goes on serving lookups while the disk flushes.
+                let sync_on = if op == Some(21) && nh == 1 {
+                    let ch = hs[0];
+                    let held = if readonly {
+                        Err(check(unsafe { lwext4::oscar_sync() }).err().unwrap_or(0))
+                    } else {
+                        // SAFETY: as in fsd_blocks.
+                        park_sync(ch, true, &mut parked, &mut mapped, unsafe { &*disk })
+                    };
+                    // Read-only, or it failed to start: answered now.
+                    if let Err(status) = held {
+                        Parked { ch, need: None, owned: true }.answer(status);
+                    }
+                    Some(Ok((0i64.to_le_bytes().to_vec(), None)))
+                } else {
+                    None
+                };
+                let result = if let Some(result) = sync_on {
+                    result
+                } else if op == Some(20) {
                     for h in hs.into_iter().take(nh) {
                         let _ = sys::close(h);
                     }
