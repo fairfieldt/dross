@@ -1,6 +1,5 @@
 use core::arch::{asm, global_asm};
 pub const RESCHED: u8 = 1;
-pub const SHOOTDOWN: u8 = 2;
 #[repr(C)]
 pub struct Frame {
     pub x: [u64; 32],
