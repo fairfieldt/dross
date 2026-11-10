@@ -21,8 +21,8 @@ def main():
     if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=REPO):
         raise SystemExit('Commit source changes before packaging')
     subprocess.run(['cargo', 'build', '--locked', '--manifest-path', str(DESKTOP / 'Cargo.toml'), '--release',
-        '--target', 'x86_64-unknown-none', '-p', 'oscar-lichess', '-p', 'oscar-launcher', '--no-default-features',
-        '--features', 'oscar-lichess/app,oscar-launcher/native', '--bins'], cwd=DESKTOP.parent, check=True)
+        '--target', 'x86_64-unknown-none', '-p', 'oscar-lichess', '-p', 'oscar-launcher', '-p', 'oscar-desktop-native', '--no-default-features',
+        '--features', 'oscar-lichess/app,oscar-desktop-native/native,oscar-launcher/native', '--bins'], cwd=DESKTOP.parent, check=True)
     native = DESKTOP / 'target/x86_64-unknown-none/release'
     files = {
         'README.md': HERE / 'README.md',

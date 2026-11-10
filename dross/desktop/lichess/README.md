@@ -57,6 +57,12 @@ cargo build --manifest-path desktop/Cargo.toml --release \
 ```
 
 The normal desktop app catalog and packaging recipes include the executable.
+To create the client release archive from committed source:
+
+```sh
+python3 desktop/lichess/package-release.py --out target/lichess-x86_64.tar.gz
+```
+
 No hardware installation is performed by building. The native executable
 requires bootstrap `window`, `network`, fonts as `file/NAME`, `ca` (PEM trust
 roots), and `epoch` (Unix boot time). Optional `resolver` provides native DNS;

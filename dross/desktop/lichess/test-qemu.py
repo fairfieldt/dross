@@ -22,8 +22,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     run = lambda command: subprocess.run(list(map(str, command)), cwd=DROSS, check=True, timeout=180)
     run(['cargo', 'build', '--manifest-path', DESKTOP / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-none',
-         '-p', 'oscar-lichess', '-p', 'oscar-desktop-native', '--no-default-features',
-         '--features', 'oscar-lichess/app,oscar-desktop-native/native', '--bins'])
+         '-p', 'oscar-lichess', '-p', 'oscar-desktop-native', '-p', 'oscar-launcher', '--no-default-features',
+         '--features', 'oscar-lichess/app,oscar-desktop-native/native,oscar-launcher/native', '--bins'])
     conf = out / 'init.conf'
     conf.write_text('''check-timeout 90000
 channel seat
