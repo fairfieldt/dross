@@ -964,7 +964,7 @@ pub fn idle() -> ! {
         crate::ipc::collect_idle();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
-        // Programs' log lines, one at a time so that a woken thread runs between them.
+        // Programs' log lines, a slice at a time so that a woken thread runs between them.
         crate::log_ring::drain(1);
         let collection = crate::ipc::collection_due();
         if collection.is_some_and(|due| crate::time::now_ns() >= due)

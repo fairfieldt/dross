@@ -81,11 +81,24 @@ fn line(w: &mut Serial, args: fmt::Arguments) {
     }
 }
 
-/// A line already in the ring, stamped `us`, to the serial port and screen only.
-pub fn console(us: u64, text: &str) {
+/// Queued program lines, which `f` writes in pieces through the writer it is given, all under one hold of the
+/// serial port and screen.
+pub fn console(f: &mut dyn FnMut(crate::log_ring::Piece) -> bool) -> bool {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let _ = write!(SERIAL.lock(), "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, text);
-    });
+        let mut s = SERIAL.lock();
+        f(&mut |us, text, start, end| piece(&mut s, us, text, start, end))
+    })
+}
+
+/// A piece of a program's line already in the ring, stamped `us`, to the serial port and screen only.
+fn piece(s: &mut Serial, us: u64, text: &str, start: bool, end: bool) {
+    if start {
+        let _ = write!(s, "[{:5}.{:06}] ", us / 1_000_000, us % 1_000_000);
+    }
+    let _ = s.write_str(text);
+    if end {
+        let _ = s.write_str("\n");
+    }
 }
 
 pub use crate::log_ring::read_record;
@@ -98,9 +111,7 @@ pub fn print(args: fmt::Arguments) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut s = SERIAL.lock();
         // Programs' queued lines come first: they were said before this.
-        crate::log_ring::before_kernel_line(|us, text| {
-            let _ = write!(s, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, text);
-        });
+        crate::log_ring::before_kernel_line(&mut |us, text, start, end| piece(&mut s, us, text, start, end));
         line(&mut s, args)
     });
 }
@@ -126,9 +137,7 @@ pub fn emergency(args: fmt::Arguments) {
                 if let Some(fb) = &mut s.fb { fb.clear(); }
             }
             // What programs said before this, unless another CPU is in the middle of it.
-            crate::log_ring::before_kernel_line(|us, text| {
-                let _ = write!(s, "[{:5}.{:06}] {}\n", us / 1_000_000, us % 1_000_000, text);
-            });
+            crate::log_ring::before_kernel_line(&mut |us, text, start, end| piece(&mut s, us, text, start, end));
             line(&mut s, args)
         }
         None => line(&mut Serial { fb: None }, args),

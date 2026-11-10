@@ -69,10 +69,13 @@ pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
 }
 
 /// Lines from programs' `LOG` calls. They go into the ring at once, but to the console later, from `drain`, which runs
-/// where interrupts can be taken between lines: the idle loop, and a later `LOG` once a line has waited `STALE_US`.
-/// A program that logs can't hold its CPU with interrupts off for as long as a slow UART takes. A kernel line writes
-/// what is waiting before itself, so the console keeps the order things happened in, which harnesses rely on; panics
-/// write it too. The queue is a fixed byte ring, so writing it out never allocates or frees.
+/// where interrupts can be taken: the idle loop, and a later `LOG` once a line has waited `STALE_US`. A program that
+/// logs can't hold its CPU with interrupts off for as long as a slow UART takes, and an idle CPU writing lines stops
+/// every `SLICE_US` to take its interrupts, even partway through a line: otherwise a thread woken there waited for the
+/// whole line, up to 65 ms with QEMU's framebuffer (results/kernel-perf-20261109/step0). A kernel line writes what is
+/// waiting before itself, the rest of a line begun first, so the console keeps lines whole and in the order things
+/// happened, which harnesses rely on; panics write it too. The queue is a fixed byte ring, so writing it out never
+/// allocates or frees.
 struct Pending {
     buf: [u8; PENDING_BYTES],
     /// Bytes ever queued and ever taken: a record is a u64 time (us), a u16 length, then the line.
@@ -89,12 +92,23 @@ const STALE_US: u64 = 10_000;
 pub const LOG_BURST: u64 = 256 << 10;
 pub const LOG_RATE: u64 = 64 << 10;
 
-/// Held by the one CPU writing queued lines out, which keeps them in order; it alone uses `SCRATCH`.
+/// Held by the one CPU writing queued lines out, which keeps them in order; it alone uses `SCRATCH`. Taken only by
+/// a CPU that holds the console.
 static DRAINING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-struct Scratch(core::cell::UnsafeCell<[u8; MAX_LINE]>);
+/// The line in `SCRATCH` is partly written.
+static PARTIAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How long `drain` writes before it lets the CPU take interrupts.
+const SLICE_US: u64 = 20;
+struct Scratch(core::cell::UnsafeCell<([u8; MAX_LINE], Line)>);
 // SAFETY: used only by the holder of DRAINING.
 unsafe impl Sync for Scratch {}
-static SCRATCH: Scratch = Scratch(core::cell::UnsafeCell::new([0; MAX_LINE]));
+/// The line being written: its time, its length and how much of it is out.
+struct Line {
+    us: u64,
+    length: usize,
+    done: usize,
+}
+static SCRATCH: Scratch = Scratch(core::cell::UnsafeCell::new(([0; MAX_LINE], Line { us: 0, length: 0, done: 0 })));
 
 impl Pending {
     fn at(&self, position: u64) -> usize {
@@ -205,56 +219,79 @@ impl Write for Cursor<'_> {
     }
 }
 
-/// Writes queued lines with `write`, up to `lines` of them, each while no other CPU is writing one (with `wait`,
-/// waiting for it; without, stopping). With `window`, takes interrupts between lines, holding nothing then: a CPU
-/// that took one and went on to run threads mustn't keep the others from writing. Never allocates.
-fn write_out(lines: usize, wait: bool, window: bool, mut write: impl FnMut(u64, &str)) {
+/// Writes a piece of a line: its time, the text, whether the piece begins the line and whether it ends it.
+pub type Piece<'a> = &'a mut dyn FnMut(u64, &str, bool, bool);
+
+/// Writes queued lines through `write` (the caller holds the console), the rest of a line begun earlier first. With a
+/// budget (platform ticks), stops once it has passed, maybe partway through a line. Says whether lines remain. Never
+/// allocates.
+fn write_out(budget: Option<u64>, write: Piece) -> bool {
     use core::sync::atomic::Ordering;
-    for _ in 0..lines {
-        while DRAINING.swap(true, Ordering::Acquire) {
-            if !wait {
-                return;
-            }
-            crate::sched::preemption_window();
-        }
-        // SAFETY: this CPU holds DRAINING.
-        let scratch = unsafe { &mut *SCRATCH.0.get() };
-        let next = match PENDING.try_lock() {
-            Some(mut pending) => pending.pop(scratch),
-            None if wait => PENDING.lock().pop(scratch),
-            None => None,
-        };
-        if let Some((us, length)) = next {
-            write(us, core::str::from_utf8(&scratch[..length]).unwrap_or("?"));
-        }
-        DRAINING.store(false, Ordering::Release);
-        if next.is_none() {
-            return;
-        }
-        if window {
-            crate::sched::preemption_window();
-        }
+    if DRAINING.swap(true, Ordering::Acquire) {
+        return false;
     }
+    // SAFETY: this CPU holds DRAINING.
+    let (text, line) = unsafe { &mut *SCRATCH.0.get() };
+    let start = crate::platform::ticks();
+    let more = loop {
+        if !PARTIAL.load(Ordering::Relaxed) {
+            let Some((us, length)) = PENDING.try_lock().and_then(|mut pending| pending.pop(text)) else { break false };
+            let length = if core::str::from_utf8(&text[..length]).is_ok() {
+                length
+            } else {
+                text[0] = b'?';
+                1
+            };
+            *line = Line { us, length, done: 0 };
+            PARTIAL.store(true, Ordering::Relaxed);
+        }
+        let all = core::str::from_utf8(&text[..line.length]).unwrap_or("?");
+        // A character at a time against a budget: one takes about 40 us with QEMU's framebuffer.
+        let mut end = match budget {
+            Some(_) => (line.done + 1).min(all.len()),
+            None => all.len(),
+        };
+        while !all.is_char_boundary(end) {
+            end += 1;
+        }
+        write(line.us, &all[line.done..end], line.done == 0, end == all.len());
+        line.done = end;
+        if end == all.len() {
+            PARTIAL.store(false, Ordering::Relaxed);
+        }
+        if budget.is_some_and(|b| crate::platform::ticks().wrapping_sub(start) >= b) {
+            break true;
+        }
+    };
+    DRAINING.store(false, Ordering::Release);
+    more
 }
 
-/// Writes up to `lines` queued program lines to the console, taking interrupts between them, unless another CPU is
-/// at it.
-pub fn drain(lines: usize) {
-    write_out(lines, false, true, crate::log::console);
+/// Writes queued program lines to the console for up to `slices` of `SLICE_US`, taking interrupts between them.
+pub fn drain(slices: usize) {
+    let budget = crate::time::ns_to_ticks(SLICE_US * 1000).max(1);
+    for _ in 0..slices {
+        if !crate::log::console(&mut |write| write_out(Some(budget), write)) {
+            return;
+        }
+        crate::sched::preemption_window();
+    }
 }
 
 pub fn pending() -> bool {
     let pending = PENDING.lock();
-    pending.tail != pending.head
+    pending.tail != pending.head || PARTIAL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Writes every queued program line now, before the machine stops.
 pub fn flush() {
-    write_out(usize::MAX, true, true, crate::log::console);
+    while pending() {
+        drain(usize::MAX);
+    }
 }
 
 /// For a kernel line about to be written, or a panic: every queued program line first, through `write` (the caller
-/// holds the console), unless another CPU is writing them.
-pub fn before_kernel_line(write: impl FnMut(u64, &str)) {
-    write_out(usize::MAX, false, false, write);
+/// holds the console).
+pub fn before_kernel_line(write: Piece) {
+    write_out(None, write);
 }
