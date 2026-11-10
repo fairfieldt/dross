@@ -39,6 +39,13 @@ Unsynced data is lost, as in a power cut, and open files fail until reopened.
 
 A disk whose serial can't be read and that matches in size and IDs can't be told from its twin.
 
+A command has 30 s and a flush 60 s, Linux sd's limits. One that runs out is reset as Linux does it (bulk-only reset,
+cleared halts, both endpoints stopped and configured again past the abandoned TDs) and sent once more; if that fails too,
+the disk stays failed until it leaves. Slow is not stuck: QEMU's stick finishes a flush when the host's fdatasync does,
+which took up to 15 s on loaded voyage (`results/usb-disk-flush-20261109`). Pulled from its root port, the disk fails the
+command in flight within a second instead (`linux/usb-hotplug-test.py --disk`: first error after 0.2 to 0.8 s in 10
+cycles, 5.0 to 5.6 s in 7 of 10 before); behind a hub, the limit still applies.
+
 ## Tests
 
 `cargo test -p usbd --lib` covers the plan, the hub descriptor and the change bitmap. `user/fsd/tests/run-adapter.sh` covers
