@@ -12,7 +12,7 @@ use acpi::ivrs::{Block, Hardware, Ivrs};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use dross_abi::{Error, dma};
 use spin::Mutex;
@@ -34,6 +34,25 @@ const COMMAND_TAIL: usize = 0x2008;
 const EVENT_HEAD: usize = 0x2010;
 const EVENT_TAIL: usize = 0x2018;
 const STATUS: usize = 0x2020;
+const CONTROL_EVENT_LOG: u64 = 1 << 2;
+const CONTROL_EVENT_INT: u64 = 1 << 3;
+const EVENT_OVERFLOW: u64 = 1 << 0;
+const EVENT_INTERRUPT: u64 = 1 << 1;
+const EVENT_LOG_RUN: u64 = 1 << 3;
+/// Interrupt remapping (DTE bits 191:128 as word 2): IV, a 256-entry table (IntTabLen 8), the table's
+/// address (bits 51:6) and IntCtl. IntCtl 0 aborts fixed and arbitrated interrupts, 2 remaps them.
+const DTE_IV: u64 = 1;
+const DTE_INT_TABLE_256: u64 = 8 << 1;
+const DTE_INT_TABLE: u64 = 0x000f_ffff_ffff_ffc0;
+const DTE_INT_REMAP: u64 = 2 << 60;
+/// The firmware's INIT, ExtInt, NMI and LINT0/1 pass bits, kept in word 2.
+const DTE_INT_PASS: u64 = 7 << 56 | 3 << 62;
+/// Legacy (32-bit) table entries; the MSI data is the index, and with 256 entries its delivery-mode bits
+/// 10:8 are zero (fixed).
+const IRT_ENTRIES: u16 = 256;
+/// At most this many device events are printed per window; the rest are counted.
+const EVENT_LOG_BURST: u32 = 16;
+const EVENT_LOG_WINDOW_NS: u64 = 1_000_000_000;
 
 struct Unit {
     bdf: u16,
@@ -48,6 +67,20 @@ struct Unit {
     msi: Cell<Option<EventMsi>>,
     saved_control: Cell<Option<u64>>,
     features: u64,
+    log_window: Cell<u64>,
+    logged: Cell<u32>,
+    suppressed: Cell<u64>,
+    /// Requester IDs whose interrupts pass through untranslated (IV=0): firmware-only and interrupt-source
+    /// IDs (IOAPIC, HPET) and the IOMMU itself. Every other ID has IV=1.
+    special: Vec<bool>,
+    remap: bool,
+    tables: BTreeMap<u16, RemapTable>,
+}
+
+/// One device's interrupt remapping table: a page, of which the first `IRT_ENTRIES` entries are used.
+struct RemapTable {
+    phys: u64,
+    used: [u64; IRT_ENTRIES as usize / 64],
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +88,10 @@ struct EventMsi { config: u64, cap: u64, control: u16, address: u32, data_offset
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
-static NEXT_DOMAIN: AtomicU16 = AtomicU16::new(1);
+/// Device-originated events seen, whether or not they were printed.
+pub static FAULTS: AtomicU64 = AtomicU64::new(0);
+static EVENT_RESTARTS: AtomicU64 = AtomicU64::new(0);
+static REMAP: AtomicBool = AtomicBool::new(false);
 
 fn table(phys: u64) -> &'static mut [u64; 512] {
     // SAFETY: page-table pages allocated and retained by this driver.
@@ -118,6 +154,9 @@ impl Unit {
     fn invalidate_device(&self, bdf: u16) {
         self.enqueue([2 << 60 | bdf as u64, 0]);
     }
+    fn invalidate_interrupts(&self, bdf: u16) {
+        self.enqueue([5 << 60 | bdf as u64, 0]);
+    }
     fn invalidate_domain(&self, id: u16) {
         // All pages, including intermediate page-directory entries (S=1, PDE=1).
         self.enqueue([3 << 60 | (id as u64) << 32, 0x7fff_ffff_ffff_f003]);
@@ -140,34 +179,90 @@ impl Unit {
                     at.add(3).read_volatile(),
                 ]
             };
-            let bdf = event[0] as u16;
-            let address = event[2] as u64 | (event[3] as u64) << 32;
-            println!(
-                "iommu: fault: {:02x}:{:02x}.{} {} at iova {:#x}, AMD event {:#x} domain {} flags {:#x}",
-                bdf >> 8,
-                bdf >> 3 & 31,
-                bdf & 7,
-                if event[1] & (1 << 21) != 0 {
-                    "write"
-                } else {
-                    "read"
-                },
-                address,
-                event[1] >> 28,
-                event[1] & 0xffff,
-                event[1] >> 16 & 0xfff
-            );
-            assert_eq!(
-                event[1] >> 28,
-                2,
-                "AMD IOMMU hardware/command error; retaining DMA backing"
-            );
+            self.event(event);
             head = (head + 16) % PAGE;
         }
         self.write(EVENT_HEAD, head);
         let status = self.read(STATUS);
-        assert!(status & 1 == 0, "AMD IOMMU event log overflow");
-        self.write(STATUS, status & 3);
+        if status & EVENT_OVERFLOW != 0 {
+            self.restart_event_log();
+        }
+        // EventLogInt is write-1-to-clear; the overflow bit was handled above.
+        self.write(STATUS, status & EVENT_INTERRUPT);
+    }
+
+    /// Classifies one event record (event types in spec 48882's event log). Only the
+    /// IOMMU's own command processing can report types 5-7; a hung or rejected
+    /// invalidation means mappings may still be live, so DMA backing cannot be
+    /// trusted to be unreachable. Every other type is raised by a device
+    /// request and is logged at a bounded rate.
+    fn event(&self, event: [u32; 4]) {
+        let kind = event[1] >> 28;
+        let address = event[2] as u64 | (event[3] as u64) << 32;
+        if matches!(kind, 5..=7) {
+            panic!(
+                "AMD IOMMU {} at {address:#x}; retaining DMA backing",
+                match kind {
+                    5 => "illegal command",
+                    6 => "command hardware error",
+                    _ => "IOTLB invalidation timeout",
+                }
+            );
+        }
+        FAULTS.fetch_add(1, Ordering::Relaxed);
+        let now = crate::time::now_ns();
+        if now.saturating_sub(self.log_window.get()) >= EVENT_LOG_WINDOW_NS {
+            if self.suppressed.get() != 0 {
+                println!("iommu: {} more AMD events not logged", self.suppressed.get());
+            }
+            self.log_window.set(now);
+            self.logged.set(0);
+            self.suppressed.set(0);
+        }
+        if self.logged.get() >= EVENT_LOG_BURST {
+            self.suppressed.set(self.suppressed.get() + 1);
+            return;
+        }
+        self.logged.set(self.logged.get() + 1);
+        let bdf = event[0] as u16;
+        println!(
+            "iommu: fault: {:02x}:{:02x}.{} {} at iova {:#x}, AMD event {:#x} domain {} flags {:#x}",
+            bdf >> 8,
+            bdf >> 3 & 31,
+            bdf & 7,
+            if event[1] & (1 << 21) != 0 {
+                "write"
+            } else {
+                "read"
+            },
+            address,
+            kind,
+            event[1] & 0xffff,
+            event[1] >> 16 & 0xfff
+        );
+    }
+
+    /// The unit stops logging once the log fills and sets EventOverflow.
+    /// Re-arm it as Linux amd_iommu_restart_log does: disable logging and
+    /// its interrupt, clear EventOverflow, then enable both again. The
+    /// caller has already consumed every entry, so head equals tail.
+    fn restart_event_log(&self) {
+        let control = self.read(CONTROL);
+        self.write(CONTROL, control & !(CONTROL_EVENT_LOG | CONTROL_EVENT_INT));
+        let deadline = crate::time::now_ns() + 100_000_000;
+        while self.read(STATUS) & EVENT_LOG_RUN != 0 {
+            assert!(crate::time::now_ns() < deadline, "AMD IOMMU event log did not stop");
+            core::hint::spin_loop();
+        }
+        // Every entry was consumed; start the empty log from offset 0 as
+        // initialization does, while logging is off.
+        self.write(EVENT_HEAD, 0);
+        self.write(EVENT_TAIL, 0);
+        self.write(STATUS, EVENT_OVERFLOW);
+        self.write(CONTROL, control & !CONTROL_EVENT_LOG);
+        self.write(CONTROL, control);
+        EVENT_RESTARTS.fetch_add(1, Ordering::Relaxed);
+        println!("iommu: AMD event log overflowed and was restarted");
     }
 }
 
@@ -209,6 +304,8 @@ pub fn init(acpi: &Acpi) {
         "unaligned AMD IOMMU base"
     );
     let covered = coverage(h); // Validate all firmware requirements before changing hardware.
+    // 16 KiB of control registers, and up to 512 KiB with performance counters (Linux's MMIO_CNTR_CONF_OFFSET).
+    super::reserve_registers(h.base, 0x80000);
     let mut u = Unit {
         bdf: h.bdf,
         regs: mem::map_mmio(h.base, 0x4000),
@@ -222,6 +319,12 @@ pub fn init(acpi: &Acpi) {
         msi: Cell::new(None),
         saved_control: Cell::new(None),
         features: 0,
+        log_window: Cell::new(0),
+        logged: Cell::new(0),
+        suppressed: Cell::new(0),
+        special: (0..=u16::MAX).map(|bdf| h.device_policy(bdf).unwrap().special).collect(),
+        remap: h.describes_ioapic(),
+        tables: BTreeMap::new(),
     };
     assert_eq!(
         u.read(CONTROL) & 1,
@@ -237,8 +340,15 @@ pub fn init(acpi: &Acpi) {
     );
     // V=0 means passthrough on AMD. Retain firmware interrupt/System Management
     // policy while blocking ordinary DMA; protected requester IDs cannot attach.
+    // With remapping, every requester a driver could control starts with IV=1 and IntCtl=0: its MSIs are
+    // refused until IRQ_MSI gives it a table. IOAPIC, HPET and firmware-only IDs keep IV=0 (their
+    // interrupts pass unchanged, as before remapping): the kernel keeps the IOAPIC masked and never
+    // delegates those IDs.
     for bdf in 0..=u16::MAX {
-        let dte = h.device_policy(bdf).unwrap().blocked_dte();
+        let mut dte = h.device_policy(bdf).unwrap().blocked_dte();
+        if u.remap && !u.special[bdf as usize] {
+            dte[2] |= DTE_IV;
+        }
         for (word, value) in dte.into_iter().enumerate() {
             unsafe { u.dte(bdf).add(word).write_volatile(value) };
         }
@@ -263,11 +373,14 @@ pub fn init(acpi: &Acpi) {
     }
     u.sync();
     println!(
-        "iommu: AMD-Vi at {:#x}, IVHD type {:#x}, 4-level tables, {} covered functions; unattached devices blocked",
+        "iommu: AMD-Vi at {:#x}, IVHD type {:#x}, 4-level tables, {} covered functions; unattached devices blocked; interrupt remapping {}",
         h.base,
         h.kind,
-        u.covered.iter().filter(|v| **v).count()
+        u.covered.iter().filter(|v| **v).count(),
+        if u.remap { "on" } else { "off (no IOAPIC in IVRS)" }
     );
+    REMAP.store(u.remap, Ordering::Release);
+    super::set_domain_ids(1 << 16);
     *UNIT.lock() = Some(u);
     PRESENT.store(true, Ordering::Release);
 }
@@ -408,25 +521,95 @@ pub fn controller_bdf() -> Option<u16> {
     without_interrupts(|| UNIT.lock().as_ref().map(|unit| unit.bdf))
 }
 
+/// Whether device MSIs go through per-device remapping tables.
+pub fn interrupt_remapping() -> bool {
+    REMAP.load(Ordering::Acquire)
+}
+
+/// Gives `bdf` a remapping entry that delivers `vector` to `apic_id` (fixed, physical) and returns its index,
+/// which is the MSI data the device must send (to address 0xfee00000). Only requesters that may hold a DMA
+/// domain qualify; their table is created on first use.
+pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<u16, Error> {
+    if apic_id > 255 {
+        return Err(Error::NotFound);
+    }
+    without_interrupts(|| {
+        let mut g = UNIT.lock();
+        let u = g.as_mut().ok_or(Error::NotFound)?;
+        if !u.remap || !u.covered[bdf as usize] {
+            return Err(Error::NotFound);
+        }
+        let new = !u.tables.contains_key(&bdf);
+        if new {
+            let phys = mem::try_alloc_phys_zeroed(1)?;
+            u.tables.insert(bdf, RemapTable { phys, used: [0; IRT_ENTRIES as usize / 64] });
+        }
+        let table = u.tables.get_mut(&bdf).unwrap();
+        let index = (0..IRT_ENTRIES).find(|&i| table.used[i as usize / 64] & 1 << (i % 64) == 0).ok_or(Error::NoResources)?;
+        table.used[index as usize / 64] |= 1 << (index % 64);
+        let phys = table.phys;
+        // RemapEn, fixed, physical destination.
+        let entry = 1 | apic_id << 8 | (vector as u32) << 16;
+        unsafe {
+            ((mem::virt(phys) + index as u64 * 4) as *mut u32).write_volatile(entry);
+            core::arch::asm!("sfence", options(nostack));
+        }
+        if new {
+            let word = unsafe { u.dte(bdf).add(2).read_volatile() } & DTE_INT_PASS;
+            unsafe {
+                u.dte(bdf).add(2).write_volatile(word | DTE_IV | DTE_INT_TABLE_256 | phys & DTE_INT_TABLE | DTE_INT_REMAP);
+                core::arch::asm!("sfence", options(nostack));
+            }
+            u.invalidate_device(bdf);
+        }
+        u.invalidate_interrupts(bdf);
+        u.sync();
+        Ok(index)
+    })
+}
+
+/// Clears an entry from `remap_msi`. Once this returns the device can no longer raise its vector.
+pub fn unmap_msi(bdf: u16, index: u16) {
+    without_interrupts(|| {
+        let mut g = UNIT.lock();
+        let u = g.as_mut().expect("AMD IOMMU");
+        let table = u.tables.get_mut(&bdf).expect("remapping table");
+        assert!(table.used[index as usize / 64] & 1 << (index % 64) != 0, "remapping entry freed twice");
+        unsafe {
+            ((mem::virt(table.phys) + index as u64 * 4) as *mut u32).write_volatile(0);
+            core::arch::asm!("sfence", options(nostack));
+        }
+        u.invalidate_interrupts(bdf);
+        u.sync();
+        // The table and the DTE stay: a device with no live entry has every MSI refused.
+        u.tables.get_mut(&bdf).unwrap().used[index as usize / 64] &= !(1 << (index % 64));
+    })
+}
+
 struct Inner {
     mappings: BTreeMap<u64, (u64, Arc<Memory>)>,
     devices: Vec<u16>,
 }
 
 pub struct Domain {
-    id: u16,
+    pub(super) id: u16,
     root: u64,
     inner: Mutex<Inner>,
 }
 
 impl Domain {
     pub fn new() -> Result<Self, Error> {
-        let id = NEXT_DOMAIN
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::NoResources)?;
+        let root = mem::try_alloc_phys_zeroed(1)?;
+        let id = match super::alloc_domain_id() {
+            Ok(id) => id,
+            Err(e) => {
+                mem::free_phys(root, 1);
+                return Err(e);
+            }
+        };
         Ok(Self {
             id,
-            root: mem::try_alloc_phys_zeroed(1)?,
+            root,
             inner: Mutex::new(Inner {
                 mappings: BTreeMap::new(),
                 devices: Vec::new(),
@@ -473,6 +656,7 @@ impl Domain {
         }
         if offset.checked_add(len).is_none_or(|e| e > memory.size())
             || iova.checked_add(len).is_none_or(|e| e > self.iova_limit())
+            || super::reserved_iova(iova, len, true)
         {
             return Err(Error::OutOfRange);
         }
@@ -583,6 +767,8 @@ impl Drop for Domain {
                 }
                 u.invalidate_domain(self.id);
             }
+            drop(g);
+            super::free_domain_id(self.id);
             fn free(phys: u64, level: u32) {
                 if level > 1 {
                     for &entry in table(phys).iter() {
@@ -705,6 +891,8 @@ fn audit_unattached_dma(acpi: &Acpi) {
             0,
             "granted edu DMA did not reach its target"
         );
+        audit_event_overflow(regs, frame);
+        super::audit_interrupt_remapping(cfg, regs);
         audit_retained_pm(acpi, &domain);
         // Exercise the original live domain again after translation was
         // disabled and restored. Recreating it would hide lost DTE state.
@@ -721,6 +909,41 @@ fn audit_unattached_dma(acpi: &Acpi) {
         command.write_volatile(old_command);
     }
     println!("iommu: AMD blocks unattached DMA and revokes domain teardown access");
+}
+
+/// Fills the 256-entry event log from the attached edu device with no drain in
+/// between, then checks the overflow is cleared and later faults are logged.
+/// Each edu DMA takes QEMU's 100 ms timer, so this costs about 30 s.
+#[cfg(feature = "audit-test")]
+fn audit_event_overflow(regs: u64, frame: u64) {
+    let unmapped: u64 = if frame == 0x7000_0000 { 0x7100_0000 } else { 0x7000_0000 };
+    let fault = || unsafe {
+        ((regs + 0x80) as *mut u32).write_volatile(0x40000);
+        ((regs + 0x88) as *mut u32).write_volatile(unmapped as u32);
+        ((regs + 0x90) as *mut u32).write_volatile(4);
+        ((regs + 0x98) as *mut u32).write_volatile(3);
+        let deadline = crate::time::now_ns() + 1_000_000_000;
+        while ((regs + 0x98) as *const u32).read_volatile() & 1 != 0 {
+            assert!(crate::time::now_ns() < deadline, "edu fault DMA timed out");
+            core::hint::spin_loop();
+        }
+    };
+    let drain = || without_interrupts(|| UNIT.lock().as_ref().unwrap().drain_events());
+    drain();
+    let restarts = EVENT_RESTARTS.load(Ordering::Relaxed);
+    for _ in 0..PAGE / 16 + 64 {
+        fault();
+    }
+    let overflowed = without_interrupts(|| UNIT.lock().as_ref().unwrap().read(STATUS) & EVENT_OVERFLOW != 0);
+    drain();
+    assert!(overflowed && EVENT_RESTARTS.load(Ordering::Relaxed) == restarts + 1, "AMD event log overflow not restarted");
+    let before = FAULTS.load(Ordering::Relaxed);
+    fault();
+    drain();
+    assert!(FAULTS.load(Ordering::Relaxed) > before, "AMD event log silent after overflow restart");
+    // The later checks start the edu DMA without reprogramming it: point it back at the granted frame.
+    unsafe { ((regs + 0x88) as *mut u32).write_volatile(frame as u32) };
+    println!("iommu: AMD event log overflow restarted and logging resumed");
 }
 
 /// Early QEMU-only retained-domain check. No OS device driver has started;

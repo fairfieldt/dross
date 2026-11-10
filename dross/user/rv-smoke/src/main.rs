@@ -332,8 +332,76 @@ fn main(boot: Handle) -> i32 {
     sys::close(irq).unwrap();
     sys::close(notification).unwrap();
     sys::vm_unmap(mapped & !4095, 4096).unwrap();
-    sys::close(memory).unwrap();
     sys::log("rv-smoke: wired IRQ authority, ACK and UART RX passed");
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mapped = sys::vm_map(memory, 0, 4096, 0, 3).unwrap() + base % 4096;
+        plic_churn(irq_resource, source, mapped, sifive);
+        sys::vm_unmap(mapped & !4095, 4096).unwrap();
+    }
+    sys::close(memory).unwrap();
     sys::log("rv-smoke: PASS");
     sys::system_exit(system, 0)
+}
+
+/// Binds the UART's source to each hart in turn and closes it while the UART's transmit interrupt rises (the
+/// idle transmitter asserts it as soon as it is enabled), so claims race closes and rebinds on other harts. The
+/// line must still deliver afterwards: a claim completed while its source was disabled would leave it dead.
+/// The interrupt is lowered and raised again each time, since a level that never drops gives QEMU's PLIC
+/// nothing new to pend after a completion.
+#[cfg(target_arch = "riscv64")]
+fn plic_churn(irq_resource: Handle, source: u32, mapped: u64, sifive: bool) {
+    let notification = sys::notify_create().unwrap();
+    let mut harts = 0;
+    while let Ok(irq) = sys::irq_bind(irq_resource, source, notification, 1, harts) {
+        sys::close(irq).unwrap();
+        harts += 1;
+    }
+    assert!(harts > 0);
+    plic_deliveries(irq_resource, source, mapped, sifive, harts, "before churn");
+    for i in 0..3000u32 {
+        let irq = sys::irq_bind(irq_resource, source, notification, 1, i % harts).unwrap();
+        uart_transmit_interrupt(mapped, sifive, true);
+        if i % 3 == 0 {
+            sys::irq_ack(irq).unwrap();
+        }
+        sys::close(irq).unwrap();
+        uart_transmit_interrupt(mapped, sifive, false);
+    }
+    sys::close(notification).unwrap();
+    plic_deliveries(irq_resource, source, mapped, sifive, harts, "after churn");
+    sys::log("rv-smoke: PLIC bind/close churn on a live interrupt passed");
+}
+
+/// Each hart in turn gets the source and must be told when the transmit interrupt rises.
+#[cfg(target_arch = "riscv64")]
+fn plic_deliveries(irq_resource: Handle, source: u32, mapped: u64, sifive: bool, harts: u32, when: &str) {
+    let notification = sys::notify_create().unwrap();
+    for hart in 0..harts {
+        let irq = sys::irq_bind(irq_resource, source, notification, 1, hart).unwrap();
+        uart_transmit_interrupt(mapped, sifive, true);
+        let got = sys::notify_wait(notification, sys::after_ms(2000));
+        uart_transmit_interrupt(mapped, sifive, false);
+        sys::close(irq).unwrap();
+        if got != Ok(1) {
+            sys::log(&alloc::format!("rv-smoke: PLIC hart {hart} got {got:?} {when}"));
+            panic!("PLIC source dead {when}");
+        }
+    }
+    sys::close(notification).unwrap();
+}
+
+#[cfg(target_arch = "riscv64")]
+fn uart_transmit_interrupt(mapped: u64, sifive: bool, on: bool) {
+    unsafe {
+        if sifive {
+            // txcnt 1: the transmit watermark is pending whenever the FIFO is empty.
+            let txctrl = (mapped + 8) as *mut u32;
+            txctrl.write_volatile(txctrl.read_volatile() & !(7 << 16) | (on as u32) << 16);
+            ((mapped + 16) as *mut u32).write_volatile(on as u32);
+        } else {
+            ((mapped + 1) as *mut u8).write_volatile((on as u8) << 1);
+        }
+    }
+    dross_abi::io::device_fence();
 }

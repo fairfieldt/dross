@@ -44,6 +44,11 @@ static LOCAL_MMIO: AtomicU64 = AtomicU64::new(0);
 /// APIC timer counts (divide by 16) per 2^32 TSC ticks, for one-shot mode.
 static COUNTS_PER_TSC: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the local APICs run in x2APIC mode (32-bit IDs).
+pub fn x2apic() -> bool {
+    USE_X2.load(Ordering::Relaxed)
+}
+
 pub fn id() -> u32 {
     let id = read(X2_ID) as u32;
     if USE_X2.load(Ordering::Relaxed) { id } else { id >> 24 }
@@ -70,6 +75,20 @@ fn write(reg: u32, value: u64) {
 
 pub fn eoi() {
     write(X2_EOI, 0);
+}
+
+const X2_ISR: u32 = 0x810;
+
+/// Whether `vector` is in service here: this CPU's local APIC accepted it as an interrupt. CPU exceptions
+/// never set an ISR bit.
+pub fn in_service(vector: u8) -> bool {
+    // An exception can come before this CPU's APIC is on (or its registers mapped); nothing is in service then.
+    let base = rdmsr(IA32_APIC_BASE);
+    let x2 = USE_X2.load(Ordering::Relaxed);
+    if base & APIC_ENABLE == 0 || x2 && base & APIC_X2 == 0 || !x2 && LOCAL_MMIO.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    read(X2_ISR + vector as u32 / 32) & 1 << (vector % 32) != 0
 }
 
 pub fn error_status() -> u32 {

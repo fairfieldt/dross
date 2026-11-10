@@ -364,6 +364,9 @@ fn run_all(b: &Bootstrap) -> i32 {
     }
 
     if let Some(iommu) = b.handle("resource/iommu") {
+        let read_only = sys::dup(iommu, rights::ALL & !rights::WRITE).unwrap();
+        t.check("DMA domain creation requires write authority", sys::dma_domain_create(read_only) == Err(Error::AccessDenied), "");
+        sys::close(read_only).unwrap();
         if let Ok(domain) = sys::dma_domain_create(iommu) {
             let status: i64;
             // SAFETY: deliberately supplies a BDF wider than the native ABI permits.
@@ -377,6 +380,9 @@ fn run_all(b: &Bootstrap) -> i32 {
             let denied_read = sys::dma_map(domain, unreadable, 0, 4096, 0x100000, dma::READ) == Err(Error::AccessDenied);
             let invalid = sys::dma_map(domain, m, 0, 4096, 0x100000, 1 << 20) == Err(Error::InvalidArgs);
             t.check("DMA read authority and valid flags", denied_read && invalid, "");
+            let msi = [dma::MSI_WINDOW.start, dma::MSI_WINDOW.end - 4096].iter()
+                .all(|&iova| sys::dma_map(domain, m, 0, 4096, iova, dma::READ) == Err(Error::OutOfRange));
+            t.check("DMA refuses the MSI window", msi, "");
             sys::close(unreadable).unwrap();
             let readonly = sys::dup(m, rights::ALL & !rights::WRITE).unwrap();
             let denied = sys::dma_map(domain, readonly, 0, 4096, 0x100000, dma::WRITE) == Err(Error::AccessDenied)
@@ -389,13 +395,16 @@ fn run_all(b: &Bootstrap) -> i32 {
     }
     if let Some(irq) = b.handle("resource/irq") {
         let notification = sys::notify_create().unwrap();
-        t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32) == Err(Error::InvalidArgs), "");
+        t.check("oversized interrupt CPU rejected", sys::irq_msi(irq, notification, 1, 1u64 << 32, None) == Err(Error::InvalidArgs), "");
+        let read_only = sys::dup(irq, rights::ALL & !rights::WRITE).unwrap();
+        t.check("interrupt allocation requires write authority", sys::irq_msi(read_only, notification, 1, 0, None) == Err(Error::AccessDenied), "");
+        sys::close(read_only).unwrap();
         // A resource covering one number allows one live MSI; closing it makes room again.
         let one = sys::resource_sub(irq, 7, 1).unwrap();
-        let first = sys::irq_msi(one, notification, 1, 0);
-        let full = sys::irq_msi(one, notification, 1, 0) == Err(Error::NoResources);
+        let first = sys::irq_msi(one, notification, 1, 0, None);
+        let full = sys::irq_msi(one, notification, 1, 0, None) == Err(Error::NoResources);
         let again = first.map(|(h, _, _)| sys::close(h).unwrap()).is_ok()
-            && sys::irq_msi(one, notification, 1, 0).map(|(h, _, _)| sys::close(h).unwrap()).is_ok();
+            && sys::irq_msi(one, notification, 1, 0, None).map(|(h, _, _)| sys::close(h).unwrap()).is_ok();
         t.check("an Irq resource's range bounds its live MSIs", full && again, "");
         sys::close(one).unwrap();
         sys::close(notification).unwrap();

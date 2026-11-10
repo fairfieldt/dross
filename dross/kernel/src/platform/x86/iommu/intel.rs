@@ -2,14 +2,18 @@
 //! attached to a domain, and then only to the IOVAs mapped there. Domains are objects: a driver gets one for its
 //! device from pcid and maps its memory objects into it. Faults are logged, with the device and address.
 //!
-//! The Mac Pro 6,1 has one unit for all devices, no interrupt remapping, and one reserved region (RMRR) for its
-//! USB controllers, which gets an identity-mapped domain so firmware's USB DMA keeps working.
+//! The Mac Pro 6,1 has one unit for all devices and one reserved region (RMRR) for its USB controllers, which gets
+//! an identity-mapped domain so firmware's USB DMA keeps working. Interrupt remapping is used only where firmware
+//! declares it (DMAR INTR_REMAP, as Linux's dmar_ir_support requires) and the unit has IR and queued invalidation;
+//! then every device MSI must name a remapping entry set up for its requester ID. The Mac Pro's unit reports IR
+//! (ECAP 0xf020de) but its DMAR flag is clear, so it runs without remapping, as Linux does there: the MSI window
+//! reservation and the vector 16-31 hardening are its mitigation.
 
 use acpi::dmar::{scopes, Dmar, Remapping};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{dma, Error};
 use spin::Mutex;
 
@@ -29,19 +33,46 @@ const FECTL: usize = 0x38;
 const FEDATA: usize = 0x3c;
 const FEADDR: usize = 0x40;
 const FEUADDR: usize = 0x44;
+const IQT: usize = 0x88;
+const IQA: usize = 0x90;
+const IRTA: usize = 0xb8;
 
 const GCMD_TE: u32 = 1 << 31;
 const GCMD_SRTP: u32 = 1 << 30;
 const GCMD_WBF: u32 = 1 << 27;
+const GCMD_QIE: u32 = 1 << 26;
+const GCMD_IRE: u32 = 1 << 25;
+const GCMD_SIRTP: u32 = 1 << 24;
+/// Interrupt remapping table entries: 256 of 16 bytes, one page (IRTA.S = 7).
+const IRT_ENTRIES: usize = 256;
 /// GSTS bits that persist and must be written back with each command.
 const GSTS_PERSIST: u32 = 0x96ff_ffff;
 
 const PAGE: u64 = 4096;
+/// Bound on each register-based command or invalidation, as AMD-Vi's command waits.
+const WAIT_NS: u64 = 100_000_000;
+
+/// The invalidation queue: one page of 256 descriptors, and a status word the wait descriptor writes.
+struct Queue {
+    base: u64,
+    tail: u64,
+    status: u64,
+    sequence: u32,
+}
+
+/// The interrupt remapping table, shared by every device: each entry names the one requester ID it accepts.
+struct Remap {
+    table: u64,
+    used: [u64; IRT_ENTRIES / 64],
+    x2apic: bool,
+}
 
 struct Unit {
     regs: u64,
     cap: u64,
     ecap: u64,
+    queue: Option<Queue>,
+    remap: Option<Remap>,
     /// Page-table levels (3: 39-bit, 4: 48-bit IOVAs).
     levels: u32,
     root: u64,
@@ -86,47 +117,141 @@ impl Unit {
         unsafe { core::arch::asm!("mfence") };
     }
 
+    /// Sets an enable or one-shot command and waits for its status bit to be set.
     fn command(&self, bit: u32) {
         let s = self.r32(GSTS) & GSTS_PERSIST;
         self.w32(GCMD, s | bit);
-        self.wait_status(bit, true);
+        self.wait("status", || self.r32(GSTS) & bit != 0);
     }
 
-    fn wait_status(&self, bit: u32, set: bool) {
-        for _ in 0..10_000_000 {
-            if (self.r32(GSTS) & bit != 0) == set {
-                return;
+    /// Hardware has a bounded time to finish any register-based operation. A
+    /// unit that never finishes may still be walking stale tables, so stop
+    /// before any memory it might reach can be reused.
+    fn wait(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = crate::time::now_ns() + WAIT_NS;
+        while !done() {
+            if crate::time::now_ns() >= deadline {
+                panic!("iommu: {what} did not complete within {} ms; retaining DMA backing", WAIT_NS / 1_000_000);
             }
             core::hint::spin_loop();
         }
-        panic!("iommu: status bit {bit:#x} never became {set}");
     }
 
+    /// GSTS.WBFS is set while the flush is in progress and cleared when it
+    /// completes; a fast unit may finish before the first read, so wait only
+    /// for it to be clear (as Linux iommu_flush_write_buffer does).
     fn flush_write_buffer(&self) {
         if self.cap & 1 << 4 != 0 {
-            self.command(GCMD_WBF);
-            self.wait_status(GCMD_WBF, false);
+            let s = self.r32(GSTS) & GSTS_PERSIST;
+            self.w32(GCMD, s | GCMD_WBF);
+            self.wait("write buffer flush", || self.r32(GSTS) & GCMD_WBF == 0);
         }
     }
 
     /// Global context-cache invalidation, then a global IOTLB flush.
-    fn invalidate_all(&self) {
+    fn invalidate_all(&mut self) {
         self.flush_write_buffer();
-        self.w64(CCMD, 1 << 63 | 1 << 61);
-        while self.r64(CCMD) & 1 << 63 != 0 {
-            core::hint::spin_loop();
+        if self.queue.is_some() {
+            // Context cache, global; IOTLB, global, draining reads and writes.
+            self.submit(&[[0x1 | 1 << 4, 0], [0x2 | 1 << 4 | 1 << 6 | 1 << 7, 0]]);
+            return;
         }
+        self.w64(CCMD, 1 << 63 | 1 << 61);
+        self.wait("context-cache invalidation", || self.r64(CCMD) & 1 << 63 == 0);
         self.flush_iotlb();
     }
 
-    fn flush_iotlb(&self) {
+    fn flush_iotlb(&mut self) {
         self.flush_write_buffer();
+        if self.queue.is_some() {
+            self.submit(&[[0x2 | 1 << 4 | 1 << 6 | 1 << 7, 0]]);
+            return;
+        }
         let iotlb = ((self.ecap >> 8 & 0x3ff) * 16 + 8) as usize;
         // Global invalidation, draining reads and writes.
         self.w64(iotlb, 1 << 63 | 1 << 60 | 1 << 49 | 1 << 48);
-        while self.r64(iotlb) & 1 << 63 != 0 {
-            core::hint::spin_loop();
+        self.wait("IOTLB invalidation", || self.r64(iotlb) & 1 << 63 == 0);
+    }
+
+    /// Queues `descriptors` and a wait descriptor, then waits for the wait's status write: every earlier
+    /// descriptor has completed. With queued invalidation on, the register-based commands must not be used.
+    fn submit(&mut self, descriptors: &[[u64; 2]]) {
+        let mut written = [0u64; 4];
+        assert!(descriptors.len() < written.len(), "too many queued descriptors");
+        let q = self.queue.as_mut().unwrap();
+        q.sequence = q.sequence.wrapping_add(1).max(1);
+        let sequence = q.sequence;
+        let status = q.status;
+        // SAFETY: the status word is a frame this unit owns, in the direct map.
+        unsafe { (mem::virt(status) as *mut u32).write_volatile(0) };
+        // Status write (SW) of `sequence` to the status word, fencing earlier descriptors (FN).
+        let wait = [0x5 | 1 << 5 | 1 << 6 | (sequence as u64) << 32, status];
+        let (base, mut tail) = (q.base, q.tail);
+        for (i, d) in descriptors.iter().chain(core::iter::once(&wait)).enumerate() {
+            let at = mem::virt(base) + tail;
+            written[i] = at;
+            // SAFETY: the queue page; the unit has consumed this slot (the previous submit waited).
+            unsafe {
+                (at as *mut u64).write_volatile(d[0]);
+                ((at + 8) as *mut u64).write_volatile(d[1]);
+            }
+            tail = (tail + 16) % PAGE;
         }
+        q.tail = tail;
+        for &at in written.iter().take(descriptors.len() + 1) {
+            self.flush(at, 16);
+        }
+        // SAFETY: orders the descriptors before the tail update.
+        unsafe { core::arch::asm!("sfence", options(nostack)) };
+        self.w64(IQT, tail);
+        self.wait("queued invalidation", || unsafe { (mem::virt(status) as *const u32).read_volatile() } == sequence);
+    }
+
+    /// Turns on queued invalidation (ECAP.QI): needed for interrupt-entry cache invalidation.
+    fn enable_queue(&mut self) {
+        let base = mem::alloc_phys_zeroed(1);
+        let status = mem::alloc_phys_zeroed(1);
+        self.flush(mem::virt(base), PAGE);
+        self.w64(IQT, 0);
+        // 128-bit descriptors, one page.
+        self.w64(IQA, base);
+        self.command(GCMD_QIE);
+        self.queue = Some(Queue { base, tail: 0, status, sequence: 0 });
+    }
+
+    /// Turns on interrupt remapping with an empty table: from then on a device MSI in the old format, or naming an
+    /// entry not set up for its requester, is blocked. Compatibility format stays off (GCMD.CFI clear).
+    fn enable_remapping(&mut self) {
+        let table = mem::alloc_phys_zeroed(1);
+        self.flush(mem::virt(table), PAGE);
+        // x2APIC destinations need extended interrupt mode (ECAP.EIM); IRTA.S = 7: 256 entries.
+        let x2apic = crate::apic::x2apic() && self.ecap & 1 << 4 != 0;
+        self.w64(IRTA, table | (x2apic as u64) << 11 | 7);
+        self.command(GCMD_SIRTP);
+        // Interrupt entry cache, global.
+        self.submit(&[[0x4, 0]]);
+        self.command(GCMD_IRE);
+        self.remap = Some(Remap { table, used: [0; IRT_ENTRIES / 64], x2apic });
+    }
+
+    /// Writes entry `index` (zero clears it) and invalidates the unit's cached copy.
+    fn set_entry(&mut self, index: usize, entry: [u64; 2]) {
+        let table = self.remap.as_ref().unwrap().table;
+        let at = mem::virt(table) + index as u64 * 16;
+        // SAFETY: an entry of the table this unit owns. The present bit is in the low half: write it last when
+        // setting, first when clearing.
+        unsafe {
+            if entry[0] & 1 != 0 {
+                ((at + 8) as *mut u64).write_volatile(entry[1]);
+                (at as *mut u64).write_volatile(entry[0]);
+            } else {
+                (at as *mut u64).write_volatile(entry[0]);
+                ((at + 8) as *mut u64).write_volatile(entry[1]);
+            }
+        }
+        self.flush(at, 16);
+        // Interrupt entry cache, this index only.
+        self.submit(&[[0x4 | 1 << 4 | (index as u64) << 32, 0]]);
     }
 
     /// The unit can force snooping per mapping (ECAP.SC).
@@ -140,7 +265,6 @@ impl Unit {
 }
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
-static NEXT_DOMAIN: AtomicU16 = AtomicU16::new(1);
 pub static FAULTS: AtomicU64 = AtomicU64::new(0);
 
 fn table(phys: u64) -> &'static mut [u64; 512] {
@@ -167,7 +291,8 @@ pub fn init(acpi: &Acpi) {
     // One unit covers every device whether it says include-all (the Mac Pro) or lists scopes (QEMU 11).
     assert!(units.len() == 1, "iommu: only one remapping unit is supported: {:x?}", units);
     let regs = mem::map_mmio(base, 0x1000);
-    let mut u = Unit { regs, cap: 0, ecap: 0, levels: 0, root: 0, context: [0; 256] };
+    super::reserve_registers(base, 0x1000);
+    let mut u = Unit { regs, cap: 0, ecap: 0, queue: None, remap: None, levels: 0, root: 0, context: [0; 256] };
     u.cap = u.r64(CAP);
     u.ecap = u.r64(ECAP);
     let sagaw = u.cap >> 8 & 0x1f;
@@ -176,20 +301,31 @@ pub fn init(acpi: &Acpi) {
     let fro_end = (u.cap >> 24 & 0x3ff) * 16 + ((u.cap >> 40 & 0xff) + 1) * 16;
     assert!(iotlb_end <= 0x1000 && fro_end <= 0x1000, "iommu: registers beyond the first page");
     println!(
-        "iommu: unit at {:#x} version {:#x}, {}-level tables, {} domains, coherent {}, snoop control {}, caching mode {}, translation {}",
+        "iommu: unit at {:#x} version {:#x} cap {:#x} ecap {:#x}, {}-level tables, {} domains, coherent {}, snoop control {}, caching mode {}, interrupt remapping {} (DMAR flags {:#x}), translation {}",
         base,
         u.r32(VER),
+        u.cap,
+        u.ecap,
         u.levels,
         1u64 << (4 + 2 * (u.cap & 7)),
         u.coherent(),
         u.snoop_control(),
         u.caching_mode(),
+        if u.ecap & 1 << 3 != 0 { "supported" } else { "unsupported" },
+        d.flags,
         if u.r32(GSTS) & GCMD_TE != 0 { "already on" } else { "off" }
     );
+    // CAP.ND: 2^(4 + 2 * ND) domain IDs.
+    super::set_domain_ids(1 << (4 + 2 * (u.cap & 7)).min(16));
     u.root = mem::alloc_phys_zeroed(1);
     u.flush(mem::virt(u.root), PAGE);
     u.w64(RTADDR, u.root);
     u.command(GCMD_SRTP);
+    // Firmware's INTR_REMAP flag (DMAR flags bit 0) and the unit's IR and QI must all be present.
+    let remap = d.flags & 1 != 0 && u.ecap & 1 << 3 != 0 && u.ecap & 1 << 1 != 0;
+    if remap {
+        u.enable_queue();
+    }
     u.invalidate_all();
 
     // Faults to a vector on this CPU.
@@ -217,10 +353,54 @@ pub fn init(acpi: &Acpi) {
             core::mem::forget(dom);
         }
     }
-    let u = UNIT.lock();
-    let u = u.as_ref().unwrap();
+    let mut g = UNIT.lock();
+    let u = g.as_mut().unwrap();
     u.command(GCMD_TE);
-    println!("iommu: translation on; unattached devices are blocked");
+    if remap {
+        u.enable_remapping();
+    }
+    println!(
+        "iommu: translation on; unattached devices are blocked; interrupt remapping {}",
+        if remap {
+            "on"
+        } else if d.flags & 1 == 0 {
+            "off (DMAR INTR_REMAP clear)"
+        } else {
+            "off (no ECAP.IR or QI)"
+        }
+    );
+}
+
+pub fn interrupt_remapping() -> bool {
+    UNIT.lock().as_ref().is_some_and(|u| u.remap.is_some())
+}
+
+/// Sets up a remapping entry that delivers `vector` to `apic_id` (fixed, physical, edge) only for MSIs from
+/// requester `bdf` (SVT 1, all 16 SID bits compared). Returns its index and the remappable-format MSI address
+/// (handle in bits 19:5 and 2, format bit 4, no subhandle) and data the device must use.
+pub fn remap_msi(bdf: u16, apic_id: u32, vector: u8) -> Result<(u16, u64, u32), Error> {
+    let mut g = UNIT.lock();
+    let u = g.as_mut().ok_or(Error::NotFound)?;
+    let r = u.remap.as_mut().ok_or(Error::NotFound)?;
+    if !r.x2apic && apic_id > 0xff {
+        return Err(Error::NotFound);
+    }
+    let index = (0..IRT_ENTRIES).find(|&i| r.used[i / 64] & 1 << (i % 64) == 0).ok_or(Error::NoResources)?;
+    r.used[index / 64] |= 1 << (index % 64);
+    let destination = if r.x2apic { (apic_id as u64) << 32 } else { (apic_id as u64) << 40 };
+    u.set_entry(index, [1 | (vector as u64) << 16 | destination, bdf as u64 | 1 << 18]);
+    let address = 0xfee0_0000 | (index as u64 & 0x7fff) << 5 | 1 << 4 | (index as u64 >> 15 & 1) << 2;
+    Ok((index as u16, address, 0))
+}
+
+/// Clears an entry from `remap_msi`; once this returns its requester can no longer raise the vector.
+pub fn unmap_msi(index: u16) {
+    let mut g = UNIT.lock();
+    let u = g.as_mut().expect("VT-d unit");
+    let index = index as usize;
+    assert!(u.remap.as_ref().unwrap().used[index / 64] & 1 << (index % 64) != 0, "remapping entry freed twice");
+    u.set_entry(index, [0, 0]);
+    u.remap.as_mut().unwrap().used[index / 64] &= !(1 << (index % 64));
 }
 
 /// The fault event interrupt: log and clear every recorded fault.
@@ -260,7 +440,7 @@ struct DomainInner {
 
 /// A device address space: second-level page tables plus what is mapped in them.
 pub struct Domain {
-    id: u16,
+    pub(super) id: u16,
     root: u64,
     levels: u32,
     inner: Mutex<DomainInner>,
@@ -270,9 +450,9 @@ impl Domain {
     pub fn new() -> Result<Domain, Error> {
         let levels = UNIT.lock().as_ref().map_or(4, |u| u.levels);
         let root = mem::try_alloc_phys_zeroed(1)?;
-        let id = match NEXT_DOMAIN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) {
+        let id = match super::alloc_domain_id() {
             Ok(id) => id,
-            Err(_) => { mem::free_phys(root, 1); return Err(Error::NoResources); }
+            Err(e) => { mem::free_phys(root, 1); return Err(e); }
         };
         Ok(Domain {
             id,
@@ -317,7 +497,7 @@ impl Domain {
         &mut table(t)[(iova >> 12 & 511) as usize]
     }
 
-    fn rollback_tables(u: &Unit, added: Vec<(u64, u64)>) {
+    fn rollback_tables(u: &mut Unit, added: Vec<(u64, u64)>) {
         for &(entry, _) in added.iter().rev() {
             // SAFETY: unpublished leaf access; UNIT and the domain lock exclude writers.
             unsafe { *(entry as *mut u64) = 0 };
@@ -333,11 +513,13 @@ impl Domain {
         if len == 0 || offset % PAGE != 0 || len % PAGE != 0 || iova % PAGE != 0 || flags & 3 == 0 {
             return Err(Error::InvalidArgs);
         }
-        if offset.checked_add(len).is_none_or(|e| e > m.size()) || iova.checked_add(len).is_none_or(|e| e > self.iova_limit()) {
+        if offset.checked_add(len).is_none_or(|e| e > m.size()) || iova.checked_add(len).is_none_or(|e| e > self.iova_limit())
+            || super::reserved_iova(iova, len, false)
+        {
             return Err(Error::OutOfRange);
         }
-        let g = UNIT.lock();
-        let u = g.as_ref().ok_or(Error::NotFound)?;
+        let mut g = UNIT.lock();
+        let u = g.as_mut().ok_or(Error::NotFound)?;
         let mut inner = self.inner.lock();
         if let Some((&s, &(l, _))) = inner.mappings.range(..iova + len).next_back() {
             if s + l > iova {
@@ -371,8 +553,8 @@ impl Domain {
     }
 
     pub fn unmap(&self, iova: u64, len: u64) -> Result<(), Error> {
-        let g = UNIT.lock();
-        let u = g.as_ref().ok_or(Error::NotFound)?;
+        let mut g = UNIT.lock();
+        let u = g.as_mut().ok_or(Error::NotFound)?;
         let mut inner = self.inner.lock();
         match inner.mappings.get(&iova) {
             Some(&(l, _)) if l == len => {}
@@ -425,8 +607,8 @@ impl Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        let g = UNIT.lock();
-        if let Some(u) = g.as_ref() {
+        let mut g = UNIT.lock();
+        if let Some(u) = g.as_mut() {
             for &bdf in &self.inner.lock().devices {
                 let ctx = table(u.context[(bdf >> 8) as usize]);
                 let i = (bdf & 0xff) as usize * 2;
@@ -437,6 +619,7 @@ impl Drop for Domain {
             u.invalidate_all();
         }
         drop(g);
+        super::free_domain_id(self.id);
         fn free(t: u64, level: u32) {
             if level > 1 {
                 for &e in table(t).iter() {

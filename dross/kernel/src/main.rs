@@ -170,7 +170,6 @@ const BOOT_STACK_PAGES: usize = 16;
 extern "C" fn kernel_main(info: u64) -> ! {
     // SAFETY: the loader's BootInfo, which lives as long as the kernel.
     let info: &'static BootInfo = unsafe { &*(info as *const BootInfo) };
-    mem::reclaim_boot_services(&info.memory_map());
     let features = cpu::Features::detect();
     let acpi = firmware::Acpi::find(info);
     time::init(&acpi);
@@ -186,12 +185,17 @@ extern "C" fn kernel_main(info: u64) -> ! {
     #[cfg(feature="pm-s3-test")]
     pm_qemu::s3_test(info,&acpi);
     #[cfg(feature = "audit-test")]
+    interrupts::audit_stray_vectors();
+    #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
     { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); memory::audit_test(); ipc::audit_test(); sched::audit_test(); park::audit_test(); events::audit_lifetimes(); }
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
+    // Firmware drivers (USB, network, storage) may still be doing DMA into their boot services buffers: hand those
+    // pages out only once the IOMMU blocks every unattached device. Until then only conventional memory is used.
+    mem::reclaim_boot_services(&info.memory_map());
     pm::configure_platform(&acpi);
     #[cfg(feature = "pm-platform-test")]
     pm_qemu::platform_test(info, &acpi);

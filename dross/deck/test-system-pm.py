@@ -30,7 +30,10 @@ shutil.copy2(build / 'x86_64-unknown-uefi/release/dross-boot.efi', esp / 'EFI/BO
 shutil.copy2(build / 'x86_64-unknown-none/release/dross', esp / 'dross.elf')
 shutil.copy2(build / 'x86_64-unknown-none/release/init', esp / 'modules/init')
 (esp / 'modules/init.conf').write_bytes(b'reboot\n')
-for prefix in ['/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu']:
+# The firmware installed with the QEMU in use first (a private QEMU 11 build), then the usual places.
+qemu = shutil.which('qemu-system-x86_64')
+for prefix in [*([str(Path(qemu).resolve().parents[1] / 'share/qemu')] if qemu else []),
+               '/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu']:
     firmware = Path(prefix)
     if (firmware / 'edk2-x86_64-code.fd').exists():
         break
@@ -47,7 +50,7 @@ command = [
     'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
     '-cpu', cpu, '-smp', str(args.smp), '-m', '1G',
     '-device', 'AMDVI-PCI,id=amdvi,addr=10.0',
-    '-device', 'amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi',
+    '-device', 'amd-iommu,intremap=on,dma-remap=on,pci-id=amdvi',
     '-device', 'edu,addr=2.0',
     '-drive', f'if=pflash,format=raw,readonly=on,file={firmware / "edk2-x86_64-code.fd"}',
     '-drive', f'if=pflash,format=raw,file={out / "vars.fd"}',

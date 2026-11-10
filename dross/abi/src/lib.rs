@@ -301,9 +301,20 @@ pub const CHANNEL_DEPTH: usize = 256;
 pub const FOREVER: u64 = u64::MAX;
 
 /// `DMA_MAP` flags.
+pub mod irq {
+    /// `IRQ_MSI`'s last argument: `REQUESTER | bdf` names the PCI function that will send the MSI (needed when
+    /// the IOMMU remaps interrupts; then the returned data only works from that function). 0: none.
+    pub const REQUESTER: u64 = 1 << 16;
+}
+
 pub mod dma {
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
+    /// Device addresses no domain maps on x86: a device write here is an
+    /// interrupt message, not memory access. `DMA_MAP` refuses any overlap.
+    pub const MSI_WINDOW: core::ops::Range<u64> = 0xfee0_0000..0xfef0_0000;
+    /// AMD-Vi also reserves the HyperTransport range (interrupts, system management, I/O space).
+    pub const HYPERTRANSPORT: core::ops::Range<u64> = 0xfd_0000_0000..0x100_0000_0000;
     pub mod physical {
         pub const ALLOCATE: u64 = 0;
         /// Caller guarantees the controller can no longer access this backing.

@@ -9,9 +9,6 @@ use alloc::{boxed::Box, vec::Vec};
 use bootinfo::{BootInfo, RegionKind};
 use core::{arch::asm, ffi::c_void, ptr};
 use x86_64::instructions::port::Port;
-#[cfg(feature="pm-no-sleep-write")]
-#[path="pm_qemu_msi.rs"]
-mod no_write_msi;
 
 struct Irq {
     handler: InterruptHandler,
@@ -418,10 +415,6 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
             dross_abi::dma::READ | dross_abi::dma::WRITE,
         )
         .unwrap();
-    #[cfg(feature="pm-no-sleep-write")]
-    let edu_msi=no_write_msi::EduMsi::new(edu_cfg,edu_regs);
-    #[cfg(feature="pm-no-sleep-write")]
-    edu_msi.prove();
     let dma = || unsafe {
         sentinel.write_volatile(0xaabbccdd);
         ((edu_regs + 0x80) as *mut u32).write_volatile(0x40000);
@@ -522,12 +515,7 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
     }
     request.operation = abi::ENTER;
     assert_eq!(
-        {
-            #[cfg(feature="pm-no-sleep-write")]
-            {pm::system_suspend(request)}
-            #[cfg(not(feature="pm-no-sleep-write"))]
-            {pm::audit_no_sleep(request)}
-        },
+        pm::audit_no_sleep(request),
         Ok(abi::KERNEL_READY),
         "no-sleep callback must restore every kernel owner without claiming S3"
     );
@@ -540,8 +528,6 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
         0,
         "same domain after no-sleep rollback"
     );
-    #[cfg(feature="pm-no-sleep-write")]
-    edu_msi.prove();
     unsafe {
         ((edu_cfg + 4) as *mut u16).write_volatile((edu_command | 2) & !4);
     }
@@ -583,13 +569,10 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
         cpu::wrmsr(0xc0000102, 0x23456789000);
     }
     request.operation = abi::ENTER;
-    #[cfg(feature="pm-no-sleep-write")]
-    crate::println!("pm-no-write: entering actual private syscall selector without final sleep stores");
-    #[cfg(not(feature="pm-no-sleep-write"))]
     crate::println!("pm-platform: entering exact private S3 boundary");
     assert_eq!(
         pm::system_suspend(request),
-        Ok(abi::KERNEL_READY | if cfg!(feature="pm-no-sleep-write") {0}else{abi::RESUMED}),
+        Ok(abi::KERNEL_READY | abi::RESUMED),
         "platform must resume through FACS"
     );
     let mut got_cw = 0u16;
@@ -636,12 +619,9 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
             (at as *mut u16).write_volatile(command);
         }
     }
-    #[cfg(feature="pm-no-sleep-write")]
-    edu_msi.prove();
     unsafe {
         crate::println!(
-            "{} id {:#x}, BAR {:#x}, command {:#x}, identity {:#x}, DMA {:#x}",
-            if cfg!(feature="pm-no-sleep-write") {"pm-no-write: EDU after diagnostic"}else{"pm-platform: EDU after S3"},
+            "pm-platform: EDU after S3 id {:#x}, BAR {:#x}, command {:#x}, identity {:#x}, DMA {:#x}",
             (edu_cfg as *const u32).read_volatile(),
             ((edu_cfg + 0x10) as *const u32).read_volatile(),
             ((edu_cfg + 4) as *const u16).read_volatile(),
@@ -666,35 +646,12 @@ pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
     unsafe {
         ((edu_cfg + 4) as *mut u16).write_volatile(edu_command);
     }
-    #[cfg(not(feature="pm-no-sleep-write"))]
     crate::println!(
         "pm-platform: original live domain/mapped frame survived S3, teardown revoked DMA"
     );
-    #[cfg(feature="pm-no-sleep-write")]
-    crate::println!("pm-no-write: original live domain/mapped frame survived diagnostic boundary; teardown revoked DMA");
     smp::ipi_check();
-    #[cfg(feature="pm-no-sleep-write")]
-    crate::println!("pm-no-write: exact diagnostic boundary passed with {} retained CPUs and AMDVI; READY1, no RESUMED",smp::online());
-    #[cfg(not(feature="pm-no-sleep-write"))]
     crate::println!(
         "pm-platform: exact private S3 boundary passed with {} retained CPUs and AMDVI",
         smp::online()
     );
-    #[cfg(feature="pm-no-sleep-write")]
-    {
-        // Model expiry specifically between repeated preflight and the final
-        // callback. No subsequent PCI restoration is authorized by its error.
-        for &(at,command) in &commands {unsafe{(at as *mut u16).write_volatile(command&!4);}}
-        runtime.prepare_s3(vector).expect("expiry-test preparation");
-        let sleep=runtime.arm_s3().expect("expiry-test types");
-        let alarm=rtc.arm_relative(20).expect("expiry-test RTC");
-        runtime.enable_rtc_wake().expect("expiry-test RTC enable");
-        request.earliest_fire_ns=alarm.earliest_fire_us*1000;
-        request.pm1a_sleep_value=sleep.a;request.pm1b_sleep_value=sleep.b;
-        assert_eq!(pm::audit_expired_no_write(request),Err(dross_abi::Error::TimedOut));
-        crate::println!("pm-no-write: expired final callback rejected; no READY or driver-restore authority returned");
-        // Keep PCI disabled and firmware/backing retained. End this QEMU-only
-        // fixture rather than treating an error as authority to unwind.
-        crate::qemu::exit(true)
-    }
 }

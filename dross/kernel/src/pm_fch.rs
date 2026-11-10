@@ -175,33 +175,8 @@ static OWNED: AtomicBool = AtomicBool::new(false);
 static PORTS_RESERVED: AtomicBool = AtomicBool::new(false);
 static ESPI_RESERVED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature="pm-no-sleep-write")]
-#[derive(Clone,Copy,Debug)]
-#[allow(dead_code)] // Named fields are intentionally inspected through Debug.
-pub struct DiagnosticSnapshot {
-    pub acpi_config:u32,
-    pub reset_control1:u8,
-    pub pci_control:u32,
-    pub smi_control4:u32,
-    pub watchdog_control:u32,
-    pub watchdog_count:u32,
-}
 /// Read-only exact-owner snapshot. Never wait behind another CPU, acknowledge
 /// SMI/status, change wake routing, or touch watchdog START/TRIGGER.
-#[cfg(feature="pm-no-sleep-write")]
-pub fn diagnostic_snapshot()->Option<DiagnosticSnapshot> {
-    let guard=OWNER.try_lock()?;
-    let pm=guard.as_ref()?.io.pm;
-    let read32=|at:u64|unsafe{(at as *const u32).read_volatile()};
-    Some(DiagnosticSnapshot {
-        acpi_config:read32(pm+0x74),
-        reset_control1:unsafe{((pm+0xbe) as *const u8).read_volatile()},
-        pci_control:read32(pm+8),
-        smi_control4:read32(pm-0x100+0xb0),
-        watchdog_control:read32(pm+0x800),
-        watchdog_count:read32(pm+0x804),
-    })
-}
 
 /// Firmware leaves the recovery watchdog stopped after S3. Run it again before
 /// restoring anything else, so a hang during restoration still resets the machine.
