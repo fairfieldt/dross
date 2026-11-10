@@ -9,11 +9,11 @@
 #include <errno.h>
 #include <assert.h>
 static int disk,failed,flush_failed,flush_pending;
-static long stop_after=-1,writes;
+static long stop_after=-1,writes,flushes;
 extern void oscar_flush_failed(int);
 /* As in fsd: a flush begun is done before the next command, or when waited for. */
 int fsd_flush_wait(void) {if(!flush_pending)return 0;flush_pending=0;return flush_failed || fsync(disk)?EIO:0;}
-int fsd_flush_begin(void) {int e=fsd_flush_wait();if(e)oscar_flush_failed(e);else flush_pending=1;return e;}
+int fsd_flush_begin(void) {flushes++;int e=fsd_flush_wait();if(e)oscar_flush_failed(e);else flush_pending=1;return e;}
 int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
     int e=fsd_flush_wait();if(e){oscar_flush_failed(e);return e;}
     if(write && failed)return EIO;
@@ -275,6 +275,19 @@ int main(int argc,char **argv){
             assert(oscar_stat(a,&st)==(round%4==3?ENOENT:0));ok(oscar_stat(c,&st));assert(st.size==sizeof data/2);
         }
         if(stop_after>=0)_exit(78);
+    }else if(!strcmp(argv[2],"reuse")){
+        /* A file replaced again and again without a sync, as a program saving its settings does. The new copy's data
+         * goes elsewhere than the blocks the old one freed: data written there would wait for a commit first. */
+        unsigned char data[16384],back[16384];size_t n;
+        ok(oscar_sync());long before=flushes;
+        for(unsigned i=0;i<16;i++){
+            memset(data,(int)i,sizeof data);
+            ok(oscar_create("/new",0100644,0,0));ok(oscar_write("/new",0,data,sizeof data,&n));assert(n==sizeof data);
+            ok(oscar_rename("/new","/settings",0));ok(oscar_maintain());
+        }
+        long during=flushes-before;
+        ok(oscar_sync());ok(oscar_read("/settings",0,back,sizeof back,&n));assert(n==sizeof back && !memcmp(back,data,sizeof data));
+        printf("reuse: %ld flushes in 16 replacements\n",during);assert(during==0);
     }else if(!strcmp(argv[2],"flight-verify")){
         unsigned char data[40000],back[40000];size_t n;
         for(unsigned round=0;round<12;round++){

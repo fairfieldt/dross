@@ -52,6 +52,10 @@ E2FSCK="$fsck" python3 tests/check-recovery.py "$d/independent-replay.img"
 "$d/adapter-test" "$d/orphan.img" recover
 "$fsck" -fn "$d/orphan.img"
 # Commits in flight: requests served while one waits for its flush, then cut at writes through the run.
+# A file replaced again and again: no commit is forced.
+cp "$d/base.img" "$d/reuse.img"
+"$d/adapter-test" "$d/reuse.img" reuse
+"$fsck" -fn "$d/reuse.img"
 cp "$d/base.img" "$d/flight.img"
 "$d/adapter-test" "$d/flight.img" flight
 "$fsck" -fn "$d/flight.img"

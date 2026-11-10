@@ -166,6 +166,9 @@ extern bool ext4_read_is_data;
 void ext4_port_block_journaled(uint64_t block);
 /* Blocks stop belonging to anything. Until the journal forgets them, replay could write them again. */
 void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
+/* The first block from `block` on that file data can go into without a commit or checkpoint first, as far as the port
+ * knows: not freed since the last commit, nor journaled since the last checkpoint. The allocator prefers those. */
+uint64_t ext4_port_block_settled(uint64_t block);
 
 int ext4_block_init(struct ext4_blockdev *bdev);
 
