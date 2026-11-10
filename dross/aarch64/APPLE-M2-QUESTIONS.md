@@ -11,37 +11,49 @@ program ABI, Unix personality and software desktop. There is no need to ask
 whether this is a new C kernel or choose Mach versus seL4 before starting.
 The first target is J413/T8112; J415 is a separate board-validation task.
 
-## Decisions for the owner
+## Owner decisions, confirmed 2026-11-10
 
-1. **Which physical machine and recovery host?** Is the intended J413 the M2
-   machine called `hallow` in the ARM VM notes, or another Mac? We still need
-   RAM/SSD size, current OS/firmware, a host/cable for tethered work, and the
-   reservation/recovery arrangement. The repository only establishes that
-   `hallow` hosted M2 VM tests, not that it is this 13-inch Air or is available.
-2. **What defines the first deliverable?** Recommended: interactive Oscar on
-   the internal panel with the built-in keyboard/trackpad and RAM-loaded apps,
-   followed by USB-backed persistence/networking. If internal SSD or Wi-Fi is
-   required for the first demo, those tracks move onto its critical path.
-3. **What installation/storage scope is allowed?** Is there already an Asahi
-   or other custom-OS boot environment? Which boot volume may hold dross, and
-   is any exact partition available for later destructive storage tests?
-   Planning and RAM-only bring-up do not authorize repartitioning or testing
-   writes against macOS user data. A concrete layout/restore procedure should
-   precede installation changes.
-4. **What is the code-reuse policy?** Recommended: retain the MIT kernel and
-   owned interfaces; track third-party code and firmware by exact license and
-   source revision, with separately distributed bootloader dependencies.
-   Clarify whether separately licensed driver components are acceptable before
-   incorporating GPL-only implementations. A Rust translation does not by
-   itself settle provenance or licensing.
-5. **Is EL2 residency a product requirement?** Recommended: reuse dross at EL1
-   with a small, audited loader/entry setup and no new persistent monitor. If
-   virtualization or an EL2-resident kernel is required, decide that before
-   exception, memory and firmware ownership interfaces stabilize.
+1. **Machines:** `hallow` is the target 13-inch M2 Air; `pinkerton` is the
+   development and recovery host.
+2. **Initial system:** RAM-loaded apps are acceptable. Target external USB
+   persistence and wired Ethernet before Wi-Fi or internal ANS storage. The
+   interactive Oscar milestone still includes the internal display and built-in
+   keyboard/trackpad, while USB work can proceed in parallel after protection
+   and power foundations are ready.
+3. **Installation:** no custom-OS boot environment is installed. The owner
+   authorizes the small internal bootstrap modification while preserving the
+   existing macOS installation and user data. Inspect the disk and prepare the
+   exact allocation/recovery procedure before applying it. This decision does
+   not designate a macOS partition for destructive driver tests.
+4. **Peripherals:** reuse the Deck's Anker A8380 USB/Ethernet hub and, if suitable,
+   its SanDisk Cruzer. The [Deck notes](../deck/README.md#hardware-and-recovery)
+   identify RTL8153 `0bda:8153`, Cruzer serial `4C530000270104204405`, FAT UUID
+   `1E41-5AEB`, label `DROSSBOOT`. The existing CDC-ECM path has physical Deck
+   evidence. Recheck identity, contents and live use before relocation or writes;
+   preserve existing boot files and unique data. Hub hotplug is not part of the
+   initial acceptance.
+5. **Code reuse:** GPL reuse is acceptable; the project will move to GPL before
+   public release. Continue recording exact licenses and provenance. This
+   planning branch changes no license files.
+6. **Privilege level:** start dross at EL1, with explicit loader/entry EL2 setup
+   as needed. No persistent EL2 monitor is required. Native EL1 execution does
+   not imply running as a virtual machine.
 
-These decisions do not block the source refactoring, test-fixture work or
-interface design. Machine access and a recovery route do block physical
-acceptance; storage authority blocks write testing on that device.
+## Setup facts still to inspect
+
+- `hallow`'s RAM/SSD capacity, macOS/firmware versions, free space and actual
+  APFS/boot layout; these determine the minimal bootstrap allocation.
+- `pinkerton`'s recovery OS/tool prerequisites and the available USB data cable;
+  establish the recovery route before installing or testing payloads.
+- The Deck's current session/reservation and the Cruzer's current identity and
+  contents. Follow the [controller rules](../stability/HARDWARE.md#controller-reservations-five-and-deck)
+  for handoff; do not unplug the hub during a running dross session. A drive
+  accepted for booting on the Deck is not automatically empty scratch space.
+- A bounded reservation and recovery arrangement for native `hallow` boots.
+
+Resolve these through inventory and experiments, using available evidence before
+asking the owner for facts the machines can provide. The minimal bootstrap scope
+is already authorized; preserve macOS and user data throughout installation.
 
 ## Unknowns to resolve experimentally
 
@@ -57,8 +69,8 @@ acceptance; storage authority blocks write testing on that device.
 | Device coherency and MMIO ordering | Follow each binding, not one board-wide assumption | Prove CPU/device visibility under stress; use required device/nonposted attributes and cache synchronization. |
 | Firmware ownership | Preserve inherited firmware state until explicit takeover | Record which coprocessors/mappings remain active, what must be quiesced and which endpoint/version protocols apply. Avoid blanket DART, PMGR or coprocessor resets. |
 | MTP input | DockChannel HID with ASC/RTKit, DART and SMC reset support | Capture firmware version and the J413 `apple/tpmtfw-j413.bin` provisioning route; verify initialization, keyboard layout, trackpad reports and restart. Host-generated seat events do not settle this. |
-| USB convenience | One supported USB2 Ethernet/storage configuration | Prove port role/PHY/power initialization, xHCI adaptation and actual adapter protocol. USB4 support is not needed for the initial development link. |
-| Internal storage isolation | ANS2 with privileged SART/NVMMU enforcement | Determine enforceable register ownership and firmware memory lifetime. If full untrusted-driver isolation is not feasible initially, classify ANS as trusted and restrict its block clients to the approved partition. |
+| USB development link | Boot-attached Anker A8380 RTL8153 CDC-ECM and identified Cruzer, starting with USB2 | Prove M2 port role/PHY/power initialization, DART/xHCI adaptation and descriptors at the chosen speed. Deck evidence establishes a reusable device protocol, not the Apple host path. USB4 and hub hotplug are not initial dependencies. |
+| Internal storage isolation, deferred | ANS2 with privileged SART/NVMMU enforcement | Determine enforceable register ownership and firmware memory lifetime. If full untrusted-driver isolation is not feasible initially, classify ANS as trusted and restrict its block clients to an explicitly designated scratch partition. |
 | Reset, idle and thermal behavior | Bounded tests, watchdog/reset, SMC reporting; no deep suspend initially | Prove recovery from failed payloads, counter consistency across P/E cores, bounded idle wakeup and acceptable temperatures. Treat suspend/lid resume as a separate dependency graph. |
 
 ## Boundaries to retain in the handoff

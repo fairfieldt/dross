@@ -18,11 +18,36 @@ First establish observable, recoverable single-core execution; then AICv2 IRQs,
 timer/IPI FIQs and spin-table SMP; then capability-protected device access, DART
 and ASC/RTKit. Run Oscar's software desktop on the inherited framebuffer and add
 MTP/DockChannel keyboard and trackpad input before requiring accelerated graphics
-or internal SSD storage. USB networking/removable storage and ANS2 persistence
-follow as separate driver tracks. A usable laptop additionally requires power,
-thermal and recovery acceptance. Other M-series boards, AGX, suspend, audio,
+or internal SSD storage. USB Ethernet and removable persistence can proceed in
+parallel with input after the protection/power foundations; defer ANS2 storage
+and Wi-Fi. A usable laptop additionally requires power, thermal and recovery
+acceptance. Other M-series boards, AGX, suspend, audio,
 camera, Thunderbolt/USB4 and SEP are subsequent milestones, each requiring its
 own physical evidence.
+
+## Confirmed setup
+
+The owner confirmed these choices on 2026-11-10:
+
+- Target: `hallow`, the 13-inch M2 Air; development and recovery host: `pinkerton`.
+- Start the kernel at EL1 with RAM-loaded apps. Loader-side EL2 setup remains
+  necessary; a persistent EL2 monitor is not a product requirement.
+- No custom-OS boot environment is installed. A small internal bootstrap
+  installation is authorized, while preserving the existing macOS installation
+  and user data. Inspect the actual layout before choosing its allocation.
+- Reuse the Deck's Anker A8380 USB/Ethernet hub and, if suitable after inspecting
+  its contents and current use, its SanDisk Cruzer. Start with them attached at
+  boot; target USB Ethernet and external persistence before Wi-Fi or ANS2.
+- GPL code reuse is acceptable: the project will move to GPL before public
+  release. Keep exact source, license and firmware provenance; this planning
+  change does not itself relicense the repository.
+
+The [Deck hardware notes](../deck/README.md#hardware-and-recovery) identify the
+hub's RTL8153 (`0bda:8153`) and the Cruzer serial `4C530000270104204405`, FAT UUID
+`1E41-5AEB`, label `DROSSBOOT`. Those are identification hints to recheck, not
+permission to erase existing files. Coordinate the Deck handoff under its
+[controller reservation rules](../stability/HARDWARE.md#controller-reservations-five-and-deck);
+do not detach its hub during a running dross session.
 
 ## What the current code gives us
 
@@ -75,9 +100,11 @@ Pin the actual combination and file hashes in every hardware run manifest.
 | [M2 input architecture](https://asahilinux.org/2022/07/july-2022-release/), [M2 feature status](https://asahilinux.org/docs/platform/feature-support/m2/), [subsystem documentation](https://asahilinux.org/docs/platform/subsystems/) | Hardware dependencies and distinction between upstream and downstream support. |
 | [Scarlet](https://github.com/petitstrawberry/scarlet-project-applesilicon), [M2 bare-metal experiments](https://reflexive.space/apple-m2-bare-metal/), [Aura](https://github.com/aurora-silicon/aura) | Secondary references for Rust driver boundaries, small CPU experiments and alternative loader work. They are not dross acceptance evidence or required runtime dependencies. |
 
-The repository is MIT licensed. Check exact file/revision licenses before
-borrowing implementation: the inspected Linux DT/mailbox/RTKit/SART files offer
-MIT alternatives, while AIC, DART, ANS and Scarlet carry GPL notices. Current
+The reviewed repository is MIT licensed; the owner has approved GPL reuse and
+a transition to GPL before public release. Retaining an MIT-only implementation
+is therefore not a constraint on this port. Record exact file/revision licenses
+when borrowing implementation: the inspected Linux DT/mailbox/RTKit/SART files
+offer MIT alternatives, while AIC, DART, ANS and Scarlet carry GPL notices. Current
 m1n1 source also has GPL-2.0-or-later notices; do not assume older descriptions
 of the whole project as MIT still apply. Keep bootloader distribution provenance
 separate from decisions about incorporating code into dross. The
@@ -88,10 +115,13 @@ contributions to that project; it is not a substitute for a file-license audit.
 
 ### 0. Establish the machine and boot contract
 
-Identify J413, RAM/SSD configuration, installed firmware, current boot volumes,
-available host/cable/port and ownership/reservation method. Prepare a bounded
-test/recovery runbook. Capture the personalized FDT, supported CPU registers,
-memory reservations, framebuffer format and available console routes. Retain
+Inventory `hallow`'s J413 identity, RAM/SSD configuration, installed firmware and
+current boot volumes. Verify `pinkerton`'s recovery prerequisites, the physical
+data cable/port and the ownership/reservation method. Prepare a bounded
+test/recovery runbook and a concrete minimal internal bootstrap layout that
+preserves macOS and its data within the authorized scope. Capture the personalized
+FDT, supported CPU registers, memory reservations, framebuffer format and
+available console routes. Retain
 private machine dumps with secrets redacted from reusable fixtures. Pin m1n1,
 DT sources and firmware as one tested cohort.
 
@@ -99,6 +129,9 @@ Choose Linux Image entry and the existing `DROSSRV1` module bundle in the FDT
 initrd range. For development, adapt m1n1's `linux.py --compression none` loader;
 for autonomous boot, use its payload path or U-Boot `booti` while retaining the
 same ABI. Do not add an arm64 UEFI port merely to get the first boot.
+The loader may read payloads from external USB before handoff; dross still needs
+its own USB driver for access after handoff. RAM-loaded execution is the first
+milestone regardless of where the loader reads the bundle.
 
 **Acceptance:** a known-good payload boots repeatedly, logs can be retrieved,
 and an intentionally failed payload can be recovered to the existing OS. The
@@ -206,23 +239,36 @@ acceptance. The first interactive Oscar milestone ends here.
 
 ### 5. USB development link and removable persistence
 
+Begin this track alongside phase 4 once phase 3's DMA and power contracts are
+ready. The initial setup is the boot-attached Anker A8380 dock and SanDisk
+Cruzer from the Deck. Its notes record physical hub enumeration, Cruzer capacity
+reads and Ethernet traffic through RTL8153 configuration 2 (CDC-ECM). Reuse that
+existing driver path; a Realtek vendor-mode driver is not an initial dependency.
+These are Deck results, not proof of the M2 controller path or USB2 operation.
+
 Implement the minimum Apple PMGR/Type-C/PHY/DWC3 host path needed for one port,
 starting with USB2. Adapt the existing xHCI/usbd stack to platform MMIO, wired
 IRQs and DART-protected DMA. Its PCI discovery assumptions are not the Apple
-controller interface. Reuse CDC-ECM and block protocols for a known USB Ethernet
-adapter and a disposable USB disk; do not assume an arbitrary dongle is
-supported. Gadget-mode `dwc3d` is a separate alternative only if the selected
-development setup warrants it, and needs Apple wrapper/PHY work.
+controller interface. Recheck the adapter's descriptors at the selected link
+speed and retain the existing OETH and block service protocols. Identify the
+Cruzer by serial/UUID, inspect its contents, and preserve the Deck boot files
+and any unique data before assigning a scratch filesystem or region. Never use
+a remembered disk number or assume the drive is blank. Gadget-mode `dwc3d` is
+a separate alternative only if the selected development setup warrants it,
+and needs Apple wrapper/PHY work.
 
 **Acceptance:** authenticated SSH and a hashed transfer work over the selected
-adapter; unplug/replug and driver restart recover. fsd writes/syncs a scratch
-filesystem, a fresh boot reads it back, and an independent filesystem check
-passes. IRQ/DMA cleanup remains bounded. Internal macOS storage is not required
-for this milestone.
+boot-attached adapter, initially validating USB2 descriptors and traffic. fsd
+writes/syncs the designated scratch filesystem, a fresh boot reads it back, and
+an independent filesystem check passes. Driver failure quiesces DMA and a
+documented restart or reboot recovers without stale mappings. Hotplug requires
+its own later acceptance: the reviewed hub stack handles boot-attached devices.
+Internal macOS storage is not required for this milestone.
 
 ### 6. Internal ANS2 storage
 
-In parallel with phase 5, once phase 3 is stable, implement ANS2 initialization,
+Defer this track until the USB development path is accepted or a concrete
+internal-storage use case requires it. Then implement ANS2 initialization,
 ASC/RTKit, NVMMU command validation and SART allowlisting. Reuse NVMe queue/block
 protocol concepts where applicable, not PCI enumeration or unrestricted MMIO
 access to enforcement registers. If hardware register granularity prevents a
@@ -266,17 +312,20 @@ the planning review did not launch parallel agents.
 | C: firmware/input | ASC/RTKit, PMGR/SMC, MTP and seat | A/B through explicit transport interfaces | IRQs and protected DMA before physical input |
 | D: Oscar/build/validation | J413 packaging, framebuffer/scanout, app bundle, regression runners, manifests | A/B/C; use host/QEMU tests early | Phase 4 requires A and C, not internal SSD |
 
-After the first interactive desktop, free tracks for USB/network and ANS
-storage; keep a single owner for shared firmware code and the DMA ABI. Do not
-have multiple tracks independently redesign `syscall.rs`, `trap.S` or device
+Once the phase 3 protection/power interfaces are ready, move an available track
+to USB/network while built-in input continues; keep at most four active tracks.
+Defer ANS storage. Keep a single owner for shared firmware code and the DMA ABI.
+Do not have multiple tracks independently redesign `syscall.rs`, `trap.S` or device
 authority. Integrate small commits at the gates above. One task-owned worktree
 per concurrent task is enough; retire it after handoff while retaining commits
 and unique evidence.
 
 The critical path is boot/recovery → entry/MMIO/FIQ → SMP/kernel acceptance →
 protected firmware services → built-in input + inherited framebuffer →
-interactive Oscar. USB/ANS and longer-term laptop features branch from the
-shared foundations. There is no evidence yet for reliable calendar estimates.
+interactive Oscar. USB Ethernet/external persistence branches from the shared
+foundations and can arrive before built-in input; ANS and longer-term laptop
+features follow separately. There is no evidence yet for reliable calendar
+estimates.
 
 ## Regression and evidence policy
 
