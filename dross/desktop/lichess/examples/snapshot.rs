@@ -4,6 +4,7 @@ use std::io::Write;
 fn main() {
     let mut text = oscar_text::TextSystem::new(4 << 20);
     text.register(include_bytes!("../../fonts/NotoSans-Regular.ttf"));
+    text.register(include_bytes!("../../fonts/texgyretermes-regular.otf"));
     let mut ui = Ui::open(
         Headless::default(),
         UiOptions {
@@ -15,7 +16,10 @@ fn main() {
         },
     )
     .unwrap();
-    let _app = oscar_lichess::App::build(&mut ui);
+    let app = oscar_lichess::App::build(&mut ui);
+    if std::env::args().any(|arg| arg == "--flipped") {
+        ui.update(app.board, |board, _| board.set_rotated(true));
+    }
     ui.frame().unwrap();
     let mut file =
         std::fs::File::create(std::env::args().nth(1).expect("output PPM path")).unwrap();

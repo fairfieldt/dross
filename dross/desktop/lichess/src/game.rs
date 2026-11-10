@@ -172,7 +172,6 @@ impl Game {
                 let piece = self.board.piece_on(square);
                 let color = self.board.color_on(square);
                 Tile {
-                    caption: square.to_string(),
                     name: format!(
                         "{square}{}",
                         piece

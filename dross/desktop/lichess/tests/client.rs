@@ -186,6 +186,7 @@ fn rate_limit_and_stalled_connection() {
 fn ui() -> Ui<Headless> {
     let mut text = oscar_text::TextSystem::new(1 << 20);
     text.register(include_bytes!("../../fonts/NotoSans-Regular.ttf"));
+    text.register(include_bytes!("../../fonts/texgyretermes-regular.otf"));
     Ui::open(
         Headless::default(),
         UiOptions {
@@ -330,7 +331,14 @@ fn piece_artwork_has_transparent_antialiased_edges() {
         assert_eq!((image.width(), image.height()), (128, 128));
         assert_eq!(image.pixels()[3], 0, "transparent square corner");
         if tile.name.contains("White") {
-            assert!(image.pixels().chunks_exact(4).any(|p| p[3] > 200 && p[0] < 50 && p[1] < 50 && p[2] < 50), "white pieces retain their dark strokes: {}", tile.name);
+            assert!(
+                image
+                    .pixels()
+                    .chunks_exact(4)
+                    .any(|p| p[3] > 200 && p[0] < 50 && p[1] < 50 && p[2] < 50),
+                "white pieces retain their dark strokes: {}",
+                tile.name
+            );
         }
         assert!(
             image

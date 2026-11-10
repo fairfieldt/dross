@@ -64,7 +64,18 @@ impl App {
         let cancel = ui.add(row, Button::new(m::cancel()));
         let reconnect = ui.add(row, Button::new(m::reconnect()));
         let clocks = ui.add(body, Label::plain(""));
-        let board = ui.add(body, TileBoard::new(8, 8, "Chess board").unwrap());
+        let board = ui.add(
+            body,
+            TileBoard::new(8, 8, "Chess board")
+                .unwrap()
+                .axis_family(oscar_text::Family::Serif),
+        );
+        ui.update(board, |board, _| {
+            board.set_axes(
+                ('a'..='h').map(|c| format!("{c}")).collect(),
+                (1..=8).rev().map(|r| format!("{r}")).collect(),
+            )
+        });
         ui.set_flex(board, 1);
         let tools = ui.add(body, Row::new().gap(6));
         let flip = ui.add(tools, Button::new(m::flip()));

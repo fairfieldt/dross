@@ -2,8 +2,8 @@
 
 `oscar-lichess` uses Oscar widgets, windows, native TCP, and certificate-verified
 TLS. There is no web view. The reusable `oscar_ui::widgets::TileBoard` provides
-square layout, transparent, antialiased artwork, captions, model-index rotation, pointer
-capture, click/drag activation, arrow-key navigation, Enter/Space activation,
+square layout, transparent, antialiased artwork, edge coordinates, model-index
+rotation, pointer capture, click/drag activation, arrow-key navigation, Enter/Space activation,
 and named cell semantics. Chess rules come from the MIT-licensed `cozy-chess`;
 there is no engine, evaluation, or move advice.
 
@@ -19,7 +19,10 @@ color, including selection and legal-move highlights.
 
 Open Lichess from the launcher. For local practice, select or drag a piece to
 its destination; arrow keys and Enter also choose squares. Flip board changes
-orientation. Choose promotion before moving a pawn to its last rank.
+orientation; rank numbers and file letters stay on the outer edges. Coordinates
+use the existing TeX Gyre Termes serif font from the desktop font bundle
+(`file/texgyretermes-regular.otf`), with normal fallback if it is absent.
+Choose promotion before moving a pawn to its last rank.
 
 To log in, use your normal browser to create a personal access token at
 https://lichess.org/account/oauth/token with **Play with the Board API**

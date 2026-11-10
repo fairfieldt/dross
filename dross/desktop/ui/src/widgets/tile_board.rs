@@ -5,14 +5,14 @@ use crate::{
     Size, State, Widget,
 };
 use alloc::{string::String, vec::Vec};
-use oscar_text::TextLayout;
+use oscar_text::{Family, Style, TextLayout};
+
+const AXIS_GUTTER: u32 = 22;
 
 #[derive(Clone, Debug, Default)]
 pub struct Tile {
     pub name: String,
     pub icon: Option<super::RgbaPicture>,
-    /// A short coordinate or label, painted in the tile’s corner.
-    pub caption: String,
     pub highlighted: bool,
 }
 
@@ -26,7 +26,10 @@ pub struct TileBoard {
     cursor: usize,
     pressed: Option<usize>,
     size: Size,
-    captions: Vec<TextLayout>,
+    axes: Option<(Vec<String>, Vec<String>)>,
+    axis_family: Family,
+    column_labels: Vec<TextLayout>,
+    row_labels: Vec<TextLayout>,
 }
 impl TileBoard {
     /// Invalid dimensions are rejected rather than allowing unbounded layout or allocation.
@@ -44,14 +47,34 @@ impl TileBoard {
             cursor: 0,
             pressed: None,
             size: Size::default(),
-            captions: Vec::new(),
+            axes: None,
+            axis_family: Family::Sans,
+            column_labels: Vec::new(),
+            row_labels: Vec::new(),
         })
     }
     pub fn set_tiles(&mut self, tiles: Vec<Tile>) {
         if tiles.len() == self.tiles.len() {
             self.tiles = tiles;
-            self.captions.clear();
         }
+    }
+    /// Labels follow the model’s columns and rows when the view rotates.
+    /// They are drawn once on the left and bottom edges, outside the tiles.
+    pub fn set_axes(&mut self, columns: Vec<String>, rows: Vec<String>) {
+        if columns.len() == self.columns && rows.len() == self.rows {
+            self.axes = Some((columns, rows));
+            self.column_labels.clear();
+            self.row_labels.clear();
+        }
+    }
+    pub fn axis_family(mut self, family: Family) -> Self {
+        self.axis_family = family;
+        self.column_labels.clear();
+        self.row_labels.clear();
+        self
+    }
+    fn gutter(&self) -> u32 {
+        if self.axes.is_some() { AXIS_GUTTER } else { 0 }
     }
     pub fn set_selected(&mut self, selected: Option<usize>) {
         self.selected = selected.filter(|i| *i < self.tiles.len());
@@ -63,7 +86,8 @@ impl TileBoard {
         self.rotated
     }
     fn cell_size(&self) -> u32 {
-        (self.size.width / self.columns as u32).min(self.size.height / self.rows as u32)
+        (self.size.width.saturating_sub(self.gutter()) / self.columns as u32)
+            .min(self.size.height.saturating_sub(self.gutter()) / self.rows as u32)
     }
     fn rect(&self, index: usize) -> Rect {
         let shown = if self.rotated {
@@ -72,8 +96,17 @@ impl TileBoard {
             index
         };
         let side = self.cell_size();
-        let left = (self.size.width - side * self.columns as u32) / 2;
-        let top = (self.size.height - side * self.rows as u32) / 2;
+        let left = (self
+            .size
+            .width
+            .saturating_sub(side * self.columns as u32 + self.gutter()))
+            / 2
+            + self.gutter().min(self.size.width);
+        let top = self
+            .size
+            .height
+            .saturating_sub(side * self.rows as u32 + self.gutter())
+            / 2;
         Rect::new(
             (left + shown as u32 % self.columns as u32 * side) as i32,
             (top + shown as u32 / self.columns as u32 * side) as i32,
@@ -97,19 +130,25 @@ impl TileBoard {
 }
 impl Widget for TileBoard {
     fn measure(&mut self, cx: &mut Cx, p: Proposal) -> Size {
-        if self.captions.len() != self.tiles.len() {
-            let (text, style) = cx.interface_text(10);
-            self.captions = self
-                .tiles
-                .iter()
-                .map(|t| text.layout(&t.caption, &style, None))
-                .collect();
+        if let Some((columns, rows)) = &self.axes {
+            if self.column_labels.is_empty() {
+                let (text, style) = cx.interface_text(14);
+                let style = Style {
+                    family: self.axis_family,
+                    ..style
+                };
+                self.column_labels = columns
+                    .iter()
+                    .map(|s| text.layout(s, &style, None))
+                    .collect();
+                self.row_labels = rows.iter().map(|s| text.layout(s, &style, None)).collect();
+            }
         }
-        let side = (p.width.unwrap_or(480) / self.columns as u32)
-            .min(p.height.unwrap_or(480) / self.rows as u32);
+        let side = (p.width.unwrap_or(480).saturating_sub(self.gutter()) / self.columns as u32)
+            .min(p.height.unwrap_or(480).saturating_sub(self.gutter()) / self.rows as u32);
         Size {
-            width: side * self.columns as u32,
-            height: side * self.rows as u32,
+            width: side * self.columns as u32 + self.gutter(),
+            height: side * self.rows as u32 + self.gutter(),
         }
     }
     fn arrange(&mut self, _: &mut Cx, size: Size) {
@@ -141,13 +180,47 @@ impl Widget for TileBoard {
                     ),
                 );
             }
-            if let Some(label) = self.captions.get(index) {
-                if r.w >= 32 {
-                    cx.text(label, r.x + 2, r.y + 1, 0x253025);
-                }
-            }
             if cx.focused() && self.cursor == index && r.w > 6 {
                 cx.focus_ring(Rect::new(r.x + 3, r.y + 3, r.w - 6, r.h - 6));
+            }
+        }
+        if self.cell_size() >= 16 && self.axes.is_some() {
+            let top_left = self.rect(if self.rotated {
+                self.tiles.len() - 1
+            } else {
+                0
+            });
+            let side = self.cell_size() as i32;
+            let scale = cx.scale();
+            let ink = cx.ink();
+            for (index, label) in self.column_labels.iter().enumerate() {
+                let shown = if self.rotated {
+                    self.columns - 1 - index
+                } else {
+                    index
+                };
+                let width = label.width().div_ceil(scale) as i32;
+                cx.text(
+                    label,
+                    top_left.x + shown as i32 * side + (side - width) / 2,
+                    top_left.y + self.rows as i32 * side + 3,
+                    ink,
+                );
+            }
+            for (index, label) in self.row_labels.iter().enumerate() {
+                let shown = if self.rotated {
+                    self.rows - 1 - index
+                } else {
+                    index
+                };
+                let width = label.width().div_ceil(scale) as i32;
+                let height = label.height().div_ceil(scale) as i32;
+                cx.text(
+                    label,
+                    top_left.x - 7 - width,
+                    top_left.y + shown as i32 * side + (side - height) / 2,
+                    ink,
+                );
             }
         }
     }
