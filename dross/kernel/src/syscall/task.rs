@@ -461,7 +461,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 a[1],
                 &[
                     thread.tid as u64,
-                    thread.cpu as u64,
+                    thread.cpu_index() as u64,
                     time::ticks_to_ns(thread.cpu_ticks.load(core::sync::atomic::Ordering::Relaxed)),
                     thread.tls.load(core::sync::atomic::Ordering::Relaxed),
                     thread.clear_tid.load(core::sync::atomic::Ordering::Relaxed),

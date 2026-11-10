@@ -464,11 +464,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::THREAD_START => {
             let cpu = if a[2] == u64::MAX {
-                sched::pick_cpu()
+                sched::ANY_CPU
             } else {
                 u32::try_from(a[2]).map_err(|_| Error::InvalidArgs)?
             };
-            if cpu >= crate::smp::online() {
+            if cpu != sched::ANY_CPU && cpu >= crate::smp::online() {
                 return Err(Error::InvalidArgs);
             }
             let thread = sched::spawn_owned(p.clone(), cpu, a[0], a[1], a[3])?;
@@ -782,11 +782,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::THREAD_CREATE => {
             let cpu = if a[3] == u64::MAX {
-                sched::pick_cpu()
+                sched::ANY_CPU
             } else {
                 u32::try_from(a[3]).map_err(|_| Error::InvalidArgs)?
             };
-            if cpu >= crate::smp::online() {
+            if cpu != sched::ANY_CPU && cpu >= crate::smp::online() {
                 return Err(Error::InvalidArgs);
             }
             let t = sched::spawn_user(p.clone(), cpu, a[0], a[1], a[2])?;
@@ -920,7 +920,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             // Not this CPU: a service worker runs on its caller's, and a thread never moves from where it starts.
             let thread = sched::spawn_snapshot(
                 target,
-                sched::pick_cpu(),
+                sched::ANY_CPU,
                 context.registers,
                 context.tls,
                 startup(&p, a[3])?,
@@ -1024,7 +1024,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 rights::EXECUTE | rights::WRITE
             )?;
             let cpu = if a[2] == u64::MAX {
-                sched::pick_cpu()
+                sched::ANY_CPU
             } else {
                 u32::try_from(a[2]).map_err(|_| Error::InvalidArgs)?
             };
@@ -1134,7 +1134,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 rights::EXECUTE | rights::WRITE
             )?;
             let cpu = if a[4] == u64::MAX {
-                sched::pick_cpu()
+                sched::ANY_CPU
             } else {
                 u32::try_from(a[4]).map_err(|_| Error::InvalidArgs)?
             };
@@ -1206,11 +1206,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let name = copy_in(&p, a[1], a[2].min(64))?;
             let name = core::str::from_utf8(&name).map_err(|_| Error::InvalidArgs)?;
             let cpu = if a[4] == u64::MAX {
-                sched::pick_cpu()
+                sched::ANY_CPU
             } else {
                 u32::try_from(a[4]).map_err(|_| Error::InvalidArgs)?
             };
-            if cpu >= crate::smp::online() {
+            if cpu != sched::ANY_CPU && cpu >= crate::smp::online() {
                 return Err(Error::InvalidArgs);
             }
             let selected = if a[5] == 0 {

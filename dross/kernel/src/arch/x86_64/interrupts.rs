@@ -279,10 +279,10 @@ static AUDIT_NMI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32:
 /// Sends an NMI to `t`'s CPU and says where it was taken (2 user mode, 3 kernel, 1 not seen in 100 ms).
 #[cfg(feature = "audit-test")]
 pub fn audit_nmi(t: &crate::sched::Thread) -> u64 {
-    if t.cpu == cpu::index() || AUDIT_NMI.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    if t.cpu_index() == cpu::index() || AUDIT_NMI.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return 0;
     }
-    apic::send_ipi(cpu::APIC_IDS[t.cpu as usize].load(Ordering::Acquire), apic::ICR_NMI);
+    apic::send_ipi(cpu::APIC_IDS[t.cpu_index() as usize].load(Ordering::Acquire), apic::ICR_NMI);
     let end = crate::time::now_ns() + 100_000_000;
     while AUDIT_NMI.load(Ordering::Acquire) == 1 && crate::time::now_ns() < end {
         core::hint::spin_loop();
