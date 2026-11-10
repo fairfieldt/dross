@@ -2,10 +2,18 @@
 
 `oscar-lichess` uses Oscar widgets, windows, native TCP, and certificate-verified
 TLS. There is no web view. The reusable `oscar_ui::widgets::TileBoard` provides
-square layout, bounded mask icons, captions, model-index rotation, pointer
+square layout, transparent, antialiased artwork, captions, model-index rotation, pointer
 capture, click/drag activation, arrow-key navigation, Enter/Space activation,
 and named cell semantics. Chess rules come from the MIT-licensed `cozy-chess`;
 there is no engine, evaluation, or move advice.
+
+The pieces use Colin M. L. Burnett’s classic Cburnett design, also familiar
+from Lichess. The artwork is licensed separately under CC BY-SA 3.0; see
+[asset attribution](assets/cburnett/ATTRIBUTION.md) and the accompanying license.
+The checked-in SVG originals and offline rasterization script retain editable
+source; the native executable embeds transparent RGBA sprites and needs no SVG
+renderer or downloaded assets. The toolkit composites them over every square
+color, including selection and legal-move highlights.
 
 ## Use
 

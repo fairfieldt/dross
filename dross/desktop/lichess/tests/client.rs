@@ -320,3 +320,25 @@ fn game_stream_move_resign_and_reconnect_requests() {
         .is_err()
     );
 }
+
+#[test]
+fn piece_artwork_has_transparent_antialiased_edges() {
+    let game = Game::default();
+    let tiles = game.tiles();
+    for tile in tiles.iter().filter(|t| t.icon.is_some()) {
+        let image = tile.icon.as_ref().unwrap();
+        assert_eq!((image.width(), image.height()), (128, 128));
+        assert_eq!(image.pixels()[3], 0, "transparent square corner");
+        if tile.name.contains("White") {
+            assert!(image.pixels().chunks_exact(4).any(|p| p[3] > 200 && p[0] < 50 && p[1] < 50 && p[2] < 50), "white pieces retain their dark strokes: {}", tile.name);
+        }
+        assert!(
+            image
+                .pixels()
+                .chunks_exact(4)
+                .any(|p| p[3] > 0 && p[3] < 255)
+        );
+        assert!(image.pixels().chunks_exact(4).any(|p| p[3] == 255));
+    }
+    assert!(oscar_ui::widgets::RgbaPicture::new(1, 1, vec![0; 3]).is_none());
+}

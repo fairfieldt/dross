@@ -1,4 +1,4 @@
-//! A rectangular board with square tiles, mask icons, pointer capture and keyboard navigation.
+//! A rectangular board with square tiles, transparent images, pointer capture and keyboard navigation.
 //! Indices always refer to the model, including when the view is rotated.
 use crate::{
     Action, Cx, Event, Handled, InputEvent, Item, Key, PaintCx, Proposal, Rect, Role, Semantics,
@@ -7,18 +7,10 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
 
-/// A small monochrome silhouette, scaled with the tile. Bit zero is the leftmost pixel.
-#[derive(Clone, Debug)]
-pub struct TileMask {
-    pub width: u8,
-    pub rows: Vec<u16>,
-    pub ink: u32,
-    pub edge: u32,
-}
 #[derive(Clone, Debug, Default)]
 pub struct Tile {
     pub name: String,
-    pub icon: Option<TileMask>,
+    pub icon: Option<super::RgbaPicture>,
     /// A short coordinate or label, painted in the tile’s corner.
     pub caption: String,
     pub highlighted: bool,
@@ -136,46 +128,18 @@ impl Widget for TileBoard {
                 0x809477
             };
             cx.fill(r, color);
-            if let Some(icon) = &tile.icon {
-                let width = u32::from(icon.width.min(16));
-                let height = icon.rows.len().min(32) as u32;
-                if width != 0 && height != 0 {
-                    let unit =
-                        (r.w.saturating_sub(14) / width).min(r.h.saturating_sub(22) / height);
-                    let x = r.x + (r.w.saturating_sub(unit * width) / 2) as i32;
-                    let y = r.y + ((r.h.saturating_sub(unit * height) + 10) / 2) as i32;
-                    // Outline keeps either color distinct against every tile.
-                    for (row, bits) in icon.rows.iter().take(height as usize).enumerate() {
-                        for col in 0..width {
-                            if bits & (1 << col) != 0 && unit > 0 {
-                                cx.fill(
-                                    Rect::new(
-                                        x + (col * unit) as i32 - 1,
-                                        y + row as i32 * unit as i32 - 1,
-                                        unit + 2,
-                                        unit + 2,
-                                    ),
-                                    icon.edge,
-                                );
-                            }
-                        }
-                    }
-                    for (row, bits) in icon.rows.iter().take(height as usize).enumerate() {
-                        for col in 0..width {
-                            if bits & (1 << col) != 0 && unit > 0 {
-                                cx.fill(
-                                    Rect::new(
-                                        x + (col * unit) as i32,
-                                        y + row as i32 * unit as i32,
-                                        unit,
-                                        unit,
-                                    ),
-                                    icon.ink,
-                                );
-                            }
-                        }
-                    }
-                }
+            if let Some(icon) = tile.icon.as_ref().filter(|_| r.w > 8 && r.h > 8) {
+                let side = r.w.saturating_sub(8);
+                let (width, height) = super::picture::fit(icon.width(), icon.height(), side, side);
+                cx.rgba_image(
+                    icon,
+                    Rect::new(
+                        r.x + (r.w - width) as i32 / 2,
+                        r.y + (r.h - height) as i32 / 2,
+                        width,
+                        height,
+                    ),
+                );
             }
             if let Some(label) = self.captions.get(index) {
                 if r.w >= 32 {

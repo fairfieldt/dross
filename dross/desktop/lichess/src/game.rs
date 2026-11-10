@@ -4,7 +4,7 @@ use alloc::{
     vec::Vec,
 };
 use cozy_chess::{Board, Color, Piece, Square, util::parse_uci_move};
-use oscar_ui::widgets::{Tile, TileMask};
+use oscar_ui::widgets::{RgbaPicture, Tile};
 use serde_json::Value;
 
 pub struct Game {
@@ -200,28 +200,22 @@ impl Game {
         )
     }
 }
-fn icon(piece: Piece, color: Color) -> TileMask {
-    // Original silhouettes; no downloaded artwork or dependence on chess font coverage.
-    let rows: &[u16] = match piece {
-        Piece::Pawn => &[0, 0x38, 0x7c, 0x7c, 0x38, 0x38, 0x7c, 0xfe, 0xfe],
-        Piece::Knight => &[0x18, 0x3c, 0x7e, 0x66, 0x7f, 0x1f, 0x3c, 0x7e, 0xff],
-        Piece::Bishop => &[0x10, 0x38, 0x6c, 0x76, 0x3c, 0x18, 0x3c, 0x7e, 0xff],
-        Piece::Rook => &[0xdb, 0xdb, 0xff, 0x7e, 0x3c, 0x3c, 0x7e, 0xff, 0xff],
-        Piece::Queen => &[0x92, 0xdb, 0xff, 0x7e, 0x7e, 0x3c, 0x7e, 0xff, 0xff],
-        Piece::King => &[0x18, 0x7e, 0x18, 0x7e, 0xff, 0x7e, 0x3c, 0x7e, 0xff],
+fn icon(piece: Piece, color: Color) -> RgbaPicture {
+    // Source, author and CC BY-SA 3.0 terms: assets/cburnett/ATTRIBUTION.md.
+    // The SVG originals are rasterized offline, so native builds need no SVG library.
+    let bytes: &'static [u8] = match (piece, color) {
+        (Piece::Pawn, Color::White) => include_bytes!("../assets/cburnett/Chess_plt45.rgba"),
+        (Piece::Knight, Color::White) => include_bytes!("../assets/cburnett/Chess_nlt45.rgba"),
+        (Piece::Bishop, Color::White) => include_bytes!("../assets/cburnett/Chess_blt45.rgba"),
+        (Piece::Rook, Color::White) => include_bytes!("../assets/cburnett/Chess_rlt45.rgba"),
+        (Piece::Queen, Color::White) => include_bytes!("../assets/cburnett/Chess_qlt45.rgba"),
+        (Piece::King, Color::White) => include_bytes!("../assets/cburnett/Chess_klt45.rgba"),
+        (Piece::Pawn, Color::Black) => include_bytes!("../assets/cburnett/Chess_pdt45.rgba"),
+        (Piece::Knight, Color::Black) => include_bytes!("../assets/cburnett/Chess_ndt45.rgba"),
+        (Piece::Bishop, Color::Black) => include_bytes!("../assets/cburnett/Chess_bdt45.rgba"),
+        (Piece::Rook, Color::Black) => include_bytes!("../assets/cburnett/Chess_rdt45.rgba"),
+        (Piece::Queen, Color::Black) => include_bytes!("../assets/cburnett/Chess_qdt45.rgba"),
+        (Piece::King, Color::Black) => include_bytes!("../assets/cburnett/Chess_kdt45.rgba"),
     };
-    TileMask {
-        width: 8,
-        rows: rows.into(),
-        ink: if color == Color::White {
-            0xfffbef
-        } else {
-            0x24262b
-        },
-        edge: if color == Color::White {
-            0x24262b
-        } else {
-            0xfffbef
-        },
-    }
+    RgbaPicture::from_static(128, 128, bytes).expect("checked-in RGBA piece dimensions")
 }

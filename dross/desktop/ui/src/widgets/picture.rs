@@ -84,3 +84,51 @@ fn scale(source_width: u32, source_height: u32, width: u32, height: u32, out: &m
         }
     }
 }
+
+/// Straight RGBA pixels, retaining transparency when drawn over a widget’s background.
+/// Static artwork is borrowed; owned artwork is shared when cloned.
+#[derive(Clone, Debug)]
+pub struct RgbaPicture {
+    width: u32,
+    height: u32,
+    pixels: alloc::sync::Arc<RgbaPixels>,
+}
+#[derive(Debug)]
+enum RgbaPixels {
+    Static(&'static [u8]),
+    Owned(Vec<u8>),
+}
+impl RgbaPicture {
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        Self::make(width, height, RgbaPixels::Owned(pixels))
+    }
+    pub fn from_static(width: u32, height: u32, pixels: &'static [u8]) -> Option<Self> {
+        Self::make(width, height, RgbaPixels::Static(pixels))
+    }
+    fn make(width: u32, height: u32, pixels: RgbaPixels) -> Option<Self> {
+        let len = match &pixels {
+            RgbaPixels::Static(p) => p.len(),
+            RgbaPixels::Owned(p) => p.len(),
+        };
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (width != 0 && height != 0 && expected == len).then(|| Self {
+            width,
+            height,
+            pixels: alloc::sync::Arc::new(pixels),
+        })
+    }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn pixels(&self) -> &[u8] {
+        match self.pixels.as_ref() {
+            RgbaPixels::Static(p) => p,
+            RgbaPixels::Owned(p) => p,
+        }
+    }
+}
