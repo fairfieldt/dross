@@ -18,7 +18,9 @@ p.add_argument('--port',help='board UART; omitted for QEMU')
 p.add_argument('--seconds',type=int,default=600)
 p.add_argument('--initrd',type=Path,help='optional GL module bundle')
 p.add_argument('--completion-marker',default='compositor-cost all rows flushed')
-a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
+a=p.parse_args()
+if a.initrd and not a.port: p.error('GL bundles require --port; the QEMU check is CPU-only')
+a.out.mkdir(parents=True,exist_ok=False)
 marker=a.completion_marker.encode()
 if a.port:
     cmd=[sys.executable,str(Path(__file__).with_name('run-unmatched.py')),str(a.image),'--port',a.port,'--log',str(a.out/'uart.log'),'--expect',marker.decode(),'--live','--timeout',str(a.seconds)]

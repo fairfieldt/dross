@@ -24,6 +24,7 @@ p.add_argument('--loader',type=Path,required=True)
 a=p.parse_args()
 a.out=a.out.resolve();a.mesa=a.mesa.resolve();a.loader=a.loader.resolve();a.evidence=a.evidence.resolve()
 a.evidence.mkdir(parents=True,exist_ok=True)
+if any(a.evidence.iterdir()): p.error('choose an empty evidence directory; existing logs are preserved')
 work=a.out/'gl';tools=work/'tools';tools.mkdir(parents=True,exist_ok=True)
 cc=tools/'cc'
 cc.write_text('''#!/bin/sh

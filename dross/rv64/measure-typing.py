@@ -19,6 +19,7 @@ p.add_argument('--evidence',type=Path,required=True)
 a=p.parse_args()
 a.out=a.out.resolve();a.evidence=a.evidence.resolve()
 a.out.mkdir(parents=True,exist_ok=True);a.evidence.mkdir(parents=True,exist_ok=True)
+if any(a.evidence.iterdir()): p.error('choose an empty evidence directory; existing logs are preserved')
 env=os.environ.copy()
 env['CARGO_TARGET_DIR']=str(a.out)
 if sys.platform=='darwin':
