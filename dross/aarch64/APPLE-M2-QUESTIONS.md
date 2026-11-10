@@ -41,15 +41,24 @@ The first target is J413/T8112; J415 is a separate board-validation task.
 
 ## Setup facts still to inspect
 
-- `hallow`'s RAM/SSD capacity, macOS/firmware versions, free space and actual
-  APFS/boot layout; these determine the minimal bootstrap allocation.
-- `pinkerton`'s recovery OS/tool prerequisites and the available USB data cable;
-  establish the recovery route before installing or testing payloads.
-- The Deck's current session/reservation and the Cruzer's current identity and
-  contents. Follow the [controller rules](../stability/HARDWARE.md#controller-reservations-five-and-deck)
-  for handoff; do not unplug the hub during a running dross session. A drive
-  accepted for booting on the Deck is not automatically empty scratch space.
-- A bounded reservation and recovery arrangement for native `hallow` boots.
+- The [initial inventory and host setup](apple/README.md) confirm J413/Mac14,2,
+  24 GiB RAM, 1 TB internal SSD, macOS 26.5.1 and firmware `mBoot-18000.120.36`.
+  The macOS APFS physical store is `disk0s2`, initially 994.66 GB with about
+  189 GB free. Its snapshot-constrained minimum equals its current size.
+- The owner authenticated the installer and approved deleting local snapshot
+  `com.apple.TimeMachine.2026-11-07-105316.local` after the active backup finishes,
+  then rechecking limits. No other snapshot deletion is authorized. The bootstrap
+  allocation and Recovery authorization still need to be completed.
+- Pinkerton runs macOS 27.0.1. The data cable and C922 camera are visible and a
+  physical-screen capture succeeded. Actual m1n1 proxy and DFU recovery behavior
+  still need verification before native payload testing.
+- The owner moved the Deck peripherals to hallow. The expected Cruzer serial
+  is present with 8.6 GB EFI and 119.4 GB Linux partitions, and RTL8153 is using
+  configuration 2. Read-only filesystem inspection over SSH was restricted by
+  macOS Files and Folders permissions; inspect through an authorized local
+  Terminal before changing any files. Existing contents still need review.
+- `hallow` is registered in gpuq as a controller resource on `ms.tdf.sh`. Use its
+  lease for native boot and storage changes; prove the bounded recovery path.
 
 Resolve these through inventory and experiments, using available evidence before
 asking the owner for facts the machines can provide. The minimal bootstrap scope

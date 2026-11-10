@@ -3,6 +3,9 @@
 dross on QEMU's `virt` machine: native programs, Linux programs through `unixd`, and a virtio disk, network, display and
 input through `virtiod`. QEMU loads the kernel directly, with no firmware. There's no physical board.
 
+Native Apple Silicon work starts with the [M2 Air setup](apple/README.md).
+The host tools and inventory are validated; native dross boot acceptance is pending.
+
 ## Build and run
 
 For persistent phone-layout desktop or the smaller disk-free input checks, use
