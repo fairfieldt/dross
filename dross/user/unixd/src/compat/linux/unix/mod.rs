@@ -46,6 +46,9 @@ pub struct State {
     pub sid: AtomicU32,
     pub pending: AtomicU64,
     pub term_signal: AtomicU32,
+    /// It ended itself with exit_group, so its code is its exit status. Otherwise it was ended from outside: by the
+    /// kernel for memory it couldn't be given on a fault, or by a native service, with SIGKILL's code.
+    pub exit_called: AtomicBool,
     pub wait_event: AtomicU32,
     pub stopped: WaitCell<bool>,
     pub ctty: Mutex<Option<Arc<pty::Pty>>>,
@@ -87,6 +90,7 @@ impl State {
             sid: AtomicU32::new(0),
             pending: AtomicU64::new(0),
             term_signal: AtomicU32::new(0),
+            exit_called: AtomicBool::new(false),
             wait_event: AtomicU32::new(0),
             stopped: WaitCell::new(false),
             ctty: Mutex::new(None),

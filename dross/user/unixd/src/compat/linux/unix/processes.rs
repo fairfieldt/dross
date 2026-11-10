@@ -357,7 +357,13 @@ fn wait_for(
             let (signal, cpu) = state(p).children.with(|v| {
                 v.iter().find(|c| c.pid() == pid).map_or((0, 0), |c| {
                     let cpu = if exited { c.cpu_tsc() + state(c).children_cpu.load(Ordering::Relaxed) } else { 0 };
-                    (state(c).term_signal.load(Ordering::Relaxed), cpu)
+                    let mut signal = state(c).term_signal.load(Ordering::Relaxed);
+                    // Ended from outside with SIGKILL's code (128 + 9), as the kernel ends a process whose page fault
+                    // it can't pay for: a parent sees SIGKILL, as it would see Linux's out-of-memory killer.
+                    if signal == 0 && exited && code == 137 && !state(c).exit_called.load(Ordering::Acquire) {
+                        signal = 9;
+                    }
+                    (signal, cpu)
                 })
             });
             let status = if !exited {

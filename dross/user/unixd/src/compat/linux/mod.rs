@@ -630,6 +630,7 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         298 => Err(ENOSYS),
         60 => exit_thread(),
         231 => {
+            unix::state(p).exit_called.store(true, core::sync::atomic::Ordering::Release);
             sched::current_call()
                 .exit(a[0] as i32 as i64, true)
                 .map_err(call_errno)?;

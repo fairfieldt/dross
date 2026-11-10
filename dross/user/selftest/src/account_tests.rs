@@ -24,6 +24,91 @@ pub fn probe(boot: &Bootstrap) -> i32 {
     assert_eq!(sys::mem_create(APP_LIMIT, 0), Err(Error::NoMemory));
     0
 }
+/// Demand-zero memory past what its account allows, touched a page at a time: the first fault the account can't pay
+/// for must end this process. Returns only if it wasn't ended.
+pub fn oom_touch() -> i32 {
+    let size = OOM_TOUCHED;
+    // Demand-zero memory is made on an account handle: a child of this process's own, so its charges reach that limit.
+    let account = sys::account_child(Handle(0), u64::MAX).unwrap();
+    let memory = sys::mem_create_in(account, size, vm::PAGED).unwrap();
+    let at = sys::vm_map(memory, 0, size, 0, vm::READ | vm::WRITE).unwrap();
+    for offset in (0..size).step_by(4096) {
+        // SAFETY: inside the mapping just made.
+        unsafe { ((at + offset) as *mut u8).write_volatile(1) };
+    }
+    println!("selftest: oom-touch touched {} MiB under a {} MiB account and was not ended", size >> 20, OOM_LIMIT >> 20);
+    1
+}
+/// The account the out-of-memory checks run in, and how much demand-zero memory their child touches.
+const OOM_LIMIT: u64 = 32 << 20;
+const OOM_TOUCHED: u64 = 128 << 20;
+/// The kernel log from `cursor` on; moves `cursor` past it.
+fn log_since(system: Handle, cursor: &mut u64) -> alloc::string::String {
+    let mut text = alloc::string::String::new();
+    let mut record = [0u8; 4096];
+    while let Ok(n) = sys::raw(dross_abi::sys::LOG_READ,
+        [system.0 as u64, cursor as *mut u64 as u64, record.as_mut_ptr() as u64, record.len() as u64, 0, 0]) {
+        text.push_str(&alloc::string::String::from_utf8_lossy(&record[..n as usize]));
+    }
+    text
+}
+/// Runs a child made by `spawn` in a fresh account of OOM_LIMIT and checks that it ends with `want`, that the kernel says
+/// it killed a process for a page it couldn't give (this one, when `own` names it), and that the account empties.
+fn oom_case(t: &mut Tally, system: Handle, image: Handle, name: &str, want: i64, own: bool, spawn: impl FnOnce(Handle) -> Handle) {
+    let mut cursor = 0;
+    log_since(system, &mut cursor);
+    let account = sys::account_create(system, OOM_LIMIT).unwrap();
+    let child = spawn(account);
+    let pid = sys::process_info(child).unwrap().pid;
+    let code = sys::process_wait(child, sys::after_ms(20_000));
+    sys::close(child).unwrap();
+    let log = log_since(system, &mut cursor);
+    let line = if own { alloc::format!("paging: out of memory for a page of pid {pid} (") } else { "paging: out of memory for a page of pid ".into() };
+    let logged = log.lines().any(|l| l.contains(line.as_str()) && l.ends_with("; killed"));
+    let deadline = sys::after_ms(2000);
+    while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < deadline { sys::yield_now(); }
+    let left = sys::account_info(account).unwrap()[0];
+    // The account still serves a new process once the killed one is gone.
+    let again = bootstrap::spawn_in(account, image, "oom-after", Builder::default().value("mode", "exit42"), u64::MAX)
+        .and_then(|p| { let code = sys::process_wait(p, sys::after_ms(10_000)); sys::close(p).unwrap(); code });
+    empty_account(account);
+    sys::close(account).unwrap();
+    t.check(&alloc::format!("out of memory at a fault ends only {name}"), code == Ok(want) && logged && left == 0 && again == Ok(42),
+        &alloc::format!("(exit {code:?}, logged {logged}, {left} bytes left on its account, a new process there exits {again:?})"));
+}
+/// Out of memory at fault time, for a native program and a Linux one, while a process on another account goes on.
+fn oom(t: &mut Tally, boot: &Bootstrap) {
+    let system = boot.handle("resource/system").unwrap();
+    let image = boot.handle("module/selftest").unwrap();
+    // A bystander on its own account, which must be unaffected.
+    let other = sys::account_create(system, 64 << 20).unwrap();
+    let (control, child_end) = sys::channel_create().unwrap();
+    let bystander = bootstrap::spawn_in(other, image, "oom-bystander",
+        Builder::default().value("mode", "budget-hold").handle("control", child_end), u64::MAX).unwrap();
+    sys::channel_read(control, &mut [0; 5], &mut [], sys::after_ms(5000)).unwrap();
+    oom_case(t, system, image, "a native process", 137, true, |account| {
+        bootstrap::spawn_in(account, image, "oom-touch",
+            Builder::default().value("mode", "oom-touch"), u64::MAX).unwrap()
+    });
+    if let Some(posix) = boot.handle("module/posixtest") {
+        oom_case(t, system, image, "a Linux process", 137, true, |account| {
+            sys::spawn_linux_in(account, posix, &["posixtest", "--oom-touch"], &[], None).unwrap()
+        });
+        // Its Linux parent sees it killed by SIGKILL, and goes on.
+        oom_case(t, system, image, "a Linux child, whose parent sees SIGKILL", 0, false, |account| {
+            sys::spawn_linux_in(account, posix, &["posixtest", "--oom-fork"], &[], None).unwrap()
+        });
+    }
+    sys::channel_write(control, &[], &[]).unwrap();
+    let mut bytes = [0u8; 8];
+    let answered = sys::channel_read(control, &mut bytes, &mut [], sys::after_ms(5000)).is_ok();
+    sys::channel_write(control, &[], &[]).unwrap();
+    let code = sys::process_wait(bystander, sys::after_ms(5000));
+    sys::close(bystander).unwrap(); sys::close(control).unwrap();
+    empty_account(other); sys::close(other).unwrap();
+    t.check("a process on another account goes on through out-of-memory kills", answered && code == Ok(0),
+        &alloc::format!("(answered {answered}, exit {code:?})"));
+}
 pub fn hold(boot: &Bootstrap) -> i32 {
     let control = boot.handle("control").unwrap();
     sys::channel_write(control, b"ready", &[]).unwrap();
@@ -101,4 +186,5 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
         empty_account(account); sys::close(account).unwrap();
         t.check("Linux spawn, fork and exec preserve ancestor budget", true, "");
     }
+    oom(t, boot);
 }
