@@ -81,6 +81,7 @@ pub enum EditOp<'a> {
 
 pub struct Editor {
     inner: PlainEditor<()>,
+    wrap_width: Option<u32>,
 }
 
 impl Editor {
@@ -136,7 +137,10 @@ impl Editor {
 
     /// Line-breaking width in physical pixels.
     pub fn set_width(&mut self, width: Option<u32>) {
-        self.inner.set_width(width.map(|w| w as f32));
+        if self.wrap_width != width {
+            self.wrap_width = width;
+            self.inner.set_width(width.map(|w| w as f32));
+        }
     }
 
     /// Applies one operation. Parley forbids changing text during a composition, so anything
@@ -371,6 +375,6 @@ impl TextSystem {
             Direction::Rtl => BaseDirection::Rtl,
         });
         inner.set_alignment(alignment(style.align));
-        Editor { inner }
+        Editor { inner, wrap_width: None }
     }
 }

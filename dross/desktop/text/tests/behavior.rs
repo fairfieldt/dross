@@ -769,3 +769,35 @@ fn deletion_after_preedit_uses_the_committed_caret_and_whole_graphemes() {
     editor.apply(&mut system, Delete);
     assert_eq!(editor.text(), "é");
 }
+
+#[test]
+fn editor_repeated_width_preserves_edits_selection_and_composition() {
+    use oscar_text::EditOp;
+    let mut system = latin();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("one two three four five");
+    editor.set_width(Some(70));
+    editor.refresh(&mut system);
+    let narrow = editor.height();
+    editor.select_bytes(&mut system, 4, 7);
+    editor.set_width(Some(70));
+    editor.refresh(&mut system);
+    assert_eq!(editor.selection(), 4..7);
+    editor.apply(&mut system, EditOp::Insert("e\u{301}"));
+    editor.set_width(Some(70));
+    editor.refresh(&mut system);
+    assert_eq!(editor.text(), "one e\u{301} three four five");
+    editor.apply(&mut system, EditOp::Compose { text: "abc", cursor: Some((1, 1)) });
+    editor.set_width(Some(70));
+    editor.refresh(&mut system);
+    assert!(editor.is_composing());
+    editor.set_width(None);
+    editor.refresh(&mut system);
+    assert!(editor.height() < narrow);
+    assert!(editor.is_composing());
+    editor.apply(&mut system, EditOp::CancelCompose);
+    editor.set_width(Some(70));
+    editor.refresh(&mut system);
+    assert!(editor.height() > 0);
+    assert_eq!(editor.text(), "one e\u{301} three four five");
+}
