@@ -3,7 +3,7 @@ export function diagnosticExtension(source) {
  const edit=(from,to)=>{if(!source.includes(from))throw Error('Pinned extension changed: '+from);source=source.replace(from,to);};
  edit('export default function (pi: any) {',`export default function (pi: any) {
   const mcpTrace: any[] = [];
-  const traceMcp = (event: string, request: any, detail: any = {}) => mcpTrace.push({event, id: request.id, method: request.method, ...detail});
+  const traceMcp = (event: string, request: any, detail: any = {}) => mcpTrace.push({event, ms: Date.now(), id: request.id, method: request.method, ...detail});
   process.on('SIGUSR2', () => fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR!, 'mcp-diagnostic.json'), JSON.stringify(mcpTrace)));
  `);
  const start=source.indexOf('  const mcp = async '),end=source.indexOf('  let registered = false;',start);

@@ -38,13 +38,13 @@ server.on('connection',socket=>{control=socket;socket.on('message',(bytes,binary
  if(msg.t==='hello'){trace('daemon-hello');gotHello=true;assert.equal(msg.os,'linux');socket.send(JSON.stringify({t:'welcome',v:1,machineId:'dross-fixture',heads:{}}));}
  if(msg.t==='projectPaths')socket.send(JSON.stringify({t:'resolveProjects',paths:[]}));
  if(msg.t==='mcp'){
-  wireTrace.push({event:'request',id:msg.id,method:msg.request.method});
+  wireTrace.push({ms:Date.now(),event:'request',id:msg.id,method:msg.request.method});
   gotTools=gotTools||msg.request.method==='tools/list';
   let result;
   if(msg.request.method==='tools/list')result={tools:[{name:'fixture_echo',description:'Echo a test value.',inputSchema:{type:'object',properties:{value:{type:'string'}}}}]};
   else if(msg.request.method==='tools/call'){assert.equal(msg.request.params.name,'fixture_echo');gotToolCall=true;result={content:[{type:'text',text:'DROSS-WEBB-MCP-ECHO'}]};}
   else result={};
-  socket.send(JSON.stringify({t:'mcpReply',id:msg.id,response:{jsonrpc:'2.0',id:msg.request.id,result}}),error=>wireTrace.push({event:'reply-written',id:msg.id,error:error?.message}));
+  socket.send(JSON.stringify({t:'mcpReply',id:msg.id,response:{jsonrpc:'2.0',id:msg.request.id,result}}),error=>wireTrace.push({ms:Date.now(),event:'reply-written',id:msg.id,error:error?.message}));
  }
 });});
 const config=home+'/daemon.toml';fs.writeFileSync(config,`server="ws://127.0.0.1:${server.address().port}"\ntoken="hermetic-fixture-not-a-credential"\nauto_update=false\n[roots]\npi="${home}/pi"\n`);
@@ -60,7 +60,7 @@ try{
  const sessionDir=home+'/pi/sessions';
  pi=spawn('/usr/bin/pi',['--mode','rpc','--provider','dross-fixture','--model','fixture','--session-dir',sessionDir,'--no-skills'],{env,cwd:home,stdio:['pipe','pipe',logs]});
  observe(pi,'direct-pi');
- let ended=false;const replies=new Map();createInterface({input:pi.stdout}).on('line',line=>{try{const m=JSON.parse(line);if(m.type==='response')replies.set(m.id,m);if(['tool_execution_start','tool_execution_end','agent_end'].includes(m.type))wireTrace.push({event:m.type,tool:m.toolName,isError:m.isError});if(m.type==='agent_end')ended=true;}catch{}});
+ let ended=false;const replies=new Map();createInterface({input:pi.stdout}).on('line',line=>{try{const m=JSON.parse(line);if(m.type==='response')replies.set(m.id,m);if(['tool_execution_start','tool_execution_end','agent_end'].includes(m.type))wireTrace.push({ms:Date.now(),event:m.type,tool:m.toolName,isError:m.isError});if(m.type==='agent_end')ended=true;}catch{}});
  pi.stdin.write(JSON.stringify({id:'state',type:'get_state'})+'\n');
  await wait(()=>replies.has('state'),'real pi RPC');assert.equal(replies.get('state').success,true);
  await wait(()=>gotTools,'extension tools/list through real daemon');
