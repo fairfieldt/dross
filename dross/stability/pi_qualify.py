@@ -107,18 +107,23 @@ def qualify(native_ssh_argv,out,source,target,ticket):
     (out/'upload.log').write_bytes(result.stdout+result.stderr);result.check_returncode()
     versions=[('pi','env -i HOME=/root PATH=/usr/bin:/bin NODE_OPTIONS='+shlex.quote('--require='+base+'/env.cjs')+' /usr/bin/pi --version'),
               ('daemon','env -i HOME=/root PATH=/usr/bin:/bin /bin/sh -x /usr/bin/webb3-daemon --version')]
-    version_deadline=time.monotonic()+30;version_results={};version_logs=[]
+    version_results={};version_logs=[];version_timing={}
     for label,command in versions:
+        started=time.monotonic()
         try:
-            result=subprocess.run(native+[command],capture_output=True,timeout=max(.001,version_deadline-time.monotonic()))
+            result=subprocess.run(native+[command],capture_output=True,timeout=30)
             captured=result.stdout+result.stderr
         except subprocess.TimeoutExpired as error:
             captured=(error.stdout or b'')+(error.stderr or b'')
+            version_timing[label]={'elapsed_seconds':time.monotonic()-started,'limit_seconds':30,'status':'timeout'}
+            deck_run.save(out/'entrypoints-timing.json',version_timing)
             (out/('entrypoints-'+label+'.log')).write_bytes(captured)
             version_logs.append(('BEGIN '+label+' TIMEOUT\n').encode()+captured)
             (out/'entrypoints.log').write_bytes(b'\n'.join(version_logs))
             raise
         (out/('entrypoints-'+label+'.log')).write_bytes(captured)
+        version_timing[label]={'elapsed_seconds':time.monotonic()-started,'limit_seconds':30,'status':'pass' if result.returncode==0 else 'fail'}
+        deck_run.save(out/'entrypoints-timing.json',version_timing)
         version_logs.append(('BEGIN '+label+'\n').encode()+captured)
         (out/'entrypoints.log').write_bytes(b'\n'.join(version_logs))
         result.check_returncode();version_results[label]=result
@@ -127,7 +132,7 @@ def qualify(native_ssh_argv,out,source,target,ticket):
         raise RuntimeError('native Pi/daemon default state directories differ')
     lease(target,ticket)
     command=shlex.join(['env','-i','HOME='+base+'/work','PATH=/usr/bin:/bin','DROSS_PI_QUAL_HOME='+base+'/work',
-                       'PI_TELEMETRY_DISABLED=1','busybox','timeout','-s','TERM','200','/opt/pi/node',base+'/run.mjs'])
+                       'PI_TELEMETRY_DISABLED=1','/opt/pi/node',base+'/run.mjs'])
     task_error=None
     try:
         result=subprocess.run(native+[command],capture_output=True,timeout=220)
