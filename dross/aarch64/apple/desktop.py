@@ -20,6 +20,14 @@ from pack import pack
 from firmware import FIRMWARE_SHA256
 
 
+def startup(value):
+    allowed = {'terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake'}
+    entries = value.split(',')
+    if not entries or len(entries) != len(set(entries)) or not set(entries) <= allowed:
+        raise argparse.ArgumentTypeError('Use unique application names separated by commas: ' + ', '.join(sorted(allowed)))
+    return ','.join('oscar-chat-gui' if entry == 'chat' else entry for entry in entries)
+
+
 def configuration(base, address, gateway, dns, start):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
     result = []
@@ -72,7 +80,7 @@ def main():
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='wired development address and prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--dns', type=ipaddress.IPv4Address)
-    parser.add_argument('--start', choices=['terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake'], default='terminal')
+    parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()

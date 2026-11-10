@@ -900,14 +900,12 @@ fn main(bootstrap: Handle) -> i32 {
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());
-    let first = b
-        .value("start")
-        .and_then(|c| desktop.available.iter().find(|e| e.command == c))
-        .cloned();
-    if let Some(entry) = first
-        && let Err(error) = desktop.start(&entry)
-    {
-        println!("launcher: {} didn't start: {error:?}", entry.command);
+    // Stable program IDs also name commands containing spaces in init's word-based bootstrap.
+    for requested in b.value("start").into_iter().flat_map(|value| value.split(',')) {
+        let entry = desktop.available.iter().find(|entry| entry.command == requested || entry.program == requested).cloned();
+        if let Some(entry) = entry && let Err(error) = desktop.start(&entry) {
+            println!("launcher: {} didn't start: {error:?}", entry.command);
+        }
     }
     let exit = loop {
         if desktop.stop_requested() {
