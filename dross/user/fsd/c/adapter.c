@@ -57,7 +57,7 @@ static unsigned char *q_data,*q_run;
 static uint64_t *q_lba;
 static uint32_t *q_hash,*q_at,*q_order;
 static unsigned char *q_class,*q_inflight;
-static uint32_t q_tail_next;
+static uint32_t q_side_count;
 static uint32_t q_slots,q_limit,q_mask,q_count,q_block,q_journal;
 static int q_on,q_draining,q_uncommitted;
 static struct {uint64_t start,count;} q_freed[QUEUE_FREED];
@@ -75,7 +75,7 @@ static int queue_init(uint32_t block){
     static unsigned char *memory;
     if(!memory)memory=fsd_queue_memory(bytes);
     unsigned char *m=memory;if(!m)return ENOMEM;
-    q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;q_flight=0;q_tail_next=0;
+    q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;q_flight=0;q_side_count=0;
     memset(m+QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots*(size_t)2);
     q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_journaled=(void*)m;m+=Q_JOURNALED*(size_t)8;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
     q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;m+=q_slots;q_inflight=m;
@@ -134,20 +134,23 @@ static void q_drop_written(void){
  * commit, which lands this first, so the order on the disk is the same as when each flush was waited for. */
 static int q_flight_stage,q_flight_last,q_flight_checkpoint,q_flight_keep_freed,q_flight_freed_lost;
 static uint32_t q_flight_at,q_flight_freed,q_flight_frees,q_frees,q_flight_journal;
-/* The journal superblock written while a checkpoint in flight still has the last one to write: it goes to the disk with the
- * next checkpoint, after the metadata it covers, as it would have if that checkpoint had been waited for. */
-#define Q_TAIL_NEXT 8
-static uint64_t q_tail_lba[Q_TAIL_NEXT];
-static unsigned char q_tail_data[Q_TAIL_NEXT][4096];
-static int q_tail_room(uint64_t at,uint32_t n){
+/* Metadata for its home, or the journal's superblock, written again while a checkpoint in flight has yet to write the
+ * earlier version: the new one waits here and joins the queue when the flight lands, so it reaches the disk with the next
+ * checkpoint, after what covers it, as it would have if this checkpoint had been waited for. Reads see it. */
+#define Q_SIDE 64
+static uint64_t q_side_lba[Q_SIDE];
+static unsigned char q_side_class[Q_SIDE];
+static unsigned char q_side_data[Q_SIDE][4096];
+static int q_side_room(uint64_t at,uint32_t n){
     uint32_t more=0;
-    for(uint32_t i=0;i<n;i++){int found=0;for(uint32_t t=0;t<q_tail_next;t++)found|=q_tail_lba[t]==at+i;more+=!found;}
-    return q_tail_next+more<=Q_TAIL_NEXT;
+    for(uint32_t i=0;i<n;i++){int found=0;for(uint32_t t=0;t<q_side_count;t++)found|=q_side_lba[t]==at+i;more+=!found;}
+    return q_side_count+more<=Q_SIDE;
 }
-static void q_tail_put(uint64_t lba,const unsigned char *data){
-    uint32_t t=0;while(t<q_tail_next && q_tail_lba[t]!=lba)t++;
-    if(t==q_tail_next){q_tail_lba[t]=lba;q_tail_next++;}
-    memcpy(q_tail_data[t],data,q_block);
+static void q_side_put(uint64_t lba,int class,const unsigned char *data){
+    uint32_t t=0;while(t<q_side_count && q_side_lba[t]!=lba)t++;
+    if(t==q_side_count){q_side_lba[t]=lba;q_side_count++;}
+    q_side_class[t]=class;
+    memcpy(q_side_data[t],data,q_block);
 }
 /* The frees this commit carried are committed; those recorded since wait for the next. */
 static void q_forget_freed(void){
@@ -165,12 +168,13 @@ static int q_stages(int fly){
         if(fly && wrote && next<q_order_end){q_flight=1;return 0;}
     }
     if(q_order_end)q_drop_written();
-    for(uint32_t t=0;t<q_tail_next;t++){
-        int64_t s=q_find(q_tail_lba[t]);
-        if(s<0){if(q_count==q_slots){io_error=EIO;break;}s=q_add(q_tail_lba[t],EXT4_WRITE_TAIL);}
-        memcpy(q_data+(size_t)s*q_block,q_tail_data[t],q_block);
+    for(uint32_t t=0;t<q_side_count;t++){
+        int64_t s=q_find(q_side_lba[t]);
+        if(s<0){if(q_count==q_slots){io_error=EIO;break;}s=q_add(q_side_lba[t],q_side_class[t]);}
+        else q_class[s]=q_side_class[t];
+        memcpy(q_data+(size_t)s*q_block,q_side_data[t],q_block);
     }
-    q_tail_next=0;
+    q_side_count=0;
     /* Journal blocks counted since the checkpoint began are the next one's. */
     if(q_flight_checkpoint)q_journal-=q_flight_journal;
     else if(!q_flight_keep_freed)q_forget_freed();
@@ -296,13 +300,13 @@ void ext4_port_blocks_freed(uint64_t lba,uint32_t count){
 static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     int class=ext4_write_class;
     /* A block the flight has still to write keeps what it holds until the flight lands. One it has written is free:
-     * what it holds from now on waits for the next commit or checkpoint. A new journal superblock waits beside the
-     * one a checkpoint in flight has yet to write (q_tail_next), and joins the queue when it lands. */
+     * what it holds from now on waits for the next commit or checkpoint. Metadata for its home and the journal's
+     * superblock wait beside the versions a checkpoint in flight has yet to write (q_side_data). */
     if(q_flight)for(uint32_t i=0;i<n;i++){
         int64_t s=q_find(at+i);
         if(s<0 || !q_inflight[s])continue;
         if(q_stage(s)<q_flight_stage && class!=EXT4_WRITE_JOURNAL && class!=EXT4_WRITE_COMMIT){q_inflight[s]=0;continue;}
-        if(class==EXT4_WRITE_TAIL && q_class[s]==EXT4_WRITE_TAIL && q_tail_room(at,n))continue;
+        if((class==EXT4_WRITE_HOME || class==EXT4_WRITE_TAIL) && q_class[s]==class && q_side_room(at,n))continue;
         int e=q_land();if(e)return e;
         break;
     }
@@ -319,7 +323,7 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     for(uint32_t i=0;i<n;i++){
         int64_t s=q_find(at+i);
         if(s>=0 && (class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT))return io_error=EIO; /* The journal wrapped onto its own queue. */
-        if(s>=0 && q_inflight[s]){q_tail_put(at+i,buf+i*(size_t)q_block);continue;}
+        if(s>=0 && q_inflight[s]){q_side_put(at+i,class,buf+i*(size_t)q_block);continue;}
         if(s<0){
             if(q_count==q_slots){
                 /* Everything is committed in a checkpoint, so its own writes may go straight out. Elsewhere, stop: this order can't be kept. */
@@ -345,7 +349,7 @@ static int q_covers(uint64_t at,uint32_t n){
 }
 static int q_on_read(void *buf,uint64_t at,uint32_t n){
     if(q_count)for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0)memcpy((unsigned char*)buf+i*(size_t)q_block,q_data+(size_t)s*q_block,q_block);}
-    for(uint32_t t=0;t<q_tail_next;t++)if(q_tail_lba[t]>=at && q_tail_lba[t]<at+n)memcpy((unsigned char*)buf+(q_tail_lba[t]-at)*q_block,q_tail_data[t],q_block);
+    for(uint32_t t=0;t<q_side_count;t++)if(q_side_lba[t]>=at && q_side_lba[t]<at+n)memcpy((unsigned char*)buf+(q_side_lba[t]-at)*q_block,q_side_data[t],q_block);
     return 0;
 }
 int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
