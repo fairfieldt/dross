@@ -162,7 +162,7 @@ pub fn init(info: &BootInfo) {
     unsafe {
         ptr::write_bytes(mem::virt(low) as *mut u8, 0, 4 * 4096);
     }
-    table(low)[256..].copy_from_slice(&table(paging::kernel_pml4())[256..]);
+    table(low)[256..].copy_from_slice(&table(paging::kernel_root())[256..]);
     table(low)[0] = low + 4096 | 3;
     table(low + 4096)[0] = low + 8192 | 3;
     table(low + 8192)[0] = low + 12288 | 3;

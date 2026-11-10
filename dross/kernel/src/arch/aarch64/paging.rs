@@ -44,11 +44,19 @@ pub fn table(p: u64) -> &'static mut [u64; 512] {
     unsafe { &mut *(mem::virt(p) as *mut [u64; 512]) }
 }
 /// What TTBR0 holds while no process is loaded: a root with nothing in it. The kernel's own root is TTBR1's.
-pub fn kernel_pml4() -> u64 {
+pub fn idle_user_root() -> u64 {
     EMPTY_ROOT.load(Ordering::Acquire)
+}
+/// Whether `init` has run, so the heap can grow.
+pub fn ready() -> bool {
+    idle_user_root() != 0
 }
 pub fn kernel_root() -> u64 {
     KERNEL_ROOT.load(Ordering::Acquire)
+}
+/// Where kernel mappings are changed: TTBR1's root.
+pub fn kernel_map_root() -> u64 {
+    kernel_root()
 }
 pub fn map_mmio(phys: u64, len: u64) -> u64 {
     assert!(phys.checked_add(len).is_some_and(|end| end <= DEVICE_MAP_BYTES), "MMIO outside the device map");

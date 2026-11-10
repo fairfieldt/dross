@@ -38,15 +38,26 @@ pub const HEAP_END: u64 = HEAP_BASE + (16 << 39);
 /// Entries of the PDPTs are what `mem/guarded.rs` may unlink once empty.
 pub const GUARDED_TABLE_SHIFT: u32 = 30;
 
-static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
-pub fn kernel_pml4() -> u64 {
-    KERNEL_PML4.load(Ordering::Relaxed)
+/// The kernel's own root, which every process's shares the kernel half of (0 before `init_kernel_space`).
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::Relaxed)
+}
+
+/// What is loaded while no process is: the kernel's own root.
+pub fn idle_user_root() -> u64 {
+    kernel_root()
+}
+
+/// Whether the kernel's address space is complete, so the heap can grow.
+pub fn ready() -> bool {
+    kernel_root() != 0
 }
 
 /// The root to change kernel mappings through: any loaded one, since they share the kernel half. Before
 /// `init_kernel_space` this is the loader's, which becomes the kernel's.
-pub fn kernel_root() -> u64 {
+pub fn kernel_map_root() -> u64 {
     x86_64::registers::control::Cr3::read().0.start_address().as_u64()
 }
 
@@ -57,7 +68,7 @@ pub fn table(phys: u64) -> &'static mut [u64; 512] {
 
 /// After the APs are up: drop the identity map and give every kernel-half slot a PDPT.
 pub fn init_kernel_space() {
-    let pml4 = kernel_root();
+    let pml4 = kernel_map_root();
     let t = table(pml4);
     t[..256].fill(0);
     for slot in 256..512 {
@@ -65,7 +76,7 @@ pub fn init_kernel_space() {
             t[slot] = mem::alloc_phys_zeroed(1) | PRESENT | WRITABLE;
         }
     }
-    KERNEL_PML4.store(pml4, Ordering::Relaxed);
+    KERNEL_ROOT.store(pml4, Ordering::Relaxed);
     x86_64::instructions::tlb::flush_all();
     crate::println!(
         "paging: identity map gone, kernel half shared from {:#x}",
@@ -74,7 +85,7 @@ pub fn init_kernel_space() {
 }
 
 pub fn init_user_root(root: u64) {
-    let k = table(kernel_pml4());
+    let k = table(kernel_root());
     table(root)[USER_ROOT_ENTRIES..].copy_from_slice(&k[USER_ROOT_ENTRIES..]);
 }
 pub fn is_valid(entry: u64) -> bool {
@@ -189,7 +200,7 @@ pub fn map_mmio(phys: u64, size: u64) -> u64 {
     let pages = (phys + size - first).div_ceil(4096);
     let base = MMIO_NEXT.fetch_add(pages * 4096, Ordering::Relaxed);
     for i in 0..pages {
-        let slot = leaf_slot(kernel_root(), base + i * 4096, || mem::try_alloc_phys_zeroed(1))
+        let slot = leaf_slot(kernel_map_root(), base + i * 4096, || mem::try_alloc_phys_zeroed(1))
             .expect("map_mmio");
         // SAFETY: a fresh entry in the MMIO window, to device memory.
         unsafe { *slot = (first + i * 4096) | PRESENT | WRITABLE | NO_CACHE | WRITE_THROUGH | NO_EXECUTE };

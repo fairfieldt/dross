@@ -159,7 +159,7 @@ struct RunQueue {
     /// A thread that exited on this CPU, freed once the CPU is off its stack.
     reap: Option<Arc<Thread>>,
     /// The page table root loaded on this CPU.
-    cr3: u64,
+    page_root: u64,
     slice_end: u64,
 }
 
@@ -187,7 +187,7 @@ impl Cpu {
                 timers: Vec::new(),
                 object_timers: [const { None }; dross_abi::TIMER_LIMIT],
                 reap: None,
-                cr3: 0,
+                page_root: 0,
                 slice_end: 0,
             }),
             need_resched: AtomicBool::new(false),
@@ -313,7 +313,7 @@ pub fn init_cpu() {
     // The idle thread runs on the CPU's boot stack, which is never freed: keep it out of `Drop`.
     core::mem::forget(idle.clone());
     rq.current = Some(idle);
-    rq.cr3 = arch::page_root();
+    rq.page_root = arch::page_root();
 }
 
 /// Creates a user thread of `process` on `cpu`, starting at `rip` with `rsp` and `arg` in rdi, and makes it
@@ -798,17 +798,17 @@ pub fn schedule() {
     rq.current = Some(next.clone());
 
     // Address space, kernel stack, ports, extended state.
-    let cr3 = match &next.process {
-        Some(p) => p.aspace.pml4(),
-        None => crate::paging::kernel_pml4(),
+    let root = match &next.process {
+        Some(p) => p.aspace.root(),
+        None => crate::paging::idle_user_root(),
     };
-    if cr3 != rq.cr3 {
-        rq.cr3 = cr3;
+    if root != rq.page_root {
+        rq.page_root = root;
         if let Some(p) = &next.process {
             p.aspace.loaded_on(pc.index);
         }
-        // SAFETY: a PML4 with the kernel half shared.
-        unsafe { arch::load_page_root(cr3) };
+        // SAFETY: a root with the kernel half shared.
+        unsafe { arch::load_page_root(root) };
         // load_page_root also invalidates this CPU's translations of the old space.
         if let Some(p) = &cur.process {
             p.aspace.unloaded_on(pc.index);

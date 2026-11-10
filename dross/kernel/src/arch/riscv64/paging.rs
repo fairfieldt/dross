@@ -29,12 +29,20 @@ static ROOT: AtomicU64 = AtomicU64::new(0);
 pub fn table(p: u64) -> &'static mut [u64; 512] {
     unsafe { &mut *(mem::virt(p) as *mut [u64; 512]) }
 }
-pub fn kernel_pml4() -> u64 {
+pub fn kernel_root() -> u64 {
     ROOT.load(Ordering::Acquire)
 }
+/// What is loaded while no process is: the kernel's own root.
+pub fn idle_user_root() -> u64 {
+    kernel_root()
+}
+/// Whether the kernel's address space is set up, so the heap can grow.
+pub fn ready() -> bool {
+    kernel_root() != 0
+}
 /// Where kernel mappings are changed: the shared supervisor entries every process root copies.
-pub fn kernel_root() -> u64 {
-    kernel_pml4()
+pub fn kernel_map_root() -> u64 {
+    kernel_root()
 }
 pub fn map_mmio(phys: u64, _: u64) -> u64 {
     mem::virt(phys)
@@ -46,7 +54,7 @@ pub fn init(root: u64) {
     table(root)[index] = (mem::alloc_phys_zeroed(1) >> 12) << 10 | V;
 }
 pub fn init_user_root(root: u64) {
-    let k = table(kernel_pml4());
+    let k = table(kernel_root());
     table(root)[USER_ROOT_ENTRIES..].copy_from_slice(&k[USER_ROOT_ENTRIES..]);
 }
 pub fn is_valid(entry: u64) -> bool {

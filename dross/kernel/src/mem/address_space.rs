@@ -81,7 +81,7 @@ impl Inner {
 }
 
 pub struct AddressSpace {
-    pml4: u64,
+    root: u64,
     _root_charge: crate::account::Charge,
     account: Arc<crate::account::Account>,
     tables: Mutex<Vec<TableAllocation>>,
@@ -109,11 +109,11 @@ impl AddressSpace {
     }
     pub fn new_in(account: Arc<crate::account::Account>) -> Result<AddressSpace, Error> {
         let charge = account.reserve(PAGE)?;
-        let pml4 = mem::try_alloc_phys_zeroed(1)?;
-        init_user_root(pml4);
+        let root = mem::try_alloc_phys_zeroed(1)?;
+        init_user_root(root);
         let mappings = account.reserve(0)?;
         Ok(AddressSpace {
-            pml4,
+            root,
             _root_charge: charge,
             account,
             tables: Mutex::new(Vec::new()),
@@ -134,7 +134,7 @@ impl AddressSpace {
             inner.settle();
             mappings
         };
-        table(self.pml4)[..USER_ROOT_ENTRIES].fill(0);
+        table(self.root)[..USER_ROOT_ENTRIES].fill(0);
         let tables = core::mem::take(&mut *self.tables.lock());
         for allocation in tables {
             mem::free_phys(allocation.phys, 1);
@@ -189,7 +189,7 @@ impl AddressSpace {
             }
             unused
         }
-        for (index, entry) in table(self.pml4)[..USER_ROOT_ENTRIES].iter_mut().enumerate() {
+        for (index, entry) in table(self.root)[..USER_ROOT_ENTRIES].iter_mut().enumerate() {
             let at = (index as u64) << ROOT_SHIFT;
             if !is_valid(*entry) || at >= end || at + (1 << ROOT_SHIFT) <= start {
                 continue;
@@ -320,7 +320,7 @@ impl AddressSpace {
         }
         let mut new = image.inner.lock();
         for index in 0..USER_ROOT_ENTRIES {
-            core::mem::swap(&mut table(self.pml4)[index], &mut table(image.pml4)[index]);
+            core::mem::swap(&mut table(self.root)[index], &mut table(image.root)[index]);
         }
         core::mem::swap(&mut *old, &mut *new);
         core::mem::swap(&mut *self.tables.lock(), &mut *image.tables.lock());
@@ -345,7 +345,7 @@ impl AddressSpace {
             drop(mapping);
             crate::sched::preemption_window();
         }
-        table(self.pml4)[..USER_ROOT_ENTRIES].fill(0);
+        table(self.root)[..USER_ROOT_ENTRIES].fill(0);
         let mut tables = core::mem::take(self.tables.get_mut());
         while let Some(allocation) = tables.pop() {
             mem::free_phys(allocation.phys, 1);
@@ -362,7 +362,7 @@ impl AddressSpace {
         let mut old = self.inner.lock();
         let mut new = image.inner.lock();
         for index in 0..USER_ROOT_ENTRIES {
-            core::mem::swap(&mut table(self.pml4)[index], &mut table(image.pml4)[index]);
+            core::mem::swap(&mut table(self.root)[index], &mut table(image.root)[index]);
         }
         core::mem::swap(&mut *old, &mut *new);
         // Table ownership must follow the entries. Otherwise dropping the
@@ -375,8 +375,8 @@ impl AddressSpace {
         sync_icache();
     }
 
-    pub fn pml4(&self) -> u64 {
-        self.pml4
+    pub fn root(&self) -> u64 {
+        self.root
     }
 
     pub fn loaded_on(&self, cpu: u32) {
@@ -450,7 +450,7 @@ impl AddressSpace {
                 self.uninstall(addr + first * PAGE, (i - first) * PAGE);
                 return Err(Error::NoMemory);
             }
-            let slot = match leaf_slot(self.pml4, addr + i * PAGE, || self.allocate_table()) {
+            let slot = match leaf_slot(self.root, addr + i * PAGE, || self.allocate_table()) {
                 Ok(slot) => slot,
                 Err(error) => {
                     self.uninstall(addr + first * PAGE, (i - first) * PAGE);
@@ -497,7 +497,7 @@ impl AddressSpace {
             if last == Some(address >> 21) {
                 continue;
             }
-            leaf_slot(self.pml4, address, || self.allocate_table())?;
+            leaf_slot(self.root, address, || self.allocate_table())?;
             last = Some(address >> 21);
         }
         Ok(())
@@ -526,7 +526,7 @@ impl AddressSpace {
                     // Another CPU may have faulted while a replacement removed
                     // leaf entries, then waited here until rollback restored
                     // them. Retry the now-permitted resident mapping.
-                    return leaf_slot(self.pml4, addr, || Err(Error::NotFound))
+                    return leaf_slot(self.root, addr, || Err(Error::NotFound))
                         .is_ok_and(|slot| unsafe { is_valid(*slot) });
                 }
                 let offset = m.offset + (at - s);
@@ -613,7 +613,7 @@ impl AddressSpace {
         let end = addr + len;
         let mut at = addr;
         'next: while at < end {
-            let mut phys = self.pml4;
+            let mut phys = self.root;
             let mut shift = ROOT_SHIFT;
             while shift > 12 {
                 let entry = table(phys)[(at >> shift & 511) as usize];
@@ -1516,7 +1516,7 @@ impl AddressSpace {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         self.clear();
-        mem::free_phys(self.pml4, 1);
+        mem::free_phys(self.root, 1);
     }
 }
 
@@ -1658,7 +1658,7 @@ impl AddressSpace {
     }
     /// The leaf entry for `addr`, if it maps a page.
     fn leaf(&self, addr: u64) -> Option<u64> {
-        let slot = leaf_slot(self.pml4, addr, || Err(Error::NotFound)).ok()?;
+        let slot = leaf_slot(self.root, addr, || Err(Error::NotFound)).ok()?;
         // SAFETY: a leaf of this space's tables, read while no other thread uses the space.
         let entry = unsafe { *slot };
         is_valid(entry).then_some(entry)
