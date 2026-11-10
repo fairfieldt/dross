@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Passive T8112/G14G protocol helpers for the trusted native AGX owner.
+//!
+//! No hardware access, allocation, table publication, cache maintenance or firmware startup is performed here.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod handoff;
+pub mod mailbox;
+pub mod uat;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Address,
+    Alignment,
+    EmptyRange,
+    CrossHalf,
+    Context,
+    ZeroTable,
+    Priority,
+}

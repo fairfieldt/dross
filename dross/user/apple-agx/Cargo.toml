@@ -1,0 +1,10 @@
+[package]
+name = "apple-agx"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Checked T8112 AGX UAT and firmware protocol encodings"
+
+[lib]
+test = true
+bench = false
