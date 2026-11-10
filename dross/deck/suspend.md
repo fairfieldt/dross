@@ -160,7 +160,7 @@ bound to `Host::flush_cpu_cache`; the native user host rejects final sleep
 entry, and the privileged QEMU test host performs WBINVD. Its user polling
 domain only controls delivery of its own callbacks.
 
-`kernel/src/pm.rs` now retains CPU state and wakes through a private low-memory
+`kernel/src/platform/x86/pm/mod.rs` now retains CPU state and wakes through a private low-memory
 page table without allocating replacement PerCpu/scheduler state. Park IPIs
 defer kernel frames to explicit idle safe points; the BSP retries with a
 deadline and rollback waits for in-flight captures. CPU snapshots include

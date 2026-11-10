@@ -142,7 +142,7 @@ seen to stay zero across boots on this unit; `0xf6` does not hold data.
 The LCD Deck's 00:14.3 `1022:790e`, revision 0x51, class 0x060100 and Valve
 subsystem `1e44:1776` has PCI command BME read-only at one. Treating that bit as
 a writable endpoint exclusion latch prevents preparation even when every DMA
-path is unused. `pm_fch.rs` establishes a separate kernel owner before init,
+path is unused. `platform/x86/pm/fch.rs` establishes a separate kernel owner before init,
 only for this exact identity/layout, checked FADT legacy flags and SPI aperture.
 Other LPC functions receive no exemption. Its BAR0 is a write-only IOAPIC base;
 this owner never probes, saves, writes or restores it as an endpoint BAR.
@@ -212,7 +212,7 @@ boot ownership/readback passed in boot91; native post-`_PTS` validation,
 FirmwareWake and ENTER remain separate pending acceptance steps.
 
 ```
-rustc --edition 2024 --test kernel/src/pm_fch_policy.rs -o target/deck-fch-pm/policy-tests
+rustc --edition 2024 --test kernel/src/platform/x86/pm/fch_policy.rs -o target/deck-fch-pm/policy-tests
 target/deck-fch-pm/policy-tests
 ```
 
@@ -253,7 +253,7 @@ coreboot AMD `espi_util.c` at eab226a1c3f7ee496afbd88882f1e55f8f60ae6d.
 The original PPR55772-A1 documents the host command/status register layout.
 
 ```
-rustc --edition 2024 --test kernel/src/pm_espi_query.rs -o target/deck-fch-pm/espi-query-tests
+rustc --edition 2024 --test kernel/src/platform/x86/pm/espi.rs -o target/deck-fch-pm/espi-query-tests
 target/deck-fch-pm/espi-query-tests
 ```
 
@@ -361,7 +361,7 @@ init can grant an I/O bitmap or pcid can inventory the function.
 Smallest kernel primitive that keeps those guarantees:
 
 - Before init, on the exact identity (config 0x00/0x08/0x2c) only: claim the 8237 ports, the eSPI page and the BDF.
-- A fixed snapshot: the reads `pm_fch_policy::observe` makes today, returned raw.
+- A fixed snapshot: the reads `pm::fch_policy::observe` makes today, returned raw.
 - One eSPI transaction: GET_CONFIGURATION of slave registers 0x08 and 0x10 with today's bounded waits, IRQ 23 and
   SMI 146 isolation and enable-bit restore, returning the status before and after and the responses.
 - The park writes (LDRQ0 gates, masks, master-clear) as a fixed list with readback.
@@ -374,7 +374,7 @@ Userspace (acpid, which already owns the platform's ACPI policy and starts befor
 identity, decode and eSPI interpretation, the boot handoff decision and the diagnostics.
 
 Stopped after the design: the kernel would keep the mailbox transaction (bounded waits, interrupt isolation,
-quarantine), which is the riskiest part of `pm_espi_query.rs`, plus park, snapshot and a comparator, so roughly
+quarantine), which is the riskiest part of `platform/x86/pm/espi.rs`, plus park, snapshot and a comparator, so roughly
 600-700 of the 1.7k lines would move while a registration ABI and a mask comparator whose correctness depends on
 userspace's masks are added. Every S3 fail-stop path changes, and the WAIT_TIMEOUT path occurs in about 1 boot of
 16, so acceptance needs dozens of Deck S3 boots to compare with the recorded pass rates. Today the only S3

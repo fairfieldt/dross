@@ -115,5 +115,5 @@ pub fn apply(frame: &mut Frame, context: &Context) {
             REGISTER_WORDS,
         );
     }
-    crate::sched::set_fs_base(context.tls);
+    crate::sched::set_tls(context.tls);
 }

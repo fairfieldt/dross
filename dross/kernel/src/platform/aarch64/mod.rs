@@ -284,7 +284,7 @@ pub fn uart_put(b: u8) {
         return;
     }
     let budget = UART_WAIT_TICKS.load(Ordering::Relaxed);
-    let started = cpu::rdtsc();
+    let started = crate::platform::ticks();
     if UART_GENI.load(Ordering::Relaxed) {
         return geni_put(base, b, started, budget);
     }
@@ -294,7 +294,7 @@ pub fn uart_put(b: u8) {
             io::write32(base, b as u32);
             return;
         }
-        if cpu::rdtsc().wrapping_sub(started) >= budget {
+        if crate::platform::ticks().wrapping_sub(started) >= budget {
             return;
         }
         core::hint::spin_loop();
@@ -314,7 +314,7 @@ fn geni_put(base: u64, b: u8, started: u64, budget: u64) {
     const START_TX: u32 = 1 << 27;
     let waiting = |register: u64, bits: u32, set: bool| {
         while (io::read32(base + register) & bits != 0) != set {
-            if cpu::rdtsc().wrapping_sub(started) >= budget {
+            if crate::platform::ticks().wrapping_sub(started) >= budget {
                 return false;
             }
             core::hint::spin_loop();
@@ -346,7 +346,7 @@ fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
     }
     status
 }
-pub mod qemu {
+pub mod power {
     use super::*;
     const SYSTEM_OFF: u64 = 0x8400_0008;
     const SYSTEM_RESET: u64 = 0x8400_0009;
@@ -358,17 +358,19 @@ pub mod qemu {
             crate::log::emergency(format_args!("aarch64: shutdown (failure)"));
         }
     }
-    pub fn reset(_: &str, ok: bool, _: u64) -> ! {
-        say(ok);
-        restart()
+    /// Restarts the machine for the supervisor.
+    pub fn reset() -> ! {
+        say(true);
+        psci_reset()
     }
-    pub fn restart() -> ! {
+    /// PSCI SYSTEM_RESET, saying nothing.
+    pub(super) fn psci_reset() -> ! {
         psci(SYSTEM_RESET, 0, 0, 0);
         cpu::halt_forever()
     }
     /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so one
     /// that ends there resets instead, once the result has been on the screen long enough to read.
-    pub fn exit(ok: bool) -> ! {
+    pub fn off(ok: bool) -> ! {
         say(ok);
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
             psci(SYSTEM_OFF, 0, 0, 0);
@@ -378,11 +380,11 @@ pub mod qemu {
         unsafe {
             asm!("mrs {}, cntfrq_el0", out(reg) hz);
         }
-        let started = cpu::rdtsc();
-        while cpu::rdtsc().wrapping_sub(started) < RESULT_HOLD_S.saturating_mul(hz) {
+        let started = crate::platform::ticks();
+        while crate::platform::ticks().wrapping_sub(started) < RESULT_HOLD_S.saturating_mul(hz) {
             core::hint::spin_loop();
         }
-        restart()
+        psci_reset()
     }
 }
 #[repr(C, align(4096))]
@@ -399,7 +401,7 @@ fn empty_root() -> u64 {
 extern "C" fn a64_early_fault() -> ! {
     static ENTERED: AtomicBool = AtomicBool::new(false);
     if ENTERED.swap(true, Ordering::Relaxed) {
-        qemu::restart()
+        power::psci_reset()
     }
     let (syndrome, address, pc): (u64, u64, u64);
     unsafe {

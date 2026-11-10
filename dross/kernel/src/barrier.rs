@@ -39,7 +39,7 @@ pub fn synchronize() -> Result<(), Error> {
     for cpu in 0..online {
         REQUESTED[cpu].store(generation, Ordering::Release);
         if cpu != this {
-            crate::platform::reschedule(cpu as u32);
+            crate::platform::ipi::reschedule(cpu as u32);
         }
     }
     // Generations are published in order, and each CPU's acknowledgement only grows, so a later one covers this.

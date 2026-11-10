@@ -10,14 +10,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use dross_abi::Error;
-#[path = "pm_fch_policy.rs"]
 mod fch_policy;
-#[path = "pm_fch.rs"]
 mod fch;
-#[path = "pm_espi_query.rs"]
-mod espi_query;
-#[path = "pm_platform.rs"]
+mod espi;
 mod platform;
+#[cfg(any(feature = "pm-s3-test", feature = "pm-platform-test"))]
+pub mod qemu_test;
 #[cfg(feature = "pm-platform-test")]
 pub use platform::audit_no_sleep;
 pub use platform::{configure as configure_platform, system_suspend};
@@ -102,7 +100,7 @@ static TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
 static WAKE_PML4: AtomicU64 = AtomicU64::new(0);
 static SYNC_TSC: AtomicU64 = AtomicU64::new(0);
 
-global_asm!(include_str!("pm-wake.S"),rsp=const offset_of!(Context,rsp),rip=const offset_of!(Context,rip),rbx=const offset_of!(Context,rbx),rbp=const offset_of!(Context,rbp),r12=const offset_of!(Context,r12),r13=const offset_of!(Context,r13),r14=const offset_of!(Context,r14),r15=const offset_of!(Context,r15),options(att_syntax));
+global_asm!(include_str!("wake.S"),rsp=const offset_of!(Context,rsp),rip=const offset_of!(Context,rip),rbx=const offset_of!(Context,rbx),rbp=const offset_of!(Context,rbp),r12=const offset_of!(Context,r12),r13=const offset_of!(Context,r13),r14=const offset_of!(Context,r14),r15=const offset_of!(Context,r15),options(att_syntax));
 unsafe extern "C" {
     static PM_WAKE_START: u8;
     static PM_WAKE_END: u8;
@@ -164,7 +162,7 @@ pub fn init(info: &BootInfo) {
     unsafe {
         ptr::write_bytes(mem::virt(low) as *mut u8, 0, 4 * 4096);
     }
-    table(low)[256..].copy_from_slice(&table(paging::kernel_pml4())[256..]);
+    table(low)[256..].copy_from_slice(&table(paging::kernel_root())[256..]);
     table(low)[0] = low + 4096 | 3;
     table(low + 4096)[0] = low + 8192 | 3;
     table(low + 8192)[0] = low + 12288 | 3;
@@ -290,7 +288,7 @@ pub fn idle_safe_point() {
         asm!("xrstor64 [{}]",in(reg)(*c).xsave,in("eax")mask as u32,in("edx")(mask>>32) as u32);
     }
     STATES[index].store(RUNNING, Ordering::Release);
-    apic::timer_arm(cpu::rdtsc() + time::tsc_hz() / 1000);
+    apic::timer_arm(cpu::rdtsc() + time::tick_hz() / 1000);
 }
 unsafe extern "C" fn ap_wait(index: u64) -> u64 {
     apic::timer_disarm();
@@ -454,7 +452,7 @@ pub unsafe fn checkpoint_bsp(
         capture(&mut *c);
     }
     let resumed = unsafe { pm_checkpoint(c, callback, arg) } != 0;
-    apic::timer_arm(cpu::rdtsc() + time::tsc_hz() / 1000);
+    apic::timer_arm(cpu::rdtsc() + time::tick_hz() / 1000);
     Ok(resumed)
 }
 

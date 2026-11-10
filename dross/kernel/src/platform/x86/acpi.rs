@@ -115,7 +115,7 @@ impl Acpi {
         }
         if let Some(f) = self.fadt.as_ref().and_then(|f| Fadt::parse(f).ok()) {
             if let Some((g, v)) = f.reset.filter(|(g, _)| g.space == acpi::Gas::IO) {
-                crate::qemu::set_reset(g.address as u16, v);
+                crate::power::set_reset(g.address as u16, v);
             }
             let s5 = self.dsdt.as_ref().and_then(|d| acpi::s5_sleep_type(d.bytes));
             println!("acpi: fadt: sci {}, pm1a {:#x}, reset {:?}, s5 {:?}", f.sci_irq, f.pm1a_control, f.reset.map(|(g, v)| (g.space, g.address, v)), s5);

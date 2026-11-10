@@ -35,9 +35,9 @@ fn dist() -> u64 {
     DIST.load(Ordering::Relaxed)
 }
 fn wait_dist() {
-    let until = crate::cpu::rdtsc().saturating_add(crate::time::tsc_hz());
+    let until = crate::platform::ticks().saturating_add(crate::time::tick_hz());
     while io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
-        assert!(crate::cpu::rdtsc() < until, "GIC distributor write pending");
+        assert!(crate::platform::ticks() < until, "GIC distributor write pending");
         core::hint::spin_loop();
     }
 }
@@ -93,7 +93,7 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
 }
 /// This CPU's redistributor and CPU interface, and its timer and scheduling interrupts.
 pub fn init_cpu() {
-    let affinity = crate::cpu::this().apic_id as u64;
+    let affinity = crate::cpu::this().hw_id as u64;
     let base = REDIST.load(Ordering::Relaxed);
     let mut at = base;
     let end = base + REDIST_BYTES.load(Ordering::Relaxed);
@@ -109,9 +109,9 @@ pub fn init_cpu() {
     };
     let waker = io::read32(frame + GICR_WAKER);
     io::write32(frame + GICR_WAKER, waker & !2);
-    let until = crate::cpu::rdtsc().saturating_add(crate::time::tsc_hz());
+    let until = crate::platform::ticks().saturating_add(crate::time::tick_hz());
     while io::read32(frame + GICR_WAKER) & 4 != 0 {
-        assert!(crate::cpu::rdtsc() < until, "GIC redistributor asleep");
+        assert!(crate::platform::ticks() < until, "GIC redistributor asleep");
         core::hint::spin_loop();
     }
     let sgi = frame + GICR_SGI;
@@ -147,7 +147,7 @@ pub fn init_cpu() {
         // ICC_IGRPEN1_EL1: on.
         asm!("msr s3_0_c12_c12_7, {on}", "isb", on = in(reg) 1u64);
     }
-    crate::apic::timer_disarm();
+    crate::generic_timer::disarm();
 }
 /// An interrupt firmware took and never finished would hold back everything of its priority or lower. How many of these
 /// registers exist depends on how many priority bits the CPU implements, and the others aren't there to write.
@@ -206,7 +206,7 @@ impl Interrupt {
             bits,
             masked: false,
         });
-        let affinity = target.apic_id as u64;
+        let affinity = target.hw_id as u64;
         let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
         io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, route);
         enable(source, true);
@@ -248,7 +248,7 @@ pub fn dispatch() {
             crate::barrier::acknowledge();
             crate::sched::request_resched();
         } else if id == TIMER.load(Ordering::Relaxed) {
-            crate::apic::timer_fired();
+            crate::generic_timer::fired();
             eoi(id);
             crate::sched::timer_interrupt();
         } else {
@@ -266,5 +266,16 @@ pub fn dispatch() {
                 n.signal(bits);
             }
         }
+    }
+}
+/// A software-generated interrupt to the CPU with MPIDR affinity `affinity` (packed Aff3.Aff2.Aff1.Aff0).
+pub fn send_ipi(affinity: u32, sgi: u64) {
+    let value = (affinity as u64 >> 8 & 0xff) << 16
+        | (affinity as u64 >> 16 & 0xff) << 32
+        | (affinity as u64 >> 24 & 0xff) << 48
+        | sgi << 24
+        | 1 << (affinity & 15);
+    unsafe {
+        asm!("dsb ishst", "msr s3_0_c12_c11_5, {}", "isb", in(reg) value);
     }
 }

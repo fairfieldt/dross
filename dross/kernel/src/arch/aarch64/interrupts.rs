@@ -1,7 +1,6 @@
 use core::arch::{asm, global_asm};
 use dross_abi::vm;
 pub const RESCHED: u8 = 1;
-pub const SHOOTDOWN: u8 = 2;
 const SYNC: u64 = 0;
 const IRQ: u64 = 1;
 const EC_SVC: u64 = 0x15;

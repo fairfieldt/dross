@@ -1,6 +1,6 @@
 //! Kernel owner for the Deck's unused LPC/8237 DMA paths. All mappings are
 //! retained before init; no allocation or remapping is needed on firmware wake.
-use super::espi_query;
+use super::espi;
 use super::fch_policy::{self as policy, Io, Proof};
 use crate::{cpu, firmware::Acpi, mem, time};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +14,10 @@ struct BoardIo {
     espi: u64,
     command_irq23: Option<(u64, u32)>,
     boot_claim: bool,
-    config_owner: Option<espi_query::Owner>,
+    config_owner: Option<espi::Owner>,
     query_failed: bool,
     firmware_wake: bool,
-    query_phase: espi_query::Phase,
+    query_phase: espi::Phase,
 }
 impl Io for BoardIo {
     fn cfg8(&mut self, offset: u16) -> u8 {
@@ -50,11 +50,11 @@ impl Io for BoardIo {
             return Err(policy::Error::EspiQuery);
         }
         self.query_phase = if self.config_owner.is_none() {
-            espi_query::Phase::Boot
+            espi::Phase::Boot
         } else if self.firmware_wake {
-            espi_query::Phase::FirmwareWake
+            espi::Phase::FirmwareWake
         } else {
-            espi_query::Phase::Owned
+            espi::Phase::Owned
         };
         self.firmware_wake = false;
         self.boot_claim = true;
@@ -63,14 +63,14 @@ impl Io for BoardIo {
             self.config_owner = Some(owner);
             result
         } else {
-            espi_query::Owner::boot(self).map(|(owner, values)| {
+            espi::Owner::boot(self).map(|(owner, values)| {
                 self.config_owner = Some(owner);
                 values
             })
         };
         self.boot_claim = false;
         crate::println!("pm: eSPI {:?} validation {result:x?}", self.query_phase);
-        if result == Err(espi_query::Error::InterruptRestore) {
+        if result == Err(espi::Error::InterruptRestore) {
             crate::log::emergency(format_args!(
                 "pm: eSPI command interrupt restore unverified; retaining owner for watchdog recovery"
             ));
@@ -87,7 +87,7 @@ impl Io for BoardIo {
             })
     }
 }
-impl espi_query::Io for BoardIo {
+impl espi::Io for BoardIo {
     fn read32(&mut self, offset: u16) -> u32 {
         self.espi32(offset)
     }
@@ -139,10 +139,10 @@ fn command_irq23(acpi: &Acpi) -> Option<(u64, u32)> {
     }
     found
 }
-impl espi_query::BootIo for BoardIo {
-    fn isolation(&mut self) -> espi_query::Isolation {
+impl espi::BootIo for BoardIo {
+    fn isolation(&mut self) -> espi::Isolation {
         let smi = self.pm - 0x100;
-        espi_query::Isolation {
+        espi::Isolation {
             exclusive_cpu0_irqs_off: self.boot_claim
                 && cpu::index() == 0
                 && !interrupts::are_enabled(),
@@ -153,15 +153,15 @@ impl espi_query::BootIo for BoardIo {
     }
     fn record_history(
         &mut self,
-        historical: espi_query::Snapshot,
-        isolation: espi_query::Isolation,
+        historical: espi::Snapshot,
+        isolation: espi::Isolation,
     ) {
         crate::println!(
             "pm: eSPI {:?} mailbox claiming, retained historical {historical:x?}, isolation {isolation:x?}",
             self.query_phase
         );
     }
-    fn record_query(&mut self, address: u16, result: Result<u32, espi_query::Error>) {
+    fn record_query(&mut self, address: u16, result: Result<u32, espi::Error>) {
         crate::println!("pm: eSPI fresh GET_CONFIGURATION {address:#04x} {result:x?}");
     }
 }
@@ -241,7 +241,7 @@ pub fn configure(acpi: &Acpi) {
         config_owner: None,
         query_failed: false,
         firmware_wake: false,
-        query_phase: espi_query::Phase::Boot,
+        query_phase: espi::Phase::Boot,
     };
     if io.cfg32(0) != policy::LPC_ID {
         return;
@@ -273,8 +273,8 @@ pub fn configure(acpi: &Acpi) {
             // A host permission bit does not establish a running engine. Read
             // the slave's independent BME/channel configuration for diagnosis,
             // without changing either enable or claiming an upstream drain.
-            crate::println!("pm: eSPI host probe {:x?}", espi_query::observe(&mut io));
-            let decode = espi_query::observe_decode(&mut io);
+            crate::println!("pm: eSPI host probe {:x?}", espi::observe(&mut io));
+            let decode = espi::observe_decode(&mut io);
             let lpc44 = io.cfg32(0x44);
             let lpc48 = io.cfg32(0x48);
             crate::println!(

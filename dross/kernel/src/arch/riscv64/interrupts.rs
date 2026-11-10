@@ -1,6 +1,5 @@
 use core::arch::{asm, global_asm};
 pub const RESCHED: u8 = 1;
-pub const SHOOTDOWN: u8 = 2;
 #[repr(C)]
 pub struct Frame {
     pub x: [u64; 32],
@@ -69,7 +68,7 @@ extern "C" fn rv_trap(f: &mut Frame) {
     match f.cause {
         0x8000_0000_0000_0009 => crate::irq::dispatch(),
         0x8000_0000_0000_0005 => {
-            crate::apic::timer_fired();
+            crate::sbi_timer::fired();
             crate::sched::timer_interrupt();
         }
         0x8000_0000_0000_0001 => {

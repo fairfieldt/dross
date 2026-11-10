@@ -188,8 +188,8 @@ fn start_cpus<H: Hooks>(fdt: &Fdt<'_>, hooks: &H, boot: u32, hz: u64) {
             mem::free_stack(base, STACK_PAGES);
             continue;
         }
-        let until = cpu::rdtsc().saturating_add(hz);
-        while start.state.load(Ordering::Acquire) != READY && cpu::rdtsc() < until {
+        let until = crate::platform::ticks().saturating_add(hz);
+        while start.state.load(Ordering::Acquire) != READY && crate::platform::ticks() < until {
             core::hint::spin_loop();
         }
         // It may still come up, on the stack it keeps: whatever it reaches next, it finds this and stops.
@@ -222,7 +222,7 @@ pub fn ap(id: u32, start: u64) -> ! {
     }
     // SAFETY: made for this CPU, and freed only if it never claims it.
     let pc = unsafe { &*(start.cpu as *const cpu::PerCpu) };
-    debug_assert_eq!(pc.apic_id, id);
+    debug_assert_eq!(pc.hw_id, id);
     cpu::enter(pc);
     sched::init_cpu();
     crate::irq::init_cpu();
@@ -304,7 +304,7 @@ fn overflow_test(test: &str) -> ! {
     }
     const AWAY: u64 = 1 << 20;
     extern "C" fn interrupt(_: u64) -> ! {
-        crate::platform::arm_timer(crate::platform::ticks());
+        crate::platform::timer::arm(crate::platform::ticks());
         // SAFETY: the interrupt is taken at once, and nothing returns from it.
         unsafe {
             #[cfg(target_arch = "riscv64")]

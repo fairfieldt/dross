@@ -39,21 +39,21 @@ fn hpet_elapsed(start: u64, end: u64, mask: u64) -> u64 {
     end.wrapping_sub(start) & mask
 }
 
-pub fn tsc_hz() -> u64 {
+pub fn tick_hz() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
 }
 
 /// Nanoseconds since the kernel calibrated the TSC (0 before).
 pub fn now_ns() -> u64 {
-    let hz = tsc_hz();
+    let hz = tick_hz();
     if hz == 0 {
         return 0;
     }
     ((rdtsc() - TSC_ZERO.load(Ordering::Relaxed)) as u128 * 1_000_000_000 / hz as u128) as u64
 }
 
-pub fn ns_to_tsc(ns: u64) -> u64 {
-    ticks_for_ns(ns, tsc_hz())
+pub fn ns_to_ticks(ns: u64) -> u64 {
+    ticks_for_ns(ns, tick_hz())
 }
 
 /// Round up so a deadline cannot expire early due to conversion. Far-future
@@ -69,7 +69,7 @@ fn audit_deadlines() {
     assert_eq!(ticks_for_ns(1_000_000_000, 3_000_000_000), 3_000_000_000);
     assert_eq!(ticks_for_ns(u64::MAX - 1, 3_000_000_000), u64::MAX);
     assert_eq!(ticks_for_ns(u64::MAX, u64::MAX), u64::MAX);
-    assert!(tsc_at_ns(u64::MAX - 1) >= tsc_at_ns(1_000_000_000));
+    assert!(ticks_at_ns(u64::MAX - 1) >= ticks_at_ns(1_000_000_000));
     assert_eq!(hpet_elapsed(0xffff_fff0, 0x10, u32::MAX as u64), 32);
     assert_eq!(hpet_elapsed(u64::MAX - 15, 16, u64::MAX), 32);
     assert_eq!(hpet_elapsed(100, 200, u32::MAX as u64), 100);
@@ -78,21 +78,21 @@ fn audit_deadlines() {
 }
 
 /// The TSC value at `ns` on the `now_ns` clock.
-pub fn tsc_at_ns(ns: u64) -> u64 {
-    TSC_ZERO.load(Ordering::Relaxed).saturating_add(ns_to_tsc(ns))
+pub fn ticks_at_ns(ns: u64) -> u64 {
+    TSC_ZERO.load(Ordering::Relaxed).saturating_add(ns_to_ticks(ns))
 }
 
 /// A length of time in TSC ticks, in ns.
-pub fn tsc_to_ns(tsc: u64) -> u64 {
-    (tsc as u128 * 1_000_000_000 / tsc_hz().max(1) as u128) as u64
+pub fn ticks_to_ns(tsc: u64) -> u64 {
+    (tsc as u128 * 1_000_000_000 / tick_hz().max(1) as u128) as u64
 }
 
 pub fn ms_since(tsc: u64) -> f64 {
-    (rdtsc() - tsc) as f64 * 1000.0 / tsc_hz() as f64
+    (rdtsc() - tsc) as f64 * 1000.0 / tick_hz() as f64
 }
 
 pub fn delay_us(us: u64) {
-    let end = rdtsc() + tsc_hz() * us / 1_000_000;
+    let end = rdtsc() + tick_hz() * us / 1_000_000;
     while rdtsc() < end {
         core::hint::spin_loop();
     }

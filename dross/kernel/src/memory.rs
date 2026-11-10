@@ -103,7 +103,7 @@ impl Paged {
                 }
             }
             let deadline =
-                crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(1_000_000_000));
+                crate::time::ticks_at_ns(crate::time::now_ns().saturating_add(1_000_000_000));
             let waited = self.answered.wait_uninterruptible(deadline, |_| {
                 (self.frames[page].load(Ordering::Acquire) != 0
                     || self.failed[word].load(Ordering::Acquire) & bit != 0)

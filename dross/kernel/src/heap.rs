@@ -89,7 +89,7 @@ impl KernelHeap {
                 segment.retired = false; return pointer.as_ptr();
             }
         }
-        if crate::paging::kernel_pml4() == 0 { return core::ptr::null_mut(); }
+        if !crate::paging::ready() { return core::ptr::null_mut(); }
         let Some(bytes) = layout.size().checked_add(layout.align()).and_then(|n| n.checked_add(4095)).map(|n| n & !4095) else { return core::ptr::null_mut() };
         let bytes = bytes.max(GROW_BYTES);
         if bytes as u64 > crate::mem::free_bytes() { return core::ptr::null_mut(); }

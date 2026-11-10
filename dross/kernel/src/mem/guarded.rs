@@ -7,7 +7,7 @@
 pub use crate::physical::*;
 use crate::paging::{
     GUARDED_TABLE_SHIFT, HEAP_BASE, HEAP_END, ROOT_SHIFT, STACK_BASE, STACK_WORDS, after_kernel_map, child,
-    is_table, is_valid, kernel_leaf, kernel_root, leaf_slot, table,
+    is_table, is_valid, kernel_leaf, kernel_map_root, leaf_slot, table,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use dross_abi::Error;
@@ -60,7 +60,7 @@ fn retire_frame(head: &mut u64, frame: u64) {
 /// Maps a fresh zeroed frame at `va`. The caller holds KERNEL_MAP.
 fn map_page(va: u64) -> Result<(), Error> {
     let frame = try_alloc_phys_zeroed(1)?;
-    let slot = leaf_slot(kernel_root(), va, || {
+    let slot = leaf_slot(kernel_map_root(), va, || {
         let table = try_alloc_phys_zeroed(1)?;
         if stack_address(va) {
             STACK_TABLE_BYTES.fetch_add(FRAME_BYTES, Ordering::Release);
@@ -86,7 +86,7 @@ fn map_page(va: u64) -> Result<(), Error> {
 /// Clears the entries of [base, base + pages) and chains their frames on `head`. The caller holds KERNEL_MAP.
 fn unmap_pages(head: &mut u64, base: u64, pages: usize) {
     for i in 0..pages as u64 {
-        if let Ok(slot) = leaf_slot(kernel_root(), base + i * FRAME_BYTES, || Err(Error::NotFound)) {
+        if let Ok(slot) = leaf_slot(kernel_map_root(), base + i * FRAME_BYTES, || Err(Error::NotFound)) {
             // SAFETY: an entry of this guarded range, which its owner no longer uses.
             unsafe {
                 if is_valid(*slot) {
@@ -176,7 +176,7 @@ fn prune(head: &mut u64, start: u64, end: u64) -> u64 {
         // Down to the permanent table whose entries are GUARDED_TABLE_SHIFT wide, which is never unlinked.
         let base = at & !(span - 1);
         let stop = end.min(base + span);
-        let mut phys = kernel_root();
+        let mut phys = kernel_map_root();
         let mut shift = ROOT_SHIFT;
         let mut found = true;
         while shift > GUARDED_TABLE_SHIFT {

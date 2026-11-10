@@ -13,11 +13,11 @@ mod barrier;
 #[path = "platform/x86/apic.rs"]
 mod apic;
 #[cfg(target_arch = "riscv64")]
-#[path = "platform/rv64/apic.rs"]
-mod apic;
+#[path = "platform/rv64/sbi_timer.rs"]
+mod sbi_timer;
 #[cfg(target_arch = "aarch64")]
-#[path = "platform/aarch64/apic.rs"]
-mod apic;
+#[path = "platform/aarch64/generic_timer.rs"]
+mod generic_timer;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/cpu.rs"]
 mod cpu;
@@ -31,8 +31,10 @@ mod control;
 mod events;
 mod fbcon;
 #[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/acpi.rs"]
 mod firmware;
 #[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/acpi_regions.rs"]
 mod firmware_regions;
 mod heap;
 #[cfg(target_arch = "x86_64")]
@@ -62,6 +64,7 @@ mod irq;
 mod irq;
 mod supervisor;
 #[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/console.rs"]
 mod log;
 mod log_ring;
 #[path = "mem/guarded.rs"]
@@ -83,11 +86,14 @@ mod paging;
 mod paging;
 mod park;
 #[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/pm/mod.rs"]
 mod pm;
-#[cfg(any(feature = "pm-s3-test", feature = "pm-platform-test"))]
-mod pm_qemu;
 mod process;
 #[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/power.rs"]
+mod power;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/qemu.rs"]
 mod qemu;
 mod resource;
 mod sched;
@@ -115,7 +121,7 @@ mod board;
 #[path = "platform/aarch64/mod.rs"]
 mod board;
 #[cfg(not(target_arch = "x86_64"))]
-use board::{log, pm, qemu};
+use board::{log, pm, power};
 
 #[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;
@@ -183,7 +189,7 @@ extern "C" fn kernel_main(info: u64) -> ! {
     #[cfg(feature = "audit-test")]
     if features.hypervisor {pm::audit_test();}
     #[cfg(feature="pm-s3-test")]
-    pm_qemu::s3_test(info,&acpi);
+    pm::qemu_test::s3_test(info,&acpi);
     #[cfg(feature = "audit-test")]
     interrupts::audit_stray_vectors();
     #[cfg(feature = "audit-test")]
@@ -198,7 +204,7 @@ extern "C" fn kernel_main(info: u64) -> ! {
     mem::reclaim_boot_services(&info.memory_map());
     pm::configure_platform(&acpi);
     #[cfg(feature = "pm-platform-test")]
-    pm_qemu::platform_test(info, &acpi);
+    pm::qemu_test::platform_test(info, &acpi);
     #[cfg(feature = "audit-test")]
     iommu::audit_test(&acpi);
     firmware::power_on_after_power_loss(&acpi);
@@ -207,8 +213,8 @@ extern "C" fn kernel_main(info: u64) -> ! {
         "boot ok: {} cpus, {} MiB free, tsc {}.{:03} MHz, {:.1} ms since loader",
         cpus,
         mem::free_bytes() >> 20,
-        time::tsc_hz() / 1_000_000,
-        time::tsc_hz() / 1_000 % 1_000,
+        time::tick_hz() / 1_000_000,
+        time::tick_hz() / 1_000 % 1_000,
         time::ms_since(info.tsc_at_entry)
     );
     for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
@@ -224,7 +230,7 @@ extern "C" fn kernel_main(info: u64) -> ! {
 fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let Some(m) = info.modules().iter().find(|m| m.name() == "init") else {
         println!("no init module: nothing to run");
-        qemu::exit(false);
+        power::off(false);
     };
     random::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
     let image = Memory::module(m.phys, m.size);
@@ -307,5 +313,5 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
 fn panic(p: &core::panic::PanicInfo) -> ! {
     arch::disable_interrupts();
     log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
-    qemu::exit(false);
+    power::off(false);
 }
