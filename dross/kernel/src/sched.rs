@@ -1112,7 +1112,11 @@ fn steal() -> bool {
         let mut mine = me.sched.rq.lock();
         mine.queue.push_back(t);
         me.sched.queued.store(mine.queue.len() as u32, Ordering::Relaxed);
-        STOLEN.fetch_add(1, Ordering::Relaxed);
+        let taken = STOLEN.fetch_add(1, Ordering::Relaxed) + 1;
+        drop(mine);
+        if taken.is_power_of_two() && taken >= 64 {
+            crate::println!("sched: idle CPUs have taken {taken} waiting threads");
+        }
         return true;
     }
     false
