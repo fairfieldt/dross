@@ -16,10 +16,13 @@ p.add_argument('--image',type=Path,required=True)
 p.add_argument('--out',type=Path,required=True)
 p.add_argument('--port',help='board UART; omitted for QEMU')
 p.add_argument('--seconds',type=int,default=600)
+p.add_argument('--initrd',type=Path,help='optional GL module bundle')
+p.add_argument('--completion-marker',default='compositor-cost all rows flushed')
 a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
-marker=b'compositor-cost all rows flushed'
+marker=a.completion_marker.encode()
 if a.port:
     cmd=[sys.executable,str(Path(__file__).with_name('run-unmatched.py')),str(a.image),'--port',a.port,'--log',str(a.out/'uart.log'),'--expect',marker.decode(),'--live','--timeout',str(a.seconds)]
+    if a.initrd: cmd += ['--initrd',str(a.initrd)]
     try:
         subprocess.run(cmd,check=True)
     finally:
