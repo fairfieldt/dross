@@ -38,7 +38,7 @@ required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'physical DMA pin, rollback and quiescent reclamation passed',
             b'native RANDOM boundary and oversized output passed',
             b'FP, FCSR and untrusted TP preservation passed', b'native process and bootstrap passed',
-            b'timer deadlines and event queue passed', b'threads and cross-core wakeups passed',
+            b'timer deadlines and event queue passed', b'threads and cross-core wakeups passed', b'same-CPU wake and kill latency passed',
             b'process IPC, handle transfer and account reclamation passed',
             b'user fault containment and reclamation passed', b'wired IRQ authority, ACK and UART RX passed',
             b'rv-smoke: PASS', b'aarch64: shutdown (success)']

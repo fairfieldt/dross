@@ -5,6 +5,8 @@
 use core::arch::global_asm;
 
 use crate::{apic, cpu, println, sched, smp};
+#[cfg(feature = "audit-test")]
+use core::sync::atomic::Ordering;
 
 global_asm!(include_str!(concat!(env!("OUT_DIR"), "/isr.s")));
 global_asm!(
@@ -14,6 +16,8 @@ isr_common:
     jz 1f
     swapgs
 1:
+    // Neither path may run on with the wrong GS under a mispredicted branch (CVE-2019-1125).
+    lfence
     // A user program can set RFLAGS.AC, which would lift SMAP in the kernel; IRET restores it.
     cmp byte ptr [rip + SMAP_ON], 0
     je 3f
@@ -205,6 +209,17 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
     match f.vector as u8 {
         v if f.vector & EXTERNAL != 0 => stray(v),
         v @ 16..32 if apic::in_service(v) => stray(v),
+        // An audit NMI that found the kernel: touch nothing (GS may still be the user's) and let it try again.
+        #[cfg(feature = "audit-test")]
+        2 if !from_user && AUDIT_NMI.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire).is_ok() => return,
+        // Not the program's doing. Return at once: this runs on the NMI stack, where nothing may switch threads.
+        2 if from_user => {
+            #[cfg(feature = "audit-test")]
+            let _ = AUDIT_NMI.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+            println!("cpu{}: NMI in user mode at {:#x}", cpu::index(), f.rip);
+            return;
+        }
+        18 => machine_check(f),
         14 if from_user && sched::current_process().aspace.fault(x86_64::registers::control::Cr2::read_raw(), f.error) => {}
         v @ 0..32 if from_user => user_fault(f, EXCEPTIONS[v as usize]),
         v @ 0..32 => fatal(f, EXCEPTIONS[v as usize]),
@@ -257,6 +272,24 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
     }
 }
 
+/// Audit NMI to another CPU: 0 none, 1 sent, 2 taken in user mode, 3 taken in the kernel.
+#[cfg(feature = "audit-test")]
+static AUDIT_NMI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Sends an NMI to `t`'s CPU and says where it was taken (2 user mode, 3 kernel, 1 not seen in 100 ms).
+#[cfg(feature = "audit-test")]
+pub fn audit_nmi(t: &crate::sched::Thread) -> u64 {
+    if t.cpu == cpu::index() || AUDIT_NMI.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return 0;
+    }
+    apic::send_ipi(cpu::APIC_IDS[t.cpu as usize].load(Ordering::Acquire), apic::ICR_NMI);
+    let end = crate::time::now_ns() + 100_000_000;
+    while AUDIT_NMI.load(Ordering::Acquire) == 1 && crate::time::now_ns() < end {
+        core::hint::spin_loop();
+    }
+    AUDIT_NMI.swap(0, Ordering::AcqRel) as u64
+}
+
 /// An exception in user mode ends the process.
 fn user_fault(f: &mut Frame, name: &str) {
     let cr2 = x86_64::registers::control::Cr2::read_raw();
@@ -267,6 +300,28 @@ fn user_fault(f: &mut Frame, name: &str) {
         p.name, name, f.vector, f.error, f.rip, cr2, f.rsp
     );
     p.kill(-(f.vector as i64) - 1000);
+}
+
+/// Logs every bank holding an error, then stops the kernel: the hardware state can't be trusted.
+fn machine_check(f: &Frame) -> ! {
+    const MCG_CAP: u32 = 0x179;
+    const MCG_STATUS: u32 = 0x17a;
+    const MC0_STATUS: u32 = 0x401;
+    crate::log::emergency(format_args!(
+        "cpu{}: machine check at {:#x} (cs {:#x}), MCG_STATUS {:#x}",
+        cpu::index(), f.rip, f.cs, cpu::rdmsr(MCG_STATUS)
+    ));
+    let banks = cpu::rdmsr(MCG_CAP) & 0xff;
+    for bank in 0..banks as u32 {
+        let status = cpu::rdmsr(MC0_STATUS + 4 * bank);
+        if status >> 63 == 0 {
+            continue;
+        }
+        let addr = if status >> 58 & 1 != 0 { cpu::rdmsr(MC0_STATUS + 4 * bank + 1) } else { 0 };
+        let misc = if status >> 59 & 1 != 0 { cpu::rdmsr(MC0_STATUS + 4 * bank + 2) } else { 0 };
+        crate::log::emergency(format_args!("  bank {bank}: status {status:#018x} addr {addr:#x} misc {misc:#x}"));
+    }
+    panic!("machine check on cpu {}", cpu::index())
 }
 
 /// Sends this CPU fixed IPIs on exception vectors, with and without a CPU error code; each must be taken as an

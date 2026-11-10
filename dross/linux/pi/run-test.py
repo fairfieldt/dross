@@ -21,6 +21,7 @@ p.add_argument('--webb3-source', type=Path, help='Existing Webb3 source checkout
 p.add_argument('--runtime', type=Path, help='Reuse an immutable runtime.tar while checking new OS services')
 p.add_argument('--runtime-sha256', help='Required SHA-256 of --runtime')
 p.add_argument('--source', help='Full source commit for an exported tree without .git')
+p.add_argument('--startup', action='store_true', help='Run the bounded eight-cycle hermetic startup reproducer')
 a = p.parse_args()
 local = a.host == 'local'
 if local and (not sys.platform.startswith('linux') or not os.access('/dev/kvm', os.W_OK)):
@@ -37,7 +38,7 @@ if 'target' in a.out.parts:
 if a.out.exists() and any(a.out.iterdir()):
     p.error('--out must be empty so earlier failure evidence cannot be overwritten')
 a.out.mkdir(parents=True, exist_ok=True)
-(a.out / 'run.json').write_text(json.dumps({'pid': os.getpid(), 'runtime': str(a.runtime), 'source': a.source, 'started': time.time(), 'host_load': os.getloadavg()}, indent=2) + '\n')
+(a.out / 'run.json').write_text(json.dumps({'pid': os.getpid(), 'runtime': str(a.runtime), 'source': a.source, 'startup': a.startup, 'started': time.time(), 'host_load': os.getloadavg()}, indent=2) + '\n')
 
 def run(args, **kwargs):
     return subprocess.run(list(map(str, args)), cwd=kwargs.pop('cwd', ROOT), check=True, **kwargs)
@@ -77,7 +78,7 @@ for name in ['init', 'pcid', 'unixd', 'usbd', 'fsd']:
 shutil.copy(ROOT / 'unix/target/native/x86_64-unknown-none/release/unix-netd', modules / 'unix-netd')
 shutil.copy(ROOT / 'netstack3/target/service-build/x86_64-unknown-none/release/keepalive-check', modules / 'keepalive-check')
 (modules / 'entropy.seed').write_bytes(os.urandom(32))
-(modules / 'init.conf').write_text(f'check-timeout 240000\nchannel netready\nnetservice net\nnative unix-netd @net=service @netready=ready\nchannel disk\nchannel rootup\nnative usbd @disk=block\nnative fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch\nroot rootfs rootup 30000\nwait netready 30000\ncheck /bin/busybox 0 --install -s\nnative-check keepalive-check 0\ncheck /test/mremap-check 0 init-exec\ncheck /test/ipc-check 0\ncheck /bin/sh 0 /usr/bin/node --version\ncheck /bin/sh 0 /usr/bin/node /test/suite.mjs\nreboot\n')
+(modules / 'init.conf').write_text(f'check-timeout 240000\nchannel netready\nnetservice net\nnative unix-netd @net=service @netready=ready\nchannel disk\nchannel rootup\nnative usbd @disk=block\nnative fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch\nroot rootfs rootup 30000\nwait netready 30000\ncheck /bin/busybox 0 --install -s\nnative-check keepalive-check 0\ncheck /test/mremap-check 0 init-exec\ncheck /test/ipc-check 0\ncheck /bin/sh 0 /usr/bin/node --version\ncheck /bin/sh 0 /usr/bin/node /test/{'startup' if a.startup else 'suite'}.mjs\nreboot\n')
 extra = out / 'fixture-extra'
 if extra.exists(): shutil.rmtree(extra)
 shutil.copytree(HERE / 'tests', extra / 'test', dirs_exist_ok=True)
@@ -154,7 +155,10 @@ inputs = [esp / 'dross.elf', *[f for f in modules.iterdir() if f.is_file()], run
 if r.returncode:
     raise SystemExit(f'guest failed; see {a.out / 'serial.log'}')
 assert 'init: all checks passed' in log
-assert 'DROSS-PI-RPC PASS' in log
+if a.startup:
+    assert 'DROSS-STARTUP PASS' in log
+else:
+    assert 'DROSS-PI-RPC PASS' in log
 assert 'DROSS-WEBB-PI PASS' in log
 assert 'DROSS-WEBB-OWNED PASS' in log
 assert 'DROSS-UNIX-IPC PASS' in log

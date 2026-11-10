@@ -16,7 +16,7 @@ const AP_STACK_PAGES: usize = 16;
 global_asm!(
     r#"
 .section .rodata.ap_trampoline, "a"
-.global AP_START, AP_END, AP_JUMP, AP_GDT, AP_GDTR, AP_LONG, AP_CR3, AP_STACK, AP_ENTRY, AP_ARG
+.global AP_START, AP_END, AP_JUMP, AP_GDT, AP_GDTR, AP_LONG, AP_CR3, AP_STACK, AP_ENTRY, AP_ARG, AP_CLAIM
 .code16
 AP_START:
     cli
@@ -57,6 +57,8 @@ AP_ENTRY:
     .quad 0
 AP_ARG:
     .quad 0
+AP_CLAIM:
+    .quad 0
 .code64
 AP_LONG:
     movw $0x10, %ax
@@ -66,12 +68,24 @@ AP_LONG:
     xorl %eax, %eax
     movw %ax, %fs
     movw %ax, %gs
-    movq AP_STACK(%rip), %rsp
+    // AP_ARG is the slot offered: generation << 32 | CPU index. Claim it before reading its stack; a late AP whose
+    // slot was retired, or already given to the next CPU, stops here.
     movq AP_ARG(%rip), %rdi
+    movq %rdi, %rax
+    movq %rdi, %rdx
+    btsq $63, %rdx
+    lock cmpxchgq %rdx, AP_CLAIM(%rip)
+    jne 1f
+    movq AP_STACK(%rip), %rsp
+    movl %edi, %edi
     movq AP_ENTRY(%rip), %rax
     xorl %ebp, %ebp
     callq *%rax
     ud2
+1:
+    cli
+    hlt
+    jmp 1b
 AP_END:
 .text
 "#,
@@ -89,6 +103,7 @@ unsafe extern "C" {
     static AP_STACK: u8;
     static AP_ENTRY: u8;
     static AP_ARG: u8;
+    static AP_CLAIM: u8;
 }
 
 /// Offset of a trampoline label from its start.
@@ -146,6 +161,12 @@ pub fn audit_ipi_shootdown() {
     println!("smp: interrupt-disabled IPI wait serviced AP TLB shootdown");
 }
 
+/// Audit builds give the first AP no time on its first try, so that its slot is retired (or claimed late) and the
+/// retry starts it.
+fn audit_late_start(index: u32, try_: u32) -> bool {
+    cfg!(feature = "audit-test") && index == 1 && try_ == 0
+}
+
 /// Starts every enabled CPU in the MADT, one at a time. Returns the number online, the BSP included.
 pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
     let page = info.trampoline;
@@ -163,6 +184,19 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
         (at(&AP_ENTRY) as *mut u64).write(ap_main as *const () as u64);
     }
     let set = |label: &u8, v: u64| unsafe { ((DIRECT_MAP + page + off(label) as u64) as *mut u64).write_volatile(v) };
+    // SAFETY: an aligned word in the trampoline page, shared with the starting AP.
+    let claim = unsafe { core::sync::atomic::AtomicU64::from_ptr((DIRECT_MAP + page + off(&AP_CLAIM) as u64) as *mut u64) };
+    let mut generation = 0u64;
+    let reported = |wait_tsc: u64| {
+        let deadline = cpu::rdtsc() + wait_tsc;
+        while cpu::rdtsc() < deadline {
+            if STARTED.load(Ordering::Acquire) {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        STARTED.load(Ordering::Acquire)
+    };
 
     // Match Linux's no-delay rule for AMD family >= 0xf. Deck control images
     // differing only in this delay brought up 8/8 CPUs at 0 us and 1/8 at 10 ms:
@@ -178,36 +212,50 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
             println!("smp: more than {MAX_CPUS} cpus, ignoring the rest");
             break;
         }
-        let stack = mem::alloc_stack(AP_STACK_PAGES);
-        set(unsafe { &AP_STACK }, stack + (AP_STACK_PAGES * 4096) as u64);
-        set(unsafe { &AP_ARG }, index as u64);
-        STARTED.store(false, Ordering::Release);
-        apic::send_ipi(apic_id, apic::ICR_INIT);
-        if legacy_init_delay { time::delay_us(10_000); }
         let mut up = false;
-        for _ in 0..2 {
-            apic::send_ipi(apic_id, apic::ICR_STARTUP | page >> 12);
-            // Up to 100 ms per STARTUP (an AP takes microseconds; QEMU's TCG longer).
-            let deadline = cpu::rdtsc() + time::tsc_hz() / 2;
-            while cpu::rdtsc() < deadline {
-                if STARTED.load(Ordering::Acquire) {
-                    // The AP's TSC against ours at (nearly) the same moment.
-                    let skew = AP_TSC.load(Ordering::Acquire) as i64 - cpu::rdtsc() as i64;
-                    let t = TIMER_US.load(Ordering::Relaxed);
-                    println!("smp: cpu {index} apic id {apic_id}: tsc {skew:+} vs cpu 0, 1 ms timer took {}", if t == u64::MAX { alloc::string::String::from("forever") } else { alloc::format!("{t} us") });
+        // A retired slot gets one more try with a fresh one.
+        for try_ in 0..2 {
+            let stack = mem::alloc_stack(AP_STACK_PAGES);
+            generation += 1;
+            let slot = generation << 32 | index as u64;
+            set(unsafe { &AP_STACK }, stack + (AP_STACK_PAGES * 4096) as u64);
+            claim.store(slot, Ordering::Release);
+            set(unsafe { &AP_ARG }, slot);
+            STARTED.store(false, Ordering::Release);
+            apic::send_ipi(apic_id, apic::ICR_INIT);
+            if legacy_init_delay { time::delay_us(10_000); }
+            for _ in 0..2 {
+                apic::send_ipi(apic_id, apic::ICR_STARTUP | page >> 12);
+                // Up to 500 ms per STARTUP (an AP takes microseconds; QEMU's TCG longer).
+                let wait = if audit_late_start(index, try_) { 0 } else { time::tsc_hz() / 2 };
+                if reported(wait) {
                     up = true;
                     break;
                 }
-                core::hint::spin_loop();
             }
             if up {
                 break;
             }
+            if claim.compare_exchange(slot, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                // Retired: the AP can no longer claim this slot or a later one. Stop it too.
+                apic::send_ipi(apic_id, apic::ICR_INIT);
+                mem::free_stack(stack, AP_STACK_PAGES);
+                println!("smp: cpu with apic id {apic_id} did not start (try {})", try_ + 1);
+                continue;
+            }
+            // It claimed the slot and runs on its stack: it is starting, only late.
+            println!("smp: cpu with apic id {apic_id} started late (try {})", try_ + 1);
+            up = reported(time::tsc_hz());
+            assert!(up, "smp: cpu with apic id {apic_id} claimed its slot but never reported");
+            break;
         }
         if !up {
-            println!("smp: cpu with apic id {apic_id} did not start");
             continue;
         }
+        // The AP's TSC against ours at (nearly) the same moment.
+        let skew = AP_TSC.load(Ordering::Acquire) as i64 - cpu::rdtsc() as i64;
+        let t = TIMER_US.load(Ordering::Relaxed);
+        println!("smp: cpu {index} apic id {apic_id}: tsc {skew:+} vs cpu 0, 1 ms timer took {}", if t == u64::MAX { alloc::string::String::from("forever") } else { alloc::format!("{t} us") });
         index += 1;
     }
     let online = ONLINE.load(Ordering::Acquire);

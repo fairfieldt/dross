@@ -3,6 +3,8 @@
 extern crate alloc;
 use core::sync::atomic::{AtomicU32, Ordering};
 use dross_rt::{Error, Handle, sys, thread};
+#[path = "../../selftest/src/sched_tests.rs"]
+mod sched_tests;
 dross_rt::main!(main);
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
@@ -233,6 +235,16 @@ fn main(boot: Handle) -> i32 {
     sys::close(b).unwrap();
     sys::log("rv-smoke: FP, FCSR and untrusted TP preservation passed");
     sys::log("rv-smoke: threads and cross-core wakeups passed");
+    let cpu = (sys::cpu_count() - 1) as u64;
+    let joined = sched_tests::join_wake(cpu);
+    let killed = sched_tests::kill_preempted(cpu);
+    let new = if cpu > 0 { sched_tests::kill_new(cpu, 0) } else { 0 };
+    sys::log(&alloc::format!(
+        "rv-smoke: sched: cpu {cpu}: spinner loops before the join wake {joined}, after the kill {killed}; new-thread kill worst {} us",
+        if new == u64::MAX { new } else { new / 1000 }
+    ));
+    assert!(joined == 0 && killed == 0 && new != u64::MAX);
+    sys::log("rv-smoke: same-CPU wake and kill latency passed");
     let account = sys::account_create(system, 32 << 20).unwrap();
     let limited = sys::account_create(system, 1024).unwrap();
     assert_eq!(
