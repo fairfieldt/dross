@@ -88,9 +88,10 @@ pub mod sys {
     /// (endpoint READ|WRITE|TRANSFER, &LinuxSpawnArgs, account WRITE|TRANSFER or 0): served launch.
     /// The image must allow READ|MAP|TRANSFER; returned process rights are those granted by the server.
     pub const SPAWN_LINUX_SERVED: u64 = 64;
-    /// (text, length up to 4096): one line of the kernel log, as "process name: text", with control characters
-    /// but tab written as \xNN. It reaches the console shortly after; past 256 KiB at once or 64 KiB a second
-    /// from one process, lines are dropped.
+    /// (text, length up to 4096, flags): one line of the kernel log, as "process name: text", with control characters
+    /// but tab written as \xNN. It reaches the console shortly after, or before the call returns with `log::WAIT`,
+    /// which with no text only waits for the lines logged so far; past 256 KiB at once or 64 KiB a second from one
+    /// process, lines are dropped.
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;
@@ -274,6 +275,11 @@ pub mod rights {
 }
 
 /// `VM_MAP` and `MEM_CREATE` flags.
+pub mod log {
+    /// LOG returns once the lines logged so far are on the console.
+    pub const WAIT: u64 = 1;
+}
+
 pub mod vm {
     /// Keep this backing shared when a supervisor clones address spaces.
     pub const INHERIT_SHARED: u64 = 1 << 16;

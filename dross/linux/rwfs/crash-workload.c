@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define MAGIC 0x31574353u
@@ -36,6 +37,9 @@ static void say(const char *f, ...) {
     __builtin_va_end(a);
     line[n] = '\n';
     if (write(1, line, n + 1) < 0) _exit(3);
+    /* The harness reads what the disk may hold from these lines: each must be on the console before what it
+     * announces happens, and the kernel writes program lines out after the call returns. */
+    if (tcdrain(1) < 0) _exit(3);
 }
 static void die(const char *what, const char *path) { say("CW bad %s %s errno %d", path, what, errno); _exit(4); }
 struct header { uint32_t magic, pad; uint64_t seed, size; };
