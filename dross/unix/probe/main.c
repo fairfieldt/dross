@@ -43,7 +43,10 @@ static int auxv_matches_stack(void) {
 static void check(const char *name,int ok);
 static int affinity_at(int cpu) {
  cpu_set_t mask;CPU_ZERO(&mask);
- return sched_getaffinity(0,sizeof mask,&mask)==0&&CPU_COUNT(&mask)==1&&CPU_ISSET(cpu,&mask)&&sched_getcpu()==cpu;
+ int rc=sched_getaffinity(0,sizeof mask,&mask),at=sched_getcpu();
+ int ok=rc==0&&CPU_COUNT(&mask)==1&&CPU_ISSET(cpu,&mask)&&at==cpu;
+ if(!ok)printf("affinity detail: want %d got cpu %d count %d word %lx rc %d errno %d\n",cpu,at,CPU_COUNT(&mask),((unsigned long*)&mask)[0],rc,errno);
+ return ok;
 }
 static void *affinity_inherit(void *arg) { return (void*)(intptr_t)!affinity_at((int)(intptr_t)arg); }
 static _Atomic int affinity_tid,affinity_stop,affinity_seen;
