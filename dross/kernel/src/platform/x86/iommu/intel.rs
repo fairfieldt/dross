@@ -329,7 +329,7 @@ pub fn init(acpi: &Acpi) {
     u.invalidate_all();
 
     // Faults to a vector on this CPU.
-    let apic = cpu::this().apic_id;
+    let apic = cpu::this().hw_id;
     u.w32(FEDATA, crate::interrupts::IOMMU_FAULT as u32);
     u.w32(FEADDR, 0xfee0_0000 | apic << 12);
     u.w32(FEUADDR, 0);

@@ -150,7 +150,8 @@ pub struct PerCpu {
     /// gs:16: the user stack pointer while `syscall` entry switches stacks.
     pub user_rsp: u64,
     pub index: u32,
-    pub apic_id: u32,
+    /// The local APIC ID.
+    pub hw_id: u32,
     pub sched: crate::sched::Cpu,
     gdt: GlobalDescriptorTable,
     tss: TaskStateSegment,
@@ -339,7 +340,7 @@ pub fn init_cpu(index: u32, apic_id: u32) {
     };
     pc.self_ptr = pc as *mut PerCpu as u64;
     pc.index = index;
-    pc.apic_id = apic_id;
+    pc.hw_id = apic_id;
     pc.iomap.fill(0xff);
     pc.tss.iomap_base = size_of::<TaskStateSegment>() as u16;
     for slot in [IST_DOUBLE_FAULT, IST_NMI, IST_MACHINE_CHECK] {

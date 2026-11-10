@@ -222,7 +222,7 @@ pub fn ap(id: u32, start: u64) -> ! {
     }
     // SAFETY: made for this CPU, and freed only if it never claims it.
     let pc = unsafe { &*(start.cpu as *const cpu::PerCpu) };
-    debug_assert_eq!(pc.apic_id, id);
+    debug_assert_eq!(pc.hw_id, id);
     cpu::enter(pc);
     sched::init_cpu();
     crate::irq::init_cpu();

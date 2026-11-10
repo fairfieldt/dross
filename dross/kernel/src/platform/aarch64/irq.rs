@@ -93,7 +93,7 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
 }
 /// This CPU's redistributor and CPU interface, and its timer and scheduling interrupts.
 pub fn init_cpu() {
-    let affinity = crate::cpu::this().apic_id as u64;
+    let affinity = crate::cpu::this().hw_id as u64;
     let base = REDIST.load(Ordering::Relaxed);
     let mut at = base;
     let end = base + REDIST_BYTES.load(Ordering::Relaxed);
@@ -206,7 +206,7 @@ impl Interrupt {
             bits,
             masked: false,
         });
-        let affinity = target.apic_id as u64;
+        let affinity = target.hw_id as u64;
         let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
         io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, route);
         enable(source, true);

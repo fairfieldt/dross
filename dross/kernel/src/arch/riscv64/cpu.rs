@@ -16,7 +16,8 @@ pub struct PerCpu {
     /// The idle thread's stack, the one the CPU started on.
     idle_stack: crate::arch::StackBounds,
     pub index: u32,
-    pub apic_id: u32,
+    /// The hart ID.
+    pub hw_id: u32,
     pub sched: crate::sched::Cpu,
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -72,7 +73,7 @@ pub fn prepare(index: u32, hart: u32, stack: crate::arch::StackBounds) -> &'stat
             stack,
             idle_stack: stack,
             index,
-            apic_id: hart,
+            hw_id: hart,
             // Avoid a large runtime constructor frame on the bootstrap/AP stacks.
             sched: const { crate::sched::Cpu::new() },
         });

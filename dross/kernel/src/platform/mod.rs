@@ -30,6 +30,6 @@ pub mod ipi {
     use crate::irq::send_ipi;
     pub fn reschedule(cpu: u32) {
         let pc = crate::cpu::get(cpu as usize).expect("online target CPU");
-        send_ipi(pc.apic_id, crate::interrupts::RESCHED as u64);
+        send_ipi(pc.hw_id, crate::interrupts::RESCHED as u64);
     }
 }

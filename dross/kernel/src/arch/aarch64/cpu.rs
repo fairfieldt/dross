@@ -17,7 +17,7 @@ pub struct PerCpu {
     idle_stack: crate::arch::StackBounds,
     pub index: u32,
     /// MPIDR_EL1's affinity fields, packed Aff3.Aff2.Aff1.Aff0.
-    pub apic_id: u32,
+    pub hw_id: u32,
     pub sched: crate::sched::Cpu,
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -75,7 +75,7 @@ pub fn prepare(index: u32, affinity: u32, stack: crate::arch::StackBounds) -> &'
             stack,
             idle_stack: stack,
             index,
-            apic_id: affinity,
+            hw_id: affinity,
             // Avoid a large runtime constructor frame on the bootstrap/AP stacks.
             sched: const { crate::sched::Cpu::new() },
         });

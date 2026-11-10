@@ -225,7 +225,7 @@ pub fn shootdown(mask: u64) {
         }
         if let Some(pc) = cpu::get(i) {
             pc.sched.flush_pending.store(true, Ordering::Release);
-            apic::send_ipi(pc.apic_id, interrupts::SHOOTDOWN as u64);
+            apic::send_ipi(pc.hw_id, interrupts::SHOOTDOWN as u64);
             sent |= 1 << i;
         }
     }

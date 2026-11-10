@@ -23,7 +23,7 @@ fn write(off: u64, v: u32) {
     }
 }
 fn context(cpu: u32) -> u32 {
-    let hart = crate::cpu::get(cpu as usize).unwrap().apic_id;
+    let hart = crate::cpu::get(cpu as usize).unwrap().hw_id;
     CONTEXTS
         .lock()
         .iter()
@@ -44,7 +44,7 @@ fn enable(source: u32, cpu: u32, on: bool) {
 /// threshold to 7, masking every source, after `init` set it to 0 (OpenSBI lib/utils/irqchip/plic.c,
 /// plic_warm_irqchip_init), so sources bound to any hart but the boot hart were never delivered.
 pub fn init_cpu() {
-    let hart = crate::cpu::this().apic_id;
+    let hart = crate::cpu::this().hw_id;
     let index = CONTEXTS.lock().iter().find(|&&(h, _)| h == hart).map(|c| c.1);
     if let Some(index) = index {
         write(0x20_0000 + index as u64 * 0x1000, 0);

@@ -411,7 +411,7 @@ fn enable_event_msi(acpi: &Acpi, h: Hardware<'_>) -> EventMsi {
         .unwrap();
     let base = mem::map_mmio(phys, PAGE);
     assert_eq!(h.info & 31, 0, "AMD IOMMU MSI event message index not zero");
-    let apic = crate::cpu::this().apic_id;
+    let apic = crate::cpu::this().hw_id;
     assert!(
         apic <= 255,
         "AMD IOMMU event MSI requires an 8-bit destination"

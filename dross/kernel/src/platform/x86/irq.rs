@@ -34,7 +34,7 @@ impl Interrupt {
     /// `requester`: the PCI function that will send the MSI. Required when the IOMMU remaps interrupts.
     pub fn msi(cpu_index: u32, notification: Arc<Notification>, bits: u64, requester: Option<u16>) -> Result<Interrupt, Error> {
         let pc = cpu::get(cpu_index as usize).ok_or(Error::InvalidArgs)?;
-        if pc.apic_id > 0xff {
+        if pc.hw_id > 0xff {
             return Err(Error::NotFound);
         }
         let remapping = crate::iommu::interrupt_remapping();
@@ -52,13 +52,13 @@ impl Interrupt {
             vector: v,
             remap: None,
             // Fixed delivery, physical destination, edge.
-            msi_address: 0xfee0_0000 | (pc.apic_id as u64) << 12,
+            msi_address: 0xfee0_0000 | (pc.hw_id as u64) << 12,
             msi_data: v as u32,
         };
         if remapping {
             let bdf = requester.unwrap();
             // Dropping `irq` on failure frees the vector.
-            let (index, address, data) = crate::iommu::remap_msi(bdf, pc.apic_id, v)?;
+            let (index, address, data) = crate::iommu::remap_msi(bdf, pc.hw_id, v)?;
             irq.remap = Some((bdf, index));
             irq.msi_address = address;
             irq.msi_data = data;
