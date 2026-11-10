@@ -4,7 +4,9 @@ This diagnostic runs real Notepad, Scrawl and Six handlers, plus an isolated
 `TextArea::lines(2, 10)` control. The field is a control comparison, not a full
 Webb application measurement. Each case uses the same 800×600 requested window,
 fonts, and 1, 100 or 1000 repetitions of a 45-byte paragraph. Actual geometry may
-be clamped on small displays. The native Five display has room for these windows.
+be clamped on small displays. The native Five display has room for these windows. Editors keep their default
+initial insertion positions; this suite does not normalize start/middle/end
+positions. The repeated-paragraph fixture is simpler than a typical document.
 
 Ten warmup edits precede 100 measured edits, alternating insertion and Backspace.
 Each edit must produce a frame and the expected text length/dirty state; every
