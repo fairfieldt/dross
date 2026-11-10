@@ -29,6 +29,16 @@ name = "apple-agx"
 version = "0.1.0"
 
 [[package]]
+name = "apple-agxd"
+version = "0.1.0"
+dependencies = [
+ "apple-agx",
+ "dross-abi",
+ "dross-rt",
+ "sha2",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [

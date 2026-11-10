@@ -50,6 +50,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     mtp_resources(fdt, text, handles);
     smc_resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
+    super::gpu::resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
         let page = fb.base & !4095;
         let offset = fb.base - page;

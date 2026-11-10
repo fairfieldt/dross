@@ -3,6 +3,7 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+mod gpu;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]
