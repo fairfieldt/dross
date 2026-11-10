@@ -69,7 +69,8 @@ def fixture():
         text=text.replace(before,after,1)
     if text.count('}finally{')!=1: raise ValueError('canonical fixture cleanup changed')
     text=text.split('}finally{',1)[0]+CLEANUP
-    return {'provider.mjs':(TESTS/'provider.mjs').read_bytes(),'webb.mjs':text.encode(),
+    return {'mcp-diagnostic.mjs':(TESTS/'mcp-diagnostic.mjs').read_bytes(),
+            'provider.mjs':(TESTS/'provider.mjs').read_bytes(),'webb.mjs':text.encode(),
             'selection.mjs':SELECTION.encode(),'run.mjs':b"await import('./selection.mjs');await import('./webb.mjs');\n"}
 
 

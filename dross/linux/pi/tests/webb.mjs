@@ -6,16 +6,18 @@ import {fixtureProvider} from './provider.mjs';
 import {zstdDecompressSync} from 'node:zlib';
 import {WebSocketServer} from '/opt/pi/node_modules/ws/wrapper.mjs';
 import {createInterface} from 'node:readline';
+import {diagnosticExtension} from './mcp-diagnostic.mjs';
 const home=process.env.DROSS_PI_FIXTURE_HOME||'/root/webb-test';fs.mkdirSync(home+'/pi/sessions',{recursive:true});
 // Ordinary daemon pairing installs this per-user extension; the launcher must not add a second instance.
 fs.mkdirSync(home+'/pi/extensions',{recursive:true});
-fs.writeFileSync(home+'/pi/extensions/webb3.ts',fs.readFileSync('/opt/pi/webb3.ts'));
+fs.writeFileSync(home+'/pi/extensions/webb3.ts',diagnosticExtension(fs.readFileSync('/opt/pi/webb3.ts','utf8')));
 const started=Date.now();
 const trace=(event,detail={})=>console.log('WEBB-FIXTURE '+JSON.stringify({ms:Date.now()-started,event,...detail}));
 // Only this synthetic fixture adds stderr capture; the package and real daemon stay unchanged.
 fs.mkdirSync(home+'/fixture-bin',{recursive:true});
 fs.writeFileSync(home+'/fixture-bin/pi',`#!/bin/sh\nexec /usr/bin/pi "$@" 2>>${home}/owned-pi.log\n`,{mode:0o755});
 const env={HOME:home,PATH:home+'/fixture-bin:/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/pi',WEBB3_STATE_DIR:home+'/state',PI_TELEMETRY_DISABLED:'1'};
+const wireTrace=[];
 let gotHello=false,gotTools=false,gotToolCall=false,gotConversation=false,gotOwnedConversation=false,control,ownedStatus;
 const ownedPids=new Set();const shipped=new Map();
 const server=new WebSocketServer({host:'127.0.0.1',port:0});
@@ -36,12 +38,13 @@ server.on('connection',socket=>{control=socket;socket.on('message',(bytes,binary
  if(msg.t==='hello'){trace('daemon-hello');gotHello=true;assert.equal(msg.os,'linux');socket.send(JSON.stringify({t:'welcome',v:1,machineId:'dross-fixture',heads:{}}));}
  if(msg.t==='projectPaths')socket.send(JSON.stringify({t:'resolveProjects',paths:[]}));
  if(msg.t==='mcp'){
+  wireTrace.push({event:'request',id:msg.id,method:msg.request.method});
   gotTools=gotTools||msg.request.method==='tools/list';
   let result;
   if(msg.request.method==='tools/list')result={tools:[{name:'fixture_echo',description:'Echo a test value.',inputSchema:{type:'object',properties:{value:{type:'string'}}}}]};
   else if(msg.request.method==='tools/call'){assert.equal(msg.request.params.name,'fixture_echo');gotToolCall=true;result={content:[{type:'text',text:'DROSS-WEBB-MCP-ECHO'}]};}
   else result={};
-  socket.send(JSON.stringify({t:'mcpReply',id:msg.id,response:{jsonrpc:'2.0',id:msg.request.id,result}}));
+  socket.send(JSON.stringify({t:'mcpReply',id:msg.id,response:{jsonrpc:'2.0',id:msg.request.id,result}}),error=>wireTrace.push({event:'reply-written',id:msg.id,error:error?.message}));
  }
 });});
 const config=home+'/daemon.toml';fs.writeFileSync(config,`server="ws://127.0.0.1:${server.address().port}"\ntoken="hermetic-fixture-not-a-credential"\nauto_update=false\n[roots]\npi="${home}/pi"\n`);
@@ -57,7 +60,7 @@ try{
  const sessionDir=home+'/pi/sessions';
  pi=spawn('/usr/bin/pi',['--mode','rpc','--provider','dross-fixture','--model','fixture','--session-dir',sessionDir,'--no-skills'],{env,cwd:home,stdio:['pipe','pipe',logs]});
  observe(pi,'direct-pi');
- let ended=false;const replies=new Map();createInterface({input:pi.stdout}).on('line',line=>{try{const m=JSON.parse(line);if(m.type==='response')replies.set(m.id,m);if(m.type==='agent_end')ended=true;}catch{}});
+ let ended=false;const replies=new Map();createInterface({input:pi.stdout}).on('line',line=>{try{const m=JSON.parse(line);if(m.type==='response')replies.set(m.id,m);if(['tool_execution_start','tool_execution_end','agent_end'].includes(m.type))wireTrace.push({event:m.type,tool:m.toolName,isError:m.isError});if(m.type==='agent_end')ended=true;}catch{}});
  pi.stdin.write(JSON.stringify({id:'state',type:'get_state'})+'\n');
  await wait(()=>replies.has('state'),'real pi RPC');assert.equal(replies.get('state').success,true);
  await wait(()=>gotTools,'extension tools/list through real daemon');
@@ -77,6 +80,11 @@ try{
  await wait(()=>provider.turns()>before&&gotOwnedConversation,'daemon-owned pi turn and conversation');
  console.log('DROSS-WEBB-OWNED PASS daemon launched real pi worker and shipped its task conversation');
  console.log('DROSS-WEBB-PI PASS real daemon, extension, MCP discovery/call and readable conversation shipping');
+}catch(error){
+ console.error('MCP-FAILURE '+JSON.stringify({home,providerTurns:provider.turns(),gotToolCall,wireTrace}));
+ if(pi&&pi.exitCode===null&&pi.signalCode===null)pi.kill('SIGUSR2');
+ await new Promise(r=>setTimeout(r,500));
+ throw error;
 }finally{
  trace('cleanup');
  // These are only this isolated fixture's guest processes, never host tasks.
