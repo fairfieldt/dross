@@ -37,9 +37,17 @@ pub fn log(s: &str) {
     let _ = syscall(n::LOG, [s.as_ptr() as u64, s.len() as u64, 0, 0, 0, 0]);
 }
 
-/// Waits until the lines logged so far, by anyone, are on the console.
+/// Waits until this program's unfinished stream line (`log_stream`) and the lines logged so far, by anyone, are on
+/// the console.
 pub fn log_written() {
     let _ = syscall(n::LOG, [0, 0, dross_abi::log::WAIT, 0, 0, 0]);
+}
+
+/// Writes part of a byte stream to the kernel log (a program's stderr): the kernel makes lines of it at newlines.
+pub fn log_stream(bytes: &[u8]) {
+    for chunk in bytes.chunks(4096) {
+        let _ = syscall(n::LOG, [chunk.as_ptr() as u64, chunk.len() as u64, dross_abi::log::STREAM, 0, 0, 0]);
+    }
 }
 
 pub fn exit(code: i64) -> ! {

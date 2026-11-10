@@ -95,9 +95,12 @@ repeat the boot blindly. Interruption writes `STOP`, stops further native probes
 and waits for the finite guest to return before restoration. The focused recovery
 tests also cover injected failures; a successful physical boot does not establish real SSH-loss or interruption recovery for every image.
 
-Booting through the dock can add Ethernet PXE boot entries. Restore preserves every
-unrelated entry, including additions with the dock's MAC in their label. An EFI
-difference keeps the lease for reviewed recovery. `cargo xtask image deck -- ... --check`
+Booting through the dock makes the firmware add PXE boot entries for the dock's Ethernet
+(`EFI PXE 0 for IPv4|IPv6 (A0-CE-C8-6F-E7-2D)`, through `MAC(a0cec86fe72d,…)`), outside
+BootOrder, and add them again after any removal. Restore keeps those entries and tolerates
+exactly them (reported as `dock_pxe_kept`); a lookalike label, another path, or one in
+BootOrder counts as a difference. Restore preserves every unrelated entry, and any other
+EFI difference keeps the lease for reviewed recovery. `cargo xtask image deck -- ... --check`
 builds a check image with the source report this profile reads.
 
 ## Deck observational return profile

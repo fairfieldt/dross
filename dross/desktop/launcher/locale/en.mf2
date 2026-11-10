@@ -11,3 +11,5 @@ quake-wgpu = {{Quake wgpu}}
 webb3 = {{webb3}}
 python = {{Python}}
 controls = {{Every Control}}
+
+lichess = {{Lichess}}

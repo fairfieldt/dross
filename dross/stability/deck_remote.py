@@ -173,6 +173,34 @@ def stage(config):
     return {'efi_entry': number, 'selected': raw}
 
 
+# Booting through the dock, the firmware adds network boot options for the dock's USB Ethernet adapter (MAC
+# A0-CE-C8-6F-E7-2D), outside BootOrder, and adds them again after any removal. Restore keeps them and tolerates
+# exactly these: the firmware's own label and a device path through that MAC to IPv4 or IPv6. Any other difference,
+# or such an entry in BootOrder, still keeps the lease.
+DOCK_PXE = re.compile(r'^Boot([0-9A-F]{4})\* EFI PXE 0 for (IPv[46]) \(A0-CE-C8-6F-E7-2D\) ?\t'
+                      r'PciRoot\([^\t\n]*/MAC\(a0cec86fe72d,[0-9]+\)/(IPv[46])\([^\t\n]*\)[^\t\n/]*$', re.M)
+
+
+def dock_pxe_added(before, raw):
+    """Dock PXE entries the firmware added since `before`: absent from it and from BootOrder."""
+    order = re.search(r'^BootOrder: (.+)$', raw, re.M)
+    order = order.group(1).split(',') if order else []
+    return [m.group(1) for m in DOCK_PXE.finditer(raw) if m.group(2) == m.group(3)
+            and not re.search(r'^Boot'+m.group(1)+r'\b', before, re.M) and m.group(1) not in order]
+
+
+def without_entries(raw, numbers):
+    """`raw` without the listed entries' lines and their indented dp/data lines."""
+    out, skip = [], False
+    for line in raw.splitlines(keepends=True):
+        if re.match(r'^Boot[0-9A-F]{4}', line):
+            skip = line[4:8] in numbers
+        elif not line.startswith(' '):
+            skip = False
+        if not skip: out.append(line)
+    return ''.join(out)
+
+
 def restore(config):
     before = config['before']; number = config['entry']
     # inventory normally rejects any BootNext; allow the owned entry only.
@@ -186,11 +214,12 @@ def restore(config):
     if n == number: cmd(['efibootmgr', '--delete-bootnext'])
     if entry: cmd(['efibootmgr', '--bootnum', number, '--delete-bootnum'])
     info = inventory_unmounted()
-    order = dross_insertion(before['efibootmgr'], info['efibootmgr'])
+    pxe = dock_pxe_added(before['efibootmgr'], info['efibootmgr'])
+    order = dross_insertion(before['efibootmgr'], without_entries(info['efibootmgr'], pxe))
     if order is not None:
         cmd(['efibootmgr', '--bootorder', order])
         info = inventory_unmounted()
-    if info['efibootmgr'] != before['efibootmgr']:
+    if without_entries(info['efibootmgr'], pxe) != before['efibootmgr']:
         raise ValueError('unrelated EFI settings differ; retain lease')
     for key in ('hostname', 'usb_serial', 'usb_ptuuid'):
         if info[key] != before[key]: raise ValueError('host identity changed')
@@ -221,11 +250,12 @@ def restore(config):
         if digest(old) != before['old_efi_sha256']: raise ValueError('original EFI changed during cleanup')
     finally: unmount_esp(mount)
     final = inventory()
-    if final['efibootmgr'] != before['efibootmgr'] or final['esp']['mounts'] or final['data']['mounts']:
+    if (without_entries(final['efibootmgr'], dock_pxe_added(before['efibootmgr'], final['efibootmgr']))
+            != before['efibootmgr'] or final['esp']['mounts'] or final['data']['mounts']):
         raise ValueError('final boot or mount state differs')
     return {'restored': True, 'boot_id': final['boot_id'], 'efi_settings': final['efibootmgr'],
             'original_efi_sha256': before['old_efi_sha256'], 'trace_restored': True,
-            'run_trace_base64': run_trace}
+            'run_trace_base64': run_trace, 'dock_pxe_kept': pxe}
 
 
 def main():

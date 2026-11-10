@@ -158,12 +158,113 @@ fn alarm_fired(p: &Arc<Process>) {
     send(p, SIGALRM);
 }
 
-/// A process's alarm doesn't outlive it.
+/// A process's alarm doesn't outlive it, nor do its CPU-time timers.
 pub fn stop_alarm(p: &Process) {
     let mut alarm = state(p).alarm.lock();
     alarm.deadline_ns = 0;
     alarm.interval_ns = 0;
     alarm.timer = None;
+    drop(alarm);
+    for timer in state(p).cpu_timers.lock().iter_mut() {
+        *timer = CpuTimer::new();
+    }
+}
+
+/// `ITIMER_VIRTUAL` and `ITIMER_PROF`: they run while the process does, and send SIGVTALRM and SIGPROF. The kernel counts
+/// a process's CPU time without telling user and system time apart, so both count all of it. It has no timer on that
+/// time, so a timer on the clock looks at it when the process could first have used up what is left.
+pub struct CpuTimer {
+    timer: Option<Arc<Timer>>,
+    /// The process CPU time (ns) at which it fires; 0 when disarmed.
+    deadline_cpu: u64,
+    interval_ns: u64,
+}
+impl CpuTimer {
+    pub const fn new() -> Self {
+        Self {
+            timer: None,
+            deadline_cpu: 0,
+            interval_ns: 0,
+        }
+    }
+}
+const ITIMER_SIGNALS: [u32; 2] = [26, 27];
+/// The soonest to look again: its threads together could use up `left` no sooner than this, and not more often than
+/// a millisecond.
+fn cpu_timer_wait(p: &Process, left: u64) -> u64 {
+    time::now_ns().saturating_add((left / u64::from(p.live_threads().max(1))).max(1_000_000))
+}
+fn cpu_ns(p: &Process) -> u64 {
+    time::tsc_to_ns(p.cpu_tsc())
+}
+
+/// Sets `ITIMER_VIRTUAL` (0) or `ITIMER_PROF` (1), giving back what the old one had left and its interval.
+fn set_cpu_timer(p: &Arc<Process>, which: usize, value_ns: u64, interval_ns: u64) -> Result<(u64, u64), Errno> {
+    let cpu = cpu_ns(p);
+    let mut timers = state(p).cpu_timers.lock();
+    let timer = &mut timers[which];
+    let old = (
+        if timer.deadline_cpu == 0 {
+            0
+        } else {
+            timer.deadline_cpu.saturating_sub(cpu).max(1)
+        },
+        timer.interval_ns,
+    );
+    if value_ns == 0 {
+        timer.deadline_cpu = 0;
+        timer.interval_ns = 0;
+        if let Some(timer) = &timer.timer {
+            let _ = timer.cancel();
+        }
+        return Ok(old);
+    }
+    if timer.timer.is_none() {
+        let made = Timer::new().map_err(|_| ENOMEM)?;
+        let owner = Arc::downgrade(p);
+        made.on_expire(Arc::new(move || {
+            if let Some(p) = owner.upgrade() {
+                cpu_timer_check(&p, which);
+            }
+        }));
+        timer.timer = Some(made);
+    }
+    timer.deadline_cpu = cpu.saturating_add(value_ns).max(1);
+    timer.interval_ns = interval_ns;
+    timer
+        .timer
+        .as_ref()
+        .unwrap()
+        .arm(cpu_timer_wait(p, value_ns))
+        .map_err(|_| ENOMEM)?;
+    Ok(old)
+}
+
+fn cpu_timer_check(p: &Arc<Process>, which: usize) {
+    let cpu = cpu_ns(p);
+    let fired = {
+        let mut timers = state(p).cpu_timers.lock();
+        let timer = &mut timers[which];
+        if timer.deadline_cpu == 0 {
+            return;
+        }
+        let fired = cpu >= timer.deadline_cpu;
+        if fired && timer.interval_ns == 0 {
+            timer.deadline_cpu = 0;
+        } else {
+            if fired {
+                // From when it was due, and not again for a time already used.
+                timer.deadline_cpu = timer.deadline_cpu.saturating_add(timer.interval_ns).max(cpu + 1);
+            }
+            if let Some(native) = &timer.timer {
+                let _ = native.arm(cpu_timer_wait(p, timer.deadline_cpu - cpu));
+            }
+        }
+        fired
+    };
+    if fired {
+        send(p, ITIMER_SIGNALS[which]);
+    }
 }
 
 fn ignored(action: &[u64; 4], sig: u32) -> bool {
@@ -387,15 +488,30 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             }
             Err(EINTR)
         }
-        // getitimer and setitimer: the real-time one. Time spent running is not measured that way here.
+        // getitimer and setitimer.
         36 | 38 => {
-            if a[0] != 0 {
+            if a[0] > 2 {
                 return Err(EINVAL);
             }
             let write_old = |remaining: u64, interval: u64, at: u64| -> Result<(), Errno> {
                 write_timeval(p, at, interval)?;
                 write_timeval(p, at + 16, remaining)
             };
+            if n == 36 && a[0] != 0 {
+                let cpu = cpu_ns(p);
+                let (remaining, interval) = {
+                    let timers = state(p).cpu_timers.lock();
+                    let timer = &timers[a[0] as usize - 1];
+                    let remaining = if timer.deadline_cpu == 0 {
+                        0
+                    } else {
+                        timer.deadline_cpu.saturating_sub(cpu).max(1)
+                    };
+                    (remaining, timer.interval_ns)
+                };
+                write_old(remaining, interval, a[1])?;
+                return Ok(0);
+            }
             if n == 36 {
                 let alarm = state(p).alarm.lock();
                 let remaining = if alarm.deadline_ns == 0 {
@@ -413,7 +529,11 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             } else {
                 (read_timeval(p, a[1])?, read_timeval(p, a[1] + 16)?)
             };
-            let (remaining, old_interval) = set_alarm(p, value, interval)?;
+            let (remaining, old_interval) = if a[0] == 0 {
+                set_alarm(p, value, interval)?
+            } else {
+                set_cpu_timer(p, a[0] as usize - 1, value, interval)?
+            };
             if a[2] != 0 {
                 write_old(remaining, old_interval, a[2])?;
             }

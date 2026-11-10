@@ -20,6 +20,7 @@ OUTPUT = ROOT / 'target/rv64-gl'
 NATIVE = {
     'oscar-scrawl': ('-p', 'oscar-scrawl', '--features', 'app', '--bins'),
     'oscar-notepad': ('-p', 'oscar-notepad', '--features', 'app', '--bins'),
+    'oscar-lichess': ('-p', 'oscar-lichess', '--no-default-features', '--features', 'app', '--bin', 'oscar-lichess'),
     'oscar-webb3': ('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'),
     'oscar-chat-gui': ('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins'),
     'oscar-controls': ('-p', 'oscar-ui-native', '--features', 'native', '--bins'),
@@ -118,6 +119,7 @@ def main():
     # Scrawl's spelling.
     modules['en-words.txt'] = ROOT / 'desktop/scrawl/data/en-words.txt'
     modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
+    modules['lichess-ca'] = ROOT / 'desktop/lichess/ca/roots.pem'
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
     # Match the actual RV module names, and distinguish the hardware-only app

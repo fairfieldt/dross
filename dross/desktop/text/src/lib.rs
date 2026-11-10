@@ -33,6 +33,7 @@ pub const MAX_SIZE: u32 = 256;
 
 const SANS: &str = "Noto Sans";
 const MONO: &str = "Noto Sans Mono";
+const SERIF: &str = "TeX Gyre Termes";
 const CJK_JP: &str = "Noto Sans CJK JP";
 const CJK_SC: &str = "Noto Sans CJK SC";
 const EMOJI: &str = "Noto Emoji";
@@ -71,12 +72,14 @@ impl FontId {
 pub enum Family {
     #[default]
     Sans,
+    Serif,
     Mono,
 }
 impl Family {
     pub(crate) fn font(self) -> FontFamily<'static> {
         match self {
             Self::Sans => FontFamily::from(GenericFamily::SansSerif),
+            Self::Serif => FontFamily::from(GenericFamily::Serif),
             Self::Mono => FontFamily::from(GenericFamily::Monospace),
         }
     }
@@ -283,6 +286,8 @@ impl TextSystem {
         // such as the check mark and the keys of a Mac keyboard.
         let (sans, mono) = (collection.family_id(SANS), collection.family_id(MONO));
         let (emoji, symbols) = (collection.family_id(EMOJI), collection.family_id(SYMBOLS));
+        let serif = collection.family_id(SERIF);
+        collection.set_generic_families(GenericFamily::Serif, [serif, sans, mono, emoji, symbols].into_iter().flatten());
         if sans.is_some() {
             collection.set_generic_families(GenericFamily::SansSerif, [sans, mono, emoji, symbols].into_iter().flatten());
         }

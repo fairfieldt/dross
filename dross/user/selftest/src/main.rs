@@ -37,6 +37,7 @@ fn main(boot: Handle) -> i32 {
         "sdk-exhaustion" => sdk_tests::exhaustion(),
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
+        "oom-touch" => account_tests::oom_touch(),
         "admission-probe" => recovery_tests::admission_probe(&b),
         "churn-worker" => soak::worker(&b),
         "churn" => soak::run(&b),
@@ -82,18 +83,31 @@ fn main(boot: Handle) -> i32 {
             0
         }
         "serial" => {
-            let r = b.handle("resource/com1").expect("com1");
-            sys::ioport_enable(r, 0x3f8, 8).expect("ioport_enable");
-            for &c in b"selftest: this line went straight to COM1 from user mode\r\n" {
-                // SAFETY: COM1, which this process was given.
-                unsafe {
-                    while { let s: u8; core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") s); s } & 0x20 == 0 {}
-                    core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") c);
-                }
-            }
+            com1_write(&b, b"selftest: this line went straight to COM1 from user mode\r\n");
+            0
+        }
+        // Part of a line to the log as a stream, then LOG WAIT, then a line straight to COM1: run-qemu.sh checks that
+        // the log line came out first.
+        "log-wait" => {
+            sys::log_stream(b"log wait: partial line");
+            sys::log_written();
+            com1_write(&b, b"\r\nlog wait returned\r\n");
             0
         }
         _ => run_all(&b),
+    }
+}
+
+/// Writes `text` to COM1 from user mode, past the kernel's console.
+fn com1_write(b: &Bootstrap, text: &[u8]) {
+    let r = b.handle("resource/com1").expect("com1");
+    sys::ioport_enable(r, 0x3f8, 8).expect("ioport_enable");
+    for &c in text {
+        // SAFETY: COM1, which this process was given.
+        unsafe {
+            while { let s: u8; core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") s); s } & 0x20 == 0 {}
+            core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") c);
+        }
     }
 }
 
@@ -445,6 +459,21 @@ fn run_all(b: &Bootstrap) -> i32 {
 
     // The kernel writes control characters in a program's log line as \xNN (the harness looks for this line).
     sys::log("log line escapes \x1b[31m and \n[    0.000000] end");
+
+    // A line written to the log in pieces as a stream (as eprintln! does) is logged whole, once its newline comes;
+    // an unfinished one waits, and is logged whole too after its time limit.
+    if let Some(system) = b.handle("resource/system") {
+        for piece in ["log stream: CRTC", "0", " ends at frame", "1357", ", ", "482", " completed flips\npartial ", "line"] {
+            sys::log_stream(piece.as_bytes());
+        }
+        let whole = log_has(system, "selftest: log stream: CRTC0 ends at frame1357, 482 completed flips");
+        let pieces = log_has(system, "selftest: 482") || log_has(system, "selftest:  completed flips");
+        let waiting = !log_has(system, "selftest: partial line");
+        thread::sleep(dross_rt::deadline::Duration::from_millis(300));
+        let timed_out = log_has(system, "selftest: partial line");
+        t.check("log stream pieces make whole lines", whole && !pieces && waiting && timed_out,
+            &alloc::format!("(whole {whole}, pieces {pieces}, waiting {waiting}, after the limit {timed_out})"));
+    }
 
     // A read into a bad buffer fails without taking the message.
     {
@@ -824,9 +853,11 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("preemption", got == 0b11 && c0 > 0 && c1 > 0, &alloc::format!("({c0} and {c1} loops)"));
 
     // Children: exit codes, and faults that end only the child.
-    for (mode, want) in [("exit42", 42), ("page-fault", -1014), ("port-denied", -1013), ("read-only", -1014), ("serial", 0)] {
+    for (mode, want) in
+        [("exit42", 42), ("page-fault", -1014), ("port-denied", -1013), ("read-only", -1014), ("serial", 0), ("log-wait", 0)]
+    {
         let mut bb = Builder::default().value("mode", mode);
-        if mode == "serial" {
+        if mode == "serial" || mode == "log-wait" {
             bb = bb.handle("resource/com1", sys::dup(b.handle("resource/com1").unwrap(), rights::ALL).unwrap());
         }
         let img = sys::dup(me, rights::ALL).unwrap();
@@ -836,6 +867,24 @@ fn run_all(b: &Bootstrap) -> i32 {
 
     println!("{} passed, {} failed", t.passed, t.failed);
     if t.failed == 0 { 0 } else { 1 }
+}
+
+/// Whether a kernel log record (LOG_READ) ends with exactly `line`.
+fn log_has(system: Handle, line: &str) -> bool {
+    let mut cursor = 0u64;
+    let mut record = alloc::vec![0u8; 16 << 10];
+    while let Ok(n) = sys::raw(dross_abi::sys::LOG_READ,
+        [system.0 as u64, &mut cursor as *mut u64 as u64, record.as_mut_ptr() as u64, record.len() as u64, 0, 0])
+    {
+        let text = &record[..n as usize];
+        let text = text.strip_suffix(b"\n").unwrap_or(text);
+        if let Some(at) = text.iter().position(|&b| b == b';') {
+            if &text[at + 1..] == line.as_bytes() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn backing_bytes() -> u64 {

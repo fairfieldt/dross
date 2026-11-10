@@ -115,15 +115,12 @@ unsafe extern "C" fn dross_host_write(bytes: *const u8, len: usize) -> isize {
         }
         return written as isize;
     }
-    // The native log is a text sink; it cannot represent arbitrary binary bytes.
-    let Ok(mut text) = core::str::from_utf8(bytes) else {
+    // The native log is a text sink; it cannot represent arbitrary binary bytes. Writes are pieces of a stream
+    // (eprintln! writes each formatted piece): the kernel makes lines of them at newlines.
+    if core::str::from_utf8(bytes).is_err() {
         return -1;
-    };
-    while !text.is_empty() {
-        let end = text.floor_char_boundary(4096.min(text.len()));
-        sys::log(&text[..end]);
-        text = &text[end..];
     }
+    sys::log_stream(bytes);
     len as isize
 }
 #[unsafe(no_mangle)]

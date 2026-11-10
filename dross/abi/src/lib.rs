@@ -88,10 +88,12 @@ pub mod sys {
     /// (endpoint READ|WRITE|TRANSFER, &LinuxSpawnArgs, account WRITE|TRANSFER or 0): served launch.
     /// The image must allow READ|MAP|TRANSFER; returned process rights are those granted by the server.
     pub const SPAWN_LINUX_SERVED: u64 = 64;
-    /// (text, length up to 4096, flags): one line of the kernel log, as "process name: text", with control characters
-    /// but tab written as \xNN. It reaches the console shortly after, or before the call returns with `log::WAIT`,
-    /// which with no text only waits for the lines logged so far; past 256 KiB at once or 64 KiB a second from one
-    /// process, lines are dropped.
+    /// (text, length up to 4096, flags): one line of the kernel log, as "process name: text", with control
+    /// characters but tab written as \xNN. With `log::STREAM`, the text is part of a byte stream instead (a
+    /// program's stderr): it is kept until a newline makes a line of it, or 4096 bytes, or 100 ms, or the process
+    /// ends. Lines reach the console shortly after; with `log::WAIT`, the caller's unfinished stream line is logged
+    /// as it stands and the call returns once the lines logged so far, by anyone, are on the console (up to 1 s).
+    /// WAIT with no text only waits. Past 256 KiB at once or 64 KiB a second from one process, lines are dropped.
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;
@@ -260,6 +262,14 @@ impl Error {
     }
 }
 
+/// `LOG` flags.
+pub mod log {
+    /// The text continues a stream; lines end at newlines.
+    pub const STREAM: u64 = 1 << 0;
+    /// LOG returns once the caller's unfinished stream line and the lines logged so far are on the console.
+    pub const WAIT: u64 = 1 << 1;
+}
+
 /// Rights a handle carries. `HANDLE_DUP` can only remove rights.
 pub mod rights {
     pub const READ: u32 = 1 << 0;
@@ -275,11 +285,6 @@ pub mod rights {
 }
 
 /// `VM_MAP` and `MEM_CREATE` flags.
-pub mod log {
-    /// LOG returns once the lines logged so far are on the console.
-    pub const WAIT: u64 = 1;
-}
-
 pub mod vm {
     /// Keep this backing shared when a supervisor clones address spaces.
     pub const INHERIT_SHARED: u64 = 1 << 16;
