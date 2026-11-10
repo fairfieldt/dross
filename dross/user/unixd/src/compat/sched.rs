@@ -116,6 +116,16 @@ impl Thread {
             p.threads.lock().retain(|held| !Arc::ptr_eq(held, &t));
         }
     }
+    pub fn affinity(&self) -> Result<u64, Error> {
+        sys::raw(dross_abi::sys::THREAD_SETTINGS, [self.handle.0 as u64, 4, 0, 0, 0, 0])
+    }
+    pub fn set_affinity(&self, mask: u64) -> Result<(), Error> {
+        sys::raw(dross_abi::sys::THREAD_SETTINGS, [self.handle.0 as u64, 3, mask, 0, 0, 0]).map(|_| ())
+    }
+    pub fn cpu_index(&self) -> u32 {
+        let mut info = [0; 6];
+        if sys::raw(dross_abi::sys::THREAD_INFO, [self.handle.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0]).is_ok() { info[1] as u32 } else { self.cpu }
+    }
     pub fn cpu_time_ns(&self) -> u64 {
         let mut info = [0; 6];
         if sys::raw(

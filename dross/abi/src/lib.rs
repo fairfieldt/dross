@@ -58,12 +58,14 @@ pub mod sys {
     pub const PROCESS_WAKE: u64 = 89;
     pub const LOG_READ: u64 = 90;
     pub const SYSTEM_INFO: u64 = 91;
+    /// (thread WRITE, selector, value): 0 TLS, 1 clear-tid, 3 set CPU mask, 4 get CPU mask.
+    /// A mask is intersected with online CPUs and must remain nonempty. Changes migrate a running thread at its next scheduling boundary.
     pub const THREAD_SETTINGS: u64 = 92;
     pub const PERSONALITY_REGISTER: u64 = 93;
 
     /// (source process READ|WRITE|MAP, destination WRITE|MAP, mode 0 private/1 shared): clone mappings.
     pub const PROCESS_COPY_SPACE: u64 = 74;
-    /// (process EXECUTE|WRITE, execution snapshot EXECUTE, &task::Context, &StartupActions or 0): start with saved FPU state.
+    /// (process EXECUTE|WRITE, execution snapshot EXECUTE, &task::Context, &StartupActions or 0): start with saved FPU state and CPU affinity.
     pub const PROCESS_START_SNAPSHOT: u64 = 75;
     /// (thread SIGNAL): request its supervisor's generic user-return upcall.
     pub const THREAD_INTERRUPT: u64 = 76;

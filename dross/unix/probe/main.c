@@ -25,6 +25,9 @@
 #include <sys/auxv.h>
 #include <dirent.h>
 #include <time.h>
+#include <sched.h>
+#include <pthread.h>
+#include <stdatomic.h>
 extern char **environ;
 static int failures;
 static int auxv_matches_stack(void) {
@@ -36,6 +39,55 @@ static int auxv_matches_stack(void) {
   if(getauxval(words[i])!=words[i+1])return 0;
  }
  return 0;
+}
+static void check(const char *name,int ok);
+static int affinity_at(int cpu) {
+ cpu_set_t mask;CPU_ZERO(&mask);
+ return sched_getaffinity(0,sizeof mask,&mask)==0&&CPU_COUNT(&mask)==1&&CPU_ISSET(cpu,&mask)&&sched_getcpu()==cpu;
+}
+static void *affinity_inherit(void *arg) { return (void*)(intptr_t)!affinity_at((int)(intptr_t)arg); }
+static _Atomic int affinity_tid,affinity_stop,affinity_seen;
+static void *affinity_remote(void *arg) {
+ (void)arg;atomic_store(&affinity_tid,(int)syscall(SYS_gettid));
+ while(!atomic_load(&affinity_stop)){atomic_store(&affinity_seen,sched_getcpu());sched_yield();}
+ return 0;
+}
+static void affinity_checks(void) {
+ cpu_set_t saved,one,got;CPU_ZERO(&saved);
+ int ok=sched_getaffinity(0,sizeof saved,&saved)==0&&CPU_COUNT(&saved)>0;
+ check("affinity read",ok);if(!ok)return;
+ CPU_ZERO(&one);errno=0;
+ check("affinity rejects empty mask",sched_setaffinity(0,sizeof one,&one)==-1&&errno==EINVAL);
+ check("affinity rejects short get",syscall(SYS_sched_getaffinity,0,1,&got)==-1&&errno==EINVAL);
+ check("affinity rejects bad pointer",syscall(SYS_sched_setaffinity,0,sizeof one,(void*)1)==-1&&errno==EFAULT);
+ check("affinity rejects missing thread",sched_getaffinity(0x7fffffff,sizeof got,&got)==-1&&errno==ESRCH);
+ int last=-1,moved=1;
+ for(int cpu=0;cpu<CPU_SETSIZE;cpu++)if(CPU_ISSET(cpu,&saved)){
+  CPU_ZERO(&one);CPU_SET(cpu,&one);
+  if(sched_setaffinity(0,sizeof one,&one)||!affinity_at(cpu))moved=0;last=cpu;
+ }
+ check("affinity moves to each allowed CPU",moved);
+ int status=0;pid_t child=fork();
+ if(!child){if(!affinity_at(last))_exit(1);char num[16];snprintf(num,sizeof num,"%d",last);execl("/bin/unix-probe","unix-probe","--check-affinity",num,(char*)0);_exit(2);}
+ check("affinity survives fork and exec",child>0&&waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+ pthread_t thread;void *answer=(void*)1;int made=pthread_create(&thread,0,affinity_inherit,(void*)(intptr_t)last);
+ if(!made)pthread_join(thread,&answer);
+ check("affinity inherited by new thread",!made&&answer==0);
+ check("affinity restore",sched_setaffinity(0,sizeof saved,&saved)==0);
+ atomic_store(&affinity_stop,0);atomic_store(&affinity_tid,0);atomic_store(&affinity_seen,-1);
+ made=pthread_create(&thread,0,affinity_remote,0);int remote=!made;
+ if(!made){
+  for(int i=0;i<1000&&!atomic_load(&affinity_tid);i++)usleep(1000);
+  int tid=atomic_load(&affinity_tid);remote&=tid>0;
+  for(int cpu=0;cpu<CPU_SETSIZE&&remote;cpu++)if(CPU_ISSET(cpu,&saved)){
+   CPU_ZERO(&one);CPU_SET(cpu,&one);atomic_store(&affinity_seen,-1);
+   if(sched_setaffinity(tid,sizeof one,&one))remote=0;
+   for(int i=0;i<1000&&atomic_load(&affinity_seen)!=cpu;i++)usleep(1000);
+   remote&=atomic_load(&affinity_seen)==cpu;
+  }
+  atomic_store(&affinity_stop,1);pthread_join(thread,0);
+ }
+ check("affinity moves a running remote thread",remote);
 }
 static long elapsed_ms(struct timespec *start){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);return (now.tv_sec-start->tv_sec)*1000+(now.tv_nsec-start->tv_nsec)/1000000;}
 static void check(const char *name, int ok) { printf("unix: %s %s (errno %d)\n", ok ? "ok" : "FAIL", name, errno); if(!ok) failures++; }
@@ -242,6 +294,8 @@ static void usage_checks(void) {
  check("wait4 reports the CPU time of a child and its children",waited&&us>1000&&all.ru_utime.tv_sec*1000000L+all.ru_utime.tv_usec>=us);
 }
 int main(int argc,char **argv) {
+ if(argc==3&&!strcmp(argv[1],"--check-affinity"))return affinity_at(atoi(argv[2]))?0:1;
+ if(argc==2&&!strcmp(argv[1],"--affinity-only")){setbuf(stdout,0);affinity_checks();return failures?1:0;}
  if(argc==2&&!strcmp(argv[1],"--check-auxv"))return auxv_matches_stack()?0:1;
  if(argc==3&&!strcmp(argv[1],"--check-fd"))return fcntl(atoi(argv[2]),F_GETFD)==-1&&errno==EBADF?0:1;
  int auxonly=argc==2&&!strcmp(argv[1],"--check-auxv-lifecycle");
@@ -253,6 +307,7 @@ int main(int argc,char **argv) {
  int auxstatus=0;check("proc auxv survives fork",auxchild>0&&waitpid(auxchild,&auxstatus,0)==auxchild&&WIFEXITED(auxstatus)&&WEXITSTATUS(auxstatus)==0);
  check("proc auxv after exec",run("/bin/unix-probe --check-auxv")==0);
  if(auxonly)return failures?1:0;
+ affinity_checks();
  pid_t spawned;char *spawn_args[]={"sh","-c","exit 9",0};int spawn_status=0;
  int spawn_error=posix_spawn(&spawned,"/bin/sh",0,0,spawn_args,environ);if(!spawn_error)waitpid(spawned,&spawn_status,0);
  check("posix_spawn and vfork",spawn_error==0&&WIFEXITED(spawn_status)&&WEXITSTATUS(spawn_status)==9);
