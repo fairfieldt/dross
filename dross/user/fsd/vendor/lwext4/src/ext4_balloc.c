@@ -366,14 +366,45 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 	return rc;
 }
 
-/* Marks the free bit at `first`, and those after it while they are free, up to `want`, the group's end and what the group
- * says it has free. How many it marked. One bitmap checksum covers them all, as in Linux's ext4_mb_mark_context. */
-static uint32_t ext4_balloc_mark_run(uint8_t *bitmap, uint32_t first, uint32_t end, uint32_t want, uint32_t free_blocks)
+/* Whether file data can go into block `idx` of group `bg_id` at once: with `settled`, only if the port says so. */
+static bool ext4_balloc_settled(struct ext4_sblock *sb, uint32_t bg_id, uint32_t idx, bool settled)
+{
+	ext4_fsblk_t block = ext4_fs_bg_idx_to_addr(sb, idx, bg_id);
+
+	return !settled || ext4_port_block_settled(block) == block;
+}
+
+/* The first free bit from `idx` on, below `end`; with `settled`, the first whose block is settled too. */
+static int ext4_balloc_find_free(struct ext4_sblock *sb, uint8_t *bitmap, uint32_t bg_id, uint32_t idx, uint32_t end,
+				 bool settled, uint32_t *found)
+{
+	while (idx < end) {
+		uint32_t at;
+
+		if (ext4_bmap_bit_find_clr(bitmap, idx, end, &at) != EOK)
+			return ENOSPC;
+		ext4_fsblk_t block = ext4_fs_bg_idx_to_addr(sb, at, bg_id);
+		ext4_fsblk_t next = settled ? ext4_port_block_settled(block) : block;
+		if (next == block) {
+			*found = at;
+			return EOK;
+		}
+		idx = next - block >= end - at ? end : at + (uint32_t)(next - block);
+	}
+	return ENOSPC;
+}
+
+/* Marks the free bit at `first`, and those after it while they are free (and settled, with `settled`), up to `want`, the
+ * group's end and what the group says it has free. How many it marked. One bitmap checksum covers them all, as in Linux's
+ * ext4_mb_mark_context. */
+static uint32_t ext4_balloc_mark_run(struct ext4_sblock *sb, uint32_t bg_id, bool settled, uint8_t *bitmap, uint32_t first,
+				     uint32_t end, uint32_t want, uint32_t free_blocks)
 {
 	uint32_t got = 1;
 
 	ext4_bmap_bit_set(bitmap, first);
-	while (got < want && got < free_blocks && first + got < end && ext4_bmap_is_bit_clr(bitmap, first + got)) {
+	while (got < want && got < free_blocks && first + got < end && ext4_bmap_is_bit_clr(bitmap, first + got) &&
+	       ext4_balloc_settled(sb, bg_id, first + got, settled)) {
 		ext4_bmap_bit_set(bitmap, first + got);
 		got++;
 	}
@@ -389,11 +420,13 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 	return ext4_balloc_alloc_blocks(inode_ref, goal, 1, fblock, &got);
 }
 
-int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
-			     ext4_fsblk_t goal,
-			     uint32_t want,
-			     ext4_fsblk_t *fblock,
-			     uint32_t *got)
+/* With `settled`, takes only blocks file data can go into at once (ext4_port_block_settled). */
+static int ext4_balloc_alloc_pass(struct ext4_inode_ref *inode_ref,
+				  ext4_fsblk_t goal,
+				  uint32_t want,
+				  ext4_fsblk_t *fblock,
+				  uint32_t *got,
+				  bool settled)
 {
 	ext4_fsblk_t alloc = 0;
 	ext4_fsblk_t bmp_blk_adr;
@@ -456,8 +489,8 @@ int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
 	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
 
 	/* Check if goal is free */
-	if (ext4_bmap_is_bit_clr(b.data, idx_in_bg)) {
-		*got = ext4_balloc_mark_run(b.data, idx_in_bg, blk_in_bg, want, free_blocks);
+	if (ext4_bmap_is_bit_clr(b.data, idx_in_bg) && ext4_balloc_settled(sb, bg_id, idx_in_bg, settled)) {
+		*got = ext4_balloc_mark_run(sb, bg_id, settled, b.data, idx_in_bg, blk_in_bg, want, free_blocks);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group,
 					    b.data);
 		ext4_trans_set_block_dirty(b.buf);
@@ -478,8 +511,8 @@ int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
 	/* Try to find free block near to goal */
 	uint32_t tmp_idx;
 	for (tmp_idx = idx_in_bg + 1; tmp_idx < end_idx; ++tmp_idx) {
-		if (ext4_bmap_is_bit_clr(b.data, tmp_idx)) {
-			*got = ext4_balloc_mark_run(b.data, tmp_idx, blk_in_bg, want, free_blocks);
+		if (ext4_bmap_is_bit_clr(b.data, tmp_idx) && ext4_balloc_settled(sb, bg_id, tmp_idx, settled)) {
+			*got = ext4_balloc_mark_run(sb, bg_id, settled, b.data, tmp_idx, blk_in_bg, want, free_blocks);
 
 			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
 			ext4_trans_set_block_dirty(b.buf);
@@ -495,9 +528,9 @@ int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
 	}
 
 	/* Find free bit in bitmap */
-	r = ext4_bmap_bit_find_clr(b.data, idx_in_bg, blk_in_bg, &rel_blk_idx);
+	r = ext4_balloc_find_free(sb, b.data, bg_id, idx_in_bg, blk_in_bg, settled, &rel_blk_idx);
 	if (r == EOK) {
-		*got = ext4_balloc_mark_run(b.data, rel_blk_idx, blk_in_bg, want, free_blocks);
+		*got = ext4_balloc_mark_run(sb, bg_id, settled, b.data, rel_blk_idx, blk_in_bg, want, free_blocks);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
 		ext4_trans_set_block_dirty(b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -565,10 +598,9 @@ goal_failed:
 		if (idx_in_bg < first_in_bg_index)
 			idx_in_bg = first_in_bg_index;
 
-		r = ext4_bmap_bit_find_clr(b.data, idx_in_bg, blk_in_bg,
-				&rel_blk_idx);
+		r = ext4_balloc_find_free(sb, b.data, bgid, idx_in_bg, blk_in_bg, settled, &rel_blk_idx);
 		if (r == EOK) {
-			*got = ext4_balloc_mark_run(b.data, rel_blk_idx, blk_in_bg, want, free_blocks);
+			*got = ext4_balloc_mark_run(sb, bgid, settled, b.data, rel_blk_idx, blk_in_bg, want, free_blocks);
 			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
 			ext4_trans_set_block_dirty(b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -627,6 +659,21 @@ success:
 	r = ext4_fs_put_block_group_ref(&bg_ref);
 
 	*fblock = alloc;
+	return r;
+}
+
+/* Blocks freed since the last commit or journaled since the last checkpoint make file data written into them wait for
+ * a commit or a checkpoint (fsd's adapter): take them only when nothing else is free. */
+int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
+			     ext4_fsblk_t goal,
+			     uint32_t want,
+			     ext4_fsblk_t *fblock,
+			     uint32_t *got)
+{
+	int r = ext4_balloc_alloc_pass(inode_ref, goal, want, fblock, got, true);
+
+	if (r == ENOSPC)
+		r = ext4_balloc_alloc_pass(inode_ref, goal, want, fblock, got, false);
 	return r;
 }
 
