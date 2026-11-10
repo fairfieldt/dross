@@ -102,6 +102,8 @@ class ReturnBuilderTests(unittest.TestCase):
                 manifest=json.loads((out/'manifest.json').read_text())
                 self.assertEqual('boot.trace' in files,check)
                 self.assertEqual('boot.trace' in manifest,check)
+                self.assertEqual('entropy.seed' in files,check)
+                self.assertEqual('entropy.seed' in manifest,check)
                 self.assertNotIn('boot.return',files)
                 self.assertEqual(desktop.boot_modules(args),{'boot.trace':b'1\n'} if check else {})
 

@@ -641,7 +641,9 @@ def stage_mac(args, mesa, target):
                      f'{package_apps.font_grants()} %app=none %width=$display-width %height=$display-height '
                      f'%stride=$display-stride %format=$display-format %offset=0 %gpu-bus=6 {values}',
                  launcher_line(args, values + " @gpu1-launcher=gpu %gpu-hardware=1 %gpu-backend=vulkan %gpu-bus=6")]
-    files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32)})
+    files.update({'init.conf': ('\n'.join(conf) + '\n').encode()})
+    if args.check:
+        files['entropy.seed'] = os.urandom(32)
     files.update(boot_modules(args))
     (OUT / 'init.conf').write_bytes(files['init.conf'])
     shutil.copy2(ROOT / 'target/deck-mesa/manifest.json', OUT / 'mesa-manifest.json')
