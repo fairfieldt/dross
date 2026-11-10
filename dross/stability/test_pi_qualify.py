@@ -34,13 +34,28 @@ class OfflinePi(unittest.TestCase):
             calls.append(command[-1])
             if len(calls)==1:return subprocess.CompletedProcess(command,0,json.dumps({'source_sha':source}).encode()+b'\ndross kernel\n',b'')
             if len(calls)==2:return subprocess.CompletedProcess(command,0,b'',b'')
-            if len(calls)==3:return subprocess.CompletedProcess(command,0,b'DROSS-PI-DEFAULT-ENV PASS\n1.3.0\nwebb3-daemon 0.1.0\n',b'+ export PI_CODING_AGENT_DIR=/data/home/.pi/agent\n+ export WEBB3_STATE_DIR=/data/home/.local/state/webb3\n')
+            if len(calls)==3:return subprocess.CompletedProcess(command,0,b'DROSS-PI-DEFAULT-ENV PASS\n1.3.0\n',b'')
+            if len(calls)==4:return subprocess.CompletedProcess(command,0,b'webb3-daemon 0.1.0\n',b'+ export PI_CODING_AGENT_DIR=/data/home/.pi/agent\n+ export WEBB3_STATE_DIR=/data/home/.local/state/webb3\n')
             return subprocess.CompletedProcess(command,0,'\n'.join(pi_qualify.MARKERS).encode(),b'')
         with tempfile.TemporaryDirectory() as temp,patch.object(pi_qualify,'lease'),patch.object(pi_qualify.subprocess,'run',side_effect=run):
             receipt=pi_qualify.qualify(['ssh','native'],Path(temp)/'out',source,'indite',42)
         self.assertTrue(receipt['offline_owned_task_verified']);self.assertFalse(receipt['live_provider_calls'])
-        self.assertIn('env -i',calls[-2]);self.assertIn('timeout',calls[-2]);self.assertEqual(len(calls),5)
+        self.assertIn('env -i',calls[-2]);self.assertIn('timeout',calls[-2]);self.assertEqual(len(calls),6)
         self.assertIn('work/owned-pi.log',calls[-1]);self.assertNotIn('/data/home',calls[-1])
+
+    def test_entrypoint_timeout_preserves_phase_and_partial_output(self):
+        source='a'*40;calls=[]
+        def run(command,**kwargs):
+            calls.append(command[-1])
+            if len(calls)==1:return subprocess.CompletedProcess(command,0,json.dumps({'source_sha':source}).encode()+b'\ndross kernel\n',b'')
+            if len(calls)==2:return subprocess.CompletedProcess(command,0,b'',b'')
+            raise subprocess.TimeoutExpired(command,kwargs['timeout'],output=b'DROSS-PI-DEFAULT-ENV PASS\n',stderr=b'private partial stderr')
+        with tempfile.TemporaryDirectory() as temp,patch.object(pi_qualify,'lease'),patch.object(pi_qualify.subprocess,'run',side_effect=run):
+            out=Path(temp)/'out'
+            with self.assertRaises(subprocess.TimeoutExpired):pi_qualify.qualify(['ssh','native'],out,source,'indite',42)
+            self.assertIn(b'private partial stderr',(out/'entrypoints-pi.log').read_bytes())
+            self.assertIn(b'BEGIN pi TIMEOUT',(out/'entrypoints.log').read_bytes())
+            self.assertFalse((out/'entrypoints-daemon.log').exists());self.assertEqual(len(calls),3)
 
 
 if __name__=='__main__':unittest.main()

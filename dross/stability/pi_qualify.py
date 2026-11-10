@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tarfile
+import time
 import uuid
 
 import controller_identity
@@ -103,13 +104,25 @@ def qualify(native_ssh_argv,out,source,target,ticket):
     command='mkdir -m 700 '+shlex.quote(base)+' && busybox tar -x -C '+shlex.quote(base)
     result=subprocess.run(native+[command],input=stream.getvalue(),capture_output=True,timeout=20)
     (out/'upload.log').write_bytes(result.stdout+result.stderr);result.check_returncode()
-    versions=('set -e\nenv -i HOME=/root PATH=/usr/bin:/bin NODE_OPTIONS='+shlex.quote('--require='+base+'/env.cjs')+
-              ' /usr/bin/pi --version\n'+
-              'env -i HOME=/root PATH=/usr/bin:/bin /bin/sh -x /usr/bin/webb3-daemon --version')
-    result=subprocess.run(native+[versions],capture_output=True,timeout=30)
-    (out/'entrypoints.log').write_bytes(result.stdout+result.stderr);result.check_returncode()
-    if (b'DROSS-PI-DEFAULT-ENV PASS' not in result.stdout or b'1.3.0' not in result.stdout or
-        b'/data/home/.pi/agent' not in result.stderr or b'/data/home/.local/state/webb3' not in result.stderr):
+    versions=[('pi','env -i HOME=/root PATH=/usr/bin:/bin NODE_OPTIONS='+shlex.quote('--require='+base+'/env.cjs')+' /usr/bin/pi --version'),
+              ('daemon','env -i HOME=/root PATH=/usr/bin:/bin /bin/sh -x /usr/bin/webb3-daemon --version')]
+    version_deadline=time.monotonic()+30;version_results={};version_logs=[]
+    for label,command in versions:
+        try:
+            result=subprocess.run(native+[command],capture_output=True,timeout=max(.001,version_deadline-time.monotonic()))
+            captured=result.stdout+result.stderr
+        except subprocess.TimeoutExpired as error:
+            captured=(error.stdout or b'')+(error.stderr or b'')
+            (out/('entrypoints-'+label+'.log')).write_bytes(captured)
+            version_logs.append(('BEGIN '+label+' TIMEOUT\n').encode()+captured)
+            (out/'entrypoints.log').write_bytes(b'\n'.join(version_logs))
+            raise
+        (out/('entrypoints-'+label+'.log')).write_bytes(captured)
+        version_logs.append(('BEGIN '+label+'\n').encode()+captured)
+        (out/'entrypoints.log').write_bytes(b'\n'.join(version_logs))
+        result.check_returncode();version_results[label]=result
+    if (b'DROSS-PI-DEFAULT-ENV PASS' not in version_results['pi'].stdout or b'1.3.0' not in version_results['pi'].stdout or
+        b'/data/home/.pi/agent' not in version_results['daemon'].stderr or b'/data/home/.local/state/webb3' not in version_results['daemon'].stderr):
         raise RuntimeError('native Pi/daemon default state directories differ')
     lease(target,ticket)
     command=shlex.join(['env','-i','HOME='+base+'/work','PATH=/usr/bin:/bin','DROSS_PI_QUAL_HOME='+base+'/work',
