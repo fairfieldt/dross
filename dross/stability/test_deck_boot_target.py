@@ -253,3 +253,29 @@ class RemoteProgramTests(unittest.TestCase):
         changed={**idle_state(self.cfg['raw_base64'],'D032'),key('Timeout'):b64(b'changed')};self.load(changed)
         with self.assertRaises(ValueError):self.run_action('materialize')
         self.assertEqual(self.state(),changed);self.assertEqual(self.commands,[])
+
+
+class NativeBootReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg=dict(config(),native_source_commit='a'*40,installed_efi_sha256='b'*64)
+        self.identity={'controller':'fixture'}
+    def output(self,uptime=10,epoch=1794260000,armed=True,source=None,log=''):
+        return json.dumps({'source_sha':source or self.cfg['native_source_commit']})+'\nDROSS_BOOT_STAT\ncpu 0\nbtime '+str(epoch)+'\n\nDROSS_BOOT_UPTIME\n'+str(uptime)+' 0\n\nDROSS_BOOT_LOG\n'+(self.cfg['status_marker'] if armed else '')+log
+    def status(self,text,receipt=None,now=1000,cfg=None,ticket=163,identity=None):
+        return deck_boot_target.native_boot_status(text,cfg or self.cfg,ticket,identity or self.identity,receipt,now)
+    def test_ring_rollover_uses_authenticated_same_boot_receipt(self):
+        receipt=self.status(self.output())
+        fresh=self.status(self.output(uptime=3610,armed=False),receipt,now=4600)
+        self.assertEqual(fresh['boot_epoch'],receipt['boot_epoch'])
+    def test_missing_marker_without_receipt_refuses(self):
+        with self.assertRaises(ValueError):self.status(self.output(armed=False))
+    def test_changed_boot_source_image_policy_controller_or_ticket_refuses(self):
+        receipt=self.status(self.output())
+        for output in [self.output(epoch=1794260010),self.output(source='c'*40),self.output(uptime=1),self.output(uptime=40)]:
+            with self.assertRaises(ValueError):self.status(output,receipt,now=1001)
+        for changes in [dict(ticket=164),dict(identity={'controller':'other'}),dict(cfg={**self.cfg,'installed_efi_sha256':'c'*64}),dict(cfg={**self.cfg,'policy_sha256':'c'*64})]:
+            with self.assertRaises(ValueError):self.status(self.output(uptime=11),receipt,now=1001,**changes)
+    def test_failure_marker_or_stale_receipt_still_refuses(self):
+        receipt=self.status(self.output())
+        for output,now in [(self.output(uptime=11,log='kernel fault'),1001),(self.output(uptime=8000),8990),(self.output(),999)]:
+            with self.assertRaises(ValueError):self.status(output,receipt,now=now)
