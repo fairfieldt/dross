@@ -12,6 +12,7 @@ class OfflinePi(unittest.TestCase):
     def test_fixture_uses_private_state_and_only_owned_cooperative_cleanup(self):
         files=pi_qualify.fixture();text=files['webb.mjs'].decode()
         self.assertNotIn('/root/webb-test',text);self.assertNotIn("if(msg.t==='presence')",text)
+        self.assertNotIn('/test/bin',text);self.assertIn("home+'/fixture-bin'",text)
         self.assertNotIn('SIGKILL',text);self.assertIn("spawn('/usr/bin/webb3-daemon'",text)
         self.assertIn("const workers=home+'/state/workers'",text)
         self.assertIn("'SIGTERM'",text);self.assertIn('DROSS-PI-CLEANUP PASS',text)

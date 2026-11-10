@@ -13,9 +13,9 @@ fs.writeFileSync(home+'/pi/extensions/webb3.ts',fs.readFileSync('/opt/pi/webb3.t
 const started=Date.now();
 const trace=(event,detail={})=>console.log('WEBB-FIXTURE '+JSON.stringify({ms:Date.now()-started,event,...detail}));
 // Only this synthetic fixture adds stderr capture; the package and real daemon stay unchanged.
-fs.mkdirSync('/test/bin',{recursive:true});
-fs.writeFileSync('/test/bin/pi',`#!/bin/sh\nexec /usr/bin/pi "$@" 2>>${home}/owned-pi.log\n`,{mode:0o755});
-const env={HOME:home,PATH:'/test/bin:/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/pi',WEBB3_STATE_DIR:home+'/state',PI_TELEMETRY_DISABLED:'1'};
+fs.mkdirSync(home+'/fixture-bin',{recursive:true});
+fs.writeFileSync(home+'/fixture-bin/pi',`#!/bin/sh\nexec /usr/bin/pi "$@" 2>>${home}/owned-pi.log\n`,{mode:0o755});
+const env={HOME:home,PATH:home+'/fixture-bin:/usr/bin:/bin',PI_CODING_AGENT_DIR:home+'/pi',WEBB3_STATE_DIR:home+'/state',PI_TELEMETRY_DISABLED:'1'};
 let gotHello=false,gotTools=false,gotToolCall=false,gotConversation=false,gotOwnedConversation=false,control,ownedStatus;
 const ownedPids=new Set();const shipped=new Map();
 const server=new WebSocketServer({host:'127.0.0.1',port:0});

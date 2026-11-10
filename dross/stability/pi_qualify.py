@@ -61,7 +61,7 @@ CLEANUP = r'''}finally{
 
 def fixture():
     text=(TESTS/'webb.mjs').read_text()
-    changes={"const home='/root/webb-test';":"const home=process.env.DROSS_PI_QUAL_HOME;assert.ok(home?.startsWith('/tmp/dross-pi-'));",
+    changes={"const home=process.env.DROSS_PI_FIXTURE_HOME||'/root/webb-test';":"const home=process.env.DROSS_PI_QUAL_HOME;assert.ok(home?.startsWith('/tmp/dross-pi-'));",
              " if(msg.t==='presence')for(const entry of msg.sessions)if(entry.pid)ownedPids.add(entry.pid);\n":'',
              "daemon=spawn('/opt/pi/webb3-daemon'":"daemon=spawn('/usr/bin/webb3-daemon'"}
     for before,after in changes.items():
