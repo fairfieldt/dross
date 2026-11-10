@@ -31,7 +31,7 @@ use dross_rt::{
 };
 use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
-    LAUNCHER_ACTIVATE, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+    LAUNCHER_ACTIVATE, LAUNCHER_CLOSE_APPS, LAUNCHER_CONNECT_APP, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
@@ -275,6 +275,9 @@ impl Desktop<'_> {
     /// These are owned process capabilities, including Python's interpreter
     /// and console. Terminate concurrently, then wait against one deadline.
     fn stop_children(&mut self) -> bool {
+        // A graphics owner needs its ordinary close event while windowd can
+        // still acknowledge its last frame. A process wait proves it finished.
+        let _ = sys::channel_write(self.windowd, LAUNCHER_CLOSE_APPS, &[]);
         // A Quake session owns a GPU renderer and CPU server. Ask its
         // supervisor to close/reap them; never kill that ownership boundary.
         let managed_until = sys::after_ms(20_000);
@@ -292,10 +295,6 @@ impl Desktop<'_> {
                 continue;
             }
             if self.graphics_owned.contains(process) {
-                if sys::process_wait(*process, 0).is_err() {
-                    println!("launcher: graphics owner must close normally; custody retained");
-                    clean = false;
-                }
                 continue;
             }
             if sys::process_wait(*process, 0).is_err()
@@ -316,7 +315,7 @@ impl Desktop<'_> {
                     until
                 },
             );
-            if managed.is_some() && exit != Ok(0) {
+            if (managed.is_some() || self.graphics_owned.contains(&process)) && exit != Ok(0) {
                 clean = false;
             }
             println!("launcher: owned child {info:?} reaped {exit:?}");

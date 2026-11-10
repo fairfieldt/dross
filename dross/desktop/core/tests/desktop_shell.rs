@@ -34,6 +34,27 @@ fn consistent(s: &mut Server) {
     assert_eq!(s.render().pixels(), expected.pixels());
 }
 #[test]
+fn launcher_shutdown_requests_close_without_removing_windows_and_covers_late_creation() {
+    let mut s = Server::new(640, 480).unwrap();
+    s.name_app(1, "renderer");
+    s.name_app(3, "starting-renderer");
+    let renderer = create(&mut s, 1, "Renderer");
+    let other = create(&mut s, 2, "Session client");
+    let out = s.request_close_apps();
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].client, out[0].packet.window), (1, renderer));
+    assert_eq!(out[0].packet.message, Message::CloseRequested);
+    assert_eq!(s.stacking().len(), 2);
+    assert!(s.window_rect(other).is_some());
+    let out = s.request(3, Packet::new(1, 0, Message::CreateShared {
+        width: 160, height: 100, title: "Late renderer".into(),
+    }));
+    assert!(matches!(out[0].packet.message, Message::CreatedShared { .. }));
+    assert!(out.iter().any(|d| d.client == 3 && d.packet.window == out[0].packet.window
+        && d.packet.message == Message::CloseRequested));
+    assert_eq!(s.stacking().len(), 3);
+}
+#[test]
 fn meta_tab_previews_cycles_backwards_and_commits_on_release() {
     let mut s = Server::new(640, 480).unwrap();
     let a = create(&mut s, 1, "One");

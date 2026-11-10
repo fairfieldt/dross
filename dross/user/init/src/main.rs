@@ -378,19 +378,9 @@ fn drain_graphics() -> bool {
                     }
                 };
                 let status = sys::process_wait(*process, sys::after_ms(5000));
-                if matches!(kind, "gpud" | "trashcan") && (!acknowledged || status != Ok(0)) {
+                if !acknowledged || status != Ok(0) {
                     println!("graphics shutdown: {name} did not prove checked drain and normal exit; custody retained");
                     return false;
-                }
-                if status.is_err() {
-                    println!("graphics shutdown: {name} remains alive; custody retained");
-                    return false;
-                }
-                if kind != "gpud" && (!acknowledged || status != Ok(0)) {
-                    // A failed CPU supervisor is not a DMA drain proof. Its
-                    // process is gone; the driver's display/VMID/fence gates
-                    // below still must prove that every GPU owner retired.
-                    println!("graphics shutdown: {name} exited with {status:?}; checking driver custody");
                 }
                 if kind == "trashcan" {
                     println!("graphics shutdown: trashcan acknowledged close and exited normally");

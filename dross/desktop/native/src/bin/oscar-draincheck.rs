@@ -25,6 +25,8 @@ fn renderer(b: &Bootstrap) -> Result<(), Error> {
     frame(&mut window, 0x124578)?;
     sys::channel_write(required(b, "ready")?, b"ready", &[])?;
     let mut count = 0;
+    let mut departed = false;
+    let mut reported = false;
     loop {
         let mut bytes = [0; 8];
         match sys::channel_read(control, &mut bytes, &mut [], sys::after_ms(50)) {
@@ -40,10 +42,18 @@ fn renderer(b: &Bootstrap) -> Result<(), Error> {
                 println!("draincheck: renderer close withheld");
             }
             Err(Error::TimedOut | Error::ShouldWait) => {}
+            Err(Error::PeerClosed) if b.value("keepalive") == Some("1") => {
+                departed = true;
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(50));
+            }
             _ => return Err(Error::InvalidArgs),
         }
         count += 1;
         frame(&mut window, 0x124578 ^ count)?;
+        if departed && !reported {
+            println!("draincheck: renderer frame after supervisor exit acknowledged PASS");
+            reported = true;
+        }
     }
 }
 fn launcher(b: &Bootstrap) -> Result<(), Error> {
@@ -53,9 +63,11 @@ fn launcher(b: &Bootstrap) -> Result<(), Error> {
     sys::channel_write(required(b, "windowd")?, &request, &[server])?;
     let (control, child_control) = sys::channel_create()?;
     let (ready, child_ready) = sys::channel_create()?;
+    let depart = b.handle("module/oscar-draincheck-depart").is_some();
     let child = bootstrap::spawn(required(b, "module/oscar-draincheck")?, "drain-renderer",
         Builder::default().value("role", "renderer").handle("window", window)
-            .handle("control", child_control).handle("ready", child_ready), u64::MAX)?;
+            .handle("control", child_control).handle("ready", child_ready)
+            .value("keepalive", if depart { "1" } else { "0" }), u64::MAX)?;
     let mut bytes = [0; 8];
     if sys::channel_read(ready, &mut bytes, &mut [], sys::after_ms(5000))? != (5, 0)
         || &bytes[..5] != b"ready" { return Err(Error::InvalidArgs); }
@@ -66,11 +78,17 @@ fn launcher(b: &Bootstrap) -> Result<(), Error> {
         let (n, nh) = sys::channel_read(session, &mut bytes, &mut [], dross_rt::FOREVER)?;
         if nh == 0 && &bytes[..n] == b"stop" { break; }
     }
-    let withheld = b.handle("module/oscar-draincheck-withhold").is_some();
+    let withheld = depart || b.handle("module/oscar-draincheck-withhold").is_some();
     sys::channel_write(control, if withheld { b"hold" } else { b"quit" }, &[])?;
     let ended = sys::process_wait(child, sys::after_ms(5000));
     println!("draincheck: owned renderer reaped {ended:?}");
     if ended != Ok(0) {
+        if depart {
+            // A failed supervisor's own exit cannot prove that its child has
+            // retired. init must preserve the window server and reject drain.
+            println!("draincheck: supervisor leaving live renderer without ACK");
+            return Err(Error::TimedOut);
+        }
         // Model the managed GPU ownership boundary: retain the child and
         // withhold success, never terminate a renderer to make shutdown pass.
         println!("draincheck: retaining owner without shutdown ACK");

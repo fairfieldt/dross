@@ -12,6 +12,10 @@ import time
 from serial.tools import list_ports
 
 ROOT = Path(__file__).resolve().parents[2]
+# apple-watchdog feeds for 45 seconds after the session deadline while init
+# drains owners. If that fails, the 60-second hardware timer still needs time
+# to expire, followed by the installed proxy's boot/USB enumeration.
+RECOVERY_GRACE_SECONDS = 45 + 60 + 20
 
 
 def main():
@@ -56,6 +60,7 @@ def main():
         'native_result': 'Screen review required; handoff and recovery alone are not kernel/app acceptance.',
         'recovered': False,
         'requested_runtime_seconds': args.runtime,
+        'observation_grace_seconds': RECOVERY_GRACE_SECONDS,
     }
     env = dict(os.environ, M1N1DEVICE=args.port, LLDDIR=manifest['proxy_linker_dir'])
     python = str(tools / 'venv/bin/python')
@@ -83,7 +88,7 @@ def main():
         print('Native handoff accepted; observing the panel and watchdog.', flush=True)
         captures = iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
         capture_at = next(captures, None)
-        while time.monotonic() < started + args.runtime + 100:
+        while time.monotonic() < started + args.runtime + RECOVERY_GRACE_SECONDS:
             elapsed = time.monotonic() - started
             if capture_at is not None and elapsed >= capture_at:
                 target(['sh', ROOT.parent / 'scripts/deck-camera.sh', out / f'screen-{capture_at}s.jpg'],

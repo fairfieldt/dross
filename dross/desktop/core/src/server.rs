@@ -496,6 +496,8 @@ pub struct Server {
     /// A launcher listens for its hot key.
     launcher: bool,
     launcher_wanted: bool,
+    /// The launcher is shutting down. New app windows must hear the close request too.
+    closing_apps: bool,
     /// Clients whose windows open in the middle of the screen.
     centered: Vec<Client>,
     /// Clients whose windows open over this window of the client that connected them.
@@ -545,6 +547,7 @@ impl Server {
             capture: None,
             launcher: false,
             launcher_wanted: false,
+            closing_apps: false,
             centered: Vec::new(),
             over: Vec::new(),
             children: Vec::new(),
@@ -582,6 +585,15 @@ impl Server {
     /// Whether the launcher's hot key was pressed since last asked.
     pub fn take_launcher_request(&mut self) -> bool {
         core::mem::take(&mut self.launcher_wanted)
+    }
+    /// Asks launcher-owned applications to close normally, keeping their windows and presentation alive.
+    pub fn request_close_apps(&mut self) -> Vec<Delivery> {
+        self.closing_apps = true;
+        self.windows.iter().filter(|w| self.launcher_owns(w.owner) && !w.popup)
+            .map(|w| Self::delivery(w, 0, Message::CloseRequested)).collect()
+    }
+    fn launcher_owns(&self, client: Client) -> bool {
+        self.text_seat.apps.iter().any(|(owner, _)| *owner == client)
     }
     /// `client`'s windows open over this window, if it's `owner`'s.
     pub fn open_over(&mut self, owner: Client, window: u32, client: Client) {
@@ -1070,6 +1082,10 @@ impl Server {
             ));
             self.raise(id);
             self.set_focus(Some(id), out);
+            if self.closing_apps && self.launcher_owns(client) {
+                let window = self.windows.iter().find(|w| w.id == id).unwrap();
+                out.push(Self::delivery(window, 0, Message::CloseRequested));
+            }
             return Ok(());
         }
         if let Message::CreatePopup {

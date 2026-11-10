@@ -421,6 +421,8 @@ pub const LAUNCHER_CONNECT: &[u8] = b"CONN";
 pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
 pub const LAUNCHER_CONNECT_APP: &[u8] = b"APPC";
 pub const LAUNCHER_ACTIVATE: &[u8] = b"ACTV";
+/// Requests normal application close while the window server keeps serving frames.
+pub const LAUNCHER_CLOSE_APPS: &[u8] = b"QUIT";
 const LAUNCHER_BIT: u64 = 62;
 const MAX_CONNECTIONS: usize = 32;
 
@@ -1039,6 +1041,9 @@ fn run_common(
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((4, 0)) if bytes[..4] == *LAUNCHER_CLOSE_APPS => {
+                        queue(&mut connections, server.request_close_apps());
+                    }
                     Ok((n, 0)) if n > 4 && bytes[..4] == *LAUNCHER_ACTIVATE => {
                         let name = core::str::from_utf8(&bytes[4..n]).unwrap_or("");
                         let result = server.activate_app(name);
