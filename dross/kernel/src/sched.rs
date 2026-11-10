@@ -855,7 +855,11 @@ pub fn schedule() {
         rq.slice_end = now + time::ns_to_ticks(SLICE_NS);
     }
     arm_timer(&mut rq);
-    let dead = cur.state() == State::Dead;
+    if cur.state() == State::Dead {
+        rq.reap = Some(cur.clone());
+    } else if !is_idle {
+        rq.prev = Some(cur.clone());
+    }
     rq.current = Some(next.clone());
 
     // Address space, kernel stack, ports, extended state.
@@ -884,7 +888,7 @@ pub fn schedule() {
         me.load_iomap(Arc::as_ptr(p) as u64, ports.as_deref());
     }
     // SAFETY: each area is an aligned page owned by its thread.
-    unsafe { arch::switch_extended(if dead { 0 } else { cur.xsave.load(Ordering::Relaxed) }, next.xsave.load(Ordering::Relaxed)); }
+    unsafe { arch::switch_extended(if cur.state() == State::Dead { 0 } else { cur.xsave.load(Ordering::Relaxed) }, next.xsave.load(Ordering::Relaxed)); }
     let save = cur.ksp.get();
     // SAFETY: next's ksp was saved when it left its CPU (this one) or prepared by spawn_user.
     let next_sp = unsafe { *next.ksp.get() };
@@ -893,15 +897,7 @@ pub fn schedule() {
         limit => crate::arch::StackBounds { limit, top: next.kstack_top() },
     };
     drop(next);
-    // Transfer the reference already held by this switch. Cloning it and dropping the local reference here adds
-    // two atomic reference operations to every handoff; after_switch owns the same reference either way.
-    if dead {
-        rq.reap = Some(cur);
-    } else if !is_idle {
-        rq.prev = Some(cur);
-    } else {
-        drop(cur);
-    }
+    drop(cur);
     MutexGuard::leak(rq);
     // SAFETY: the guard was leaked above; release the lock before leaving this stack. Interrupts are off, so
     // nothing on this CPU can take it in between; other CPUs only queue threads here.
