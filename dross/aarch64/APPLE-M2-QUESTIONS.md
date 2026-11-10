@@ -48,6 +48,10 @@ The first target is J413/T8112; J415 is a separate board-validation task.
    retain current scanout.” Target hardware wgpu and OpenGL/GLES applications on
    the inherited panel path. Full DCP display ownership, brightness/modes and
    optimized presentation are follow-up work.
+9. **Initial internal storage:** the owner chose “Dedicated dross filesystem
+   first.” Defer APFS file access. Preserve macOS and Recovery, and review the
+   concrete partition sizes/layout separately before allocation. This decision
+   does not select a partition, filesystem format or encryption policy.
 
 ## Setup evidence and remaining checks
 

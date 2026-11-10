@@ -117,8 +117,9 @@ test alone does not establish the protection path.
   preserves macOS, boot policy and Recovery.
 - [ ] Writes, flush, reboot readback, independent filesystem checks and controlled
   interruption recovery on designated dross storage.
-- [ ] Decide whether APFS access or storage encryption belongs in scope. Neither
-  follows automatically from implementing the ANS/block path.
+- [ ] Provide the dedicated dross data filesystem selected for initial internal
+  storage. APFS file access is deferred; storage encryption remains a separate
+  policy and implementation question.
 
 ## Wi-Fi
 
@@ -158,9 +159,8 @@ listed feature has a reusable implementation.
 
 ## Architecture decisions and questions
 
-Decisions 1 and 2 are confirmed. Question 6 sets the initial internal-storage
-scope. The others are shared architecture work; several answers depend on
-hardware experiments.
+Decisions 1, 2 and 6 are confirmed. The remaining items are shared architecture
+work; several answers depend on hardware experiments.
 
 ### 1 GPU trust and enforcement
 
@@ -223,12 +223,16 @@ an application's behavior, and must participate in suspend and recovery.
 
 ### 6 Internal storage authority and data layout
 
-**Is the initial goal a dedicated dross filesystem, or also access to macOS
-files?** A separate dross filesystem is the proposed first target. ANS/NVMMU/SART
-ownership may require a trusted controller component; expose only approved block
-ranges to filesystems. Determine the enforceable register/reset boundaries before
-calling that owner untrusted. Review actual partition sizes and the concrete
-layout before any future disk allocation; this checklist selects no partition.
+**Confirmed by the owner, 2026-11-10: “Dedicated dross filesystem first.”** Initial
+internal-SSD support targets a dedicated dross data filesystem, with APFS file
+access deferred. Preserve macOS, boot policy and Recovery. Review the actual
+partition sizes and concrete layout separately before allocation; this decision
+selects no partition or size.
+
+ANS/NVMMU/SART ownership may require a trusted controller component; expose only
+approved block ranges to filesystems. Determine the enforceable register/reset
+boundaries before calling that owner untrusted. Filesystem format and encryption
+policy remain implementation and product questions separate from the ANS driver.
 
 ### 7 Wireless control and credentials
 
