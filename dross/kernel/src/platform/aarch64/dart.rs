@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! T8110 DART stream groups. Only complete, privately owned 16 KiB granules may be mapped.
+// Register/PTE definitions follow Linux apple-dart.c and io-pgtable-dart.c, copyright The Asahi Linux Contributors,
+// at 067c5c24cef23d913b67eaaf71ae67e7169a6620. No identity/bypass fallback is provided.
+use alloc::{sync::Arc, vec::Vec};
+use core::{arch::asm, sync::atomic::{AtomicBool, Ordering}};
+use crate::{account, mem, memory::Memory};
+use dross_abi::{Error, dma, io};
+use spin::Mutex;
+
+const PAGE: u64 = 16384;
+const ENTRIES: usize = 2048;
+const LEAF_END: u64 = 0xfff << 40;
+struct Group {
+    controller: u64,
+    power: u64,
+    streams: [(u64, u32); 2],
+    irq: u32,
+    busy: AtomicBool,
+    failed: AtomicBool,
+}
+static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
+
+pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32) -> u64 {
+    let mut groups = GROUPS.lock();
+    if let Some(i) = groups.iter().position(|g| g.controller == controller) { return i as u64; }
+    assert!(groups.len() < 2, "J413 USB group count");
+    let index = groups.len() as u64;
+    groups.push(Arc::new(Group { controller, power, streams, irq, busy: AtomicBool::new(false), failed: AtomicBool::new(false) }));
+    index
+}
+pub fn present() -> bool { !GROUPS.lock().is_empty() }
+pub fn bdf_kernel_owned(_: u16) -> bool { false }
+pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {
+    GROUPS.lock().iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
+}
+pub fn owns_irq(source: u32) -> bool { GROUPS.lock().iter().any(|g| g.irq == source) }
+
+#[derive(Clone, Copy)]
+struct Stream { base: u64, sid: u32 }
+impl Stream {
+    fn flush(self) -> Result<(), Error> {
+        unsafe { asm!("dsb oshst"); }
+        io::write32(self.base + 0x80, 0x100 | self.sid);
+        let until = crate::platform::ticks().saturating_add(crate::time::tick_hz() / 10);
+        while io::read32(self.base + 0x80) & (1 << 31) != 0 {
+            if crate::platform::ticks() >= until { return Err(Error::TimedOut); }
+            core::hint::spin_loop();
+        }
+        unsafe { asm!("dsb sy"); }
+        Ok(())
+    }
+    fn disable(self) {
+        io::write32(self.base + 0xc20 + (self.sid / 32) as u64 * 4, 1 << (self.sid % 32));
+        io::write32(self.base + 0x1000 + self.sid as u64 * 4, 0);
+    }
+}
+
+struct Table { physical: u64, index: usize, _charge: account::Charge }
+impl Table {
+    fn new(index: usize) -> Result<Self, Error> {
+        let charge = account::current().reserve(PAGE)?;
+        let physical = mem::alloc_phys(4, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
+        mem::zero_phys(physical, 4);
+        Ok(Self { physical, index, _charge: charge })
+    }
+    fn entry(&self, index: usize) -> *mut u64 {
+        assert!(index < ENTRIES);
+        (mem::virt(self.physical) + index as u64 * 8) as *mut u64
+    }
+}
+impl Drop for Table { fn drop(&mut self) { mem::free_phys(self.physical, 4); } }
+struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
+struct State { tables: Vec<Table>, mappings: Vec<Mapping> }
+// A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
+static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
+pub struct Domain { group: Arc<Group>, streams: [Stream; 2], state: Mutex<State> }
+
+impl Domain {
+    pub fn new() -> Result<Self, Error> { Err(Error::NotFound) }
+    pub fn attach(&self, _: u16) -> Result<(), Error> { Err(Error::NotSupported) }
+
+    pub fn new_platform(device: u64) -> Result<Self, Error> {
+        let group = GROUPS.lock().get(device as usize).cloned().ok_or(Error::NotFound)?;
+        group.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).map_err(|_| Error::Busy)?;
+        // All checks and allocation precede hardware mutation. The platform owner must halt xHCI before this call.
+        let prepare = || -> Result<([Stream; 2], Table), Error> {
+            let power = mem::map_mmio(group.power, 4);
+            if io::read32(power) >> 4 & 15 != 15 { return Err(Error::NotSupported); }
+            let usb = mem::map_mmio(group.controller, 0x10000);
+            let cap = io::read32(usb) & 0xff;
+            if !(0x20..=0x100).contains(&cap) || io::read32(usb + 0xc110) >> 12 & 3 != 1
+                || io::read32(usb + cap as u64 + 4) & 1 == 0 { return Err(Error::Busy); }
+            let mut streams = [Stream { base: 0, sid: 0 }; 2];
+            for (index, &(base, sid)) in group.streams.iter().enumerate() {
+                let base = mem::map_mmio(base, 0x4000);
+                if io::read32(base) >> 24 & 15 != 14 || sid >= 32 || sid >= (io::read32(base + 12) & 0x1ff)
+                    || io::read32(base + 0x200) & 1 != 0 { return Err(Error::NotSupported); }
+                if io::read32(base + 0xc00) & !(1 << sid) != 0 { return Err(Error::Busy); }
+                streams[index] = Stream { base, sid };
+            }
+            Ok((streams, Table::new(usize::MAX)?))
+        };
+        let (streams, root) = match prepare() {
+            Ok(value) => value,
+            Err(error) => { group.busy.store(false, Ordering::Release); return Err(error); }
+        };
+        let mut tables = Vec::new();
+        tables.push(root);
+        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new() }) };
+        let root = domain.state.lock().tables[0].physical;
+        for stream in streams {
+            stream.disable();
+            stream.flush()?;
+            io::write32(stream.base + 0x1400 + stream.sid as u64 * 4, u32::try_from(root >> 12).map_err(|_| Error::OutOfRange)? | 1);
+            io::write32(stream.base + 0x1000 + stream.sid as u64 * 4, 1);
+            io::write32(stream.base + 0xc00 + (stream.sid / 32) as u64 * 4, 1 << (stream.sid % 32));
+            stream.flush()?;
+            assert_eq!(io::read32(stream.base + 0x1000 + stream.sid as u64 * 4), 1, "DART translation/bypass state");
+        }
+        crate::irq::enable_dart_irq(domain.group.irq);
+        crate::println!("dart: device group {device}, two streams, 16 KiB pages, translated DMA");
+        Ok(domain)
+    }
+
+    pub fn map(&self, memory: Arc<Memory>, offset: u64, len: u64, iova: u64, flags: u64) -> Result<(), Error> {
+        if self.group.failed.load(Ordering::Acquire) { return Err(Error::AccessDenied); }
+        if len == 0 || (offset | len | iova) % PAGE != 0 || flags == 0 || flags & !(dma::READ | dma::WRITE) != 0
+            || offset.checked_add(len).is_none_or(|end| end > memory.size())
+            || iova < PAGE || iova.checked_add(len).is_none_or(|end| end > 1 << 32) || !memory.is_ram() {
+            return Err(Error::InvalidArgs);
+        }
+        // A 16 KiB PTE must not expose adjacent 4 KiB allocations. Every constituent frame belongs to this memory view.
+        for position in (offset..offset + len).step_by(PAGE as usize) {
+            let physical = memory.page_phys((position / 4096) as usize);
+            if physical % PAGE != 0 || physical >> 44 != 0 { return Err(Error::InvalidArgs); }
+            for page in 1..4 {
+                if memory.page_phys((position / 4096) as usize + page) != physical + page as u64 * 4096 { return Err(Error::InvalidArgs); }
+            }
+        }
+        let mut state = self.state.lock();
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova) { return Err(Error::Busy); }
+        state.mappings.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let first = (iova >> 25) as usize;
+        let last = ((iova + len - 1) >> 25) as usize;
+        let mut added = Vec::new();
+        for index in first..=last {
+            if !state.tables.iter().any(|t| t.index == index) { added.push(Table::new(index)?); }
+        }
+        state.tables.try_reserve(added.len()).map_err(|_| Error::NoMemory)?;
+        for table in added {
+            unsafe { asm!("dsb oshst"); state.tables[0].entry(table.index).write_volatile((table.physical >> 4) | 1); }
+            state.tables.push(table);
+        }
+        for position in (0..len).step_by(PAGE as usize) {
+            let address = iova + position;
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            let physical = memory.page_phys(((offset + position) / 4096) as usize);
+            let value = (physical >> 4) | LEAF_END | 1 | if flags & dma::READ == 0 { 8 } else { 0 }
+                | if flags & dma::WRITE == 0 { 4 } else { 0 };
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(value); }
+        }
+        state.mappings.push(Mapping { memory, iova, len });
+        for stream in self.streams {
+            if let Err(error) = stream.flush() { self.group.failed.store(true, Ordering::Release); return Err(error); }
+        }
+        Ok(())
+    }
+
+    pub fn unmap(&self, iova: u64, len: u64) -> Result<(), Error> {
+        if self.group.failed.load(Ordering::Acquire) { return Err(Error::AccessDenied); }
+        let mut state = self.state.lock();
+        let index = state.mappings.iter().position(|m| m.iova == iova && m.len == len).ok_or(Error::NotFound)?;
+        for address in (iova..iova + len).step_by(PAGE as usize) {
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(0); }
+        }
+        for stream in self.streams {
+            if let Err(error) = stream.flush() { self.group.failed.store(true, Ordering::Release); return Err(error); }
+        }
+        state.mappings.swap_remove(index);
+        Ok(())
+    }
+}
+impl Drop for Domain {
+    fn drop(&mut self) {
+        for stream in self.streams { stream.disable(); let _ = stream.flush(); }
+        let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
+        QUARANTINE.lock().push(state);
+        // Keep the group reserved: reboot is the current quiescent teardown/restart boundary.
+    }
+}
+
+pub fn handle_fault(source: u32) -> bool {
+    let groups = GROUPS.lock();
+    let Some(group) = groups.iter().find(|g| g.irq == source) else { return false; };
+    group.failed.store(true, Ordering::Release);
+    for &(base, sid) in &group.streams {
+        let base = mem::map_mmio(base, 0x4000);
+        let error = io::read32(base + 0x100);
+        let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
+        Stream { base, sid }.disable();
+        io::write32(base + 0x100, 1 << 31);
+        crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+    }
+    true
+}

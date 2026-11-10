@@ -25,6 +25,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-usbd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "usbd",
+]
+
+[[package]]
 name = "audiod"
 version = "0.1.0"
 dependencies = [

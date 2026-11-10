@@ -827,7 +827,8 @@ impl Memory {
         let pages = (size / PAGE) as usize;
         let ceiling = if below_4g { 1 << 32 } else { u64::MAX };
         let kind = if contiguous {
-            let align = if size >= 2 << 20 { 2 << 20 } else { PAGE };
+            // Complete device granules need their own aligned backing (Apple DART uses 16 KiB).
+            let align = size.next_power_of_two().min(2 << 20);
             let p = allocate(pages, align, ceiling).ok_or(Error::NoMemory)?;
             let mut done = 0;
             while done < pages {

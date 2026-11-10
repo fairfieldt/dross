@@ -11,6 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from pack import pack
+from module import compact
 
 
 def main():
@@ -33,10 +34,16 @@ def main():
     programs = ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-notepad', 'oscar-scrawl', 'oscar-controls']
     modules = [('init', ROOT / 'target/aarch64-unknown-none/release/init')]
     modules += [(name, ROOT / 'desktop/target/aarch64-unknown-none/release' / name) for name in programs]
+    images = []
     for name, path in modules:
         header = path.read_bytes()[:20]
         if header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 183:
             raise SystemExit(f'{name}: expected an AArch64 ELF executable')
+        image = out / 'modules' / (name + '.elf')
+        image.parent.mkdir(exist_ok=True)
+        image.write_bytes(compact(path.read_bytes()))
+        images.append((name, image))
+    modules = images
     fonts = sorted([*(ROOT / 'desktop/fonts').glob('*.ttf'), *(ROOT / 'desktop/fonts').glob('*.otf')])
     modules += [(font.name, font) for font in fonts]
     modules += [('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]

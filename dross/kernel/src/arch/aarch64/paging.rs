@@ -8,6 +8,8 @@ pub const VALID: u64 = 1;
 /// A next-level table, or a page at the last level. Without it, a valid entry above the last level is a block.
 pub const TABLE: u64 = 2;
 const ATTR_DEVICE: u64 = 1 << 2;
+// MAIR index 3 is device nGnRnE (zero). Apple's SoC tree requires non-posted MMIO.
+const ATTR_DEVICE_NONPOSTED: u64 = 3 << 2;
 pub const ATTR_NORMAL: u64 = 0;
 pub const ATTR_DEVICE_BLOCK: u64 = ATTR_DEVICE;
 pub const ATTR_NONCACHED: u64 = 2 << 2;
@@ -69,7 +71,7 @@ pub fn map_mmio(phys: u64, len: u64) -> u64 {
         assert!(!mem::overlaps_ram(first, end - first), "device mapping overlaps RAM");
         for page in (first..end).step_by(4096) {
             let entry = leaf_slot(kernel_map_root(), DEVICE_MAP + page, || mem::try_alloc_phys_zeroed(1)).expect("MMIO page table");
-            let value = page | VALID | TABLE | ACCESSED | ATTR_DEVICE | PXN | UXN;
+            let value = page | VALID | TABLE | ACCESSED | ATTR_DEVICE_NONPOSTED | PXN | UXN;
             // SAFETY: only this lock changes mappings in the device window; a duplicate must have identical attributes.
             unsafe { assert!(*entry == 0 || *entry == value, "conflicting device mapping"); *entry = value; }
         }
@@ -143,7 +145,9 @@ pub const FAULT_READ: u64 = vm::READ;
 pub const FAULT_WRITE: u64 = vm::WRITE;
 pub fn user_leaf(phys: u64, flags: u64, uncached: bool, display: bool) -> u64 {
     // Inherited scanout is normal non-cacheable memory, matching the kernel console's alias.
-    let attributes = if uncached { ATTR_DEVICE | UXN } else if display { ATTR_NONCACHED | UXN } else { SHAREABLE };
+    let attributes = if uncached {
+        (if phys >= DEVICE_MAP_BYTES { ATTR_DEVICE_NONPOSTED } else { ATTR_DEVICE }) | UXN
+    } else if display { ATTR_NONCACHED | UXN } else { SHAREABLE };
     phys | VALID
         | TABLE
         | ACCESSED

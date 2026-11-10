@@ -377,7 +377,7 @@ impl Xhci {
         let command = dev.config_read(4, 2).expect("PCI command");
         dev.config_write(4, 2, (command | 2) & !4).expect("enable MMIO");
         let m = dev.map_bar(0).expect("bar 0");
-        let xh = Self::init_host(dev.info,m,|| {
+        let xh = Self::init_host(Some(dev.info),m,|| {
             let space = dev.dma_space().expect("dma space");
             println!("xhci: DMA domain ready");
             let n = sys::notify_create().unwrap();
@@ -386,7 +386,7 @@ impl Xhci {
         core::mem::forget(dev);xh
     }
 
-    fn init_host(info: dross_rt::pci::Info, m:Mmio,
+    fn init_host(info: Option<dross_rt::pci::Info>, m:Mmio,
         resources:impl FnOnce()->(DmaSpace,IrqEvent), enable:impl FnOnce()) -> Self {
         let caplen = m.read8(0) as usize;
         let hcs1 = m.read32(0x04);
@@ -396,7 +396,7 @@ impl Xhci {
         let max_slots = (hcs1 & 0xff) as usize;
         let ports = (hcs1 >> 24) as usize;
         let scratch = ((hcs2 >> 21 & 0x1f) << 5 | hcs2 >> 27) as usize;
-        println!(
+        if let Some(info) = info { println!(
             "xhci {:02x}:{:02x}.{} {:04x}:{:04x} version {:#x}: {} slots, {} ports, {} scratchpad pages, {}-byte contexts",
             info.bdf >> 8, info.bdf >> 3 & 31, info.bdf & 7,
             info.vendor,
@@ -406,7 +406,10 @@ impl Xhci {
             ports,
             scratch,
             if hcc1 & 4 != 0 { 64 } else { 32 }
-        );
+        ); } else {
+            println!("xhci MMIO version {:#x}: {max_slots} slots, {ports} ports, {scratch} scratchpad pages, {}-byte contexts",
+                m.read32(0) >> 16, if hcc1 & 4 != 0 { 64 } else { 32 });
+        }
 
         // Take the controller from the firmware (USB legacy support capability).
         let mut x = (hcc1 >> 16) as usize * 4;
@@ -1287,15 +1290,6 @@ fn key_name(k: u8, mods: u8) -> String {
 pub fn run(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     let pci = Pci::new(b.handle("pci").expect("pci"));
-    let report = b.handle("report");
-    let block_view=match(b.value("block-start"),b.value("block-count")){
-        (None,None)=>None,
-        (Some(start),Some(count))=>match(start.parse::<u64>(),count.parse::<u64>()){
-            (Ok(start),Ok(count))if count!=0 && start.checked_add(count).is_some()=>Some((start,count)),
-            _=>{println!("invalid block range");return 1}
-        },
-        _=>{println!("supply block-start and block-count together");return 1}
-    };
     let bdf = if b.value("controller").is_some() {
         let bdf = u16::try_from(b.value_u64("controller").expect("controller must be a PCI BDF number")).expect("PCI BDF range");
         assert!(pci.list().expect("PCI list").iter().any(|f| f.bdf == bdf && f.class == 0x0c0330), "controller is not xHCI");
@@ -1307,8 +1301,29 @@ pub fn run(boot: Handle) -> i32 {
         };
         bdf
     };
-    let mut x = Xhci::init(&pci, bdf);
-    let mut power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
+    let x = Xhci::init(&pci, bdf);
+    let power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
+    serve(b, x, power)
+}
+
+/// An already halted MMIO controller and an isolated DMA domain, supplied by the platform glue service.
+/// # Safety
+/// Caller owns this controller, its stream group and IRQ exclusively; no inherited DMA remains active.
+pub unsafe fn run_mmio(b: Bootstrap, mmio: Mmio, space: DmaSpace, irq: IrqEvent) -> i32 {
+    let x = Xhci::init_host(None, mmio, || (space, irq), || {});
+    serve(b, x, None)
+}
+
+fn serve(b: Bootstrap, mut x: Xhci, mut power: Option<power::Power>) -> i32 {
+    let report = b.handle("report");
+    let block_view=match(b.value("block-start"),b.value("block-count")){
+        (None,None)=>None,
+        (Some(start),Some(count))=>match(start.parse::<u64>(),count.parse::<u64>()){
+            (Ok(start),Ok(count))if count!=0 && start.checked_add(count).is_some()=>Some((start,count)),
+            _=>{println!("invalid block range");return 1}
+        },
+        _=>{println!("supply block-start and block-count together");return 1}
+    };
     if let Some(p)=&power {sys::channel_bind(p.channel,x.irq.notification,1<<60).expect("power channel");}
     x.ethernet = b.handle("ethernet");
     if let Some(ch) = x.ethernet { sys::channel_bind(ch, x.irq.notification, 1 << 61).expect("Ethernet channel"); }
@@ -1400,7 +1415,7 @@ impl Native {
     /// Networking remains disabled. Safety requirements are those of start().
     unsafe fn start_with_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
         enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32,storage:bool) -> Self {
-        let mut x = Xhci::init_host(info,m,||(space,irq),enable);
+        let mut x = Xhci::init_host(Some(info),m,||(space,irq),enable);
         x.input_only=true;
         x.storage_enabled=storage;
         x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);

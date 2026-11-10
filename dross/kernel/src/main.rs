@@ -49,8 +49,11 @@ mod interrupts;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/iommu.rs"]
 mod iommu;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "riscv64")]
 #[path = "platform/fdt/iommu.rs"]
+mod iommu;
+#[cfg(target_arch = "aarch64")]
+#[path = "platform/aarch64/dart.rs"]
 mod iommu;
 mod ipc;
 #[cfg(target_arch = "x86_64")]

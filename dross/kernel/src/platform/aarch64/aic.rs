@@ -87,11 +87,16 @@ pub fn configure(source: u32, _: bool) {
     // Level and implicit edge sources share the mask/ack protocol; AIC has no programmable trigger bit.
     assert!(source < controller().sources, "AIC source out of range");
 }
+pub fn enable_kernel_irq(source: u32) {
+    assert!(source < controller().sources && crate::iommu::owns_irq(source));
+    enable(source, true);
+}
 
 pub struct Interrupt { source: u32 }
 impl Interrupt {
     pub fn bind(source: u32, cpu: u32, notification: Arc<Notification>, bits: u64) -> Result<Self, Error> {
         if source >= controller().sources || bits == 0 { return Err(Error::InvalidArgs); }
+        if crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
         // AICv2 chooses the receiving AP CPU; it cannot honor an explicit affinity like GICv3.
         if cpu != 0 { return Err(Error::NotSupported); }
         let mut bindings = BINDINGS.lock();
@@ -122,6 +127,7 @@ pub fn dispatch() {
         if event == 0 { break; }
         let source = event & 0xffff;
         assert!(event >> 16 == 1 && source < controller().sources, "unexpected AIC event {event:#x}");
+        if crate::iommu::handle_fault(source) { continue; }
         let delivery = {
             let mut bindings = BINDINGS.lock();
             bindings[source as usize].as_mut().map(|binding| {

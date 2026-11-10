@@ -27,7 +27,9 @@ pub fn interrupt_of(node: &fdt::node::FdtNode<'_, '_>) -> Option<u32> {
     if word(0)? != 0 {
         return None;
     }
-    let source = 32 + word(4)?;
+    let apple = node.interrupt_parent().and_then(|parent| parent.compatible())
+        .is_some_and(|c| c.all().any(|s| s == "apple,aic2"));
+    let source = word(4)?.checked_add(if apple { 0 } else { 32 })?;
     crate::irq::configure(source, word(8)? & 3 != 0);
     Some(source)
 }
@@ -40,6 +42,7 @@ const GPU_DEVICE: u32 = 16;
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    usb_resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
         let page = fb.base & !4095;
         let offset = fb.base - page;
@@ -113,6 +116,45 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
             }
             Err(error) => crate::println!("aarch64: no framebuffer: {error:?}"),
         }
+    }
+}
+
+/// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.
+fn usb_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    for (index, node) in fdt.all_nodes().filter(|node| {
+        node.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-dwc3"))
+            && node.property("status").and_then(|p| p.as_str()).is_none_or(|s| s == "okay" || s == "ok")
+    }).enumerate() {
+        let core = node.reg().and_then(|mut r| r.next()).expect("Apple USB core");
+        let base = core.starting_address as u64;
+        assert!(base % 4096 == 0 && core.size.is_some_and(|n| n <= 0x10000));
+        let source = interrupt_of(&node).expect("Apple USB interrupt");
+        let iommu = node.property("iommus").expect("USB DART streams").value;
+        assert_eq!(iommu.len(), 16, "USB needs two DART streams");
+        let mut streams = [(0, 0); 2];
+        let mut fault_irq = None;
+        for (stream, cells) in streams.iter_mut().zip(iommu.chunks_exact(8)) {
+            let phandle = u32::from_be_bytes(cells[..4].try_into().unwrap());
+            let dart = fdt.find_phandle(phandle).expect("USB DART");
+            assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
+            *stream = (dart.reg().and_then(|mut r| r.next()).expect("DART registers").starting_address as u64,
+                u32::from_be_bytes(cells[4..].try_into().unwrap()));
+            let irq = interrupt_of(&dart).expect("DART fault interrupt");
+            assert!(fault_irq.is_none_or(|old| old == irq), "USB DART fault group");
+            fault_irq = Some(irq);
+        }
+        let power = node.property("power-domains").expect("USB power domain").as_usize().expect("USB power phandle") as u32;
+        let power = fdt.all_nodes().filter(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,pmgr")))
+            .find_map(|pmgr| {
+                let register = pmgr.children().find(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(power as usize))?;
+                Some(pmgr.reg()?.next()?.starting_address as u64 + register.reg()?.next()?.starting_address as u64)
+            }).expect("USB PMGR register");
+        let group = crate::iommu::register(base, power, streams, fault_irq.unwrap());
+        WINDOWS.lock().push((base, 0x10000));
+        text.push_str(&format!("@resource/apple-usb-{index}-mmio\n@resource/apple-usb-{index}-irq\n@resource/apple-usb-{index}-dma\napple-usb-{index}-base {base}\napple-usb-{index}-irq {source}\napple-usb-{index}-dma {group}\napple-usb-{index}-granule 16384\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size: 0x10000 }))));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: source as u64, size: 1 }))));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
     }
 }
 

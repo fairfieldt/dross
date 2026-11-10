@@ -1471,6 +1471,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
+            #[cfg(target_arch = "aarch64")]
+            if r.kind == Kind::SocDma {
+                r.check(Kind::SocDma, a[1], 1)?;
+                return insert(&mut incoming, Object::Domain(Arc::new(Domain::new_platform(a[1])?)));
+            }
             r.check(Kind::Iommu, 0, 1)?;
             if !crate::iommu::present() {
                 return Err(Error::NotFound);

@@ -274,7 +274,7 @@ impl Device {
     /// The device's DMA domain (devices can only reach what is mapped there).
     pub fn dma_space(&self) -> sys::Result<DmaSpace> {
         let (_, hs) = self.pci.call(Request { op: op::DOMAIN, bdf: self.info.bdf as u32, ..Default::default() }, &[])?;
-        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, #[cfg(target_arch="riscv64")] physical: None, group: 0, grouped: Vec::new(), live: (0, 0) })
+        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, granule: 4096, #[cfg(target_arch="riscv64")] physical: None, group: 0, grouped: Vec::new(), live: (0, 0) })
     }
 
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
@@ -287,7 +287,7 @@ impl Device {
     pub fn enable_vector(&self, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         let n = sys::dup(notification, dross_abi::rights::ALL)?;
         let (_, hs) = self.pci.call(Request { op: op::MSI, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
-        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, #[cfg(target_arch="riscv64")] wired: false })
+        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, wired: false })
     }
 
     /// Turns MSI and MSI-X off; the vectors are freed.
@@ -373,6 +373,7 @@ impl Mmio {
 pub struct DmaSpace {
     domain: Handle,
     next: u64,
+    granule: u64,
     #[cfg(target_arch="riscv64")]
     physical: Option<(Handle, Vec<(Handle, u64, u64)>)>,
     /// New buffers join this group; zero is the space's lifetime and is never freed.
@@ -382,13 +383,20 @@ pub struct DmaSpace {
 }
 
 impl DmaSpace {
+    /// A stream-group capability, distinct from PCI attachment. Kernel validation enforces the supplied device granule.
+    #[cfg(target_arch="aarch64")]
+    pub fn platform(authority: Handle, device: u64, granule: u64) -> sys::Result<Self> {
+        if !granule.is_power_of_two() || !(4096..=2 << 20).contains(&granule) { return Err(Error::InvalidArgs); }
+        let domain = Handle(sys::raw(dross_abi::sys::DMA_DOMAIN_CREATE, [authority.0 as u64, device, 0, 0, 0, 0])? as u32);
+        Ok(Self { domain, next: Self::FIRST, granule, group: 0, grouped: Vec::new(), live: (0, 0) })
+    }
     /// Explicit coherent physical DMA, with no device address isolation.
     /// # Safety
     /// Caller controls the bus master exclusively and retains this space until
     /// halt/BME-off is established. No IOMMU operation falls back to this mode.
     #[cfg(target_arch="riscv64")]
     pub unsafe fn trusted_physical(authority: Handle) -> Self {
-        Self { domain: Handle(0), next: Self::FIRST, physical: Some((authority,Vec::new())), group: 0, grouped: Vec::new(), live: (0, 0) }
+        Self { domain: Handle(0), next: Self::FIRST, granule: 4096, physical: Some((authority,Vec::new())), group: 0, grouped: Vec::new(), live: (0, 0) }
     }
     /// # Safety
     /// The controller is halted with bus mastering disabled, and all returned
@@ -482,16 +490,23 @@ impl DmaSpace {
             self.track(mem,ptr,iova,size);
             return Ok(DmaBuffer{mem,domain:Handle(0),ptr,iova,len:size as usize});
         }
-        let size = (size as u64).next_multiple_of(4096);
-        let mem = sys::mem_create(size, 0)?;
-        let ptr = sys::vm_map(mem, 0, size, 0, vm::READ | vm::WRITE)?;
-        let align = if size >= 2 << 20 { 2 << 20 } else { 4096 };
+        let size = (size as u64).checked_next_multiple_of(self.granule).ok_or(Error::InvalidArgs)?;
+        let mem = sys::mem_create(size, if self.granule > 4096 { vm::CONTIGUOUS } else { 0 })?;
+        let ptr = match sys::vm_map(mem, 0, size, 0, vm::READ | vm::WRITE) {
+            Ok(ptr) => ptr,
+            Err(error) => { let _ = sys::close(mem); return Err(error); }
+        };
+        let align = if size >= 2 << 20 { 2 << 20 } else { self.granule };
         let mut iova = self.next.next_multiple_of(align);
         if iova < dma::MSI_WINDOW.end && iova + size > dma::MSI_WINDOW.start {
             iova = dma::MSI_WINDOW.end.next_multiple_of(align);
         }
-        sys::dma_map(self.domain, mem, 0, size, iova, access)?;
-        self.next = iova + size + 4096;
+        if let Err(error) = sys::dma_map(self.domain, mem, 0, size, iova, access) {
+            let _ = sys::vm_unmap(ptr, size);
+            let _ = sys::close(mem);
+            return Err(error);
+        }
+        self.next = iova + size + self.granule;
         self.track(mem, ptr, iova, size);
         Ok(DmaBuffer { mem, domain: self.domain, ptr, iova, len: size as usize })
     }
@@ -540,7 +555,6 @@ pub struct IrqEvent {
     pub notification: Handle,
     pub bits: u64,
     pub irq: Handle,
-    #[cfg(target_arch="riscv64")]
     wired: bool,
 }
 
@@ -552,7 +566,6 @@ impl IrqEvent {
         Ok(Self {irq:sys::dup(notification,dross_abi::rights::WAIT)?,notification,bits,wired:false})
     }
 
-    #[cfg(target_arch="riscv64")]
     pub fn wired(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->sys::Result<Self> {
         Ok(Self {irq:sys::irq_bind(resource,source,notification,bits,cpu)?,notification,bits,wired:true})
     }
@@ -561,7 +574,6 @@ impl IrqEvent {
     pub fn wait(&self, deadline: u64) -> sys::Result<u64> {
         // The driver drains events and clears device pending state before
         // waiting. Complete the masked PLIC claim only after that deassertion.
-        #[cfg(target_arch="riscv64")]
         if self.wired {
             sys::irq_ack(self.irq)?;
         }

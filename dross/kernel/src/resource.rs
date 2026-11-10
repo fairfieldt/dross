@@ -21,6 +21,8 @@ pub enum Kind {
     Irq,
     /// The IOMMU: attaching devices to DMA domains.
     Iommu,
+    /// A device/stream group on an SoC, without a PCI BDF namespace.
+    SocDma,
     /// Explicit trust in a coherent bus master without DMA address isolation.
     /// Allocation backing is retained until authorized, quiescent reclamation.
     PhysicalDma,

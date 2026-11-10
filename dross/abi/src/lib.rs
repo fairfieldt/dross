@@ -119,6 +119,7 @@ pub mod sys {
     pub const RESOURCE_SUB: u64 = 20;
     pub const IOPORT_ENABLE: u64 = 21;
     pub const IRQ_MSI: u64 = 22;
+    /// (IOMMU resource): create an unattached PCI domain. (SoC DMA resource, group): create and attach that stream group.
     pub const DMA_DOMAIN_CREATE: u64 = 23;
     pub const DMA_ATTACH: u64 = 24;
     pub const DMA_MAP: u64 = 25;
