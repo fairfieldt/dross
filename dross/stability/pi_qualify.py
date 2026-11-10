@@ -45,15 +45,30 @@ CLEANUP = r'''}finally{
   const endpoint=workers+'/'+entry+'/endpoint.json';
   if(fs.existsSync(endpoint))ownedPids.add(JSON.parse(fs.readFileSync(endpoint,'utf8')).pid);
  }
+ const state=pid=>{
+  try{process.kill(pid,0);}catch(error){if(error.code==='ESRCH')return 'gone';throw error;}
+  try{const text=fs.readFileSync('/proc/'+pid+'/stat','utf8');return text.slice(text.lastIndexOf(')')+2).split(' ')[0];}
+  catch(error){if(error.code==='ENOENT')return 'gone';throw error;}
+ };
+ const reap=[];
  for(const pid of ownedPids){
   assert.ok(Number.isInteger(pid)&&pid>1,'invalid private worker PID');
   if(pid===process.pid||pid===pi?.pid||pid===daemon?.pid)continue;
   try{process.kill(pid,'SIGTERM');}catch(error){if(error.code!=='ESRCH')throw error;}
-  let stopped=false;
-  for(let n=0;n<100;n++){try{process.kill(pid,0);}catch(error){if(error.code==='ESRCH'){stopped=true;break;}throw error;}await new Promise(r=>setTimeout(r,100));}
+  let stopped=false;let observed;
+  for(let n=0;n<100;n++){observed=state(pid);if(observed==='gone'||observed==='Z'){stopped=true;break;}await new Promise(r=>setTimeout(r,100));}
   assert.ok(stopped,'private owned worker did not stop');
+  console.log('DROSS-PI-WORKER-EXIT '+JSON.stringify({pid,state:observed}));reap.push(pid);
  }
  await stop(pi,'private pi');await provider.close();await stop(daemon,'private daemon');
+ // A detached worker's exited child remains a zombie until its private parent
+ // exits/reaps it. Require actual disappearance after that parent has stopped.
+ for(const pid of reap){
+  let gone=false;
+  for(let n=0;n<100;n++){if(state(pid)==='gone'){gone=true;break;}await new Promise(r=>setTimeout(r,100));}
+  assert.ok(gone,'private owned worker was not reaped');
+  console.log('DROSS-PI-WORKER-REAP '+JSON.stringify({pid,state:'gone'}));
+ }
  for(const client of server.clients)client.terminate();await new Promise(r=>server.close(r));fs.closeSync(logs);
  console.log('DROSS-PI-CLEANUP PASS only private workers and direct children stopped');
 }
