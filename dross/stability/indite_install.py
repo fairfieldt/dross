@@ -22,7 +22,7 @@ import controller_identity
 import run_manifest
 
 HERE = Path(__file__).resolve().parent
-MODULES = 'part_gpt ext2 fat search search_fs_uuid chain loadenv terminal sleep halt test reboot normal'
+MODULES = 'part_gpt ext2 fat search search_fs_uuid chain loadenv terminal sleep halt test reboot normal echo'
 
 
 def loader_config(root_uuid, token, selector):
