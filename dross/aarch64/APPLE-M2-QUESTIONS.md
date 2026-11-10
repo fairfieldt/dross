@@ -39,6 +39,11 @@ The first target is J413/T8112; J415 is a separate board-validation task.
 6. **Privilege level:** start dross at EL1, with explicit loader/entry EL2 setup
    as needed. No persistent EL2 monitor is required. Native EL1 execution does
    not imply running as a virtual machine.
+7. **GPU trust:** use a trusted native userspace AGX hardware owner and isolate
+   applications through restricted GPU connections and authorized memory
+   mappings. The owner chose “Trusted AGX owner; isolate applications.” Full
+   isolation of the hardware owner is not an initial port requirement; verify
+   the UAT/firmware enforcement boundary and application isolation explicitly.
 
 ## Setup evidence and remaining checks
 

@@ -78,6 +78,10 @@ The owner confirmed these choices on 2026-11-10:
 - GPL code reuse is acceptable: the project will move to GPL before public
   release. Keep exact source, license and firmware provenance; this planning
   change does not itself relicense the repository.
+- AGX uses a trusted native userspace hardware owner, following the D700 model.
+  Applications receive restricted GPU connections and authorized buffer mappings;
+  application isolation remains an acceptance requirement. Full isolation of the
+  hardware owner is not a prerequisite for the initial GPU port.
 
 The [Deck hardware notes](../deck/README.md#hardware-and-recovery) identify the
 hub's RTL8153 (`0bda:8153`) and the Cruzer serial `4C530000270104204405`, FAT UUID

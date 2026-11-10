@@ -154,19 +154,27 @@ The [Asahi M2 feature inventory](https://asahilinux.org/docs/platform/feature-su
 is a reference for hardware blocks, not dross acceptance or a promise that every
 listed feature has a reusable implementation.
 
-## Architecture questions
+## Architecture decisions and questions
 
-Questions 1, 2 and 6 set the initial trust boundary and feature scope. The others
-are shared architecture work; several answers depend on hardware experiments.
+Decision 1 is confirmed. Questions 2 and 6 set the initial rendering and storage
+scope. The others are shared architecture work; several answers depend on
+hardware experiments.
 
 ### 1 GPU trust and enforcement
 
-**Does the AGX hardware owner remain a trusted userspace component, as the D700
-stack does, while applications receive restricted GPU connections?** That is the
-proposed starting point. Identify which UAT, firmware and reset operations must
-remain trusted and which mappings the kernel can independently enforce before
-claiming driver isolation. Native applications should receive device/queue/buffer
-capabilities, not GPU registers or arbitrary physical addresses.
+**Confirmed by the owner, 2026-11-10: “Trusted AGX owner; isolate applications.”**
+The AGX hardware owner is a trusted native userspace service, following the D700
+model. It owns firmware, UAT policy, queues and reset/drain. Applications receive
+restricted GPU connections and buffer/queue operations; the service validates
+requests and maps only authorized memory into each application's GPU address
+space. Applications receive no GPU registers or arbitrary physical addresses.
+
+The kernel retains capability checks, memory accounting and the protection and
+lifetime mechanisms it can enforce independently. The AGX owner is part of the
+trusted computing base; full isolation of that owner is not a prerequisite for
+the first port. The remaining engineering work is to identify the exact
+UAT/firmware boundary, minimize the owner's grants and prove application isolation
+before accepting untrusted GPU workloads.
 
 ### 2 Vulkan and shared OpenGL
 
