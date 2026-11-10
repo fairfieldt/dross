@@ -246,16 +246,22 @@ impl AddressSpace {
             // A vfork-style copy maps the same memory objects, with tables of its own: a copy-on-write break in either
             // space would move a frame the other still maps. So the shared pages become this space's alone first,
             // and while the copy holds these objects no fork shares them again (`shares` below).
-            let writable: Vec<(u64, u64)> = {
+            // Only memory a fork shared since a pass last found nothing shared there is looked through.
+            let writable: Vec<(u64, u64, Arc<Memory>, u64, u64)> = {
                 let inner = self.inner.lock();
                 let mut ranges = Vec::new();
                 ranges.try_reserve_exact(inner.mappings.len()).map_err(|_| Error::NoMemory)?;
                 ranges.extend(inner.mappings.iter().filter(|(_, m)| m.flags & (FORK_SHARED | vm::WRITE) == vm::WRITE)
-                    .map(|(&addr, m)| (addr, addr + m.len)));
+                    .filter_map(|(&addr, m)| m.mem.as_ref().map(|memory| (addr, addr + m.len, memory.clone(), m.offset, memory.shares())))
+                    .filter(|(.., generation)| *generation != 0));
                 ranges
             };
-            for (start, end) in writable {
+            for (start, end, memory, offset, generation) in writable {
                 self.unshare_range(start, end)?;
+                // Whole objects only: a mapping of part of one leaves the rest unchecked.
+                if offset == 0 && memory.size() == end - start {
+                    memory.shares_gone(generation);
+                }
             }
         }
         let mut snapshot = Vec::new();

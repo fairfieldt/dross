@@ -448,6 +448,9 @@ struct PageArray {
     coverage: spin::Mutex<alloc::collections::BTreeMap<usize, u32>>,
     /// For a demand-zero array: who pays for chunks as they are made.
     account: Option<Arc<Account>>,
+    /// Bumped before a fork shares frames of this array, 0 once a pass found none still shared: a vfork, which must
+    /// make shared pages private, then needn't look through every page (`Memory::shares`).
+    shares: AtomicU64,
 }
 // SAFETY: a page's reference is read only while a view covers it, and dropped once, under `coverage`, when the last
 // view covering it goes; a chunk is published once, complete; PageRef itself is Send and Sync.
@@ -471,6 +474,7 @@ impl PageArray {
             chunks,
             coverage: spin::Mutex::new(coverage),
             account,
+            shares: AtomicU64::new(0),
         })
     }
     fn covering(array: PageArray) -> PageRange {
@@ -938,6 +942,9 @@ impl Memory {
         // Only pages no other view reaches, such as a window another process took: a break couldn't move a frame
         // under its mappings.
         let share = share && matches!(&self.kind, Kind::SharedPages(pages) if Arc::strong_count(&pages.array) == 1);
+        if let (true, Kind::SharedPages(pages)) = (share, &self.kind) {
+            pages.array.shares.fetch_add(1, Ordering::AcqRel);
+        }
         if share {
             if let Kind::SharedPages(pages) = &self.kind {
                 if !copies.1.contains(&(Arc::as_ptr(&pages.array) as usize))
@@ -1109,6 +1116,9 @@ impl Memory {
             }
             Ok(Some(made))
         })?;
+        if share {
+            pages.array.shares.store(1, Ordering::Release);
+        }
         Ok(Memory {
             paged: demand_zero,
             depth: 0,
@@ -1213,6 +1223,8 @@ impl Memory {
             }
             Ok(Some(ordered))
         })?;
+        // Its frames are shared with this one's.
+        array.array.shares.store(1, Ordering::Release);
         Ok(Memory {
             paged: demand_zero,
             depth: 0,
@@ -1653,6 +1665,21 @@ impl Memory {
     /// Whether page `i` may be shared copy-on-write: it is mapped read-only, and a write makes it private first.
     pub fn cow_page(&self, i: usize) -> bool {
         self.page_ref(i).is_some_and(PageRef::cow)
+    }
+
+    /// The generation of forks that shared this memory's frames, 0 if none can still be shared (`PageArray::shares`).
+    pub fn shares(&self) -> u64 {
+        match &self.kind {
+            Kind::SharedPages(pages) => pages.array.shares.load(Ordering::Acquire),
+            Kind::Slice(source, _) => source.shares(),
+            _ => 0,
+        }
+    }
+    /// After a pass that found none of its frames shared: 0, unless a fork shared some since `generation`.
+    pub fn shares_gone(&self, generation: u64) {
+        if let Kind::SharedPages(pages) = &self.kind {
+            let _ = pages.array.shares.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 
     /// Whether page `i`'s frame is shared copy-on-write with another now (not just marked so).
