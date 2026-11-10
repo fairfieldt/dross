@@ -50,6 +50,8 @@ pub struct State {
     pub stopped: WaitCell<bool>,
     pub ctty: Mutex<Option<Arc<pty::Pty>>>,
     pub alarm: Mutex<signals::Alarm>,
+    /// `ITIMER_VIRTUAL` and `ITIMER_PROF`.
+    pub cpu_timers: Mutex<[signals::CpuTimer; 2]>,
     /// What it was started as, for /proc: NUL-separated arguments, and the program's path.
     pub cmdline: Mutex<Vec<u8>>,
     /// The exact auxiliary vector installed by exec, including AT_NULL.
@@ -89,6 +91,7 @@ impl State {
             stopped: WaitCell::new(false),
             ctty: Mutex::new(None),
             alarm: Mutex::new(signals::Alarm::new()),
+            cpu_timers: Mutex::new([signals::CpuTimer::new(), signals::CpuTimer::new()]),
             cmdline: Mutex::new(Vec::new()),
             auxv: Mutex::new(Vec::new()),
             exe: Mutex::new(String::new()),
