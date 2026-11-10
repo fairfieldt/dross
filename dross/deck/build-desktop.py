@@ -338,6 +338,7 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
     CPU clocks again. SSH starts only then, so the runner's log polls don't run during the workloads."""
     sensors = BENCH_QUAKE_MS // BENCH_SENSOR_MS
     return [
+        ssh,
         'native-check selftest-bench 0 %mode=bench %pass=1 %cpu=0',
         f'check busybox 0 sh /{BENCH_DIR}/fork-exec.sh {BENCH_FORK_EXEC_N} {BENCH_FORK_EXEC_REPS}',
         *gpuds,
@@ -354,7 +355,6 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
         f'sleep {BENCH_QUAKE_MS}',
         f'check busybox 0 sh /{BENCH_DIR}/quake-done.sh',
         'native-check selftest-bench 0 %mode=clock %pass=2 %cpu=0',
-        ssh,
         # The runner polls the log over SSH every few seconds, so this gives it several polls.
         'reboot', 'sleep 30000']
 
