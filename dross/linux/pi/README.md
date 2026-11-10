@@ -109,3 +109,13 @@ under `--out`. No authenticated-provider success is implied by these checks.
 Each `--out` must be empty. After the private VM stops, the runner preserves
 the synthetic daemon log, owned-worker logs and session state there, including
 on failure. Startup timestamps and child exit details are in the serial log.
+
+On failure, `MCP-FAILURE` records the controller's tool events and WebSocket
+request/reply boundaries. The private pi also receives `SIGUSR2` to save its
+in-memory MCP stages as `pi/mcp-diagnostic.json`, if it can still handle signals.
+There are no per-call trace writes. This instrumentation applies only to the
+fixture's extension copy and is excluded from the runtime package. Passing
+instrumented runs do not resolve an intermittent failure.
+
+Add `--startup` to run the bounded eight-cycle startup reproducer instead of
+the full suite. It uses the same real pi, daemon and hermetic protocol peer.
