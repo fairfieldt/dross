@@ -110,9 +110,16 @@ pub fn user_leaf(phys: u64, flags: u64, uncached: bool) -> u64 {
 pub fn kernel_leaf(phys: u64) -> u64 {
     phys | PRESENT | WRITABLE | NO_EXECUTE
 }
-#[cfg(feature = "audit-test")]
 pub fn leaf_writable(entry: u64) -> bool {
     entry & WRITABLE != 0
+}
+/// The same leaf, read-only.
+pub fn leaf_read_only(entry: u64) -> u64 {
+    entry & !WRITABLE
+}
+/// Drops this CPU's translation of the page at `va`.
+pub fn flush_page(va: u64) {
+    x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
 }
 /// Fault codes as `fault` takes them, for audits: a read and a write of a page not present.
 #[cfg(feature = "audit-test")]
@@ -144,7 +151,8 @@ pub fn leaf_slot(
 /// A user-mode page fault's error code: the access a page not present was wanted for. A fault on a present page
 /// is a protection violation, which no mapping change fixes.
 pub fn fault_access(error: u64) -> Option<u64> {
-    if error & 1 != 0 {
+    // A write to a present page may be one shared copy-on-write; other faults on present pages are the program's.
+    if error & 1 != 0 && error & 2 == 0 {
         return None;
     }
     Some(if error & 2 != 0 {

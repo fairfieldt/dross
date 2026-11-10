@@ -3,7 +3,8 @@
 use crate::paging::{
     FORK_SHARED, ROOT_LEVEL, ROOT_SHIFT, SYNC_EXECUTABLE, USER_ROOT_ENTRIES, after_install, child,
     device_memory_allowed, fault_access, init_user_root, is_table, is_valid, leaf_slot, remap_barrier,
-    serve_shootdown, shootdown, sync_executable, sync_icache, table, user_leaf, with_sum,
+    serve_shootdown, shootdown, sync_executable, sync_icache, table, user_leaf, with_sum, leaf_writable, leaf_read_only,
+    flush_page,
 };
 use crate::{mem, memory::Memory};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -241,6 +242,22 @@ impl AddressSpace {
         table_account: Arc<crate::account::Account>,
         shared: bool,
     ) -> Result<PreparedCopy, Error> {
+        if shared {
+            // A vfork-style copy maps the same memory objects, with tables of its own: a copy-on-write break in either
+            // space would move a frame the other still maps. So the shared pages become this space's alone first,
+            // and while the copy holds these objects no fork shares them again (`shares` below).
+            let writable: Vec<(u64, u64)> = {
+                let inner = self.inner.lock();
+                let mut ranges = Vec::new();
+                ranges.try_reserve_exact(inner.mappings.len()).map_err(|_| Error::NoMemory)?;
+                ranges.extend(inner.mappings.iter().filter(|(_, m)| m.flags & (FORK_SHARED | vm::WRITE) == vm::WRITE)
+                    .map(|(&addr, m)| (addr, addr + m.len)));
+                ranges
+            };
+            for (start, end) in writable {
+                self.unshare_range(start, end)?;
+            }
+        }
         let mut snapshot = Vec::new();
         let next = loop {
             let count = self.inner.lock().mappings.len();
@@ -272,8 +289,18 @@ impl AddressSpace {
         }
         let mut image = Self::new_in(table_account)?;
         image.inner.get_mut().charge(snapshot.len())?;
+        // Writable private mappings whose memory nothing but this space holds (here, the mapping and the snapshot)
+        // share their resident pages with the copy until either writes them. Others are copied: something else could
+        // write their frames, and a copy-on-write break can't move the frame under its mappings.
+        let mut shares = Vec::new();
+        shares.try_reserve_exact(snapshot.len()).map_err(|_| Error::NoMemory)?;
+        shares.extend(snapshot.iter().map(|(_, mapping)| {
+            !shared
+                && mapping.flags & (FORK_SHARED | vm::WRITE) == vm::WRITE
+                && mapping.mem.as_ref().is_some_and(|memory| Arc::strong_count(memory) <= 2)
+        }));
         let result = (|| {
-            for (addr, original) in &snapshot {
+            for (index, (addr, original)) in snapshot.iter().enumerate() {
                 crate::memory::fork_checkpoint()?;
                 let mut mapping = original.clone();
                 if let Some(memory) = &original.mem {
@@ -284,6 +311,7 @@ impl AddressSpace {
                             original.len,
                             account.clone(),
                             &mut copies,
+                            shares[index],
                         )?));
                         mapping.offset = 0;
                     }
@@ -307,6 +335,35 @@ impl AddressSpace {
         if let Err(error) = result {
             image.discard_copy();
             return Err(error);
+        }
+        // This space's own mappings of the shared pages go read-only, so that its next write makes them private. Pages
+        // it stores to before the shootdown completes are seen by the copy, as any store made during the fork may be.
+        let mut protected = false;
+        {
+            let inner = self.inner.lock();
+            for (_, (addr, original)) in snapshot.iter().enumerate().filter(|(index, _)| shares[*index]) {
+                let (Some(memory), Some(now)) = (&original.mem, inner.mappings.get(addr)) else { continue };
+                if !now.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, memory)) {
+                    continue;
+                }
+                for i in 0..original.len / PAGE {
+                    if !memory.cow_page(((original.offset / PAGE) + i) as usize) {
+                        continue;
+                    }
+                    if let Ok(slot) = leaf_slot(self.root, addr + i * PAGE, || Err(Error::NotFound)) {
+                        // SAFETY: a leaf of this space's tables, under its lock.
+                        unsafe {
+                            if is_valid(*slot) && leaf_writable(*slot) {
+                                *slot = leaf_read_only(*slot);
+                                protected = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if protected {
+            shootdown(self.cached_on());
         }
         Ok(PreparedCopy(image))
     }
@@ -468,7 +525,10 @@ impl AddressSpace {
                 if m.flags & vm::EXECUTE != 0 {
                     sync_executable(phys);
                 }
-                *slot = user_leaf(phys, m.flags, memory.uncached());
+                // A page shared copy-on-write is read-only until a write makes it private.
+                let index = ((m.offset + i * PAGE) / PAGE) as usize;
+                let flags = if m.flags & vm::WRITE != 0 && memory.cow_page(index) { m.flags & !vm::WRITE } else { m.flags };
+                *slot = user_leaf(phys, flags, memory.uncached());
                 changed = true;
             }
         }
@@ -503,6 +563,145 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// A write to a present page: one shared copy-on-write is made private and mapped writable, or one another CPU
+    /// already made writable is taken from this CPU's TLB. None if the page isn't present.
+    fn write_fault(&self, at: u64) -> Result<Option<bool>, Error> {
+        let inner = self.inner.lock();
+        let Some((&s, m)) = inner.mappings.range(..=at).next_back() else {
+            return Ok(Some(false));
+        };
+        if at >= s + m.len || m.flags & vm::WRITE == 0 {
+            return Ok(Some(false));
+        }
+        let Some(memory) = m.mem.clone().filter(|memory| memory.writable()) else {
+            return Ok(Some(false));
+        };
+        let index = ((m.offset + (at - s)) / PAGE) as usize;
+        let entry = leaf_slot(self.root, at, || Err(Error::NotFound)).map_or(0, |slot| unsafe { *slot });
+        if !is_valid(entry) {
+            if !memory.page_shared(index) {
+                // Marked shared, but its other holders have gone: it stays where it is.
+                memory.make_private(index)?;
+                return Ok(None);
+            }
+            // Another write may have just taken its entry away, with TLBs not yet flushed: wait for that too.
+            drop(inner);
+            shootdown(self.cached_on());
+            return self.write_fault_unmapped(at, memory, index);
+        }
+        // SAFETY: valid, so its tables exist; under the lock.
+        let slot = leaf_slot(self.root, at, || Err(Error::NotFound))?;
+        let shared = memory.page_shared(index);
+        // Writable and shared happens only while a fork is sharing it, before it write-protects this space: a kernel
+        // write then makes it private here.
+        if leaf_writable(entry) && !shared {
+            drop(inner);
+            flush_page(at);
+            return Ok(Some(true));
+        }
+        if shared {
+            // It may move to another frame. First no CPU may write the old one through this space: a TLB can still
+            // hold a writable entry from before the fork that shared it, until that fork's shootdown completes.
+            self.uninstall(at, PAGE);
+            remap_barrier(self.cached_on());
+            drop(inner);
+            shootdown(self.cached_on());
+            return self.write_fault_unmapped(at, memory, index);
+        }
+        // Its other holders have gone, or it was never shared: it stays where it is.
+        if memory.make_private(index)? {
+            // A fork shared it again meanwhile, and the write moved it after all.
+            self.uninstall(at, PAGE);
+            remap_barrier(self.cached_on());
+            drop(inner);
+            shootdown(self.cached_on());
+            return self.write_fault_unmapped(at, memory, index);
+        }
+        let phys = memory.page_phys(index);
+        // SAFETY: as above.
+        unsafe { *slot = user_leaf(phys, m.flags, memory.uncached()) };
+        drop(inner);
+        flush_page(at);
+        Ok(Some(true))
+    }
+
+    /// `write_fault`'s second half, with the page's translations gone: makes it private (copying it while nothing can
+    /// write it) and maps it writable, if the mapping is still the one that faulted.
+    fn write_fault_unmapped(&self, at: u64, memory: Arc<Memory>, index: usize) -> Result<Option<bool>, Error> {
+        let inner = self.inner.lock();
+        let Some((&s, m)) = inner.mappings.range(..=at).next_back() else {
+            return Ok(Some(false));
+        };
+        if at >= s + m.len || !m.mem.as_ref().is_some_and(|now| Arc::ptr_eq(now, &memory))
+            || ((m.offset + (at - s)) / PAGE) as usize != index
+        {
+            // Changed meanwhile: the program's retry finds what is there now.
+            return Ok(Some(true));
+        }
+        memory.make_private(index)?;
+        let slot = leaf_slot(self.root, at, || self.allocate_table())?;
+        let phys = memory.page_phys(index);
+        // SAFETY: a leaf of this space, under its lock.
+        let replaced = unsafe {
+            let old = *slot;
+            if is_valid(old) {
+                // Another thread mapped the old frame, read-only, meanwhile.
+                self.uninstall(at, PAGE);
+                remap_barrier(self.cached_on());
+            }
+            if m.flags & vm::EXECUTE != 0 {
+                sync_executable(phys);
+            }
+            *slot = user_leaf(phys, m.flags, memory.uncached());
+            is_valid(old)
+        };
+        drop(inner);
+        if replaced {
+            shootdown(self.cached_on());
+        }
+        flush_page(at);
+        Ok(Some(true))
+    }
+
+    /// The first page of [ptr, end) shared copy-on-write in a writable mapping, which a kernel write there must first
+    /// make private (`unshare`).
+    fn cow_in(inner: &Inner, ptr: u64, end: u64, shared_only: bool) -> Option<u64> {
+        let (&first, _) = inner.mappings.range(..=ptr).next_back()?;
+        for (&start, m) in inner.mappings.range(first..end) {
+            let Some(memory) = m.mem.as_ref().filter(|_| m.flags & vm::WRITE != 0) else { continue };
+            let mut at = start.max(ptr) & !(PAGE - 1);
+            while at < end.min(start + m.len) {
+                let index = ((m.offset + (at - start)) / PAGE) as usize;
+                if if shared_only { memory.page_shared(index) } else { memory.cow_page(index) } {
+                    return Some(at);
+                }
+                at += PAGE;
+            }
+        }
+        None
+    }
+
+    /// Makes the page at `at` private before the kernel writes it.
+    fn unshare(&self, at: u64) -> Result<(), Error> {
+        match self.write_fault(at)? {
+            Some(false) => Err(Error::AccessDenied),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes [ptr, end) private for a kernel write through its frames. A fork may share them again before the write;
+    /// the copy then sees it, as it may any store made during a fork.
+    fn unshare_range(&self, ptr: u64, end: u64) -> Result<(), Error> {
+        loop {
+            // Through frames, a page only marked shared can be written where it is.
+            let at = Self::cow_in(&self.inner.lock(), ptr, end, true);
+            match at {
+                Some(at) => self.unshare(at)?,
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// A user-mode fault on a page not present. True if it is now there and the program can go on.
     pub fn fault(&self, addr: u64, error: u64) -> bool {
         const WINDOW: u64 = dross_abi::PAGER_CLUSTER;
@@ -510,6 +709,20 @@ impl AddressSpace {
             return false;
         };
         let at = addr & !(PAGE - 1);
+        if need & vm::WRITE != 0 {
+            match self.write_fault(at) {
+                Ok(Some(handled)) => return handled,
+                Ok(None) => {}
+                // As for a demand-zero page that can't be paid for, below.
+                Err(Error::NoMemory) => {
+                    let p = crate::sched::current_process();
+                    crate::println!("paging: out of memory for a copy of a page of pid {} ({}) at {:#x}; killed", p.pid(), p.name, at);
+                    p.kill(137);
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
         loop {
             let (mem, offset) = {
                 let inner = self.inner.lock();
@@ -526,8 +739,12 @@ impl AddressSpace {
                     // Another CPU may have faulted while a replacement removed
                     // leaf entries, then waited here until rollback restored
                     // them. Retry the now-permitted resident mapping.
-                    return leaf_slot(self.root, addr, || Err(Error::NotFound))
-                        .is_ok_and(|slot| unsafe { is_valid(*slot) });
+                    if leaf_slot(self.root, addr, || Err(Error::NotFound)).is_ok_and(|slot| unsafe { is_valid(*slot) }) {
+                        return true;
+                    }
+                    // Or a write that makes a page private took its entry away for a moment.
+                    let index = ((m.offset + (at - s)) / PAGE) as usize;
+                    return mem.page_phys(index) != 0 && self.install_pages(s, m, (at - s) / PAGE, 1).is_ok();
                 }
                 let offset = m.offset + (at - s);
                 if mem.page_phys((offset / PAGE) as usize) != 0 {
@@ -1224,6 +1441,15 @@ impl AddressSpace {
             if !covered {
                 return Err(Error::InvalidArgs);
             }
+            // The kernel's store to a read-only page would be its own fault. The lock held through `f` keeps a fork
+            // from sharing the page again meanwhile.
+            if write {
+                if let Some(at) = Self::cow_in(&inner, ptr, end, false) {
+                    drop(inner);
+                    self.unshare(at).map_err(|_| Error::InvalidArgs)?;
+                    continue;
+                }
+            }
             return Ok(with_sum(|| f(ptr as *mut u8)));
         }
     }
@@ -1240,6 +1466,9 @@ impl AddressSpace {
             .filter(|&end| end <= USER_TOP)
             .ok_or(Error::OutOfRange)?;
         let need = if write { vm::WRITE } else { vm::READ };
+        if write {
+            self.unshare_range(ptr, end).map_err(|e| if e == Error::NoMemory { e } else { Error::OutOfRange })?;
+        }
         loop {
             let inner = self.inner.lock();
             let mut missing = None;
@@ -1303,6 +1532,9 @@ impl AddressSpace {
             .filter(|&end| end <= USER_TOP)
             .ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
+        if write {
+            self.unshare_range(ptr, end).map_err(|_| Error::InvalidArgs)?;
+        }
         let inner = self.inner.lock();
         let mut at = ptr;
         let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
@@ -1369,6 +1601,9 @@ impl AddressSpace {
             .filter(|&end| end <= dross_abi::USER_TOP)
             .ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
+        if write {
+            self.unshare_range(ptr, end).map_err(|e| if e == Error::NoMemory { e } else { Error::AccessDenied })?;
+        }
         loop {
             let inner = self.inner.lock();
             let mut at = ptr;

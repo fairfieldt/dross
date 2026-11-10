@@ -172,6 +172,50 @@ enum PageKey {
     Untouched,
 }
 
+/// A frame's state beside its page-aligned address. INHERITED: a fork's child got it from its parent and hasn't paid
+/// for it. COW: it may be shared, copy-on-write, with frames of other processes: `sharers` says how many.
+const INHERITED: u64 = 1;
+const COW: u64 = 2;
+const ADDRESS: u64 = !(PAGE - 1);
+/// For each physical frame, how many frames besides one hold it, copy-on-write: a table of counts per GiB of physical
+/// memory, made when a fork first shares a frame in it (512 KiB each) and kept. A frame leaves the count by being
+/// freed or by being written, which gives the writer a copy; the last holder finds the count 0 and keeps the frame.
+const SHARERS_GIB: usize = 1024;
+const FRAMES_PER_GIB: usize = 1 << 18;
+static SHARERS: [core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU16>; SHARERS_GIB] =
+    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; SHARERS_GIB];
+
+/// `phys`'s count, made if `make` and missing; None past the table, or if it can't be made.
+fn sharers(phys: u64, make: bool) -> Option<&'static core::sync::atomic::AtomicU16> {
+    let frame = (phys / PAGE) as usize;
+    let slot = SHARERS.get(frame / FRAMES_PER_GIB)?;
+    let mut table = slot.load(Ordering::Acquire);
+    if table.is_null() {
+        if !make {
+            return None;
+        }
+        let mut counts = Vec::new();
+        counts.try_reserve_exact(FRAMES_PER_GIB).ok()?;
+        counts.resize_with(FRAMES_PER_GIB, || core::sync::atomic::AtomicU16::new(0));
+        let fresh = Box::into_raw(counts.into_boxed_slice()) as *mut core::sync::atomic::AtomicU16;
+        table = match slot.compare_exchange(core::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => fresh,
+            Err(theirs) => {
+                // SAFETY: made above, published to no one.
+                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(fresh, FRAMES_PER_GIB)) });
+                theirs
+            }
+        };
+    }
+    // SAFETY: a published table of FRAMES_PER_GIB counts, never freed.
+    Some(unsafe { &*table.add(frame % FRAMES_PER_GIB) })
+}
+
+/// One holder of a frame marked COW is going: true if another holder keeps it.
+fn release_shared(phys: u64) -> bool {
+    sharers(phys, false).is_some_and(|count| count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_ok())
+}
+
 /// Frames allocated together, each freed when its last reference goes. A kernel heap object per page would make a
 /// gigabyte a quarter of a million allocations in a first-fit list, with the heap lock held and interrupts off (15 s
 /// on a Mac Pro, results/dross/stall-fix-20261103); references to these cost only counts. A demand-zero frame is 0
@@ -243,8 +287,114 @@ impl FrameSet {
 
 impl PageRef {
     fn phys(&self) -> u64 {
-        self.set.frames[self.index as usize].phys.load(Ordering::Acquire)
+        self.set.frames[self.index as usize].phys.load(Ordering::Acquire) & ADDRESS
     }
+    /// Whether the frame may be shared copy-on-write, so that a write must first make it private.
+    fn cow(&self) -> bool {
+        self.set.frames[self.index as usize].phys.load(Ordering::Acquire) & COW != 0
+    }
+    /// The frame's identity: stable when a copy-on-write break moves it to another physical frame.
+    fn identity(&self) -> usize {
+        &self.set.frames[self.index as usize] as *const Frame as usize
+    }
+
+    /// Whether no other reference holds this frame: no other page array reaches it.
+    fn alone(&self) -> bool {
+        self.set.frames[self.index as usize].references.load(Ordering::Acquire) == 1
+    }
+
+    /// Whether another frame shares this one's physical frame now.
+    fn shared(&self) -> bool {
+        let state = self.set.frames[self.index as usize].phys.load(Ordering::Acquire);
+        state & COW != 0 && sharers(state & ADDRESS, false).is_some_and(|count| count.load(Ordering::Acquire) != 0)
+    }
+
+    /// For fork: shares the frame copy-on-write with a frame the caller makes from the address this returns. None if
+    /// it has no frame yet, or another page array holds it too (an alias the copy must keep as one).
+    fn share(&self) -> Option<u64> {
+        let frame = &self.set.frames[self.index as usize];
+        if frame.references.load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        loop {
+            let state = frame.phys.load(Ordering::Acquire);
+            let phys = state & ADDRESS;
+            if phys == 0 {
+                return None;
+            }
+            let count = sharers(phys, true)?;
+            if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1)).is_err() {
+                return None;
+            }
+            // Against a write making it private meanwhile, which changes the state.
+            if frame.phys.compare_exchange(state, state | COW, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Some(phys);
+            }
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Before a write: makes the frame this page's alone, copying it if another frame shares it, and charging it if
+    /// it was inherited. True if it moved to another physical frame, whose old mappings must go.
+    fn make_private(&self) -> Result<bool, Error> {
+        let frame = &self.set.frames[self.index as usize];
+        let first = frame.phys.load(Ordering::Acquire);
+        if first & (COW | INHERITED) == 0 {
+            return Ok(false);
+        }
+        let inherited = first & INHERITED != 0;
+        if inherited {
+            self.set.charge.lock().grow(PAGE)?;
+        }
+        let mut fresh = 0;
+        let result = loop {
+            let state = frame.phys.load(Ordering::Acquire);
+            let phys = state & ADDRESS;
+            if state & (COW | INHERITED) == 0 {
+                // Another thread made it private first, and paid for it.
+                if inherited {
+                    drop(self.set.charge.lock().split(PAGE));
+                }
+                break Ok(false);
+            }
+            let count = sharers(phys, false).filter(|count| count.load(Ordering::Acquire) != 0);
+            if state & COW == 0 || count.is_none() {
+                // This frame's alone: it keeps it.
+                if frame.phys.compare_exchange(state, phys, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    break Ok(false);
+                }
+                continue;
+            }
+            if fresh == 0 {
+                fresh = match allocate(1, PAGE, u64::MAX) {
+                    Some(fresh) => fresh,
+                    None => {
+                        if inherited {
+                            drop(self.set.charge.lock().split(PAGE));
+                        }
+                        return Err(Error::NoMemory);
+                    }
+                };
+            }
+            // Copied while the old frame is surely held (by this one), then this holder leaves the count.
+            // SAFETY: both resident RAM; the fresh frame is ours.
+            unsafe { core::ptr::copy_nonoverlapping(mem::virt(phys) as *const u8, mem::virt(fresh) as *mut u8, PAGE as usize) };
+            if frame.phys.compare_exchange(state, fresh, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                continue;
+            }
+            if count.unwrap().fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).is_err() {
+                // The others went meanwhile: the old frame is this one's alone, and unused now.
+                mem::free_phys(phys, 1);
+            }
+            fresh = 0;
+            break Ok(true);
+        };
+        if fresh != 0 {
+            mem::free_phys(fresh, 1);
+        }
+        result
+    }
+
     fn key(&self) -> PageKey {
         match self.phys() {
             0 => PageKey::Zero(Arc::as_ptr(&self.set) as usize, self.index),
@@ -254,7 +404,7 @@ impl PageRef {
     /// The frame, allocated, zeroed and charged now if the page has none. Holds no lock but the charge's.
     fn fill(&self) -> Result<u64, Error> {
         let frame = &self.set.frames[self.index as usize];
-        let phys = frame.phys.load(Ordering::Acquire);
+        let phys = frame.phys.load(Ordering::Acquire) & ADDRESS;
         if phys != 0 {
             return Ok(phys);
         }
@@ -270,7 +420,7 @@ impl PageRef {
             Err(theirs) => {
                 mem::free_phys(fresh, 1);
                 drop(self.set.charge.lock().split(PAGE));
-                Ok(theirs)
+                Ok(theirs & ADDRESS)
             }
         }
     }
@@ -535,6 +685,10 @@ impl PageRange {
         assert!(index < self.len);
         self.array.phys(self.start + index)
     }
+    fn page(&self, index: usize) -> Option<&PageRef> {
+        assert!(index < self.len);
+        self.array.slot(self.start + index)
+    }
     fn fill(&self, index: usize) -> Result<u64, Error> {
         assert!(index < self.len);
         self.array.fill(self.start + index)
@@ -576,10 +730,16 @@ impl Drop for PageRef {
     fn drop(&mut self) {
         let frame = &self.set.frames[self.index as usize];
         if frame.references.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let phys = frame.phys.load(Ordering::Acquire);
+            let state = frame.phys.load(Ordering::Acquire);
+            let phys = state & ADDRESS;
             if phys != 0 {
-                mem::free_phys(phys, 1);
-                drop(self.set.charge.lock().split(PAGE));
+                if state & COW == 0 || !release_shared(phys) {
+                    mem::free_phys(phys, 1);
+                }
+                // An inherited frame was never charged here.
+                if state & INHERITED == 0 {
+                    drop(self.set.charge.lock().split(PAGE));
+                }
             }
         }
     }
@@ -741,12 +901,15 @@ impl Memory {
     /// mappings; the copy is `len` bytes long. A demand-zero page with no frame stays one in the copy (shared with
     /// its other aliases there), and costs nothing until touched. The caller owns its preparation state and holds no
     /// spin lock: pages a pager hasn't filled yet are brought in first, which can wait for the pager.
+    /// With `share`, a resident page of a page array is shared copy-on-write rather than copied: the copy pays for it
+    /// when it first writes it (`make_private`). The caller then write-protects its own mappings of the shared pages.
     pub fn copy_for_fork(
         &self,
         offset: u64,
         len: u64,
         account: Arc<Account>,
         copies: &mut PageCopies,
+        share: bool,
     ) -> Result<Memory, Error> {
         if !self.is_ram() {
             return Err(Error::AccessDenied);
@@ -772,7 +935,29 @@ impl Memory {
                 }
             }
         }
+        // Only pages no other view reaches, such as a window another process took: a break couldn't move a frame
+        // under its mappings.
+        let share = share && matches!(&self.kind, Kind::SharedPages(pages) if Arc::strong_count(&pages.array) == 1);
+        if share {
+            if let Kind::SharedPages(pages) = &self.kind {
+                if !copies.1.contains(&(Arc::as_ptr(&pages.array) as usize))
+                    && (first..first + count).all(|i| pages.page(i).is_none_or(|page| page.alone()))
+                {
+                    return self.share_for_fork(pages, first, count, account);
+                }
+            }
+        }
         let mut fresh = Fresh(Vec::new());
+        // Frames shared with the copy and not yet in one of its frame sets: given back if a later step fails.
+        struct Inherited(Vec<u64>);
+        impl Drop for Inherited {
+            fn drop(&mut self) {
+                for &phys in &self.0 {
+                    release_shared(phys);
+                }
+            }
+        }
+        let mut inherited = Inherited(Vec::new());
         let mut seen = alloc::collections::BTreeSet::new();
         let mut zeros = Vec::new();
         // Charged a window at a time, before that window's frames are taken: a fork the account can't pay for
@@ -797,7 +982,21 @@ impl Memory {
                     PageKey::Frame(0) if self.paged => return Err(Error::PeerClosed),
                     PageKey::Frame(source) => {
                         if !copies.0.contains_key(&key) && seen.insert(key) {
-                            sources.push(source);
+                            match self.page_ref(index).filter(|_| share).and_then(PageRef::share) {
+                                Some(phys) if phys == source => {
+                                    inherited.0.try_reserve(1).map_err(|_| {
+                                        release_shared(phys);
+                                        Error::NoMemory
+                                    })?;
+                                    inherited.0.push(phys);
+                                }
+                                other => {
+                                    if let Some(phys) = other {
+                                        release_shared(phys);
+                                    }
+                                    sources.push(source);
+                                }
+                            }
                         }
                     }
                     PageKey::Zero(..) => {
@@ -850,6 +1049,16 @@ impl Memory {
                 crate::sched::preemption_window();
             }
             copies.0.insert(PageKey::Frame(source), set.page(i));
+        }
+        if !inherited.0.is_empty() {
+            let set = FrameSet::new_for_fork(inherited.0.iter().map(|&phys| phys | INHERITED | COW), account.reserve(0)?)?;
+            let shared: Vec<u64> = core::mem::take(&mut inherited.0);
+            for (i, &phys) in shared.iter().enumerate() {
+                if i % FORK_WINDOW_PAGES == 0 {
+                    crate::sched::preemption_window();
+                }
+                copies.0.insert(PageKey::Frame(phys), set.page(i));
+            }
         }
         if !zeros.is_empty() {
             let set = FrameSet::demand_zero(zeros.len(), account.reserve(0)?)?;
@@ -907,6 +1116,110 @@ impl Memory {
             _lease: None,
             size: len,
             kind: Kind::SharedPages(pages),
+            writable: self.writable,
+            _charge: None,
+        })
+    }
+
+    /// `copy_for_fork` of pages no other array or mapping reaches: the copy's chunks are made straight from this
+    /// array's, each resident page shared, each made but untouched one a demand-zero page of the copy's own, with no
+    /// index of what was copied.
+    fn share_for_fork(&self, pages: &PageRange, first: usize, count: usize, account: Arc<Account>) -> Result<Memory, Error> {
+        // Shared frames not yet behind a reference of the copy: given back if a step fails.
+        struct Inherited(Vec<u64>);
+        impl Drop for Inherited {
+            fn drop(&mut self) {
+                for &phys in &self.0 {
+                    release_shared(phys);
+                }
+            }
+        }
+        let mut demand_zero = false;
+        let array = PageArray::with_chunks(count, account.clone(), |start, n| {
+            fork_checkpoint()?;
+            if (start..start + n).all(|i| pages.page(first + i).is_none()) {
+                demand_zero = true;
+                return Ok(None);
+            }
+            let mut inherited = Inherited(Vec::new());
+            inherited.0.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
+            enum Plan { Shared, Copy(u64), Zero }
+            let mut plan = Vec::new();
+            plan.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
+            for i in start..start + n {
+                let page = pages.page(first + i);
+                plan.push(match page.and_then(PageRef::share) {
+                    Some(phys) => {
+                        inherited.0.push(phys);
+                        Plan::Shared
+                    }
+                    // A frame that can't be shared (its count is full) is copied.
+                    None => match page.map_or(0, PageRef::phys) {
+                        0 => Plan::Zero,
+                        phys => Plan::Copy(phys),
+                    },
+                });
+            }
+            let shared = FrameSet::new_for_fork(inherited.0.iter().map(|&phys| phys | INHERITED | COW), account.reserve(0)?)?;
+            let mut shared_refs = Vec::new();
+            shared_refs.try_reserve_exact(inherited.0.len()).map_err(|_| Error::NoMemory)?;
+            // The references now hold the shared frames: dropping them gives each back.
+            shared_refs.extend((0..inherited.0.len()).map(|i| shared.page(i)));
+            inherited.0.clear();
+            let copied = plan.iter().filter(|p| matches!(p, Plan::Copy(_))).count();
+            let mut fresh = Vec::new();
+            fresh.try_reserve_exact(copied).map_err(|_| Error::NoMemory)?;
+            let mut copy_refs = Vec::new();
+            copy_refs.try_reserve_exact(copied).map_err(|_| Error::NoMemory)?;
+            if copied != 0 {
+                let charge = account.reserve(copied as u64 * PAGE)?;
+                ensure_free(copied as u64 * PAGE)?;
+                for entry in &plan {
+                    if let Plan::Copy(source) = entry {
+                        let Some(phys) = allocate(1, PAGE, u64::MAX) else {
+                            fresh.iter().for_each(|&phys| mem::free_phys(phys, 1));
+                            return Err(Error::NoMemory);
+                        };
+                        // SAFETY: both resident RAM, the destination fresh.
+                        unsafe { core::ptr::copy_nonoverlapping(mem::virt(*source) as *const u8, mem::virt(phys) as *mut u8, PAGE as usize) };
+                        fresh.push(phys);
+                    }
+                }
+                let set = FrameSet::new_for_fork(fresh.iter().copied(), charge).inspect_err(|_| {
+                    fresh.iter().for_each(|&phys| mem::free_phys(phys, 1));
+                })?;
+                // As with the shared frames: references hold them from here.
+                copy_refs.extend((0..copied).map(|i| set.page(i)));
+            }
+            let zeros = plan.iter().filter(|p| matches!(p, Plan::Zero)).count();
+            let zero = if zeros != 0 {
+                demand_zero = true;
+                Some(FrameSet::demand_zero(zeros, account.reserve(0)?)?)
+            } else {
+                None
+            };
+            let mut ordered = Vec::new();
+            ordered.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
+            let (mut shared_refs, mut copy_refs, mut next_zero) = (shared_refs.into_iter(), copy_refs.into_iter(), 0);
+            for entry in plan {
+                ordered.push(match entry {
+                    Plan::Shared => shared_refs.next().unwrap(),
+                    Plan::Copy(_) => copy_refs.next().unwrap(),
+                    Plan::Zero => {
+                        next_zero += 1;
+                        zero.as_ref().unwrap().page(next_zero - 1)
+                    }
+                });
+            }
+            Ok(Some(ordered))
+        })?;
+        Ok(Memory {
+            paged: demand_zero,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size: count as u64 * PAGE,
+            kind: Kind::SharedPages(array),
             writable: self.writable,
             _charge: None,
         })
@@ -1328,6 +1641,52 @@ impl Memory {
         }
     }
 
+    /// Page `i`'s reference, in memory made of page arrays.
+    fn page_ref(&self, i: usize) -> Option<&PageRef> {
+        match &self.kind {
+            Kind::Slice(source, offset) => source.page_ref(i + (*offset / PAGE) as usize),
+            Kind::SharedPages(pages) => pages.page(i),
+            _ => None,
+        }
+    }
+
+    /// Whether page `i` may be shared copy-on-write: it is mapped read-only, and a write makes it private first.
+    pub fn cow_page(&self, i: usize) -> bool {
+        self.page_ref(i).is_some_and(PageRef::cow)
+    }
+
+    /// Whether page `i`'s frame is shared copy-on-write with another now (not just marked so).
+    pub fn page_shared(&self, i: usize) -> bool {
+        self.page_ref(i).is_some_and(PageRef::shared)
+    }
+
+    /// Makes page `i` private before a write (`PageRef::make_private`): true if its frame moved.
+    pub fn make_private(&self, i: usize) -> Result<bool, Error> {
+        self.page_ref(i).map_or(Ok(false), PageRef::make_private)
+    }
+
+    /// Makes [offset, offset+len) private, for a writer that reaches frames through this object rather than a
+    /// mapping: Busy if a frame would move, as the mappings of it couldn't follow.
+    pub fn ensure_private(&self, offset: u64, len: u64) -> Result<(), Error> {
+        self.private_for_write(offset, len)
+    }
+    fn private_for_write(&self, offset: u64, len: u64) -> Result<(), Error> {
+        for page in (offset / PAGE) as usize..offset.saturating_add(len).div_ceil(PAGE) as usize {
+            let Some(page) = self.page_ref(page).filter(|page| page.cow()) else { continue };
+            if page.shared() {
+                return Err(Error::Busy);
+            }
+            page.make_private()?;
+        }
+        Ok(())
+    }
+
+    /// Identifies page `i` for parking on a word in it: its frame's identity in memory made of page arrays, which a
+    /// copy-on-write break keeps, else its physical address.
+    pub fn page_identity(&self, i: usize) -> usize {
+        self.page_ref(i).map_or(self.page_phys(i) as usize, PageRef::identity)
+    }
+
     /// Copies out of RAM-backed memory (the kernel reads ELF images this way).
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         if !self.is_ram() {
@@ -1375,6 +1734,7 @@ impl Memory {
         }
         src.fault_in(src_off, len)?;
         self.fault_in(off, len)?;
+        self.private_for_write(off, len)?;
         let mut done = 0;
         while done < len {
             let (d, s) = (off + done, src_off + done);
@@ -1402,6 +1762,7 @@ impl Memory {
             return Err(Error::OutOfRange);
         }
         self.fault_in(offset, data.len() as u64)?;
+        self.private_for_write(offset, data.len() as u64)?;
         let mut done = 0;
         while done < data.len() {
             let at = offset + done as u64;
@@ -1568,6 +1929,7 @@ impl Memory {
             return Err(Error::OutOfRange);
         }
         self.fault_in(offset, data.len() as u64)?;
+        self.private_for_write(offset, data.len() as u64)?;
         let mut done = 0;
         while done < data.len() {
             let at = offset + done as u64;
@@ -1669,7 +2031,7 @@ pub fn audit_test() {
         let child = Account::new(4 * PAGE);
         let mut copies = PageCopies::new();
         let copy = source
-            .copy_for_fork(4 * PAGE, 2 * PAGE, child.clone(), &mut copies)
+            .copy_for_fork(4 * PAGE, 2 * PAGE, child.clone(), &mut copies, false)
             .unwrap();
         assert_eq!(copy.size(), 2 * PAGE);
         assert_eq!(child.stats()[0], 2 * PAGE);
@@ -1682,7 +2044,7 @@ pub fn audit_test() {
         let budget = 1 << 20;
         mem::fail_after(budget);
         let mut copies = PageCopies::new();
-        let failed = source.copy_for_fork(0, 64 * PAGE, child.clone(), &mut copies);
+        let failed = source.copy_for_fork(0, 64 * PAGE, child.clone(), &mut copies, false);
         let left = mem::fail_after(-1);
         assert!(matches!(failed, Err(Error::NoMemory)));
         // Only the kernel heap may have grown meanwhile; the copy would take 64 frames.
@@ -1740,7 +2102,7 @@ pub fn audit_test() {
         // Fork: the three pages are copied, nothing else is; untouched pages stay demand-zero in the copy.
         let child = Account::new(64 << 20);
         let mut copies = PageCopies::new();
-        let copy = big.copy_for_fork(0, SIZE, child.clone(), &mut copies).unwrap();
+        let copy = big.copy_for_fork(0, SIZE, child.clone(), &mut copies, false).unwrap();
         drop(copies);
         assert_eq!(child.stats()[0], 3 * PAGE);
         assert!(copy.is_paged());
@@ -1763,8 +2125,8 @@ pub fn audit_test() {
         let mut copies = PageCopies::new();
         copies.note_mappings([&big, &big].into_iter()).unwrap();
         let untouched = 1024 * PAGE;
-        let first = big.copy_for_fork(untouched, 2 * PAGE, child.clone(), &mut copies).unwrap();
-        let second = big.copy_for_fork(untouched + PAGE, 2 * PAGE, child.clone(), &mut copies).unwrap();
+        let first = big.copy_for_fork(untouched, 2 * PAGE, child.clone(), &mut copies, false).unwrap();
+        let second = big.copy_for_fork(untouched + PAGE, 2 * PAGE, child.clone(), &mut copies, false).unwrap();
         drop(copies);
         first.write(PAGE, &[0x66]).unwrap();
         second.read(0, &mut byte).unwrap();
@@ -1776,6 +2138,98 @@ pub fn audit_test() {
         assert_eq!(child.stats()[0], 0);
     }
     crate::println!("memory: demand-zero memory charges touched pages only, and fork copies only those");
+    {
+        // Copy-on-write fork: resident pages are shared, uncharged in the copy, until either side writes; a write
+        // charges the writer for its copy, a frame whose other holders are gone is kept without copying, and every
+        // account and the shared table return to where they were.
+        let sharers_of = |phys: u64| sharers(phys, false).map(|count| count.load(Ordering::Acquire));
+        let paid = Account::new(64 << 20);
+        let parent = Memory::anonymous_paged_in(64 * PAGE, paid.clone()).unwrap();
+        for page in 0..4 {
+            parent.write(page * PAGE, &[0x10 + page as u8]).unwrap();
+        }
+        let charged = paid.stats()[0];
+        let child = Account::new(64 << 20);
+        let mut copies = PageCopies::new();
+        let copy = parent.copy_for_fork(0, 64 * PAGE, child.clone(), &mut copies, true).unwrap();
+        drop(copies);
+        assert_eq!(child.stats()[0], 0, "a shared page costs the copy nothing");
+        assert_eq!(paid.stats()[0], charged);
+        for page in 0..4 {
+            assert!(parent.cow_page(page) && copy.cow_page(page));
+            assert_eq!(parent.page_phys(page), copy.page_phys(page));
+        }
+        // A handle write can't move a shared frame under the mappings of it.
+        assert_eq!(parent.write(0, &[0x77]), Err(Error::Busy));
+        // The copy writes page 0: it gets its own frame and pays for it; the parent's is unchanged.
+        let frame = parent.page_phys(0);
+        assert_eq!(copy.make_private(0), Ok(true));
+        assert_ne!(copy.page_phys(0), frame);
+        assert_eq!(parent.page_phys(0), frame);
+        assert_eq!(child.stats()[0], PAGE);
+        let mut byte = [0];
+        copy.read(0, &mut byte).unwrap();
+        assert_eq!(byte, [0x10]);
+        // The parent is the frame's last holder now: its write keeps the frame, with no copy and no new charge.
+        assert_eq!(parent.make_private(0), Ok(false));
+        assert_eq!(parent.page_phys(0), frame);
+        assert!(!parent.cow_page(0));
+        assert_eq!(paid.stats()[0], charged);
+        // The parent writes page 1, still shared: it copies; the copy keeps the old frame, still unpaid.
+        let frame = copy.page_phys(1);
+        assert_eq!(parent.make_private(1), Ok(true));
+        assert_eq!(copy.page_phys(1), frame);
+        assert_eq!(paid.stats()[0], charged);
+        assert_eq!(child.stats()[0], PAGE);
+        // Then the copy is the last holder of page 1's frame: making it private charges it, without copying.
+        assert_eq!(copy.make_private(1), Ok(false));
+        assert_eq!(copy.page_phys(1), frame);
+        assert_eq!(child.stats()[0], 2 * PAGE);
+        // A fork of the copy shares pages 2 and 3 three ways.
+        let grandchild = Account::new(64 << 20);
+        let mut copies = PageCopies::new();
+        let second = copy.copy_for_fork(0, 64 * PAGE, grandchild.clone(), &mut copies, true).unwrap();
+        drop(copies);
+        assert_eq!(second.page_phys(2), parent.page_phys(2));
+        assert_eq!(sharers_of(parent.page_phys(2)), Some(2));
+        drop(copy);
+        assert_eq!(sharers_of(parent.page_phys(2)), Some(1));
+        second.read(3 * PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [0x13]);
+        drop(parent);
+        assert_eq!(paid.stats()[0], 0);
+        assert_eq!(child.stats()[0], 0);
+        second.read(2 * PAGE, &mut byte).unwrap();
+        assert_eq!(byte, [0x12], "the last holder keeps a shared frame whose payer has gone");
+        let second_frame = second.page_phys(2);
+        assert_eq!(sharers_of(second_frame), Some(0));
+        assert_eq!(grandchild.stats()[0], 0);
+        drop(second);
+        assert_eq!(grandchild.stats()[0], 0);
+        assert_eq!(sharers_of(second_frame), Some(0));
+    }
+    {
+        // Near its quota a copy still forks, as nothing is charged then; its writes are, and the one that can't be
+        // paid for fails (the fault kills, as a demand-zero page that can't be paid for does).
+        let paid = Account::new(64 << 20);
+        let parent = Memory::anonymous_paged_in(8 * PAGE, paid.clone()).unwrap();
+        for page in 0..4 {
+            parent.write(page * PAGE, &[1]).unwrap();
+        }
+        let tight = Account::new(PAGE);
+        let mut copies = PageCopies::new();
+        let copy = parent.copy_for_fork(0, 8 * PAGE, tight.clone(), &mut copies, true).unwrap();
+        drop(copies);
+        assert_eq!(tight.stats()[0], 0);
+        assert_eq!(copy.make_private(0), Ok(true));
+        assert_eq!(copy.make_private(1), Err(Error::NoMemory));
+        assert!(copy.cow_page(1), "a write that failed leaves the page shared");
+        drop(copy);
+        drop(parent);
+        assert_eq!(tight.stats()[0], 0);
+        assert_eq!(paid.stats()[0], 0);
+    }
+    crate::println!("memory: copy-on-write fork shares, copies on write, charges the writer and gives everything back");
     crate::println!("memory: fork copies the mapped window and charges before it allocates");
     crate::println!("memory: charged bounded views and RAM range confinement passed");
 }
