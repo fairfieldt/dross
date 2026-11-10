@@ -78,6 +78,11 @@ and a real daemon-owned task with a private loopback protocol fixture. Tests use
 fresh guest `/tmp` state, no user authentication and no live provider. Cleanup
 signals only direct children and worker PIDs from that private state directory;
 a failed check prevents READY and still takes the normal return/restoration path.
+Retain the data receipt independently of boot results. A boot-only retry calls
+`pi_data.verify(..., installed_receipt)` using the same arguments as install;
+it verifies the existing immutable package on a read-only data mount. It does
+not rerun the collision-refusing installer. Deck's guarded mount can use the
+shared `verify_tree(runtime, tree)` operation.
 
 Offline evidence is retained at
 `results/indite-persistent-install-20261109/` locally and Voyage's

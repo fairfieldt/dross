@@ -78,5 +78,15 @@ class PreservedPiData(unittest.TestCase):
         program=pi_data.program();compile(program,'remote','exec')
         self.assertLess(len(program.encode()),120000)
 
+    def test_retry_verifies_existing_package_without_installing_or_overwriting(self):
+        pi_data_remote.install_tree(self.runtime,self.tree,'a'*32)
+        with patch.object(self.runtime,'install',side_effect=AssertionError('verification must not extract')):
+            result=pi_data_remote.verify_tree(self.runtime,self.tree)
+        self.assertTrue(result['verified']);self.assertEqual(result['protected_before'],self.before)
+        (self.tree/'opt/pi/node').write_bytes(b'foreign package change')
+        with self.assertRaisesRegex(ValueError,'differs'):pi_data_remote.verify_tree(self.runtime,self.tree)
+        self.assertEqual((self.tree/'opt/pi/node').read_bytes(),b'foreign package change')
+        self.assertEqual(pi_data_remote.protected(self.tree),self.before)
+
 
 if __name__=='__main__':unittest.main()

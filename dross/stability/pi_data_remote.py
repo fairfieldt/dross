@@ -50,6 +50,10 @@ def package_manifest(runtime):
 
 
 def verify_package(tree, expected):
+    for name in ROOTS:
+        for parent in (tree/name).parents:
+            if parent == tree: break
+            if parent.is_symlink() or not parent.is_dir(): raise ValueError('invalid installed Pi parent')
     actual = {}
     def visit(path):
         info = path.lstat(); name = str(path.relative_to(tree))
@@ -61,6 +65,17 @@ def verify_package(tree, expected):
         else: raise ValueError('unexpected Pi file type')
     for name in ROOTS: visit(tree/name)
     if actual != expected: raise ValueError('installed Pi package differs from immutable archive')
+
+
+def verify_tree(runtime, tree):
+    tree = Path(tree)
+    if tree.is_symlink() or not tree.is_dir(): raise ValueError('invalid data root')
+    before = protected(tree); expected = package_manifest(runtime)
+    verify_package(tree,expected); after = protected(tree)
+    if after != before: raise ValueError('protected data changed during package verification')
+    return {'verified':True,'runtime':runtime.record,'package_files':len(expected),
+            'package_manifest_sha256':hashlib.sha256(json.dumps(expected,sort_keys=True).encode()).hexdigest(),
+            'protected_before':before,'protected_after':after,'protected_unchanged':True}
 
 
 def preflight(tree):
@@ -133,6 +148,10 @@ def main():
     config = json.loads(sys.argv[1])
     if config['target'] != 'indite': raise ValueError('Deck uses its existing SD identity guard with install_tree')
     device,uuid = indite_volume()
+    mode = config.get('mode','install')
+    if mode not in ('install','verify'): raise ValueError('unknown Pi data operation')
+    stats = os.statvfs('/run')
+    if stats.f_bavail*stats.f_frsize < config['size']+(32<<20): raise ValueError('insufficient RAM staging space')
     ram = Path('/run')/('dross-pi-'+config['token']); ram.mkdir(mode=0o700)
     runtime_path = ram/'runtime.tar'; remaining = config['size']
     with runtime_path.open('xb') as stream:
@@ -145,10 +164,11 @@ def main():
     if digest(runtime_path) != config['sha256']: raise ValueError('Pi runtime input hash mismatch')
     runtime = PiRuntime(runtime_path,config['sha256'])
     mount = ram/'data'; mount.mkdir(mode=0o700)
-    command(['mount','-t','ext4','-o','rw,nosuid,nodev,noexec,noatime',str(device),str(mount)],30)
+    options = ('rw' if mode=='install' else 'ro')+',nosuid,nodev,noexec,noatime'
+    command(['mount','-t','ext4','-o',options,str(device),str(mount)],30)
     try:
-        result = install_tree(runtime,mount,config['token'])
-        command(['sync','-f',str(mount)],120)
+        result = install_tree(runtime,mount,config['token']) if mode=='install' else verify_tree(runtime,mount)
+        if mode=='install': command(['sync','-f',str(mount)],120)
     finally:
         command(['umount',str(mount)],60)
     result.update(target='indite',data_uuid=uuid,unmounted=True)
