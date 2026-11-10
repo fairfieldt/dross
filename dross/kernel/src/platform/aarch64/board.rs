@@ -29,6 +29,8 @@ pub struct Board {
     /// Under QEMU a power-off ends the run. Elsewhere it leaves a dark phone nobody can tell from a dead one.
     pub can_power_off: bool,
     pub framebuffer: Option<Framebuffer>,
+    spin_tables: [(u64, u64); crate::cpu::MAX_CPUS],
+    spin_count: usize,
 }
 
 fn enabled(node: &FdtNode<'_, '_>) -> bool {
@@ -105,13 +107,37 @@ impl Board {
             _ => Psci::None,
         };
         let can_power_off = compatible(&fdt.find_node("/").expect("root node"), "linux,dummy-virt");
-        Board { ram, ram_count, holes, hole_count, uart, psci, can_power_off, framebuffer: framebuffer(fdt) }
+        let mut spin_tables = [(0, 0); crate::cpu::MAX_CPUS];
+        let mut spin_count = 0;
+        if let Some(cpus) = fdt.find_node("/cpus") {
+            for cpu in cpus.children().filter(enabled) {
+                if cpu.property("enable-method").and_then(|p| p.as_str()) != Some("spin-table") { continue; }
+                let Some(release) = cpu.property("cpu-release-addr").and_then(|p| p.as_usize()).map(|v| v as u64) else { continue; };
+                // m1n1 leaves the boot CPU's unused release slot zero.
+                if release == 0 { continue; }
+                let reg = cpu.property("reg").and_then(|p| p.as_usize()).expect("spin-table CPU identity") as u64;
+                let reserved = fdt.memory_reservations().any(|r| {
+                    release >= r.address() as u64 && release.checked_add(8).is_some_and(|end| end <= (r.address() as u64).saturating_add(r.size() as u64))
+                });
+                let mapped = ram[..ram_count].iter().any(|&(start, end)| release >= start && release + 8 <= end)
+                    && !holes[..hole_count].iter().any(|&(start, end)| release < end && release + 8 > start);
+                assert!(release % 8 == 0 && reserved && mapped, "spin-table release slot must be reserved mapped RAM");
+                if spin_count < spin_tables.len() {
+                    spin_tables[spin_count] = (reg, release);
+                    spin_count += 1;
+                }
+            }
+        }
+        Board { ram, ram_count, holes, hole_count, uart, psci, can_power_off, framebuffer: framebuffer(fdt), spin_tables, spin_count }
     }
     pub fn ram(&self) -> &[Range] {
         &self.ram[..self.ram_count]
     }
     pub fn holes(&self) -> &[Range] {
         &self.holes[..self.hole_count]
+    }
+    pub fn spin_table(&self, cpu: u64) -> Option<u64> {
+        self.spin_tables[..self.spin_count].iter().find(|&&(reg, _)| reg == cpu).map(|&(_, release)| release)
     }
 }
 

@@ -45,11 +45,19 @@ const PSCI_HVC: u8 = 1;
 const PSCI_SMC: u8 = 2;
 static PSCI: AtomicU8 = AtomicU8::new(PSCI_NONE);
 static CAN_POWER_OFF: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct SpinStart { mpidr: u64, start: u64 }
+// Never reuse a published entry: a CPU may leave its holding pen after the shared boot code has timed it out.
+#[unsafe(no_mangle)]
+static mut A64_SPIN_STARTS: [SpinStart; cpu::MAX_CPUS] = [SpinStart { mpidr: 0, start: 0 }; cpu::MAX_CPUS];
+static SPIN_COUNT: AtomicU64 = AtomicU64::new(0);
 unsafe extern "C" {
     static __kernel_end: u8;
     static __text_end: u8;
     static __rodata_end: u8;
     fn a64_secondary();
+    fn a64_spin_secondary();
 }
 global_asm!(
     r#"
@@ -110,6 +118,24 @@ a64_hang:
     wfe
     b a64_hang
 .global a64_secondary
+// The spin-table ABI supplies zero arguments. Find the immutable start context by this CPU's full MPIDR affinity.
+.global a64_spin_secondary
+a64_spin_secondary:
+    msr daifset, #15
+    mrs x11, mpidr_el1
+    ldr x12, =0xff00ffffff
+    and x11, x11, x12
+    adrp x9, A64_SPIN_STARTS
+    add x9, x9, :lo12:A64_SPIN_STARTS
+    mov x10, #{MAX_CPUS}
+3:  ldp x12, x13, [x9], #16
+    cbz x13, 4f
+    cmp x12, x11
+    b.eq 5f
+4:  subs x10, x10, #1
+    b.ne 3b
+    b a64_hang
+5:  mov x0, x13
 a64_secondary:
     msr daifset, #15
     mov x19, x0
@@ -216,7 +242,8 @@ a64_mmu_on:
 .global A64_BOOT_STACK
 A64_BOOT_STACK:
     .space 65536
-"#
+"#,
+    MAX_CPUS = const cpu::MAX_CPUS,
 );
 /// Runs with the MMU off, at the physical load address. It only uses PC-relative addresses, and everything it
 /// writes is in the zeroed BSS. Maps what the kernel runs on until it can read the tree: this code's own page at its
@@ -493,7 +520,7 @@ struct Hooks<'a> {
 }
 impl boot::Hooks for Hooks<'_> {
     const NAME: &'static str = "aarch64";
-    const FIRMWARE: &'static str = "PSCI";
+    const FIRMWARE: &'static str = "PSCI/spin-table";
     const INIT: &'static str = "a64-init";
     fn paging(&self) {
         paging::init(image_phys(core::ptr::addr_of!(KERNEL_L0) as u64), empty_root());
@@ -502,6 +529,21 @@ impl boot::Hooks for Hooks<'_> {
         cpu::mpidr_affinity(reg)
     }
     fn start(&self, reg: u64, start: u64) -> Result<(), i64> {
+        if let Some(release) = self.board.spin_table(reg) {
+            let target = mem::virt(release) as *mut u64;
+            // The FDT reserved and mapped this holding pen. It must still be waiting for its first target.
+            if unsafe { target.read_volatile() } != 0 { return Err(-4); }
+            let slot = SPIN_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cpu::MAX_CPUS as u64).then_some(n + 1)).map_err(|_| -1)?;
+            let entry = unsafe { (core::ptr::addr_of_mut!(A64_SPIN_STARTS) as *mut SpinStart).add(slot as usize) };
+            unsafe {
+                entry.write(SpinStart { mpidr: reg, start });
+                // The secondary is still uncached. Publish its context and target to the point of coherency before SEV.
+                asm!("dc cvac, {context}", "dsb sy", context = in(reg) entry as u64);
+                target.write_volatile(image_phys(a64_spin_secondary as *const () as u64));
+                asm!("dc cvac, {target}", "dsb sy", "sev", target = in(reg) target as u64);
+            }
+            return Ok(());
+        }
         match psci(0xc400_0003, reg, image_phys(a64_secondary as *const () as u64), start) {
             0 => Ok(()),
             status => Err(status),
