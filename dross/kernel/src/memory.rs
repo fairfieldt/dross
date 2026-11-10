@@ -1662,6 +1662,15 @@ impl Memory {
         }
     }
 
+    /// Whether any page can carry a copy-on-write reference. Owned native memory and pager-backed files cannot.
+    pub fn can_cow(&self) -> bool {
+        match &self.kind {
+            Kind::SharedPages(_) => true,
+            Kind::Slice(source, _) => source.can_cow(),
+            _ => false,
+        }
+    }
+
     /// Whether page `i` may be shared copy-on-write: it is mapped read-only, and a write makes it private first.
     pub fn cow_page(&self, i: usize) -> bool {
         self.page_ref(i).is_some_and(PageRef::cow)

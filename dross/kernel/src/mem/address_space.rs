@@ -671,20 +671,23 @@ impl AddressSpace {
 
     /// The first page of [ptr, end) shared copy-on-write in a writable mapping, which a kernel write there must first
     /// make private (`unshare`).
-    fn cow_in(inner: &Inner, ptr: u64, end: u64, shared_only: bool) -> Option<u64> {
-        let (&first, _) = inner.mappings.range(..=ptr).next_back()?;
-        for (&start, m) in inner.mappings.range(first..end) {
-            let Some(memory) = m.mem.as_ref().filter(|_| m.flags & vm::WRITE != 0) else { continue };
-            let mut at = start.max(ptr) & !(PAGE - 1);
-            while at < end.min(start + m.len) {
-                let index = ((m.offset + (at - start)) / PAGE) as usize;
-                if if shared_only { memory.page_shared(index) } else { memory.cow_page(index) } {
-                    return Some(at);
-                }
-                at += PAGE;
+    fn cow_mapping(start: u64, m: &Mapping, ptr: u64, end: u64, shared_only: bool) -> Option<u64> {
+        let memory = m.mem.as_ref().filter(|memory| m.flags & vm::WRITE != 0 && memory.can_cow())?;
+        let mut at = start.max(ptr) & !(PAGE - 1);
+        while at < end.min(start + m.len) {
+            let index = ((m.offset + (at - start)) / PAGE) as usize;
+            if if shared_only { memory.page_shared(index) } else { memory.cow_page(index) } {
+                return Some(at);
             }
+            at += PAGE;
         }
         None
+    }
+
+    fn cow_in(inner: &Inner, ptr: u64, end: u64, shared_only: bool) -> Option<u64> {
+        let (&first, _) = inner.mappings.range(..=ptr).next_back()?;
+        inner.mappings.range(first..end)
+            .find_map(|(&start, m)| Self::cow_mapping(start, m, ptr, end, shared_only))
     }
 
     /// Makes the page at `at` private before the kernel writes it.
@@ -1417,6 +1420,7 @@ impl AddressSpace {
             }
             let inner = self.inner.lock();
             let mut at = ptr;
+            let mut cow = None;
             let (&first, _) = inner
                 .mappings
                 .range(..=ptr)
@@ -1437,6 +1441,7 @@ impl AddressSpace {
                         break;
                     }
                 }
+                if write && cow.is_none() { cow = Self::cow_mapping(s, m, ptr, end, false); }
                 at = s + m.len;
                 if at >= end {
                     covered = true;
@@ -1454,12 +1459,10 @@ impl AddressSpace {
             }
             // The kernel's store to a read-only page would be its own fault. The lock held through `f` keeps a fork
             // from sharing the page again meanwhile.
-            if write {
-                if let Some(at) = Self::cow_in(&inner, ptr, end, false) {
-                    drop(inner);
-                    self.unshare(at).map_err(|_| Error::InvalidArgs)?;
-                    continue;
-                }
+            if let Some(at) = cow {
+                drop(inner);
+                self.unshare(at).map_err(|_| Error::InvalidArgs)?;
+                continue;
             }
             return Ok(with_sum(|| f(ptr as *mut u8)));
         }
@@ -1477,13 +1480,11 @@ impl AddressSpace {
             .filter(|&end| end <= USER_TOP)
             .ok_or(Error::OutOfRange)?;
         let need = if write { vm::WRITE } else { vm::READ };
-        if write {
-            self.unshare_range(ptr, end).map_err(|e| if e == Error::NoMemory { e } else { Error::OutOfRange })?;
-        }
         loop {
             let inner = self.inner.lock();
             let mut missing = None;
             let mut at = ptr;
+            let mut cow = None;
             let (&first, _) = inner
                 .mappings
                 .range(..=ptr)
@@ -1502,6 +1503,7 @@ impl AddressSpace {
                 if missing.is_some() {
                     break;
                 }
+                if write && cow.is_none() { cow = Self::cow_mapping(start, mapping, ptr, end, true); }
                 at = start + mapping.len;
                 if at >= end {
                     break;
@@ -1514,6 +1516,11 @@ impl AddressSpace {
             }
             if at < end {
                 return Err(Error::OutOfRange);
+            }
+            if let Some(at) = cow {
+                drop(inner);
+                self.unshare(at).map_err(|e| if e == Error::NoMemory { e } else { Error::OutOfRange })?;
+                continue;
             }
             let mut parts = Vec::new();
             let mut at = ptr;
@@ -1543,63 +1550,69 @@ impl AddressSpace {
             .filter(|&end| end <= USER_TOP)
             .ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
-        if write {
-            self.unshare_range(ptr, end).map_err(|_| Error::InvalidArgs)?;
-        }
-        let inner = self.inner.lock();
-        let mut at = ptr;
-        let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
-        for (&start, mapping) in inner.mappings.range(first..) {
-            if start > at {
-                return Err(Error::InvalidArgs);
-            }
-            let memory = mapping.mem.as_ref().ok_or(Error::InvalidArgs)?;
-            if mapping.flags & need == 0 || (write && !memory.writable()) {
-                return Err(Error::InvalidArgs);
-            }
-            if !memory.is_ram() {
-                return Err(Error::WrongType);
-            }
-            at = start + mapping.len;
-            if at >= end {
-                break;
-            }
-        }
-        if at < end {
-            return Err(Error::InvalidArgs);
-        }
-        let mut at = ptr;
-        // Nothing is copied until every page is known to be here.
-        while at < end {
-            let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
-            let offset = mapping.offset + at - start;
-            let memory = mapping.mem.as_ref().unwrap();
-            // A demand-zero page gets its frame here: that doesn't wait. A pager's would, so the caller does it.
-            if memory.page_phys((offset / PAGE) as usize) == 0 {
-                memory.fill_zero(offset & !(PAGE - 1), PAGE)?;
-            }
-            at += (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at);
-        }
-        let mut at = ptr;
-        let mut done = 0;
-        while at < end {
-            let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
-            let offset = mapping.offset + at - start;
-            let count = (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at) as usize;
-            let phys = mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize);
-            let remote = mem::virt(phys + offset % PAGE) as *mut u8;
-            // SAFETY: the mappings stay valid while this lock is held, and remote is in one resident, permitted page of RAM.
-            unsafe {
-                if write {
-                    core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), remote, count);
-                } else {
-                    core::ptr::copy_nonoverlapping(remote, bytes[done..].as_mut_ptr(), count);
+        loop {
+            let inner = self.inner.lock();
+            let mut at = ptr;
+            let mut cow = None;
+            let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
+            for (&start, mapping) in inner.mappings.range(first..) {
+                if start > at {
+                    return Err(Error::InvalidArgs);
+                }
+                let memory = mapping.mem.as_ref().ok_or(Error::InvalidArgs)?;
+                if mapping.flags & need == 0 || (write && !memory.writable()) {
+                    return Err(Error::InvalidArgs);
+                }
+                if !memory.is_ram() {
+                    return Err(Error::WrongType);
+                }
+                if write && cow.is_none() { cow = Self::cow_mapping(start, mapping, ptr, end, true); }
+                at = start + mapping.len;
+                if at >= end {
+                    break;
                 }
             }
-            at += count as u64;
-            done += count;
+            if at < end {
+                return Err(Error::InvalidArgs);
+            }
+            if let Some(at) = cow {
+                drop(inner);
+                self.unshare(at).map_err(|_| Error::InvalidArgs)?;
+                continue;
+            }
+            let mut at = ptr;
+            // Nothing is copied until every page is known to be here.
+            while at < end {
+                let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
+                let offset = mapping.offset + at - start;
+                let memory = mapping.mem.as_ref().unwrap();
+                // A demand-zero page gets its frame here: that doesn't wait. A pager's would, so the caller does it.
+                if memory.page_phys((offset / PAGE) as usize) == 0 {
+                    memory.fill_zero(offset & !(PAGE - 1), PAGE)?;
+                }
+                at += (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at);
+            }
+            let mut at = ptr;
+            let mut done = 0;
+            while at < end {
+                let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
+                let offset = mapping.offset + at - start;
+                let count = (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at) as usize;
+                let phys = mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize);
+                let remote = mem::virt(phys + offset % PAGE) as *mut u8;
+                // SAFETY: the mappings stay valid while this lock is held, and remote is in one resident, permitted page of RAM.
+                unsafe {
+                    if write {
+                        core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), remote, count);
+                    } else {
+                        core::ptr::copy_nonoverlapping(remote, bytes[done..].as_mut_ptr(), count);
+                    }
+                }
+                at += count as u64;
+                done += count;
+            }
+            return Ok(());
         }
-        Ok(())
     }
     /// Copy controlled task memory without loading that task's root. The mapping
     /// lock covers validation and copying; pagers run only after it is released.
@@ -1612,12 +1625,10 @@ impl AddressSpace {
             .filter(|&end| end <= dross_abi::USER_TOP)
             .ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
-        if write {
-            self.unshare_range(ptr, end).map_err(|e| if e == Error::NoMemory { e } else { Error::AccessDenied })?;
-        }
         loop {
             let inner = self.inner.lock();
             let mut at = ptr;
+            let mut cow = None;
             let mut missing = None;
             let (&first, _) = inner
                 .mappings
@@ -1640,6 +1651,7 @@ impl AddressSpace {
                         break;
                     }
                 }
+                if write && cow.is_none() { cow = Self::cow_mapping(start, mapping, ptr, end, true); }
                 at = start + mapping.len;
                 if at >= end {
                     break;
@@ -1652,6 +1664,11 @@ impl AddressSpace {
             }
             if at < end {
                 return Err(Error::InvalidArgs);
+            }
+            if let Some(at) = cow {
+                drop(inner);
+                self.unshare(at).map_err(|e| if e == Error::NoMemory { e } else { Error::AccessDenied })?;
+                continue;
             }
             let mut at = ptr;
             let mut done = 0;

@@ -46,6 +46,42 @@ def middle():
     return ok and buf[2] == ord('a') and buf[3] == ord('m')
 check(waited(child(middle)) and buf[2] == ord('a') and buf[3] == ord('a'), "a fork of a fork: each keeps its own writes")
 
+# Kernel copies into user buffers must break sharing too, on both sides of a fork and across several pages.
+kbuf = bytearray(b'a' * 16384)
+data_r, data_w = os.pipe()
+ack_r, ack_w = os.pipe()
+go_r, go_w = os.pipe()
+def read_into(fd, view):
+    done = 0
+    while done < len(view):
+        n = os.readv(fd, [view[done:]])
+        if n <= 0:
+            return False
+        done += n
+    return True
+def kernel_child():
+    os.close(data_w); os.close(ack_r); os.close(go_w)
+    ok = read_into(data_r, memoryview(kbuf)[257:8449])
+    os.write(ack_w, b'x')
+    os.read(go_r, 1)
+    return ok and kbuf[:257] == b'a' * 257 and kbuf[257:8449] == b'c' * 8192 and kbuf[8449:] == b'a' * (16384 - 8449)
+pid = child(kernel_child)
+os.close(data_r); os.close(ack_w); os.close(go_r)
+payload = b'c' * 8192
+while payload:
+    payload = payload[os.write(data_w, payload):]
+os.read(ack_r, 1)
+check(kbuf == b'a' * 16384, "kernel readv into the child's shared pages leaves the parent unchanged")
+local_r, local_w = os.pipe()
+os.write(local_w, b'p' * 1024)
+parent_copy = read_into(local_r, memoryview(kbuf)[12000:13024])
+os.close(local_r); os.close(local_w)
+os.write(go_w, b'x')
+check(waited(pid) and parent_copy and kbuf[12000:13024] == b'p' * 1024,
+      "kernel readv into the parent's shared pages leaves the child unchanged")
+for fd in (data_w, ack_r, go_w):
+    os.close(fd)
+
 # Threads keep writing their own counters while the main thread forks; none of their writes may be lost.
 counts = bytearray(8 * 64)
 stop = False
