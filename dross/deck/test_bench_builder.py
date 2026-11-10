@@ -34,19 +34,20 @@ class BenchBuilder(unittest.TestCase):
         lines = desktop.bench_lines('ENV', 'GEO', 'VALUES', ['native gpud serve A', 'native gpud serve B'], 'start SSH')
         at = lambda text: next(i for i, line in enumerate(lines) if text in line)
         order = [at('%mode=bench'), at('fork-exec.sh'), at('native gpud serve A'), at('native gpud serve B'),
-                 at('drminfo-gpu1'), at('native oscar-session'), at('native oscar-launcher'), at('quake-done.sh'),
+                 at('@gpu0-sensors=gpu'), at('@gpu1-sensors=gpu'), at('native oscar-session'), at('native oscar-launcher'), at('quake-done.sh'),
                  at('%mode=clock'), at('start SSH'), lines.index('reboot')]
         self.assertEqual(order, sorted(order))
         self.assertEqual(lines[-2:], ['reboot', 'sleep 30000'])
         self.assertIn('%start=quake', lines[at('native oscar-launcher')])
         self.assertIn('@module/oscar-quake=module/oscar-quake', lines[at('native oscar-launcher')])
         self.assertTrue(lines[at('%mode=bench')].startswith('native-check selftest-bench 0 '))
-        # The samplers finish before the reboot's drain.
-        sensors = [line for line in lines if 'drminfo-gpu' in line]
+        # The samplers take turns, as their lines carry no GPU, and finish before the reboot's drain.
+        sensors = [line for line in lines if 'drminfo gpud sensors' in line]
         self.assertEqual(len(sensors), 2)
-        for line in sensors:
-            count, interval = map(int, line.split()[-2:])
-            self.assertLessEqual(count * interval, desktop.BENCH_QUAKE_MS)
+        (count0, interval0), (count1, interval1) = [map(int, line.split()[-2:]) for line in sensors]
+        pause = int(lines[at('@gpu0-sensors=gpu') + 1].split()[1])
+        self.assertLess(count0 * interval0, pause)
+        self.assertLessEqual(count1 * interval1, desktop.BENCH_QUAKE_MS)
 
     def test_quake_quits_well_after_the_timedemo(self):
         cfg = desktop.BENCH_QUAKE_CFG.splitlines()

@@ -310,7 +310,8 @@ each CPU's clock (MHz from chains of dependent adds, each CPU alone, then all at
 P-state), the self-test's null system call and cpu 0 <-> cpu 1 round trip timings five times
 (`user/selftest/src/bench.rs`), a BusyBox shell starting `/bin/true` 1000 times, three times, then both gpuds and
 Quake's `timedemo demo1` (969 frames, the desktop's own session, launcher and vkQuake, data on the RAM root) while
-`drminfo gpud sensors` samples both D700s' clocks, then the CPU clocks again. SSH starts after the workloads, so the
+`drminfo gpud sensors` samples 06:00.0's clocks every 250 ms (02:00.0's, idle, for a second before), then the CPU
+clocks again. SSH starts after the workloads, so the
 runner's log polls don't run during them. Build it on Voyage, where the tree has no `.git`:
 
 ```sh
@@ -319,7 +320,9 @@ cargo xtask image indite --source SHA --out DIR -- --firmware /lib/firmware \
   --address 192.168.0.66/24 --gateway 192.168.0.1 --check --bench --quake-data /storage/results/hallow-games-20261107/data
 ```
 
-Then, from Pinkerton, boot it N times, one lease each, and reduce the logs:
+Voyage's `~/claude-work/dross-tools` has no `glslc`, which the Mac build needs: put one on `PATH` first. After an
+rsync into an existing tree, `touch` the files that changed, or Cargo keeps the old objects (rsync restores the
+source's older modification times). Then, from Pinkerton, boot it N times, one lease each, and reduce the logs:
 
 ```sh
 python3 dross/stability/mac_bench.py run voyage.tdf.sh:DIR --boots 3 --out results/NAME
@@ -328,7 +331,7 @@ python3 dross/stability/mac_bench.py run voyage.tdf.sh:DIR --boots 3 --out resul
 `OUT/manifest.json` is the `indite-boot` manifest (it also requires the last workload's lines), `OUT/boot-N` each
 boot's run_prepared.py result and `OUT/summary.json` the numbers per boot and their median across passed boots:
 null system call and round trip (ns, the median of five medians), fork/exec (us per start), Quake fps, the CPU clocks
-and each D700's sclk/mclk/temperature over the timedemo. Running `run` again with the same OUT boots only the missing
+and the D700s' sclk/mclk/temperature (06:00.0's over the timedemo). Running `run` again with the same OUT boots only the missing
 boots; `mac_bench.py summary OUT` recomputes the summary. A boot whose lease is kept stops the series. Quake fps
 varies between boots by a few percent, so compare trees over several boots each, interleaved.
 

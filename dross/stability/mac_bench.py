@@ -26,7 +26,9 @@ SECONDS = 240
 RECORD = re.compile(r'^\d+,(\d+),(\d+),[^;]*;(.*)$')
 FIELDS = re.compile(r'(\w+)=(\S+)')
 TIMEDEMO = re.compile(r'(\d+) frames\s+([\d.]+) seconds\s+([\d.]+) fps')
-SENSORS = re.compile(r'drminfo-gpu(\d): ([\d.]+) (\d+) (\d+) (\d+)\b')
+# drminfo's samples, logged as busybox's: a `device` line starts each D700's, gpu0's (02:00.0) and then gpu1's (06:00.0).
+DEVICE = re.compile(r'busybox: device /proc/self/fd/\d+$')
+SAMPLE = re.compile(r'busybox: ([\d.]+) (\d+) (\d+) (\d+) ')
 
 
 def records(directory):
@@ -77,20 +79,26 @@ def boot(directory):
         out['fork_exec_us'] = {**spread(fork), 'each': fork, 'starts': int(lines['fork-exec'][0][1]['n'])}
     for _, f in lines.get('quake-exit', []):
         out['quake_exited_itself'] = f.get('self') == '1'
+    samples, gpu = {}, -1
+    for _, us, message in log:
+        if DEVICE.search(message):
+            gpu += 1
+        elif (s := SAMPLE.search(message)) and gpu >= 0:
+            samples.setdefault(f'gpu{gpu}', []).append((us, int(s[2]), int(s[3]), int(s[4])))
+    def clocks(rows):
+        return {'samples': len(rows), 'sclk_mhz': spread([r[1] for r in rows]), 'mclk_mhz': spread([r[2] for r in rows]),
+                'temp_c': spread([r[3] / 1000 for r in rows])}
+    if 'gpu0' in samples:
+        out['gpu0_clocks_idle'] = clocks(samples['gpu0'])
     demo = [(us, m) for _, us, message in log for m in [TIMEDEMO.search(message)] if m and 'quake' in message]
     if demo:
         end, m = demo[-1]
         out['quake'] = {'frames': int(m[1]), 'seconds': float(m[2]), 'fps': float(m[3])}
-        # The D700s' clocks while the timedemo ran: samples logged between its start and its result.
+        # gpu1's clocks while the timedemo ran: samples logged between its start and its result.
         start = end - float(m[2]) * 1e6
-        gpus = {}
-        for _, us, message in log:
-            s = SENSORS.search(message)
-            if s and start <= us <= end:
-                gpus.setdefault('gpu' + s[1], []).append((int(s[3]), int(s[4]), int(s[5])))
-        out['gpu_clocks_during_timedemo'] = {
-            gpu: {'samples': len(rows), 'sclk_mhz': spread([r[0] for r in rows]), 'mclk_mhz': spread([r[1] for r in rows]),
-                  'temp_c': spread([r[2] / 1000 for r in rows])} for gpu, rows in sorted(gpus.items())}
+        rows = [r for r in samples.get('gpu1', []) if start <= r[0] <= end]
+        if rows:
+            out['gpu1_clocks_during_timedemo'] = clocks(rows)
     return out
 
 
@@ -108,7 +116,7 @@ def summary(out):
                        ('fork_exec_us', lambda b: b['fork_exec_us']['median']),
                        ('quake_fps', lambda b: b['quake']['fps']),
                        ('cpu0_mhz_alone', lambda b: b['cpu_mhz']['pass1']['alone']['median']),
-                       ('gpu1_sclk_mhz', lambda b: b['gpu_clocks_during_timedemo']['gpu1']['sclk_mhz']['median'])]:
+                       ('gpu1_sclk_mhz', lambda b: b['gpu1_clocks_during_timedemo']['sclk_mhz']['median'])]:
         values = []
         for b in passed:
             try:

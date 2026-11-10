@@ -10,25 +10,30 @@ import mac_bench
 # the records it saw before.
 LOG = '''DROSS_NONCE_339
 {"source_sha": "aaaa"}
-6,100,5000000,-;selftest-bench: BENCH cpu-mhz pass=1 load=alone min=3400 median=3500 max=3501 each=[3500, 3400]
-6,101,5000001,-;selftest-bench: BENCH cpu-mhz pass=1 load=all min=3000 median=3100 max=3200 each=[3100, 3000]
-6,102,5100000,-;selftest-bench: BENCH null-syscall pass=1 rep=1 median_ns=60.5 min_ns=60.1 max_ns=70.0
-6,103,5100001,-;selftest-bench: BENCH round-trip pass=1 rep=1 median_ns=5000 p10_ns=4900 p90_ns=5200 min_ns=4800 max_ns=9000 ok=1
-6,104,5200000,-;selftest-bench: BENCH null-syscall pass=1 rep=2 median_ns=61.5 min_ns=60.1 max_ns=70.0
-6,105,5200001,-;selftest-bench: BENCH round-trip pass=1 rep=2 median_ns=5100 p10_ns=4900 p90_ns=5200 min_ns=4800 max_ns=9000 ok=1
-6,106,9000000,-;unixd: sh: BENCH fork-exec rep=1 n=1000 centiseconds=150 us_each=1500
-6,107,10000000,-;unixd: sh: BENCH fork-exec rep=2 n=1000 centiseconds=170 us_each=1700
-6,108,15000000,-;unixd: drminfo-gpu1: 14.900 300 150 40000 err22
-6,109,16000000,-;unixd: drminfo-gpu1: 15.900 850 1370 47000 err22
-6,110,30000000,-;unixd: drminfo-gpu1: 29.900 850 1370 49000 err22
-6,111,20000000,-;unixd: drminfo-gpu0: 19.900 150 150 38000 err22
-6,112,32000000,-;unixd: oscar-quake: 969 frames  16.2 seconds  59.8 fps
-6,113,40000000,-;unixd: sh: BENCH quake-exit self=1
+6,99,5000000,-;selftest-bench: BENCH cpu-mhz pass=1 load=alone min=3400 median=3500 max=3501 each=[3500, 3400]
+6,100,5000001,-;selftest-bench: BENCH cpu-mhz pass=1 load=all min=3000 median=3100 max=3200 each=[3100, 3000]
+6,101,5100000,-;selftest-bench: BENCH null-syscall pass=1 rep=1 median_ns=60.5 min_ns=60.1 max_ns=70.0
+6,102,5100001,-;selftest-bench: BENCH round-trip pass=1 rep=1 median_ns=5000 p10_ns=4900 p90_ns=5200 min_ns=4800 max_ns=9000 ok=1
+6,103,5200000,-;selftest-bench: BENCH null-syscall pass=1 rep=2 median_ns=61.5 min_ns=60.1 max_ns=70.0
+6,104,5200001,-;selftest-bench: BENCH round-trip pass=1 rep=2 median_ns=5100 p10_ns=4900 p90_ns=5200 min_ns=4800 max_ns=9000 ok=1
+6,105,9000000,-;unixd: sh: BENCH fork-exec rep=1 n=1000 centiseconds=150 us_each=1500
+6,106,10000000,-;unixd: sh: BENCH fork-exec rep=2 n=1000 centiseconds=170 us_each=1700
+6,107,12000000,-;unixd: busybox: device /proc/self/fd/1000
+6,108,12000001,-;unixd: busybox: monotonic_s sclk_MHz mclk_MHz temp_mC load_pct apu_avg_W apu_input_W vddgfx_mV vddnb_mV
+6,109,12000002,-;unixd: busybox: 12.000 300 150 38000 err22 err22
+6,110,12250000,-;unixd: busybox: 12.250 300 150 39000 err22 err22
+6,111,14000000,-;unixd: busybox: device /proc/self/fd/1000
+6,112,14000001,-;unixd: busybox: monotonic_s sclk_MHz mclk_MHz temp_mC load_pct apu_avg_W apu_input_W vddgfx_mV vddnb_mV
+6,113,15000000,-;unixd: busybox: 14.900 300 150 40000 err22 err22
+6,114,16000000,-;unixd: busybox: 15.900 850 1370 47000 err22 err22
+6,115,30000000,-;unixd: busybox: 29.900 850 1370 49000 err22 err22
+6,116,32000000,-;unixd: oscar-quake: 969 frames  16.2 seconds  59.8 fps
+6,117,40000000,-;unixd: sh: BENCH quake-exit self=1
 '''
 LATER = '''DROSS_NONCE_339
-6,113,40000000,-;unixd: sh: BENCH quake-exit self=1
-6,114,41000000,-;selftest-bench: BENCH cpu-mhz pass=2 load=alone min=3300 median=3400 max=3500 each=[3400]
-6,115,41000001,-;init: all checks passed
+6,117,40000000,-;unixd: sh: BENCH quake-exit self=1
+6,118,41000000,-;selftest-bench: BENCH cpu-mhz pass=2 load=alone min=3300 median=3400 max=3500 each=[3400]
+6,119,41000001,-;init: all checks passed
 '''
 
 
@@ -50,11 +55,12 @@ class MacBench(unittest.TestCase):
         self.assertEqual(b['cpu_mhz']['pass1']['alone']['median'], 3500)
         self.assertEqual(b['cpu_mhz']['pass2']['alone']['min'], 3300)
         # Only samples logged while the timedemo ran (32 s back 16.2 s): not the first, idle one.
-        gpu1 = b['gpu_clocks_during_timedemo']['gpu1']
+        gpu1 = b['gpu1_clocks_during_timedemo']
         self.assertEqual(gpu1['samples'], 2)
         self.assertEqual(gpu1['sclk_mhz']['min'], 850)
         self.assertEqual(gpu1['temp_c']['max'], 49.0)
-        self.assertEqual(b['gpu_clocks_during_timedemo']['gpu0']['samples'], 1)
+        self.assertEqual(b['gpu0_clocks_idle']['samples'], 2)
+        self.assertEqual(b['gpu0_clocks_idle']['sclk_mhz']['max'], 300)
 
     def test_a_missing_workload_is_absent_not_zero(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -340,9 +340,11 @@ def bench_lines(environment, geometry, values, gpuds, ssh):
         f'check busybox 0 sh /{BENCH_DIR}/fork-exec.sh {BENCH_FORK_EXEC_N} {BENCH_FORK_EXEC_REPS}',
         *gpuds,
         'sleep 3000',
-        f'start busybox @gpu0-sensors=gpu env {environment} /{BENCH_DIR}/drminfo-gpu0 gpud sensors {sensors // 4} '
-            f'{BENCH_SENSOR_MS * 4}',
-        f'start busybox @gpu1-sensors=gpu env {environment} /{BENCH_DIR}/drminfo-gpu1 gpud sensors {sensors} {BENCH_SENSOR_MS}',
+        # A Linux program's lines carry the name of the image it started as, here busybox, so the D700s take turns:
+        # 02:00.0 for a second before anything draws, then 06:00.0, where Quake runs, until Quake has quit.
+        f'start busybox @gpu0-sensors=gpu env {environment} /usr/bin/drminfo gpud sensors 4 {BENCH_SENSOR_MS}',
+        f'sleep {8 * BENCH_SENSOR_MS}',
+        f'start busybox @gpu1-sensors=gpu env {environment} /usr/bin/drminfo gpud sensors {sensors} {BENCH_SENSOR_MS}',
         'native oscar-session @display=display @seat=input @scanout=scanout @launch=launcher @gpu1-session=gpu '
             f'@module/oscar-windowd-gpu=module/oscar-windowd-gpu {font_grants()} %app=none {geometry} {values}',
         'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps @module/oscar-quake=module/oscar-quake '
@@ -861,9 +863,6 @@ def runtime_root(args, mesa):
         if getattr(args, 'bench', False):
             data(f'{BENCH_DIR}/fork-exec.sh', BENCH_FORK_EXEC.encode(), 0o755)
             data(f'{BENCH_DIR}/quake-done.sh', BENCH_QUAKE_DONE.encode(), 0o755)
-            # Its own copy for each D700's sampler, as a program's log lines carry only its name.
-            for name in ['drminfo-gpu0', 'drminfo-gpu1']:
-                tar.add(OUT / 'client/drminfo', arcname=f'{BENCH_DIR}/{name}')
             # The launcher's default Quake directory, on the RAM root: no data volume is read or written.
             data('root/quake/id1/pak0.pak', (args.quake_data / 'id1/pak0.pak').read_bytes())
             data('root/quake/id1/autoexec.cfg', BENCH_QUAKE_CFG.encode())
