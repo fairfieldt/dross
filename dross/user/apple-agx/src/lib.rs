@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bootstrap;
 pub mod handoff;
 pub mod mailbox;
 pub mod uat;
@@ -18,4 +19,9 @@ pub enum Error {
     Context,
     ZeroTable,
     Priority,
+    Length,
+    Channel,
+    Index,
+    Overlap,
+    Chip,
 }

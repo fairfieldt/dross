@@ -8,8 +8,9 @@ The library supplies:
 - Checked context slot identifiers, 16 KiB table/root/leaf descriptors and seven explicit Apple permission combinations.
 - AGX application endpoint message words and bounded queue channel identifiers.
 - Handoff register offsets and offline cache-flush/unmap record serialization.
+- [Firmware 13.5 bootstrap objects](BOOTSTRAP.md), channel layouts and explicit runtime patches for owned calibration copies.
 
-There are no device mappings, unsafe operations, locks, table allocators, cache operations, firmware channel rings, initdata builders or capability grants. `ContextId` describes a representable slot; it does not allocate an application context. Aurora currently reserves contexts 0 through 4 and 63 for firmware/device resources. Its execution-context allocation policy is not encoded here.
+There are no device mappings, unsafe operations, locks, table allocators, cache operations, live ring access or capability grants. `ContextId` describes a representable slot; it does not allocate an application context. Aurora's G14 handoff path uses TTBAT slot 0 for the kernel and binds user VMs to slots 1 through 63. Its separate newer-firmware execution-context allocator is not used on G14. No allocation policy is encoded here.
 
 The caller must validate the chip and firmware ABI before using these words. Physical address checks enforce the descriptor width and alignment, not RAM ownership, pinning, DMA authority or isolation. Root ASIDs follow m1n1's context-number convention. Leaves always set the host-owned `OS` bit and access flag, use page descriptors with shareability bits zero, and require an explicit memory attribute and global/local TLB choice. Apple's `UXN`/`PXN` bits select GPU/firmware access in these mappings; ordinary CPU execute-permission interpretations are incorrect here.
 
@@ -26,7 +27,7 @@ The next owner implementation should consume m1n1's firmware-specific inputs rat
 | `/reserved-memory/hw-cal-a`, `hw-cal-b`, `globals` | m1n1-generated, calibrated firmware data |
 | GPU `debug,hw-cal-a-size`, `debug,hw-cal-b-size`, `debug,globals-size` | Exact payload sizes; reserved regions are rounded to 16 KiB |
 
-These inputs still require a checked boot-information path into userspace and explicit ownership/lifetime rules. The library does not parse the DT or adopt its memory. It also does not supply the remaining versioned initdata/channel objects that refer to these blobs. A missing/mismatched ABI or region must fail initialization.
+These inputs still require a checked boot-information path into userspace and explicit ownership/lifetime rules. The library does not parse the DT or adopt its memory. The `bootstrap` module supplies the fixed 13.5 initdata/channel objects that refer to owned copies of these blobs; the owner must allocate, initialize, map and publish them. A missing/mismatched ABI or region must fail initialization.
 
 The operational owner must preserve required inherited firmware mappings, synchronize page-table publication with the firmware, perform the required cache maintenance/barriers/TLB invalidation, and bound every lock/completion wait. Pinned Python code is an experimentation reference, not a validated native initialization recipe: `GFXHandoff.initialize()` references an undefined `UNK` field and uses unbounded waits; `UAT.init()`'s comment about retaining a third entry disagrees with the `memset64` range starting at root offset `0x10`. This library deliberately contains neither path. Resolve the live firmware mapping and handoff contract before implementing table adoption or mutation.
 
