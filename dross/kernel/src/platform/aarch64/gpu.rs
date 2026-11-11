@@ -179,11 +179,16 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
         crate::println!("agx: unexpected ASC mailbox binding");
         return;
     };
+    let Some(cache_line) = crate::cpu::minimum_data_cache_line() else {
+        crate::println!("agx: missing admitted-CPU cache line geometry");
+        return;
+    };
     // Keep one device's grants together. Flattening all SoC devices into init's
     // root bootstrap would exhaust its bounded handle count as drivers grow.
     let mut description = String::from(
         "chip 33042\nfirmware-major 13\nfirmware-minor 5\nfirmware-patch 0\nfirmware-io-policy t8112-g14g-v1\n",
     );
+    description.push_str(&format!("cpu-data-cache-line-min {cache_line}\n"));
     let mut grants = Vec::new();
     for (index, (name, (base, size, used))) in NAMES.into_iter().zip(regions).enumerate() {
         description.push_str(&format!(

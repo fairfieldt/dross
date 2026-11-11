@@ -173,6 +173,8 @@ static FAIL_PRIVATE_PIN: core::sync::atomic::AtomicBool = core::sync::atomic::At
 
 #[cfg(feature = "audit-test")]
 pub fn audit_test() {
+    #[cfg(target_arch="aarch64")]
+    crate::cpu::audit_data_cache_lines();
     audit_legacy();
     let before = (crate::heap::stats().2, crate::mem::stack_reclaim_pending(), crate::ipc::collection_due().is_some());
     audit_private();

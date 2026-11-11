@@ -21,6 +21,14 @@ pub struct PerCpu {
     pub sched: crate::sched::Cpu,
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static DATA_CACHE_LINE_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+fn data_cache_line(ctr: u64) -> u64 { 4 << ((ctr >> 16) & 15) }
+/// All boot CPUs enter before device capabilities are issued. Retain the
+/// smallest line even if a core later goes idle; owner threads can migrate.
+pub fn minimum_data_cache_line() -> Option<u64> {
+    let line=DATA_CACHE_LINE_MIN.load(Ordering::Acquire);
+    (line!=u64::MAX).then_some(line)
+}
 /// The virtual counter, CNTVCT_EL0.
 pub fn cntvct() -> u64 {
     let v;
@@ -93,6 +101,11 @@ pub fn discard(cpu: &'static mut PerCpu) {
 }
 /// Sets up this CPU, running on its block's stack, with that block. Others find it once it's published.
 pub fn enter(cpu: &PerCpu) {
+    let ctr:u64;
+    // SAFETY: fixed architectural read on the CPU being admitted. No controls
+    // change; publication below follows this system-minimum update.
+    unsafe { asm!("mrs {}, ctr_el0",out(reg) ctr,options(nomem,nostack,preserves_flags)); }
+    DATA_CACHE_LINE_MIN.fetch_min(data_cache_line(ctr),Ordering::AcqRel);
     unsafe {
         asm!("msr tpidr_el1, {}", in(reg) cpu.self_ptr);
     }
@@ -113,6 +126,19 @@ pub fn enter(cpu: &PerCpu) {
         );
     }
     crate::paging::init_cpu();
+}
+#[cfg(feature="audit-test")]
+pub fn audit_data_cache_lines() {
+    for (encoding,bytes) in [(0,4),(4,64),(5,128),(15,131072)] {
+        assert_eq!(data_cache_line(encoding<<16),bytes);
+        assert_eq!(data_cache_line((u64::MAX&!(15<<16))|(encoding<<16)),bytes);
+    }
+    let ctr:u64;
+    unsafe {asm!("mrs {}, ctr_el0",out(reg) ctr,options(nomem,nostack,preserves_flags));}
+    let minimum=minimum_data_cache_line().expect("CPU entered before DMA audit");
+    assert!(minimum.is_power_of_two() && (4..=131072).contains(&minimum));
+    assert!(minimum<=data_cache_line(ctr));
+    crate::println!("cache: admitted-CPU data-line minimum {minimum} bytes; migration-safe clean stride");
 }
 /// Lets other CPUs find this one by its index.
 pub fn publish(cpu: &PerCpu) {
