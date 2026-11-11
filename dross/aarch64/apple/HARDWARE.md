@@ -311,6 +311,17 @@ independent physical cutoff. A generic Timer's EXPIRED signal cannot silence
 the amplifiers by itself. Pinned m1n1 names status bits `0x106` as STE/DCO/DDO;
 their write semantics still need qualification before admission changes.
 
+A separate kernel-cutoff integration proposal passes 39 model tests and an
+actual four-core guest: typed resource/syscall admission, handle-close and
+process-death paths, a remote close racing a RAM high operation, and timer
+expiry. It is awaiting independent integration review and has no native high
+admission. The architecture audit found long IRQ/FIQ-masked map, copy and
+teardown paths; placing a callback before ordinary timer work does not bound
+those intervals. A native timing contract must cover them before speaker
+enable. The finite guest workloads did not overlap the test deadline and do
+not establish worst-case latency. Evidence is
+`results/apple-m2/20261110-preflight/audio/cutoff-integration-1/`.
+
 ## Internal storage
 
 - [ ] Native ANS owner with RTKit, NVMMU/SART controls and bounded queues/reset.
@@ -352,9 +363,18 @@ their write semantics still need qualification before admission changes.
   `0xc0000000` and remains unmapped. Bluetooth, MSI and requester routes stay
   unchanged; BME stays off. Three SSH captures pass, one times out during key
   exchange, and watchdog recovery succeeds. This accepts chip access only.
-- [ ] Read actual core topology, OTP/board data and loader antenna/MAC metadata
-  before firmware selection. A PCI revision alone is insufficient; the chip's
-  core-count field0 does not establish its topology.
+- [x] Preserve actual loader Wi-Fi metadata privately: antenna SKU `X0`, board
+  ID `0x28`, the six-byte MAC and 2,216-byte calibration blob. This read-only
+  m1n1 operation changes no radio state.
+- [x] Qualify a private RAM snapshot receiver through actual init/unixd, then
+  save/read back a physical chip-table diagnostic before decoding. Hallow's
+  EROM pointer is `0x18105000`. The first capture retains 20 words before the
+  parser rejects an overflowing exclusive range end. All four wired captures
+  complete; watchdog recovery returns to m1n1 in66.7s. No OTP halfword is read.
+- [ ] Complete actual core topology and OTP/module data before firmware
+  selection. Resolve the retained address-range case against the pinned source
+  before retrying. A PCI revision and the chip's core-count field0 do not
+  establish topology. See the [private OTP gate](../../user/pcid/apple/OTP.md).
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
 - [ ] Chip/board firmware, calibration and regulatory configuration.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
@@ -373,6 +393,15 @@ qualify MSGbuf/events/escan/OTP bytes against pinned C sources. Sixty host tests
 independent C/Rust vectors and cross-builds pass. Apple PCIe/DART/MSI execution,
 actual firmware assets and radio/association acceptance remain open; no native
 Apple radio service is running yet.
+
+The public Apple recovery image has also been verified against its component
+digest and used to prepare 20 unselected BCM4387 firmware candidates. Pinned
+Asahi preprocessing and source-file hashes are recorded; the image was mounted
+read-only, detached and deleted after extraction. Candidate pruning is not
+proof of coverage for an unknown module variant. Actual OTP, calibration and
+regulatory admission still precede firmware loading or RF. Evidence is
+`results/apple-m2/20261110-preflight/wifi-firmware-source/`; the physical
+diagnostic and private loader fixtures are under `wifi-otp/` in that same run.
 
 The [cold-link gate](../../user/pcid/apple/LINK.md) owns fixed port/PHY and root
 bridge pages. The initial root bus assignment writes register`0x18` in trusted
