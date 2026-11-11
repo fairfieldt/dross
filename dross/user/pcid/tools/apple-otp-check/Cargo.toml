@@ -1,0 +1,29 @@
+[package]
+name = "apple-otp-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+default-run = "apple-otp-check"
+
+[workspace]
+
+[features]
+default = []
+native = ["dross-rt/runtime"]
+export = []
+
+[[bin]]
+name = "apple-otp-export"
+path = "src/export.rs"
+required-features = ["export"]
+
+[dependencies]
+pcid = { path = "../..", default-features = false }
+apple-wifi = { path = "../../../../../driver/apple-wifi" }
+dross-rt = { path = "../../../rt", default-features = false }
+dross-abi = { path = "../../../../abi" }
+
+[dev-dependencies]
+apple-pmgr = { path = "../../../apple-pmgr", default-features = false }
+apple-smc = { path = "../../../apple-smc", default-features = false }

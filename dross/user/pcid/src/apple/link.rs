@@ -2,7 +2,8 @@
 //! One bounded cold link sequence for the J413 Wi-Fi/Bluetooth group.
 //! Source: fc0a0695 pcie-apple.c setup_refclk/setup_link/setup_port;
 //! identities and source-vector checks: results/apple-m2/20261110-preflight/wifi-link/.
-//! A fixed measured BAR plan permits one read-only ChipCommon ID load.
+//! A fixed measured BAR plan permits a read-only ChipCommon ID gate and an
+//! optional bounded EROM/OTP capture through the same READ-only BAR0 page.
 //! Requester routes, interrupts, DMA, firmware and RF remain unavailable.
 use super::{PortState, RID2SID_ENTRIES};
 
@@ -23,6 +24,22 @@ mod registers;
 pub use registers::{
     AccessWidth, ChipIdentity, ConfigAction, ConfigIo, ConfigReadback, Placement, RegisterHardware,
     RegisterProof, execute_config_action, measured_placement,
+};
+mod erom;
+pub use erom::{
+    Component as EromComponent, Error as EromError, Kind as EromErrorKind,
+    MAX_COMPONENTS as EROM_MAX_COMPONENTS, MAX_WORDS as EROM_MAX_WORDS, OTP_WORDS,
+    OtpRegion as EromOtpRegion, Region as EromRegion, RegionKind as EromRegionKind,
+    SizeKind as EromSizeKind, Topology as EromTopology, parse as parse_erom, scan as scan_erom,
+};
+mod snapshot;
+pub use snapshot::{
+    Capture as DiscoveryCapture, MAX_SNAPSHOT_BYTES, SNAPSHOT_FILE, SNAPSHOT_READY, SnapshotError,
+    snapshot_crc32, snapshot_saved_ack,
+};
+mod discovery;
+pub use discovery::{
+    DiscoveryHardware, DiscoveryProof, Sample, WindowIo, WindowSelect, execute_window,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -215,6 +232,9 @@ pub enum Fault {
     Bar,
     Config,
     Chip,
+    Topology,
+    Otp,
+    Snapshot,
     Reused,
 }
 
@@ -329,6 +349,11 @@ pub enum Phase {
     Sized,
     Configuring,
     ChipIdentified,
+    Discovering,
+    OtpCapture,
+    RestoreWindow,
+    DiscoveryAudit,
+    Discovered,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -375,6 +400,8 @@ pub struct Engine<H> {
     clock: ClockGuard,
     deadline: Option<u64>,
     sized: Option<bars::SizeReceipt>,
+    identified: Option<registers::RegisterReceipt>,
+    discovery: Option<DiscoveryCapture>,
 }
 impl<H: Hardware> Engine<H> {
     pub const fn new(hardware: H) -> Self {
@@ -387,6 +414,8 @@ impl<H: Hardware> Engine<H> {
             clock: ClockGuard::new(),
             deadline: None,
             sized: None,
+            identified: None,
+            discovery: None,
         }
     }
     pub fn retained(&self) -> bool {

@@ -16,6 +16,8 @@ use pcid::apple::{
 #[cfg(target_arch = "aarch64")]
 #[path = "command.rs"]
 mod command;
+#[path = "native_discovery.rs"]
+mod discovery;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -81,6 +83,16 @@ fn seed_values(meta: &Bootstrap) -> bool {
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
         _ => false,
     })
+}
+fn seed_roles(meta: &Bootstrap) -> bool {
+    meta.handles.iter().all(|v| {
+        matches!(
+            v.0.as_str(),
+            "hardware" | "pmgr" | "pinctrl" | "radio" | "ready" | "snapshot"
+        )
+    }) && ["hardware", "pmgr", "pinctrl", "radio"]
+        .iter()
+        .all(|name| meta.handles.iter().any(|v| v.0 == *name))
 }
 
 struct MmioPage {
@@ -227,6 +239,7 @@ pub struct Seed {
     pub pinctrl: Option<OwnedHandle>,
     pub radio: OwnedHandle,
     pub ready: Option<OwnedHandle>,
+    pub snapshot: Option<OwnedHandle>,
 }
 
 /// The fixed sizing path revalidates link, identity, the fixed bus tuple and
@@ -419,11 +432,11 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 4 | 5) {
+        if !matches!(seed.handle_count(), 4 | 5 | 6) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
-        if !seed_values(&meta) {
+        if !seed_values(&meta) || !seed_roles(&meta) {
             return Err(Error::InvalidArgs);
         }
         let out = Self {
@@ -431,8 +444,13 @@ impl Seed {
             pmgr: take(&mut seed, &meta, "pmgr")?,
             pinctrl: Some(take(&mut seed, &meta, "pinctrl")?),
             radio: take(&mut seed, &meta, "radio")?,
-            ready: if seed.handle_count() == 5 {
+            ready: if meta.handles.iter().any(|v| v.0 == "ready") {
                 Some(take(&mut seed, &meta, "ready")?)
+            } else {
+                None
+            },
+            snapshot: if meta.handles.iter().any(|v| v.0 == "snapshot") {
+                Some(take(&mut seed, &meta, "snapshot")?)
             } else {
                 None
             },
@@ -448,6 +466,9 @@ impl Seed {
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
         }
+        if let Some(c) = &out.snapshot {
+            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
+        }
         Ok(out)
     }
 }
@@ -459,6 +480,7 @@ pub struct Native<P> {
     radio: apple_smc::radio::Client,
     pins: P,
     ready: Option<OwnedHandle>,
+    snapshot: Option<OwnedHandle>,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -470,6 +492,7 @@ impl<P: PinCtrl> Native<P> {
             pinctrl,
             radio,
             ready,
+            snapshot,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
         // pinctrl Client before supplying P; no duplicate raw owner or alias.
@@ -520,9 +543,10 @@ impl<P: PinCtrl> Native<P> {
             radio: radio_client,
             pins,
             ready,
+            snapshot,
             trace: {
                 let mut trace = Vec::new();
-                trace.try_reserve_exact(512).map_err(|_| Error::NoMemory)?;
+                trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
                 trace
             },
             seen_registers: 0,
@@ -653,7 +677,7 @@ impl<P: PinCtrl> ReadHost for Native<P> {
             _ => return Err(apple::Error::Scope),
         };
         apple::config_offset(offset)?;
-        if self.trace.len() >= 512 {
+        if self.trace.len() >= 1024 {
             return Err(apple::Error::Scope);
         }
         if apple::PortState::read(self)?.block().is_some() {
@@ -859,5 +883,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn optional_private_snapshot_does_not_substitute_hardware_owners() {
+        let owners = "@hardware\n@pmgr\n@pinctrl\n@radio\n";
+        for extras in ["", "@ready\n", "@snapshot\n", "@ready\n@snapshot\n"] {
+            let text = format!("{owners}{extras}");
+            assert!(seed_roles(
+                &metadata(text.as_bytes(), 4 + extras.lines().count()).unwrap()
+            ));
+        }
+        for missing in ["hardware", "pmgr", "pinctrl", "radio"] {
+            let text = owners.replace(&format!("@{missing}\n"), "") + "@snapshot\n";
+            assert!(!seed_roles(&metadata(text.as_bytes(), 4).unwrap()));
+        }
+        assert!(!seed_roles(
+            &metadata(format!("{owners}@unknown\n").as_bytes(), 5).unwrap()
+        ));
+        assert!(metadata(format!("{owners}@snapshot\n@snapshot\n").as_bytes(), 6).is_err());
     }
 }

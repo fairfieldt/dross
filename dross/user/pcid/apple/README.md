@@ -28,6 +28,11 @@ SMC GPIO13 is shared active-high PWREN. Neither is delegated by this probe.
 The common WFCT control and OETH data interfaces remain the application
 boundary; this inventory binary adds no Wi-Fi API.
 
+The separate cold-link carrier has since passed the physical
+[chip-register gate](REGISTERS.md). The next source/CPU increment is the
+[bounded EROM and OTP capture](OTP.md), with the existing profile 4 grants.
+It adds no operational Wi-Fi interface or DMA authority.
+
 `prepare-native.py` composes a RAM-only pack from an explicit frozen kernel
 handoff and the verified input/network/read-only filesystem baseline. Hardware
 runs require the caller's own hallow gpuq lease, a bounded watchdog, and observed

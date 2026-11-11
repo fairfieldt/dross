@@ -446,6 +446,8 @@ impl BarHardware for BarsModel {
     }
 }
 
+#[path = "discovery_tests.rs"]
+mod discovery;
 #[path = "registers_tests.rs"]
 mod registers;
 

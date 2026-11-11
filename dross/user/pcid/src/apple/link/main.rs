@@ -99,12 +99,50 @@ mod target {
             }
         }
     }
+    fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
+        if engine.custody().discovery_requested() {
+            let result = engine.discover(deadline);
+            match result {
+                Ok(proof) => println!(
+                    "apple-pcie-link: OBSERVED read-only discovery components={} EROM_words={} GCI={:#x} OTP_halfwords={} sampled={}..{}; group preserved, selector restored, no firmware/RF/DMA",
+                    proof.components,
+                    proof.erom_words,
+                    proof.gci_base,
+                    proof.otp_words,
+                    proof.started_ns,
+                    proof.finished_ns
+                ),
+                Err(error) => println!(
+                    "apple-pcie-link: discovery STOP {error:?}; raw diagnostic retained, no late restore/retry"
+                ),
+            }
+            let saved = match engine.discovery_capture() {
+                Some(capture) => engine.custody().publish_discovery(capture),
+                None => Err(dross_rt::Error::InvalidArgs),
+            };
+            if let Err(error) = saved {
+                println!(
+                    "apple-pcie-link: private snapshot delivery/save {error:?}; group retained"
+                );
+            }
+            if result.is_err() || saved.is_err() {
+                return;
+            }
+            println!(
+                "apple-pcie-link: private snapshot confirmed saved; data capture is not operational Wi-Fi"
+            );
+        }
+        if let Err(error) = engine.custody().ready() {
+            println!("apple-pcie-link: ready delivery {error:?}; group retained");
+        }
+    }
     pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
         let mut seed = Seed::receive(boot)?;
         let owned = seed.pinctrl.take().ok_or(dross_rt::Error::BadHandle)?;
         let pins = apple_pinctrl::client::Client::new(owned.as_handle().as_raw())?;
         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
         let hardware = Native::new(seed, Pins(pins))?;
+        hardware.snapshot_admission()?;
         let mut engine = Engine::new(hardware);
         let deadline = sys::clock()
             .checked_add(MAX_RUN_NS)
@@ -190,11 +228,7 @@ mod target {
                                                         registers.selector_before,
                                                         registers.selector_after
                                                     );
-                                                    if let Err(error) = engine.custody().ready() {
-                                                        println!(
-                                                            "apple-pcie-link: ready delivery {error:?}; group retained"
-                                                        );
-                                                    }
+                                                    finish(&mut engine, deadline);
                                                 }
                                                 Err(error) => println!(
                                                     "apple-pcie-link: registers STOP phase={:?} fault={:?} possibly_mutated={} last_port={:?}; no late store, rollback, retry or DMA",
