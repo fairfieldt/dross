@@ -17,7 +17,9 @@ impl i2c::Registers for DeviceRegisters {
             offset,
             i2c::TX
                 | i2c::RX
+                | i2c::FIFO_COUNTS
                 | i2c::XFSTA
+                | i2c::SLAVE_ADDRESS_CONTROL
                 | i2c::STATUS
                 | i2c::IMASK
                 | i2c::CONTROL

@@ -7,7 +7,11 @@ use crate::{Bus, pins};
 
 pub const TX: u16 = 0x00;
 pub const RX: u16 = 0x04;
+// Passive mode/FIFO observations from m1n1 cf37927d
+// proxyclient/m1n1/hw/i2c.py (SHAa53d95fd78789871...). Neither is written.
+pub const FIFO_COUNTS: u16 = 0x08;
 pub const XFSTA: u16 = 0x0c;
+pub const SLAVE_ADDRESS_CONTROL: u16 = 0x10;
 pub const STATUS: u16 = 0x14;
 pub const IMASK: u16 = 0x18;
 pub const CONTROL: u16 = 0x1c;
@@ -68,6 +72,8 @@ pub struct Snapshot {
     pub status: u32,
     pub transfer_status: u32,
     pub interrupt_mask: u32,
+    pub fifo_counts: u32,
+    pub slave_address_control: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -121,6 +127,8 @@ impl<R: Registers> Controller<R> {
                 status: 0,
                 transfer_status: 0,
                 interrupt_mask: 0,
+                fifo_counts: 0,
+                slave_address_control: 0,
             },
             initialized: false,
             poisoned: false,
@@ -163,6 +171,8 @@ impl<R: Registers> Controller<R> {
         self.snapshot.status = self.read(STATUS, Stage::Inspect)?;
         self.snapshot.transfer_status = self.read(XFSTA, Stage::Inspect)?;
         self.snapshot.interrupt_mask = self.read(IMASK, Stage::Inspect)?;
+        self.snapshot.fifo_counts = self.read(FIFO_COUNTS, Stage::Inspect)?;
+        self.snapshot.slave_address_control = self.read(SLAVE_ADDRESS_CONTROL, Stage::Inspect)?;
         Ok(self.snapshot)
     }
     fn check_idle(&self, stage: Stage) -> Result<(), Fault> {

@@ -10,6 +10,8 @@ struct Hardware {
     control: u32,
     status: u32,
     mask: u32,
+    fifo_counts: u32,
+    slave_address_control: u32,
     now: u64,
     tx: Vec<u32>,
     writes: Vec<(u16, u32)>,
@@ -20,6 +22,7 @@ struct Hardware {
     waits: usize,
     clock_step: u64,
     fail_write: Option<usize>,
+    fail_read: Option<u16>,
     empty_rx: bool,
     status_time: Option<u64>,
     ack_time: Option<u64>,
@@ -32,6 +35,8 @@ impl Fake {
             control: 0,
             status: i2c::TX_EMPTY,
             mask: 17,
+            fifo_counts: 0,
+            slave_address_control: 0,
             now: 1,
             tx: Vec::new(),
             writes: Vec::new(),
@@ -42,6 +47,7 @@ impl Fake {
             waits: 0,
             clock_step: 1_000_000,
             fail_write: None,
+            fail_read: None,
             empty_rx: false,
             status_time: None,
             ack_time: None,
@@ -61,10 +67,15 @@ impl Fake {
 impl Registers for Fake {
     fn read32(&mut self, offset: u16) -> Result<u32, ()> {
         let mut h = self.0.borrow_mut();
+        if h.fail_read == Some(offset) {
+            return Err(());
+        }
         Ok(match offset {
             i2c::REVISION => h.revision,
             i2c::CONTROL => h.control,
             i2c::IMASK => h.mask,
+            i2c::FIFO_COUNTS => h.fifo_counts,
+            i2c::SLAVE_ADDRESS_CONTROL => h.slave_address_control,
             i2c::XFSTA => 0,
             i2c::STATUS => {
                 if h.tx.len() == 4 {
@@ -221,6 +232,41 @@ fn unknown_or_busy_inherited_state_gets_no_write() {
             c.initialize(pins_ready().validate(Bus::I2c1).unwrap())
                 .is_err()
         );
+        assert!(fake.0.borrow().writes.is_empty());
+    }
+}
+#[test]
+fn passive_mode_and_fifo_inventory_does_not_relax_the_observed_status_refusal() {
+    let fake = Fake::new();
+    {
+        let mut h = fake.0.borrow_mut();
+        h.status = 0x10106;
+        h.fifo_counts = 0x01020304;
+        h.slave_address_control = 0x60000038;
+    }
+    let mut controller = Controller::new(Bus::I2c1, fake.clone());
+    let snapshot = controller.inspect().unwrap();
+    assert_eq!(snapshot.status, 0x10106);
+    assert_eq!(snapshot.fifo_counts, 0x01020304);
+    assert_eq!(snapshot.slave_address_control, 0x60000038);
+    assert!(fake.0.borrow().writes.is_empty());
+    let fault = controller
+        .initialize(pins_ready().validate(Bus::I2c1).unwrap())
+        .unwrap_err();
+    assert_eq!(fault.kind, Kind::UnknownState);
+    assert!(fake.0.borrow().writes.is_empty());
+}
+#[test]
+fn failed_passive_mode_or_fifo_read_stops_before_any_controller_or_codec_write() {
+    for offset in [i2c::FIFO_COUNTS, i2c::SLAVE_ADDRESS_CONTROL] {
+        let fake = Fake::new();
+        fake.0.borrow_mut().fail_read = Some(offset);
+        let mut controller = Controller::new(Bus::I2c1, fake.clone());
+        let fault = controller
+            .initialize(pins_ready().validate(Bus::I2c1).unwrap())
+            .unwrap_err();
+        assert_eq!(fault.kind, Kind::Io);
+        assert_eq!(fault.stage, i2c::Stage::Inspect);
         assert!(fake.0.borrow().writes.is_empty());
     }
 }

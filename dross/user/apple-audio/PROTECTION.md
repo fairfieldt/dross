@@ -2,8 +2,8 @@
 
 The current owner identifies controller prerequisites only. The actual native
 inventory left AP88 low and performed no codec transfer or initialization.
-Both controllers reported revision6 and SMSTA `0x10106`; bits`0x106` have no
-accepted meaning in the current transport. AP88 shutdown is the first blocker;
+Both controllers reported revision6 and SMSTA `0x10106`; bits`0x106` are not
+admitted by the current transport. AP88 shutdown is the first blocker;
 the unknown status remains a separate blocker after it. Neither is bypassed by
 the work here. No speaker output, AP88 release, codec write or DMA is enabled.
 Exact observations are in primary
@@ -96,9 +96,9 @@ changing a userspace range. This is not evidence of an amplifier-internal
 watchdog or AP88 timer. Dross requests mute on protection failure and must
 implement its own physical adapter and independent deadline enforcement.
 
-The recommended minimal kernel mechanism is a board-fixed, one-way emergency
-AP88-low action on an absolute protection deadline or owner loss. It exposes
-no arbitrary GPIO, high/enable operation, I2C script or normal audio policy.
+The recommended kernel cutoff is a board-fixed, one-way emergency AP88-low
+action on an absolute protection deadline or owner loss. Its cutoff operation
+exposes no arbitrary GPIO, level, I2C script or normal audio policy.
 It must be qualified before implementation or use. Required contract:
 
 - Validate J413/shared wiring, GPIO output semantics, LOCK/IRQ state and actual
@@ -117,6 +117,17 @@ It must be qualified before implementation or use. Required contract:
   remain blocked. Re-enable needs a new owner-controlled initialization epoch;
   no stale acknowledgment or destructor may undo cutoff.
 
+Normal AP88 release must also go through the kernel, sharing the cutoff's lock
+and nonwrapping epoch. A userspace high store could be preempted until after
+cutoff, then raise the line after the kernel had silenced it. Keep the audio
+owner's AP mapping read-only. A fixed `BeginMutedInit` transition may release
+only AP88, only after its bounded bootstrap deadline is installed and actual
+GPIO power/output prerequisites pass. It does not grant arbitrary GPIO or
+speaker drive. Expiry closes that epoch before the low store; a delayed release
+or renewal from that epoch is rejected. No normal release request cancels the
+old deadline while an update is pending. Kernel owner loss must take the same
+cutoff path, independent of an audio-service reply.
+
 The trusted GPIO166 owner currently holds an entire AP page. Its code accesses
 only166, but page granularity places it in the same hardware TCB: kernel AP88
 enforcement is not protection from an arbitrarily malicious holder of that
@@ -127,6 +138,55 @@ AP88-low disables codec access, so bootstrap needs a separately qualified muted
 initialization sequence before feedback can exist. Do not assume generic
 TAS2764 reset defaults describe SN012776, or use a low-volume test as protection
 proof. The present read-only inventory cannot perform that sequence.
+
+An AP88-low latch is not an immediate250ms physical mute guarantee. TI
+SLOS998A sections8.5.1 and8.9.11 distinguish graceful SDZ shutdown, shutdown with
+a configured timeout and immediate hard shutdown. The pinned Apple quirk file
+contains an immediate `SDZ_MODE=01` setting, but its shutdown-dance quirk is not
+enabled by the current `0x3f` mask. All four codecs' admitted SDZ modes and actual
+shutdown timing must therefore be qualified before claiming a bounded physical
+cutoff. That proof must still hold when the audio owner or its clocks stop.
+The cutoff deadline must reserve time for both kernel interrupt latency and
+the qualified codec shutdown delay; issuing a low store at250ms is not proof
+that physical output stopped by250ms. Measure the worst accepted latency and
+reject the safety claim if the actual cutoff is late.
+
+The pinned SN012776 probe is a starting bootstrap reference: release shared
+SDZ, wait1–2ms, issue software reset and wait1–2ms before codec configuration.
+Its software DAC/unmute state begins false, and ordinary power changes use
+software-shutdown/mute values. This supports investigating a no-output startup;
+it does not establish that a generic TAS2764 reset image or its timing applies
+unchanged to the actual four SN012776s. Keep MCA/ADMAC stopped, prohibit normal
+PCM, require actual page/book/mode/gain observations and retain the bootstrap
+cutoff throughout that future sequence. Do not enable the opaque shutdown-dance
+writes merely because their table also contains an immediate-mode setting.
+
+GPIO retention needs a mechanism contract, not another timestamp. The current
+PMGR owner permits only GPIO ReadState; its engine and native writer reject
+GPIO EnsureOn. The validated domain is PMGR `0x23b700120`, with no listed parent.
+Before any future lease, root must define a fixed force-on/no-off/no-reset
+retention path and verify target/actual15, AUTO clear and no parent-off,
+reset or disable. Kernel expiry must require no PMGR IPC, I2C or allocation.
+The page-granularity PMGR owner stays in the TCB and must not alter that retained
+word. No GPIO power transition is added here.
+
+## I2C status investigation
+
+Pinned m1n1 `proxyclient/m1n1/hw/i2c.py` names the observed low status bits:
+bit8 is slave TX FIFO empty, bit2 direct clock out and bit1 direct data out.
+It also defines SADDR's direct/slave-mode controls and MCNT's master/slave FIFO
+counts. The added passive preflight reports SADDR/MCNT raw words to make those
+missing conditions observable; it leaves the status refusal unchanged.
+
+Linux's clear path waits for XIP/JAM to clear, then writes back observed SMSTA;
+its completion path clears XEN with a one-bit write. OpenBSD's native Apple
+driver uses the same status-write patterns. m1n1 instead clears allones. These
+are implementation evidence for status acknowledgments, but do not explicitly
+specify the low bits' write access or establish that any value is safe in direct
+or slave mode. The T8030 QEMU model clears the whole word with W1C semantics;
+that emulator is not a hardware specification for hallow's revision6 controller.
+No low-bit clear, broader known mask, slave/direct-mode change or initialization
+is justified by this investigation alone.
 
 ## Passive NCO prerequisite
 

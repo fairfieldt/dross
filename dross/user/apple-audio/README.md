@@ -37,6 +37,14 @@ status**. It does not reset or program any codec. A busy/jammed or unsupported
 status causes refusal before those writes. Each transaction has a 100 ms
 absolute deadline plus an independent poll-count bound.
 
+The passive preflight also reads MCNT `0x08` (four FIFO counts) and SADDR
+`0x10` (slave-address/direct-mode control), using pinned m1n1 definitions.
+These extra observations have not yet run on hallow. Their values do not
+authorize initialization or change the conservative status mask. In particular,
+the observed SMSTA `0x10106` remains an unsupported initialization state.
+Neither MCNT nor SADDR is in the native write whitelist; reading them consumes
+no receive FIFO entry.
+
 Only combined single-byte register reads to the fixed addresses are exposed:
 I2C1 `0x38/0x39`, I2C3 `0x3b/0x3c`. The wire sequence is a register-pointer
 write, repeated START and one-byte READ+STOP; it is not SMBus block framing.
