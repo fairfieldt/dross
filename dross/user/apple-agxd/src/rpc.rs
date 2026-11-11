@@ -202,47 +202,51 @@ pub(crate) fn receive(
     deadline: Deadline,
 ) -> Result<Received, ReceiveFailure> {
     let deadline = bounded_at(deadline, sys::clock()).map_err(ReceiveFailure::Lost)?;
-    let mut message = owned::receive(channel, deadline).map_err(|error| {
+    let message = owned::receive(channel, deadline).map_err(|error| {
         if error == NativeError::TimedOut {
             ReceiveFailure::TimedOut
         } else {
             ReceiveFailure::Lost(Error::Native(error))
         }
     })?;
-    let decoded = (|| {
-        let header = wire::Header::decode(message.bytes())?;
-        request_shape(header, message.bytes().len(), message.handle_count())?;
-        let reply = message.take_handle(0).ok_or(Error::Protocol)?;
-        check_reply(info(reply.as_handle().as_raw())?)?;
-        // SAFETY: successful OBJECT_INFO verified actual Channel type and the
-        // received slot has unique ownership. No protocol label supplied that proof.
-        let channel = unsafe { Channel::from_raw(reply.into_raw()) };
-        let body = if header.body_memory {
-            let body = message.take_handle(1).ok_or(Error::Protocol)?;
-            check_body(info(body.as_handle().as_raw())?, header.body_bytes)?;
-            let memory = body
-                .try_into_memory()
-                .map_err(|failure| Error::Native(failure.error))?;
-            Some(copy_body(&memory, header.body_bytes)?)
-        } else {
-            None
-        };
-        let packet = wire::decode_request(message.bytes(), body.as_deref())?;
-        let bo = match packet.request {
-            Request::BoMap { bo } => Some(bo),
-            _ => None,
-        };
-        Ok(Received {
-            request: OwnedRequest { packet },
-            reply: ReplyEndpoint {
-                request_id: header.request_id,
-                op: header.op,
-                bo,
-                channel,
-            },
-        })
-    })();
-    decoded.map_err(ReceiveFailure::Lost)
+    decode_message(message).map_err(ReceiveFailure::Lost)
+}
+
+/// Decode one already-owned message with the same capability checks and private
+/// snapshot used by receive. The broker first recognizes the separate, exact
+/// launcher CONNECT message; renderer envelopes always enter through here.
+pub(crate) fn decode_message(mut message: Message) -> Result<Received, Error> {
+    let header = wire::Header::decode(message.bytes())?;
+    request_shape(header, message.bytes().len(), message.handle_count())?;
+    let reply = message.take_handle(0).ok_or(Error::Protocol)?;
+    check_reply(info(reply.as_handle().as_raw())?)?;
+    // SAFETY: successful OBJECT_INFO verified actual Channel type and the
+    // received slot has unique ownership. No protocol label supplied that proof.
+    let channel = unsafe { Channel::from_raw(reply.into_raw()) };
+    let body = if header.body_memory {
+        let body = message.take_handle(1).ok_or(Error::Protocol)?;
+        check_body(info(body.as_handle().as_raw())?, header.body_bytes)?;
+        let memory = body
+            .try_into_memory()
+            .map_err(|failure| Error::Native(failure.error))?;
+        Some(copy_body(&memory, header.body_bytes)?)
+    } else {
+        None
+    };
+    let packet = wire::decode_request(message.bytes(), body.as_deref())?;
+    let bo = match packet.request {
+        Request::BoMap { bo } => Some(bo),
+        _ => None,
+    };
+    Ok(Received {
+        request: OwnedRequest { packet },
+        reply: ReplyEndpoint {
+            request_id: header.request_id,
+            op: header.op,
+            bo,
+            channel,
+        },
+    })
 }
 
 /// An ordinary Memory duplicate authorized by the trusted owner's BO lookup.

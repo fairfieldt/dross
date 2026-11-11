@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Bounded native routing around REQUIRED service backends. No GPU backend or
+//! device-success fallback is supplied. Launcher CONNECT sockets and renderer
+//! envelopes have distinct roles; DUP aliases keep one socket/realm/role.
+use crate::{rpc, service};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use dross_abi::{Error as NativeError, rights, sys as number};
+use dross_rt::{
+    deadline::Deadline,
+    owned::{Channel, Message, OwnedHandle, Untyped},
+    sys,
+};
+use service::{
+    Admission, Answer, Backend, Call, Connection, Errno, MemoryLease, RealmId, ReplyToken,
+};
+
+const CONNECT: u32 = 11;
+// Leaves margin within the adapter's 1s ordinary RPC deadline after a 500ms VM
+// drain. No retry renews this interval.
+const SEND_NS: u64 = 250_000_000;
+const LOST: Errno = -19;
+const INVALID: Errno = -22;
+const NO_MEMORY: Errno = -12;
+const CLIENT_RIGHTS: u32 =
+    rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+#[cfg(test)]
+#[path = "broker_tests.rs"]
+mod tests;
+
+pub(crate) enum Incoming {
+    Connect,
+    Call(Call),
+}
+pub(crate) struct SendFailure<R> {
+    pub errno: Errno,
+    pub retryable: bool,
+    pub message: R,
+}
+
+/// A narrow I/O seam for deterministic CPU tests. Native is the actual kernel
+/// implementation; each method is required, and there is no hardware fallback.
+/// Failed sends retain the unsent ordinary capabilities. They never cancel work.
+pub(crate) trait Transport<M: MemoryLease> {
+    type Endpoint;
+    type Reply;
+    type OpenReply;
+    fn check_endpoint(&mut self, endpoint: &Self::Endpoint) -> Result<(), Errno>;
+    fn pair(&mut self) -> Result<(Self::Endpoint, Self::Endpoint), Errno>;
+    /// Immediate receive. At most one bounded control snapshot is copied.
+    fn receive(&mut self, endpoint: &Self::Endpoint) -> Result<Option<Incoming>, Errno>;
+    fn prepare_reply(&mut self, answer: Answer<M>) -> Result<(ReplyToken, Self::Reply), Errno>;
+    fn send_reply(&mut self, reply: Self::Reply) -> Result<(), SendFailure<Self::Reply>>;
+    fn prepare_open(
+        &mut self,
+        status: Errno,
+        endpoint: Option<Self::Endpoint>,
+    ) -> Result<Self::OpenReply, Errno>;
+    fn send_open(
+        &mut self,
+        endpoint: &Self::Endpoint,
+        reply: Self::OpenReply,
+    ) -> Result<(), SendFailure<Self::OpenReply>>;
+}
+
+/// Uses actual Channel/Memory kernel checks and rpc's immutable snapshot parser.
+pub(crate) struct Native;
+fn check_channel(handle: dross_rt::Handle) -> Result<(), Errno> {
+    let mut info = [0u64; 6];
+    sys::raw(
+        number::OBJECT_INFO,
+        [handle.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0],
+    )
+    .map_err(native_errno)?;
+    let required = (rights::READ | rights::WRITE | rights::WAIT) as u64;
+    if info[0] != 2 || info[1] & required != required {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+impl Native {
+    /// Consume an untyped bootstrap attachment only after actual kernel proof
+    /// of Channel type and READ/WRITE/WAIT. Failure returns its ownership.
+    pub fn adopt(
+        endpoint: OwnedHandle<Untyped>,
+    ) -> Result<Channel, AddFailure<OwnedHandle<Untyped>>> {
+        if let Err(errno) = check_channel(endpoint.as_handle().as_raw()) {
+            return Err(AddFailure { errno, endpoint });
+        }
+        // SAFETY: OBJECT_INFO verified the actual kernel object and rights;
+        // the unique received slot has not been closed or transferred.
+        Ok(unsafe { Channel::from_raw(endpoint.into_raw()) })
+    }
+}
+fn native_errno(error: NativeError) -> Errno {
+    match error {
+        NativeError::NoMemory | NativeError::NoResources => NO_MEMORY,
+        NativeError::AccessDenied => -13,
+        NativeError::TimedOut => -110,
+        NativeError::PeerClosed | NativeError::BadHandle => LOST,
+        _ => INVALID,
+    }
+}
+fn rpc_errno(error: rpc::Error) -> Errno {
+    match error {
+        rpc::Error::Native(error) => native_errno(error),
+        _ => INVALID,
+    }
+}
+fn is_connect(bytes: &[u8], handles: usize) -> bool {
+    bytes.len() == 8 && handles == 0 && bytes[..4] == CONNECT.to_le_bytes() && bytes[4..] == [0; 4]
+}
+impl<M: MemoryLease> Transport<M> for Native {
+    type Endpoint = Channel;
+    type Reply = rpc::PendingReply;
+    type OpenReply = Message;
+    fn check_endpoint(&mut self, endpoint: &Channel) -> Result<(), Errno> {
+        check_channel(endpoint.as_handle().as_raw())
+    }
+    fn pair(&mut self) -> Result<(Channel, Channel), Errno> {
+        let (server, client) = Channel::pair().map_err(native_errno)?;
+        let restricted = client.try_duplicate(CLIENT_RIGHTS).map_err(native_errno)?;
+        Ok((server, restricted))
+    }
+    fn receive(&mut self, endpoint: &Channel) -> Result<Option<Incoming>, Errno> {
+        let message = match endpoint.receive(Deadline::IMMEDIATE) {
+            Ok(message) => message,
+            Err(NativeError::TimedOut) => return Ok(None),
+            Err(error) => return Err(native_errno(error)),
+        };
+        if is_connect(message.bytes(), message.handle_count()) {
+            return Ok(Some(Incoming::Connect));
+        }
+        rpc::decode_message(message)
+            .map(|received| Some(Incoming::Call(Call::native(received))))
+            .map_err(rpc_errno)
+    }
+    fn prepare_reply(
+        &mut self,
+        answer: Answer<M>,
+    ) -> Result<(ReplyToken, rpc::PendingReply), Errno> {
+        answer
+            .prepare_native()
+            .map_err(|failure| rpc_errno(failure.error))
+    }
+    fn send_reply(
+        &mut self,
+        reply: rpc::PendingReply,
+    ) -> Result<(), SendFailure<rpc::PendingReply>> {
+        reply
+            .send(Deadline::IMMEDIATE)
+            .map_err(|failure| SendFailure {
+                errno: rpc_errno(failure.error),
+                // The immediate primitive tries an atomic send first. Its only
+                // timeout is unsent queue backpressure; no wait/event is installed.
+                retryable: matches!(failure.error, rpc::Error::Native(NativeError::TimedOut)),
+                message: failure.pending,
+            })
+    }
+    fn prepare_open(&mut self, status: Errno, endpoint: Option<Channel>) -> Result<Message, Errno> {
+        if (status == 0) != endpoint.is_some() || status > 0 || status < -4095 {
+            return Err(INVALID);
+        }
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&status.to_le_bytes());
+        let mut message = Message::try_from_bytes(&bytes).map_err(native_errno)?;
+        if let Some(endpoint) = endpoint {
+            message
+                .try_push_handle(endpoint.into_untyped())
+                .map_err(|failure| native_errno(failure.error))?;
+        }
+        Ok(message)
+    }
+    fn send_open(
+        &mut self,
+        endpoint: &Channel,
+        reply: Message,
+    ) -> Result<(), SendFailure<Message>> {
+        endpoint.try_send(reply).map_err(|failure| SendFailure {
+            errno: native_errno(failure.error),
+            retryable: failure.error == NativeError::ShouldWait,
+            message: failure.message,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Unclaimed,
+    Factory,
+    Renderer,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    PendingOpen,
+    Active,
+    Quarantined,
+}
+pub(crate) struct PeerStatus {
+    pub realm: RealmId,
+    pub role: Role,
+    pub state: State,
+    pub active_jobs: usize,
+    pub cause: Option<Errno>,
+}
+struct Reply<R> {
+    token: ReplyToken,
+    message: R,
+    deadline: u64,
+}
+struct Open<R> {
+    child: Option<RealmId>,
+    message: R,
+    deadline: u64,
+}
+struct Peer<B: Backend, T: Transport<B::BoMemory>> {
+    endpoint: Option<T::Endpoint>,
+    connection: Connection<B>,
+    role: Role,
+    state: State,
+    replies: VecDeque<Reply<T::Reply>>,
+    open: Option<Open<T::OpenReply>>,
+}
+pub(crate) struct AddFailure<E> {
+    pub errno: Errno,
+    pub endpoint: E,
+}
+pub(crate) struct Broker<B: Backend, T: Transport<B::BoMemory> = Native> {
+    backend: B,
+    io: T,
+    admission: Arc<Admission>,
+    peers: Vec<Peer<B, T>>,
+}
+impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
+    pub fn new(backend: B, io: T) -> Result<Self, Errno> {
+        let mut peers = Vec::new();
+        peers
+            .try_reserve_exact(service::MAX_CONNECTIONS)
+            .map_err(|_| NO_MEMORY)?;
+        Ok(Self {
+            backend,
+            io,
+            admission: Admission::new(),
+            peers,
+        })
+    }
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+    pub fn peers(&self) -> impl Iterator<Item = PeerStatus> + '_ {
+        self.peers.iter().map(|peer| PeerStatus {
+            realm: peer.connection.realm(),
+            role: peer.role,
+            state: peer.state,
+            active_jobs: peer.connection.active_jobs(),
+            cause: peer.connection.loss_cause(),
+        })
+    }
+    pub fn admitted(&self) -> usize {
+        self.admission.clients()
+    }
+    pub fn retained_rpc_bytes(&self) -> usize {
+        self.admission.bytes()
+    }
+    fn index(&self, realm: RealmId) -> Option<usize> {
+        self.peers
+            .iter()
+            .position(|peer| peer.connection.realm() == realm)
+    }
+    fn reply_queue() -> Result<VecDeque<Reply<T::Reply>>, Errno> {
+        let mut replies = VecDeque::new();
+        replies
+            .try_reserve_exact(service::MAX_CALLS)
+            .map_err(|_| NO_MEMORY)?;
+        Ok(replies)
+    }
+    /// Trusted bootstrap adoption, never a renderer-selected raw endpoint.
+    /// All factory CONNECT calls must be serialized by their sole launcher.
+    pub fn add_factory(
+        &mut self,
+        endpoint: T::Endpoint,
+    ) -> Result<RealmId, AddFailure<T::Endpoint>> {
+        let prepared = (|| {
+            if self.peers.len() >= service::MAX_CONNECTIONS {
+                return Err(NO_MEMORY);
+            }
+            self.io.check_endpoint(&endpoint)?;
+            let replies = Self::reply_queue()?;
+            let connection = Connection::new(&mut self.backend, self.admission.clone())?;
+            Ok((connection, replies))
+        })();
+        match prepared {
+            Err(errno) => Err(AddFailure { errno, endpoint }),
+            Ok((connection, replies)) => {
+                let realm = connection.realm();
+                self.peers.push(Peer {
+                    endpoint: Some(endpoint),
+                    connection,
+                    replies,
+                    role: Role::Factory,
+                    state: State::Active,
+                    open: None,
+                });
+                Ok(realm)
+            }
+        }
+    }
+    fn child(&mut self) -> Result<(RealmId, T::Endpoint), Errno> {
+        if self.peers.len() >= service::MAX_CONNECTIONS {
+            return Err(NO_MEMORY);
+        }
+        let replies = Self::reply_queue()?;
+        let (endpoint, client) = self.io.pair()?;
+        self.io.check_endpoint(&endpoint)?;
+        let connection = Connection::new(&mut self.backend, self.admission.clone())?;
+        let realm = connection.realm();
+        self.peers.push(Peer {
+            endpoint: Some(endpoint),
+            connection,
+            replies,
+            role: Role::Unclaimed,
+            state: State::PendingOpen,
+            open: None,
+        });
+        Ok((realm, client))
+    }
+    fn lose(&mut self, realm: RealmId, errno: Errno) {
+        let Some(index) = self.index(realm) else {
+            return;
+        };
+        let peer = &mut self.peers[index];
+        peer.state = State::Quarantined;
+        peer.connection.disconnect(errno);
+        peer.endpoint.take();
+        while let Some(reply) = peer.replies.pop_front() {
+            let _ = peer.connection.finish_reply(reply.token, false);
+        }
+        // A failed atomic CONNECT send has not published the fresh endpoint.
+        // Closing its ordinary channel is safe, but even this empty child realm
+        // returns its permit only through the REQUIRED backend quiescence gate.
+        let child = peer.open.take().and_then(|open| open.child);
+        if let Some(child) = child {
+            self.lose(child, errno);
+            let _ = self.owner_release_after_quiescence(child);
+        }
+    }
+    fn start_open(&mut self, realm: RealmId, now: u64) {
+        let (status, child, endpoint) = match self.child() {
+            Ok((child, endpoint)) => (0, Some(child), Some(endpoint)),
+            Err(errno) => (errno, None, None),
+        };
+        match self.io.prepare_open(status, endpoint) {
+            Ok(message) => {
+                let index = self.index(realm).unwrap();
+                self.peers[index].open = Some(Open {
+                    child,
+                    message,
+                    deadline: now.saturating_add(SEND_NS),
+                });
+            }
+            Err(errno) => {
+                if let Some(child) = child {
+                    self.lose(child, errno);
+                    let _ = self.owner_release_after_quiescence(child);
+                }
+                self.lose(realm, errno);
+            }
+        }
+    }
+    fn send_open(&mut self, realm: RealmId, now: u64) {
+        let Some(index) = self.index(realm) else {
+            return;
+        };
+        let Some(mut open) = self.peers[index].open.take() else {
+            return;
+        };
+        let result = if now >= open.deadline {
+            Err(SendFailure {
+                errno: -110,
+                retryable: false,
+                message: open.message,
+            })
+        } else {
+            self.io
+                .send_open(self.peers[index].endpoint.as_ref().unwrap(), open.message)
+        };
+        match result {
+            Ok(()) => {
+                if let Some(child) = open.child {
+                    if let Some(index) = self.index(child) {
+                        self.peers[index].state = State::Active;
+                    }
+                }
+            }
+            Err(failure) => {
+                open.message = failure.message;
+                // Retain the exact unsent endpoint, never issue another child
+                // on a retry, and keep the original absolute deadline.
+                self.peers[index].open = Some(open);
+                if !failure.retryable {
+                    self.lose(realm, failure.errno);
+                }
+            }
+        }
+    }
+    fn progress_replies(&mut self, realm: RealmId, now: u64) {
+        let Some(index) = self.index(realm) else {
+            return;
+        };
+        while let Some(answer) = self.peers[index].connection.take_answer() {
+            let token = answer.token;
+            if self.peers[index].state == State::Quarantined {
+                let _ = self.peers[index].connection.finish_reply(token, false);
+                continue;
+            }
+            match self.io.prepare_reply(answer) {
+                Ok((actual, message)) if actual == token => {
+                    self.peers[index].replies.push_back(Reply {
+                        token,
+                        message,
+                        deadline: now.saturating_add(SEND_NS),
+                    })
+                }
+                _ => {
+                    let _ = self.peers[index].connection.finish_reply(token, false);
+                    self.lose(realm, -5);
+                    return;
+                }
+            }
+        }
+        let Some(mut reply) = self.peers[index].replies.pop_front() else {
+            return;
+        };
+        if now >= reply.deadline {
+            let _ = self.peers[index]
+                .connection
+                .finish_reply(reply.token, false);
+            self.lose(realm, -110);
+            return;
+        }
+        match self.io.send_reply(reply.message) {
+            Ok(()) => {
+                let _ = self.peers[index].connection.finish_reply(reply.token, true);
+            }
+            Err(failure) if failure.retryable => {
+                reply.message = failure.message;
+                // A blocked reply never prevents a later independent signal or
+                // wait reply from progressing on its own fresh endpoint.
+                self.peers[index].replies.push_back(reply);
+            }
+            Err(failure) => {
+                let _ = self.peers[index]
+                    .connection
+                    .finish_reply(reply.token, false);
+                self.lose(realm, failure.errno);
+            }
+        }
+    }
+    /// One finite pass over the at-most-16 existing endpoints. The owner loop
+    /// supplies CLOCK nanoseconds and may wait on readiness/timer events between
+    /// passes. No connection lock or blocking receive/send survives this call.
+    pub fn step(&mut self, now: u64) {
+        let mut realms = [None; service::MAX_CONNECTIONS];
+        for (slot, peer) in realms.iter_mut().zip(&self.peers) {
+            *slot = Some(peer.connection.realm());
+        }
+        for realm in realms.into_iter().flatten() {
+            let Some(index) = self.index(realm) else {
+                continue;
+            };
+            self.peers[index].connection.poll(&mut self.backend, now);
+            if self.peers[index].connection.is_lost() {
+                self.lose(realm, LOST);
+            }
+            self.progress_replies(realm, now);
+            let Some(index) = self.index(realm) else {
+                continue;
+            };
+            if self.peers[index].state != State::Active {
+                continue;
+            }
+            self.send_open(realm, now);
+            let Some(index) = self.index(realm) else {
+                continue;
+            };
+            if self.peers[index].state != State::Active || self.peers[index].open.is_some() {
+                continue;
+            }
+            let incoming = self
+                .io
+                .receive(self.peers[index].endpoint.as_ref().unwrap());
+            match incoming {
+                Ok(None) => {}
+                Err(errno) => self.lose(realm, errno),
+                Ok(Some(Incoming::Connect)) => {
+                    if self.peers[index].role == Role::Renderer {
+                        self.lose(realm, INVALID);
+                    } else {
+                        self.peers[index].role = Role::Factory;
+                        self.start_open(realm, now);
+                        self.send_open(realm, now);
+                    }
+                }
+                Ok(Some(Incoming::Call(call))) => {
+                    if self.peers[index].role == Role::Factory {
+                        self.lose(realm, INVALID);
+                        continue;
+                    }
+                    self.peers[index].role = Role::Renderer;
+                    if let Err(rejected) = self.peers[index].connection.enqueue(call, now) {
+                        // Admission failed before this call reached a backend.
+                        // Drop its independent reply endpoint to signal loss;
+                        // existing accepted jobs retain their own custody.
+                        self.lose(realm, rejected.errno);
+                    }
+                }
+            }
+        }
+    }
+    /// Trusted supervisor gate, never callable by a wire packet. Loss/Drop and
+    /// failed replies do not invoke DMA reclaim. Retain a failed realm for retry.
+    pub fn owner_release_after_quiescence(&mut self, realm: RealmId) -> Result<(), Errno> {
+        self.lose(realm, -5);
+        let index = self.index(realm).ok_or(INVALID)?;
+        self.peers[index]
+            .connection
+            .owner_release_after_quiescence(&mut self.backend)?;
+        self.peers.swap_remove(index);
+        Ok(())
+    }
+}
