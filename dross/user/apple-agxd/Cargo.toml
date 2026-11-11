@@ -3,9 +3,17 @@ name = "apple-agxd"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
+# tests/ contains native VM entry points driven by tools/check-*.py.
+autotests = false
 
 [[bin]]
 name = "apple-agxd"
+test = false
+bench = false
+
+[[bin]]
+name = "apple-agx-run"
+path = "src/run.rs"
 test = false
 bench = false
 
