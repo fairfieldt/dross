@@ -176,6 +176,18 @@ memory:
     drmFreeDevice(&device); return -ENOMEM;
 }
 int drmGetDevice(int fd, drmDevicePtr *out) { return drmGetDevice2(fd, 0, out); }
+int drmGetDeviceFromDevId(dev_t identity, uint32_t flags, drmDevicePtr *out)
+{
+    if (!out || flags) return -EINVAL;
+    *out = NULL;
+    int fd = dross_agx_default_fd();
+    if (fd < 0) return fd;
+    struct stat current;
+    if (fstat(fd, &current)) return -errno;
+    /* A dev_t is a lookup key, never authority to discover another device. */
+    if (identity != current.st_rdev) return -ENODEV;
+    return drmGetDevice2(fd, 0, out);
+}
 int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int capacity)
 {
     if (flags || capacity < 0 || (capacity > 0 && !devices)) return -EINVAL;

@@ -25,6 +25,9 @@ authority. `open`, `dup` and supported `fcntl` duplication alias the same
 connection and owner object namespaces. The initial descriptor anchors the
 connection for process lifetime; closing an alias does not close other aliases.
 Driver identity and platform compatibility strings come from the owner.
+Logical-device creation resolves `drmGetDeviceFromDevId` only for the admitted
+connection's current private `fstat` identity, with flags zero. Other identities
+do not acquire a connection or ambient discovery authority.
 
 Each RPC has a fresh reply channel and a unique request ID. Requests may arrive
 or complete out of order. Neither the send channel nor the descriptor table is

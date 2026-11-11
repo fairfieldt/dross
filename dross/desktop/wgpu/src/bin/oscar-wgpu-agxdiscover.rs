@@ -1,4 +1,4 @@
-//! Native discovery only: real admission, DRM, raw Vulkan and HAL errors.
+//! Native admission/discovery and logical-device creation; no GPU submission.
 #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
 mod discovery {
     use anyhow::{Context, Result, ensure};
@@ -194,6 +194,34 @@ mod discovery {
                     properties.vendor_id,
                     properties.device_id
                 );
+                let queues = unsafe {
+                    instance.get_physical_device_queue_family_properties(*device)
+                };
+                println!("AGX discovery: raw queue families={queues:?}");
+                let Some((family, _)) = queues.iter().enumerate().find(|(_, family)| {
+                    family.queue_count != 0 && family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                }) else {
+                    println!("AGX discovery: no advertised graphics queue family");
+                    continue;
+                };
+                let priorities = [1.0];
+                let queue = [vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family as u32)
+                    .queue_priorities(&priorities)];
+                let create = vk::DeviceCreateInfo::default().queue_create_infos(&queue);
+                // The observer remains live through this real call. Mesa may
+                // allocate private VM/BO/queue state even with no submissions.
+                println!("AGX discovery: raw vkCreateDevice family={family} begin (no optional features/extensions)");
+                let logical = unsafe { instance.create_device(*device, &create, None) };
+                println!(
+                    "AGX discovery: raw vkCreateDevice={:?}",
+                    logical.as_ref().map(|device| device.handle())
+                );
+                if let Ok(logical) = logical {
+                    println!("AGX discovery: raw vkDestroyDevice begin (no submissions)");
+                    unsafe { logical.destroy_device(None) };
+                    println!("AGX discovery: raw vkDestroyDevice returned");
+                }
             }
         }
         if let Some(observer) = observer {
@@ -233,7 +261,7 @@ mod discovery {
             }
         }
         println!(
-            "AGX discovery: finished; no Vulkan logical device, queue or GPU submission requested"
+            "AGX discovery: finished; logical-device creation tested, no GPU submission requested"
         );
         Ok(())
     }
