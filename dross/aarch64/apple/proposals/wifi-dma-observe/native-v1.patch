@@ -1,0 +1,3280 @@
+--- a/dross/kernel/src/platform/aarch64/pcie_link.rs
++++ b/dross/kernel/src/platform/aarch64/pcie_link.rs
+@@ -4,7 +4,8 @@
+ //! bridge-window, selector and MSE-only actions. Bluetooth and one fixed4KiB
+ //! BAR0 chip-register page stay read-only. ECAM/port restrictions are code
+ //! restrictions within page-granular grants, not per-register kernel ACLs.
+-//! No IRQ, DMA, DART, MSI or independent PMGR/GPIO/SMC owner.
++//! Two DART parameter/stream pages are read-only; no DART register store.
++//! No IRQ, DMA, MSI or independent PMGR/GPIO/SMC owner.
+ use super::pcie_link_inventory as inventory;
+ use crate::{
+     ipc::{ChannelEnd, Message},
+--- a/dross/kernel/src/platform/aarch64/pcie_link_inventory.rs
++++ b/dross/kernel/src/platform/aarch64/pcie_link_inventory.rs
+@@ -2,8 +2,8 @@
+ //! Exact J413 cold-link authority; no inferred DMA or radio-success grant.
+ use super::pcie_inventory::layout;
+ 
+-pub const PROFILE: &str = "j413-pcie-cold-link-v4";
+-pub const VERSION: u64 = 4;
++pub const PROFILE: &str = "j413-pcie-cold-link-v5";
++pub const VERSION: u64 = 5;
+ pub const PAGE: u64 = 4096;
+ pub const RC_BASE: u64 = 0x680000000;
+ pub const RC_BYTES: u64 = 0x100000;
+@@ -19,7 +19,7 @@
+ }
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Inventory {
+-    pub windows: [Window; 6],
++    pub windows: [Window; 8],
+     pub power_domain_count: u8,
+     pub pwren_binding: bool,
+ }
+@@ -28,6 +28,7 @@
+     ReadOnly(layout::Error),
+     RcExtent,
+     PhyGeometry,
++    DartBinding,
+ }
+ 
+ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
+@@ -43,6 +44,29 @@
+         .ok_or(Error::RcExtent)?;
+     if rc.starting_address as u64 != RC_BASE || rc.size != Some(RC_BYTES as usize) {
+         return Err(Error::RcExtent);
++    }
++    // The old layout binds this exact phandle to T8110 DART0/reg/IRQ. New
++    // read-only DART grants additionally require an enabled block sharing GP.
++    let mapping = host.property("iommu-map").ok_or(Error::DartBinding)?;
++    let handle = u32::from_be_bytes(
++        mapping
++            .value
++            .get(4..8)
++            .ok_or(Error::DartBinding)?
++            .try_into()
++            .map_err(|_| Error::DartBinding)?,
++    );
++    let dart = tree.find_phandle(handle).ok_or(Error::DartBinding)?;
++    let gp = host
++        .property("power-domains")
++        .and_then(|p| p.value.get(..4))
++        .ok_or(Error::DartBinding)?;
++    if !dart
++        .property("status")
++        .is_none_or(|p| matches!(p.as_str(), Some("okay" | "ok")))
++        || dart.property("power-domains").map(|p| p.value) != Some(gp)
++    {
++        return Err(Error::DartBinding);
+     }
+     let phy_end = PHY0_BASE.checked_add(PAGE).ok_or(Error::PhyGeometry)?;
+     let rc_end = RC_BASE.checked_add(RC_BYTES).ok_or(Error::RcExtent)?;
+@@ -83,6 +107,18 @@
+                 base: 0x6c1000000,
+                 writable: false,
+             },
++            // RO pages cover common registers, all256 TCR/TTBR slots. No
++            // command, fault-ack, bypass or translation store is authorized.
++            Window {
++                name: "dart0",
++                base: 0x681008000,
++                writable: false,
++            },
++            Window {
++                name: "dart1",
++                base: 0x681009000,
++                writable: false,
++            },
+         ],
+         power_domain_count: old.power_domain_count,
+         pwren_binding: old.pwren_binding,
+--- /dev/null
++++ b/dross/user/pcid/apple/DART.md
+@@ -0,0 +1,127 @@
++# Private read-only DART inventory
++
++Profile `j413-pcie-cold-link-v5` adds exactly two 4 KiB READ-only pages at
++`0x681008000` and `0x681009000` after the existing six fixed windows. The
++inspector additionally requires the source-admitted DART phandle to be enabled
++and bound to the same GP power domain. It issues no DMA, IRQ, DART command,
++translation or maintenance resource and registers no kernel DART group.
++
++The four existing RW port/PHY/root/Wi-Fi configuration pages remain part of the
++trusted native owner's TCB. Their effective restrictions are fixed code paths,
++not per-register kernel ACLs. READ-only physical pages prevent stores through
++those views; they do not prevent reads of another register in the page or prove
++all such reads lack side effects. The producer uses only its source-qualified
++register plan. No raw register offset is accepted from a peer. There is no
++kernel claim of register-level read confinement or a generic device sandbox.
++
++The only new native data operations are private PMGR ReadState RPC and fenced
++32-bit loads. `dart_io::group` rechecks APPCLK/STATUS/RESET/LINKSTS, IDs,
++COMMANDs, bus tuple and fixed placement, reads all 48 header words/all 64 raw RID
++slots/MSICFG/selector and rechecks the anchors. The Engine compares the full
++stable group against its same private chip receipt. Every data load has fresh
++PMGR and whole-group guards before and after it. Control/read values for RID
++slots and MSICFG must also equal that group. PCI_STATUS/PCI_SEC_STATUS use the
++existing stable masks; no status acknowledgement is added.
++
++This uses a separate explicit DART group helper. The legacy configuration
++reader and its 1024-entry trace limit remain unchanged. No trace-disable switch
++or new deadline is introduced. The original `ClockGuard` and exact original
++two-second deadline survive cold link, measured BAR sizing/placement and chip
++identity into the DART phase. Clock checks cannot interrupt a stalled MMIO load;
++the external watchdog/recovery boundary remains mandatory. A late word stays in diagnostics but loses data
++authority; failures cause no retry, register restoration or cleanup store.
++
++The producer first captures PARAMS1–4. Only T8110 geometry with 16 KiB pages,
++1–256 SIDs, nonzero address widths and version below 2.2 expands the plan.
++Version 2.2 moves the error bank beyond this grant; it remains a four-word
++diagnostic. Legacy protection/lock/TLB/fault, all advertised enables/TCR/TTBR
++slots, source-qualified outstanding counters and port MSI/RID/traffic fields
++are read within the two pages. Busy TLB or a pending error stops without an
++acknowledgement. Unknown outstanding-port count stays unknown. A complete
++snapshot can contain inherited translation/bypass/context bits and is never a
++translation, idle, normal-stop or DMA admission.
++
++## Separate private protocol
++
++AWOT remains the EROM/OTP format, handshake and filename. The new optional
++native role `dart-snapshot` is mutually exclusive with `snapshot`. It cannot
++replace hardware, PMGR, pinctrl or radio endpoints. The exporter receives only
++one private snapshot endpoint, with no device resources.
++
++- READY is exactly `AWDO-ready-v1`, with no handles, before hardware work.
++- New frame magic is `AWDO`, version 1, header 96 bytes; flags indicate before
++  group, after group, complete data and a power sample. Fault uses the existing
++  explicit diagnostic fault codes, not Rust enum ordinals.
++- Header records chip/selector, original deadline and chip/start/finish times,
++  guard count and the last raw/measured PMGR observation/guard time. Reserved
++  fields must be zero. A group has 113 little-endian 32-bit words. Each record is
++  area16/offset16/value32/sample-time64. Maximum 614 records make 10828 bytes.
++- CRC32 covers all prior bytes. Exact ordered geometry/plan, record times,
++  before/after stable group, last fresh active power and `2*words+1` successful
++  guard count are required for offline complete-data consistency.
++- Save ACK is 16 bytes: `AWDOSAVE`, frame length 32 and its final CRC32 bytes.
++  It confirms byte preservation, including partial/error frames, not hardware
++  provenance or successful geometry admission.
++
++The static Linux `apple-dart-export` admits `/tmp` as actual RAM via fstatfs,
++creates fresh 0700 `/tmp/dross-wifi-dart` and exclusive 0600
++`wifi-dart.snapshot`, saves and reads back every byte before inspection/ACK.
++Existing paths are refused. It has the ordinary trusted hosted filesystem
++context; it receives no native Files-directory capability and does not turn
++that context into a filesystem sandbox guarantee. The hardware owner receives
++only the private channel, never file/directory authority. Raw values are not
++printed to kmsg. An offline CRC/receipt is not native provenance; physical
++acceptance must independently bind the live endpoint, exact owner, epoch,
++source/artifacts and final saved bytes.
++
++## Qualification and composition
++
++`tools/apple-dart-check/source-check.py` compares the actual Rust geometry and
++ordered plans with pinned fc0a0695 primary C register/mask definitions over 1154
++synthetic cases. It verifies the T8110 table's 256 SID/one TTBR geometry. This is
++a macro/plan differential, not execution of the whole Linux driver or stop
++predicate. The collector tests save/readback failures and distinct framing;
++the production Engine tests every one of 614 load failures, timing/power/group
++loss, original sticky history, inherited contexts and partial-frame retention.
++
++The host `apple-dart-layout` binary executes the actual kernel inspector and
++descriptor producer using object/channel/delegation stubs. It couples all eight
++grants and 23 values to native windows/rights and checks malformed DTs plus RAM
++overlap refusal. It proves grant construction with stubs, not real kernel
++MEM_PHYSICAL enforcement or physical delivery. The native page mapper retains
++its actual Resource/Memory checks and RW/EXEC-denial probes for every RO view.
++
++The four-core RAM fixture uses the real production Engine's synthetic
++cold/BAR/chip history and the exact native group/load helpers over aligned
++owned RAM. Production PMGR Client/Session/Engine perform 1229 real private
++ReadState IPC, with zero provider writes; the original 2s deadline remains in
++force. The actual static hosted peer performs RAM admission, exclusive file
++creation, save/readback and AWDO ACK. CPU/RAM timing is not hardware latency or
++physical MMIO/IRQ/DMA provenance. Host fault tests deliberately exceed the
++remaining budget and require a retained failure, never a rebased deadline.
++
++Run the source/host/coupled tests, then `check-cpu.py` with an explicit immutable
++passed kernel handoff, current checkout's qualified unixd, fresh task target
++directory and persistent primary evidence directory. It records the historical
++kernel artifact identity rather than assuming current main still equals that
++kernel's source cohort. Root will combine accepted profile 5 and subsequent
++kernel changes, build a matching image, then run fresh physical admission.
++
++For physical composition, keep the established trusted PMGR/pinctrl/radio/cold
++owner cohort. Replace the OTP peer with the distinct DART peer:
++
++```text
++channel wifidart
++start apple-dart-export @wifidart=snapshot
++native apple-pcie-link @hardware/apple-pcie-link=hardware @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @linkready=ready @wifidart=dart-snapshot
++wait linkready 4000
++```
++
++The exporter must start before the owner, and existing PMGR/pinctrl readiness
++steps still precede it. Include no generic pcid bootstrap or second snapshot
++peer. The source-matched kernel must issue profile 5's eight grants; a kernel7
++RAM fixture does not issue that hardware capsule. Keep the mandatory physical
++watchdog, recover installed m1n1 and retain all diagnostic bytes. Use no camera.
++There is no firmware, BME/MSI/RID/DMA activation, RF, normal-stop or reclaim
++proof here. Full downstream function/ARI/SR-IOV inventory, inherited DART state,
++MSI interception/reserved IOVA and native drain semantics remain later gates.
+--- a/dross/user/pcid/src/apple/link/bars_tests.rs
++++ b/dross/user/pcid/src/apple/link/bars_tests.rs
+@@ -578,3 +578,6 @@
+         assert_eq!(e.hardware.stores, 0);
+     }
+ }
++
++#[path = "dart_tests.rs"]
++mod dart;
+--- /dev/null
++++ b/dross/user/pcid/src/apple/link/dart_io.rs
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Exact private PMGR RPC and fenced RO load, also exercised over CPU RAM.
++use pcid::apple::link::{DartArea, DartPower, DartRegister, Fault};
++use pcid::apple::{
++    Header,
++    link::{BarSnapshot, ClockGuard},
++};
++fn read(address: u64, deadline: u64, clock: &mut ClockGuard) -> Result<u32, Fault> {
++    clock.observe(dross_rt::sys::clock(), deadline)?;
++    dross_abi::io::device_fence();
++    let value = dross_abi::io::read32(address);
++    dross_abi::io::device_fence();
++    clock.observe(dross_rt::sys::clock(), deadline)?;
++    Ok(value)
++}
++fn fixed(pages: &[u64; 8], deadline: u64, clock: &mut ClockGuard) -> Result<(), Fault> {
++    // Same masks and tuple as ConfigAccess::guard + native_discovery::active.
++    for (offset, set, clear) in [(0x800, 1, 0), (0x804, 1, 0), (0x814, 1, 0), (0x208, 1, 4)] {
++        let raw = read(pages[0] + offset, deadline, clock)?;
++        if raw == u32::MAX || raw & set != set || raw & clear != 0 {
++            return Err(Fault::Hardware);
++        }
++    }
++    for (page, id, command) in [(2, 0x100c106b, 2), (3, 0x443314e4, 2), (4, 0x5f7114e4, 0)] {
++        if read(pages[page], deadline, clock)? != id
++            || read(pages[page] + 4, deadline, clock)? & 0xffff != command
++        {
++            return Err(Fault::Config);
++        }
++    }
++    if read(pages[2] + 0x18, deadline, clock)? & 0xffffff != 0x10100 {
++        return Err(Fault::Bridge);
++    }
++    for (page, offset, expected) in [
++        (2, 0x20, 0xc100c000),
++        (2, 0x24, 0x1fff1),
++        (2, 0x28, 0),
++        (2, 0x2c, 0),
++        (3, 0x10, 0xc1000004),
++        (3, 0x14, 0),
++        (3, 0x18, 0xc0000004),
++        (3, 0x1c, 0),
++    ] {
++        if read(pages[page] + offset, deadline, clock)? != expected {
++            return Err(Fault::Config);
++        }
++    }
++    Ok(())
++}
++/// Each address must be an actual4KiB mapping retained by this private owner.
++/// Separate from legacy bounded config tracing; no trace limit is changed.
++pub unsafe fn group(
++    pages: &[u64; 8],
++    deadline: u64,
++    clock: &mut ClockGuard,
++) -> Result<(BarSnapshot, u32), Fault> {
++    fixed(pages, deadline, clock)?;
++    let mut headers = [Header { words: [0; 16] }; 3];
++    for (header, page) in headers.iter_mut().zip([2, 3, 4]) {
++        for (index, word) in header.words.iter_mut().enumerate() {
++            *word = read(pages[page] + index as u64 * 4, deadline, clock)?;
++        }
++    }
++    let msi_config = read(pages[0] + 0x124, deadline, clock)?;
++    let mut routes = [0; 64];
++    for (index, word) in routes.iter_mut().enumerate() {
++        *word = read(pages[0] + 0x828 + index as u64 * 4, deadline, clock)?;
++    }
++    let selector = read(pages[3] + 0x80, deadline, clock)?;
++    fixed(pages, deadline, clock)?;
++    Ok((
++        BarSnapshot {
++            root: headers[0],
++            wifi: headers[1],
++            bluetooth: headers[2],
++            msi_config,
++            routes,
++        },
++        selector,
++    ))
++}
++pub fn power(client: &mut apple_pmgr::client::Client, deadline: u64) -> Result<DartPower, Fault> {
++    let observation = client
++        .read_state(apple_pmgr::Domain::PcieGp, deadline)
++        .map_err(|_| Fault::Transport)?;
++    Ok(DartPower {
++        raw: observation.raw,
++        measured_ns: observation.measured_ns,
++        uncertain: observation.uncertain,
++    })
++}
++/// Caller owns three valid4KiB READ views. Register construction admits only
++/// the source read set; this is code confinement, not a per-register kernel ACL.
++pub unsafe fn load(dart0: u64, dart1: u64, port: u64, register: DartRegister) -> u32 {
++    let offset = register.offset() as u64;
++    let address = match register.area() {
++        DartArea::Dart => {
++            if offset < 4096 {
++                dart0 + offset
++            } else {
++                dart1 + offset - 4096
++            }
++        }
++        DartArea::Port => port + offset,
++    };
++    dross_abi::io::device_fence();
++    let value = dross_abi::io::read32(address);
++    dross_abi::io::device_fence();
++    value
++}
++
++/// Caller retains the checked mapping set. Shared verbatim by native adapter
++/// and the4-core RAM fixture; a late sample keeps its loaded raw word.
++pub unsafe fn sample(
++    pages: &[u64; 8],
++    register: DartRegister,
++    deadline: u64,
++    clock: &mut ClockGuard,
++) -> pcid::apple::link::Sample<u32> {
++    let mut raw = None;
++    let outcome = (|| {
++        clock.observe(dross_rt::sys::clock(), deadline)?;
++        raw = Some(unsafe { load(pages[6], pages[7], pages[0], register) });
++        clock.observe(dross_rt::sys::clock(), deadline)?;
++        Ok(())
++    })();
++    pcid::apple::link::Sample { raw, outcome }
++}
+--- /dev/null
++++ b/dross/user/pcid/src/apple/link/dart_observe.rs
+@@ -0,0 +1,324 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! One read-only DART diagnostic after this Engine's private chip receipt.
++use super::*;
++use alloc::vec::Vec;
++
++pub const MAX_DART_READS: usize = 614;
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum DartArea {
++    Dart,
++    Port,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DartRegister {
++    area: DartArea,
++    offset: u16,
++}
++impl DartRegister {
++    pub fn new(area: DartArea, offset: u16) -> Result<Self, Fault> {
++        let allowed = match area {
++            DartArea::Dart => {
++                matches!(
++                    offset,
++                    0 | 4 | 8 | 12 | 0x200 | 0x208 | 0x80 | 0x170 | 0x174 | 0x104 | 0x100
++                ) || (0xc00..=0xc1c).contains(&offset)
++                    || (0x1000..=0x17fc).contains(&offset)
++                    || (0x230..=0x23c).contains(&offset)
++            }
++            DartArea::Port => {
++                matches!(
++                    offset,
++                    0x100
++                        | 0x104
++                        | 0x124
++                        | 0x128
++                        | 0x168
++                        | 0x284
++                        | 0x288
++                        | 0x28c
++                        | 0x290
++                        | 0x980
++                        | 0x984
++                ) || (0x828..=0x924).contains(&offset)
++            }
++        };
++        if !allowed || offset & 3 != 0 {
++            return Err(Fault::Hardware);
++        }
++        Ok(Self { area, offset })
++    }
++    pub const fn area(self) -> DartArea {
++        self.area
++    }
++    pub const fn offset(self) -> u16 {
++        self.offset
++    }
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DartGeometry {
++    pub page_shift: u8,
++    pub version: u16,
++    pub pa_width: u8,
++    pub va_width: u8,
++    pub sids: u16,
++    pub clients: u16,
++    pub ports: u8,
++}
++impl DartGeometry {
++    pub fn decode(params: [u32; 4]) -> Result<Self, Fault> {
++        let [p1, p2, p3, p4] = params;
++        let value = Self {
++            page_shift: ((p1 >> 24) & 15) as u8,
++            version: p3 as u16,
++            pa_width: ((p3 >> 24) & 63) as u8,
++            va_width: ((p3 >> 16) & 63) as u8,
++            sids: (p4 & 0x1ff) as u16,
++            clients: ((p4 >> 16) & 0x1ff) as u16,
++            ports: (((p2 >> 16) & 7).max((p2 >> 20) & 7)) as u8,
++        };
++        if params.contains(&u32::MAX)
++            || value.page_shift != 14
++            || !(1..=256).contains(&value.sids)
++            || value.pa_width == 0
++            || value.va_width == 0
++            || value.version >= 0x0202
++        {
++            return Err(Fault::Unsupported);
++        }
++        Ok(value)
++    }
++    pub fn plan(self) -> Result<Vec<DartRegister>, Fault> {
++        if self.page_shift != 14
++            || !(1..=256).contains(&self.sids)
++            || !(1..=63).contains(&self.pa_width)
++            || !(1..=63).contains(&self.va_width)
++            || self.version >= 0x0202
++            || self.ports > 7
++            || self.clients > 511
++        {
++            return Err(Fault::Unsupported);
++        }
++        let mut plan = Vec::new();
++        plan.try_reserve_exact(MAX_DART_READS - 8)
++            .map_err(|_| Fault::Snapshot)?;
++        let mut push = |area, offset| plan.push(DartRegister::new(area, offset).unwrap());
++        for offset in [0x200, 0x208, 0x80, 0x170, 0x174, 0x104, 0x100] {
++            push(DartArea::Dart, offset);
++        }
++        for word in 0..self.sids.div_ceil(32) {
++            push(DartArea::Dart, 0xc00 + 4 * word);
++        }
++        for sid in 0..self.sids {
++            push(DartArea::Dart, 0x1000 + 4 * sid);
++        }
++        for sid in 0..self.sids {
++            push(DartArea::Dart, 0x1400 + 4 * sid);
++        }
++        if (1..=4).contains(&self.ports) {
++            for port in 0..self.ports {
++                push(DartArea::Dart, 0x230 + 4 * port as u16);
++            }
++        }
++        for offset in [0x100, 0x104, 0x124, 0x128, 0x168] {
++            push(DartArea::Port, offset);
++        }
++        for index in 0..64 {
++            push(DartArea::Port, 0x828 + 4 * index);
++        }
++        for offset in [0x284, 0x288, 0x28c, 0x290, 0x980, 0x984] {
++            push(DartArea::Port, offset);
++        }
++        Ok(plan)
++    }
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DartPower {
++    pub raw: u32,
++    pub measured_ns: u64,
++    pub uncertain: bool,
++}
++impl DartPower {
++    pub fn active(self) -> bool {
++        let blocked = (1 << 31) | (1 << 28) | (1 << 11) | (1 << 10);
++        !self.uncertain && self.raw & (blocked | 255) == 255
++    }
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DartWord {
++    pub register: DartRegister,
++    pub value: u32,
++    pub sampled_ns: u64,
++}
++pub trait DartHardware: RegisterHardware {
++    fn dart_group(
++        &mut self,
++        deadline: u64,
++        clock: &mut ClockGuard,
++    ) -> Result<(BarSnapshot, u32), Fault>;
++    fn dart_power(&mut self, deadline: u64) -> Result<DartPower, Fault>;
++    fn dart_read(
++        &mut self,
++        register: DartRegister,
++        deadline: u64,
++        clock: &mut ClockGuard,
++    ) -> Sample<u32>;
++}
++impl<H: DartHardware> Engine<H> {
++    pub fn dart_capture(&self) -> Option<&DartCapture> {
++        self.dart.as_ref()
++    }
++    fn dart_guard(&mut self, expected: BarSnapshot, deadline: u64) -> Result<BarSnapshot, Fault> {
++        let before = self.time(deadline)?;
++        let power = self.hardware.dart_power(deadline);
++        let checked = self.time(deadline)?;
++        let power = power?;
++        self.dart.as_mut().unwrap().last_power = Some(power);
++        if !power.active() || !(before..=checked).contains(&power.measured_ns) {
++            return Err(Fault::Hardware);
++        }
++        let port = self.port(deadline)?;
++        if [port.clock, port.status, port.reset, port.link].contains(&u32::MAX)
++            || port.clock & 1 != 1
++            || port.status & 1 != 1
++            || port.reset & 1 != 1
++            || port.link & 5 != 1
++        {
++            return Err(Fault::Hardware);
++        }
++        let observed = self.hardware.dart_group(deadline, &mut self.clock);
++        self.time(deadline)?;
++        let (group, selector) = observed?;
++        self.dart.as_mut().unwrap().selector = selector;
++        if !snapshot::active_group(group) || !expected.stable_eq(group) {
++            return Err(Fault::Config);
++        }
++        if selector != 0x18000000 {
++            return Err(Fault::Readback);
++        }
++        let now = self.time(deadline)?;
++        let capture = self.dart.as_mut().unwrap();
++        capture.last_guard_ns = now;
++        capture.guards = capture.guards.checked_add(1).ok_or(Fault::Snapshot)?;
++        Ok(group)
++    }
++    fn dart_word(
++        &mut self,
++        expected: BarSnapshot,
++        register: DartRegister,
++        deadline: u64,
++    ) -> Result<u32, Fault> {
++        self.dart_guard(expected, deadline)?;
++        self.time(deadline)?;
++        let mut sample = self.hardware.dart_read(register, deadline, &mut self.clock);
++        let sampled = self.time(deadline);
++        if let Err(fault) = sampled {
++            sample.outcome = Err(fault);
++        }
++        if let Some(value) = sample.raw {
++            let capture = self.dart.as_mut().unwrap();
++            if capture.words.len() >= MAX_DART_READS {
++                return Err(Fault::Snapshot);
++            }
++            capture.words.push(DartWord {
++                register,
++                value,
++                sampled_ns: sampled.unwrap_or(0),
++            });
++        }
++        sample.outcome?;
++        let value = sample.raw.ok_or(Fault::Hardware)?;
++        self.dart_guard(expected, deadline)?;
++        Ok(value)
++    }
++    pub fn observe_dart(&mut self, deadline: u64) -> Result<DartGeometry, Failure> {
++        if self.phase != Phase::ChipIdentified || self.dart.is_some() {
++            if let Some(capture) = self.dart.as_mut() {
++                capture.complete = false;
++                capture.fault = Some(Fault::Reused);
++            }
++            return Err(self.failure(Fault::Reused));
++        }
++        let receipt = self.identified.ok_or_else(|| self.failure(Fault::Reused))?;
++        self.phase = Phase::DartObserving;
++        self.dart = Some(DartCapture::new(
++            receipt.identity.raw,
++            receipt.finished_ns,
++            self.deadline.unwrap_or(0),
++        ));
++        let result = self.observe_dart_inner(receipt, deadline);
++        if let Err(fault) = result {
++            let capture = self.dart.as_mut().unwrap();
++            capture.fault = Some(fault);
++            capture.complete = false;
++        }
++        result.map_err(|fault| self.failure(fault))
++    }
++    fn observe_dart_inner(
++        &mut self,
++        receipt: registers::RegisterReceipt,
++        deadline: u64,
++    ) -> Result<DartGeometry, Fault> {
++        if self.deadline != Some(deadline) {
++            return Err(Fault::Deadline);
++        }
++        let start = self.time(deadline)?;
++        let capture = self.dart.as_mut().unwrap();
++        capture.started_ns = start;
++        capture
++            .words
++            .try_reserve_exact(MAX_DART_READS)
++            .map_err(|_| Fault::Snapshot)?;
++        if receipt.finished_ns > start
++            || receipt.identity.raw != 0x10074387
++            || receipt.selector != 0x18000000
++        {
++            return Err(Fault::Chip);
++        }
++        let before = self.sizing_snapshot(deadline)?;
++        if !snapshot::active_group(before) || !receipt.snapshot.stable_eq(before) {
++            return Err(Fault::Config);
++        }
++        self.dart.as_mut().unwrap().before = Some(before);
++        let mut params = [0; 4];
++        for (index, offset) in [0, 4, 8, 12].into_iter().enumerate() {
++            params[index] =
++                self.dart_word(before, DartRegister::new(DartArea::Dart, offset)?, deadline)?;
++        }
++        let geometry = DartGeometry::decode(params)?;
++        for register in geometry.plan()? {
++            let value = self.dart_word(before, register, deadline)?;
++            if register.area == DartArea::Port {
++                if register.offset == 0x124 && value != before.msi_config {
++                    return Err(Fault::Config);
++                }
++                if (0x828..=0x924).contains(&register.offset)
++                    && value != before.routes[(register.offset as usize - 0x828) / 4]
++                {
++                    return Err(Fault::LiveRoute);
++                }
++            }
++            if register.area == DartArea::Dart
++                && ((register.offset == 0x80 || register.offset == 0x100) && value & (1 << 31) != 0)
++            {
++                return Err(Fault::Hardware);
++            }
++        }
++        let mut after_params = [0; 4];
++        for (index, offset) in [0, 4, 8, 12].into_iter().enumerate() {
++            after_params[index] =
++                self.dart_word(before, DartRegister::new(DartArea::Dart, offset)?, deadline)?;
++        }
++        if after_params != params {
++            return Err(Fault::Readback);
++        }
++        let after = self.dart_guard(before, deadline)?;
++        let finished = self.time(deadline)?;
++        let capture = self.dart.as_mut().unwrap();
++        capture.after = Some(after);
++        capture.finished_ns = finished;
++        capture.complete = true;
++        capture.qualified_data().map_err(|_| Fault::Snapshot)?;
++        self.phase = Phase::DartObserved;
++        Ok(geometry)
++    }
++}
+--- /dev/null
++++ b/dross/user/pcid/src/apple/link/dart_snapshot.rs
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! AWDO is a private DART diagnostic, separate from the unchanged AWOT codec.
++//! Offline consistency never establishes live hardware provenance or DMA safety.
++use super::*;
++use alloc::vec::Vec;
++const HEADER: usize = 96;
++const GROUP: usize = 452;
++pub const MAX_DART_FRAME: usize = HEADER + 2 * GROUP + MAX_DART_READS * 16 + 4;
++pub const DART_READY: &[u8] = b"AWDO-ready-v1";
++pub const DART_FILE: &str = "wifi-dart.snapshot";
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum DartDataError {
++    Malformed,
++    Incomplete,
++    Time,
++    Group,
++    Plan,
++}
++#[derive(Clone, Debug)]
++pub struct DartCapture {
++    pub chip: u32,
++    pub chip_finished_ns: u64,
++    pub started_ns: u64,
++    pub finished_ns: u64,
++    pub deadline: u64,
++    pub selector: u32,
++    pub before: Option<BarSnapshot>,
++    pub after: Option<BarSnapshot>,
++    pub words: Vec<DartWord>,
++    pub guards: u32,
++    pub last_power: Option<DartPower>,
++    pub last_guard_ns: u64,
++    pub complete: bool,
++    pub fault: Option<Fault>,
++}
++impl DartCapture {
++    pub(super) fn new(chip: u32, chip_finished_ns: u64, deadline: u64) -> Self {
++        Self {
++            chip,
++            chip_finished_ns,
++            started_ns: 0,
++            finished_ns: 0,
++            deadline,
++            selector: 0,
++            before: None,
++            after: None,
++            words: Vec::new(),
++            guards: 0,
++            last_power: None,
++            last_guard_ns: 0,
++            complete: false,
++            fault: None,
++        }
++    }
++    pub fn encode(&self) -> Result<Vec<u8>, DartDataError> {
++        if self.words.len() > MAX_DART_READS {
++            return Err(DartDataError::Malformed);
++        }
++        let flags = u32::from(self.before.is_some())
++            | u32::from(self.after.is_some()) << 1
++            | u32::from(self.complete) << 2
++            | u32::from(self.last_power.is_some()) << 3;
++        let len = HEADER
++            + usize::from(self.before.is_some()) * GROUP
++            + self.words.len() * 16
++            + usize::from(self.after.is_some()) * GROUP
++            + 4;
++        let mut b = alloc::vec![0;HEADER];
++        b[..4].copy_from_slice(b"AWDO");
++        for (at, value) in [
++            (4, 1u16),
++            (6, HEADER as u16),
++            (16, snapshot::fault_code(self.fault)),
++            (18, self.words.len() as u16),
++        ] {
++            b[at..at + 2].copy_from_slice(&value.to_le_bytes());
++        }
++        for (at, value) in [
++            (8, len as u32),
++            (12, flags),
++            (20, self.chip),
++            (24, self.selector),
++            (64, self.guards),
++        ] {
++            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
++        }
++        for (at, value) in [
++            (32, self.started_ns),
++            (40, self.finished_ns),
++            (48, self.deadline),
++            (56, self.chip_finished_ns),
++            (88, self.last_guard_ns),
++        ] {
++            b[at..at + 8].copy_from_slice(&value.to_le_bytes());
++        }
++        if let Some(power) = self.last_power {
++            b[72..76].copy_from_slice(&power.raw.to_le_bytes());
++            b[76..80].copy_from_slice(&u32::from(power.uncertain).to_le_bytes());
++            b[80..88].copy_from_slice(&power.measured_ns.to_le_bytes());
++        }
++        if let Some(group) = self.before {
++            snapshot::group_write(&mut b, group);
++        }
++        for word in &self.words {
++            b.extend_from_slice(
++                &(match word.register.area() {
++                    DartArea::Dart => 0u16,
++                    DartArea::Port => 1,
++                })
++                .to_le_bytes(),
++            );
++            b.extend_from_slice(&word.register.offset().to_le_bytes());
++            b.extend_from_slice(&word.value.to_le_bytes());
++            b.extend_from_slice(&word.sampled_ns.to_le_bytes());
++        }
++        if let Some(group) = self.after {
++            snapshot::group_write(&mut b, group);
++        }
++        let crc = snapshot_crc32(&b);
++        b.extend_from_slice(&crc.to_le_bytes());
++        debug_assert_eq!(b.len(), len);
++        Ok(b)
++    }
++    pub fn decode(b: &[u8]) -> Result<Self, DartDataError> {
++        let bad = || DartDataError::Malformed;
++        if b.len() < HEADER + 4 || b.len() > MAX_DART_FRAME || &b[..4] != b"AWDO" {
++            return Err(bad());
++        }
++        let short = |at| u16::from_le_bytes(b[at..at + 2].try_into().unwrap());
++        let word = |at| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
++        let long = |at| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
++        if short(4) != 1
++            || short(6) != HEADER as u16
++            || word(8) as usize != b.len()
++            || word(12) & !15 != 0
++            || word(28) != 0
++            || word(68) != 0
++            || word(b.len() - 4) != snapshot_crc32(&b[..b.len() - 4])
++            || short(18) as usize > MAX_DART_READS
++            || word(76) > 1
++        {
++            return Err(bad());
++        }
++        let flags = word(12);
++        let count = short(18) as usize;
++        let expected = HEADER
++            + usize::from(flags & 1 != 0) * GROUP
++            + count * 16
++            + usize::from(flags & 2 != 0) * GROUP
++            + 4;
++        if b.len() != expected || flags & 8 == 0 && b[72..88] != [0; 16] {
++            return Err(bad());
++        }
++        let fault = snapshot::decode_fault(short(16)).map_err(|_| bad())?;
++        let mut at = HEADER;
++        let before = (flags & 1 != 0).then(|| snapshot::group_read(b, &mut at));
++        let mut words = Vec::new();
++        words.try_reserve_exact(count).map_err(|_| bad())?;
++        for _ in 0..count {
++            let area = match short(at) {
++                0 => DartArea::Dart,
++                1 => DartArea::Port,
++                _ => return Err(bad()),
++            };
++            let register = DartRegister::new(area, short(at + 2)).map_err(|_| bad())?;
++            words.push(DartWord {
++                register,
++                value: word(at + 4),
++                sampled_ns: long(at + 8),
++            });
++            at += 16;
++        }
++        let after = (flags & 2 != 0).then(|| snapshot::group_read(b, &mut at));
++        Ok(Self {
++            chip: word(20),
++            chip_finished_ns: long(56),
++            started_ns: long(32),
++            finished_ns: long(40),
++            deadline: long(48),
++            selector: word(24),
++            before,
++            after,
++            words,
++            guards: word(64),
++            last_power: (flags & 8 != 0).then(|| DartPower {
++                raw: word(72),
++                uncertain: word(76) != 0,
++                measured_ns: long(80),
++            }),
++            last_guard_ns: long(88),
++            complete: flags & 4 != 0,
++            fault,
++        })
++    }
++    pub fn qualified_data(&self) -> Result<DartGeometry, DartDataError> {
++        if !self.complete
++            || self.fault.is_some()
++            || self.chip != 0x10074387
++            || self.selector != 0x18000000
++            || self.words.len() < 8
++        {
++            return Err(DartDataError::Incomplete);
++        }
++        if self.chip_finished_ns > self.started_ns
++            || self.started_ns > self.finished_ns
++            || self.finished_ns == 0
++            || self.finished_ns >= self.deadline
++            || self.deadline == u64::MAX
++            || self.deadline - self.started_ns > MAX_RUN_NS
++        {
++            return Err(DartDataError::Time);
++        }
++        let before = self.before.ok_or(DartDataError::Incomplete)?;
++        let after = self.after.ok_or(DartDataError::Incomplete)?;
++        if !snapshot::active_group(before)
++            || !snapshot::active_group(after)
++            || !before.stable_eq(after)
++        {
++            return Err(DartDataError::Group);
++        }
++        let params = core::array::from_fn(|i| self.words[i].value);
++        let geometry = DartGeometry::decode(params).map_err(|_| DartDataError::Plan)?;
++        let mut plan = Vec::new();
++        for offset in [0, 4, 8, 12] {
++            plan.push(DartRegister::new(DartArea::Dart, offset).unwrap());
++        }
++        plan.extend(geometry.plan().map_err(|_| DartDataError::Plan)?);
++        for offset in [0, 4, 8, 12] {
++            plan.push(DartRegister::new(DartArea::Dart, offset).unwrap());
++        }
++        if plan.len() != self.words.len() || self.guards != 2 * self.words.len() as u32 + 1 {
++            return Err(DartDataError::Plan);
++        }
++        let mut last = self.started_ns;
++        for (register, word) in plan.into_iter().zip(&self.words) {
++            if register != word.register
++                || word.sampled_ns < last
++                || word.sampled_ns > self.finished_ns
++            {
++                return Err(DartDataError::Plan);
++            }
++            if register.area() == DartArea::Dart
++                && matches!(register.offset(), 0x80 | 0x100)
++                && word.value & (1 << 31) != 0
++            {
++                return Err(DartDataError::Incomplete);
++            }
++            if register.area() == DartArea::Port {
++                if register.offset() == 0x124 && word.value != before.msi_config {
++                    return Err(DartDataError::Group);
++                }
++                if (0x828..=0x924).contains(&register.offset())
++                    && word.value != before.routes[(register.offset() as usize - 0x828) / 4]
++                {
++                    return Err(DartDataError::Group);
++                }
++            }
++            last = word.sampled_ns;
++        }
++        if self.words[self.words.len() - 4..]
++            .iter()
++            .map(|w| w.value)
++            .ne(params)
++        {
++            return Err(DartDataError::Plan);
++        }
++        let power = self.last_power.ok_or(DartDataError::Incomplete)?;
++        if !power.active()
++            || !(last..=self.last_guard_ns).contains(&power.measured_ns)
++            || self.last_guard_ns > self.finished_ns
++        {
++            return Err(DartDataError::Time);
++        }
++        Ok(geometry)
++    }
++}
++pub fn dart_saved_ack(frame: &[u8]) -> Option<[u8; 16]> {
++    if frame.len() < 4 || frame.len() > dross_abi::MSG_BYTES {
++        return None;
++    }
++    let mut ack = [0; 16];
++    ack[..8].copy_from_slice(b"AWDOSAVE");
++    ack[8..12].copy_from_slice(&(frame.len() as u32).to_le_bytes());
++    ack[12..].copy_from_slice(&frame[frame.len() - 4..]);
++    Some(ack)
++}
+--- /dev/null
++++ b/dross/user/pcid/src/apple/link/dart_tests.rs
+@@ -0,0 +1,479 @@
++//! Real Engine over CPU fixtures only; no synthetic value is hardware evidence.
++use super::*;
++struct DModel {
++    base: BarsModel,
++    params: [u32; 4],
++    reads: Vec<DartRegister>,
++    guards: usize,
++    fail: Option<usize>,
++    late: Option<(usize, u64)>,
++    drift: Option<(usize, usize)>,
++    guard_bad: Option<(usize, usize)>,
++    guard_cost: u64,
++    change_params: bool,
++    override_word: Option<(DartRegister, u32)>,
++    group_calls: usize,
++    group_fail: Option<usize>,
++}
++impl DModel {
++    fn new() -> Self {
++        let mut base = BarsModel::new();
++        base.masks = [0xffff0004, 0xff000004];
++        base.headers[0].words[9] = 0x00010001;
++        base.chip_raw = 0x10074387;
++        Self {
++            base,
++            params: [
++                14 << 24,
++                (2 << 16) | (4 << 20),
++                (42 << 24) | (32 << 16) | 0x0200,
++                (8 << 16) | 256,
++            ],
++            reads: Vec::new(),
++            guards: 0,
++            fail: None,
++            late: None,
++            drift: None,
++            guard_bad: None,
++            guard_cost: 1,
++            change_params: false,
++            override_word: None,
++            group_calls: 0,
++            group_fail: None,
++        }
++    }
++    fn identified() -> Engine<Self> {
++        let mut e = Engine::new(Self::new());
++        e.bring_up(MAX_RUN_NS).unwrap();
++        e.number_root_bus(MAX_RUN_NS).unwrap();
++        e.size_wifi_bars(MAX_RUN_NS).unwrap();
++        e.identify_chip(MAX_RUN_NS).unwrap();
++        e
++    }
++    fn stores(&self) -> usize {
++        self.base.stores
++            + self.base.config_stores
++            + self
++                .base
++                .core
++                .events
++                .iter()
++                .filter(|(_, e)| matches!(e, super::super::Event::Write(_)))
++                .count()
++    }
++}
++impl Hardware for DModel {
++    fn now(&mut self) -> u64 {
++        self.base.now()
++    }
++    fn wait_until(&mut self, d: u64) -> Result<(), Fault> {
++        self.base.wait_until(d)
++    }
++    fn read(&mut self, r: Register) -> Result<u32, Fault> {
++        self.base.read(r)
++    }
++    fn route(&mut self, i: usize) -> Result<u32, Fault> {
++        self.base.route(i)
++    }
++    fn write(&mut self, a: Action, d: u64, c: &mut ClockGuard) -> Result<(), Fault> {
++        self.base.write(a, d, c)
++    }
++    fn gpio_state(&mut self, d: u64) -> Result<GpioState, Fault> {
++        self.base.gpio_state(d)
++    }
++    fn radio_state(&mut self, d: u64) -> Result<RadioState, Fault> {
++        self.base.radio_state(d)
++    }
++    fn ensure_pcie_on(&mut self, d: u64) -> Result<(), Fault> {
++        self.base.ensure_pcie_on(d)
++    }
++    fn assert_reset(&mut self, d: u64) -> Result<GpioState, Fault> {
++        self.base.assert_reset(d)
++    }
++    fn ensure_radio_on(&mut self, d: u64) -> Result<RadioState, Fault> {
++        self.base.ensure_radio_on(d)
++    }
++    fn deassert_reset(&mut self, d: u64) -> Result<GpioState, Fault> {
++        self.base.deassert_reset(d)
++    }
++}
++impl ReadHost for DModel {
++    fn port32(&mut self, o: u16) -> Result<u32, apple::Error> {
++        self.base.port32(o)
++    }
++    fn config32(&mut self, b: u16, o: u16) -> Result<u32, apple::Error> {
++        self.base.config32(b, o)
++    }
++}
++impl BarHardware for DModel {
++    fn size_word(&mut self, w: BarWord, d: u64, c: &mut ClockGuard) -> Result<WordSize, Fault> {
++        self.base.size_word(w, d, c)
++    }
++}
++impl RegisterHardware for DModel {
++    fn configure(&mut self, a: ConfigAction, d: u64, c: &mut ClockGuard) -> Result<(), Fault> {
++        self.base.configure(a, d, c)
++    }
++    fn chip_id(&mut self, d: u64, c: &mut ClockGuard) -> Result<u32, Fault> {
++        self.base.chip_id(d, c)
++    }
++}
++
++impl DartHardware for DModel {
++    fn dart_group(&mut self, _: u64, _: &mut ClockGuard) -> Result<(BarSnapshot, u32), Fault> {
++        self.group_calls += 1;
++        if self.group_fail == Some(self.group_calls) {
++            return Err(Fault::Transport);
++        }
++        self.base.core.now += 1;
++        Ok((
++            BarSnapshot {
++                root: self.base.headers[0],
++                wifi: self.base.headers[1],
++                bluetooth: self.base.headers[2],
++                msi_config: self.base.core.words[Register::MsiConfig as usize],
++                routes: self.base.core.routes,
++            },
++            self.base.selector,
++        ))
++    }
++
++    fn dart_power(&mut self, _: u64) -> Result<DartPower, Fault> {
++        self.guards += 1;
++        self.base.core.now += self.guard_cost;
++        let mut p = DartPower {
++            raw: 255,
++            measured_ns: self.base.core.now,
++            uncertain: false,
++        };
++        if let Some((at, kind)) = self.guard_bad {
++            if at == self.guards {
++                match kind {
++                    0 => p.raw = 0,
++                    1 => p.uncertain = true,
++                    2 => p.measured_ns = 0,
++                    3 => return Err(Fault::Transport),
++                    _ => unreachable!(),
++                }
++            }
++        }
++        Ok(p)
++    }
++    fn dart_read(&mut self, r: DartRegister, _: u64, _: &mut ClockGuard) -> Sample<u32> {
++        self.reads.push(r);
++        let at = self.reads.len();
++        self.base.core.now += 1;
++        if self.fail == Some(at) {
++            return Sample::failed(Fault::Transport);
++        }
++        let value = if r.area() == DartArea::Dart && r.offset() < 16 {
++            let mut v = self.params[r.offset() as usize / 4];
++            if self.change_params && at > 4 {
++                v ^= 1;
++            }
++            v
++        } else if r.area() == DartArea::Port && (0x828..=0x924).contains(&r.offset()) {
++            self.base.core.routes[(r.offset() as usize - 0x828) / 4]
++        } else {
++            0
++        };
++        let value = if let Some((register, raw)) = self.override_word {
++            if register == r { raw } else { value }
++        } else {
++            value
++        };
++        if let Some((when, kind)) = self.drift {
++            if when == at {
++                match kind {
++                    0 => self.base.headers[2].words[4] ^= 0x1000,
++                    1 => self.base.core.routes[8] ^= 1,
++                    2 => self.base.headers[1].words[1] |= 4,
++                    3 => self.base.selector ^= 0x1000,
++                    4 => {
++                        self.base.core.words[Register::LinkStatus as usize] = 0;
++                        self.base.core.link = u64::MAX
++                    }
++                    _ => unreachable!(),
++                }
++            }
++        }
++        if let Some((when, now)) = self.late {
++            if when == at {
++                self.base.core.now = now;
++            }
++        }
++        Sample {
++            raw: Some(value),
++            outcome: Ok(()),
++        }
++    }
++}
++#[test]
++fn exact_maximum_plan_frame_and_no_new_store() {
++    let mut e = DModel::identified();
++    let stores = e.hardware.stores();
++    let g = e.observe_dart(MAX_RUN_NS).unwrap();
++    assert_eq!(g.sids, 256);
++    let c = e.dart_capture().unwrap();
++    assert_eq!(c.words.len(), MAX_DART_READS);
++    assert_eq!(c.guards, 1229);
++    assert_eq!(e.hardware.stores(), stores);
++    let frame = c.encode().unwrap();
++    assert_eq!(frame.len(), MAX_DART_FRAME);
++    let c = DartCapture::decode(&frame).unwrap();
++    assert_eq!(c.qualified_data(), Ok(g));
++    assert!(DiscoveryCapture::decode(&frame).is_err());
++    assert_eq!(&dart_saved_ack(&frame).unwrap()[..8], b"AWDOSAVE");
++    for end in 0..frame.len() {
++        assert!(DartCapture::decode(&frame[..end]).is_err());
++    }
++}
++#[test]
++fn each_sid_count_uses_exact_enable_and_tcr_ttbr_bounds() {
++    for sids in [1, 31, 32, 33, 64, 255, 256] {
++        let mut e = DModel::identified();
++        e.hardware.params[3] = sids;
++        e.observe_dart(MAX_RUN_NS).unwrap();
++        let c = e.dart_capture().unwrap();
++        assert!(c.qualified_data().is_ok());
++        assert_eq!(
++            c.words
++                .iter()
++                .filter(|w| w.register.area() == DartArea::Dart
++                    && (0x1000..0x1400).contains(&w.register.offset()))
++                .count(),
++            sids as usize
++        );
++        assert_eq!(
++            c.words
++                .iter()
++                .filter(|w| w.register.area() == DartArea::Dart
++                    && (0x1400..0x1800).contains(&w.register.offset()))
++                .count(),
++            sids as usize
++        );
++    }
++}
++#[test]
++fn every_load_failure_stops_once_and_preserves_existing_raw() {
++    for at in 1..=MAX_DART_READS {
++        let mut e = DModel::identified();
++        let stores = e.hardware.stores();
++        e.hardware.fail = Some(at);
++        assert_eq!(
++            e.observe_dart(MAX_RUN_NS).unwrap_err().fault,
++            Fault::Transport
++        );
++        let c = e.dart_capture().unwrap();
++        assert_eq!(c.words.len(), at - 1);
++        assert!(!c.complete);
++        assert!(e.retained());
++        assert_eq!(e.hardware.reads.len(), at);
++        assert_eq!(e.hardware.stores(), stores);
++        assert!(e.observe_dart(MAX_RUN_NS).is_err());
++        assert_eq!(e.hardware.reads.len(), at);
++    }
++}
++#[test]
++fn post_load_deadline_regression_and_changed_group_keep_diagnostic_value() {
++    for at in [1, 4, MAX_DART_READS] {
++        for now in [0, MAX_RUN_NS] {
++            let mut e = DModel::identified();
++            e.hardware.late = Some((at, now));
++            assert!(e.observe_dart(MAX_RUN_NS).is_err());
++            let c = e.dart_capture().unwrap();
++            assert_eq!(c.words.len(), at);
++            assert!(!c.complete);
++            assert_eq!(e.hardware.reads.len(), at);
++        }
++    }
++    for kind in 0..5 {
++        let mut e = DModel::identified();
++        let stores = e.hardware.stores();
++        e.hardware.drift = Some((3, kind));
++        assert!(e.observe_dart(MAX_RUN_NS).is_err());
++        assert_eq!(e.dart_capture().unwrap().words.len(), 3);
++        assert_eq!(e.hardware.stores(), stores);
++    }
++}
++#[test]
++fn fresh_private_power_required_pre_post_and_at_final_guard() {
++    for at in [1, 2, 1229] {
++        for kind in 0..4 {
++            let mut e = DModel::identified();
++            let stores = e.hardware.stores();
++            e.hardware.guard_bad = Some((at, kind));
++            assert!(e.observe_dart(MAX_RUN_NS).is_err());
++            assert!(!e.dart_capture().unwrap().complete);
++            assert_eq!(e.hardware.guards, at);
++            assert_eq!(e.hardware.stores(), stores);
++        }
++    }
++}
++#[test]
++fn version_or_geometry_failure_keeps_four_parameters_without_bank_read() {
++    for (index, value) in [
++        (0, u32::MAX),
++        (0, 12 << 24),
++        (2, (42 << 24) | (32 << 16) | 0x202),
++        (2, (42 << 24) | (32 << 16) | 0x204),
++        (3, 0),
++        (3, 257),
++    ] {
++        let mut e = DModel::identified();
++        e.hardware.params[index] = value;
++        assert_eq!(
++            e.observe_dart(MAX_RUN_NS).unwrap_err().fault,
++            Fault::Unsupported
++        );
++        assert_eq!(e.hardware.reads.len(), 4);
++        assert_eq!(e.dart_capture().unwrap().words.len(), 4);
++    }
++}
++#[test]
++fn slow_maximum_guards_cannot_rebase_original_budget() {
++    let mut e = DModel::identified();
++    e.hardware.guard_cost = 2_000_000;
++    assert_eq!(
++        e.observe_dart(MAX_RUN_NS).unwrap_err().fault,
++        Fault::Deadline
++    );
++    assert!(e.hardware.reads.len() < MAX_DART_READS);
++    let count = e.hardware.reads.len();
++    assert!(e.observe_dart(2 * MAX_RUN_NS).is_err());
++    assert_eq!(e.hardware.reads.len(), count);
++    let mut e = DModel::identified();
++    assert_eq!(
++        e.observe_dart(MAX_RUN_NS + 1).unwrap_err().fault,
++        Fault::Deadline
++    );
++    assert!(e.hardware.reads.is_empty());
++}
++#[test]
++fn private_phase_and_sticky_history_cannot_be_bypassed() {
++    let mut e = Engine::new(DModel::new());
++    assert_eq!(e.observe_dart(MAX_RUN_NS).unwrap_err().fault, Fault::Reused);
++    assert!(e.hardware.reads.is_empty());
++    let mut e = DModel::identified();
++    e.hardware.base.core.now = 0;
++    assert_eq!(e.observe_dart(MAX_RUN_NS).unwrap_err().fault, Fault::Clock);
++    assert!(e.hardware.reads.is_empty());
++    assert!(e.retained());
++    let mut e = DModel::identified();
++    e.hardware.change_params = true;
++    assert_eq!(
++        e.observe_dart(MAX_RUN_NS).unwrap_err().fault,
++        Fault::Readback
++    );
++    assert!(!e.dart_capture().unwrap().complete);
++}
++
++#[test]
++fn observed_busy_fault_or_changed_raw_route_stops_without_acknowledgement() {
++    for (area, offset, value) in [
++        (DartArea::Dart, 0x80, 0x80000000),
++        (DartArea::Dart, 0x100, 0x80000000),
++        (DartArea::Port, 0x124, 1),
++        (DartArea::Port, 0x828, 0x80000100),
++    ] {
++        let mut e = DModel::identified();
++        let stores = e.hardware.stores();
++        let register = DartRegister::new(area, offset).unwrap();
++        e.hardware.override_word = Some((register, value));
++        assert!(e.observe_dart(MAX_RUN_NS).is_err());
++        let c = e.dart_capture().unwrap();
++        assert_eq!(c.words.last().unwrap().value, value);
++        assert_eq!(c.words.last().unwrap().register, register);
++        assert!(!c.complete);
++        assert_eq!(e.hardware.stores(), stores);
++    }
++}
++#[test]
++fn inherited_context_bits_are_observed_without_a_dma_or_stop_claim() {
++    for (offset, value) in [(0xc00, 3), (0x1000, 7), (0x1400, 0x12340001)] {
++        let mut e = DModel::identified();
++        let stores = e.hardware.stores();
++        let register = DartRegister::new(DartArea::Dart, offset).unwrap();
++        e.hardware.override_word = Some((register, value));
++        e.observe_dart(MAX_RUN_NS).unwrap();
++        let c = e.dart_capture().unwrap();
++        assert!(
++            c.words
++                .iter()
++                .any(|w| w.register == register && w.value == value)
++        );
++        assert_eq!(e.hardware.stores(), stores);
++        assert!(e.retained());
++    }
++}
++
++#[test]
++fn pre_post_final_group_transport_loss_withholds_complete_and_stops() {
++    for at in [1, 2, 1229] {
++        let mut e = DModel::identified();
++        let stores = e.hardware.stores();
++        e.hardware.group_fail = Some(at);
++        assert_eq!(
++            e.observe_dart(MAX_RUN_NS).unwrap_err().fault,
++            Fault::Transport
++        );
++        let c = e.dart_capture().unwrap();
++        assert!(!c.complete);
++        assert_eq!(e.hardware.group_calls, at);
++        assert_eq!(e.hardware.stores(), stores);
++        assert_eq!(
++            c.words.len(),
++            if at == 1 {
++                0
++            } else if at == 2 {
++                1
++            } else {
++                MAX_DART_READS
++            }
++        );
++    }
++}
++#[test]
++fn awdo_consistency_rejects_mutated_controls_records_time_and_header() {
++    let mut e = DModel::identified();
++    e.observe_dart(MAX_RUN_NS).unwrap();
++    let capture = e.dart_capture().unwrap().clone();
++    let frame = capture.encode().unwrap();
++    for at in [0usize, 4, 6, 8, 12, 16, 18, 28, 68, 76, frame.len() - 1] {
++        let mut b = frame.clone();
++        b[at] ^= 0x80;
++        let end = b.len() - 4;
++        if at < end {
++            let crc = snapshot_crc32(&b[..end]);
++            b[end..].copy_from_slice(&crc.to_le_bytes());
++        }
++        assert!(DartCapture::decode(&b).is_err());
++    }
++    for kind in 0..10 {
++        let mut c = capture.clone();
++        match kind {
++            0 => c.guards += 1,
++            1 => c.words.swap(0, 1),
++            2 => c.selector ^= 0x1000,
++            3 => c.last_power.as_mut().unwrap().uncertain = true,
++            4 => c.last_power.as_mut().unwrap().measured_ns = 0,
++            5 => c.after.as_mut().unwrap().bluetooth.words[1] |= 4,
++            6 => {
++                c.words
++                    .iter_mut()
++                    .find(|w| w.register.area() == DartArea::Port && w.register.offset() == 0x124)
++                    .unwrap()
++                    .value = 1
++            }
++            7 => {
++                c.words.pop();
++            }
++            8 => c.words[7].sampled_ns = c.deadline,
++            9 => c.complete = false,
++            _ => unreachable!(),
++        };
++        let decoded = DartCapture::decode(&c.encode().unwrap()).unwrap();
++        assert!(decoded.qualified_data().is_err());
++        assert_eq!(decoded.words.len(), c.words.len());
++    }
++}
+--- a/dross/user/pcid/src/apple/link/main.rs
++++ b/dross/user/pcid/src/apple/link/main.rs
+@@ -100,6 +100,28 @@
+         }
+     }
+     fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
++        if engine.custody().dart_requested() {
++            let result = engine.observe_dart(deadline);
++            match result {
++                Ok(geometry) => println!(
++                    "apple-pcie-link: DART read-only geometry {geometry:?}; no translation, DMA, stop or RF admission"
++                ),
++                Err(error) => println!(
++                    "apple-pcie-link: DART STOP {error:?}; no retry, fault acknowledgement or cleanup stores"
++                ),
++            }
++            let saved = match engine.dart_capture() {
++                Some(capture) => engine.custody().publish_dart(capture),
++                None => Err(dross_rt::Error::InvalidArgs),
++            };
++            if result.is_err() || saved.is_err() {
++                println!(
++                    "apple-pcie-link: DART private diagnostic saved={saved:?}; group retained"
++                );
++                return;
++            }
++            println!("apple-pcie-link: DART private snapshot saved/readback ACK; observation only");
++        }
+         if engine.custody().discovery_requested() {
+             let result = engine.discover(deadline);
+             match result {
+@@ -143,6 +165,7 @@
+         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
+         let hardware = Native::new(seed, Pins(pins))?;
+         hardware.snapshot_admission()?;
++        hardware.dart_admission()?;
+         let mut engine = Engine::new(hardware);
+         let deadline = sys::clock()
+             .checked_add(MAX_RUN_NS)
+--- a/dross/user/pcid/src/apple/link/native.rs
++++ b/dross/user/pcid/src/apple/link/native.rs
+@@ -16,6 +16,8 @@
+ #[cfg(target_arch = "aarch64")]
+ #[path = "command.rs"]
+ mod command;
++#[path = "native_dart.rs"]
++mod dart;
+ #[path = "native_discovery.rs"]
+ mod discovery;
+ 
+@@ -88,11 +90,13 @@
+     meta.handles.iter().all(|v| {
+         matches!(
+             v.0.as_str(),
+-            "hardware" | "pmgr" | "pinctrl" | "radio" | "ready" | "snapshot"
++            "hardware" | "pmgr" | "pinctrl" | "radio" | "ready" | "snapshot" | "dart-snapshot"
+         )
+-    }) && ["hardware", "pmgr", "pinctrl", "radio"]
+-        .iter()
+-        .all(|name| meta.handles.iter().any(|v| v.0 == *name))
++    }) && !(meta.handles.iter().any(|h| h.0 == "snapshot")
++        && meta.handles.iter().any(|h| h.0 == "dart-snapshot"))
++        && ["hardware", "pmgr", "pinctrl", "radio"]
++            .iter()
++            .all(|name| meta.handles.iter().any(|v| v.0 == *name))
+ }
+ 
+ struct MmioPage {
+@@ -240,6 +244,7 @@
+     pub radio: OwnedHandle,
+     pub ready: Option<OwnedHandle>,
+     pub snapshot: Option<OwnedHandle>,
++    pub dart_snapshot: Option<OwnedHandle>,
+ }
+ 
+ /// The fixed sizing path revalidates link, identity, the fixed bus tuple and
+@@ -446,6 +451,11 @@
+             radio: take(&mut seed, &meta, "radio")?,
+             ready: if meta.handles.iter().any(|v| v.0 == "ready") {
+                 Some(take(&mut seed, &meta, "ready")?)
++            } else {
++                None
++            },
++            dart_snapshot: if meta.handles.iter().any(|v| v.0 == "dart-snapshot") {
++                Some(take(&mut seed, &meta, "dart-snapshot")?)
+             } else {
+                 None
+             },
+@@ -466,6 +476,9 @@
+         if let Some(c) = &out.ready {
+             channel(c, rights::WRITE)?;
+         }
++        if let Some(c) = &out.dart_snapshot {
++            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
++        }
+         if let Some(c) = &out.snapshot {
+             channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
+         }
+@@ -481,6 +494,7 @@
+     pins: P,
+     ready: Option<OwnedHandle>,
+     snapshot: Option<OwnedHandle>,
++    dart_snapshot: Option<OwnedHandle>,
+     trace: Vec<(u16, u16, u32)>,
+     seen_registers: u16,
+ }
+@@ -493,6 +507,7 @@
+             radio,
+             ready,
+             snapshot,
++            dart_snapshot,
+         } = seed;
+         // Require the caller to move the checked endpoint into the real fixed
+         // pinctrl Client before supplying P; no duplicate raw owner or alias.
+@@ -507,7 +522,7 @@
+             return Err(Error::InvalidArgs);
+         }
+         let meta = metadata(message.bytes(), message.handle_count())?;
+-        if meta.values.len() != 19
++        if meta.values.len() != 23
+             || meta.value_u64("chip") != Some(0x8112)
+             || meta.value("board") != Some("apple,j413")
+             || meta.value("profile") != Some(link::PROFILE)
+@@ -544,6 +559,7 @@
+             pins,
+             ready,
+             snapshot,
++            dart_snapshot,
+             trace: {
+                 let mut trace = Vec::new();
+                 trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
+@@ -834,7 +850,7 @@
+     #[test]
+     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
+         let mut text = alloc::string::String::from(
+-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v4\nversion 4\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
++            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v5\nversion 5\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+         );
+         for w in link::WINDOWS {
+             text.push_str(&format!(
+@@ -846,8 +862,8 @@
+                 link::PAGE_BYTES
+             ));
+         }
+-        let meta = metadata(text.as_bytes(), 6).unwrap();
+-        assert_eq!(meta.values.len(), 19);
++        let meta = metadata(text.as_bytes(), link::WINDOWS.len()).unwrap();
++        assert_eq!(meta.values.len(), 23);
+         assert_eq!(meta.value("profile"), Some(link::PROFILE));
+         assert_eq!(meta.value_u64("version"), Some(link::VERSION));
+         assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));
+@@ -903,3 +919,23 @@
+         assert!(metadata(format!("{owners}@snapshot\n@snapshot\n").as_bytes(), 6).is_err());
+     }
+ }
++
++#[cfg(test)]
++mod dart_seed_tests {
++    use super::*;
++    #[test]
++    fn distinct_dart_endpoint_never_aliases_or_substitutes_otp_or_mechanism_owners() {
++        let owners = "@hardware\n@pmgr\n@pinctrl\n@radio\n";
++        for extra in ["@dart-snapshot\n", "@ready\n@dart-snapshot\n"] {
++            let text = format!("{owners}{extra}");
++            let count = text.lines().count();
++            assert!(seed_roles(&metadata(text.as_bytes(), count).unwrap()));
++        }
++        let text = format!("{owners}@snapshot\n@dart-snapshot\n");
++        assert!(!seed_roles(&metadata(text.as_bytes(), 6).unwrap()));
++        for role in ["hardware", "pmgr", "pinctrl", "radio"] {
++            let text = owners.replace(&format!("@{role}\n"), "") + "@dart-snapshot\n";
++            assert!(!seed_roles(&metadata(text.as_bytes(), 4).unwrap()));
++        }
++    }
++}
+--- /dev/null
++++ b/dross/user/pcid/src/apple/link/native_dart.rs
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! The only new native load surface is two READ-only DART pages and port RO reads.
++use super::*;
++#[path = "dart_io.rs"]
++pub(super) mod dart_io;
++impl<P: PinCtrl> link::DartHardware for Native<P> {
++    fn dart_group(
++        &mut self,
++        deadline: u64,
++        clock: &mut link::ClockGuard,
++    ) -> Result<(link::BarSnapshot, u32), Fault> {
++        let pages = core::array::from_fn(|i| self.pages[i].view.address());
++        unsafe { dart_io::group(&pages, deadline, clock) }
++    }
++    fn dart_power(&mut self, deadline: u64) -> Result<link::DartPower, Fault> {
++        dart_io::power(&mut self.pmgr, deadline)
++    }
++    fn dart_read(
++        &mut self,
++        register: link::DartRegister,
++        deadline: u64,
++        clock: &mut link::ClockGuard,
++    ) -> link::Sample<u32> {
++        let pages = core::array::from_fn(|i| self.pages[i].view.address());
++        unsafe { dart_io::sample(&pages, register, deadline, clock) }
++    }
++}
++impl<P: PinCtrl> Native<P> {
++    pub fn dart_requested(&self) -> bool {
++        self.dart_snapshot.is_some()
++    }
++    pub fn dart_admission(&self) -> Result<(), Error> {
++        if let Some(endpoint) = &self.dart_snapshot {
++            let message = owned::receive(
++                endpoint.as_handle(),
++                Deadline::from_now(Duration::from_secs(5)),
++            )?;
++            if message.handle_count() != 0 || message.bytes() != link::DART_READY {
++                return Err(Error::InvalidArgs);
++            }
++        }
++        Ok(())
++    }
++    pub fn publish_dart(&self, capture: &link::DartCapture) -> Result<(), Error> {
++        let endpoint = self.dart_snapshot.as_ref().ok_or(Error::AccessDenied)?;
++        let frame = capture.encode().map_err(|_| Error::InvalidArgs)?;
++        let expected = link::dart_saved_ack(&frame).ok_or(Error::InvalidArgs)?;
++        sys::channel_write(endpoint.as_handle().as_raw(), &frame, &[])?;
++        let reply = owned::receive(
++            endpoint.as_handle(),
++            Deadline::from_now(Duration::from_secs(5)),
++        )?;
++        if reply.handle_count() != 0 || reply.bytes() != expected {
++            return Err(Error::InvalidArgs);
++        }
++        Ok(())
++    }
++}
+--- a/dross/user/pcid/src/apple/link/snapshot.rs
++++ b/dross/user/pcid/src/apple/link/snapshot.rs
+@@ -63,7 +63,7 @@
+     }
+     !crc
+ }
+-fn fault_code(fault: Option<Fault>) -> u16 {
++pub(super) fn fault_code(fault: Option<Fault>) -> u16 {
+     match fault {
+         None => 0,
+         Some(Fault::Deadline) => 1,
+@@ -87,7 +87,7 @@
+         Some(Fault::Snapshot) => 19,
+     }
+ }
+-fn decode_fault(value: u16) -> Result<Option<Fault>, SnapshotError> {
++pub(super) fn decode_fault(value: u16) -> Result<Option<Fault>, SnapshotError> {
+     Ok(match value {
+         0 => None,
+         1 => Some(Fault::Deadline),
+@@ -137,7 +137,7 @@
+         _ => return Err(SnapshotError::Malformed),
+     })
+ }
+-fn group_write(bytes: &mut Vec<u8>, snapshot: BarSnapshot) {
++pub(super) fn group_write(bytes: &mut Vec<u8>, snapshot: BarSnapshot) {
+     for header in [snapshot.root, snapshot.wifi, snapshot.bluetooth] {
+         for word in header.words {
+             bytes.extend_from_slice(&word.to_le_bytes());
+@@ -148,7 +148,7 @@
+         bytes.extend_from_slice(&word.to_le_bytes());
+     }
+ }
+-fn group_read(bytes: &[u8], at: &mut usize) -> BarSnapshot {
++pub(super) fn group_read(bytes: &[u8], at: &mut usize) -> BarSnapshot {
+     let mut next = || {
+         let value = u32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap());
+         *at += 4;
+--- a/dross/user/pcid/src/apple/link.rs
++++ b/dross/user/pcid/src/apple/link.rs
+@@ -10,8 +10,8 @@
+ pub const PHY_BASE: u64 = 0x680084000;
+ pub const PORT_BASE: u64 = super::PORT_BASE;
+ pub const PAGE_BYTES: u64 = 4096;
+-pub const PROFILE: &str = "j413-pcie-cold-link-v4";
+-pub const VERSION: u64 = 4;
++pub const PROFILE: &str = "j413-pcie-cold-link-v5";
++pub const VERSION: u64 = 5;
+ /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
+ pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
+ mod bus;
+@@ -37,6 +37,14 @@
+     Capture as DiscoveryCapture, MAX_SNAPSHOT_BYTES, SNAPSHOT_FILE, SNAPSHOT_READY, SnapshotError,
+     snapshot_crc32, snapshot_saved_ack,
+ };
++mod dart_observe;
++pub use dart_observe::{
++    DartArea, DartGeometry, DartHardware, DartPower, DartRegister, DartWord, MAX_DART_READS,
++};
++mod dart_snapshot;
++pub use dart_snapshot::{
++    DART_FILE, DART_READY, DartCapture, DartDataError, MAX_DART_FRAME, dart_saved_ack,
++};
+ mod discovery;
+ pub use discovery::{
+     DiscoveryHardware, DiscoveryProof, Sample, WindowIo, WindowSelect, execute_window,
+@@ -47,7 +55,7 @@
+     pub base: u64,
+     pub writable: bool,
+ }
+-pub const WINDOWS: [Window; 6] = [
++pub const WINDOWS: [Window; 8] = [
+     Window {
+         name: "port",
+         base: PORT_BASE,
+@@ -76,6 +84,16 @@
+     Window {
+         name: "bar0",
+         base: 0x6c1000000,
++        writable: false,
++    },
++    Window {
++        name: "dart0",
++        base: 0x681008000,
++        writable: false,
++    },
++    Window {
++        name: "dart1",
++        base: 0x681009000,
+         writable: false,
+     },
+ ];
+@@ -354,6 +372,8 @@
+     RestoreWindow,
+     DiscoveryAudit,
+     Discovered,
++    DartObserving,
++    DartObserved,
+ }
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Failure {
+@@ -402,6 +422,7 @@
+     sized: Option<bars::SizeReceipt>,
+     identified: Option<registers::RegisterReceipt>,
+     discovery: Option<DiscoveryCapture>,
++    dart: Option<DartCapture>,
+ }
+ impl<H: Hardware> Engine<H> {
+     pub const fn new(hardware: H) -> Self {
+@@ -416,6 +437,7 @@
+             sized: None,
+             identified: None,
+             discovery: None,
++            dart: None,
+         }
+     }
+     pub fn retained(&self) -> bool {
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/Cargo.lock
+@@ -0,0 +1,128 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "apple-dart-check"
++version = "0.1.0"
++dependencies = [
++ "apple-pmgr",
++ "apple-smc",
++ "dross-abi",
++ "dross-rt",
++ "fdt",
++ "pcid",
++]
++
++[[package]]
++name = "apple-pinctrl"
++version = "0.1.0"
++dependencies = [
++ "apple-pmgr",
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "apple-pmgr"
++version = "0.1.0"
++dependencies = [
++ "bootinfo",
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "apple-rtkit"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "apple-smc"
++version = "0.1.0"
++dependencies = [
++ "apple-rtkit",
++ "dross-abi",
++ "dross-rt",
++ "powerd",
++]
++
++[[package]]
++name = "bootinfo"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++]
++
++[[package]]
++name = "dross-abi"
++version = "0.1.0"
++
++[[package]]
++name = "dross-rt"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "linked_list_allocator",
++]
++
++[[package]]
++name = "fdt"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
++
++[[package]]
++name = "linked_list_allocator"
++version = "0.10.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
++dependencies = [
++ "spinning_top",
++]
++
++[[package]]
++name = "lock_api"
++version = "0.4.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
++
++[[package]]
++name = "pcid"
++version = "0.1.0"
++dependencies = [
++ "apple-pinctrl",
++ "apple-pmgr",
++ "apple-smc",
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "powerd"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "scopeguard"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
++
++[[package]]
++name = "spinning_top"
++version = "0.2.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5b9eb1a2f4c41445a3a0ff9abc5221c5fcd28e1f13cd7c0397706f9ac938ddb0"
++dependencies = [
++ "lock_api",
++]
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/Cargo.toml
+@@ -0,0 +1,26 @@
++[package]
++name="apple-dart-check"
++version="0.1.0"
++edition="2024"
++license="GPL-2.0-or-later"
++publish=false
++[workspace]
++[features]
++default=[]
++export=[]
++[[bin]]
++name="apple-dart-layout"
++path="src/layout.rs"
++
++[[bin]]
++name="apple-dart-export"
++path="src/export.rs"
++required-features=["export"]
++[dependencies]
++pcid={path="../..",default-features=false}
++dross-rt={path="../../../rt",default-features=false}
++dross-abi={path="../../../../abi"}
++fdt="=0.1.5"
++[dev-dependencies]
++apple-pmgr={path="../../../apple-pmgr",default-features=false}
++apple-smc={path="../../../apple-smc",default-features=false}
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/check-cpu.py
+@@ -0,0 +1,42 @@
++#!/usr/bin/env python3
++"""Actual4-core RAM/PMGR IPC/private AWDO exporter gate; no hardware capabilities."""
++import argparse,hashlib,json,os,re,subprocess,sys,time
++from pathlib import Path
++SOURCE=Path(__file__).resolve().parents[5]
++REPO=Path(subprocess.check_output(['git','-C',str(SOURCE),'rev-parse','--show-toplevel'],text=True).strip())
++def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
++def record(p):return {'path':str(p),'bytes':p.stat().st_size,'sha256':sha(p)}
++def main():
++ p=argparse.ArgumentParser(description=__doc__)
++ for n in ['kernel-handoff','unixd','work','out']:p.add_argument('--'+n,type=Path,required=True)
++ a=p.parse_args();work,out=a.work.resolve(),a.out.resolve();assert not work.exists()and work.is_relative_to(REPO/'target');assert not out.exists()and'results'in out.parts and'target'not in out.parts;work.mkdir(parents=True);out.mkdir(parents=True)
++ kernel=json.loads(a.kernel_handoff.read_text());assert kernel['passed'];inputs={}
++ for name in ['kernel.Image','init']:
++  item=kernel['artifacts'][name];path=Path(item['path']).resolve();assert path.is_relative_to(REPO/'target')and sha(path)==item['sha256']and path.stat().st_size==item['bytes'];inputs[name]=path
++ unixd=a.unixd.resolve();assert unixd.is_relative_to(REPO/'target')or unixd.is_relative_to(REPO/'dross/target');inputs['unixd']=unixd
++ here=Path(__file__).resolve().parent;commands=[]
++ def run(command,label,env=None):
++  log=out/(label+'.log');started=time.monotonic()
++  with log.open('w')as f:r=subprocess.run(command,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=45 if command[0]=='qemu-system-aarch64' else 120)
++  commands.append({'command':command,'status':r.returncode,'elapsed_seconds':time.monotonic()-started,'log':record(log)});assert r.returncode==0,log.read_text()[-6000:]
++ env=dict(os.environ,RUSTFLAGS='-C link-arg=-zmax-page-size=4096 -C link-arg=-T'+str(SOURCE/'dross/user/user.ld'))
++ run(['cargo','build','--offline','--locked','--release','--manifest-path',str(here/'native/Cargo.toml'),'--target','aarch64-unknown-none','--target-dir',str(work/'cargo')],'build-native',env)
++ sysroot=Path(subprocess.check_output(['rustc','--print','sysroot'],text=True).strip());linker=sysroot/'lib/rustlib/aarch64-apple-darwin/bin/rust-lld'
++ export_env=dict(os.environ,CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=str(linker),RUSTFLAGS='-C link-self-contained=yes -C target-feature=+crt-static -C relocation-model=static -C link-arg=-no-pie -C link-arg=-zmax-page-size=4096')
++ run(['cargo','build','--offline','--locked','--release','--manifest-path',str(here/'Cargo.toml'),'--features','export','--bin','apple-dart-export','--target','aarch64-unknown-linux-musl','--target-dir',str(work/'export-cargo')],'build-export',export_env)
++ sys.dont_write_bytecode=True;sys.path.insert(0,str(REPO/'dross/rv64'));from module import compact;from pack import pack
++ raw=work/'cargo/aarch64-unknown-none/release/apple-dart-cpucheck';export_raw=work/'export-cargo/aarch64-unknown-linux-musl/release/apple-dart-export';image=work/'apple-dart-cpucheck';image.write_bytes(compact(raw.read_bytes()));exporter=work/'apple-dart-export';exporter.write_bytes(compact(export_raw.read_bytes()))
++ conf=work/'init.conf';conf.write_text('channel snapshot\nstart apple-dart-export @snapshot=snapshot\nnative-check apple-dart-cpucheck 0 @snapshot=snapshot\nreboot\n');bundle=work/'modules.bundle';pack(bundle,[('init',inputs['init']),('unixd',unixd),('apple-dart-export',exporter),('apple-dart-cpucheck',image),('init.conf',conf)],include_entropy=False)
++ qemu=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp','4','-m','512M','-kernel',str(inputs['kernel.Image']),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none'];run(qemu,'serial')
++ text=(out/'serial.log').read_text();checks={
++ 'maximum_exact_native_loads':'max614 actual fenced RAM words,1229 real PMGR ReadState IPC, unchanged stores'in text,
++ 'saved_readback_ack':'DART CPU: actual hosted RAM file save/readback AWDO ACK PASS'in text,
++ 'actual_ram_file':'private /tmp/dross-wifi-dart/wifi-dart.snapshot saved and read back, bytes=10828'in text,
++ 'data_decoder':'DATA COMPLETE words=614 guards=1229 sids=256 version=0x200; RO observation only'in text,
++ 'fixture_exit':'apple-dart-cpucheck exited with Ok(0)'in text,
++ 'shutdown':'aarch64: shutdown (success)'in text,
++ 'no_panic':not any(v in text for v in ['panicked at','panic on cpu','shutdown (failure)'])}
++ m=re.search(r'cold_ns=(\d+) dart_ns=(\d+) total_ns=(\d+) original_budget_ns=(\d+)',text);assert m
++ timing=dict(zip(['cold_ns','dart_ns','total_ns','original_budget_ns'],map(int,m.groups())));checks['original_deadline']=timing['original_budget_ns']==2_000_000_000 and timing['total_ns']<timing['original_budget_ns'];passed=all(checks.values())
++ result={'passed':passed,'scope':'Actual4-core QEMU/HVF. Same production Engine/private synthetic cold->BAR->chip receipt, exact native RO group/load helpers over aligned owned RAM, production PMGR Client/Session/Engine with1229 real ReadState IPC and0 provider writes, private AWDO codec and static hosted exporter actual RAM fstatfs/mkdir0700/exclusive file0600/save/readback/AWDOSAVE ACK. FDT/grant construction is separately qualified with host object stubs. This RAM fixture has no physical MMIO/IRQ/DMA grant, hardware provenance, native drain or stop qualification.','kernel_handoff':record(a.kernel_handoff),'kernel_source_basis':'Immutable passed build handoff/artifact identity, not a claim that current main still equals its historical kernel source cohort.','inputs':{n:record(path)for n,path in inputs.items()},'commands':commands,'native_RUSTFLAGS':env['RUSTFLAGS'],'export_RUSTFLAGS':export_env['RUSTFLAGS'],'checks':checks,'timing':timing,'artifacts':{'native_raw':record(raw),'native_compact':record(image),'export_raw':record(export_raw),'export_compact':record(exporter)},'script_sha256':sha(Path(__file__))};(out/'result.json').write_text(json.dumps(result,indent=2)+'\n');assert passed,text[-6000:];print('PASS4-core native RAM/PMGR IPC/AWDO export:',timing)
++if __name__=='__main__':main()
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/check-host.py
+@@ -0,0 +1,31 @@
++#!/usr/bin/env python3
++"""Coupled source/host FDT+grant, native descriptor, fault and legacy gates."""
++import argparse,hashlib,json,shutil,subprocess,sys,time
++from pathlib import Path
++SOURCE=Path(__file__).resolve().parents[5]
++REPO=Path(subprocess.check_output(['git','-C',str(SOURCE),'rev-parse','--show-toplevel'],text=True).strip())
++def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
++def record(p):return {'path':str(p),'bytes':p.stat().st_size,'sha256':sha(p)}
++def main():
++ p=argparse.ArgumentParser(description=__doc__)
++ for n in ['dtb','dart-source','pcie-source','work','out']:p.add_argument('--'+n,type=Path,required=True)
++ a=p.parse_args();work,out=a.work.resolve(),a.out.resolve();assert not work.exists()and work.is_relative_to(REPO/'target');assert not out.exists()and'results'in out.parts and'target'not in out.parts;work.mkdir(parents=True);out.mkdir(parents=True)
++ assert sha(a.dtb)=='b1ad35f2a9b8b012112429e0c789261dc37d88bec2c24d3d1df291f1530d2577'
++ commands=[]
++ def run(command,label):
++  log=out/(label+'.log');started=time.monotonic()
++  with log.open('w')as f:r=subprocess.run(command,stdout=f,stderr=subprocess.STDOUT,timeout=120)
++  commands.append({'command':command,'status':r.returncode,'elapsed_seconds':time.monotonic()-started,'log':record(log)});assert r.returncode==0,log.read_text()[-6000:]
++ here=Path(__file__).resolve().parent
++ run(['cargo','test','--offline','--locked','--manifest-path',str(SOURCE/'dross/Cargo.toml'),'-p','pcid','--no-default-features','--lib','--target-dir',str(work/'pcid-cargo')],'pcid-tests')
++ run(['cargo','test','--offline','--locked','--manifest-path',str(here/'Cargo.toml'),'--features','export','--target-dir',str(work/'collector-cargo')],'collector-tests')
++ fixtures=[]
++ for name,kind,prop,values in [('okay','s','status',['okay']),('disabled','s','status',['disabled']),('bad-gp','x','power-domains',['ffffffff']),('bad-base','x','reg',['6','81009000','0','4000']),('invalid-status','bx','status',['ff'])]:
++  path=work/(name+'.dtb');shutil.copy2(a.dtb,path);run(['fdtput','-t',kind,str(path),'/soc/iommu@681008000',prop,*values],'fdt-'+name);fixtures.append(path)
++ run(['cargo','run','--offline','--locked','--manifest-path',str(here/'Cargo.toml'),'--bin','apple-dart-layout','--target-dir',str(work/'collector-cargo'),'--',str(a.dtb.resolve()),*map(str,fixtures)],'coupled-fdt-grants')
++ run([sys.executable,'-B',str(here/'source-check.py'),'--dart',str(a.dart_source.resolve()),'--pcie',str(a.pcie_source.resolve()),'--work',str(work/'source'),'--out',str(out/'source')],'primary-source-differential')
++ run(['cargo','test','--offline','--locked','--manifest-path',str(here.parent/'apple-otp-check/Cargo.toml'),'--features','export','--target-dir',str(work/'legacy-cargo')],'legacy-awot-tests')
++ for target in ['aarch64-unknown-none','riscv64gc-unknown-none-elf','x86_64-unknown-none']:
++  run(['cargo','check','--offline','--locked','--manifest-path',str(SOURCE/'dross/Cargo.toml'),'-p','pcid','--no-default-features','--lib','--target',target,'--target-dir',str(work/'cross-cargo')],'cross-'+target)
++ result={'passed':True,'scope':'Source/CPU only. Actual kernel inspector/descriptor producer runs with host object/channel/delegation stubs; no real kernel grant delivery/MMIO/IRQ/DMA/provenance claim. Production Engine faults and native metadata/permissions, actual primary C-macro geometry/plan differential, legacy AWOT and3 no_std architectures.','commands':commands,'dtb':record(a.dtb),'fixtures':[record(f)for f in fixtures],'script_sha256':sha(Path(__file__))};(out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print('PASS coupled DART host/source/grants/faults and legacy AWOT gates')
++if __name__=='__main__':main()
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/native/Cargo.lock
+@@ -0,0 +1,137 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "apple-dart-check"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "dross-rt",
++ "fdt",
++ "pcid",
++]
++
++[[package]]
++name = "apple-dart-cpucheck"
++version = "0.1.0"
++dependencies = [
++ "apple-dart-check",
++ "apple-pmgr",
++ "dross-abi",
++ "dross-rt",
++ "pcid",
++]
++
++[[package]]
++name = "apple-pinctrl"
++version = "0.1.0"
++dependencies = [
++ "apple-pmgr",
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "apple-pmgr"
++version = "0.1.0"
++dependencies = [
++ "bootinfo",
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "apple-rtkit"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "apple-smc"
++version = "0.1.0"
++dependencies = [
++ "apple-rtkit",
++ "dross-abi",
++ "dross-rt",
++ "powerd",
++]
++
++[[package]]
++name = "bootinfo"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++]
++
++[[package]]
++name = "dross-abi"
++version = "0.1.0"
++
++[[package]]
++name = "dross-rt"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "linked_list_allocator",
++]
++
++[[package]]
++name = "fdt"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "784a4df722dc6267a04af36895398f59d21d07dce47232adf31ec0ff2fa45e67"
++
++[[package]]
++name = "linked_list_allocator"
++version = "0.10.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
++dependencies = [
++ "spinning_top",
++]
++
++[[package]]
++name = "lock_api"
++version = "0.4.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
++
++[[package]]
++name = "pcid"
++version = "0.1.0"
++dependencies = [
++ "apple-pinctrl",
++ "apple-pmgr",
++ "apple-smc",
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "powerd"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "dross-rt",
++]
++
++[[package]]
++name = "scopeguard"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
++
++[[package]]
++name = "spinning_top"
++version = "0.2.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5b9eb1a2f4c41445a3a0ff9abc5221c5fcd28e1f13cd7c0397706f9ac938ddb0"
++dependencies = [
++ "lock_api",
++]
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/native/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name="apple-dart-cpucheck"
++version="0.1.0"
++edition="2024"
++license="GPL-2.0-or-later"
++publish=false
++[workspace]
++[dependencies]
++apple-dart-check={path=".."}
++pcid={path="../../..",default-features=false}
++dross-rt={path="../../../../rt"}
++dross-abi={path="../../../../../abi"}
++apple-pmgr={path="../../../../apple-pmgr",default-features=false}
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/native/src/main.rs
+@@ -0,0 +1,329 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Same Engine and exact native DART helpers over owned RAM and actual private
++//! PMGR IPC. Cold-device responses are synthetic; no hardware provenance.
++#![no_std]
++#![no_main]
++extern crate alloc;
++use alloc::boxed::Box;
++use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use dross_rt::{
++    Handle,
++    bootstrap::Bootstrap,
++    deadline::{Deadline, Duration},
++    owned, println, sys,
++};
++use pcid::apple::{self, ReadHost, link::*};
++#[path = "../../../../src/apple/link/dart_io.rs"]
++mod dart_io;
++dross_rt::main!(main);
++static RUN: AtomicBool = AtomicBool::new(true);
++static DART_STAGE: AtomicBool = AtomicBool::new(false);
++static POWER_READS: AtomicU32 = AtomicU32::new(0);
++static POWER_WRITES: AtomicU32 = AtomicU32::new(0);
++struct PowerRegisters;
++impl apple_pmgr::engine::Registers for PowerRegisters {
++    fn now(&mut self) -> u64 {
++        sys::clock()
++    }
++    fn read(&mut self, node: usize) -> Result<u32, apple_pmgr::engine::Fault> {
++        assert!(node < apple_pmgr::NODES.len());
++        if DART_STAGE.load(Ordering::Acquire) {
++            assert_eq!(node, apple_pmgr::Domain::PcieGp.node());
++            POWER_READS.fetch_add(1, Ordering::Relaxed);
++        }
++        Ok(0x3ff)
++    }
++    fn write(&mut self, _: usize, _: u32) -> Result<(), apple_pmgr::engine::Fault> {
++        POWER_WRITES.fetch_add(1, Ordering::Relaxed);
++        panic!("RO DART test requested PMGR write")
++    }
++    fn wait(&mut self) {
++        core::hint::spin_loop();
++    }
++}
++#[repr(align(4096))]
++struct Pages([[u32; 1024]; 8]);
++struct RamHardware {
++    pages: Box<Pages>,
++    power: apple_pmgr::client::Client,
++    asserted: bool,
++    read_words: usize,
++    stores: usize,
++}
++impl RamHardware {
++    fn new(power: apple_pmgr::client::Client) -> Self {
++        let mut p = Box::new(Pages([[0; 1024]; 8]));
++        p.0[0][0x800 / 4] = 1;
++        p.0[0][0x804 / 4] = 1;
++        for (index, id) in [(2, 0x100c106b), (3, 0x443314e4), (4, 0x5f7114e4)] {
++            p.0[index][0] = id;
++            p.0[index][2] = if index == 2 { 0x06040000 } else { 0x02800007 };
++            p.0[index][3] = if index == 2 { 0x10000 } else { 0 };
++        }
++        p.0[0][0x82c / 4] = 1;
++        p.0[0][0x830 / 4] = 2;
++        p.0[2][9] = 0x00010001;
++        p.0[3][4] = 4;
++        p.0[3][6] = 4;
++        p.0[4][4] = 4;
++        p.0[4][6] = 4;
++        p.0[5][0] = 0x10074387;
++        // Explicitly synthetic maximum geometry, never actual T8112 evidence.
++        p.0[6][0] = 14 << 24;
++        p.0[6][1] = (2 << 16) | (4 << 20);
++        p.0[6][2] = (42 << 24) | (32 << 16) | 0x200;
++        p.0[6][3] = (8 << 16) | 256;
++        Self {
++            pages: p,
++            power,
++            asserted: false,
++            read_words: 0,
++            stores: 0,
++        }
++    }
++    fn addresses(&self) -> [u64; 8] {
++        core::array::from_fn(|i| self.pages.0[i].as_ptr() as u64)
++    }
++    fn location(r: Register) -> (usize, usize) {
++        let (page, offset) = r.location();
++        (
++            match page {
++                Page::Port => 0,
++                Page::Phy => 1,
++                Page::Root => 2,
++            },
++            offset as usize / 4,
++        )
++    }
++    fn config_page(bdf: u16) -> Result<usize, Fault> {
++        match bdf {
++            apple::ROOT_BDF => Ok(2),
++            apple::WIFI_BDF => Ok(3),
++            apple::BT_BDF => Ok(4),
++            _ => Err(Fault::Config),
++        }
++    }
++}
++impl Hardware for RamHardware {
++    fn now(&mut self) -> u64 {
++        sys::clock()
++    }
++    fn wait_until(&mut self, deadline: u64) -> Result<(), Fault> {
++        dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(deadline));
++        Ok(())
++    }
++    fn read(&mut self, r: Register) -> Result<u32, Fault> {
++        let (p, i) = Self::location(r);
++        Ok(self.pages.0[p][i])
++    }
++    fn route(&mut self, index: usize) -> Result<u32, Fault> {
++        Ok(self.pages.0[0][0x828 / 4 + index])
++    }
++    fn write(
++        &mut self,
++        action: Action,
++        deadline: u64,
++        clock: &mut ClockGuard,
++    ) -> Result<(), Fault> {
++        clock.observe(sys::clock(), deadline)?;
++        let (p, i) = Self::location(action.register());
++        let mut value = action.apply(self.pages.0[p][i]);
++        if action == Action::RequestRef0 {
++            value |= 4;
++        }
++        if action == Action::RequestRef1 {
++            value |= 8;
++        }
++        self.pages.0[p][i] = value;
++        self.stores += 1;
++        if action == Action::StartLtssm {
++            self.pages.0[0][0x208 / 4] = 1;
++        }
++        clock.observe(sys::clock(), deadline)?;
++        Ok(())
++    }
++    fn gpio_state(&mut self, _: u64) -> Result<GpioState, Fault> {
++        Ok(GpioState {
++            bank_active_stable: true,
++            asserted: self.asserted,
++        })
++    }
++    fn radio_state(&mut self, _: u64) -> Result<RadioState, Fault> {
++        Ok(RadioState {
++            output: true,
++            high: false,
++        })
++    }
++    fn ensure_pcie_on(&mut self, deadline: u64) -> Result<(), Fault> {
++        self.power
++            .ensure_on(apple_pmgr::Domain::PcieGp, deadline)
++            .map_err(|_| Fault::Transport)?;
++        Ok(())
++    }
++    fn assert_reset(&mut self, d: u64) -> Result<GpioState, Fault> {
++        self.asserted = true;
++        self.gpio_state(d)
++    }
++    fn ensure_radio_on(&mut self, _: u64) -> Result<RadioState, Fault> {
++        Ok(RadioState {
++            output: true,
++            high: true,
++        })
++    }
++    fn deassert_reset(&mut self, d: u64) -> Result<GpioState, Fault> {
++        self.asserted = false;
++        self.gpio_state(d)
++    }
++}
++impl ReadHost for RamHardware {
++    fn port32(&mut self, offset: u16) -> Result<u32, apple::Error> {
++        Ok(self.pages.0[0][offset as usize / 4])
++    }
++    fn config32(&mut self, bdf: u16, offset: u16) -> Result<u32, apple::Error> {
++        let p = Self::config_page(bdf).map_err(|_| apple::Error::Scope)?;
++        Ok(self.pages.0[p][offset as usize / 4])
++    }
++}
++impl BarHardware for RamHardware {
++    fn size_word(
++        &mut self,
++        word: BarWord,
++        deadline: u64,
++        clock: &mut ClockGuard,
++    ) -> Result<WordSize, Fault> {
++        let started_ns = clock.observe(sys::clock(), deadline)?;
++        let index = word.offset() as usize / 4;
++        let original = self.pages.0[3][index];
++        assert_eq!(original, word.original());
++        self.pages.0[3][index] = u32::MAX;
++        self.stores += 1;
++        let mask = match word {
++            BarWord::Bar0Low => 0xffff0004,
++            BarWord::Bar2Low => 0xff000004,
++            _ => u32::MAX,
++        };
++        self.pages.0[3][index] = original;
++        self.stores += 1;
++        let finished_ns = clock.observe(sys::clock(), deadline)?;
++        Ok(WordSize {
++            word,
++            original,
++            mask,
++            restored: original,
++            started_ns,
++            finished_ns,
++        })
++    }
++}
++impl RegisterHardware for RamHardware {
++    fn configure(
++        &mut self,
++        a: ConfigAction,
++        deadline: u64,
++        clock: &mut ClockGuard,
++    ) -> Result<(), Fault> {
++        clock.observe(sys::clock(), deadline)?;
++        let (bdf, offset, width) = a.location();
++        let page = Self::config_page(bdf)?;
++        let at = self.pages.0[page].as_mut_ptr() as u64 + offset as u64;
++        match width {
++            AccessWidth::Word16 => unsafe { (at as *mut u16).write_volatile(a.written() as u16) },
++            AccessWidth::Dword32 => dross_abi::io::write32(at, a.written()),
++        };
++        self.stores += 1;
++        clock.observe(sys::clock(), deadline)?;
++        Ok(())
++    }
++    fn chip_id(&mut self, deadline: u64, clock: &mut ClockGuard) -> Result<u32, Fault> {
++        clock.observe(sys::clock(), deadline)?;
++        let value = self.pages.0[5][0];
++        clock.observe(sys::clock(), deadline)?;
++        Ok(value)
++    }
++}
++impl DartHardware for RamHardware {
++    fn dart_power(&mut self, d: u64) -> Result<DartPower, Fault> {
++        dart_io::power(&mut self.power, d)
++    }
++    fn dart_group(&mut self, d: u64, c: &mut ClockGuard) -> Result<(BarSnapshot, u32), Fault> {
++        unsafe { dart_io::group(&self.addresses(), d, c) }
++    }
++    fn dart_read(&mut self, r: DartRegister, d: u64, c: &mut ClockGuard) -> Sample<u32> {
++        self.read_words += 1;
++        unsafe { dart_io::sample(&self.addresses(), r, d, c) }
++    }
++}
++fn main(boot: Handle) -> i32 {
++    let seed = Bootstrap::read(boot).unwrap();
++    sys::close(boot).unwrap();
++    assert_eq!(seed.handles.len(), 1);
++    assert_eq!(seed.handles[0].0, "snapshot");
++    let snapshot = unsafe { owned::OwnedHandle::<owned::Untyped>::from_raw(seed.handles[0].1) };
++    let ready = owned::receive(
++        snapshot.as_handle(),
++        Deadline::from_now(Duration::from_secs(5)),
++    )
++    .unwrap();
++    assert_eq!(ready.handle_count(), 0);
++    assert_eq!(ready.bytes(), DART_READY);
++    let (client, server) = sys::channel_create().unwrap();
++    let power = apple_pmgr::client::Client::new(client).unwrap();
++    let provider = dross_rt::thread::spawn_joinable(1, move || {
++        let mut session =
++            apple_pmgr::service::Session::new(server, apple_pmgr::wire::Authority::Wifi).unwrap();
++        let mut engine = apple_pmgr::engine::Engine::new(PowerRegisters);
++        while RUN.load(Ordering::Acquire) {
++            session.poll(&mut engine);
++            core::hint::spin_loop();
++        }
++    })
++    .unwrap();
++    let mut engine = Engine::new(RamHardware::new(power));
++    let started = sys::clock();
++    let deadline = started.checked_add(MAX_RUN_NS).unwrap();
++    engine.bring_up(deadline).unwrap();
++    engine.number_root_bus(deadline).unwrap();
++    engine.size_wifi_bars(deadline).unwrap();
++    engine.identify_chip(deadline).unwrap();
++    let chip_finished = sys::clock();
++    let stores = engine.custody().stores;
++    DART_STAGE.store(true, Ordering::Release);
++    let geometry = engine
++        .observe_dart(deadline)
++        .expect("maximum-geometry read-only DART within original2s");
++    let capture = engine.dart_capture().unwrap();
++    assert_eq!(capture.words.len(), MAX_DART_READS);
++    assert_eq!(capture.guards, 1229);
++    assert_eq!(capture.deadline, deadline);
++    assert_eq!(engine.custody().stores, stores);
++    assert_eq!(engine.custody().read_words, MAX_DART_READS);
++    let frame = capture.encode().unwrap();
++    assert_eq!(frame.len(), MAX_DART_FRAME);
++    assert_eq!(
++        DartCapture::decode(&frame).unwrap().qualified_data(),
++        Ok(geometry)
++    );
++    RUN.store(false, Ordering::Release);
++    provider.join().unwrap();
++    assert_eq!(POWER_READS.load(Ordering::Relaxed), 1229);
++    assert_eq!(POWER_WRITES.load(Ordering::Relaxed), 0);
++    println!(
++        "DART CPU: max614 actual fenced RAM words,1229 real PMGR ReadState IPC, unchanged stores; cold_ns={} dart_ns={} total_ns={} original_budget_ns={}",
++        chip_finished - started,
++        capture.finished_ns - chip_finished,
++        capture.finished_ns - started,
++        MAX_RUN_NS
++    );
++    sys::channel_write(snapshot.as_handle().as_raw(), &frame, &[]).unwrap();
++    let ack = owned::receive(
++        snapshot.as_handle(),
++        Deadline::from_now(Duration::from_secs(5)),
++    )
++    .unwrap();
++    assert_eq!(ack.handle_count(), 0);
++    assert_eq!(ack.bytes(), dart_saved_ack(&frame).unwrap());
++    println!(
++        "DART CPU: actual hosted RAM file save/readback AWDO ACK PASS; no device/IRQ/DMA capability"
++    );
++    0
++}
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/source-check.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Compare production geometry/read plans with pinned primary C macros."""
++import argparse, hashlib, json, re, subprocess
++from pathlib import Path
++PINS={'dart':'7e5a1267c7866c9f064fb83a91189b30f78bf9213c8b329246ad549317b491d6',
++      'pcie':'215a0d4d7042bab30b769f2877d3905582d25fc9991e56382a510f3eb134453c'}
++def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
++def main():
++ p=argparse.ArgumentParser(description=__doc__)
++ for name in ['dart','pcie','work','out']:p.add_argument('--'+name,type=Path,required=True)
++ a=p.parse_args();assert not a.work.exists() and not a.out.exists();a.work.mkdir(parents=True);a.out.mkdir(parents=True)
++ sources={name:getattr(a,name).read_text()for name in PINS}
++ for name,digest in PINS.items():assert sha(getattr(a,name))==digest
++ dart_names=['DART_PARAMS1_PAGE_SHIFT','DART_T8110_PARAMS3_PA_WIDTH','DART_T8110_PARAMS3_VA_WIDTH','DART_T8110_PARAMS4_NUM_SIDS','DART_T8110_PARAMS4_NUM_CLIENTS','DART_T8110_PARAMS2_READ_PORTS','DART_T8110_PARAMS2_WRITE_PORTS','DART_T8110_PROTECT','DART_T8110_PROTECT_LOCK','DART_T8110_TLB_CMD','DART_T8110_ERROR_ADDR_LO','DART_T8110_ERROR_ADDR_HI','DART_T8110_ERROR_MASK','DART_T8110_ERROR','DART_T8110_ENABLE_STREAMS','DART_T8110_TCR','DART_T8110_TTBR','DART_T8110_OUTSTANDING']
++ pcie_names=['PORT_INTSTAT','PORT_INTMSK','PORT_MSICFG','PORT_MSIBASE','PORT_MSIADDR','PORT_RID2SID','PORT_OUTS_NPREQS','PORT_RXWR_FIFO','PORT_RXRD_FIFO','PORT_OUTS_CPLS','PORT_OUTS_PREQS_HDR','PORT_OUTS_PREQS_DATA']
++ defines=[]
++ for name,origin in [(n,'dart')for n in dart_names]+[(n,'pcie')for n in pcie_names]:
++  found=re.findall(r'^#define\s+'+re.escape(name)+r'(?:\([^\n]*?\))?\s+[^\n]+',sources[origin],re.M);assert len(found)==1,(name,found);defines.append(found[0])
++ hw=sources['dart'].split('static const struct apple_dart_hw apple_dart_hw_t8110 = {',1)[1].split('};',1)[0]
++ assert '.max_sid_count = 256' in hw and '.ttbr_count = 1' in hw and '.type = DART_T8110' in hw
++ c=r'''
++#include <stdint.h>
++#include <inttypes.h>
++#include <stdio.h>
++#define BIT(n) (UINT32_C(1)<<(n))
++#define GENMASK(h,l) ((UINT32_MAX>>(31-(h)))&(UINT32_MAX<<(l)))
++#define FIELD_GET(m,v) (((v)&(m))>>__builtin_ctz(m))
++DEFINES
++static void emit(unsigned a,unsigned o){printf("R %u %x\n",a,o);}
++int main(void){uint32_t p[4];while(scanf("%"SCNx32" %"SCNx32" %"SCNx32" %"SCNx32,p,p+1,p+2,p+3)==4){
++ unsigned page=FIELD_GET(DART_PARAMS1_PAGE_SHIFT,p[0]),version=p[2]&0xffff,pa=FIELD_GET(DART_T8110_PARAMS3_PA_WIDTH,p[2]),va=FIELD_GET(DART_T8110_PARAMS3_VA_WIDTH,p[2]),sids=FIELD_GET(DART_T8110_PARAMS4_NUM_SIDS,p[3]),clients=FIELD_GET(DART_T8110_PARAMS4_NUM_CLIENTS,p[3]);
++ unsigned r=FIELD_GET(DART_T8110_PARAMS2_READ_PORTS,p[1]),w=FIELD_GET(DART_T8110_PARAMS2_WRITE_PORTS,p[1]),ports=r>w?r:w;
++ if(page!=14||version>=0x202||!pa||!va||!sids||sids>256||p[0]==UINT32_MAX||p[1]==UINT32_MAX||p[2]==UINT32_MAX||p[3]==UINT32_MAX){puts("X");continue;}
++ printf("G %u %u %u %u %u %u %u\n",page,version,pa,va,sids,clients,ports);
++ for(unsigned i=0;i<4;i++)emit(0,4*i);
++ unsigned global[]={DART_T8110_PROTECT,DART_T8110_PROTECT_LOCK,DART_T8110_TLB_CMD,DART_T8110_ERROR_ADDR_LO,DART_T8110_ERROR_ADDR_HI,DART_T8110_ERROR_MASK,DART_T8110_ERROR};
++ for(unsigned i=0;i<sizeof(global)/sizeof(global[0]);i++)emit(0,global[i]);
++ for(unsigned i=0;i<(sids+31)/32;i++)emit(0,DART_T8110_ENABLE_STREAMS+4*i);
++ for(unsigned i=0;i<sids;i++)emit(0,DART_T8110_TCR+4*i);
++ for(unsigned i=0;i<sids;i++)emit(0,DART_T8110_TTBR+4*i);
++ if(ports&&ports<=4)for(unsigned i=0;i<ports;i++)emit(0,DART_T8110_OUTSTANDING(i));
++ unsigned port[]={PORT_INTSTAT,PORT_INTMSK,PORT_MSICFG,PORT_MSIBASE,PORT_MSIADDR};for(unsigned i=0;i<sizeof(port)/sizeof(port[0]);i++)emit(1,port[i]);
++ for(unsigned i=0;i<64;i++)emit(1,PORT_RID2SID+4*i);
++ unsigned counters[]={PORT_OUTS_NPREQS,PORT_RXWR_FIFO,PORT_RXRD_FIFO,PORT_OUTS_CPLS,PORT_OUTS_PREQS_HDR,PORT_OUTS_PREQS_DATA};for(unsigned i=0;i<sizeof(counters)/sizeof(counters[0]);i++)emit(1,counters[i]);
++ for(unsigned i=0;i<4;i++)emit(0,4*i);
++ }return 0;}
++'''.replace('DEFINES','\n'.join(defines))
++ source=a.work/'fixture.c';source.write_text(c);binary=a.work/'fixture';compile=['cc','-std=c11','-O2','-Wall','-Wextra','-Werror',str(source),'-o',str(binary)];subprocess.run(compile,check=True)
++ vectors=[]
++ for page in [12,14,15]:
++  for version in [0x100,0x201,0x202,0x204]:
++   for sids in [0,1,31,32,33,255,256,257]:
++    for ports in [0,2,4,5]:
++     for pa,va in [(42,32),(0,32),(42,0)]:vectors.append([page<<24,ports<<16,(pa<<24)|(va<<16)|version,(8<<16)|sids])
++ vectors.extend([[0xffffffff]*4,[14<<24,0xffffffff,(42<<24)|(32<<16)|0x200,256]])
++ data=''.join(' '.join(f'{v:x}'for v in row)+'\n'for row in vectors).encode();(a.work/'vectors.txt').write_bytes(data)
++ c_result=subprocess.run([str(binary)],input=data,capture_output=True,check=True)
++ here=Path(__file__).resolve().parent;rust=['cargo','run','--offline','--locked','--manifest-path',str(here/'Cargo.toml'),'--bin','apple-dart-check','--target-dir',str(a.work/'cargo'),'--','--vectors']
++ r_result=subprocess.run(rust,input=data,capture_output=True,check=True);(a.out/'build.log').write_bytes(r_result.stderr)
++ (a.out/'c.txt').write_bytes(c_result.stdout);(a.out/'rust.txt').write_bytes(r_result.stdout);assert c_result.stdout==r_result.stdout
++ result={'passed':True,'scope':'Source-macro geometry/read-plan differential only; no hardware or primary whole-driver execution. Native stop/MSI/DMA semantics remain unqualified.','pin':'fc0a069587a6588426d9d9a87b6ad45389ef629d','source_sha256':PINS,'vectors':len(vectors),'stdout_sha256':hashlib.sha256(c_result.stdout).hexdigest(),'generated_c_sha256':sha(source),'compile_command':compile,'rust_command':rust,'script_sha256':sha(Path(__file__))};(a.out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print('PASS',len(vectors),'primary C/Rust macro geometry/read-plan cases')
++if __name__=='__main__':main()
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/src/export.rs
+@@ -0,0 +1,298 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Static Linux export peer. No device/MMIO/IRQ/DMA/radio capability. Its
++//! filesystem operations are confined in trusted code to one fresh /tmp path.
++use apple_dart_check::{Inspection, SaveError, Sink, inspect};
++use dross_abi::{rights, sys as number};
++use dross_rt::{
++    Error, Handle,
++    bootstrap::Bootstrap,
++    deadline::{Deadline, Duration},
++    owned::{self, OwnedHandle},
++    sys,
++};
++use pcid::apple::link::{ClockGuard, DART_FILE as SNAPSHOT_FILE, DART_READY as SNAPSHOT_READY};
++use std::{
++    fs::{self, DirBuilder, File, OpenOptions},
++    io::{Read, Seek, SeekFrom, Write},
++    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
++    path::Path,
++};
++
++const PRIVATE_DIRECTORY: &str = "/tmp/dross-wifi-dart";
++fn metadata(bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
++    let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;
++    let meta = Bootstrap::parse(bytes, &vec![Handle(0); count]);
++    if count != 1
++        || meta.handles.len() != 1
++        || meta.handles[0].0 != "snapshot"
++        || text.lines().filter(|l| l.starts_with('@')).count() != 1
++        || text
++            .lines()
++            .any(|l| l.is_empty() || (!l.starts_with('@') && !l.contains(' ')))
++        || meta
++            .values
++            .iter()
++            .enumerate()
++            .any(|(i, v)| meta.values[..i].iter().any(|old| old.0 == v.0))
++        || !meta.values.iter().all(|v| match v.0.as_str() {
++            "program" => v.1 == "apple-dart-export",
++            "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
++            _ => false,
++        })
++    {
++        return Err(Error::InvalidArgs);
++    }
++    Ok(meta)
++}
++fn checked(handle: &OwnedHandle) -> Result<(), Error> {
++    let mut words = [0u64; 6];
++    sys::raw(
++        number::OBJECT_INFO,
++        [
++            handle.as_handle().as_raw().0 as u64,
++            words.as_mut_ptr() as u64,
++            0,
++            0,
++            0,
++            0,
++        ],
++    )?;
++    let needed = (rights::READ | rights::WRITE | rights::WAIT) as u64;
++    if words[0] != 2 || words[1] & needed != needed {
++        return Err(Error::AccessDenied);
++    }
++    Ok(())
++}
++fn memory_filesystem(kind: i64) -> bool {
++    kind == 0x01021994
++}
++#[cfg(target_os = "linux")]
++fn ram_tmp() -> std::io::Result<()> {
++    use std::os::fd::AsRawFd;
++    unsafe extern "C" {
++        fn fstatfs(fd: i32, buffer: *mut core::ffi::c_void) -> i32;
++    }
++    // LP64 Linux UAPI statfs:120 bytes, type at0; repository abi-test.c and
++    // unixd::compat::linux::abi validate this exact layout on AArch64.
++    let temporary = File::open("/tmp")?;
++    let mut words = [0i64; 15];
++    let result = unsafe { fstatfs(temporary.as_raw_fd(), words.as_mut_ptr().cast()) };
++    if result != 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    if !memory_filesystem(words[0]) {
++        return Err(std::io::Error::other("/tmp is not RAM backed"));
++    }
++    let meta = fs::symlink_metadata("/tmp")?;
++    if !meta.is_dir() || meta.file_type().is_symlink() {
++        return Err(std::io::Error::other("/tmp is not a directory"));
++    }
++    Ok(())
++}
++#[cfg(not(target_os = "linux"))]
++fn ram_tmp() -> std::io::Result<()> {
++    Err(std::io::Error::other("requires Oscar Linux ABI"))
++}
++
++fn open_private(directory: &Path) -> std::io::Result<File> {
++    // create_dir/create_new reject an existing path or symlink. No caller
++    // supplies a runtime path; the parameter exists only for task-owned tests.
++    DirBuilder::new().mode(0o700).create(directory)?;
++    let meta = fs::symlink_metadata(directory)?;
++    if !meta.is_dir() || meta.file_type().is_symlink() || meta.permissions().mode() & 0o777 != 0o700
++    {
++        return Err(std::io::Error::other("private directory permissions"));
++    }
++    let file = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(directory.join(SNAPSHOT_FILE))?;
++    let meta = file.metadata()?;
++    if !meta.is_file() || meta.len() != 0 || meta.permissions().mode() & 0o777 != 0o600 {
++        return Err(std::io::Error::other("private file permissions"));
++    }
++    Ok(file)
++}
++struct PrivateFile {
++    file: File,
++    deadline: u64,
++    clock: ClockGuard,
++}
++impl PrivateFile {
++    fn check(&mut self, error: SaveError) -> Result<(), SaveError> {
++        self.clock
++            .observe(sys::clock(), self.deadline)
++            .map(|_| ())
++            .map_err(|_| error)
++    }
++}
++impl Sink for PrivateFile {
++    fn write(&mut self, mut bytes: &[u8]) -> Result<(), SaveError> {
++        while !bytes.is_empty() {
++            self.check(SaveError::Write)?;
++            let written = self.file.write(bytes).map_err(|_| SaveError::Write)?;
++            self.check(SaveError::Write)?;
++            if written == 0 || written > bytes.len() {
++                return Err(SaveError::Write);
++            }
++            bytes = &bytes[written..];
++        }
++        Ok(())
++    }
++    fn readback(&mut self) -> Result<Vec<u8>, SaveError> {
++        self.check(SaveError::Readback)?;
++        let meta = self.file.metadata().map_err(|_| SaveError::Readback)?;
++        self.check(SaveError::Readback)?;
++        if !meta.is_file()
++            || meta.len() > dross_abi::MSG_BYTES as u64
++            || meta.permissions().mode() & 0o777 != 0o600
++        {
++            return Err(SaveError::Readback);
++        }
++        self.file
++            .seek(SeekFrom::Start(0))
++            .map_err(|_| SaveError::Readback)?;
++        self.check(SaveError::Readback)?;
++        let mut bytes = vec![0; meta.len() as usize];
++        let mut filled = 0;
++        while filled < bytes.len() {
++            self.check(SaveError::Readback)?;
++            let read = self
++                .file
++                .read(&mut bytes[filled..])
++                .map_err(|_| SaveError::Readback)?;
++            self.check(SaveError::Readback)?;
++            if read == 0 || read > bytes.len() - filled {
++                return Err(SaveError::Readback);
++            }
++            filled += read;
++        }
++        let mut tail = [0];
++        if self.file.read(&mut tail).map_err(|_| SaveError::Readback)? != 0 {
++            return Err(SaveError::Mismatch);
++        }
++        self.check(SaveError::Readback)?;
++        Ok(bytes)
++    }
++}
++fn run() -> Result<(), String> {
++    if std::env::args_os().len() != 1
++        || std::env::var("DROSS_BOOTSTRAP").ok().as_deref() != Some("1")
++    {
++        return Err("requires a private Oscar bootstrap".into());
++    }
++    // SAFETY: SPAWN_LINUX installs the explicitly supplied bootstrap channel
++    // at native handle1. It is not the Linux stdout descriptor namespace.
++    let boot = unsafe { owned::BorrowedHandle::<owned::Untyped>::from_raw(Handle(1)) };
++    let mut seed = owned::receive(boot, Deadline::from_now(Duration::from_secs(5)))
++        .map_err(|e| format!("bootstrap {e:?}"))?;
++    metadata(seed.bytes(), seed.handle_count()).map_err(|e| format!("bootstrap metadata {e:?}"))?;
++    let snapshot = seed.take_handle(0).ok_or("missing snapshot endpoint")?;
++    checked(&snapshot).map_err(|e| format!("snapshot endpoint {e:?}"))?;
++    sys::close(Handle(1)).map_err(|e| format!("bootstrap close {e:?}"))?;
++    ram_tmp().map_err(|e| format!("RAM admission {e}"))?;
++    let file =
++        open_private(Path::new(PRIVATE_DIRECTORY)).map_err(|e| format!("private file {e}"))?;
++    sys::channel_write(snapshot.as_handle().as_raw(), SNAPSHOT_READY, &[])
++        .map_err(|e| format!("ready {e:?}"))?;
++    let message = owned::receive(
++        snapshot.as_handle(),
++        Deadline::from_now(Duration::from_secs(10)),
++    )
++    .map_err(|e| format!("snapshot receive {e:?}"))?;
++    let mut sink = PrivateFile {
++        file,
++        deadline: sys::clock()
++            .checked_add(5_000_000_000)
++            .ok_or("clock overflow")?,
++        clock: ClockGuard::new(),
++    };
++    let ack = apple_dart_check::save(&mut sink, message.bytes())
++        .map_err(|e| format!("snapshot save {e:?}"))?;
++    if message.handle_count() != 0 {
++        return Err("unexpected snapshot attachments; raw bytes saved".into());
++    }
++    sys::channel_write(snapshot.as_handle().as_raw(), &ack, &[])
++        .map_err(|e| format!("saved ACK {e:?}"))?;
++    println!(
++        "apple-dart-export: private {PRIVATE_DIRECTORY}/{SNAPSHOT_FILE} saved and read back, bytes={}; saved ACK is not a hardware success proof",
++        message.bytes().len()
++    );
++    match inspect(message.bytes()) {
++        Ok(Inspection::Diagnostic { capture, error }) => println!(
++            "apple-dart-export: DIAGNOSTIC words={} fault={:?} data_check={error:?}; no DMA/stop authority",
++            capture.words.len(),
++            capture.fault
++        ),
++        Ok(Inspection::Complete { capture, geometry }) => println!(
++            "apple-dart-export: DATA COMPLETE words={} guards={} sids={} version={:#x}; RO observation only",
++            capture.words.len(),
++            capture.guards,
++            geometry.sids,
++            geometry.version
++        ),
++        Err(error) => println!("apple-dart-export: malformed AWDO {error:?}; exact bytes saved"),
++    }
++    Ok(())
++}
++fn main() {
++    if let Err(error) = run() {
++        eprintln!("apple-dart-export: STOP {error}");
++        std::process::exit(1);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn bootstrap_and_ram_admission_reject_extra_authority_or_disk_types() {
++        assert!(metadata(b"@snapshot\nprogram apple-dart-export\nboot-epoch 7\n", 1).is_ok());
++        for (bytes, count) in [
++            (b"@directory\n".as_slice(), 1),
++            (b"@snapshot\n@extra\n".as_slice(), 2),
++            (b"@snapshot\n@extra\n".as_slice(), 1),
++            (b"@snapshot\nprogram wrong\n".as_slice(), 1),
++            (
++                b"@snapshot\nprogram apple-dart-export\nprogram apple-dart-export\n".as_slice(),
++                1,
++            ),
++            (b"@snapshot\nboot-epoch bad\n".as_slice(), 1),
++            (b"@snapshot\n\n".as_slice(), 1),
++            (b"@snapshot\n\xff\n".as_slice(), 1),
++        ] {
++            assert!(metadata(bytes, count).is_err());
++        }
++        assert!(memory_filesystem(0x01021994));
++        for kind in [0, 0xef53, 0x6969, -1] {
++            assert!(!memory_filesystem(kind));
++        }
++    }
++    #[test]
++    fn private_file_creation_is_exclusive_and_permissions_precede_ready() {
++        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("../../../../../target/apple-m2/wifi-otp/export-file-test");
++        assert!(
++            !directory.exists(),
++            "previous test artifact must be cleaned"
++        );
++        fs::create_dir_all(directory.parent().unwrap()).unwrap();
++        let mut file = open_private(&directory).unwrap();
++        assert_eq!(
++            fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
++            0o700
++        );
++        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
++        assert!(open_private(&directory).is_err());
++        file.write_all(b"partial diagnostic snapshot").unwrap();
++        file.seek(SeekFrom::Start(0)).unwrap();
++        let mut bytes = Vec::new();
++        file.read_to_end(&mut bytes).unwrap();
++        assert_eq!(bytes, b"partial diagnostic snapshot");
++        drop(file);
++        fs::remove_file(directory.join(SNAPSHOT_FILE)).unwrap();
++        fs::remove_dir(directory).unwrap();
++    }
++}
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/src/layout.rs
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Execute actual kernel inspector/descriptor producer with host object stubs.
++//! Stubs test grant construction, not actual MEM_PHYSICAL or kernel IPC.
++extern crate alloc;
++use std::sync::Mutex;
++#[macro_export]
++macro_rules! println{($($t:tt)*)=>{std::println!($($t)*)}}
++#[path = "../../../../../kernel/src/platform/aarch64/pcie_inventory/layout.rs"]
++pub mod layout;
++mod pcie_inventory {
++    pub use crate::layout;
++}
++#[path = "../../../../../kernel/src/platform/aarch64/pcie_link_inventory.rs"]
++mod pcie_link_inventory;
++#[path = "../../../../../kernel/src/platform/aarch64/pcie_link.rs"]
++mod producer;
++static DELEGATED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
++static RAM_OVERLAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++mod mem {
++    pub fn overlaps_ram(_: u64, _: u64) -> bool {
++        crate::RAM_OVERLAP.load(std::sync::atomic::Ordering::Relaxed)
++    }
++}
++mod devices {
++    pub fn delegate_mmio_window(base: u64, size: u64) {
++        crate::DELEGATED.lock().unwrap().push((base, size));
++    }
++}
++mod resource {
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub enum Kind {
++        Physical,
++    }
++    pub struct Resource {
++        pub kind: Kind,
++        pub base: u64,
++        pub size: u64,
++    }
++}
++mod object {
++    pub enum Object {
++        Resource(std::sync::Arc<crate::resource::Resource>),
++        Channel(std::sync::Arc<crate::ipc::ChannelEnd>),
++    }
++    pub struct Entry {
++        pub object: Object,
++        pub rights: u32,
++    }
++    impl Entry {
++        pub fn new(object: Object) -> Self {
++            Self {
++                object,
++                rights: u32::MAX,
++            }
++        }
++        pub fn with_rights(object: Object, rights: u32) -> Self {
++            Self { object, rights }
++        }
++    }
++}
++mod ipc {
++    pub struct Message {
++        pub bytes: Vec<u8>,
++        pub handles: Vec<crate::object::Entry>,
++    }
++    impl Message {
++        pub fn new(bytes: Vec<u8>, handles: Vec<crate::object::Entry>) -> Self {
++            Self { bytes, handles }
++        }
++    }
++    pub struct ChannelEnd {
++        pub message: std::sync::Arc<std::sync::Mutex<Option<Message>>>,
++    }
++    impl ChannelEnd {
++        pub fn pair() -> (std::sync::Arc<Self>, std::sync::Arc<Self>) {
++            let m = std::sync::Arc::new(std::sync::Mutex::new(None));
++            (
++                std::sync::Arc::new(Self { message: m.clone() }),
++                std::sync::Arc::new(Self { message: m }),
++            )
++        }
++        pub fn write(&self, message: Message) -> Result<(), ()> {
++            *self.message.lock().unwrap() = Some(message);
++            Ok(())
++        }
++    }
++}
++fn admitted(input: &[u8]) {
++    let tree = fdt::Fdt::new(input).unwrap();
++    let inventory = pcie_link_inventory::inspect(&tree).unwrap();
++    assert_eq!(pcie_link_inventory::VERSION, 5);
++    let expected = pcid::apple::link::WINDOWS;
++    assert_eq!(inventory.windows.len(), 8);
++    for (a, b) in inventory.windows.iter().zip(expected) {
++        assert_eq!((a.name, a.base, a.writable), (b.name, b.base, b.writable));
++    }
++    let mut text = String::new();
++    let mut handles = Vec::new();
++    DELEGATED.lock().unwrap().clear();
++    producer::resources(&tree, &mut text, &mut handles);
++    assert_eq!(text, "@hardware/apple-pcie-link\n");
++    assert_eq!(handles.len(), 1);
++    let object::Object::Channel(channel) = &handles[0].object else {
++        panic!("exact private capsule")
++    };
++    let message = channel.message.lock().unwrap().take().unwrap();
++    let bootstrap =
++        dross_rt::bootstrap::Bootstrap::parse(&message.bytes, &vec![dross_rt::Handle(0); 8]);
++    assert_eq!(bootstrap.handles.len(), 8);
++    assert_eq!(bootstrap.values.len(), 23);
++    assert_eq!(bootstrap.value("profile"), Some(pcid::apple::link::PROFILE));
++    assert_eq!(bootstrap.value_u64("version"), Some(5));
++    for ((entry, window), name) in message
++        .handles
++        .iter()
++        .zip(expected)
++        .zip(bootstrap.handles.iter())
++    {
++        assert_eq!(name.0, window.name);
++        let object::Object::Resource(r) = &entry.object else {
++            panic!("only Physical resources")
++        };
++        assert_eq!(r.kind, resource::Kind::Physical);
++        let info = [8, entry.rights as u64, r.size, 2, 0, r.base];
++        assert!(pcid::apple::link::resource(&info, window));
++        assert_eq!(r.size, 4096);
++        for field in [0, 1, 2, 3, 5] {
++            let mut bad = info;
++            bad[field] ^= 1;
++            assert!(!pcid::apple::link::resource(&bad, window));
++        }
++        if window.name.starts_with("dart") {
++            assert!(!window.writable);
++            assert_eq!(
++                entry.rights,
++                dross_abi::rights::READ
++                    | dross_abi::rights::DUPLICATE
++                    | dross_abi::rights::TRANSFER
++            );
++            let mut bad = info;
++            bad[1] |= dross_abi::rights::WRITE as u64;
++            assert!(!pcid::apple::link::resource(&bad, window));
++        }
++    }
++    assert_eq!(*DELEGATED.lock().unwrap(), expected.map(|w| (w.base, 4096)));
++    RAM_OVERLAP.store(true, std::sync::atomic::Ordering::Relaxed);
++    let mut denied = Vec::new();
++    let mut text = String::new();
++    DELEGATED.lock().unwrap().clear();
++    producer::resources(&tree, &mut text, &mut denied);
++    assert!(denied.is_empty() && text.is_empty() && DELEGATED.lock().unwrap().is_empty());
++    RAM_OVERLAP.store(false, std::sync::atomic::Ordering::Relaxed);
++}
++fn refused(input: &[u8]) {
++    let tree = fdt::Fdt::new(input).unwrap();
++    assert!(pcie_link_inventory::inspect(&tree).is_err());
++    let mut text = String::new();
++    let mut handles = Vec::new();
++    DELEGATED.lock().unwrap().clear();
++    producer::resources(&tree, &mut text, &mut handles);
++    assert!(handles.is_empty() && text.is_empty() && DELEGATED.lock().unwrap().is_empty());
++}
++fn main() {
++    let args: Vec<_> = std::env::args_os().skip(1).collect();
++    assert_eq!(
++        args.len(),
++        6,
++        "baseline/okay/disabled/badGP/badbase/invalid-status fixtures"
++    );
++    for (index, path) in args.iter().enumerate() {
++        let b = std::fs::read(path).unwrap();
++        if index < 2 { admitted(&b) } else { refused(&b) }
++    }
++    std::println!(
++        "PASS actual kernel FDT+grant producer/native-window coupling:8 pages,23 values,two new RO DART pages,all malformed/resource/overlap guards; host stubs only"
++    );
++}
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/src/lib.rs
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! Private AWDO preservation and offline consistency, never native provenance.
++#![no_std]
++extern crate alloc;
++use alloc::vec::Vec;
++use pcid::apple::link::{self, DartCapture, DartDataError, DartGeometry};
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SaveError {
++    Write,
++    Readback,
++    Mismatch,
++    Frame,
++}
++pub trait Sink {
++    fn write(&mut self, bytes: &[u8]) -> Result<(), SaveError>;
++    fn readback(&mut self) -> Result<Vec<u8>, SaveError>;
++}
++pub fn save(sink: &mut impl Sink, bytes: &[u8]) -> Result<[u8; 16], SaveError> {
++    if bytes.len() > dross_abi::MSG_BYTES {
++        return Err(SaveError::Frame);
++    }
++    sink.write(bytes)?;
++    if sink.readback()?.as_slice() != bytes {
++        return Err(SaveError::Mismatch);
++    }
++    link::dart_saved_ack(bytes).ok_or(SaveError::Frame)
++}
++#[derive(Debug)]
++pub enum Inspection {
++    Diagnostic {
++        capture: DartCapture,
++        error: DartDataError,
++    },
++    Complete {
++        capture: DartCapture,
++        geometry: DartGeometry,
++    },
++}
++pub fn inspect(bytes: &[u8]) -> Result<Inspection, DartDataError> {
++    let capture = DartCapture::decode(bytes)?;
++    match capture.qualified_data() {
++        Ok(geometry) => Ok(Inspection::Complete { capture, geometry }),
++        Err(error) => Ok(Inspection::Diagnostic { capture, error }),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    struct Ram {
++        value: Vec<u8>,
++        fail: u8,
++        calls: Vec<u8>,
++    }
++    impl Sink for Ram {
++        fn write(&mut self, b: &[u8]) -> Result<(), SaveError> {
++            self.calls.push(1);
++            if self.fail == 1 {
++                return Err(SaveError::Write);
++            }
++            self.value = b.to_vec();
++            Ok(())
++        }
++        fn readback(&mut self) -> Result<Vec<u8>, SaveError> {
++            self.calls.push(2);
++            if self.fail == 2 {
++                return Err(SaveError::Readback);
++            }
++            let mut v = self.value.clone();
++            if self.fail == 3 {
++                v.push(1);
++            }
++            Ok(v)
++        }
++    }
++    #[test]
++    fn bytes_are_saved_before_decoding_and_acknowledged_only_after_exact_readback() {
++        let bytes = b"AWDO partial diagnostic";
++        let mut ram = Ram {
++            value: Vec::new(),
++            fail: 0,
++            calls: Vec::new(),
++        };
++        let ack = save(&mut ram, bytes).unwrap();
++        assert_eq!(ram.value, bytes);
++        assert_eq!(ram.calls, [1, 2]);
++        assert_eq!(&ack[..8], b"AWDOSAVE");
++        assert!(inspect(bytes).is_err());
++        for (fail, error) in [
++            (1, SaveError::Write),
++            (2, SaveError::Readback),
++            (3, SaveError::Mismatch),
++        ] {
++            let mut ram = Ram {
++                value: Vec::new(),
++                fail,
++                calls: Vec::new(),
++            };
++            assert_eq!(save(&mut ram, bytes), Err(error));
++            assert_eq!(
++                ram.calls,
++                if fail == 1 {
++                    alloc::vec![1]
++                } else {
++                    alloc::vec![1, 2]
++                }
++            );
++        }
++    }
++    #[test]
++    fn protocol_is_distinct_and_oversized_message_is_not_written() {
++        assert_ne!(link::DART_READY, link::SNAPSHOT_READY);
++        assert_ne!(link::DART_FILE, link::SNAPSHOT_FILE);
++        let mut ram = Ram {
++            value: Vec::new(),
++            fail: 0,
++            calls: Vec::new(),
++        };
++        assert_eq!(
++            save(&mut ram, &alloc::vec![0;dross_abi::MSG_BYTES+1]),
++            Err(SaveError::Frame)
++        );
++        assert!(ram.calls.is_empty());
++        assert_ne!(
++            link::dart_saved_ack(b"data"),
++            link::snapshot_saved_ack(b"data")
++        );
++    }
++}
+--- /dev/null
++++ b/dross/user/pcid/tools/apple-dart-check/src/main.rs
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++extern crate alloc;
++#[cfg(test)]
++#[path = "../../../src/apple/link/native.rs"]
++#[allow(dead_code)]
++mod carrier_native;
++fn vectors() {
++    use pcid::apple::link::{DartArea, DartGeometry};
++    use std::io::{self, BufRead};
++    for line in io::stdin().lock().lines() {
++        let line = line.unwrap();
++        let words: Vec<_> = line
++            .split_ascii_whitespace()
++            .map(|v| u32::from_str_radix(v, 16).unwrap())
++            .collect();
++        assert_eq!(words.len(), 4);
++        match DartGeometry::decode(words.try_into().unwrap()) {
++            Err(_) => println!("X"),
++            Ok(g) => {
++                println!(
++                    "G {} {} {} {} {} {} {}",
++                    g.page_shift, g.version, g.pa_width, g.va_width, g.sids, g.clients, g.ports
++                );
++                for offset in [0, 4, 8, 12] {
++                    println!("R 0 {offset:x}");
++                }
++                for r in g.plan().unwrap() {
++                    println!(
++                        "R {} {:x}",
++                        if r.area() == DartArea::Dart { 0 } else { 1 },
++                        r.offset()
++                    );
++                }
++                for offset in [0, 4, 8, 12] {
++                    println!("R 0 {offset:x}");
++                }
++            }
++        }
++    }
++}
++fn main() {
++    if std::env::args().nth(1).as_deref() == Some("--vectors") {
++        vectors();
++        return;
++    }
++
++    let path = std::env::args_os()
++        .nth(1)
++        .expect("usage: apple-dart-check private-AWDO-file");
++    let bytes = std::fs::read(path).unwrap();
++    println!("Offline AWDO data only; native provenance is established separately.");
++    println!(
++        "{:?}",
++        apple_dart_check::inspect(&bytes).map(|v| match v {
++            apple_dart_check::Inspection::Complete { capture, geometry } =>
++                (capture.words.len(), Some(geometry)),
++            apple_dart_check::Inspection::Diagnostic { capture, .. } => (capture.words.len(), None),
++        })
++    );
++}

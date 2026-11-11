@@ -1,0 +1,124 @@
+--- a/dross/kernel/src/platform/aarch64/pcie_link_inventory.rs
++++ b/dross/kernel/src/platform/aarch64/pcie_link_inventory.rs
+@@ -2,8 +2,8 @@
+ //! Exact J413 cold-link authority; no inferred DMA or radio-success grant.
+ use super::pcie_inventory::layout;
+ 
+-pub const PROFILE: &str = "j413-pcie-cold-link-v4";
+-pub const VERSION: u64 = 4;
++pub const PROFILE: &str = "j413-pcie-cold-link-v5";
++pub const VERSION: u64 = 5;
+ pub const PAGE: u64 = 4096;
+ pub const RC_BASE: u64 = 0x680000000;
+ pub const RC_BYTES: u64 = 0x100000;
+@@ -19,7 +19,7 @@
+ }
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Inventory {
+-    pub windows: [Window; 6],
++    pub windows: [Window; 8],
+     pub power_domain_count: u8,
+     pub pwren_binding: bool,
+ }
+@@ -28,6 +28,7 @@
+     ReadOnly(layout::Error),
+     RcExtent,
+     PhyGeometry,
++    DartBinding,
+ }
+ 
+ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
+@@ -43,6 +44,19 @@
+         .ok_or(Error::RcExtent)?;
+     if rc.starting_address as u64 != RC_BASE || rc.size != Some(RC_BYTES as usize) {
+         return Err(Error::RcExtent);
++    }
++    // The old layout binds this exact phandle to T8110 DART0/reg/IRQ. New
++    // read-only DART grants additionally require an enabled block sharing GP.
++    let mapping = host.property("iommu-map").ok_or(Error::DartBinding)?;
++    let handle = u32::from_be_bytes(mapping.value.get(4..8)
++        .ok_or(Error::DartBinding)?.try_into().map_err(|_| Error::DartBinding)?);
++    let dart = tree.find_phandle(handle).ok_or(Error::DartBinding)?;
++    let gp = host.property("power-domains").and_then(|p| p.value.get(..4))
++        .ok_or(Error::DartBinding)?;
++    if !dart.property("status").is_none_or(|p| matches!(p.as_str(), Some("okay" | "ok")))
++        || dart.property("power-domains").map(|p| p.value) != Some(gp)
++    {
++        return Err(Error::DartBinding);
+     }
+     let phy_end = PHY0_BASE.checked_add(PAGE).ok_or(Error::PhyGeometry)?;
+     let rc_end = RC_BASE.checked_add(RC_BYTES).ok_or(Error::RcExtent)?;
+@@ -83,6 +97,10 @@
+                 base: 0x6c1000000,
+                 writable: false,
+             },
++            // RO pages cover common registers, all256 TCR/TTBR slots. No
++            // command, fault-ack, bypass or translation store is authorized.
++            Window { name: "dart0", base: 0x681008000, writable: false },
++            Window { name: "dart1", base: 0x681009000, writable: false },
+         ],
+         power_domain_count: old.power_domain_count,
+         pwren_binding: old.pwren_binding,
+--- a/dross/user/pcid/src/apple/link.rs
++++ b/dross/user/pcid/src/apple/link.rs
+@@ -10,8 +10,8 @@
+ pub const PHY_BASE: u64 = 0x680084000;
+ pub const PORT_BASE: u64 = super::PORT_BASE;
+ pub const PAGE_BYTES: u64 = 4096;
+-pub const PROFILE: &str = "j413-pcie-cold-link-v4";
+-pub const VERSION: u64 = 4;
++pub const PROFILE: &str = "j413-pcie-cold-link-v5";
++pub const VERSION: u64 = 5;
+ /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
+ pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
+ mod bus;
+@@ -47,7 +47,7 @@
+     pub base: u64,
+     pub writable: bool,
+ }
+-pub const WINDOWS: [Window; 6] = [
++pub const WINDOWS: [Window; 8] = [
+     Window {
+         name: "port",
+         base: PORT_BASE,
+@@ -78,6 +78,8 @@
+         base: 0x6c1000000,
+         writable: false,
+     },
++    Window { name: "dart0", base: 0x681008000, writable: false },
++    Window { name: "dart1", base: 0x681009000, writable: false },
+ ];
+ pub fn resource(info: &[u64; 6], window: Window) -> bool {
+     info[0] == 8
+--- a/dross/user/pcid/src/apple/link/native.rs
++++ b/dross/user/pcid/src/apple/link/native.rs
+@@ -507,7 +507,7 @@
+             return Err(Error::InvalidArgs);
+         }
+         let meta = metadata(message.bytes(), message.handle_count())?;
+-        if meta.values.len() != 19
++        if meta.values.len() != 23
+             || meta.value_u64("chip") != Some(0x8112)
+             || meta.value("board") != Some("apple,j413")
+             || meta.value("profile") != Some(link::PROFILE)
+@@ -834,7 +834,7 @@
+     #[test]
+     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
+         let mut text = alloc::string::String::from(
+-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v4\nversion 4\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
++            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v5\nversion 5\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+         );
+         for w in link::WINDOWS {
+             text.push_str(&format!(
+--- a/dross/kernel/src/platform/aarch64/pcie_link.rs
++++ b/dross/kernel/src/platform/aarch64/pcie_link.rs
+@@ -4,7 +4,8 @@
+ //! bridge-window, selector and MSE-only actions. Bluetooth and one fixed4KiB
+ //! BAR0 chip-register page stay read-only. ECAM/port restrictions are code
+ //! restrictions within page-granular grants, not per-register kernel ACLs.
+-//! No IRQ, DMA, DART, MSI or independent PMGR/GPIO/SMC owner.
++//! Two DART parameter/stream pages are read-only; no DART register store.
++//! No IRQ, DMA, MSI or independent PMGR/GPIO/SMC owner.
+ use super::pcie_link_inventory as inventory;
+ use crate::{
+     ipc::{ChannelEnd, Message},
