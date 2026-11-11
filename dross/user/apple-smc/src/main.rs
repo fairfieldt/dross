@@ -27,6 +27,7 @@ struct Smc {
     shared: u64,
     id: u8,
     radio_metadata_reported: bool,
+    radio_clock: apple_rtkit::checked::Clock,
 }
 impl Smc {
     fn receive(&mut self) -> u64 {
@@ -51,24 +52,60 @@ impl Smc {
             sleep(1000);
         }
     }
+    fn radio_now(&mut self) -> u64 {
+        match self.radio_clock.observe(sys::clock()) {
+            Ok(now) => now,
+            Err(_) => self
+                .retain_radio_fault("SMC: radio clock regressed; raw owner retained until reset"),
+        }
+    }
+    fn radio_check(&mut self, deadline: u64) {
+        if self.radio_clock.check(sys::clock(), deadline).is_err() {
+            self.retain_radio_fault(
+                "SMC: radio clock/deadline failure; raw owner retained until reset",
+            );
+        }
+    }
+    fn radio_transport_fault(&mut self, error: apple_rtkit::checked::Error) -> ! {
+        use apple_rtkit::checked::Fault;
+        // Custody failure must not allocate/format or enter the exiting panic
+        // handler, including a partially published mailbox message.
+        let reason = match (error.fault, error.may_have_published) {
+            (Fault::Clock, false) => {
+                "SMC: checked radio clock fault; raw owner retained until reset"
+            }
+            (Fault::Clock, true) => {
+                "SMC: checked radio clock fault after possible TX; raw owner retained until reset"
+            }
+            (Fault::Deadline, false) => {
+                "SMC: checked radio deadline; raw owner retained until reset"
+            }
+            (Fault::Deadline, true) => {
+                "SMC: checked radio deadline after possible TX; raw owner retained until reset"
+            }
+            (Fault::UnexpectedMessage, false) => {
+                "SMC: unexpected radio RTKit traffic; raw owner retained until reset"
+            }
+            (Fault::UnexpectedMessage, true) => {
+                "SMC: unexpected radio RTKit traffic after possible TX; raw owner retained until reset"
+            }
+        };
+        self.retain_radio_fault(reason)
+    }
     fn radio_receive(&mut self, until: u64) -> u64 {
         loop {
-            if sys::clock() >= until {
-                self.retain_radio_fault("SMC: radio timeout; raw owner retained until reset");
+            self.radio_check(until);
+            if let Err(error) = self.rt.work_checked(&mut self.radio_clock, until) {
+                self.radio_transport_fault(error);
             }
-            self.rt.work();
             if let Some((ep, message)) = self.rt.receive() {
+                self.radio_check(until);
                 if ep != 0x20 {
                     self.retain_radio_fault(
                         "SMC: radio unexpected endpoint; raw owner retained until reset",
                     );
                 }
                 if message & 255 != 0x18 {
-                    if sys::clock() >= until {
-                        self.retain_radio_fault(
-                            "SMC: radio late reply; raw owner retained until reset",
-                        );
-                    }
                     return message;
                 }
             }
@@ -122,36 +159,42 @@ impl Smc {
 }
 impl radio::Source for Smc {
     fn now(&mut self) -> u64 {
-        sys::clock()
+        self.radio_now()
     }
     fn transaction(
         &mut self,
         command: radio::Command,
         deadline: u64,
     ) -> Result<radio::Completion, radio::Fault> {
-        if sys::clock() >= deadline {
-            return Err(radio::Fault::Deadline);
-        }
-        if let Some(bytes) = command.payload() {
-            io::write32(self.shared, u32::from_le_bytes(bytes));
-            io::device_fence();
-        }
+        self.radio_check(deadline);
+        let payload = command
+            .payload()
+            .map(|bytes| (self.shared, u32::from_le_bytes(bytes)));
         self.id = self.id.wrapping_add(1) & 15;
-        let message = command.message(self.id).expect("fixed SMC radio command");
-        if sys::clock() >= deadline {
-            return Err(radio::Fault::Deadline);
+        let Some(message) = command.message(self.id) else {
+            self.retain_radio_fault(
+                "SMC: invalid fixed radio command; raw owner retained until reset",
+            );
+        };
+        if let Err(error) =
+            self.rt
+                .send_checked(0x20, message, payload, &mut self.radio_clock, deadline)
+        {
+            self.radio_transport_fault(error);
         }
-        self.rt.send(0x20, message);
         // An unconsumed/mismatched reply cannot be followed by a new MTP,
         // battery or thermal command. Explicitly retain the raw owner rather
         // than entering the runtime panic/exit path or retrying the radio.
-        let reply = self.radio_receive(deadline.min(sys::after_ms(1000)));
+        let until = deadline.min(self.radio_now().saturating_add(1_000_000_000));
+        let reply = self.radio_receive(until);
         if (reply >> 12) & 15 != self.id as u64 {
             self.retain_radio_fault("SMC: radio identity mismatch; raw owner retained until reset");
         }
         let metadata = if command.action() == radio::Action::Metadata && reply & 255 == 0 {
+            self.radio_check(deadline);
             io::device_fence();
             let info: [u8; 6] = core::array::from_fn(|i| io::read8(self.shared + i as u64));
+            self.radio_check(deadline);
             if !self.radio_metadata_reported {
                 println!(
                     "SMC radio: gP0d metadata raw={info:02x?} size={} type={:02x?} flags={:#04x}",
@@ -172,6 +215,7 @@ impl radio::Source for Smc {
             }
             None
         };
+        self.radio_check(deadline);
         command.decode(self.id, reply, metadata)
     }
 }
@@ -188,6 +232,7 @@ fn main(boot: Handle) -> i32 {
         shared: 0,
         id: 0,
         radio_metadata_reported: false,
+        radio_clock: apple_rtkit::checked::Clock::new(),
     };
     smc.rt.send(0, (6 << 52) | 0x220);
     let until = sys::after_ms(5000);

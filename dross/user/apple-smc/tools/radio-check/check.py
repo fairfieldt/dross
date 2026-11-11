@@ -65,6 +65,7 @@ def run(name, command):
 
 common = ['--locked','--offline','--target-dir',str(work/'cargo')]
 harness = crate/'tools/radio-check/Cargo.toml'
+run('checked-transport-host',['cargo','test',*common,'-p','apple-rtkit','--lib'])
 run('host',['cargo','test',*common,'--manifest-path',str(harness),'--lib'])
 run('reusable-host',['cargo','check',*common,'-p','apple-smc','--no-default-features','--lib'])
 run('native-owner',['cargo','build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none','-p','apple-smc','--bin','apple-smc'])

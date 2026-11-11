@@ -2,6 +2,7 @@
 //! Bounded ASC4/RTKit transport. Reference: Asahi Linux Contributors, m1n1 cf37927d and Linux fc0a0695.
 #![no_std]
 extern crate alloc;
+pub mod checked;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use dross_abi::io;
@@ -163,6 +164,101 @@ pub struct Rtkit {
     messages: alloc::collections::VecDeque<(u8, u64)>,
 }
 impl Rtkit {
+    /// Radio's bounded post-start path. Legacy send/work remain unchanged.
+    /// `payload` is owner-held SRAM, never a client-supplied address.
+    pub fn send_checked(
+        &self,
+        ep: u8,
+        message: u64,
+        payload: Option<(u64, u32)>,
+        clock: &mut checked::Clock,
+        deadline: u64,
+    ) -> Result<(), checked::Error> {
+        checked::send(
+            &mut checked::Native,
+            self.mailbox,
+            ep,
+            message,
+            payload,
+            clock,
+            deadline,
+        )
+    }
+    /// Only initialized traffic is admitted during a bounded radio transaction.
+    /// New buffers/renegotiation/crash traffic require retained unavailability,
+    /// rather than another allocation lifetime or any nested legacy sender.
+    pub fn work_checked(
+        &mut self,
+        clock: &mut checked::Clock,
+        deadline: u64,
+    ) -> Result<(), checked::Error> {
+        self.work_checked_with(&mut checked::Native, clock, deadline)
+    }
+    fn work_checked_with(
+        &mut self,
+        io: &mut impl checked::Io,
+        clock: &mut checked::Clock,
+        deadline: u64,
+    ) -> Result<(), checked::Error> {
+        let mut published = false;
+        for _ in 0..256 {
+            checked::check(io, clock, deadline, published)?;
+            let empty = io.read32(self.mailbox + 0x114) & (1 << 17) != 0;
+            checked::check(io, clock, deadline, published)?;
+            if empty {
+                break;
+            }
+            let msg = io.read64(self.mailbox + 0x830);
+            checked::check(io, clock, deadline, published)?;
+            let ep = io.read64(self.mailbox + 0x838) as u8;
+            io.fence();
+            checked::check(io, clock, deadline, published)?;
+            let kind = (msg >> 52) & 255;
+            let reply = if ep == 0 {
+                match kind {
+                    7 => {
+                        self.iop = msg as u16;
+                        None
+                    }
+                    0xb => {
+                        self.ap = msg as u16;
+                        None
+                    }
+                    3 => Some((0, 4 << 52)),
+                    4 => None,
+                    _ => return Err(clock.refuse(published)),
+                }
+            } else if ep == 2 && kind == 5
+                || ep == 4 && matches!(kind, 8 | 12)
+                || ep == 8 && msg >> 56 == 2
+            {
+                if ep == 8 && msg & 0x00ffffff00000000 != 0 {
+                    return Err(clock.refuse(published));
+                }
+                Some((ep, msg))
+            } else if ep == 2 && kind == 8 {
+                None
+            } else if ep >= 0x20 {
+                if self.messages.len() >= 32 || self.messages.try_reserve(1).is_err() {
+                    return Err(clock.refuse(published));
+                }
+                self.messages.push_back((ep, msg));
+                None
+            } else {
+                return Err(clock.refuse(published));
+            };
+            if let Some((ep, msg)) = reply {
+                checked::send(io, self.mailbox, ep, msg, None, clock, deadline).map_err(
+                    |mut error| {
+                        error.may_have_published |= published;
+                        error
+                    },
+                )?;
+                published = true;
+            }
+        }
+        checked::check(io, clock, deadline, published)
+    }
     pub fn new(mailbox: u64, space: Option<DmaSpace>, sram: (u64, u64)) -> Self {
         Self::with_allocator(
             mailbox,
