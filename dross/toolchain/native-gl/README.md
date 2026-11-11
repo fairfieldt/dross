@@ -84,3 +84,10 @@ kernel/build/run commands and results are in primary
 `results/apple-m2/20261110-preflight/native-gl/`. No M2 hardware, SSH or proxy is
 used by these gates. CPU software correctness and static linking do not establish
 AGX rendering, real GPU completion or presentation acceptance.
+
+The separate M2 hardware gate now passes both GL/GLES shader/framebuffer/resize/
+thread fixtures and hardware Surfman snapshot/pack/PBO/cross-thread checks.
+Actual child exit and independent dynamic owner retirement are recorded in
+primary `results/apple-m2/20261110-preflight/agx-gl-native-2/`. This is bounded
+offscreen acceptance; per-device VM retirement, whole-owner shutdown, long
+sessions and Servo workloads remain open.

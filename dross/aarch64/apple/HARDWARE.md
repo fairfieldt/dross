@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `225d8503` on `port/apple-m2-20261110`. Status below describes native dross on
+through `6938dadb` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -126,32 +126,37 @@ Remaining baseline acceptance:
   realms and reports zero dynamic bytes, mappings, jobs, records and quota.
   The strong current-ASC-slot refusal remains unchanged. Static firmware and
   29 table pages remain pinned until reset; whole-owner shutdown is separate.
-- [ ] Qualify independent-VM, neighbor-buffer and nonshader fault protection.
-- [ ] Add command queues, events, checked GPU completion, faults and bounded
-  reset/drain. First compute polling works; general render scheduling, scoped
-  interrupts and coordinated clock/power controls remain open. A late read-only
+- [ ] Extend protection checks to GPU reads, textures, neighboring allocations
+  and nonshader faults; the bounded cross-VM shader-store gate is complete.
+- [x] Real command queues, events, checked completion and command/cache
+  retirement through the general backend, including actual render workloads.
+- [ ] Bounded local reset/drain, scoped GPU interrupts and coordinated
+  clock/power controls. The current owner polls. A late read-only
   fault-status query passes after a job event with the pending vote held. An
   earlier read caused a contained external abort; ASC readiness alone is
   insufficient for that access.
-- [ ] Enforce GPU address spaces and native Memory ownership through UAT, the
-  GPU translation mechanism. Do not assume the existing USB/MTP DART authority
-  alone protects AGX. See architecture questions 1 and 3.
-- [ ] Build native AArch64 Mesa/Honeykrisp and prove a hardware-rendered target
-  with checked pixels before exposing the backend to general applications.
-- [ ] Run the existing native wgpu device/output API and its texture, depth,
-  resize, synchronization and close fixtures; then real wgpu applications. The
-  native Honeykrisp provider and six AArch64 binaries pass CPU/link checks,
-  including an admission guard. The first native wgpu run admits the owner but
-  returns no graphics adapter before creating any VM/BO or submitting work;
-  a direct diagnostic narrows this to failed DRM version-query output while
-  Vulkan instance creation succeeds. Correct and qualify the native adapter's
-  copy-out mapping permissions before repeating discovery and rendering.
-- [ ] Extend the shared native GL/Surfman path for M2 and run GL/GLES shader,
-  framebuffer, threaded-context, resize and drain fixtures, then Servo workloads.
-  The shared GL/Surfman boundary is integrated over one coherent
-  GL/Zink/Honeykrisp provider. Actual software GL/GLES and Surfman shader, pixel,
-  framebuffer, resize and thread fixtures pass in a native CPU VM. The hardware
-  carrier compiles; AGX GL admission, presentation and pixels remain untested.
+- [x] Authorized per-client UAT spaces and native Memory ownership, tested with
+  real composed backing and cross-VM shader stores. USB/MTP DART authority is
+  separate. Broader hostile-workload isolation remains open above.
+- [x] Native AArch64 Mesa/Honeykrisp through the existing wgpu device/output API:
+  96 pixel-checked frames, 12 target-size cycles and three device lifetimes pass
+  texture, depth, BGRA, row-pitch and completion checks. Both renderer realms
+  retire independently and all dynamic accounting reaches zero after exit.
+- [x] Launch the native accelerated wgpudraw app through the real launcher into
+  an Oscar window on inherited scanout with completed readback/CPU copy. Panel
+  captures show animation; the repeat also passes SSH at 12/30/50 seconds with
+  bounded resource counts. Earlier log-transfer/startup anomalies remain in
+  evidence; longer mixed network acceptance is separate.
+- [x] Shared GL/Zink/Honeykrisp hardware GL/GLES shader, default framebuffer,
+  FBO, resize and threaded-context fixtures; actual Surfman completed snapshots,
+  pack/PBO state and cross-thread transfer. Child exits and independent owner
+  dynamic retirement pass. CPU software/admission rejection gates also pass.
+- [ ] Real Quake and Servo workloads, interactive GPU-window resize/close and
+  longer mixed application/file/network sessions.
+- [ ] Retire device VMs on each final private file close, including partial
+  initialization failures. Current open/dup aliases retain them until renderer
+  process exit; repeated logical devices/Zink screens can exhaust 63 live VM
+  slots. A private adapter fix is in progress without new application authority.
 - [ ] Accelerate Oscar composition and presentation. Measure the complete
   render-to-display path before retaining performance options or extra backends.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
@@ -159,7 +164,8 @@ Remaining baseline acceptance:
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
   graphics shutdown. Its existing registry covers launcher/session and gpud;
   application exit or idle client-VM close does not establish AGX owner drain.
-  The firmware epoch remains pinned until reset during current bounded probes.
+  Init now refuses that unsupported drain even after process exit0. The firmware
+  epoch remains pinned until reset during current bounded probes.
 
 The inspected Servo shell reference is `port/servo-browser-shell-20261110` at
 `19a49473`; its shared GL/Surfman inputs are unchanged from `2c7d6ac3`.
@@ -170,13 +176,13 @@ evaluate if needed, rather than an additional unproven supported backend.
 [Zink](https://docs.mesa3d.org/drivers/zink.html) supplies GL over Vulkan;
 [Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
 
-GPU lifetime limits still needing acceptance: application VMs retain their
-private page-table/dummy pages. Bounded software-row reuse passes CPU stress;
-five native compute submissions also retire command metadata. Unused queue
-invalidation, idle VM close and bounded post-compute queue/VM/BO close pass;
-graphics close and repeated rendering remain separate hardware gates.
-Cross-VM shader-store checks pass;
-read, texture, nonshader and general firmware isolation remain open.
+GPU lifetime limits: private page-table/dummy pages remain pinned. The bounded
+wgpu run retains 130 table pages/3,686,400 static bytes after six VM rows; the
+GL/Surfman run retains 293 pages/6,586,368 static bytes after 16 VM rows. Dynamic
+backing, mappings, jobs and quota reach zero after renderer process exit.
+Per-device file retirement, physical table reuse and long-session growth remain
+open. Bounded software-row reuse and command metadata retirement pass. These
+results do not establish read/texture/nonshader or general firmware isolation.
 
 ## Power management
 

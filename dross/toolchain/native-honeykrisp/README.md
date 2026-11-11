@@ -103,8 +103,14 @@ Evidence is in primary
 does not establish native transport, graphics, GPU completion or FrameDone
 hardware acceptance. Root performs those gates against the real owner.
 
-The first native `oscar-wgpucheck` run admits the owner and exits at adapter
-discovery with no matching graphics adapter. It creates no VM/BO and submits no
-GPU job. The separate real-backend compute/store-isolation gate passes five
-jobs, but establishes no Vulkan, GL or rendered-pixel acceptance. Evidence is in
-primary `agx-wgpu-native-1/` and `agx-isolation-native-1/` under the M2 results root.
+Native `oscar-wgpucheck` now passes 96 actual pixel-checked frames, 12 target-size
+cycles and three device lifetimes, followed by independent dynamic owner
+retirement. Wgpudraw animates through an Oscar window; hardware GL/GLES and
+Surfman gates also pass on this provider. The current coherent record is primary
+`agx-discovery/dev-id-build/coherent-build.json`; it replaces the older build-2
+record after the scoped libdrm device-ID override qualification.
+
+Evidence is in `agx-wgpu-native-3/`, `agx-desktop-native-2/` and `agx-gl-native-2/`
+under the M2 results root. Per-device file retirement and physical table reuse,
+whole-owner stop, longer workloads and full conformance remain open. Earlier
+adapter/device-creation failures and their native CPU regressions are retained.

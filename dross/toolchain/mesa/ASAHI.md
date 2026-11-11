@@ -82,9 +82,10 @@ Native Oscar wgpu selects the [coherent Honeykrisp provider](../native-honeykris
 on AArch64. It owns one attenuated alias of the explicitly delegated `gpu`
 connection, requires a real owner Hello before enumeration, and retains resources
 on unknown completion. x86 retains RADV and RISC-V retains its remote path. All
-six AArch64 fixtures pass static link checks. The first native wgpu run admits
-the owner but returns no graphics adapter before any VM/BO or GPU job; discovery
-is the current application blocker. Render execution remains unproven.
+six AArch64 fixtures pass static link checks. Native hardware wgpu now passes
+96 checked frames, 12 target-size cycles and three device lifetimes; wgpudraw
+also animates in an Oscar window through inherited scanout and CPU composition.
+The copy-out permission and scoped device-ID fixes preserve owner admission.
 
 The per-client UAT implementation now passes an idle native metadata gate with
 two VMs at equal virtual addresses, distinct composed BOs, surviving ordinary
@@ -93,12 +94,12 @@ restricted service also passes its metadata/lifetime gate. A separate trusted
 harness completes five real compute jobs through the general backend with
 cross-VM store checks, foreign BO-ID rejection and intact full-page guards.
 Its separate close gate then destroys queues/VMs/BOs and releases ordinary
-aliases with all dynamic owner accounting zero. Static firmware remains pinned
-until reset; whole-owner shutdown and graphics-after-render close are unproven.
-The shared native GL/Surfman boundary
-also passes actual software GL/GLES and Surfman fixtures in a CPU guest; the
-AGX hardware carrier has not executed. Evidence is in primary
+aliases with all dynamic owner accounting zero. Hardware GL/GLES and Surfman
+fixtures also pass shader/framebuffer/resize/thread/snapshot checks and dynamic
+retirement after process exit. Per-device file retirement, physical table reuse,
+whole-owner shutdown and longer workloads remain open. Evidence is in primary
 `agx-client-vm-native-2/`, `agx-client-service-native-1/`,
 `agx-isolation-native-1/`, `agx-close-native-1/`, `agx-wgpu-native-1/`,
-`agx-discovery-native-1/` and `native-gl/` under the same
+`agx-discovery-native-1/`, `agx-wgpu-native-3/`, `agx-desktop-native-2/`,
+`agx-gl-native-2/` and `native-gl/` under the same
 M2 results root.

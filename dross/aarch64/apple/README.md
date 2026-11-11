@@ -142,20 +142,34 @@ mappings, records, jobs and client quota reach zero. The current-slot guard is
 unchanged. Static firmware and 29 table pages remain pinned until reset;
 whole-owner shutdown and graphics-after-render close remain separate gates.
 
-The shared native GL/Surfman boundary is integrated over the same
-Zink/Honeykrisp provider. Actual software GL/GLES shader, framebuffer, resize,
-thread and Surfman snapshot fixtures pass in a native CPU VM. The first native
-wgpu application admits its owner but fails at Vulkan adapter discovery before
-creating any VM/BO or GPU job. A direct diagnostic confirms Vulkan instance
-creation succeeds but DRM version-query output fails. The native adapter's
-copy-out alias requests WRITE alone while the kernel requires READ on accessible
-mappings; its correction and native regression are in progress. Discovery,
-render execution and graphics application acceptance remain open.
+Hardware wgpu now passes 96 pixel-checked frames, 12 target-size cycles and three
+device lifetimes on Apple M2. Texture, depth, BGRA, row-pitch and completion
+checks pass; both renderer realms retire independently and dynamic accounting
+reaches zero. The native wgpudraw app also animates in an Oscar window through
+the existing CPU compositor/inherited scanout. Its repeat passes all three
+bounded SSH captures while rendering. Earlier network startup/log-transfer
+anomalies remain recorded; longer mixed use is still needed.
+
+The shared GL/Zink/Honeykrisp path also passes actual hardware GL/GLES shaders,
+framebuffers, resize and threaded-context tests, plus Surfman completed
+snapshots, pack/PBO state and cross-thread transfer. Normal child exit and
+independent dynamic resource retirement pass. This is bounded API acceptance,
+not full GL/Vulkan conformance or a Servo workload claim.
+
+Two native compatibility defects were corrected: ioctl output now maps READ
+with WRITE under the existing permission ceiling, and device-ID lookup resolves
+only the current delegated connection. Native CPU permission tests and actual
+foreign-ID rejection pass. A remaining file-lifetime mismatch retains device
+VMs until process exit; the private per-open adapter correction is in progress.
+Private page-table/dummy pages and the static firmware epoch remain pinned;
+init refuses whole-owner shutdown until its stop proof is implemented.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
-evidence, while longer mixed-use and recovery acceptance remain open. The second is Wi-Fi and accelerated graphics; neither is complete. Keep the active checkout and its builds while development
-continues.
+evidence, while longer mixed-use and recovery acceptance remain open. The second
+is Wi-Fi and accelerated graphics; Wi-Fi, broader applications and the remaining
+graphics lifetime/recovery gates are open. Keep the active checkout and required
+integration inputs; remove consumed disposable builds while preserving evidence.
 
 Evidence is in the primary checkout's `results/apple-m2/20261110-preflight/`.
 `apps-native-1/` through `apps-native-3/` record the app batches;
