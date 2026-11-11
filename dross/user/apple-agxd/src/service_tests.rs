@@ -73,6 +73,7 @@ struct TestBackend {
     complete: bool,
     fault: bool,
     observed_fence: Option<Snapshot>,
+    mutation_progress: MutationProgress,
 }
 impl TestBackend {
     fn new() -> Self {
@@ -98,6 +99,7 @@ impl TestBackend {
             complete: false,
             fault: false,
             observed_fence: None,
+            mutation_progress: MutationProgress::Complete,
         }
     }
     fn resource(&mut self, realm: RealmId, kind: ObjectKind, bytes: u64) -> Resource {
@@ -312,11 +314,13 @@ impl Backend for TestBackend {
         &mut self,
         realm: RealmId,
         mutation: &mut Mutation,
-    ) -> Result<(), Errno> {
+    ) -> MutationProgress {
         assert_eq!(realm, mutation.realm);
         self.log.push("finish-mutation");
-        assert!(mutation.live.swap(false, Ordering::AcqRel));
-        Ok(())
+        if self.mutation_progress == MutationProgress::Complete {
+            assert!(mutation.live.swap(false, Ordering::AcqRel));
+        }
+        self.mutation_progress
     }
     fn release_unpublished_mutation(
         &mut self,
@@ -722,7 +726,7 @@ fn mutation_rejection_preserves_metadata_and_unknown_retains_plan() {
         Err(LOST)
     );
     assert!(c.is_lost());
-    assert_eq!(c.retained_mutations.len(), 1);
+    assert_eq!(c.mutations.len(), 1);
     assert_eq!(c.client.bindings(Id::from_raw(vm)).unwrap(), before);
     assert!(b.mutations.last().unwrap().load(Ordering::Acquire));
     b.quiescent = true;
@@ -1388,4 +1392,320 @@ fn byte_admission_counts_real_owned_capacity_and_is_shared_across_realms() {
         .unwrap();
     assert_eq!(rejected.errno, NO_MEMORY);
     assert_eq!(connection.retained_rpc_bytes(), 0);
+}
+
+#[test]
+fn committed_queue_destroy_polls_once_published_gates_vm_and_allows_cpu_sync_and_other_realms() {
+    let (mut c, mut b, pool, vm, _, queue) = setup();
+    let sync = sync(&mut c, &mut b, 7);
+    let owner = c.resource(Id::from_raw(queue)).unwrap();
+    let commits = b.log.iter().filter(|&&s| s == "commit-mutation").count();
+    b.mutation_progress = MutationProgress::Pending;
+    enqueue(&mut c, 90, Request::QueueDestroy { queue }, 0);
+    c.poll(&mut b, 0);
+    assert!(c.take_answer().is_none());
+    assert_eq!(c.mutations.len(), 1);
+    assert_eq!(c.client.queue_vm(Id::from_raw(queue)), Ok(Id::from_raw(vm)));
+    assert!(owner.pin.pinned.load(Ordering::Acquire));
+    assert_eq!(
+        request(
+            &mut c,
+            &mut b,
+            2,
+            Request::SyncSignal {
+                timeline: false,
+                points: alloc::vec![Point {
+                    handle: sync,
+                    value: 0
+                }]
+            },
+            1
+        ),
+        Reply::Empty
+    );
+    enqueue(
+        &mut c,
+        3,
+        Request::QueueCreate {
+            vm,
+            priority: 1,
+            usc_base: 1 << 32,
+        },
+        1,
+    );
+    let mut other = Connection::new(&mut b, pool).ok().unwrap();
+    assert!(matches!(
+        request(
+            &mut other,
+            &mut b,
+            1,
+            Request::SyncCreate { signaled: true },
+            1
+        ),
+        Reply::SyncCreated(_)
+    ));
+    for now in 2..9 {
+        c.poll(&mut b, now);
+    }
+    assert!(c.take_answer().is_none());
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "commit-mutation").count(),
+        commits + 1
+    );
+    b.mutation_progress = MutationProgress::Complete;
+    c.poll(&mut b, 9);
+    let mut replies = Vec::new();
+    while let Some(answer) = c.take_answer() {
+        c.finish_reply(answer.token, true).unwrap();
+        replies.push(answer.packet);
+    }
+    assert_eq!(
+        replies.iter().find(|r| r.request_id == 90).unwrap().result,
+        Ok(Reply::Empty)
+    );
+    assert!(matches!(
+        replies.iter().find(|r| r.request_id == 3).unwrap().result,
+        Ok(Reply::QueueCreated(_))
+    ));
+    assert!(c.mutations.is_empty());
+    assert_eq!(
+        c.client.queue_vm(Id::from_raw(queue)),
+        Err(lifetime::Error::Handle)
+    );
+    assert!(!owner.pin.pinned.load(Ordering::Acquire));
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "commit-mutation").count(),
+        commits + 1
+    );
+}
+
+#[test]
+fn expired_fault_unknown_or_disconnected_committed_mutations_keep_request_ticket_and_resources() {
+    for mode in 0..4 {
+        let (mut c, mut b, pool, _, _, queue) = setup();
+        b.mutation_progress = MutationProgress::Pending;
+        enqueue(&mut c, 90, Request::QueueDestroy { queue }, 0);
+        c.poll(&mut b, 0);
+        let owner = c.resource(Id::from_raw(queue)).unwrap();
+        let finishes = b.log.iter().filter(|&&s| s == "finish-mutation").count();
+        match mode {
+            0 => {
+                b.mutation_progress = MutationProgress::Complete;
+                c.poll(&mut b, DRAIN_NS);
+            }
+            1 => {
+                b.mutation_progress = MutationProgress::Fault(-5);
+                c.poll(&mut b, 1);
+            }
+            2 => {
+                b.mutation_progress = MutationProgress::Unknown(-5);
+                c.poll(&mut b, 1);
+            }
+            _ => {
+                c.disconnect(-5);
+                c.poll(&mut b, 1);
+            }
+        }
+        let answer = c.take_answer().unwrap();
+        assert_eq!(answer.packet.result, Err(LOST));
+        c.finish_reply(answer.token, true).unwrap();
+        assert!(c.is_lost());
+        assert_eq!(c.mutations.len(), 1);
+        assert!(c.mutations[0].quarantined);
+        assert_eq!(c.mutations[0].call.as_ref().unwrap().data.id(), 90);
+        assert!(c.retained_rpc_bytes() > 0);
+        assert!(owner.pin.pinned.load(Ordering::Acquire));
+        if mode == 0 || mode == 3 {
+            assert_eq!(
+                b.log.iter().filter(|&&s| s == "finish-mutation").count(),
+                finishes
+            );
+        }
+        assert_eq!(c.owner_release_after_quiescence(&mut b), Err(-16));
+        assert_eq!(pool.clients(), 1);
+        assert!(!b.all_unpinned());
+        b.quiescent = true;
+        c.owner_release_after_quiescence(&mut b).unwrap();
+        assert_eq!(c.retained_rpc_bytes(), 0);
+        assert_eq!(pool.clients(), 0);
+        assert!(b.all_unpinned());
+    }
+}
+
+#[test]
+fn closed_bo_unbind_keeps_lifetime_mapping_and_pins_until_async_retirement_complete() {
+    let (mut c, mut b, _, vm, bo, _) = setup();
+    let sync = sync(&mut c, &mut b, 7);
+    let owner = c.resource(Id::from_raw(bo)).unwrap();
+    let commits = b.log.iter().filter(|&&s| s == "commit-mutation").count();
+    b.mutation_progress = MutationProgress::Pending;
+    assert_eq!(
+        request(&mut c, &mut b, 90, Request::BoClose { bo }, 0),
+        Reply::Empty
+    );
+    assert_eq!(c.mutations.len(), 1);
+    assert!(c.mutations[0].call.is_none());
+    assert_eq!(c.client.bindings(Id::from_raw(vm)).unwrap().len(), 1);
+    assert!(owner.pin.pinned.load(Ordering::Acquire));
+    assert_eq!(
+        request(
+            &mut c,
+            &mut b,
+            2,
+            Request::SyncSignal {
+                timeline: false,
+                points: alloc::vec![Point {
+                    handle: sync,
+                    value: 0
+                }]
+            },
+            1
+        ),
+        Reply::Empty
+    );
+    c.poll(&mut b, 2);
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "commit-mutation").count(),
+        commits + 1
+    );
+    b.mutation_progress = MutationProgress::Complete;
+    c.poll(&mut b, 3);
+    assert!(c.mutations.is_empty());
+    assert!(c.client.bindings(Id::from_raw(vm)).unwrap().is_empty());
+    assert!(!owner.pin.pinned.load(Ordering::Acquire));
+    assert!(!c.is_lost());
+}
+
+#[test]
+fn committed_mutation_metadata_is_bounded_and_busy_rolls_back_only_unpublished_ticket() {
+    let mut b = TestBackend::new();
+    let mut c = Connection::new(&mut b, Admission::new()).ok().unwrap();
+    let mut vms = Vec::new();
+    for id in 1..=MAX_CALLS + 1 {
+        let Reply::VmCreated(vm) = request(
+            &mut c,
+            &mut b,
+            id as u64,
+            Request::VmCreate {
+                kernel_start: (1 << 39) - (32 << 30),
+                kernel_end: 1 << 39,
+            },
+            0,
+        ) else {
+            panic!()
+        };
+        vms.push(Id::from_raw(vm));
+    }
+    b.mutation_progress = MutationProgress::Pending;
+    for (index, vm) in vms.iter().enumerate() {
+        let ticket = c.client.prepare_vm_destroy(*vm).unwrap();
+        let result = c.mutate(&mut b, ticket, None, 0);
+        if index < MAX_CALLS {
+            assert!(matches!(result, MutationStart::Owned));
+        } else {
+            assert!(matches!(
+                result,
+                MutationStart::Rejected {
+                    errno: -16,
+                    pending: None
+                }
+            ));
+        }
+    }
+    assert_eq!(c.mutations.len(), MAX_CALLS);
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "commit-mutation").count(),
+        MAX_CALLS
+    );
+    b.mutation_progress = MutationProgress::Complete;
+    c.poll(&mut b, 1);
+    assert!(c.mutations.is_empty());
+    let ticket = c.client.prepare_vm_destroy(vms[MAX_CALLS]).unwrap();
+    assert!(matches!(
+        c.mutate(&mut b, ticket, None, 1),
+        MutationStart::Owned
+    ));
+    c.poll(&mut b, 2);
+    b.quiescent = true;
+    c.owner_release_after_quiescence(&mut b).unwrap();
+    assert!(b.all_unpinned());
+}
+
+#[test]
+fn committed_vm_gate_holds_an_already_prepared_other_queue_job_after_its_dependency_signals() {
+    let (mut c, mut b, _, vm, _, queue) = setup();
+    let Reply::QueueCreated(other) = request(
+        &mut c,
+        &mut b,
+        7,
+        Request::QueueCreate {
+            vm,
+            priority: 1,
+            usc_base: 1 << 32,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    let input = sync(&mut c, &mut b, 8);
+    let output = sync(&mut c, &mut b, 9);
+    assert_eq!(
+        request(&mut c, &mut b, 10, submit(other, input), 0),
+        Reply::Empty
+    );
+    enqueue(
+        &mut c,
+        11,
+        Request::Submit {
+            queue: other,
+            in_sync_count: 1,
+            syncs: alloc::vec![
+                wire::SubmitSync {
+                    timeline: true,
+                    point: Point {
+                        handle: input,
+                        value: 1
+                    }
+                },
+                wire::SubmitSync {
+                    timeline: true,
+                    point: Point {
+                        handle: output,
+                        value: 1
+                    }
+                }
+            ],
+            commands: alloc::vec![1, 0, 0, 0, 255, 255, 255, 255],
+        },
+        0,
+    );
+    c.poll(&mut b, 0);
+    assert_eq!(c.active_jobs(), 2);
+    b.mutation_progress = MutationProgress::Pending;
+    enqueue(&mut c, 12, Request::QueueDestroy { queue }, 0);
+    c.poll(&mut b, 0);
+    assert_eq!(c.mutations.len(), 1);
+    b.complete = true;
+    c.poll(&mut b, 1);
+    assert_eq!(c.active_jobs(), 1);
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "publish-submission").count(),
+        1
+    );
+    assert!(c.take_answer().is_none());
+    b.mutation_progress = MutationProgress::Complete;
+    c.poll(&mut b, 2);
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "publish-submission").count(),
+        2
+    );
+    assert_eq!(c.active_jobs(), 0);
+    let mut ids = Vec::new();
+    while let Some(answer) = c.take_answer() {
+        assert_eq!(answer.packet.result, Ok(Reply::Empty));
+        ids.push(answer.packet.request_id);
+        c.finish_reply(answer.token, true).unwrap();
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [11, 12]);
 }

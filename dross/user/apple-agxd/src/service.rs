@@ -82,6 +82,13 @@ pub(crate) enum Decision {
     RejectedUnpublished(Errno),
     Unknown(Errno),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MutationProgress {
+    Pending,
+    Complete,
+    Fault(Errno),
+    Unknown(Errno),
+}
 pub(crate) enum Completion<P> {
     Pending,
     Verified(P),
@@ -189,13 +196,15 @@ pub(crate) trait Backend {
         mutation: MutationView<'_>,
     ) -> Result<Self::Mutation, PrepareFailure<Self::Mutation>>;
     fn commit_mutation(&mut self, realm: RealmId, mutation: &mut Self::Mutation) -> Decision;
-    /// Real update, cache publication/invalidation and old-writer safety must
-    /// precede success. Failure leaves the ticket and mutation quarantined.
+    /// Nonblocking progress AFTER one committed publication; never republish.
+    /// Complete proves actual FWCtl/handoff/cache metadata retirement and old
+    /// writer safety. Pending retains the life ticket and VM gate. Subsequent
+    /// resource release must be host-only; faults/unknown retain all custody.
     fn finish_committed_mutation(
         &mut self,
         realm: RealmId,
         mutation: &mut Self::Mutation,
-    ) -> Result<(), Errno>;
+    ) -> MutationProgress;
     fn release_unpublished_mutation(
         &mut self,
         realm: RealmId,
@@ -458,6 +467,26 @@ struct Work<B: Backend> {
     quarantined: bool,
     deferred: bool,
 }
+struct MutationCall {
+    data: Data,
+    bytes: usize,
+    reply: Option<ReplyContext>,
+}
+struct MutationWork<B: Backend> {
+    ticket: Ticket,
+    mutation: B::Mutation,
+    vm: Option<Id>,
+    call: Option<MutationCall>,
+    deadline: u64,
+    quarantined: bool,
+}
+enum MutationStart {
+    Owned,
+    Rejected {
+        errno: Errno,
+        pending: Option<Pending>,
+    },
+}
 /// Must remain owned through loss/unknown state until verified release. There
 /// is intentionally no Drop-based permit release or hardware cleanup.
 #[must_use]
@@ -479,7 +508,7 @@ pub(crate) struct Connection<B: Backend> {
     closed: Vec<(Id, u64)>,
     closed_cursor: usize,
     retained_resources: Vec<Arc<B::Resource>>,
-    retained_mutations: Vec<B::Mutation>,
+    mutations: Vec<MutationWork<B>>,
     retained_submissions: Vec<B::Submission>,
 }
 impl<B: Backend> Connection<B> {
@@ -544,7 +573,7 @@ impl<B: Backend> Connection<B> {
             closed,
             closed_cursor: 0,
             retained_resources: resources,
-            retained_mutations: mutations,
+            mutations,
             retained_submissions: submissions,
         })
     }
@@ -918,18 +947,91 @@ impl<B: Backend> Connection<B> {
             }
         }
     }
-    fn quarantine_mutation(&mut self, ticket: Ticket, mutation: B::Mutation, errno: Errno) {
-        self.retained_mutations.push(mutation);
-        let _ = self.client.owner_quarantine_mutation(ticket);
-        self.disconnect(errno);
+    fn retain_mutation(
+        &mut self,
+        ticket: Ticket,
+        mutation: B::Mutation,
+        vm: Option<Id>,
+        pending: Option<Pending>,
+        deadline: u64,
+    ) -> usize {
+        let call = pending.map(|mut pending| {
+            let reply = Self::context(&mut pending);
+            MutationCall {
+                data: pending.call.data,
+                bytes: pending.bytes,
+                reply: Some(reply),
+            }
+        });
+        let index = self.mutations.len();
+        self.mutations.push(MutationWork {
+            ticket,
+            mutation,
+            vm,
+            call,
+            deadline,
+            quarantined: false,
+        });
+        index
     }
-    fn mutate(&mut self, backend: &mut B, ticket: Ticket) -> Result<(), Errno> {
-        let prepared = backend.prepare_mutation(
-            self.resources(),
-            self.client
-                .owner_mutation_view(ticket)
-                .map_err(life_error)?,
-        );
+    fn quarantine_mutation(&mut self, index: usize, errno: Errno) {
+        self.mutations[index].quarantined = true;
+        let _ = self
+            .client
+            .owner_quarantine_mutation(self.mutations[index].ticket);
+        self.disconnect(errno);
+        if let Some(reply) = self.mutations[index]
+            .call
+            .as_mut()
+            .and_then(|call| call.reply.take())
+        {
+            self.answer(reply, Err(LOST), None);
+        }
+    }
+    fn reject_mutation(
+        &mut self,
+        ticket: Ticket,
+        errno: Errno,
+        pending: Option<Pending>,
+    ) -> MutationStart {
+        let errno = match self.client.owner_cancel_unpublished_mutation(ticket) {
+            Ok(()) => valid_errno(errno),
+            Err(error) => {
+                self.disconnect(life_error(error));
+                LOST
+            }
+        };
+        MutationStart::Rejected { errno, pending }
+    }
+    fn mutate(
+        &mut self,
+        backend: &mut B,
+        ticket: Ticket,
+        pending: Option<Pending>,
+        now: u64,
+    ) -> MutationStart {
+        let deadline = pending
+            .as_ref()
+            .map_or_else(|| now.saturating_add(DRAIN_NS), |pending| pending.deadline);
+        if now >= deadline {
+            return self.reject_mutation(ticket, TIMED_OUT, pending);
+        }
+        if self.mutations.len() >= MAX_CALLS {
+            return self.reject_mutation(ticket, -16, pending);
+        }
+        let view = match self.client.owner_mutation_view(ticket) {
+            Ok(view) => view,
+            Err(error) => return self.reject_mutation(ticket, life_error(error), pending),
+        };
+        let vm = match &view {
+            MutationView::Bind { vm, .. } | MutationView::DestroyVm { vm } => Some(*vm),
+            MutationView::DestroyQueue { queue } => match self.client.queue_vm(*queue) {
+                Ok(vm) => Some(vm),
+                Err(error) => return self.reject_mutation(ticket, life_error(error), pending),
+            },
+            MutationView::UnbindObject { .. } => None,
+        };
+        let prepared = backend.prepare_mutation(self.resources(), view);
         let mut mutation = match prepared {
             Ok(mutation) => mutation,
             Err(failure) => {
@@ -937,50 +1039,112 @@ impl<B: Backend> Connection<B> {
                     if let Err(errno) =
                         backend.release_unpublished_mutation(self.realm, &mut mutation)
                     {
-                        self.quarantine_mutation(ticket, mutation, errno);
-                        return Err(LOST);
+                        let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                        self.quarantine_mutation(index, errno);
+                        return MutationStart::Owned;
                     }
                 }
-                self.client
-                    .owner_cancel_unpublished_mutation(ticket)
-                    .map_err(life_error)?;
-                return Err(valid_errno(failure.errno));
+                return self.reject_mutation(ticket, failure.errno, pending);
             }
         };
         match backend.commit_mutation(self.realm, &mut mutation) {
             Decision::Committed => {
-                if let Err(errno) = backend.finish_committed_mutation(self.realm, &mut mutation) {
-                    self.quarantine_mutation(ticket, mutation, errno);
-                    return Err(LOST);
-                }
-                let retired = match self.client.owner_commit_mutation(ticket) {
-                    Ok(retired) => retired,
-                    Err(error) => {
-                        self.quarantine_mutation(ticket, mutation, life_error(error));
-                        return Err(LOST);
-                    }
-                };
-                if let Some(lease) = retired {
-                    if let Lease::Hardware(resource) = lease.as_ref() {
-                        self.release_resource(backend, resource.clone(), false)?;
-                    }
-                }
-                Ok(())
+                let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                self.advance_mutation(backend, now, index);
+                MutationStart::Owned
             }
             Decision::RejectedUnpublished(errno) => {
                 if let Err(error) = backend.release_unpublished_mutation(self.realm, &mut mutation)
                 {
-                    self.quarantine_mutation(ticket, mutation, error);
-                    return Err(LOST);
+                    let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                    self.quarantine_mutation(index, error);
+                    MutationStart::Owned
+                } else {
+                    self.reject_mutation(ticket, errno, pending)
                 }
-                self.client
-                    .owner_cancel_unpublished_mutation(ticket)
-                    .map_err(life_error)?;
-                Err(valid_errno(errno))
             }
             Decision::Unknown(errno) => {
-                self.quarantine_mutation(ticket, mutation, errno);
-                Err(LOST)
+                let index = self.retain_mutation(ticket, mutation, vm, pending, deadline);
+                self.quarantine_mutation(index, errno);
+                MutationStart::Owned
+            }
+        }
+    }
+    fn mutate_call(
+        &mut self,
+        backend: &mut B,
+        ticket: Ticket,
+        pending: Pending,
+        now: u64,
+    ) -> Option<Pending> {
+        match self.mutate(backend, ticket, Some(pending), now) {
+            MutationStart::Owned => None,
+            MutationStart::Rejected {
+                errno,
+                pending: Some(pending),
+            } => {
+                if errno == -16 && !self.lost {
+                    return self.defer(pending, now);
+                }
+                self.finish(pending, Err(errno), None);
+                None
+            }
+            MutationStart::Rejected { pending: None, .. } => unreachable!(),
+        }
+    }
+    fn mutation_gated(&self, vm: Id) -> bool {
+        self.mutations
+            .iter()
+            .any(|mutation| mutation.vm.is_none_or(|owner| owner == vm))
+    }
+    /// Returns true only when this entry was removed after real Complete.
+    fn advance_mutation(&mut self, backend: &mut B, now: u64, index: usize) -> bool {
+        if self.mutations[index].quarantined {
+            return false;
+        }
+        if self.lost || now >= self.mutations[index].deadline {
+            self.quarantine_mutation(index, if self.lost { LOST } else { TIMED_OUT });
+            return false;
+        }
+        match backend.finish_committed_mutation(self.realm, &mut self.mutations[index].mutation) {
+            MutationProgress::Pending => false,
+            MutationProgress::Fault(errno) | MutationProgress::Unknown(errno) => {
+                self.quarantine_mutation(index, errno);
+                false
+            }
+            MutationProgress::Complete => {
+                let retired = match self
+                    .client
+                    .owner_commit_mutation(self.mutations[index].ticket)
+                {
+                    Ok(retired) => retired,
+                    Err(error) => {
+                        self.quarantine_mutation(index, life_error(error));
+                        return false;
+                    }
+                };
+                let mut work = self.mutations.swap_remove(index);
+                let result = match retired.as_deref() {
+                    Some(Lease::Hardware(resource)) => {
+                        self.release_resource(backend, resource.clone(), false)
+                    }
+                    _ => Ok(()),
+                };
+                if let Some(mut call) = work.call.take() {
+                    self.release_bytes(call.bytes);
+                    if let Some(reply) = call.reply.take() {
+                        self.answer(reply, result.map(|_| Reply::Empty), None);
+                    }
+                }
+                true
+            }
+        }
+    }
+    fn drive_mutations(&mut self, backend: &mut B, now: u64) {
+        let mut index = 0;
+        while index < self.mutations.len() {
+            if !self.advance_mutation(backend, now, index) {
+                index += 1;
             }
         }
     }
@@ -991,6 +1155,7 @@ impl<B: Backend> Connection<B> {
                 .any(|binding| self.closed.iter().any(|(bo, _)| *bo == binding.bo))
         });
         closed_mapping
+            || self.mutation_gated(vm)
             || self.pending.iter().any(|pending| {
                 if pending.token.sequence >= sequence {
                     return false;
@@ -998,6 +1163,9 @@ impl<B: Backend> Connection<B> {
                 match pending.call.data.request() {
                     Request::VmBind { vm: other, .. } | Request::VmDestroy { vm: other } => {
                         *other == vm.raw()
+                    }
+                    Request::QueueDestroy { queue } => {
+                        self.client.queue_vm(Id::from_raw(*queue)).ok() == Some(vm)
                     }
                     Request::ObjectBind { .. } | Request::ObjectUnbind { .. } => true,
                     _ => false,
@@ -1070,7 +1238,9 @@ impl<B: Backend> Connection<B> {
             | Request::QueueCreate { .. }
             | Request::ObjectBind { .. } => {
                 let blocked = match request {
-                    Request::ObjectBind { .. } => self.client.active_jobs() != 0,
+                    Request::ObjectBind { .. } => {
+                        self.client.active_jobs() != 0 || !self.mutations.is_empty()
+                    }
                     Request::QueueCreate { vm, .. }
                     | Request::BoCreate {
                         vm, flags: 2..=3, ..
@@ -1087,7 +1257,7 @@ impl<B: Backend> Connection<B> {
                     return self.defer(pending, now);
                 }
                 match self.client.prepare_bind(Id::from_raw(*vm), binds) {
-                    Ok(ticket) => self.mutate(backend, ticket).map(|_| Reply::Empty),
+                    Ok(ticket) => return self.mutate_call(backend, ticket, pending, now),
                     Err(lifetime::Error::Busy) => return self.defer(pending, now),
                     Err(error) => Err(life_error(error)),
                 }
@@ -1097,21 +1267,31 @@ impl<B: Backend> Connection<B> {
                     return self.defer(pending, now);
                 }
                 match self.client.prepare_vm_destroy(Id::from_raw(*vm)) {
-                    Ok(ticket) => self.mutate(backend, ticket).map(|_| Reply::Empty),
+                    Ok(ticket) => return self.mutate_call(backend, ticket, pending, now),
                     Err(lifetime::Error::Busy) => return self.defer(pending, now),
                     Err(error) => Err(life_error(error)),
                 }
             }
             Request::QueueDestroy { queue } => {
+                if self
+                    .client
+                    .queue_vm(Id::from_raw(*queue))
+                    .is_ok_and(|vm| self.mutation_gated(vm))
+                {
+                    return self.defer(pending, now);
+                }
                 match self.client.prepare_queue_destroy(Id::from_raw(*queue)) {
-                    Ok(ticket) => self.mutate(backend, ticket).map(|_| Reply::Empty),
+                    Ok(ticket) => return self.mutate_call(backend, ticket, pending, now),
                     Err(lifetime::Error::Busy) => return self.defer(pending, now),
                     Err(error) => Err(life_error(error)),
                 }
             }
             Request::ObjectUnbind { object } => {
+                if !self.mutations.is_empty() {
+                    return self.defer(pending, now);
+                }
                 match self.client.prepare_object_unbind(Id::from_raw(*object)) {
-                    Ok(ticket) => self.mutate(backend, ticket).map(|_| Reply::Empty),
+                    Ok(ticket) => return self.mutate_call(backend, ticket, pending, now),
                     Err(lifetime::Error::Busy) => return self.defer(pending, now),
                     Err(error) => Err(life_error(error)),
                 }
@@ -1387,7 +1567,7 @@ impl<B: Backend> Connection<B> {
         });
         None
     }
-    fn cleanup_closed(&mut self, backend: &mut B) {
+    fn cleanup_closed(&mut self, backend: &mut B, now: u64) {
         if self.lost {
             return;
         }
@@ -1433,10 +1613,20 @@ impl<B: Backend> Connection<B> {
                 }
             };
             for (vm, unbinds) in plans {
+                if self.mutation_gated(vm) {
+                    continue;
+                }
                 match self.client.prepare_bind(vm, &unbinds) {
                     Ok(ticket) => {
-                        if let Err(errno) = self.mutate(backend, ticket) {
-                            self.disconnect(errno);
+                        if let MutationStart::Rejected { errno, .. } =
+                            self.mutate(backend, ticket, None, now)
+                        {
+                            if errno != -16 {
+                                self.disconnect(errno);
+                                return;
+                            }
+                        }
+                        if self.lost {
                             return;
                         }
                     }
@@ -1465,7 +1655,13 @@ impl<B: Backend> Connection<B> {
                     index += 1;
                     continue;
                 }
-                let dependencies_ready = self.jobs[index].inputs.iter().all(Snapshot::is_signaled);
+                let vm = match self.jobs[index].data.request() {
+                    Request::Submit { queue, .. } => self.client.queue_vm(Id::from_raw(*queue)),
+                    _ => unreachable!(),
+                };
+                let gated = vm.is_ok_and(|vm| self.mutation_gated(vm));
+                let dependencies_ready =
+                    !gated && self.jobs[index].inputs.iter().all(Snapshot::is_signaled);
                 if !dependencies_ready
                     || self.jobs[index].deferred && now >= self.jobs[index].deadline
                 {
@@ -1624,7 +1820,8 @@ impl<B: Backend> Connection<B> {
     /// signals while waits, VM drains or dependency fences remain pending.
     pub fn poll(&mut self, backend: &mut B, now: u64) {
         self.drive_jobs(backend, now);
-        self.cleanup_closed(backend);
+        self.drive_mutations(backend, now);
+        self.cleanup_closed(backend, now);
         let count = self.pending.len();
         for _ in 0..count {
             let pending = self.pending.pop_front().unwrap();
@@ -1633,7 +1830,12 @@ impl<B: Backend> Connection<B> {
             }
         }
         self.drive_jobs(backend, now);
-        self.cleanup_closed(backend);
+        self.drive_mutations(backend, now);
+        self.cleanup_closed(backend, now);
+        self.drive_mutations(backend, now);
+        if !self.lost {
+            let _ = self.sweep_closed(backend, None);
+        }
     }
     /// Real supervisor-only recovery path. No packet supplies this proof and
     /// no normal connection/reply close calls it. Failure retains retry state.
@@ -1657,11 +1859,11 @@ impl<B: Backend> Connection<B> {
                 .map_err(valid_errno)?;
             self.retained_submissions.pop();
         }
-        while let Some(mutation) = self.retained_mutations.last_mut() {
+        while let Some(work) = self.mutations.last_mut() {
             backend
-                .release_quiescent_mutation(self.realm, mutation)
+                .release_quiescent_mutation(self.realm, &mut work.mutation)
                 .map_err(valid_errno)?;
-            self.retained_mutations.pop();
+            self.mutations.pop();
         }
         for lease in self.client.owner_release_after_quiescence() {
             if let Lease::Hardware(resource) = lease.as_ref() {

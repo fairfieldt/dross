@@ -170,9 +170,9 @@ impl Backend for Cpu {
         &mut self,
         realm: RealmId,
         mutation: &mut RealmId,
-    ) -> Result<(), Errno> {
+    ) -> MutationProgress {
         assert_eq!(realm, *mutation);
-        Ok(())
+        MutationProgress::Complete
     }
     fn release_unpublished_mutation(
         &mut self,
