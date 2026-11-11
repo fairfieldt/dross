@@ -3,6 +3,9 @@ use super::*;
 use alloc::vec;
 use core::cell::{Cell, RefCell};
 
+#[path = "ledger_tests.rs"]
+mod ledger_tests;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Trace {
     Allocate(u64),

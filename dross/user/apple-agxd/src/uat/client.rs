@@ -16,6 +16,9 @@ mod tests;
 #[path = "va.rs"]
 mod va;
 pub(crate) use bind_set::{BindRange, BindSet, DesiredBind, PreservedBind};
+#[path = "rows.rs"]
+mod rows;
+pub(crate) use rows::LedgerCounts;
 
 const KERNEL_MIN: u64 = 0x20000000;
 const TVB_ALIGN: u64 = 0x8000;
@@ -339,6 +342,8 @@ pub(super) struct Clients {
     kernel_unmap: Option<UnmapId>,
     kernel_quarantined: bool,
     identity_uncertain: bool,
+    backing_receipts: rows::Recent,
+    unmap_receipts: rows::Recent,
 }
 impl Clients {
     pub(super) fn new() -> Self {
@@ -358,6 +363,8 @@ impl Clients {
             timestamp_unmap: None,
             timestamp_quarantined: false,
             identity_uncertain: false,
+            backing_receipts: rows::Recent::new(),
+            unmap_receipts: rows::Recent::new(),
             kernel_unmap: None,
             kernel_quarantined: false,
         }
@@ -372,6 +379,54 @@ impl Clients {
             .iter()
             .any(|vm| vm.id.slot == slot && vm.phase != VmPhase::Retired)
     }
+    fn reserve_binding_row(&mut self) -> Result<usize, Error> {
+        if let Some(index) = (0..self.bindings.len()).find(|index| self.binding_reusable(*index)) {
+            return Ok(index);
+        }
+        self.bindings.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        Ok(self.bindings.len())
+    }
+    fn binding_reusable(&self, index: usize) -> bool {
+        let binding = &self.bindings[index];
+        binding.runs.is_empty()
+            && !binding.uncertain
+            && binding.reservation.is_none()
+            && !self
+                .owner_uses
+                .iter()
+                .any(|lease| lease.mappings.contains(&binding.id))
+            && !self.retirements.iter().flatten().any(|ticket| {
+                ticket.phase != RetirePhase::Complete
+                    && ticket.cuts.iter().any(|cut| cut.binding == index)
+            })
+    }
+    fn put_binding(&mut self, index: usize, binding: Binding) {
+        if index == self.bindings.len() {
+            self.bindings.push(binding);
+        } else {
+            self.bindings[index] = binding;
+        }
+    }
+    fn reserve_retirement_row(&mut self) -> Result<usize, Error> {
+        if let Some(index) = self.retirements.iter().position(|ticket| {
+            ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.phase == RetirePhase::Complete)
+        }) {
+            return Ok(index);
+        }
+        self.retirements
+            .try_reserve(1)
+            .map_err(|_| Error::NoMemory)?;
+        Ok(self.retirements.len())
+    }
+    fn put_retirement(&mut self, index: usize, ticket: Retirement) {
+        if index == self.retirements.len() {
+            self.retirements.push(Some(ticket));
+        } else {
+            self.retirements[index] = Some(ticket);
+        }
+    }
     fn prepare_vm<M: Memory>(
         &mut self,
         tables: &mut Tables<M>,
@@ -379,19 +434,30 @@ impl Clients {
         legacy: bool,
     ) -> Result<VmId, VmCreateFailure> {
         let admission = (|| {
-            self.vms.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            let row = self.vms.iter().position(|vm| {
+                vm.phase == VmPhase::Retired
+                    && !vm.root_visible
+                    && vm.uses.is_empty()
+                    && vm.unmap.is_none()
+            });
+            if row.is_none() {
+                self.vms.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            }
             let slot = (1..64)
                 .find(|slot| !self.slot_reserved(*slot) && !(*slot == 1 && legacy))
                 .ok_or(Error::NoResources)?;
-            Ok(VmId {
-                slot,
-                generation: self.nonce()?,
-            })
+            Ok((
+                row,
+                VmId {
+                    slot,
+                    generation: self.nonce()?,
+                },
+            ))
         })();
-        let id = admission.map_err(|error| VmCreateFailure { error, vm: None })?;
+        let (row, id) = admission.map_err(|error| VmCreateFailure { error, vm: None })?;
         // Record the actual reserved slot before any possible private handle or
         // page-table allocation, so failure custody remains attributable.
-        self.vms.push(ClientVm {
+        let state = ClientVm {
             id,
             config,
             lower: 0,
@@ -410,7 +476,12 @@ impl Clients {
             uses: Vec::new(),
             unmap: None,
             revision: 1,
-        });
+        };
+        if let Some(row) = row {
+            self.vms[row] = state;
+        } else {
+            self.vms.push(state);
+        }
         let result = (|| {
             let lower = tables.new_table(1)?;
             self.vm_mut(id)?.lower = lower;
@@ -558,6 +629,7 @@ impl Clients {
             Realm::Kernel => self.kernel_unmap = None,
             Realm::Timestamp => self.timestamp_unmap = None,
         }
+        self.unmap_receipts.record(retirement.id.0);
         Ok(())
     }
     fn quarantine(&mut self, realm: Realm) {
@@ -943,6 +1015,65 @@ impl Retirement {
 }
 
 impl Uat {
+    pub(crate) fn ledger_counts(&self) -> LedgerCounts {
+        let orphan_backing_bytes = self
+            .clients
+            .orphans
+            .iter()
+            .fold(0u64, |total, backing| total.saturating_add(backing.bytes()));
+        let backing_bytes = self
+            .clients
+            .backings
+            .iter()
+            .filter(|backing| !backing.released || backing.uncertain)
+            .fold(orphan_backing_bytes, |total, backing| {
+                total.saturating_add(backing.bytes)
+            });
+        let owner_backing_bytes = self
+            .clients
+            .backings
+            .iter()
+            .filter(|backing| (!backing.released || backing.uncertain) && backing.owner_only)
+            .fold(orphan_backing_bytes, |total, backing| {
+                total.saturating_add(backing.bytes)
+            });
+        LedgerCounts {
+            backing_rows: self.clients.backings.len(),
+            active_backings: self
+                .clients
+                .backings
+                .iter()
+                .filter(|backing| !backing.released || backing.uncertain || backing.cpu.is_some())
+                .count(),
+            backing_bytes,
+            owner_backing_bytes,
+            orphan_backings: self.clients.orphans.len(),
+            orphan_backing_bytes,
+            binding_rows: self.clients.bindings.len(),
+            active_bindings: (0..self.clients.bindings.len())
+                .filter(|index| !self.clients.binding_reusable(*index))
+                .count(),
+            retirement_rows: self.clients.retirements.len(),
+            pending_retirements: self
+                .clients
+                .retirements
+                .iter()
+                .flatten()
+                .filter(|ticket| ticket.phase != RetirePhase::Complete)
+                .count(),
+            vm_rows: self.clients.vms.len(),
+            active_vms: self
+                .clients
+                .vms
+                .iter()
+                .filter(|vm| vm.phase != VmPhase::Retired || vm.root_visible)
+                .count(),
+            va_rows: self.clients.va.rows(),
+            recent_backing_receipts: self.clients.backing_receipts.len(),
+            recent_unmap_receipts: self.clients.unmap_receipts.len(),
+            receipt_capacity: rows::RECEIPT_CAPACITY,
+        }
+    }
     fn diagnose_client_identity(&self, expected: [u64; 8]) {
         // Normal WB reserved RAM only, after the peer lock has been released.
         // A surprising descriptor is evidence, never a new ownership grant.
@@ -1135,15 +1266,22 @@ impl Uat {
                     return Err(Error::AccessDenied);
                 }
             }
-            self.clients
+            let row = self
+                .clients
                 .backings
-                .try_reserve(1)
-                .map_err(|_| Error::NoMemory)?;
-            Ok((BackingId(self.clients.nonce()?), memory, bytes, spans))
+                .iter()
+                .position(|old| old.released && !old.uncertain && old.cpu.is_none());
+            if row.is_none() {
+                self.clients
+                    .backings
+                    .try_reserve(1)
+                    .map_err(|_| Error::NoMemory)?;
+            }
+            Ok((row, BackingId(self.clients.nonce()?), memory, bytes, spans))
         })();
         match result {
-            Ok((id, memory, bytes, spans)) => {
-                self.clients.backings.push(Backing {
+            Ok((row, id, memory, bytes, spans)) => {
+                let backing = Backing {
                     id,
                     value,
                     spans,
@@ -1155,7 +1293,12 @@ impl Uat {
                     released: false,
                     releasing: false,
                     owner_only: false,
-                });
+                };
+                if let Some(row) = row {
+                    self.clients.backings[row] = backing;
+                } else {
+                    self.clients.backings.push(backing);
+                }
                 Ok(id)
             }
             Err(error) => Err(ImportFailure {
@@ -1206,22 +1349,21 @@ impl Uat {
         };
         self.ordinary_memory(backing)?;
         self.tables.check_empty_runs(&runs, lower)?;
-        self.clients
-            .bindings
-            .try_reserve(1)
-            .map_err(|_| Error::NoMemory)?;
+        let index = self.clients.reserve_binding_row()?;
         let id = MappingId(self.clients.nonce()?);
         // Record all aliases and irreversible visibility before any child/PTE
         // can be linked. Errors keep both this ledger entry and its pins.
-        self.clients.bindings.push(Binding {
-            id,
-            realm,
-            backing,
-            runs,
-            uncertain: true,
-            reservation,
-        });
-        let index = self.clients.bindings.len() - 1;
+        self.clients.put_binding(
+            index,
+            Binding {
+                id,
+                realm,
+                backing,
+                runs,
+                uncertain: true,
+                reservation,
+            },
+        );
         let result = (|| {
             self.clients.mark_visible(backing)?;
             self.tables
@@ -1355,6 +1497,16 @@ impl Uat {
         Ok(())
     }
     pub(crate) fn release_backing(&mut self, id: BackingId) -> Result<(), Error> {
+        self.release_backing_with(&mut bo::Native, id)
+    }
+    fn release_backing_with(
+        &mut self,
+        backend: &mut impl bo::Backend,
+        id: BackingId,
+    ) -> Result<(), Error> {
+        if self.clients.backing_receipts.contains(id.0) {
+            return Ok(());
+        }
         if self
             .clients
             .bindings
@@ -1375,15 +1527,14 @@ impl Uat {
             backing.cpu = None;
         }
         let result = if backing.releasing {
-            backing.value.retry_proven_release(&mut bo::Native)
+            backing.value.retry_proven_release(backend)
         } else {
             backing.releasing = true;
-            backing
-                .value
-                .owner_release_after_quiescence(&mut bo::Native)
+            backing.value.owner_release_after_quiescence(backend)
         };
         result?;
         backing.released = true;
+        self.clients.backing_receipts.record(id.0);
         Ok(())
     }
 
@@ -1781,25 +1932,25 @@ impl Uat {
             self.tables.verify_runs(&removed, lower)?;
         }
         let chunks = flush_chunks(&removed)?;
-        self.clients
-            .retirements
-            .try_reserve(1)
-            .map_err(|_| Error::NoMemory)?;
+        let row = self.clients.reserve_retirement_row()?;
         let id = UnmapId(self.clients.nonce()?);
-        self.clients.retirements.push(Some(Retirement {
-            id,
-            realm,
-            lower,
-            cuts,
-            runs: removed,
-            chunks,
-            next_chunk: 0,
-            request: None,
-            ring_target: None,
-            ring_consumed: false,
-            phase: RetirePhase::Prepared,
-            error: None,
-        }));
+        self.clients.put_retirement(
+            row,
+            Retirement {
+                id,
+                realm,
+                lower,
+                cuts,
+                runs: removed,
+                chunks,
+                next_chunk: 0,
+                request: None,
+                ring_target: None,
+                ring_consumed: false,
+                phase: RetirePhase::Prepared,
+                error: None,
+            },
+        );
         // This exclusion is acquired before waiting for existing uses. New
         // submissions cannot race a caller waiting for the last real completion.
         match realm {
@@ -1883,6 +2034,9 @@ impl Uat {
         preflight: &Preflight,
         id: UnmapId,
     ) -> Result<UnmapProgress, Error> {
+        if self.clients.unmap_receipts.contains(id.0) {
+            return Ok(UnmapProgress::Complete);
+        }
         let index = self.retirement_index(id)?;
         let retirement = self.clients.retirements[index]
             .as_ref()

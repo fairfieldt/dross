@@ -188,10 +188,11 @@ queue is not enough to release those resources.
 Private table/dummy pages remain pinned after VM close. VA holes and BO backing
 can be reused after successful retirement, while private table-page reclamation
 is still a resource-growth limit that the backend must account for.
-Software binding/backing/completed-ticket rows are also retained in this cohort;
-bounded tombstone/row reuse is a separate follow-up before long-running per-job
-allocation is accepted. Live, uncertain, leased, or flushing rows cannot be
-discarded merely because their client closes.
+Software rows recycle only after their actual terminal state: released backing,
+empty unleased binding with no reservation or pending retirement reference,
+completed retirement, or fully retired VM with a fresh replacement generation.
+Live, uncertain, leased, or flushing rows remain retained. Replacing a software
+VM row never frees its private root/table/dummy backing.
 Per-client memory accounting, service IDs/rights, batching, fence scheduling,
 reference graphs, and recovery policy belong to the owner Backend.
 
@@ -255,3 +256,37 @@ private-pin release, actual slot64 FWCtl consumption plus handoff state2 and fin
 removal, VM retirement, and the operation-vote transition. That was an idle
 mapping/retirement probe with no GPU job; it does not establish shader or cross-VM
 isolation, and it does not qualify this subsequent batch API on hardware.
+
+## Bounded software history
+
+Opaque token types and the nonwrapping monotonic nonce remain unchanged. A reused
+row receives a fresh token; an old token cannot name its replacement. Backing
+release and retirement completion each keep 256 fixed recent positive receipts.
+Retries covered by a receipt return the already-proven terminal result without
+touching the replacement row or hardware. Repeating a receipt does not evict
+another receipt. A missing or evicted token returns `NotFound`; absence is never
+inferred to mean success. An older terminal row that has not been replaced can
+still answer its own terminal result. The Backend retains its public completion
+state instead of treating these bounded receipts as an unlimited service history.
+
+`ledger_counts()` reports internal row/active counts and the fixed receipt
+capacity for native repeated-frame qualification. Healthy row storage follows
+peak concurrent live/retained state, rather than the number of completed jobs.
+Failed or uncertain state is deliberately not bounded by forced reclamation: the
+driver must stop admission or reset before its resource limit is exhausted.
+
+`backing_bytes` conservatively sums all unreleased/partial/uncertain registered
+dynamic backing plus declared orphan request sizes. `owner_backing_bytes` is its
+owner-only subset, including owner allocation orphans; it is not an additional
+allocation to add again. Orphan count/bytes are explicit. `Uat::owned_bytes()`
+continues to describe legacy static graph/data and owned table/dummy blocks.
+These counters never authorize reclaim. They describe tracked private custody;
+borrowed firmware reservations, externally retained allocation failures, and RAM
+kept only by ordinary client Memory references are separate categories.
+
+Offline stress includes 4,096 BO release/import cycles at one backing row and
+1,024 actual RAM-table edits with injected maintenance at one binding, retirement,
+and VA extent row. It checks recent retry, eviction, stale tokens, active and
+uncertain exclusions, partial reclaim retry, fresh VM generations, and preserved
+private table/dummy pages. This is software/ordering qualification; actual native
+repeated-frame allocation and hardware completion remain a separate gate.

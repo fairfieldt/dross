@@ -32,6 +32,9 @@ pub(super) struct Pool {
     extents: Vec<Extent>,
 }
 impl Pool {
+    pub(super) fn rows(&self) -> usize {
+        self.extents.len()
+    }
     pub(super) fn new() -> Self {
         Self {
             extents: Vec::new(),
