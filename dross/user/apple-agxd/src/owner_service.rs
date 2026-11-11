@@ -20,7 +20,6 @@ struct Status {
     realm: u64,
     role: Role,
     state: State,
-    jobs: usize,
     cause: Option<i32>,
 }
 
@@ -87,13 +86,12 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
                 realm: peer.realm.raw(),
                 role: peer.role,
                 state: peer.state,
-                jobs: peer.active_jobs,
                 cause: peer.cause,
             };
             if !previous.contains(&Some(status)) {
                 println!(
                     "agx service: realm={} role={:?} state={:?} jobs={} cause={:?}",
-                    status.realm, status.role, status.state, status.jobs, status.cause
+                    status.realm, status.role, status.state, peer.active_jobs, status.cause
                 );
             }
             *entry = Some(status);
