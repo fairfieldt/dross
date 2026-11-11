@@ -17,6 +17,12 @@ path = "src/run.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "apple-agx-clientcheck"
+path = "src/client.rs"
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
