@@ -188,6 +188,10 @@ queue is not enough to release those resources.
 Private table/dummy pages remain pinned after VM close. VA holes and BO backing
 can be reused after successful retirement, while private table-page reclamation
 is still a resource-growth limit that the backend must account for.
+Software binding/backing/completed-ticket rows are also retained in this cohort;
+bounded tombstone/row reuse is a separate follow-up before long-running per-job
+allocation is accepted. Live, uncertain, leased, or flushing rows cannot be
+discarded merely because their client closes.
 Per-client memory accounting, service IDs/rights, batching, fence scheduling,
 reference graphs, and recovery policy belong to the owner Backend.
 
@@ -204,3 +208,50 @@ Offline qualification and source hashes are recorded in
 `results/apple-m2/20261110-preflight/agx-uat-ownership/` in the primary checkout.
 Those tests do not claim native execution, firmware flush acceptance, cross-VM
 isolation, or full-driver fault recovery.
+
+## Desired application bind sets
+
+The Backend authenticates its complete desired set into `DesiredBind` values
+using retained per-client BO resources. `prepare_bind_set(vm, desired)` validates
+every requested slice/window/access/overlap and every installed application leaf
+before returning an owned `BindSet`. No table, root, ticket, lease, or backing is
+changed. The ticket retains the complete target, current mapping snapshot, and
+VM mapping revision.
+
+`preserved()` contains exact unchanged fragments and their original MappingIds.
+An old mapping can therefore retain its head/tail after a partial unbind.
+Physical address, permissions, BO identity, and page-repeat semantics determine
+which pages can remain. `removals()` coalesces exact changed ranges; `additions()`
+contains sliced desired requests with corrected BO offsets. Repeated-page
+requests keep a constant offset in every added slice.
+
+The Backend holds its global serial-operation gate and retained resources across
+the following transaction. CPU synchronization and replies can progress, while
+other device mutations and submission publication remain excluded:
+
+1. Call `validate_bind_set(&plan)` immediately before the first mutation. It
+   checks the VM is idle, the captured revision and complete installed ledger
+   still match, the exact tracked PTEs match, and no untracked nonzero application
+   leaf exists. A foreign word is preserved and refused.
+2. Drive only the planned removal ranges through `begin_unmap` and the existing
+   staged `advance_unmap` protocol, retaining each actual completion receipt.
+3. Apply only the planned additions with `map_bo`. Each call rechecks its BO
+   slice and empty target before publication. Unchanged MappingIds remain.
+4. Call `verify_bind_set(&plan)` before returning public completion. It proves
+   the entire requested application target and absence of extra application
+   leaves, not just the last changed region.
+
+The first validation intentionally becomes stale after the owner's own first
+successful mutation; it is not called again between stages. The final verifier
+checks the full target instead. Mapping revisions are monotonic and refuse
+overflow before a new map/unmap admission. A partial failure retains the ticket
+and all implicated resources as Unknown; it does not roll back already executed
+hardware mutations or pretend the old set is still installed.
+
+The parent independently qualified the pre-batch `988d4d8c` core on hallow in
+`results/apple-m2/20261110-preflight/agx-client-vm-native-2/`: two distinct composed
+BOs at equal VAs, timestamp alias custody, ordinary client-view lifetime after
+private-pin release, actual slot64 FWCtl consumption plus handoff state2 and final
+removal, VM retirement, and the operation-vote transition. That was an idle
+mapping/retirement probe with no GPU job; it does not establish shader or cross-VM
+isolation, and it does not qualify this subsequent batch API on hardware.

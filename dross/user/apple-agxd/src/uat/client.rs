@@ -8,11 +8,14 @@ use super::*;
 use crate::{bo, owner::FlushSnapshot};
 use apple_agx::handoff::FlushSlot;
 
+#[path = "bind_set.rs"]
+mod bind_set;
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
 #[path = "va.rs"]
 mod va;
+pub(crate) use bind_set::{BindRange, BindSet, DesiredBind, PreservedBind};
 
 const KERNEL_MIN: u64 = 0x20000000;
 const TVB_ALIGN: u64 = 0x8000;
@@ -247,6 +250,7 @@ struct ClientVm {
     arenas: [Arena; 2],
     uses: Vec<u64>,
     unmap: Option<UnmapId>,
+    revision: u64,
 }
 struct Backing {
     id: BackingId,
@@ -405,6 +409,7 @@ impl Clients {
             ],
             uses: Vec::new(),
             unmap: None,
+            revision: 1,
         });
         let result = (|| {
             let lower = tables.new_table(1)?;
@@ -523,6 +528,15 @@ impl Clients {
         if owner != Some(retirement.id) {
             return Err(Error::AccessDenied);
         }
+        let revision = match retirement.realm {
+            Realm::Vm(vm) => Some(
+                self.vm(vm)?
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Error::NoResources)?,
+            ),
+            _ => None,
+        };
         for cut in &mut retirement.cuts {
             let reservation = if cut.remaining.is_empty() {
                 self.bindings[cut.binding].reservation
@@ -536,7 +550,11 @@ impl Clients {
             self.bindings[cut.binding].runs = core::mem::take(&mut cut.remaining);
         }
         match retirement.realm {
-            Realm::Vm(vm) => self.vm_mut(vm)?.unmap = None,
+            Realm::Vm(vm) => {
+                let state = self.vm_mut(vm)?;
+                state.unmap = None;
+                state.revision = revision.ok_or(Error::AccessDenied)?;
+            }
             Realm::Kernel => self.kernel_unmap = None,
             Realm::Timestamp => self.timestamp_unmap = None,
         }
@@ -1172,6 +1190,16 @@ impl Uat {
     ) -> Result<MappingId, Error> {
         self.healthy()?;
         self.clients.realm_available(realm)?;
+        let revision = match realm {
+            Realm::Vm(vm) => Some(
+                self.clients
+                    .vm(vm)?
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Error::NoResources)?,
+            ),
+            _ => None,
+        };
         let lower = match realm {
             Realm::Vm(id) => self.clients.vm(id)?.lower,
             Realm::Kernel | Realm::Timestamp => self.tables.lower,
@@ -1208,6 +1236,9 @@ impl Uat {
         }
         self.clients.bindings[index].uncertain = false;
         self.clients.backing_mut(backing)?.uncertain = false;
+        if let Realm::Vm(vm) = realm {
+            self.clients.vm_mut(vm)?.revision = revision.ok_or(Error::AccessDenied)?;
+        }
         Ok(id)
     }
     pub(crate) fn map_bo(
@@ -1689,6 +1720,13 @@ impl Uat {
     ) -> Result<UnmapId, Error> {
         self.healthy()?;
         self.clients.realm_available(realm)?;
+        if let Realm::Vm(vm) = realm {
+            self.clients
+                .vm(vm)?
+                .revision
+                .checked_add(1)
+                .ok_or(Error::NoResources)?;
+        }
         let range = protocol(PageRange::new(protocol(GpuVa::new(address))?, bytes))?;
         let lower = match realm {
             Realm::Vm(id) => self.clients.vm(id)?.lower,

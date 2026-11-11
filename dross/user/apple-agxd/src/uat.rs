@@ -35,9 +35,9 @@ const IO_END: u64 = 0xffffffb000000000;
 #[path = "uat/client.rs"]
 mod client;
 pub(crate) use client::{
-    BackingId, FlushRequest, GpuAccess, ImportFailure, MapRequest, MappingId, OwnerBuffer,
-    OwnerRole, OwnerUseLease, TimestampAlias, UnmapId, UnmapProgress, UseLease, VmConfig,
-    VmCreateFailure, VmId,
+    BackingId, BindRange, BindSet, DesiredBind, FlushRequest, GpuAccess, ImportFailure, MapRequest,
+    MappingId, OwnerBuffer, OwnerRole, OwnerUseLease, PreservedBind, TimestampAlias, UnmapId,
+    UnmapProgress, UseLease, VmConfig, VmCreateFailure, VmId,
 };
 
 fn protocol<T>(value: Result<T, apple_agx::Error>) -> Result<T, Error> {

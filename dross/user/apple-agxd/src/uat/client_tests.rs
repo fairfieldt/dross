@@ -16,19 +16,19 @@ enum Trace {
     Arm(u8, u64, u64),
     Finish(u8),
 }
-struct Page {
-    block: Block,
+pub(super) struct Page {
+    pub(super) block: Block,
     data: Vec<u64>,
 }
-struct Ram {
-    pages: Vec<Page>,
+pub(super) struct Ram {
+    pub(super) pages: Vec<Page>,
     next: u64,
     trace: Vec<Trace>,
     fail_store: Option<usize>,
     stores: usize,
 }
 impl Ram {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             pages: Vec::new(),
             next: 0x900000000,
@@ -754,7 +754,7 @@ fn root_identity_mismatch_has_no_write_and_failed_tlbi_keeps_new_slot_published(
     assert_eq!(writer.root, root);
 }
 
-struct FakeBo {
+pub(super) struct FakeBo {
     next: u32,
     physical: u64,
     objects: Vec<(Handle, u64)>,
@@ -762,7 +762,7 @@ struct FakeBo {
     closes: usize,
 }
 impl FakeBo {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             next: 1,
             physical: 0xb00000000,
@@ -813,7 +813,7 @@ impl bo::Backend for FakeBo {
         Ok(())
     }
 }
-fn ledger_uat() -> Uat {
+pub(super) fn ledger_uat() -> Uat {
     let memory = NativeMemory {
         resource: Handle(100),
         blocks: Vec::new(),
@@ -841,6 +841,7 @@ fn ledger_uat() -> Uat {
             ],
             uses: Vec::new(),
             unmap: None,
+            revision: 1,
         });
     }
     Uat {
