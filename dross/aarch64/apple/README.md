@@ -182,7 +182,9 @@ is CPU-qualified and Apple suspend remains unsupported. The scoped shared PMGR o
 I2C1/I2C3 force-on/readback evidence. GPIO-bank power is observation only.
 The additive current-lid query also passes on hallow: one-byte MSLD metadata,
 two independent open-lid samples, timeout reuse, four SSH captures and recovery.
-Physical transitions, notifications and combined MTP regression remain open.
+The latest combined desktop also passes keyboard/trackpad startup and both
+lid queries with69 local handles. Physical input recheck, lid transitions,
+notifications and suspend/resume remain open.
 Wi-Fi has a shared control/profile foundation, source-qualified Broadcom
 firmware codecs. An initial read-only PCIe probe reports link down, and a
 separate SMC query finds `gP0d` configured as an output with a low latch and
@@ -231,6 +233,10 @@ original500ms VmDestroy timeout. Static tables and the whole GPU epoch stay pinn
 The [desktop preparation helper](prepare-desktop-regression.py) now requires an
 explicit qualified `--owner-build` record. `--power-lid-handoff` composes the
 qualified sole SMC/power provider/reporter for a combined input/power regression.
+That integrated69-handle boot passes MTP startup, lid queries and the full GPU
+fixture with the latest platform kernel. Six SSH captures complete; the final
+log transfer exceeds its8s observation bound after remote execution/kmsg finish.
+The device returns to installed m1n1. This retains the open network-latency gate.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -306,6 +312,7 @@ gate; `platform-probes/build-6/` qualifies the matching six-page profile.
 `power-lid/native-1/` records actual current-lid queries.
 `audio/controller-only/native-1/` records controller reset/configuration and its
 matching source/CPU review under `audio/controller-configure-source-2/`.
+`desktop-power/native-1/` records the combined69-handle desktop/power acceptance.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

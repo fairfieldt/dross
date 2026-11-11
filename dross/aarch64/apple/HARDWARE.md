@@ -43,6 +43,10 @@ full DCP control follows separately.
 - [x] Full desktop boot through the grouped platform bootstrap, with 67 local
   startup handles, the twelve-entry catalog including 3D, USB/SSH, and standalone
   wgpu, OpenGL/GLES and Surfman checks. The concurrent GPU gate also passes below.
+- [x] Latest power/lid services integrated with that desktop:69 local startup
+  handles, keyboard/trackpad startup, two current-lid clients and the full GPU
+  concurrency fixture pass. Six SSH captures complete; the last log transfer
+  exceeds its8 s observation bound after remote execution and kmsg complete.
 
 Remaining baseline acceptance:
 
@@ -51,6 +55,9 @@ Remaining baseline acceptance:
 - [ ] Exercise save/open and restart persistence from real applications.
 - [ ] Test repeated cold/warm boots and longer mixed application, file and
   network sessions; measure resource growth, latency, idle power and temperatures.
+- [ ] Measure wired connection/transfer latency and localize bounded SSH capture
+  timeouts. Observed stages include key exchange and partial stdout transfer;
+  the cause and practical network limits remain unproved.
 - [ ] Complete unmapped/neighbor/cross-domain DMA fault tests. One denied MTP
   firmware write was contained while USB/SSH continued; that is a partial gate.
 - [ ] Prove driver restart after quiescence. Current DART teardown quarantines
@@ -241,8 +248,8 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   independent clients read the open lid and reuse a connection after a consumed
   timeout. All four SSH captures and watchdog recovery pass.
 - [ ] Physical lid transitions/notifications, power-button events, wake sources
-  and user-visible power policy. The new SMC query path still needs a combined
-  built-in-input regression; this first physical probe does not start MTP.
+  and user-visible power policy. New SMC/MTP startup and lid-query coexistence
+  pass in the combined desktop; a fresh physical input matrix is still open.
 - [ ] Coordinated suspend/resume across cores, timers, interrupts, memory
   translation, firmware services and all active device owners.
 - [ ] Real shutdown/power-off and normal restart. The current watchdog reset
@@ -395,6 +402,7 @@ until watchdog reset, including on timeout or an unexpected readback.
 | Sensors | Ambient light, lid and other board sensors; inventory each before choosing interfaces. |
 | Shared SoC buses | Reusable owners for clocks/PMGR, GPIO, I²C, SPI and SPMI as consumers require them. Avoid multiple drivers independently controlling shared register banks. |
 | Independent boot and updates | Boot without pinkerton; versioned kernel/modules/firmware, update rollback and recovery. Keep macOS available. |
+| Boot module packaging | The packer currently caps48 modules; the integrated desktop/power image uses44. Plan packaging for further drivers/firmware before reaching that limit. This is separate from IPC's64 handles and init's128 local handles. |
 | Additional compute | ANE and AMX are later candidates if a supported workload needs them; not prerequisites for graphics or the desktop. |
 | Touch ID and SEP | Separate security/firmware investigation. No biometric support is implied by the working power button or macOS installation. |
 | Other M-series machines | Board-specific trees, firmware and physical acceptance. J413 results do not establish J415 or other SoCs. |
