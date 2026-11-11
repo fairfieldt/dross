@@ -279,6 +279,11 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
   power/pin admissions. Both CTLs change `0x904`→`0x90f`; SMSTA `0x10106`, empty
   FIFOs, slave mode and AP88-low remain unchanged. Four SSH captures and recovery
   pass. This sends no codec request and establishes no speaker-protection lease.
+- [x] Typed kernel shutdown-low authority, one-use epoch/lifecycle checks and a
+  CPU0 timer callback. The native fixed 100 ms check keeps AP88 `0x76a02` and
+  GPIO power `0xff` unchanged; its low-store readback completes5.25µs after the
+  deadline. Bad-epoch rejection and close pass. This is one already-low register
+  observation, with no native high or physical speaker-mute timing admission.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -299,8 +304,9 @@ startup. The shared native guard requires continuous sample coverage, fresh
 epoch-bound decisions, sufficient actual gain readback and an independent
 250 ms timer proof. The model and guard pass together in a native CPU guest;
 the guard also has 22 host tests. These are policy/model checks with synthetic
-feedback and readbacks. MCA/ADMAC/DART, clocks, I2C, actual timer enforcement,
-amplifier mute and board DSP still need hardware implementation and acceptance.
+feedback and readbacks. MCA/ADMAC/DART, clocks, I2C, admitted high-state timer
+enforcement, physical amplifier mute and board DSP still need implementation
+and acceptance.
 The actual AP88-low observation deliberately stops codec initialization. The
 observed controller status `0x10106` also needs source qualification before any
 future initialization changes the conservative accepted-status mask. Neither
@@ -311,16 +317,25 @@ independent physical cutoff. A generic Timer's EXPIRED signal cannot silence
 the amplifiers by itself. Pinned m1n1 names status bits `0x106` as STE/DCO/DDO;
 their write semantics still need qualification before admission changes.
 
-A separate kernel-cutoff integration proposal passes 39 model tests and an
-actual four-core guest: typed resource/syscall admission, handle-close and
-process-death paths, a remote close racing a RAM high operation, and timer
-expiry. It is awaiting independent integration review and has no native high
-admission. The architecture audit found long IRQ/FIQ-masked map, copy and
-teardown paths; placing a callback before ordinary timer work does not bound
-those intervals. A native timing contract must cover them before speaker
-enable. The finite guest workloads did not overlap the test deadline and do
-not establish worst-case latency. Evidence is
-`results/apple-m2/20261110-preflight/audio/cutoff-integration-1/`.
+The integrated [kernel cutoff](../../abi/src/audio_cutoff.rs) passes 42 model
+tests and 12 actual four-core guest wrapper cases, including owner death, a
+remote close racing a RAM high operation, stale-epoch rejection and timer
+expiry. The [native low checker](../../user/apple-audio/tools/cutoff-low-check/README.md)
+then passes on hallow with the normal kernel. Its observed5.25µs readback
+lateness is not a worst-case bound or electrical mute measurement. The
+architecture audit found long IRQ/FIQ-masked map, copy and teardown paths;
+placing a callback before ordinary timer work does not bound those intervals.
+Those paths, GPIO retention and real codec behavior must be qualified before
+native high authority. Evidence is under
+`results/apple-m2/20261110-preflight/audio/cutoff-integration-2/` and
+`audio/low-checker-1/native-1/` in that run.
+
+Audio transport also needs a shared-SIO DART contract: current USB/ASC takeover
+does not admit SID2 alongside other active users. The referenced ADMAC stop
+path does not poll a transaction-drain acknowledgement. An initial
+allocation-only scope must deny reclaim until a valid release boundary exists;
+current PrivateDma WRITE authority also permits explicit reclaim. These are
+engineering constraints under the agreed retain-on-uncertainty policy.
 
 ## Internal storage
 
@@ -366,17 +381,19 @@ not establish worst-case latency. Evidence is
 - [x] Preserve actual loader Wi-Fi metadata privately: antenna SKU `X0`, board
   ID `0x28`, the six-byte MAC and 2,216-byte calibration blob. This read-only
   m1n1 operation changes no radio state.
-- [x] Qualify a private RAM snapshot receiver through actual init/unixd, then
-  save/read back a physical chip-table diagnostic before decoding. Hallow's
-  EROM pointer is `0x18105000`. The first capture retains 20 words before the
-  parser rejects an overflowing exclusive range end. All four wired captures
-  complete; watchdog recovery returns to m1n1 in66.7s. No OTP halfword is read.
-- [ ] Complete actual core topology and OTP/module data before firmware
-  selection. Resolve the retained address-range case against the pinned source
-  before retrying. A PCI revision and the chip's core-count field0 do not
-  establish topology. See the [private OTP gate](../../user/pcid/apple/OTP.md).
+- [x] Complete actual topology and OTP capture through the
+  [private RAM exporter](../../user/pcid/apple/OTP.md). Hallow's EROM at
+  `0x18105000` has 190 words and 31 components. The unique GCI at `0x18010000`
+  advertises 8 KiB and covers all 368 OTP halfwords. Native loads, final shared
+  group audit/selector restoration and save/readback pass. SYS_VENDOR identifies
+  C2, module `TPHN`, vendor `u`, version `4.7`. Earlier20/153-word diagnostics
+  exposed two overly strict parser rules, corrected against the pinned scanner.
+- [x] Match actual module/antenna data to the four prepared hokkaido firmware
+  assets, including exact raw-input equivalence after Asahi normalization. See
+  [asset admission](wifi-admission.md). This admits file coverage only.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
-- [ ] Chip/board firmware, calibration and regulatory configuration.
+- [ ] Platform-MAC NVRAM device packing, calibration upload, firmware startup
+  and CLM/Txcap/regulatory acknowledgements.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
   security modes rather than infer them from another machine's driver.
 - [ ] Existing OETH/Netstack3 data path, DNS/TCP/TLS and exact transfers.
@@ -391,15 +408,17 @@ The [common control/profile API](../../user/wifi-control/PROTOCOL.md) and
 They use existing OSCP framing and OETH data, retain credential authority, and
 qualify MSGbuf/events/escan/OTP bytes against pinned C sources. Sixty host tests,
 independent C/Rust vectors and cross-builds pass. Apple PCIe/DART/MSI execution,
-actual firmware assets and radio/association acceptance remain open; no native
+runtime firmware loading and radio/association acceptance remain open; no native
 Apple radio service is running yet.
 
 The public Apple recovery image has also been verified against its component
 digest and used to prepare 20 unselected BCM4387 firmware candidates. Pinned
 Asahi preprocessing and source-file hashes are recorded; the image was mounted
 read-only, detached and deleted after extraction. Candidate pruning is not
-proof of coverage for an unknown module variant. Actual OTP, calibration and
-regulatory admission still precede firmware loading or RF. Evidence is
+proof of coverage for an unknown module variant. Actual42 supplies the missing
+TPHN/u/4.7/X0 identity; the exact raw inputs match the prepared board-only
+files. Device NVRAM packing, calibration upload and regulatory acknowledgement
+still precede operational RF. Evidence is
 `results/apple-m2/20261110-preflight/wifi-firmware-source/`; the physical
 diagnostic and private loader fixtures are under `wifi-otp/` in that same run.
 

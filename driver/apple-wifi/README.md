@@ -61,10 +61,16 @@ Next physical dependency and acceptance order:
    host backend. `pcid::designware` is FU740-specific; it is not the Apple host.
    Pinned J413 DTS expects `pci14e4,4433` (BCM4387), board `apple,hokkaido`, Wi-Fi
    function 01:00.0 and Bluetooth function 01:00.1. These are source expectations,
-   not an observed hallow PCI inventory. Capture actual PCI/chip revision/OTP,
-   loader MAC, antenna SKU, board/calibration and firmware cohort first.
+   now matched by the observed hallow inventory. Hardware run 42 captures chip
+   4387 revision 7, 190 EROM words/31 components and the full 736-byte OTP. Loader
+   antenna X0, MAC/calibration and TPHN/u/4.7 asset coverage are recorded in the
+   [hardware checklist](../../dross/aarch64/apple/HARDWARE.md) and
+   [asset gate](../../dross/aarch64/apple/wifi-admission.md). Firmware execution
+   and DMA remain unqualified.
 2. Coordinate SMC GPIO13 power and pinctrl166 reset, including shared Bluetooth
-   ownership, with the common power service. The source host's config/RC/port0
+   ownership, with the common power service. Bounded cold-link/reset sequencing
+   has native acceptance; shared stop/restart remains open. The source host's
+   config/RC/port0
    windows are 0x690000000/0x680000000/0x681000000, root IRQ781, MSI base793
    count32; the actual boot capsule must independently validate its geometry.
 3. Admit DART at 0x681008000, fault IRQ782, stream0 for bus1; prove MSI ownership,

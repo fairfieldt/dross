@@ -5,6 +5,13 @@ recorded architecture decisions and remaining engineering work.
 
 ## Native progress
 
+Current acceptance includes native wgpu/GL/GLES execution, the repeated
+80-device GPU fixture, battery/lid reads, complete Wi-Fi topology/OTP and exact
+firmware-asset coverage. Wi-Fi DMA/firmware startup and association remain open.
+The kernel's fixed already-low audio timer check passes; protected playback,
+system sleep and internal storage remain open. The paragraphs below record
+successive bring-up tests; the checklist gives current acceptance boundaries.
+
 On hallow, the EL1 kernel with 4 KiB CPU pages passes `rv-smoke` on one and
 all eight physical cores, including user faults, timers, IPC and cross-cluster
 IPIs. Oscar uses the inherited 2560×1600 framebuffer at scale 2. All eleven
@@ -59,8 +66,7 @@ inherited tables, handoff and m1n1's three calibrated firmware blobs. Firmware
 ABI is 13.5.0; payload sizes are `0x421c`, `0x1884` and `0x12394`. All 64 root
 pairs and the handoff region were zero. The probe checks denied write mappings
 and records payload SHA-256 values; it neither starts firmware nor modifies GPU
-state. Native submission, application isolation and accelerated pixels remain
-open.
+state. That first probe establishes read-only access only.
 
 The private allocation and maintenance path also passes on hallow: complete
 16 KiB backing above 4 GiB is zeroed, survives loss of a child owner's handles,
