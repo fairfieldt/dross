@@ -28,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['work', 'out', 'kernel-handoff', 'radio-adoption', 'carrier-handoff', 'base-conf']:
         parser.add_argument('--' + name, type=pathlib.Path, required=True)
+    parser.add_argument('--low-checker-handoff', type=pathlib.Path)
     args = parser.parse_args()
     work, out = args.work.resolve(), args.out.resolve()
     if not work.is_relative_to(ROOT / 'target'):
@@ -69,6 +70,12 @@ def main():
     else:
         modules['apple-pcie-link'] = artifact(carrier['artifacts']['compact'])
     kernel_image = artifact(kernel['artifacts']['kernel.Image'])
+    low = json.loads(args.low_checker_handoff.read_text()) if args.low_checker_handoff else None
+    if low:
+        assert low['passed'] and low['native_high_available'] is False
+        assert low['kernel_handoff_sha256'] == sha(args.kernel_handoff)
+        assert all(sha(ROOT / name) == value for name, value in low['sources'].items())
+        modules['apple-audio-cutoff-low-check'] = artifact(low['artifacts']['compact'])
     lines = ['channel pmgrwifi', 'channel pmgrobserve', 'channel pmgrready',
              'channel pinctrlreset', 'channel pinctrlready', 'channel smcradio', 'channel linkready']
     if discovery:
@@ -86,6 +93,7 @@ def main():
                 'require pmgrready 5000 7265616479',
                 'native apple-pinctrl @hardware/apple-pinctrl=hardware @pmgrobserve=power @pinctrlreset=reset @pinctrlready=ready',
                 'require pinctrlready 5000 7265616479',
+                *(['native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0'] if low else []),
                 'native apple-pcie-link @hardware/apple-pcie-link=hardware @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio @linkready=ready'
                 + (' @wifiotp=snapshot' if discovery else ''),
                 # A retained failure must never ask init for normal teardown.
@@ -132,6 +140,7 @@ def main():
         'kernel_handoff_sha256': sha(args.kernel_handoff),
         'radio_adoption_sha256': sha(args.radio_adoption),
         'carrier_handoff_sha256': sha(args.carrier_handoff),
+        'low_checker_handoff_sha256': sha(args.low_checker_handoff) if low else None,
         'carrier_reference_delta': deltas,
         'source_accounting': 'All frozen carrier references and kernel sources match current bytes',
         'base_manifest_sha256': sha(base / 'manifest.json'), 'base_conf_sha256': sha(args.base_conf),
