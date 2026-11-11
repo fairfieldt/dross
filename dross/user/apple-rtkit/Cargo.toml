@@ -4,5 +4,5 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 [dependencies]
-dross-rt = {path="../rt"}
+dross-rt = {path="../rt", default-features=false}
 dross-abi = {path="../../abi"}

@@ -2,18 +2,159 @@
 //! Bounded ASC4/RTKit transport. Reference: Asahi Linux Contributors, m1n1 cf37927d and Linux fc0a0695.
 #![no_std]
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use dross_abi::io;
 use dross_rt::{
     pci::{DmaBuffer, DmaSpace},
     println, sys,
 };
+/// An explicit device translation backend. There is no physical-DMA fallback.
+/// Returned backing must stay reachable until the coprocessor is quiescent.
+pub trait DmaAllocator {
+    fn allocate(&mut self, bytes: usize, access: u64) -> sys::Result<DmaBuffer>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn normal_reply_keeps_canonical_pointer_out_of_type_and_size() {
+        let address = 0xffff_ffae_0010_0000;
+        let (word, raw) = buffer_reply(2, address, 4096, 16384).unwrap();
+        assert_eq!(raw, address & ((1 << 44) - 1));
+        assert_eq!((word >> 52) & 255, 1);
+        assert_eq!((word >> 44) & 255, 1);
+        assert_eq!(word & ((1 << 44) - 1), raw);
+    }
+    #[test]
+    fn oslog_reply_uses_its_distinct_page_address_field() {
+        let address = 0xffff_ffae_0010_0000;
+        let (word, raw) = buffer_reply(8, address, 255 * 4096, 1 << 20).unwrap();
+        assert_eq!(word >> 56, 1);
+        assert_eq!((word >> 36) & 0xfffff, 255 * 4096);
+        assert_eq!((word & ((1 << 36) - 1)) << 12, raw);
+        assert_eq!(raw, address & ((1 << 48) - 1));
+        assert_eq!(buffer_request(8, word).unwrap(), (raw, 255 * 4096));
+    }
+    #[test]
+    fn oslog_size_is_bytes_and_cannot_overlap_its_page_address() {
+        // Aurora fc0a0695 rtkit.c: OSLOG_SIZE[55:36] is bytes and
+        // OSLOG_IOVA[35:0] is pages. Aligned page counts also match m1n1.
+        let (word, raw) = buffer_reply(8, 0xffff_ffae_0010_0000, 0x1234, 16384).unwrap();
+        assert_eq!((word >> 36) & 0xfffff, 0x1234);
+        assert_eq!(buffer_request(8, word).unwrap(), (raw, 0x1234));
+        assert!(buffer_reply(8, 4096, 1 << 20, 1 << 20).is_err());
+        assert!(buffer_request(8, 1 << 56).is_err());
+    }
+    #[test]
+    fn replies_reject_truncated_addresses_short_backing_and_unrepresentable_sizes() {
+        for (address, size, backing) in [
+            (1 << 44, 4096, 4096),
+            (0, 4096, 4096),
+            (4097, 4096, 4096),
+            (4096, 0, 4096),
+            (4096, 1, 4096),
+            (4096, 256 * 4096, 256 * 4096),
+            (4096, 8192, 4096),
+            ((1 << 44) - 4096, 8192, 8192),
+        ] {
+            assert!(buffer_reply(2, address, size, backing).is_err());
+        }
+    }
+    struct Allocator;
+    impl DmaAllocator for Allocator {
+        fn allocate(&mut self, bytes: usize, access: u64) -> sys::Result<DmaBuffer> {
+            assert_eq!(bytes, 255 * 4096);
+            assert_eq!(access, dross_abi::dma::READ | dross_abi::dma::WRITE);
+            Ok(DmaBuffer {
+                mem: dross_rt::Handle(0),
+                domain: dross_rt::Handle(0),
+                ptr: 0,
+                iova: 0xffff_ffae_0010_0000,
+                len: 1 << 20,
+            })
+        }
+    }
+    #[test]
+    fn allocator_padding_does_not_overflow_the_protocol_page_count() {
+        // RAM-only mailbox recorder. No native syscalls or device connection.
+        let mut mailbox = alloc::vec![0u64; 512];
+        let mut kit = Rtkit::with_allocator(
+            mailbox.as_mut_ptr() as u64,
+            Some(Box::new(Allocator)),
+            (0, 0),
+        );
+        kit.buffer(2, (1 << 52) | (255 << 44));
+        assert_eq!(kit.buffers[0].2, 255 * 4096);
+        assert_eq!((mailbox[0x800 / 8] >> 52) & 255, 1);
+        assert_eq!((mailbox[0x800 / 8] >> 44) & 255, 255);
+        assert_eq!(mailbox[0x808 / 8], 2);
+        let reply = mailbox[0x800 / 8];
+        mailbox[0x800 / 8] = 0;
+        kit.buffer(2, (1 << 52) | (255 << 44));
+        assert_eq!(kit.buffers.len(), 1);
+        assert_eq!(mailbox[0x800 / 8], reply);
+    }
+}
+impl DmaAllocator for DmaSpace {
+    fn allocate(&mut self, bytes: usize, access: u64) -> sys::Result<DmaBuffer> {
+        self.alloc_with(bytes, access)
+    }
+}
+
+// Reply fields describe the requested extent, not any extra granule padding.
+// Keep an AGX canonical pointer's low wire bits without letting them overwrite
+// the message type. Reject other out-of-width addresses rather than truncate.
+fn buffer_reply(ep: u8, address: u64, requested: u64, backing: u64) -> sys::Result<(u64, u64)> {
+    let oslog = ep == 8;
+    let bits = if oslog { 48 } else { 44 };
+    let limit = 1u64 << bits;
+    let raw = address & (limit - 1);
+    let canonical = if raw & (limit >> 1) != 0 {
+        raw | !(limit - 1)
+    } else {
+        raw
+    };
+    let invalid_size = if oslog {
+        requested > 0xfffff
+    } else {
+        requested % 4096 != 0 || requested / 4096 > 255
+    };
+    if (address != raw && address != canonical)
+        || raw == 0
+        || raw % 4096 != 0
+        || requested == 0
+        || invalid_size
+        || backing < requested
+        || raw.checked_add(requested).is_none_or(|end| end > limit)
+    {
+        return Err(dross_abi::Error::InvalidArgs);
+    }
+    let word = if oslog {
+        (1 << 56) | (requested << 36) | (raw >> 12)
+    } else {
+        (1 << 52) | ((requested / 4096) << 44) | raw
+    };
+    Ok((word, raw))
+}
+fn buffer_request(ep: u8, word: u64) -> sys::Result<(u64, u64)> {
+    let (address, size) = if ep == 8 {
+        ((word & ((1 << 36) - 1)) << 12, (word >> 36) & 0xfffff)
+    } else {
+        (word & ((1 << 44) - 1), ((word >> 44) & 255) * 4096)
+    };
+    if size == 0 {
+        return Err(dross_abi::Error::InvalidArgs);
+    }
+    Ok((address, size))
+}
 fn pause() {
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
 }
 pub struct Rtkit {
     mailbox: u64,
-    space: Option<DmaSpace>,
+    allocator: Option<Box<dyn DmaAllocator>>,
     buffers: Vec<(u8, u64, u64, Option<DmaBuffer>)>,
     sram: (u64, u64),
     pub ap: u16,
@@ -23,9 +164,20 @@ pub struct Rtkit {
 }
 impl Rtkit {
     pub fn new(mailbox: u64, space: Option<DmaSpace>, sram: (u64, u64)) -> Self {
+        Self::with_allocator(
+            mailbox,
+            space.map(|space| Box::new(space) as Box<dyn DmaAllocator>),
+            sram,
+        )
+    }
+    pub fn with_allocator(
+        mailbox: u64,
+        allocator: Option<Box<dyn DmaAllocator>>,
+        sram: (u64, u64),
+    ) -> Self {
         Self {
             mailbox,
-            space,
+            allocator,
             sram,
             buffers: Vec::new(),
             ap: 0,
@@ -38,10 +190,10 @@ impl Rtkit {
         self.messages.pop_front()
     }
     pub fn allocate(&mut self, size: usize, access: u64) -> DmaBuffer {
-        self.space
+        self.allocator
             .as_mut()
             .expect("coprocessor DMA authority")
-            .alloc_with(size, access)
+            .allocate(size, access)
             .expect("coprocessor DMA buffer")
     }
 
@@ -57,51 +209,42 @@ impl Rtkit {
         io::device_fence();
     }
     fn buffer(&mut self, ep: u8, msg: u64) {
-        let oslog = ep == 8;
-        let units = (msg >> if oslog { 48 } else { 44 }) & 255;
-        let address = if oslog {
-            (msg & ((1 << 48) - 1)) << 12
-        } else {
-            msg & ((1 << 44) - 1)
-        };
-        let size = units * 4096;
-        assert!(size != 0 && size <= 1 << 20, "RTKit buffer size");
+        let (address, size) = buffer_request(ep, msg).expect("RTKit buffer size/address fields");
         if let Some(old) = self.buffers.iter().find(|b| b.0 == ep) {
-            assert!(ep != 1, "MTP firmware crash, buffer {:#x}", old.1);
-            assert_eq!(
-                (old.1, old.2),
-                (address, size),
+            assert!(ep != 1, "RTKit firmware crash, buffer {:#x}", old.1);
+            assert!(
+                size == old.2 && (address == old.1 || address == 0 && old.3.is_some()),
                 "RTKit attempted buffer replacement"
             );
+            if let Some(buffer) = &old.3 {
+                let (reply, _) = buffer_reply(ep, buffer.iova, size, buffer.len as u64)
+                    .expect("RTKit retained buffer address/extent");
+                self.send(ep, reply);
+            }
             return;
         }
-        let (address, size, storage) = if address == 0 {
+        let (address, storage) = if address == 0 {
             let buffer = self
-                .space
+                .allocator
                 .as_mut()
                 .expect("no DMA authority for this coprocessor")
-                .alloc(size as usize)
+                .allocate(size as usize, dross_abi::dma::READ | dross_abi::dma::WRITE)
                 .expect("RTKit isolated DMA buffer");
-            (buffer.iova, buffer.len as u64, Some(buffer))
+            let (reply, wire_address) = buffer_reply(ep, buffer.iova, size, buffer.len as u64)
+                .expect("RTKit allocated buffer address/extent");
+            self.send(ep, reply);
+            (wire_address, Some(buffer))
         } else {
             assert!(
                 address >= self.sram.0
                     && address
                         .checked_add(size)
                         .is_some_and(|end| end <= self.sram.0 + self.sram.1),
-                "RTKit preallocated buffer outside MTP SRAM"
+                "RTKit preallocated buffer outside delegated SRAM"
             );
-            (address, size, None)
+            (address, None)
         };
         println!("RTKit buffer: endpoint {ep}, address {address:#x}, {size} bytes");
-        if storage.is_some() {
-            let reply = if oslog {
-                (1 << 56) | ((size / 4096) << 48) | (address >> 12)
-            } else {
-                (1 << 52) | ((size / 4096) << 44) | address
-            };
-            self.send(ep, reply);
-        }
         self.buffers.push((ep, address, size, storage));
     }
     pub fn work(&mut self) {

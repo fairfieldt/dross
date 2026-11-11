@@ -519,7 +519,8 @@ impl DmaSpace {
 
 pub struct DmaBuffer {
     pub mem: Handle,
-    /// Zero in explicit physical mode; this is then not an IOMMU handle.
+    /// Zero when translation is managed by the owner or in explicit physical
+    /// mode; in either case this is not a kernel IOMMU-domain handle.
     pub domain: Handle,
     pub ptr: u64,
     pub iova: u64,
