@@ -961,26 +961,51 @@ impl<R> Client<R> {
     /// Backend has completed any deferred unbind. Return closed, unreferenced BO
     /// leases to its explicit reclamation path; never reclaim through Drop.
     pub fn owner_take_closed_unreferenced_bos(&mut self) -> Vec<Arc<R>> {
-        if self.lost {
+        self.owner_take_closed_unreferenced_bos_up_to(usize::MAX)
+    }
+    fn bo_referenced(&self, id: Id) -> bool {
+        self.objects.values().any(|o| match &o.kind {
+            Kind::Vm(vm) => vm.bindings.iter().any(|b| b.bo == id),
+            Kind::Timestamp { bo, .. } => *bo == id,
+            _ => false,
+        }) || self.jobs.values().any(|j| j.bos.contains(&id))
+            || self.mutations.values().any(|p| match &p.mutation {
+                Mutation::Bind { bindings, .. } => bindings.iter().any(|b| b.bo == id),
+                _ => false,
+            })
+    }
+    /// Remove only this exact proven-unreferenced closed BO. This also permits
+    /// metadata rollback after its unpublished backend lease was released,
+    /// without reclaiming unrelated closed BOs or returning a live public name.
+    pub fn owner_take_closed_unreferenced_bo(&mut self, id: Id) -> Option<Arc<R>> {
+        if self.lost
+            || !self
+                .objects
+                .get(&id.0)
+                .is_some_and(|o| !o.open && matches!(o.kind, Kind::Bo { .. }))
+            || self.bo_referenced(id)
+        {
+            return None;
+        }
+        let object = self.objects.remove(&id.0).unwrap();
+        if let Kind::Bo { size, .. } = object.kind {
+            self.allocated -= size;
+        }
+        Some(object.resource)
+    }
+    /// A bounded owner turn must not remove more leases than its explicit
+    /// release budget. Unselected records retain all lifetime accounting.
+    pub fn owner_take_closed_unreferenced_bos_up_to(&mut self, limit: usize) -> Vec<Arc<R>> {
+        if self.lost || limit == 0 {
             return Vec::new();
         }
-        let referenced = |id: Id, this: &Self| {
-            this.objects.values().any(|o| match &o.kind {
-                Kind::Vm(vm) => vm.bindings.iter().any(|b| b.bo == id),
-                Kind::Timestamp { bo, .. } => *bo == id,
-                _ => false,
-            }) || this.jobs.values().any(|j| j.bos.contains(&id))
-                || this.mutations.values().any(|p| match &p.mutation {
-                    Mutation::Bind { bindings, .. } => bindings.iter().any(|b| b.bo == id),
-                    _ => false,
-                })
-        };
         let ids: Vec<_> = self
             .objects
             .iter()
             .filter_map(|(&id, o)| matches!(o.kind, Kind::Bo { .. }).then_some((id, o)))
-            .filter(|(id, o)| !o.open && !referenced(Id(*id), self))
+            .filter(|(id, o)| !o.open && !self.bo_referenced(Id(*id)))
             .map(|(id, _)| id)
+            .take(limit)
             .collect();
         let mut out = Vec::new();
         for id in ids {

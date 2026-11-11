@@ -991,6 +991,7 @@ pub(super) fn ledger_uat() -> Uat {
     let memory = NativeMemory {
         resource: Handle(100),
         blocks: Vec::new(),
+        block_index: PhysicalIndex::default(),
         source_views: Vec::new(),
         line: 64,
     };
@@ -1338,3 +1339,5 @@ fn failed_vm_prepare_returns_its_reserved_identity_and_never_reuses_the_slot() {
         })
     );
 }
+
+include!("index_tests.rs");

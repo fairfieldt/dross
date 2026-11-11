@@ -114,6 +114,42 @@ struct TablePage {
     physical: u64,
     level: u8,
 }
+/// Exact physical-base lookup only. The custody vector remains append-only;
+/// entries are published only after the allocation's normal validation.
+#[derive(Default)]
+struct PhysicalIndex {
+    entries: Vec<(u64, usize)>,
+}
+fn physical_position<T>(
+    entries: &[T],
+    physical: u64,
+    key: impl FnMut(&T) -> u64,
+) -> Result<usize, usize> {
+    entries.binary_search_by_key(&physical, key)
+}
+impl PhysicalIndex {
+    fn reserve_one(&mut self) -> Result<(), Error> {
+        self.entries.try_reserve(1).map_err(|_| Error::NoMemory)
+    }
+    fn insert_reserved(&mut self, physical: u64, index: usize) -> Result<(), Error> {
+        let position = match physical_position(&self.entries, physical, |entry| entry.0) {
+            Ok(_) => return Err(Error::InvalidArgs),
+            Err(position) => position,
+        };
+        // No allocation is permitted after private DMA custody was acquired.
+        if self.entries.len() == self.entries.capacity() {
+            return Err(Error::NoMemory);
+        }
+        self.entries.insert(position, (physical, index));
+        Ok(())
+    }
+    fn lookup(&self, physical: u64) -> Option<usize> {
+        physical_position(&self.entries, physical, |entry| entry.0)
+            .ok()
+            .map(|position| self.entries[position].1)
+    }
+}
+
 struct Tables<M: Memory> {
     memory: M,
     pages: Vec<TablePage>,
@@ -158,13 +194,13 @@ impl<M: Memory> Tables<M> {
                 .physical
                 .checked_add(PAGE)
                 .is_none_or(|end| end > PHYSICAL_LIMIT)
-            || self
-                .pages
-                .iter()
-                .any(|page| page.physical == block.physical)
         {
             return Err(Error::InvalidArgs);
         }
+        let position = match physical_position(&self.pages, block.physical, |page| page.physical) {
+            Ok(_) => return Err(Error::InvalidArgs),
+            Err(position) => position,
+        };
         for offset in (0..PAGE).step_by(8) {
             if self.memory.read64(block.physical, offset)? != 0 {
                 return Err(Error::InvalidArgs);
@@ -172,10 +208,14 @@ impl<M: Memory> Tables<M> {
         }
         self.memory.publish(block.physical, 0, PAGE)?;
         self.memory.barrier();
-        self.pages.push(TablePage {
-            physical: block.physical,
-            level,
-        });
+        // Capacity was reserved before allocation; insertion cannot allocate.
+        self.pages.insert(
+            position,
+            TablePage {
+                physical: block.physical,
+                level,
+            },
+        );
         Ok(block.physical)
     }
     fn child(&self, parent: u64, index: usize, level: u8) -> Result<Option<u64>, Error> {
@@ -184,15 +224,14 @@ impl<M: Memory> Tables<M> {
             return Ok(None);
         }
         let physical = word & PHYSICAL_MASK;
-        if word & 3 != 3
-            || !self
-                .pages
-                .iter()
-                .any(|page| page.physical == physical && page.level == level)
-        {
+        if word & 3 != 3 || !self.owns_table(physical, level) {
             return Err(Error::AccessDenied);
         }
         Ok(Some(physical))
+    }
+    fn owns_table(&self, physical: u64, level: u8) -> bool {
+        physical_position(&self.pages, physical, |page| page.physical)
+            .is_ok_and(|position| self.pages[position].level == level)
     }
     fn ensure_child(&mut self, parent: u64, index: usize, level: u8) -> Result<u64, Error> {
         if let Some(physical) = self.child(parent, index, level)? {
@@ -210,13 +249,7 @@ impl<M: Memory> Tables<M> {
     fn start_with(&self, address: GpuVa, lower: u64) -> Result<(u64, usize, usize), Error> {
         let [half, l1, l2, l3] = address.indices();
         match half {
-            0 if self
-                .pages
-                .iter()
-                .any(|page| page.physical == lower && page.level == 1) =>
-            {
-                Ok((lower, l2, l3))
-            }
+            0 if self.owns_table(lower, 1) => Ok((lower, l2, l3)),
             1 if l1 == 2 => Ok((self.upper_l2, l2, l3)),
             _ => Err(Error::AccessDenied),
         }
@@ -520,6 +553,7 @@ fn map_firmware_io<M: Memory>(tables: &mut Tables<M>) -> Result<[GpuVa; 12], Err
 struct NativeMemory {
     resource: Handle,
     blocks: Vec<Block>,
+    block_index: PhysicalIndex,
     source_views: Vec<(Handle, u64, u64)>,
     line: u64,
 }
@@ -550,16 +584,21 @@ impl NativeMemory {
             Ok(Self {
                 resource,
                 blocks: Vec::new(),
+                block_index: PhysicalIndex::default(),
                 source_views: Vec::new(),
                 line,
             })
         }
     }
     fn block(&self, physical: u64, offset: u64, bytes: u64) -> Result<Block, Error> {
+        let index = self
+            .block_index
+            .lookup(physical)
+            .ok_or(Error::AccessDenied)?;
         let block = self
             .blocks
-            .iter()
-            .find(|block| block.physical == physical)
+            .get(index)
+            .filter(|block| block.physical == physical)
             .copied()
             .ok_or(Error::AccessDenied)?;
         if offset
@@ -596,6 +635,7 @@ impl Memory for NativeMemory {
     fn allocate(&mut self, bytes: u64) -> Result<Block, Error> {
         let bytes = rounded(bytes)?;
         self.blocks.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        self.block_index.reserve_one()?;
         let (memory, physical) = sys::dma_private_buffer_create(self.resource, bytes)?;
         // Save custody immediately; no later failure closes this handle or
         // reclaims its kernel pin. Even a failed map waits for supervisor reset.
@@ -629,6 +669,7 @@ impl Memory for NativeMemory {
         if initial.iter().any(|value| *value != 0) {
             return Err(Error::InvalidArgs);
         }
+        self.block_index.insert_reserved(physical, index)?;
         Ok(self.blocks[index])
     }
     fn read64(&self, physical: u64, offset: u64) -> Result<u64, Error> {

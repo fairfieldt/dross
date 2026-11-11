@@ -38,6 +38,16 @@ impl Fixture {
             .iter()
             .map(|page| page.block)
             .collect();
+        self.uat.tables.memory.block_index = PhysicalIndex::default();
+        for (index, block) in self.uat.tables.memory.blocks.iter().enumerate() {
+            self.uat.tables.memory.block_index.reserve_one().unwrap();
+            self.uat
+                .tables
+                .memory
+                .block_index
+                .insert_reserved(block.physical, index)
+                .unwrap();
+        }
     }
     fn backing(&mut self, bytes: u64) -> BackingId {
         let value = bo::Buffer::prepare(&mut self.bo, Handle(99), bytes).unwrap();
