@@ -3,6 +3,23 @@
 //! programming remains unavailable until a trusted owner supplies a recovery permit.
 //! Sources/qualification: results/oneplus-6/port-20261111/wifi/watchdog-source.json.
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool,Ordering};
+static PROGRAMMING_OWNED:AtomicBool=AtomicBool::new(false);
+/// Shared by real qualification/runtime programmers. Uncertainty never releases
+/// ownership; readonly inventory does not claim programming authority.
+pub(super) struct ProgrammingClaim(());
+impl ProgrammingClaim{
+    pub(super) fn acquire()->Result<Self>{
+        PROGRAMMING_OWNED.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|Error::State)?;
+        Ok(Self(()))
+    }
+    pub(super) fn release_after_disarmed<R:Registers>(self,owner:&Owner<R>)->Result<()>{
+        if owner.state()!=State::Disarmed{return Err(Error::State);}
+        PROGRAMMING_OWNED.store(false,Ordering::Release);Ok(())
+    }
+}
+// No Drop release; a failed programmer owns the lane until reset.
+
 
 pub(super) const BASE: u64 = 0x1798_0000;
 pub(super) const BYTES: u64 = 0x1000;
@@ -72,6 +89,9 @@ impl Mmio {
         Ok(Self(NonNull::new(mapped as *mut u8).ok_or(Error::Range)?))
     }
 }
+// SAFETY: fixed APSS watchdog registers are not CPU-local. Every mutating
+// owner holds ProgrammingClaim; runtime access is serialized by its mutex.
+unsafe impl Send for Mmio {}
 impl Registers for Mmio {
     fn read32(&mut self, offset: usize) -> u32 {
         debug_assert!(matches!(offset, RESET | ENABLE | STATUS | BARK | BITE));
@@ -108,6 +128,11 @@ impl RecoveryPermit {
     pub(super) unsafe fn for_reviewed_qualification() -> Self {
         Self(())
     }
+    /// # Safety
+    /// Caller owns ProgrammingClaim and retained ResetPrepared from the exact
+    /// admitted OnePlus cohort with accepted independent bite recovery. The
+    /// finite runtime cannot pet or disarm this owner after it is armed.
+    pub(super) unsafe fn for_accepted_finite_boot()->Self{Self(())}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

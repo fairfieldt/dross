@@ -1,0 +1,162 @@
+//! CPU register model of the actual held-owner/deadline state machine.
+extern crate std;
+use super::*;
+use std::{cell::RefCell, rc::Rc, vec::Vec};
+#[derive(Default)]
+struct Model {
+    words: [u32; 6],
+    writes: Vec<(usize, u32)>,
+    unstable: bool,
+}
+impl Registers for Rc<RefCell<Model>> {
+    fn read32(&mut self, o: usize) -> u32 {
+        let mut m = self.borrow_mut();
+        if o == wdt::STATUS && m.unstable {
+            m.words[3] += 2;
+        }
+        m.words[o / 4]
+    }
+    fn write32(&mut self, o: usize, v: u32) {
+        let mut m = self.borrow_mut();
+        m.writes.push((o, v));
+        m.words[o / 4] = v;
+        if o == wdt::RESET {
+            m.words[3] = 0;
+        }
+    }
+    fn barrier(&mut self) {}
+}
+fn fixture() -> (Core<Rc<RefCell<Model>>>, Rc<RefCell<Model>>) {
+    let m = Rc::new(RefCell::new(Model::default()));
+    let mut owner = Owner::new(m.clone());
+    let p = Profile::source_millis(BARK_MS, BITE_MS).unwrap();
+    let s = owner
+        .arm(p, &unsafe { RecoveryPermit::for_reviewed_qualification() })
+        .unwrap();
+    let mut core = Core::new(owner, p, 0, 0, s, 17).unwrap_or_else(|_| panic!("fixture"));
+    core.ready = true;
+    (core, m)
+}
+fn at(m: &Rc<RefCell<Model>>, now: u64) {
+    m.borrow_mut().words[3] = ((now * 32765 / 1_000_000_000) as u32) << 1;
+}
+#[test]
+fn healthy_borrows_return_to_armed_owner_without_any_pet_or_disarm() {
+    let (mut c, m) = fixture();
+    let initial = m.borrow().writes.clone();
+    at(&m, 10_000_000);
+    let t = c
+        .borrow(Kind::Power(1), 10_000_000, POWER_BUDGET_NS)
+        .unwrap();
+    assert_eq!(
+        c.borrow(Kind::Pas, 10_000_000, PAS_BUDGET_NS),
+        Err(Error::Busy)
+    );
+    at(&m, 20_000_000);
+    c.verify(t, 20_000_000, 1_000_000_000).unwrap();
+    c.complete(t, 20_000_000).unwrap();
+    at(&m, 30_000_000);
+    let p = c.borrow(Kind::Pas, 30_000_000, PAS_BUDGET_NS).unwrap();
+    c.complete(p, 30_000_000).unwrap();
+    assert_eq!(c.state, State::Armed);
+    assert!(c.active.is_none());
+    assert_eq!(m.borrow().words[2], 1);
+    assert_eq!(m.borrow().writes, initial);
+}
+#[test]
+fn late_admission_and_deadline_extension_are_refused() {
+    let (mut c, m) = fixture();
+    at(&m, 9_000_000_000);
+    assert_eq!(
+        c.borrow(Kind::Power(1), 9_000_000_000, POWER_BUDGET_NS),
+        Err(Error::TimedOut)
+    );
+    let t = c.borrow(Kind::Pas, 9_000_000_000, PAS_BUDGET_NS).unwrap();
+    assert_eq!(c.verify(t, 9_000_000_000, u64::MAX), Err(Error::TimedOut));
+    assert_eq!(c.state, State::Faulted);
+    assert_eq!(m.borrow().words[2], 1);
+}
+#[test]
+fn wrong_epoch_abandoned_borrow_and_counter_reset_stay_faulted() {
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c.borrow(Kind::Mss, 10_000_000, MSS_BUDGET_NS).unwrap();
+    let mut wrong = t;
+    wrong.epoch += 1;
+    assert_eq!(
+        c.verify(wrong, 10_000_000, 20_000_000),
+        Err(Error::AccessDenied)
+    );
+    assert_eq!(c.state, State::Faulted);
+    assert!(c.complete(t, 10_000_000).is_err());
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c.borrow(Kind::Pas, 10_000_000, PAS_BUDGET_NS).unwrap();
+    c.abandon(t);
+    assert_eq!(c.complete(t, 10_000_000), Err(Error::AccessDenied));
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c.borrow(Kind::Pas, 10_000_000, PAS_BUDGET_NS).unwrap();
+    m.borrow_mut().words[3] = 0;
+    assert_eq!(
+        c.verify(t, 10_000_001, 20_000_000),
+        Err(Error::AccessDenied)
+    );
+}
+#[test]
+fn readback_fault_stopped_clock_and_unstable_samples_never_disable() {
+    for fault in 0..5 {
+        let (mut c, m) = fixture();
+        at(&m, 10_000_000);
+        let t = c.borrow(Kind::Pas, 10_000_000, PAS_BUDGET_NS).unwrap();
+        let writes = m.borrow().writes.clone();
+        match fault {
+            0 => m.borrow_mut().words[2] = 0,
+            1 => m.borrow_mut().words[4] += 1,
+            2 => m.borrow_mut().words[5] += 1,
+            3 => m.borrow_mut().unstable = true,
+            _ => {}
+        }
+        let now = if fault == 4 { 20_000_000 } else { 10_000_001 };
+        assert!(c.verify(t, now, 30_000_000).is_err());
+        assert_eq!(c.state, State::Faulted);
+        assert_eq!(m.borrow().writes, writes);
+    }
+}
+
+#[test]
+fn expired_completion_keeps_hardware_armed_and_custody_faulted() {
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c
+        .borrow(Kind::Power(1), 10_000_000, POWER_BUDGET_NS)
+        .unwrap();
+    let writes = m.borrow().writes.clone();
+    at(&m, 6_000_000_000);
+    assert_eq!(c.complete(t, 6_000_000_000), Err(Error::TimedOut));
+    assert_eq!(c.state, State::Faulted);
+    assert_eq!(m.borrow().words[2], 1);
+    assert_eq!(m.borrow().writes, writes);
+}
+
+#[test]
+fn mss_is_one_shot_clips_to_remaining_bark_and_refuses_late_window() {
+    let (mut c, m) = fixture();
+    at(&m, 10_000_000);
+    let t = c.borrow_mss(10_000_000).unwrap();
+    assert_eq!(t.expires, 12_010_000_000);
+    c.complete(t, 10_000_000).unwrap();
+    assert_eq!(c.borrow_mss(10_000_000), Err(Error::AccessDenied));
+    let (mut c, m) = fixture();
+    at(&m, 11_000_000_000);
+    let t = c.borrow_mss(11_000_000_000).unwrap();
+    let bark = u64::from(c.profile.bark_ticks()) * 1_000_000_000 / MAX_HZ;
+    assert_eq!(t.expires, bark - MARGIN_NS);
+    assert!(t.expires - 11_000_000_000 >= MSS_MIN_BUDGET_NS);
+    assert_eq!(c.borrow_mss(11_000_000_000), Err(Error::AccessDenied));
+    let (mut c, m) = fixture();
+    at(&m, 11_500_000_000);
+    assert_eq!(c.borrow_mss(11_500_000_000), Err(Error::TimedOut));
+    assert!(c.active.is_none());
+    assert_eq!(m.borrow().words[2], 1);
+}

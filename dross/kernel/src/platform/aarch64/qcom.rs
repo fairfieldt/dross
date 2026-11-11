@@ -197,6 +197,10 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
+    if let Err(error) = super::qcom_watchdog_runtime::arm_if_requested(fdt) {
+        crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
+        super::power::psci_reset();
+    }
     let (producer,consumer)=ChannelEnd::pair();
     producer.write(Message::new(description.into_bytes(),grants)).unwrap_or_else(|_| panic!("Qualcomm bootstrap descriptor"));
     text.push_str("@hardware/qcom-platform\n");

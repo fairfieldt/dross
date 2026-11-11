@@ -8,6 +8,20 @@ use adreno630::{
 use alloc::vec::Vec;
 use dross_abi::{dma, io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use qcom_platform::adreno::addresses as address;
+
+fn scoped_offset(space: Space, word: u32) -> u32 {
+    let space = match space {
+        Space::Gmu => address::Space::Gmu,
+        Space::Rscc => address::Space::Rscc,
+        Space::Pdc => address::Space::Pdc,
+        Space::PdcSequence => address::Space::PdcSequence,
+    };
+    address::user_offset(space, word).expect("scoped GMU register")
+}
+fn gpu_offset(word: u32) -> u32 {
+    address::user_offset(address::Space::Gpu, word).expect("scoped GPU register")
+}
 
 struct Window {
     base: u64,
@@ -123,10 +137,31 @@ impl Native {
             return Err(gmu::Error::Configuration);
         }
         Ok(Self {
-            gmu: Window::map(b, "resource/qcom-adreno-gmu-regs", 0x506a000, 0, 0x26000, false)?,
-            gpu: Window::map(b, "resource/qcom-adreno-gpu-regs", 0x5000000, 0, 0x40000, false)?,
-            pdc: Window::map(b, "resource/qcom-adreno-pdc", 0xb280000, 0, 0x10000, false)?,
-            pdc_seq: Window::map(b, "resource/qcom-adreno-pdc-seq", 0xb480000, 0, 0x10000, false)?,
+            gmu: Window::map(
+                b,
+                "resource/qcom-adreno-gmu-regs",
+                address::GMU_BASE,
+                0,
+                address::GMU_USER_BYTES as u32,
+                false,
+            )?,
+            gpu: Window::map(
+                b,
+                "resource/qcom-adreno-gpu-regs",
+                address::GPU_BASE,
+                0,
+                address::GPU_BYTES as u32,
+                false,
+            )?,
+            pdc: Window::map(b, "resource/qcom-adreno-pdc", address::PDC_BASE, 0, address::PDC_BYTES as u32, false)?,
+            pdc_seq: Window::map(
+                b,
+                "resource/qcom-adreno-pdc-seq",
+                address::PDC_SEQ_BASE,
+                0,
+                address::PDC_BYTES as u32,
+                false,
+            )?,
             power_authority: b.handle("resource/qcom-gpu-power").ok_or(gmu::Error::Platform)?,
             lease: None,
             dma_grant,
@@ -160,32 +195,32 @@ impl Native {
         let b = self.gpu_buffers.get(4).ok_or(adreno630::core::Error::MissingGpuDma)?;
         adreno630::pm4::Buffer::new(b.iova, b.bytes as u64).map_err(adreno630::core::Error::Packet)
     }
-    fn reg_window(&self, space: Space) -> (&Window, u32) {
+    fn reg_window(&self, space: Space) -> &Window {
         match space {
-            Space::Gmu => (&self.gmu, 0),
-            Space::Rscc => (&self.gmu, 0x23000),
-            Space::Pdc => (&self.pdc, 0),
-            Space::PdcSequence => (&self.pdc_seq, 0),
+            Space::Gmu => &self.gmu,
+            Space::Rscc => &self.gmu,
+            Space::Pdc => &self.pdc,
+            Space::PdcSequence => &self.pdc_seq,
         }
     }
-    fn reg_window_mut(&mut self, space: Space) -> (&mut Window, u32) {
+    fn reg_window_mut(&mut self, space: Space) -> &mut Window {
         match space {
-            Space::Gmu => (&mut self.gmu, 0),
-            Space::Rscc => (&mut self.gmu, 0x23000),
-            Space::Pdc => (&mut self.pdc, 0),
-            Space::PdcSequence => (&mut self.pdc_seq, 0),
+            Space::Gmu => &mut self.gmu,
+            Space::Rscc => &mut self.gmu,
+            Space::Pdc => &mut self.pdc,
+            Space::PdcSequence => &mut self.pdc_seq,
         }
     }
     fn gmu_oob(&mut self, set: u32, ack: u32) -> Result<(), gmu::Error> {
-        self.gmu.write(0x5194 * 4, 1 << set);
+        self.gmu.write(scoped_offset(Space::Gmu, 0x5194), 1 << set);
         let until = sys::after_ms(10);
-        while self.gmu.read(0x5192 * 4) & (1 << ack) == 0 {
+        while self.gmu.read(scoped_offset(Space::Gmu, 0x5192)) & (1 << ack) == 0 {
             if sys::clock() >= until {
                 return Err(gmu::Error::Timeout(Space::Gmu, 0x5192));
             }
             sys::yield_now();
         }
-        self.gmu.write(0x5191 * 4, 1 << ack);
+        self.gmu.write(scoped_offset(Space::Gmu, 0x5191), 1 << ack);
         Ok(())
     }
 }
@@ -208,7 +243,7 @@ impl hfi::Io for Native {
         io::device_fence();
     }
     fn doorbell(&mut self) {
-        self.gmu.write(0x5194 * 4, 1);
+        self.gmu.write(scoped_offset(Space::Gmu, 0x5194), 1);
     }
     fn now_ns(&mut self) -> u64 {
         sys::clock()
@@ -289,13 +324,11 @@ impl Hardware for Native {
     }
     fn reg_read(&mut self, space: Space, word: u32) -> u32 {
         assert!(self.lease.is_some(), "acknowledged kernel GPU power lease");
-        let (w, base) = self.reg_window(space);
-        w.read(base + word.checked_mul(4).expect("register offset"))
+        self.reg_window(space).read(scoped_offset(space, word))
     }
     fn reg_write(&mut self, space: Space, word: u32, value: u32) {
         assert!(self.lease.is_some(), "acknowledged kernel GPU power lease");
-        let (w, base) = self.reg_window_mut(space);
-        w.write(base + word.checked_mul(4).expect("register offset"), value);
+        self.reg_window_mut(space).write(scoped_offset(space, word), value);
     }
     fn device_barrier(&mut self) {
         io::device_fence();
@@ -307,15 +340,16 @@ impl Hardware for Native {
         }
     }
     fn gpu_quiescent(&mut self) -> Result<(), gmu::Error> {
-        if self.gmu.read(0x50d0 * 4) & 0xc0 == 0xc0 {
+        if self.gmu.read(scoped_offset(Space::Gmu, 0x50d0)) & 0xc0 == 0xc0 {
             return Ok(());
         }
         self.gmu_oob(16, 24)?;
-        let quiet = self.gpu.read(0x210 * 4) & !1 == 0 && self.gpu.read(0x806 * 4) == self.gpu.read(0x807 * 4);
+        let quiet = self.gpu.read(gpu_offset(0x210)) & !1 == 0
+            && self.gpu.read(gpu_offset(0x806)) == self.gpu.read(gpu_offset(0x807));
         if !quiet {
             return Err(gmu::Error::Platform);
         }
-        self.gmu.write(0x5194 * 4, 1 << 24);
+        self.gmu.write(scoped_offset(Space::Gmu, 0x5194), 1 << 24);
         Ok(())
     }
     fn ensure_gx_retention(&mut self) -> Result<(), gmu::Error> {
@@ -329,7 +363,7 @@ impl Hardware for Native {
         // Source owner already proved GPU idle, GMU slumber/RSC sleep and
         // CM3 reset. Keep shared CX/MX/XO/BCM votes and clocks until system
         // reset, so existing firmware display clients cannot be undervolted.
-        if self.gmu.read(0x5000 * 4) & 1 == 0 {
+        if self.gmu.read(address::CM3_SYSRESET_OFFSET) & 1 == 0 {
             return Err(gmu::Error::Platform);
         }
         Ok(())
@@ -365,10 +399,9 @@ impl PowerInventory {
             "ADRENO GPLL0even={:?}",
             power::gpll0_even_rate(self.gcc(0), self.gcc(4), self.gcc(0x38), self.gcc(0xc))
         );
-        // GCC is always-on. Both GPU configuration and memory-NOC access
-        // clocks must be enabled and not halted before the first GPUCC read.
-        // Mapping a granted window alone is not evidence it is accessible.
-        if ![0x71004, 0x7100c].iter().all(|&o| self.gcc(o) & 0x80000001 == 1) {
+        // GPUCC is reached through CFG_AHB; its driver probes registers before
+        // CX and bulk clocks. MEMNOC is enabled only after CX/GMU/CXO/AXI.
+        if self.gcc(0x71004) & 0x80000001 != 1 {
             println!("ADRENO GPUCC/CM3 inventory skipped: GCC access clocks not qualified");
             println!("ADRENO read-only GCC inventory complete; no votes, DMA or firmware boot");
             return Ok(());
@@ -377,11 +410,19 @@ impl PowerInventory {
             println!("ADRENO GPUCC {offset:04x}={:08x}", self.gpucc.read(offset));
         }
 
-        if self.gpucc.read(0x1540) & (1 << 31) != 0
+        if [0x44038, 0x7100c].iter().all(|&o| self.gcc(o) & 0x80000001 == 1)
+            && self.gpucc.read(0x1540) & (1 << 31) != 0
             && [0x1098, 0x109c].iter().all(|&o| self.gpucc.read(o) & 0x80000001 == 1)
         {
-            let reset = Window::map(b, "resource/qcom-adreno-gmu-regs", 0x508a000, 0x14000, 4096, true)?;
-            println!("ADRENO qualified CM3_RESET={:08x}", reset.read(0x14000));
+            let reset = Window::map(
+                b,
+                "resource/qcom-adreno-gmu-regs",
+                address::CM3_SYSRESET & !4095,
+                address::CM3_SYSRESET_OFFSET & !4095,
+                4096,
+                true,
+            )?;
+            println!("ADRENO qualified CM3_RESET={:08x}", reset.read(address::CM3_SYSRESET_OFFSET));
         } else {
             println!("ADRENO CM3 inventory skipped: power/clocks not qualified");
         }
@@ -400,10 +441,10 @@ impl adreno630::core::Io for Native {
         Some(Layout { ring: region(0), shadow: region(1), fence: region(2), sqe: region(3) })
     }
     fn gpu_read(&mut self, word: u32) -> u32 {
-        self.gpu.read(word.checked_mul(4).expect("GPU register offset"))
+        self.gpu.read(address::user_offset(address::Space::Gpu, word).expect("scoped GPU register"))
     }
     fn gpu_write(&mut self, word: u32, value: u32) {
-        self.gpu.write(word.checked_mul(4).expect("GPU register offset"), value);
+        self.gpu.write(address::user_offset(address::Space::Gpu, word).expect("scoped GPU register"), value);
     }
     fn upload_sqe(&mut self, code: &[u8]) -> Result<(), adreno630::core::Error> {
         let b = self.gpu_buffers.get_mut(3).ok_or(adreno630::core::Error::MissingGpuDma)?;

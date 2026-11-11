@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Fixed whole-boot guard for finite native device probes. The accepted OnePlus
+//! recovery evidence is results/oneplus-6/port-20261111/wifi/watchdog-bite-video-review.json.
+//! This is not a long-lived runtime watchdog: there are no pets or user controls.
+use super::{
+    qcom_recovery::{ResetPlatform, ResetPrepared},
+    qcom_watchdog::{
+        self as wdt, Mmio, Owner, Profile, ProgrammingClaim, RecoveryPermit, Registers, Snapshot,
+    },
+};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use dross_abi::Error;
+use spin::Mutex;
+const BARK_MS: u32 = 15_000;
+const BITE_MS: u32 = 18_000;
+// Conservative upper bound of the accepted timer qualification interval; it
+// shortens admission rather than promising an internal reset/display instant.
+const MAX_HZ: u64 = 34_500;
+const MIN_HZ: u64 = 31_000;
+const MARGIN_NS: u64 = 1_000_000_000;
+const POWER_BUDGET_NS: u64 = 5_000_000_000;
+const PAS_BUDGET_NS: u64 = 4_000_000_000;
+const MSS_BUDGET_NS: u64 = 12_000_000_000;
+const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+static BOOT: Mutex<Slot> = Mutex::new(Slot::Empty);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Power(u64),
+    Pas,
+    Mss,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Ticket {
+    epoch: u64,
+    id: u64,
+    kind: Kind,
+    expires: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Armed,
+    Faulted,
+}
+struct Core<R> {
+    owner: Owner<R>,
+    profile: Profile,
+    armed_at: u64,
+    last_now: u64,
+    last_counter: u32,
+    epoch: u64,
+    next_id: u64,
+    active: Option<Ticket>,
+    mss_used: bool,
+    ready: bool,
+    state: State,
+}
+impl<R: Registers> Core<R> {
+    fn new(
+        owner: Owner<R>,
+        profile: Profile,
+        armed_at: u64,
+        now: u64,
+        snapshot: Snapshot,
+        epoch: u64,
+    ) -> Result<Self, (Error, Owner<R>)> {
+        if owner.state() != wdt::State::Armed
+            || epoch == 0
+            || now < armed_at
+            || snapshot.enable != 1
+            || snapshot.bark != profile.bark_ticks()
+            || snapshot.bite != profile.bite_ticks()
+        {
+            return Err((Error::AccessDenied, owner));
+        }
+        Ok(Self {
+            owner,
+            profile,
+            armed_at,
+            last_now: now,
+            last_counter: snapshot.counter(),
+            epoch,
+            next_id: 1,
+            active: None,
+            mss_used: false,
+            ready: false,
+            state: State::Armed,
+        })
+    }
+    fn fail<T>(&mut self, error: Error) -> Result<T, Error> {
+        self.state = State::Faulted;
+        Err(error)
+    }
+    fn health(&mut self, now: u64) -> Result<u64, Error> {
+        if self.state != State::Armed || self.owner.state() != wdt::State::Armed {
+            return self.fail(Error::AccessDenied);
+        }
+        let sample = match self.owner.snapshot() {
+            Ok(s) => s,
+            Err(_) => return self.fail(Error::AccessDenied),
+        };
+        if sample.enable != 1
+            || sample.bark != self.profile.bark_ticks()
+            || sample.bite != self.profile.bite_ticks()
+            || now < self.last_now
+            || sample.counter() < self.last_counter
+        {
+            return self.fail(Error::AccessDenied);
+        }
+        let elapsed = now - self.last_now;
+        let delta = u64::from(sample.counter() - self.last_counter);
+        if elapsed >= 5_000_000 {
+            let rate = delta * 1_000_000_000 / elapsed;
+            if !(MIN_HZ..=MAX_HZ).contains(&rate) {
+                return self.fail(Error::AccessDenied);
+            }
+        }
+        let absolute = self
+            .armed_at
+            .checked_add(u64::from(self.profile.bark_ticks()) * 1_000_000_000 / MAX_HZ)
+            .ok_or(Error::OutOfRange)?;
+        if now >= absolute || sample.counter() >= self.profile.bark_ticks() {
+            return self.fail(Error::TimedOut);
+        }
+        let remaining = (absolute - now)
+            .min(u64::from(self.profile.bark_ticks() - sample.counter()) * 1_000_000_000 / MAX_HZ);
+        self.last_now = now;
+        self.last_counter = sample.counter();
+        Ok(remaining)
+    }
+    fn reserve(
+        &mut self,
+        kind: Kind,
+        now: u64,
+        budget: u64,
+        remaining: u64,
+    ) -> Result<Ticket, Error> {
+        if remaining < budget.checked_add(MARGIN_NS).ok_or(Error::OutOfRange)? {
+            return Err(Error::TimedOut);
+        }
+        let ticket = Ticket {
+            epoch: self.epoch,
+            id: self.next_id,
+            kind,
+            expires: now.checked_add(budget).ok_or(Error::OutOfRange)?,
+        };
+        self.next_id = self.next_id.checked_add(1).ok_or(Error::OutOfRange)?;
+        self.active = Some(ticket);
+        Ok(ticket)
+    }
+    fn borrow(&mut self, kind: Kind, now: u64, budget: u64) -> Result<Ticket, Error> {
+        if !self.ready {
+            return Err(Error::NotSupported);
+        }
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let remaining = self.health(now)?;
+        self.reserve(kind, now, budget, remaining)
+    }
+    fn borrow_mss(&mut self, now: u64) -> Result<Ticket, Error> {
+        if !self.ready {
+            return Err(Error::NotSupported);
+        }
+        if self.mss_used {
+            return Err(Error::AccessDenied);
+        }
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let remaining = self.health(now)?;
+        let budget = remaining
+            .checked_sub(MARGIN_NS)
+            .ok_or(Error::TimedOut)?
+            .min(MSS_BUDGET_NS);
+        if budget < MSS_MIN_BUDGET_NS {
+            return Err(Error::TimedOut);
+        }
+        let ticket = self.reserve(Kind::Mss, now, budget, remaining)?;
+        self.mss_used = true;
+        Ok(ticket)
+    }
+    fn verify(&mut self, ticket: Ticket, now: u64, deadline: u64) -> Result<(), Error> {
+        if self.active != Some(ticket) || ticket.epoch != self.epoch {
+            return self.fail(Error::AccessDenied);
+        }
+        let remaining = self.health(now)?;
+        if deadline <= now
+            || deadline > ticket.expires
+            || now >= ticket.expires
+            || remaining < deadline - now + MARGIN_NS
+        {
+            return self.fail(Error::TimedOut);
+        }
+        Ok(())
+    }
+    fn complete(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
+        if self.active != Some(ticket) || ticket.epoch != self.epoch {
+            return self.fail(Error::AccessDenied);
+        }
+        self.health(now)?;
+        if now >= ticket.expires {
+            return self.fail(Error::TimedOut);
+        }
+        // Return custody to the global guard. The actual WDT stays armed;
+        // no RESET/ENABLE write, pet, disarm or hidden lifetime extension.
+        self.active = None;
+        Ok(())
+    }
+    fn abandon(&mut self, ticket: Ticket) {
+        if self.active == Some(ticket) {
+            self.state = State::Faulted;
+        }
+    }
+}
+struct Pins {
+    reset: Option<ResetPlatform>,
+    prepared: Option<ResetPrepared>,
+    claim: Option<ProgrammingClaim>,
+    owner: Option<Owner<Mmio>>,
+}
+impl Pins {
+    fn new(reset: ResetPlatform) -> Self {
+        Self {
+            reset: Some(reset),
+            prepared: None,
+            claim: None,
+            owner: None,
+        }
+    }
+}
+struct Armed {
+    core: Core<Mmio>,
+    _pins: Pins,
+}
+enum Slot {
+    Empty,
+    Preparing,
+    Armed(Armed),
+    Failed(Pins),
+}
+struct Admission {
+    reset: ResetPlatform,
+}
+fn admit(fdt: &fdt::Fdt<'_>) -> Result<Option<Admission>, &'static str> {
+    let Some(chosen) = fdt.find_node("/chosen") else {
+        return Ok(None);
+    };
+    let Some(flag) = chosen.property("dross,native-probe-watchdog") else {
+        return Ok(None);
+    };
+    if !flag.value.is_empty()
+        || chosen.property("dross,watchdog-qualification").is_some()
+        || chosen.property("dross,recovery-inventory").is_some()
+    {
+        return Err("conflicting or malformed finite watchdog request");
+    }
+    if !wdt::admitted(fdt) {
+        return Err("watchdog descriptor unavailable");
+    }
+    // This accepted image cohort is deliberately restricted to the observed
+    // SDM845/Adreno630v1 handset platform, not inferred from the request flag.
+    if !fdt.all_nodes().any(|n| {
+        n.compatible()
+            .is_some_and(|c| c.all().any(|s| s == "qcom,kgsl-3d0"))
+            && n.property("qcom,chipid").and_then(|p| p.as_usize()) == Some(0x06030001)
+    }) {
+        return Err("finite recovery board cohort unavailable");
+    }
+    let reset = ResetPlatform::admit(fdt).ok_or("stock reset descriptor unavailable")?;
+    Ok(Some(Admission { reset }))
+}
+fn fresh_counter(
+    owner: &mut Owner<Mmio>,
+    initial: Snapshot,
+    start: u64,
+) -> Result<(u64, Snapshot), &'static str> {
+    // The handset measured15,783,112 spin polls/sec:10ms needs about158k.
+    // Use10M as the stopped-time fallback, plus the independent100ms deadline.
+    // Evidence: results/oneplus-6/port-20261111/watchdog-timer-3/counter-crop.png.
+    for _ in 0..10_000_000 {
+        let now = crate::time::now_ns();
+        if now < start || now - start > 100_000_000 {
+            return Err("fresh watchdog sample deadline");
+        }
+        if now - start >= 10_000_000 {
+            let snapshot = owner.snapshot().map_err(|_| "fresh watchdog snapshot")?;
+            let rate = wdt::observe_rate(initial, snapshot, now - start)
+                .map_err(|_| "watchdog counter not progressing")?;
+            if !(MIN_HZ..=MAX_HZ).contains(&rate.estimated_hz) {
+                return Err("watchdog rate outside accepted bound");
+            }
+            return Ok((now, snapshot));
+        }
+        core::hint::spin_loop();
+    }
+    Err("fresh watchdog sample poll limit")
+}
+/// Fixed trusted-image opt-in only. False means no mutation and no providers.
+/// Requested admission/initialization failure must abort the finite probe boot.
+pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str> {
+    let Some(admission) = admit(fdt)? else {
+        return Ok(false);
+    };
+    {
+        let mut slot = BOOT.lock();
+        if !matches!(*slot, Slot::Empty) {
+            return Err("finite watchdog already initialized");
+        }
+        *slot = Slot::Preparing;
+    }
+    let mut pins = Pins::new(admission.reset);
+    let result = (|| {
+        pins.claim =
+            Some(ProgrammingClaim::acquire().map_err(|_| "watchdog programming already owned")?);
+        CLAIMED.store(true, Ordering::Release);
+        let mapped = crate::mem::map_mmio(wdt::BASE, wdt::BYTES);
+        // SAFETY: descriptor admission and unique programming claim above.
+        let io =
+            unsafe { Mmio::new(mapped, wdt::BASE, wdt::BYTES) }.map_err(|_| "watchdog mapping")?;
+        pins.owner = Some(Owner::new(io));
+        if pins
+            .owner
+            .as_mut()
+            .unwrap()
+            .snapshot()
+            .map_err(|_| "inherited watchdog snapshot")?
+            .enable
+            != 0
+        {
+            return Err("inherited watchdog is active");
+        }
+        pins.prepared = Some(super::qcom_recovery::prepare_reset_admitted(
+            pins.reset.as_ref().unwrap(),
+        )?);
+        let profile =
+            Profile::source_millis(BARK_MS, BITE_MS).map_err(|_| "fixed watchdog profile")?;
+        // SAFETY: compiled accepted cohort, exact descriptor, actual exclusive
+        // owner and acknowledged fixed reset preparation are all retained.
+        let permit = unsafe { RecoveryPermit::for_accepted_finite_boot() };
+        let started = crate::time::now_ns();
+        let initial = pins
+            .owner
+            .as_mut()
+            .unwrap()
+            .arm(profile, &permit)
+            .map_err(|_| "watchdog arm/readback")?;
+        let sample_start = crate::time::now_ns();
+        let (sampled, snapshot) =
+            fresh_counter(pins.owner.as_mut().unwrap(), initial, sample_start)?;
+        crate::println!(
+            "qcom-probe-guard: enable={:08x} bark={} bite={} initial={} sampled={} elapsed_ns={}",
+            snapshot.enable,
+            snapshot.bark,
+            snapshot.bite,
+            initial.counter(),
+            snapshot.counter(),
+            sampled - sample_start
+        );
+        let epoch = NEXT_EPOCH
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .map_err(|_| "watchdog epoch exhausted")?;
+        let core = Core::new(
+            pins.owner.take().unwrap(),
+            profile,
+            started,
+            sampled,
+            snapshot,
+            epoch,
+        )
+        .map_err(|(_, owner)| {
+            pins.owner = Some(owner);
+            "watchdog held-owner state"
+        })?;
+        Ok(core)
+    })();
+    let core = match result {
+        Ok(core) => core,
+        Err(error) => {
+            *BOOT.lock() = Slot::Failed(pins);
+            return Err(error);
+        }
+    };
+    *BOOT.lock() = Slot::Armed(Armed { core, _pins: pins });
+    // SAFETY: both providers borrow only the actual admitted/armed/progressing
+    // owner above. They neither create another WDT nor infer proof from flags.
+    let installation =
+        unsafe { super::qcom_power::install_operation_guard_provider(power_provider) }
+            .and_then(|_| unsafe { super::qcom_pas::install_qualified_provider(pas_provider) });
+    if installation.is_err() {
+        with_core(|core| core.fail::<()>(Error::AccessDenied)).ok();
+        return Err("finite guard provider registration");
+    }
+    with_core(|core| {
+        core.ready = true;
+        Ok(())
+    })
+    .map_err(|_| "finite guard activation")?;
+    crate::println!("qcom-probe-guard: armed fixed15/18; no pets or user controls");
+    Ok(true)
+}
+fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T, Error> {
+    let mut slot = BOOT.lock();
+    match &mut *slot {
+        Slot::Armed(armed) => f(&mut armed.core),
+        _ => Err(Error::NotSupported),
+    }
+}
+pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
+    CLAIMED.load(Ordering::Acquire)
+        && bytes != 0
+        && base < wdt::BASE + wdt::BYTES
+        && base.checked_add(bytes).is_some_and(|end| end > wdt::BASE)
+}
+/// A kernel-only borrow of the real boot guard. No caller-selected timer,
+/// physical address, pet or disarm operation exists. Uncertainty stays pinned.
+pub(super) struct FiniteGuard {
+    ticket: Ticket,
+    completed: bool,
+}
+fn borrow(kind: Kind, budget: u64) -> Result<FiniteGuard, Error> {
+    with_core(|core| core.borrow(kind, crate::time::now_ns(), budget)).map(|ticket| FiniteGuard {
+        ticket,
+        completed: false,
+    })
+}
+impl FiniteGuard {
+    /// Fixed admission deadline, especially for the one nonrenewable MSS session.
+    pub(super) fn deadline(&self) -> u64 {
+        self.ticket.expires
+    }
+    pub(super) fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), Error> {
+        // The caller timestamp cannot extend the live watchdog window.
+        let actual_now = crate::time::now_ns();
+        if now > actual_now {
+            return Err(Error::InvalidArgs);
+        }
+        with_core(|core| core.verify(self.ticket, actual_now, deadline))
+    }
+    pub(super) fn complete_after_healthy_operation(&mut self) -> Result<(), Error> {
+        with_core(|core| core.complete(self.ticket, crate::time::now_ns()))?;
+        self.completed = true;
+        Ok(())
+    }
+}
+impl Drop for FiniteGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            with_core(|core| {
+                core.abandon(self.ticket);
+                Ok(())
+            })
+            .ok();
+        }
+    }
+}
+fn power_provider(profile: u64) -> Result<Box<dyn super::qcom_power::OperationGuard>, Error> {
+    if ![super::qcom_power::UFS, super::qcom_power::GPU].contains(&profile) {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(Box::new(borrow(Kind::Power(profile), POWER_BUDGET_NS)?))
+}
+// SAFETY: this exact epoch/token owns a live fixed-profile Core borrow. Healthy
+// completion checks readbacks and returns custody without reentering power state.
+unsafe impl super::qcom_power::OperationGuard for FiniteGuard {
+    fn complete_after_healthy_publication(&mut self) -> Result<(), Error> {
+        self.complete_after_healthy_operation()
+    }
+}
+fn pas_provider() -> Result<super::qcom_pas::Qualification, Error> {
+    // Resolve real power ownership first so an absent/wrong owner never consumes
+    // the global recovery borrow or starts metadata/secure-world work.
+    let power = super::qcom_gpu_power::pas_power_proof()?;
+    let watchdog = Box::new(borrow(Kind::Pas, PAS_BUDGET_NS)?);
+    Ok(super::qcom_pas::Qualification::from_owners(power, watchdog))
+}
+// SAFETY: actual armed owner, monotonic counter/deadline checks and retained
+// epoch/token above cover every PAS continuation and explicit healthy transfer.
+unsafe impl super::qcom_pas::QualifiedWatchdogRecovery for FiniteGuard {
+    fn verify_deadline(&self, now: u64, deadline: u64) -> Result<(), Error> {
+        FiniteGuard::verify_deadline(self, now, deadline)
+    }
+    fn complete_after_definitive_auth(&mut self) -> Result<(), Error> {
+        self.complete_after_healthy_operation()
+    }
+}
+pub(super) fn borrow_mss() -> Result<FiniteGuard, Error> {
+    with_core(|core| core.borrow_mss(crate::time::now_ns())).map(|ticket| FiniteGuard {
+        ticket,
+        completed: false,
+    })
+}
+
+#[cfg(test)]
+#[path = "qcom_watchdog_runtime_tests.rs"]
+mod tests;

@@ -82,6 +82,14 @@ impl Interrupt {
         Ok(Self { msi_address: 0, msi_data: 0, binding })
     }
 
+    /// Observe only this actual bound source. No user ABI or caller-selected
+    /// source/address; used by fixed kernel owners while CPU IRQs are masked.
+    pub(crate) fn pending(&self) -> Result<bool, Error> {
+        match &self.binding {
+            Binding::Gic(irq) => irq.pending(),
+            Binding::Aic(_) => Err(Error::NotSupported),
+        }
+    }
     pub fn ack(&self) {
         match &self.binding { Binding::Gic(irq) => irq.ack(), Binding::Aic(irq) => irq.ack() }
     }

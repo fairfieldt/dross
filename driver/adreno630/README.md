@@ -113,6 +113,19 @@ Kernel PAS13 uses only the immutable full OEM ELF, its exact signed metadata
 and parsed code footprint. It retains image/metadata and the actual GPU lease
 across the full secure lifecycle. Missing accepted recovery qualification
 returns NotSupported before reads, NC allocations or hardware access. After a
-definitive authentication, the watchdog owner must explicitly transfer or
-disarm its finite guard; uncertainty never uses Drop cleanup or a retry.
-Authentication remains unavailable until that real provider is installed.
+definitive authentication, the operation returns custody to the still-armed
+whole-boot guard; uncertainty never uses Drop cleanup or a retry. The fixed
+15/18 second guard admits only the exact empty trusted-image chosen property
+`dross,native-probe-watchdog` plus validated board/reset descriptors, actual
+reset preparation, exclusive watchdog ownership and fresh counter progress.
+Absent this admission the power/PAS providers remain unavailable. This finite
+bring-up mode has no pet/disarm controls and is not a long-lived runtime mode.
+
+`tools/check-addresses.py --out TASK_TARGET --dtb STOCK_DTB` compiles the
+pinned Linux and matching OnePlus R11 register accessors with address recorders.
+It compares all used GMU/RSCC/PDC registers and expanded firmware/sequence
+accesses to the shared checked Rust translator and actual stock resources.
+CM3 SYSRESET is physical `0x507e000`; RSCC starts at `0x508d000`. The
+userspace GMU grant ends at `0x5090000`, excluding GPUCC; fixed GX retention
+uses the acknowledged lease in the kernel. This is a CPU/source comparison,
+not hardware GMU or GPU execution evidence.

@@ -5,9 +5,9 @@ extern crate alloc;
 pub mod assign;
 pub mod firmware;
 pub mod reset;
-pub mod startup;
 pub mod smp2p;
 pub mod smp2p_volatile;
+pub mod startup;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Range,
@@ -39,3 +39,8 @@ pub const ACTIVE_CLOCKS: [&str; 4] = ["bus", "mem", "gpll0_mss", "mnoc_axi"];
 pub const PROXY_DOMAINS: [&str; 3] = ["cx", "mx", "mss"];
 #[cfg(test)]
 mod tests;
+
+pub mod bundle;
+pub mod qmp;
+#[cfg(test)]
+mod qmp_tests;

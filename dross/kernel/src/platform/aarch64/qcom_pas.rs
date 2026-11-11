@@ -200,7 +200,7 @@ impl Native<'_> {
             }
         }
         // This handler is called after GMU boot/CP_ME_INIT, under GPU_SET OOB.
-        if read(0x508a000) & 1 != 0 {
+        if read(qcom_platform::adreno::addresses::CM3_SYSRESET) & 1 != 0 {
             return Err(Error::Busy);
         }
         Ok(())
@@ -345,6 +345,10 @@ pub(crate) fn authenticate(authority: &Resource, image: Arc<Memory>) -> Result<(
 }
 
 #[cfg(test)]
-pub(super) fn test_admit_descriptor(){*DESCRIPTOR.lock()=Some(Descriptor{_private:()});}
+pub(super) fn test_admit_descriptor() {
+    *DESCRIPTOR.lock() = Some(Descriptor { _private: () });
+}
 #[cfg(test)]
-pub(super) fn test_slot_is_fresh()->bool{SLOT.load(Ordering::Acquire)==FRESH}
+pub(super) fn test_slot_is_fresh() -> bool {
+    SLOT.load(Ordering::Acquire) == FRESH
+}

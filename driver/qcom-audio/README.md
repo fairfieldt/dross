@@ -1,0 +1,39 @@
+# OnePlus6 audio foundations
+
+`qcom-audio` is a `no_std` library for the observed A6003/enchilada SDM845 board. It implements real GENI/MAX98927 register transactions, APR framing and bounded AFE configuration/ACK tracking. It has no native platform authority yet and does not boot ADSP or play audio.
+
+- `apr`: exact 20-byte APR v0 header; complete-packet AFE channel; one in-flight request; monotonic 100 ms command deadline plus independent poll bound; token/opcode/domain/length matching. ACCEPTED/events cannot complete a command. Partial sends, timeout, reset or malformed replies permanently poison the endpoint.
+- `afe`: in-band SET_PARAM_V2 I2S payload and acknowledged configuration/stop states. The speaker constructor selects 48 kHz, 16-bit stereo slots, SD1 and internal word-select. `Configured` means the AFE command ACKed, not that clocks, route or speaker playback work. Start returns Unsupported.
+- `max98927`: fixed address 0x3a, BE16 register index/8-bit data; readonly revision and inherited enable state. Serial-format setup requires both global and amp enables already zero, preserves unrelated bits and verifies every write. No reset, power-stage enable, gain, boost, DSM or calibration writes.
+- `native`: actual adapter into the tested `qcom-geni` FIFO controller. It retains register, clock/pin/supply owners before the first GENI write, including admission failures. Unsafe construction requires a real admitted platform owner; flags and raw addresses do not qualify.
+
+Owners are retained until reset. There is no automatic retry, release/off sequence, new RSC writer, QMP link or SMEM backend. ADSP will share the kernel AOP/QMP broker being built for MSS.
+
+## Board evidence and dependencies
+
+Observed stock FDT plus live read-only Android XML capture:
+
+- ADSP PAS 1: 0x17300000+0x100, firmware `adsp`, SMEM 423, proxy CX/XO, `adsp-pil` AOP mailbox. ADSP reserved memory 0x8c500000+0x1a00000. Public OTA adsp.mdt is 7,452 bytes, SHA256 cbb454a45ba52683b6b6e6d05276a244e561069c9d6044ea4ccc8c8c1106db0b. Static ELF parsing is not authentication or boot.
+- APR travels via the LPASS GLINK SMEM transport: 0x86000000+0x200000, IPC 0x1799000c mask 0x100, raw GIC SPI 156. Shared SMEM/no-map validation and GLINK handshake remain prerequisites.
+- Tavil/WCD934x uses audio SLIM-NGD 0x171c0000+0x2c000 and BAM 0x17184000+0x2a000, 9.6 MHz MCLK, PGD elemental address 00:01:50:02:17:02 and IFD 00:00:50:02:17:02. Codec reset GPIO 64. Five codec supplies reference the stock 1.8 V pm8998_s4 stub node; this is not an implemented regulator owner.
+- Speaker uses one mono MAX98927L, GENI 4 I2C 0x890000+0x4000, address 0x3a, reset GPIO 69. I2C GPIO 89/90 use qup4. GCC SE vote 0x5200c bit 14, halt 0x174f0, RCG 0x174f4; wrapper clocks and actual 19.2 MHz source must be held. Stock resets low 10 ms/high 5 ms, but this library never toggles reset.
+- R11 `sdm845.c` selects the MAX98927 codec for QUAT_MI2S_RX/TX, AFE 0x1006/0x1007. Actual quat RX line mask 2 selects SD1 (GPIO 61); TX mask 1 selects SD0 (GPIO 60). Clock/WS use GPIO 58/59, qua_mi2s function. CPU master uses QUAD_MI2S_IBIT 0x106, 1.536 MHz for 48 kHz x 2 x 16.
+- Captured `mixer_paths_tavil.xml` has `deep-buffer-playback quat_i2s`/MultiMedia1 and `low-latency-playback quat_i2s`/MultiMedia5 routing to QUAT_MI2S_RX. Its base `speaker` and `speaker-mono` controls are commented out. These names alone do not establish the active HAL route or a speaker protection/calibration profile.
+
+Before playback: fixed kernel ADSP power/PAS owner and finite recovery; shared AOP load-state ACK; SMP2P/GLINK/APR handshakes; LPASS clock and GPIO ownership; admitted amp supplies/reset; ASM PCM/shared-memory handling and ADM route; validated board DSM/protection profile. Missing dependencies fail closed. No profile is guessed from factory calibration or copied from a different board.
+
+Exact source URLs/digests: `PROVENANCE.json` (official OnePlus R11 techpack commit 2c2c0f109ba2a45d60f95155bea1c3ab9524188c; Linux v6.12 commit adc218676eef25575469234709c2d87185ca223a). Primary hardware/XML/source/test evidence is `results/oneplus-6/port-20261111/audio/` and `inventory/audio-config/` in the primary checkout. Android XML manifest pins fingerprint build 2111252325 and digests. Live firmware directory listing was permission denied; public OTA assets were used for static metadata instead.
+
+## Checks
+
+From repository root:
+
+```sh
+cargo test --manifest-path driver/Cargo.toml -p qcom-audio --target-dir target/phone-audio/cargo
+cargo build --manifest-path driver/Cargo.toml -p qcom-audio --lib --target aarch64-unknown-none --target-dir target/phone-audio/cargo
+python3 driver/qcom-audio/tools/fetch-references.py target/phone-audio/reference
+python3 driver/qcom-audio/tools/wire-oracle.py --reference target/phone-audio/reference/r11 --build target/phone-audio/oracle-r11
+python3 driver/qcom-audio/tools/wire-oracle.py --reference target/phone-audio/reference/linux --build target/phone-audio/oracle-linux
+```
+
+The oracle compiles original pinned C struct definitions, asserts sizes/offsets and compares all 68 emitted packet bytes with the Rust endpoint. Host models cover mismatched ACKs, error status, partial send, clock reversal/stall, active amplifier refusal, readback failures and owner retention. These checks provide no physical audio validation. Delete generated task outputs when their last consumer ends.

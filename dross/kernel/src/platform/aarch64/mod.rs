@@ -5,8 +5,16 @@ mod map;
 mod watchdog;
 mod qcom;
 pub(crate) mod qcom_power;
+mod qcom_mss_io;
+mod qcom_mss_irq;
+mod qcom_mss_power;
+mod qcom_mss_assign;
+mod qcom_mss_smem;
+mod qcom_mss_staging;
+mod qcom_mss_session;
 mod qcom_gpu_power;
 mod qcom_watchdog;
+mod qcom_watchdog_runtime;
 pub(crate) mod qcom_pas;
 mod qcom_scm;
 mod qcom_recovery;
@@ -29,6 +37,9 @@ pub mod pm;
 pub use devices::{physical_dma_supported, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
+pub(crate) fn finite_watchdog_mmio_owned(base: u64, bytes: u64) -> bool {
+    qcom_watchdog_runtime::kernel_mmio_owned(base, bytes)
+}
 use crate::{
     cpu, mem,
     paging::{self, ACCESSED, AP_READ_ONLY, ATTR_DEVICE_BLOCK, ATTR_NONCACHED, ATTR_NORMAL, DEVICE_MAP, NOT_GLOBAL, PXN, SHAREABLE, UXN},

@@ -71,12 +71,25 @@ fn restart_admitted(fdt: &fdt::Fdt<'_>) -> bool {
             p.value == b"pshold-base\0tcsr-boot-misc-detect\0"))
 }
 
+/// Opaque admission for the exact reviewed stock reset resources. No FDT,
+/// caller-selected physical address or readiness boolean survives admission.
+pub(super) struct ResetPlatform(());
+impl ResetPlatform{
+    pub(super) fn admit(fdt:&fdt::Fdt<'_>)->Option<Self>{
+        if fdt.root().compatible().all().any(|s|s=="qcom,sdm845")&&restart_admitted(fdt){Some(Self(()))}else{None}
+    }
+}
+
 /// Acknowledges only the exact stock setters and zero TCSR readback. There is
 /// no sourced SDI getter; successful physical bite recovery is a separate gate.
 pub(super) struct ResetPrepared(());
 
 pub(super) fn prepare_reset(fdt: &fdt::Fdt<'_>) -> Result<ResetPrepared, &'static str> {
-    if !restart_admitted(fdt) { return Err("stock restart resource unavailable"); }
+    let platform=ResetPlatform::admit(fdt).ok_or("stock restart resource unavailable")?;
+    prepare_reset_admitted(&platform)
+}
+
+pub(super) fn prepare_reset_admitted(_platform:&ResetPlatform)->Result<ResetPrepared,&'static str>{
     let serial = super::qcom_scm::Serialization::acquire().map_err(|_| "SCM ownership unavailable")?;
     let mut known = true;
     let result = (|| {
@@ -129,6 +142,9 @@ pub(super) fn inventory_if_requested(fdt: &fdt::Fdt<'_>) {
     if !fdt.find_node("/chosen").is_some_and(|n|
         n.property("dross,recovery-inventory").is_some_and(|p| p.value.is_empty())) {
         return;
+    }
+    if fdt.find_node("/chosen").is_some_and(|n|n.property("dross,native-probe-watchdog").is_some()){
+        crate::println!("qcom-recovery: conflicting finite watchdog mode");return;
     }
     // A boot-image request cannot expand either the function IDs or IO address.
     // Require the exact stock resource before issuing even the fixed IO read.

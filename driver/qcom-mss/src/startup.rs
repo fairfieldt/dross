@@ -57,6 +57,16 @@ pub trait Backend {
     /// retains descriptors + power, and returns only definitive transport0 and
     /// secure0. Any error is treated as uncertain by this lifecycle. No retry.
     fn assign(&mut self, plan: &Assignment) -> Result<()>;
+    /// One bounded source-validated current-epoch SMP2P/IRQ service operation.
+    /// Default is a caller-fed event source; it never supplies synthetic ready.
+    fn events(&mut self, _epoch: u64) -> Result<[Option<Event>; 5]> {
+        Ok([None; 5])
+    }
+    /// Explicit healthy guard-custody handoff, called only after real Running.
+    fn complete_running(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn quarantine(&mut self) {}
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -136,11 +146,13 @@ pub struct Startup<B: Backend> {
 }
 impl<B: Backend> Startup<B> {
     /// # Safety
-    /// The platform established exclusive initial HLOS ownership of all three
-    /// complete ranges and a fresh quiescent remote epoch, owns every required
+    /// The platform established the source-qualified initial HLOS source masks,
+    /// fixed complete ranges and a fresh quiescent remote epoch, owns every required
     /// rail/clock/reset/IRQ resource, and qualified independent watchdog recovery.
     /// Metadata is the private NC allocation described by Range::private_metadata.
-    /// Source constants/numeric addresses do not constitute those ownership proofs.
+    /// Source constants/numeric addresses do not constitute CPU write permission.
+    /// Backend must require its private successful MBA ownership-confirmation
+    /// receipt before MBA copy and actual shared assignment before MPSS writes.
     pub unsafe fn new(backend: B, firmware: Firmware, metadata: Range, epoch: u64) -> Result<Self> {
         if epoch == 0 || metadata.kind != Kind::Metadata || metadata.bytes() < firmware.metadata_allocation_bytes() {
             return Err(Error::Range);
@@ -163,6 +175,51 @@ impl<B: Backend> Startup<B> {
             proxy_released: false,
             touched: false,
         })
+    }
+    /// # Safety
+    /// All new() obligations plus the actual backend has already completed the
+    /// exact source power/proxy/reset-clock/reset/active-clock preamble, with
+    /// fresh SMP2P baseline captured before reset and host item initialized only
+    /// while the old remote is quiesced. Do not issue that preamble twice.
+    pub unsafe fn from_prepared_epoch(backend: B, firmware: Firmware, metadata: Range, epoch: u64) -> Result<Self> {
+        let mut session = unsafe { Self::new(backend, firmware, metadata, epoch) }?;
+        session.phase = Phase::StageMba;
+        session.touched = true;
+        Ok(session)
+    }
+    pub fn service_events(&mut self) -> Result<()> {
+        let events = match self.backend.events(self.epoch) {
+            Ok(events) => events,
+            Err(error) => {
+                self.quarantine(error);
+                return Err(error);
+            }
+        };
+        for event in events.into_iter().flatten() {
+            if let Err(error) = self.signal(self.epoch, event) {
+                self.quarantine(error);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    /// The caller already owns B's actual kernel custody. This only checks the
+    /// lifecycle phase; it does not create authority for any hardware access.
+    pub fn running_backend(&mut self) -> Result<&mut B> {
+        if self.phase != Phase::Running {
+            return Err(Error::State);
+        }
+        Ok(&mut self.backend)
+    }
+    pub fn complete_running(&mut self) -> Result<()> {
+        if self.phase != Phase::Running {
+            return Err(Error::State);
+        }
+        if let Err(error) = self.backend.complete_running() {
+            self.quarantine(error);
+            return Err(error);
+        }
+        Ok(())
     }
     pub fn phase(&self) -> Phase {
         self.phase
@@ -202,6 +259,7 @@ impl<B: Backend> Startup<B> {
         Ok(())
     }
     fn quarantine(&mut self, error: Error) -> Progress {
+        self.backend.quarantine();
         self.phase = Phase::Quarantined;
         self.mba.quarantine();
         self.mpss.quarantine();

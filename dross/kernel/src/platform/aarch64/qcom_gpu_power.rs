@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed GPU profile adapter for the kernel's sole APSS RSC owner. No syscall
 //! accepts an MMIO address, raw clock rate, voltage or GX power value here.
+use core::cell::Cell;
 use dross_abi::{Error, io};
 use qcom_platform::{
     Block, Registers,
@@ -8,8 +9,61 @@ use qcom_platform::{
     cmd_db::Database,
     rpmh::Rsc,
 };
+#[derive(Clone, Copy, Debug)]
+enum TraceBlock {
+    Gcc,
+    Rsc,
+    Gpucc,
+    Gmu,
+}
+#[derive(Clone, Copy)]
+struct Observation {
+    block: TraceBlock,
+    offset: u32,
+    value: u32,
+}
 struct Adapter<'a, R> {
     shared: &'a mut R,
+    last_read: Cell<Option<Observation>>,
+    last_write: Cell<Option<Observation>>,
+}
+impl<R> Adapter<'_, R> {
+    fn observed(&self, block: TraceBlock, offset: u32, value: u32) -> u32 {
+        self.last_read.set(Some(Observation {
+            block,
+            offset,
+            value,
+        }));
+        value
+    }
+    fn wrote(&self, block: TraceBlock, offset: u32, value: u32) {
+        self.last_write.set(Some(Observation {
+            block,
+            offset,
+            value,
+        }));
+    }
+    fn diagnose(&self, failure: adreno::Error) {
+        crate::println!("qcom-gpu-power: hold failed {failure:?}");
+        // Copy only observations from accesses already completed by the real
+        // sequence. Never probe another domain or retry MMIO after a timeout.
+        if let Some(v) = self.last_read.get() {
+            crate::println!(
+                "qcom-gpu-power: last read {:?}+{:05x}={:08x}",
+                v.block,
+                v.offset,
+                v.value
+            );
+        }
+        if let Some(v) = self.last_write.get() {
+            crate::println!(
+                "qcom-gpu-power: last write {:?}+{:05x}={:08x}",
+                v.block,
+                v.offset,
+                v.value
+            );
+        }
+    }
 }
 fn mapped_read(physical: u64) -> u32 {
     io::read32(crate::mem::map_mmio(physical & !4095, 4096) + (physical & 4095))
@@ -42,10 +96,27 @@ fn error(error: adreno::Error) -> Error {
 }
 impl<R: Registers> Registers for Adapter<'_, R> {
     fn read(&self, b: Block, o: u32) -> qcom_platform::Result<u32> {
-        self.shared.read(b, o)
+        let value = self.shared.read(b, o)?;
+        Ok(self.observed(
+            match b {
+                Block::Gcc => TraceBlock::Gcc,
+                Block::Rsc => TraceBlock::Rsc,
+            },
+            o,
+            value,
+        ))
     }
     fn write(&mut self, b: Block, o: u32, v: u32) -> qcom_platform::Result<()> {
-        self.shared.write(b, o, v)
+        self.shared.write(b, o, v)?;
+        self.wrote(
+            match b {
+                Block::Gcc => TraceBlock::Gcc,
+                Block::Rsc => TraceBlock::Rsc,
+            },
+            o,
+            v,
+        );
+        Ok(())
     }
     fn now_us(&self) -> u64 {
         self.shared.now_us()
@@ -59,20 +130,34 @@ impl<R: Registers> adreno::Registers for Adapter<'_, R> {
         if ![0x106c, 0x1540, 0x1098, 0x109c, 0x1120, 0x1124].contains(&offset) {
             return Err(qcom_platform::Error::Mapping.into());
         }
-        Ok(mapped_read(0x5090000 + offset as u64))
+        Ok(self.observed(
+            TraceBlock::Gpucc,
+            offset,
+            mapped_read(0x5090000 + offset as u64),
+        ))
     }
     fn gpucc_write(&mut self, offset: u32, value: u32) -> Result<(), adreno::Error> {
         if ![0x106c, 0x1098, 0x109c, 0x1120, 0x1124].contains(&offset) {
             return Err(qcom_platform::Error::Mapping.into());
         }
         mapped_write(0x5090000 + offset as u64, value);
+        self.wrote(TraceBlock::Gpucc, offset, value);
         Ok(())
     }
     fn gmu_reset(&self) -> Result<u32, adreno::Error> {
-        Ok(mapped_read(0x508a000))
+        Ok(self.observed(
+            TraceBlock::Gmu,
+            qcom_platform::adreno::addresses::CM3_SYSRESET_OFFSET,
+            mapped_read(qcom_platform::adreno::addresses::CM3_SYSRESET),
+        ))
     }
     fn halt_fresh_gmu(&mut self) -> Result<(), adreno::Error> {
-        mapped_write(0x508a000, 1);
+        mapped_write(qcom_platform::adreno::addresses::CM3_SYSRESET, 1);
+        self.wrote(
+            TraceBlock::Gmu,
+            qcom_platform::adreno::addresses::CM3_SYSRESET_OFFSET,
+            1,
+        );
         Ok(())
     }
 }
@@ -89,9 +174,19 @@ pub(super) fn acquire<R: Registers>(
     rsc: &mut Rsc,
     db: &Database<'_>,
 ) -> Result<GpuHeld, Error> {
-    let mut plan = Plan::prepare(db).map_err(error)?;
-    let mut adapter = Adapter { shared: io };
-    plan.hold(&mut adapter, rsc).map_err(error)?;
+    let mut plan = Plan::prepare(db).map_err(|failure| {
+        crate::println!("qcom-gpu-power: prepare failed {failure:?}");
+        error(failure)
+    })?;
+    let mut adapter = Adapter {
+        shared: io,
+        last_read: Cell::new(None),
+        last_write: Cell::new(None),
+    };
+    if let Err(failure) = plan.hold(&mut adapter, rsc) {
+        adapter.diagnose(failure);
+        return Err(error(failure));
+    }
     Ok(GpuHeld { plan })
 }
 impl GpuHeld {

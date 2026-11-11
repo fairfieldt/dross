@@ -1,5 +1,8 @@
 //! Host-only tests of the exact unwired kernel module; never maps hardware.
 #![allow(dead_code)]
+#[macro_export]
+macro_rules! println {($($t:tt)*)=>{std::println!($($t)*)};}
+mod mem {pub fn map_mmio(_:u64,_:u64)->u64{panic!("host source test cannot map watchdog hardware")}}
 #[path = "../../../dross/kernel/src/platform/aarch64/qcom_watchdog.rs"]
 mod wdt;
 use std::cell::RefCell;

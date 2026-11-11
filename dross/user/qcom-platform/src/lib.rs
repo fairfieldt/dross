@@ -12,6 +12,7 @@ pub mod coordinator;
 pub mod gcc;
 pub mod inventory;
 pub mod ledger;
+pub mod mss;
 pub mod publication;
 pub mod protocol;
 #[cfg(feature = "native")]

@@ -66,10 +66,12 @@ pub(super) fn run_if_requested(fdt: &fdt::Fdt<'_>) {
     let Some(phase) = chosen.property("dross,watchdog-qualification").and_then(|p|p.as_usize()) else { return; };
     if ![1,2].contains(&phase)
         || chosen.property("dross,recovery-inventory").is_some()
+        || chosen.property("dross,native-probe-watchdog").is_some()
         || !wdt::admitted(fdt) {
         crate::println!("qcom-wdt-test: unsupported qualification request");
         return;
     }
+    let claim=match wdt::ProgrammingClaim::acquire(){Ok(claim)=>claim,Err(_)=>{crate::println!("qcom-wdt-test: watchdog programming already owned");return;}};
     let mapped = crate::mem::map_mmio(wdt::BASE, wdt::BYTES);
     // SAFETY: exact always-on watchdog resource admitted above. This pre-init
     // phase owns all programming; no feeder, userspace driver or WDT IRQ exists.
@@ -94,7 +96,10 @@ pub(super) fn run_if_requested(fdt: &fdt::Fdt<'_>) {
     }
     if phase == 1 {
         match owner.disarm_after_completed_operation() {
-            Ok(s) => crate::println!("qcom-wdt-test: healthy timer test complete; enable={:08x}; no bite",s.enable),
+            Ok(s) => {
+                if claim.release_after_disarmed(&owner).is_err(){reset_after_diagnostic();}
+                crate::println!("qcom-wdt-test: healthy timer test complete; enable={:08x}; no bite",s.enable)
+            },
             Err(e) => {
                 crate::println!("qcom-wdt-test: disarm readback failure {:?}; requesting PSCI reset",e);
                 reset_after_diagnostic();

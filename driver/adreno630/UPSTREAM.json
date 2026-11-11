@@ -178,5 +178,20 @@
     "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/clk/qcom/clk-branch.h",
     "sha256": "d1cdd6eda43aaf475916c3e429ed70f83786b63a2cf1037d2639abf159b6519a",
     "bytes": 3807
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/arm64/boot/dts/qcom/sdm845.dtsi",
+    "sha256": "e7af1c639d7548cb03a728aa85367a68c4964f18ef1d9ad39f91c5090dac8457",
+    "bytes": 151194
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/clk/qcom/gcc-sdm845.c",
+    "bytes": 109579,
+    "sha256": "d023a64d51239f15196ed1e307771a5f2447f1cb1f95d683b3515995122766a6"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/clk/qcom/gdsc.c",
+    "bytes": 15019,
+    "sha256": "e1210770ad3e4406adaca4eb0d6d103823d73a65068cf1ff48183bb1a347d32d"
   }
 ]

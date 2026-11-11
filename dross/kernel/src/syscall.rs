@@ -1094,6 +1094,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }
+            #[cfg(target_arch="aarch64")]
+            crate::board::qcom_power::authorize_mmio(&p,phys,size,access & rights::WRITE != 0)?;
             let memory = if mem::firmware_ram(phys, size)? {
                 Memory::firmware(phys, size, true)
             } else {

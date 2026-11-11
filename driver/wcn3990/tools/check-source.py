@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Build the actual pinned Linux QMI encoder/ath10k element tables for source vectors."""
+import argparse, hashlib, json, re, subprocess
+from pathlib import Path
+HERE=Path(__file__).resolve().parent
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument('--reference',type=Path,required=True)
+p.add_argument('--out',type=Path,required=True)
+a=p.parse_args();ref=a.reference.resolve();out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
+for entry in json.loads((HERE.parent/'UPSTREAM.json').read_text()):
+    b=(ref/entry['path']).read_bytes()
+    if len(b)!=entry['bytes'] or hashlib.sha256(b).hexdigest()!=entry['sha256']:raise ValueError(entry['path'])
+shim=out/'include'
+def write(name,text):
+    target=shim/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(text)
+write('linux/types.h','''#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <sys/types.h>
+typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;
+typedef uint16_t __le16;typedef uint32_t __le32;typedef uint64_t __le64;
+#define __packed __attribute__((packed))
+''')
+# Keep the real QMI wire/element definitions; discard unrelated kernel runtime structures.
+header=(ref/'include/linux/soc/qcom/qmi.h').read_text().split('/**\n * struct qmi_service')[0]
+header=re.sub(r'^#include.*$', '', header, flags=re.M)
+write('linux/soc/qcom/qmi.h','#include <linux/types.h>\n'+header+'\n#endif\n')
+write('linux/compat.h','''#pragma once
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <limits.h>
+#include <linux/types.h>
+#define ETOOSMALL 525
+#define U8_MAX UINT8_MAX
+#define GFP_KERNEL 0
+#define kzalloc(n,g) calloc(1,n)
+#define kfree free
+#define ERR_PTR(n) ((void *)(intptr_t)(n))
+#define pr_err(...) fprintf(stderr,__VA_ARGS__)
+#define EXPORT_SYMBOL_GPL(x)
+#define MODULE_DESCRIPTION(x)
+#define MODULE_LICENSE(x)
+''')
+for name in ['slab.h','uaccess.h','module.h','kernel.h','errno.h','string.h']:
+    write('linux/'+name,'#include <linux/compat.h>\n')
+# Compile the actual FIFO implementations with only their platform services stubbed.
+def struct_source(text, name):
+    return re.search(r'struct '+name+r' \{.*?\n\}(?: __packed)?;',text,re.S).group(0)
+smem=(ref/'drivers/soc/qcom/smem.c').read_text()
+native=(ref/'drivers/rpmsg/qcom_glink_native.c').read_text()
+smem_glink=(ref/'drivers/rpmsg/qcom_glink_smem.c').read_text()
+group=re.search(r'__struct_group\(glink_msg_hdr, hdr, __packed,(.*?)\n\s*\);',native,re.S).group(1)
+transport='#include <linux/compat.h>\n#include <linux/soc/qcom/qmi.h>\n'
+transport+=re.search(r'#define SMEM_ITEM_COUNT\s+\d+',smem).group(0)+'\n'
+transport+='struct glink_msg_hdr {'+group+'} __packed;\n'
+qrtr=(ref/'net/qrtr/af_qrtr.c').read_text()
+transport+=struct_source(qrtr,'qrtr_hdr_v1')+'\n'+struct_source(qrtr,'qrtr_hdr_v2')+'\n'
+for line in qrtr.splitlines():
+    if re.match(r'#define QRTR_PROTO_VER_[12] ',line):transport+=line+'\n'
+for name in ['smem_proc_comm','smem_global_entry','smem_header','smem_ptable_entry','smem_ptable','smem_partition_header','smem_private_entry']:
+    transport+=struct_source(smem,name)+'\n'
+for text in [smem,native,smem_glink]:
+    for line in text.splitlines():
+        if re.match(r'#define (SMEM_ITEM_COUNT|SMEM_PRIVATE_CANARY|GLINK_CMD_\w+|GLINK_VERSION_1|FIFO_FULL_RESERVE|FIFO_ALIGNMENT|TX_BLOCKED_CMD_RESERVE|SMEM_GLINK_NATIVE_\w+)\b',line):transport+=line+'\n'
+transport+='''
+#define to_smem_pipe(p) ((struct glink_smem_pipe *)(p))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((long)(p))
+#define le32_to_cpu(x) (x)
+#define cpu_to_le32(x) (x)
+#define ALIGN(x,n) (((x)+(n)-1)&~((n)-1))
+#define min_t(t,a,b) ((a)<(b)?(a):(b))
+#define memcpy_fromio memcpy
+#define wmb() __sync_synchronize()
+struct qcom_glink_pipe {size_t length;};
+struct qcom_glink_smem {unsigned remote_pid;};
+struct glink_smem_pipe {struct qcom_glink_pipe native;__le32 *tail,*head;void *fifo;struct qcom_glink_smem *smem;};
+static void *qcom_smem_get(unsigned pid,unsigned item,size_t *len) {(void)pid;(void)item;(void)len;return (void *)-1;}
+'''
+transport+='''
+#define __iomem
+#define __force
+#define WARN_ON(x) (x)
+#define dev_err(d,...) fprintf(stderr,__VA_ARGS__)
+#define le16_to_cpu(x) (x)
+#define cpu_to_le16(x) (x)
+#define le32_add_cpu(p,n) (*(p)+=(n))
+typedef uint64_t phys_addr_t;
+struct qcom_smem {void *dev;};
+'''
+transport+=struct_source(smem,'smem_partition')+'\n'
+def function_source(text,name):
+    signature=text.index(name+'(')
+    start=text.rfind('static ',0,signature)
+    begin=text.index('{',signature)
+    depth=1;end=begin+1
+    while depth:
+        depth+=(text[end]=='{')-(text[end]=='}');end+=1
+    return text[start:end]
+for name in ['phdr_to_last_uncached_entry','phdr_to_last_cached_entry','phdr_to_first_uncached_entry','uncached_entry_next','qcom_smem_alloc_private']:
+    transport+=function_source(smem,name)+'\n'
+for name in ['glink_smem_tx_avail','glink_smem_tx_write_one','glink_smem_tx_write']:
+    match=re.search(r'static (?:size_t|unsigned int|void) '+name+r'\(.*?\n\}',smem_glink,re.S)
+    if not match:raise ValueError(name)
+    transport+=match.group(0)+'\n'
+write('transport-source.h',transport)
+
+ce_h=(ref/'drivers/net/wireless/ath/ath10k/ce.h').read_text()
+ce_c=(ref/'drivers/net/wireless/ath/ath10k/ce.c').read_text()
+hw_c=(ref/'drivers/net/wireless/ath/ath10k/hw.c').read_text()
+ce_source='''
+#include <linux/compat.h>
+#include <stdbool.h>
+#ifndef __counted_by
+#define __counted_by(x)
+#endif
+typedef uint64_t dma_addr_t;
+#define BIT(n) (1u<<(n))
+#define GENMASK(h,l) (((~0u)<<(l))&((~0u)>>(31-(h))))
+#define GENMASK_ULL(h,l) (((~0ull)<<(l))&((~0ull)>>(63-(h))))
+#define __cpu_to_le32(x) (x)
+#define __cpu_to_le16(x) (x)
+#define __cpu_to_le64(x) (x)
+#define upper_32_bits(x) ((uint32_t)((x)>>32))
+#define unlikely(x) (x)
+#ifndef ENOSR
+#define ENOSR 63
+#endif
+#ifndef ESHUTDOWN
+#define ESHUTDOWN 108
+#endif
+#define test_bit(n,p) ((*(p)&(1ul<<(n)))!=0)
+#define ATH10K_FLAG_CRASH_FLUSH 0
+#define ath10k_warn(ar,...) fprintf(stderr,__VA_ARGS__)
+#define SM(v,f) (((v) << f##_LSB)&f##_MASK)
+#define lockdep_assert_held(x)
+struct ath10k_hw_values {u32 rtc_state_val_on,ce_count,msi_assign_ce_max,num_target_ce_config_wlan,ce_desc_meta_data_mask,ce_desc_meta_data_lsb;};
+struct ath10k_hw_params {bool rri_on_ddr,shadow_reg_support;};
+struct ath10k {unsigned long dev_flags;struct ath10k_hw_params hw_params;const struct ath10k_hw_values *hw_values;};
+struct ath10k_ce {unsigned ce_lock;};
+'''
+for name in ['ce_desc_64','ath10k_ce_ring','ath10k_ce_pipe']:ce_source+=struct_source(ce_h,name)+'\n'
+lines=iter(ce_h.splitlines())
+for line in lines:
+    if re.match(r'^#define (?:CE_SEND_FLAG_\w+|CE_DESC_FLAGS_\w+|CE_WCN3990_DESC_FLAGS_\w+|CE_DESC_ADDR_\w+|CE_SRC_RING_TO_DESC_64|CE_DEST_RING_TO_DESC_64|CE_RING_DELTA|CE_RING_IDX_INCR)\b',line):
+        macro=line+'\n'
+        while line.rstrip().endswith(chr(92)):
+            line=next(lines);macro+=line+'\n'
+        ce_source+=macro
+ce_source+=re.search(r'const struct ath10k_hw_values wcn3990_values = \{.*?\n\};',hw_c,re.S).group(0)+'\n'
+ce_source+='''
+static unsigned published_index;
+static unsigned ath10k_ce_src_ring_read_index_from_ddr(struct ath10k *ar,unsigned id) {(void)ar;(void)id;return 0;}
+static void ath10k_ce_shadow_src_ring_write_index_set(struct ath10k *ar,struct ath10k_ce_pipe *pipe,unsigned index) {(void)ar;(void)pipe;published_index=index;}
+static void ath10k_ce_src_ring_write_index_set(struct ath10k *ar,unsigned address,unsigned index) {(void)ar;(void)address;published_index=index;}
+static void ath10k_ce_dest_ring_write_index_set(struct ath10k *ar,unsigned address,unsigned index) {(void)ar;(void)address;published_index=index;}
+static struct ath10k_ce *ath10k_ce_priv(struct ath10k *ar) {(void)ar;return NULL;}
+'''
+for name in ['_ath10k_ce_send_nolock_64','__ath10k_ce_rx_post_buf_64']:ce_source+=function_source(ce_c,name)+'\n'
+write('ce-source.h',ce_source)
+ath=ref/'drivers/net/wireless/ath/ath10k'
+command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),'-o',str(out/'source-fixture')]
+subprocess.run(command,check=True)
+with (out/'vectors.txt').open('w') as f:subprocess.run([str(out/'source-fixture')],stdout=f,check=True)
+print(out/'vectors.txt')

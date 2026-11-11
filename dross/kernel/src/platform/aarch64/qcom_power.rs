@@ -27,13 +27,15 @@ use spin::Mutex;
 
 pub const UFS: u64 = 1;
 pub const GPU: u64 = 2;
+pub const MSS: u64 = 3;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
     common::publication::AdmissionGate::new();
 /// # Safety
 /// This guard represents a physically accepted finite reset route, armed before any platform operation.
-/// Completion must acknowledge a known healthy disarm; Drop must NEVER disarm an uncertain operation.
+/// Completion verifies healthy custody return to the armed whole-boot guard. Neither completion
+/// nor Drop may pet or disarm that guard; uncertainty remains retained until reset.
 pub unsafe trait OperationGuard: Send {
     fn complete_after_healthy_publication(&mut self) -> Result<(), Error>;
 }
@@ -58,6 +60,7 @@ struct Registration {
     bytes: u64,
     ufs: bool,
     gpu: bool,
+    mss: bool,
 }
 struct Registry {
     registration: Option<Registration>,
@@ -83,8 +86,33 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         bytes,
         ufs,
         gpu,
+        mss: false,
     });
     ADMITTED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Optional metadata/policy admission only, before the singleton freezes. This
+/// registration does not publish a power authority or start any MSS operation.
+/// Missing or conflicting MSS metadata never disables the base GPU/UFS profiles.
+pub(super) fn register_optional_mss(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
+    let mut registry = REGISTRY.lock();
+    if registry.owner.is_some() {
+        return Err(Error::Busy);
+    }
+    let registration = registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if registration.mss {
+        return Err(Error::Busy);
+    }
+    let mut database = vec![0; registration.bytes as usize];
+    registration.snapshot.read(0, &mut database)?;
+    let db = Database::parse(&database).map_err(common_error)?;
+    let (_, _, _, mss) = prepare_policy(&db, registration.ufs, registration.gpu, true)?;
+    if !mss {
+        return Err(Error::NotSupported);
+    }
+    super::qcom_mss_power::register(tree)?;
+    registration.mss = true;
     Ok(())
 }
 
@@ -100,7 +128,11 @@ impl KernelRegisters {
             }
             Block::Gcc => {
                 let page = offset & !4095;
-                if ![0, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000, 0x8c000].contains(&page)
+                if ![
+                    0, 0x34000, 0x38000, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000, 0x8a000,
+                    0x8c000,
+                ]
+                .contains(&page)
                     || write && page == 0
                 {
                     return Err(common::Error::Mapping);
@@ -153,13 +185,15 @@ struct Owner {
     coordinator: Coordinator<KernelRegisters>,
     ufs: Option<UfsPower>,
     gpu: bool,
+    mss: bool,
     host: UfsController,
     stopper: Stopper,
-    leases: [Option<LeaseArc>; 2],
+    leases: [Option<LeaseArc>; 3],
 }
 enum Receipt {
     Ufs(Held<Stopped>),
     Gpu(Held<super::qcom_gpu_power::GpuHeld>),
+    Mss(Held<Mutex<super::qcom_mss_power::MssHeld>>),
 }
 pub struct Lease {
     ready: common::publication::Publication,
@@ -203,32 +237,51 @@ fn common_error(e: common::Error) -> Error {
         _ => Error::NotSupported,
     }
 }
+fn prepare_policy(
+    db: &Database<'_>,
+    ufs_requested: bool,
+    gpu_requested: bool,
+    mss_requested: bool,
+) -> Result<(Ledger, Option<UfsPower>, bool, bool), Error> {
+    let ufs = if ufs_requested {
+        Some(UfsPower::prepare(db).map_err(common_error)?)
+    } else {
+        None
+    };
+    let mut ledger = Ledger::new();
+    if let Some(plan) = &ufs {
+        plan.register_boot_policy(db, &mut ledger)
+            .map_err(common_error)?;
+    }
+    let gpu = if gpu_requested {
+        match common::adreno::Plan::prepare(db) {
+            Ok(plan) => {
+                plan.register_boot_policy(db, &mut ledger)
+                    .map_err(common_error)?;
+                true
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let mss = mss_requested
+        && common::mss::MssPower::prepare(db)
+            .and_then(|plan| {
+                ledger.register_profile(|candidate| plan.register_boot_policy(db, candidate))
+            })
+            .is_ok();
+    Ok((ledger, ufs, gpu, mss))
+}
+
 impl Owner {
     fn new(r: &Registration) -> Result<Self, Error> {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let ufs = if r.ufs {
-            Some(UfsPower::prepare(&db).map_err(common_error)?)
-        } else {
-            None
-        };
-        let mut ledger = Ledger::new();
-        if let Some(plan) = &ufs {
-            plan.register_boot_policy(&db, &mut ledger)
-                .map_err(common_error)?;
-        }
-        let gpu = if r.gpu {
-            match common::adreno::Plan::prepare(&db) {
-                Ok(plan) => {
-                    plan.register_boot_policy(&db, &mut ledger)
-                        .map_err(common_error)?;
-                    true
-                }
-                Err(_) => false,
-            }
-        } else {
-            false
+        let (ufs, gpu, mss, ledger) = {
+            let (ledger, ufs, gpu, mss) = prepare_policy(&db, r.ufs, r.gpu, r.mss)?;
+            (ufs, gpu, mss, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -251,15 +304,17 @@ impl Owner {
             coordinator,
             ufs,
             gpu,
+            mss,
             host: UfsController,
             stopper: Stopper::new(),
-            leases: [None, None],
+            leases: [None, None, None],
         })
     }
     fn index(profile: u64) -> Result<usize, Error> {
         match profile {
             UFS => Ok(0),
             GPU => Ok(1),
+            MSS => Ok(2),
             _ => Err(Error::NotSupported),
         }
     }
@@ -267,6 +322,7 @@ impl Owner {
         match profile {
             UFS => Ok(Profile::Ufs),
             GPU => Ok(Profile::Adreno),
+            MSS => Ok(Profile::Wcn3990),
             _ => Err(Error::NotSupported),
         }
     }
@@ -339,6 +395,25 @@ impl Owner {
                     })
                 };
                 Receipt::Gpu(held.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))?)
+            }
+            MSS => {
+                if !self.mss {
+                    return Err(Error::NotSupported);
+                }
+                let db = Database::parse(&self.database).map_err(common_error)?;
+                let mut exact_error = None;
+                // SAFETY: actual fixed MSS/QMP/ARC adapter under the same exclusive RSC.
+                let held = unsafe {
+                    self.coordinator.acquire(Profile::Wcn3990, |io, rsc| {
+                        super::qcom_mss_power::acquire(io, rsc, &db)
+                            .map(Mutex::new)
+                            .map_err(|e| {
+                                exact_error = Some(e);
+                                common::Error::Mapping
+                            })
+                    })
+                };
+                Receipt::Mss(held.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))?)
             }
             _ => return Err(Error::NotSupported),
         };
@@ -455,6 +530,19 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
         return Err(Error::WrongType);
     }
     Owner::index(authority.base)?;
+    // Optional unsupported metadata is refused before a guard/gate is consumed.
+    // No source admission or numeric profile can publish an MSS authority.
+    if authority.base == MSS {
+        let registry = REGISTRY.lock();
+        let available = registry
+            .owner
+            .as_ref()
+            .map(|owner| owner.mss)
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r| r.mss));
+        if !available {
+            return Err(Error::NotSupported);
+        }
+    }
     if let Some(lease) = existing(process, authority.base)? {
         return Ok(Acquisition {
             attempt: common::publication::Attempt::new(LeasePublication(lease), false),
@@ -580,17 +668,23 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
+    if super::qcom_mss_power::kernel_mmio_owned(physical, bytes) {
+        return true;
+    }
     if !ADMITTED.load(Ordering::Acquire) {
         return false;
     }
     let end = physical.checked_add(bytes).unwrap_or(u64::MAX);
     [
         (0x100000u64, 4096u64),
+        (0x134000, 4096),
+        (0x138000, 4096),
         (0x144000, 4096),
         (0x152000, 4096),
         (0x171000, 4096),
         (0x177000, 4096),
         (0x182000, 4096),
+        (0x18a000, 4096),
         (0x18c000, 4096),
         (0x179e0000, 0x4000),
         (0x5090000, 0x9000),
@@ -630,4 +724,122 @@ pub fn audit_test() {
         "unguarded query initialized hardware owner"
     );
     crate::println!("qcom-power: uninstalled guard refuses without hardware or poisoned admission");
+}
+
+/// A cold UFS resource can be observed through READ-only inventory, but cannot derive writable data-path
+/// mappings before the real current-process power/stop lease is functional. Broader physical caps obey it too.
+pub fn authorize_mmio(
+    process: &Arc<Process>,
+    physical: u64,
+    bytes: u64,
+    writable: bool,
+) -> Result<(), Error> {
+    if !writable || !ADMITTED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let end = physical.checked_add(bytes).ok_or(Error::OutOfRange)?;
+    if physical < 0x1d87000 && end > 0x1d84000 {
+        require_ufs_owner(process)?;
+    }
+    Ok(())
+}
+
+impl Lease {
+    pub(super) fn verify_mss_owner(&self, process: &Arc<Process>) -> Result<(), Error> {
+        self.bound(process)?;
+        if self.profile != MSS {
+            return Err(Error::WrongType);
+        }
+        with_existing_owner(|owner| {
+            owner.verify(self)?;
+            match &self.receipt {
+                Receipt::Mss(held) => held.receipt().lock().verify_held(),
+                _ => Err(Error::WrongType),
+            }
+        })
+    }
+    fn with_mss<T>(
+        &self,
+        process: &Arc<Process>,
+        operation: impl FnOnce(
+            &mut super::qcom_mss_power::MssHeld,
+            &mut KernelRegisters,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.bound(process)?;
+        if self.profile != MSS {
+            return Err(Error::WrongType);
+        }
+        with_existing_owner(|owner| {
+            owner.verify(self)?;
+            let Receipt::Mss(held) = &self.receipt else {
+                return Err(Error::WrongType);
+            };
+            let mut receipt = held.receipt().lock();
+            let mut exact_error = None;
+            // SAFETY: fixed trusted session operation, actual retained receipt,
+            // current process/epoch/readiness and the singleton writer lock.
+            let result = unsafe {
+                owner
+                    .coordinator
+                    .retained_operation(Profile::Wcn3990, |io, _| {
+                        receipt
+                            .verify_held()
+                            .and_then(|_| operation(&mut receipt, io))
+                            .map_err(|e| {
+                                exact_error = Some(e);
+                                common::Error::Mapping
+                            })
+                    })
+            };
+            if result.is_err() {
+                self.ready.quarantine();
+                QUARANTINED.store(true, Ordering::Release);
+            }
+            result.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))
+        })
+    }
+}
+pub(super) fn mss_lease_for(process: &Arc<Process>) -> Result<LeaseArc, Error> {
+    let lease = require(process, MSS)?;
+    lease.verify_mss_owner(process)?;
+    Ok(lease)
+}
+pub(super) fn require_mss_owner(process: &Arc<Process>) -> Result<(), Error> {
+    mss_lease_for(process).map(|_| ())
+}
+pub(super) fn mss_resources(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+) -> Result<super::qcom_mss_io::Resources, Error> {
+    lease.with_mss(process, |held, _| Ok(held.resources()))
+}
+pub(super) fn mss_proxy_clocks(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.with_mss(process, |held, io| held.proxy_clocks(io))
+}
+pub(super) fn mss_reset_clocks(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.with_mss(process, |held, io| held.reset_clocks(io))
+}
+/// # Safety
+/// Exact reset FSM completed under this session's actual finite guard and epoch.
+/// No caller boolean, user operand or observed register alone establishes this.
+pub(super) unsafe fn mss_reset_completed(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+) -> Result<(), Error> {
+    lease.with_mss(process, |held, _| unsafe { held.reset_completed() })
+}
+pub(super) fn mss_active_clocks(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.with_mss(process, |held, io| held.active_clocks(io))
+}
+/// # Safety
+/// Actual authenticated modem ready+fresh handover occurred in this same guarded
+/// session. No off-vote is sent; retained shared floor ownership stays in kernel.
+pub(super) unsafe fn mss_transfer_proxy(
+    process: &Arc<Process>,
+    lease: &LeaseArc,
+) -> Result<(), Error> {
+    lease.with_mss(process, |held, _| unsafe {
+        held.transfer_proxy_after_handover()
+    })
 }

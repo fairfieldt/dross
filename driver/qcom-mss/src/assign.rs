@@ -135,8 +135,10 @@ pub struct Protected {
 }
 impl Protected {
     /// # Safety
-    /// Actual exclusive HLOS ownership of the complete range has been established
-    /// for this fresh remote boot epoch; stale Linux/ABL assumptions do not count.
+    /// The actual platform selected this fixed range and exclusive fresh epoch
+    /// under the source initial HLOS request-mask convention. This initial model
+    /// state is not CPU write permission: backend image writes require private
+    /// successful secure ownership receipts independently of this expected mask.
     pub unsafe fn fresh_hlos(range: Range) -> Self {
         Self { range, owners: Owners::Hlos, pending: None }
     }

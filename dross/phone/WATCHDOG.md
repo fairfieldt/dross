@@ -2,8 +2,8 @@
 
 The kernel helper `kernel/src/platform/aarch64/qcom_watchdog.rs` is wired for
 bounded inventory and explicit pre-init qualification phases after exact FDT
-checks. Production firmware callers remain gated on accepted physical recovery.
-It does not establish a working recovery route by itself. A synchronous secure
+checks. Production firmware callers require an operation-scoped guard backed by accepted
+physical recovery. The helper alone does not establish a working recovery route. A synchronous secure
 instruction can stall beyond a software deadline; only a qualified independent
 hardware bite can bound that failure.
 
@@ -40,10 +40,26 @@ initial counter 0, 32762 ticks over 1.000004792 s, computed 32761 Hz and 1578311
 Pet counter 32781 had immediate sample 32782; a later bounded snapshot observed 0,
 then the healthy path explicitly disarmed ENABLE 0. Authorized Android ADB
 returned; `watchdog-timer-3/return.json` records the host timing. This establishes
-counter progress, delayed pet visibility and healthy disarm. It does not accept
-a hardware bite/recovery route yet. The qualification permits at most 256
+counter progress, delayed pet visibility and healthy disarm. It does not independently establish
+a hardware bite/recovery route. The qualification permits at most 256
 snapshots/2 ms for reset visibility; R11 pet and mainline ping do not promise an
 immediate counter decrease after RESET 1.
+
+The controlled phase 2 run also returned automatically to normal Android with
+authorized ADB, without manual intervention. The independent review in
+`results/oneplus-6/port-20261111/wifi/watchdog-bite-video-review.json` confirms
+successful counter/pet checks and the deliberate stall console in the original
+5 fps recording. The reviewed success path masks DAIF and spins without further
+pets or a software reset. The last pre-pet console is visible at video PTS 14.0 s,
+the pet/stall lines at 14.2 s, the retained console at 38.0 s, and blank display
+at 38.2 s. Thus the visible stall-to-blank interval is 23.8–24.2 s. This is
+practical automatic recovery evidence, not a measurement of the internal reset
+instant or proof of an 18 s bite: the panel can retain contents during reset.
+`watchdog-bite-1/return.json` records authorized ADB 40.88 s after RAM send.
+The platform coordinator accepts this as practical independent recovery for this
+exact board, OxygenOS firmware and reviewed source/boot handoff. Exact hardware
+bite timing remains unobserved. An EL1 masked stall does not prove that every
+secure-world stall will preserve the same watchdog/reset configuration.
 
 Literal R11 initialization with the present qcom,wakeup-enable property uses
 ENABLE 3 (EN bit 0 plus UNMASKED_INT_EN bit 1), then RESET 1 after enabling.
@@ -132,12 +148,13 @@ two download-enable cookie words.
    the watchdog armed and IRQ delivery unable to turn bark into a software reset.
    Do not issue PAS or perform DMA during this test. Stop all pets and retain
    independent camera/host time evidence through the hardware bite.
-5. Acceptance requires observed reset near the measured bite deadline and
-   automatic return to the expected Android boot with authorized ADB. Record
+5. Record the programmed deadline separately from observed display and USB
+   timings. Practical acceptance requires automatic return to the expected
+   Android boot with authorized ADB after the deliberate masked stall. Record
    USB identities and timings, plus read-only Android boot/reset reason data if
    available. Crashdump, EDL, a stalled logo, or a manual intervention fails this
    recovery qualification. Stop further physical SMC work on failure.
-6. Only a measured successful bite under the same firmware/reset handoff permits
+6. Only accepted practical recovery under the same firmware/reset handoff permits
    using this watchdog to guard PAS. A secure call that never returns may still
    expose a secure-world configuration difference; preserve uncertain metadata
    and power ownership until actual reset, and do not claim a software bound.

@@ -1,4 +1,6 @@
 //! VMSAv8-64 4 KiB translation: TTBR0 for user space, TTBR1 for the kernel, 48-bit addresses in both.
+#[path = "paging_mss.rs"]
+pub(crate) mod mss;
 pub use crate::address_space::*;
 use crate::mem;
 use core::arch::asm;

@@ -139,6 +139,17 @@ impl MssPower {
             state: State::Prepared,
         })
     }
+    /// Matching R11 MSS/PIL and SDM845 MSS DT declare no ICC path or BCM vote.
+    /// Register only the four real command-DB ARC requirements. Other profiles
+    /// still contribute their own NoC/BCM floors to the singleton policy union.
+    pub fn register_boot_policy(
+        &self,
+        _db: &Database<'_>,
+        ledger: &mut crate::ledger::Ledger,
+    ) -> Result<()> {
+        for command in self.votes { ledger.register_fixed(command)?; }
+        Ok(())
+    }
     pub fn state(&self) -> State {
         self.state
     }

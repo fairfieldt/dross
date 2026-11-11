@@ -1,0 +1,152 @@
+use std::{collections::BTreeMap, fs};
+use wcn3990::{
+    fifo::{Fifo, Role, Shared},
+    glink::Endpoint,
+    qmi::Message,
+    smem::Smem,
+    wlfw::{self, MsaRange, Request},
+};
+fn main() {
+    let file = std::env::args().nth(1).expect("vectors.txt");
+    let data = fs::read_to_string(file).unwrap();
+    let vectors: BTreeMap<_, Vec<u8>> = data
+        .lines()
+        .map(|line| {
+            let (name, hex) = line.split_once(' ').unwrap();
+            let bytes = hex
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            (name, bytes)
+        })
+        .collect();
+    use wcn3990::config::{Configuration, Direction, Pipe, Service, Shadow};
+    let pipes = [
+        Pipe { number: 0, direction: Direction::Out, entries: 32, max_bytes: 2048, flags: 0 },
+        Pipe { number: 2, direction: Direction::In, entries: 64, max_bytes: 2048, flags: 0 },
+    ];
+    let services = [
+        Service { id: 0x100, direction: Direction::Out, pipe: 0 },
+        Service { id: 0x100, direction: Direction::In, pipe: 2 },
+    ];
+    let shadows = [Shadow { pipe: 0, offset: 0x3c }, Shadow { pipe: 2, offset: 0x40 }];
+    let config = Configuration { pipes: &pipes, services: &services, shadows: &shadows };
+    let board: Vec<_> = (0..6149).map(|v| v as u8).collect();
+    for (name, request) in [
+        ("indications", Request::Indications),
+        ("host-cap-8bit", Request::HostCapabilities),
+        ("msa-info", Request::MsaInfo(MsaRange::new(0x8df00000, 0x100000).unwrap())),
+        ("msa-ready", Request::MsaReady),
+        ("capabilities", Request::Capabilities),
+        ("wlan-config", Request::Configuration(config)),
+        ("mission", Request::Mission),
+        ("off", Request::Off),
+        ("board-first", Request::BoardChunk { board: &board, segment: 0 }),
+        ("board-last", Request::BoardChunk { board: &board, segment: 1 }),
+    ] {
+        let bytes = request.encode(0x1234).unwrap();
+        assert_eq!(&bytes, &vectors[name], "{name}");
+        for n in 0..bytes.len() {
+            assert!(Message::parse(&bytes[..n]).is_err(), "{name} prefix {n}");
+        }
+        assert!(Message::parse(&bytes).is_ok());
+    }
+    let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
+    let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();
+    assert_eq!(regions.len(), 2);
+    assert_eq!((regions[0].base, regions[0].size, regions[0].secure), (0x8df00000, 0x80000, true));
+    assert_eq!((regions[1].base, regions[1].size, regions[1].secure), (0x8df80000, 0x80000, false));
+    assert!(
+        wlfw::msa_regions(
+            Message::parse(&vectors["msa-response"]).unwrap(),
+            MsaRange::new(0x8df00000, 0x80000).unwrap()
+        )
+        .is_err()
+    );
+    let cap = wlfw::capabilities(Message::parse(&vectors["cap-response"]).unwrap()).unwrap();
+    assert_eq!(cap.chip, Some((0x3990, 1)));
+    assert_eq!(cap.board, Some(0x123));
+    assert_eq!(cap.soc, Some(0x845));
+    assert_eq!(cap.build_id, Some(&b"source-fixture"[..]));
+    assert_eq!(wlfw::registered_status(Message::parse(&vectors["ind-response"]).unwrap()).unwrap(), Some(6));
+    for name in ["qrtr-v1", "qrtr-v2"] {
+        let packet = wcn3990::qrtr::Packet::parse(&vectors[name]).unwrap();
+        assert_eq!(packet.body, b"abc");
+        assert!(packet.confirm_rx);
+        assert_eq!(packet.source, wcn3990::qrtr::Address { node: 3, port: wcn3990::qrtr::CONTROL_PORT });
+        assert_eq!(packet.destination, wcn3990::qrtr::Address { node: 1, port: wcn3990::qrtr::CONTROL_PORT });
+        for n in 0..vectors[name].len() {
+            assert!(wcn3990::qrtr::Packet::parse(&vectors[name][..n]).is_err());
+        }
+    }
+    let tx = wcn3990::ce::transmit(0x712345678, 1024, 0xabc).unwrap();
+    assert_eq!(&tx[..12], vectors["ce-transmit"]);
+    assert_eq!(&tx[12..], &[0; 4]);
+    assert_eq!(&wcn3990::ce::receive(0x712345678).unwrap()[..], vectors["ce-receive"]);
+    assert_eq!(vectors["ce-published-index"], 1u32.to_le_bytes());
+    let mut endpoint = Endpoint::new(1).unwrap();
+    assert_eq!(endpoint.begin().unwrap(), vectors["glink-version"]);
+    let mut ack = vectors["glink-version"].clone();
+    ack[..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(endpoint.receive(&ack).unwrap().transmit[0], vectors["glink-open"]);
+    let snapshot = &vectors["smem-snapshot"];
+    let smem = Smem::parse(snapshot).unwrap();
+    let partition = smem.partition(1).unwrap().unwrap();
+    assert_eq!((partition.offset, partition.size, partition.cacheline), (0x3000, 0xc000, 64));
+    assert_eq!((smem.item(1, 478).unwrap().unwrap().offset, smem.item(1, 478).unwrap().unwrap().size), (0x3030, 32));
+    assert_eq!(smem.item(1, 479).unwrap().unwrap().size, 16384);
+    assert_eq!(smem.item(1, 480).unwrap().unwrap().size, 16384);
+    let cached = smem.item(1, 420).unwrap().unwrap();
+    assert!(cached.cached);
+    assert_eq!(cached.size, 128);
+    let footer = snapshot.len() - 4096;
+    let mut valid = vec![0..208, footer..snapshot.len()];
+    assert_eq!(Smem::parse_sparse(snapshot, &valid).unwrap().partition_geometry(1).unwrap(), Some(partition));
+    assert_eq!(Smem::parse_sparse(snapshot, &valid).unwrap().partition(1), Err(wcn3990::Error::Missing));
+    valid.push(partition.offset..partition.offset + 32);
+    assert_eq!(Smem::parse_sparse(snapshot, &valid).unwrap().item(1, 478), Err(wcn3990::Error::Missing));
+    let mut at = partition.offset + 32;
+    for _ in 0..3 {
+        valid.push(at..at + 16);
+        let size = u32::from_le_bytes(snapshot[at + 4..at + 8].try_into().unwrap()) as usize;
+        let hpad = u16::from_le_bytes(snapshot[at + 10..at + 12].try_into().unwrap()) as usize;
+        at += 16 + hpad + size;
+    }
+    let cached_header = partition.offset + partition.size - 64;
+    valid.push(cached_header..cached_header + 16);
+    let sparse = Smem::parse_sparse(snapshot, &valid).unwrap();
+    for id in [478, 479, 480, 420] {
+        assert_eq!(sparse.item(1, id), smem.item(1, id));
+    }
+    // Unknown capture holes cannot become valid allocator metadata through zero filling.
+    let mut zeroed = vec![0; snapshot.len()];
+    for r in &valid {
+        zeroed[r.clone()].copy_from_slice(&snapshot[r.clone()]);
+    }
+    let sparse = Smem::parse_sparse(&zeroed, &valid).unwrap();
+    assert_eq!(sparse.item(1, 478), smem.item(1, 478));
+    let missing = valid.pop().unwrap();
+    assert_eq!(missing.start, cached_header);
+    assert_eq!(Smem::parse_sparse(&zeroed, &valid).unwrap().item(1, 478), Err(wcn3990::Error::Missing));
+    let plan = partition.plan_allocation(snapshot, 481, 9).unwrap();
+    let mut allocated = snapshot.clone();
+    allocated[plan.header_offset..plan.header_offset + 16].copy_from_slice(&plan.header);
+    allocated[plan.publish_offset..plan.publish_offset + 4].copy_from_slice(&plan.new_free.to_le_bytes());
+    assert_eq!(allocated, vectors["smem-allocated"], "actual Linux private allocator");
+    // Match Linux's real TX availability/wrap/publish routines on the same state.
+    let mut memory = vec![0u32; 18];
+    memory[0] = 56;
+    memory[1] = 40;
+    let shared = unsafe { Shared::new(memory.as_mut_ptr().cast(), memory.len() * 4) }.unwrap();
+    let mut fifo = Fifo::new(shared, 8, 64, 0, 4, Role::Transmit).unwrap();
+    let mut values = Vec::new();
+    values.extend_from_slice(&(fifo.available().unwrap() as u32).to_le_bytes());
+    fifo.write(b"abcdefghijklmnop").unwrap();
+    values.extend_from_slice(&memory[0].to_le_bytes());
+    values.extend_from_slice(&(fifo.available().unwrap() as u32).to_le_bytes());
+    assert_eq!(values, vectors["fifo-values"]);
+    let actual: Vec<_> = memory[2..].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(actual, vectors["fifo-published"]);
+    println!("Linux QMI encoder, ath10k tables, SMEM private allocator and GLINK FIFO source vectors passed");
+}

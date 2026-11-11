@@ -342,6 +342,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-audio"
+version = "0.1.0"
+dependencies = [
+ "qcom-geni",
+]
+
+[[package]]
 name = "qcom-geni"
 version = "0.1.0"
 dependencies = [

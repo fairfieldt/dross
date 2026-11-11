@@ -1,0 +1,295 @@
+//! Actual runtime admission/provider flow on synthetic MMIO and reset ACKs.
+//! No SMC or physical watchdog is executed; hardware qualification is external.
+extern crate alloc;
+#[path = "../../../dross/kernel/src/platform/aarch64/qcom_watchdog.rs"]
+mod qcom_watchdog;
+#[path = "../../../dross/kernel/src/platform/aarch64/qcom_watchdog_runtime.rs"]
+mod runtime;
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[repr(align(4096))]
+struct Words(UnsafeCell<[u32; 6]>);
+unsafe impl Sync for Words {}
+static WORDS: Words = Words(UnsafeCell::new([0; 6]));
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+static START: AtomicU64 = AtomicU64::new(0);
+static MAPS: AtomicUsize = AtomicUsize::new(0);
+static RESETS: AtomicUsize = AtomicUsize::new(0);
+static PREPARED: AtomicUsize = AtomicUsize::new(0);
+static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+#[macro_export]
+macro_rules! println{($($t:tt)*)=>{std::println!($($t)*)};}
+mod time {
+    pub fn now_ns() -> u64 {
+        if std::env::var("DROSS_WDT_MODEL_CASE").as_deref() == Ok("stopped-time") {
+            return 0;
+        }
+        let now = super::CLOCK.fetch_add(1_000_000, super::Ordering::SeqCst) + 1_000_000;
+        unsafe {
+            let w = &mut *super::WORDS.0.get();
+            if w[1] != 0 {
+                w[1] = 0;
+                super::START.store(now, super::Ordering::SeqCst);
+                super::RESETS.fetch_add(1, super::Ordering::SeqCst);
+            }
+            if w[2] == 1 {
+                if std::env::var("DROSS_WDT_MODEL_CASE").as_deref() == Ok("bad-arm-readback") {
+                    w[4] = 0;
+                }
+                w[3] = if std::env::var("DROSS_WDT_MODEL_CASE").as_deref() == Ok("stopped-counter") {
+                    0
+                } else {
+                    (((now - super::START.load(super::Ordering::SeqCst)) * 32765 / 1_000_000_000) as u32) << 1
+                };
+            }
+        }
+        now
+    }
+}
+mod mem {
+    pub fn map_mmio(base: u64, bytes: u64) -> u64 {
+        assert_eq!((base, bytes), (0x17980000, 4096));
+        super::MAPS.fetch_add(1, super::Ordering::SeqCst);
+        super::WORDS.0.get() as u64
+    }
+}
+mod qcom_recovery {
+    pub struct ResetPlatform(());
+    pub struct ResetPrepared(());
+    impl ResetPlatform {
+        pub fn admit(f: &fdt::Fdt<'_>) -> Option<Self> {
+            f.find_node("/reset").map(|_| Self(()))
+        }
+    }
+    pub fn prepare_reset_admitted(_: &ResetPlatform) -> Result<ResetPrepared, &'static str> {
+        super::PREPARED.fetch_add(1, super::Ordering::SeqCst);
+        if std::env::var("DROSS_WDT_MODEL_CASE").as_deref() == Ok("reset-rejected") {
+            return Err("model reset preparation rejected");
+        }
+        Ok(ResetPrepared(()))
+    }
+}
+mod qcom_power {
+    pub const UFS: u64 = 1;
+    pub const GPU: u64 = 2;
+    pub unsafe trait OperationGuard: Send {
+        fn complete_after_healthy_publication(&mut self) -> Result<(), dross_abi::Error>;
+    }
+    pub static PROVIDER: std::sync::Mutex<Option<fn(u64) -> Result<Box<dyn OperationGuard>, dross_abi::Error>>> =
+        std::sync::Mutex::new(None);
+    pub unsafe fn install_operation_guard_provider(
+        p: fn(u64) -> Result<Box<dyn OperationGuard>, dross_abi::Error>,
+    ) -> Result<(), dross_abi::Error> {
+        *PROVIDER.lock().unwrap() = Some(p);
+        super::INSTALLS.fetch_add(1, super::Ordering::SeqCst);
+        Ok(())
+    }
+}
+mod qcom_pas {
+    pub unsafe trait QualifiedWatchdogRecovery: Send {
+        fn verify_deadline(&self, n: u64, d: u64) -> Result<(), dross_abi::Error>;
+        fn complete_after_definitive_auth(&mut self) -> Result<(), dross_abi::Error>;
+    }
+    pub struct Qualification;
+    impl Qualification {
+        pub fn from_owners(_: Box<dyn core::any::Any + Send>, _: Box<dyn QualifiedWatchdogRecovery>) -> Self {
+            Self
+        }
+    }
+    pub unsafe fn install_qualified_provider(
+        _: fn() -> Result<Qualification, dross_abi::Error>,
+    ) -> Result<(), dross_abi::Error> {
+        super::INSTALLS.fetch_add(1, super::Ordering::SeqCst);
+        if std::env::var("DROSS_WDT_MODEL_CASE").as_deref() == Ok("registration-rejected") {
+            return Err(dross_abi::Error::Busy);
+        }
+        Ok(())
+    }
+}
+mod qcom_gpu_power {
+    pub fn pas_power_proof() -> Result<Box<dyn core::any::Any + Send>, dross_abi::Error> {
+        Err(dross_abi::Error::NotSupported)
+    }
+}
+fn tree(flag: Option<&[u8]>, gpu: bool, wdt: bool, reset: bool) -> Vec<u8> {
+    fn word(b: &mut Vec<u8>, n: u32) {
+        b.extend_from_slice(&n.to_be_bytes());
+    }
+    fn align(b: &mut Vec<u8>) {
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+    }
+    fn node(b: &mut Vec<u8>, name: &str) {
+        word(b, 1);
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        align(b);
+    }
+    let mut names = Vec::new();
+    let mut b = Vec::new();
+    let mut prop = |b: &mut Vec<u8>, name: &str, value: &[u8]| {
+        let at = names.len();
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+        word(b, 3);
+        word(b, value.len() as u32);
+        word(b, at as u32);
+        b.extend_from_slice(value);
+        align(b);
+    };
+    node(&mut b, "");
+    prop(&mut b, "compatible", b"qcom,sdm845\0");
+    prop(&mut b, "#address-cells", &2u32.to_be_bytes());
+    prop(&mut b, "#size-cells", &2u32.to_be_bytes());
+    node(&mut b, "chosen");
+    if let Some(v) = flag {
+        prop(&mut b, "dross,native-probe-watchdog", v);
+    }
+    word(&mut b, 2);
+    if gpu {
+        node(&mut b, "gpu");
+        prop(&mut b, "compatible", b"qcom,kgsl-3d0\0");
+        prop(&mut b, "qcom,chipid", &0x06030001u32.to_be_bytes());
+        word(&mut b, 2);
+    }
+    if wdt {
+        node(&mut b, "watchdog");
+        prop(&mut b, "compatible", b"qcom,msm-watchdog\0");
+        let reg = [0u32, 0x17980000, 0, 4096].map(u32::to_be_bytes).concat();
+        prop(&mut b, "reg", &reg);
+        prop(
+            &mut b,
+            "interrupts",
+            &[0u8; 24].iter().copied().enumerate().map(|(i, v)| if i == 19 { 1 } else { v }).collect::<Vec<_>>(),
+        );
+        word(&mut b, 2);
+    }
+    if reset {
+        node(&mut b, "reset");
+        word(&mut b, 2);
+    }
+    word(&mut b, 2);
+    word(&mut b, 9);
+    let mut out = Vec::new();
+    for value in [
+        0xd00dfeed,
+        56 + (b.len() + names.len()) as u32,
+        56,
+        56 + b.len() as u32,
+        40,
+        17,
+        16,
+        0,
+        names.len() as u32,
+        b.len() as u32,
+    ] {
+        word(&mut out, value);
+    }
+    out.extend_from_slice(&[0; 16]);
+    out.extend(b);
+    out.extend(names);
+    out
+}
+#[test]
+fn actual_registration_is_absent_without_full_admission_and_healthy_completion_keeps_wdt_armed() {
+    if std::env::var_os("DROSS_WDT_MODEL_CASE").is_none() {
+        let binary = std::env::current_exe().unwrap();
+        for case in [
+            "healthy",
+            "reset-rejected",
+            "inherited-active",
+            "double-programmer",
+            "registration-rejected",
+            "bad-arm-readback",
+            "stopped-counter",
+            "stopped-time",
+        ] {
+            let result = std::process::Command::new(&binary)
+                .args([
+                    "--exact",
+                    "actual_registration_is_absent_without_full_admission_and_healthy_completion_keeps_wdt_armed",
+                ])
+                .env("DROSS_WDT_MODEL_CASE", case)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{case}: {}", String::from_utf8_lossy(&result.stdout));
+        }
+        return;
+    }
+    for (flag, g, w, r, ok) in [
+        (None, true, true, true, true),
+        (Some(&b"x"[..]), true, true, true, false),
+        (Some(&b""[..]), false, true, true, false),
+        (Some(&b""[..]), true, false, true, false),
+        (Some(&b""[..]), true, true, false, false),
+    ] {
+        let b = tree(flag, g, w, r);
+        let f = fdt::Fdt::new(&b).unwrap();
+        let result = runtime::arm_if_requested(&f);
+        if ok {
+            assert_eq!(result, Ok(false));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    assert_eq!(MAPS.load(Ordering::SeqCst), 0);
+    assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
+    assert!(runtime::borrow_mss().is_err());
+    let b = tree(Some(b""), true, true, true);
+    let f = fdt::Fdt::new(&b).unwrap();
+    let case = std::env::var("DROSS_WDT_MODEL_CASE").unwrap();
+    let _claim =
+        if case == "double-programmer" { Some(qcom_watchdog::ProgrammingClaim::acquire().unwrap()) } else { None };
+    if case == "inherited-active" {
+        unsafe {
+            (*WORDS.0.get())[2] = 1;
+        }
+    }
+    let armed = runtime::arm_if_requested(&f);
+    if case != "healthy" {
+        assert!(armed.is_err(), "{case}: {armed:?}");
+        assert!(runtime::borrow_mss().is_err());
+        if ["registration-rejected", "bad-arm-readback", "stopped-counter", "stopped-time"].contains(&case.as_str()) {
+            unsafe {
+                assert_eq!((*WORDS.0.get())[2], 1);
+            }
+            assert!(runtime::kernel_mmio_owned(0x17980004, 4));
+        }
+        if case == "double-programmer" {
+            assert_eq!(MAPS.load(Ordering::SeqCst), 0);
+        }
+        if case == "reset-rejected" {
+            assert_eq!(RESETS.load(Ordering::SeqCst), 0);
+            assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
+        }
+        return;
+    }
+    assert_eq!(armed, Ok(true));
+    assert_eq!(PREPARED.load(Ordering::SeqCst), 1);
+    assert_eq!(INSTALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(RESETS.load(Ordering::SeqCst), 1);
+    assert!(runtime::arm_if_requested(&f).is_err());
+    assert_eq!(PREPARED.load(Ordering::SeqCst), 1);
+    assert!(qcom_watchdog::ProgrammingClaim::acquire().is_err());
+    let provider = qcom_power::PROVIDER.lock().unwrap().unwrap();
+    let mut guard = provider(1).unwrap();
+    assert!(runtime::borrow_mss().is_err());
+    guard.complete_after_healthy_publication().unwrap();
+    drop(guard);
+    let mut mss = runtime::borrow_mss().unwrap();
+    let n = time::now_ns();
+    mss.verify_deadline(n, n + 1_000_000_000).unwrap();
+    mss.complete_after_healthy_operation().unwrap();
+    drop(mss);
+    assert_eq!(RESETS.load(Ordering::SeqCst), 1);
+    unsafe {
+        assert_eq!((*WORDS.0.get())[2], 1);
+        (*WORDS.0.get())[4] = 0;
+    }
+    assert!(provider(2).is_err());
+    assert!(runtime::borrow_mss().is_err());
+    unsafe {
+        assert_eq!((*WORDS.0.get())[2], 1);
+    }
+}

@@ -1,0 +1,45 @@
+//! WCN3990 control-plane wire formats. This crate does not grant hardware authority.
+#![no_std]
+extern crate alloc;
+pub mod qmi;
+pub mod qrtr;
+pub mod session;
+pub mod wlfw;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Length,
+    Unsupported,
+    Malformed,
+    Duplicate,
+    Missing,
+    Range,
+    Busy,
+    Uncertain,
+    Correlation,
+    Remote { result: u16, error: u16 },
+}
+pub type Result<T> = core::result::Result<T, Error>;
+
+fn le16(b: &[u8]) -> Result<u16> {
+    Ok(u16::from_le_bytes(b.try_into().map_err(|_| Error::Length)?))
+}
+fn le32(b: &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(b.try_into().map_err(|_| Error::Length)?))
+}
+fn le64(b: &[u8]) -> Result<u64> {
+    Ok(u64::from_le_bytes(b.try_into().map_err(|_| Error::Length)?))
+}
+
+pub mod ce;
+pub mod config;
+pub mod fifo;
+pub mod glink;
+pub mod glink_edge;
+pub mod smem;
+pub mod smem_owner;
+#[cfg(test)]
+mod smem_owner_tests;
+#[cfg(test)]
+mod tests;
+pub mod transport;

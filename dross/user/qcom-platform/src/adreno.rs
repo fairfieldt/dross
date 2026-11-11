@@ -2,6 +2,8 @@
 //! Source-qualified A630 GMU power/clock startup. One exclusive APSS RSC owner
 //! per boot; no concurrent independent UFS/GMU owners. Shared PLL rates and
 //! parent voltage votes are never lowered or reprogrammed here.
+#[path = "adreno_addresses.rs"]
+pub mod addresses;
 use crate::{
     Block, Registers as Common,
     cmd_db::{ARC, Database, Resource},
@@ -308,34 +310,50 @@ fn enable_clocks<R: Registers>(io: &mut R) -> Result<(), Error> {
     while io.now_us().wrapping_sub(start) < 10 {
         io.pause();
     }
-    for offset in [0x71004, 0x7100c, 0x44038] {
-        branch(io, offset)?;
-    }
+    // CFG_AHB is the register-access clock. Both R11 gmu_boot and mainline
+    // a6xx_gmu_resume power CX before enabling the bulk GMU/CXO/AXI/MEMNOC
+    // clocks. Polling MEMNOC before CX left real7100c at80004221 (FSM0):
+    // results/oneplus-6/port-20261111/gpu-lease-2/timeout-crop.png.
+    branch(io, 0x71004)?;
     let was_on = io.gpucc_read(0x1540)? & (1 << 31) != 0;
-    cc_update(io, 0x106c, 7, 0)?;
+    // Matching R11 gdsc probe clears HW_CONTROL/SW_OVERRIDE and configures
+    // stock qcom,clk-dis-wait-val8; enable clears SW_COLLAPSE. Preserve all
+    // other timing fields. The stock hw-ctrl-addr is GPUCC+1540.
+    if !was_on {
+        cc_update(io, 0x106c, 7 | (0xf << 12), 8 << 12)?;
+        let start = io.now_us();
+        while io.now_us().wrapping_sub(start) < 1 {
+            io.pause();
+        }
+    }
     cc_wait(io, 0x1540, 1 << 31, 1 << 31, 1500)?;
-    // An inherited CX domain must already expose running GMU clocks and an
-    // asserted CM3 reset. Do not wake an unknown firmware actor merely to
-    // inspect it. A fresh CX power-on is the only cold-start path here.
     if was_on {
+        // An inherited actor must already have its GMU clocks running. Do not
+        // enable/reprogram an unknown actor to inspect its CM3 state.
         for offset in [0x1098, 0x109c] {
             let branch = io.gpucc_read(offset)?;
             if branch & 1 == 0 || branch & (1 << 31) != 0 {
                 return Err(Error::Busy);
             }
         }
-        if io.gpucc_read(0x1120)? & (1 << 31) != 0 || io.gmu_reset()? & 1 == 0 {
+        if io.gpucc_read(0x1120)? & (1 << 31) != 0 {
             return Err(Error::Busy);
         }
+    } else {
+        cc_update(io, 0x1120, 1 << 1, 1 << 1)?;
+        cc_wait(io, 0x1120, 1 << 31, 0, 500)?;
+        for offset in [0x1098, 0x109c] {
+            cc_update(io, offset, 1, 1)?;
+            cc_wait(io, offset, 1 << 31, 0, 1000)?;
+        }
     }
-    // Fresh CX starts its clocks before the source-qualified CM3 reset write;
-    // its previous power-off state proves no live inherited GMU is being reset.
-    cc_update(io, 0x1120, 1 << 1, 1 << 1)?;
-    cc_wait(io, 0x1120, 1 << 31, 0, 500)?;
-    for offset in [0x1098, 0x109c] {
-        cc_update(io, offset, 1, 1)?;
-        cc_wait(io, offset, 1 << 31, 0, 1000)?;
+    // Exact stock clock-names order: GMU, CXO, DDRSS_GPU_AXI, MEMNOC_GFX.
+    // These are genuine HALT0 acknowledgements, never an assumed FSM2 skip.
+    for offset in [0x44038, 0x7100c] {
+        branch(io, offset)?;
     }
+    // Only now is the source GMU access path complete. An inherited live GMU
+    // is refused before changing its root/rate or writing its reset register.
     if was_on && io.gmu_reset()? & 1 == 0 {
         return Err(Error::Busy);
     }
@@ -345,6 +363,8 @@ fn enable_clocks<R: Registers>(io: &mut R) -> Result<(), Error> {
     if io.gmu_reset()? & 1 == 0 {
         return Err(Error::Busy);
     }
+    cc_update(io, 0x1120, 1 << 1, 1 << 1)?;
+    cc_wait(io, 0x1120, 1 << 31, 0, 500)?;
     // source6=GPLL0even300MHz; HID2 meansdivide1.5 =>200MHz.
     // No alpha, shared PLL, GPU GX clock or unrelated GPUCC reset is changed.
     cc_update(io, 0x1124, (7 << 8) | 31, (6 << 8) | 2)?;
@@ -469,6 +489,7 @@ mod clock_tests {
         reset: u32,
         reset_writes: usize,
         clear_branch_halt: bool,
+        cx_power_ack: bool,
     }
     impl Fake {
         fn new() -> Self {
@@ -480,6 +501,7 @@ mod clock_tests {
                 reset: 0,
                 reset_writes: 0,
                 clear_branch_halt: true,
+                cx_power_ack: true,
             }
         }
     }
@@ -498,6 +520,18 @@ mod clock_tests {
             // record the actual RMW write separately from later hardware state.
             let observed =
                 if self.clear_branch_halt && [0x7100c, 0x44038].contains(&o) && v & 1 != 0 {
+                    assert_ne!(
+                        self.cc.get(&0x1540).copied().unwrap_or(0) & (1 << 31),
+                        0,
+                        "bus clock before CX"
+                    );
+                    for offset in [0x1098, 0x109c] {
+                        assert_eq!(
+                            self.cc.get(&offset).copied().unwrap_or(0) & 0x80000001,
+                            1,
+                            "bus clock before GMU/CXO"
+                        );
+                    }
                     v & !(1 << 31)
                 } else {
                     v
@@ -520,22 +554,24 @@ mod clock_tests {
                 1,
                 "GPUCC before CFG access clock"
             );
-            assert_eq!(
-                self.gcc.get(&0x7100c).copied().unwrap_or(0) & 0x80000001,
-                1,
-                "GPUCC before memory-NOC access clock"
-            );
             Ok(*self.cc.get(&o).unwrap_or(&0))
         }
         fn gpucc_write(&mut self, o: u32, v: u32) -> Result<(), Error> {
             self.cc.insert(o, if o == 0x1120 { v & !1 } else { v });
             self.writes.push((true, o, v));
-            if o == 0x106c {
+            if o == 0x106c && self.cx_power_ack {
                 self.cc.insert(0x1540, 1 << 31);
             }
             Ok(())
         }
         fn gmu_reset(&self) -> Result<u32, Error> {
+            for offset in [0x44038, 0x7100c] {
+                assert_eq!(
+                    self.gcc.get(&offset).copied().unwrap_or(0) & 0x80000001,
+                    1,
+                    "CM3 before AXI/MEMNOC"
+                );
+            }
             for offset in [0x1098, 0x109c] {
                 assert_eq!(
                     self.cc.get(&offset).copied().unwrap_or(0) & 0x80000001,
@@ -561,6 +597,41 @@ mod clock_tests {
         assert_eq!(io.cc[&0x1098] & 0xff1, 0xff1);
         assert_eq!(io.gcc[&4], 31);
         assert_eq!(io.gcc[&0x38], 0x4000);
+    }
+    #[test]
+    fn source_order_is_cfg_cx_gmu_cxo_axi_memnoc_before_reset_and_rate() {
+        let mut io = Fake::new();
+        enable_clocks(&mut io).unwrap();
+        let at = |cc, offset| {
+            io.writes
+                .iter()
+                .position(|(c, o, _)| *c == cc && *o == offset)
+                .unwrap()
+        };
+        let steps = [
+            at(false, 0x71004),
+            at(true, 0x106c),
+            at(true, 0x1098),
+            at(true, 0x109c),
+            at(false, 0x44038),
+            at(false, 0x7100c),
+            at(true, 0x1124),
+        ];
+        assert!(steps.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(io.cc[&0x106c] & (7 | 0xf000), 0x8000);
+    }
+    #[test]
+    fn failed_cx_ack_never_reaches_gmu_axi_or_memnoc() {
+        let mut io = Fake::new();
+        io.cx_power_ack = false;
+        assert_eq!(enable_clocks(&mut io), Err(Error::Timeout(0x1540)));
+        assert!(
+            !io.writes
+                .iter()
+                .any(|(cc, o, _)| (!cc && [0x44038, 0x7100c].contains(o))
+                    || (*cc && [0x1098, 0x109c, 0x1120, 0x1124].contains(o)))
+        );
+        assert_eq!(io.reset_writes, 0);
     }
     #[test]
     fn observed_handset_access_clock_votes_preserve_inherited_fields() {
@@ -606,7 +677,7 @@ mod clock_tests {
         assert!(
             !io.writes
                 .iter()
-                .any(|(cc, o, _)| *cc && (*o == 0x1120 || *o == 0x1124))
+                .any(|(cc, o, _)| *cc && (*o == 0x106c || *o == 0x1120 || *o == 0x1124))
         );
     }
     #[test]

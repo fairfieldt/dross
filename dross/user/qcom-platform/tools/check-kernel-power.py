@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Compile/test actual kernel lease/power source with instrumented MMIO only.
+
+The finite recovery provider and process/memory objects are model boundaries;
+actual qcom_power, qcom_mss_power, qcom_mss_io, RSC, ledger and QMP state execute.
+No hardware power authority is published and no physical operation occurs.
+"""
+import argparse,pathlib,json,re,subprocess
+p=argparse.ArgumentParser();p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--power-source',type=pathlib.Path,required=True);p.add_argument('--dtb',type=pathlib.Path,required=True);a=p.parse_args()
+root=pathlib.Path(__file__).resolve().parents[4];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);platform=root/'dross/kernel/src/platform/aarch64'
+shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
+(shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
+(shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
+(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
+for name in ['qcom_power','qcom_mss_power','qcom_mss_io']:
+ path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
+ s=path.read_text()
+ if name=='qcom_mss_io':s=re.sub(r'unsafe\s*\{\s*core::arch::asm!\("dsb sy",\s*options\(nostack,\s*preserves_flags\)\)\s*\}',r'#[cfg(target_arch="aarch64")]\g<0>',s)
+ (out/(name+'.rs')).write_text(s)
+(out/'current.dtb').write_bytes(a.dtb.read_bytes())
+source=r'''#![allow(dead_code)]
+extern crate alloc;
+extern crate self as dross_abi;
+pub use real_abi::Error;
+use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
+#[macro_export]macro_rules! println{($($a:tt)*)=>{std::println!($($a)*)}}
+pub mod memory{use super::*;pub struct Memory(pub Vec<u8>);impl Memory{pub fn size(&self)->u64{self.0.len()as u64}pub fn read(&self,o:u64,b:&mut[u8])->Result<(),Error>{b.copy_from_slice(&self.0[o as usize..o as usize+b.len()]);Ok(())}}}
+pub mod process{pub struct Process;}
+pub mod resource{#[derive(PartialEq)]pub enum Kind{PlatformPower,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
+pub mod time{pub fn now_ns()->u64{crate::model().lock().unwrap().time+=1000;crate::model().lock().unwrap().time}}
+pub mod mem{pub fn map_mmio(base:u64,_:u64)->u64{base}}
+#[derive(Default)]struct Model{words:BTreeMap<u64,u32>,writes:Vec<(u64,u32)>,time:u64,fail_arc:bool}
+static MODEL:OnceLock<Mutex<Model>>=OnceLock::new();fn model()->&'static Mutex<Model>{MODEL.get_or_init(||Mutex::new(Model::default()))}
+pub mod io{
+ pub fn read32(a:u64)->u32{let m=crate::model().lock().unwrap();*m.words.get(&a).unwrap_or(&0)}
+ pub fn write32(a:u64,v:u32){let mut m=crate::model().lock().unwrap();m.writes.push((a,v));m.words.insert(a,v);
+  if a==0x179e0d08{m.words.insert(0x179e0d04,0);}
+  if a==0x179e0d14&&v&(1<<24)!=0&&!m.fail_arc{m.words.insert(0x179e0d04,1);for i in 0..16{m.words.insert(0x179e0d3c+i*20,(1<<8)|(1<<16));}}
+  if a==0x1799000c{m.words.insert(0xc300028,0xffff);m.words.insert(0xc300014,0xffff);if m.words.get(&0xc30002c)==Some(&0xffff){m.words.insert(0xc300030,0xffff);}if m.words.get(&0xc300100)==Some(&96){m.words.insert(0xc300100,0);}}
+ }
+}
+pub mod platform{
+ pub mod qcom_gpu_power{
+  use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
+  pub struct GpuHeld;pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database)->Result<GpuHeld,Error>{Err(Error::NotSupported)}
+  impl GpuHeld{pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}pub fn ensure_gx_retention(&self)->Result<(),Error>{Err(Error::NotSupported)}}
+ }
+'''
+for n in ['qcom_power','qcom_mss_io','qcom_mss_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+source+=r'''
+#[cfg(test)]mod tests{
+ use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
+ fn database(mss:bool)->Vec<u8>{
+  let names=if mss{vec!["mx.lvl","cx.lvl","xo.lvl","mss.lvl"]}else{vec!["mx.lvl","cx.lvl","xo.lvl"]};
+  let aux=144+names.len()*24;let mut b=vec![0;aux+names.len()*8];b[..4].copy_from_slice(&1u32.to_le_bytes());b[4..8].copy_from_slice(&[0xdb,0x30,3,12]);b[8..10].copy_from_slice(&3u16.to_le_bytes());b[12..14].copy_from_slice(&((aux-144)as u16).to_le_bytes());b[14..16].copy_from_slice(&(names.len()as u16).to_le_bytes());
+  for(i,name)in names.iter().enumerate(){let at=144+i*24;b[at..at+name.len()].copy_from_slice(name.as_bytes());b[at+16..at+20].copy_from_slice(&(0x30010+i as u32*16).to_le_bytes());b[at+20..at+22].copy_from_slice(&8u16.to_le_bytes());b[at+22..at+24].copy_from_slice(&(i as u16*8).to_le_bytes());b[aux+i*8..aux+i*8+8].copy_from_slice(&[0,0,48,0,128,0,0,1]);}b
+ }
+ fn hardware(){let mut m=model().lock().unwrap();m.words.extend([(0x179e0000,0x10100),(0x179e000c,0x80008104),(0x179e0d18,1),(0x179e0d18+672,1)]);let up=0xffff;for(o,v)in[(0,0x4d41494c),(4,1),(8,0),(12,up),(16,0xffff0000),(20,0xffff0000),(24,0xffff0000),(28,128),(32,0x200),(36,0xffff0000),(40,0xffff0000),(44,0xffff0000),(48,0xffff0000),(52,128),(56,0x100)]{m.words.insert(0xc300000+o,v);}}
+ static DROPS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+ struct Guard;impl Drop for Guard{fn drop(&mut self){DROPS.fetch_add(1,core::sync::atomic::Ordering::AcqRel);}}
+ unsafe impl p::OperationGuard for Guard{fn complete_after_healthy_publication(&mut self)->Result<(),Error>{if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}}
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS{return Err(Error::NotSupported)}Ok(Box::new(Guard))}
+ #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
+  let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
+  // Optional absence cannot consume the provider or mutate any MMIO.
+  assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
+  let missing=database(false);p::register(Arc::new(memory::Memory(missing.clone())),missing.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();assert!(matches!(p::register_optional_mss(&tree),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
+  // Continue with the actual complete immutable snapshot, before any owner exists.
+  p::test_replace_registration(database(true));assert!(!p::kernel_mmio_owned(0xc300000,0x100000));p::register_optional_mss(&tree).unwrap();
+  for(base,bytes)in[(0xc300000,0x100000),(0x1799000c,4),(0x4080000,0x1000),(0x86000000,0x200000),(0x96600000,0x200000)]{assert!(p::kernel_mmio_owned(base,bytes));}
+  assert!(!p::kernel_mmio_owned(0x30000000,0x1000));assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  let case=std::env::var("MSS_CASE").unwrap_or_default();
+  if case=="partial-power" {
+   model().lock().unwrap().fail_arc=true;assert!(p::acquire(&process,&authority).is_err());
+   let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;
+  }
+  let acquire=p::acquire(&process,&authority).unwrap();let lease=acquire.lease();
+  if case=="abandon" {drop(acquire);assert!(lease.verify_mss_owner(&process).is_err());let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
+  if case=="guard-fail" {assert!(acquire.complete_after_install().is_err());assert!(lease.verify_mss_owner(&process).is_err());assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
+  assert_eq!(lease.verify_mss_owner(&process),Err(Error::Busy));assert_eq!(lease.verify_mss_owner(&other),Err(Error::AccessDenied));
+  acquire.complete_after_install().unwrap();lease.verify_mss_owner(&process).unwrap();assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),1);
+  let writes=model().lock().unwrap().writes.len();let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
+  assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
+  p::mss_resources(&process,&lease).unwrap();p::mss_proxy_clocks(&process,&lease).unwrap();p::mss_reset_clocks(&process,&lease).unwrap();
+  unsafe{p::mss_reset_completed(&process,&lease)}.unwrap();p::mss_active_clocks(&process,&lease).unwrap();unsafe{p::mss_transfer_proxy(&process,&lease)}.unwrap();
+  // No trusted reset-receipt replay; failure quarantines this actual owner.
+  assert!(unsafe{p::mss_reset_completed(&process,&lease)}.is_err());assert!(lease.verify_mss_owner(&process).is_err());let writes=model().lock().unwrap().writes.len();assert!(p::mss_proxy_clocks(&process,&lease).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);
+ }
+}
+'''
+source+='}\n'
+# This helper changes only model snapshot bytes before an owner exists; never
+# constructs a successful receipt or bypasses actual QMP/RSC acknowledgement.
+with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn test_replace_registration(bytes:alloc::vec::Vec<u8>){let mut r=REGISTRY.lock();assert!(r.owner.is_none());let registration=r.registration.as_mut().unwrap();registration.bytes=bytes.len()as u64;registration.snapshot=Arc::new(crate::memory::Memory(bytes));}\n''')
+(out/'lib.rs').write_text(source)
+command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
+subprocess.run(command,check=True)
+import os
+for case in ['partial-power','abandon','guard-fail']:
+ print('Scenario:',case,flush=True)
+ subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
+print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))

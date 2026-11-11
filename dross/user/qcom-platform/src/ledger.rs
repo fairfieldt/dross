@@ -42,6 +42,29 @@ impl Ledger {
     pub fn entries(&self) -> &[Entry] {
         &self.entries[..self.count]
     }
+    /// Merge an optional profile atomically before this ledger is frozen into
+    /// the RSC. A missing/malformed optional plan cannot leave partial votes
+    /// behind or change the policies already accepted for other profiles.
+    pub fn register_profile(
+        &mut self,
+        register: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if self
+            .entries()
+            .iter()
+            .any(|entry| entry.state != State::Declared)
+        {
+            return Err(Error::Busy);
+        }
+        let mut candidate = Self {
+            entries: self.entries,
+            count: self.count,
+        };
+        register(&mut candidate)?;
+        *self = candidate;
+        Ok(())
+    }
+
     fn insert(&mut self, entry: Entry) -> Result<()> {
         if let Some(old) = self.entries[..self.count]
             .iter()
@@ -241,5 +264,71 @@ mod tests {
         l.begin(&cmds).unwrap();
         l.acknowledged(&cmds);
         assert!(l.entries().iter().all(|entry| entry.state == State::Held));
+    }
+}
+
+#[cfg(test)]
+mod optional_profile_tests {
+    use super::*;
+    #[test]
+    fn optional_failure_keeps_existing_floor_and_discards_partial_additions() {
+        let mut ledger = Ledger::new();
+        let shared = Command {
+            address: 0x30010,
+            data: 7,
+        };
+        ledger.register_fixed(shared).unwrap();
+        assert_eq!(
+            ledger.register_profile(|candidate| {
+                candidate.register_fixed(Command {
+                    address: 0x30020,
+                    data: 4,
+                })?;
+                candidate.register_fixed(Command {
+                    address: shared.address,
+                    data: 6,
+                })
+            }),
+            Err(Error::BadCommand)
+        );
+        assert_eq!(ledger.entries().len(), 1);
+        ledger.validate(&[shared]).unwrap();
+        assert_eq!(
+            ledger.validate(&[Command {
+                address: 0x30020,
+                data: 4
+            }]),
+            Err(Error::BadCommand)
+        );
+    }
+    #[test]
+    fn optional_success_unions_exact_shared_votes_before_freeze() {
+        let mut ledger = Ledger::new();
+        let shared = Command {
+            address: 0x30010,
+            data: 7,
+        };
+        ledger.register_fixed(shared).unwrap();
+        ledger
+            .register_profile(|candidate| {
+                candidate.register_fixed(shared)?;
+                candidate.register_fixed(Command {
+                    address: 0x30020,
+                    data: 4,
+                })
+            })
+            .unwrap();
+        assert_eq!(ledger.entries().len(), 2);
+        ledger
+            .validate(&[
+                shared,
+                Command {
+                    address: 0x30020,
+                    data: 4,
+                },
+            ])
+            .unwrap();
+        ledger.begin(&[shared]).unwrap();
+        assert_eq!(ledger.register_profile(|_| Ok(())), Err(Error::Busy));
     }
 }

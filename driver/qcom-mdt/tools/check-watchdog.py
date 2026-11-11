@@ -55,6 +55,10 @@ int main(void) {
 (out/'source.c').write_text(code)
 subprocess.run(['cc','-std=gnu11','-O2',str(out/'source.c'),'-o',str(out/'source')],check=True)
 subprocess.run([str(out/'source')],check=True)
-subprocess.run(['rustc','--edition=2024','--test',str(here/'watchdog-tests.rs'),'-o',str(out/'tests')],check=True)
-subprocess.run([str(out/'tests')],check=True)
+# The actual module now also contains FDT admission/inventory. Compile the
+# existing owner tests with its real FDT dependency; a panic-only mapping stub
+# keeps accidental hardware entry visible rather than deleting source methods.
+harness=out/'owner-tests';harness.mkdir(exist_ok=True)
+(harness/'Cargo.toml').write_text('[package]\nname="watchdog-source-owner-tests"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dev-dependencies]\nfdt="=0.1.5"\n[[test]]\nname="owner"\npath='+json.dumps(str(here/'watchdog-tests.rs'))+'\n')
+subprocess.run(['cargo','test','--offline','--manifest-path',str(harness/'Cargo.toml'),'--target-dir',str(out/'cargo')],check=True)
 print('Primary Linux writes and OnePlus offsets/rate match the kernel helper tests.')

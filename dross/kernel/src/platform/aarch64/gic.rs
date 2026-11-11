@@ -10,6 +10,7 @@ const FIRST_SPI: u32 = 32;
 const GICD_CTLR: u64 = 0;
 const GICD_ISENABLER: u64 = 0x100;
 const GICD_ICENABLER: u64 = 0x180;
+const GICD_ISPENDR: u64 = 0x200;
 const GICD_ICACTIVER: u64 = 0x380;
 const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ICFGR: u64 = 0xc00;
@@ -223,6 +224,15 @@ impl Interrupt {
         Ok(Self {
             source,
         })
+    }
+    /// Kernel-owned source observation, with no ACK/clear. The sticky masked
+    /// state is set under this same lock before EOI/Notification delivery, so a
+    /// different CPU cannot miss the pending-to-notification transition.
+    pub(super) fn pending(&self) -> Result<bool, Error> {
+        let sources = SOURCES.lock();
+        let binding = sources[self.source as usize].as_ref().ok_or(Error::AccessDenied)?;
+        Ok(binding.masked || io::read32(dist() + GICD_ISPENDR + (self.source / 32) as u64 * 4)
+            & (1 << (self.source % 32)) != 0)
     }
     pub fn ack(&self) {
         let mut sources = SOURCES.lock();

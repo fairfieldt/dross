@@ -191,7 +191,7 @@ fn master_quiescent(group: &Group) -> Result<(), Error> {
     } else {
         let base = mem::map_mmio(0x506a000, 0x30000);
         if group.master == Master::AdrenoGmu {
-            if io::read32(base + 0x5000 * 4) & 1 == 0 {
+            if io::read32(base + qcom_platform::adreno::addresses::CM3_SYSRESET_OFFSET as u64) & 1 == 0 {
                 return Err(Error::Busy);
             }
         } else if io::read32(base + 0x50d0 * 4) & 0xc0 != 0xc0 {

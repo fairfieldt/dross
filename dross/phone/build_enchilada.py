@@ -19,11 +19,37 @@ def main():
     p.add_argument('--stock-dtb', type=Path, required=True)
     p.add_argument('--mainline-dtb', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--config', type=Path, help='Finite native init configuration')
+    p.add_argument('--module', action='append', default=[], metavar='NAME=PATH',
+                   help='Add an already prepared boot module; repeat for multiple modules')
+    p.add_argument('--probe-watchdog', action='store_true',
+                   help='Arm the qualified fixed watchdog for this finite probe boot')
     a = p.parse_args()
+    # Resolve/read caller inputs before changing cwd or replacing output files.
+    config = a.config.read_bytes() if a.config else b'sleep 15000\nreboot\n'
+    modules = []
+    names = {'init', 'init.conf', 'entropy.seed', 'boot-epoch'}
+    for value in a.module:
+        name, separator, filename = value.partition('=')
+        if not separator or not 0 < len(name) < 64 or not name.isascii() or any(
+                not (c.isalnum() or c in '.-_') for c in name) or name in names:
+            p.error(f'invalid or duplicate module name: {name!r}')
+        path = Path(filename).resolve()
+        if not path.is_file() or path.stat().st_size == 0:
+            p.error(f'module must be a nonempty file: {path}')
+        names.add(name)
+        modules.append(f'{name}={path}')
+    if not config or len(modules) > 44:
+        p.error('configuration must be nonempty; at most 44 additional modules are supported')
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     tree = enchilada_dtb.adapt(fdt.parse(a.stock_dtb.read_bytes()),
                               fdt.parse(a.mainline_dtb.read_bytes()))
+    if a.probe_watchdog:
+        chosen = tree.find('/chosen')
+        if chosen is None:
+            p.error('adapted board tree has no /chosen node')
+        chosen.set('dross,native-probe-watchdog', b'')
     (out / 'dross-enchilada.dtb').write_bytes(tree.pack())
 
     def run(*args, env=None):
@@ -40,10 +66,10 @@ def main():
         'aarch64-unknown-none-softfloat', '-p', 'dross', env=env)
     run(sys.executable, 'aarch64/image.py',
         out / 'cargo/aarch64-unknown-none-softfloat/release/dross', out / 'dross.Image')
-    (out / 'init.conf').write_text('sleep 15000\nreboot\n')
+    (out / 'init.conf').write_bytes(config)
     # Generate new entropy on every invocation, including subsequent physical boots.
     run(sys.executable, 'rv64/pack.py', out / 'native.bundle',
-        f'init={out / "init.elf"}', f'init.conf={out / "init.conf"}')
+        f'init={out / "init.elf"}', f'init.conf={out / "init.conf"}', *modules)
     image = mkboot.build((out / 'dross.Image').read_bytes(), tree.pack(),
                          (out / 'native.bundle').read_bytes())
     abl_sim.load(image, 8)

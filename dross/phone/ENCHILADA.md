@@ -6,7 +6,14 @@ shutdown; authorized ADB returned automatically after 65.93 seconds.
 This verifies kernel/userspace startup and framebuffer output. Later native
 tests passed privileged DMA cache synchronization and Adreno firmware parsing.
 Read-only tests validated the command database, UFS controller state, and the
-APPS/modem shared-memory partition. Accelerated rendering, storage I/O, Wi-Fi,
+APPS/modem shared-memory partition. The guarded UFS power test then received
+22 RPMh acknowledgements and stopped both request lists, confirmed by an
+independent read-only snapshot (`ufs-lease-1/`). The fixed watchdog's counter,
+pet observation, and automatic recovery from an intentional stall were also
+tested (`watchdog-timer-3/`, `watchdog-bite-1/`). The GPU power lease passed
+after correcting the CX/clock startup order: four RPMh acknowledgements,
+running access clocks, the 200 MHz root configuration, and asserted CM3 reset
+(`gpu-lease-3/`). Accelerated rendering, storage I/O, Wi-Fi,
 audio, touch, desktop and suspend remain unverified on the phone.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
@@ -50,6 +57,11 @@ python3 phone/build_enchilada.py \
 The builder compiles init and the kernel, adapts the stock tree, makes a fresh
 entropy bundle, and checks the Android boot image with `abl_sim`. It does not
 contact the phone. Re-run it before every physical boot to refresh entropy.
+For driver probes, add `--config /path/to/init.conf`, repeat
+`--module NAME=/path/to/prepared-module` for each input, and use
+`--probe-watchdog` to arm the qualified fixed finite-boot guard. Modules are
+packed unchanged; prepare native executables with `rv64/module.py` and preserve
+signed firmware bytes. Keep probe work within the watchdog's fixed deadline.
 The tree retains stock IDs and phandles, adds mainline reservations, and maps
 the verified 1080×2280 scanout at `0x9d400000`, stride 4320, without a cached
 direct-map alias.
