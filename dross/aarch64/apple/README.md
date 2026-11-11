@@ -6,10 +6,12 @@ recorded architecture decisions and remaining engineering work.
 ## Native progress
 
 Current acceptance includes native wgpu/GL/GLES execution, the repeated
-80-device GPU fixture, battery/lid reads, complete Wi-Fi topology/OTP and exact
-firmware-asset coverage. Wi-Fi DMA/firmware startup and association remain open.
-The kernel's fixed already-low audio timer check passes; protected playback,
-system sleep and internal storage remain open. The paragraphs below record
+80-device GPU fixture, battery/lid reads, complete Wi-Fi topology/OTP, exact
+firmware-asset coverage and a read-only PCIe DART inventory. The combined kernel
+also passes the full desktop/GPU/power regression. Wi-Fi DMA/firmware startup
+and association remain open. The fixed already-low audio timer and partial
+read-only transport inventory pass; ADMAC/MCA require further power/ownership
+work. Protected playback, system sleep and internal storage remain open. The paragraphs below record
 successive bring-up tests; the checklist gives current acceptance boundaries.
 
 On hallow, the EL1 kernel with 4 KiB CPU pages passes `rv-smoke` on one and

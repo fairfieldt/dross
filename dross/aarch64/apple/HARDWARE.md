@@ -209,6 +209,11 @@ same-connection check while animated 3D continues. File renderer retirement foll
 actual owner quiescence; all fourteen SSH captures and both watchdog recoveries pass.
 The owner shares a fixed cleanup budget and indexes exact retained physical/table
 metadata, preserving all scalar reads, bounds, levels and custody checks.
+The normal combined kernel with Pages retirement and the low-only cutoff also
+passes this desktop/GPU regression: wgpu, GL/GLES, Surfman and all80 device
+lifetimes complete, with live 3D submissions still observed after178 seconds.
+All seven wired captures and recovery pass. This repeat used no camera and
+adds no physical-input, whole-owner drain or protection-timing acceptance.
 
 The previously failing 80-cycle phase takes15.18–15.20 s instead of83.15 s;
 maximum observed service polls fall from2.54 s to19.1 ms. This measures the existing
