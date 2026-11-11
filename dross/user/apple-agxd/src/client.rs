@@ -14,6 +14,7 @@ use dross_rt::{
     owned::{Channel, Memory, Message, OwnedHandle},
     println, sys,
 };
+use sha2::{Digest, Sha256};
 dross_rt::main!(main);
 
 const BYTES: u64 = (16 << 20) + wire::GRANULE;
@@ -142,7 +143,10 @@ fn check(boot: Handle) -> Result<(), Error> {
     if before == 0 || after < before || after - before > sys::clock() - cpu + 20_000_000 {
         return Err(Error::OutOfRange);
     }
-    println!("agx client: actual params592 and physical timestamp {before}->{after}");
+    println!(
+        "agx client: actual params592 sha256={:x} physical timestamp {before}->{after}",
+        Sha256::digest(&bytes)
+    );
     let (Reply::VmCreated(vm_id), None) = client.call(Request::VmCreate {
         kernel_start: 0x4000000000,
         kernel_end: 0x4020000000,
@@ -239,10 +243,10 @@ fn check(boot: Handle) -> Result<(), Error> {
     if data.iter().any(|&byte| byte != 0x39) {
         return Err(Error::InvalidArgs);
     }
+    mapped.unmap().map_err(|failure| failure.error)?;
     println!(
         "agx client: PASS real service admission/time/params, composed ordinary Memory, partial binds, timestamp alias, queue/context retirement and VM close; no GPU job"
     );
-    mapped.unmap().map_err(|failure| failure.error)?;
     Ok(())
 }
 

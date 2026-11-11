@@ -10,13 +10,19 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use sha2::{Digest, Sha256};
 mod bo;
 mod bootstrap;
+mod broker;
 mod client_check;
 mod compute_check;
+mod execution;
 mod firmware;
+mod hardware;
 mod memory;
 mod owner;
+mod owner_service;
 mod payload;
 mod rpc;
+mod service;
+mod submission;
 mod uat;
 dross_rt::main!(main);
 
@@ -168,6 +174,7 @@ fn main(boot: Handle) -> i32 {
             Some("firmware-init") => firmware_preflight(&b, true, false),
             Some("compute-check") => firmware_preflight(&b, true, true),
             Some("client-vm-check") => firmware_preflight(&b, true, false),
+            Some("serve") => owner_service::serve(&mut b),
             Some("inventory") => inventory(&b),
             _ => Err(Error::NotSupported),
         }
