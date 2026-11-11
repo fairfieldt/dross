@@ -151,8 +151,12 @@ Remaining baseline acceptance:
   FBO, resize and threaded-context fixtures; actual Surfman completed snapshots,
   pack/PBO state and cross-thread transfer. Child exits and independent owner
   dynamic retirement pass. CPU software/admission rejection gates also pass.
-- [ ] Real Quake and Servo workloads, interactive GPU-window resize/close and
-  longer mixed application/file/network sessions.
+- [x] Native accelerated Quake start world and HUD in Oscar, with the real
+  local protocol15 server and matched read-only RAM assets. All timed SSH
+  captures pass; app/assets remain live until watchdog reset. Local packet
+  sequence gaps need separate queue/processing investigation.
+- [ ] Ordered native Quake/game-server/assets close, interactive GPU-window
+  input/resize/close, Servo and longer mixed application/file/network sessions.
 - [ ] Retire device VMs on each final private file close, including partial
   initialization failures. Current open/dup aliases retain them until renderer
   process exit; repeated logical devices/Zink screens can exhaust 63 live VM

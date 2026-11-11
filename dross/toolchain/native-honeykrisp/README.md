@@ -41,7 +41,7 @@ Set explicit absolute build-time inputs:
 
 - `DROSS_HONEYKRISP_ROOT`: completed `mesa/zink/build.py` target prefix.
 - `DROSS_HONEYKRISP_RECORD`: its completed persistent archive qualification
-  record (initially primary `native-zink/build-2/build.json`).
+  record (current primary `agx-discovery/dev-id-build/coherent-build.json`).
 - `DROSS_AGX_MESA_ROOT`: qualified original Mesa prefix supplying the pinned
   Asahi header and native AGX compiler inputs.
 
@@ -72,7 +72,7 @@ invoke the shared SDK preparation script:
 export M2_TASK_ROOT="$PWD"
 export DROSS_AGX_MESA_ROOT="$M2_TASK_ROOT/target/apple-m2/mesa-integration"
 export DROSS_HONEYKRISP_ROOT="$M2_TASK_ROOT/target/apple-m2/native-zink"
-export DROSS_HONEYKRISP_RECORD="/absolute/primary/results/native-zink/build-2/build.json"
+export DROSS_HONEYKRISP_RECORD="/absolute/primary/results/apple-m2/20261110-preflight/agx-discovery/dev-id-build/coherent-build.json"
 export CARGO_TARGET_DIR="$M2_TASK_ROOT/target/apple-m2/native-agx-wgpu/native"
 export RUSTC_BOOTSTRAP=1
 export __CARGO_TESTS_ONLY_SRC_ROOT="$DROSS_AGX_MESA_ROOT/sdk/rust/library"

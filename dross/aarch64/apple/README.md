@@ -156,6 +156,13 @@ snapshots, pack/PBO state and cross-thread transfer. Normal child exit and
 independent dynamic resource retirement pass. This is bounded API acceptance,
 not full GL/Vulkan conformance or a Servo workload claim.
 
+Native accelerated Quake also renders its start world and HUD inside Oscar.
+The real local protocol15 server and renderer use matching assets from a
+read-only RAM ext4 service; all three timed SSH captures pass. The client logs
+local packet sequence gaps, whose processing/queue cause remains open. This
+run leaves the app and assets live until watchdog reset; orderly close, input
+and sustained performance are separate checks.
+
 Two native compatibility defects were corrected: ioctl output now maps READ
 with WRITE under the existing permission ceiling, and device-ID lookup resolves
 only the current delegated connection. Native CPU permission tests and actual
@@ -207,6 +214,7 @@ attempt stopped on a fixture handle-name mismatch before creating a client VM.
 the CPU/native-kernel service gates. `native-gl/` contains actual software
 GL/GLES/Surfman checks; `agx-full-compute/` contains full compute source vectors.
 `agx-client-service-native-1/` records the real backend's metadata/lifetime gate;
+`agx-quake-native-1/` records the actual accelerated Quake world and local server;
 `agx-isolation-native-1/` records the five compute/store-isolation checks;
 `agx-close-native-1/` records explicit post-compute client teardown;
 `agx-wgpu-native-1/` preserves the adapter-discovery failure and
