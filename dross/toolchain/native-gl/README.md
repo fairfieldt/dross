@@ -72,6 +72,10 @@ does not rebuild or replace the GL frontend archive.
 - `dross-gl-hardware-check` uses the actual delegated owner and Zink/Honeykrisp,
   retaining custody on failure. It is compiled here and requires a separate
   real-owner hardware gate before acceleration can be claimed.
+- `dross-surfman-hardware-check` runs the same snapshot, pack/PBO state and
+  thread-transfer fixture with explicitly admitted Zink/Honeykrisp contexts.
+  Failure retains the process and its capabilities; it requires its own
+  hardware gate before completed hardware snapshots can be claimed.
 
 `test-vm.py` packages the first two checkers with explicit native init/kernel
 inputs in its own output directory. It runs a CPU guest, checks both exit codes

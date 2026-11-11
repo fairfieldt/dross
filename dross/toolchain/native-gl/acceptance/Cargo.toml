@@ -40,5 +40,11 @@ path = "src/bin/surfman.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "dross-surfman-hardware-check"
+path = "src/bin/surfman-hardware.rs"
+test = false
+bench = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

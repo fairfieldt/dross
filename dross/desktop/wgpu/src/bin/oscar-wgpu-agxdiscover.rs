@@ -28,6 +28,14 @@ mod discovery {
         desc_len: c_int,
         desc: *mut c_char,
     }
+    // Opaque native-musl stat storage with only st_rdev interpreted. The C
+    // fixture checks size, alignment and offset against the qualified header.
+    #[repr(C)]
+    struct DrmStat {
+        prefix: [u64; 4],
+        rdev: u64,
+        suffix: [u64; 11],
+    }
     const _: () = {
         assert!(size_of::<DrmDevice>() == 32);
         assert!(std::mem::offset_of!(DrmDevice, available_nodes) == 8);
@@ -38,11 +46,17 @@ mod discovery {
         assert!(std::mem::offset_of!(DrmVersion, name) == 16);
         assert!(std::mem::offset_of!(DrmVersion, date) == 32);
         assert!(std::mem::offset_of!(DrmVersion, desc) == 48);
+        assert!(size_of::<DrmStat>() == 128);
+        assert!(std::mem::align_of::<DrmStat>() == 8);
+        assert!(std::mem::offset_of!(DrmStat, rdev) == 32);
     };
     unsafe extern "C" {
         fn dross_agx_default_fd() -> c_int;
         fn dross_agx_fd_valid(fd: c_int) -> c_int;
         fn drmGetDevices2(flags: u32, devices: *mut *mut DrmDevice, count: c_int) -> c_int;
+        fn drmGetDeviceFromDevId(identity: u64, flags: u32, device: *mut *mut DrmDevice) -> c_int;
+        #[link_name = "dross_gpu_fstat"]
+        fn render_fstat(fd: c_int, record: *mut DrmStat) -> c_int;
         fn drmFreeDevices(devices: *mut *mut DrmDevice, count: c_int);
         fn drmGetVersion(fd: c_int) -> *mut DrmVersion;
         fn drmFreeVersion(version: *mut DrmVersion);
@@ -62,6 +76,43 @@ mod discovery {
         println!("AGX discovery: private fd={fd} valid={}", unsafe {
             dross_agx_fd_valid(fd)
         });
+        let mut stat = DrmStat {
+            prefix: [0; 4],
+            rdev: 0,
+            suffix: [0; 11],
+        };
+        let status = unsafe { render_fstat(fd, &mut stat) };
+        ensure!(status == 0, "actual private fstat failed: {status}");
+        for (label, identity, flags, expected) in [
+            ("current", stat.rdev, 0, 0),
+            ("foreign", stat.rdev ^ 1, 0, -19),
+            ("flags", stat.rdev, 1, -22),
+        ] {
+            // A foreign lookup must clear caller output without dereferencing
+            // this sentinel or acquiring another device connection.
+            let mut device = if label == "foreign" {
+                std::ptr::dangling_mut()
+            } else {
+                std::ptr::null_mut()
+            };
+            let status = unsafe { drmGetDeviceFromDevId(identity, flags, &mut device) };
+            println!(
+                "AGX discovery: dev-id lookup {label}={status} null={}",
+                device.is_null()
+            );
+            ensure!(
+                status == expected,
+                "private dev-id {label}: {status}, expected {expected}"
+            );
+            ensure!(
+                device.is_null() == (status != 0),
+                "private dev-id output custody {label}"
+            );
+            if !device.is_null() {
+                unsafe { drmFreeDevices(&mut device, 1) };
+                ensure!(device.is_null(), "private dev-id device not freed");
+            }
+        }
         let version = unsafe { drmGetVersion(fd) };
         let version_errno = unsafe { *__errno_location() };
         if version.is_null() {
@@ -194,9 +245,8 @@ mod discovery {
                     properties.vendor_id,
                     properties.device_id
                 );
-                let queues = unsafe {
-                    instance.get_physical_device_queue_family_properties(*device)
-                };
+                let queues =
+                    unsafe { instance.get_physical_device_queue_family_properties(*device) };
                 println!("AGX discovery: raw queue families={queues:?}");
                 let Some((family, _)) = queues.iter().enumerate().find(|(_, family)| {
                     family.queue_count != 0 && family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
@@ -211,7 +261,9 @@ mod discovery {
                 let create = vk::DeviceCreateInfo::default().queue_create_infos(&queue);
                 // The observer remains live through this real call. Mesa may
                 // allocate private VM/BO/queue state even with no submissions.
-                println!("AGX discovery: raw vkCreateDevice family={family} begin (no optional features/extensions)");
+                println!(
+                    "AGX discovery: raw vkCreateDevice family={family} begin (no optional features/extensions)"
+                );
                 let logical = unsafe { instance.create_device(*device, &create, None) };
                 println!(
                     "AGX discovery: raw vkCreateDevice={:?}",
