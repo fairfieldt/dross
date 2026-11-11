@@ -4,7 +4,7 @@
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `quake` for where Quake's data is and
 //! the environment Mesa needs for it, `server` for the chat, `webb3` for the webb3 client, `start`, a command to start
 //! at once, and `locale`. `gpu`: gpud channels, from each of which a Linux program it starts gets a connection of
-//! its own.
+//! its own. Native GPU entries explicitly request `gpu` in their catalog reach.
 //! Optional `control`: `stop` terminates/waits the owned programs, replies i64 zero only after verified reap, then exits.
 //! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
@@ -14,11 +14,13 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[path = "../../../native/src/session_spawn_native.rs"]
+mod spawn;
 use alloc::{format, string::String, vec, vec::Vec};
 use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
-    bootstrap::{Bootstrap, Builder},
+    bootstrap::{self, Bootstrap, Builder},
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
@@ -35,6 +37,7 @@ use oscar_desktop_native::windowd::{
 };
 use oscar_intl::Intl;
 use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
+use oscar_launcher::routing::{ARCHITECTURE, CheckedExits, Graphics, reap_children};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
@@ -50,6 +53,7 @@ struct Entry {
     name: fn() -> oscar_intl::Msg,
     size: (u32, u32),
     environment: Environment,
+    gpu: bool,
     /// What it reaches through the broker: bootstrap name, service, protocol.
     services: &'static [(&'static str, &'static str, u32)],
     /// The Linux helper it starts programs through, by the module it's in.
@@ -74,6 +78,7 @@ const ENTRIES: &[Entry] = &[
         name: m::terminal,
         size: (760, 500),
         environment: Environment::Linux,
+        gpu: false,
         services: &[],
         helper: None,
     },
@@ -83,6 +88,7 @@ const ENTRIES: &[Entry] = &[
         name: m::notepad,
         size: (560, 420),
         environment: Environment::Native,
+        gpu: false,
         services: &[FILES],
         helper: None,
     },
@@ -92,6 +98,7 @@ const ENTRIES: &[Entry] = &[
         name: m::six,
         size: (900, 640),
         environment: Environment::Native,
+        gpu: false,
         services: &[SOURCE],
         helper: Some("six-run"),
     },
@@ -101,6 +108,7 @@ const ENTRIES: &[Entry] = &[
         name: m::scrawl,
         size: (800, 600),
         environment: Environment::Native,
+        gpu: false,
         services: &[FILES],
         helper: None,
     },
@@ -110,6 +118,7 @@ const ENTRIES: &[Entry] = &[
         name: m::chat,
         size: (520, 400),
         environment: Environment::Native,
+        gpu: false,
         services: &[NETWORK],
         helper: None,
     },
@@ -119,6 +128,7 @@ const ENTRIES: &[Entry] = &[
         name: m::doom,
         size: (640, 400),
         environment: Environment::Linux,
+        gpu: false,
         services: &[],
         helper: None,
     },
@@ -128,6 +138,7 @@ const ENTRIES: &[Entry] = &[
         name: m::quake,
         size: (960, 600),
         environment: Environment::Linux,
+        gpu: false,
         services: &[],
         helper: None,
     },
@@ -137,6 +148,7 @@ const ENTRIES: &[Entry] = &[
         name: m::quake_wgpu,
         size: (640, 400),
         environment: Environment::Native,
+        gpu: true,
         services: &[ASSETS, DATAGRAM],
         helper: None,
     },
@@ -148,6 +160,7 @@ const ENTRIES: &[Entry] = &[
         name: m::quake,
         size: (640, 400),
         environment: Environment::Linux,
+        gpu: false,
         services: &[],
         helper: None,
     },
@@ -157,6 +170,7 @@ const ENTRIES: &[Entry] = &[
         name: m::lichess,
         size: (720, 800),
         environment: Environment::Native,
+        gpu: false,
         services: &[NETWORK],
         helper: None,
     },
@@ -166,6 +180,7 @@ const ENTRIES: &[Entry] = &[
         name: m::webb3,
         size: (800, 640),
         environment: Environment::Native,
+        gpu: false,
         services: &[FILES, NETWORK],
         helper: None,
     },
@@ -175,6 +190,7 @@ const ENTRIES: &[Entry] = &[
         name: m::python,
         size: (640, 400),
         environment: Environment::Native,
+        gpu: false,
         services: &[FILES],
         helper: None,
     },
@@ -184,6 +200,7 @@ const ENTRIES: &[Entry] = &[
         name: m::controls,
         size: (640, 520),
         environment: Environment::Native,
+        gpu: false,
         services: &[],
         helper: None,
     },
@@ -196,6 +213,7 @@ struct App {
     name: String,
     size: (u32, u32),
     environment: Environment,
+    gpu: bool,
     services: Vec<(&'static str, &'static str, u32)>,
     helper: Option<&'static str>,
 }
@@ -207,6 +225,7 @@ impl App {
             name: intl.format(&(entry.name)()),
             size: entry.size,
             environment: entry.environment,
+            gpu: entry.gpu,
             services: entry.services.to_vec(),
             helper: entry.helper,
         }
@@ -224,6 +243,7 @@ impl App {
             } else {
                 Environment::Linux
             },
+            gpu: line.reach.contains(&Reach::Gpu),
             services: line
                 .reach
                 .iter()
@@ -233,7 +253,7 @@ impl App {
                     Reach::Assets => Some(ASSETS),
                     Reach::Network => Some(NETWORK),
                     Reach::Datagram => Some(DATAGRAM),
-                    Reach::Linux => None,
+                    Reach::Linux | Reach::Gpu => None,
                 })
                 .collect(),
             helper,
@@ -258,6 +278,7 @@ struct Desktop<'a> {
     running: Vec<Handle>,
     managed: Vec<(Handle, Handle)>,
     graphics_owned: Vec<Handle>,
+    checked_exits: CheckedExits,
 }
 impl Desktop<'_> {
     fn stop_requested(&mut self) -> bool {
@@ -285,7 +306,7 @@ impl Desktop<'_> {
             let _ = sys::channel_write(*control, b"stop", &[]);
         }
         let until = sys::after_ms(5_000);
-        let mut clean = true;
+        let mut clean = self.checked_exits.clean();
         for process in &self.running {
             println!(
                 "launcher: stop owned child {:?}",
@@ -318,8 +339,12 @@ impl Desktop<'_> {
             if (managed.is_some() || self.graphics_owned.contains(&process)) && exit != Ok(0) {
                 clean = false;
             }
+            if let Ok(status) = exit {
+                self.checked_exits.record(managed.is_some() || self.graphics_owned.contains(&process), status);
+            }
             println!("launcher: owned child {info:?} reaped {exit:?}");
             if exit.is_ok() {
+                self.graphics_owned.retain(|child| *child != process);
                 if let Some(i) = managed {
                     let (_, ch) = self.managed.remove(i);
                     let _ = sys::close(ch);
@@ -494,6 +519,12 @@ impl Desktop<'_> {
     }
 
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        let graphics = Graphics::for_app(
+            ARCHITECTURE,
+            entry.environment == Environment::Native,
+            entry.gpu,
+            entry.program == "oscar-quake-session",
+        );
         let mut request = LAUNCHER_ACTIVATE.to_vec();
         request.extend_from_slice(entry.program.as_bytes());
         sys::channel_write(self.windowd, &request, &[])?;
@@ -516,6 +547,9 @@ impl Desktop<'_> {
                 return Ok(());
             }
             break;
+        }
+        if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
+            return Err(Error::NoResources);
         }
         let (ours, theirs) = sys::channel_create()?;
         let mut request = LAUNCHER_CONNECT_APP.to_vec();
@@ -555,15 +589,18 @@ impl Desktop<'_> {
             "EGL_PLATFORM",
             "DRI_PRIME",
         ] {
-            if let Some(value) = self.b.value(name) {
+            if let Some(value) = self.b.value(name).filter(|_| graphics.inherits(name)) {
                 boot = boot.value(name, value);
             }
+        }
+        if graphics.native_agx {
+            boot = boot.value("gpu-backend", "vulkan");
         }
         for (_, value) in self.b.values.iter().filter(|(key, _)| key == "arg") {
             boot = boot.value("arg", value);
         }
         // The native Quake supervisor mints a separate connection for its hosted renderer.
-        if entry.environment == Environment::Linux || entry.program == "oscar-quake-session" {
+        if graphics.fresh_connection && !graphics.native_agx {
             boot = dross_rt::protocol::gpu::connections(self.b, boot)?;
         }
         for (name, handle) in &self.b.handles {
@@ -611,7 +648,7 @@ impl Desktop<'_> {
                 ("server-image", "oscar-quakeserver"),
                 ("client-image", "oscar-quake-wgpu"),
             ];
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let helpers = {
                 let mut helpers = helpers;
                 if entry.environment == Environment::Native {
@@ -638,7 +675,7 @@ impl Desktop<'_> {
         let image = shipped
             .or(self.b.handle(&format!("module/{program}")))
             .ok_or(Error::InvalidArgs)?;
-        let started = self.run(entry, boot, image, program);
+        let started = self.run(entry, boot, image, program, graphics);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
         }
@@ -657,6 +694,7 @@ impl Desktop<'_> {
         boot: Builder,
         image: Handle,
         program: &str,
+        graphics: Graphics,
     ) -> Result<(), Error> {
         // The window goes to the terminal, and the program gets the other end of the terminal's stream.
         if entry.command == "python" {
@@ -682,6 +720,20 @@ impl Desktop<'_> {
             return Ok(());
         }
         let mut boot = self.connect(entry, boot)?;
+        // Resolve the image, files and services before minting the renderer.
+        // Retain received capability custody until successful bootstrap MOVE;
+        // no protocol annotation is treated as a kernel Channel type check.
+        let mut renderer = Vec::new();
+        if graphics.native_agx {
+            renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            let factory = self.b.handle("gpu").ok_or(Error::NoResources)?;
+            let raw = dross_rt::protocol::gpu::connect(factory)?;
+            // SAFETY: CONNECT returns one new owned slot. Keep it untyped until
+            // the renderer's native client verifies actual Channel type/rights.
+            let owner: OwnedHandle = unsafe { OwnedHandle::from_raw(raw) };
+            boot = boot.handle("gpu", owner.as_handle().as_raw());
+            renderer.push(owner);
+        }
         let managed = if entry.command == "quake-wgpu" {
             let (ours, theirs) = sys::channel_create()?;
             boot = boot.handle("session-control", theirs);
@@ -689,6 +741,31 @@ impl Desktop<'_> {
         } else {
             None
         };
+        if entry.environment == Environment::Native {
+            let started = if graphics.native_agx {
+                spawn::native(image, program, boot, renderer)
+            } else {
+                bootstrap::spawn(image, program, boot, u64::MAX)
+            };
+            let process = match started {
+                Ok(process) => process,
+                Err(error) => {
+                    if let Some(control) = managed {
+                        let _ = sys::close(control);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(control) = managed {
+                self.managed.push((process, control));
+            } else if graphics.checked_close {
+                // A native renderer must receive ordinary CloseRequested and
+                // prove a normal exit before the compositor may be stopped.
+                self.graphics_owned.push(process);
+            }
+            self.running.push(process);
+            return Ok(());
+        }
         let boot = match boot.send() {
             Ok(h) => h,
             Err(e) => {
@@ -698,23 +775,6 @@ impl Desktop<'_> {
                 return Err(e);
             }
         };
-        if entry.environment == Environment::Native {
-            let process = match sys::spawn(image, program, Some(boot), u64::MAX) {
-                Ok(process) => process,
-                Err(error) => {
-                    let _ = sys::close(boot);
-                    if let Some(control) = managed {
-                        let _ = sys::close(control);
-                    }
-                    return Err(error);
-                }
-            };
-            if let Some(control) = managed {
-                self.managed.push((process, control));
-            }
-            self.running.push(process);
-            return Ok(());
-        }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
         let quake = [
@@ -760,23 +820,9 @@ impl Desktop<'_> {
 
     /// Lets go of programs that have ended.
     fn reap(&mut self) {
-        self.graphics_owned.retain(|process| sys::process_wait(*process, 0).is_err());
-        self.managed.retain(|(process, control)| {
-            if sys::process_wait(*process, 0).is_ok() {
-                let _ = sys::close(*control);
-                false
-            } else {
-                true
-            }
-        });
-        self.running
-            .retain(|process| match sys::process_wait(*process, 0) {
-                Ok(_) => {
-                    let _ = sys::close(*process);
-                    false
-                }
-                Err(_) => true,
-            });
+        reap_children(&mut self.running, &mut self.graphics_owned, &mut self.managed,
+            &mut self.checked_exits, |process| sys::process_wait(process, 0).ok(),
+            |handle| { let _ = sys::close(handle); });
     }
 
     fn programs(&self) -> Vec<Program> {
@@ -896,6 +942,7 @@ fn main(bootstrap: Handle) -> i32 {
         running: Vec::new(),
         managed: Vec::new(),
         graphics_owned: Vec::new(),
+        checked_exits: CheckedExits::default(),
     };
     desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());

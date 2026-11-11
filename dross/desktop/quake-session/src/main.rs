@@ -2,14 +2,19 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../native/src/session_spawn_native.rs"]
+mod native_spawn;
 use alloc::format;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use alloc::{string::String, vec::Vec};
 use dross_rt::{
     Error, Handle,
-    bootstrap::{self, Bootstrap, Builder},
+    bootstrap::{Bootstrap, Builder},
     println, sys,
 };
+#[cfg(not(target_arch = "aarch64"))]
+use dross_rt::bootstrap;
 type Result<T> = core::result::Result<T, Error>;
 
 fn require(ok: bool) -> Result<()> {
@@ -69,11 +74,11 @@ impl Drop for Server {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 struct Graphics {
     process: Handle,
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl Graphics {
     fn stop(&mut self) -> Result<()> {
         if self.process.0 == 0 {
@@ -88,7 +93,7 @@ impl Graphics {
         require(status == 0)
     }
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl Drop for Graphics {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
@@ -142,7 +147,7 @@ fn run(bootstrap: Handle) -> Result<()> {
     for required in ["files", "window", "client-image"] {
         image(&b, required)?;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     image(&b, "graphics-image")?;
     // The default path is a real local game. A demo is also useful for finite
     // correctness acceptance, and doesn't need a dedicated server.
@@ -176,7 +181,7 @@ fn run(bootstrap: Handle) -> Result<()> {
         require(port != 0)?;
         address = Some(format!("{ip}:{port}"));
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let (graphics_client, mut graphics) = {
         let (graphics_client, graphics_server) = sys::channel_create()?;
         let mut graphics_boot = dross_rt::protocol::gpu::connections(
@@ -226,7 +231,7 @@ fn run(bootstrap: Handle) -> Result<()> {
     {
         boot = dross_rt::protocol::gpu::connections(&b, boot)?;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         boot = boot.handle("graphics", graphics_client);
     }
@@ -249,19 +254,32 @@ fn run(bootstrap: Handle) -> Result<()> {
                 | "demo"
                 | "arg"
         ) {
+            #[cfg(target_arch = "aarch64")]
+            if matches!(key.as_str(), "gpu-backend" | "gpu-bus") { continue; }
             boot = boot.value(key, value);
         }
     }
     if let Some(address) = address {
         boot = boot.value("server", &address);
     }
+    #[cfg(target_arch = "aarch64")]
+    let started = {
+        require(b.handles.iter().filter(|(name, _)| name == "gpu").count() == 1)?;
+        boot = boot.value("gpu-backend", "vulkan");
+        let mut renderer = alloc::vec::Vec::new();
+        renderer.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+        let raw = dross_rt::protocol::gpu::connect(image(&b, "gpu")?)?;
+        // SAFETY: keep the new owned slot untyped until the native renderer's
+        // client verifies actual kernel Channel type and rights.
+        let owner: dross_rt::owned::OwnedHandle = unsafe { dross_rt::owned::OwnedHandle::from_raw(raw) };
+        boot = boot.handle("gpu", owner.as_handle().as_raw());
+        renderer.push(owner);
+        native_spawn::native(image(&b, "client-image")?, "oscar-quake-wgpu", boot, renderer)
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let started = bootstrap::spawn(image(&b, "client-image")?, "oscar-quake-wgpu", boot, u64::MAX);
     let mut client = Client {
-        process: bootstrap::spawn(
-            image(&b, "client-image")?,
-            "oscar-quake-wgpu",
-            boot,
-            u64::MAX,
-        )?,
+        process: started?,
         control,
     };
     let mut packet = [0; 32];
@@ -274,11 +292,11 @@ fn run(bootstrap: Handle) -> Result<()> {
         match sys::process_wait(client.process, 0) {
             Ok(status) => {
                 let result = client.finish(status);
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let drained = graphics.stop();
                 let stopped = server.as_mut().map_or(Ok(()), Server::stop);
                 result?;
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 drained?;
                 stopped?;
                 println!("ok: native Quake renderer and local server closed");
@@ -301,11 +319,11 @@ fn run(bootstrap: Handle) -> Result<()> {
         };
         if stopping {
             let result = client.stop();
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let drained = graphics.stop();
             let stopped = server.as_mut().map_or(Ok(()), Server::stop);
             result?;
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             drained?;
             stopped?;
             println!("ok: native Quake owned session stopped");

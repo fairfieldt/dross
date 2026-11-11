@@ -4,6 +4,8 @@
 
 extern crate alloc;
 
+pub mod routing;
+
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
 use oscar_ui::{
@@ -37,12 +39,14 @@ pub enum Reach {
     Assets,
     Network,
     Datagram,
+    /// A fresh restricted renderer connection, passed as `gpu`.
+    Gpu,
     /// It may start Linux programs of its own, through a helper the launcher gives it.
     Linux,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `source`, `assets`, `network`, `linux`, any together, or `-` for nothing.
+/// `files`, `source`, `assets`, `network`, `datagram`, `gpu`, `linux`, any together, or `-` for nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -66,6 +70,7 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
             "assets" => Reach::Assets,
             "network" => Reach::Network,
             "datagram" => Reach::Datagram,
+            "gpu" => Reach::Gpu,
             "linux" => Reach::Linux,
             _ => return None,
         };

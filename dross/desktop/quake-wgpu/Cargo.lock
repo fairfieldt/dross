@@ -54,6 +54,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "apple-agx-service"
+version = "0.1.0"
+
+[[package]]
 name = "approx"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -142,6 +146,13 @@ name = "block"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
+
+[[package]]
+name = "bootinfo"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
 
 [[package]]
 name = "bumpalo"
@@ -522,6 +533,27 @@ dependencies = [
 name = "dross-host"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-agx"
+version = "0.1.0"
+dependencies = [
+ "apple-agx-service",
+ "dross-abi",
+ "dross-c-runtime",
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-honeykrisp"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-abi",
+ "dross-host",
+ "dross-native-agx",
  "dross-rt",
 ]
 
@@ -1388,6 +1420,7 @@ dependencies = [
 name = "oscar-desktop-native"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
@@ -1429,6 +1462,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-native-honeykrisp",
  "dross-native-mesa",
  "dross-rt",
  "oscar-desktop",
