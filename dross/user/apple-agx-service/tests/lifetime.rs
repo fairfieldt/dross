@@ -265,6 +265,23 @@ fn per_client_names_and_owner_tickets_cannot_cross_realms_or_reuse_names() {
         Err(Error::Handle)
     );
 }
+
+#[test]
+fn owner_queue_and_vm_read_views_follow_typed_client_metadata() {
+    let alive = Arc::new(AtomicUsize::new(0));
+    let (mut a, avm, abo, aq) = mapped(&alive);
+    let (b, bvm, _, bq) = mapped(&alive);
+    assert_eq!(a.queue_vm(aq), Ok(avm));
+    assert_eq!(b.queue_vm(bq), Ok(bvm));
+    assert_eq!(a.queue_vm(abo), Err(Error::Handle));
+    let views: Vec<_> = a.owner_vm_bindings().collect();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].0, avm);
+    assert_eq!(views[0].1[0].bo, abo);
+    let ticket = a.prepare_queue_destroy(aq).unwrap();
+    drop(a.owner_commit_mutation(ticket).unwrap());
+    assert_eq!(a.queue_vm(aq), Err(Error::Handle));
+}
 #[test]
 fn sync_payload_replacement_and_host_signal_do_not_retire_hardware_work() {
     let alive = Arc::new(AtomicUsize::new(0));

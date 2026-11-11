@@ -274,6 +274,23 @@ impl<R> Client<R> {
     pub fn bindings(&self, vm: Id) -> Result<&[Mapping]> {
         Ok(&self.vm(vm)?.bindings)
     }
+    /// Authoritative open queue-to-VM relation in this client namespace.
+    pub fn queue_vm(&self, queue: Id) -> Result<Id> {
+        match self.object(queue)?.kind {
+            Kind::Queue { vm } => Ok(vm),
+            _ => Err(Error::Handle),
+        }
+    }
+    /// Owner-only read view for deferred closed-BO unbind. It grants no public
+    /// mapping query or mutation and never includes another client's records.
+    pub fn owner_vm_bindings(&self) -> impl Iterator<Item = (Id, &[Mapping])> {
+        self.objects
+            .iter()
+            .filter_map(|(&id, object)| match &object.kind {
+                Kind::Vm(vm) if object.open => Some((Id(id), vm.bindings.as_slice())),
+                _ => None,
+            })
+    }
     /// Owner-only retained lease lookup. Public-name validation still goes
     /// through the typed prepare/query methods; no wire request exposes `R`.
     pub fn owner_resource(&self, id: Id) -> Result<&R> {

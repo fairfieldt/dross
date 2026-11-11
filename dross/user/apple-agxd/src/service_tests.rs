@@ -1,0 +1,1391 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Explicit CPU test backend. No implementation here is a native GPU backend.
+use super::*;
+use apple_agx_service::wire::Point;
+use core::sync::atomic::AtomicBool;
+
+struct Pin {
+    pinned: AtomicBool,
+    aliases: AtomicUsize,
+    byte: u8,
+}
+struct Resource {
+    realm: RealmId,
+    kind: ObjectKind,
+    serial: u64,
+    bytes: u64,
+    pin: Arc<Pin>,
+}
+struct Memory {
+    handle: Handle,
+    pin: Arc<Pin>,
+}
+impl MemoryLease for Memory {
+    fn handle(&self) -> Handle {
+        self.handle
+    }
+}
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.pin.aliases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+enum Action {
+    Bind(Id, Vec<Mapping>),
+    DestroyVm(Id),
+    DestroyQueue,
+    UnbindObject,
+}
+struct Mutation {
+    realm: RealmId,
+    action: Action,
+    live: Arc<AtomicBool>,
+}
+struct Submission {
+    realm: RealmId,
+    serial: u64,
+    live: Arc<AtomicBool>,
+    published: bool,
+}
+struct Proof {
+    realm: RealmId,
+    serial: u64,
+}
+struct TestBackend {
+    ready: bool,
+    quiescent: bool,
+    next: u64,
+    next_memory: u32,
+    pins: Vec<Arc<Pin>>,
+    mutations: Vec<Arc<AtomicBool>>,
+    submissions: Vec<Arc<AtomicBool>>,
+    log: Vec<&'static str>,
+    actual: Vec<(RealmId, Id, Vec<Mapping>)>,
+    mapping_counts: Vec<usize>,
+    create_decision: Option<Decision>,
+    mutation_decision: Option<Decision>,
+    submit_decision: Option<Decision>,
+    create_prepare_error: Option<Errno>,
+    mutation_prepare_error: Option<Errno>,
+    submit_prepare_error: Option<Errno>,
+    fail_release_resource: bool,
+    fail_retire: bool,
+    complete: bool,
+    fault: bool,
+    observed_fence: Option<Snapshot>,
+}
+impl TestBackend {
+    fn new() -> Self {
+        Self {
+            ready: true,
+            quiescent: false,
+            next: 0,
+            next_memory: 20000,
+            pins: Vec::new(),
+            mutations: Vec::new(),
+            submissions: Vec::new(),
+            log: Vec::new(),
+            actual: Vec::new(),
+            mapping_counts: Vec::new(),
+            create_decision: None,
+            mutation_decision: None,
+            submit_decision: None,
+            create_prepare_error: None,
+            mutation_prepare_error: None,
+            submit_prepare_error: None,
+            fail_release_resource: false,
+            fail_retire: false,
+            complete: false,
+            fault: false,
+            observed_fence: None,
+        }
+    }
+    fn resource(&mut self, realm: RealmId, kind: ObjectKind, bytes: u64) -> Resource {
+        self.next += 1;
+        let pin = Arc::new(Pin {
+            pinned: AtomicBool::new(true),
+            aliases: AtomicUsize::new(0),
+            byte: 0x7b,
+        });
+        self.pins.push(pin.clone());
+        Resource {
+            realm,
+            kind,
+            serial: self.next,
+            bytes,
+            pin,
+        }
+    }
+    fn all_unpinned(&self) -> bool {
+        self.pins.iter().all(|p| !p.pinned.load(Ordering::Acquire))
+    }
+}
+impl Backend for TestBackend {
+    type Resource = Resource;
+    type Mutation = Mutation;
+    type Submission = Submission;
+    type CompletionProof = Proof;
+    type BoMemory = Memory;
+    fn contract(&mut self) -> Result<Contract, Errno> {
+        if !self.ready {
+            return Err(-95);
+        }
+        Ok(Contract {
+            hello: Hello {
+                uapi_sha256: wire::MESA_UAPI_SHA256,
+                features: wire::REQUIRED_MESA_FEATURES,
+                major: 1,
+                minor: 2,
+                patch: 3,
+                name: "asahi".into(),
+                date: "cpu fixture".into(),
+                description: "explicit test backend".into(),
+                compatible: "test,cpu-only".into(),
+            },
+            limits: lifetime::Limits {
+                vm_start: 1 << 32,
+                vm_end: 1 << 39,
+                kernel_min_bytes: 32 << 30,
+                allocation_budget: 1 << 30,
+                max_commands: 64,
+                max_attachments: 64,
+            },
+        })
+    }
+    fn parameters(&mut self, bytes: u32) -> Result<(u32, Vec<u8>), Errno> {
+        Ok((8, alloc::vec![0x61; bytes.min(8) as usize]))
+    }
+    fn capability(&mut self, capability: u64) -> Result<u64, Errno> {
+        if matches!(capability, 0x13 | 0x14) {
+            Ok(1)
+        } else {
+            Err(-95)
+        }
+    }
+    fn gpu_time(&mut self) -> Result<u64, Errno> {
+        Ok(0xabcdef1234)
+    }
+    fn prepare_create(
+        &mut self,
+        realm: RealmId,
+        create: Create<'_, Resource>,
+    ) -> Result<Resource, PrepareFailure<Resource>> {
+        self.log.push("prepare-create");
+        let (kind, bytes) = match create {
+            Create::Vm { .. } => (ObjectKind::Vm, 0),
+            Create::Bo { bytes, vm, .. } => {
+                if let Some((_, resource)) = vm {
+                    assert_eq!(resource.realm, realm);
+                    assert_eq!(resource.kind, ObjectKind::Vm);
+                }
+                (ObjectKind::Bo, bytes)
+            }
+            Create::Queue { resource, .. } => {
+                assert_eq!(resource.kind, ObjectKind::Vm);
+                assert_eq!(resource.realm, realm);
+                (ObjectKind::Queue, 0)
+            }
+            Create::Timestamp { resource, .. } => {
+                assert_eq!(resource.kind, ObjectKind::Bo);
+                assert_eq!(resource.realm, realm);
+                (ObjectKind::Timestamp, 0)
+            }
+        };
+        let resource = self.resource(realm, kind, bytes);
+        if let Some(errno) = self.create_prepare_error.take() {
+            return Err(PrepareFailure {
+                errno,
+                retained: Some(resource),
+            });
+        }
+        Ok(resource)
+    }
+    fn commit_create(
+        &mut self,
+        realm: RealmId,
+        _: Id,
+        kind: ObjectKind,
+        resource: &Resource,
+    ) -> Decision {
+        assert_eq!(resource.realm, realm);
+        assert_eq!(resource.kind, kind);
+        self.log.push("commit-create");
+        self.create_decision.take().unwrap_or(Decision::Committed)
+    }
+    fn release_unpublished_resource(
+        &mut self,
+        realm: RealmId,
+        resource: &Resource,
+    ) -> Result<(), Errno> {
+        assert_eq!(resource.realm, realm);
+        self.log.push("release-unpublished-resource");
+        if self.fail_release_resource {
+            return Err(-5);
+        }
+        assert!(resource.pin.pinned.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn release_quiescent_resource(
+        &mut self,
+        realm: RealmId,
+        resource: &Resource,
+    ) -> Result<(), Errno> {
+        assert_eq!(resource.realm, realm);
+        self.log.push("release-quiescent-resource");
+        if self.fail_release_resource {
+            return Err(-5);
+        }
+        assert!(resource.pin.pinned.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn bo_memory(&mut self, realm: RealmId, resource: &Resource) -> Result<Memory, Errno> {
+        assert_eq!(resource.realm, realm);
+        assert_eq!(resource.kind, ObjectKind::Bo);
+        assert!(resource.pin.pinned.load(Ordering::Acquire));
+        self.log.push("bo-memory");
+        self.next_memory += 1;
+        resource.pin.aliases.fetch_add(1, Ordering::AcqRel);
+        Ok(Memory {
+            handle: Handle(self.next_memory),
+            pin: resource.pin.clone(),
+        })
+    }
+    fn prepare_mutation(
+        &mut self,
+        resources: Resources<'_, Resource>,
+        mutation: MutationView<'_>,
+    ) -> Result<Mutation, PrepareFailure<Mutation>> {
+        self.log.push("prepare-mutation");
+        let action = match mutation {
+            MutationView::Bind { vm, bindings } => {
+                resources.vm(vm).unwrap();
+                for binding in bindings {
+                    resources.retained(binding.bo).unwrap();
+                }
+                Action::Bind(vm, bindings.to_vec())
+            }
+            MutationView::DestroyVm { vm } => {
+                resources.vm(vm).unwrap();
+                Action::DestroyVm(vm)
+            }
+            MutationView::DestroyQueue { queue } => {
+                resources.queue(queue).unwrap();
+                Action::DestroyQueue
+            }
+            MutationView::UnbindObject { object } => {
+                resources.timestamp(object).unwrap();
+                Action::UnbindObject
+            }
+        };
+        let live = Arc::new(AtomicBool::new(true));
+        self.mutations.push(live.clone());
+        let mutation = Mutation {
+            realm: resources.realm(),
+            action,
+            live,
+        };
+        if let Some(errno) = self.mutation_prepare_error.take() {
+            return Err(PrepareFailure {
+                errno,
+                retained: Some(mutation),
+            });
+        }
+        Ok(mutation)
+    }
+    fn commit_mutation(&mut self, realm: RealmId, mutation: &mut Mutation) -> Decision {
+        assert_eq!(realm, mutation.realm);
+        self.log.push("commit-mutation");
+        let decision = self.mutation_decision.take().unwrap_or(Decision::Committed);
+        if !matches!(decision, Decision::RejectedUnpublished(_)) {
+            match &mutation.action {
+                Action::Bind(vm, bindings) => {
+                    self.actual.retain(|(r, id, _)| *r != realm || id != vm);
+                    self.actual.push((realm, *vm, bindings.clone()));
+                }
+                Action::DestroyVm(vm) => self.actual.retain(|(r, id, _)| *r != realm || id != vm),
+                _ => {}
+            }
+        }
+        decision
+    }
+    fn finish_committed_mutation(
+        &mut self,
+        realm: RealmId,
+        mutation: &mut Mutation,
+    ) -> Result<(), Errno> {
+        assert_eq!(realm, mutation.realm);
+        self.log.push("finish-mutation");
+        assert!(mutation.live.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn release_unpublished_mutation(
+        &mut self,
+        realm: RealmId,
+        mutation: &mut Mutation,
+    ) -> Result<(), Errno> {
+        assert_eq!(realm, mutation.realm);
+        self.log.push("release-unpublished-mutation");
+        assert!(mutation.live.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn release_quiescent_mutation(
+        &mut self,
+        realm: RealmId,
+        mutation: &mut Mutation,
+    ) -> Result<(), Errno> {
+        assert!(self.quiescent);
+        assert_eq!(realm, mutation.realm);
+        self.log.push("release-quiescent-mutation");
+        assert!(mutation.live.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn prepare_submission(
+        &mut self,
+        resources: Resources<'_, Resource>,
+        request: &Request,
+        _: &[Snapshot],
+    ) -> Result<Submission, PrepareFailure<Submission>> {
+        assert_eq!(
+            resources.client.active_jobs(),
+            1 + self
+                .submissions
+                .iter()
+                .filter(|s| s.load(Ordering::Acquire))
+                .count()
+        );
+        let Request::Submit { queue, .. } = request else {
+            panic!("not submit");
+        };
+        let (queue, vm) = resources.queue(Id::from_raw(*queue)).unwrap();
+        assert_eq!(queue.realm, resources.realm());
+        resources.vm(vm).unwrap();
+        self.mapping_counts
+            .push(resources.bindings(vm).unwrap().len());
+        self.log.push("prepare-submission");
+        self.next += 1;
+        let live = Arc::new(AtomicBool::new(true));
+        self.submissions.push(live.clone());
+        let submission = Submission {
+            realm: resources.realm(),
+            serial: self.next,
+            live,
+            published: false,
+        };
+        if let Some(errno) = self.submit_prepare_error.take() {
+            return Err(PrepareFailure {
+                errno,
+                retained: Some(submission),
+            });
+        }
+        Ok(submission)
+    }
+    fn publish_submission(&mut self, realm: RealmId, submission: &mut Submission) -> Decision {
+        assert_eq!(realm, submission.realm);
+        self.log.push("publish-submission");
+        let decision = self.submit_decision.take().unwrap_or(Decision::Committed);
+        if !matches!(decision, Decision::RejectedUnpublished(_)) {
+            submission.published = true;
+        }
+        decision
+    }
+    fn release_unpublished_submission(
+        &mut self,
+        realm: RealmId,
+        submission: &mut Submission,
+    ) -> Result<(), Errno> {
+        assert_eq!(realm, submission.realm);
+        assert!(!submission.published);
+        self.log.push("release-unpublished-submission");
+        assert!(submission.live.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn poll_submission(
+        &mut self,
+        realm: RealmId,
+        submission: &mut Submission,
+    ) -> Completion<Proof> {
+        assert_eq!(realm, submission.realm);
+        assert!(submission.published);
+        self.log.push("poll-submission");
+        if self.fault {
+            Completion::Fault(-5)
+        } else if self.complete {
+            Completion::Verified(Proof {
+                realm,
+                serial: submission.serial,
+            })
+        } else {
+            Completion::Pending
+        }
+    }
+    fn retire_completed_submission(
+        &mut self,
+        realm: RealmId,
+        submission: &mut Submission,
+        proof: Proof,
+    ) -> Result<(), Errno> {
+        assert_eq!(realm, submission.realm);
+        assert_eq!(proof.realm, realm);
+        assert_eq!(proof.serial, submission.serial);
+        if let Some(fence) = &self.observed_fence {
+            assert!(
+                !fence.is_signaled(),
+                "backend proof must precede fence signal"
+            );
+        }
+        self.log.push("retire-completed");
+        if self.fail_retire {
+            return Err(-5);
+        }
+        assert!(submission.live.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn release_quiescent_submission(
+        &mut self,
+        realm: RealmId,
+        submission: &mut Submission,
+    ) -> Result<(), Errno> {
+        assert!(self.quiescent);
+        assert_eq!(realm, submission.realm);
+        self.log.push("release-quiescent-submission");
+        assert!(submission.live.swap(false, Ordering::AcqRel));
+        Ok(())
+    }
+    fn verify_connection_quiescence(&mut self, realm: RealmId) -> Result<(), Errno> {
+        self.log.push("verify-quiescence");
+        if !self.quiescent {
+            return Err(-16);
+        }
+        self.actual.retain(|(r, _, _)| *r != realm);
+        Ok(())
+    }
+}
+
+fn enqueue(c: &mut Connection<TestBackend>, id: u64, request: Request, now: u64) -> ReplyToken {
+    c.enqueue(
+        Call::direct(RequestPacket {
+            request_id: id,
+            request,
+        }),
+        now,
+    )
+    .ok()
+    .unwrap()
+}
+fn answer(
+    c: &mut Connection<TestBackend>,
+    b: &mut TestBackend,
+    id: u64,
+    request: Request,
+    now: u64,
+) -> Answer<Memory> {
+    enqueue(c, id, request, now);
+    c.poll(b, now);
+    let a = c.take_answer().expect("expected immediate answer");
+    assert_eq!(a.packet.request_id, id);
+    c.finish_reply(a.token, true).unwrap();
+    a
+}
+fn request(
+    c: &mut Connection<TestBackend>,
+    b: &mut TestBackend,
+    id: u64,
+    request: Request,
+    now: u64,
+) -> Reply {
+    answer(c, b, id, request, now).packet.result.unwrap()
+}
+fn setup() -> (
+    Connection<TestBackend>,
+    TestBackend,
+    Arc<Admission>,
+    u32,
+    u32,
+    u32,
+) {
+    let mut b = TestBackend::new();
+    let admission = Admission::new();
+    let mut c = Connection::new(&mut b, admission.clone()).ok().unwrap();
+    let Reply::VmCreated(vm) = request(
+        &mut c,
+        &mut b,
+        1,
+        Request::VmCreate {
+            kernel_start: (1 << 39) - (32 << 30),
+            kernel_end: 1 << 39,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    let Reply::BoCreated { bo, .. } = request(
+        &mut c,
+        &mut b,
+        2,
+        Request::BoCreate {
+            size: wire::GRANULE,
+            flags: 0,
+            vm: 0,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    let Reply::QueueCreated(queue) = request(
+        &mut c,
+        &mut b,
+        3,
+        Request::QueueCreate {
+            vm,
+            priority: 1,
+            usc_base: 1 << 32,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        request(
+            &mut c,
+            &mut b,
+            4,
+            Request::VmBind {
+                vm,
+                binds: alloc::vec![Bind {
+                    flags: 6,
+                    bo,
+                    offset: 0,
+                    bytes: wire::GRANULE,
+                    address: 1 << 33
+                }]
+            },
+            0
+        ),
+        Reply::Empty
+    );
+    (c, b, admission, vm, bo, queue)
+}
+fn sync(c: &mut Connection<TestBackend>, b: &mut TestBackend, id: u64) -> u32 {
+    let Reply::SyncCreated(sync) = request(c, b, id, Request::SyncCreate { signaled: false }, 0)
+    else {
+        panic!()
+    };
+    sync
+}
+fn submit(queue: u32, output: u32) -> Request {
+    Request::Submit {
+        queue,
+        in_sync_count: 0,
+        syncs: alloc::vec![wire::SubmitSync {
+            timeline: true,
+            point: Point {
+                handle: output,
+                value: 1
+            }
+        }],
+        commands: alloc::vec![1, 0, 0, 0, 255, 255, 255, 255],
+    }
+}
+
+#[test]
+fn admission_and_identity_require_backend_contract_and_cpu_sync_can_progress_unordered() {
+    let mut b = TestBackend::new();
+    b.ready = false;
+    let admission = Admission::new();
+    assert!(matches!(
+        Connection::new(&mut b, admission.clone()),
+        Err(-95)
+    ));
+    assert_eq!(admission.clients(), 0);
+    b.ready = true;
+    let mut c = Connection::new(&mut b, admission.clone()).ok().unwrap();
+    let Reply::Hello(hello) = request(&mut c, &mut b, 1, Request::Hello, 0) else {
+        panic!()
+    };
+    assert_eq!(hello.compatible, "test,cpu-only");
+    assert_eq!(
+        request(&mut c, &mut b, 2, Request::GetTime, 0),
+        Reply::Time(0xabcdef1234)
+    );
+    assert_eq!(
+        request(&mut c, &mut b, 3, Request::GetParams { size: 4 }, 0),
+        Reply::Params {
+            reported_size: 8,
+            bytes: alloc::vec![0x61; 4]
+        }
+    );
+    let s = sync(&mut c, &mut b, 4);
+    enqueue(
+        &mut c,
+        90,
+        Request::SyncWait {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: s,
+                value: 0
+            }],
+            flags: sync::WAIT_FOR_SUBMIT,
+            absolute_timeout_ns: 100,
+        },
+        0,
+    );
+    c.poll(&mut b, 0);
+    assert!(c.take_answer().is_none());
+    assert_eq!(
+        request(
+            &mut c,
+            &mut b,
+            5,
+            Request::SyncSignal {
+                timeline: false,
+                points: alloc::vec![Point {
+                    handle: s,
+                    value: 0
+                }]
+            },
+            1
+        ),
+        Reply::Empty
+    );
+    c.poll(&mut b, 1);
+    let a = c.take_answer().unwrap();
+    assert_eq!(a.packet.request_id, 90);
+    assert_eq!(a.packet.result, Ok(Reply::Wait { first_signaled: 0 }));
+    c.finish_reply(a.token, true).unwrap();
+    assert!(b.log.is_empty(), "CPU sync is not a hardware success stub");
+}
+
+#[test]
+fn create_rejection_rolls_back_but_unknown_creation_waits_for_verified_quiescence() {
+    for unknown in [false, true] {
+        let mut b = TestBackend::new();
+        let pool = Admission::new();
+        let mut c = Connection::new(&mut b, pool.clone()).ok().unwrap();
+        b.create_decision = Some(if unknown {
+            Decision::Unknown(-5)
+        } else {
+            Decision::RejectedUnpublished(-12)
+        });
+        let a = answer(
+            &mut c,
+            &mut b,
+            1,
+            Request::BoCreate {
+                size: wire::GRANULE,
+                flags: 0,
+                vm: 0,
+            },
+            0,
+        );
+        assert_eq!(a.packet.result, Err(if unknown { LOST } else { -12 }));
+        if unknown {
+            assert!(c.is_lost());
+            assert!(!b.all_unpinned());
+            assert_eq!(c.owner_release_after_quiescence(&mut b), Err(-16));
+            assert_eq!(pool.clients(), 1);
+            b.quiescent = true;
+            c.owner_release_after_quiescence(&mut b).unwrap();
+            assert!(b.all_unpinned());
+            assert_eq!(pool.clients(), 0);
+        } else {
+            assert!(!c.is_lost());
+            assert!(b.all_unpinned());
+            assert_eq!(c.client.allocation_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn mutation_rejection_preserves_metadata_and_unknown_retains_plan() {
+    let (mut c, mut b, _, vm, _, _) = setup();
+    let before = c.client.bindings(Id::from_raw(vm)).unwrap().to_vec();
+    let unbind = || Request::VmBind {
+        vm,
+        binds: alloc::vec![Bind {
+            flags: 1,
+            bo: 0,
+            offset: 0,
+            bytes: wire::GRANULE,
+            address: 1 << 33
+        }],
+    };
+    b.mutation_decision = Some(Decision::RejectedUnpublished(-12));
+    assert_eq!(
+        answer(&mut c, &mut b, 10, unbind(), 0).packet.result,
+        Err(-12)
+    );
+    assert_eq!(c.client.bindings(Id::from_raw(vm)).unwrap(), before);
+    assert!(!c.is_lost());
+    b.mutation_decision = Some(Decision::Unknown(-5));
+    assert_eq!(
+        answer(&mut c, &mut b, 11, unbind(), 0).packet.result,
+        Err(LOST)
+    );
+    assert!(c.is_lost());
+    assert_eq!(c.retained_mutations.len(), 1);
+    assert_eq!(c.client.bindings(Id::from_raw(vm)).unwrap(), before);
+    assert!(b.mutations.last().unwrap().load(Ordering::Acquire));
+    b.quiescent = true;
+    c.owner_release_after_quiescence(&mut b).unwrap();
+    assert!(b.all_unpinned());
+    assert!(b.mutations.iter().all(|m| !m.load(Ordering::Acquire)));
+}
+
+#[test]
+fn submit_commit_needs_genuine_completion_before_fence_and_job_retirement() {
+    let (mut c, mut b, _, _, _, queue) = setup();
+    let out = sync(&mut c, &mut b, 5);
+    assert_eq!(
+        request(&mut c, &mut b, 6, submit(queue, out), 0),
+        Reply::Empty
+    );
+    let snapshot = c
+        .sync
+        .resolve(Point {
+            handle: out,
+            value: 1,
+        })
+        .unwrap();
+    assert!(!snapshot.is_signaled());
+    assert_eq!(c.active_jobs(), 1);
+    assert!(b.submissions.last().unwrap().load(Ordering::Acquire));
+    b.observed_fence = Some(snapshot.clone());
+    b.complete = true;
+    c.poll(&mut b, 1);
+    assert!(snapshot.is_signaled());
+    assert_eq!(c.active_jobs(), 0);
+    assert_eq!(c.retained_rpc_bytes(), 0);
+    assert!(
+        !b.all_unpinned(),
+        "open BO/VM/queue backing outlives completion"
+    );
+}
+
+#[test]
+fn rejected_submission_cancels_only_unpublished_state_and_unknown_keeps_custody() {
+    for unknown in [false, true] {
+        let (mut c, mut b, _, _, _, queue) = setup();
+        let out = sync(&mut c, &mut b, 5);
+        b.submit_decision = Some(if unknown {
+            Decision::Unknown(-5)
+        } else {
+            Decision::RejectedUnpublished(-22)
+        });
+        let a = answer(&mut c, &mut b, 6, submit(queue, out), 0);
+        assert_eq!(a.packet.result, Err(if unknown { LOST } else { -22 }));
+        assert_eq!(c.active_jobs(), usize::from(unknown));
+        assert_eq!(c.sync.pending_outputs(), usize::from(unknown));
+        assert_eq!(
+            b.submissions.last().unwrap().load(Ordering::Acquire),
+            unknown
+        );
+        if unknown {
+            assert!(c.is_lost());
+            assert!(c.retained_rpc_bytes() != 0);
+        } else {
+            assert!(!c.is_lost());
+            assert_eq!(c.retained_rpc_bytes(), 0);
+            assert!(matches!(
+                c.sync.resolve(Point {
+                    handle: out,
+                    value: 1
+                }),
+                Err(sync::Error::Invalid)
+            ));
+        }
+    }
+}
+
+#[test]
+fn fault_or_retirement_failure_does_not_signal_and_reset_does_not_fake_completion() {
+    for failed_retirement in [false, true] {
+        let (mut c, mut b, pool, _, _, queue) = setup();
+        let out = sync(&mut c, &mut b, 5);
+        request(&mut c, &mut b, 6, submit(queue, out), 0);
+        let snapshot = c
+            .sync
+            .resolve(Point {
+                handle: out,
+                value: 1,
+            })
+            .unwrap();
+        b.complete = failed_retirement;
+        b.fail_retire = failed_retirement;
+        b.fault = !failed_retirement;
+        c.poll(&mut b, 1);
+        assert!(c.is_lost());
+        assert!(!snapshot.is_signaled());
+        assert_eq!(c.active_jobs(), 1);
+        assert_eq!(c.owner_release_after_quiescence(&mut b), Err(-16));
+        assert_eq!(pool.clients(), 1);
+        b.quiescent = true;
+        c.owner_release_after_quiescence(&mut b).unwrap();
+        assert!(b.all_unpinned());
+        assert_eq!(pool.clients(), 0);
+        assert_eq!(pool.bytes(), 0);
+        assert!(!snapshot.is_signaled());
+    }
+}
+
+#[test]
+fn vm_mutation_drains_existing_job_and_gates_new_submits_in_arrival_order() {
+    let (mut c, mut b, _, vm, _, queue) = setup();
+    let out = sync(&mut c, &mut b, 5);
+    request(&mut c, &mut b, 6, submit(queue, out), 0);
+    enqueue(
+        &mut c,
+        90,
+        Request::VmBind {
+            vm,
+            binds: alloc::vec![Bind {
+                flags: 1,
+                bo: 0,
+                offset: 0,
+                bytes: wire::GRANULE,
+                address: 1 << 33
+            }],
+        },
+        1,
+    );
+    c.poll(&mut b, 1);
+    assert!(c.take_answer().is_none());
+    enqueue(
+        &mut c,
+        3,
+        Request::Submit {
+            queue,
+            in_sync_count: 0,
+            syncs: Vec::new(),
+            commands: alloc::vec![1, 0, 0, 0, 255, 255, 255, 255],
+        },
+        2,
+    );
+    c.poll(&mut b, 2);
+    assert!(c.take_answer().is_none());
+    assert_eq!(b.mapping_counts, alloc::vec![1]);
+    b.complete = true;
+    c.poll(&mut b, 3);
+    let a = c.take_answer().unwrap();
+    assert_eq!(a.packet.request_id, 90);
+    assert_eq!(a.packet.result, Ok(Reply::Empty));
+    c.finish_reply(a.token, true).unwrap();
+    let a = c.take_answer().unwrap();
+    assert_eq!(a.packet.request_id, 3);
+    assert_eq!(a.packet.result, Ok(Reply::Empty));
+    c.finish_reply(a.token, true).unwrap();
+    assert_eq!(b.mapping_counts, alloc::vec![1, 0]);
+}
+
+#[test]
+fn expired_mutation_stays_unpublished_even_if_old_job_finishes_on_late_poll() {
+    let (mut c, mut b, _, vm, _, queue) = setup();
+    let out = sync(&mut c, &mut b, 5);
+    request(&mut c, &mut b, 6, submit(queue, out), 0);
+    let commits = b.log.iter().filter(|e| **e == "commit-mutation").count();
+    enqueue(
+        &mut c,
+        7,
+        Request::VmBind {
+            vm,
+            binds: Vec::new(),
+        },
+        1,
+    );
+    c.poll(&mut b, 1);
+    b.complete = true;
+    c.poll(&mut b, DRAIN_NS + 2);
+    let a = c.take_answer().unwrap();
+    assert_eq!(a.packet.result, Err(TIMED_OUT));
+    assert_eq!(c.active_jobs(), 0);
+    assert_eq!(
+        b.log.iter().filter(|e| **e == "commit-mutation").count(),
+        commits
+    );
+    assert!(!c.is_lost());
+}
+
+#[test]
+fn bo_close_defers_real_unbind_and_ordinary_reply_lease_survives_hardware_unpin() {
+    let (mut c, mut b, _, vm, bo, queue) = setup();
+    let mapped = answer(&mut c, &mut b, 5, Request::BoMap { bo }, 0)
+        .memory
+        .unwrap();
+    let handle = mapped.memory.handle();
+    let pin = mapped.memory.pin.clone();
+    let out = sync(&mut c, &mut b, 6);
+    request(&mut c, &mut b, 7, submit(queue, out), 0);
+    assert_eq!(
+        request(&mut c, &mut b, 8, Request::BoClose { bo }, 1),
+        Reply::Empty
+    );
+    assert_eq!(
+        c.client.bo_size(Id::from_raw(bo)),
+        Err(lifetime::Error::Handle)
+    );
+    assert!(pin.pinned.load(Ordering::Acquire));
+    assert_eq!(c.client.bindings(Id::from_raw(vm)).unwrap().len(), 1);
+    b.complete = true;
+    c.poll(&mut b, 2);
+    assert!(!pin.pinned.load(Ordering::Acquire));
+    assert!(c.client.bindings(Id::from_raw(vm)).unwrap().is_empty());
+    assert!(c.closed.is_empty());
+    assert_eq!(mapped.memory.handle(), handle);
+    assert_eq!(mapped.memory.pin.byte, 0x7b);
+    assert_eq!(pin.aliases.load(Ordering::Acquire), 1);
+    drop(mapped);
+    assert_eq!(pin.aliases.load(Ordering::Acquire), 0);
+    assert_eq!(
+        request(
+            &mut c,
+            &mut b,
+            9,
+            Request::Submit {
+                queue,
+                in_sync_count: 0,
+                syncs: Vec::new(),
+                commands: alloc::vec![1, 0, 0, 0, 255, 255, 255, 255]
+            },
+            3
+        ),
+        Reply::Empty
+    );
+}
+
+#[test]
+fn cross_client_names_and_reply_tokens_resolve_only_in_their_own_realm() {
+    let (mut a, mut b, pool, _, bo, _) = setup();
+    let mut other = Connection::new(&mut b, pool).ok().unwrap();
+    assert_ne!(a.realm(), other.realm());
+    assert_eq!(
+        answer(&mut other, &mut b, 1, Request::BoMap { bo }, 0)
+            .packet
+            .result,
+        Err(-2)
+    );
+    let token = enqueue(&mut a, 2, Request::GetTime, 0);
+    assert_eq!(other.finish_reply(token, true), Err(INVALID));
+    a.poll(&mut b, 0);
+    let a_reply = a.take_answer().unwrap();
+    assert_eq!(a_reply.packet.request_id, 2);
+    assert!(
+        a.enqueue(
+            Call::direct(RequestPacket {
+                request_id: 2,
+                request: Request::GetTime
+            }),
+            0
+        )
+        .is_err()
+    );
+    a.finish_reply(a_reply.token, false).unwrap();
+    assert!(a.is_lost());
+    assert!(!b.all_unpinned());
+}
+
+#[test]
+fn close_cleanup_round_robin_cannot_be_starved_by_timestamp_retained_bos() {
+    let (mut c, mut b, _, vm, first, _) = setup();
+    // First remove the setup BO's mapping so it can be one of the retained set.
+    request(
+        &mut c,
+        &mut b,
+        5,
+        Request::VmBind {
+            vm,
+            binds: alloc::vec![Bind {
+                flags: 1,
+                bo: 0,
+                offset: 0,
+                bytes: wire::GRANULE,
+                address: 1 << 33
+            }],
+        },
+        0,
+    );
+    let mut id = 100;
+    for index in 0..MAX_CALLS {
+        let bo = if index == 0 {
+            first
+        } else {
+            id += 1;
+            let Reply::BoCreated { bo, .. } = request(
+                &mut c,
+                &mut b,
+                id,
+                Request::BoCreate {
+                    size: wire::GRANULE,
+                    flags: 0,
+                    vm: 0,
+                },
+                0,
+            ) else {
+                panic!()
+            };
+            bo
+        };
+        id += 1;
+        request(
+            &mut c,
+            &mut b,
+            id,
+            Request::ObjectBind {
+                bo,
+                offset: 0,
+                bytes: 8,
+            },
+            0,
+        );
+        id += 1;
+        request(&mut c, &mut b, id, Request::BoClose { bo }, 0);
+    }
+    id += 1;
+    let Reply::BoCreated { bo, .. } = request(
+        &mut c,
+        &mut b,
+        id,
+        Request::BoCreate {
+            size: wire::GRANULE,
+            flags: 0,
+            vm: 0,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    id += 1;
+    request(
+        &mut c,
+        &mut b,
+        id,
+        Request::VmBind {
+            vm,
+            binds: alloc::vec![Bind {
+                flags: 6,
+                bo,
+                offset: 0,
+                bytes: wire::GRANULE,
+                address: 1 << 33
+            }],
+        },
+        0,
+    );
+    id += 1;
+    request(&mut c, &mut b, id, Request::BoClose { bo }, 0);
+    for now in 1..4 {
+        c.poll(&mut b, now);
+    }
+    assert!(c.client.bindings(Id::from_raw(vm)).unwrap().is_empty());
+    assert_eq!(c.closed.len(), MAX_CALLS);
+}
+
+#[test]
+fn unpublished_preparation_failure_returns_partial_backing_to_real_rollback_hook() {
+    let (mut c, mut b, _, vm, _, queue) = setup();
+    b.create_prepare_error = Some(-12);
+    assert_eq!(
+        answer(
+            &mut c,
+            &mut b,
+            5,
+            Request::BoCreate {
+                size: wire::GRANULE,
+                flags: 0,
+                vm: 0
+            },
+            0
+        )
+        .packet
+        .result,
+        Err(-12)
+    );
+    assert!(!b.pins.last().unwrap().pinned.load(Ordering::Acquire));
+    b.mutation_prepare_error = Some(-12);
+    assert_eq!(
+        answer(
+            &mut c,
+            &mut b,
+            6,
+            Request::VmBind {
+                vm,
+                binds: Vec::new()
+            },
+            0
+        )
+        .packet
+        .result,
+        Err(-12)
+    );
+    assert!(!b.mutations.last().unwrap().load(Ordering::Acquire));
+    let out = sync(&mut c, &mut b, 7);
+    b.submit_prepare_error = Some(-12);
+    assert_eq!(
+        answer(&mut c, &mut b, 8, submit(queue, out), 0)
+            .packet
+            .result,
+        Err(-12)
+    );
+    assert_eq!(c.active_jobs(), 0);
+    assert_eq!(c.sync.pending_outputs(), 0);
+    assert!(!b.submissions.last().unwrap().load(Ordering::Acquire));
+}
+
+#[test]
+fn permits_active_calls_and_rpc_capacity_are_bounded_and_unknown_drop_is_not_reclaim() {
+    let mut b = TestBackend::new();
+    let pool = Admission::new();
+    let mut connections: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| Connection::new(&mut b, pool.clone()).ok().unwrap())
+        .collect();
+    assert!(matches!(
+        Connection::new(&mut b, pool.clone()),
+        Err(NO_MEMORY)
+    ));
+    assert_eq!(pool.clients(), MAX_CONNECTIONS);
+    for id in 1..=MAX_CALLS as u64 {
+        enqueue(&mut connections[0], id, Request::GetTime, 0);
+    }
+    assert!(
+        connections[0]
+            .enqueue(
+                Call::direct(RequestPacket {
+                    request_id: 999,
+                    request: Request::GetTime
+                }),
+                0
+            )
+            .is_err()
+    );
+    assert!(pool.bytes() <= MAX_GLOBAL_RPC_BYTES);
+    let before = pool.bytes();
+    drop(connections.remove(0));
+    assert_eq!(pool.clients(), MAX_CONNECTIONS);
+    assert_eq!(pool.bytes(), before);
+    assert!(
+        matches!(Connection::new(&mut b, pool.clone()), Err(NO_MEMORY)),
+        "dropping a realm is not hardware quiescence"
+    );
+    b.quiescent = true;
+    for connection in &mut connections {
+        connection.owner_release_after_quiescence(&mut b).unwrap();
+    }
+    assert_eq!(
+        pool.clients(),
+        1,
+        "intentionally dropped unknown realm remains charged"
+    );
+}
+
+#[test]
+fn dependency_wait_accepts_host_signals_without_fake_retirement_and_expires_unpublished() {
+    let (mut c, mut b, _, _, _, queue) = setup();
+    let input = sync(&mut c, &mut b, 5);
+    let output = sync(&mut c, &mut b, 6);
+    request(&mut c, &mut b, 7, submit(queue, input), 0);
+    let old = c
+        .sync
+        .resolve(Point {
+            handle: input,
+            value: 1,
+        })
+        .unwrap();
+    enqueue(
+        &mut c,
+        90,
+        Request::Submit {
+            queue,
+            in_sync_count: 1,
+            syncs: alloc::vec![
+                wire::SubmitSync {
+                    timeline: true,
+                    point: Point {
+                        handle: input,
+                        value: 1
+                    }
+                },
+                wire::SubmitSync {
+                    timeline: true,
+                    point: Point {
+                        handle: output,
+                        value: 1
+                    }
+                }
+            ],
+            commands: alloc::vec![1, 0, 0, 0, 255, 255, 255, 255],
+        },
+        1,
+    );
+    c.poll(&mut b, 1);
+    assert!(c.take_answer().is_none());
+    assert_eq!(c.active_jobs(), 2);
+    assert_eq!(
+        b.log
+            .iter()
+            .filter(|event| **event == "publish-submission")
+            .count(),
+        1
+    );
+    request(
+        &mut c,
+        &mut b,
+        8,
+        Request::SyncSignal {
+            timeline: false,
+            points: alloc::vec![Point {
+                handle: input,
+                value: 0
+            }],
+        },
+        2,
+    );
+    assert!(!old.is_signaled());
+    assert_eq!(c.active_jobs(), 2);
+    b.complete = true;
+    c.poll(&mut b, DRAIN_NS + 2);
+    let a = c.take_answer().unwrap();
+    assert_eq!(a.packet.request_id, 90);
+    assert_eq!(a.packet.result, Err(TIMED_OUT));
+    assert_eq!(c.active_jobs(), 0);
+    assert!(old.is_signaled());
+    assert_eq!(c.sync.pending_outputs(), 0);
+    assert_eq!(
+        b.log
+            .iter()
+            .filter(|event| **event == "publish-submission")
+            .count(),
+        1
+    );
+    assert!(matches!(
+        c.sync.resolve(Point {
+            handle: output,
+            value: 1
+        }),
+        Err(sync::Error::Invalid)
+    ));
+}
+
+#[test]
+fn backend_busy_is_retried_unpublished_and_never_reported_as_routine_busy() {
+    let (mut c, mut b, _, _, _, queue) = setup();
+    let out = sync(&mut c, &mut b, 5);
+    b.submit_decision = Some(Decision::RejectedUnpublished(-16));
+    enqueue(&mut c, 6, submit(queue, out), 0);
+    c.poll(&mut b, 0);
+    assert!(c.take_answer().is_none());
+    assert_eq!(c.active_jobs(), 0);
+    assert_eq!(c.sync.pending_outputs(), 0);
+    assert_eq!(c.pending_calls(), 1);
+    c.poll(&mut b, 1);
+    let a = c.take_answer().unwrap();
+    assert_eq!(a.packet.result, Ok(Reply::Empty));
+    assert_eq!(c.active_jobs(), 1);
+    assert_eq!(
+        b.log
+            .iter()
+            .filter(|event| **event == "publish-submission")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn failed_closed_bo_retirement_retains_every_removed_core_resource() {
+    let (mut c, mut b, _, _, bo, _) = setup();
+    let Reply::BoCreated { bo: other, .. } = request(
+        &mut c,
+        &mut b,
+        5,
+        Request::BoCreate {
+            size: wire::GRANULE,
+            flags: 0,
+            vm: 0,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    enqueue(&mut c, 6, Request::BoClose { bo }, 0);
+    enqueue(&mut c, 7, Request::BoClose { bo: other }, 0);
+    b.fail_release_resource = true;
+    c.poll(&mut b, 0);
+    assert!(c.is_lost());
+    assert_eq!(
+        c.retained_resources.len(),
+        2,
+        "all removed records must survive the first cleanup error"
+    );
+    assert!(
+        c.retained_resources
+            .iter()
+            .all(|r| r.pin.pinned.load(Ordering::Acquire))
+    );
+    b.fail_release_resource = false;
+    b.quiescent = true;
+    c.owner_release_after_quiescence(&mut b).unwrap();
+    assert!(b.all_unpinned());
+}
+
+#[test]
+fn byte_admission_counts_real_owned_capacity_and_is_shared_across_realms() {
+    let mut b = TestBackend::new();
+    let pool = Admission::new();
+    let mut connections: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| Connection::new(&mut b, pool.clone()).ok().unwrap())
+        .collect();
+    let mut commands = Vec::new();
+    let target = wire::MAX_BODY_BYTES - 16;
+    while commands.len() < target {
+        let payload = (target - commands.len() - 8).min(u16::MAX as usize);
+        commands.extend_from_slice(&1u16.to_le_bytes());
+        commands.extend_from_slice(&(payload as u16).to_le_bytes());
+        commands.extend_from_slice(&[0xff; 4]);
+        commands.resize(commands.len() + payload, 0);
+    }
+    for connection in &mut connections {
+        for id in 1..=MAX_CALLS as u64 {
+            let call = Call::direct(RequestPacket {
+                request_id: id,
+                request: Request::Submit {
+                    queue: 1,
+                    in_sync_count: 0,
+                    syncs: Vec::new(),
+                    commands: commands.clone(),
+                },
+            });
+            if connection.enqueue(call, 0).is_err() {
+                break;
+            }
+        }
+        assert!(connection.retained_rpc_bytes() <= MAX_RPC_BYTES);
+    }
+    assert!(
+        pool.bytes() <= MAX_GLOBAL_RPC_BYTES
+            && pool.bytes() > MAX_GLOBAL_RPC_BYTES - 5 * wire::MAX_BODY_BYTES
+    );
+    assert!(b.log.is_empty(), "admission never prepares hardware");
+    b.quiescent = true;
+    for connection in &mut connections {
+        connection.owner_release_after_quiescence(&mut b).unwrap();
+    }
+    assert_eq!(pool.clients(), 0);
+    assert_eq!(pool.bytes(), 0);
+    let mut connection = Connection::new(&mut b, pool).ok().unwrap();
+    let mut spare = Vec::with_capacity(MAX_RPC_BYTES / 4);
+    spare.extend_from_slice(&[1, 0, 0, 0, 255, 255, 255, 255]);
+    let rejected = connection
+        .enqueue(
+            Call::direct(RequestPacket {
+                request_id: 1,
+                request: Request::Submit {
+                    queue: 1,
+                    in_sync_count: 0,
+                    syncs: Vec::new(),
+                    commands: spare,
+                },
+            }),
+            0,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(rejected.errno, NO_MEMORY);
+    assert_eq!(connection.retained_rpc_bytes(), 0);
+}
