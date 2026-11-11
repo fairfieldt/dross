@@ -46,6 +46,7 @@ mod discovery {
         fn drmFreeDevices(devices: *mut *mut DrmDevice, count: c_int);
         fn drmGetVersion(fd: c_int) -> *mut DrmVersion;
         fn drmFreeVersion(version: *mut DrmVersion);
+        fn __errno_location() -> *mut c_int;
     }
     unsafe fn string(pointer: *const c_char) -> String {
         if pointer.is_null() {
@@ -62,8 +63,9 @@ mod discovery {
             dross_agx_fd_valid(fd)
         });
         let version = unsafe { drmGetVersion(fd) };
+        let version_errno = unsafe { *__errno_location() };
         if version.is_null() {
-            println!("AGX discovery: drmGetVersion=null");
+            println!("AGX discovery: drmGetVersion=null errno={version_errno}");
         } else {
             let value = unsafe { &*version };
             println!(
@@ -230,7 +232,9 @@ mod discovery {
                 }
             }
         }
-        println!("AGX discovery: finished; no Vulkan logical device, queue or GPU submission requested");
+        println!(
+            "AGX discovery: finished; no Vulkan logical device, queue or GPU submission requested"
+        );
         Ok(())
     }
 }

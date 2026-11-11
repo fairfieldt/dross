@@ -173,7 +173,13 @@ pub(crate) fn copy_user(address: u64, bytes: &mut [u8], write: bool) -> Result<(
             .and_then(|n| n.checked_add(4095))
             .map(|n| n & !4095)
             .ok_or(Error::FAULT)?;
-        let permissions = if write { vm::WRITE } else { vm::READ };
+        // Native VM_MAP requires READ on every nonempty mapping. VM_MEMORY's
+        // narrowed capability still prevents adding WRITE to a readonly view.
+        let permissions = if write {
+            vm::READ | vm::WRITE
+        } else {
+            vm::READ
+        };
         let mapping = memory
             .map(page, length, permissions)
             .map_err(|_| Error::FAULT)?;
