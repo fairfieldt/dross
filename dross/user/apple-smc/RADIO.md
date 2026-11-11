@@ -24,9 +24,9 @@ The owner also requires these trusted kernel/supervisor-derived values:
 | `board` | `apple,j413` |
 | `radio-profile` | `j413-gp0d-v1` |
 
-Root supplies the kernel-side `apple-smc-chip`, `apple-smc-board` and
-`apple-smc-radio-profile` identity and maps them into this bootstrap. This
-cohort does not change the kernel capsule or init routing. Missing/wrong
+The kernel supplies `apple-smc-chip`, `apple-smc-board` and
+`apple-smc-radio-profile` only for J413/T8112. Init maps those values into this
+bootstrap. Missing/wrong
 identity or a wrong-type/insufficient-rights endpoint closes only `radio`
 before any radio-key transaction. Existing MTP and battery service remain.
 The old `gpio` route is still restricted to8/24 with its existing pulse words
@@ -49,8 +49,9 @@ Keys are packed as big-endian FourCC integers; scalar command bytes in SRAM
 are little endian on this platform. GetKeyInfo (`0x13`) supplies six SRAM
 bytes: size, four type bytes, flags. This first cohort requires size4,
 `ui32`, and READABLE|WRITABLE (`0xc0`); additional flag bits do not change
-the policy. **The actual `gP0d` metadata on hallow is not yet measured by this
-cohort.** This is conservative admission, not evidence that every firmware
+the policy. The actual ReadState probe on hallow reports
+`[04,75,69,33,32,f0]`: size4, `ui32`, flags `0xf0`, output mode1 and latch0.
+That is this firmware's observed interface, not evidence that every firmware
 uses that type. A mismatch reports UnavailableMetadata and is sticky. There
 is no fallback to a guessed `ioft`, `hex`, width or byte order.
 
@@ -119,9 +120,15 @@ handler, which exits the process. General RTKit assertions or a synchronous
 device abort are not caught by this adapter and still require the outer
 watchdog/reset custodian; no stop proof follows from process failure.
 
-The native adapter also rechecks the caller deadline immediately before SRAM
-payload preparation and mailbox publication. A preparation timeout publishes
-no command; a possible high write is still retained conservatively. The owner
+The native radio adapter uses one sticky monotonic clock across SRAM, SMC
+receive and checked RTKit publication. It checks before and after SRAM and
+mailbox I/O, including each TX word. Mailbox-full expires within the caller's
+deadline without the legacy sender's panic path. Initialized RTKit traffic is
+limited to known bounded messages; unexpected negotiation, buffer requests or
+crash traffic retain the owner rather than adopting new DMA state. These
+changes apply to the radio path; legacy boot/MTP/battery behavior remains.
+A preparation timeout publishes no command; a possible high write is still
+retained conservatively. The owner
 logs `gP0d`'s exact six metadata bytes, type, size and flags once, including an
 unavailable firmware status. That diagnostic does not change strict admission.
 
@@ -157,6 +164,10 @@ The qualifier checks the reusable host library and actual native owner,
 then imports hash-verified same-checkout kernel/init for the CPU fixture.
 It rebuilds neither kernel nor SDK. Primary records are under
 `results/apple-m2/20261110-preflight/radio-smc/` in the primary checkout.
-Native metadata/query comparison, the AP166 sequencer and a controlled real
-EnsureOn remain distinct future hardware acceptance. No sleep, whole-owner
-drain, Bluetooth protocol or Wi-Fi data path is implemented here.
+`native-1/` records actual metadata/ReadState, working USB Ethernet/SSH and
+installed-m1n1 watchdog recovery. The separate `wifi-link/native-1/` epoch
+records AP166 assertion, EnsureOn returning mode3/latch1, refclk acknowledgments
+and link UP. Its preflight mode/latch were checked but not printed; the earlier
+epoch's low latch is not a same-epoch measurement. No analog rail-voltage proof,
+sleep, whole-owner drain, Bluetooth protocol or Wi-Fi data path is implemented
+here.

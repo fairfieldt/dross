@@ -1,17 +1,16 @@
 # M2 Air hardware checklist
 
-Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `6938dadb` on `port/apple-m2-20261110`. Status below describes native dross on
+Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-11
+on `port/apple-m2-20261110`; individual runs record exact source hashes. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
 
-The next priority is accelerated rendering, including our wgpu API and shared
-OpenGL/GLES support. Power management, audio, internal storage and Wi-Fi follow
-in that order. Minimal GPU power and memory-protection work belongs in the GPU
-track rather than waiting for complete laptop power management. The first
-acceleration gate retains inherited panel scanout; full DCP control follows
-separately.
+Hardware rendering through wgpu and shared OpenGL/GLES now has application
+evidence, including Quake. Current parallel work covers Wi-Fi, shared power
+management and protected audio. GPU lifetime, broader application and stability
+checks continue. Inherited panel scanout remains the initial presentation path;
+full DCP control follows separately.
 
 ## Working baseline
 
@@ -199,8 +198,15 @@ do not establish read/texture/nonshader or general firmware isolation.
   typed fields valid: 100%, 13.012 V, 0 mA, 30.2 Celsius and external power online.
   This accepts transport, metadata, units and freshness; external accuracy and
   charger changes need separate checks. See [powerd](../../user/powerd/POWER.md).
-- [ ] Battery capacity, state of charge, charging status, AC/MagSafe/USB-C power
-  source and charge/discharge reporting through a restricted service.
+- [x] Restricted multi-client OPWR provider, with independent connections,
+  reply/freshness checks and source-loss handling. Native CPU-guest tests cover
+  concurrency and slow/disconnected peers; physical multi-client delivery is a
+  separate integration gate.
+- [x] Shared scoped PMGR owner, with fixed domain authority, bounded parent-first
+  force-on and retained state on uncertainty. Actual I2C1/I2C3 domains report
+  active through this owner. GPIO power remains observation only.
+- [ ] Verify charge/discharge transitions and source changes, physical
+  multi-client reporting, external accuracy and unavailable/stale behavior.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
 - [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
 - [ ] Lid state, power-button events, wake sources and user-visible power policy.
@@ -218,6 +224,11 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
 
 ## Audio
 
+- [x] Source-qualified J413 amplifier-control inventory through shared PMGR and
+  a read-only AP GPIO view. On hallow both I2C controllers report revision6,
+  the four I2C pins use mux1 and shared AP88 shutdown is asserted. Direct and
+  derived writable-map attempts are denied. This test initializes no controller
+  and sends no codec transaction.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -240,6 +251,10 @@ epoch-bound decisions, sufficient actual gain readback and an independent
 the guard also has 22 host tests. These are policy/model checks with synthetic
 feedback and readbacks. MCA/ADMAC/DART, clocks, I2C, actual timer enforcement,
 amplifier mute and board DSP still need hardware implementation and acceptance.
+The actual AP88-low observation deliberately stops codec initialization. The
+observed controller status `0x10106` also needs source qualification before any
+future initialization changes the conservative accepted-status mask. Neither
+an output latch observation nor a CPU model test proves speaker protection.
 
 ## Internal storage
 
@@ -256,6 +271,21 @@ amplifier mute and board DSP still need hardware implementation and acceptance.
 
 ## Wi-Fi
 
+- [x] Scoped read-only PCIe inventory with real writable-map rejection. Hallow's
+  port0 reports link down with neither UP nor BUSY set; no ECAM read follows.
+- [x] Actual shared SMC radio control discovery: decimal13 is `gP0d`, with
+  four-byte `ui32` metadata/flags `0xf0`, output mode and a low output latch.
+  ReadState does not change pin mode or level, establish rail voltage or prove
+  radio readiness.
+- [x] Execute the bounded cold-link sequence through separate PMGR, AP166 reset
+  and sole SMC owners. Actual pin/rail-command/refclk readbacks and all eleven
+  typed register actions complete; link UP arrives after398.79ms. Three SSH
+  captures and installed-m1n1 watchdog recovery pass. Root bridge identification
+  succeeds; its bus-number register is zero, so endpoint ECAM remains unread.
+- [ ] Assign only the source-qualified root bridge bus numbers, then identify
+  both PCI functions with bus mastering disabled. Root `0x18` configuration is
+  a separate authority and write/readback gate; the completed cold-link carrier
+  exposes only read-only ECAM pages.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
 - [ ] Chip/board firmware, calibration and regulatory configuration.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
@@ -274,6 +304,14 @@ qualify MSGbuf/events/escan/OTP bytes against pinned C sources. Sixty host tests
 independent C/Rust vectors and cross-builds pass. Apple PCIe/DART/MSI execution,
 actual firmware assets and radio/association acceptance remain open; no native
 Apple radio service is running yet.
+
+The [cold-link gate](../../user/pcid/apple/LINK.md) owns only its fixed port/PHY
+pages. It uses the [AP166 owner](../../user/apple-pinctrl/README.md),
+[PMGR owner](../../user/apple-pmgr/README.md) and the sole
+[SMC radio endpoint](../../user/apple-smc/RADIO.md); applications receive none
+of those mechanisms. No MSI, requester route, BAR sizing, BME, firmware or DMA
+operation belongs to this gate. A possibly effective change retains all owners
+until watchdog reset, including on timeout or an unexpected readback.
 
 ## Other hardware and deployment
 

@@ -175,12 +175,29 @@ init refuses whole-owner shutdown until its stop proof is implemented.
 
 The shared power service now reads hallow's actual battery/charger data through
 the sole SMC owner, with two fresh generations and all eleven fields valid.
-Its shared coordinator is CPU-qualified; Apple suspend remains unsupported.
-Wi-Fi has a shared control/profile foundation and source-qualified Broadcom
-firmware codecs; PCIe/DART transport and actual radio operation are next.
+Its restricted multi-client provider and shared coordinator are CPU-qualified;
+Apple suspend remains unsupported. The scoped shared PMGR owner has real
+I2C1/I2C3 force-on/readback evidence. GPIO-bank power is observation only.
+Wi-Fi has a shared control/profile foundation, source-qualified Broadcom
+firmware codecs. An initial read-only PCIe probe reports link down, and a
+separate SMC query finds `gP0d` configured as an output with a low latch and
+four-byte `ui32` metadata. The subsequent bounded cold-link carrier completes
+the reset, power and clock sequence on hallow and observes link UP after398.79ms.
+The root bridge identifies as106b:100c but has no bus numbers assigned; the
+carrier correctly stops before endpoint ECAM reads. Narrow bus configuration,
+PCIe/DART transport and radio operation remain separate gates.
 Asahi's J413 speaker thermal model and the native owner interlock run together
-in a CPU guest. The Apple audio transport, actual mute/timer and DSP paths are
+in a CPU guest. Actual audio inventory confirms the I2C pin/controller state
+and asserted amplifier shutdown; it refuses controller initialization and codec
+transactions. The Apple audio transport, actual mute/timer and DSP paths are
 still required before enabling speakers. See the [hardware checklist](HARDWARE.md).
+
+T8112 bootstrap now sends device grants through one bounded platform collection.
+Init expands the collection without changing any child rights. A native CPU
+fixture passes49 outer/32 inner transfers, yielding80 local handles while each
+message retains the64-handle limit. The current grouped kernel/init also boots
+on hallow with working USB Ethernet/SSH during the SMC ReadState test. The full
+desktop under this updated pair remains a separate regression gate.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -233,6 +250,13 @@ GL/GLES/Surfman checks; `agx-full-compute/` contains full compute source vectors
 to installed m1n1 after each bounded run. `agx-service-fifo/` contains the
 same-queue dependency-ordering regressions; `agx-uat-ownership/` contains bounded
 software-ledger stress and complete desired-bind-set checks.
+`power-integration/` records the restricted multi-client OPWR service;
+`pmgr/` records the shared fixed-domain mechanism and native channel fixtures.
+`audio-hw/native-3/` records actual pin/controller inventory and shutdown refusal;
+`wifi-hw/native-1/` records the actual down link. `pinctrl/` and `wifi-link/`
+contain source/CPU qualification for the reset/link owners. `platform-collection/`
+and `platform-probes/build-3/` qualify the grouped bootstrap and combined kernel;
+`radio-smc/native-1/` records real SMC metadata/state and watchdog recovery.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was
