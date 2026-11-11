@@ -62,6 +62,22 @@ and records payload SHA-256 values; it neither starts firmware nor modifies GPU
 state. Native submission, application isolation and accelerated pixels remain
 open.
 
+The private allocation and maintenance path also passes on hallow: complete
+16 KiB backing above 4 GiB is zeroed, survives loss of a child owner's handles,
+and is reclaimed only by an authorized quiescent scope. Translation invalidation
+has a separate capability and a fixed EL1 operation; allocation custody alone
+does not authorize it. The 64 MiB early pin budget must grow before admitting
+wgpu's normal 64/128 MiB allocation blocks.
+
+A later bounded probe starts ASC and completes PPL handoff. Firmware creates
+root entries 0 and 1 after startup; index 2 remains free. Five inherited table
+pages and 333 leaves validate inside the granted reservation. The probe never
+writes roots or starts RTKit, retains its views and returns through full watchdog
+reset. This establishes a live adoption contract, not command completion or
+rendering. Firmware I/O mappings belong to the trusted AGX owner's fixed board
+policy; kernel interrupt controls must not be delegated as CPU MMIO to provide
+those firmware mappings.
+
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
 evidence, while longer mixed-use and recovery acceptance remain open. The second is Wi-Fi and accelerated graphics, neither
@@ -80,6 +96,12 @@ artifact hashes independently of acceptance.
 `gpu-native-inventory-1/` records the native GPU-input check and QuakeGL shutdown
 retest. `shutdown-audit/` records the positive and negative VM lifecycle checks;
 `agx-protocol/` records boundary tests and 494 passive encoding comparisons.
+`agx-memory-native-2/` records real private-memory and maintenance checks;
+`agx-firmware-native-1/` records ASC/PPL handoff and preserved live tables.
+`agx-protocol-bootstrap/` records versioned wire/layout checks, and
+`c-numbers-vm-1/` records native ARM numeric-runtime execution. The RV smoke's
+64-byte IPC heap-accounting failure also reproduces on the committed baseline;
+its controlled comparison is in `private-dma-audit/`. Its cause remains open.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

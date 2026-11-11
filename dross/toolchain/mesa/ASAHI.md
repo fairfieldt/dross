@@ -65,4 +65,7 @@ The shared compiler boundary checks are `test_gpu_namespace.py`; they include
 real x86 and AArch64 ELF objects and preserve C++ member names. Set
 `DROSS_TEST_OBJCOPY` to the qualified absolute `llvm-objcopy` path and
 `DROSS_TEST_BUILD_ROOT` to the task's disposable directory. The numeric C fixture
-is `c-runtime/tests/numbers.c`; its native execution is a separate VM gate.
+is `c-runtime/tests/numbers.c`. Its parsing, classification and four FP rounding
+modes passed on the native C runtime under eight-core AArch64 HVF; evidence is
+`results/apple-m2/20261110-preflight/c-numbers-vm-1/`. This VM gate does not
+exercise the GPU or the AGX adapter.

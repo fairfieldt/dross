@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `efdde45d` on `port/apple-m2-20261110`. Status below describes native dross on
+through `b6957cc3` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -57,9 +57,20 @@ Remaining baseline acceptance:
 - [x] Identify T8112/G14G and firmware ABI 13.5.0; validate the six personalized
   reserved-memory regions through read-only native Memory handles. All 64 UAT
   context pairs and the handoff region were zero; calibration sizes match the
-  pinned reference. Write mappings are denied. No GPU startup occurred.
-- [ ] Delegate scoped GPU register, interrupt and power controls, and provide
-  complete private 16 KiB backing pinned across owner failure.
+  pinned reference. Those inventory views deny write mappings.
+- [x] Private zeroed 16 KiB allocations above 4 GiB, pins surviving a native
+  child's exit and explicit quiescent reclamation. A separate capability gates
+  fixed outer-shareable translation invalidation; allocation authority alone is
+  denied. The early 64 MiB pin pool is not yet large enough for normal wgpu BOs.
+- [x] Start ASC through its scoped control page and complete bounded PPL handoff.
+  Post-start WB reads validate five inherited table pages and 333 leaves inside
+  the grant. Root entries 0/1 are firmware-owned and index 2 is empty. No roots
+  were published or RTKit endpoints started; mappings remained until full reset.
+- [x] Compile the pinned native AArch64 Honeykrisp archive closure and verify the
+  numeric C runtime in an ARM VM. The static link still lacks the AGX transport;
+  these checks establish no native rendering.
+- [ ] Add mailbox/RTKit service, owned UAT mappings and calibrated bootstrap graph;
+  then scoped interrupts, GPU register queries and coordinated power controls.
 - [ ] Implement the AGX hardware owner: firmware transport, initialization,
   command queues, events, fences, faults and bounded reset/drain.
 - [ ] Enforce GPU address spaces and native Memory ownership through UAT, the
