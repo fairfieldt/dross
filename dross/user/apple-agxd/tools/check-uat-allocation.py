@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Test production UAT allocation/index custody with exact Rust source bodies.
+
+Only the DMA/syscall boundary, allocator failure injection and acquire counter
+are mocked. This is a serial host CPU fixture, not native hardware or GPU proof.
+Generated source/binaries are deleted after the test; logs/hashes stay in evidence.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[4]
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def block(source, needle):
+    start = source.index(needle)
+    brace = source.index('{', start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == '{':
+            depth += 1
+        elif source[index] == '}':
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+    raise ValueError('unbalanced selected source: ' + needle)
+
+
+PREAMBLE = r'''#![allow(dead_code)]
+extern crate alloc;
+use alloc::vec::Vec;
+use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell,sync::{Mutex,atomic::{AtomicUsize,Ordering}}};
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]struct Handle(u32);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Error{NoMemory,InvalidArgs,OutOfRange,AccessDenied,NotFound}
+const PAGE:u64=16384;const PHYSICAL_LIMIT:u64=1<<40;
+mod dma{pub mod private{pub const MAX_ALLOCATION:u64=__ABI_MAX_ALLOCATION__;}}
+mod vm{pub const READ:u64=1;pub const WRITE:u64=2;}
+thread_local!{static FAIL_ALLOCATION:Cell<usize>=const{Cell::new(0)};}
+struct FailAllocator;
+unsafe impl GlobalAlloc for FailAllocator{
+ unsafe fn alloc(&self,l:Layout)->*mut u8{
+  if FAIL_ALLOCATION.try_with(|c|{let n=c.get();if n==0{false}else{c.set(n-1);n==1}}).unwrap_or(false){return std::ptr::null_mut()}
+  unsafe{System.alloc(l)}
+ }
+ unsafe fn dealloc(&self,p:*mut u8,l:Layout){unsafe{System.dealloc(p,l)}}
+}
+#[global_allocator]static ALLOCATOR:FailAllocator=FailAllocator;
+mod io{
+ use super::*;
+ pub static ACQUIRES:AtomicUsize=AtomicUsize::new(0);
+ pub fn dma_acquire(){ACQUIRES.fetch_add(1,Ordering::SeqCst);}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Fault{None,Allocate,Size,Map,MapZero,MapUnaligned,Nonzero}
+struct Allocation{cpu:usize,bytes:u64}
+impl Drop for Allocation{fn drop(&mut self){unsafe{std::alloc::dealloc(self.cpu as *mut u8,Layout::from_size_align(self.bytes as usize,4096).unwrap())}}}
+struct State{fault:Fault,next:u64,allocations:Vec<Allocation>,calls:usize}
+static STATE:Mutex<State>=Mutex::new(State{fault:Fault::None,next:1<<35,allocations:Vec::new(),calls:0});
+mod sys{
+ use super::*;
+ pub fn dma_private_buffer_create(_:Handle,bytes:u64)->Result<(Handle,u64),Error>{
+  let mut s=STATE.lock().unwrap();s.calls+=1;if s.fault==Fault::Allocate{return Err(Error::NoMemory)}
+  let cpu=unsafe{std::alloc::alloc_zeroed(Layout::from_size_align(bytes as usize,4096).unwrap())};assert!(!cpu.is_null());
+  if s.fault==Fault::Nonzero{unsafe{cpu.write(1)}}
+  let physical=s.next;s.next=s.next.wrapping_add(bytes+PAGE);s.allocations.push(Allocation{cpu:cpu as usize,bytes});
+  Ok((Handle(s.allocations.len() as u32),physical))
+ }
+ pub fn mem_size(h:Handle)->Result<u64,Error>{let s=STATE.lock().unwrap();let b=s.allocations.get(h.0 as usize-1).ok_or(Error::NotFound)?;Ok(b.bytes+if s.fault==Fault::Size{PAGE}else{0})}
+ pub fn vm_map(h:Handle,_:u64,_:u64,_:u64,_:u64)->Result<u64,Error>{
+  let s=STATE.lock().unwrap();let a=s.allocations.get(h.0 as usize-1).ok_or(Error::NotFound)?;
+  match s.fault{Fault::Map=>Err(Error::NoMemory),Fault::MapZero=>Ok(0),Fault::MapUnaligned=>Ok(a.cpu as u64+1),_=>Ok(a.cpu as u64)}
+ }
+}
+'''
+
+TESTS = r'''
+fn reset(){FAIL_ALLOCATION.with(|f|f.set(0));let mut s=STATE.lock().unwrap();*s=State{fault:Fault::None,next:1<<35,allocations:Vec::new(),calls:0};io::ACQUIRES.store(0,Ordering::SeqCst);}
+fn memory()->NativeMemory{NativeMemory{resource:Handle(9),blocks:Vec::new(),block_index:PhysicalIndex::default(),source_views:Vec::new(),line:64}}
+#[test]fn exact_abi_allocation_size_limits_are_rejected_before_metadata_or_dma(){reset();let mut m=memory();for bytes in [0,(dma::private::MAX_ALLOCATION)+1,u64::MAX]{assert_eq!(m.allocate(bytes),Err(Error::OutOfRange));}assert_eq!(rounded(dma::private::MAX_ALLOCATION),Ok(dma::private::MAX_ALLOCATION));assert_eq!(rounded((dma::private::MAX_ALLOCATION)-1),Ok(dma::private::MAX_ALLOCATION));assert_eq!(STATE.lock().unwrap().calls,0);assert!(m.blocks.is_empty());}
+#[test]fn both_metadata_reservation_failures_precede_any_private_dma(){
+ for allocation in [1,2]{reset();let mut m=memory();FAIL_ALLOCATION.with(|f|f.set(allocation));assert_eq!(m.allocate(PAGE),Err(Error::NoMemory));FAIL_ALLOCATION.with(|f|f.set(0));assert_eq!(STATE.lock().unwrap().calls,0);assert!(m.blocks.is_empty());assert!(m.block_index.entries.is_empty());}
+}
+#[test]fn allocation_failure_publishes_no_custody_or_index(){reset();let mut m=memory();STATE.lock().unwrap().fault=Fault::Allocate;assert_eq!(m.allocate(PAGE),Err(Error::NoMemory));assert!(m.blocks.is_empty());assert!(m.block_index.entries.is_empty());assert_eq!(STATE.lock().unwrap().calls,1);}
+#[test]fn every_acquired_invalid_allocation_stays_in_custody_without_lookup_authority(){
+ for fault in [Fault::Size,Fault::Map,Fault::MapZero,Fault::MapUnaligned,Fault::Nonzero]{reset();let mut m=memory();let first=m.allocate(PAGE).unwrap();STATE.lock().unwrap().fault=fault;assert!(m.allocate(PAGE).is_err());assert_eq!(m.blocks.len(),2);assert_eq!(STATE.lock().unwrap().allocations.len(),2);assert_eq!(m.block_index.entries.len(),1);assert_eq!(m.block(first.physical,0,PAGE),Ok(first));assert_eq!(m.block(m.blocks[1].physical,0,PAGE),Err(Error::AccessDenied));}
+}
+#[test]fn malformed_physical_duplicate_overlap_and_overflow_returns_keep_acquired_blocks(){
+ for physical in [0,1<<31,(1<<35)+1,1<<40,u64::MAX&!(PAGE-1),1<<35,(1<<35)+PAGE]{reset();let mut m=memory();let first=m.allocate(2*PAGE).unwrap();STATE.lock().unwrap().next=physical;assert_eq!(m.allocate(PAGE),Err(Error::InvalidArgs));assert_eq!(m.blocks.len(),2);assert_eq!(m.block_index.entries.len(),1);assert_eq!(m.block(first.physical,0,2*PAGE),Ok(first));assert_eq!(STATE.lock().unwrap().allocations.len(),2);}
+}
+#[test]fn actual_allocate_accepts_nonmonotonic_adjacent_and_upper_boundary_physical_bases(){
+ reset();let mut m=memory();for physical in [1<<36,1<<33,(1<<36)+PAGE,(1<<40)-PAGE]{STATE.lock().unwrap().next=physical;let b=m.allocate(PAGE).unwrap();assert_eq!(m.block(physical,0,PAGE),Ok(b));assert_eq!(m.block(physical,PAGE-8,8),Ok(b));assert_eq!(m.block(physical,PAGE,1),Err(Error::OutOfRange));assert_eq!(m.block(physical,u64::MAX,8),Err(Error::OutOfRange));assert_eq!(m.block(physical+1,0,8),Err(Error::AccessDenied));}assert_eq!(m.blocks.len(),4);assert_eq!(m.block_index.entries.len(),4);
+}
+#[test]fn all2048_zero_check_reads_and_acquire_guards_still_execute(){reset();let mut m=memory();let b=m.allocate(PAGE).unwrap();for offset in (0..PAGE).step_by(8){assert_eq!(m.read64(b.physical,offset),Ok(0));}assert_eq!(io::ACQUIRES.load(Ordering::SeqCst),2048);assert_eq!(m.read64(b.physical,1),Err(Error::InvalidArgs));}
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work', type=Path, required=True)
+    parser.add_argument('--evidence', type=Path, required=True)
+    args = parser.parse_args()
+    work, evidence = args.work.resolve(), args.evidence.resolve()
+    if not work.is_relative_to(ROOT / 'target') or work.exists():
+        parser.error('--work must be a NEW directory under this checkout target/')
+    if evidence.exists() or 'results' not in evidence.parts or 'target' in evidence.parts:
+        parser.error('--evidence must be a NEW persistent results directory')
+    uat = ROOT / 'dross/user/apple-agxd/src/uat.rs'
+    abi = ROOT / 'dross/abi/src/lib.rs'
+    runtime = ROOT / 'dross/user/rt/src/sys.rs'
+    source = uat.read_text()
+    private = block(abi.read_text(), 'pub mod private {')
+    maximum = re.search(r'MAX_ALLOCATION:\s*u64\s*=\s*(\d+)\s*<<\s*(\d+)', private)
+    if maximum is None or int(maximum[1]) << int(maximum[2]) != 16 << 20:
+        raise SystemExit('unsupported private DMA allocation limit; expected actual ABI 16 MiB')
+    if re.search(r'pub struct Handle\(pub u32\)', runtime.read_text()) is None:
+        raise SystemExit('unsupported runtime Handle width')
+    maximum = int(maximum[1]) << int(maximum[2])
+    fragments = {
+        'rounded': block(source, 'fn rounded('),
+        'PhysicalIndex': source[source.index('/// Exact physical-base lookup only.'):source.index('struct Tables<M: Memory>')],
+        'Block': block(source, 'pub(crate) struct Block'),
+        'NativeMemory': block(source, 'struct NativeMemory'),
+        'block': block(source, '    fn block(&self,'),
+        'allocate': block(source, '    fn allocate(&mut self, bytes: u64) -> Result<Block, Error> {'),
+        'read64': block(source, '    fn read64(&self, physical: u64, offset: u64) -> Result<u64, Error> {'),
+    }
+    projection = (PREAMBLE.replace('__ABI_MAX_ALLOCATION__', str(maximum))
+                  + '\n#[derive(Clone,Copy,Debug,PartialEq,Eq)]\n' + fragments['Block']
+                  + '\n' + fragments['rounded'] + '\n' + fragments['PhysicalIndex']
+                  + '\n' + fragments['NativeMemory'] + '\nimpl NativeMemory{\n'
+                  + fragments['block'] + '\n' + fragments['allocate'] + '\n'
+                  + fragments['read64'] + '\n}\n' + TESTS)
+    paths = [uat, abi, runtime, Path(__file__).resolve()]
+    before = {str(p.relative_to(ROOT)): sha(p) for p in paths}
+    manifest = {
+        'scope': 'Exact production UAT allocation/index source projection, mocked boundary; no native hardware/GPU claim',
+        'sources_before': before,
+        'fragments': {name: hashlib.sha256(value.encode()).hexdigest() for name, value in fragments.items()},
+        'abi_private_max_allocation': maximum,
+        'projection_sha256': hashlib.sha256(projection.encode()).hexdigest(),
+        'rustc': subprocess.check_output(['rustc', '-vV'], text=True),
+        'commands': [], 'hardware_operations': 0, 'kernel_builds': 0,
+        'mocks': ['DMA allocation/map/size', 'global allocator failure injection', 'acquire counter', 'Handle/Error boundary types'],
+    }
+    evidence.mkdir(parents=True)
+    work.mkdir(parents=True)
+    passed = False
+    try:
+        (work / 'projection.rs').write_text(projection)
+        commands = [
+            ('build', ['rustc', '--edition', '2024', '--test', '-O', str(work / 'projection.rs'), '-o', str(work / 'projection')]),
+            ('test', [str(work / 'projection'), '--test-threads=1', '--nocapture']),
+        ]
+        for name, command in commands:
+            with (evidence / (name + '.log')).open('w') as log:
+                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=60)
+            manifest['commands'].append({'name': name, 'command': command, 'returncode': result.returncode})
+            if result.returncode:
+                raise RuntimeError(name + ' exited ' + str(result.returncode))
+        text = (evidence / 'test.log').read_text()
+        passed = '7 passed; 0 failed' in text
+    except Exception as error:
+        manifest['error'] = str(error)
+    finally:
+        manifest['sources_after'] = {str(p.relative_to(ROOT)): sha(p) for p in paths}
+        manifest['source_changes'] = [name for name, value in before.items() if manifest['sources_after'][name] != value]
+        manifest['passed'] = passed and not manifest['source_changes']
+        files = [p for p in work.rglob('*') if p.is_file()]
+        manifest['cleanup'] = {'path': str(work), 'files': len(files), 'bytes': sum(p.stat().st_size for p in files), 'removed': True}
+        shutil.rmtree(work)
+        (evidence / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(json.dumps({'passed': manifest['passed'], 'host_tests': 7 if manifest['passed'] else 0, 'evidence': str(evidence)}))
+    return 0 if manifest['passed'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
