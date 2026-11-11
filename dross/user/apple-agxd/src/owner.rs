@@ -181,6 +181,43 @@ impl Preflight {
         drop(guard);
         Ok(result)
     }
+
+    /// Admit only the already-owned kernel publication while binding the first
+    /// execution slot. No borrowed word is adopted from an unexpected snapshot.
+    pub(crate) fn under_execution_handoff_lock<T>(
+        &self,
+        expected_root: [u64; 8],
+        expected_context0: [u64; 2],
+        action: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let layout = self.publication_layout()?;
+        if expected_root[..2] != layout.inherited[..2]
+            || expected_root[2] == 0
+            || expected_root[3..] != layout.inherited[3..]
+            || expected_context0[0] == 0
+            || expected_context0[1] == 0
+        {
+            return Err(Error::Busy);
+        }
+        let views = self.views()?;
+        let mut budget = Budget::new()?;
+        let guard = lock(views.handoff, &mut budget)?;
+        let observed = snapshot(views, true)?;
+        if observed.magic_ap != handoff::PPL_MAGIC
+            || observed.magic_fw != handoff::PPL_MAGIC
+            || !matches!(observed.current_context, 0 | u32::MAX)
+            || observed.upper_root != expected_root
+            || observed.context0 != expected_context0
+            || observed.active_contexts != 1
+        {
+            return Err(Error::Busy);
+        }
+        budget.check()?;
+        let result = action()?;
+        budget.check()?;
+        drop(guard);
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

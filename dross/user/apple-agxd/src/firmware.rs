@@ -56,6 +56,19 @@ pub struct Probe {
     mailbox_address: u64,
 }
 impl Probe {
+    pub(crate) fn with_ready<T>(
+        &mut self,
+        action: impl FnOnce(Rc<RefCell<Uat>>, &mut Graph, &mut apple_rtkit::Rtkit) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.error.is_some() || !matches!(self.stage, Stage::IdleUpdateConsumed) {
+            return Err(Error::Busy);
+        }
+        action(
+            self.space.as_ref().ok_or(Error::NotFound)?.clone(),
+            self.graph.as_mut().ok_or(Error::NotFound)?,
+            self.kit.as_mut().ok_or(Error::NotFound)?,
+        )
+    }
     fn new() -> Self {
         Self {
             stage: Stage::Inputs,

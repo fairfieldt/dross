@@ -29,10 +29,15 @@ name = "apple-agx"
 version = "0.1.0"
 
 [[package]]
+name = "apple-agx-service"
+version = "0.1.0"
+
+[[package]]
 name = "apple-agxd"
 version = "0.1.0"
 dependencies = [
  "apple-agx",
+ "apple-agx-service",
  "apple-rtkit",
  "dross-abi",
  "dross-rt",

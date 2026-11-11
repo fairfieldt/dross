@@ -206,6 +206,19 @@ pub fn mem_size(h: Handle) -> Result<u64> {
     syscall(n::MEM_SIZE, [h.0 as u64, 0, 0, 0, 0, 0])
 }
 
+/// One ordinary RAM view over complete child Memory objects. Children remain
+/// owned independently; the view retains them and intersects their handle rights.
+/// This grants no physical-address query, DMA scope or hardware mapping authority.
+pub fn mem_compose(parts: &[Handle]) -> Result<Handle> {
+    if parts.is_empty() || parts.len() > 1024 { return Err(Error::InvalidArgs); }
+    // MEM_COMPOSE's word array is u64 even though native handles are u32.
+    let mut words = alloc::vec::Vec::new();
+    words.try_reserve_exact(parts.len()).map_err(|_| Error::NoMemory)?;
+    words.extend(parts.iter().map(|handle| handle.0 as u64));
+    syscall(n::MEM_COMPOSE, [words.as_ptr() as u64, words.len() as u64, 0, 0, 0, 0])
+        .map(|handle| Handle(handle as u32))
+}
+
 pub fn mem_physical(resource: Handle, phys: u64, size: u64) -> Result<Handle> {
     syscall(n::MEM_PHYSICAL, [resource.0 as u64, phys, size, 0, 0, 0]).map(|h| Handle(h as u32))
 }

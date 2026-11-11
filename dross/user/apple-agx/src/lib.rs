@@ -6,9 +6,12 @@
 #![forbid(unsafe_code)]
 
 pub mod bootstrap;
+pub mod compute;
+pub mod event;
 pub mod handoff;
 pub mod identity;
 pub mod mailbox;
+pub mod queue;
 pub mod uat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,4 +1,15 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
+/// Fixed backing budget for a validated device's private allocation-custody
+/// scope. This is allocation policy, not DMA or translation authority.
+pub fn private_dma_budget(scope: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::private_dma_budget(scope);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = scope;
+        dross_abi::dma::private::MAX_PINNED
+    }
+}
 /// A dedicated device owner may invalidate only its platform-selected
 /// translation mechanism. This is independent of allocation custody authority.
 pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error> {

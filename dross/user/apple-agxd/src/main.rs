@@ -8,10 +8,13 @@ use apple_agx::{handoff, uat as wire_uat};
 use dross_abi::{Error, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use sha2::{Digest, Sha256};
+mod bo;
 mod bootstrap;
+mod compute_check;
 mod firmware;
 mod memory;
 mod owner;
+mod payload;
 mod uat;
 dross_rt::main!(main);
 
@@ -111,12 +114,19 @@ fn inventory(b: &Bootstrap) -> Result<(), Error> {
     println!("agx inventory: T8112 firmware ABI 13.5.0 boot inputs valid; GPU remains unstarted");
     Ok(())
 }
-fn firmware_preflight(b: &Bootstrap, initialize: bool) -> Result<(), Error> {
+fn firmware_preflight(b: &Bootstrap, initialize: bool, compute: bool) -> Result<(), Error> {
     // Allocate the parking primitive before any device action. A failure after
     // ASC starts must not make this process release its borrowed live views.
     let park = sys::notify_create()?;
     let report = owner::preflight(b);
-    let epoch = (initialize && report.error.is_none()).then(|| firmware::probe(b, &report));
+    let mut epoch = (initialize && report.error.is_none()).then(|| firmware::probe(b, &report));
+    let check = if compute {
+        epoch
+            .as_mut()
+            .map(|firmware| compute_check::probe(b, &report, firmware))
+    } else {
+        None
+    };
     if report.asc_may_be_running {
         println!(
             "agx owner: preflight {:?}, error {:?}; retaining live views until full watchdog reset",
@@ -125,6 +135,7 @@ fn firmware_preflight(b: &Bootstrap, initialize: bool) -> Result<(), Error> {
         loop {
             core::hint::black_box(&report);
             core::hint::black_box(&epoch);
+            core::hint::black_box(&check);
             let _ = sys::notify_wait(park, dross_rt::FOREVER);
         }
     }
@@ -142,8 +153,10 @@ fn main(boot: Handle) -> i32 {
         match b.value("mode") {
             Some("memory-check") => inventory(&b).and_then(|_| memory::check(&b)),
             Some("memory-child") => memory::child(&b),
-            Some("firmware-preflight") => firmware_preflight(&b, false),
-            Some("firmware-init") => firmware_preflight(&b, true),
+            Some("bo-memory-check") => bo::check(&b),
+            Some("firmware-preflight") => firmware_preflight(&b, false, false),
+            Some("firmware-init") => firmware_preflight(&b, true, false),
+            Some("compute-check") => firmware_preflight(&b, true, true),
             Some("inventory") => inventory(&b),
             _ => Err(Error::NotSupported),
         }

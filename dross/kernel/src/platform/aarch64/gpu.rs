@@ -272,6 +272,17 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     );
 }
 
+/// The actual M2 BO allocator composes normal 64/128/256 MiB allocations from
+/// private chunks. Only the validated GPU scope receives the fixed 1 GiB pool;
+/// other devices and architectures retain the conservative ABI default.
+pub fn private_dma_budget(scope: u64) -> u64 {
+    if scope == OWNER_SCOPE && PRESENT.load(Ordering::Acquire) {
+        1 << 30
+    } else {
+        dross_abi::dma::private::MAX_PINNED
+    }
+}
+
 /// G14's system-connected UAT observes outer-shareable invalidation. One
 /// whole-translation transaction is enough for initial bring-up and later
 /// batches. The trusted owner must first publish/clean its table writes.

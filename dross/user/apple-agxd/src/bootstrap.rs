@@ -9,6 +9,7 @@
 use crate::uat::{Buffer, TIMESTAMP_BASE, UNKNOWN_PAGE, Uat, Usage};
 use alloc::{vec, vec::Vec};
 use apple_agx::{bootstrap as wire, uat::GpuVa};
+use apple_agx::{event, mailbox::QueueKind, queue};
 use dross_abi::Error;
 use dross_rt::{bootstrap::Bootstrap, println};
 
@@ -129,8 +130,19 @@ pub struct Graph {
     globals: Buffer,
     calibration_a: Buffer,
     calibration_b: Buffer,
+    stats_compute: Buffer,
     channels: [Channel; 18],
-    device_wptr: u32,
+    tx_wptr: [u32; 13],
+    event_rptr: u32,
+    submission_vote: bool,
+}
+pub struct ComputeKick {
+    pub info: Buffer,
+    pub layout: queue::RingLayout,
+    pub priority: queue::Priority,
+    pub write_pointer: u32,
+    pub event: event::Slot,
+    pub is_new: bool,
 }
 impl Graph {
     pub fn build(memory: &mut Uat, b: &Bootstrap) -> Result<Self, Error> {
@@ -241,8 +253,11 @@ impl Graph {
                 globals,
                 calibration_a,
                 calibration_b,
+                stats_compute,
                 channels,
-                device_wptr: 0,
+                tx_wptr: [0; 13],
+                event_rptr: 0,
+                submission_vote: false,
             })
         })();
         if result.is_err() {
@@ -268,6 +283,38 @@ impl Graph {
     pub fn calibration_b(&self) -> Buffer {
         self.calibration_b
     }
+    pub fn compute_stats(&self) -> Buffer {
+        self.stats_compute
+    }
+    pub fn begin_submission(&mut self, memory: &mut Uat) -> Result<(), Error> {
+        if !memory.execution_published() {
+            return Err(Error::Busy);
+        }
+        self.begin_submission_with(memory)
+    }
+    pub(crate) fn begin_submission_with<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+    ) -> Result<(), Error> {
+        if !memory.command_ready() || self.submission_vote {
+            return Err(Error::Busy);
+        }
+        let result = (|| {
+            let offset = queue::GLOBALS_PENDING_SUBMISSIONS as u64;
+            if memory.read32(self.globals, offset)? != 0 {
+                return Err(Error::Busy);
+            }
+            memory.write32(self.globals, offset, 1)?;
+            memory.publish(self.globals, offset, 4)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            memory.poison();
+        } else {
+            self.submission_vote = true;
+        }
+        result
+    }
     pub fn log_layout(&self) {
         println!(
             "agx graph: initdata={:#x} runtime={:#x} status={:#x} globals={:#x} cal-a={:#x} cal-b={:#x}; rings remain empty",
@@ -279,38 +326,128 @@ impl Graph {
             self.calibration_b.gpu_address()
         );
     }
-    fn queue<A: GraphMemory>(&mut self, memory: &mut A, packet: [u8; 0x40]) -> Result<u32, Error> {
+    fn queue<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+        index: usize,
+        packet: [u8; 0x40],
+    ) -> Result<u32, Error> {
         if !memory.command_ready() {
             return Err(Error::Busy);
         }
-        let channel = self.channels[wire::ChannelId::DEVICE_CONTROL.index()];
+        if index > wire::ChannelId::DEVICE_CONTROL.index() {
+            return Err(Error::InvalidArgs);
+        }
+        let channel = self.channels[index];
+        let write_pointer = self.tx_wptr[index];
         let layout = channel.id.layout();
         let rptr = memory.read32(channel.state, 0)?;
         let shared_wptr = memory.read32(channel.state, layout.write_pointer() as u64)?;
-        if rptr >= layout.entries() || shared_wptr != self.device_wptr {
+        if rptr >= layout.entries() || shared_wptr != write_pointer {
             memory.poison();
             return Err(Error::InvalidArgs);
         }
-        let next = (self.device_wptr + 1) % layout.entries();
+        let next = (write_pointer + 1) % layout.entries();
         if next == rptr {
             return Err(Error::ShouldWait);
         }
-        let offset = protocol(layout.entry_offset(0, self.device_wptr))? as u64;
-        memory.write(channel.ring, offset, &packet)?;
-        memory.publish(channel.ring, offset, packet.len() as u64)?;
-        memory.write32(channel.state, layout.write_pointer() as u64, next)?;
-        memory.publish(channel.state, layout.write_pointer() as u64, 4)?;
-        self.device_wptr = next;
+        let offset = protocol(layout.entry_offset(0, write_pointer))? as u64;
+        let result = (|| {
+            memory.write(channel.ring, offset, &packet)?;
+            memory.publish(channel.ring, offset, packet.len() as u64)?;
+            memory.write32(channel.state, layout.write_pointer() as u64, next)?;
+            memory.publish(channel.state, layout.write_pointer() as u64, 4)
+        })();
+        if let Err(error) = result {
+            memory.poison();
+            return Err(error);
+        }
+        self.tx_wptr[index] = next;
         Ok(next)
     }
     pub fn queue_initialize(&mut self, memory: &mut Uat) -> Result<u32, Error> {
         self.initialize_with(memory)
     }
     pub(crate) fn initialize_with<A: GraphMemory>(&mut self, memory: &mut A) -> Result<u32, Error> {
-        self.queue(memory, wire::device_control_initialize())
+        self.queue(
+            memory,
+            wire::ChannelId::DEVICE_CONTROL.index(),
+            wire::device_control_initialize(),
+        )
     }
     pub fn queue_idle_timestamp_update(&mut self, memory: &mut Uat) -> Result<u32, Error> {
-        self.queue(memory, wire::device_control_update_idle_timestamp())
+        self.queue(
+            memory,
+            wire::ChannelId::DEVICE_CONTROL.index(),
+            wire::device_control_update_idle_timestamp(),
+        )
+    }
+    pub fn queue_compute(&mut self, memory: &mut Uat, kick: ComputeKick) -> Result<u32, Error> {
+        if !self.submission_vote || !memory.execution_published() {
+            return Err(Error::Busy);
+        }
+        self.queue_compute_with(memory, kick)
+    }
+    pub(crate) fn queue_compute_with<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+        kick: ComputeKick,
+    ) -> Result<u32, Error> {
+        let packet = protocol(
+            queue::RunQueue {
+                kind: QueueKind::Compute,
+                queue: kick.info.region()?,
+                layout: kick.layout,
+                write_pointer: kick.write_pointer,
+                event: kick.event,
+                is_new: kick.is_new,
+            }
+            .encode(),
+        )?;
+        let id = protocol(wire::ChannelId::queue(
+            kick.priority.index(),
+            QueueKind::Compute,
+        ))?;
+        self.queue(memory, id.index(), packet)
+    }
+    pub fn poll_event(&mut self, memory: &mut Uat) -> Result<Option<event::Event>, Error> {
+        self.poll_event_with(memory)
+    }
+    pub(crate) fn poll_event_with<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+    ) -> Result<Option<event::Event>, Error> {
+        if !memory.command_ready() {
+            return Err(Error::Busy);
+        }
+        let result = (|| {
+            let channel = self.channels[wire::ChannelId::EVENT.index()];
+            let layout = channel.id.layout();
+            let rptr = memory.read32(channel.state, 0)?;
+            let wptr = memory.read32(channel.state, layout.write_pointer() as u64)?;
+            if rptr != self.event_rptr || rptr >= layout.entries() || wptr >= layout.entries() {
+                return Err(Error::InvalidArgs);
+            }
+            if rptr == wptr {
+                return Ok(None);
+            }
+            let mut bytes = [0u8; event::MESSAGE_BYTES];
+            memory.read(
+                channel.ring,
+                protocol(layout.entry_offset(0, rptr))? as u64,
+                &mut bytes,
+            )?;
+            let event = protocol(event::Event::decode(&bytes))?;
+            let next = (rptr + 1) % layout.entries();
+            memory.write32(channel.state, 0, next)?;
+            memory.publish(channel.state, 0, 4)?;
+            self.event_rptr = next;
+            Ok(Some(event))
+        })();
+        if result.is_err() {
+            memory.poison();
+        }
+        result
     }
     pub fn device_control_consumed(&self, memory: &Uat, token: u32) -> Result<bool, Error> {
         let channel = self.channels[wire::ChannelId::DEVICE_CONTROL.index()];

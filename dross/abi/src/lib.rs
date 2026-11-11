@@ -353,7 +353,9 @@ pub mod dma {
         pub const RECLAIM_DOMAIN: u64 = 3;
         pub const GRANULE: u64 = 16 << 10;
         pub const MAX_ALLOCATION: u64 = 16 << 20;
-        /// Fixed total across private custody scopes, independent of the legacy DMA pool.
+        /// Conservative default total across private custody scopes, independent
+        /// of the legacy DMA pool. A validated platform/device scope may have a
+        /// larger fixed backing budget.
         pub const MAX_PINNED: u64 = 64 << 20;
     }
 }

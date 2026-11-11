@@ -27,6 +27,12 @@ impl Drop for Reservation {
         self.0.fetch_sub(self.1, Ordering::AcqRel);
     }
 }
+fn reserve_private(size: u64, limit: u64) -> Result<Reservation, Error> {
+    PRIVATE_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        old.checked_add(size).filter(|&n| n <= limit)
+    }).map_err(|_| Error::NoResources)?;
+    Ok(Reservation(&PRIVATE_BYTES, size))
+}
 /// Publication guard: an invalid output pointer or failed handle publication
 /// removes the pin as well as the caller's memory charge.
 pub struct Allocation {
@@ -112,10 +118,10 @@ pub fn allocate_private(domain: u64, size: u64, account: Arc<crate::account::Acc
     if domain == 0 || size == 0 || size % private::GRANULE != 0 || size > private::MAX_ALLOCATION {
         return Err(Error::InvalidArgs);
     }
-    PRIVATE_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-        old.checked_add(size).filter(|&n| n <= private::MAX_PINNED)
-    }).map_err(|_| Error::NoResources)?;
-    let reservation = Reservation(&PRIVATE_BYTES, size);
+    // Only a validated platform capsule selects a larger fixed backing budget.
+    // The scope still denotes custody, not hardware isolation; no chunk/legacy
+    // aperture limit or resource grant is widened by this global reservation.
+    let reservation = reserve_private(size, crate::platform::private_dma_budget(domain))?;
     // Contiguous anonymous memory owns and zeroes every byte. Its alignment is
     // at least one complete granule; no neighboring 4 KiB allocation is exposed.
     // No 32-bit aperture or legacy-DMA fallback is involved.
@@ -312,5 +318,76 @@ fn audit_private() {
     drop(held);
     assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
     assert_eq!(account.stats()[0], baseline, "private pin quota rollback");
+    audit_private_budget();
+    audit_private_composition();
     crate::println!("dma: private 16 KiB zeroed granules, failure rollback, crash pins, scope reclaim and quota passed");
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_private_budget() {
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
+    assert!(PRIVATE_PINNED.lock().is_empty());
+    assert_eq!(crate::platform::private_dma_budget(1), private::MAX_PINNED);
+    // Exercise the fixed M2 quota arithmetic without allocating 1 GiB of guest
+    // RAM. Actual composed BO backing is a separate native owner acceptance.
+    let m2_limit = 1 << 30;
+    let bulk = reserve_private(m2_limit - private::MAX_ALLOCATION, m2_limit).unwrap();
+    let last = reserve_private(private::MAX_ALLOCATION, m2_limit).unwrap();
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), m2_limit);
+    assert!(matches!(reserve_private(private::GRANULE, m2_limit), Err(Error::NoResources)));
+    assert!(matches!(reserve_private(u64::MAX, m2_limit), Err(Error::NoResources)));
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), m2_limit);
+    drop(last);
+    let last = reserve_private(private::GRANULE, m2_limit).unwrap();
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), m2_limit - private::MAX_ALLOCATION + private::GRANULE);
+    drop(last);
+    drop(bulk);
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
+    assert_eq!(BYTES.load(Ordering::Acquire), 0);
+    crate::println!("dma: fixed M2 1GiB quota boundary/overflow rollback passed; default/legacy limits unchanged");
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_private_composition() {
+    let account = crate::account::current();
+    let baseline = account.stats()[0];
+    let left = allocate_private(1, private::GRANULE, account.clone()).unwrap();
+    let right = allocate_private(1, 3 * private::GRANULE, account.clone()).unwrap();
+    let lm = left.memory();
+    let rm = right.memory();
+    let wl = Arc::downgrade(&lm);
+    let wr = Arc::downgrade(&rm);
+    let lp = left.physical();
+    let rp = right.physical();
+    let view = Arc::new(Memory::composed(alloc::vec![lm.clone(), rm.clone()], None).unwrap());
+    assert_eq!(view.size(), 4 * private::GRANULE);
+    assert_eq!(view.page_phys(0), lp);
+    assert_eq!(view.page_phys((private::GRANULE / 4096) as usize), rp);
+    let mut bytes = [0xff; 4096];
+    for page in 0..view.size() / 4096 {
+        view.read(page * 4096, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+    view.write_ram(private::GRANULE - 8, &[0xa5; 8]).unwrap();
+    view.write_ram(private::GRANULE, &[0x5a; 8]).unwrap();
+    let mut boundary = [0; 16];
+    view.read(private::GRANULE - 8, &mut boundary).unwrap();
+    assert_eq!(&boundary[..8], &[0xa5; 8]);
+    assert_eq!(&boundary[8..], &[0x5a; 8]);
+    left.commit();
+    right.commit();
+    assert_eq!(reclaim_private(2, &lm), Err(Error::AccessDenied));
+    reclaim_private(1, &lm).unwrap();
+    reclaim_private(1, &rm).unwrap();
+    drop(lm);
+    drop(rm);
+    assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
+    assert!(wl.upgrade().is_some() && wr.upgrade().is_some(), "composed Memory keeps ordinary child references after unpin");
+    view.read(private::GRANULE - 8, &mut boundary).unwrap();
+    assert_eq!(&boundary[..8], &[0xa5; 8]);
+    assert_eq!(&boundary[8..], &[0x5a; 8]);
+    drop(view);
+    assert!(wl.upgrade().is_none() && wr.upgrade().is_none());
+    assert_eq!(account.stats()[0], baseline);
+    crate::println!("dma: composed private spans, exact boundaries, scope guard and ordinary-reference lifetime passed");
 }
