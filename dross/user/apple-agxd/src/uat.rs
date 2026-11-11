@@ -987,6 +987,27 @@ impl Uat {
     pub fn allocate_execution_data(&mut self, bytes: usize) -> Result<Buffer, Error> {
         self.allocate_execution(bytes, false)
     }
+    /// The reset-bounded guard test may target only a confirmed empty page
+    /// immediately following its own complete backing, never an arbitrary VA.
+    pub(crate) fn execution_guard(&self, buffer: Buffer) -> Result<u64, Error> {
+        if buffer.space != 1 {
+            return Err(Error::AccessDenied);
+        }
+        let block = self.owned(buffer, 0, buffer.len())?;
+        let address = buffer
+            .gpu_address()
+            .checked_add(block.bytes)
+            .ok_or(Error::OutOfRange)?;
+        let execution = self.execution.as_ref().ok_or(Error::NotFound)?;
+        if self
+            .tables
+            .lookup_with(protocol(GpuVa::new(address))?, execution.lower)?
+            != 0
+        {
+            return Err(Error::Busy);
+        }
+        Ok(address)
+    }
     pub fn publish_execution(&mut self, preflight: &Preflight) -> Result<(), Error> {
         self.healthy()?;
         if !self.published {

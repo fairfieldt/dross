@@ -27,6 +27,7 @@ pub enum Stage {
     Published,
     Completed,
     Verified,
+    Denied,
 }
 pub struct Check {
     pub stage: Stage,
@@ -88,6 +89,11 @@ impl Check {
     ) -> Result<(), Error> {
         let bytes = payload(b)?;
         let payload = Payload::parse(&bytes).map_err(|_| Error::InvalidArgs)?;
+        let deny = match b.value("compute-case") {
+            None | Some("fill") => false,
+            Some("unmapped-guard") => true,
+            _ => return Err(Error::InvalidArgs),
+        };
         let slot = protocol(event::Slot::new(0))?;
         let expected = slot.initial_stamp().next();
         let priority = protocol(queue::Priority::new(2))?; // Aurora's default medium queue.
@@ -131,6 +137,16 @@ impl Check {
                 || memory.execution_usc_base() != payload.usc_base
             {
                 return Err(Error::InvalidArgs);
+            }
+            if deny {
+                let guard = memory.execution_guard(output)?;
+                let mut denied_args = payload.sections[2].bytes.to_vec();
+                denied_args[..8].copy_from_slice(&(guard + 16).to_le_bytes());
+                upload(&mut memory, args, &denied_args)?;
+                println!(
+                    "agx compute: paired single-job guard test; PTE0 confirmed, requested output={:#x}",
+                    guard + 16
+                );
             }
             upload(&mut memory, output, &[payload.initial; 160])?;
             preempt = memory.allocate_execution_data(compute::PREEMPT_BYTES)?;
@@ -268,6 +284,23 @@ impl Check {
                         break;
                     };
                     println!("agx compute: event={message:?}");
+                    let memory_error = matches!(message,
+                        event::Event::ChannelError { error:event::ChannelError::Memory,pipe:mailbox::QueueKind::Compute,slot:failed,.. } if failed==slot);
+                    if deny && (matches!(message, event::Event::Fault { .. }) || memory_error) {
+                        let mut unchanged = [0; 160];
+                        memory.read_bytes(output, 0, &mut unchanged)?;
+                        self.stamp = memory.read32(shared_stamps, slot.stamp_offset() as u64)?;
+                        if unchanged != [payload.initial; 160] {
+                            return Err(Error::InvalidArgs);
+                        }
+                        self.event_seen = true;
+                        self.stage = Stage::Denied;
+                        println!(
+                            "agx compute: PASS paired unmapped guard denied with explicit GPU error; original160B unchanged, stamp={:#x}; no recovery/reclaim, epoch retained",
+                            self.stamp
+                        );
+                        return Ok(());
+                    }
                     match message {
                         event::Event::Flag { firing, .. } if firing.contains(slot) => {
                             self.event_seen = true
@@ -278,7 +311,7 @@ impl Check {
                 }
                 self.stamp = memory.read32(shared_stamps, slot.stamp_offset() as u64)?;
                 let reached = self.stamp == expected.raw();
-                if self.event_seen && reached {
+                if self.event_seen && reached && !deny {
                     break;
                 }
             }
