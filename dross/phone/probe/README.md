@@ -19,6 +19,16 @@ hang can still prevent that request from running. The exported `DROSSPROBE`
 USB disk is read-only and contains private device calibration: copy it only
 to protected local evidence storage. Copy before the reboot disconnects USB.
 
+On Pinkerton, start the bounded collector before the recovery reboot:
+
+```sh
+python3 phone/probe/collect.py --out /path/to/primary/results/oneplus-6/NEW-RUN
+```
+
+It waits for `DROSSPROBE`, checks the probe marker, copies only its fixed file
+list, and hashes each copy against the mounted source. It refuses to overwrite
+existing evidence. Calibration and firmware images must not be committed.
+
 `--timeout-test` builds a QEMU-only initramfs that deliberately blocks the
 collector and requests reboot after five seconds. This checks the independent
 timer, not handset hardware. Evidence: `results/oneplus-6/boot-20261111/`.
