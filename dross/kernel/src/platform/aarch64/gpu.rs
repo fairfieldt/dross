@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Read-only AGX boot inputs. Region names and ABI follow m1n1 cf37927d src/kboot_gpu.c.
-//! No register, power, DMA or writable UAT authority is delegated by this inventory path.
+//! One exact allocation-custody grant serves the trusted AGX owner. Device controls
+//! and writable UAT regions are not delegated by this inventory path.
 use crate::{
+    ipc::{ChannelEnd, Message},
     memory::Memory,
     object::{Entry, Object},
+    resource::{Kind, Resource},
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use dross_abi::rights;
 use fdt::{Fdt, node::FdtNode};
+use core::sync::atomic::{AtomicBool, Ordering};
+const OWNER_SCOPE: u64 = 0x8112;
+static PRESENT: AtomicBool = AtomicBool::new(false);
 
 const NAMES: [&str; 6] = [
     "ttbs",
@@ -133,13 +139,55 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             return;
         }
     };
-    text.push_str("apple-agx-chip 33042\napple-agx-firmware-major 13\napple-agx-firmware-minor 5\napple-agx-firmware-patch 0\n");
+    // Keep one device's grants together. Flattening all SoC devices into init's
+    // root bootstrap would exhaust its bounded handle count as drivers grow.
+    let mut description =
+        String::from("chip 33042\nfirmware-major 13\nfirmware-minor 5\nfirmware-patch 0\n");
+    let mut grants = Vec::new();
     for (name, (base, size, used)) in NAMES.into_iter().zip(regions) {
-        text.push_str(&format!("@apple-agx/{name}\napple-agx-{name}-base {base}\napple-agx-{name}-size {size}\napple-agx-{name}-used {used}\n"));
-        handles.push(Entry::with_rights(
+        description.push_str(&format!(
+            "@{name}\n{name}-base {base}\n{name}-size {size}\n{name}-used {used}\n"
+        ));
+        grants.push(Entry::with_rights(
             Object::Memory(Arc::new(Memory::firmware(base, size, false))),
             rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
         ));
     }
-    crate::println!("agx: six read-only firmware regions available; no hardware control delegated");
+    // Physical addresses are intentionally visible only to this trusted owner.
+    // The scope labels pinned allocations; it does not supply GPU isolation.
+    // init delegates this handle only to apple-agxd, never to applications.
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource {
+        kind: Kind::PrivateDma,
+        base: OWNER_SCOPE,
+        size: 1,
+    }))));
+    description.push_str("@dma\n");
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource {
+        kind: Kind::DeviceMaintenance,
+        base: OWNER_SCOPE,
+        size: 1,
+    }))));
+    description.push_str("@translation-maintenance\n");
+    let (producer, consumer) = ChannelEnd::pair();
+    producer
+        .write(Message::new(description.into_bytes(), grants))
+        .unwrap_or_else(|_| panic!("GPU bootstrap descriptor"));
+    PRESENT.store(true, Ordering::Release);
+    handles.push(Entry::new(Object::Channel(consumer)));
+    text.push_str("@hardware/apple-agx\n");
+    crate::println!("agx: read-only firmware inputs and scoped memory/translation authority available");
+}
+
+/// G14's system-connected UAT observes outer-shareable invalidation. One
+/// whole-translation transaction is enough for initial bring-up and later
+/// batches. The trusted owner must first publish/clean its table writes.
+pub fn invalidate_translation(scope: u64) -> Result<(), dross_abi::Error> {
+    if scope != OWNER_SCOPE || !PRESENT.load(Ordering::Acquire) {
+        return Err(dross_abi::Error::NotSupported);
+    }
+    // SAFETY: an EL1-only operation, reached only through the exact dedicated
+    // maintenance resource on identified T8112/G14G hardware. SYS encodes
+    // TLBI VMALLE1OS without raising the generic kernel's assembler baseline.
+    unsafe { core::arch::asm!("dsb sy", "sys #0, c8, c1, #0, xzr", "dsb sy", "isb", options(nostack)); }
+    Ok(())
 }

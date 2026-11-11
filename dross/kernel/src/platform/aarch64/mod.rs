@@ -13,6 +13,7 @@ pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
 pub use devices::{physical_dma_supported, resources as boot_resources};
+pub use gpu::invalidate_translation as device_translation_invalidate;
 use crate::{
     cpu, mem,
     paging::{self, ACCESSED, AP_READ_ONLY, ATTR_DEVICE_BLOCK, ATTR_NONCACHED, ATTR_NORMAL, DEVICE_MAP, NOT_GLOBAL, PXN, SHAREABLE, UXN},

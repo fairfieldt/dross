@@ -504,6 +504,35 @@ pub fn dma_buffer_reclaim(resource:Handle,memory:Handle)->Result<()> {
     syscall(n::DMA_BUFFER,[resource.0 as u64,dross_abi::dma::physical::RECLAIM,memory.0 as u64,0,0,0]).map(|_|())
 }
 
+/// Whole private 16 KiB granules for an explicitly trusted coherent DMA owner.
+/// The u64 physical base names only this new allocation. The resource's domain
+/// is allocation custody, not an IOMMU; the owner must enforce UAT/client mappings.
+/// The kernel pins backing and its account charge across handle close/owner crash.
+pub fn dma_private_buffer_create(resource: Handle, size: u64) -> Result<(Handle, u64)> {
+    let mut physical = 0u64;
+    let memory = syscall(n::DMA_BUFFER, [resource.0 as u64,
+        dross_abi::dma::private::ALLOCATE_16K, size, &mut physical as *mut _ as u64, 0, 0])?;
+    Ok((Handle(memory as u32), physical))
+}
+/// The trusted owner must prove hardware cannot reach this backing before reclaim.
+pub fn dma_private_buffer_reclaim(resource: Handle, memory: Handle) -> Result<()> {
+    syscall(n::DMA_BUFFER, [resource.0 as u64, dross_abi::dma::private::RECLAIM,
+        memory.0 as u64, 0, 0, 0]).map(|_| ())
+}
+/// A trusted supervisor has stopped allocations and proved whole-scope reset/quiescence.
+/// Unpins that scope even after the owner lost every handle. Other mappings and
+/// handles still retain ordinary memory. Returns bytes unpinned, not RAM freed.
+pub fn dma_private_domain_reclaim(resource: Handle) -> Result<u64> {
+    syscall(n::DMA_BUFFER, [resource.0 as u64, dross_abi::dma::private::RECLAIM_DOMAIN, 0, 0, 0, 0])
+}
+
+/// The exact platform-issued capability permits one fixed privileged device
+/// translation invalidate. This grants no allocation, mapping or arbitrary
+/// instruction/sysreg authority; a PrivateDma custody grant is not sufficient.
+pub fn device_translation_invalidate(resource: Handle) -> Result<()> {
+    syscall(n::DEVICE_TRANSLATION_INVALIDATE, [resource.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
+}
+
 /// Copy immutable target-native extended state; this does not delegate write authority.
 pub fn execution_read(snapshot: Handle, offset: u64, bytes: &mut [u8]) -> Result<()> {
     syscall(n::EXECUTION_READ, [snapshot.0 as u64,offset,bytes.as_mut_ptr() as u64,bytes.len() as u64,0,0]).map(|_|())

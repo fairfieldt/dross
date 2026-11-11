@@ -8,11 +8,11 @@ use apple_agx::{handoff, uat};
 use dross_abi::{Error, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use sha2::{Digest, Sha256};
+mod memory;
 dross_rt::main!(main);
 
 fn inventory(b: &Bootstrap) -> Result<(), Error> {
-    if b.value("mode") != Some("inventory")
-        || b.value_u64("chip") != Some(0x8112)
+    if b.value_u64("chip") != Some(0x8112)
         || b.value_u64("firmware-major") != Some(13)
         || b.value_u64("firmware-minor") != Some(5)
         || b.value_u64("firmware-patch") != Some(0)
@@ -108,9 +108,23 @@ fn inventory(b: &Bootstrap) -> Result<(), Error> {
     Ok(())
 }
 fn main(boot: Handle) -> i32 {
-    let result = Bootstrap::read(boot).and_then(|b| inventory(&b));
+    let result = Bootstrap::read(boot).and_then(|mut b| {
+        if b.value("mode") != Some("memory-child") {
+            let channel = b.handle("hardware").ok_or(Error::NotFound)?;
+            let hardware = Bootstrap::read(channel)?;
+            sys::close(channel)?;
+            b.values.extend(hardware.values);
+            b.handles.extend(hardware.handles);
+        }
+        match b.value("mode") {
+            Some("memory-check") => inventory(&b).and_then(|_| memory::check(&b)),
+            Some("memory-child") => memory::child(&b),
+            Some("inventory") => inventory(&b),
+            _ => Err(Error::NotSupported),
+        }
+    });
     if let Err(error) = result {
-        println!("agx inventory failed: {error:?}");
+        println!("agx bring-up check failed: {error:?}");
         return 1;
     }
     0

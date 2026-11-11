@@ -1,4 +1,12 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
+/// A dedicated device owner may invalidate only its platform-selected
+/// translation mechanism. This is independent of allocation custody authority.
+pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::device_translation_invalidate(scope);
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = scope; Err(dross_abi::Error::NotSupported) }
+}
 /// Monotonic counter ticks. Units are converted by `time`, never assumed to be CPU cycles.
 pub fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]

@@ -26,6 +26,13 @@ pub enum Kind {
     /// Explicit trust in a coherent bus master without DMA address isolation.
     /// Allocation backing is retained until authorized, quiescent reclamation.
     PhysicalDma,
+    /// One nonzero allocation-custody scope for a trusted coherent DMA owner.
+    /// Not an IOMMU: its owner enforces device/client address-space isolation.
+    /// There is no root grant; the platform issues only exact scopes (size 1).
+    PrivateDma,
+    /// Exact platform-issued maintenance scope. This permits only its fixed
+    /// privileged translation invalidate, not DMA allocation or IOMMU mappings.
+    DeviceMaintenance,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -83,5 +90,25 @@ impl Resource {
             return Err(Error::AccessDenied);
         }
         Ok(())
+    }
+
+    pub fn private_dma_domain(&self) -> Result<u64, Error> {
+        if self.kind != Kind::PrivateDma {
+            return Err(Error::WrongType);
+        }
+        if self.base == 0 || self.size != 1 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.base)
+    }
+
+    pub fn device_maintenance_scope(&self) -> Result<u64, Error> {
+        if self.kind != Kind::DeviceMaintenance {
+            return Err(Error::WrongType);
+        }
+        if self.base == 0 || self.size != 1 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.base)
     }
 }

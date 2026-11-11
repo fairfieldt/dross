@@ -128,6 +128,162 @@ fn insert(incoming: &mut IncomingHandles, object: Object) -> R {
     incoming.one(Entry::new(object))
 }
 
+fn publish_dma_allocation(
+    incoming: &mut IncomingHandles,
+    allocation: crate::physical_dma::Allocation,
+    output: impl FnOnce(u64) -> Result<(), Error>,
+) -> R {
+    output(allocation.physical())?;
+    let handle = incoming.one(Entry::with_rights(Object::Memory(allocation.memory()),
+        rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE | rights::TRANSFER))?;
+    allocation.commit();
+    Ok(handle)
+}
+
+fn dma_buffer(p: &Arc<Process>, incoming: &mut IncomingHandles, a: [u64; 6]) -> R {
+    let resource = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
+    if resource.kind == Kind::PrivateDma {
+        // Exact nonzero allocation custody only. The platform's grant is an
+        // explicit physical-address trust decision, not hardware isolation.
+        let domain = resource.private_dma_domain()?;
+        return match a[1] {
+            dma::private::ALLOCATE_16K => {
+                let allocation = crate::physical_dma::allocate_private(domain, a[2], p.account.clone())?;
+                publish_dma_allocation(incoming, allocation, |physical| copy_out(p, a[3], &physical.to_le_bytes()))
+            }
+            dma::private::RECLAIM => {
+                let memory = get_obj!(p.handles.lock(), a[2] as u32, Memory, rights::WRITE)?;
+                crate::physical_dma::reclaim_private(domain, &memory).map(|_| 0)
+            }
+            dma::private::RECLAIM_DOMAIN => crate::physical_dma::reclaim_private_domain(domain),
+            _ => Err(Error::InvalidArgs),
+        };
+    }
+    // Keep root0's existing board gate, below-4GiB allocation and pin pool.
+    if !crate::physical_dma::supported() { return Err(Error::NotSupported); }
+    resource.check(Kind::PhysicalDma, 0, 1)?;
+    match a[1] {
+        dma::physical::ALLOCATE => {
+            let allocation = crate::physical_dma::allocate(a[2])?;
+            publish_dma_allocation(incoming, allocation, |physical| copy_out(p, a[3], &physical.to_le_bytes()))
+        }
+        dma::physical::RECLAIM => {
+            let memory = get_obj!(p.handles.lock(), a[2] as u32, Memory, rights::WRITE)?;
+            crate::physical_dma::reclaim(&memory).map(|_| 0)
+        }
+        _ => Err(Error::InvalidArgs),
+    }
+}
+
+fn device_translation_invalidate(
+    p: &Arc<Process>,
+    a: [u64; 6],
+    invalidate: impl FnOnce(u64) -> Result<(), Error>,
+) -> R {
+    let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::WRITE)?;
+    let scope = resource.device_maintenance_scope()?;
+    if a[1..].iter().any(|&operand| operand != 0) { return Err(Error::InvalidArgs); }
+    invalidate(scope).map(|_| 0)
+}
+
+#[cfg(feature = "audit-test")]
+pub(crate) fn audit_private_dma_publication() {
+    use crate::{account::Account, resource::Resource};
+    // Both a rejected physical-address output and canceled handle publication
+    // must remove the pin and backing charge, with no device-visible fallback.
+    for cancel in [false, true] {
+        let account = Account::new(1 << 20);
+        let p = Process::new_in("private-dma-publication", account.clone()).unwrap();
+        let mut incoming = IncomingHandles::new(p.clone(), 1).unwrap();
+        let allocation = crate::physical_dma::allocate_private(1, dma::private::GRANULE, account.clone()).unwrap();
+        let weak = Arc::downgrade(&allocation.memory());
+        let result = publish_dma_allocation(&mut incoming, allocation, |physical| {
+            if cancel {
+                // Model process exit canceling the reserved output identity
+                // after the output stage but before the handle can publish.
+                let dropped = p.handles.lock().clear();
+                drop(dropped);
+                Ok(())
+            } else {
+                copy_out(&p, 0, &physical.to_le_bytes())
+            }
+        });
+        assert!(result.is_err());
+        if cancel { assert_eq!(result, Err(Error::PeerClosed)); }
+        assert!(weak.upgrade().is_none());
+        assert_eq!(crate::physical_dma::reclaim_private_domain(1), Ok(0));
+        drop(incoming);
+        drop(p);
+        assert_eq!(account.stats()[0], 0);
+    }
+    // Duplicate exact-scope capabilities have the same authority, while a
+    // different scope can neither reclaim one allocation nor drain the domain.
+    let account = Account::new(1 << 20);
+    let p = Process::new_in("private-dma-scope", account.clone()).unwrap();
+    let resource = |domain| Arc::new(Resource { kind: Kind::PrivateDma, base: domain, size: 1 });
+    let a = resource(1);
+    let resource_a = p.handles.lock().insert(Entry::new(Object::Resource(a.clone()))).unwrap();
+    let duplicate_a = p.handles.lock().insert(Entry::new(Object::Resource(a))).unwrap();
+    let resource_b = p.handles.lock().insert(Entry::new(Object::Resource(resource(2)))).unwrap();
+    let read_only = p.handles.lock().insert(Entry::with_rights(Object::Resource(resource(1)), rights::READ)).unwrap();
+    let allocation = crate::physical_dma::allocate_private(1, dma::private::GRANULE, account.clone()).unwrap();
+    let memory = allocation.memory();
+    let weak = Arc::downgrade(&memory);
+    let memory_handle = p.handles.lock().insert(Entry::new(Object::Memory(memory))).unwrap();
+    allocation.commit();
+    let mut incoming = IncomingHandles::new(p.clone(), 0).unwrap();
+    assert_eq!(dma_buffer(&p, &mut incoming, [read_only as u64, dma::private::RECLAIM_DOMAIN, 0, 0, 0, 0]), Err(Error::AccessDenied));
+    assert_eq!(dma_buffer(&p, &mut incoming, [resource_b as u64, dma::private::RECLAIM, memory_handle as u64, 0, 0, 0]), Err(Error::AccessDenied));
+    assert_eq!(dma_buffer(&p, &mut incoming, [resource_b as u64, dma::private::RECLAIM_DOMAIN, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(dma_buffer(&p, &mut incoming, [duplicate_a as u64, dma::private::RECLAIM, memory_handle as u64, 0, 0, 0]), Ok(0));
+    assert_eq!(dma_buffer(&p, &mut incoming, [resource_a as u64, dma::private::RECLAIM_DOMAIN, 0, 0, 0, 0]), Ok(0));
+    let dropped = p.handles.lock().clear();
+    drop(dropped);
+    drop(incoming);
+    drop(p);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("dma: private output/publication rollback and exact-scope authority passed");
+}
+
+#[cfg(feature = "audit-test")]
+pub(crate) fn audit_device_maintenance() {
+    use crate::{account::Account, resource::Resource};
+    let account = Account::new(1 << 20);
+    let p = Process::new_in("device-maintenance-authority", account.clone()).unwrap();
+    let scope = |kind, base, size, access| p.handles.lock().insert(Entry::with_rights(
+        Object::Resource(Arc::new(Resource { kind, base, size })), access)).unwrap() as u64;
+    let valid = scope(Kind::DeviceMaintenance, 0x8112, 1, rights::WRITE);
+    let private = scope(Kind::PrivateDma, 0x8112, 1, rights::WRITE);
+    let read_only = scope(Kind::DeviceMaintenance, 0x8112, 1, rights::READ);
+    let zero = scope(Kind::DeviceMaintenance, 0, 1, rights::WRITE);
+    let broad = scope(Kind::DeviceMaintenance, 0x8112, 2, rights::WRITE);
+    for (handle, error) in [(private, Error::WrongType), (read_only, Error::AccessDenied),
+        (zero, Error::AccessDenied), (broad, Error::AccessDenied)] {
+        assert_eq!(device_translation_invalidate(&p, [handle, 0, 0, 0, 0, 0], |_| panic!("unauthorized maintenance")), Err(error));
+    }
+    for index in 1..6 {
+        let mut operands = [valid, 0, 0, 0, 0, 0];
+        operands[index] = 1;
+        assert_eq!(device_translation_invalidate(&p, operands, |_| panic!("arbitrary maintenance operand")), Err(Error::InvalidArgs));
+    }
+    let mut called = false;
+    assert_eq!(device_translation_invalidate(&p, [valid, 0, 0, 0, 0, 0], |id| {
+        assert_eq!(id, 0x8112);
+        called = true;
+        Ok(())
+    }), Ok(0));
+    assert!(called);
+    // This scope is never issued by a platform. No instruction is executed,
+    // including on a CPU that does not implement the Apple outer-shareable path.
+    assert_eq!(crate::platform::device_translation_invalidate(u64::MAX), Err(Error::NotSupported));
+    let dropped = p.handles.lock().clear();
+    drop(dropped);
+    drop(p);
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("device maintenance: exact-scope authority and fixed operands passed");
+}
+
 fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActions>, Error> {
     if ptr == 0 {
         return Ok(None);
@@ -285,7 +441,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_MSI
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE => 1,
-        sys::DMA_BUFFER if a[1] == dma::physical::ALLOCATE => 1,
+        sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
@@ -1450,25 +1606,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             copy_out(&p, a[4], &out)?;
             insert(&mut incoming, Object::Interrupt(irq))
         }
-        sys::DMA_BUFFER => {
-            let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
-            if !crate::physical_dma::supported() {return Err(Error::NotSupported);}
-            resource.check(Kind::PhysicalDma,0,1)?;
-            match a[1] {
-                dma::physical::ALLOCATE => {
-                    let allocation=crate::physical_dma::allocate(a[2])?;
-                    copy_out(&p,a[3],&allocation.physical().to_le_bytes())?;
-                    let handle=incoming.one(Entry::with_rights(Object::Memory(allocation.memory()),
-                        rights::READ|rights::WRITE|rights::MAP|rights::DUPLICATE|rights::TRANSFER))?;
-                    allocation.commit();Ok(handle)
-                }
-                dma::physical::RECLAIM => {
-                    let memory=get_obj!(p.handles.lock(),a[2] as u32,Memory,rights::WRITE)?;
-                    crate::physical_dma::reclaim(&memory).map(|_|0)
-                }
-                _=>Err(Error::InvalidArgs),
-            }
-        }
+        sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]

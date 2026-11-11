@@ -13,6 +13,10 @@ pub mod io;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (exact DeviceMaintenance resource WRITE), other operands zero.
+    /// Perform the platform's one fixed device translation invalidate sequence;
+    /// grants neither address mapping nor arbitrary register/instruction access.
+    pub const DEVICE_TRANSLATION_INVALIDATE: u64 = 115;
     /// Read up to MSG_BYTES bytes from a channel, preserving an unread message
     /// tail for every reader. Rejects messages carrying handles. A zero-length
     /// message returns zero; PeerClosed is reported only after queued data.
@@ -208,8 +212,8 @@ pub mod sys {
     pub const IRQ_BIND: u64 = 102;
     /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
     pub const IRQ_ACK: u64 = 103;
-    /// Trusted coherent physical DMA, distinct from an isolated IOMMU domain.
-    /// (resource WRITE, op, size or memory, &physical for ALLOCATE).
+    /// Trusted coherent DMA allocation/custody, distinct from an isolated IOMMU domain.
+    /// (resource WRITE, op, size or memory, &u64 physical for allocation).
     pub const DMA_BUFFER: u64 = 104;
 
 }
@@ -335,6 +339,22 @@ pub mod dma {
         /// Caller guarantees the controller can no longer access this backing.
         pub const RECLAIM: u64 = 1;
         pub const MAX_ALLOCATION: u64 = 16 << 20;
+    }
+    /// Private allocation custody for an explicitly trusted coherent DMA owner.
+    /// A scope is not hardware address isolation: the owner must enforce UAT/client mappings.
+    /// No arbitrary Memory-to-physical query or RAM mapping authority is provided.
+    pub mod private {
+        /// Whole, private, zeroed 16 KiB granules; returns a Memory and its u64 physical base.
+        pub const ALLOCATE_16K: u64 = 2;
+        /// The trusted caller proves hardware can no longer reach this allocation.
+        pub const RECLAIM: u64 = 1;
+        /// The trusted supervisor has stopped allocations and proved reset/quiescence
+        /// for the entire scope. Returns bytes unpinned, not bytes physically freed.
+        pub const RECLAIM_DOMAIN: u64 = 3;
+        pub const GRANULE: u64 = 16 << 10;
+        pub const MAX_ALLOCATION: u64 = 16 << 20;
+        /// Fixed total across private custody scopes, independent of the legacy DMA pool.
+        pub const MAX_PINNED: u64 = 64 << 20;
     }
 }
 
