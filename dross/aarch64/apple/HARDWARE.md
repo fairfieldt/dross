@@ -418,6 +418,12 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   and watchdog recovery pass. This is an observation, not a measured device
   stop or permission to reclaim backing.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
+  The fixed kernel mapping owner and six-window caller pass their coupled CPU
+  checks. The first physical attempt reaches CREATE but returns `Busy`; the
+  caller retains resources and parks, with no MAP or endpoint activation.
+  Recovery passes. The exact refusing check and any earlier DART publication
+  remain unknown pending bounded kernel diagnostics. All reserved IRQs remain
+  masked; source/CPU checks do not establish device translation or containment.
 - [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
   acknowledgements.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
@@ -454,8 +460,10 @@ code; the kernel grants the whole page. Version4 additionally permits fixed meas
 BAR/window/selector and memory-decode actions in trusted code, with halfword
 COMMAND stores that preserve adjacent status. Bluetooth ECAM and the first
 4 KiB BAR0 page stay read-only. Version5 adds two read-only DART pages for the
-bounded inventory; the kernel exports no PCIe DMA group yet. Whole-page
-authority remains part of the trusted owner. It uses the
+accepted inventory. Version6 removes those raw DART grants and adds a separate
+kernel-owned mapping scope for one-use initial boot. Its first native claim is
+refused as recorded above. Whole-page config authority remains part of the
+trusted owner. It uses the
 [AP166 owner](../../user/apple-pinctrl/README.md),
 [PMGR owner](../../user/apple-pmgr/README.md) and the sole
 [SMC radio endpoint](../../user/apple-smc/RADIO.md); applications receive none
