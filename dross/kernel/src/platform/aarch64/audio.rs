@@ -54,6 +54,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     // Read-only Memory handle/view, deliberately not a Physical resource.
     // Memory::device itself is writable; this handle's READ|MAP|TRANSFER ceiling
     // restricts both direct maps and descendants to read-only access.
+    super::devices::delegate_mmio_window(inventory::PINCTRL_BASE, inventory::VIEW_BYTES);
     description.push_str(&format!(
         "@pinctrl-ap\npinctrl-ap-base {}\npinctrl-ap-size {}\n",
         inventory::PINCTRL_BASE,
