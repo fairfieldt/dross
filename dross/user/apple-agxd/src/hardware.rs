@@ -14,7 +14,7 @@ use alloc::{rc::Rc, vec::Vec};
 use apple_agx::{identity::Identity, params};
 use core::cell::RefCell;
 use dross_abi::Error;
-use dross_rt::{Handle, bootstrap::Bootstrap, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use service::{Backend, Errno, RealmId};
 
 #[path = "hardware/create.rs"]
@@ -168,6 +168,10 @@ impl<'a> Hardware<'a> {
             memory.read_bytes(graph.globals(), 0, &mut globals)?;
             let calibration =
                 params::Calibration::decode(&a, &b, &globals).map_err(|_| Error::InvalidArgs)?;
+            println!(
+                "agx hardware: calibrated max={}kHz shader-soft-faults={}",
+                calibration.max_frequency_khz, calibration.shader_soft_faults
+            );
             params::Parameters::new(identity, calibration).map_err(|_| Error::InvalidArgs)?
         };
         // A capability-guarded physical device counter is mandatory. Scheduler
