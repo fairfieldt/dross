@@ -1,0 +1,33 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -69 +69 @@
+-[dependencies.libc]
++[target.'cfg(not(target_os = "dross"))'.dependencies.libc]
+@@ -231,0 +232,6 @@
++
++[target.'cfg(target_os = "dross")'.dependencies.dross-native-gl]
++path = "../../../../../toolchain/native-gl"
++
++[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies.dross-native-honeykrisp]
++path = "../../../../../toolchain/native-honeykrisp"
+--- a/build.rs
++++ b/build.rs
+@@ -12,0 +13 @@
++        dross_platform: { target_os = "dross" },
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -25,0 +26,2 @@
++#[cfg(dross_platform)]
++pub mod dross;
+@@ -49,0 +52,2 @@
++#[cfg(dross_platform)]
++pub use dross as default;
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -5,0 +6,6 @@
++    /// Structured failure from the shared native dross GL context API.
++    #[cfg(target_os = "dross")]
++    NativeGl(dross_native_gl::Error),
++    /// Unproved native GL completion; the context and its resources stay owned.
++    #[cfg(target_os = "dross")]
++    NativeGlDrain(dross_native_gl::DrainError),

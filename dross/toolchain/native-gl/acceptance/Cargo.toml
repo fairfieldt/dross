@@ -1,0 +1,44 @@
+[package]
+name = "dross-native-gl-acceptance"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+dross-native-gl = { path = ".." }
+dross-native-honeykrisp = { path = "../../native-honeykrisp" }
+dross-c-runtime = { path = "../../c-runtime" }
+dross-host = { path = "../../host" }
+dross-rt = { path = "../../../user/rt", default-features = false }
+surfman = { version = "=0.14.0", default-features = false }
+glow = "=0.17.0"
+euclid = "0.22"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[[bin]]
+name = "dross-gl-check"
+path = "src/bin/check.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "dross-gl-hardware-check"
+path = "src/bin/hardware.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "dross-surfman-check"
+path = "src/bin/surfman.rs"
+test = false
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

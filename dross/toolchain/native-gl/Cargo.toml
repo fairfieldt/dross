@@ -1,0 +1,21 @@
+[package]
+name = "dross-native-gl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+links = "dross_native_gl"
+
+[workspace]
+
+[dependencies]
+dross-c-runtime = { path = "../c-runtime" }
+dross-native-honeykrisp = { path = "../native-honeykrisp" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

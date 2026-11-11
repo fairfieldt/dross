@@ -1,0 +1,41 @@
+{
+  "latest_servo_commit": "19a49473b30a44f977753aa7d29e28ea31843aef",
+  "qualified_servo_commit": "2c7d6ac31f67fdf17208f3d8637837a87f383017",
+  "inputs": {
+    "dross/toolchain/native-gl/src/lib.rs": {
+      "latest_sha256": "49a53dc0fcb2e4758cbc96733de951bb806e3d21ef81bc18abb0608429c96e47",
+      "qualified_sha256": "49a53dc0fcb2e4758cbc96733de951bb806e3d21ef81bc18abb0608429c96e47",
+      "same": true
+    },
+    "dross/toolchain/native-gl/acceptance.c": {
+      "latest_sha256": "857d344ff661538da5f1b8dc1e7ae0d8433ff3896307ccb5e72ee607bf28db77",
+      "qualified_sha256": "857d344ff661538da5f1b8dc1e7ae0d8433ff3896307ccb5e72ee607bf28db77",
+      "same": true
+    },
+    "dross/toolchain/native-gl/src/bin/check.rs": {
+      "latest_sha256": "11e4b176280db34055a6c236da2bd76c7eebeb879c26e078e2b151c73ad15b88",
+      "qualified_sha256": "11e4b176280db34055a6c236da2bd76c7eebeb879c26e078e2b151c73ad15b88",
+      "same": true
+    },
+    "dross/toolchain/native-gl/src/bin/hardware.rs": {
+      "latest_sha256": "b5dacd2bcac5e54a9e7dec47ed1b6495e0f790f92c6d5b942d2d737c50f97980",
+      "qualified_sha256": "b5dacd2bcac5e54a9e7dec47ed1b6495e0f790f92c6d5b942d2d737c50f97980",
+      "same": true
+    },
+    "dross/desktop/browser/engine/surfman/dross.rs": {
+      "latest_sha256": "f97293f86caf538293b4b843357d6e159f6038164675b70e9b3ddb7eb2aa7953",
+      "qualified_sha256": "f97293f86caf538293b4b843357d6e159f6038164675b70e9b3ddb7eb2aa7953",
+      "same": true
+    },
+    "dross/desktop/browser/engine/patches/surfman/10-dross-backend.patch": {
+      "latest_sha256": "4e86daf2d49a22cc46bbdac4cb9ec7f1266a0b980a7221cfb74b1944dda5d376",
+      "qualified_sha256": "4e86daf2d49a22cc46bbdac4cb9ec7f1266a0b980a7221cfb74b1944dda5d376",
+      "same": true
+    }
+  },
+  "surfman": {
+    "version": "0.14.0",
+    "crate_sha256": "7fe194717def845ecb64e7aeda3e2108c4b3b1584a01aa6e545e702cedca2a00"
+  },
+  "hardware_operations": 0
+}
