@@ -1,0 +1,1718 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Owned T8112 UAT tables and pinned firmware buffers. No backing is reclaimed here.
+//!
+//! The inherited root is never an allocator. Its first two entries belong to
+//! firmware; only the confirmed-empty index 2 is linked to our detached tree.
+//!
+//! Source: Aurora fc0a069587a6588426d9d9a87b6ad45389ef629d,
+//! drivers/gpu/drm/asahi/{mmu.rs,pgtable.rs,gpu.rs,hw/t8112.rs}.
+//! See apple-agx/OPERATIONAL.md and results/apple-m2/20261110-preflight/agx-uat-bootstrap/.
+use crate::owner::{Preflight, PublicationLayout};
+use alloc::{format, vec::Vec};
+use apple_agx::{
+    bootstrap as wire,
+    uat::{
+        self as encoding, ContextId, GpuVa, Leaf, MemoryAttr, PageRange, Protection, Root, Table,
+    },
+};
+use core::sync::atomic::{AtomicU64, Ordering};
+use dross_abi::{Error, dma, io, vm};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+
+const PAGE: u64 = encoding::PAGE_SIZE;
+const PHYSICAL_LIMIT: u64 = 1 << 40;
+const PHYSICAL_MASK: u64 = 0x0000_ffff_ffff_c000;
+pub const TIMESTAMP_BASE: u64 = 0xffffffae10000000;
+pub const UNKNOWN_PAGE: u64 = 0x7fffff8000;
+pub const BUFFER_MANAGER_GPU: u64 = 0x2000000000;
+const BUFFER_MANAGER_FIRMWARE: u64 = 0xffffffaeffff0000;
+const IO_START: u64 = 0xffffffaf00000000;
+const IO_END: u64 = 0xffffffb000000000;
+
+fn protocol<T>(value: Result<T, apple_agx::Error>) -> Result<T, Error> {
+    value.map_err(|_| Error::InvalidArgs)
+}
+fn rounded(bytes: u64) -> Result<u64, Error> {
+    if bytes == 0 || bytes > dma::private::MAX_ALLOCATION {
+        return Err(Error::OutOfRange);
+    }
+    bytes
+        .checked_add(PAGE - 1)
+        .map(|value| value & !(PAGE - 1))
+        .ok_or(Error::OutOfRange)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Block {
+    memory: Handle,
+    cpu: u64,
+    physical: u64,
+    bytes: u64,
+}
+
+/// Metadata is copyable; neither a Buffer nor its owner implicitly closes,
+/// unmaps or reclaims firmware-visible backing. Kernel private custody pins it.
+#[derive(Clone, Copy, Debug)]
+pub struct Buffer {
+    block: Block,
+    address: GpuVa,
+    used: u64,
+}
+impl Buffer {
+    pub fn memory(self) -> Handle {
+        self.block.memory
+    }
+    pub fn cpu_address(self) -> u64 {
+        self.block.cpu
+    }
+    pub fn physical_base(self) -> u64 {
+        self.block.physical
+    }
+    pub fn owned_len(self) -> u64 {
+        self.block.bytes
+    }
+    pub fn len(self) -> u64 {
+        self.used
+    }
+    pub fn gpu_address(self) -> u64 {
+        self.address.canonical()
+    }
+    pub(crate) fn region(self) -> Result<wire::Region, Error> {
+        protocol(wire::Region::new(self.address, self.used))
+    }
+}
+
+/// Injectable owned-memory operations. No public raw-physical map is exposed.
+pub(crate) trait Memory {
+    fn allocate(&mut self, bytes: u64) -> Result<Block, Error>;
+    fn read64(&self, physical: u64, offset: u64) -> Result<u64, Error>;
+    fn write64(&mut self, physical: u64, offset: u64, value: u64) -> Result<(), Error>;
+    fn publish(&mut self, physical: u64, offset: u64, bytes: u64) -> Result<(), Error>;
+    fn barrier(&mut self);
+}
+
+#[derive(Clone, Copy)]
+struct TablePage {
+    physical: u64,
+    level: u8,
+}
+struct Tables<M: Memory> {
+    memory: M,
+    pages: Vec<TablePage>,
+    lower: u64,
+    upper_l2: u64,
+}
+impl<M: Memory> Tables<M> {
+    fn new(memory: M) -> Result<Self, Error> {
+        let mut tables = Self {
+            memory,
+            pages: Vec::new(),
+            lower: 0,
+            upper_l2: 0,
+        };
+        tables.lower = tables.new_table(1)?;
+        tables.upper_l2 = tables.new_table(2)?;
+        Ok(tables)
+    }
+    fn new_table(&mut self, level: u8) -> Result<u64, Error> {
+        self.pages.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let block = self.memory.allocate(PAGE)?;
+        if block.bytes != PAGE
+            || block.physical == 0
+            || block.physical % PAGE != 0
+            || block
+                .physical
+                .checked_add(PAGE)
+                .is_none_or(|end| end > PHYSICAL_LIMIT)
+            || self
+                .pages
+                .iter()
+                .any(|page| page.physical == block.physical)
+        {
+            return Err(Error::InvalidArgs);
+        }
+        for offset in (0..PAGE).step_by(8) {
+            if self.memory.read64(block.physical, offset)? != 0 {
+                return Err(Error::InvalidArgs);
+            }
+        }
+        self.memory.publish(block.physical, 0, PAGE)?;
+        self.memory.barrier();
+        self.pages.push(TablePage {
+            physical: block.physical,
+            level,
+        });
+        Ok(block.physical)
+    }
+    fn child(&self, parent: u64, index: usize, level: u8) -> Result<Option<u64>, Error> {
+        let word = self.memory.read64(parent, index as u64 * 8)?;
+        if word == 0 {
+            return Ok(None);
+        }
+        let physical = word & PHYSICAL_MASK;
+        if word & 3 != 3
+            || !self
+                .pages
+                .iter()
+                .any(|page| page.physical == physical && page.level == level)
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(Some(physical))
+    }
+    fn ensure_child(&mut self, parent: u64, index: usize, level: u8) -> Result<u64, Error> {
+        if let Some(physical) = self.child(parent, index, level)? {
+            return Ok(physical);
+        }
+        let physical = self.new_table(level)?;
+        // new_table completed initialization/PoC maintenance before this parent
+        // can name the child. Every descriptor store is naturally aligned u64.
+        let descriptor = protocol(Table::new(physical))?.bits();
+        self.memory.write64(parent, index as u64 * 8, descriptor)?;
+        self.memory.publish(parent, index as u64 * 8, 8)?;
+        self.memory.barrier();
+        Ok(physical)
+    }
+    fn start(&self, address: GpuVa) -> Result<(u64, usize, usize), Error> {
+        let [half, l1, l2, l3] = address.indices();
+        match half {
+            0 => Ok((self.lower, l2, l3)),
+            1 if l1 == 2 => Ok((self.upper_l2, l2, l3)),
+            _ => Err(Error::AccessDenied),
+        }
+    }
+    fn lookup(&self, address: GpuVa) -> Result<u64, Error> {
+        let (mut table, l2, l3) = self.start(address)?;
+        let indices = address.indices();
+        if indices[0] == 0 {
+            let Some(child) = self.child(table, indices[1], 2)? else {
+                return Ok(0);
+            };
+            table = child;
+        }
+        let Some(child) = self.child(table, l2, 3)? else {
+            return Ok(0);
+        };
+        self.memory.read64(child, l3 as u64 * 8)
+    }
+    fn map(
+        &mut self,
+        address: GpuVa,
+        physical: u64,
+        bytes: u64,
+        protection: Protection,
+        attr: MemoryAttr,
+    ) -> Result<(), Error> {
+        let range = protocol(PageRange::new(address, bytes))?;
+        if bytes > dma::private::MAX_ALLOCATION
+            || physical == 0
+            || physical % PAGE != 0
+            || physical
+                .checked_add(bytes)
+                .is_none_or(|end| end > PHYSICAL_LIMIT)
+        {
+            return Err(Error::OutOfRange);
+        }
+        self.start(address)?;
+        self.start(protocol(GpuVa::new(range.end_raw() - 1))?)?;
+        // Refuse aliases before changing any leaf. An allocation failure during
+        // the later insertion poisons the enclosing Uat; it is never rolled back.
+        for offset in (0..bytes).step_by(PAGE as usize) {
+            if self.lookup(protocol(GpuVa::new(address.raw() + offset))?)? != 0 {
+                return Err(Error::Busy);
+            }
+        }
+        for offset in (0..bytes).step_by(PAGE as usize) {
+            let va = protocol(GpuVa::new(address.raw() + offset))?;
+            let indices = va.indices();
+            let (mut table, l2, l3) = self.start(va)?;
+            if indices[0] == 0 {
+                table = self.ensure_child(table, indices[1], 2)?;
+            }
+            let leaf_table = self.ensure_child(table, l2, 3)?;
+            let leaf = protocol(Leaf::new(
+                physical + offset,
+                protection,
+                attr,
+                indices[0] == 0,
+            ))?
+            .bits();
+            self.memory.write64(leaf_table, l3 as u64 * 8, leaf)?;
+            self.memory.publish(leaf_table, l3 as u64 * 8, 8)?;
+            self.memory.barrier();
+        }
+        Ok(())
+    }
+}
+
+fn map_firmware_io<M: Memory>(tables: &mut Tables<M>) -> Result<[GpuVa; 12], Error> {
+    let mut next_va = IO_START;
+    let mut addresses = [protocol(GpuVa::new(IO_START))?; 12];
+    for (index, request) in wire::IO_REGIONS.iter().enumerate() {
+        let offset = request.physical & (PAGE - 1);
+        let bytes = rounded(offset + request.bytes as u64)?;
+        let next = next_va
+            .checked_add(bytes)
+            .and_then(|value| value.checked_add(PAGE))
+            .ok_or(Error::OutOfRange)?;
+        if next > IO_END {
+            return Err(Error::NoResources);
+        }
+        // Closed board whitelist, with firmware-only permissions. This never
+        // derives a CPU view or accepts a caller-supplied physical address.
+        tables.map(
+            protocol(GpuVa::new(next_va))?,
+            request.physical - offset,
+            bytes,
+            if request.writable {
+                Protection::FirmwareReadWrite
+            } else {
+                Protection::FirmwareRead
+            },
+            MemoryAttr::Device,
+        )?;
+        addresses[index] = protocol(GpuVa::new(next_va + offset))?;
+        next_va = next;
+    }
+    Ok(addresses)
+}
+
+struct NativeMemory {
+    resource: Handle,
+    blocks: Vec<Block>,
+    source_views: Vec<(Handle, u64, u64)>,
+    line: u64,
+}
+impl NativeMemory {
+    fn new(resource: Handle) -> Result<Self, Error> {
+        #[cfg(target_arch = "aarch64")]
+        let line = {
+            let ctr: u64;
+            // SAFETY: dross enables SCTLR_EL1.UCT for native EL0.
+            unsafe {
+                core::arch::asm!("mrs {ctr}, ctr_el0", ctr = out(reg) ctr, options(nostack, preserves_flags));
+            }
+            4u64 << ((ctr >> 16) & 15)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        return Err(Error::NotSupported);
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !(16..=4096).contains(&line) {
+                return Err(Error::NotSupported);
+            }
+            Ok(Self {
+                resource,
+                blocks: Vec::new(),
+                source_views: Vec::new(),
+                line,
+            })
+        }
+    }
+    fn block(&self, physical: u64, offset: u64, bytes: u64) -> Result<Block, Error> {
+        let block = self
+            .blocks
+            .iter()
+            .find(|block| block.physical == physical)
+            .copied()
+            .ok_or(Error::AccessDenied)?;
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > block.bytes)
+            || block.cpu == 0
+        {
+            return Err(Error::OutOfRange);
+        }
+        Ok(block)
+    }
+    fn clean_cpu(&self, address: u64, bytes: u64) -> Result<(), Error> {
+        let end = address.checked_add(bytes).ok_or(Error::OutOfRange)?;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut at = address & !(self.line - 1);
+            while at < end {
+                // SAFETY: this range is retained Normal WB RAM, never MMIO.
+                unsafe {
+                    core::arch::asm!("dc cvac, {at}", at = in(reg) at, options(nostack, preserves_flags));
+                }
+                at += self.line;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = end;
+            Err(Error::NotSupported)
+        }
+    }
+}
+impl Memory for NativeMemory {
+    fn allocate(&mut self, bytes: u64) -> Result<Block, Error> {
+        let bytes = rounded(bytes)?;
+        self.blocks.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let (memory, physical) = sys::dma_private_buffer_create(self.resource, bytes)?;
+        // Save custody immediately; no later failure closes this handle or
+        // reclaims its kernel pin. Even a failed map waits for supervisor reset.
+        self.blocks.push(Block {
+            memory,
+            cpu: 0,
+            physical,
+            bytes,
+        });
+        let index = self.blocks.len() - 1;
+        if physical < 1 << 32
+            || physical % PAGE != 0
+            || physical
+                .checked_add(bytes)
+                .is_none_or(|end| end > PHYSICAL_LIMIT)
+            || self.blocks[..index]
+                .iter()
+                .any(|old| physical < old.physical + old.bytes && old.physical < physical + bytes)
+            || sys::mem_size(memory)? != bytes
+        {
+            return Err(Error::InvalidArgs);
+        }
+        let cpu = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE)?;
+        self.blocks[index].cpu = cpu;
+        if cpu == 0 || cpu % 4096 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: this fresh private allocation is exclusive to the CPU and no
+        // GPU VA has named it. The private allocation API promises zero bytes.
+        let initial = unsafe { core::slice::from_raw_parts(cpu as *const u8, bytes as usize) };
+        if initial.iter().any(|value| *value != 0) {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(self.blocks[index])
+    }
+    fn read64(&self, physical: u64, offset: u64) -> Result<u64, Error> {
+        let block = self.block(physical, offset, 8)?;
+        if offset % 8 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: retained owned RAM, aligned scalar read; no writable-reference
+        // precondition is imposed on a load.
+        let value = unsafe { ((block.cpu + offset) as *const u64).read_volatile() };
+        io::dma_acquire();
+        Ok(value)
+    }
+    fn write64(&mut self, physical: u64, offset: u64, value: u64) -> Result<(), Error> {
+        let block = self.block(physical, offset, 8)?;
+        if offset % 8 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: owned RAM is mapped RW and each descriptor is aligned u64.
+        unsafe { AtomicU64::from_ptr((block.cpu + offset) as *mut u64) }
+            .store(value, Ordering::Release);
+        Ok(())
+    }
+    fn publish(&mut self, physical: u64, offset: u64, bytes: u64) -> Result<(), Error> {
+        let block = self.block(physical, offset, bytes)?;
+        self.clean_cpu(block.cpu + offset, bytes)
+    }
+    fn barrier(&mut self) {
+        io::device_fence();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Usage {
+    Private,
+    Shared,
+    SharedReadOnly,
+    Rtkit,
+}
+impl Usage {
+    fn index(self) -> usize {
+        match self {
+            Self::Private => 0,
+            Self::Shared => 1,
+            Self::SharedReadOnly => 2,
+            Self::Rtkit => 3,
+        }
+    }
+    fn mapping(self) -> (Protection, MemoryAttr) {
+        match self {
+            Self::Private => (Protection::FirmwareReadWrite, MemoryAttr::Cached),
+            Self::SharedReadOnly => (Protection::FirmwareRead, MemoryAttr::Shared),
+            _ => (Protection::FirmwareReadWrite, MemoryAttr::Shared),
+        }
+    }
+}
+struct Arena {
+    next: u64,
+    end: u64,
+}
+impl Arena {
+    fn reserve(&mut self, bytes: u64) -> Result<GpuVa, Error> {
+        let bytes = rounded(bytes)?;
+        let end = self
+            .next
+            .checked_add(bytes)
+            .and_then(|end| end.checked_add(PAGE))
+            .ok_or(Error::OutOfRange)?;
+        if end > self.end {
+            return Err(Error::NoResources);
+        }
+        let address = protocol(GpuVa::new(self.next))?;
+        self.next = end;
+        Ok(address)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Borrowed {
+    _memory: Handle,
+    cpu: u64,
+    _physical: u64,
+    bytes: u64,
+}
+impl Borrowed {
+    fn map(memory: Handle, physical: u64, bytes: u64) -> Result<Self, Error> {
+        if sys::mem_size(memory)? != bytes {
+            return Err(Error::InvalidArgs);
+        }
+        let cpu = sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE)?;
+        if cpu == 0 || cpu % 4096 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(Self {
+            _memory: memory,
+            cpu,
+            _physical: physical,
+            bytes,
+        })
+    }
+    fn read(self, offset: u64) -> Result<u64, Error> {
+        if offset % 8 != 0 || offset.checked_add(8).is_none_or(|end| end > self.bytes) {
+            return Err(Error::OutOfRange);
+        }
+        // SAFETY: retained WB mapping and aligned, bounded scalar read.
+        let word = unsafe { ((self.cpu + offset) as *const u64).read_volatile() };
+        io::dma_acquire();
+        Ok(word)
+    }
+    fn write(self, offset: u64, word: u64) -> Result<(), Error> {
+        if offset % 8 != 0 || offset.checked_add(8).is_none_or(|end| end > self.bytes) {
+            return Err(Error::OutOfRange);
+        }
+        // SAFETY: the separate publication Memory capability maps this RAM RW.
+        unsafe { AtomicU64::from_ptr((self.cpu + offset) as *mut u64) }
+            .store(word, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Only fixed root-index2 and context0 stores are available through this trait.
+trait Publication {
+    fn root(&self, index: usize) -> Result<u64, Error>;
+    fn context(&self, word: usize) -> Result<u64, Error>;
+    fn set_window(&mut self, word: u64) -> Result<(), Error>;
+    fn set_context0(&mut self, lower: u64, upper: u64) -> Result<(), Error>;
+    fn barrier(&mut self);
+    fn invalidate(&mut self) -> Result<(), Error>;
+}
+fn publish<P: Publication>(
+    writer: &mut P,
+    inherited: [u64; 8],
+    lower: u64,
+    upper_l2: u64,
+    upper_root: u64,
+) -> Result<(), Error> {
+    if inherited[2] != 0 {
+        return Err(Error::Busy);
+    }
+    for (index, expected) in inherited.into_iter().enumerate() {
+        if writer.root(index)? != expected {
+            return Err(Error::Busy);
+        }
+    }
+    for index in 0..128 {
+        if writer.context(index)? != 0 {
+            return Err(Error::Busy);
+        }
+    }
+    let window = protocol(Table::new(upper_l2))?.bits();
+    let slot = protocol(ContextId::new(0))?;
+    let lower = protocol(Root::new(lower, slot))?.bits();
+    let upper = protocol(Root::new(upper_root, slot))?.bits();
+    writer.barrier();
+    writer.set_window(window)?;
+    writer.barrier();
+    writer.set_context0(lower, upper)?;
+    writer.barrier();
+    writer.invalidate()?;
+    writer.barrier();
+    for (index, expected) in inherited.into_iter().enumerate() {
+        if writer.root(index)? != if index == 2 { window } else { expected } {
+            return Err(Error::Busy);
+        }
+    }
+    for index in 0..128 {
+        if writer.context(index)?
+            != match index {
+                0 => lower,
+                1 => upper,
+                _ => 0,
+            }
+        {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+struct NativePublication<'a> {
+    root: Borrowed,
+    ttbs: Borrowed,
+    memory: &'a NativeMemory,
+    maintenance: Handle,
+}
+impl Publication for NativePublication<'_> {
+    fn root(&self, index: usize) -> Result<u64, Error> {
+        self.root.read(index as u64 * 8)
+    }
+    fn context(&self, index: usize) -> Result<u64, Error> {
+        self.ttbs.read(index as u64 * 8)
+    }
+    fn set_window(&mut self, word: u64) -> Result<(), Error> {
+        self.root.write(16, word)?;
+        self.memory.clean_cpu(self.root.cpu + 16, 8)
+    }
+    fn set_context0(&mut self, lower: u64, upper: u64) -> Result<(), Error> {
+        self.ttbs.write(0, lower)?;
+        self.ttbs.write(8, upper)?;
+        self.memory.clean_cpu(self.ttbs.cpu, 16)
+    }
+    fn barrier(&mut self) {
+        io::device_fence();
+    }
+    fn invalidate(&mut self) -> Result<(), Error> {
+        sys::device_translation_invalidate(self.maintenance)
+    }
+}
+
+/// All owned allocations stay pinned on errors; publication failure poisons the
+/// instance. The supervisor resets the whole device before any later reclaim.
+pub struct Uat {
+    tables: Tables<NativeMemory>,
+    layout: PublicationLayout,
+    root: Borrowed,
+    ttbs: Borrowed,
+    arenas: [Arena; 4],
+    buffers: Vec<Buffer>,
+    io_addresses: Option<[GpuVa; 12]>,
+    published: bool,
+    publication_attempted: bool,
+    poisoned: bool,
+    graph_ready: bool,
+}
+impl Uat {
+    pub fn prepare(b: &Bootstrap, preflight: &Preflight) -> Result<Self, Error> {
+        if b.value("firmware-io-policy") != Some("t8112-g14g-v1")
+            || b.value_u64("chip") != Some(0x8112)
+            || b.value_u64("firmware-major") != Some(13)
+            || b.value_u64("firmware-minor") != Some(5)
+            || b.value_u64("firmware-patch") != Some(0)
+        {
+            return Err(Error::NotSupported);
+        }
+        let layout = preflight.publication_layout()?;
+        let root = Borrowed::map(
+            b.handle("pagetables-write").ok_or(Error::NotFound)?,
+            layout.root_base,
+            layout.root_size,
+        )?;
+        let ttbs = Borrowed::map(
+            b.handle("ttbs-write").ok_or(Error::NotFound)?,
+            layout.ttbs_base,
+            layout.ttbs_size,
+        )?;
+        let memory = NativeMemory::new(layout.dma)?;
+        let tables = Tables::new(memory)?;
+        Ok(Self {
+            tables,
+            layout,
+            root,
+            ttbs,
+            arenas: [
+                Arena {
+                    next: 0xffffffa000000000,
+                    end: 0xffffffa600000000,
+                },
+                Arena {
+                    next: 0xffffffa800000000,
+                    end: 0xffffffaa00000000,
+                },
+                Arena {
+                    next: 0xffffffaa00000000,
+                    end: 0xffffffac00000000,
+                },
+                Arena {
+                    next: 0xffffffae00000000,
+                    end: 0xffffffae10000000,
+                },
+            ],
+            buffers: Vec::new(),
+            io_addresses: None,
+            published: false,
+            publication_attempted: false,
+            poisoned: false,
+            graph_ready: false,
+        })
+    }
+    pub fn published(&self) -> bool {
+        self.published
+    }
+    pub fn publication_attempted(&self) -> bool {
+        self.publication_attempted
+    }
+    pub fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+    pub(crate) fn begin_graph(&self) -> Result<(), Error> {
+        self.healthy()?;
+        if self.published || self.publication_attempted || self.graph_ready {
+            Err(Error::Busy)
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) fn finish_graph(&mut self) -> Result<(), Error> {
+        self.begin_graph()?;
+        self.graph_ready = true;
+        Ok(())
+    }
+    pub fn owned_bytes(&self) -> u64 {
+        self.tables
+            .memory
+            .blocks
+            .iter()
+            .map(|block| block.bytes)
+            .sum()
+    }
+    pub fn table_pages(&self) -> usize {
+        self.tables.pages.len()
+    }
+    pub(crate) fn ttbat_physical(&self) -> u64 {
+        self.layout.ttbs_base
+    }
+    fn healthy(&self) -> Result<(), Error> {
+        if self.poisoned {
+            Err(Error::Busy)
+        } else {
+            Ok(())
+        }
+    }
+    fn mapping(
+        &mut self,
+        address: GpuVa,
+        block: Block,
+        protection: Protection,
+        attr: MemoryAttr,
+    ) -> Result<(), Error> {
+        self.tables.memory.publish(block.physical, 0, block.bytes)?;
+        self.tables.memory.barrier();
+        let result = self
+            .tables
+            .map(address, block.physical, block.bytes, protection, attr);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result?;
+        if self.published {
+            self.tables.memory.barrier();
+            if let Err(error) = sys::device_translation_invalidate(self.layout.maintenance) {
+                self.poisoned = true;
+                return Err(error);
+            }
+            self.tables.memory.barrier();
+        }
+        Ok(())
+    }
+    pub(crate) fn allocate(&mut self, bytes: usize, usage: Usage) -> Result<Buffer, Error> {
+        self.healthy()?;
+        self.buffers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let address = self.arenas[usage.index()].reserve(bytes as u64)?;
+        let block = self.tables.memory.allocate(bytes as u64)?;
+        let (protection, attr) = usage.mapping();
+        self.mapping(address, block, protection, attr)?;
+        let buffer = Buffer {
+            block,
+            address,
+            used: bytes as u64,
+        };
+        self.buffers.push(buffer);
+        Ok(buffer)
+    }
+    pub fn allocate_rtkit(&mut self, bytes: usize, access: u64) -> Result<Buffer, Error> {
+        if access != dma::READ && access != (dma::READ | dma::WRITE) {
+            return Err(Error::NotSupported);
+        }
+        if !self.published {
+            return Err(Error::Busy);
+        }
+        if access == (dma::READ | dma::WRITE) {
+            return self.allocate(bytes, Usage::Rtkit);
+        }
+        self.healthy()?;
+        self.buffers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let address = self.arenas[Usage::Rtkit.index()].reserve(bytes as u64)?;
+        let block = self.tables.memory.allocate(bytes as u64)?;
+        self.mapping(address, block, Protection::FirmwareRead, MemoryAttr::Shared)?;
+        let buffer = Buffer {
+            block,
+            address,
+            used: bytes as u64,
+        };
+        self.buffers.push(buffer);
+        Ok(buffer)
+    }
+    fn owned(&self, buffer: Buffer, offset: u64, bytes: u64) -> Result<Block, Error> {
+        if !self.buffers.iter().any(|old| {
+            old.block.memory == buffer.block.memory
+                && old.block.physical == buffer.block.physical
+                && old.address == buffer.address
+                && old.used == buffer.used
+        }) {
+            return Err(Error::AccessDenied);
+        }
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > buffer.used)
+        {
+            return Err(Error::OutOfRange);
+        }
+        self.tables
+            .memory
+            .block(buffer.block.physical, offset, bytes)
+    }
+    pub(crate) fn write(&mut self, buffer: Buffer, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.healthy()?;
+        let block = self.owned(buffer, offset, bytes.len() as u64)?;
+        for (index, byte) in bytes.iter().enumerate() {
+            // SAFETY: bounded, retained owned RAM; volatile avoids forming a
+            // Rust mutable slice while an external firmware peer may read it.
+            unsafe {
+                ((block.cpu + offset + index as u64) as *mut u8).write_volatile(*byte);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn read32(&self, buffer: Buffer, offset: u64) -> Result<u32, Error> {
+        let block = self.owned(buffer, offset, 4)?;
+        if offset % 4 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: retained owned RAM and aligned scalar read.
+        let value = unsafe { ((block.cpu + offset) as *const u32).read_volatile() };
+        io::dma_acquire();
+        Ok(value)
+    }
+    pub(crate) fn read_bytes(
+        &self,
+        buffer: Buffer,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let block = self.owned(buffer, offset, out.len() as u64)?;
+        for (index, byte) in out.iter_mut().enumerate() {
+            // SAFETY: bounded retained buffer; no references alias a live peer.
+            *byte = unsafe { ((block.cpu + offset + index as u64) as *const u8).read_volatile() };
+        }
+        io::dma_acquire();
+        Ok(())
+    }
+    pub(crate) fn write32(&mut self, buffer: Buffer, offset: u64, value: u32) -> Result<(), Error> {
+        self.healthy()?;
+        let block = self.owned(buffer, offset, 4)?;
+        if offset % 4 != 0 {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: owned RAM is RW and this protocol field is aligned u32.
+        unsafe { core::sync::atomic::AtomicU32::from_ptr((block.cpu + offset) as *mut u32) }
+            .store(value, Ordering::Release);
+        Ok(())
+    }
+    pub(crate) fn publish_buffer(
+        &mut self,
+        buffer: Buffer,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        let block = self.owned(buffer, offset, bytes)?;
+        self.tables.memory.publish(block.physical, offset, bytes)?;
+        self.tables.memory.barrier();
+        Ok(())
+    }
+    pub(crate) fn copy_blob(
+        &mut self,
+        b: &Bootstrap,
+        name: &str,
+        bytes: usize,
+        usage: Usage,
+    ) -> Result<Buffer, Error> {
+        if self.published {
+            return Err(Error::Busy);
+        }
+        let memory = b.handle(name).ok_or(Error::NotFound)?;
+        let size = b
+            .value_u64(&format!("{name}-size"))
+            .ok_or(Error::InvalidArgs)?;
+        if b.value_u64(&format!("{name}-used")) != Some(bytes as u64)
+            || size < bytes as u64
+            || size > 1 << 20
+            || sys::mem_size(memory)? != size
+        {
+            return Err(Error::InvalidArgs);
+        }
+        self.tables
+            .memory
+            .source_views
+            .try_reserve(1)
+            .map_err(|_| Error::NoMemory)?;
+        let cpu = sys::vm_map(memory, 0, size, 0, vm::READ)?;
+        self.tables.memory.source_views.push((memory, cpu, size));
+        if cpu == 0 {
+            return Err(Error::InvalidArgs);
+        }
+        let buffer = self.allocate(bytes, usage)?;
+        // Original calibration reservations are immutable inputs, never live
+        // firmware objects. Copy only the exact payload, leaving owned padding zero.
+        for offset in 0..bytes as u64 {
+            let byte = unsafe { ((cpu + offset) as *const u8).read_volatile() };
+            unsafe {
+                ((buffer.cpu_address() + offset) as *mut u8).write_volatile(byte);
+            }
+        }
+        Ok(buffer)
+    }
+    pub(crate) fn buffer_manager(&mut self) -> Result<(Buffer, wire::Region), Error> {
+        self.healthy()?;
+        self.buffers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let block = self.tables.memory.allocate(PAGE)?;
+        let address = protocol(GpuVa::new(BUFFER_MANAGER_FIRMWARE))?;
+        self.mapping(
+            address,
+            block,
+            Protection::FirmwareReadWrite,
+            MemoryAttr::Shared,
+        )?;
+        self.mapping(
+            protocol(GpuVa::new(BUFFER_MANAGER_GPU))?,
+            block,
+            Protection::GpuReadWrite,
+            MemoryAttr::Shared,
+        )?;
+        let buffer = Buffer {
+            block,
+            address,
+            used: PAGE,
+        };
+        self.buffers.push(buffer);
+        Ok((
+            buffer,
+            protocol(wire::Region::new(
+                protocol(GpuVa::new(BUFFER_MANAGER_GPU))?,
+                PAGE,
+            ))?,
+        ))
+    }
+    pub(crate) fn firmware_io(&mut self) -> Result<[GpuVa; 12], Error> {
+        self.healthy()?;
+        if self.published {
+            return Err(Error::Busy);
+        }
+        if let Some(addresses) = self.io_addresses {
+            return Ok(addresses);
+        }
+        let result = map_firmware_io(&mut self.tables);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        let addresses = result?;
+        self.io_addresses = Some(addresses);
+        Ok(addresses)
+    }
+    pub fn publish_context0(&mut self, preflight: &Preflight) -> Result<(), Error> {
+        self.healthy()?;
+        if self.published || self.publication_attempted || !self.graph_ready {
+            return Err(Error::Busy);
+        }
+        // Complete every owned table/data store before publishing a borrowed link.
+        for index in 0..self.tables.memory.blocks.len() {
+            let block = self.tables.memory.blocks[index];
+            self.tables.memory.publish(block.physical, 0, block.bytes)?;
+        }
+        self.tables.memory.barrier();
+        self.publication_attempted = true;
+        let mut writer = NativePublication {
+            root: self.root,
+            ttbs: self.ttbs,
+            memory: &self.tables.memory,
+            maintenance: self.layout.maintenance,
+        };
+        let result = preflight.under_handoff_lock(|_| {
+            publish(
+                &mut writer,
+                self.layout.inherited,
+                self.tables.lower,
+                self.tables.upper_l2,
+                self.layout.root_base,
+            )
+        });
+        if let Err(error) = result {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.published = true;
+        println!(
+            "agx uat: context0 published; inherited entries0/1 preserved, {} owned table pages, {:#x} pinned bytes",
+            self.table_pages(),
+            self.owned_bytes()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootstrap::{Graph, GraphMemory};
+    use alloc::vec;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        Alloc(u64, u64),
+        Word(u64, u64, u64),
+        Bytes(u64, u64, u64),
+        Clean(u64, u64, u64),
+        Barrier,
+        Root(u64),
+        Context(u64, u64),
+        Invalidate,
+    }
+    struct Record {
+        block: Block,
+        words: Vec<u64>,
+    }
+    struct Recorder {
+        records: Vec<Record>,
+        events: Vec<Event>,
+        next: u64,
+        dirty: bool,
+    }
+    impl Recorder {
+        fn new() -> Self {
+            Self {
+                records: Vec::new(),
+                events: Vec::new(),
+                next: 0x810000000,
+                dirty: false,
+            }
+        }
+        fn record(&self, physical: u64) -> Result<&Record, Error> {
+            self.records
+                .iter()
+                .find(|record| record.block.physical == physical)
+                .ok_or(Error::AccessDenied)
+        }
+        fn record_mut(&mut self, physical: u64) -> Result<&mut Record, Error> {
+            self.records
+                .iter_mut()
+                .find(|record| record.block.physical == physical)
+                .ok_or(Error::AccessDenied)
+        }
+        fn bytes(&self, block: Block, offset: u64, size: usize) -> Vec<u8> {
+            let record = self.record(block.physical).unwrap();
+            (offset as usize..offset as usize + size)
+                .map(|index| (record.words[index / 8] >> (index % 8 * 8)) as u8)
+                .collect()
+        }
+        fn put(&mut self, block: Block, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+            if offset + bytes.len() as u64 > block.bytes {
+                return Err(Error::OutOfRange);
+            }
+            let record = self.record_mut(block.physical)?;
+            for (index, byte) in bytes.iter().enumerate() {
+                let index = offset as usize + index;
+                let shift = index % 8 * 8;
+                record.words[index / 8] =
+                    (record.words[index / 8] & !(255u64 << shift)) | ((*byte as u64) << shift);
+            }
+            self.events
+                .push(Event::Bytes(block.physical, offset, bytes.len() as u64));
+            Ok(())
+        }
+    }
+    impl Memory for Recorder {
+        fn allocate(&mut self, bytes: u64) -> Result<Block, Error> {
+            let bytes = rounded(bytes)?;
+            let mut words = vec![0; bytes as usize / 8];
+            if self.dirty {
+                words[0] = 1;
+            }
+            let block = Block {
+                memory: Handle(100 + self.records.len() as u32),
+                cpu: words.as_mut_ptr() as u64,
+                physical: self.next,
+                bytes,
+            };
+            self.next += bytes + PAGE;
+            self.records.push(Record { block, words });
+            self.events.push(Event::Alloc(block.physical, bytes));
+            Ok(block)
+        }
+        fn read64(&self, physical: u64, offset: u64) -> Result<u64, Error> {
+            let record = self.record(physical)?;
+            if offset % 8 != 0 || offset + 8 > record.block.bytes {
+                return Err(Error::OutOfRange);
+            }
+            Ok(record.words[offset as usize / 8])
+        }
+        fn write64(&mut self, physical: u64, offset: u64, word: u64) -> Result<(), Error> {
+            let record = self.record_mut(physical)?;
+            if offset % 8 != 0 || offset + 8 > record.block.bytes {
+                return Err(Error::OutOfRange);
+            }
+            record.words[offset as usize / 8] = word;
+            self.events.push(Event::Word(physical, offset, word));
+            Ok(())
+        }
+        fn publish(&mut self, physical: u64, offset: u64, bytes: u64) -> Result<(), Error> {
+            if offset + bytes > self.record(physical)?.block.bytes {
+                return Err(Error::OutOfRange);
+            }
+            self.events.push(Event::Clean(physical, offset, bytes));
+            Ok(())
+        }
+        fn barrier(&mut self) {
+            self.events.push(Event::Barrier);
+        }
+    }
+
+    #[test]
+    fn tables_map_boundaries_without_overwriting_or_following_foreign_pages() {
+        let mut tables = Tables::new(Recorder::new()).unwrap();
+        let start = GpuVa::new(0xffffffa001ffc000).unwrap();
+        tables
+            .map(
+                start,
+                0x900000000,
+                2 * PAGE,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Cached,
+            )
+            .unwrap();
+        for index in 0..2 {
+            let va = GpuVa::new(start.raw() + index * PAGE).unwrap();
+            assert_eq!(
+                tables.lookup(va).unwrap(),
+                Leaf::new(
+                    0x900000000 + index * PAGE,
+                    Protection::FirmwareReadWrite,
+                    MemoryAttr::Cached,
+                    false
+                )
+                .unwrap()
+                .bits()
+            );
+        }
+        let before: Vec<Vec<u64>> = tables
+            .memory
+            .records
+            .iter()
+            .map(|record| record.words.clone())
+            .collect();
+        assert_eq!(
+            tables.map(
+                start,
+                0x910000000,
+                2 * PAGE,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Cached
+            ),
+            Err(Error::Busy)
+        );
+        assert_eq!(
+            before,
+            tables
+                .memory
+                .records
+                .iter()
+                .map(|record| record.words.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tables.map(
+                GpuVa::new(0xffffff8000000000).unwrap(),
+                0x920000000,
+                PAGE,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Shared
+            ),
+            Err(Error::AccessDenied)
+        );
+        let foreign = 0xdfff7c000;
+        tables
+            .memory
+            .write64(tables.upper_l2, 10 * 8, foreign | 0x403)
+            .unwrap();
+        let foreign_va = GpuVa::new(0xffffffa000000000 + 10 * (1 << 25)).unwrap();
+        assert_eq!(tables.lookup(foreign_va), Err(Error::AccessDenied));
+        assert_eq!(
+            tables.memory.read64(tables.upper_l2, 10 * 8),
+            Ok(foreign | 0x403)
+        );
+    }
+
+    #[test]
+    fn owned_parent_is_three_and_child_zero_clean_barrier_precedes_link() {
+        let mut tables = Tables::new(Recorder::new()).unwrap();
+        tables
+            .map(
+                GpuVa::new(0xffffffa000000000).unwrap(),
+                0x900000000,
+                PAGE,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Shared,
+            )
+            .unwrap();
+        let word = tables.memory.read64(tables.upper_l2, 0).unwrap();
+        let child = word & PHYSICAL_MASK;
+        assert_eq!(word, child | 3); // Aurora pgtable.rs:702; AF belongs to leaves.
+        let link = tables
+            .memory
+            .events
+            .iter()
+            .position(|event| *event == Event::Word(tables.upper_l2, 0, child | 3))
+            .unwrap();
+        let clean = tables
+            .memory
+            .events
+            .iter()
+            .position(|event| *event == Event::Clean(child, 0, PAGE))
+            .unwrap();
+        assert!(clean < link);
+        assert!(tables.memory.events[clean + 1..link].contains(&Event::Barrier));
+        // Aurora's walker tests the descriptor type and owned page address,
+        // rather than rewriting auxiliary bits on an existing parent. Match
+        // that behavior and preserve an existing AF bit on an owned parent.
+        tables
+            .memory
+            .write64(tables.upper_l2, 0, word | (1 << 10))
+            .unwrap();
+        tables
+            .map(
+                GpuVa::new(0xffffffa000004000).unwrap(),
+                0x900004000,
+                PAGE,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Shared,
+            )
+            .unwrap();
+        assert_ne!(
+            tables
+                .lookup(GpuVa::new(0xffffffa000004000).unwrap())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            tables.memory.read64(tables.upper_l2, 0),
+            Ok(word | (1 << 10))
+        );
+        let mut dirty = Recorder::new();
+        dirty.dirty = true;
+        assert_eq!(Tables::new(dirty).err(), Some(Error::InvalidArgs));
+    }
+
+    #[test]
+    fn buffer_manager_aliases_share_backing_with_distinct_permissions_and_ng() {
+        let mut tables = Tables::new(Recorder::new()).unwrap();
+        let low = GpuVa::new(BUFFER_MANAGER_GPU).unwrap();
+        let high = GpuVa::new(BUFFER_MANAGER_FIRMWARE).unwrap();
+        tables
+            .map(
+                low,
+                0x900000000,
+                PAGE,
+                Protection::GpuReadWrite,
+                MemoryAttr::Shared,
+            )
+            .unwrap();
+        tables
+            .map(
+                high,
+                0x900000000,
+                PAGE,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Shared,
+            )
+            .unwrap();
+        let low_pte = tables.lookup(low).unwrap();
+        let high_pte = tables.lookup(high).unwrap();
+        assert_eq!(low_pte & PHYSICAL_MASK, high_pte & PHYSICAL_MASK);
+        assert_ne!(low_pte & (1 << 11), 0);
+        assert_eq!(high_pte & (1 << 11), 0);
+        assert_eq!(
+            low_pte,
+            Leaf::new(
+                0x900000000,
+                Protection::GpuReadWrite,
+                MemoryAttr::Shared,
+                true
+            )
+            .unwrap()
+            .bits()
+        );
+        assert_eq!(
+            high_pte,
+            Leaf::new(
+                0x900000000,
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Shared,
+                false
+            )
+            .unwrap()
+            .bits()
+        );
+    }
+
+    #[test]
+    fn firmware_io_is_closed_device_only_and_matches_all_twelve_permissions() {
+        let mut tables = Tables::new(Recorder::new()).unwrap();
+        let addresses = map_firmware_io(&mut tables).unwrap();
+        for (address, request) in addresses.into_iter().zip(wire::IO_REGIONS) {
+            let base = GpuVa::new(address.raw() & !(PAGE - 1)).unwrap();
+            let pte = tables.lookup(base).unwrap();
+            let protection = if request.writable {
+                Protection::FirmwareReadWrite
+            } else {
+                Protection::FirmwareRead
+            };
+            assert_eq!(
+                pte,
+                Leaf::new(
+                    request.physical & !(PAGE - 1),
+                    protection,
+                    MemoryAttr::Device,
+                    false
+                )
+                .unwrap()
+                .bits()
+            );
+            assert_eq!(address.raw() & (PAGE - 1), request.physical & (PAGE - 1));
+        }
+    }
+
+    struct RootRecorder {
+        roots: [u64; 8],
+        contexts: [u64; 128],
+        events: Vec<Event>,
+        fail_invalidate: bool,
+    }
+    impl RootRecorder {
+        fn new() -> Self {
+            Self {
+                roots: [0xdfff7c403, 0xdfff84403, 0, 0, 0, 0, 0, 0],
+                contexts: [0; 128],
+                events: Vec::new(),
+                fail_invalidate: false,
+            }
+        }
+    }
+    impl Publication for RootRecorder {
+        fn root(&self, index: usize) -> Result<u64, Error> {
+            Ok(self.roots[index])
+        }
+        fn context(&self, index: usize) -> Result<u64, Error> {
+            Ok(self.contexts[index])
+        }
+        fn set_window(&mut self, word: u64) -> Result<(), Error> {
+            self.roots[2] = word;
+            self.events.push(Event::Root(word));
+            Ok(())
+        }
+        fn set_context0(&mut self, low: u64, high: u64) -> Result<(), Error> {
+            self.contexts[0] = low;
+            self.contexts[1] = high;
+            self.events.push(Event::Context(low, high));
+            Ok(())
+        }
+        fn barrier(&mut self) {
+            self.events.push(Event::Barrier);
+        }
+        fn invalidate(&mut self) -> Result<(), Error> {
+            self.events.push(Event::Invalidate);
+            if self.fail_invalidate {
+                Err(Error::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    #[test]
+    fn publication_preserves_firmware_bytes_and_orders_root_context_and_tlbi() {
+        let mut writer = RootRecorder::new();
+        let inherited = writer.roots;
+        publish(
+            &mut writer,
+            inherited,
+            0x810000000,
+            0x810004000,
+            0xdfff74000,
+        )
+        .unwrap();
+        assert_eq!(&writer.roots[..2], &inherited[..2]);
+        assert_eq!(&writer.roots[3..], &inherited[3..]);
+        assert_eq!(writer.contexts[0], 0x810000001);
+        assert_eq!(writer.contexts[1], 0xdfff74001);
+        assert!(writer.contexts[2..].iter().all(|word| *word == 0));
+        assert_eq!(
+            writer.events,
+            vec![
+                Event::Barrier,
+                Event::Root(0x810004003),
+                Event::Barrier,
+                Event::Context(0x810000001, 0xdfff74001),
+                Event::Barrier,
+                Event::Invalidate,
+                Event::Barrier
+            ]
+        );
+    }
+    #[test]
+    fn publication_refuses_nonfresh_state_and_never_rolls_back_on_uncertain_tlbi() {
+        let mut writer = RootRecorder::new();
+        let inherited = writer.roots;
+        writer.contexts[126] = 1;
+        assert_eq!(
+            publish(
+                &mut writer,
+                inherited,
+                0x810000000,
+                0x810004000,
+                0xdfff74000
+            ),
+            Err(Error::Busy)
+        );
+        assert!(writer.events.is_empty());
+        writer.contexts[126] = 0;
+        writer.roots[0] ^= 8;
+        assert_eq!(
+            publish(
+                &mut writer,
+                inherited,
+                0x810000000,
+                0x810004000,
+                0xdfff74000
+            ),
+            Err(Error::Busy)
+        );
+        assert!(writer.events.is_empty());
+        writer.roots = inherited;
+        writer.fail_invalidate = true;
+        assert_eq!(
+            publish(
+                &mut writer,
+                inherited,
+                0x810000000,
+                0x810004000,
+                0xdfff74000
+            ),
+            Err(Error::TimedOut)
+        );
+        assert_eq!(writer.roots[0], inherited[0]);
+        assert_eq!(writer.roots[1], inherited[1]);
+        assert_eq!(writer.roots[2], 0x810004003);
+        assert_eq!(writer.contexts[0], 0x810000001);
+        assert_eq!(writer.events.last(), Some(&Event::Invalidate));
+    }
+
+    struct GraphRecorder {
+        tables: Tables<Recorder>,
+        buffers: Vec<Buffer>,
+        arenas: [Arena; 4],
+        ready: bool,
+        published: bool,
+        poisoned: bool,
+    }
+    impl GraphRecorder {
+        fn new() -> Self {
+            Self {
+                tables: Tables::new(Recorder::new()).unwrap(),
+                buffers: Vec::new(),
+                arenas: [
+                    Arena {
+                        next: 0xffffffa000000000,
+                        end: 0xffffffa600000000,
+                    },
+                    Arena {
+                        next: 0xffffffa800000000,
+                        end: 0xffffffaa00000000,
+                    },
+                    Arena {
+                        next: 0xffffffaa00000000,
+                        end: 0xffffffac00000000,
+                    },
+                    Arena {
+                        next: 0xffffffae00000000,
+                        end: 0xffffffae10000000,
+                    },
+                ],
+                ready: false,
+                published: false,
+                poisoned: false,
+            }
+        }
+        fn buffer(&self, address: u64) -> Buffer {
+            *self
+                .buffers
+                .iter()
+                .find(|buffer| buffer.gpu_address() == address)
+                .unwrap()
+        }
+        fn data(&self, buffer: Buffer) -> Vec<u8> {
+            self.tables
+                .memory
+                .bytes(buffer.block, 0, buffer.used as usize)
+        }
+        fn add(
+            &mut self,
+            bytes: usize,
+            address: GpuVa,
+            protection: Protection,
+            attr: MemoryAttr,
+        ) -> Result<Buffer, Error> {
+            let block = self.tables.memory.allocate(bytes as u64)?;
+            self.tables
+                .map(address, block.physical, block.bytes, protection, attr)?;
+            let buffer = Buffer {
+                block,
+                address,
+                used: bytes as u64,
+            };
+            self.buffers.push(buffer);
+            Ok(buffer)
+        }
+    }
+    impl GraphMemory for GraphRecorder {
+        fn begin(&self) -> Result<(), Error> {
+            if self.ready || self.poisoned || self.published {
+                Err(Error::Busy)
+            } else {
+                Ok(())
+            }
+        }
+        fn finish(&mut self) -> Result<(), Error> {
+            self.begin()?;
+            self.ready = true;
+            Ok(())
+        }
+        fn poison(&mut self) {
+            self.poisoned = true;
+        }
+        fn command_ready(&self) -> bool {
+            self.ready && self.published && !self.poisoned
+        }
+        fn allocate(&mut self, bytes: usize, usage: Usage) -> Result<Buffer, Error> {
+            let address = self.arenas[usage.index()].reserve(bytes as u64)?;
+            let (protection, attr) = usage.mapping();
+            self.add(bytes, address, protection, attr)
+        }
+        fn blob(
+            &mut self,
+            _: &Bootstrap,
+            name: &str,
+            bytes: usize,
+            usage: Usage,
+        ) -> Result<Buffer, Error> {
+            let buffer = self.allocate(bytes, usage)?;
+            let mut data: Vec<u8> = (0..bytes).map(|index| (index * 37 + 19) as u8).collect();
+            if name == "hw-cal-b" {
+                data[wire::HW_B_CHIP_ID..wire::HW_B_CHIP_ID + 4]
+                    .copy_from_slice(&0x8112u32.to_le_bytes());
+            }
+            self.write(buffer, 0, &data)?;
+            Ok(buffer)
+        }
+        fn io(&mut self) -> Result<[GpuVa; 12], Error> {
+            map_firmware_io(&mut self.tables)
+        }
+        fn manager(&mut self) -> Result<(Buffer, wire::Region), Error> {
+            let buffer = self.add(
+                PAGE as usize,
+                GpuVa::new(BUFFER_MANAGER_FIRMWARE).unwrap(),
+                Protection::FirmwareReadWrite,
+                MemoryAttr::Shared,
+            )?;
+            self.tables.map(
+                GpuVa::new(BUFFER_MANAGER_GPU).unwrap(),
+                buffer.block.physical,
+                PAGE,
+                Protection::GpuReadWrite,
+                MemoryAttr::Shared,
+            )?;
+            Ok((
+                buffer,
+                wire::Region::new(GpuVa::new(BUFFER_MANAGER_GPU).unwrap(), PAGE).unwrap(),
+            ))
+        }
+        fn ttbat(&self) -> u64 {
+            0xdfffe0000
+        }
+        fn write(&mut self, buffer: Buffer, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+            if offset + bytes.len() as u64 > buffer.used {
+                return Err(Error::OutOfRange);
+            }
+            self.tables.memory.put(buffer.block, offset, bytes)
+        }
+        fn read(&self, buffer: Buffer, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            if offset + out.len() as u64 > buffer.used {
+                return Err(Error::OutOfRange);
+            }
+            out.copy_from_slice(&self.tables.memory.bytes(buffer.block, offset, out.len()));
+            Ok(())
+        }
+        fn read32(&self, buffer: Buffer, offset: u64) -> Result<u32, Error> {
+            let mut bytes = [0; 4];
+            self.read(buffer, offset, &mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
+        }
+        fn write32(&mut self, buffer: Buffer, offset: u64, value: u32) -> Result<(), Error> {
+            self.write(buffer, offset, &value.to_le_bytes())
+        }
+        fn publish(&mut self, buffer: Buffer, offset: u64, bytes: u64) -> Result<(), Error> {
+            self.tables
+                .memory
+                .publish(buffer.block.physical, offset, bytes)?;
+            self.tables.memory.barrier();
+            Ok(())
+        }
+    }
+    fn word(bytes: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn graph_has_backed_required_pointers_exact_stats_scratch_and_empty_rings() {
+        let mut memory = GraphRecorder::new();
+        let boot = Bootstrap::parse(b"", &[]);
+        let graph = Graph::build_with(&mut memory, &boot).unwrap();
+        let initial = memory.data(memory.buffer(graph.initdata_gpu_address()));
+        let runtime = memory.data(memory.buffer(graph.runtime_gpu_address()));
+        assert_eq!(word(&initial, 0x18), graph.runtime_gpu_address());
+        assert_eq!(word(&initial, 0x20), graph.globals().gpu_address());
+        assert_eq!(word(&initial, 0x28), graph.firmware_status().gpu_address());
+        for offset in [8, 0x18, 0x20, 0x28] {
+            assert!(
+                memory
+                    .buffers
+                    .iter()
+                    .any(|buffer| buffer.gpu_address() == word(&initial, offset))
+            );
+        }
+        for offset in [
+            0x170, 0x178, 0x180, 0x188, 0x190, 0x198, 0x1a0, 0x1a8, 0x1b0, 0x1b8, 0x1c0, 0x1c8,
+            0x21c,
+        ] {
+            assert!(
+                memory
+                    .buffers
+                    .iter()
+                    .any(|buffer| buffer.gpu_address() == word(&runtime, offset)),
+                "backing at {offset:x}"
+            );
+        }
+        assert_eq!(word(&runtime, 0x214), BUFFER_MANAGER_GPU);
+        assert_eq!(&runtime[0x6b38..0x6b3c], &0xffu32.to_le_bytes());
+        assert!(runtime[0x224..0x6b38].iter().all(|byte| *byte == 0));
+        for index in 0..17 {
+            let state = memory.buffer(word(&runtime, index * 16));
+            let ring = memory.buffer(word(&runtime, index * 16 + 8));
+            assert!(memory.data(state).iter().all(|byte| *byte == 0));
+            assert!(memory.data(ring).iter().all(|byte| *byte == 0));
+        }
+        let status = memory.data(graph.firmware_status());
+        let fwctl_state = memory.buffer(word(&status, 0));
+        let fwctl_ring = memory.buffer(word(&status, 8));
+        assert!(memory.data(fwctl_state).iter().all(|byte| *byte == 0));
+        assert!(memory.data(fwctl_ring).iter().all(|byte| *byte == 0));
+        assert!(status[16..].iter().all(|byte| *byte == 0));
+        let fragment = memory.data(memory.buffer(word(&runtime, 0x178)));
+        // Aurora deliberately overallocates its opaque stats records. The
+        // actual mapped zeroed backing covers its larger source definitions.
+        assert!(memory.buffer(word(&runtime, 0x170)).owned_len() >= 0x3004);
+        assert!(memory.buffer(word(&runtime, 0x178)).owned_len() >= 0x1124);
+        assert!(memory.buffer(word(&runtime, 0x180)).owned_len() >= 0x3000);
+        for (index, byte) in fragment.iter().enumerate() {
+            assert_eq!(
+                *byte,
+                if (0x108..0x10c).contains(&index) || (0x120..0x124).contains(&index) {
+                    255
+                } else {
+                    0
+                }
+            );
+        }
+        for offset in [
+            0x170, 0x180, 0x190, 0x198, 0x1b0, 0x1b8, 0x1c0, 0x1c8, 0x21c,
+        ] {
+            assert!(
+                memory
+                    .data(memory.buffer(word(&runtime, offset)))
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+        }
+        let b = memory.data(graph.calibration_b());
+        for index in 0..b.len() {
+            let patch = (wire::HW_B_UNKNOWN_PAGE..wire::HW_B_TIMESTAMP_BASE + 8).contains(&index)
+                || (wire::HW_B_IO_MAPPINGS..wire::HW_B_SRAM_POINTER + 8).contains(&index)
+                || (wire::HW_B_TTBAT_PHYSICAL..wire::HW_B_TTBAT_PHYSICAL + 8).contains(&index)
+                || (wire::HW_B_CHIP_ID..wire::HW_B_CHIP_ID + 4).contains(&index);
+            if !patch {
+                assert_eq!(b[index], (index * 37 + 19) as u8);
+            }
+        }
+        assert!(memory.ready);
+        assert!(!memory.published);
+        assert!(!memory.poisoned);
+    }
+
+    #[test]
+    fn closed_device_control_queues_data_before_wptr_and_refuses_full_or_bad_indices() {
+        let mut memory = GraphRecorder::new();
+        let boot = Bootstrap::parse(b"", &[]);
+        let mut graph = Graph::build_with(&mut memory, &boot).unwrap();
+        assert_eq!(graph.initialize_with(&mut memory), Err(Error::Busy));
+        memory.published = true;
+        let runtime = memory.data(memory.buffer(graph.runtime_gpu_address()));
+        let state = memory.buffer(word(&runtime, 12 * 16));
+        let ring = memory.buffer(word(&runtime, 12 * 16 + 8));
+        memory.write32(state, 0, 1).unwrap();
+        let count = memory.tables.memory.events.len();
+        assert_eq!(graph.initialize_with(&mut memory), Err(Error::ShouldWait));
+        assert_eq!(memory.tables.memory.events.len(), count);
+        memory.write32(state, 0, 0).unwrap();
+        let start = memory.tables.memory.events.len();
+        assert_eq!(graph.initialize_with(&mut memory), Ok(1));
+        assert_eq!(&memory.data(ring)[..64], &wire::device_control_initialize());
+        assert_eq!(
+            &memory.tables.memory.events[start..],
+            &[
+                Event::Bytes(ring.block.physical, 0, 64),
+                Event::Clean(ring.block.physical, 0, 64),
+                Event::Barrier,
+                Event::Bytes(state.block.physical, 0x20, 4),
+                Event::Clean(state.block.physical, 0x20, 4),
+                Event::Barrier,
+            ]
+        );
+        memory.write32(state, 0, 256).unwrap();
+        assert_eq!(graph.initialize_with(&mut memory), Err(Error::InvalidArgs));
+        assert!(memory.poisoned);
+    }
+}

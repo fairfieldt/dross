@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Validate the native AGX boot-input path without starting or modifying GPU firmware.
+//! Staged native AGX bring-up. Firmware probes retain their epoch until reset.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::format;
-use apple_agx::{handoff, uat};
+use apple_agx::{handoff, uat as wire_uat};
 use dross_abi::{Error, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use sha2::{Digest, Sha256};
+mod bootstrap;
+mod firmware;
 mod memory;
 mod owner;
+mod uat;
 dross_rt::main!(main);
 
 fn inventory(b: &Bootstrap) -> Result<(), Error> {
@@ -45,7 +48,7 @@ fn inventory(b: &Bootstrap) -> Result<(), Error> {
         let end = base.checked_add(size).ok_or(Error::OutOfRange)?;
         if size == 0
             || size > 1 << 20
-            || (base | size) % uat::PAGE_SIZE != 0
+            || (base | size) % wire_uat::PAGE_SIZE != 0
             || end > 1 << 40
             || used == 0
             || used > size
@@ -76,15 +79,15 @@ fn inventory(b: &Bootstrap) -> Result<(), Error> {
         );
         if name == "ttbs" {
             let roots = bytes
-                .get(..uat::CONTEXT_TABLE_BYTES)
+                .get(..wire_uat::CONTEXT_TABLE_BYTES)
                 .ok_or(Error::OutOfRange)?;
             let active = roots
-                .chunks_exact(uat::CONTEXT_BYTES)
+                .chunks_exact(wire_uat::CONTEXT_BYTES)
                 .filter(|pair| pair.iter().any(|&b| b != 0))
                 .count();
             println!(
                 "agx inventory: {} context pairs, {active} nonzero; preserved",
-                uat::CONTEXTS
+                wire_uat::CONTEXTS
             );
         } else if name == "handoff" {
             let word = |offset| -> Result<u64, Error> {
@@ -108,11 +111,12 @@ fn inventory(b: &Bootstrap) -> Result<(), Error> {
     println!("agx inventory: T8112 firmware ABI 13.5.0 boot inputs valid; GPU remains unstarted");
     Ok(())
 }
-fn firmware_preflight(b: &Bootstrap) -> Result<(), Error> {
+fn firmware_preflight(b: &Bootstrap, initialize: bool) -> Result<(), Error> {
     // Allocate the parking primitive before any device action. A failure after
     // ASC starts must not make this process release its borrowed live views.
     let park = sys::notify_create()?;
     let report = owner::preflight(b);
+    let epoch = (initialize && report.error.is_none()).then(|| firmware::probe(b, &report));
     if report.asc_may_be_running {
         println!(
             "agx owner: preflight {:?}, error {:?}; retaining live views until full watchdog reset",
@@ -120,6 +124,7 @@ fn firmware_preflight(b: &Bootstrap) -> Result<(), Error> {
         );
         loop {
             core::hint::black_box(&report);
+            core::hint::black_box(&epoch);
             let _ = sys::notify_wait(park, dross_rt::FOREVER);
         }
     }
@@ -137,7 +142,8 @@ fn main(boot: Handle) -> i32 {
         match b.value("mode") {
             Some("memory-check") => inventory(&b).and_then(|_| memory::check(&b)),
             Some("memory-child") => memory::child(&b),
-            Some("firmware-preflight") => firmware_preflight(&b),
+            Some("firmware-preflight") => firmware_preflight(&b, false),
+            Some("firmware-init") => firmware_preflight(&b, true),
             Some("inventory") => inventory(&b),
             _ => Err(Error::NotSupported),
         }

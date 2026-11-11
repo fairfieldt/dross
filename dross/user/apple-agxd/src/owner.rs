@@ -125,6 +125,73 @@ impl Preflight {
             handoff: self.retained[3].ok_or(Error::NotFound)?.view,
         })
     }
+
+    /// The preflight does not transfer ownership of any borrowed table page.
+    pub(crate) fn publication_layout(&self) -> Result<PublicationLayout, Error> {
+        if self.error.is_some()
+            || self.stage != Stage::Complete
+            || !self.handoff_ready
+            || !self.table_links_validated
+            || !self.ap_intent_clear
+        {
+            return Err(Error::Busy);
+        }
+        let snapshot = self.after.ok_or(Error::NotFound)?;
+        if snapshot.context0 != [0, 0]
+            || snapshot.active_contexts != 0
+            || snapshot.upper_root[2..].iter().any(|word| *word != 0)
+        {
+            return Err(Error::Busy);
+        }
+        let inputs = self.authority.ok_or(Error::NotFound)?;
+        Ok(PublicationLayout {
+            ttbs_base: inputs.spans[0].base,
+            ttbs_size: inputs.spans[0].size,
+            root_base: inputs.spans[1].base,
+            root_size: inputs.spans[1].size,
+            inherited: snapshot.upper_root,
+            dma: inputs._dma,
+            maintenance: inputs.maintenance,
+        })
+    }
+
+    /// The callback must only perform its already-prepared bounded publication:
+    /// no allocation, protocol waits or logging while the peer lock is held.
+    pub(crate) fn under_handoff_lock<T>(
+        &self,
+        action: impl FnOnce(Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let layout = self.publication_layout()?;
+        let views = self.views()?;
+        let mut budget = Budget::new()?;
+        let guard = lock(views.handoff, &mut budget)?;
+        let observed = snapshot(views, true)?;
+        if observed.magic_ap != handoff::PPL_MAGIC
+            || observed.magic_fw != handoff::PPL_MAGIC
+            || !matches!(observed.current_context, 0 | u32::MAX)
+            || observed.upper_root != layout.inherited
+            || observed.context0 != [0, 0]
+            || observed.active_contexts != 0
+        {
+            return Err(Error::Busy);
+        }
+        budget.check()?;
+        let result = action(observed)?;
+        budget.check()?;
+        drop(guard);
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublicationLayout {
+    pub ttbs_base: u64,
+    pub ttbs_size: u64,
+    pub root_base: u64,
+    pub root_size: u64,
+    pub inherited: [u64; 8],
+    pub dma: Handle,
+    pub maintenance: Handle,
 }
 
 #[derive(Clone, Copy, Debug)]

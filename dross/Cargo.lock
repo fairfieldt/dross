@@ -33,6 +33,7 @@ name = "apple-agxd"
 version = "0.1.0"
 dependencies = [
  "apple-agx",
+ "apple-rtkit",
  "dross-abi",
  "dross-rt",
  "sha2",

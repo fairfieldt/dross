@@ -7,6 +7,7 @@
 
 pub mod bootstrap;
 pub mod handoff;
+pub mod identity;
 pub mod mailbox;
 pub mod uat;
 

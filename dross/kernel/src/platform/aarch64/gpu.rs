@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Read-only AGX boot inputs. Region names and ABI follow m1n1 cf37927d src/kboot_gpu.c.
-//! One exact allocation-custody grant serves the trusted AGX owner. Device controls
-//! and writable UAT regions are not delegated by this inventory path.
+//! Scoped AGX boot inputs. Region names and ABI follow m1n1 cf37927d src/kboot_gpu.c.
+//! Only the trusted owner receives firmware tables, ASC control and mailbox.
+//! Applications receive neither this capsule nor physical/device authority.
 use crate::{
     ipc::{ChannelEnd, Message},
     memory::Memory,
@@ -145,10 +145,45 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
         crate::println!("agx: unexpected ASC control extent");
         return;
     };
+    if !gpu
+        .reg()
+        .and_then(|mut regs| regs.nth(1))
+        .is_some_and(|reg| {
+            reg.starting_address as u64 == 0x204000000
+                && reg.size.is_some_and(|size| size >= 0x1000000)
+        })
+    {
+        crate::println!("agx: unexpected SGX extent");
+        return;
+    }
+    let mailbox = gpu
+        .property("mboxes")
+        .filter(|p| p.value.len() == 4)
+        .and_then(|p| p.as_usize())
+        .and_then(|phandle| fdt.find_phandle(phandle as u32))
+        .filter(enabled)
+        .filter(|node| {
+            node.compatible()
+                .is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4"))
+                && node.property("#mbox-cells").and_then(|p| p.as_usize()) == Some(0)
+        })
+        .and_then(|node| {
+            let mut regs = node.reg()?;
+            let reg = regs.next()?;
+            (regs.next().is_none()
+                && reg.starting_address as u64 == 0x206408000
+                && reg.size.is_some_and(|size| size >= 4096))
+            .then_some(reg)
+        });
+    let Some(mailbox) = mailbox else {
+        crate::println!("agx: unexpected ASC mailbox binding");
+        return;
+    };
     // Keep one device's grants together. Flattening all SoC devices into init's
     // root bootstrap would exhaust its bounded handle count as drivers grow.
-    let mut description =
-        String::from("chip 33042\nfirmware-major 13\nfirmware-minor 5\nfirmware-patch 0\n");
+    let mut description = String::from(
+        "chip 33042\nfirmware-major 13\nfirmware-minor 5\nfirmware-patch 0\nfirmware-io-policy t8112-g14g-v1\n",
+    );
     let mut grants = Vec::new();
     for (index, (name, (base, size, used))) in NAMES.into_iter().zip(regions).enumerate() {
         description.push_str(&format!(
@@ -160,8 +195,8 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
         ));
         if index < 3 {
-            // First firmware preflight can observe roots and initialize the
-            // documented AP handoff fields, but cannot publish UAT roots/PTEs.
+            // Retain distinct read-only observation views. The trusted owner
+            // publishes prepared roots through the separate writable handles.
             description.push_str(&format!("@{name}-live\n"));
             let (memory, access) = if index == 2 {
                 (
@@ -175,16 +210,44 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
                 Object::Memory(memory),
                 access | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
             ));
+            if index < 2 {
+                description.push_str(&format!("@{name}-write\n"));
+                grants.push(Entry::with_rights(
+                    Object::Memory(Arc::new(Memory::firmware(base, size, true))),
+                    rights::READ
+                        | rights::WRITE
+                        | rights::MAP
+                        | rights::DUPLICATE
+                        | rights::TRANSFER,
+                ));
+            }
         }
     }
-    let base = asc.starting_address as u64;
-    super::devices::delegate_mmio_window(base, 4096);
-    description.push_str(&format!("@asc\nasc-base {base}\nasc-size 4096\n"));
-    grants.push(Entry::new(Object::Resource(Arc::new(Resource {
-        kind: Kind::Physical,
-        base,
-        size: 4096,
-    }))));
+    for (name, reg) in [("asc", asc), ("mailbox", mailbox)] {
+        let base = reg.starting_address as u64;
+        super::devices::delegate_mmio_window(base, 4096);
+        description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size 4096\n"));
+        grants.push(Entry::new(Object::Resource(Arc::new(Resource {
+            kind: Kind::Physical,
+            base,
+            size: 4096,
+        }))));
+    }
+    // Query/fault pages are read-only Memory, not writable SGX or global
+    // interrupt-controller resources. The reference reads only these registers
+    // for G14G identity and fault reporting (Aurora fc0a0695 regs.rs).
+    for (name, base) in [
+        ("gpu-id", 0x204d04000),
+        ("gpu-cores", 0x204d01000),
+        ("gpu-fault", 0x204017000),
+    ] {
+        super::devices::delegate_mmio_window(base, 4096);
+        description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size 4096\n"));
+        grants.push(Entry::with_rights(
+            Object::Memory(Arc::new(Memory::device(base, 4096))),
+            rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
+        ));
+    }
     // Physical addresses are intentionally visible only to this trusted owner.
     // The scope labels pinned allocations; it does not supply GPU isolation.
     // init delegates this handle only to apple-agxd, never to applications.
@@ -208,7 +271,7 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     handles.push(Entry::new(Object::Channel(consumer)));
     text.push_str("@hardware/apple-agx\n");
     crate::println!(
-        "agx: read-only firmware inputs and scoped memory/translation authority available"
+        "agx: scoped firmware, table, mailbox and memory/translation authority available"
     );
 }
 

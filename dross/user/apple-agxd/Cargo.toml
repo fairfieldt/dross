@@ -13,4 +13,5 @@ bench = false
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
 apple-agx = { path = "../apple-agx" }
+apple-rtkit = { path = "../apple-rtkit" }
 sha2 = { version = "0.10", default-features = false }
