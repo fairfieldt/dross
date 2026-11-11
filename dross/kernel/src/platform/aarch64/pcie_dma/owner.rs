@@ -6,27 +6,35 @@ use spin::{Mutex,Once};
 use dross_abi::Error;
 use crate::process::Process;
 use super::core::{Backend,Engine,Lease,SCOPE};
+pub trait Boundary:Sync{fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;}
+struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
+impl Boundary for NoBoundary{fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
 struct Owner{process:Weak<Process>,lease:Arc<Lease>}
-pub struct Group<B:Backend>{claimed:AtomicBool,faulted:AtomicBool,owner:Once<Owner>,engine:Mutex<Engine<B>>}
+pub struct Group<B:Backend>{claimed:AtomicBool,faulted:AtomicBool,owner:Once<Owner>,engine:Mutex<Engine<B>>,boundary:&'static dyn Boundary}
 impl<B:Backend> Group<B>{
-    pub fn new(engine:Engine<B>)->Self{Self{claimed:AtomicBool::new(false),faulted:AtomicBool::new(false),owner:Once::new(),engine:Mutex::new(engine)}}
+    pub fn new(engine:Engine<B>)->Self{Self::with_boundary(engine,&NO_BOUNDARY)}
+    pub fn with_boundary(engine:Engine<B>,boundary:&'static dyn Boundary)->Self{Self{claimed:AtomicBool::new(false),faulted:AtomicBool::new(false),owner:Once::new(),engine:Mutex::new(engine),boundary}}
     fn matches(&self,p:&Process,lease:&Lease)->bool{
         self.owner.get().is_some_and(|o|o.lease.owner==lease.owner&&o.lease.epoch==lease.epoch&&core::ptr::eq(o.process.as_ptr(),p))
     }
     pub fn process_dying(&self,p:&Process){if let Some(o)=self.owner.get(){if self.matches(p,&o.lease){self.close(&o.lease)}}}
-    pub fn fault(&self){
+    pub fn fault(&self){self.fault_source(782)}
+    pub fn fault_source(&self,source:u32){
         // Even before owner publication, an event permanently refuses claim.
         // No owner means no device reads or attempted containment stores.
         self.faulted.store(true,Ordering::Release);
+        if let Some(o)=self.owner.get(){o.lease.close()}
+        self.boundary.faulted(source);
         if let Some(o)=self.owner.get(){self.close(&o.lease)}
     }
     fn close(&self,lease:&Lease){
-        lease.close();
+        lease.close();self.boundary.closed();
         // Reentrant fault/death cannot spin on the interrupted operation.
         if let Some(mut engine)=self.engine.try_lock(){engine.seal(lease)}
     }
     fn run<T>(&self,lease:&Lease,f:impl FnOnce(&mut Engine<B>)->Result<T,Error>)->Result<T,Error>{
-        let result={let mut engine=self.engine.lock();f(&mut engine)};
+        let (result,sealed)={let mut engine=self.engine.lock();let result=f(&mut engine);(result,engine.phase()==super::core::Phase::Sealed)};
+        if sealed{lease.close();self.boundary.closed();}
         // A callback before unlock sees a busy Gate; one after this check sees
         // it unlocked. The post-unlock repair closes the exact same epoch.
         if lease.closing.load(Ordering::Acquire){self.engine.lock().seal(lease);return Err(Error::AccessDenied)}
@@ -45,8 +53,10 @@ impl<B:Backend+'static> View<B>{
             group.claimed.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).map_err(|_|Error::Busy)?;
             group.owner.call_once(||owner);Ok(())
         })?;
-        if group.faulted.load(Ordering::Acquire)||p.is_dying(){group.close(&lease);return Err(Error::AccessDenied)}
+        if group.faulted.load(Ordering::Acquire)||p.is_dying()||!group.boundary.available(){group.close(&lease);return Err(Error::AccessDenied)}
         group.run(&lease,|e|e.claim(&lease))?;
+        if let Err(error)=group.boundary.qualified(){group.close(&lease);return Err(error)}
+        if lease.closing.load(Ordering::Acquire){group.close(&lease);return Err(Error::AccessDenied)}
         Ok(Self{group,lease})
     }
     pub fn authorize(&self,p:&Process)->Result<(),Error>{

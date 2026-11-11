@@ -13,6 +13,8 @@ mod pinctrl;
 mod pcie_link_inventory;
 mod pcie_link;
 pub(crate) mod pcie_dma;
+pub(crate) mod irqsave;
+pub(crate) mod aic_bindings;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]

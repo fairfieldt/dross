@@ -3,6 +3,7 @@ mod config;
 mod core;
 mod native;
 mod owner;
+mod fault;
 mod bootstrap;
 mod capsule;
 pub(crate) use core::SCOPE;
