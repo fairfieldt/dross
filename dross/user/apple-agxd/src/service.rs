@@ -277,6 +277,11 @@ pub(crate) struct ReplyToken {
     realm: RealmId,
     sequence: u64,
 }
+impl ReplyToken {
+    pub fn realm(self) -> RealmId {
+        self.realm
+    }
+}
 enum Data {
     Native(rpc::OwnedRequest),
     Direct(RequestPacket),

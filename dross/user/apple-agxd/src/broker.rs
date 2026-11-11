@@ -13,6 +13,8 @@ use dross_rt::{
 use service::{
     Admission, Answer, Backend, Call, Connection, Errno, MemoryLease, RealmId, ReplyToken,
 };
+#[path = "diagnostics.rs"]
+pub(crate) mod diagnostics;
 
 const CONNECT: u32 = 11;
 // Leaves margin within the adapter's 1s ordinary RPC deadline after a 500ms VM
@@ -139,23 +141,32 @@ impl<M: MemoryLease> Transport<M> for Native {
         &mut self,
         answer: Answer<M>,
     ) -> Result<(ReplyToken, rpc::PendingReply), Errno> {
-        answer
-            .prepare_native()
-            .map_err(|failure| rpc_errno(failure.error))
+        let realm = answer.token.realm().raw();
+        let request_id = answer.packet.request_id;
+        let op = answer.packet.op;
+        answer.prepare_native().map_err(|failure| {
+            diagnostics::native_failure("prepare_reply", realm, op, request_id, failure.error);
+            rpc_errno(failure.error)
+        })
     }
     fn send_reply(
         &mut self,
         reply: rpc::PendingReply,
     ) -> Result<(), SendFailure<rpc::PendingReply>> {
-        reply
-            .send(Deadline::IMMEDIATE)
-            .map_err(|failure| SendFailure {
+        let request_id = reply.request_id();
+        let op = reply.op();
+        reply.send(Deadline::IMMEDIATE).map_err(|failure| {
+            if !matches!(failure.error, rpc::Error::Native(NativeError::TimedOut)) {
+                diagnostics::native_failure("send_reply", 0, op, request_id, failure.error);
+            }
+            SendFailure {
                 errno: rpc_errno(failure.error),
                 // The immediate primitive tries an atomic send first. Its only
                 // timeout is unsent queue backpressure; no wait/event is installed.
                 retryable: matches!(failure.error, rpc::Error::Native(NativeError::TimedOut)),
                 message: failure.pending,
-            })
+            }
+        })
     }
     fn prepare_open(&mut self, status: Errno, endpoint: Option<Channel>) -> Result<Message, Errno> {
         if (status == 0) != endpoint.is_some() || status > 0 || status < -4095 {
@@ -205,8 +216,11 @@ pub(crate) struct PeerStatus {
 }
 struct Reply<R> {
     token: ReplyToken,
+    op: apple_agx_service::wire::Op,
+    request_id: u64,
     message: R,
     deadline: u64,
+    queued_ns: u64,
 }
 struct Open<R> {
     child: Option<RealmId>,
@@ -230,6 +244,8 @@ pub(crate) struct Broker<B: Backend, T: Transport<B::BoMemory> = Native> {
     io: T,
     admission: Arc<Admission>,
     peers: Vec<Peer<B, T>>,
+    timings: diagnostics::Observer,
+    failure_reports: u8,
 }
 impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     pub fn new(backend: B, io: T) -> Result<Self, Errno> {
@@ -242,7 +258,12 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             io,
             admission: Admission::new(),
             peers,
+            timings: diagnostics::Observer::default(),
+            failure_reports: 0,
         })
+    }
+    pub fn timings(&self) -> diagnostics::Observer {
+        self.timings
     }
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
@@ -324,11 +345,27 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         });
         Ok((realm, client))
     }
+    #[track_caller]
     fn lose(&mut self, realm: RealmId, errno: Errno) {
         let Some(index) = self.index(realm) else {
             return;
         };
         let peer = &mut self.peers[index];
+        if peer.state != State::Quarantined && self.failure_reports < 16 {
+            self.failure_reports += 1;
+            let site = core::panic::Location::caller();
+            #[cfg(not(test))]
+            dross_rt::println!(
+                "agx broker: first loss realm={} errno={} prior-cause={:?} site={}:{}",
+                realm.raw(),
+                errno,
+                peer.connection.loss_cause(),
+                site.file(),
+                site.line()
+            );
+            #[cfg(test)]
+            let _ = site;
+        }
         peer.state = State::Quarantined;
         peer.connection.disconnect(errno);
         peer.endpoint.take();
@@ -409,16 +446,31 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         };
         while let Some(answer) = self.peers[index].connection.take_answer() {
             let token = answer.token;
+            let op = answer.packet.op;
+            let request_id = answer.packet.request_id;
             if self.peers[index].state == State::Quarantined {
                 let _ = self.peers[index].connection.finish_reply(token, false);
                 continue;
             }
-            match self.io.prepare_reply(answer) {
+            let started = diagnostics::clock();
+            let prepared = self.io.prepare_reply(answer);
+            self.timings.finish(
+                "prepare_reply",
+                realm.raw(),
+                Some(op),
+                request_id,
+                started,
+                prepared.as_ref().err().copied(),
+            );
+            match prepared {
                 Ok((actual, message)) if actual == token => {
                     self.peers[index].replies.push_back(Reply {
                         token,
+                        op,
+                        request_id,
                         message,
                         deadline: now.saturating_add(SEND_NS),
+                        queued_ns: diagnostics::clock(),
                     })
                 }
                 _ => {
@@ -432,13 +484,42 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             return;
         };
         if now >= reply.deadline {
+            self.timings.finish(
+                "reply_queue_deadline",
+                realm.raw(),
+                Some(reply.op),
+                reply.request_id,
+                reply.queued_ns,
+                Some(-110),
+            );
             let _ = self.peers[index]
                 .connection
                 .finish_reply(reply.token, false);
             self.lose(realm, -110);
             return;
         }
-        match self.io.send_reply(reply.message) {
+        let started = diagnostics::clock();
+        let sent = self.io.send_reply(reply.message);
+        self.timings.finish(
+            "send_reply",
+            realm.raw(),
+            Some(reply.op),
+            reply.request_id,
+            started,
+            sent.as_ref()
+                .err()
+                .filter(|failure| !failure.retryable)
+                .map(|failure| failure.errno),
+        );
+        self.timings.finish(
+            "reply_queue",
+            realm.raw(),
+            Some(reply.op),
+            reply.request_id,
+            reply.queued_ns,
+            None,
+        );
+        match sent {
             Ok(()) => {
                 let _ = self.peers[index].connection.finish_reply(reply.token, true);
             }
@@ -460,6 +541,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
     /// supplies CLOCK nanoseconds and may wait on readiness/timer events between
     /// passes. No connection lock or blocking receive/send survives this call.
     pub fn step(&mut self, now: u64) {
+        let started_pass = diagnostics::clock();
         let mut realms = [None; service::MAX_CONNECTIONS];
         for (slot, peer) in realms.iter_mut().zip(&self.peers) {
             *slot = Some(peer.connection.realm());
@@ -468,7 +550,10 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             let Some(index) = self.index(realm) else {
                 continue;
             };
+            let started = diagnostics::clock();
             self.peers[index].connection.poll(&mut self.backend, now);
+            self.timings
+                .finish("connection_poll", realm.raw(), None, 0, started, None);
             if self.peers[index].connection.is_lost() {
                 self.lose(realm, LOST);
             }
@@ -486,9 +571,18 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             if self.peers[index].state != State::Active || self.peers[index].open.is_some() {
                 continue;
             }
+            let started = diagnostics::clock();
             let incoming = self
                 .io
                 .receive(self.peers[index].endpoint.as_ref().unwrap());
+            self.timings.finish(
+                "receive",
+                realm.raw(),
+                None,
+                0,
+                started,
+                incoming.as_ref().err().copied(),
+            );
             match incoming {
                 Ok(None) => {}
                 Err(errno) => self.lose(realm, errno),
@@ -516,15 +610,27 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
                 }
             }
         }
+        self.timings
+            .finish("broker_pass", 0, None, 0, started_pass, None);
     }
     /// Trusted supervisor gate, never callable by a wire packet. Loss/Drop and
     /// failed replies do not invoke DMA reclaim. Retain a failed realm for retry.
     pub fn owner_release_after_quiescence(&mut self, realm: RealmId) -> Result<(), Errno> {
+        let started = diagnostics::clock();
         self.lose(realm, -5);
         let index = self.index(realm).ok_or(INVALID)?;
-        self.peers[index]
+        let result = self.peers[index]
             .connection
-            .owner_release_after_quiescence(&mut self.backend)?;
+            .owner_release_after_quiescence(&mut self.backend);
+        self.timings.finish(
+            "connection_quiescence",
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().copied(),
+        );
+        result?;
         self.peers.swap_remove(index);
         Ok(())
     }

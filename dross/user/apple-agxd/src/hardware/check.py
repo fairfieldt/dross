@@ -32,7 +32,7 @@ evidence.mkdir(parents=True, exist_ok=False)
 modules = ["owner", "bo", "uat", "bootstrap", "submission", "execution", "rpc", "service", "broker", "hardware"]
 sources = sorted({path for name in modules for path in
                   [crate / ("src/" + name + ".rs"), *(crate / "src" / name).rglob("*.rs")] if path.is_file()}
-                 | {crate / "src/main.rs", crate / "src/owner_service.rs", crate / "Cargo.toml",
+                 | {crate / "src/main.rs", crate / "src/owner_service.rs", crate / "src/diagnostics.rs", crate / "Cargo.toml",
                     crate / "tests/broker_backend.rs", crate / "src/service_tests.rs", crate / "src/broker_tests.rs",
                     crate / "src/submission_tests.rs", root / "dross/Cargo.lock", Path(__file__).resolve()}
                  | set((root / "dross/user/apple-agx/src").rglob("*.rs")))

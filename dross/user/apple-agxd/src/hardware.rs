@@ -5,6 +5,7 @@
 use crate::{
     bo,
     bootstrap::Graph,
+    broker::diagnostics,
     execution,
     owner::Preflight,
     service,
@@ -93,6 +94,7 @@ pub(crate) struct Hardware<'a> {
     next: u64,
     generation: u32,
     failed: Option<Error>,
+    timings: diagnostics::Observer,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Diagnostics {
@@ -103,6 +105,7 @@ pub(crate) struct Diagnostics {
     pub submissions: usize,
     pub changes: usize,
     pub reserved_client_bytes: u64,
+    pub timings: diagnostics::Observer,
 }
 impl<'a> Hardware<'a> {
     pub fn diagnostics(&self) -> Diagnostics {
@@ -115,20 +118,31 @@ impl<'a> Hardware<'a> {
             submissions: self.submissions.len(),
             changes: self.changes.len(),
             reserved_client_bytes: self.quota.bytes(),
+            timings: self.timings,
         }
     }
     pub fn owner_step(&mut self, now: u64) -> Result<(), Error> {
+        let started = diagnostics::clock();
         if let Some(error) = self.failed {
             return Err(error);
         }
         mutation::prune(self);
-        match self.engine.owner_step(now) {
+        let result = match self.engine.owner_step(now) {
             Ok(()) => Ok(()),
             Err(failure) => {
                 let (error, _) = self.failure(failure);
                 Err(error)
             }
-        }
+        };
+        self.timings.finish(
+            "owner_step",
+            0,
+            None,
+            0,
+            started,
+            result.as_ref().err().copied().map(errno),
+        );
+        result
     }
     pub fn new(
         boot: &Bootstrap,
@@ -209,6 +223,7 @@ impl<'a> Hardware<'a> {
             next: 1,
             generation: 1,
             failed: None,
+            timings: diagnostics::Observer::default(),
         })
     }
     fn live(&self) -> Result<(), Error> {
@@ -291,10 +306,19 @@ impl<'a> Hardware<'a> {
         self.records.retain(|old| !Rc::ptr_eq(old, record));
         Ok(())
     }
+    #[track_caller]
     fn failure(&mut self, failure: execution::Failure) -> (Error, bool) {
         match failure {
             execution::Failure::Rejected(error) => (error, false),
             execution::Failure::Unknown(error) => {
+                if self.failed.is_none() {
+                    let site = core::panic::Location::caller();
+                    println!(
+                        "agx hardware: first unknown error={error:?} site={}:{}",
+                        site.file(),
+                        site.line()
+                    );
+                }
                 self.failed = Some(error);
                 (error, true)
             }
@@ -364,7 +388,23 @@ impl Backend for Hardware<'_> {
                 retained: None,
             });
         }
-        create::prepare(self, realm, recipe)
+        let site = match &recipe {
+            service::Create::Vm { .. } => "prepare_vm",
+            service::Create::Bo { .. } => "prepare_bo",
+            service::Create::Queue { .. } => "prepare_queue",
+            service::Create::Timestamp { .. } => "prepare_timestamp",
+        };
+        let started = diagnostics::clock();
+        let result = create::prepare(self, realm, recipe);
+        self.timings.finish(
+            site,
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().map(|failure| failure.errno),
+        );
+        result
     }
     fn commit_create(
         &mut self,
@@ -373,41 +413,112 @@ impl Backend for Hardware<'_> {
         kind: service::ObjectKind,
         resource: &Resource,
     ) -> service::Decision {
-        create::commit(self, realm, kind, resource)
+        let started = diagnostics::clock();
+        let result = create::commit(self, realm, kind, resource);
+        self.timings.finish(
+            "commit_create",
+            realm.raw(),
+            None,
+            0,
+            started,
+            decision_error(&result),
+        );
+        result
     }
     fn release_unpublished_resource(
         &mut self,
         realm: RealmId,
         resource: &Resource,
     ) -> Result<(), Errno> {
-        create::release(self, realm, resource, true).map_err(errno)
+        let started = diagnostics::clock();
+        let result = create::release(self, realm, resource, true).map_err(errno);
+        self.timings.finish(
+            "release_unpublished_resource",
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().copied(),
+        );
+        result
     }
     fn release_quiescent_resource(
         &mut self,
         realm: RealmId,
         resource: &Resource,
     ) -> Result<(), Errno> {
-        create::release(self, realm, resource, false).map_err(errno)
+        let started = diagnostics::clock();
+        let result = create::release(self, realm, resource, false).map_err(errno);
+        self.timings.finish(
+            "release_quiescent_resource",
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().copied(),
+        );
+        result
     }
     fn bo_memory(&mut self, realm: RealmId, resource: &Resource) -> Result<Self::BoMemory, Errno> {
-        create::memory(self, realm, resource).map_err(errno)
+        let started = diagnostics::clock();
+        let result = create::memory(self, realm, resource).map_err(errno);
+        self.timings.finish(
+            "bo_memory",
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().copied(),
+        );
+        result
     }
     fn prepare_mutation(
         &mut self,
         resources: service::Resources<'_, Resource>,
         view: apple_agx_service::lifetime::MutationView<'_>,
     ) -> Result<Mutation, service::PrepareFailure<Mutation>> {
-        mutation::prepare(self, resources, view)
+        let realm = resources.realm();
+        let started = diagnostics::clock();
+        let result = mutation::prepare(self, resources, view);
+        self.timings.finish(
+            "prepare_mutation",
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().map(|failure| failure.errno),
+        );
+        result
     }
     fn commit_mutation(&mut self, realm: RealmId, mutation: &mut Mutation) -> service::Decision {
-        mutation::commit(self, realm, mutation)
+        let started = diagnostics::clock();
+        let result = mutation::commit(self, realm, mutation);
+        self.timings.finish(
+            "commit_mutation",
+            realm.raw(),
+            None,
+            0,
+            started,
+            decision_error(&result),
+        );
+        result
     }
     fn finish_committed_mutation(
         &mut self,
         realm: RealmId,
         mutation: &mut Mutation,
     ) -> service::MutationProgress {
-        mutation::finish(self, realm, mutation)
+        let started = diagnostics::clock();
+        let result = mutation::finish(self, realm, mutation);
+        let error = match &result {
+            service::MutationProgress::Fault(errno) | service::MutationProgress::Unknown(errno) => {
+                Some(*errno)
+            }
+            _ => None,
+        };
+        self.timings
+            .finish("finish_mutation", realm.raw(), None, 0, started, error);
+        result
     }
     fn release_unpublished_mutation(
         &mut self,
@@ -429,14 +540,35 @@ impl Backend for Hardware<'_> {
         request: &apple_agx_service::wire::Request,
         inputs: &[apple_agx_service::sync::Snapshot],
     ) -> Result<Submission, service::PrepareFailure<Submission>> {
-        submission::prepare(self, resources, request, inputs)
+        let realm = resources.realm();
+        let started = diagnostics::clock();
+        let result = submission::prepare(self, resources, request, inputs);
+        self.timings.finish(
+            "prepare_submission",
+            realm.raw(),
+            Some(request.op()),
+            0,
+            started,
+            result.as_ref().err().map(|failure| failure.errno),
+        );
+        result
     }
     fn publish_submission(
         &mut self,
         realm: RealmId,
         submission: &mut Submission,
     ) -> service::Decision {
-        submission::publish(self, realm, submission)
+        let started = diagnostics::clock();
+        let result = submission::publish(self, realm, submission);
+        self.timings.finish(
+            "publish_submission",
+            realm.raw(),
+            None,
+            0,
+            started,
+            decision_error(&result),
+        );
+        result
     }
     fn release_unpublished_submission(
         &mut self,
@@ -450,7 +582,15 @@ impl Backend for Hardware<'_> {
         realm: RealmId,
         submission: &mut Submission,
     ) -> service::Completion<Self::CompletionProof> {
-        submission::poll(self, realm, submission)
+        let started = diagnostics::clock();
+        let result = submission::poll(self, realm, submission);
+        let error = match &result {
+            service::Completion::Fault(errno) | service::Completion::Unknown(errno) => Some(*errno),
+            _ => None,
+        };
+        self.timings
+            .finish("poll_submission", realm.raw(), None, 0, started, error);
+        result
     }
     fn retire_completed_submission(
         &mut self,
@@ -468,7 +608,25 @@ impl Backend for Hardware<'_> {
         submission::release(self, realm, submission, false).map_err(errno)
     }
     fn verify_connection_quiescence(&mut self, realm: RealmId) -> Result<(), Errno> {
-        mutation::verify(self, realm).map_err(errno)
+        let started = diagnostics::clock();
+        let result = mutation::verify(self, realm).map_err(errno);
+        self.timings.finish(
+            "verify_quiescence",
+            realm.raw(),
+            None,
+            0,
+            started,
+            result.as_ref().err().copied(),
+        );
+        result
+    }
+}
+fn decision_error(value: &service::Decision) -> Option<Errno> {
+    match value {
+        service::Decision::Committed => None,
+        service::Decision::RejectedUnpublished(errno) | service::Decision::Unknown(errno) => {
+            Some(*errno)
+        }
     }
 }
 fn zeroed(bytes: usize) -> Result<Vec<u8>, Error> {

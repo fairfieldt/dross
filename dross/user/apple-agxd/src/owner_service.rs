@@ -139,6 +139,7 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
                 "agx service: diagnostics {:?}",
                 broker.backend_mut().diagnostics()
             );
+            println!("agx service: broker timing {:?}", broker.timings());
         }
         // The hardware path initially polls. Every pass remains bounded; no
         // client endpoint or firmware wait can block another connection.

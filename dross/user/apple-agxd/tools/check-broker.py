@@ -27,7 +27,7 @@ harness = work / "harness"
 (work / "inputs").mkdir(parents=True, exist_ok=True)
 crate = root / "dross/user/apple-agxd"
 core = root / "dross/user/apple-agx-service"
-sources = [crate / "src/broker.rs", crate / "src/broker_tests.rs", crate / "src/service.rs",
+sources = [crate / "src/broker.rs", crate / "src/broker_tests.rs", crate / "src/diagnostics.rs", crate / "src/service.rs",
            crate / "src/service_tests.rs", crate / "src/rpc.rs", crate / "tests/broker_native.rs",
            crate / "tests/broker_backend.rs", crate / "tests/rpc_native.rs", Path(__file__).resolve(),
            *sorted((core / "src").glob("*.rs")), root / "dross/user/rt/src/owned.rs",
