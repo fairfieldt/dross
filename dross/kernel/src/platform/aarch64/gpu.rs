@@ -9,9 +9,9 @@ use crate::{
     resource::{Kind, Resource},
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::rights;
 use fdt::{Fdt, node::FdtNode};
-use core::sync::atomic::{AtomicBool, Ordering};
 const OWNER_SCOPE: u64 = 0x8112;
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
@@ -139,20 +139,52 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             return;
         }
     };
+    let Some(asc) = gpu.reg().and_then(|mut regs| regs.next()).filter(|reg| {
+        reg.starting_address as u64 == 0x206400000 && reg.size.is_some_and(|size| size >= 4096)
+    }) else {
+        crate::println!("agx: unexpected ASC control extent");
+        return;
+    };
     // Keep one device's grants together. Flattening all SoC devices into init's
     // root bootstrap would exhaust its bounded handle count as drivers grow.
     let mut description =
         String::from("chip 33042\nfirmware-major 13\nfirmware-minor 5\nfirmware-patch 0\n");
     let mut grants = Vec::new();
-    for (name, (base, size, used)) in NAMES.into_iter().zip(regions) {
+    for (index, (name, (base, size, used))) in NAMES.into_iter().zip(regions).enumerate() {
         description.push_str(&format!(
             "@{name}\n{name}-base {base}\n{name}-size {size}\n{name}-used {used}\n"
         ));
+        let readonly = Arc::new(Memory::firmware(base, size, false));
         grants.push(Entry::with_rights(
-            Object::Memory(Arc::new(Memory::firmware(base, size, false))),
+            Object::Memory(readonly.clone()),
             rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
         ));
+        if index < 3 {
+            // First firmware preflight can observe roots and initialize the
+            // documented AP handoff fields, but cannot publish UAT roots/PTEs.
+            description.push_str(&format!("@{name}-live\n"));
+            let (memory, access) = if index == 2 {
+                (
+                    Arc::new(Memory::firmware(base, size, true)),
+                    rights::READ | rights::WRITE,
+                )
+            } else {
+                (readonly, rights::READ)
+            };
+            grants.push(Entry::with_rights(
+                Object::Memory(memory),
+                access | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
+            ));
+        }
     }
+    let base = asc.starting_address as u64;
+    super::devices::delegate_mmio_window(base, 4096);
+    description.push_str(&format!("@asc\nasc-base {base}\nasc-size 4096\n"));
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource {
+        kind: Kind::Physical,
+        base,
+        size: 4096,
+    }))));
     // Physical addresses are intentionally visible only to this trusted owner.
     // The scope labels pinned allocations; it does not supply GPU isolation.
     // init delegates this handle only to apple-agxd, never to applications.
@@ -175,7 +207,9 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     PRESENT.store(true, Ordering::Release);
     handles.push(Entry::new(Object::Channel(consumer)));
     text.push_str("@hardware/apple-agx\n");
-    crate::println!("agx: read-only firmware inputs and scoped memory/translation authority available");
+    crate::println!(
+        "agx: read-only firmware inputs and scoped memory/translation authority available"
+    );
 }
 
 /// G14's system-connected UAT observes outer-shareable invalidation. One
@@ -188,6 +222,14 @@ pub fn invalidate_translation(scope: u64) -> Result<(), dross_abi::Error> {
     // SAFETY: an EL1-only operation, reached only through the exact dedicated
     // maintenance resource on identified T8112/G14G hardware. SYS encodes
     // TLBI VMALLE1OS without raising the generic kernel's assembler baseline.
-    unsafe { core::arch::asm!("dsb sy", "sys #0, c8, c1, #0, xzr", "dsb sy", "isb", options(nostack)); }
+    unsafe {
+        core::arch::asm!(
+            "dsb sy",
+            "sys #0, c8, c1, #0, xzr",
+            "dsb sy",
+            "isb",
+            options(nostack)
+        );
+    }
     Ok(())
 }
