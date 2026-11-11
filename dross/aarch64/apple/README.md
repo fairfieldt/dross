@@ -166,10 +166,20 @@ and sustained performance are separate checks.
 Two native compatibility defects were corrected: ioctl output now maps READ
 with WRITE under the existing permission ceiling, and device-ID lookup resolves
 only the current delegated connection. Native CPU permission tests and actual
-foreign-ID rejection pass. A remaining file-lifetime mismatch retains device
-VMs until process exit; the private per-open adapter correction is in progress.
+foreign-ID rejection pass. The private per-open adapter now completes 80 device
+lifetimes and four pixel checks on one live connection. Dynamic state reaches
+zero before process exit, with the connection still usable six seconds later.
 Private page-table/dummy pages and the static firmware epoch remain pinned;
 init refuses whole-owner shutdown until its stop proof is implemented.
+
+The shared power service now reads hallow's actual battery/charger data through
+the sole SMC owner, with two fresh generations and all eleven fields valid.
+Its shared coordinator is CPU-qualified; Apple suspend remains unsupported.
+Wi-Fi has a shared control/profile foundation and source-qualified Broadcom
+firmware codecs; PCIe/DART transport and actual radio operation are next.
+Asahi's J413 speaker thermal model and the native owner interlock run together
+in a CPU guest. The Apple audio transport, actual mute/timer and DSP paths are
+still required before enabling speakers. See the [hardware checklist](HARDWARE.md).
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware

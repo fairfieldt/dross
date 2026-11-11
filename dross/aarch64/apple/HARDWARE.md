@@ -157,10 +157,10 @@ Remaining baseline acceptance:
   sequence gaps need separate queue/processing investigation.
 - [ ] Ordered native Quake/game-server/assets close, interactive GPU-window
   input/resize/close, Servo and longer mixed application/file/network sessions.
-- [ ] Retire device VMs on each final private file close, including partial
-  initialization failures. Current open/dup aliases retain them until renderer
-  process exit; repeated logical devices/Zink screens can exhaust 63 live VM
-  slots. A private adapter fix is in progress without new application authority.
+- [x] Retire device VMs on each final private file close, including partial
+  initialization failures. Actual 80 device lifetimes and four pixel checks
+  pass on one connection. Dynamic state reaches zero while that same process
+  remains alive and usable; ordinary CPU Memory aliases survive final close.
 - [ ] Accelerate Oscar composition and presentation. Measure the complete
   render-to-display path before retaining performance options or extra backends.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
@@ -180,16 +180,20 @@ evaluate if needed, rather than an additional unproven supported backend.
 [Zink](https://docs.mesa3d.org/drivers/zink.html) supplies GL over Vulkan;
 [Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
 
-GPU lifetime limits: private page-table/dummy pages remain pinned. The bounded
-wgpu run retains 130 table pages/3,686,400 static bytes after six VM rows; the
-GL/Surfman run retains 293 pages/6,586,368 static bytes after 16 VM rows. Dynamic
-backing, mappings, jobs and quota reach zero after renderer process exit.
-Per-device file retirement, physical table reuse and long-session growth remain
-open. Bounded software-row reuse and command metadata retirement pass. These
-results do not establish read/texture/nonshader or general firmware isolation.
+GPU lifetime limits: private page-table/dummy pages remain pinned. The latest
+80-device run retains 1,175 table pages/22,052,864 static bytes; software VM rows
+stay at two and dynamic backing, mappings, jobs and quota reach zero before
+process exit. Physical table reuse and long-session growth remain open.
+Bounded software-row reuse and command metadata retirement pass. These results
+do not establish read/texture/nonshader or general firmware isolation.
 
 ## Power management
 
+- [x] Native read-only battery/charger state through the existing SMC owner and
+  the shared OPWR service. Hallow supplies two fresh generations with all eleven
+  typed fields valid: 100%, 13.012 V, 0 mA, 30.2 Celsius and external power online.
+  This accepts transport, metadata, units and freshness; external accuracy and
+  charger changes need separate checks. See [powerd](../../user/powerd/POWER.md).
 - [ ] Battery capacity, state of charge, charging status, AC/MagSafe/USB-C power
   source and charge/discharge reporting through a restricted service.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
@@ -201,6 +205,11 @@ results do not establish read/texture/nonshader or general firmware isolation.
   is a development recovery path, not power-off support.
 - [ ] RTC-backed UTC and time continuity across sleep and independent boot.
   Tethered loading currently supplies UTC from pinkerton.
+
+The shared coordinator's dependency order and retained-failure rules are
+implemented. Host tests, cross-builds and an actual CPU-guest service pass;
+the Deck's existing suspend path is unchanged. Apple entry/wake and complete
+owner quiescence are unavailable, so suspend is rejected before pausing devices.
 
 ## Audio
 
@@ -217,6 +226,15 @@ Speaker protection is part of the hardware contract. Asahi's
 [audio documentation](https://asahilinux.org/docs/sw/audio-userspace/)
 describes amplifier feedback, thermal protection and interlocks. A low-volume
 test alone does not establish the protection path.
+
+The [native model adapter](../../toolchain/speaker-safety/README.md) now reuses
+the pinned Asahi J413 thermal code and configuration, with conservative warm
+startup. The shared native guard requires continuous sample coverage, fresh
+epoch-bound decisions, sufficient actual gain readback and an independent
+250 ms timer proof. The model and guard pass together in a native CPU guest;
+the guard also has 22 host tests. These are policy/model checks with synthetic
+feedback and readbacks. MCA/ADMAC/DART, clocks, I2C, actual timer enforcement,
+amplifier mute and board DSP still need hardware implementation and acceptance.
 
 ## Internal storage
 
@@ -243,6 +261,14 @@ test alone does not establish the protection path.
 The [Deck Wi-Fi driver](../../../driver/wifi/README.md) targets Realtek RTL8822CE.
 Its native services and network integration are references; it is not the M2
 Broadcom hardware implementation.
+
+The [common control/profile API](../../user/wifi-control/PROTOCOL.md) and
+[Apple firmware codecs](../../../driver/apple-wifi/README.md) are implemented.
+They use existing OSCP framing and OETH data, retain credential authority, and
+qualify MSGbuf/events/escan/OTP bytes against pinned C sources. Sixty host tests,
+independent C/Rust vectors and cross-builds pass. Apple PCIe/DART/MSI execution,
+actual firmware assets and radio/association acceptance remain open; no native
+Apple radio service is running yet.
 
 ## Other hardware and deployment
 
