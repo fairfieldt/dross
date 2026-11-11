@@ -36,6 +36,38 @@ def build(data, output):
     return output
 
 
+def verify_pak(image, root_archive):
+    """Compare actual readonly-image PAK bytes with the hosted RAM rootfs PAK.
+
+    This has no ELF/architecture assumptions. debugfs is invoked read-only and
+    returns bytes through stdout; no private file is extracted onto the host.
+    """
+    import tarfile
+    image = Path(image)
+    record = json.loads(image.with_suffix('.json').read_text())
+    def identity(data):
+        return {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+    actual_image = identity(image.read_bytes())
+    if actual_image != record['image']:
+        raise ValueError('asset image and its JSON identity differ')
+    native = subprocess.run(['debugfs', '-R', 'cat id1/pak0.pak', str(image)],
+                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+    actual_native = identity(native)
+    if len(native) < 12 or native[:4] != b'PACK' or actual_native != record['files']['id1/pak0.pak']:
+        raise ValueError('actual image PAK and its JSON identity differ')
+    with tarfile.open(root_archive) as archive:
+        matches = [member for member in archive
+                   if member.name.removeprefix('./') == 'root/quake/id1/pak0.pak']
+        if len(matches) != 1 or not matches[0].isfile():
+            raise ValueError('RAM rootfs must contain exactly one regular Quake PAK')
+        hosted = archive.extractfile(matches[0]).read()
+    actual_hosted = identity(hosted)
+    if actual_native != actual_hosted:
+        raise ValueError('native assets and hosted server PAK differ')
+    return {'image': actual_image, 'image_pak': actual_native, 'rootfs_pak': actual_hosted,
+            'matched': True, 'path': 'id1/pak0.pak'}
+
+
 def audit(modules, root_archive, output):
     """Record the actual native/hosted ABI and the matched packaged PAK/runtime."""
     import struct
@@ -68,11 +100,9 @@ def audit(modules, root_archive, output):
                 data = archive.extractfile(member).read()
                 if data.startswith(b'\x7fELF'):
                     root[name] = elf(data, name)
-        pak = archive.extractfile('root/quake/id1/pak0.pak').read()
     assets = json.loads(modules['quake-assets'].with_suffix('.json').read_text())
-    if hashlib.sha256(pak).hexdigest() != assets['files']['id1/pak0.pak']['sha256']:
-        raise ValueError('native assets and hosted server PAK differ')
-    record = {'images': images, 'build_runtime': root, 'assets': assets,
+    pak_identity = verify_pak(modules['quake-assets'], root_archive)
+    record = {'images': images, 'build_runtime': root, 'assets': assets, 'pak_identity': pak_identity,
               'ram_runtime_packaged': 'rootfs.tar' in modules,
               'disk_runtime_audit_required': 'nvme-root' in modules,
               'source': os.environ.get('DROSS_SOURCE_SHA'), 'backend': 'gles',

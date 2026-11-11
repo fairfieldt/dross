@@ -15,6 +15,12 @@ dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
 
 [[bin]]
+name = "ram-assets"
+path = "src/bin/ram-assets.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "rv-file-probe"
 path = "src/bin/rv-file-probe.rs"
 test = false
