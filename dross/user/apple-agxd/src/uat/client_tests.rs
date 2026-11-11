@@ -757,6 +757,177 @@ fn root_identity_mismatch_has_no_write_and_failed_tlbi_keeps_new_slot_published(
     assert_eq!(writer.root, root);
 }
 
+#[test]
+fn completed_uses_and_cache_flush_do_not_detach_the_current_peer_vm() {
+    for detached in [0, u32::MAX, 2] {
+        let mut uat = ledger_uat();
+        let id = vm_id(1);
+        let mut fake = FakeBo::new();
+        let object = bo::Buffer::prepare(&mut fake, Handle(99), PAGE).unwrap();
+        let backing = uat.import_bo(object).unwrap();
+        let mapped = run(0x3000000000, 0xb00000000, PAGE, MemoryAttr::Cached);
+        let mapping = MappingId(100);
+        uat.clients.bindings.push(Binding {
+            id: mapping,
+            realm: Realm::Vm(id),
+            backing,
+            runs: vec![mapped],
+            uncertain: false,
+            reservation: None,
+        });
+        let job_use = uat.begin_use(id).unwrap();
+        let metadata_use = uat.begin_owner_use(&[mapping]).unwrap();
+        let mut io = FakeIo::new(&[mapped], id.slot as u32);
+        let mut retirement = ticket(&io, &[mapped], Realm::Vm(id));
+        retirement.cuts.push(Cut {
+            binding: 0,
+            remaining: Vec::new(),
+        });
+        uat.clients.vm_mut(id).unwrap().unmap = Some(retirement.id);
+
+        // These owner-only paths represent verified job completion and retired
+        // containing firmware references. Neither claims that ASC switched VM.
+        uat.owner_complete_use(job_use).unwrap();
+        uat.owner_complete_metadata_use(metadata_use).unwrap();
+        assert_eq!(uat.clients.retirement_idle(&retirement), Ok(()));
+        let UnmapProgress::NeedsFirmwareFlush(request) = retirement.step(&mut io, true).unwrap()
+        else {
+            panic!()
+        };
+        retirement.queued(request, 4).unwrap();
+        io.firmware_done(id.slot);
+        assert!(retirement.consumed(request, 4).unwrap());
+        assert_eq!(retirement.step(&mut io, true), Ok(UnmapProgress::Complete));
+        uat.clients.commit_retirement(&mut retirement).unwrap();
+        uat.clients.retirements.push(Some(retirement));
+        assert_eq!(uat.clients.ready_to_retire_vm(id), Ok(()));
+        assert_eq!(io.current, id.slot as u32);
+
+        let (root, words) = uat.client_identity().unwrap();
+        let mut writer = Ttb {
+            root,
+            words,
+            touched: Vec::new(),
+            invalidated: false,
+            fail: false,
+        };
+        // The callback samples the injected peer on each transaction, as the
+        // native callback samples only after under_owned_handoff acquires it.
+        let peer = Cell::new(id.slot as u32);
+        let backing_bytes = uat.ledger_counts().backing_bytes;
+        for retry in 0..8 {
+            let mut attempt = VmRetireAttempt::default();
+            assert_eq!(
+                uat.clients
+                    .retire_published_vm_with(id, &mut attempt, |attempt| {
+                        attempt.remove(&mut writer, root, words, id.slot, peer.get())
+                    }),
+                Err(Error::ShouldWait)
+            );
+            assert_eq!(attempt.current, Some(id.slot as u32));
+            assert!(!attempt.changed);
+            assert_eq!(writer.words, words);
+            assert_eq!(writer.root, root);
+            assert!(writer.touched.is_empty());
+            assert!(!writer.invalidated);
+            assert_eq!(uat.clients.vm(id).unwrap().phase, VmPhase::Published);
+            assert!(uat.clients.vm(id).unwrap().root_visible);
+            assert!(uat.clients.slot_reserved(id.slot));
+            assert!(!uat.clients.identity_uncertain);
+            assert_eq!(uat.ledger_counts().backing_bytes, backing_bytes);
+            assert_eq!((fake.reclaims, fake.closes), (0, 0));
+            assert_eq!(
+                uat.clients.record_retire_observation(id, peer.get()),
+                Ok(retry == 0),
+                "an unchanged locked refusal is reported once"
+            );
+        }
+        let config = uat.clients.vm(id).unwrap().config;
+        let mut tables = Tables::new(Ram::new()).unwrap();
+        let another = uat.clients.prepare_vm(&mut tables, config, false).unwrap();
+        assert_ne!(another.slot, id.slot, "refusal cannot release the VM slot");
+
+        peer.set(detached);
+        let mut attempt = VmRetireAttempt::default();
+        assert_eq!(
+            uat.clients
+                .retire_published_vm_with(id, &mut attempt, |attempt| {
+                    attempt.remove(&mut writer, root, words, id.slot, peer.get())
+                }),
+            Ok(())
+        );
+        assert_eq!(attempt.current, Some(detached));
+        assert!(attempt.changed);
+        let mut removed = words;
+        removed[id.slot as usize * 2] = 0;
+        assert_eq!(writer.words, removed);
+        assert_eq!(writer.root, root);
+        assert_eq!(writer.touched, [id.slot]);
+        assert!(writer.invalidated);
+        assert_eq!(uat.clients.vm(id).unwrap().phase, VmPhase::Retired);
+        assert!(!uat.clients.vm(id).unwrap().root_visible);
+        assert!(!uat.clients.slot_reserved(id.slot));
+        assert_eq!(
+            uat.clients.record_retire_observation(id, detached),
+            Ok(false)
+        );
+        assert_eq!(
+            uat.clients
+                .retire_published_vm_with(id, &mut VmRetireAttempt::default(), |_| {
+                    panic!("a retired incarnation cannot clear or invalidate twice")
+                }),
+            Err(Error::Busy)
+        );
+        assert_eq!(writer.touched, [id.slot]);
+        let reused = uat.clients.prepare_vm(&mut tables, config, false).unwrap();
+        assert_eq!(reused.slot, id.slot);
+        assert_ne!(reused.generation, id.generation);
+        assert_eq!(
+            uat.clients
+                .record_retire_observation(reused, reused.slot as u32),
+            Ok(true)
+        );
+    }
+}
+
+#[test]
+fn vm_retire_tlbi_failure_quarantines_without_releasing_the_slot() {
+    let mut uat = ledger_uat();
+    let id = vm_id(1);
+    let (root, words) = uat.client_identity().unwrap();
+    let mut writer = Ttb {
+        root,
+        words,
+        touched: Vec::new(),
+        invalidated: false,
+        fail: true,
+    };
+    let mut attempt = VmRetireAttempt::default();
+    assert_eq!(
+        uat.clients
+            .retire_published_vm_with(id, &mut attempt, |attempt| {
+                attempt.remove(&mut writer, root, words, id.slot, 0)
+            }),
+        Err(Error::TimedOut)
+    );
+    assert!(attempt.changed);
+    assert_eq!(writer.words[id.slot as usize * 2], 0);
+    assert_eq!(writer.touched, [id.slot]);
+    assert!(writer.invalidated);
+    assert!(uat.clients.identity_uncertain);
+    assert!(uat.clients.vm(id).unwrap().root_visible);
+    assert_eq!(uat.clients.vm(id).unwrap().phase, VmPhase::Quarantined);
+    assert!(uat.clients.slot_reserved(id.slot));
+    assert_eq!(
+        uat.clients
+            .retire_published_vm_with(id, &mut VmRetireAttempt::default(), |_| {
+                panic!("uncertain removal cannot be retried as a clean transaction")
+            }),
+        Err(Error::Busy)
+    );
+    assert_eq!(writer.touched, [id.slot]);
+}
+
 pub(super) struct FakeBo {
     next: u32,
     physical: u64,
@@ -845,6 +1016,7 @@ pub(super) fn ledger_uat() -> Uat {
             uses: Vec::new(),
             unmap: None,
             revision: 1,
+            retire_observed: None,
         });
     }
     Uat {

@@ -254,6 +254,31 @@ struct ClientVm {
     uses: Vec<u64>,
     unmap: Option<UnmapId>,
     revision: u64,
+    retire_observed: Option<u32>,
+}
+#[derive(Default)]
+struct VmRetireAttempt {
+    current: Option<u32>,
+    changed: bool,
+}
+impl VmRetireAttempt {
+    /// Called inside the existing peer lock, using that lock's fresh snapshot.
+    /// Job completion, context invalidation and cache flush do not detach ASC.
+    fn remove<P: Publication>(
+        &mut self,
+        writer: &mut P,
+        root: [u64; 8],
+        expected: [u64; 128],
+        slot: u8,
+        current: u32,
+    ) -> Result<(), Error> {
+        self.current = Some(current);
+        if current == slot as u32 {
+            return Err(Error::ShouldWait);
+        }
+        self.changed = true;
+        change_context(writer, root, expected, slot, 0)
+    }
 }
 struct Backing {
     id: BackingId,
@@ -476,6 +501,7 @@ impl Clients {
             uses: Vec::new(),
             unmap: None,
             revision: 1,
+            retire_observed: None,
         };
         if let Some(row) = row {
             self.vms[row] = state;
@@ -523,6 +549,47 @@ impl Clients {
             .iter_mut()
             .find(|vm| vm.id == id)
             .ok_or(Error::NotFound)
+    }
+    fn ready_to_retire_vm(&self, id: VmId) -> Result<(), Error> {
+        self.realm_available(Realm::Vm(id))?;
+        self.idle(Realm::Vm(id))?;
+        if self
+            .bindings
+            .iter()
+            .any(|map| map.realm == Realm::Vm(id) && (!map.runs.is_empty() || map.uncertain))
+        {
+            return Err(Error::Busy);
+        }
+        self.va.check_retire_vm(id)
+    }
+    fn retire_published_vm_with(
+        &mut self,
+        id: VmId,
+        attempt: &mut VmRetireAttempt,
+        transaction: impl FnOnce(&mut VmRetireAttempt) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.ready_to_retire_vm(id)?;
+        if self.vm(id)?.phase != VmPhase::Published {
+            return Err(Error::Busy);
+        }
+        if let Err(error) = transaction(attempt) {
+            if attempt.changed {
+                self.identity_uncertain = true;
+                self.quarantine(Realm::Vm(id));
+            }
+            return Err(error);
+        }
+        self.va.retire_vm(id)?;
+        let vm = self.vm_mut(id)?;
+        vm.root_visible = false;
+        vm.phase = VmPhase::Retired;
+        Ok(())
+    }
+    fn record_retire_observation(&mut self, id: VmId, current: u32) -> Result<bool, Error> {
+        let vm = self.vm_mut(id)?;
+        let report = current == id.slot as u32 && vm.retire_observed != Some(current);
+        vm.retire_observed = Some(current);
+        Ok(report)
     }
     fn backing(&self, id: BackingId) -> Result<&Backing, Error> {
         self.backings
@@ -1185,17 +1252,7 @@ impl Uat {
     /// dummy storage remains pinned even after this succeeds.
     pub(crate) fn retire_vm(&mut self, preflight: &Preflight, id: VmId) -> Result<(), Error> {
         self.healthy()?;
-        self.clients.realm_available(Realm::Vm(id))?;
-        self.clients.idle(Realm::Vm(id))?;
-        if self
-            .clients
-            .bindings
-            .iter()
-            .any(|map| map.realm == Realm::Vm(id) && (!map.runs.is_empty() || map.uncertain))
-        {
-            return Err(Error::Busy);
-        }
-        self.clients.va.check_retire_vm(id)?;
+        self.clients.ready_to_retire_vm(id)?;
         if self.clients.vm(id)?.phase == VmPhase::Prepared {
             self.clients.va.retire_vm(id)?;
             self.clients.vm_mut(id)?.phase = VmPhase::Retired;
@@ -1208,26 +1265,34 @@ impl Uat {
             memory: &self.tables.memory,
             maintenance: self.layout.maintenance,
         };
-        let mut changed = false;
-        let result = preflight.under_owned_handoff(root, expected, |snapshot| {
-            if snapshot.current_context == id.slot as u32 {
-                return Err(Error::ShouldWait);
+        let mut attempt = VmRetireAttempt::default();
+        let result = self
+            .clients
+            .retire_published_vm_with(id, &mut attempt, |attempt| {
+                preflight.under_owned_handoff(root, expected, |snapshot| {
+                    attempt.remove(
+                        &mut writer,
+                        root,
+                        expected,
+                        id.slot,
+                        snapshot.current_context,
+                    )
+                })
+            });
+        // Observations come only from the locked callback above. Log after its
+        // guard has dropped, once per unchanged state in this VM incarnation.
+        if let Some(current) = attempt.current {
+            if self.clients.record_retire_observation(id, current)? {
+                println!(
+                    "agx uat: vm-retire-refused slot={} generation={} current={current}",
+                    id.slot, id.generation
+                );
             }
-            changed = true;
-            change_context(&mut writer, root, expected, id.slot, 0)
-        });
+        }
         if let Err(error) = result {
             self.diagnose_client_identity(root);
-            if changed {
-                self.clients.identity_uncertain = true;
-                self.clients.quarantine(Realm::Vm(id));
-            }
             return Err(error);
         }
-        self.clients.va.retire_vm(id)?;
-        let vm = self.clients.vm_mut(id)?;
-        vm.root_visible = false;
-        vm.phase = VmPhase::Retired;
         Ok(())
     }
 
