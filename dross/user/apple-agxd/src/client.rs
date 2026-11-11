@@ -243,9 +243,47 @@ fn check(boot: Handle) -> Result<(), Error> {
     if data.iter().any(|&byte| byte != 0x39) {
         return Err(Error::InvalidArgs);
     }
+    // Keep the old ordinary view while a fresh private allocation is dirtied.
+    // Pin release must not return frames still owned by that ordinary Memory.
+    let (Reply::BoCreated { bo: fresh, size }, None) = client.call(Request::BoCreate {
+        size: BYTES,
+        flags: 0,
+        vm: 0,
+    })?
+    else {
+        return Err(Error::InvalidArgs);
+    };
+    if fresh == bo || size != BYTES {
+        return Err(Error::InvalidArgs);
+    }
+    let (Reply::BoMap { size }, Some(fresh_memory)) = client.call(Request::BoMap { bo: fresh })?
+    else {
+        return Err(Error::InvalidArgs);
+    };
+    if size != BYTES || fresh_memory.size()? != BYTES {
+        return Err(Error::OutOfRange);
+    }
+    let fresh_mapping = fresh_memory.map(0, BYTES, vm::READ | vm::WRITE)?;
+    // SAFETY: the fresh complete ordinary mapping covers BYTES. Volatile old
+    // reads below inspect the actual frames rather than an earlier CPU value.
+    unsafe {
+        core::slice::from_raw_parts_mut(fresh_mapping.address() as *mut u8, BYTES as usize)
+            .fill(0xa7);
+        for offset in 0..BYTES {
+            if (mapped.address() as *const u8)
+                .add(offset as usize)
+                .read_volatile()
+                != 0x39
+            {
+                return Err(Error::InvalidArgs);
+            }
+        }
+    }
+    client.empty(Request::BoClose { bo: fresh })?;
+    fresh_mapping.unmap().map_err(|failure| failure.error)?;
     mapped.unmap().map_err(|failure| failure.error)?;
     println!(
-        "agx client: PASS real service admission/time/params, composed ordinary Memory, partial binds, timestamp alias, queue/context retirement and VM close; no GPU job"
+        "agx client: PASS real service admission/time/params, composed ordinary Memory surviving release/reallocation, partial binds, timestamp alias, queue/context retirement and VM close; no GPU job"
     );
     Ok(())
 }
