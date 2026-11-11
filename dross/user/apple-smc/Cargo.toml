@@ -3,12 +3,18 @@ name = "apple-smc"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
+
+[features]
+default = ["native"]
+native = ["dross-rt/runtime"]
+
 [[bin]]
 name = "apple-smc"
 test = false
 bench = false
+required-features = ["native"]
 [dependencies]
 apple-rtkit = {path="../apple-rtkit"}
-dross-rt = {path="../rt"}
+dross-rt = {path="../rt",default-features=false}
 dross-abi = {path="../../abi"}
 powerd = {path="../powerd",default-features=false}

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Sole SMC owner, using Asahi Linux Contributors' protocol (m1n1 cf37927d).
-//! Separate scoped endpoints expose MTP resets and optional read-only power
-//! snapshots. Neither endpoint permits arbitrary SMC keys or register access.
+//! Separate scoped endpoints expose MTP resets, optional power snapshots and
+//! the private J413 radio group. None permits arbitrary SMC keys or registers.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::vec::Vec;
 use apple_rtkit::Rtkit;
+use apple_smc::radio;
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
@@ -25,6 +26,7 @@ struct Smc {
     rt: Rtkit,
     shared: u64,
     id: u8,
+    radio_metadata_reported: bool,
 }
 impl Smc {
     fn receive(&mut self) -> u64 {
@@ -38,6 +40,38 @@ impl Smc {
                 }
             }
             assert!(sys::clock() < until, "SMC response timeout");
+            sleep(1);
+        }
+    }
+    fn retain_radio_fault(&mut self, reason: &str) -> ! {
+        // The runtime panic handler exits the process. Do not use it for an
+        // uncertain radio transaction, or execute any further SMC command.
+        sys::log(reason);
+        loop {
+            sleep(1000);
+        }
+    }
+    fn radio_receive(&mut self, until: u64) -> u64 {
+        loop {
+            if sys::clock() >= until {
+                self.retain_radio_fault("SMC: radio timeout; raw owner retained until reset");
+            }
+            self.rt.work();
+            if let Some((ep, message)) = self.rt.receive() {
+                if ep != 0x20 {
+                    self.retain_radio_fault(
+                        "SMC: radio unexpected endpoint; raw owner retained until reset",
+                    );
+                }
+                if message & 255 != 0x18 {
+                    if sys::clock() >= until {
+                        self.retain_radio_fault(
+                            "SMC: radio late reply; raw owner retained until reset",
+                        );
+                    }
+                    return message;
+                }
+            }
             sleep(1);
         }
     }
@@ -86,6 +120,61 @@ impl Smc {
         (info == [4, b'f', b'l', b't', b' ']).then_some(key)
     }
 }
+impl radio::Source for Smc {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn transaction(
+        &mut self,
+        command: radio::Command,
+        deadline: u64,
+    ) -> Result<radio::Completion, radio::Fault> {
+        if sys::clock() >= deadline {
+            return Err(radio::Fault::Deadline);
+        }
+        if let Some(bytes) = command.payload() {
+            io::write32(self.shared, u32::from_le_bytes(bytes));
+            io::device_fence();
+        }
+        self.id = self.id.wrapping_add(1) & 15;
+        let message = command.message(self.id).expect("fixed SMC radio command");
+        if sys::clock() >= deadline {
+            return Err(radio::Fault::Deadline);
+        }
+        self.rt.send(0x20, message);
+        // An unconsumed/mismatched reply cannot be followed by a new MTP,
+        // battery or thermal command. Explicitly retain the raw owner rather
+        // than entering the runtime panic/exit path or retrying the radio.
+        let reply = self.radio_receive(deadline.min(sys::after_ms(1000)));
+        if (reply >> 12) & 15 != self.id as u64 {
+            self.retain_radio_fault("SMC: radio identity mismatch; raw owner retained until reset");
+        }
+        let metadata = if command.action() == radio::Action::Metadata && reply & 255 == 0 {
+            io::device_fence();
+            let info: [u8; 6] = core::array::from_fn(|i| io::read8(self.shared + i as u64));
+            if !self.radio_metadata_reported {
+                println!(
+                    "SMC radio: gP0d metadata raw={info:02x?} size={} type={:02x?} flags={:#04x}",
+                    info[0],
+                    &info[1..5],
+                    info[5]
+                );
+                self.radio_metadata_reported = true;
+            }
+            Some(info)
+        } else {
+            if command.action() == radio::Action::Metadata && !self.radio_metadata_reported {
+                println!(
+                    "SMC radio: gP0d metadata unavailable firmware={:#04x}",
+                    reply & 255
+                );
+                self.radio_metadata_reported = true;
+            }
+            None
+        };
+        command.decode(self.id, reply, metadata)
+    }
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("SMC bootstrap");
     let mailbox = mapping(&b, "mailbox");
@@ -98,6 +187,7 @@ fn main(boot: Handle) -> i32 {
         rt: Rtkit::new(mailbox, None, region),
         shared: 0,
         id: 0,
+        radio_metadata_reported: false,
     };
     smc.rt.send(0, (6 << 52) | 0x220);
     let until = sys::after_ms(5000);
@@ -132,6 +222,25 @@ fn main(boot: Handle) -> i32 {
     let mut valid_temperatures = 0;
     let mut power = b.handle("power");
     let mut battery_sampler = powerd::smc::Sampler::new();
+    let mut radio = b.handle("radio").and_then(|channel| {
+        if !radio::profile_matches(
+            b.value_u64("chip"),
+            b.value("board"),
+            b.value("radio-profile"),
+        ) {
+            let _ = sys::close(channel);
+            println!("SMC: radio profile unavailable; MTP and battery retained");
+            return None;
+        }
+        match radio::Service::new(channel) {
+            Ok(service) => Some(service),
+            Err(error) => {
+                let _ = sys::close(channel);
+                println!("SMC: radio endpoint unavailable {error:?}; MTP and battery retained");
+                None
+            }
+        }
+    });
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
@@ -139,6 +248,7 @@ fn main(boot: Handle) -> i32 {
     let mut gpio = Some(b.handle("gpio").expect("scoped MTP reset channel"));
     loop {
         smc.rt.work();
+        let mut mtp_reset = false;
         let mut bytes = [0u8; 16];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
         if let Some(channel) = gpio {
@@ -148,6 +258,7 @@ fn main(boot: Handle) -> i32 {
                         let _ = sys::close(*handle);
                     }
                     let result = if count == 0 && length == 1 && matches!(bytes[0], 8 | 24) {
+                        mtp_reset = true;
                         smc.write_gpio(bytes[0], 0x10001);
                         sleep(10);
                         smc.write_gpio(bytes[0], 0x10000);
@@ -169,8 +280,13 @@ fn main(boot: Handle) -> i32 {
         } else {
             sleep(20);
         }
-        // A closed telemetry or GPIO peer never releases this sole raw owner.
+        // A closed telemetry, radio or GPIO peer never releases this raw owner.
         battery::serve(&mut power, &battery_sampler);
+        // One bounded radio transaction per turn; it never interleaves with
+        // the unchanged two-command MTP pulse or another telemetry command.
+        if !mtp_reset && radio.as_mut().is_some_and(|service| service.step(&mut smc)) {
+            continue;
+        }
         if power.is_some() {
             battery::sample(&mut smc, &mut battery_sampler);
         }
