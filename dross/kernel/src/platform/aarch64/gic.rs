@@ -239,7 +239,9 @@ pub fn dispatch() {
             crate::barrier::acknowledge();
             crate::sched::request_resched();
         } else if id == TIMER.load(Ordering::Relaxed) {
+            let entry_ns=crate::time::now_ns();
             crate::generic_timer::fired();
+            crate::board::audio_cutoff::timer_irq(entry_ns);
             eoi(id);
             crate::sched::timer_interrupt();
         } else {

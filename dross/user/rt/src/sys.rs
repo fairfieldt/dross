@@ -571,3 +571,79 @@ pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &
     let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
     Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
 }
+
+
+/// Claim the exact fixed actuator slot; successful claim removes TRANSFER.
+/// Native bootstrap currently grants low-check authority only.
+pub fn audio_cutoff_claim(h: Handle) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [h.0 as u64, dross_abi::audio_cutoff::CLAIM, 0, 0, 0, 0],
+    )
+}
+pub fn audio_cutoff_begin(h: Handle, epoch: u64) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::BEGIN_MUTED_INIT,
+            epoch,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+pub fn audio_cutoff_renew(
+    h: Handle,
+    epoch: u64,
+    f: &dross_abi::audio_cutoff::Feedback,
+) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::RENEW,
+            epoch,
+            f as *const _ as u64,
+            dross_abi::audio_cutoff::Feedback::BYTES as u64,
+            0,
+        ],
+    )
+}
+pub fn audio_cutoff_revoke(h: Handle, epoch: u64) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [h.0 as u64, dross_abi::audio_cutoff::REVOKE, epoch, 0, 0, 0],
+    )
+}
+/// Fixed kernel100 ms same-low store/readback timing check. No high operation,
+/// selectable duration or physical speaker-mute/250 ms protection claim.
+pub fn audio_cutoff_low_check(h: Handle, epoch: u64) -> Result<u64> {
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::LOW_CHECK,
+            epoch,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+pub fn audio_cutoff_query(h: Handle, epoch: u64) -> Result<dross_abi::audio_cutoff::Snapshot> {
+    let mut s = dross_abi::audio_cutoff::Snapshot::default();
+    syscall(
+        n::AUDIO_CUTOFF,
+        [
+            h.0 as u64,
+            dross_abi::audio_cutoff::QUERY,
+            epoch,
+            &mut s as *mut _ as u64,
+            dross_abi::audio_cutoff::Snapshot::BYTES as u64,
+            0,
+        ],
+    )?;
+    Ok(s)
+}

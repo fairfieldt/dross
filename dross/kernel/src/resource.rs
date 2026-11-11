@@ -36,6 +36,8 @@ pub enum Kind {
     /// Exact platform-issued T8112 GPU timestamp scope. There is no root grant;
     /// it permits only a read of physical-counter nanoseconds, not controls.
     DeviceTimestamp,
+    /// One exact fixed actuator scope; no root/sub/raw MMIO/DMA/IRQ authority.
+    AudioCutoff,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -56,6 +58,7 @@ impl Resource {
     }
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
+        if self.kind == Kind::AudioCutoff { return Err(Error::AccessDenied); }
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }
@@ -115,6 +118,13 @@ impl Resource {
         Ok(self.base)
     }
 
+    pub fn audio_cutoff_scope(&self)->Result<u64,Error>{
+        if self.kind!=Kind::AudioCutoff{return Err(Error::WrongType)}
+        let admitted=self.base==dross_abi::audio_cutoff::NATIVE_LOW_SCOPE;
+        #[cfg(feature="audio-cutoff-fixture")]
+        let admitted=admitted||matches!(self.base,dross_abi::audio_cutoff::FIXTURE_SCOPE|dross_abi::audio_cutoff::FIXTURE_OWNER_SCOPE|dross_abi::audio_cutoff::FIXTURE_CLOSE_SCOPE);
+        if !admitted||self.size!=1{return Err(Error::AccessDenied)}Ok(self.base)
+    }
     pub fn device_timestamp_scope(&self) -> Result<u64, Error> {
         if self.kind != Kind::DeviceTimestamp {
             return Err(Error::WrongType);

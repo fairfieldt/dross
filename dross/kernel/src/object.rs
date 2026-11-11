@@ -141,6 +141,10 @@ impl HandleTable {
         match self.slots.get(h as usize) { Some(Slot::Occupied(e)) => Ok(e), _ => Err(Error::BadHandle) }
     }
 
+    /// Mutate one existing entry without changing its slot identity.
+    pub fn get_mut(&mut self,h:u32)->Result<&mut Entry,Error>{
+        match self.slots.get_mut(h as usize){Some(Slot::Occupied(e))=>Ok(e),_=>Err(Error::BadHandle)}
+    }
     pub fn remove(&mut self, h: u32) -> Result<Entry, Error> {
         let slot = self.slots.get_mut(h as usize).ok_or(Error::BadHandle)?;
         if !matches!(slot, Slot::Occupied(_)) { return Err(Error::BadHandle); }

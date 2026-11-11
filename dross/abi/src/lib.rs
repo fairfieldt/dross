@@ -8,11 +8,14 @@ pub mod personality;
 pub mod pm;
 pub mod task;
 pub mod io;
+pub mod audio_cutoff;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.
+    pub const AUDIO_CUTOFF:u64=117;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

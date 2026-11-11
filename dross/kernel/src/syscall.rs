@@ -471,6 +471,37 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
     Ok(nb as u64 | (nh as u64) << 32 | forwarded)
 }
 
+/// Close completion waits for a fixed actuator's low/closed transition. The
+/// handle is already gone even if hardware failed; never restore uncertainty.
+pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
+    let e={let mut table=p.handles.lock();table.remove(h)?};
+    let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
+    // Optional sparse-table allocation/copy cannot precede the fixed low hook.
+    p.handles.lock().compact();
+    crate::ipc::closing(&e);let collected=crate::ipc::collected(&e);drop(e);crate::ipc::closed(collected);
+    cutoff.map(|_|0)
+}
+fn audio_cutoff(p:&Arc<Process>,a:[u64;6])->R{
+    use dross_abi::audio_cutoff as op;
+    // Wrong-CPU work cannot queue at the Gate, including QUERY/REVOKE. Copying
+    // and handle/process locks below also remain outside the actuator Gate.
+    crate::platform::audio_cutoff_home()?;
+    let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+    if a[5]!=0{return Err(Error::InvalidArgs)}
+    if a[1]==op::QUERY{
+        if a[4]!=op::Snapshot::BYTES as u64{return Err(Error::InvalidArgs)}
+        let s=crate::platform::audio_cutoff_query(p,h,a[2])?;
+        copy_out(p,a[3],&s.encode())?;return Ok(s.generation)
+    }
+    let feedback=if a[1]==op::RENEW{
+        if a[4]!=op::Feedback::BYTES as u64{return Err(Error::InvalidArgs)}
+        Some(op::Feedback::decode(&copy_in(p,a[3],a[4])?).ok_or(Error::InvalidArgs)?)
+    }else{
+        if a[3]!=0||a[4]!=0{return Err(Error::InvalidArgs)}None
+    };
+    if !matches!(a[1],op::CLAIM|op::BEGIN_MUTED_INIT|op::RENEW|op::REVOKE|op::LOW_CHECK|op::FIXTURE_RUN|op::FIXTURE_ARM_HIGH_CLOSE|op::FIXTURE_REPORT_HIGH_CLOSE){return Err(Error::InvalidArgs)}
+    crate::platform::audio_cutoff_request(p,h,a[1],a[2],feedback)
+}
 // Two calls given one number would otherwise only be a warning, and one of them would quietly stop working.
 #[deny(unreachable_patterns)]
 pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
@@ -1024,19 +1055,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::CLOCK => Ok(time::now_ns()),
         sys::CPU_COUNT => Ok(crate::smp::online() as u64),
         sys::MEMORY_TOTAL => Ok(crate::mem::total_bytes()),
-        sys::HANDLE_CLOSE => {
-            let e = {
-                let mut table = p.handles.lock();
-                let entry = table.remove(a[0] as u32)?;
-                table.compact();
-                entry
-            };
-            crate::ipc::closing(&e);
-            let collected = crate::ipc::collected(&e);
-            drop(e);
-            crate::ipc::closed(collected);
-            Ok(0)
-        }
+        sys::HANDLE_CLOSE => close_handle(&p,a[0] as u32),
         sys::HANDLE_DUP => {
             let t = p.handles.lock();
             let e = t.get(a[0] as u32)?;
@@ -1678,6 +1697,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
+        sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]

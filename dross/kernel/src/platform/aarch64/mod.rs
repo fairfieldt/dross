@@ -7,6 +7,7 @@ mod gpu;
 mod pmgr;
 mod pcie_inventory;
 mod audio;
+pub(crate) mod audio_cutoff;
 mod pinctrl;
 mod pcie_link_inventory;
 mod pcie_link;

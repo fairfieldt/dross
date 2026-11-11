@@ -27,7 +27,7 @@ pub struct Process {
     pub handles: Mutex<HandleTable>,
     threads: Mutex<Vec<Weak<Thread>>>,
     construction: WaitCell<bool>,
-    /// Read and changed only while `threads` is locked, alongside publication.
+    /// Published under threads.lock; Acquire readers also gate permanent device admission.
     dying: AtomicBool,
     live: AtomicU32,
     /// Threads which have not yet switched away from their execution resources.
@@ -77,6 +77,13 @@ impl Process {
         allowed
     }
 
+    pub fn is_dying(&self)->bool{self.dying.load(Ordering::Acquire)}
+    /// Close thread publication first, then notify fixed actuator hooks outside
+    /// process/handle/runqueue locks. The flag never clears for this exact Arc.
+    pub(crate) fn begin_dying(&self)->bool{
+        let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
+        crate::platform::audio_cutoff_process_dying(self);idle
+    }
     pub fn live_threads(&self) -> u32 {
         self.live.load(Ordering::Acquire)
     }
@@ -176,11 +183,12 @@ impl Process {
             let _threads = self.threads.lock();
             let last = self.live.fetch_sub(1, Ordering::AcqRel) == 1;
             if last {
-                self.dying.store(true, Ordering::Relaxed);
+                self.dying.store(true, Ordering::Release);
             }
             last
         };
         if last {
+            crate::platform::audio_cutoff_process_dying(self);
             self.release_references();
         }
     }
@@ -244,11 +252,7 @@ impl Process {
     /// Ends the process: every thread leaves at its next return from the kernel.
     pub fn kill(&self, code: i64) {
         self.code.lock().get_or_insert(code);
-        let idle = {
-            let _threads = self.threads.lock();
-            self.dying.store(true, Ordering::Relaxed);
-            self.live.load(Ordering::Acquire) == 0
-        };
+        let idle = self.begin_dying();
         // No thread will exit to do it.
         if idle {
             self.release_references();

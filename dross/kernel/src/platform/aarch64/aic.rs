@@ -144,17 +144,19 @@ pub fn dispatch_fiq() {
     let timer: u64;
     unsafe { asm!("mrs {ipi}, s3_5_c15_c1_1", "mrs {timer}, cntv_ctl_el0", ipi = out(reg) ipi, timer = out(reg) timer); }
     let mut handled = false;
+    if timer & 7 == 5 {
+        let entry_ns=crate::time::now_ns();
+        crate::generic_timer::fired();
+        crate::board::audio_cutoff::timer_irq(entry_ns);
+        handled=true;
+    }
     if ipi & 1 != 0 {
         unsafe { asm!("msr s3_5_c15_c1_1, {pending}", "isb", pending = in(reg) 1u64); }
         crate::barrier::acknowledge();
         crate::sched::request_resched();
         handled = true;
     }
-    if timer & 7 == 5 {
-        crate::generic_timer::fired();
-        crate::sched::timer_interrupt();
-        handled = true;
-    }
+    if timer & 7 == 5 { crate::sched::timer_interrupt(); }
     assert!(handled, "unhandled Apple FIQ: IPI {ipi:#x}, virtual timer {timer:#x}");
 }
 
