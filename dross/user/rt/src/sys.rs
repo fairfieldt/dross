@@ -369,6 +369,28 @@ pub fn dma_unmap(domain: Handle, iova: u64, len: u64) -> Result<()> {
     syscall(n::DMA_UNMAP, [domain.0 as u64, iova, len, 0, 0, 0]).map(|_| ())
 }
 
+/// Authenticate the board's fixed GPU ZAP image. The trusted power owner must
+/// remain held throughout authentication and subsequent GPU startup.
+pub fn authenticate_zap(authority: Handle, immutable_elf: Handle) -> Result<()> {
+    syscall(n::AUTHENTICATE_ZAP, [authority.0 as u64, immutable_elf.0 as u64, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// Acquire this process's fixed platform profile; no user-supplied power-ready flag or raw operation.
+pub fn platform_power_acquire(authority: Handle) -> Result<Handle> {
+    syscall(n::PLATFORM_POWER_ACQUIRE, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
+}
+
+/// Ensure GX retention under the actual process-bound kernel GPU power lease.
+/// The sole operation is fixed; this cannot turn GX off/on or select a value.
+pub fn gpu_gx_control(lease:Handle)->Result<()>{
+    syscall(n::GPU_GX_CONTROL,[lease.0 as u64,0,0,0,0,0]).map(|_|())
+}
+
+/// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
+pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {
+    syscall(n::DMA_MEMORY_NC_CREATE, [domain.0 as u64, bytes, 0, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
 /// Cache ownership transfer for isolated, pinned, mutable DMA RAM. The caller
 /// must stop CPU writes before INVALIDATE and hold the device until CLEAN ends.
 pub fn dma_cache_sync(memory: Handle, offset: u64, len: u64, operation: u64) -> Result<()> {

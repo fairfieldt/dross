@@ -174,6 +174,22 @@ pub fn configure(source: u32, edge: bool) {
     io::write32(register, if edge { old | 1 << shift } else { old & !(1 << shift) });
     wait_dist();
 }
+
+pub fn enable_kernel_irq(source: u32) -> Result<(), Error> {
+    if source < FIRST_SPI || source as usize >= SOURCES_MAX || dist() == 0 {
+        return Err(Error::InvalidArgs);
+    }
+    if !crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
+    let sources = SOURCES.lock();
+    if sources[source as usize].is_some() { return Err(Error::Busy); }
+    let target = crate::cpu::get(0).ok_or(Error::NotFound)?;
+    let affinity = target.hw_id as u64;
+    let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
+    configure(source, false);
+    io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, route);
+    enable(source, true);
+    Ok(())
+}
 pub struct Interrupt {
     source: u32,
 }
@@ -187,6 +203,7 @@ impl Interrupt {
         if source < FIRST_SPI || source as usize >= SOURCES_MAX || bits == 0 {
             return Err(Error::InvalidArgs);
         }
+        if crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
         let Some(target) = crate::cpu::get(cpu as usize) else {
             return Err(Error::InvalidArgs);
         };
@@ -242,6 +259,12 @@ pub fn dispatch() {
             crate::generic_timer::fired();
             eoi(id);
             crate::sched::timer_interrupt();
+        } else if crate::iommu::owns_irq(id as u32) {
+            // The backend records its context fault and retains DMA backing.
+            // Keep a faulting source masked; never hand it to a user ACK path.
+            enable(id as u32, false);
+            eoi(id);
+            crate::iommu::handle_fault(id as u32);
         } else {
             let mut delivery = None;
             {

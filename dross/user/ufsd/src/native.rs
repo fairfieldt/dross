@@ -1,6 +1,5 @@
-//! What only makes sense on dross: registers through a mapped PCI BAR, DMA memory, the block channel. `Buffer` is the seam
-//! for the DMA backend. This one is for QEMU's PCI model on x86, where DMA is coherent and the IOMMU maps it; the phone's
-//! needs cache maintenance and a non-cacheable or cleaned mapping, and replaces this type without changing the driver.
+//! Native mappings, DMA memory and the block channel. PCI uses coherent x86 DMA;
+//! AArch64 buffers use privileged, range-checked cache maintenance through the kernel.
 use crate::block::{Channel, REQUEST_BYTES};
 use crate::hci::Hardware;
 use alloc::vec::Vec;
@@ -13,7 +12,13 @@ use dross_rt::{Error, FOREVER, Handle, sys};
 /// A UFS host controller on PCI: UFSHCI's class, subclass and programming interface.
 pub const PCI_CLASS: u32 = 0x010901;
 
-pub struct Registers(pub Mmio);
+pub struct Registers(pub Mmio, Option<Handle>);
+impl Registers {
+    pub fn pci(mmio: Mmio) -> Self { Self(mmio,None) }
+}
+impl Drop for Registers {
+    fn drop(&mut self) { if let Some(lease)=self.1.take() { let _=sys::close(lease); } }
+}
 
 impl Hardware for Registers {
     fn read32(&self, offset: usize) -> u32 {
@@ -37,6 +42,39 @@ impl Hardware for Registers {
             sys::yield_now();
         }
     }
+}
+
+impl Registers {
+    /// Acquire the real process-bound kernel power/safe-stop lease before mapping
+    /// the standard register window. No cold resource or bootstrap boolean substitutes for it.
+    #[cfg(target_arch = "aarch64")]
+    pub fn sdm845(boot: &dross_rt::bootstrap::Bootstrap) -> Result<Self, Error> {
+        use dross_abi::vm;
+        let authority=boot.handle("resource/qcom-ufs-power").or_else(||boot.handle("resource/ufs-power")).ok_or(Error::NotFound)?;
+        let grant=boot.handle("resource/qcom-ufs-regs").or_else(||boot.handle("resource/ufs-mmio")).ok_or(Error::NotFound)?;
+        let lease=sys::platform_power_acquire(authority)?;
+        let memory=match sys::mem_physical(grant,crate::qcom::HOST_BASE,crate::qcom::HOST_MAP_BYTES) {
+            Ok(memory)=>memory,Err(error)=>{let _=sys::close(lease);return Err(error);}
+        };
+        let base = match sys::vm_map(memory, 0, crate::qcom::HOST_MAP_BYTES, 0, vm::READ | vm::WRITE) {
+            Ok(base) => base,
+            Err(error) => { let _ = sys::close(memory);let _=sys::close(lease); return Err(error); }
+        };
+        // SAFETY: the capability maps this exact window; the real lease remains held by this process and kernel.
+        Ok(Self(unsafe { Mmio::from_mapping(memory, base, crate::qcom::HOST_BYTES as usize) },Some(lease)))
+    }
+}
+
+/// Only a platform-owned apps-SMMU stream group can create this domain. There
+/// is no fallback to identity/physical DMA if platform setup is absent.
+#[cfg(target_arch = "aarch64")]
+pub fn sdm845_dma(boot: &dross_rt::bootstrap::Bootstrap) -> Result<DmaSpace, Error> {
+    let authority=boot.handle("resource/qcom-ufs-dma").or_else(||boot.handle("resource/ufs-dma")).ok_or(Error::NotFound)?;
+    let group=boot.value_u64("qcom-ufs-dma-group").or_else(||boot.value_u64("ufs-dma-group")).ok_or(Error::InvalidArgs)?;
+    if boot.value_u64("qcom-ufs-dma-granule").or_else(||boot.value_u64("ufs-dma-granule")) != Some(4096) {
+        return Err(Error::InvalidArgs);
+    }
+    DmaSpace::platform(authority, group, 4096)
 }
 
 /// Memory the device reaches. Dropping it leaves it mapped: only a stopped controller can be trusted with less.
@@ -65,10 +103,28 @@ impl DmaMemory for Buffer {
         self.0.slice()[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
     fn flush(&self, _offset: usize, _length: usize) {
+        #[cfg(target_arch = "aarch64")]
+        self.sync(_offset, _length, dross_abi::dma::sync::CLEAN, false);
         dma_release();
     }
     fn invalidate(&self, _offset: usize, _length: usize) {
+        #[cfg(target_arch = "aarch64")]
+        self.sync(_offset, _length, dross_abi::dma::sync::INVALIDATE, true);
         dma_acquire();
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Buffer {
+    fn sync(&self, offset: usize, length: usize, operation: u64, invalidate: bool) {
+        const { assert!(crate::cache::ALIGN == dross_abi::dma::sync::ALIGN as usize); }
+        let span = crate::cache::range(offset, length, self.0.len, invalidate)
+            .expect("UFS DMA sync outside backing or sharing a caller cache line");
+        if length == 0 { return; }
+        // Descriptor writes need not cover a whole line. Cleaning the owned
+        // containing lines preserves adjacent bytes. Invalidates stay exact.
+        sys::dma_cache_sync(self.0.mem, span.start as u64, span.len() as u64, operation)
+            .expect("UFS DMA cache synchronization failed");
     }
 }
 

@@ -23,6 +23,8 @@ pub enum Kind {
     Iommu,
     /// A device/stream group on an SoC, without a PCI BDF namespace.
     SocDma,
+    /// Exact fixed kernel platform-power profile; no root or arbitrary vote interface.
+    PlatformPower,
     /// Explicit trust in a coherent bus master without DMA address isolation.
     /// Allocation backing is retained until authorized, quiescent reclamation.
     PhysicalDma,
@@ -36,6 +38,9 @@ pub enum Kind {
     /// Exact platform-issued T8112 GPU timestamp scope. There is no root grant;
     /// it permits only a read of physical-counter nanoseconds, not controls.
     DeviceTimestamp,
+    /// Fixed platform-issued GPU PAS13 authentication. No root resource,
+    /// physical mapping, caller-selected PAS ID or raw secure-call authority.
+    GpuZapAuth,
     /// Reset, power off, ending a QEMU run.
     System,
 }

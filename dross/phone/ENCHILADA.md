@@ -3,9 +3,13 @@
 The OnePlus 6 A6003 (`enchilada`, serial `3563e30d`) ran the native Dross
 kernel and init on 2026-11-11. The C922 captured the console and successful
 shutdown; authorized ADB returned automatically after 65.93 seconds.
-This verifies kernel/userspace startup and framebuffer output. Desktop,
-touch, storage, GPU, networking and suspend remain unverified on the phone.
+This verifies kernel/userspace startup and framebuffer output. Later native
+tests passed privileged DMA cache synchronization and Adreno firmware parsing.
+Read-only tests validated the command database, UFS controller state, and the
+APPS/modem shared-memory partition. Accelerated rendering, storage I/O, Wi-Fi,
+audio, touch, desktop and suspend remain unverified on the phone.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
+Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
 The branch starts from Apple M2 bring-up commit `bfafc6d4`. The tested phone
 has an unlocked bootloader and OxygenOS 11.1.2.2 firmware. This is a OnePlus 6,
@@ -69,6 +73,26 @@ requests reboot; the kernel holds the console result for 30 seconds before
 PSCI SMC reset. Android should then return. A fastboot `OKAY` alone does not
 verify execution: inspect the recording and require a USB disconnect followed
 by authorized ADB returning.
+
+Android's lock screen is the expected state between finite tests. These images
+do not install a persistent Dross system. Keep Android available as the verified
+software-control and recovery path while drivers are brought up.
+
+`phone/record_boot.py` records the C922, sends one checked RAM image, and records
+the USB disconnect and authorized ADB return. Its evidence and temporary frame
+directories must be new. The image needs fresh bundle entropy and the tested
+reset path before this command:
+
+```sh
+python3 phone/record_boot.py --serial 3563e30d \
+  --image target/enchilada/dross-enchilada.img \
+  --out /path/to/primary/results/oneplus-6/port-20261111/RUN \
+  --frames target/enchilada/RUN-frames
+```
+
+The C922 is locked at manual focus 40 with autofocus disabled. Preserve that
+setting across captures. Raw recordings and selected console frames belong in
+the primary results directory; temporary extracted frames stay under `target/`.
 
 The phone's `boot_b` currently contains the earlier stock-kernel timed Linux
 probe, while normal Android boot still works. The unsuccessful USB inventory

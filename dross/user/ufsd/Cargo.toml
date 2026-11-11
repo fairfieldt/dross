@@ -25,3 +25,10 @@ path = "src/bin/ufsd-qemu-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "ufsd-sdm845-check"
+path = "src/bin/ufsd-sdm845-check.rs"
+required-features = ["native"]
+test = false
+bench = false

@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Scoped SDM845 stage1 SMMUv2 domains. No global reset, bypass, identity
+//! fallback or replacement of firmware stream/context bindings.
+//! Sources/hashes: results/oneplus-6/port-20261111/graphics/references.json
+//! and target-independent upstream references in driver/adreno630/UPSTREAM.json.
+#[path = "smmu_model.rs"]
+mod model;
+use crate::{account, mem, memory::Memory};
+use alloc::{sync::Arc, vec::Vec};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
+use dross_abi::{Error, dma, io};
+use spin::Mutex;
+const PAGE: u64 = 4096;
+const TAG: u64 = 1 << 63;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UfsScope {
+    pub controller: u64,
+    pub gcc: u64,
+    pub smmu: u64,
+    pub smmu_size: u64,
+    pub stream: u32,
+    pub mask: u32,
+    pub irq: u32,
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Master {
+    Ufs,
+    AdrenoGpu,
+    AdrenoGmu,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlatformPowerProfile {
+    Ufs,
+    Gpu,
+}
+/// Registry metadata only: central DMA admission uses the actual caller-bound
+/// power lease before Domain::new_platform may inspect any hardware.
+pub fn platform_power_profile(index: u64) -> Result<PlatformPowerProfile, Error> {
+    let groups = GROUPS.lock();
+    let group = groups
+        .get(usize::try_from(index).map_err(|_| Error::NotFound)?)
+        .ok_or(Error::NotFound)?;
+    Ok(match group.master {
+        Master::Ufs => PlatformPowerProfile::Ufs,
+        Master::AdrenoGpu | Master::AdrenoGmu => PlatformPowerProfile::Gpu,
+    })
+}
+struct Group {
+    master: Master,
+    scope: UfsScope,
+    busy: AtomicBool,
+    failed: AtomicBool,
+    active: Mutex<Option<Binding>>,
+}
+#[derive(Clone, Copy)]
+struct Binding {
+    base: u64,
+    cb: u64,
+    bank: usize,
+    smr: usize,
+    asid: u32,
+    irq: u32,
+}
+static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
+// Serialize context/SMR selection across different devices on one SMMU.
+static CONFIG: Mutex<()> = Mutex::new(());
+// Domains cannot release live DMA or translation tables when their driver dies.
+static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
+/// Registration is metadata-only. Exact scopes must be derived and checked by
+/// the kernel FDT owner, never from a driver's boolean "powered" assertion.
+pub fn register_ufs(scope: UfsScope) -> Result<u64, Error> {
+    if scope
+        != (UfsScope {
+            controller: 0x1d84000,
+            gcc: 0x100000,
+            smmu: 0x15000000,
+            smmu_size: 0x80000,
+            stream: 0x100,
+            mask: 15,
+            irq: 128,
+        })
+    {
+        return Err(Error::NotSupported);
+    }
+    register(Master::Ufs, scope)
+}
+pub fn register_adreno(stream: u32, irq: u32) -> Result<u64, Error> {
+    let master = match (stream, irq) {
+        (0, 396) => Master::AdrenoGpu,
+        (5, 397) => Master::AdrenoGmu,
+        _ => return Err(Error::NotSupported),
+    };
+    register(
+        master,
+        UfsScope {
+            controller: 0x506a000,
+            gcc: 0x100000,
+            smmu: 0x5040000,
+            smmu_size: 0x10000,
+            stream,
+            mask: 0,
+            irq,
+        },
+    )
+}
+fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
+    let mut groups = GROUPS.lock();
+    for (i, g) in groups.iter().enumerate() {
+        if g.master == master && g.scope == scope {
+            return Ok(TAG | i as u64);
+        }
+        if g.scope.smmu == scope.smmu
+            && model::overlap(g.scope.stream, g.scope.mask, scope.stream, scope.mask)
+        {
+            return Err(Error::Busy);
+        }
+    }
+    groups.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    let index = groups.len();
+    groups.push(Arc::new(Group {
+        master,
+        scope,
+        busy: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        active: Mutex::new(None),
+    }));
+    Ok(TAG | index as u64)
+}
+pub fn present() -> bool {
+    !GROUPS.lock().is_empty()
+}
+pub fn kernel_mmio_owned(physical: u64, len: u64) -> bool {
+    GROUPS.lock().iter().any(|g| {
+        physical < g.scope.smmu + g.scope.smmu_size && physical.saturating_add(len) > g.scope.smmu
+    })
+}
+pub fn owns_irq(irq: u32) -> bool {
+    GROUPS.lock().iter().any(|g| {
+        if g.master == Master::Ufs {
+            (0..64).any(|b| model::context_irq(false, b) == Some(irq))
+        } else {
+            irq == g.scope.irq
+        }
+    })
+}
+fn mapped_read(physical: u64) -> u32 {
+    io::read32(mem::map_mmio(physical & !4095, 4096) + (physical & 4095))
+}
+fn branch_on(physical: u64) -> bool {
+    let v = mapped_read(physical);
+    v & 1 != 0 && v & (1 << 31) == 0
+}
+fn power_ready(group: &Group) -> Result<(), Error> {
+    // GCC is the always-on configuration block. Check it before touching any
+    // power-gated master/GMU registers; SMMU accesses follow these checks.
+    let gcc = group.scope.gcc;
+    if group.master == Master::Ufs {
+        if mapped_read(gcc + 0x77008) & (1 << 16) == 0
+            || !branch_on(gcc + 0x77010)
+            || !branch_on(gcc + 0x7700c)
+        {
+            return Err(Error::Busy);
+        }
+    } else {
+        if !branch_on(gcc + 0x71004) || !branch_on(gcc + 0x7100c) {
+            return Err(Error::Busy);
+        }
+        if mapped_read(0x5090000 + 0x1540) & (1 << 31) == 0
+            || !branch_on(0x5090000 + 0x1098)
+            || !branch_on(0x5090000 + 0x109c)
+        {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+fn master_quiescent(group: &Group) -> Result<(), Error> {
+    power_ready(group)?;
+    if group.master == Master::Ufs {
+        let base = mem::map_mmio(group.scope.controller, 4096);
+        // HCE may remain enabled: stopped transfer/task lists and zero
+        // doorbells prove no host DMA commands without destroying inherited UFS state.
+        if [0x58, 0x60, 0x78, 0x80]
+            .iter()
+            .any(|o| io::read32(base + o) != 0)
+        {
+            return Err(Error::Busy);
+        }
+    } else {
+        let base = mem::map_mmio(0x506a000, 0x30000);
+        if group.master == Master::AdrenoGmu {
+            if io::read32(base + 0x5000 * 4) & 1 == 0 {
+                return Err(Error::Busy);
+            }
+        } else if io::read32(base + 0x50d0 * 4) & 0xc0 != 0xc0 {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+struct Table {
+    physical: u64,
+    level: u8,
+    key: u64,
+    _charge: account::Charge,
+}
+impl Table {
+    fn new(level: u8, key: u64) -> Result<Self, Error> {
+        let charge = account::current().reserve(PAGE)?;
+        let physical = mem::alloc_phys(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
+        mem::zero_phys(physical, 1);
+        let table = Self {
+            physical,
+            level,
+            key,
+            _charge: charge,
+        };
+        table.clean()?;
+        Ok(table)
+    }
+    fn entry(&self, index: usize) -> *mut u64 {
+        assert!(index < 512);
+        (mem::virt(self.physical) + index as u64 * 8) as *mut u64
+    }
+    fn clean(&self) -> Result<(), Error> {
+        let line = crate::cpu::minimum_data_cache_line().ok_or(Error::NotSupported)?;
+        if !line.is_power_of_two() || line > PAGE {
+            return Err(Error::NotSupported);
+        }
+        for offset in (0..PAGE).step_by(line as usize) {
+            // Private WB table backing, with no user aliases. Clean to PoC for
+            // non-coherent SMMU table walkers; never an invalidate of dirty data.
+            #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+            unsafe {
+                asm!("dc cvac, {}",in(reg)mem::virt(self.physical+offset),options(nostack,preserves_flags));
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+            let _ = offset;
+        }
+        device_fence();
+        Ok(())
+    }
+}
+impl Drop for Table {
+    fn drop(&mut self) {
+        mem::free_phys(self.physical, 1);
+    }
+}
+struct Mapping {
+    _memory: Arc<Memory>,
+    iova: u64,
+    len: u64,
+}
+struct State {
+    tables: Vec<Table>,
+    mappings: Vec<Mapping>,
+}
+impl State {
+    fn clean(&self) -> Result<(), Error> {
+        for table in &self.tables {
+            table.clean()?;
+        }
+        Ok(())
+    }
+    fn table(&self, level: u8, key: u64) -> Option<&Table> {
+        self.tables
+            .iter()
+            .find(|t| t.level == level && t.key == key)
+    }
+    fn clear(&mut self) {
+        for table in self.tables.iter().filter(|t| t.level == 3) {
+            for i in 0..512 {
+                unsafe {
+                    table.entry(i).write_volatile(0);
+                }
+            }
+        }
+    }
+}
+pub struct Domain {
+    group: Arc<Group>,
+    binding: Binding,
+    geometry: model::Geometry,
+    state: Mutex<State>,
+}
+impl Domain {
+    pub fn attach(&self, _: u16) -> Result<(), Error> {
+        Err(Error::NotSupported)
+    }
+    pub fn new_platform(index: u64) -> Result<Self, Error> {
+        let group = GROUPS
+            .lock()
+            .get(index as usize)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        group
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Busy)?;
+        let _configuration = CONFIG.lock();
+        let prepared = prepare(&group);
+        let (binding, geometry, root) = match prepared {
+            Ok(v) => v,
+            Err(e) => {
+                group.busy.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        let domain = Self {
+            group: group.clone(),
+            binding,
+            geometry,
+            state: Mutex::new(State {
+                tables: alloc::vec![root],
+                mappings: Vec::new(),
+            }),
+        };
+        // Publish the exact binding before enabling its IRQ. From this point,
+        // every failure pins tables and reserves this group until reboot.
+        *group.active.lock() = Some(binding);
+        let result = domain.install();
+        if let Err(e) = result {
+            group.failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        crate::println!(
+            "smmu: stream {:#x} mask {:#x}, context {}, 4KiB translated DMA",
+            group.scope.stream,
+            group.scope.mask,
+            binding.bank
+        );
+        Ok(domain)
+    }
+    fn install(&self) -> Result<(), Error> {
+        let b = self.binding;
+        let gr1 = b.base + 4096;
+        let root = self.state.lock().tables[0].physical;
+        if root >= 1u64 << self.geometry.physical_bits {
+            return Err(Error::OutOfRange);
+        }
+        crate::irq::enable_iommu_irq(b.irq)?;
+        io::write32(gr1 + 0x800 + b.bank as u64 * 4, 1); // CBA2R.VA64
+        io::write32(gr1 + b.bank as u64 * 4, (1 << 16) | (15 << 12) | (3 << 8)); // stage1, stage2 bypass only
+        io::write32(
+            b.cb + 0x10,
+            (7 << 15) | (1 << 4) | self.geometry.output_encoding,
+        );
+        io::write32(b.cb + 0x30, (1 << 23) | (2 << 12) | 32); // TTBR0 32-bit input, 4KiB, NC table walk, TTBR1 disabled
+        io::write64(b.cb + 0x20, root | ((b.asid as u64) << 48));
+        io::write64(b.cb + 0x28, (b.asid as u64) << 48);
+        io::write32(b.cb + 0x38, 0x44);
+        io::write32(b.cb + 0x3c, 0);
+        flush(b)?;
+        let control = (1 << 12) | (1 << 7) | (1 << 6) | (1 << 5) | (1 << 2) | (1 << 1) | 1;
+        io::write32(b.cb, control);
+        if io::read32(b.cb) != control {
+            return Err(Error::AccessDenied);
+        }
+        let s2cr = stream_control(self.group.master, b.bank);
+        io::write32(b.base + 0xc00 + b.smr as u64 * 4, s2cr);
+        if io::read32(b.base + 0xc00 + b.smr as u64 * 4) != s2cr {
+            return Err(Error::AccessDenied);
+        }
+        let smr = 1 << 31 | (self.group.scope.mask << 16) | self.group.scope.stream;
+        device_fence();
+        io::write32(b.base + 0x800 + b.smr as u64 * 4, smr);
+        if io::read32(b.base + 0x800 + b.smr as u64 * 4) != smr {
+            return Err(Error::AccessDenied);
+        }
+        flush(b)
+    }
+    fn healthy(&self) -> Result<(), Error> {
+        if self.group.failed.load(Ordering::Acquire) {
+            return Err(Error::AccessDenied);
+        }
+        power_ready(&self.group)?;
+        if io::read32(self.binding.cb + 0x58) & 0xc00001fe != 0 {
+            self.group.failed.store(true, Ordering::Release);
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+    pub fn map(
+        &self,
+        memory: Arc<Memory>,
+        offset: u64,
+        len: u64,
+        iova: u64,
+        flags: u64,
+    ) -> Result<(), Error> {
+        self.healthy()?;
+        if len == 0
+            || (offset | len | iova) & 4095 != 0
+            || iova < PAGE
+            || iova.checked_add(len).is_none_or(|v| v > 1 << 32)
+            || offset.checked_add(len).is_none_or(|v| v > memory.size())
+            || (!memory.is_ram() && !memory.is_dma_noncached())
+            || flags & dma::READ == 0
+            || flags & !(dma::READ | dma::WRITE | dma::EXECUTE | dma::PRIVILEGED) != 0
+            || (self.group.master != Master::AdrenoGpu
+                && flags & (dma::EXECUTE | dma::PRIVILEGED) != 0)
+        {
+            return Err(Error::InvalidArgs);
+        }
+        for position in (offset..offset + len).step_by(4096) {
+            model::leaf_permissions(
+                memory.page_phys((position / 4096) as usize),
+                flags & dma::WRITE != 0,
+                flags & dma::EXECUTE != 0,
+                flags & dma::PRIVILEGED != 0,
+                self.geometry.physical_bits,
+            )
+            .ok_or(Error::OutOfRange)?;
+        }
+        let mut state = self.state.lock();
+        if state.mappings.iter().any(|m| {
+            (iova < m.iova + m.len && iova + len > m.iova) || Arc::ptr_eq(&m._memory, &memory)
+        }) {
+            return Err(Error::Busy);
+        }
+        // Only private, permanently backed allocations can transfer cache
+        // ownership. Reject aliases before discarding any cache lines. Whole
+        // pages keep each operation inside one bounded non-preempting span.
+        if memory.is_dma_noncached() {
+            // Kernel-owned NC pool pages never have a cacheable alias. Shared
+            // CPU/device header lines require ordering, not WB cache ownership.
+            device_fence();
+        } else {
+            for position in (offset..offset + len).step_by(4096) {
+                memory.dma_cache_sync(position, PAGE, dma::sync::CLEAN_INVALIDATE)?;
+            }
+        }
+        state.mappings.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        // Allocate all missing tables before publishing a parent descriptor.
+        let mut added = Vec::new();
+        for key in iova >> 30..=(iova + len - 1) >> 30 {
+            if state.table(2, key).is_none() {
+                added.push(Table::new(2, key)?);
+            }
+        }
+        for key in iova >> 21..=(iova + len - 1) >> 21 {
+            if state.table(3, key).is_none() {
+                added.push(Table::new(3, key)?);
+            }
+        }
+        state
+            .tables
+            .try_reserve(added.len())
+            .map_err(|_| Error::NoMemory)?;
+        state.tables.extend(added);
+        // Pin memory before any PTE can make it reachable by the device.
+        state.mappings.push(Mapping {
+            _memory: memory.clone(),
+            iova,
+            len,
+        });
+        for key in iova >> 30..=(iova + len - 1) >> 30 {
+            let child = state.table(2, key).unwrap();
+            unsafe {
+                state.tables[0]
+                    .entry(key as usize)
+                    .write_volatile(child.physical | 3);
+            }
+        }
+        for key in iova >> 21..=(iova + len - 1) >> 21 {
+            let parent = state.table(2, key >> 9).unwrap();
+            let child = state.table(3, key).unwrap();
+            unsafe {
+                parent
+                    .entry((key & 511) as usize)
+                    .write_volatile(child.physical | 3);
+            }
+        }
+        for position in (0..len).step_by(4096) {
+            let address = iova + position;
+            let table = state.table(3, address >> 21).unwrap();
+            let physical = memory.page_phys(((offset + position) / 4096) as usize);
+            let entry = model::leaf_permissions(
+                physical,
+                flags & dma::WRITE != 0,
+                flags & dma::EXECUTE != 0,
+                flags & dma::PRIVILEGED != 0,
+                self.geometry.physical_bits,
+            )
+            .unwrap();
+            unsafe {
+                table
+                    .entry(((address >> 12) & 511) as usize)
+                    .write_volatile(entry);
+            }
+        }
+        if let Err(e) = state
+            .clean()
+            .and_then(|_| flush(self.binding))
+            .and_then(|_| self.healthy())
+        {
+            self.group.failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn unmap(&self, iova: u64, len: u64) -> Result<(), Error> {
+        self.healthy()?;
+        master_quiescent(&self.group)?;
+        let mut state = self.state.lock();
+        let index = state
+            .mappings
+            .iter()
+            .position(|m| m.iova == iova && m.len == len)
+            .ok_or(Error::NotFound)?;
+        for address in (iova..iova + len).step_by(4096) {
+            let table = state.table(3, address >> 21).ok_or(Error::NotFound)?;
+            unsafe {
+                table
+                    .entry(((address >> 12) & 511) as usize)
+                    .write_volatile(0);
+            }
+        }
+        if let Err(e) = state
+            .clean()
+            .and_then(|_| flush(self.binding))
+            .and_then(|_| self.healthy())
+        {
+            self.group.failed.store(true, Ordering::Release);
+            return Err(e);
+        }
+        state.mappings.swap_remove(index);
+        Ok(())
+    }
+}
+fn stream_control(master: Master, bank: usize) -> u32 {
+    // Preserve incoming GPU CP transaction privilege for explicit privileged
+    // control mappings. All data-only devices remain forced-unprivileged.
+    (if master == Master::AdrenoGpu {
+        0
+    } else {
+        2 << 24
+    }) | bank as u32
+}
+fn prepare(group: &Group) -> Result<(Binding, model::Geometry, Table), Error> {
+    master_quiescent(group)?;
+    let base = mem::map_mmio(group.scope.smmu, group.scope.smmu_size);
+    let geometry = model::Geometry::decode(
+        io::read32(base + 0x20),
+        io::read32(base + 0x24),
+        io::read32(base + 0x28),
+        io::read32(base),
+        group.scope.smmu_size,
+    )
+    .ok_or(Error::NotSupported)?;
+    if (group.scope.stream | group.scope.mask) & !geometry.sid_mask != 0 {
+        return Err(Error::NotSupported);
+    }
+    let mut occupied = [false; 64];
+    let mut free_smr = None;
+    for index in 0..geometry.groups {
+        let smr = io::read32(base + 0x800 + index as u64 * 4);
+        if smr & (1 << 31) == 0 {
+            free_smr.get_or_insert(index);
+            continue;
+        }
+        let sid = smr & 0xffff;
+        let mask = (smr >> 16) & 0x7fff;
+        if model::overlap(sid, mask, group.scope.stream, group.scope.mask) {
+            return Err(Error::Busy);
+        }
+        let s2cr = io::read32(base + 0xc00 + index as u64 * 4);
+        if (s2cr >> 16) & 3 == 0 {
+            let cb = (s2cr & 255) as usize;
+            if cb >= geometry.contexts {
+                return Err(Error::NotSupported);
+            }
+            // TLBs can be tagged by ASID+VMID across context banks. Linux's
+            // bank-derived ASID allocator assumes ownership/reset of all CBs;
+            // it cannot qualify coexistence with unknown firmware ASIDs.
+            // Read no foreign TTBR or secure context registers to guess tags.
+            let known = GROUPS.lock().iter().any(|g| {
+                g.scope.smmu == group.scope.smmu
+                    && g.active.lock().as_ref().is_some_and(|b| {
+                        b.smr == index && b.bank == cb && s2cr == stream_control(g.master, cb)
+                    })
+            });
+            if !known {
+                crate::println!(
+                    "smmu: foreign context {cb} retains unknown ASID/VMID; refusing coexistence"
+                );
+                return Err(Error::Busy);
+            }
+            occupied[cb] = true;
+        }
+    }
+    let smr = free_smr.ok_or(Error::NoResources)?;
+    let candidates = match group.master {
+        Master::Ufs => geometry.stage2..geometry.contexts,
+        Master::AdrenoGpu => 0..1,
+        Master::AdrenoGmu => 1..2,
+    };
+    let bank = candidates
+        .filter(|&b| b < geometry.contexts && !occupied[b])
+        .find(|&b| io::read32(base + geometry.context_offset + b as u64 * PAGE) & 1 == 0)
+        .ok_or(Error::Busy)?;
+    let irq = model::context_irq(group.master != Master::Ufs, bank).ok_or(Error::NotSupported)?;
+    let cb = base + geometry.context_offset + bank as u64 * PAGE;
+    if io::read32(cb + 0x58) & 0xc00001fe != 0 {
+        return Err(Error::Busy);
+    }
+    let root = Table::new(1, 0)?;
+    Ok((
+        Binding {
+            base,
+            cb,
+            bank,
+            smr,
+            asid: bank as u32 + 1,
+            irq,
+        },
+        geometry,
+        root,
+    ))
+}
+fn flush(binding: Binding) -> Result<(), Error> {
+    device_fence();
+    io::write32(binding.cb + 0x610, binding.asid);
+    io::write32(binding.cb + 0x7f0, 0);
+    let start = crate::platform::ticks();
+    let bound = (crate::time::tick_hz() / 10).max(1);
+    while io::read32(binding.cb + 0x7f4) & 1 != 0 {
+        if crate::platform::ticks().wrapping_sub(start) >= bound {
+            return Err(Error::TimedOut);
+        }
+        core::hint::spin_loop();
+    }
+    device_fence();
+    Ok(())
+}
+impl Drop for Domain {
+    fn drop(&mut self) {
+        self.group.failed.store(true, Ordering::Release);
+        let state = self.state.get_mut();
+        state.clear();
+        let _ = state.clean();
+        // Never disable SCTLR or invalidate an SMR: unmatched/disabled state
+        // may become firmware bypass. Retain the enabled empty context instead.
+        if power_ready(&self.group).is_ok() {
+            let _ = flush(self.binding);
+        }
+        let state = core::mem::replace(
+            state,
+            State {
+                tables: Vec::new(),
+                mappings: Vec::new(),
+            },
+        );
+        let mut pinned = QUARANTINE.lock();
+        if pinned.try_reserve(1).is_ok() {
+            pinned.push(state);
+        } else {
+            core::mem::forget(state);
+        }
+    }
+}
+pub fn handle_fault(source: u32) -> bool {
+    let groups = GROUPS.lock();
+    for group in groups.iter() {
+        let Some(binding) = *group.active.lock() else {
+            continue;
+        };
+        if binding.irq != source {
+            continue;
+        }
+        group.failed.store(true, Ordering::Release);
+        if power_ready(group).is_err() {
+            return true;
+        }
+        let status = io::read32(binding.cb + 0x58);
+        let address = io::read64(binding.cb + 0x60);
+        // Leave the fault stalled and the interrupt masked. No resume, global
+        // reset or FAULT/BYPASS quirk probe; backing stays pinned until reboot.
+        crate::println!(
+            "smmu: context {} fault {status:#x}, IOVA {address:#x}; owner pinned",
+            binding.bank
+        );
+        return true;
+    }
+    false
+}
+
+fn device_fence() {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+#[cfg(test)]
+pub fn test_reset() {
+    QUARANTINE.lock().clear();
+    GROUPS.lock().clear();
+}

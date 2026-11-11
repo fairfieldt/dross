@@ -30,6 +30,8 @@ pub enum Object {
     Resource(Arc<Resource>),
     Interrupt(Arc<Interrupt>),
     Domain(Arc<Domain>),
+    #[cfg(target_arch = "aarch64")]
+    PowerLease(Arc<crate::board::qcom_power::Lease>),
 }
 
 #[derive(Clone)]
@@ -47,6 +49,10 @@ impl Entry {
 
     pub fn new(object: Object) -> Entry {
         let r = match &object {
+            #[cfg(target_arch = "aarch64")]
+            Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
+                & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,
             _ => rights::ALL,
         };

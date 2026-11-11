@@ -33,6 +33,17 @@ pub fn enable_dart_irq(source: u32) {
     aic::enable_kernel_irq(source);
 }
 
+/// Only a registered kernel IOMMU context may claim its fixed fault source.
+pub fn enable_iommu_irq(source: u32) -> Result<(), Error> {
+    if !crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
+    if APPLE.load(Ordering::Acquire) {
+        aic::enable_kernel_irq(source);
+        Ok(())
+    } else {
+        gic::enable_kernel_irq(source)
+    }
+}
+
 pub fn dispatch() {
     if APPLE.load(Ordering::Acquire) { aic::dispatch() } else { gic::dispatch() }
 }

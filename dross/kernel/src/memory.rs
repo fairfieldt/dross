@@ -36,6 +36,10 @@ enum Kind {
     SharedPages(PageRange),
     /// Owned contiguous frames.
     Contiguous(u64),
+    /// Private pool frames with a single Normal-NC kernel alias, never ordinary allocator frames.
+    DmaNoncached(u64),
+    /// Root-validated reserved no-map firmware; read-only user Normal-NC, no kernel copying or DMA authority.
+    FirmwareNoncached(u64),
     /// Immutable boot module frames, pinned for the machine lifetime.
     Module(u64),
     /// Firmware frames that the kernel does not own.
@@ -788,6 +792,40 @@ fn ensure_free(bytes: u64) -> Result<(), Error> {
 }
 
 impl Memory {
+    /// Kernel-private contiguous metadata backing. No physical address is exposed by a syscall.
+    pub fn dma_noncached(bytes: u64) -> Result<Memory, Error> {
+        Self::dma_noncached_in(bytes,crate::account::current())
+    }
+    pub fn dma_noncached_in(bytes: u64, account: Arc<Account>) -> Result<Memory, Error> {
+        if bytes == 0 || bytes % PAGE != 0 || bytes > 2 << 20 { return Err(Error::InvalidArgs); }
+        let charge = account.reserve(bytes)?;
+        let physical = crate::dma_noncached::allocate(bytes)?;
+        Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
+            kind:Kind::DmaNoncached(physical),writable:true,_charge:Some(charge) })
+    }
+    /// Only the owned private pool kind, never borrowed firmware, display memory, or a caller flag.
+    pub fn is_dma_noncached(&self) -> bool { matches!(self.kind,Kind::DmaNoncached(_)) }
+    /// CPU page-table policy. Both kinds refuse all generic RAM views and COW paths.
+    pub fn is_normal_noncached(&self) -> bool {
+        matches!(self.kind,Kind::DmaNoncached(_) | Kind::FirmwareNoncached(_))
+    }
+    /// Kernel-only PAS metadata staging address. Borrowed firmware cannot acquire this authority.
+    pub fn dma_noncached_physical(&self) -> Option<u64> {
+        match self.kind { Kind::DmaNoncached(physical) => Some(physical), _ => None }
+    }
+    /// # Safety
+    /// Caller has source-validated the complete page-aligned range against an explicit FDT no-map
+    /// reservation and proved that no WB alias exists. The range stays firmware-owned forever.
+    pub unsafe fn firmware_noncached(physical: u64, bytes: u64) -> Result<Memory, Error> {
+        if bytes == 0 || (physical | bytes) % PAGE != 0 || physical.checked_add(bytes).is_none() {
+            return Err(Error::InvalidArgs);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        return Err(Error::NotSupported);
+        #[cfg(target_arch = "aarch64")]
+        Ok(Memory { paged:false,depth:0,_metadata:None,_lease:None,size:bytes,
+            kind:Kind::FirmwareNoncached(physical),writable:false,_charge:None })
+    }
     pub fn anonymous(size: u64, contiguous: bool, below_4g: bool) -> Result<Memory, Error> {
         Self::anonymous_in(size, contiguous, below_4g, crate::account::current())
     }
@@ -1613,7 +1651,7 @@ impl Memory {
             // composed() accepts RAM children only. Avoid revisiting a shared
             // DAG exponentially when a view repeats the same backing.
             Kind::View(_) => true,
-            _ => !matches!(self.kind, Kind::Device(_) | Kind::Display(_)),
+            _ => !matches!(self.kind, Kind::Device(_) | Kind::Display(_) | Kind::DmaNoncached(_) | Kind::FirmwareNoncached(_)),
         }
     }
 
@@ -1659,6 +1697,8 @@ impl Memory {
             Kind::Pages(v) => v[i],
             Kind::SharedPages(v) => v.phys(i),
             Kind::Contiguous(p)
+            | Kind::DmaNoncached(p)
+            | Kind::FirmwareNoncached(p)
             | Kind::Module(p)
             | Kind::Borrowed(p)
             | Kind::Device(p)
@@ -1750,7 +1790,7 @@ impl Memory {
 
     /// Copies out of RAM-backed memory (the kernel reads ELF images this way).
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
-        if !self.is_ram() {
+        if !self.is_ram() && !self.is_dma_noncached() {
             return Err(Error::WrongType);
         }
         if offset
@@ -1759,6 +1799,7 @@ impl Memory {
         {
             return Err(Error::OutOfRange);
         }
+        if self.is_dma_noncached() { crate::dma_noncached::barrier(); }
         // A demand-zero page without a frame reads as zeroes, without being given one.
         self.fault_in_with(offset, buf.len() as u64, false)?;
         let mut done = 0;
@@ -1770,8 +1811,9 @@ impl Memory {
             if phys == 0 && self.paged {
                 buf[done..done + n].fill(0);
             } else {
-                let src = mem::virt(phys + at % PAGE) as *const u8;
-                // SAFETY: inside one page of this object, in the direct map.
+                let src = if self.is_dma_noncached() { crate::dma_noncached::alias(phys + at % PAGE) }
+                    else { mem::virt(phys + at % PAGE) } as *const u8;
+                // SAFETY: inside one page of this object, through its matching kernel alias.
                 unsafe { core::ptr::copy_nonoverlapping(src, buf[done..].as_mut_ptr(), n) };
             }
             done += n;
@@ -1812,7 +1854,7 @@ impl Memory {
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
         if !matches!(
             self.kind,
-            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_)
+            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_) | Kind::DmaNoncached(_)
         ) {
             return Err(Error::WrongType);
         }
@@ -1828,11 +1870,14 @@ impl Memory {
         while done < data.len() {
             let at = offset + done as u64;
             let n = ((PAGE - at % PAGE) as usize).min(data.len() - done);
-            let dst = mem::virt(self.page_phys((at / PAGE) as usize) + at % PAGE) as *mut u8;
+            let physical = self.page_phys((at / PAGE) as usize) + at % PAGE;
+            let dst = if self.is_dma_noncached() { crate::dma_noncached::alias(physical) }
+                else { mem::virt(physical) } as *mut u8;
             // SAFETY: as in `read`.
             unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), dst, n) };
             done += n;
         }
+        if self.is_dma_noncached() { crate::dma_noncached::barrier(); }
         Ok(())
     }
 }
@@ -1849,6 +1894,8 @@ impl Drop for Memory {
             Kind::Slice(_, _) => {}
             Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
             Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
+            Kind::DmaNoncached(p) => crate::dma_noncached::release(*p,self.size),
+            Kind::FirmwareNoncached(_) => {},
             Kind::SharedPages(_)
             | Kind::Module(_)
             | Kind::Borrowed(_)

@@ -534,7 +534,7 @@ impl AddressSpace {
                 // A page shared copy-on-write is read-only until a write makes it private.
                 let index = ((m.offset + i * PAGE) / PAGE) as usize;
                 let flags = if m.flags & vm::WRITE != 0 && memory.cow_page(index) { m.flags & !vm::WRITE } else { m.flags };
-                *slot = user_leaf(phys, flags, memory.uncached(), memory.is_display());
+                *slot = memory_leaf(phys, flags, memory);
                 changed = true;
             }
         }
@@ -625,7 +625,7 @@ impl AddressSpace {
         }
         let phys = memory.page_phys(index);
         // SAFETY: as above.
-        unsafe { *slot = user_leaf(phys, m.flags, memory.uncached(), memory.is_display()) };
+        unsafe { *slot = memory_leaf(phys,m.flags,&memory) };
         drop(inner);
         flush_page(at);
         Ok(Some(true))
@@ -658,7 +658,7 @@ impl AddressSpace {
             if m.flags & vm::EXECUTE != 0 {
                 sync_executable(phys);
             }
-            *slot = user_leaf(phys, m.flags, memory.uncached(), memory.is_display());
+            *slot = memory_leaf(phys,m.flags,&memory);
             is_valid(old)
         };
         drop(inner);
@@ -983,6 +983,10 @@ impl AddressSpace {
         }
         if offset.checked_add(len).is_none_or(|e| e > mem.size()) {
             return Err(Error::OutOfRange);
+        }
+        if mem.is_normal_noncached() {
+            if flags & vm::EXECUTE != 0 { return Err(Error::AccessDenied); }
+            max_flags &= !vm::EXECUTE;
         }
         if mem.uncached()
             && (flags & vm::EXECUTE != 0
@@ -2388,4 +2392,11 @@ fn audit_injection() {
     }
     crate::println!("paging: delegated mapping permission checks passed");
     crate::println!("paging: allocation failure rollback tests passed");
+}
+
+/// NC is a backing property, never a userspace-selected mapping flag.
+fn memory_leaf(physical: u64, flags: u64, memory: &Memory) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    if memory.is_normal_noncached() { return crate::paging::user_noncached_leaf(physical,flags); }
+    user_leaf(physical,flags,memory.uncached(),memory.is_display())
 }

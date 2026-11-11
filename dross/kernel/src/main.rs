@@ -6,6 +6,7 @@
 extern crate alloc;
 
 mod account;
+mod dma_noncached;
 #[path = "mem/address_space.rs"]
 mod address_space;
 mod barrier;
@@ -53,7 +54,7 @@ mod iommu;
 #[path = "platform/fdt/iommu.rs"]
 mod iommu;
 #[cfg(target_arch = "aarch64")]
-#[path = "platform/aarch64/dart.rs"]
+#[path = "platform/aarch64/iommu.rs"]
 mod iommu;
 mod ipc;
 #[cfg(target_arch = "x86_64")]

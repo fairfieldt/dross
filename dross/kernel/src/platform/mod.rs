@@ -108,3 +108,11 @@ pub mod ipi {
         send_ipi(pc.hw_id, crate::interrupts::RESCHED as u64);
     }
 }
+
+/// Reserved shared platform controls cannot be recovered through a broader physical grant.
+pub fn platform_power_mmio_owned(physical:u64,bytes:u64)->bool {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::qcom_power::kernel_mmio_owned(physical,bytes);
+    #[cfg(not(target_arch = "aarch64"))]
+    {let _=(physical,bytes);false}
+}

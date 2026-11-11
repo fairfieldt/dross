@@ -1,0 +1,14 @@
+[package]
+name = "qcom-mss"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "SDM845 bounded MBA/RMB modem startup and scoped VMID ownership"
+
+[workspace]
+
+[dependencies]
+qcom-mdt = { path = "../qcom-mdt" }
+
+[dev-dependencies]
+qcom-platform = { path = "../../dross/user/qcom-platform" }

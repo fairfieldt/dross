@@ -197,6 +197,18 @@ fn device_timestamp(
     read(scope)
 }
 
+fn authenticate_zap(p:&Arc<Process>,a:[u64;6],run:impl FnOnce(&crate::resource::Resource,Arc<Memory>)->Result<(),Error>)->R{
+    let handles=p.handles.lock();
+    let authority=get_obj!(handles,u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::WRITE)?;
+    if authority.kind!=Kind::GpuZapAuth{return Err(Error::WrongType);}
+    if authority.base!=13||authority.size!=1{return Err(Error::AccessDenied);}
+    if a[2..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+    let input=handles.get(u32::try_from(a[1]).map_err(|_|Error::BadHandle)?)?;
+    let Object::Memory(image)=&input.object else{return Err(Error::WrongType);};
+    if input.rights&rights::READ==0||input.rights&rights::WRITE!=0||!image.is_immutable()||image.writable(){return Err(Error::AccessDenied);}
+    let image=image.clone();drop(handles);run(&authority,image).map(|_|0)
+}
+
 #[cfg(feature = "audit-test")]
 pub(crate) fn audit_private_dma_publication() {
     use crate::{account::Account, resource::Resource};
@@ -509,7 +521,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::RESOURCE_SUB
         | sys::IRQ_MSI
         | sys::IRQ_BIND
-        | sys::DMA_DOMAIN_CREATE => 1,
+        | sys::DMA_DOMAIN_CREATE
+        | sys::DMA_MEMORY_NC_CREATE
+        | sys::PLATFORM_POWER_ACQUIRE => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -1074,7 +1088,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
-            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) {
+            if crate::pm::configuration_mmio_owned(phys, size) || crate::iommu::kernel_mmio_owned(phys, size) || crate::platform::platform_power_mmio_owned(phys,size) {
                 return Err(Error::AccessDenied);
             }
             if mem::overlaps_ram(phys, size) {
@@ -1676,11 +1690,59 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::GPU_GX_CONTROL=>{
+            if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]
+            {
+                let lease=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,PowerLease,rights::WRITE)?;
+                crate::board::qcom_power::ensure_gx_retention(&lease,&p).map(|_|0)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
+        sys::PLATFORM_POWER_ACQUIRE => {
+            if a[1..].iter().any(|&v|v!=0){return Err(Error::InvalidArgs);}
+            let handle=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
+            let authority=get_obj!(p.handles.lock(),handle,Resource,rights::WRITE)?;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let acquisition=crate::board::qcom_power::acquire(&p,&authority)?;
+                let handle=insert(&mut incoming,Object::PowerLease(acquisition.lease()))?;
+                if let Err(error)=acquisition.complete_after_install(){
+                    let closed=p.handles.lock().remove(handle as u32);drop(closed);
+                    return Err(error);
+                }
+                Ok(handle)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {let _=authority;Err(Error::NotSupported)}
+        }
+        sys::DMA_MEMORY_NC_CREATE => {
+            if a[2..].iter().any(|&v| v != 0) { return Err(Error::InvalidArgs); }
+            let handle = u32::try_from(a[0]).map_err(|_| Error::BadHandle)?;
+            let domain = get_obj!(p.handles.lock(), handle, Domain, rights::WRITE)?;
+            #[cfg(target_arch = "aarch64")]
+            {
+                if !matches!(domain.as_ref(), Domain::Smmu(_)) { return Err(Error::NotSupported); }
+                let memory = Memory::dma_noncached_in(a[1],p.account.clone())?;
+                insert(&mut incoming,Object::Memory(Arc::new(memory)))
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            { let _ = domain; Err(Error::NotSupported) }
+        }
         sys::DMA_CACHE_SYNC => {
             if a[4] != 0 || a[5] != 0 { return Err(Error::InvalidArgs); }
             let memory = get_obj!(p.handles.lock(), a[0] as u32, Memory, rights::WRITE)?;
             memory.dma_cache_sync(a[1], a[2], a[3]).map(|_| 0)
         }
+        // The ABI is reserved for the fixed PAS13 owner. Firmware execution is
+        // unavailable until its watchdog and power/staging path are qualified.
+        sys::AUTHENTICATE_ZAP => {
+            #[cfg(target_arch="aarch64")]
+            {authenticate_zap(&p,a,crate::board::qcom_pas::authenticate)}
+            #[cfg(not(target_arch="aarch64"))]
+            {Err(Error::NotSupported)}
+        },
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::DMA_DOMAIN_CREATE => {
@@ -1688,6 +1750,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(target_arch = "aarch64")]
             if r.kind == Kind::SocDma {
                 r.check(Kind::SocDma, a[1], 1)?;
+                match crate::iommu::platform_power_profile(a[1])? {
+                    Some(crate::iommu::PlatformPowerProfile::Ufs)=>crate::board::qcom_power::require_ufs_owner(&p)?,
+                    Some(crate::iommu::PlatformPowerProfile::Gpu)=>crate::board::qcom_power::require_gpu_owner(&p)?,
+                    None=>{},
+                }
                 return insert(&mut incoming, Object::Domain(Arc::new(Domain::new_platform(a[1])?)));
             }
             r.check(Kind::Iommu, 0, 1)?;
@@ -1715,7 +1782,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let Object::Memory(m) = &e.object else {
                 return Err(Error::WrongType);
             };
-            if a[5] & !(dma::READ | dma::WRITE) != 0 {
+            let mut allowed = dma::READ | dma::WRITE;
+            #[cfg(target_arch = "aarch64")]
+            { allowed |= dma::EXECUTE | dma::PRIVILEGED; }
+            if a[5] & !allowed != 0 {
                 return Err(Error::InvalidArgs);
             }
             if e.rights & rights::MAP == 0

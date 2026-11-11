@@ -15,6 +15,9 @@ pub mod scsi;
 pub mod ufs;
 pub mod upiu;
 
+#[cfg(any(test, all(feature = "native", target_arch = "aarch64")))]
+mod cache;
+
 #[cfg(feature = "native")]
 pub mod native;
 

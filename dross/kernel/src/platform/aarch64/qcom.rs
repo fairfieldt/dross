@@ -1,0 +1,204 @@
+//! Cold Qualcomm control resources for the trusted platform owner. Delegation
+//! never asserts that peripheral power or DMA is ready. The only firmware read
+//! is a bounded command DB copy after validating its live SRAM pointer.
+//! Stock tree evidence: results/oneplus-6/port-20261111/.
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use crate::{ipc::{ChannelEnd, Message}, memory::Memory,
+    object::{Entry, Object}, resource::{Kind, Resource}};
+use dross_abi::rights;
+
+fn command_db(fdt: &fdt::Fdt<'_>) -> Option<(Arc<Memory>, u64)> {
+    // Physical inventory 2026-11-11: pointer85fe0000/length0dc0. Bound all
+    // reads by both the installed firmware pointer and the reserved extent.
+    let reservation = fdt.find_node("/reserved-memory")?.children().any(|n|
+        n.property("no-map").is_some() && extent(&n,0,0x85fe0000,0x20000));
+    if !reservation { return None; }
+    let pointer = crate::mem::map_mmio(0x0c3f0000,4096);
+    let base = dross_abi::io::read32(pointer+12) as u64;
+    let size = dross_abi::io::read32(pointer+16) as u64;
+    if base != 0x85fe0000 || !(144..=0x20000).contains(&size) || size % 4 != 0 {
+        return None;
+    }
+    let bytes = size.next_multiple_of(4096);
+    // SAFETY: the exact full page-rounded extent lies in the verified no-map
+    // reservation above; neither allocator nor normal direct map includes it.
+    let source = unsafe {crate::paging::map_no_map_firmware(base,bytes).ok()?};
+    let memory = Arc::new(Memory::anonymous(bytes,false,false).ok()?);
+    for offset in (0..size).step_by(4) {
+        memory.write(offset,&dross_abi::io::read32(source+offset).to_le_bytes()).ok()?;
+    }
+    Some((memory,size))
+}
+
+fn compatible(n: &fdt::node::FdtNode<'_, '_>, names: &[&str]) -> bool {
+    n.compatible().is_some_and(|c| c.all().any(|s| names.contains(&s)))
+}
+
+fn extent(n: &fdt::node::FdtNode<'_, '_>, index: usize, base: u64, len: usize) -> bool {
+    n.reg().and_then(|mut r| r.nth(index)).is_some_and(|r|
+        r.starting_address as u64 == base && r.size == Some(len))
+}
+
+fn physical(description:&mut String, grants:&mut Vec<Entry>, name:&str, base:u64, size:u64) {
+    super::devices::delegate_mmio_window(base,size);
+    description.push_str(&format!("@resource/{name}\n{name}-base {base}\n{name}-size {size}\n"));
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource {kind:Kind::Physical,base,size}))));
+}
+
+fn readonly(description:&mut String,grants:&mut Vec<Entry>,name:&str,base:u64,size:u64) {
+    super::devices::delegate_mmio_window(base,size);
+    description.push_str(&format!("@hardware/{name}\n{name}-base {base}\n{name}-size {size}\n"));
+    grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(base,size))),
+        rights::READ|rights::MAP|rights::TRANSFER|rights::DUPLICATE));
+}
+fn power_authority(description:&mut String,grants:&mut Vec<Entry>,name:&str,profile:u64) {
+    description.push_str(&format!("@resource/{name}\n"));
+    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::PlatformPower,base:profile,size:1}))));
+}
+
+fn adreno(fdt:&fdt::Fdt<'_>, description:&mut String, grants:&mut Vec<Entry>) -> bool {
+    let gpu=fdt.all_nodes().find(|n|compatible(n,&["qcom,kgsl-3d0"])
+        && extent(n,0,0x5000000,0x40000)
+        && n.property("qcom,chipid").and_then(|p|p.as_usize())==Some(0x06030001));
+    let gmu=fdt.all_nodes().find(|n|compatible(n,&["qcom,gpu-gmu"])
+        && extent(n,0,0x506a000,0x30000) && extent(n,1,0xb200000,0x300000));
+    let clocks=fdt.all_nodes().find(|n|compatible(n,&["qcom,gpucc-sdm845-v2"])
+        && extent(n,0,0x5090000,0x9000));
+    let smmu=fdt.all_nodes().find(|n|compatible(n,&["qcom,smmu-v2"])
+        && extent(n,0,0x5040000,0x10000)
+        && n.property("#global-interrupts").and_then(|p|p.as_usize())==Some(2)
+        && n.property("interrupts").is_some_and(|p| {
+            p.value.len()==120 && p.value.chunks_exact(12).enumerate().all(|(i,b)| {
+                let spi=match i {0=>229,1=>231,_=>364+i as u32-2};
+                b[0..4]==0u32.to_be_bytes() && b[4..8]==spi.to_be_bytes() && b[8..12]==4u32.to_be_bytes()
+            })
+        }));
+    if gpu.is_none()||gmu.is_none()||clocks.is_none()||smmu.is_none(){return false;}
+    description.push_str("qcom-adreno-chip-id 0x06030001\n");
+    if super::qcom_pas::admit(fdt){
+        description.push_str("@resource/qcom-adreno-zap-auth\n");
+        grants.push(Entry::new(Object::Resource(Arc::new(Resource{
+            kind:Kind::GpuZapAuth,base:super::qcom_pas::AUTHORITY,size:1,
+        }))));
+    }
+    for offset in [0x44000,0x71000] {
+        readonly(description,grants,&format!("qcom-gcc-{offset:x}"),0x100000+offset,4096);
+    }
+    readonly(description,grants,"qcom-gpucc",0x5090000,0x9000);
+    for (name,base,size) in [
+        // The writable data-path window ends before kernel-owned GPUCC.
+        ("qcom-adreno-gmu-regs",0x506a000,0x26000),
+        ("qcom-adreno-gpu-regs",0x5000000,0x40000),
+        ("qcom-adreno-pdc",0xb280000,0x10000),
+        ("qcom-adreno-pdc-seq",0xb480000,0x10000),
+    ] {physical(description,grants,name,base,size);}
+    super::devices::delegate_mmio_window(0x100000,4096);
+    description.push_str("@hardware/qcom-gcc-pll0\n");
+    grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(0x100000,4096))),
+        rights::READ|rights::MAP|rights::DUPLICATE|rights::TRANSFER));
+    for (name,stream,irq) in [("gmu",5,397),("gpu",0,396)] {
+        if let Ok(group)=crate::iommu::register_adreno(stream,irq) {
+            description.push_str(&format!("@resource/qcom-adreno-{name}-dma\nqcom-adreno-{name}-dma-group {group}\nqcom-adreno-{name}-dma-granule 4096\n"));
+            grants.push(Entry::new(Object::Resource(Arc::new(Resource {kind:Kind::SocDma,base:group,size:1}))));
+        }
+    }
+    true
+}
+
+pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    let Some(root) = fdt.find_node("/") else { return };
+    if !compatible(&root, &["qcom,sdm845"]) { return; }
+    let gcc = fdt.all_nodes().find(|n| compatible(n, &["qcom,gcc-sdm845-v2.1", "qcom,gcc-sdm845", "qcom,sdm845-gcc"]));
+    let rsc = fdt.all_nodes().find(|n| compatible(n, &["qcom,tcs-drv"])
+        && n.property("qcom,drv-id").and_then(|p|p.as_usize()) == Some(2));
+    let pointer = fdt.all_nodes().find(|n| compatible(n, &["qcom,cmd-db"])
+        && extent(n, 0, 0x0c3f000c, 8));
+    let ufs = fdt.all_nodes().find(|n| extent(n,0,0x01d84000,0x2500)
+        && compatible(n,&["qcom,ufshc", "qcom,sdm845-ufshc"]));
+    let (Some(gcc), Some(rsc), Some(_pointer)) = (gcc,rsc,pointer) else {
+        crate::println!("qcom: stock platform control inventory unavailable"); return;
+    };
+    if !extent(&gcc,0,0x00100000,0x1f0000)
+        || !extent(&rsc,0,0x179e0000,0x100)
+        || !extent(&rsc,1,0x179e0d00,0x3000)
+    { crate::println!("qcom: unsupported platform control extents"); return; }
+    super::qcom_watchdog::inventory(fdt);
+    super::qcom_recovery::inventory_if_requested(fdt);
+    super::qcom_recovery_qualification::run_if_requested(fdt);
+    let mut description = String::from("qcom-platform-version 1\nqcom-chip sdm845\nqcom-rsc-driver 2\nqcom-rsc-tcs-offset 3328\nqcom-cmd-db-pointer-offset 12\n");
+    let mut grants = Vec::new();
+    for offset in [0x52000,0x77000,0x82000,0x8c000] {
+        readonly(&mut description,&mut grants,&format!("qcom-gcc-{offset:x}"),0x100000+offset,4096);
+    }
+    readonly(&mut description,&mut grants,"qcom-rsc",0x179e0000,0x4000);
+    if ufs.is_some() {
+        // The owner may forward this only after acquiring the required votes.
+        // Its cold name is intentionally distinct from ufsd's powered contract.
+        physical(&mut description,&mut grants,"qcom-ufs-regs",0x01d84000,0x3000);
+    }
+    if ufs.is_some() {
+        let matches = fdt.all_nodes().any(|n| compatible(&n,&["qcom,qsmmu-v500"])
+            && extent(&n,0,0x15000000,0x80000)
+            && n.property("#global-interrupts").and_then(|p|p.as_usize()) == Some(1)
+            && n.property("interrupts").is_some_and(|p| {
+                if p.value.len() != 65*12 { return false; }
+                p.value.chunks_exact(12).enumerate().all(|(i,entry)| {
+                    let expected = match i {
+                        0 => 65,
+                        1..=23 => 96+(i as u32-1),
+                        24..=35 => 181+(i as u32-24),
+                        _ => 315+(i as u32-36),
+                    };
+                    entry[0..4] == 0u32.to_be_bytes()
+                        && entry[4..8] == expected.to_be_bytes()
+                        && entry[8..12] == 4u32.to_be_bytes()
+                })
+            }));
+        if matches {
+            if let Ok(group) = crate::iommu::register_ufs(crate::iommu::UfsScope {
+                controller:0x01d84000,gcc:0x100000,smmu:0x15000000,
+                smmu_size:0x80000,stream:0x100,mask:15,irq:128,
+            }) {
+                description.push_str(&format!("@resource/qcom-ufs-dma\nqcom-ufs-dma-group {group}\nqcom-ufs-dma-granule 4096\n"));
+                grants.push(Entry::new(Object::Resource(Arc::new(Resource {
+                    kind:Kind::SocDma,base:group,size:1,
+                }))));
+            }
+        }
+    }
+    let gpu_admitted=adreno(fdt,&mut description,&mut grants);
+    super::devices::delegate_mmio_window(0x0c3f0000,4096);
+    description.push_str("@hardware/qcom-cmd-db-pointer\n");
+    grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(0x0c3f0000,4096))),
+        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
+    if let Some((snapshot,size)) = command_db(fdt) {
+        if super::qcom_power::register(snapshot.clone(),size,ufs.is_some(),gpu_admitted).is_ok() {
+            if ufs.is_some(){power_authority(&mut description,&mut grants,"qcom-ufs-power",super::qcom_power::UFS);}
+            if gpu_admitted{power_authority(&mut description,&mut grants,"qcom-gpu-power",super::qcom_power::GPU);}
+        }
+        description.push_str(&format!("@hardware/qcom-cmd-db\nqcom-cmd-db-bytes {size}\n"));
+        grants.push(Entry::with_rights(Object::Memory(snapshot),
+            rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
+    }
+    // The trusted SMEM owner starts with read-only access. This does not grant
+    // allocation, descriptor publication, hardware-lock or IPC-kick authority.
+    if fdt.all_nodes().any(|n| compatible(&n,&["qcom,smem"])
+        && extent(&n,0,0x86000000,0x200000))
+        && fdt.find_node("/reserved-memory").is_some_and(|p|p.children().any(|n|
+            n.property("no-map").is_some() && extent(&n,0,0x86000000,0x200000)))
+    {
+        description.push_str("@hardware/qcom-smem\nqcom-smem-base 2248146944\nqcom-smem-size 2097152\n");
+        // SAFETY: exact extent is a live no-map reservation above. Board::read
+        // removes it from the WB direct map; the frame allocator excludes it.
+        if let Ok(memory)=unsafe {Memory::firmware_noncached(0x86000000,0x200000)} {
+            grants.push(Entry::with_rights(Object::Memory(Arc::new(memory)),
+                rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
+        } else {
+            panic!("validated SMEM firmware view unavailable");
+        }
+    }
+    let (producer,consumer)=ChannelEnd::pair();
+    producer.write(Message::new(description.into_bytes(),grants)).unwrap_or_else(|_| panic!("Qualcomm bootstrap descriptor"));
+    text.push_str("@hardware/qcom-platform\n");
+    handles.push(Entry::with_rights(Object::Channel(consumer),rights::READ | rights::WAIT | rights::TRANSFER));
+}

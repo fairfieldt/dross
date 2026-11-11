@@ -1,0 +1,182 @@
+[
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/a6xx_gmu.c",
+    "sha256": "c14fbb253e602bfd2585d757da871dde08ea63b811ff3c6808f657f4522f78d4",
+    "bytes": 48981
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/a6xx_hfi.c",
+    "sha256": "f62c802d25475b86ac05cc58df012e088230ed64a0e9319456eb20ebb40c9faa",
+    "bytes": 22853
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/a6xx_hfi.h",
+    "sha256": "6ce6c43de27eb21039236785b4c283e08368a64575af7f9f7d6472ef2b18ecf3",
+    "bytes": 3421
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/adreno_gpu.c",
+    "sha256": "e6b5203fb56358d22542197bd251c1513dc2b2f1ae8aaf3f9d9fca129f6f00b7",
+    "bytes": 29592
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/adreno_device.c",
+    "sha256": "4fb2087954685f4c5fab7e44cce5a3348bba0cfdd4cbe44ea76f3bf938b3c814",
+    "bytes": 9524
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/adreno/adreno_gpu.h",
+    "sha256": "7bdabea1ae7310697e0e2a4e0353cff2a7cf0ac2af746e5418e249d4584c86df",
+    "bytes": 18946
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/msm_ringbuffer.h",
+    "sha256": "aef5bd9ae85ad72f2d32949532e90154089194495cbcff309d00570fe26908e0",
+    "bytes": 3365
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/registers/adreno/adreno_pm4.xml",
+    "sha256": "ab27047cc9cde4bc5996d6eb528fbb2dbdfdd9dc4515f75bbbada43a23809536",
+    "bytes": 85907
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/registers/adreno/a6xx.xml",
+    "sha256": "7f432c5e189f14ce559e0e7722c077ac778cfb63d64b2043c35d09b379bcd602",
+    "bytes": 307513
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/adreno/a6xx_gpu.c?format=TEXT",
+    "sha256": "c33479377574ed193e82c272b3708e19a2b2153088f246e2639d8a43fef943a2",
+    "bytes": 69087
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/registers/adreno/a6xx_gmu.xml?format=TEXT",
+    "sha256": "462b896035f35fd689c2d7b95c18d7c78b669fd21c7055e7c32cbd8cedc700c1",
+    "bytes": 11830
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/adreno/a6xx_gmu.h?format=TEXT",
+    "sha256": "c05f15e5a8ae7bb12d0b6c83ad79b8ae28215eb04b8ecf6f7707d0dc9fc59c80",
+    "bytes": 4991
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/adreno/a6xx_gpu.h?format=TEXT",
+    "sha256": "8909f9d70b6122899c70ec01fb034a6244f652eef9a0451065d22e86b546033e",
+    "bytes": 3251
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/adreno/a6xx_catalog.c?format=TEXT",
+    "sha256": "6d9061ee08308126adc7b7250810b0223ee01c678e7afab6eb1738e53524c24c",
+    "bytes": 51692
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/msm_gpu.h?format=TEXT",
+    "sha256": "6c461e0bd0fd37e10dc5c25990c31e342273e936862826d5ae42cbf707d999e0",
+    "bytes": 20026
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/gpu/drm/msm/registers/adreno/adreno_common.xml?format=TEXT",
+    "sha256": "c733db8294d0bedc6191044b7a6acfc81495ba1f294c3108746999c596cf5e58",
+    "bytes": 15485
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/gcc-sdm845.c?format=TEXT",
+    "sha256": "d023a64d51239f15196ed1e307771a5f2447f1cb1f95d683b3515995122766a6",
+    "bytes": 109579
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/gpucc-sdm845.c?format=TEXT",
+    "sha256": "80c2fbef5c65df986f4c391bbeedbf53e8744e5dd326f0e05dc6b4021f542a54",
+    "bytes": 5176
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/iommu/arm/arm-smmu/arm-smmu.c?format=TEXT",
+    "sha256": "d5a22b62915e52d2f01744fc68507a8bdf626b68fe090bef6a66a633ecb4fb4a",
+    "bytes": 67693
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/iommu/arm/arm-smmu/arm-smmu.h?format=TEXT",
+    "sha256": "ed85998794695d1a824dc1b86f680c8d124546688fd2665e00e3cbcfa9546b53",
+    "bytes": 16630
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c?format=TEXT",
+    "sha256": "75760784bbf68942a4055acdc0886c3559c4993fd49e39e0a3abc20f5f52be44",
+    "bytes": 20423
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/iommu/io-pgtable-arm.c?format=TEXT",
+    "sha256": "b78adbf87352e574556638fae1206d62bfbc06787a85125f75b9d5da0abab278",
+    "bytes": 38934
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/gdsc.c?format=TEXT",
+    "sha256": "e1210770ad3e4406adaca4eb0d6d103823d73a65068cf1ff48183bb1a347d32d",
+    "bytes": 15019
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/gdsc.h?format=TEXT",
+    "sha256": "ba487640dc1a0acbecb3605417b2bd34418c6914d24c64a54a145565d1a15f86",
+    "bytes": 2863
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/clk-alpha-pll.c?format=TEXT",
+    "sha256": "9c90a18189062a6630ce90451afa02ca1bd95f46631d5f48f6f8ddcf5ba95236",
+    "bytes": 79359
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/clk-alpha-pll.h?format=TEXT",
+    "sha256": "b7bde0db18140258c39728b0165a431049e5d9f3f40492d5b2276659ecb6f6e7",
+    "bytes": 7285
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/clk-rcg.h?format=TEXT",
+    "sha256": "a0a4b01dc9a6347bad020d8cbbd01a688f9615694b4a878d0643da0b30438929",
+    "bytes": 5425
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/clk/qcom/clk-rcg2.c?format=TEXT",
+    "sha256": "ff1bc46cf2d10b3d31499f2188b3d9793a00ee4f1bc92a62c724c28cd0d8d6a5",
+    "bytes": 40841
+  },
+  {
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/refs/tags/v6.12/drivers/interconnect/qcom/sdm845.c?format=TEXT",
+    "sha256": "79d2e8c483722ac850305ba5ec79eaad87601a454e32d427cf1c97824fb402d8",
+    "bytes": 40599
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/msm_gem.c",
+    "sha256": "e7ceacfb352b6527995fa956c204ba679a9a569151474b6a918c59820332fccf",
+    "bytes": 32235
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/msm_gem_vma.c",
+    "sha256": "aa312d22d469513fd5fd7989cc99914b7571486325cf6c5e7e0e052b3f50ea8b",
+    "bytes": 3609
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/msm_iommu.c",
+    "sha256": "3e1639a00d382d368f7bd70e0c4fc7c4b629334eeb50a8612545494666120410",
+    "bytes": 11858
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/msm_gpu.c",
+    "sha256": "8caf3f78d9d6efb407b41bd07763af0811f0c3f247269486e2324018597a961a",
+    "bytes": 24109
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/msm/msm_ringbuffer.c",
+    "sha256": "575390cf0fe62b40bdd0b5ea9f88631b6f6b9d6b9d888450758ad60fc7e3edb5",
+    "bytes": 3164
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/clk/qcom/clk-branch.c",
+    "sha256": "913cdda2b6ed31b05f37a0b3467a6a03e12a92b041382f7f760e287e5afeb59b",
+    "bytes": 4934
+  },
+  {
+    "url": "https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/clk/qcom/clk-branch.h",
+    "sha256": "d1cdd6eda43aaf475916c3e429ed70f83786b63a2cf1037d2639abf159b6519a",
+    "bytes": 3807
+  }
+]

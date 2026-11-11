@@ -60,7 +60,33 @@ taken back with UTRLCLR and retried; if it can't, that poisons too. CHECK CONDIT
 asks with REQUEST SENSE if there is none. FLUSH is SYNCHRONIZE CACHE (10) with IMMED clear, and its failure is an error.
 
 All DMA goes through `DmaMemory`, with a flush or invalidate for each direction of each structure, and whatever the device
-writes in cache lines of its own. `native.rs`'s `Buffer` is the seam for the real backend: today it is for x86's coherent DMA.
+writes in cache lines of its own. On x86 `native.rs` uses coherent DMA fences. On AArch64 the same buffer calls the kernel's
+privileged DMA cache-sync API, rounding to 128-byte units. The single active UTRD, command, response, PRDT and small-data areas
+are isolated at those boundaries; no dirty neighboring live structure is discarded. Synchronization failure aborts rather
+than publishing an unsynchronized request. This new native backend has compiled, but has not yet performed phone disk I/O.
+
+## OnePlus 6 native hookup
+
+Android inventory on 2026-11-11 confirmed an A6003 (`enchilada`) with six ordinary LUNs. `userdata` is `sda17` on LUN0;
+`persist` shares LUN0. Boot firmware is on LUNs1/2/4, and modem state on LUN5. The existing safety policy fits this layout
+without weakening any refusal. Sysfs sizes/model were denied to rootless ADB; no capacity or device-model acceptance is claimed.
+Evidence: `results/oneplus-6/port-20261111/inventory/storage.log`.
+
+On AArch64, a powered `resource/ufs-mmio` selects inherited SDM845 takeover in the normal `ufsd` binary. It additionally
+requires a per-stream `resource/ufs-dma`, `ufs-dma-group` and `ufs-dma-granule=4096`, which create a real platform IOMMU domain.
+Neither a raw physical DMA fallback nor a bootstrap boolean can satisfy those capabilities. The platform owner must hold
+rails, clocks and interconnect votes before forwarding powered MMIO. Inspecting idle handoff precedes changing firmware's
+DMA translation. A controller that cannot be inherited is refused; it does not fall back to resetting the PHY.
+
+The host grant covers standard MMIO `0x01d84000+0x2500` (page mapping `+0x3000`) and never the separate ICE region.
+`ufsd-sdm845-check` supports two qualification stages: with only powered MMIO it logs CAP/version/Qualcomm registers and
+handoff state without writing a register; with a valid DMA grant it takes over the idle controller, opens read-only LUN0
+`userdata` through full descriptor/capacity/GPT fencing, compares two reads of its first block, then stops. It issues no
+storage write commands. The test is bounded by existing command deadlines and an outer owner timeout.
+
+`user/qcom-platform` provides the cold-control inventory and source-derived power owner. It forwards its private cold UFS
+grant only after acknowledged RPMh requests and GCC/GDSC ownership succeed. The power transition itself remains unverified
+on hardware until separately recorded. Build and host tests are not UFS silicon acceptance.
 
 `qcom.rs` is the SDM845 layer: vendor registers, the QMP PHY tables, clocks, rails and resets behind a `Soc` trait. **It is
 unproven: only its order is tested, against a recording fake.** Its tables match Linux 7.0-rc6 and U-Boot, by a comparison of

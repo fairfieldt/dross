@@ -302,6 +302,8 @@ dependencies = [
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "pmm",
+ "qcom-mdt",
+ "qcom-platform",
  "rand_chacha",
  "rand_core",
  "spin",
@@ -583,6 +585,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "qcom-mdt"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-platform"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
 ]
 
 [[package]]

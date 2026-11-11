@@ -13,10 +13,21 @@ pub mod io;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (PAS13 authority, immutable OEM ELF Memory READ, 0, 0, 0, 0).
+    /// Fixed GPU ZAP authentication; no caller-selected physical address or SMC.
+    pub const AUTHENTICATE_ZAP: u64 = 118;
     /// (mutable owned RAM Memory WRITE, offset, length, dma::sync operation, 0, 0).
     /// Synchronize cache-line-isolated DMA backing to/from the point of coherency.
     /// Does not allocate, expose physical addresses, or grant device access.
     pub const DMA_CACHE_SYNC: u64 = 117;
+    /// Private Normal-NC RAM; requires a writable platform DMA domain. No physical address is returned.
+    pub const DMA_MEMORY_NC_CREATE: u64 = 119;
+    /// (exact PlatformPower authority WRITE,0,0,0,0,0) -> opaque current-process/epoch lease.
+    /// The kernel retains actual acknowledged owners until reset; no raw votes or physical addresses.
+    pub const PLATFORM_POWER_ACQUIRE: u64 = 120;
+    /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
+    /// Fixed retention-bit operation; no arbitrary clock register/power value.
+    pub const GPU_GX_CONTROL:u64=121;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
@@ -335,6 +346,10 @@ pub mod irq {
 }
 
 pub mod dma {
+    /// Device-side instruction/privilege attributes. Accepted only by the
+    /// scoped Adreno GPU domain; CPU mappings of this memory remain NX.
+    pub const EXECUTE: u64 = 1 << 2;
+    pub const PRIVILEGED: u64 = 1 << 3;
     pub mod sync {
         /// Both range ends must have this alignment. Drivers must keep CPU and
         /// device ownership of different structures in separate aligned spans.

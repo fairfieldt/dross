@@ -3,6 +3,14 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+mod qcom;
+pub(crate) mod qcom_power;
+mod qcom_gpu_power;
+mod qcom_watchdog;
+pub(crate) mod qcom_pas;
+mod qcom_scm;
+mod qcom_recovery;
+mod qcom_recovery_qualification;
 mod gpu;
 mod pmgr;
 mod pcie_inventory;
@@ -485,7 +493,7 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     assert!(hz > 0);
     UART_WAIT_TICKS.store(hz.div_ceil(10), Ordering::Relaxed);
-    let board = board::Board::read(&fdt, RAM_LIMIT);
+    let mut board = board::Board::read(&fdt, RAM_LIMIT);
     PSCI.store(
         match board.psci {
             board::Psci::Smc => PSCI_SMC,
@@ -504,7 +512,21 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
         board::Uart::None => {}
     }
     let end = image_phys(core::ptr::addr_of!(__kernel_end) as u64);
+    let nc = crate::dma_noncached::select(&fdt, board.ram(), dtb, (image,end));
+    if let Some(base) = nc { board.exclude_normal_map(base,base + (2 << 20)); }
     map_direct(&board, (image, end));
+    if let Some(base) = nc {
+        let va = crate::dma_noncached::KERNEL_VA;
+        let mapper = map::Mapper { offset: IMAGE_OFFSET.load(Ordering::Relaxed) };
+        let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
+        // No cacheable alias of these pages has existed in Dross. Discard stale firmware lines before first use.
+        unsafe {
+            assert!(mapper.map(root,va,base,2 << 20,ACCESSED | SHAREABLE | ATTR_NONCACHED | PXN | UXN));
+            asm!("dsb sy", "isb");
+            a64_invalidate(va,va + (2 << 20));
+            crate::dma_noncached::publish(base);
+        }
+    }
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
@@ -563,6 +585,8 @@ impl boot::Hooks for Hooks<'_> {
     #[cfg(feature = "audit-test")]
     fn audit(&self) {
         map::audit(paging::kernel_root(), self.board.ram(), self.board.holes());
+        qcom_power::audit_test();
+        crate::dma_noncached::audit_test(self.board.holes());
     }
     fn summary(&self, cpus: u32, hz: u64) {
         crate::println!(

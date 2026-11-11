@@ -1,4 +1,4 @@
-//! Expand the kernel's one bounded Apple platform collection before init.conf
+//! Expand the kernel's bounded platform collection before init.conf
 //! routing. Individual device grants and their rights are transferred intact.
 use alloc::{string::String, vec::Vec};
 use dross_rt::{
@@ -7,7 +7,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::{self, OwnedHandle},
 };
-const COLLECTION: &str = "hardware/apple-platform";
+const COLLECTIONS: [&str; 2] = ["hardware/apple-platform", "hardware/qcom-platform"];
 const MAX_LOCAL_HANDLES: usize = 128;
 
 fn name(value: &str) -> bool {
@@ -36,7 +36,7 @@ fn description(parent: &Bootstrap, bytes: &[u8], count: usize) -> Result<Bootstr
         }
         if let Some(key) = line.strip_prefix('@') {
             if !name(key)
-                || key == COLLECTION
+                || COLLECTIONS.contains(&key)
                 || !(key == "display"
                     || key.starts_with("resource/")
                     || key.starts_with("hardware/"))
@@ -64,7 +64,8 @@ fn description(parent: &Bootstrap, bytes: &[u8], count: usize) -> Result<Bootstr
         return Err(Error::InvalidArgs);
     }
     let parsed = Bootstrap::parse(bytes, &alloc::vec![Handle(0); count]);
-    if parsed.value("apple-platform-version") != Some("1") {
+    if !matches!((parsed.value("apple-platform-version"), parsed.value("qcom-platform-version")),
+        (Some("1"), None) | (None, Some("1"))) {
         return Err(Error::NotSupported);
     }
     Ok(parsed)
@@ -75,7 +76,7 @@ pub fn expand(parent: &mut Bootstrap) -> Result<(), Error> {
         .handles
         .iter()
         .enumerate()
-        .filter(|(_, (name, _))| name == COLLECTION);
+        .filter(|(_, (name, _))| COLLECTIONS.contains(&name.as_str()));
     let Some((index, _)) = collections.next() else {
         return Ok(());
     };
@@ -134,6 +135,14 @@ mod tests {
         );
         assert!(description(&parent(100), text.as_bytes(), 30).is_err());
         assert!(description(&parent(0), text.as_bytes(), 65).is_err());
+    }
+    #[test]
+    fn qualcomm_collection_is_bounded_and_cannot_mix_versions() {
+        assert!(description(&parent(0), b"qcom-platform-version 1\n@resource/qcom-rsc\n@hardware/qcom-cmd-db\n", 2).is_ok());
+        for text in ["qcom-platform-version 2\n", "qcom-platform-version 1\n@hardware/qcom-platform\n",
+            "qcom-platform-version 1\napple-platform-version 1\n"] {
+            assert!(description(&parent(0), text.as_bytes(), usize::from(text.contains('@'))).is_err());
+        }
     }
     #[test]
     fn collisions_extra_handles_recursion_and_unknown_versions_fail_before_transfer() {

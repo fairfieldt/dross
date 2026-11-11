@@ -163,7 +163,9 @@ a kernel that doesn't start DPU, since Linux turns autorefresh off on takeover. 
 
 ## First contact
 
-Steps come from the proposal in `results/oneplus-6t/reports/`, as changed by the ABL findings. Exit criteria decide when to move on.
+The tested OnePlus 6 path is [ENCHILADA.md](ENCHILADA.md). The phases below
+describe the earlier 6T proposal in `results/oneplus-6t/reports/`; hardware
+acceptance must use the connected handset's actual board and firmware.
 
 ### Phase 3: read the phone, with no dross code
 
@@ -171,9 +173,10 @@ Steps come from the proposal in `results/oneplus-6t/reports/`, as changed by the
 2. Unlock. Put both slots on OxygenOS 11.1.2.2. Record the exact firmware build. After an MSM restore, whose newest archived
    package is Android 10, apply the 11.1.2.2 OTA before any test that depends on ABL.
 3. Back up `persist`, `modemst1`, `modemst2` and the stock images. Hash them and keep them off the phone.
-4. Show the reset key combination and EDL entry once each. The fastboot key is Vol Up + Vol Down + Power, read from the binary
-   and still to confirm. Vol Up + Power is excluded on this phone.
-5. Leave slot a stock: `fastboot erase dtbo_b`, then `fastboot set_active b`. ABL otherwise applies the stock overlay.
+4. Use authorized `adb reboot bootloader` for software control. A failed test
+   needs a verified recovery route before another image is sent.
+5. Preserve the installed DTBO and active slot for the native enchilada path.
+   Its adapted stock DTB preserves the IDs and phandles required by the overlay.
 6. Run `fastboot oem off-mode-charge 0`, so plugging in USB should no longer boot `boot_b`. Unverified on a phone.
 7. Boot mainline Linux with `fastboot boot`, using `clk_ignore_unused`. Read `/sys/firmware/fdt`, `dmesg`, `/proc/iomem`, the
    partitions, GIC and SMMU IDs, clock state and `FIFO_IF_DISABLE`. Stay off the forbidden pages: `0x03500000-0x03503fff`,
@@ -216,7 +219,8 @@ From the proposal's "Rules from the first boot" and the ABL findings. They hold 
 - Never run `fastboot oem lock` or `flashing lock` with non-stock images. It leaves a RED state that blocks flashing and
   `fastboot boot`, and recovery means EDL.
 - Never run `oem select-display-panel`.
-- Never use T-Mobile or OnePlus 6 files on this phone. Never downgrade boot firmware.
+- Use firmware for the verified board: `enchilada` for OnePlus 6, `fajita` for
+  OnePlus 6T. Never cross-flash board/carrier firmware or downgrade boot firmware.
 - Never sweep registers, in dross or in debug dumps.
 - Never issue `hvc`. It goes to QHEE with unknown effect.
 - Never reset the SMMU. Keep SMRs already valid, so the display keeps scanning.
