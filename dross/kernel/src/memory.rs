@@ -1625,6 +1625,30 @@ impl Memory {
         self.writable
     }
 
+    /// Only private, permanently backed allocations can discard cache lines.
+    /// Views, COW/pager memory and borrowed firmware never acquire this ability.
+    pub fn dma_cache_sync(&self, offset: u64, len: u64, operation: u64) -> Result<(), Error> {
+        use dross_abi::dma::sync;
+        if !self.writable || !matches!(self.kind, Kind::Pages(_) | Kind::Contiguous(_)) {
+            return Err(Error::AccessDenied);
+        }
+        if !matches!(operation, sync::CLEAN | sync::INVALIDATE | sync::CLEAN_INVALIDATE)
+            || len == 0 || (offset | len) % sync::ALIGN != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.size)
+        {
+            return Err(Error::InvalidArgs);
+        }
+        let mut at = offset;
+        while at < offset + len {
+            let bytes = (PAGE - at % PAGE).min(offset + len - at);
+            let physical = self.page_phys((at / PAGE) as usize) + at % PAGE;
+            crate::platform::dma_cache_sync(mem::virt(physical), bytes, operation)?;
+            at += bytes;
+            if at < offset + len { crate::sched::preemption_window(); }
+        }
+        Ok(())
+    }
+
     pub fn uncached(&self) -> bool {
         matches!(self.kind, Kind::Device(_))
     }

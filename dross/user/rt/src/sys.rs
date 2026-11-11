@@ -369,6 +369,12 @@ pub fn dma_unmap(domain: Handle, iova: u64, len: u64) -> Result<()> {
     syscall(n::DMA_UNMAP, [domain.0 as u64, iova, len, 0, 0, 0]).map(|_| ())
 }
 
+/// Cache ownership transfer for isolated, pinned, mutable DMA RAM. The caller
+/// must stop CPU writes before INVALIDATE and hold the device until CLEAN ends.
+pub fn dma_cache_sync(memory: Handle, offset: u64, len: u64, operation: u64) -> Result<()> {
+    syscall(n::DMA_CACHE_SYNC, [memory.0 as u64, offset, len, operation, 0, 0]).map(|_| ())
+}
+
 /// Starts a static Linux executable with `argv` and `envp`; `bootstrap` (moved) becomes its native handle 1.
 pub fn spawn_linux(image: Handle, argv: &[&str], envp: &[&str], bootstrap: Option<Handle>) -> Result<Handle> {
     let join = |v: &[&str]| v.iter().flat_map(|s| s.bytes().chain(core::iter::once(0))).collect::<alloc::vec::Vec<u8>>();

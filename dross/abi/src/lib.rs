@@ -13,6 +13,10 @@ pub mod io;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (mutable owned RAM Memory WRITE, offset, length, dma::sync operation, 0, 0).
+    /// Synchronize cache-line-isolated DMA backing to/from the point of coherency.
+    /// Does not allocate, expose physical addresses, or grant device access.
+    pub const DMA_CACHE_SYNC: u64 = 117;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.
@@ -331,6 +335,14 @@ pub mod irq {
 }
 
 pub mod dma {
+    pub mod sync {
+        /// Both range ends must have this alignment. Drivers must keep CPU and
+        /// device ownership of different structures in separate aligned spans.
+        pub const ALIGN: u64 = 128;
+        pub const CLEAN: u64 = 1;
+        pub const INVALIDATE: u64 = 2;
+        pub const CLEAN_INVALIDATE: u64 = 3;
+    }
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
     /// Device addresses no domain maps on x86: a device write here is an

@@ -1676,6 +1676,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::DMA_CACHE_SYNC => {
+            if a[4] != 0 || a[5] != 0 { return Err(Error::InvalidArgs); }
+            let memory = get_obj!(p.handles.lock(), a[0] as u32, Memory, rights::WRITE)?;
+            memory.dma_cache_sync(a[1], a[2], a[3]).map(|_| 0)
+        }
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::DMA_DOMAIN_CREATE => {
