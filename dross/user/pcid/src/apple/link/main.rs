@@ -100,6 +100,28 @@ mod target {
         }
     }
     fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
+        if engine.custody().dart_requested() {
+            let result = engine.observe_dart(deadline);
+            match result {
+                Ok(geometry) => println!(
+                    "apple-pcie-link: DART read-only geometry {geometry:?}; no translation, DMA, stop or RF admission"
+                ),
+                Err(error) => println!(
+                    "apple-pcie-link: DART STOP {error:?}; no retry, fault acknowledgement or cleanup stores"
+                ),
+            }
+            let saved = match engine.dart_capture() {
+                Some(capture) => engine.custody().publish_dart(capture),
+                None => Err(dross_rt::Error::InvalidArgs),
+            };
+            if result.is_err() || saved.is_err() {
+                println!(
+                    "apple-pcie-link: DART private diagnostic saved={saved:?}; group retained"
+                );
+                return;
+            }
+            println!("apple-pcie-link: DART private snapshot saved/readback ACK; observation only");
+        }
         if engine.custody().discovery_requested() {
             let result = engine.discover(deadline);
             match result {
@@ -143,6 +165,7 @@ mod target {
         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
         let hardware = Native::new(seed, Pins(pins))?;
         hardware.snapshot_admission()?;
+        hardware.dart_admission()?;
         let mut engine = Engine::new(hardware);
         let deadline = sys::clock()
             .checked_add(MAX_RUN_NS)

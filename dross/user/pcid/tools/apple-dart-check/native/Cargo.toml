@@ -1,0 +1,13 @@
+[package]
+name="apple-dart-cpucheck"
+version="0.1.0"
+edition="2024"
+license="GPL-2.0-or-later"
+publish=false
+[workspace]
+[dependencies]
+apple-dart-check={path=".."}
+pcid={path="../../..",default-features=false}
+dross-rt={path="../../../../rt"}
+dross-abi={path="../../../../../abi"}
+apple-pmgr={path="../../../../apple-pmgr",default-features=false}

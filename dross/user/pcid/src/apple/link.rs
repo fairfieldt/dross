@@ -10,8 +10,8 @@ use super::{PortState, RID2SID_ENTRIES};
 pub const PHY_BASE: u64 = 0x680084000;
 pub const PORT_BASE: u64 = super::PORT_BASE;
 pub const PAGE_BYTES: u64 = 4096;
-pub const PROFILE: &str = "j413-pcie-cold-link-v4";
-pub const VERSION: u64 = 4;
+pub const PROFILE: &str = "j413-pcie-cold-link-v5";
+pub const VERSION: u64 = 5;
 /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
 pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
@@ -37,6 +37,14 @@ pub use snapshot::{
     Capture as DiscoveryCapture, MAX_SNAPSHOT_BYTES, SNAPSHOT_FILE, SNAPSHOT_READY, SnapshotError,
     snapshot_crc32, snapshot_saved_ack,
 };
+mod dart_observe;
+pub use dart_observe::{
+    DartArea, DartGeometry, DartHardware, DartPower, DartRegister, DartWord, MAX_DART_READS,
+};
+mod dart_snapshot;
+pub use dart_snapshot::{
+    DART_FILE, DART_READY, DartCapture, DartDataError, MAX_DART_FRAME, dart_saved_ack,
+};
 mod discovery;
 pub use discovery::{
     DiscoveryHardware, DiscoveryProof, Sample, WindowIo, WindowSelect, execute_window,
@@ -47,7 +55,7 @@ pub struct Window {
     pub base: u64,
     pub writable: bool,
 }
-pub const WINDOWS: [Window; 6] = [
+pub const WINDOWS: [Window; 8] = [
     Window {
         name: "port",
         base: PORT_BASE,
@@ -76,6 +84,16 @@ pub const WINDOWS: [Window; 6] = [
     Window {
         name: "bar0",
         base: 0x6c1000000,
+        writable: false,
+    },
+    Window {
+        name: "dart0",
+        base: 0x681008000,
+        writable: false,
+    },
+    Window {
+        name: "dart1",
+        base: 0x681009000,
         writable: false,
     },
 ];
@@ -354,6 +372,8 @@ pub enum Phase {
     RestoreWindow,
     DiscoveryAudit,
     Discovered,
+    DartObserving,
+    DartObserved,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -402,6 +422,7 @@ pub struct Engine<H> {
     sized: Option<bars::SizeReceipt>,
     identified: Option<registers::RegisterReceipt>,
     discovery: Option<DiscoveryCapture>,
+    dart: Option<DartCapture>,
 }
 impl<H: Hardware> Engine<H> {
     pub const fn new(hardware: H) -> Self {
@@ -416,6 +437,7 @@ impl<H: Hardware> Engine<H> {
             sized: None,
             identified: None,
             discovery: None,
+            dart: None,
         }
     }
     pub fn retained(&self) -> bool {

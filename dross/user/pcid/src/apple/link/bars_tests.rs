@@ -578,3 +578,6 @@ fn late_or_regressed_snapshot_never_rebases_the_write_deadline() {
         assert_eq!(e.hardware.stores, 0);
     }
 }
+
+#[path = "dart_tests.rs"]
+mod dart;

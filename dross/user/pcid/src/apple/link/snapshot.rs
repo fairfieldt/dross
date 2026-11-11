@@ -63,7 +63,7 @@ pub fn snapshot_crc32(bytes: &[u8]) -> u32 {
     }
     !crc
 }
-fn fault_code(fault: Option<Fault>) -> u16 {
+pub(super) fn fault_code(fault: Option<Fault>) -> u16 {
     match fault {
         None => 0,
         Some(Fault::Deadline) => 1,
@@ -87,7 +87,7 @@ fn fault_code(fault: Option<Fault>) -> u16 {
         Some(Fault::Snapshot) => 19,
     }
 }
-fn decode_fault(value: u16) -> Result<Option<Fault>, SnapshotError> {
+pub(super) fn decode_fault(value: u16) -> Result<Option<Fault>, SnapshotError> {
     Ok(match value {
         0 => None,
         1 => Some(Fault::Deadline),
@@ -137,7 +137,7 @@ fn decode_erom(value: u16) -> Result<EromErrorKind, SnapshotError> {
         _ => return Err(SnapshotError::Malformed),
     })
 }
-fn group_write(bytes: &mut Vec<u8>, snapshot: BarSnapshot) {
+pub(super) fn group_write(bytes: &mut Vec<u8>, snapshot: BarSnapshot) {
     for header in [snapshot.root, snapshot.wifi, snapshot.bluetooth] {
         for word in header.words {
             bytes.extend_from_slice(&word.to_le_bytes());
@@ -148,7 +148,7 @@ fn group_write(bytes: &mut Vec<u8>, snapshot: BarSnapshot) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
 }
-fn group_read(bytes: &[u8], at: &mut usize) -> BarSnapshot {
+pub(super) fn group_read(bytes: &[u8], at: &mut usize) -> BarSnapshot {
     let mut next = || {
         let value = u32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap());
         *at += 4;

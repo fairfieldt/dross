@@ -16,6 +16,8 @@ use pcid::apple::{
 #[cfg(target_arch = "aarch64")]
 #[path = "command.rs"]
 mod command;
+#[path = "native_dart.rs"]
+mod dart;
 #[path = "native_discovery.rs"]
 mod discovery;
 
@@ -88,11 +90,13 @@ fn seed_roles(meta: &Bootstrap) -> bool {
     meta.handles.iter().all(|v| {
         matches!(
             v.0.as_str(),
-            "hardware" | "pmgr" | "pinctrl" | "radio" | "ready" | "snapshot"
+            "hardware" | "pmgr" | "pinctrl" | "radio" | "ready" | "snapshot" | "dart-snapshot"
         )
-    }) && ["hardware", "pmgr", "pinctrl", "radio"]
-        .iter()
-        .all(|name| meta.handles.iter().any(|v| v.0 == *name))
+    }) && !(meta.handles.iter().any(|h| h.0 == "snapshot")
+        && meta.handles.iter().any(|h| h.0 == "dart-snapshot"))
+        && ["hardware", "pmgr", "pinctrl", "radio"]
+            .iter()
+            .all(|name| meta.handles.iter().any(|v| v.0 == *name))
 }
 
 struct MmioPage {
@@ -240,6 +244,7 @@ pub struct Seed {
     pub radio: OwnedHandle,
     pub ready: Option<OwnedHandle>,
     pub snapshot: Option<OwnedHandle>,
+    pub dart_snapshot: Option<OwnedHandle>,
 }
 
 /// The fixed sizing path revalidates link, identity, the fixed bus tuple and
@@ -449,6 +454,11 @@ impl Seed {
             } else {
                 None
             },
+            dart_snapshot: if meta.handles.iter().any(|v| v.0 == "dart-snapshot") {
+                Some(take(&mut seed, &meta, "dart-snapshot")?)
+            } else {
+                None
+            },
             snapshot: if meta.handles.iter().any(|v| v.0 == "snapshot") {
                 Some(take(&mut seed, &meta, "snapshot")?)
             } else {
@@ -466,6 +476,9 @@ impl Seed {
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
         }
+        if let Some(c) = &out.dart_snapshot {
+            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
+        }
         if let Some(c) = &out.snapshot {
             channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
         }
@@ -481,6 +494,7 @@ pub struct Native<P> {
     pins: P,
     ready: Option<OwnedHandle>,
     snapshot: Option<OwnedHandle>,
+    dart_snapshot: Option<OwnedHandle>,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -493,6 +507,7 @@ impl<P: PinCtrl> Native<P> {
             radio,
             ready,
             snapshot,
+            dart_snapshot,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
         // pinctrl Client before supplying P; no duplicate raw owner or alias.
@@ -507,7 +522,7 @@ impl<P: PinCtrl> Native<P> {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
-        if meta.values.len() != 19
+        if meta.values.len() != 23
             || meta.value_u64("chip") != Some(0x8112)
             || meta.value("board") != Some("apple,j413")
             || meta.value("profile") != Some(link::PROFILE)
@@ -544,6 +559,7 @@ impl<P: PinCtrl> Native<P> {
             pins,
             ready,
             snapshot,
+            dart_snapshot,
             trace: {
                 let mut trace = Vec::new();
                 trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
@@ -834,7 +850,7 @@ mod tests {
     #[test]
     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
         let mut text = alloc::string::String::from(
-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v4\nversion 4\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v5\nversion 5\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
         );
         for w in link::WINDOWS {
             text.push_str(&format!(
@@ -846,8 +862,8 @@ mod tests {
                 link::PAGE_BYTES
             ));
         }
-        let meta = metadata(text.as_bytes(), 6).unwrap();
-        assert_eq!(meta.values.len(), 19);
+        let meta = metadata(text.as_bytes(), link::WINDOWS.len()).unwrap();
+        assert_eq!(meta.values.len(), 23);
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
         assert_eq!(meta.value_u64("version"), Some(link::VERSION));
         assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));
@@ -901,5 +917,25 @@ mod tests {
             &metadata(format!("{owners}@unknown\n").as_bytes(), 5).unwrap()
         ));
         assert!(metadata(format!("{owners}@snapshot\n@snapshot\n").as_bytes(), 6).is_err());
+    }
+}
+
+#[cfg(test)]
+mod dart_seed_tests {
+    use super::*;
+    #[test]
+    fn distinct_dart_endpoint_never_aliases_or_substitutes_otp_or_mechanism_owners() {
+        let owners = "@hardware\n@pmgr\n@pinctrl\n@radio\n";
+        for extra in ["@dart-snapshot\n", "@ready\n@dart-snapshot\n"] {
+            let text = format!("{owners}{extra}");
+            let count = text.lines().count();
+            assert!(seed_roles(&metadata(text.as_bytes(), count).unwrap()));
+        }
+        let text = format!("{owners}@snapshot\n@dart-snapshot\n");
+        assert!(!seed_roles(&metadata(text.as_bytes(), 6).unwrap()));
+        for role in ["hardware", "pmgr", "pinctrl", "radio"] {
+            let text = owners.replace(&format!("@{role}\n"), "") + "@dart-snapshot\n";
+            assert!(!seed_roles(&metadata(text.as_bytes(), 4).unwrap()));
+        }
     }
 }
