@@ -511,12 +511,16 @@ fn main() -> Result<()> {
             pending_report = Some(report);
         }
         if let Some(window) = window.as_mut() {
-            if gpu.supports_native_import() {
+            let presented = if gpu.supports_native_import() {
                 window.present_ready()
             } else {
-                window.present(&output.readback(&gpu.device, &gpu.queue)?)
+                let pixels = output.readback(&gpu.device, &gpu.queue)?;
+                window.present(&pixels)
+            };
+            if loading::window_present(presented)? == loading::Presentation::WindowClosed {
+                native_input.release(&mut input.borrow_mut())?;
+                return Ok(());
             }
-            .map_err(|e| anyhow!("present: {e:?}"))?;
         }
         world_frames += u32::from(game.world_loaded());
         rendered += 1;

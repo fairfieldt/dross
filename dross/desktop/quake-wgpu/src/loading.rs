@@ -1,4 +1,4 @@
-//! Pump lifecycle messages during synchronous world construction without entering graphics.
+//! Native lifecycle boundaries for input, synchronous loading and presentation.
 use anyhow::{Result, anyhow};
 use dross_rt::{Handle, sys};
 use oscar_desktop_native::window::Event;
@@ -10,6 +10,24 @@ pub enum LoopInput {
     Session(Message),
     Window(Option<Event>),
     Idle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Presentation {
+    Presented,
+    WindowClosed,
+}
+
+/// Classify only an actual OSCR window send, after GPU completion/readback.
+/// A peer that disappears between the last input poll and presentation is the
+/// same terminal window as input's PeerClosed. Backpressure, protocol errors,
+/// GPU completion and readback failure are not a successful close.
+pub fn window_present(result: core::result::Result<(), dross_rt::Error>) -> Result<Presentation> {
+    match result {
+        Ok(()) => Ok(Presentation::Presented),
+        Err(dross_rt::Error::PeerClosed) => Ok(Presentation::WindowClosed),
+        Err(error) => Err(anyhow!("present: {error:?}")),
+    }
 }
 
 pub fn next_input(
@@ -63,6 +81,97 @@ pub fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{
+        Receiver, SyncSender, TryRecvError, TrySendError, channel, sync_channel,
+    };
+
+    // Real host endpoint lifetimes exercise the input -> close -> send race.
+    // This fixture is not an emulation of GPU completion or native syscalls.
+    fn poll_window(
+        events: &Receiver<Event>,
+    ) -> core::result::Result<Option<Event>, dross_rt::Error> {
+        match events.try_recv() {
+            Ok(event) => Ok(Some(event)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(dross_rt::Error::PeerClosed),
+        }
+    }
+    fn send_frame(
+        frames: &SyncSender<u32>,
+        serial: u32,
+    ) -> core::result::Result<(), dross_rt::Error> {
+        frames.try_send(serial).map_err(|error| match error {
+            TrySendError::Disconnected(_) => dross_rt::Error::PeerClosed,
+            TrySendError::Full(_) => dross_rt::Error::ShouldWait,
+        })
+    }
+    #[test]
+    fn peer_closes_between_last_input_poll_and_present_without_accepting_a_frame() {
+        let (event_owner, events) = channel();
+        let (frames, frame_owner) = sync_channel(1);
+        assert!(matches!(
+            next_input(|| Ok(None), || poll_window(&events)).unwrap(),
+            LoopInput::Window(None)
+        ));
+        // The window was live at the last poll. Its peer can still disappear
+        // while the already-submitted frame completes, before its send.
+        drop(frame_owner);
+        drop(event_owner);
+        let outcome = window_present(send_frame(&frames, 1)).unwrap();
+        assert_eq!(outcome, Presentation::WindowClosed);
+        assert_ne!(outcome, Presentation::Presented);
+        // Input and presentation agree on this terminal endpoint, without a
+        // successful frame send or any invented FrameDone acknowledgment.
+        assert!(matches!(
+            next_input(|| Ok(None), || poll_window(&events)).unwrap(),
+            LoopInput::Window(Some(Event::Close))
+        ));
+    }
+    #[test]
+    fn accepted_present_then_queued_close_preserves_normal_lifecycle_order() {
+        let (event_owner, events) = channel();
+        let (frames, frame_owner) = sync_channel(1);
+        assert!(matches!(
+            next_input(|| Ok(None), || poll_window(&events)).unwrap(),
+            LoopInput::Window(None)
+        ));
+        assert_eq!(
+            window_present(send_frame(&frames, 1)).unwrap(),
+            Presentation::Presented
+        );
+        assert_eq!(frame_owner.recv().unwrap(), 1);
+        event_owner.send(Event::Close).unwrap();
+        drop(event_owner);
+        drop(frame_owner);
+        assert!(matches!(
+            next_input(|| Ok(None), || poll_window(&events)).unwrap(),
+            LoopInput::Window(Some(Event::Close))
+        ));
+    }
+    #[test]
+    fn a_full_present_queue_and_other_errors_are_not_terminal_close() {
+        let (frames, frame_owner) = sync_channel(1);
+        assert_eq!(
+            window_present(send_frame(&frames, 1)).unwrap(),
+            Presentation::Presented
+        );
+        assert_eq!(
+            window_present(send_frame(&frames, 2))
+                .unwrap_err()
+                .to_string(),
+            "present: ShouldWait"
+        );
+        assert_eq!(frame_owner.recv().unwrap(), 1);
+        assert!(matches!(frame_owner.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(
+            window_present(Err(dross_rt::Error::TimedOut))
+                .unwrap_err()
+                .to_string(),
+            "present: TimedOut"
+        );
+        assert!(window_present(Err(dross_rt::Error::InvalidArgs)).is_err());
+        assert!(window_present(Err(dross_rt::Error::AccessDenied)).is_err());
+    }
     #[test]
     fn queued_owned_quit_wins_over_closed_window() {
         let mut pending = VecDeque::from([Message::Quit]);
