@@ -24,6 +24,10 @@ Implemented source-qualified pieces:
 - BCM4387 OTP SYS_VENDOR decoding and the pinned Apple board/antenna/module
   firmware filename specificity order. Placeholder `XX` antenna data and path
   injection are rejected. Selection is not firmware verification or RF approval.
+- Normalized single-device NVRAM packing: preserve ordered entries, replace
+  template MAC entries with the loader MAC, supply missing boardrev, pad and
+  append the complemented length token. The actual J413 template and private
+  MAC match the pinned C output. Calibration stays separate.
 - An erased-on-drop, non-Debug raw PMK command using the actual 262-byte pinned
   `brcmf_wsec_pmk_le`. The executor must retain and erase any separate DMA secret
   copy through actual completion/proven stop; a deadline is insufficient.
@@ -54,6 +58,27 @@ cargo test --locked --target-dir ../../target/apple-m2/wifi/apple-host
 cargo check --locked --lib --target aarch64-unknown-none \
   --target-dir ../../target/apple-m2/wifi/apple-aarch64
 ```
+
+`tools/check-nvram.py` compares the actual C parser/packing bodies with the
+production Rust codec. It accepts a fresh task-owned work directory and writes
+hashes and commands to persistent evidence; private MAC/blob contents are not
+logged. Supply an already admitted normalized template and six-byte loader MAC:
+
+```sh
+python3 -B driver/apple-wifi/tools/check-nvram.py \
+  --reference target/apple-m2/wifi/reference/firmware.c \
+  --template /path/to/admitted/brcmfmac4387c2-pcie.apple,hokkaido.txt \
+  --mac-file /path/to/private/mac-address-wifi0.bin \
+  --work target/apple-m2/wifi-nvram-check \
+  --evidence /path/to/primary/results/wifi-nvram-check
+```
+
+The Rust input grammar deliberately requires complete LF-terminated printable
+key=value lines. It refuses comments, CR/NUL, malformed entries, multi-device
+formats and ambiguous reserved-key prefixes rather than silently dropping board
+settings. It preserves ordinary duplicate keys, which occur in the admitted
+template. Asset hash/provenance admission remains the caller's responsibility.
+This codec neither uploads calibration nor starts firmware or RF.
 
 Next physical dependency and acceptance order:
 

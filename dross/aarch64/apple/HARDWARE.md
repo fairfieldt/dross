@@ -391,9 +391,14 @@ engineering constraints under the agreed retain-on-uncertainty policy.
 - [x] Match actual module/antenna data to the four prepared hokkaido firmware
   assets, including exact raw-input equivalence after Asahi normalization. See
   [asset admission](wifi-admission.md). This admits file coverage only.
+- [x] Prepare the device NVRAM representation offline: platform MAC replacement,
+  ordered entries, boardrev default, NUL padding and complemented length token.
+  The actual template/MAC and 73 other accepted inputs match the pinned C
+  implementation; 19 strict malformed/unsupported cases are rejected. The
+  resulting 13,412-byte actual blob has not been sent to the device.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
-- [ ] Platform-MAC NVRAM device packing, calibration upload, firmware startup
-  and CLM/Txcap/regulatory acknowledgements.
+- [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
+  acknowledgements.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
   security modes rather than infer them from another machine's driver.
 - [ ] Existing OETH/Netstack3 data path, DNS/TCP/TLS and exact transfers.
@@ -417,8 +422,8 @@ Asahi preprocessing and source-file hashes are recorded; the image was mounted
 read-only, detached and deleted after extraction. Candidate pruning is not
 proof of coverage for an unknown module variant. Actual42 supplies the missing
 TPHN/u/4.7/X0 identity; the exact raw inputs match the prepared board-only
-files. Device NVRAM packing, calibration upload and regulatory acknowledgement
-still precede operational RF. Evidence is
+files. Device NVRAM packing then passes an offline C/Rust comparison; calibration
+upload and regulatory acknowledgement still precede operational RF. Evidence is
 `results/apple-m2/20261110-preflight/wifi-firmware-source/`; the physical
 diagnostic and private loader fixtures are under `wifi-otp/` in that same run.
 
