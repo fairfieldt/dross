@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+use super::*;
+use crate::uat::UnmapProgress;
+use apple_agx::{event::Event, mailbox};
+
+fn doorbell(engine: &Engine<'_>, message: mailbox::Message) {
+    engine.kit.send(message.endpoint(), message.word());
+}
+fn pump(engine: &mut Engine<'_>) -> Result<[Option<Event>; 32], Error> {
+    // RTKit allocation callbacks can borrow UAT. Never retain a UAT RefCell
+    // guard, AP handoff lock, or queue operation mutex while servicing it.
+    engine.kit.work();
+    while let Some((ep, word)) = engine.kit.receive() {
+        if !mailbox::is_channel_event(ep, word) {
+            return Err(Error::NotSupported);
+        }
+    }
+    let mut output = [None; 32];
+    let mut memory = engine.space.borrow_mut();
+    for slot in &mut output {
+        let Some(event) = engine.graph.poll_event(&mut memory)? else {
+            break;
+        };
+        *slot = Some(event);
+    }
+    Ok(output)
+}
+fn events(engine: &mut Engine<'_>) -> Result<[Option<Event>; 32], Error> {
+    let mut output = [None; 32];
+    let mut count = 0;
+    while count < output.len() {
+        let Some(event) = engine.pending_events.pop_front() else {
+            break;
+        };
+        output[count] = Some(event);
+        count += 1;
+    }
+    if count == 0 {
+        return pump(engine);
+    }
+    Ok(output)
+}
+pub(super) fn owner_step(engine: &mut Engine<'_>, now: u64) -> Result<(), Failure> {
+    if let Some(error) = engine.failed {
+        return Err(Failure::Unknown(error));
+    }
+    if engine
+        .active
+        .as_ref()
+        .is_some_and(|active| now >= active.deadline)
+    {
+        return Err(engine.unknown(Error::TimedOut));
+    }
+    let result = (|| {
+        let batch = pump(engine)?;
+        for event in batch.into_iter().flatten() {
+            if let Some(error) = event_error(event) {
+                return Err(error);
+            }
+            if engine.active.is_none() {
+                if !matches!(event, Event::Flag { .. }) {
+                    return Err(Error::NotSupported);
+                }
+                continue;
+            }
+            if engine.pending_events.len() >= 128 {
+                return Err(Error::NoResources);
+            }
+            engine
+                .pending_events
+                .try_reserve(1)
+                .map_err(|_| Error::NoMemory)?;
+            engine.pending_events.push_back(event);
+        }
+        Ok(())
+    })();
+    result.map_err(|error| engine.unknown(error))
+}
+fn control_events(engine: &mut Engine<'_>) -> Result<(), Error> {
+    for event in events(engine)?.into_iter().flatten() {
+        if let Some(error) = event_error(event) {
+            return Err(error);
+        }
+        match event {
+            Event::Flag { .. } => (),
+            Event::Timeout { .. } => return Err(Error::TimedOut),
+            Event::Fault { .. } | Event::ChannelError { .. } => return Err(Error::InvalidArgs),
+            _ => return Err(Error::NotSupported),
+        }
+    }
+    Ok(())
+}
+fn grow_event(
+    engine: &mut Engine<'_>,
+    job: &Job,
+    context: apple_agx::uat::ContextId,
+    slot: u32,
+    counter: u32,
+) -> Result<(), Error> {
+    if job.phase != JobPhase::Running {
+        return Err(Error::Busy);
+    }
+    let mut q = job.queue.borrow_mut();
+    let data = q.memory.as_ref().ok_or(Error::Busy)?;
+    if context.number() != q.vm.slot()
+        || slot != data.tvb.slot.number()
+        || !job
+            .plan
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd.operation(), Operation::Render { .. }))
+    {
+        return Err(Error::AccessDenied);
+    }
+    let want = u32::try_from(data.tvb.blocks.len())
+        .map_err(|_| Error::OutOfRange)?
+        .checked_add(10)
+        .ok_or(Error::OutOfRange)?;
+    encode::grow(engine, &mut q, want, true)?;
+    // Source fw/initdata.rs FwStatus begins with a 16B ChannelRing, then
+    // flags.halt_count AtomicU64. Read the real live value, never a default.
+    let status = engine.graph.firmware_status();
+    if status.len() < 0x18 || (status.cpu_address() + 0x10) % 8 != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let halt_count = unsafe {
+        core::sync::atomic::AtomicU64::from_ptr((status.cpu_address() + 0x10) as *mut u64)
+    }
+    .load(core::sync::atomic::Ordering::Acquire);
+    dross_abi::io::dma_acquire();
+    let ack = render::GrowAck {
+        vm: context,
+        slot: q.memory.as_ref().unwrap().tvb.slot,
+        counter,
+        halt_count,
+    };
+    {
+        let mut memory = engine.space.borrow_mut();
+        engine.graph.queue_grow_ack(&mut memory, ack)?;
+    }
+    drop(q);
+    doorbell(engine, mailbox::device_control());
+    doorbell(engine, mailbox::kick_firmware());
+    Ok(())
+}
+fn job_events(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), Error> {
+    for event in events(engine)?.into_iter().flatten() {
+        if let Some(error) = event_error(event) {
+            return Err(error);
+        }
+        match event {
+            Event::Flag { firing, .. } => {
+                // Auxiliary bit1 can accompany the qualified 0xb shader soft
+                // fault mode. It is not a Fault event and proves no failure or
+                // completion by itself. Always inspect the exact shared stamp.
+                if let Some(run) = job.running.as_mut() {
+                    if let Some(image) = run.images.get_mut(run.next) {
+                        let q = job.queue.borrow();
+                        let data = q.memory.as_ref().ok_or(Error::Busy)?;
+                        for target in &mut image.targets {
+                            if firing.contains(data.pipes[target.pipe].slot) {
+                                target.seen = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Event::GrowTvb {
+                context,
+                buffer_slot,
+                counter,
+            } => grow_event(engine, job, context, buffer_slot, counter)?,
+            Event::Timeout { .. } => return Err(Error::TimedOut),
+            Event::Fault { .. } | Event::ChannelError { .. } => return Err(Error::InvalidArgs),
+            Event::Unknown { .. } => return Err(Error::NotSupported),
+        }
+    }
+    Ok(())
+}
+fn image_completed(engine: &mut Engine<'_>, job: &Job) -> Result<bool, Error> {
+    let q = job.queue.borrow();
+    let data = q.memory.as_ref().ok_or(Error::Busy)?;
+    let run = job.running.as_ref().ok_or(Error::Busy)?;
+    let Some(image) = run.images.get(run.next) else {
+        return Ok(true);
+    };
+    let memory = engine.space.borrow();
+    for target in &image.targets {
+        let p = &data.pipes[target.pipe];
+        let stamp = memory.read_owner32(data.shared_stamps, p.slot.stamp_offset() as u64)?;
+        let read = memory.read_owner32(p.state, 0x30)?;
+        let done = memory.read_owner32(p.state, 0)?;
+        let write = memory.read_owner32(p.state, 0x40)?;
+        // Source signal() retires by the actual shared stamp. Read-pointer
+        // equality additionally confirms every containing ring entry was read.
+        // gpu_doneptr is checked for bounds, not guessed as next-vs-last index.
+        if !stage_complete(
+            target.seen,
+            stamp,
+            target.target.raw(),
+            read,
+            done,
+            write,
+            target.wptr,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn detach_image(engine: &mut Engine<'_>, job: &Job) -> Result<(), Error> {
+    let q = job.queue.borrow();
+    let data = q.memory.as_ref().ok_or(Error::Busy)?;
+    let run = job.running.as_ref().ok_or(Error::Busy)?;
+    let image = run.images.get(run.next).ok_or(Error::OutOfRange)?;
+    let layout = protocol(queue::RingLayout::new(RING_ENTRIES))?;
+    let mut memory = engine.space.borrow_mut();
+    for entries in &image.rings {
+        let p = &data.pipes[entries.pipe];
+        let mut cursor = entries.start;
+        for _ in &entries.pointers {
+            let offset = protocol(layout.entry_offset(cursor))?;
+            memory.write_owner(p.ring, offset, &0u64.to_le_bytes())?;
+            memory.publish_owner(p.ring, offset, 8)?;
+            cursor = protocol(layout.next(cursor))?;
+        }
+    }
+    for target in &image.targets {
+        let p = &data.pipes[target.pipe];
+        // Source workqueue.rs signal: cpu_freeptr is LAST completed entry,
+        // not its successor. It is a driver diagnostic, not GPU completion.
+        memory.write_owner32(p.state, 0x60, target.last_index)?;
+        memory.publish_owner(p.state, 0x60, 4)?;
+    }
+    Ok(())
+}
+
+/// Exactly one FWCtl packet remains outstanding until the UAT ledger observes
+/// its actual consumer target AND matching handoff state2. No enqueue replay.
+fn unmap_step(
+    engine: &mut Engine<'_>,
+    state: &mut Retirement,
+    id: UnmapId,
+) -> Result<Progress, Error> {
+    if let Some(request) = state.flush {
+        let mut memory = engine.space.borrow_mut();
+        let observed = engine.graph.firmware_control_consumer(&memory)?;
+        memory.observe_firmware_flush_consumer(request, observed)?;
+    }
+    let progress = engine
+        .space
+        .borrow_mut()
+        .advance_unmap(engine.preflight, id)?;
+    match progress {
+        UnmapProgress::Complete => {
+            state.flush = None;
+            Ok(Progress::Complete)
+        }
+        UnmapProgress::WaitingFirmware => Ok(Progress::Pending),
+        UnmapProgress::NeedsFirmwareFlush(request) => {
+            if state.flush == Some(request) {
+                return Ok(Progress::Pending);
+            }
+            // advance_unmap returns a new request only after proving and
+            // finishing the prior range. Never let a second packet overtake it.
+            {
+                let mut memory = engine.space.borrow_mut();
+                let target = engine
+                    .graph
+                    .queue_firmware_control(&mut memory, request.packet)?;
+                memory.firmware_flush_queued(request, target)?;
+            }
+            state.flush = Some(request);
+            doorbell(engine, mailbox::firmware_control());
+            doorbell(engine, mailbox::kick_firmware());
+            Ok(Progress::Pending)
+        }
+    }
+}
+fn retire_buffers(
+    engine: &mut Engine<'_>,
+    state: &mut Retirement,
+    buffers: &[OwnerBuffer],
+) -> Result<Progress, Error> {
+    if state.index == buffers.len() {
+        return Ok(Progress::Complete);
+    }
+    let buffer = buffers[state.index];
+    let id = match state.current {
+        Some(id) => id,
+        None => {
+            let id = engine
+                .space
+                .borrow_mut()
+                .begin_owner_unmap(buffer.mapping())?;
+            state.current = Some(id);
+            id
+        }
+    };
+    match unmap_step(engine, state, id) {
+        Ok(Progress::Pending) => Ok(Progress::Pending),
+        Ok(Progress::Complete) => {
+            engine
+                .space
+                .borrow_mut()
+                .release_backing(buffer.backing())?;
+            state.index += 1;
+            state.current = None;
+            state.flush = None;
+            Ok(if state.index == buffers.len() {
+                Progress::Complete
+            } else {
+                Progress::Pending
+            })
+        }
+        Err(Error::ShouldWait) => Ok(Progress::Pending),
+        Err(error) => {
+            let _ = engine.space.borrow_mut().quarantine_unmap(id, error);
+            Err(error)
+        }
+    }
+}
+pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress, Failure> {
+    if !matches!(job.phase, JobPhase::Running | JobPhase::Retiring) {
+        return Err(Failure::Rejected(Error::Busy));
+    }
+    if engine.active.as_ref().map(|op| op.key) != Some(OperationKey::Job(job.ticket)) {
+        return Err(Failure::Rejected(Error::AccessDenied));
+    }
+    let result = (|| {
+        engine.deadline().map_err(|failure| match failure {
+            Failure::Rejected(e) | Failure::Unknown(e) => e,
+        })?;
+        job_events(engine, job)?;
+        if job.phase == JobPhase::Running {
+            if !image_completed(engine, job)? {
+                return Ok(None);
+            }
+            if job.running.as_ref().unwrap().next < job.running.as_ref().unwrap().images.len() {
+                detach_image(engine, job)?;
+                job.running.as_mut().unwrap().next += 1;
+            }
+            let run = job.running.as_mut().unwrap();
+            if run.next < run.images.len() {
+                encode::start_image(engine, job)?;
+                return Ok(None);
+            }
+            // Every command has an actual event/exact stamp and consumed ring
+            // proof. Only now end GPU uses to permit metadata retirement. The
+            // service Job, all unretired pins, operation and vote stay retained.
+            {
+                let mut memory = engine.space.borrow_mut();
+                if let Some(lease) = run.owner_use.take() {
+                    memory.owner_complete_metadata_use(lease)?;
+                }
+                if let Some(lease) = run.vm_use.take() {
+                    memory.owner_complete_use(lease)?;
+                }
+            }
+            job.phase = JobPhase::Retiring;
+        }
+        let run = job.running.as_mut().unwrap();
+        match retire_buffers(engine, &mut run.retirement, &run.metadata)? {
+            Progress::Pending => Ok(None),
+            Progress::Complete => Ok(Some(())),
+        }
+    })();
+    match result {
+        Ok(None) => Ok(JobProgress::Pending),
+        Ok(Some(())) => {
+            engine.finish()?;
+            job.phase = JobPhase::Completed;
+            Ok(JobProgress::Complete(CompletionProof {
+                queue: job.queue.clone(),
+                ticket: job.ticket,
+            }))
+        }
+        Err(error) => {
+            job.phase = JobPhase::Unknown;
+            Err(engine.unknown(error))
+        }
+    }
+}
+pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Progress, Failure> {
+    let key = OperationKey::Queue(Rc::as_ptr(q) as usize);
+    if let Some(error) = engine.failed {
+        return Err(Failure::Unknown(error));
+    }
+    {
+        let q = q.borrow();
+        if q.retired {
+            return Ok(Progress::Complete);
+        }
+        if q.jobs != 0 {
+            return Ok(Progress::Pending);
+        }
+    }
+    if let Some(active) = &engine.active {
+        if active.key != key {
+            return Ok(Progress::Pending);
+        }
+    }
+    if engine.active.is_none() {
+        {
+            let mut q = q.borrow_mut();
+            q.closing = true;
+            if q.memory.is_none() {
+                q.retired = true;
+                return Ok(Progress::Complete);
+            }
+        }
+        engine.begin(key)?;
+        q.borrow_mut().retirement = Some(QueueRetirement {
+            invalidation: None,
+            retirement: Retirement::new(),
+        });
+    }
+    let result = (|| {
+        engine.deadline().map_err(|failure| match failure {
+            Failure::Rejected(e) | Failure::Unknown(e) => e,
+        })?;
+        control_events(engine)?;
+        let mut q = q.borrow_mut();
+        let Queue {
+            retirement, memory, ..
+        } = &mut *q;
+        let state = retirement.as_mut().ok_or(Error::Busy)?;
+        let data = memory.as_mut().ok_or(Error::Busy)?;
+        if let Some(token) = state.invalidation {
+            if !engine
+                .graph
+                .device_control_consumed(&engine.space.borrow(), token)?
+            {
+                return Ok(Progress::Pending);
+            }
+        } else {
+            let current = context::live_fields(&engine.space.borrow(), data.context)?;
+            let token = {
+                let mut memory = engine.space.borrow_mut();
+                engine.graph.queue_context_invalidation(
+                    &mut memory,
+                    data.context.region()?,
+                    current,
+                )?
+            };
+            state.invalidation = Some(token);
+            doorbell(engine, mailbox::device_control());
+            doorbell(engine, mailbox::kick_firmware());
+            return Ok(Progress::Pending);
+        }
+        // Queue-info and notifier references outlive the last stamp. Source
+        // gpu.rs invalidate_context waits for the actual DControl consumer
+        // before releasing these containing references and their leases.
+        {
+            let mut memory = engine.space.borrow_mut();
+            while let Some(lease) = data.leases.pop() {
+                memory.owner_complete_metadata_use(lease)?;
+            }
+        }
+        retire_buffers(engine, &mut state.retirement, &data.buffers)
+    })();
+    match result {
+        Ok(Progress::Pending) => Ok(Progress::Pending),
+        Ok(Progress::Complete) => {
+            engine.finish()?;
+            let mut q = q.borrow_mut();
+            let data = q.memory.take().unwrap();
+            for p in data.pipes {
+                engine.event_slots[p.slot.number() as usize] = false;
+            }
+            engine.buffer_slots[data.tvb.slot.number() as usize] = false;
+            q.retired = true;
+            q.retirement = None;
+            Ok(Progress::Complete)
+        }
+        Err(error) => Err(engine.unknown(error)),
+    }
+}
+pub(super) fn retire_unmap(engine: &mut Engine<'_>, id: UnmapId) -> Result<Progress, Failure> {
+    let key = OperationKey::Unmap(id);
+    if let Some(error) = engine.failed {
+        return Err(Failure::Unknown(error));
+    }
+    if let Some(active) = &engine.active {
+        if active.key != key {
+            return Ok(Progress::Pending);
+        }
+    }
+    if engine.active.is_none() {
+        engine.begin(key)?;
+    }
+    let result = (|| {
+        engine.deadline().map_err(|failure| match failure {
+            Failure::Rejected(e) | Failure::Unknown(e) => e,
+        })?;
+        control_events(engine)?;
+        // Move only the host progress cursor; no lease or hardware ownership
+        // changes on this temporary move, and every path restores the cursor.
+        let mut state = core::mem::replace(
+            &mut engine.active.as_mut().unwrap().external,
+            Retirement::new(),
+        );
+        let result = unmap_step(engine, &mut state, id);
+        engine.active.as_mut().unwrap().external = state;
+        result
+    })();
+    match result {
+        Ok(Progress::Complete) => {
+            engine.finish()?;
+            Ok(Progress::Complete)
+        }
+        Ok(Progress::Pending) | Err(Error::ShouldWait) => Ok(Progress::Pending),
+        Err(error) => {
+            let _ = engine.space.borrow_mut().quarantine_unmap(id, error);
+            Err(engine.unknown(error))
+        }
+    }
+}

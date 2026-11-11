@@ -24,7 +24,9 @@ pub const GLOBALS_PENDING_SUBMISSIONS: usize = 0x8974;
 pub fn invalidate_context(context: Region, current: [u8; 4]) -> Result<[u8; 0x40], Error> {
     firmware(context, CONTEXT_BYTES, 4)?;
     let mut packet = [0; 0x40];
-    word(&mut packet, 0, 0x17);
+    // V>=13.3 inserts Unk0d before GrowTVBAck and shifts DestroyContext too.
+    // Compiled selected-enum vectors: apple-agxd/src/execution/check.py.
+    word(&mut packet, 0, 0x18);
     packet[8] = current[3];
     packet[0x11] = current[0];
     packet[0x12] = current[1];

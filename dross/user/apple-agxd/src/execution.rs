@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Serialized native G14/13.5 execution. Preparation is host-only; exposed work
+//! and cache retirement keep their leases and power vote until actual proof.
+use crate::{
+    bootstrap::Graph,
+    owner::Preflight,
+    submission::{self, Operation, Plan},
+    uat::{FlushRequest, MappingId, OwnerBuffer, OwnerUseLease, Uat, UnmapId, UseLease, VmId},
+};
+use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use apple_agx::{bootstrap::Region, event, mailbox::QueueKind, queue, render};
+use core::cell::RefCell;
+use dross_abi::Error;
+
+#[path = "execution/context.rs"]
+mod context;
+#[path = "execution/encode.rs"]
+mod encode;
+#[path = "execution/progress.rs"]
+mod progress;
+#[cfg(test)]
+#[path = "execution/tests.rs"]
+mod tests;
+
+const OPERATION_NS: u64 = 5_000_000_000;
+const LOWER_ALIGN: u64 = 0x8000;
+const UPPER_ALIGN: u64 = 0x4000;
+const RING_ENTRIES: u32 = 0x500;
+const PIPE_KINDS: [QueueKind; 3] = [QueueKind::Tiler, QueueKind::Render, QueueKind::Compute];
+
+pub(crate) type QueueRef = Rc<RefCell<Queue>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// No device mutation occurred. Busy can be deferred without rollback.
+    Rejected(Error),
+    /// Any exposed/uncertain operation retains every remaining pin and vote.
+    Unknown(Error),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Pending,
+    Complete,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Publish {
+    Busy,
+    Published,
+}
+pub(crate) enum JobProgress {
+    Pending,
+    Complete(CompletionProof),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedTime {
+    pub object: render::TimestampObject,
+    pub mapping: MappingId,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResolvedCommandTimes {
+    Compute([Option<ResolvedTime>; 2]),
+    Render {
+        vertex: [Option<ResolvedTime>; 2],
+        fragment: [Option<ResolvedTime>; 2],
+    },
+}
+
+/// A proof is created only after actual GPU completion AND metadata retirement.
+/// It is neither clonable nor constructible by an application or host signal.
+pub(crate) struct CompletionProof {
+    queue: QueueRef,
+    ticket: u64,
+}
+
+pub(crate) struct Queue {
+    vm: VmId,
+    priority: queue::Priority,
+    generation: u32,
+    usc_base: u64,
+    jobs: usize,
+    closing: bool,
+    retired: bool,
+    memory: Option<QueueMemory>,
+    retirement: Option<QueueRetirement>,
+}
+impl Queue {
+    /// No private DMA, UAT, timestamp alias or firmware action happens here.
+    pub fn prepare(
+        vm: VmId,
+        drm_priority: u8,
+        generation: u32,
+        usc_base: u64,
+    ) -> Result<QueueRef, Error> {
+        if drm_priority > 3
+            || generation == 0
+            || usc_base == 0
+            || usc_base % UPPER_ALIGN != 0
+            || usc_base
+                .checked_add(1 << 32)
+                .is_none_or(|end| end > apple_agx::uat::HALF_SIZE)
+        {
+            return Err(Error::InvalidArgs);
+        }
+        let priority = priority(drm_priority)?;
+        Ok(Rc::new(RefCell::new(Self {
+            vm,
+            priority,
+            generation,
+            usc_base,
+            jobs: 0,
+            closing: false,
+            retired: false,
+            memory: None,
+            retirement: None,
+        })))
+    }
+    pub fn vm(&self) -> VmId {
+        self.vm
+    }
+    pub fn usc_base(&self) -> u64 {
+        self.usc_base
+    }
+}
+
+pub(crate) struct Job {
+    queue: QueueRef,
+    plan: Plan,
+    times: Vec<ResolvedCommandTimes>,
+    phase: JobPhase,
+    ticket: u64,
+    running: Option<Running>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobPhase {
+    Prepared,
+    Running,
+    Retiring,
+    Completed,
+    Retired,
+    Unknown,
+}
+impl Job {
+    /// Owns only a validated immutable host plan and owner-resolved aliases.
+    pub fn prepare(
+        queue: QueueRef,
+        plan: Plan,
+        times: Vec<ResolvedCommandTimes>,
+    ) -> Result<Self, Error> {
+        if times.len() != plan.commands().len()
+            || plan.commands().is_empty()
+            || plan.commands().len() > 64
+        {
+            return Err(Error::InvalidArgs);
+        }
+        {
+            let mut q = queue.borrow_mut();
+            if q.closing || q.retired || plan.usc_base() != q.usc_base {
+                return Err(Error::Busy);
+            }
+            encode::validate_times(&plan, &times)?;
+            for command in plan.commands() {
+                if let Operation::Render { parameters, .. } = command.operation() {
+                    render::TilePlan::new(parameters).map_err(|_| Error::InvalidArgs)?;
+                }
+            }
+            q.jobs = q.jobs.checked_add(1).ok_or(Error::OutOfRange)?;
+        }
+        Ok(Self {
+            queue,
+            plan,
+            times,
+            phase: JobPhase::Prepared,
+            ticket: 0,
+            running: None,
+        })
+    }
+    pub fn exposed(&self) -> bool {
+        matches!(
+            self.phase,
+            JobPhase::Running | JobPhase::Retiring | JobPhase::Completed | JobPhase::Unknown
+        )
+    }
+    /// Host-only service retirement. No syscall, cache action or hardware wait.
+    pub fn retire(mut self, proof: CompletionProof) -> Result<(), Error> {
+        if self.phase != JobPhase::Completed
+            || self.ticket != proof.ticket
+            || !Rc::ptr_eq(&self.queue, &proof.queue)
+        {
+            return Err(Error::AccessDenied);
+        }
+        let mut q = self.queue.borrow_mut();
+        q.jobs = q.jobs.checked_sub(1).ok_or(Error::InvalidArgs)?;
+        self.phase = JobPhase::Retired;
+        Ok(())
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Unpublished rollback changes host bookkeeping only. Dropping exposed
+        // use tokens never ends a UAT lease or proves cancellation/quiescence.
+        if self.phase == JobPhase::Prepared {
+            let mut q = self.queue.borrow_mut();
+            q.jobs = q.jobs.checked_sub(1).expect("prepared job count");
+        }
+    }
+}
+
+struct Pipe {
+    kind: QueueKind,
+    slot: event::Slot,
+    state: OwnerBuffer,
+    ring: OwnerBuffer,
+    info: OwnerBuffer,
+    scratch: OwnerBuffer,
+    wptr: u32,
+    stamp: event::StampValue,
+    sequence: u64,
+    new: bool,
+}
+struct Tvb {
+    slot: render::BufferSlot,
+    capacity: render::TvbCapacity,
+    info: OwnerBuffer,
+    pages: OwnerBuffer,
+    list: OwnerBuffer,
+    control: OwnerBuffer,
+    counter: OwnerBuffer,
+    stats: OwnerBuffer,
+    kernel: OwnerBuffer,
+    blocks: Vec<OwnerBuffer>,
+    initialized: bool,
+}
+struct QueueMemory {
+    pipes: [Pipe; 3],
+    context: OwnerBuffer,
+    notifier_list: OwnerBuffer,
+    notifier: OwnerBuffer,
+    threshold: OwnerBuffer,
+    shared_stamps: OwnerBuffer,
+    firmware_stamps: OwnerBuffer,
+    tvb: Tvb,
+    buffers: Vec<OwnerBuffer>,
+    leases: Vec<OwnerUseLease>,
+    threshold_value: u64,
+    counter: u64,
+}
+struct StageTarget {
+    pipe: usize,
+    target: event::StampValue,
+    wptr: u32,
+    seen: bool,
+    last_index: u32,
+}
+struct CommandImage {
+    rings: Vec<RingEntries>,
+    targets: Vec<StageTarget>,
+}
+struct RingEntries {
+    pipe: usize,
+    start: u32,
+    pointers: Vec<u64>,
+}
+struct Running {
+    images: Vec<CommandImage>,
+    next: usize,
+    metadata: Vec<OwnerBuffer>,
+    vm_use: Option<UseLease>,
+    owner_use: Option<OwnerUseLease>,
+    retirement: Retirement,
+}
+struct QueueRetirement {
+    invalidation: Option<u32>,
+    retirement: Retirement,
+}
+struct Retirement {
+    index: usize,
+    current: Option<UnmapId>,
+    flush: Option<FlushRequest>,
+}
+impl Retirement {
+    fn new() -> Self {
+        Self {
+            index: 0,
+            current: None,
+            flush: None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperationKey {
+    Job(u64),
+    Queue(usize),
+    Unmap(UnmapId),
+    Materialize(usize),
+}
+struct Active {
+    key: OperationKey,
+    deadline: u64,
+    external: Retirement,
+}
+
+pub(crate) struct Engine<'a> {
+    preflight: &'a Preflight,
+    graph: &'a mut Graph,
+    kit: &'a mut apple_rtkit::Rtkit,
+    space: Rc<RefCell<Uat>>,
+    active: Option<Active>,
+    failed: Option<Error>,
+    next: u64,
+    event_slots: [bool; 128],
+    buffer_slots: [bool; 127],
+    pending_events: VecDeque<event::Event>,
+}
+impl<'a> Engine<'a> {
+    pub fn new(
+        preflight: &'a Preflight,
+        graph: &'a mut Graph,
+        kit: &'a mut apple_rtkit::Rtkit,
+        space: Rc<RefCell<Uat>>,
+    ) -> Self {
+        Self {
+            preflight,
+            graph,
+            kit,
+            space,
+            active: None,
+            failed: None,
+            next: 1,
+            event_slots: [false; 128],
+            buffer_slots: [false; 127],
+            pending_events: VecDeque::new(),
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.failed.is_some() || self.active.is_some()
+    }
+    pub fn owner_step(&mut self, now: u64) -> Result<(), Failure> {
+        progress::owner_step(self, now)
+    }
+    pub fn materialize_queue(&mut self, queue: &QueueRef) -> Result<Progress, Failure> {
+        encode::materialize(self, queue)
+    }
+    pub fn publish(&mut self, job: &mut Job) -> Result<Publish, Failure> {
+        encode::publish(self, job)
+    }
+    pub fn poll(&mut self, job: &mut Job) -> Result<JobProgress, Failure> {
+        progress::poll(self, job)
+    }
+    pub fn retire_queue(&mut self, queue: &QueueRef) -> Result<Progress, Failure> {
+        progress::retire_queue(self, queue)
+    }
+    pub fn retire_unmap(&mut self, id: UnmapId) -> Result<Progress, Failure> {
+        progress::retire_unmap(self, id)
+    }
+    fn begin(&mut self, key: OperationKey) -> Result<(), Failure> {
+        if let Some(error) = self.failed {
+            return Err(Failure::Unknown(error));
+        }
+        if self.active.is_some() {
+            return Err(Failure::Rejected(Error::Busy));
+        }
+        let deadline = dross_rt::sys::clock()
+            .checked_add(OPERATION_NS)
+            .ok_or(Failure::Rejected(Error::OutOfRange))?;
+        self.active = Some(Active {
+            key,
+            deadline,
+            external: Retirement::new(),
+        });
+        let result = self
+            .graph
+            .begin_device_operation(&mut self.space.borrow_mut());
+        if let Err(error) = result {
+            return Err(self.unknown(error));
+        }
+        let kick = apple_agx::mailbox::kick_firmware();
+        self.kit.send(kick.endpoint(), kick.word());
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), Failure> {
+        let result = self
+            .graph
+            .owner_finish_device_operation(&mut self.space.borrow_mut());
+        if let Err(error) = result {
+            return Err(self.unknown(error));
+        }
+        self.active = None;
+        Ok(())
+    }
+    fn unknown(&mut self, error: Error) -> Failure {
+        self.failed = Some(error);
+        Failure::Unknown(error)
+    }
+    fn deadline(&mut self) -> Result<(), Failure> {
+        if let Some(error) = self.failed {
+            return Err(Failure::Unknown(error));
+        }
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|op| dross_rt::sys::clock() >= op.deadline)
+        {
+            return Err(self.unknown(Error::TimedOut));
+        }
+        Ok(())
+    }
+}
+fn protocol<T>(value: Result<T, apple_agx::Error>) -> Result<T, Error> {
+    value.map_err(|_| Error::InvalidArgs)
+}
+fn priority(drm: u8) -> Result<queue::Priority, Error> {
+    if drm > 3 {
+        return Err(Error::InvalidArgs);
+    }
+    protocol(queue::Priority::new(3 - drm))
+}
+fn stage_complete(
+    seen: bool,
+    stamp: u32,
+    target: u32,
+    read: u32,
+    done: u32,
+    write: u32,
+    tail: u32,
+) -> Result<bool, Error> {
+    if read >= RING_ENTRIES || done >= RING_ENTRIES || write != tail {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(seen && stamp == target && read == tail)
+}
+fn event_error(event: event::Event) -> Option<Error> {
+    match event {
+        event::Event::Fault { .. } | event::Event::ChannelError { .. } => Some(Error::InvalidArgs),
+        event::Event::Timeout { .. } => Some(Error::TimedOut),
+        event::Event::Unknown { .. } => Some(Error::NotSupported),
+        event::Event::Flag { .. } | event::Event::GrowTvb { .. } => None,
+    }
+}
+fn command_steps(operation: &Operation) -> u64 {
+    match operation {
+        Operation::Compute { .. } => 1,
+        Operation::Render { .. } => 2,
+    }
+}
+fn notifier_target(current: u64, image: &CommandImage) -> Result<u64, Error> {
+    // Source notifiers suppress events until their threshold is reached. The
+    // serializer exposes one image at a time, so future images must be absent
+    // from this count or the first event could wait on an unpublished command.
+    let count = match image.targets.as_slice() {
+        [target] if target.pipe == 2 => 1,
+        [vertex, fragment] if vertex.pipe == 0 && fragment.pipe == 1 => 2,
+        _ => return Err(Error::InvalidArgs),
+    };
+    current.checked_add(count).ok_or(Error::OutOfRange)
+}
+fn region(address: u64, bytes: u64) -> Result<Region, Error> {
+    protocol(Region::new(
+        protocol(apple_agx::uat::GpuVa::new(address))?,
+        bytes,
+    ))
+}
+fn sub(buffer: OwnerBuffer, offset: u64, bytes: u64) -> Result<Region, Error> {
+    if offset
+        .checked_add(bytes)
+        .is_none_or(|end| end > buffer.len())
+    {
+        return Err(Error::OutOfRange);
+    }
+    region(
+        buffer
+            .gpu_address()
+            .checked_add(offset)
+            .ok_or(Error::OutOfRange)?,
+        bytes,
+    )
+}
