@@ -155,8 +155,13 @@ Remaining baseline acceptance:
   local protocol15 server and matched read-only RAM assets. All timed SSH
   captures pass; app/assets remain live until watchdog reset. Local packet
   sequence gaps need separate queue/processing investigation.
-- [ ] Ordered native Quake/game-server/assets close, interactive GPU-window
-  input/resize/close, Servo and longer mixed application/file/network sessions.
+- [x] Ordered native Quake/game-server/assets close after a visible world and
+  fifteen seconds of progress. Launcher, game and CPU server exit before the
+  RAM asset service acknowledges its own clean exit. Independent driver
+  diagnostics show zero dynamic allocations afterward; watchdog recovery to
+  installed m1n1 also passes. Static firmware/table backing remains pinned.
+- [ ] Interactive GPU-window input/resize/close, Servo and longer mixed
+  application/file/network sessions.
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process
