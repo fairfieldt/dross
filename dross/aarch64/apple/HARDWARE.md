@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `b6957cc3` on `port/apple-m2-20261110`. Status below describes native dross on
+through `f6c2737f` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -61,34 +61,67 @@ Remaining baseline acceptance:
 - [x] Private zeroed 16 KiB allocations above 4 GiB, pins surviving a native
   child's exit and explicit quiescent reclamation. A separate capability gates
   fixed outer-shareable translation invalidation; allocation authority alone is
-  denied. The early 64 MiB pin pool is not yet large enough for normal wgpu BOs.
+  denied. Native 64/128/256 MiB composed BOs and a trailing 16 KiB boundary pass
+  full zero/pattern/permissions/release checks. The validated M2 scope has a
+  fixed 1 GiB budget; 16 MiB chunks and other platforms' defaults stay bounded.
 - [x] Start ASC through its scoped control page and complete bounded PPL handoff.
   Post-start WB reads validate five inherited table pages and 333 leaves inside
   the grant. Root entries 0/1 are firmware-owned and index 2 is empty. No roots
   were published or RTKit endpoints started; mappings remained until full reset.
 - [x] Compile the pinned native AArch64 Honeykrisp archive closure and verify the
-  numeric C runtime in an ARM VM. The static link still lacks the AGX transport;
-  these checks establish no native rendering.
-- [ ] Add mailbox/RTKit service, owned UAT mappings and calibrated bootstrap graph;
-  then scoped interrupts, GPU register queries and coordinated power controls.
-- [ ] Implement the AGX hardware owner: firmware transport, initialization,
-  command queues, events, fences, faults and bounded reset/drain.
+  numeric C runtime in an ARM VM. The real native adapter now closes the static
+  link with no unresolved symbols; this establishes no native rendering.
+- [x] On hallow, read actual GPU identity/core masks through write-denied query
+  pages: one cluster, ten enabled cores. Preserve inherited root entries 0/1,
+  publish owned context 0 and the calibrated graph, boot RTKit v12, and observe
+  DeviceControl Initialize/UpdateIdleTS consumers reach 1/2. Nine owned table
+  pages and the whole epoch remain pinned until watchdog reset. No GPU job ran.
+- [x] Execute one native GPU compute job in owned VM1, with upper root zero.
+  Mesa's compiled fill shader produces all 32 expected words with both 16-byte
+  guards intact; firmware event and exact stamp `0x100` agree. USB/SSH remain
+  live and watchdog recovery succeeds. No rendered desktop pixels are claimed.
+- [x] Restricted client wire/lifetime core, binary/timeline synchronization state
+  and native Mesa adapter pass CPU checks. A native owner dispatcher and executor
+  must still provide their hardware behavior before admitting applications.
+- [x] Native capability-envelope tests under ARM HVF validate real rights/type
+  checks, a copied 1 MiB body, alias mutation, reply isolation and backpressure.
+- [x] Qualify a paired shader-store soft fault: actual copied `fault_control` is
+  `0xb`; a confirmed unmapped guard discards the store, completes with the exact
+  stamp and leaves the original 160 bytes unchanged. The valid control writes
+  all expected words. This is not cross-VM or firmware isolation acceptance.
+- [x] Scoped physical-counter nanoseconds on hallow, checked against elapsed
+  scheduler time. Actual calibrated tables agree on 1,398,000 kHz maximum; the
+  592-byte pinned Mesa parameter record matches an independent C fixture.
+- [x] Compile complete vertex/fragment commands, microsequences and TVB codecs:
+  490 source layout checks and 28 complete differential vectors pass. These
+  codecs have not yet executed a render pass.
+- [ ] Qualify independent-VM, neighbor-buffer and nonshader fault protection.
+- [ ] Add command queues, events, checked GPU completion, faults and bounded
+  reset/drain. First compute polling works; general render scheduling, scoped
+  interrupts and coordinated clock/power controls remain open. A late read-only
+  fault-status query passes after a job event with the pending vote held. An
+  earlier read caused a contained external abort; ASC readiness alone is
+  insufficient for that access.
 - [ ] Enforce GPU address spaces and native Memory ownership through UAT, the
   GPU translation mechanism. Do not assume the existing USB/MTP DART authority
   alone protects AGX. See architecture questions 1 and 3.
 - [ ] Build native AArch64 Mesa/Honeykrisp and prove a hardware-rendered target
   with checked pixels before exposing the backend to general applications.
 - [ ] Run the existing native wgpu device/output API and its texture, depth,
-  resize, synchronization and close fixtures; then real wgpu applications.
+  resize, synchronization and close fixtures; then real wgpu applications. The
+  native Honeykrisp provider and six AArch64 binaries pass CPU/link checks,
+  including an admission guard; their hardware runtime remains untested.
 - [ ] Extend the shared native GL/Surfman path for M2 and run GL/GLES shader,
   framebuffer, threaded-context, resize and drain fixtures, then Servo workloads.
+  A coherent GL/Zink/Honeykrisp archive set and actual frontend pass CPU/link
+  checks; runtime GL admission, presentation and pixels remain untested.
 - [ ] Accelerate Oscar composition and presentation. Measure the complete
   render-to-display path before retaining performance options or extra backends.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 
 The current Servo shell reference is `port/servo-browser-shell-20261110` at
-`0da6d452`. Its `toolchain/native-gl`, `toolchain/gl` and Surfman adapter are
+`2c7d6ac3`. Its `toolchain/native-gl`, `toolchain/gl` and Surfman adapter are
 shared infrastructure. The D700 candidate uses Zink over RADV; those commits are
 not integrated into this M2 branch. The first M2 candidate is the same context
 boundary over Honeykrisp. Direct Asahi Gallium GL remains an alternative to

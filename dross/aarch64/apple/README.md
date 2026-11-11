@@ -66,8 +66,9 @@ The private allocation and maintenance path also passes on hallow: complete
 16 KiB backing above 4 GiB is zeroed, survives loss of a child owner's handles,
 and is reclaimed only by an authorized quiescent scope. Translation invalidation
 has a separate capability and a fixed EL1 operation; allocation custody alone
-does not authorize it. The 64 MiB early pin budget must grow before admitting
-wgpu's normal 64/128 MiB allocation blocks.
+does not authorize it. The identified M2 scope now has a fixed 1 GiB budget.
+Native 64/128/256 MiB BO composition, full zero/pattern checks, exact trailing
+16 KiB boundaries, rights intersection and explicit release pass on hallow.
 
 A later bounded probe starts ASC and completes PPL handoff. Firmware creates
 root entries 0 and 1 after startup; index 2 remains free. Five inherited table
@@ -78,10 +79,41 @@ rendering. Firmware I/O mappings belong to the trusted AGX owner's fixed board
 policy; kernel interrupt controls must not be delegated as CPU MMIO to provide
 those firmware mappings.
 
+A subsequent native epoch publishes the owned context-0 tree and calibrated
+bootstrap graph while preserving those inherited entries. Actual read-only GPU
+queries report one cluster and ten enabled cores. RTKit v12 boots, and the two
+DeviceControl consumers advance to 1 and 2 after Initialize and UpdateIdleTS.
+Nine owned table pages and all backing remain pinned until full reset. Three
+SSH captures complete, USB/input services remain ready, and m1n1 returns after
+67.3 seconds. That run proves firmware control progress and submits no GPU job.
+The first attempt faulted on an early GPU-core status read before any UAT
+publication. That early access was removed. A separate read-only fault page now passes
+when queried after an actual job event while the submission vote remains held.
+
+The first native compute job also passes: owned VM1 has upper root zero, and
+Mesa's compiled fill shader writes all 32 expected values while preserving both
+16-byte guards. A firmware event and exact completion stamp agree. The owner
+retains all backing and its submission vote until full watchdog reset. This is
+real GPU execution, not yet Vulkan/wgpu/GL applications or rendered pixels.
+The first paired unmapped guard probes were inconclusive because they expected
+a hard fault. The copied firmware input actually enables shader soft faults
+(`fault_control=0xb`): unmapped stores are silently discarded. A repeat validates
+that input, the zero guard PTE, completion event/exact stamp and all 160 original
+bytes unchanged; the valid control still writes its expected values. This is a
+bounded shader-store check, not independent-VM or general firmware isolation.
+
+Actual calibrated tables agree on a 1,398,000 kHz maximum and ten enabled cores.
+The owner encodes the pinned 592-byte Mesa parameters with an independent C byte
+comparison. A separate read-only capability returns physical-counter nanoseconds
+from EL1; hallow samples pass a 10 ms elapsed-time check without changing EL0
+counter controls. The full render codec passes source/layout checks, and native
+Oscar wgpu binaries link through one admitted Honeykrisp provider. General
+client VM/BO mappings, native render execution and application acceptance remain
+in progress.
+
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
-evidence, while longer mixed-use and recovery acceptance remain open. The second is Wi-Fi and accelerated graphics, neither
-implemented yet. Keep the active checkout and its builds while development
+evidence, while longer mixed-use and recovery acceptance remain open. The second is Wi-Fi and accelerated graphics; neither is complete. Keep the active checkout and its builds while development
 continues.
 
 Evidence is in the primary checkout's `results/apple-m2/20261110-preflight/`.
@@ -102,6 +134,15 @@ retest. `shutdown-audit/` records the positive and negative VM lifecycle checks;
 `c-numbers-vm-1/` records native ARM numeric-runtime execution. The RV smoke's
 64-byte IPC heap-accounting failure also reproduces on the committed baseline;
 its controlled comparison is in `private-dma-audit/`. Its cause remains open.
+`agx-firmware-init-native-2/` records actual identity, owned UAT and RTKit control
+progress; attempt 1 retains the early-read failure. `agx-service/` records the
+restricted codec/lifetime/sync checks, and `native-agx-adapter/` records actual
+C marshalling and the complete Honeykrisp CPU/static link. Neither is GPU-job
+or application-isolation acceptance.
+`agx-bo-native-1/` records large composed backing; `agx-compute-native-1/`
+records the actual guarded GPU fill, and `agx-compute-deny-native-1/` preserves
+the inconclusive first guard probe. `native-zink/` records the coherent GL/HK
+CPU/link checks; `agx-native-rpc/` records real native envelope acceptance.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

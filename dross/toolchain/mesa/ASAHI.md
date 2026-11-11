@@ -61,6 +61,14 @@ The link fixture includes `libhk.a` whole to retain actual dispatch, then links
 its dependencies normally. Converting the public shared ICD to a static
 aggregate and including it whole repeats generated helper definitions.
 
+The [native AGX adapter](../native-agx/README.md) now supplies that OS boundary
+with actual capability RPC and strong platform discovery. Its qualified full
+Honeykrisp link has no unresolved symbols, and host fixtures execute the real
+C-to-wire projection. Use its `check.py` with the qualified Mesa archives and
+adapter staticlib. The adapter already includes the canonical C runtime/Rust
+std; do not also link the older standalone C-runtime archive. This carrier is
+still a CPU/link gate, with no native GPU or boot acceptance.
+
 The shared compiler boundary checks are `test_gpu_namespace.py`; they include
 real x86 and AArch64 ELF objects and preserve C++ member names. Set
 `DROSS_TEST_OBJCOPY` to the qualified absolute `llvm-objcopy` path and
@@ -69,3 +77,11 @@ is `c-runtime/tests/numbers.c`. Its parsing, classification and four FP rounding
 modes passed on the native C runtime under eight-core AArch64 HVF; evidence is
 `results/apple-m2/20261110-preflight/c-numbers-vm-1/`. This VM gate does not
 exercise the GPU or the AGX adapter.
+
+Native Oscar wgpu selects the [coherent Honeykrisp provider](../native-honeykrisp/README.md)
+on AArch64. It owns one attenuated alias of the explicitly delegated `gpu`
+connection, requires a real owner Hello before enumeration, and retains resources
+on unknown completion. x86 retains RADV and RISC-V retains its remote path. All
+six AArch64 fixtures pass static link checks; none has run on the M2 GPU yet.
+The separate native fill and paired soft-fault checks prove first compute only.
+General client mappings and render execution remain owner-backend work.
