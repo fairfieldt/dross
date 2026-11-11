@@ -3,6 +3,7 @@
 #![no_main]
 
 extern crate alloc;
+mod graphics;
 mod vfct;
 
 use dross_abi::rights;
@@ -37,7 +38,8 @@ fn main(boot: Handle) -> i32 {
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
     let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") &&
-        (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))));
+        (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))))
+        || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
     NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
     let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
     // Install the Unix service before any Linux process starts.
@@ -355,6 +357,14 @@ fn main(boot: Handle) -> i32 {
 /// Stop applications and presentation before asking gpud to prove DMA drain.
 fn drain_graphics() -> bool {
     GRAPHICS.with(|owners| {
+        // There is no AGX whole-owner stop/firmware proof yet. Refuse before
+        // stopping any other graphics owner; an idle client graph or process
+        // exit0 cannot substitute for that missing handshake. Keep init's real
+        // Process authority and the complete epoch until watchdog/reset.
+        if owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
+            println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
+            return false;
+        }
         for kind in ["oscar-launcher", "oscar-session", "trashcan", "gpud"] {
             for (name, process, control) in owners.iter_mut().filter(|(name, process, _)| *name == kind && process.0 != 0) {
                 let command: &[u8] = if kind == "gpud" { &1u32.to_le_bytes() } else { b"stop" };
@@ -726,6 +736,8 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         boot = boot.value("args", &args.argv[1..].join(" "));
     }
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
+    let retained_agx = graphics::resolved_agx_serve(&args.argv[0],
+        args.values.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let owner = if !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed) { None } else { match name {
         "gpud" if gpu_serve && !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
         "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => Some(("oscar-launcher", "control")),
@@ -739,6 +751,14 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     });
     match bootstrap::spawn(img, name, boot, cpu) {
         Ok(process) => {
+            if retained_agx {
+                // Zero is deliberately no stop endpoint, not a fake control.
+                // drain_graphics refuses this record before using any endpoint.
+                // The duplicate may exit0/be reaped; init retains the original.
+                GRAPHICS.with(|owners| owners.push((graphics::RETAINED_AGX, process, Handle(0))));
+                println!("graphics owner: apple-agxd serving without stop proof; Process custody retained");
+                return sys::dup(process, rights::ALL).ok();
+            }
             if let Some((owner, _)) = owner {
                 let control = private.expect("owner control");
                 if owner == "gpud" {
