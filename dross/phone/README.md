@@ -138,6 +138,15 @@ only a key reset gets the phone back. `fastboot` passes commands on, and denies 
 phone/stub/build.sh    # target/phone-stub.Image
 ```
 
+For the OnePlus 6 (enchilada), use `phone/stub/build.sh enchilada`, which writes
+`target/phone-stub-enchilada.Image` with a 1080×2280 framebuffer instead of the
+6T's 1080×2340. Test that variant with
+`DROSS_PHONE_BOARD=enchilada python3 phone/test_stub.py`. Both variants use
+`0x9d400000` and a 4320-byte stride; verify those against the handset before
+booting. Selecting the stub geometry does not adapt the 6T device tree or prove
+that the 6T firmware assumptions hold on the OnePlus 6. Use an enchilada tree
+and the phone's own firmware inventory for that board.
+
 It takes no input: fill the framebuffer at `0x9d400000`, draw one line of hex, wait 10 seconds, and issue PSCI `SYSTEM_RESET`
 with `smc`. The image contains no `hvc`. It runs at EL1 with the MMU off, from any 4 KiB-aligned address.
 
