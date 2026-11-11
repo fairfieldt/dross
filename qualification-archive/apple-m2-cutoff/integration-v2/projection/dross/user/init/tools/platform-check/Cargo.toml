@@ -1,0 +1,21 @@
+[package]
+name = "init-platform-check"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[features]
+default = []
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "platform-cpu-check"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../../../rt", default-features = false }

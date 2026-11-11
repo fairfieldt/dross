@@ -1,0 +1,10 @@
+[package]
+name="audio-cutoff-epoch-negative-control"
+version="0.1.0"
+edition="2024"
+[workspace]
+[features]
+audio-cutoff-fixture=[]
+[dependencies]
+dross-abi={path="../host/abi"}
+spin="0.10"

@@ -1,0 +1,9 @@
+# Generated minimal source projection; production source files are unchanged.
+[workspace]
+members=["kernel","abi","bootinfo","pmm","acpi","acpi-runtime","user/deck-power","user/rt","user/init"]
+resolver="2"
+[profile.dev]
+panic="abort"
+[profile.release]
+panic="abort"
+debug="line-tables-only"

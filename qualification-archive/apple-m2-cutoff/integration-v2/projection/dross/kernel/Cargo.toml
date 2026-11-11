@@ -1,0 +1,39 @@
+[package]
+name = "dross"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "dross"
+test = false
+bench = false
+
+[dependencies]
+bootinfo = { path = "../bootinfo" }
+acpi-tables = { path = "../acpi" }
+pmm = { path = "../pmm" }
+spin = "0.10"
+linked_list_allocator = "0.10"
+dross-abi = { path = "../abi" }
+acpi-runtime = { path = "../acpi-runtime",optional=true }
+deck-power = { path = "../user/deck-power",optional=true }
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "size_32", "unicode-basic-latin"] }
+
+rand_chacha = { version = "=0.3.1", default-features = false }
+rand_core = { version = "=0.6.4", default-features = false }
+
+[features]
+unix = [] # Compatibility spelling: all native mechanisms are unconditional.
+audit-test = []
+# Qualification only: hard-gated to QEMU RAM; kernel refuses Apple boards.
+audio-cutoff-fixture = []
+pm-probe = []
+pm-s3-test = ["audit-test","dep:acpi-runtime"]
+pm-platform-test = ["audit-test","dep:acpi-runtime","dep:deck-power"]
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
+
+[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
+fdt = "0.1.5"

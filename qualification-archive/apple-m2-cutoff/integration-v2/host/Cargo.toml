@@ -1,0 +1,10 @@
+[package]
+name="audio-cutoff-integration-model"
+version="0.1.0"
+edition="2024"
+[workspace]
+[features]
+audio-cutoff-fixture=[]
+[dependencies]
+dross-abi={path="abi"}
+spin="0.10"

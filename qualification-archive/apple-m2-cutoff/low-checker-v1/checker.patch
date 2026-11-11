@@ -1,0 +1,436 @@
+diff --git a/dross/user/apple-audio/tools/cutoff-low-check/README.md b/dross/user/apple-audio/tools/cutoff-low-check/README.md
+new file mode 100644
+--- /dev/null
++++ b/dross/user/apple-audio/tools/cutoff-low-check/README.md
+@@ -0,0 +1,51 @@
++# AP88 already-low checker
++
++This standalone native program uses the reviewed cutoff ABI. It verifies the
++exact low-only Resource, claims its one-use epoch on CPU0, rejects a bad epoch
++without poisoning it, arms the fixed 100 ms check, then records kernel expiry,
++GPIO/PMGR readbacks and close completion. It calls no high, codec, PCM or DMA
++operation. Action-start/readback timestamps bracket the kernel checked I/O;
++they are not an electrical edge or a physical speaker-mute measurement.
++
++For a root-controlled J413 composition after source review:
++
++```text
++native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0
++```
++
++Include the executable module and a coherently built kernel/init with the
++reviewed integration. No new init source or Linux ABI change is needed. The
++program receives only the descriptor; it closes an automatically supplied
++`pci` endpoint before claiming, if init supplies one. Do not give it I2C,
++physical/DMA, writable pinctrl or PMGR authority.
++
++Use the normal non-fixture kernel for hallow. Before the physical check, root
++must preserve the existing no-output state, verify AP88 is already low and
++GPIO forced-active, and keep the exact trusted AP166/PMGR owners retaining
++GPIO without off/reset/automatic gating. The whole-page owners remain TCB.
++The checker changes no power or pin mode. Kernel uncertainty retains backing
++and prevents further checks. Follow root's bounded boot/watchdog/recovery
++composition; this tool never controls hallow or recovery from the host.
++
++The `claimed`, `arm`, `expired`, `receipt` and `closed` records include the
++kernel epoch, fixed deadline, callback/lock/action/readback times, raw words,
++store counts and Gate metrics. A successful readback is only latch evidence.
++Do not derive a 250 ms protection or native high profile from it. Masked kernel
++teardown/lock bounds and actual codec SDZ behavior still need separate work.
++
++`check-cpu.py` builds this client against the committed reviewed ABI/RT and
++runs only its low sequence in the existing QEMU RAM fixture. Unused RAM-only
++test capabilities are closed before claim; no protected/high fixture entry
++is called. The helper requires explicit new work and persistent evidence
++paths and checks that the reviewed integration files remain exact:
++
++```sh
++python3 dross/user/apple-audio/tools/cutoff-low-check/check-cpu.py \
++  --repo /path/to/this-checkout \
++  --integration-handoff /path/to/cutoff-integration-2/handoff.json \
++  --work target/apple-m2/audio-cutoff/low-checker-cpu-N \
++  --evidence /path/to/primary/results/apple-m2/low-checker-cpu-N
++```
++
++The helper uses a separate Cargo target, no downloads or physical devices.
++Delete its generated work after consumption; preserve the evidence logs.
+diff --git a/dross/user/apple-audio/tools/cutoff-low-check/check-cpu.py b/dross/user/apple-audio/tools/cutoff-low-check/check-cpu.py
+new file mode 100644
+--- /dev/null
++++ b/dross/user/apple-audio/tools/cutoff-low-check/check-cpu.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python3
++"""Qualify only the already-low client over the reviewed kernel's QEMU RAM mode."""
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import time
++
++HERE=Path(__file__).resolve().parent
++
++def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
++def main():
++    ap=argparse.ArgumentParser(description=__doc__)
++    for key in ['repo','work','evidence','integration-handoff']:
++        ap.add_argument('--'+key,type=Path,required=True)
++    a=ap.parse_args();repo,work,out=a.repo.resolve(),a.work.resolve(),a.evidence.resolve()
++    if not HERE.is_relative_to(repo):ap.error('checker source must be in this checkout')
++    if work.exists()or not work.is_relative_to(repo/'target'):ap.error('--work must be NEW below this checkout target/')
++    if out.exists()or'results'not in out.parts or'target'in out.parts:ap.error('--evidence must be NEW persistent results/')
++    handoff=json.loads(a.integration_handoff.read_text())
++    for item in handoff['qualified_sources']:
++        if sha(repo/item['path'])!=item['after_sha256']:ap.error('reviewed integration changed: '+item['path'])
++    # Capture actual production build inputs. Kernel/ABI/runtime are read only;
++    # all generated artifacts use this task's separate target directory.
++    inputs={}
++    for group in ['kernel','abi','bootinfo','acpi','acpi-runtime','pmm','user/rt','user/init','user/deck-power']:
++        for p in(repo/'dross'/group).rglob('*'):
++            if p.is_file()and not any(s in {'target','__pycache__','.git'}for s in p.relative_to(repo).parts):inputs[str(p)]=sha(p)
++    for rel in ['dross/Cargo.toml','dross/Cargo.lock','dross/.cargo/config.toml','dross/user/user.ld','dross/rv64/module.py','dross/rv64/pack.py','dross/aarch64/image.py']:
++        inputs[str(repo/rel)]=sha(repo/rel)
++    own=[HERE/'native/Cargo.toml',HERE/'native/build.rs',HERE/'native/src/main.rs',Path(__file__)]
++    for p in own:inputs[str(p)]=sha(p)
++    work.mkdir(parents=True);out.mkdir(parents=True)
++    project=work/'client/dross/user/apple-audio/tools/cutoff-low-check/native'
++    shutil.copytree(HERE/'native',project)
++    # Same relative paths as the proposed Git source; borrowed dependencies are
++    # exact reviewed files in this checkout, never another checkout's target.
++    (work/'client/dross/user/rt').symlink_to(repo/'dross/user/rt',target_is_directory=True)
++    (work/'client/dross/abi').symlink_to(repo/'dross/abi',target_is_directory=True)
++    (work/'client/dross/user/user.ld').symlink_to(repo/'dross/user/user.ld')
++    env=dict(os.environ,RUSTFLAGS='-C link-arg=-zmax-page-size=4096')
++    commands=[];passed=False;checks={};started=time.monotonic()
++    def run(name,cmd,extra=None,timeout=60):
++        command=list(map(str,cmd));start=time.monotonic();build_env=dict(env,**(extra or{}))
++        with(out/(name+'.log')).open('w')as log:
++            result=subprocess.run(command,cwd=repo/'dross',env=build_env,stdout=log,stderr=subprocess.STDOUT,timeout=timeout)
++        commands.append({'name':name,'argv':command,'cwd':str(repo/'dross'),'RUSTFLAGS':build_env['RUSTFLAGS'],'DROSS_A64_INIT':build_env.get('DROSS_A64_INIT'),'status':result.returncode,'elapsed_seconds':time.monotonic()-start})
++        if result.returncode:raise RuntimeError(name+' failed; see log')
++    try:
++        run('client-lock',['cargo','generate-lockfile','--offline','--manifest-path',project/'Cargo.toml'])
++        run('build-init',['cargo','build','--offline','--locked','--release','-p','init','--target','aarch64-unknown-none','--target-dir',work/'cargo'])
++        run('build-client',['cargo','build','--offline','--locked','--release','--manifest-path',project/'Cargo.toml','--target','aarch64-unknown-none','--target-dir',work/'cargo'])
++        init=work/'init';client=work/'apple-audio-cutoff-low-check'
++        run('compact-init',[sys.executable,repo/'dross/rv64/module.py',work/'cargo/aarch64-unknown-none/release/init',init])
++        run('compact-client',[sys.executable,repo/'dross/rv64/module.py',work/'cargo/aarch64-unknown-none/release/apple-audio-cutoff-low-check',client])
++        run('build-ram-kernel',['cargo','build','--offline','--locked','--release','-p','dross','--features','audio-cutoff-fixture','--target','aarch64-unknown-none-softfloat','--target-dir',work/'cargo'],{'DROSS_A64_INIT':str(init)})
++        image=work/'kernel.Image'
++        run('kernel-image',[sys.executable,repo/'dross/aarch64/image.py',work/'cargo/aarch64-unknown-none-softfloat/release/dross',image])
++        conf=work/'init.conf';conf.write_text('native-check apple-audio-cutoff-low-check 0 @hardware/audio-cutoff-fixture=descriptor %cpu=0\nreboot\n')
++        bundle=work/'modules.bundle'
++        run('pack',[sys.executable,repo/'dross/rv64/pack.py',bundle,'init='+str(init),'apple-audio-cutoff-low-check='+str(client),'init.conf='+str(conf)])
++        run('serial',['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp','4','-m','512M','-kernel',image,'-initrd',bundle,'-nographic','-monitor','none','-no-reboot','-nic','none'],timeout=45)
++        text=(out/'serial.log').read_text()
++        checks={'low_sequence_pass':'AP88 LOW CHECK PASS: latch readback only; no speaker-mute or250ms proof'in text,
++                'normal_exit':'apple-audio-cutoff-low-check exited with Ok(0)'in text,
++                'clean_shutdown':'aarch64: shutdown (success)'in text,
++                'no_high_fixture_called':not any(x in text for x in ['actual capability/close/death wrappers','remote actual HANDLE_CLOSE during RAM high']),
++                'no_panic':not any(x in text for x in ['panicked at','panic on cpu','shutdown (failure)'])}
++        passed=all(checks.values())
++        if not passed:raise RuntimeError('low-only CPU acceptance failed; see serial.log')
++    finally:
++        changed=[p for p,s in inputs.items()if sha(Path(p))!=s]
++        artifacts={str(p.relative_to(work)):{'sha256':sha(p),'bytes':p.stat().st_size}for p in work.glob('*')if p.is_file()}
++        record={'passed':passed and not changed,'scope':'Actual4CPU A64 QEMU: standalone client only typed claim/epoch/query/fixed100ms already-low arm/expiry/close and readback receipts. RAM mode only; no high operation, codec/PCM/DMA/MMIO, native latency, physical speaker mute or250ms admission.','integration_handoff_sha256':sha(a.integration_handoff),'source_hashes':inputs,'source_changes':changed,'commands':commands,'checks':checks,'artifacts':artifacts,'client_lock':{'path':str(project/'Cargo.lock'),'sha256':sha(project/'Cargo.lock')}if(project/'Cargo.lock').exists()else None,'elapsed_seconds':time.monotonic()-started,'cleanup':'Task owns generated work; remove it after the last build/review consumer, preserve all primary logs.'}
++        (out/'acceptance.json').write_text(json.dumps(record,indent=2)+'\n')
++    assert passed and not changed
++    print('PASS standalone low-only typed client; RAM only')
++if __name__=='__main__':main()
+diff --git a/dross/user/apple-audio/tools/cutoff-low-check/native/Cargo.lock b/dross/user/apple-audio/tools/cutoff-low-check/native/Cargo.lock
+new file mode 100644
+--- /dev/null
++++ b/dross/user/apple-audio/tools/cutoff-low-check/native/Cargo.lock
+@@ -0,0 +1,55 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "apple-audio-cutoff-low-check"
++version = "0.1.0"
++dependencies = [
++ "dross-rt",
++]
++
++[[package]]
++name = "dross-abi"
++version = "0.1.0"
++
++[[package]]
++name = "dross-rt"
++version = "0.1.0"
++dependencies = [
++ "dross-abi",
++ "linked_list_allocator",
++]
++
++[[package]]
++name = "linked_list_allocator"
++version = "0.10.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
++dependencies = [
++ "spinning_top",
++]
++
++[[package]]
++name = "lock_api"
++version = "0.4.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
++
++[[package]]
++name = "scopeguard"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
++
++[[package]]
++name = "spinning_top"
++version = "0.2.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5b9eb1a2f4c41445a3a0ff9abc5221c5fcd28e1f13cd7c0397706f9ac938ddb0"
++dependencies = [
++ "lock_api",
++]
+diff --git a/dross/user/apple-audio/tools/cutoff-low-check/native/Cargo.toml b/dross/user/apple-audio/tools/cutoff-low-check/native/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/dross/user/apple-audio/tools/cutoff-low-check/native/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name="apple-audio-cutoff-low-check"
++version="0.1.0"
++edition="2024"
++license="GPL-2.0-or-later"
++publish=false
++[workspace]
++[[bin]]
++name="apple-audio-cutoff-low-check"
++path="src/main.rs"
++test=false
++bench=false
++[dependencies]
++dross-rt={path="../../../../rt"}
+diff --git a/dross/user/apple-audio/tools/cutoff-low-check/native/build.rs b/dross/user/apple-audio/tools/cutoff-low-check/native/build.rs
+new file mode 100644
+--- /dev/null
++++ b/dross/user/apple-audio/tools/cutoff-low-check/native/build.rs
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++fn main() {
++    let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
++    let script = manifest.join("../../../../user.ld").canonicalize().unwrap();
++    println!("cargo:rustc-link-arg-bins=-T{}", script.display());
++    println!("cargo:rerun-if-changed={}", script.display());
++}
+diff --git a/dross/user/apple-audio/tools/cutoff-low-check/native/src/main.rs b/dross/user/apple-audio/tools/cutoff-low-check/native/src/main.rs
+new file mode 100644
+--- /dev/null
++++ b/dross/user/apple-audio/tools/cutoff-low-check/native/src/main.rs
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! One already-low timing check. No codec/PCM/DMA/MMIO or high operation.
++#![no_std]
++#![no_main]
++extern crate alloc;
++use dross_rt::{
++    Error, Handle,
++    abi::{self, audio_cutoff as op, rights},
++    bootstrap::Bootstrap,
++    deadline::Deadline,
++    println, sys, thread,
++};
++dross_rt::main!(main);
++fn object_info(h: Handle) -> [u64; 6] {
++    let mut info = [0; 6];
++    sys::raw(
++        abi::sys::OBJECT_INFO,
++        [h.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0],
++    )
++    .unwrap();
++    info
++}
++fn show(label: &str, s: &op::Snapshot) {
++    println!(
++        "AP88 LOW {label}: epoch={} phase={} error={} gen={} armed={} due={} irq={} lock={} action_start={} readback={} pin={:#x}/{:#x} power={:#x}/{:#x} writes={}/{} wait_max={} hold_max={} cpu={} daif={:#x}",
++        s.epoch,
++        s.phase,
++        s.error,
++        s.generation,
++        s.armed_deadline_ns,
++        s.last_deadline_ns,
++        s.irq_entry_ns,
++        s.irq_lock_ns,
++        s.low_started_ns,
++        s.low_completed_ns,
++        s.pin_before,
++        s.pin_after,
++        s.power_before,
++        s.power_after,
++        s.low_writes,
++        s.high_writes,
++        s.max_gate_wait_ns,
++        s.max_gate_hold_ns,
++        s.last_gate_cpu,
++        s.last_gate_daif
++    );
++}
++fn active_gpio(raw: u64) -> bool {
++    raw & 255 == 255 && raw & ((1 << 31) | (1 << 28) | (1 << 11) | (1 << 10)) == 0
++}
++fn main(boot: Handle) -> i32 {
++    let b = Bootstrap::read(boot).unwrap();
++    sys::close(boot).unwrap();
++    assert_eq!(
++        b.handles.iter().filter(|(n, _)| n == "descriptor").count(),
++        1
++    );
++    for (name, handle) in &b.handles {
++        if name == "pci" {
++            sys::close(*handle).unwrap();
++        } else {
++            assert_eq!(name, "descriptor", "unexpected bootstrap capability");
++        }
++    }
++    let descriptor = b.handle("descriptor").expect("descriptor");
++    let d = Bootstrap::read(descriptor).unwrap();
++    sys::close(descriptor).unwrap();
++    let (scope, flags, fixture) = match d.value("profile") {
++        Some("j413-ap88-low-check-v1") => (
++            op::NATIVE_LOW_SCOPE,
++            op::FLAG_LOW_ONLY | op::FLAG_GPIO_PMGR_RAW_PAGE_TCB | op::FLAG_NO_NATIVE_HIGH_PROFILE,
++            false,
++        ),
++        Some("qemu-cutoff-ram-v1") => (
++            op::FIXTURE_SCOPE,
++            op::FLAG_LOW_ONLY | op::FLAG_RAM_ONLY | op::FLAG_NO_NATIVE_HIGH_PROFILE,
++            true,
++        ),
++        _ => panic!("unknown low-only profile"),
++    };
++    assert_eq!(
++        d.handles.iter().filter(|(n, _)| n == "cutoff-low").count(),
++        1
++    );
++    let low = d.handle("cutoff-low").unwrap();
++    if fixture {
++        assert_eq!(d.handles.len(), 4);
++        // The shared RAM fixture also contains unused test capabilities. This
++        // program closes them before CLAIM; it never claims/calls their APIs.
++        for name in ["cutoff-owner", "cutoff-close-owner", "fixture-progress"] {
++            let extra = d.handle(name).expect("exact RAM fixture capsule");
++            assert_ne!(extra, low);
++            sys::close(extra).unwrap();
++        }
++    } else {
++        assert_eq!(d.handles.len(), 1)
++    }
++    let info = object_info(low);
++    assert_eq!(
++        (info[0], info[1], info[2], info[3], info[5]),
++        (
++            8,
++            (rights::READ | rights::WRITE | rights::TRANSFER) as u64,
++            1,
++            11,
++            scope
++        )
++    );
++    let epoch = sys::audio_cutoff_claim(low).unwrap();
++    assert_eq!(epoch, 1);
++    assert_eq!(object_info(low)[1], (rights::READ | rights::WRITE) as u64);
++    let initial = sys::audio_cutoff_query(low, epoch).unwrap();
++    show("claimed", &initial);
++    assert_eq!(
++        (initial.version, initial.scope, initial.flags),
++        (op::VERSION, scope, flags)
++    );
++    assert_eq!(
++        (
++            initial.epoch,
++            initial.phase,
++            initial.error,
++            initial.generation
++        ),
++        (epoch, 1, 0, 0)
++    );
++    assert_eq!(
++        (
++            initial.armed_deadline_ns,
++            initial.low_writes,
++            initial.high_writes
++        ),
++        (0, 0, 0)
++    );
++    assert_eq!(
++        sys::audio_cutoff_low_check(low, 0),
++        Err(Error::AccessDenied)
++    );
++    let after_rejection = sys::audio_cutoff_query(low, epoch).unwrap();
++    assert_eq!(
++        (
++            after_rejection.phase,
++            after_rejection.generation,
++            after_rejection.low_writes,
++            after_rejection.high_writes
++        ),
++        (1, 0, 0, 0)
++    );
++    let before = sys::clock();
++    let deadline = sys::audio_cutoff_low_check(low, epoch).unwrap();
++    let returned = sys::clock();
++    assert!(returned >= before);
++    assert!(deadline >= before.checked_add(op::LOW_CHECK_NS).unwrap());
++    assert!(deadline <= returned.checked_add(op::LOW_CHECK_NS).unwrap());
++    println!(
++        "AP88 LOW arm: requested={} returned={} due={} fixed_ns={} ram_only={}",
++        before,
++        returned,
++        deadline,
++        op::LOW_CHECK_NS,
++        fixture
++    );
++    // Userspace may be delayed. The static kernel timer, not this sleep/query,
++    // performs expiry. No polling cadence or wall-time bound is inferred here.
++    thread::sleep_until(Deadline::at_monotonic_ns(
++        deadline.saturating_add(20_000_000),
++    ));
++    let s = sys::audio_cutoff_query(low, epoch).unwrap();
++    show("expired", &s);
++    assert_eq!((s.version, s.scope, s.flags), (op::VERSION, scope, flags));
++    assert_eq!((s.epoch, s.phase, s.error, s.generation), (epoch, 3, 0, 1));
++    assert_eq!((s.armed_deadline_ns, s.last_deadline_ns), (0, deadline));
++    assert_eq!((s.low_writes, s.high_writes), (1, 0));
++    assert!(s.irq_entry_ns > 0 && s.irq_entry_ns <= s.irq_lock_ns);
++    assert!(s.irq_lock_ns <= s.low_started_ns && s.low_started_ns <= s.low_completed_ns);
++    assert!(s.low_started_ns >= deadline);
++    assert_eq!(s.pin_before & 1, 0);
++    assert_eq!(s.pin_after, s.pin_before);
++    assert_eq!((s.pin_after >> 5) & 3, 0);
++    assert_eq!((s.pin_after >> 1) & 7, 1);
++    assert_eq!(s.pin_after & (1 << 21), 0);
++    assert!(active_gpio(s.power_before) && active_gpio(s.power_after));
++    println!(
++        "AP88 LOW receipt: action_readback_late_ns={} latch_only=1",
++        s.low_completed_ns - deadline
++    );
++    let close_before = sys::clock();
++    sys::close(low).unwrap();
++    let close_after = sys::clock();
++    assert_eq!(sys::audio_cutoff_query(low, epoch), Err(Error::BadHandle));
++    println!(
++        "AP88 LOW closed: before={} after={} status=0",
++        close_before, close_after
++    );
++    println!("AP88 LOW CHECK PASS: latch readback only; no speaker-mute or250ms proof");
++    0
++}

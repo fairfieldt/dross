@@ -1,0 +1,137 @@
+//! Resources: the right to reach a range of something the kernel guards. init gets one root of each kind and
+//! hands out narrower ones (`RESOURCE_SUB`).
+
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use dross_abi::Error;
+use spin::Mutex;
+
+/// Live MSIs by their number in the Irq resource space, sorted: a resource lets its holders have one live MSI per
+/// number it covers, so `RESOURCE_SUB` hands out a quota. An entry goes with its interrupt, noticed at the next
+/// allocation.
+static MSIS: Mutex<Vec<(u64, Weak<crate::irq::Interrupt>)>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Physical address ranges outside RAM (device registers, firmware tables): `MEM_PHYSICAL`.
+    Physical,
+    /// I/O ports: `IOPORT_ENABLE`.
+    IoPort,
+    /// Platform interrupt sources (wired), or MSI allocation authority on x86.
+    Irq,
+    /// The IOMMU: attaching devices to DMA domains.
+    Iommu,
+    /// A device/stream group on an SoC, without a PCI BDF namespace.
+    SocDma,
+    /// Explicit trust in a coherent bus master without DMA address isolation.
+    /// Allocation backing is retained until authorized, quiescent reclamation.
+    PhysicalDma,
+    /// One nonzero allocation-custody scope for a trusted coherent DMA owner.
+    /// Not an IOMMU: its owner enforces device/client address-space isolation.
+    /// There is no root grant; the platform issues only exact scopes (size 1).
+    PrivateDma,
+    /// Exact platform-issued maintenance scope. This permits only its fixed
+    /// privileged translation invalidate, not DMA allocation or IOMMU mappings.
+    DeviceMaintenance,
+    /// Exact platform-issued T8112 GPU timestamp scope. There is no root grant;
+    /// it permits only a read of physical-counter nanoseconds, not controls.
+    DeviceTimestamp,
+    /// One exact fixed actuator scope; no root/sub/raw MMIO/DMA/IRQ authority.
+    AudioCutoff,
+    /// Reset, power off, ending a QEMU run.
+    System,
+}
+
+pub struct Resource {
+    pub kind: Kind,
+    pub base: u64,
+    pub size: u64,
+}
+
+impl Resource {
+    pub const fn root(kind: Kind, size: u64) -> Resource {
+        Resource { kind, base: 0, size }
+    }
+
+    pub fn covers(&self, base: u64, size: u64) -> bool {
+        base >= self.base && base.checked_add(size).is_some_and(|e| e <= self.base + self.size)
+    }
+
+    pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
+        if self.kind == Kind::AudioCutoff { return Err(Error::AccessDenied); }
+        if size == 0 || !self.covers(base, size) {
+            return Err(Error::OutOfRange);
+        }
+        Ok(Resource { kind: self.kind, base, size })
+    }
+
+    /// Counts `irq` against this Irq resource's range: `NoResources` once it has one live MSI per number it covers.
+    pub fn charge_msi(&self, irq: &Arc<crate::irq::Interrupt>) -> Result<(), Error> {
+        if self.kind != Kind::Irq {
+            return Err(Error::WrongType);
+        }
+        let mut msis = MSIS.lock();
+        msis.retain(|(_, live)| live.strong_count() != 0);
+        let end = self.base + self.size;
+        let first = msis.partition_point(|&(number, _)| number < self.base);
+        let mut number = self.base;
+        let mut at = first;
+        while at < msis.len() && msis[at].0 == number {
+            number += 1;
+            at += 1;
+        }
+        if number >= end {
+            return Err(Error::NoResources);
+        }
+        msis.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        msis.insert(at, (number, Arc::downgrade(irq)));
+        Ok(())
+    }
+
+    pub fn check(&self, kind: Kind, base: u64, size: u64) -> Result<(), Error> {
+        if self.kind != kind {
+            return Err(Error::WrongType);
+        }
+        if !self.covers(base, size) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+
+    pub fn private_dma_domain(&self) -> Result<u64, Error> {
+        if self.kind != Kind::PrivateDma {
+            return Err(Error::WrongType);
+        }
+        if self.base == 0 || self.size != 1 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.base)
+    }
+
+    pub fn device_maintenance_scope(&self) -> Result<u64, Error> {
+        if self.kind != Kind::DeviceMaintenance {
+            return Err(Error::WrongType);
+        }
+        if self.base == 0 || self.size != 1 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.base)
+    }
+
+    pub fn audio_cutoff_scope(&self)->Result<u64,Error>{
+        if self.kind!=Kind::AudioCutoff{return Err(Error::WrongType)}
+        let admitted=self.base==dross_abi::audio_cutoff::NATIVE_LOW_SCOPE;
+        #[cfg(feature="audio-cutoff-fixture")]
+        let admitted=admitted||matches!(self.base,dross_abi::audio_cutoff::FIXTURE_SCOPE|dross_abi::audio_cutoff::FIXTURE_OWNER_SCOPE|dross_abi::audio_cutoff::FIXTURE_CLOSE_SCOPE);
+        if !admitted||self.size!=1{return Err(Error::AccessDenied)}Ok(self.base)
+    }
+    pub fn device_timestamp_scope(&self) -> Result<u64, Error> {
+        if self.kind != Kind::DeviceTimestamp {
+            return Err(Error::WrongType);
+        }
+        if self.base != 0x8112 || self.size != 1 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.base)
+    }
+}
