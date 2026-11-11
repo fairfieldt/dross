@@ -13,6 +13,10 @@ pub mod io;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (exact DeviceTimestamp resource READ), other operands zero.
+    /// Return the platform-selected device's physical-counter nanoseconds;
+    /// grants no counter controls, arbitrary sysreg or physical-address query.
+    pub const DEVICE_TIMESTAMP: u64 = 116;
     /// (exact DeviceMaintenance resource WRITE), other operands zero.
     /// Perform the platform's one fixed device translation invalidate sequence;
     /// grants neither address mapping nor arbitrary register/instruction access.

@@ -186,6 +186,17 @@ fn device_translation_invalidate(
     invalidate(scope).map(|_| 0)
 }
 
+fn device_timestamp(
+    p: &Arc<Process>,
+    a: [u64; 6],
+    read: impl FnOnce(u64) -> R,
+) -> R {
+    let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+    let scope = resource.device_timestamp_scope()?;
+    if a[1..].iter().any(|&operand| operand != 0) { return Err(Error::InvalidArgs); }
+    read(scope)
+}
+
 #[cfg(feature = "audit-test")]
 pub(crate) fn audit_private_dma_publication() {
     use crate::{account::Account, resource::Resource};
@@ -282,6 +293,64 @@ pub(crate) fn audit_device_maintenance() {
     drop(p);
     assert_eq!(account.stats()[0], 0);
     crate::println!("device maintenance: exact-scope authority and fixed operands passed");
+}
+
+#[cfg(feature = "audit-test")]
+pub(crate) fn audit_device_timestamp() {
+    use crate::{account::Account, resource::Resource};
+    let account = Account::new(1 << 20);
+    let p = Process::new_in("device-timestamp-authority", account.clone()).unwrap();
+    let singleton = Arc::new(Resource { kind: Kind::DeviceTimestamp, base: 0x8112, size: 1 });
+    let valid = p.handles.lock().insert(Entry::with_rights(Object::Resource(singleton.clone()), rights::READ)).unwrap() as u64;
+    let alias = p.handles.lock().insert(Entry::with_rights(Object::Resource(singleton), rights::READ)).unwrap() as u64;
+    let scope = |kind, base, size, access| p.handles.lock().insert(Entry::with_rights(
+        Object::Resource(Arc::new(Resource { kind, base, size })), access)).unwrap() as u64;
+    let private = scope(Kind::PrivateDma, 0x8112, 1, rights::READ);
+    let maintenance = scope(Kind::DeviceMaintenance, 0x8112, 1, rights::READ | rights::WRITE);
+    let write_only = scope(Kind::DeviceTimestamp, 0x8112, 1, rights::WRITE);
+    let zero = scope(Kind::DeviceTimestamp, 0, 1, rights::READ);
+    let wrong = scope(Kind::DeviceTimestamp, 0x8113, 1, rights::READ);
+    let broad = scope(Kind::DeviceTimestamp, 0x8112, 2, rights::READ);
+    let empty = scope(Kind::DeviceTimestamp, 0x8112, 0, rights::READ);
+    let wrong_object = p.handles.lock().insert(Entry::with_rights(
+        Object::Notification(Arc::new(Notification::new().unwrap())), rights::READ)).unwrap() as u64;
+    for (handle, error) in [(0, Error::BadHandle), (valid | (1 << 32), Error::BadHandle),
+        (private, Error::WrongType), (maintenance, Error::WrongType), (wrong_object, Error::WrongType),
+        (write_only, Error::AccessDenied), (zero, Error::AccessDenied), (wrong, Error::AccessDenied),
+        (broad, Error::AccessDenied), (empty, Error::AccessDenied)] {
+        assert_eq!(device_timestamp(&p, [handle, 0, 0, 0, 0, 0], |_| panic!("unauthorized counter read")), Err(error));
+    }
+    for index in 1..6 {
+        let mut operands = [valid, 0, 0, 0, 0, 0];
+        operands[index] = 1;
+        assert_eq!(device_timestamp(&p, operands, |_| panic!("arbitrary timestamp operand")), Err(Error::InvalidArgs));
+    }
+    let mut calls = 0;
+    for handle in [valid, alias] {
+        // This closure checks only authority/return-value dispatch, not an
+        // emulated device timer. Actual hardware reads use the platform hook.
+        assert_eq!(device_timestamp(&p, [handle, 0, 0, 0, 0, 0], |id| {
+            assert_eq!(id, 0x8112);
+            calls += 1;
+            Ok(u64::MAX)
+        }), Ok(u64::MAX));
+    }
+    assert_eq!(calls, 2);
+    for error in [Error::NotSupported, Error::OutOfRange] {
+        assert_eq!(device_timestamp(&p, [valid, 0, 0, 0, 0, 0], |_| Err(error)), Err(error));
+    }
+    // No platform issues this scope, so the real backend must reject it before
+    // executing a physical-counter instruction on any supported architecture.
+    assert_eq!(crate::platform::device_timestamp(u64::MAX), Err(Error::NotSupported));
+    // Boot audits run before platform capsules are issued. Even an otherwise
+    // exact test capability cannot read a device counter without that gate.
+    assert_eq!(device_timestamp(&p, [valid, 0, 0, 0, 0, 0], crate::platform::device_timestamp), Err(Error::NotSupported));
+    crate::platform::device_timestamp::audit_math();
+    let dropped = p.handles.lock().clear();
+    drop(dropped);
+    drop(p);
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("device timestamp: readonly exact-scope authority, fixed operands and checked 24MHz nanoseconds passed");
 }
 
 fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActions>, Error> {
@@ -1608,6 +1677,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
         sys::DEVICE_TRANSLATION_INVALIDATE => device_translation_invalidate(&p, a, crate::platform::device_translation_invalidate),
+        sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             #[cfg(target_arch = "aarch64")]

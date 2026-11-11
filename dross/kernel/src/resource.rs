@@ -33,6 +33,9 @@ pub enum Kind {
     /// Exact platform-issued maintenance scope. This permits only its fixed
     /// privileged translation invalidate, not DMA allocation or IOMMU mappings.
     DeviceMaintenance,
+    /// Exact platform-issued T8112 GPU timestamp scope. There is no root grant;
+    /// it permits only a read of physical-counter nanoseconds, not controls.
+    DeviceTimestamp,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -107,6 +110,16 @@ impl Resource {
             return Err(Error::WrongType);
         }
         if self.base == 0 || self.size != 1 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.base)
+    }
+
+    pub fn device_timestamp_scope(&self) -> Result<u64, Error> {
+        if self.kind != Kind::DeviceTimestamp {
+            return Err(Error::WrongType);
+        }
+        if self.base != 0x8112 || self.size != 1 {
             return Err(Error::AccessDenied);
         }
         Ok(self.base)

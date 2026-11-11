@@ -245,6 +245,17 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
         ));
     }
+    // Source fault diagnostics are permitted only after GPU work has powered
+    // the core domain. This separate RO page must never enter early ID probing.
+    let base = 0x204017000;
+    super::devices::delegate_mmio_window(base, 4096);
+    description.push_str(&format!(
+        "@gpu-fault-after-job\ngpu-fault-after-job-base {base}\ngpu-fault-after-job-size 4096\n"
+    ));
+    grants.push(Entry::with_rights(
+        Object::Memory(Arc::new(Memory::device(base, 4096))),
+        rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
+    ));
     // Physical addresses are intentionally visible only to this trusted owner.
     // The scope labels pinned allocations; it does not supply GPU isolation.
     // init delegates this handle only to apple-agxd, never to applications.
@@ -260,6 +271,15 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
         size: 1,
     }))));
     description.push_str("@translation-maintenance\n");
+    grants.push(Entry::with_rights(
+        Object::Resource(Arc::new(Resource {
+            kind: Kind::DeviceTimestamp,
+            base: OWNER_SCOPE,
+            size: 1,
+        })),
+        rights::READ | rights::DUPLICATE | rights::TRANSFER,
+    ));
+    description.push_str("@timestamp\n");
     let (producer, consumer) = ChannelEnd::pair();
     producer
         .write(Message::new(description.into_bytes(), grants))
@@ -281,6 +301,34 @@ pub fn private_dma_budget(scope: u64) -> u64 {
     } else {
         dross_abi::dma::private::MAX_PINNED
     }
+}
+
+/// Modern Asahi GET_TIME uses physical-counter nanoseconds, not CNTVCT or
+/// dross's scheduler epoch. EL1 access is established by a64_to_el1; EL0's
+/// CNTKCTL policy remains unchanged. No register selector is accepted.
+pub fn timestamp(scope: u64) -> Result<u64, dross_abi::Error> {
+    use crate::platform::device_timestamp::{M2_COUNTER_HZ, m2_physical_ns};
+    if scope != OWNER_SCOPE || !PRESENT.load(Ordering::Acquire) {
+        return Err(dross_abi::Error::NotSupported);
+    }
+    let frequency: u64;
+    // SAFETY: CNTFRQ is an architectural read; reject an unsupported frequency
+    // before the platform-specific physical timestamp instruction below.
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency,
+            options(nomem, nostack, preserves_flags));
+    }
+    if frequency != M2_COUNTER_HZ {
+        return Err(dross_abi::Error::NotSupported);
+    }
+    let raw: u64;
+    // SAFETY: fixed read only, after exact T8112/G14G capsule/frequency gates.
+    // ISB orders the counter read; this never changes counter access controls.
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntpct_el0", out(reg) raw,
+            options(nomem, nostack, preserves_flags));
+    }
+    m2_physical_ns(raw, frequency)
 }
 
 /// G14's system-connected UAT observes outer-shareable invalidation. One

@@ -1,4 +1,15 @@
 //! Execution mechanisms supplied by the selected board/firmware backend.
+pub(crate) mod device_timestamp;
+
+/// Read one platform-selected device timer. Authority is checked separately;
+/// unsupported boards must not fall back to the scheduler's virtual counter.
+pub fn device_timestamp(scope: u64) -> Result<u64, dross_abi::Error> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::board::device_timestamp(scope);
+    #[cfg(not(target_arch = "aarch64"))]
+    { let _ = scope; Err(dross_abi::Error::NotSupported) }
+}
+
 /// Fixed backing budget for a validated device's private allocation-custody
 /// scope. This is allocation policy, not DMA or translation authority.
 pub fn private_dma_budget(scope: u64) -> u64 {

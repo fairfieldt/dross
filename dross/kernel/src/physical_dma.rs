@@ -178,6 +178,7 @@ pub fn audit_test() {
     audit_private();
     crate::syscall::audit_private_dma_publication();
     crate::syscall::audit_device_maintenance();
+    crate::syscall::audit_device_timestamp();
     assert_eq!(PRIVATE_BYTES.load(Ordering::Acquire), 0);
     assert!(PRIVATE_PINNED.lock().is_empty());
     let after = (crate::heap::stats().2, crate::mem::stack_reclaim_pending(), crate::ipc::collection_due().is_some());

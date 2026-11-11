@@ -202,6 +202,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::SocDma => 7,
                         Kind::PrivateDma => 8,
                         Kind::DeviceMaintenance => 9,
+                        Kind::DeviceTimestamp => 10,
                     },
                 ),
                 _ => (0, 0, 0),

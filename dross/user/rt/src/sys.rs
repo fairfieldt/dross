@@ -546,6 +546,12 @@ pub fn device_translation_invalidate(resource: Handle) -> Result<()> {
     syscall(n::DEVICE_TRANSLATION_INVALIDATE, [resource.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
 }
 
+/// Read physical-counter nanoseconds through an exact platform-issued device
+/// timestamp capability. Grants no register selection or counter controls.
+pub fn device_timestamp(resource: Handle) -> Result<u64> {
+    syscall(n::DEVICE_TIMESTAMP, [resource.0 as u64, 0, 0, 0, 0, 0])
+}
+
 /// Copy immutable target-native extended state; this does not delegate write authority.
 pub fn execution_read(snapshot: Handle, offset: u64, bytes: &mut [u8]) -> Result<()> {
     syscall(n::EXECUTION_READ, [snapshot.0 as u64,offset,bytes.as_mut_ptr() as u64,bytes.len() as u64,0,0]).map(|_|())
