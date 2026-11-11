@@ -49,6 +49,9 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     usb_resources(fdt, text, handles);
     mtp_resources(fdt, text, handles);
     smc_resources(fdt, text, handles);
+    super::pmgr::resources(fdt, text, handles);
+    super::pcie_inventory::resources(fdt, text, handles);
+    super::audio::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
     super::gpu::resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {

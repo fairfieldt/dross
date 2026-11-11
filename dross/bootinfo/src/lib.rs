@@ -8,6 +8,7 @@
 #![no_std]
 
 pub mod fu740;
+pub mod apple_pmgr;
 pub mod direct_map;
 pub mod fdt_nop;
 pub mod fdt_seed;

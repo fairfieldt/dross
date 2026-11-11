@@ -1,0 +1,25 @@
+[package]
+name = "apple-audio"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[features]
+default = []
+native = ["dep:dross-rt", "dross-rt/runtime", "dep:apple-pmgr"]
+
+[[bin]]
+name = "apple-audio"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false, optional = true }
+apple-pmgr = { path = "../apple-pmgr", default-features = false, optional = true }
+
+[dev-dependencies]
+bootinfo = { path = "../../bootinfo" }
+fdt = "=0.1.5"

@@ -1,0 +1,21 @@
+[package]
+name = "pmgr-cpu-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[workspace]
+
+[dependencies]
+apple-pmgr = { path = "../..", default-features = false }
+dross-rt = { path = "../../../rt" }
+dross-abi = { path = "../../../../abi" }
+
+[[bin]]
+name = "pmgr-cpu-check"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+debug = 0

@@ -45,6 +45,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-audio"
+version = "0.1.0"
+dependencies = [
+ "apple-pmgr",
+ "bootinfo",
+ "dross-abi",
+ "dross-rt",
+ "fdt",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [
@@ -52,6 +63,16 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "usbd",
+]
+
+[[package]]
+name = "apple-pmgr"
+version = "0.1.0"
+dependencies = [
+ "bootinfo",
+ "dross-abi",
+ "dross-rt",
+ "fdt",
 ]
 
 [[package]]

@@ -1,0 +1,31 @@
+{
+  "scope": "T8112/J413 read-only host/capsule first; no mutable PCIe or DMA admission",
+  "inputs": {
+    "t8112-j413.dts": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/arch/arm64/boot/dts/apple/t8112-j413.dts",
+      "sha256": "785ccc1b9e77f4e3a84be01fd3baf672c3b4ed210fdaa916e7218f0f6252812a",
+      "bytes": 16558
+    },
+    "t8112.dtsi": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/arch/arm64/boot/dts/apple/t8112.dtsi",
+      "sha256": "d135e4a61224f888f2ff9b88733db9b1407e9c0390bc0d667f034462826d74e0",
+      "bytes": 73095
+    },
+    "t8112-pmgr.dtsi": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/arch/arm64/boot/dts/apple/t8112-pmgr.dtsi",
+      "sha256": "98b2dec7265bf2cdf562eae02c35ebea5ef78b7c08f71965927b127b980e0174",
+      "bytes": 34554
+    },
+    "m1n1-pcie.c": {
+      "revision": "cf37927d6bf47c502136e7d2c9e61f946b0b8745",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/pcie.c",
+      "sha256": "c0b55722004a67814d961dcbe6dd4bacb07af32e9347b8d4d810ce45d795a6cd",
+      "bytes": 33301
+    },
+    "linux-pcie-apple.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/pci/controller/pcie-apple.c",
+      "sha256": "215a0d4d7042bab30b769f2877d3905582d25fc9991e56382a510f3eb134453c",
+      "bytes": 172937
+    }
+  }
+}

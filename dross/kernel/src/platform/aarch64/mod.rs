@@ -4,6 +4,9 @@ mod devices;
 mod map;
 mod watchdog;
 mod gpu;
+mod pmgr;
+mod pcie_inventory;
+mod audio;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]

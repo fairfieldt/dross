@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#![no_std]
+#![no_main]
+extern crate alloc;
+use dross_rt::{Handle, bootstrap::Bootstrap};
+dross_rt::main!(main);
+fn main(handle: Handle) -> i32 {
+    let boot = Bootstrap::read(handle).expect("audio bootstrap");
+    match apple_audio::native::Owner::from_bootstrap(&boot) {
+        Ok(mut owner) => {
+            owner.inventory();
+            owner.retain()
+        }
+        Err(error) => {
+            dross_rt::println!("audio: bootstrap unavailable {error:?}; retaining epoch");
+            loop {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(1));
+            }
+        }
+    }
+}

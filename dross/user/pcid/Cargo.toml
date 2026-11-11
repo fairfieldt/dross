@@ -21,6 +21,13 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "apple-pcie-inventory"
+path = "src/bin/apple-inventory.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
