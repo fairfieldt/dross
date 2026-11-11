@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Initial-boot SID2 deny only. No power, DMA mapping, wake or reclaim API.
+mod admission;
+mod bootstrap;
+mod control;
+mod core;
+mod native;
+use crate::{object::Entry, process::Process};
+use alloc::sync::Arc;
+pub(crate) use bootstrap::resources;
+use dross_abi::{Error, sio_admac_deny as abi};
+pub(crate) use native::{handle_fault, kernel_mmio_owned, owns_irq};
+pub(crate) fn home() -> Result<(), Error> {
+    control::Controller::<native::Native>::home()
+}
+pub(crate) fn request(p: &Arc<Process>, h: u32, op: u64, epoch: u64) -> Result<u64, Error> {
+    home()?;
+    native::controller()
+        .ok_or(Error::NotSupported)?
+        .request(p, h, op, epoch)
+}
+pub(crate) fn query(p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapshot, Error> {
+    home()?;
+    native::controller()
+        .ok_or(Error::NotSupported)?
+        .query(p, h, epoch)
+}
+pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) {
+    if let Some(c) = native::controller() {
+        c.handle_closed(p, h, e)
+    }
+}
+pub(crate) fn process_dying(p: &Process) {
+    if let Some(c) = native::controller() {
+        c.process_dying(p)
+    }
+}

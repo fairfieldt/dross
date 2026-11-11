@@ -93,6 +93,7 @@ impl Process {
     pub(crate) fn begin_dying(&self)->bool{
         let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
         crate::platform::audio_cutoff_process_dying(self);
+        crate::platform::sio_admac_deny_process_dying(self);
         crate::platform::pcie_dma_process_dying(self);idle
     }
     pub fn live_threads(&self) -> u32 {
@@ -200,6 +201,7 @@ impl Process {
         };
         if last {
             crate::platform::audio_cutoff_process_dying(self);
+        crate::platform::sio_admac_deny_process_dying(self);
         crate::platform::pcie_dma_process_dying(self);
             self.release_references();
         }
