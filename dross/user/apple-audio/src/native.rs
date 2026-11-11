@@ -2,7 +2,7 @@
 //! Sole native adapter. All mappings and PMGR custody remain alive after the
 //! bounded inventory, including on failure; there is no device-stop proof.
 extern crate alloc;
-use crate::{Bus, i2c, pins, probe};
+use crate::{Bus, controller, i2c, pins, probe};
 use alloc::format;
 use dross_abi::{io, rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
@@ -10,6 +10,131 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 pub struct DeviceRegisters {
     base: u64,
     _memory: Handle,
+}
+
+impl controller::Hardware for Owner {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn observe(
+        &mut self,
+        bus: Bus,
+        deadline: u64,
+        clock: &mut controller::Clock,
+    ) -> Result<controller::Admission, controller::Kind> {
+        let mut states = [controller::Power {
+            raw: 0,
+            uncertain: true,
+            measured_ns: 0,
+        }; 2];
+        let domain = if bus == Bus::I2c1 {
+            apple_pmgr::Domain::I2c1
+        } else {
+            apple_pmgr::Domain::I2c3
+        };
+        for (index, domain) in [apple_pmgr::Domain::Gpio, domain].into_iter().enumerate() {
+            let start = clock.observe(sys::clock(), deadline)?;
+            let result = self.power.read_state(domain, deadline);
+            let end = clock.observe(sys::clock(), deadline)?;
+            let result = result.map_err(|_| controller::Kind::Power)?;
+            if result.measured_ns < start || result.measured_ns > end {
+                return Err(controller::Kind::Stale);
+            }
+            if !pins::stable_gpio_state(result.raw, result.uncertain) {
+                dross_rt::println!("audio-controller: {domain:?} power refused actual={result:?}");
+                return Err(controller::Kind::Power);
+            }
+            states[index] = controller::Power {
+                raw: result.raw,
+                uncertain: result.uncertain,
+                measured_ns: result.measured_ns,
+            };
+        }
+        // No EnsureOn or pin store. Both powers must already be stable before
+        // reading the GPIO bank or touching the selected controller.
+        let mut raw = [0; 5];
+        for (value, pin) in raw.iter_mut().zip(pins::OBSERVED_PINS) {
+            clock.observe(sys::clock(), deadline)?;
+            io::device_fence();
+            *value = io::read32(self.pinctrl_view + 4 * pin as u64);
+            io::device_fence();
+            clock.observe(sys::clock(), deadline)?;
+        }
+        Ok(controller::Admission {
+            gpio: states[0],
+            i2c: states[1],
+            pins: pins::Snapshot { raw },
+        })
+    }
+    fn read(&mut self, bus: Bus, field: controller::Field) -> Result<u32, controller::Kind> {
+        let index = if bus == Bus::I2c1 { 0 } else { 1 };
+        i2c::Registers::read32(self.controllers[index].controller_only_io(), field.offset())
+            .map_err(|_| controller::Kind::Io)
+    }
+    fn write(
+        &mut self,
+        bus: Bus,
+        action: controller::Action,
+        deadline: u64,
+        clock: &mut controller::Clock,
+    ) -> Result<(), controller::Kind> {
+        struct Access<'a>(&'a mut DeviceRegisters);
+        impl controller::StoreIo for Access<'_> {
+            fn now(&mut self) -> u64 {
+                sys::clock()
+            }
+            fn prepare_store(&mut self) -> Result<(), controller::Kind> {
+                io::device_fence();
+                Ok(())
+            }
+            fn store(&mut self, action: controller::Action) -> Result<(), controller::Kind> {
+                io::write32(self.0.base + action.offset() as u64, action.value());
+                io::device_fence();
+                Ok(())
+            }
+        }
+        let index = if bus == Bus::I2c1 { 0 } else { 1 };
+        let result = controller::execute_store(
+            &mut Access(self.controllers[index].controller_only_io()),
+            action,
+            deadline,
+            clock,
+        );
+        dross_rt::println!(
+            "audio-controller: {bus:?} {action:?} offset={:#x} write={:#x} result={result:?}; no SMSTA/TX/AP88 store",
+            action.offset(),
+            action.value()
+        );
+        result
+    }
+}
+
+impl Owner {
+    /// Separate nonreturning program path. No initialized codec Controller or
+    /// pins::Ready is produced; the ordinary inventory method is never called.
+    pub fn controller_check(self) -> ! {
+        let mut engine = controller::Engine::new(self);
+        let deadline = sys::clock()
+            .checked_add(controller::MAX_RUN_NS)
+            .unwrap_or(0);
+        match engine.run(deadline) {
+            Ok(proof) => dross_rt::println!(
+                "audio-controller: OBSERVED controller-only configured before={:?} after={:?} pins={:?} sampled={}..{} admissions={} first={:?} last={:?}; shutdown remains observed low, no codec/NCO/MCA/DMA or speaker-protection proof",
+                proof.before,
+                proof.after,
+                proof.pins,
+                proof.started_ns,
+                proof.finished_ns,
+                proof.admissions,
+                proof.first_admission,
+                proof.last_admission
+            ),
+            Err(fault) => dross_rt::println!(
+                "audio-controller: STOP {fault:?}; retained, no late store, rollback or retry"
+            ),
+        }
+        engine.into_custody().retain()
+    }
 }
 impl i2c::Registers for DeviceRegisters {
     fn read32(&mut self, offset: u16) -> Result<u32, ()> {

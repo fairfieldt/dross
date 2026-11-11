@@ -1,0 +1,11 @@
+[package]
+name = "audio-controller-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]
+apple-audio = { path = "../..", default-features = false }

@@ -10,6 +10,11 @@ write, page/book selection or speaker-protection claim. The four codec
 addresses come from the pinned J413 board description, not silicon nodes
 discovered in the current bootstrap FDT.
 
+The separate [controller-only gate](CONTROLLER.md) has its own diagnostic
+program, `apple-audio-controller-check`. It masks/reset-configures controllers
+only while shutdown remains observed low. The ordinary `apple-audio` entry
+and its codec-admission rules remain unchanged.
+
 The kernel validates J413/T8112, both exact I2C extents, their 24 MHz fixed
 reference clock, default pinmux tuples and the shared PMGR dependency graph
 before creating `hardware/apple-audio`. The capsule contains only I2C1 and
@@ -23,7 +28,8 @@ ceiling, mapping permissions and inherited ceiling enforce this restriction.
 
 Before reading the AP bank, the native owner requires a fresh read-only GPIO
 power observation: target and actual state 15, no uncertainty, automatic
-gating, parent-off, reset or disable. It never requests GPIO EnsureOn. AP113/112
+gating, parent-off, reset or disable. It never requests GPIO EnsureOn. In the
+ordinary inventory path, AP113/112
 and AP54/53 must actually have mux1 and input enabled. Shared AP88 must already
 be GPIO output high. Low or unknown AP88 state is an unmet prerequisite; no
 controller initialization or codec request follows. Hardware shutdown disables
@@ -39,7 +45,7 @@ absolute deadline plus an independent poll-count bound.
 
 The passive preflight also reads MCNT `0x08` (four FIFO counts) and SADDR
 `0x10` (slave-address/direct-mode control), using pinned m1n1 definitions.
-These extra observations have not yet run on hallow. Their values do not
+The subsequent passive run observed both values0. Their values do not
 authorize initialization or change the conservative status mask. In particular,
 the observed SMSTA `0x10106` remains an unsupported initialization state.
 Neither MCNT nor SADDR is in the native write whitelist; reading them consumes

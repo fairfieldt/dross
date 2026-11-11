@@ -9,6 +9,10 @@ the work here. No speaker output, AP88 release, codec write or DMA is enabled.
 Exact observations are in primary
 `results/apple-m2/20261110-preflight/audio-hw/native-3/acceptance.json`.
 
+The separate [controller-only gate](CONTROLLER.md) investigates host I2C reset
+while AP88 remains observed low. It sends no codec request or status
+acknowledgment and does not resolve protected startup or speaker output.
+
 ## Hosting and ownership
 
 Asahi's speaker path combines four distinct parts: the Linux MCA/ADMAC/codec

@@ -144,6 +144,11 @@ impl<R: Registers> Controller<R> {
     pub const fn poisoned(&self) -> bool {
         self.poisoned
     }
+    /// Separate controller-only entry; this cannot set codec initialization.
+    #[cfg(feature = "native")]
+    pub(crate) fn controller_only_io(&mut self) -> &mut R {
+        &mut self.registers
+    }
     fn fault(&self, kind: Kind, stage: Stage) -> Fault {
         Fault {
             kind,
@@ -205,8 +210,8 @@ impl<R: Registers> Controller<R> {
         *last = now;
         Ok(())
     }
-    /// An idle controller's inherited FIFOs and sticky status are discarded,
-    /// exactly as Linux common_probe. This never resets a codec or a GPIO.
+    /// Legacy codec-ready initialization also acknowledges inherited status.
+    /// The separate controller-only gate never calls this path or its ack.
     pub fn initialize(&mut self, pins: pins::Ready) -> Result<Snapshot, Fault> {
         if pins.bus != self.bus {
             return Err(self.fault(Kind::WrongBus, Stage::Initialize));

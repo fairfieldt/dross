@@ -1,0 +1,18 @@
+[package]
+name = "audio-controller-cpucheck"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "audio-controller-cpucheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+apple-audio = { path = "../../..", default-features = false }
+dross-rt = { path = "../../../../rt" }
