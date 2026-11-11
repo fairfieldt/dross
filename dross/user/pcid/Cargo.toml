@@ -28,6 +28,18 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "apple-pcie-link"
+path = "src/apple/link/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
+apple-pmgr = { path = "../apple-pmgr", default-features = false }
+apple-pinctrl = { path = "../apple-pinctrl", default-features = false }
+apple-smc = { path = "../apple-smc", default-features = false }

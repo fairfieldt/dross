@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Trusted, one-epoch J413 Wi-Fi/Bluetooth cold-link sequencer; no DMA/RF.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use dross_rt::{Handle, println, sys};
+dross_rt::main!(main);
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+#[path = "native.rs"]
+mod native;
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+mod target {
+    use super::*;
+    use native::{Native, PinCtrl, Seed};
+    use pcid::apple::{
+        self,
+        link::{Engine, Fault, GpioState, MAX_RUN_NS},
+    };
+
+    struct Pins(apple_pinctrl::client::Client);
+    impl Pins {
+        fn observed(value: apple_pinctrl::Observation) -> GpioState {
+            println!(
+                "apple-pcie-link: AP166 raw={:#x} asserted={} owner_asserted={} sample={} GPIO-power={:#x} power_sample={} uncertain={}",
+                value.raw,
+                value.reset_asserted,
+                value.owner_asserted,
+                value.measured_ns,
+                value.power.raw,
+                value.power.measured_ns,
+                value.uncertain || value.power.uncertain
+            );
+            GpioState {
+                bank_active_stable: value.bank_active_stable() && !value.uncertain,
+                asserted: value.reset_asserted,
+            }
+        }
+    }
+    impl PinCtrl for Pins {
+        fn read_state(&mut self, deadline: u64) -> Result<GpioState, Fault> {
+            self.0
+                .read_state(deadline)
+                .map(Self::observed)
+                .map_err(|e| {
+                    println!("apple-pcie-link: AP166 ReadState {e:?}");
+                    Fault::Transport
+                })
+        }
+        fn assert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
+            let value = self.0.assert_reset(deadline).map_err(|e| {
+                println!("apple-pcie-link: AP166 AssertReset {e:?}");
+                Fault::Transport
+            })?;
+            if !value.owner_asserted
+                || !value.reset_asserted
+                || !apple_pinctrl::reset_asserted(value.raw)
+            {
+                return Err(Fault::Reset);
+            }
+            Ok(Self::observed(value))
+        }
+        fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
+            let value = self.0.deassert_reset(deadline).map_err(|e| {
+                println!("apple-pcie-link: AP166 DeassertReset {e:?}");
+                Fault::Transport
+            })?;
+            if value.owner_asserted
+                || value.reset_asserted
+                || !apple_pinctrl::reset_deasserted(value.raw)
+            {
+                return Err(Fault::Reset);
+            }
+            Ok(Self::observed(value))
+        }
+    }
+    fn header(name: &str, header: Option<apple::Header>) {
+        if let Some(h) = header {
+            if h.absent() {
+                println!("apple-pcie-link: {name} absent identity={:#x}", h.words[0]);
+            } else {
+                println!(
+                    "apple-pcie-link: {name} vendor={:#06x} device={:#06x} pci_revision={:#x} class={:#x} header={:#x} command={:#x} inherited_BME={:?}",
+                    h.vendor(),
+                    h.device(),
+                    h.pci_revision(),
+                    h.class(),
+                    h.header_type(),
+                    h.command(),
+                    h.bus_master_enabled()
+                );
+                if h.header_type() & 0x7f == 0 {
+                    println!(
+                        "apple-pcie-link: {name} raw_BARS={:08x?}; sizes unprobed, no BAR mapping",
+                        h.raw_bars()
+                    );
+                }
+            }
+        }
+    }
+    pub fn run(boot: Handle) -> Result<i32, dross_rt::Error> {
+        let mut seed = Seed::receive(boot)?;
+        let owned = seed.pinctrl.take().ok_or(dross_rt::Error::BadHandle)?;
+        let pins = apple_pinctrl::client::Client::new(owned.as_handle().as_raw())?;
+        let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
+        let hardware = Native::new(seed, Pins(pins))?;
+        let mut engine = Engine::new(hardware);
+        let deadline = sys::clock()
+            .checked_add(MAX_RUN_NS)
+            .ok_or(dross_rt::Error::InvalidArgs)?;
+        match engine.bring_up(deadline) {
+            Ok(observation) => {
+                println!(
+                    "apple-pcie-link: actual link UP observed {}..{}; before={:?} after={:?}; no DMA/RF/firmware operation",
+                    observation.started_ns,
+                    observation.finished_ns,
+                    observation.before,
+                    observation.after
+                );
+                match engine.inventory() {
+                    Ok(inventory) => {
+                        header("root00:00.0", inventory.root);
+                        header("wifi01:00.0", inventory.wifi);
+                        header("bluetooth01:00.1", inventory.bluetooth);
+                        for cap in inventory.wifi_caps {
+                            println!(
+                                "apple-pcie-link: wifi capability offset={:#x} id={:#x} next={:#x} raw={:#x}",
+                                cap.offset, cap.id, cap.next, cap.header
+                            );
+                        }
+                        let both = inventory.blocked.is_none()
+                            && inventory
+                                .wifi
+                                .is_some_and(|h| h.bus_master_enabled() == Some(false))
+                            && inventory
+                                .bluetooth
+                                .is_some_and(|h| h.bus_master_enabled() == Some(false));
+                        if both {
+                            println!(
+                                "apple-pcie-link: OBSERVED expected Wi-Fi/BT PCI identities with BME off; chip/OTP and DMA transport remain unqualified"
+                            );
+                            if let Err(error) = engine.custody().ready() {
+                                println!(
+                                    "apple-pcie-link: ready delivery {error:?}; group retained"
+                                );
+                            }
+                        } else {
+                            println!(
+                                "apple-pcie-link: UNAVAILABLE function missing/changed, BME state, or link loss; inherited group retained"
+                            );
+                        }
+                    }
+                    Err(error) => println!(
+                        "apple-pcie-link: inventory UNAVAILABLE {error:?}; no bus-number/BAR fallback; group retained"
+                    ),
+                }
+            }
+            Err(error) => println!(
+                "apple-pcie-link: STOP phase={:?} fault={:?} possibly_mutated={} last_port={:?}; no rollback or retry",
+                error.phase, error.fault, error.retained, error.last_port
+            ),
+        }
+        engine.custody().print_trace();
+        println!(
+            "apple-pcie-link: retain phase={:?} possibly_mutated={}; MMIO pages and group state held until watchdog reset",
+            engine.phase(),
+            engine.retained()
+        );
+        // The bounded hardware runner supplies the mandatory watchdog. Neither
+        // failure nor a trained link is a quiescent teardown/close proof.
+        loop {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
+        }
+    }
+}
+
+fn main(boot: Handle) -> i32 {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    match target::run(boot) {
+        Ok(code) => code,
+        Err(error) => {
+            println!(
+                "apple-pcie-link: bootstrap/authority failure {error:?}; no hardware sequence begun"
+            );
+            3
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+    {
+        let _ = sys::close(boot);
+        println!("apple-pcie-link: unsupported platform");
+        3
+    }
+}

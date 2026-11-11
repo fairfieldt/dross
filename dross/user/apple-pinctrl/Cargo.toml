@@ -1,0 +1,42 @@
+[package]
+name = "apple-pinctrl"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[workspace]
+resolver = "2"
+
+[features]
+default = []
+native = ["dross-rt/runtime"]
+
+[dependencies]
+apple-pmgr = { path = "../apple-pmgr", default-features = false }
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false }
+
+[dev-dependencies]
+bootinfo = { path = "../../bootinfo" }
+fdt = "=0.1.5"
+
+[[bin]]
+name = "apple-pinctrl"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "apple-pinctrl-check"
+path = "src/bin/check.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"

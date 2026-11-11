@@ -1,7 +1,9 @@
-//! Firmware-inherited T8112 host reads. Unlike FU740 designware, this is ECAM;
-//! no iATU retarget, BAR sizing, reset, DMA or interrupt programming is allowed.
+//! Firmware-inherited T8112 ECAM inventory, separate from FU740 DesignWare.
+//! These read routines never retarget iATU, size BARs, reset or program DMA/IRQs.
+//! The `link` child is the separately scoped trusted cold-link gate.
 //! Provenance/gates: results/apple-m2/20261110-preflight/wifi-hw/.
 use alloc::vec::Vec;
+pub mod link;
 pub const PAGE: u64 = 4096;
 pub const PORT_BASE: u64 = 0x681000000;
 pub const ECAM_BASE: u64 = 0x690000000;

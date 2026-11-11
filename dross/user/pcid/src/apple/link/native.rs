@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Actual native private-channel/MMIO carrier. No ambient owner discovery.
+use alloc::{format, vec::Vec};
+use dross_abi::{io, rights, sys as number, vm};
+use dross_rt::{
+    Error, Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::{self, Mapping, Memory, OwnedHandle},
+    println, sys,
+};
+use pcid::apple::{
+    self, ReadHost,
+    link::{self, Action, Fault, GpioState, Hardware, RadioState, Register, Window},
+};
+
+/// Implemented only by the real fixed AP166 client in the native binary.
+pub trait PinCtrl {
+    fn read_state(&mut self, deadline: u64) -> Result<GpioState, Fault>;
+    fn assert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault>;
+    fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault>;
+}
+
+fn info(handle: Handle) -> Result<[u64; 6], Error> {
+    let mut words = [0; 6];
+    sys::raw(
+        number::OBJECT_INFO,
+        [handle.0 as u64, words.as_mut_ptr() as u64, 0, 0, 0, 0],
+    )?;
+    Ok(words)
+}
+fn channel(handle: &OwnedHandle, required: u32) -> Result<(), Error> {
+    let i = info(handle.as_handle().as_raw())?;
+    if i[0] != 2 || i[1] & required as u64 != required as u64 {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
+fn metadata(bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
+    let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;
+    if text
+        .lines()
+        .any(|l| l.is_empty() || (!l.starts_with('@') && !l.contains(' ')))
+    {
+        return Err(Error::InvalidArgs);
+    }
+    let parsed = Bootstrap::parse(bytes, &alloc::vec![Handle(0); count]);
+    if parsed.handles.len() != count
+        || text.lines().filter(|l| l.starts_with('@')).count() != count
+        || parsed
+            .handles
+            .iter()
+            .enumerate()
+            .any(|(i, a)| parsed.handles[..i].iter().any(|b| a.0 == b.0))
+        || parsed
+            .values
+            .iter()
+            .enumerate()
+            .any(|(i, a)| parsed.values[..i].iter().any(|b| a.0 == b.0))
+    {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(parsed)
+}
+fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
+    let at = meta
+        .handles
+        .iter()
+        .position(|v| v.0 == name)
+        .ok_or(Error::InvalidArgs)?;
+    seed.take_handle(at).ok_or(Error::BadHandle)
+}
+fn seed_values(meta: &Bootstrap) -> bool {
+    // init::launch_native appends these ordinary bootstrap values even when
+    // the fixed driver command has no arguments. Neither grants authority.
+    meta.values.iter().all(|(name, value)| match name.as_str() {
+        "program" => value == "apple-pcie-link",
+        "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
+        _ => false,
+    })
+}
+
+struct MmioPage {
+    view: Mapping,
+    _memory: Memory,
+    _resource: OwnedHandle,
+}
+impl MmioPage {
+    fn map(resource: OwnedHandle, window: Window) -> Result<Self, Error> {
+        let r = info(resource.as_handle().as_raw())?;
+        if !link::resource(&r, window) {
+            println!(
+                "apple-pcie-link: {} Resource rejected kind={} rights={:#x} size={} subtype={} base={:#x}",
+                window.name, r[0], r[1], r[2], r[3], r[5]
+            );
+            return Err(Error::AccessDenied);
+        }
+        let raw = sys::mem_physical(resource.as_handle().as_raw(), window.base, link::PAGE_BYTES)?;
+        // SAFETY: successful MEM_PHYSICAL creates a unique actual Memory slot.
+        let memory = unsafe { Memory::from_raw(raw) };
+        let m = info(memory.as_handle().as_raw())?;
+        if !link::memory(&m, window) {
+            println!(
+                "apple-pcie-link: {} Memory rejected kind={} rights={:#x} size={}",
+                window.name, m[0], m[1], m[2]
+            );
+            return Err(Error::AccessDenied);
+        }
+        if !window.writable {
+            match memory.map(0, link::PAGE_BYTES, vm::READ | vm::WRITE) {
+                Err(Error::AccessDenied) => (),
+                Err(other) => return Err(other),
+                Ok(map) => {
+                    drop(map);
+                    return Err(Error::AccessDenied);
+                }
+            }
+        }
+        match memory.map(0, link::PAGE_BYTES, vm::READ | vm::EXECUTE) {
+            Err(Error::AccessDenied) => (),
+            Err(other) => return Err(other),
+            Ok(map) => {
+                drop(map);
+                return Err(Error::AccessDenied);
+            }
+        }
+        let flags = vm::READ | if window.writable { vm::WRITE } else { 0 };
+        let view = memory.map(0, link::PAGE_BYTES, flags)?;
+        println!(
+            "apple-pcie-link: {} base={:#x} size={} resource={:#x} memory={:#x}; EXEC denied{}",
+            window.name,
+            window.base,
+            link::PAGE_BYTES,
+            r[1],
+            m[1],
+            if window.writable { "" } else { ", RW denied" }
+        );
+        Ok(Self {
+            view,
+            _memory: memory,
+            _resource: resource,
+        })
+    }
+    fn read(&self, offset: u16) -> Result<u32, Fault> {
+        let offset = apple::config_offset(offset).map_err(|_| Fault::Hardware)?;
+        io::device_fence();
+        let value = io::read32(self.view.address() + offset);
+        io::device_fence();
+        Ok(value)
+    }
+    fn action(
+        &self,
+        action: Action,
+        deadline: u64,
+        clock: &mut link::ClockGuard,
+    ) -> Result<(), Fault> {
+        let (_, offset) = action.register().location();
+        struct Access<'a> {
+            page: &'a MmioPage,
+            offset: u16,
+            before: Option<u32>,
+            written: Option<u32>,
+            actual: Option<u32>,
+        }
+        impl link::ActionIo for Access<'_> {
+            fn now(&mut self) -> u64 {
+                sys::clock()
+            }
+            fn read(&mut self) -> Result<u32, Fault> {
+                let value = self.page.read(self.offset)?;
+                if self.written.is_some() {
+                    self.actual = Some(value);
+                } else {
+                    self.before = Some(value);
+                }
+                Ok(value)
+            }
+            fn prepare_store(&mut self) -> Result<(), Fault> {
+                io::device_fence();
+                Ok(())
+            }
+            fn write(&mut self, value: u32) -> Result<(), Fault> {
+                self.written = Some(value);
+                io::write32(self.page.view.address() + self.offset as u64, value);
+                io::device_fence();
+                Ok(())
+            }
+        }
+        let mut access = Access {
+            page: self,
+            offset,
+            before: None,
+            written: None,
+            actual: None,
+        };
+        let value = match link::execute_action(&mut access, action, deadline, clock) {
+            Ok(value) => value,
+            Err(fault) => {
+                println!(
+                    "apple-pcie-link: action={action:?} page={:?} offset={offset:#x} fault={fault:?} before={:?} store_attempt={:?} actual={:?}; retained",
+                    action.register().location().0,
+                    access.before,
+                    access.written,
+                    access.actual
+                );
+                return Err(fault);
+            }
+        };
+        println!(
+            "apple-pcie-link: action={action:?} page={:?} offset={offset:#x} before={:#x} write={:#x} actual={:#x} at={}",
+            action.register().location().0,
+            value.before,
+            value.written,
+            value.actual,
+            value.measured_ns
+        );
+        Ok(())
+    }
+}
+
+pub struct Seed {
+    pub capsule: OwnedHandle,
+    pub pmgr: OwnedHandle,
+    pub pinctrl: Option<OwnedHandle>,
+    pub radio: OwnedHandle,
+    pub ready: Option<OwnedHandle>,
+}
+impl Seed {
+    pub fn receive(boot: Handle) -> Result<Self, Error> {
+        // SAFETY: runtime transfers the unique bootstrap handle to main.
+        let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
+        let mut seed =
+            owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
+        if !matches!(seed.handle_count(), 4 | 5) {
+            return Err(Error::InvalidArgs);
+        }
+        let meta = metadata(seed.bytes(), seed.handle_count())?;
+        if !seed_values(&meta) {
+            return Err(Error::InvalidArgs);
+        }
+        let out = Self {
+            capsule: take(&mut seed, &meta, "hardware")?,
+            pmgr: take(&mut seed, &meta, "pmgr")?,
+            pinctrl: Some(take(&mut seed, &meta, "pinctrl")?),
+            radio: take(&mut seed, &meta, "radio")?,
+            ready: if seed.handle_count() == 5 {
+                Some(take(&mut seed, &meta, "ready")?)
+            } else {
+                None
+            },
+        };
+        for c in [
+            &out.capsule,
+            &out.pmgr,
+            out.pinctrl.as_ref().unwrap(),
+            &out.radio,
+        ] {
+            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
+        }
+        if let Some(c) = &out.ready {
+            channel(c, rights::WRITE)?;
+        }
+        Ok(out)
+    }
+}
+
+pub struct Native<P> {
+    pages: Vec<MmioPage>,
+    _capsule: OwnedHandle,
+    pmgr: apple_pmgr::client::Client,
+    radio: apple_smc::radio::Client,
+    pins: P,
+    ready: Option<OwnedHandle>,
+    trace: Vec<(u16, u16, u32)>,
+    seen_registers: u16,
+}
+impl<P: PinCtrl> Native<P> {
+    pub fn new(seed: Seed, pins: P) -> Result<Self, Error> {
+        let Seed {
+            capsule,
+            pmgr,
+            pinctrl,
+            radio,
+            ready,
+        } = seed;
+        // Require the caller to move the checked endpoint into the real fixed
+        // pinctrl Client before supplying P; no duplicate raw owner or alias.
+        if pinctrl.is_some() {
+            return Err(Error::InvalidArgs);
+        }
+        let mut message = owned::receive(
+            capsule.as_handle(),
+            Deadline::from_now(Duration::from_secs(2)),
+        )?;
+        if message.handle_count() != link::WINDOWS.len() {
+            return Err(Error::InvalidArgs);
+        }
+        let meta = metadata(message.bytes(), message.handle_count())?;
+        if meta.values.len() != 17
+            || meta.value_u64("chip") != Some(0x8112)
+            || meta.value("board") != Some("apple,j413")
+            || meta.value("profile") != Some(link::PROFILE)
+            || meta.value_u64("version") != Some(1)
+            || meta.value("radio-power-provenance") != Some("pinned-j413-source-smc13")
+            || !matches!(meta.value_u64("radio-power-dtb-binding"), Some(0 | 1))
+            || !matches!(meta.value_u64("power-domain-bindings"), Some(1 | 2))
+        {
+            return Err(Error::InvalidArgs);
+        }
+        let mut pages = Vec::new();
+        for w in link::WINDOWS {
+            if meta.value_u64(&format!("{}-base", w.name)) != Some(w.base)
+                || meta.value_u64(&format!("{}-size", w.name)) != Some(link::PAGE_BYTES)
+            {
+                return Err(Error::InvalidArgs);
+            }
+            pages.push(MmioPage::map(take(&mut message, &meta, w.name)?, w)?);
+        }
+        println!(
+            "apple-pcie-link: radio PWREN DT binding={} power domains={}; pinned J413 source profile, no synthesized DT binding",
+            meta.value_u64("radio-power-dtb-binding").unwrap(),
+            meta.value_u64("power-domain-bindings").unwrap()
+        );
+        let pmgr_client = apple_pmgr::client::Client::new(pmgr.as_handle().as_raw())?;
+        let _ = pmgr.into_raw();
+        let radio_client = apple_smc::radio::Client::new(radio.as_handle().as_raw())?;
+        let _ = radio.into_raw();
+        Ok(Self {
+            pages,
+            _capsule: capsule,
+            pmgr: pmgr_client,
+            radio: radio_client,
+            pins,
+            ready,
+            trace: Vec::new(),
+            seen_registers: 0,
+        })
+    }
+    fn page(&self, register: Register) -> &MmioPage {
+        &self.pages[usize::from(register.location().0 == link::Page::Phy)]
+    }
+    pub fn print_trace(&self) {
+        for &(bdf, offset, value) in &self.trace {
+            println!("apple-pcie-link: observed cfg {bdf:04x}:{offset:03x}={value:08x}");
+        }
+    }
+    pub fn ready(&self) -> Result<(), Error> {
+        if let Some(c) = &self.ready {
+            sys::channel_write(c.as_handle().as_raw(), b"ready", &[])?;
+        }
+        Ok(())
+    }
+}
+
+impl<P: PinCtrl> Hardware for Native<P> {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn wait_until(&mut self, deadline: u64) -> Result<(), Fault> {
+        dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(deadline));
+        Ok(())
+    }
+    fn read(&mut self, r: Register) -> Result<u32, Fault> {
+        let value = self.page(r).read(r.location().1)?;
+        let bit = 1u16 << (r as u16);
+        if self.seen_registers & bit == 0 {
+            self.seen_registers |= bit;
+            println!("apple-pcie-link: observed {r:?}={value:#x}");
+        }
+        if value == u32::MAX {
+            return Err(Fault::Unsupported);
+        }
+        Ok(value)
+    }
+    fn route(&mut self, index: usize) -> Result<u32, Fault> {
+        if index >= apple::RID2SID_ENTRIES {
+            return Err(Fault::Hardware);
+        }
+        let raw = self.pages[0].read(apple::RID2SID + (index * 4) as u16)?;
+        if raw & (1 << 31) != 0 {
+            println!("apple-pcie-link: inherited RID2SID[{index}]={raw:#x}; no route write");
+        }
+        Ok(raw)
+    }
+    fn write(
+        &mut self,
+        action: Action,
+        deadline: u64,
+        clock: &mut link::ClockGuard,
+    ) -> Result<(), Fault> {
+        self.page(action.register()).action(action, deadline, clock)
+    }
+    fn gpio_state(&mut self, deadline: u64) -> Result<GpioState, Fault> {
+        self.pins.read_state(deadline)
+    }
+    fn radio_state(&mut self, deadline: u64) -> Result<RadioState, Fault> {
+        let value = self.radio.read_state(deadline).map_err(|e| {
+            println!("apple-pcie-link: SMC ReadState {e:?}");
+            Fault::Transport
+        })?;
+        Ok(RadioState {
+            output: value.output(),
+            high: value.high(),
+        })
+    }
+    fn ensure_pcie_on(&mut self, deadline: u64) -> Result<(), Fault> {
+        let value = self
+            .pmgr
+            .ensure_on(apple_pmgr::Domain::PcieGp, deadline)
+            .map_err(|e| {
+                println!("apple-pcie-link: PMGR EnsureOn {e:?}");
+                Fault::Transport
+            })?;
+        println!(
+            "apple-pcie-link: PMGR PcieGp actual={:#x} measured_ns={}",
+            value.raw, value.measured_ns
+        );
+        Ok(())
+    }
+    fn assert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
+        self.pins.assert_reset(deadline)
+    }
+    fn ensure_radio_on(&mut self, deadline: u64) -> Result<RadioState, Fault> {
+        let value = self.radio.ensure_on(deadline).map_err(|e| {
+            println!("apple-pcie-link: SMC EnsureOn {e:?}");
+            Fault::Transport
+        })?;
+        println!(
+            "apple-pcie-link: SMC actual mode={:#x} latch={} sampled={}..{} (no physical voltage proof)",
+            value.raw_mode, value.raw_level, value.started_ns, value.finished_ns
+        );
+        Ok(RadioState {
+            output: value.output(),
+            high: value.high(),
+        })
+    }
+    fn deassert_reset(&mut self, deadline: u64) -> Result<GpioState, Fault> {
+        self.pins.deassert_reset(deadline)
+    }
+}
+impl<P: PinCtrl> ReadHost for Native<P> {
+    fn port32(&mut self, offset: u16) -> Result<u32, apple::Error> {
+        if ![apple::APPCLK, apple::STATUS, apple::RESET, apple::LINKSTS].contains(&offset) {
+            return Err(apple::Error::Scope);
+        }
+        self.pages[0].read(offset).map_err(|_| apple::Error::Read)
+    }
+    fn config32(&mut self, bdf: u16, offset: u16) -> Result<u32, apple::Error> {
+        let index = match bdf {
+            apple::ROOT_BDF => 2,
+            apple::WIFI_BDF => 3,
+            apple::BT_BDF => 4,
+            _ => return Err(apple::Error::Scope),
+        };
+        apple::config_offset(offset)?;
+        if self.trace.len() >= 128 {
+            return Err(apple::Error::Scope);
+        }
+        if apple::PortState::read(self)?.block().is_some() {
+            return Err(apple::Error::LinkChanged);
+        }
+        let value = self.pages[index]
+            .read(offset)
+            .map_err(|_| apple::Error::Read)?;
+        self.trace.push((bdf, offset, value));
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn descriptor_parser_rejects_ambiguous_or_unmatched_capabilities() {
+        let good = metadata(b"@hardware\n@pmgr\n@pinctrl\n@radio\n", 4).unwrap();
+        assert_eq!(good.handles.len(), 4);
+        for (bytes, count) in [
+            (&b"@hardware\n@pmgr\n@pinctrl\n@radio\n@extra\n"[..], 4),
+            (&b"@hardware\n@pmgr\n@pinctrl\n@radio\n"[..], 5),
+            (&b"@hardware\n@pmgr\n@pinctrl\n@radio\n@radio\n"[..], 5),
+            (&b"@port\nprofile one\nprofile two\n"[..], 1),
+            (&b"@port\ninvalid-line\n"[..], 1),
+            (&b"@port\n\xff\n"[..], 1),
+            (&b"@port\n\n"[..], 1),
+        ] {
+            assert!(metadata(bytes, count).is_err());
+        }
+    }
+    #[test]
+    fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
+        let mut text = alloc::string::String::from(
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v1\nversion 1\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+        );
+        for w in link::WINDOWS {
+            text.push_str(&format!(
+                "@{}\n{}-base {}\n{}-size {}\n",
+                w.name,
+                w.name,
+                w.base,
+                w.name,
+                link::PAGE_BYTES
+            ));
+        }
+        let meta = metadata(text.as_bytes(), 5).unwrap();
+        assert_eq!(meta.values.len(), 17);
+        assert_eq!(meta.value("profile"), Some(link::PROFILE));
+        assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));
+        assert_eq!(meta.value_u64("power-domain-bindings"), Some(1));
+        for w in link::WINDOWS {
+            assert_eq!(meta.value_u64(&format!("{}-base", w.name)), Some(w.base));
+            assert_eq!(
+                meta.value_u64(&format!("{}-size", w.name)),
+                Some(link::PAGE_BYTES)
+            );
+        }
+    }
+    #[test]
+    fn established_init_bootstrap_metadata_never_becomes_driver_authority() {
+        let handles = "@hardware\n@pmgr\n@pinctrl\n@radio\n";
+        let actual_init = format!("{handles}boot-epoch 1794383907\nprogram apple-pcie-link\n");
+        assert!(seed_values(&metadata(actual_init.as_bytes(), 4).unwrap()));
+        for values in [
+            "program another-driver\n",
+            "boot-epoch not-a-number\n",
+            "pin 166\n",
+            "profile forged\n",
+            "arg force\n",
+            "cpu 0\n",
+        ] {
+            let input = format!("{handles}{values}");
+            assert!(!seed_values(&metadata(input.as_bytes(), 4).unwrap()));
+        }
+        assert!(
+            metadata(
+                format!("{handles}program apple-pcie-link\nprogram forged\n").as_bytes(),
+                4
+            )
+            .is_err()
+        );
+    }
+}

@@ -66,6 +66,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-pinctrl"
+version = "0.1.0"
+dependencies = [
+ "apple-pmgr",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-pmgr"
 version = "0.1.0"
 dependencies = [
@@ -496,6 +505,9 @@ dependencies = [
 name = "pcid"
 version = "0.1.0"
 dependencies = [
+ "apple-pinctrl",
+ "apple-pmgr",
+ "apple-smc",
  "dross-abi",
  "dross-rt",
 ]

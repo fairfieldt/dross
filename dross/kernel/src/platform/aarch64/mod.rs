@@ -7,6 +7,9 @@ mod gpu;
 mod pmgr;
 mod pcie_inventory;
 mod audio;
+mod pinctrl;
+mod pcie_link_inventory;
+mod pcie_link;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]

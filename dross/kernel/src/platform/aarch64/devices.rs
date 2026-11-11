@@ -46,12 +46,33 @@ const GPU_DEVICE: u32 = 16;
 /// RAM: as far as programs can tell, the one firmware leaves on the Mac Pro. QEMU's transports share 4 KiB pages,
 /// so they don't delegate separately. Empty transports stay in the range; a driver finds nothing behind them.
 pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    if fdt.find_node("/").is_some_and(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112"))) {
+        // Module bundles and platform grants share one bounded startup message.
+        // Keep the platform collection in its own message as owners are added;
+        // init expands it without changing any individual grant or its rights.
+        let mut description = String::from("apple-platform-version 1\n");
+        let mut grants = Vec::new();
+        direct_resources(fdt, &mut description, &mut grants);
+        assert!(grants.len() <= dross_abi::MSG_HANDLES);
+        let (producer, consumer) = crate::ipc::ChannelEnd::pair();
+        producer.write(crate::ipc::Message::new(description.into_bytes(), grants))
+            .unwrap_or_else(|_| panic!("Apple platform bootstrap descriptor"));
+        text.push_str("@hardware/apple-platform\n");
+        handles.push(Entry::with_rights(Object::Channel(consumer), dross_abi::rights::READ | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER));
+    } else {
+        direct_resources(fdt, text, handles);
+    }
+}
+
+fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
     usb_resources(fdt, text, handles);
     mtp_resources(fdt, text, handles);
     smc_resources(fdt, text, handles);
     super::pmgr::resources(fdt, text, handles);
     super::pcie_inventory::resources(fdt, text, handles);
     super::audio::resources(fdt, text, handles);
+    super::pinctrl::resources(fdt, text, handles);
+    super::pcie_link::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
     super::gpu::resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
@@ -143,6 +164,13 @@ fn smc_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         WINDOWS.lock().push((base,size));
         text.push_str(&format!("@resource/apple-smc-{name}\napple-smc-{name}-base {base}\napple-smc-{name}-size {size}\n"));
         handles.push(Entry::new(Object::Resource(Arc::new(Resource {kind:Kind::Physical,base,size}))));
+    }
+    if fdt.find_node("/").is_some_and(|n| n.compatible().is_some_and(|c| {
+        c.all().any(|s| s == "apple,j413")
+            && n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112"))
+    })) {
+        // Fixed source-qualified board role; absent on every other board.
+        text.push_str("apple-smc-chip 33042\napple-smc-board apple,j413\napple-smc-radio-profile j413-gp0d-v1\n");
     }
 }
 

@@ -5,6 +5,7 @@
 extern crate alloc;
 mod graphics;
 mod vfct;
+mod platform;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
@@ -18,6 +19,7 @@ static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>>
 
 fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("bootstrap");
+    platform::expand(&mut b).expect("platform bootstrap collection");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
     println!("started with {}", names.join(" "));
     // This reserved module is created only by the loader after verified BootNext readback.
