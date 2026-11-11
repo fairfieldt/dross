@@ -217,6 +217,7 @@ impl Harness {
             caps,
             &[
                 ("start", "quake-wgpu"),
+                ("gpu-hardware", "1"),
                 ("quake", b.value("quake").unwrap_or("/root/quake")),
                 ("boot-epoch", b.value("boot-epoch").unwrap_or("0")),
             ],

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -30,6 +31,23 @@ evidence.mkdir(parents=True, exist_ok=False)
 original = crate / 'src/main.rs'
 if sha(original) != '2d5337abf5c36bc4400c345ec919979f0bd252add4366caac5a35d50cd2fa8a1':
     raise SystemExit('original launcher fixture changed')
+# Check the actual producer/consumer bootstrap boundary without building the
+# desktop SDK. Merely possessing a factory is insufficient: both real refresh
+# branches hide Quake unless one of their explicit mode predicates is true.
+launcher_source = (root / 'dross/desktop/launcher/src/bin/oscar-launcher.rs').read_text()
+first = launcher_source.index('    fn refresh(')
+refresh = launcher_source[first:launcher_source.index('\n    fn ', first + 6)]
+clauses = re.findall(r'(?:self\.)?b\.value\("([^"]+)"\)\s*==\s*Some\("([^"]+)"\)', refresh)
+if clauses.count(('gpu-hardware', '1')) != 2 or clauses.count(('gpu-software', '1')) != 2 or len(clauses) != 4:
+    raise SystemExit('review changed launcher catalogue admission contract')
+producer = (crate / 'src/bin/native-close.rs').read_text()
+first = producer.index('    fn start_launcher(')
+producer = producer[first:producer.index('    fn observe(', first)]
+seed = dict(re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', producer))
+admitted = lambda values: any(values.get(key) == value for key, value in clauses)
+without_hardware = {key: value for key, value in seed.items() if key != 'gpu-hardware'}
+if seed.get('gpu-hardware') != '1' or seed.get('gpu-software') == '1' or not admitted(seed) or admitted(without_hardware):
+    raise SystemExit('finite launcher bootstrap does not prove hardware catalogue admission')
 owned = [crate / 'Cargo.toml', crate / 'src/lib.rs', crate / 'src/lifecycle.rs',
          crate / 'src/bin/native-close.rs', Path(__file__).resolve()]
 references = [original, crate / 'Cargo.lock', root / 'dross/user/user.ld',
@@ -45,6 +63,9 @@ references = [original, crate / 'Cargo.lock', root / 'dross/user/user.ld',
 manifest = {'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
             'sources': {str(p.relative_to(root)): sha(p) for p in owned},
             'references': {str(p.relative_to(root)): sha(p) for p in references},
+            'launcher_admission_contract': {'actual_refresh_predicates': clauses,
+                'fixed_hardware_seed': seed.get('gpu-hardware'), 'current_seed_admitted': admitted(seed),
+                'missing_hardware_negative_control_rejected': not admitted(without_hardware)},
             'commands': [], 'gpu_operations': 0, 'native_launches': 0, 'shared_sdk_builds': 0}
 
 
