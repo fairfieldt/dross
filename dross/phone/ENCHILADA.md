@@ -1,0 +1,77 @@
+# OnePlus 6 native boot
+
+The OnePlus 6 A6003 (`enchilada`, serial `3563e30d`) ran the native Dross
+kernel and init on 2026-11-11. The C922 captured the console and successful
+shutdown; authorized ADB returned automatically after 65.93 seconds.
+This verifies kernel/userspace startup and framebuffer output. Desktop,
+touch, storage, GPU, networking and suspend remain unverified on the phone.
+Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
+
+The branch starts from Apple M2 bring-up commit `bfafc6d4`. The tested phone
+has an unlocked bootloader and OxygenOS 11.1.2.2 firmware. This is a OnePlus 6,
+despite the original 6T task name. Do not substitute 6T firmware or geometry.
+
+## Build
+
+Run from `dross/`. Host dependencies: Rust targets `aarch64-unknown-none` and
+`aarch64-unknown-none-softfloat`, Python 3, Android platform tools, and `dtc`
+for compiling/checking the input trees.
+
+Inputs used for the physical boot:
+
+- Stock SDM845 v2.1 DTB, the third tree appended after the gzip kernel in the
+  matching stock `boot.img`:
+  SHA256 `2c01abd059d0a53d87f2438345a554c6b3cb7daf1a4d471a92274f5bea48805b`.
+- Mainline Linux v6.12 `sdm845-oneplus-enchilada.dtb`, compiled unchanged from
+  tag `v6.12` (`adc218676eef25575469234709c2d87185ca223a`). The source archive
+  URL and verified hash are recorded in `linux-source.log`.
+- Installed stock DTBO entry 5 matches project 17819 / hardware 22. Preserve
+  the stock DTBO partition. Offline `fdtoverlay` accepted this overlay against
+  the adapted tree; reservation and match-ID checks are recorded in
+  `full-kernel-dtb-checks.json`.
+
+The verified stock boot image SHA256 is
+`b2399e505d3471c259ae7dfef03aa212bce2ccd2b2fc2b8a1bc2f45186ccb7a6`.
+Its official OTA URL and extraction checks are recorded in
+`firmware-download.log`, `firmware-verify.log`, and `firmware-extract.log`.
+Generated firmware copies and build output are disposable; do not commit them.
+
+```sh
+python3 phone/build_enchilada.py \
+  --stock-dtb /path/to/stock-sdm845-v2.1.dtb \
+  --mainline-dtb /path/to/sdm845-oneplus-enchilada.dtb \
+  --out target/enchilada
+```
+
+The builder compiles init and the kernel, adapts the stock tree, makes a fresh
+entropy bundle, and checks the Android boot image with `abl_sim`. It does not
+contact the phone. Re-run it before every physical boot to refresh entropy.
+The tree retains stock IDs and phandles, adds mainline reservations, and maps
+the verified 1080×2280 scanout at `0x9d400000`, stride 4320, without a cached
+direct-map alias.
+
+## RAM boot
+
+Record the phone's display before rebooting. Confirm authorized ADB and use
+the explicit serial. On this handset, a built-in Pinkerton USB port restored
+ADB after a dock port stopped detecting the phone.
+
+```sh
+adb -s 3563e30d get-state
+adb -s 3563e30d reboot bootloader
+fastboot devices
+python3 phone/run.py -s 3563e30d boot target/enchilada/dross-enchilada.img
+```
+
+Wait for the serial to appear in `fastboot devices` before the final command.
+This loads RAM without flashing a partition. Init sleeps 15 seconds and
+requests reboot; the kernel holds the console result for 30 seconds before
+PSCI SMC reset. Android should then return. A fastboot `OKAY` alone does not
+verify execution: inspect the recording and require a USB disconnect followed
+by authorized ADB returning.
+
+The phone's `boot_b` currently contains the earlier stock-kernel timed Linux
+probe, while normal Android boot still works. The unsuccessful USB inventory
+exporter was removed from the final source tree. Its tested reboot timer and
+failed export attempts remain in Git history and the evidence logs. No
+bootloader firmware or DTBO was changed by the native Dross boot.

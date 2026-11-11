@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run fastboot against the phone under the rules OnePlus's 11.1.2.2 ABL sets. Nothing here has met a real phone.
+"""Run fastboot against the phone under the rules OnePlus's 11.1.2.2 ABL sets. Enchilada RAM boots are recorded in results/oneplus-6/boot-20261111/.
 
 One `fastboot boot` is treated as the whole session. A second `LoadImageAndAuth` is the likely failure point after any attempt
 (results/oneplus-6t/firmware/abl-findings.md, section 5), so a failure asks for `reboot bootloader` while USB answers. CmdBoot

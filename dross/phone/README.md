@@ -1,4 +1,4 @@
-# OnePlus 6T (fajita)
+# OnePlus 6 / 6T boot tools
 
 This guide covers the physical-phone boot-image/handoff tools. For the persistent
 full desktop and system keyboard on stock QEMU virt, use
@@ -7,11 +7,12 @@ full desktop and system keyboard on stock QEMU virt, use
 
 Tools that make and check a phone boot image, and the first image to run on a phone.
 
-**Nothing here has run on a phone.** ABL's rules come from an offline read of OnePlus's 11.1.2.2 binary
-(`results/oneplus-6t/firmware/abl-findings.md`), and Qualcomm's reference source where that read doesn't reach. A pass from
-`abl_sim.py` means only that an image satisfies our reading. The stub has run only on QEMU `virt` under HVF. A physical boot would require its own reviewed acceptance plan.
-
-**Dross needs the 11.1.2.2 ABL.** 10.3.12 writes no `rng-seed`, and dross refuses to boot without one.
+The OnePlus 6 (A6003, `enchilada`) booted the native kernel and init on
+2026-11-11 using OxygenOS 11.1.2.2 firmware. The C922 recording captured the
+console result; Android and authorized ADB returned automatically. See
+[the tested build](ENCHILADA.md) and `results/oneplus-6/boot-20261111/`.
+The 6T (`fajita`) has not been physically tested by this task. ABL simulation
+checks image layout, not hardware operation.
 
 ## Host setup (Pinkerton)
 
@@ -75,7 +76,8 @@ python3 phone/abl_sim.py target/boot.img target/loaded --ram-gib 8
 ```
 
 A rejection names ABL's function and reason, and says whether the phone would report it over fastboot or just disconnect. It
-assumes an unlocked phone on the 11.1.2.2 ABL with `dtbo` erased on the active slot.
+models the unlocked 11.1.2.2 ABL. The tested enchilada image preserves stock
+DTB IDs and phandles so the installed stock DTBO applies without erasing it.
 
 The kernel always enters at `0x80080000`, and ABL never reads `text_offset`. The DTB and ramdisk move with the ramdisk's size:
 
@@ -124,7 +126,7 @@ Use `run.py` for fastboot on a test unit:
 
 ```sh
 python3 phone/run.py boot target/boot.img
-python3 phone/run.py fastboot erase dtbo_b
+python3 phone/run.py fastboot getvar current-slot
 ```
 
 `boot` checks the image with `abl_sim.py`, then treats the `fastboot boot` as the whole session. If it fails, it issues
