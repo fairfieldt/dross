@@ -18,6 +18,41 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def power_cutoff_additions(values):
+    """Admit only the recorded additive cutoff ABI change for cached power ELFs."""
+    parent = '11e9ce7100118569063a56158edf5c57c29c6199'
+    pins = {
+        'dross/abi/src/lib.rs': (
+            '389af7a92fb141f6ff9af97841bdaa3e4a3b7b740070c66bd09a53c45fbb98ba',
+            '06a2495e52e810849724b4c9be4601e06fc9bc940cbb6286f5771046b89f7bd1'),
+        'dross/user/rt/src/sys.rs': (
+            '84882d5d7bfe97eb2a758015526f854cd0598868de5900d9251dccf4f803277c',
+            '75fce1bf90d46a7666177ad8075ce545426c97b188330c397ebe6960c12de983'),
+    }
+    delta = {}
+    for name, (old_hash, new_hash) in pins.items():
+        current = (ROOT / name).read_bytes()
+        if hashlib.sha256(current).hexdigest() == values[name]:
+            continue
+        old = subprocess.check_output(['git', 'show', parent + ':' + name], cwd=ROOT)
+        assert hashlib.sha256(old).hexdigest() == values[name] == old_hash, name
+        assert hashlib.sha256(current).hexdigest() == new_hash, name
+        if name == 'dross/abi/src/lib.rs':
+            expected = old.replace(b'pub mod io;\n', b'pub mod io;\npub mod audio_cutoff;\n')
+            expected = expected.replace(
+                b'pub mod sys {\n',
+                b'pub mod sys {\n    /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.\n'
+                b'    pub const AUDIO_CUTOFF:u64=117;\n')
+            assert current == expected, name
+        else:
+            assert current.startswith(old), name
+        delta[name] = {'qualified': old_hash, 'current': new_hash}
+    return {'parent': parent, 'delta': delta,
+            'scope': 'Cached power ELFs remain the original binaries. Existing ABI declarations and '
+                     'RT syscall bodies are byte-identical; only module/opcode117 and appended '
+                     'cutoff wrappers were added. No relink or new hardware compatibility claim.'}
+
+
 def elf(data):
     assert data[:6] == b'\x7fELF\x02\x01' and len(data) >= 64
     kind, machine = struct.unpack_from('<HH', data, 16)
@@ -131,10 +166,12 @@ def main():
     modules['apple-smc'] = qualified(radio['modules']['apple-smc'])
     power = record(args.power_lid_handoff) if args.power_lid_handoff else None
     power_sources = {}
+    power_compatibility = None
     if power:
         assert power['passed']
         power_sources = {**power['reference_sources'], **power['owned_sources']}
-        source_check(power_sources)
+        power_compatibility = power_cutoff_additions(power_sources)
+        source_check(power_sources, power_compatibility['delta'])
         for name in ['apple-smc', 'powerd', 'power-lidcheck', 'serviced']:
             modules[name] = qualified(power['artifacts'][name])
             elf(modules[name].read_bytes())
@@ -249,7 +286,7 @@ def main():
     source_check(kernel['sources_before'])
     source_check(native['source_paths'])
     source_check(launch['paths'])
-    source_check(power_sources)
+    source_check(power_sources, power_compatibility['delta'] if power_compatibility else ())
     record_data = {
         'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'scope': 'Full J413 desktop/grouped boot regression, baseline11apps plus native3D; CPU permission/Surfman, GPU wgpu/GL/Surfman/File checks. No hardware executed by preparation.',
@@ -257,6 +294,7 @@ def main():
         'frozen_kernel_sources': kernel['sources_before'], 'frozen_client_sources': native['source_paths'],
         'frozen_launcher_sources': launch['paths'], 'owner_sources': owner['sources'],
         'frozen_power_sources': power_sources,
+        'power_additive_cutoff_compatibility': power_compatibility,
         'owner_source_delta': owner_delta,
         'lock_delta': {'changed_existing': lock_changes,
                        'new_packages': [k for k in new_packages if k not in old_packages],

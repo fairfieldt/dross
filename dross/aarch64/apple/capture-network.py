@@ -2,48 +2,18 @@
 """Observe a bounded Hallow run with timed SSH stage markers and client traces."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
+import sys
 import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKOUT = ROOT.parent
-
-
-def stop_probe(probe):
-    # gpuq may put SSH in a separate process group. Find groups belonging to
-    # this host probe before stopping its wrapper; no guest process is killed.
-    rows = [tuple(map(int, line.split())) for line in subprocess.check_output(
-        ['ps', '-axo', 'pid=,ppid=,pgid='], text=True, timeout=1
-    ).splitlines() if line.strip()]
-    owned = {probe.pid}
-    while True:
-        children = {pid for pid, parent, _ in rows if parent in owned}
-        if children <= owned:
-            break
-        owned.update(children)
-    groups = {probe.pid} | {group for pid, _, group in rows
-                            if pid in owned and group in owned}
-
-    def send(sig):
-        for group in groups:
-            try:
-                os.killpg(group, sig)
-            except ProcessLookupError:
-                pass
-
-    send(signal.SIGTERM)
-    try:
-        data, _ = probe.communicate(timeout=2)
-    except subprocess.TimeoutExpired:
-        send(signal.SIGKILL)
-        data, _ = probe.communicate()
-    return data, sorted(groups)
 
 
 def main():
@@ -63,6 +33,18 @@ def main():
         parser.error('--out must be a new persistent results directory')
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
+    observer_path = Path(__file__).with_name('network-progress.py')
+    run_path = Path(__file__).with_name('run.py')
+    sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    loaded_sources = {str(p.resolve()): sha(p) for p in [Path(__file__), observer_path, run_path]}
+    packet_before = {str(inputs / name): sha(inputs / name)
+                     for name in ['kernel.Image', 'desktop.bundle', 'init.conf']}
+    spec = importlib.util.spec_from_file_location('network_progress', observer_path)
+    observer = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    sys.modules[spec.name] = observer
+    spec.loader.exec_module(observer)
+    os.umask(0o077)
     out.mkdir(parents=True)
     tools = CHECKOUT / 'target/apple-m2'
     credentials = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
@@ -121,15 +103,11 @@ def main():
                     '-i', str(credentials / 'test-client'), 'root@192.168.0.206', remote,
                 ]
                 start = time.monotonic()
-                probe = subprocess.Popen(ssh, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         start_new_session=True)
-                try:
-                    data, _ = probe.communicate(timeout=8)
-                    status = probe.returncode
-                    stopped_groups = []
-                except subprocess.TimeoutExpired:
-                    data, stopped_groups = stop_probe(probe)
-                    status = 'timeout'
+                result = observer.observe(ssh, out / f'network-{index}', '', 'raw',
+                                          observer.Bounds(original_ns=8_000_000_000,
+                                                          observation_ns=8_000_000_000))
+                data = (out / f'network-{index}/stdout.bin').read_bytes()
+                status = 'timeout' if result['timed_out'] else result['returncode']
                 elapsed = time.monotonic() - start
                 (out / f'network-log-{index}.log').write_bytes(data)
                 record = {
@@ -137,7 +115,9 @@ def main():
                     'elapsed_seconds': elapsed, 'bytes': len(data),
                     'remote_exec_started': b'SSH_EXEC_START\n' in data,
                     'kmsg_completed': b'KMSG_DONE\n' in data,
-                    'stopped_host_process_groups': stopped_groups,
+                    'observer_result': str(out / f'network-{index}/result.json'),
+                    'transport_passed': result['passed'],
+                    'sha256': result['sha256'],
                 }
                 (out / f'network-log-{index}.json').write_text(json.dumps(record, indent=2) + '\n')
                 print(f'Network evidence {index}: status={status} '
@@ -155,9 +135,16 @@ def main():
             log.flush()
     status = child.wait()
     worker.join()
+    changed_sources = [p for p, digest in loaded_sources.items() if sha(Path(p)) != digest]
+    changed_packet = [p for p, digest in packet_before.items() if sha(Path(p)) != digest]
+    if changed_sources or changed_packet:
+        failures.append('loaded source or packet changed during capture')
     (out / 'driver.json').write_text(json.dumps({
         'command': command, 'status': status, 'observer_errors': failures,
         'source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        'loaded_sources': loaded_sources, 'packet_before': packet_before,
+        'changed_sources': changed_sources, 'changed_packet': changed_packet,
+        'scope': 'Original eight-second raw observations; native acceptance and recovery are separate.',
     }, indent=2) + '\n')
     raise SystemExit(status if status else int(bool(failures)))
 
