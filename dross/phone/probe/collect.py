@@ -10,7 +10,7 @@ import time
 FILES = ('PROBE.TXT', 'FDT.DTB', 'IOMEM.TXT', 'CPUINFO.TXT', 'CMDLINE.TXT',
          'VERSION.TXT', 'MEMINFO.TXT', 'DMESG.TXT', 'PERSIST.IMG', 'MODEMST1.IMG',
          'MODEMST2.IMG', 'ABL_A.IMG', 'ABL_B.IMG', 'XBL_A.IMG', 'XBL_B.IMG',
-         'DTBO_A.IMG', 'DTBO_B.IMG')
+         'DTBO_A.IMG', 'DTBO_B.IMG', 'MISC.IMG')
 
 
 def digest(path):

@@ -95,8 +95,8 @@ static void block_nodes(void) {
 
 /* Only factory calibration and immutable boot firmware; never open a LUN whole. */
 static void partitions(void) {
-    static const char *names[] = {"persist", "modemst1", "modemst2", "abl_a", "abl_b", "xbl_a", "xbl_b", "dtbo_a", "dtbo_b"};
-    static const char *files[] = {"PERSIST.IMG", "MODEMST1.IMG", "MODEMST2.IMG", "ABL_A.IMG", "ABL_B.IMG", "XBL_A.IMG", "XBL_B.IMG", "DTBO_A.IMG", "DTBO_B.IMG"};
+    static const char *names[] = {"persist", "modemst1", "modemst2", "abl_a", "abl_b", "xbl_a", "xbl_b", "dtbo_a", "dtbo_b", "misc"};
+    static const char *files[] = {"PERSIST.IMG", "MODEMST1.IMG", "MODEMST2.IMG", "ABL_A.IMG", "ABL_B.IMG", "XBL_A.IMG", "XBL_B.IMG", "DTBO_A.IMG", "DTBO_B.IMG", "MISC.IMG"};
     DIR *d = opendir("/sys/class/block");
     if (!d) return;
     struct dirent *e;
@@ -163,7 +163,8 @@ static int usb_disk(void) {
     put("functions/mass_storage.0/lun.0/ro", "1");
     put("functions/mass_storage.0/lun.0/removable", "1");
     if (put("functions/mass_storage.0/lun.0/file", "/probe.fat")) return -1;
-    if (symlink("../../functions/mass_storage.0", "configs/c.1/f1")) { perror("USB function link"); return -1; }
+    /* Configfs resolves the source from cwd when creating a link. */
+    if (symlink("/config/usb_gadget/probe/functions/mass_storage.0", "configs/c.1/f1")) { perror("USB function link"); return -1; }
     if (put("UDC", "a600000.dwc3")) return -1;
     fprintf(stderr, "probe: read-only USB disk ready\n");
     return 0;
