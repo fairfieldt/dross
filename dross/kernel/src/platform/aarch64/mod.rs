@@ -13,6 +13,7 @@ mod pinctrl;
 mod pcie_link_inventory;
 mod pcie_link;
 pub(crate) mod pcie_dma;
+pub(crate) mod sio_admac_deny;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]

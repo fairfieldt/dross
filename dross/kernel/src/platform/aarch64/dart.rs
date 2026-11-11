@@ -39,9 +39,9 @@ fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> u64 {
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
 pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {
-    pcie::kernel_mmio_owned(phys,len) || GROUPS.lock().iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
+    sio::kernel_mmio_owned(phys,len) || pcie::kernel_mmio_owned(phys,len) || GROUPS.lock().iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
 }
-pub fn owns_irq(source: u32) -> bool { pcie::owns_irq(source) || GROUPS.lock().iter().any(|g| g.irq == source) }
+pub fn owns_irq(source: u32) -> bool { sio::owns_irq(source) || pcie::owns_irq(source) || GROUPS.lock().iter().any(|g| g.irq == source) }
 
 #[derive(Clone, Copy)]
 struct Stream { base: u64, sid: u32 }
@@ -207,6 +207,7 @@ impl Drop for LegacyDomain {
 }
 
 pub fn handle_fault(source: u32) -> bool {
+    if sio::handle_fault(source) { return true; }
     if pcie::handle_fault(source) { return true; }
     let groups = GROUPS.lock();
     let Some(group) = groups.iter().find(|g| g.irq == source) else { return false; };
@@ -223,6 +224,7 @@ pub fn handle_fault(source: u32) -> bool {
 }
 
 use crate::board::pcie_dma as pcie;
+use crate::board::sio_admac_deny as sio;
 pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying};
 enum DomainKind {Legacy(LegacyDomain),Pcie(pcie::View)}
 pub struct Domain(DomainKind);

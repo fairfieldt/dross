@@ -9,11 +9,14 @@ pub mod pm;
 pub mod task;
 pub mod io;
 pub mod audio_cutoff;
+pub mod sio_admac_deny;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// Fixed typed initial-boot SIO SID2 deny transaction; see sio_admac_deny.
+    pub const SIO_ADMAC_DENY:u64=118;
     /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.
     pub const AUDIO_CUTOFF:u64=117;
     /// (exact DeviceTimestamp resource READ), other operands zero.
