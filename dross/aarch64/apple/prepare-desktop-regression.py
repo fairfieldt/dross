@@ -34,8 +34,9 @@ def elf(data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ['work', 'out', 'evidence-root', 'kernel-handoff', 'radio-adoption']:
+    for name in ['work', 'out', 'evidence-root', 'kernel-handoff', 'radio-adoption', 'owner-build']:
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--power-lid-handoff', type=Path)
     args = parser.parse_args()
     work, out, evidence = args.work.resolve(), args.out.resolve(), args.evidence_root.resolve()
     if not work.is_relative_to(ROOT / 'target') or work.exists():
@@ -75,7 +76,7 @@ def main():
     source_check(kernel['sources_before'])
     collection = record(evidence / 'platform-collection/handoff.json')
     source_check(collection['tested_production'])
-    owner = record(evidence / 'agx-owner-integration-build-7/build.json')
+    owner = record(args.owner_build)
     assert owner['returncode'] == 0 and not owner['changed_sources']
     owner_delta = source_check(owner['sources'], ['dross/Cargo.lock'])
     native = record(evidence / 'native-agx-files/handoff-v1.json')
@@ -128,6 +129,15 @@ def main():
     assert sha(original_conf) == baseline['modules']['init.conf']['sha256']
     modules['init'] = qualified(kernel['artifacts']['init'])
     modules['apple-smc'] = qualified(radio['modules']['apple-smc'])
+    power = record(args.power_lid_handoff) if args.power_lid_handoff else None
+    power_sources = {}
+    if power:
+        assert power['passed']
+        power_sources = {**power['reference_sources'], **power['owned_sources']}
+        source_check(power_sources)
+        for name in ['apple-smc', 'powerd', 'power-lidcheck', 'serviced']:
+            modules[name] = qualified(power['artifacts'][name])
+            elf(modules[name].read_bytes())
     image = qualified(kernel['artifacts']['kernel.Image'])
     gpu_target = ROOT / 'target/apple-m2/gpu-native-cargo/aarch64-unknown-none/release'
     desktop = record(evidence / 'agx-desktop-native-build-2/desktop-manifest.json')
@@ -171,10 +181,17 @@ def main():
     (work / 'apps.conf').write_text(apps)
     modules['apps.conf'] = work / 'apps.conf'
     lines = ['channel agx']
+    if power:
+        lines.extend(['channel smcpower', 'channel smclid', 'channel powerready',
+                      'channel power-admin', 'channel power-reader'])
     for line in original_conf.read_text().splitlines():
         line = line.replace(' %writable=1', '')
         if line.startswith('require sessiondone ') or line == 'reboot':
             continue
+        if power and line.startswith('broker '):
+            line += ' @power-admin=admin/power @power-reader=view/power-status %rules/power-status=power:power'
+        if power and line.startswith('native apple-smc '):
+            line += ' @smcpower=power @smclid=lid %chip=$apple-smc-chip %board=$apple-smc-board'
         if line.startswith('native oscar-session '):
             lines.extend([
                 'native-check oscar-wgpu-agxcopycheck 0',
@@ -190,11 +207,20 @@ def main():
         if line.startswith('check /bin/busybox '):
             lines.append('native-check apple-agx-run 0 @+agx=factory @module/oscar-wgpu-agxfilecheck=image %child=oscar-wgpu-agxfilecheck %timeout-ms=120000')
         lines.append(line)
+        if power and line == 'check /usr/bin/kmsg 0 /tmp/boot.log':
+            lines.extend([
+                'native powerd @smcpower=smc @smclid=lid @power-admin=services/broker-admin @powerready=ready',
+                'require powerready 5000 7265616479',
+                'native-check power-lidcheck 0 @power-reader=services',
+            ])
     conf = '\n'.join(lines) + '\nsleep 604800000\n'
     assert conf.count('native apple-agxd ') == 1 and conf.count('native apple-smc ') == 1
     assert conf.count('native-check apple-agx-run ') == 4 and '%writable=1' not in conf
     assert 'require sessiondone' not in conf and '\nreboot\n' not in conf
     assert 'native oscar-session ' in conf and '%start=terminal,notepad,wgpudraw' in conf
+    if power:
+        assert conf.count('native powerd ') == 1 and conf.count('native-check power-lidcheck ') == 1
+        assert conf.count('@smclid=lid') == 2 and conf.count('@smcpower=') == 2
     (work / 'init.conf').write_text(conf)
     modules['init.conf'] = work / 'init.conf'
     pack(work / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
@@ -215,19 +241,22 @@ def main():
                 assert len(data) == module_inputs[name]['bytes']
                 assert hashlib.sha256(data).hexdigest() == module_inputs[name]['sha256']
             names.append(name)
-        assert count == 42 and len(set(names)) == count and set(names) == set(modules) | {'boot-epoch'}
+        assert count == 42 + (2 if power else 0)
+        assert len(set(names)) == count and set(names) == set(modules) | {'boot-epoch'}
     # The temporary compact copies have been consumed by packing and readback.
     # Root can review each immutable packed member and the retained raw input.
     shutil.rmtree(temporary)
     source_check(kernel['sources_before'])
     source_check(native['source_paths'])
     source_check(launch['paths'])
+    source_check(power_sources)
     record_data = {
         'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'scope': 'Full J413 desktop/grouped boot regression, baseline11apps plus native3D; CPU permission/Surfman, GPU wgpu/GL/Surfman/File checks. No hardware executed by preparation.',
         'prepare_sha256': sha(Path(__file__)), 'qualification_records': records,
         'frozen_kernel_sources': kernel['sources_before'], 'frozen_client_sources': native['source_paths'],
         'frozen_launcher_sources': launch['paths'], 'owner_sources': owner['sources'],
+        'frozen_power_sources': power_sources,
         'owner_source_delta': owner_delta,
         'lock_delta': {'changed_existing': lock_changes,
                        'new_packages': [k for k in new_packages if k not in old_packages],
@@ -235,7 +264,7 @@ def main():
                        'gpu_runtime_packages_unchanged': True},
         'raw_inputs': raw_inputs, 'module_inputs': module_inputs,
         'packed_names': names, 'packed_count': count, 'apps': rows, 'init_conf': conf,
-        'startup_handle_accounting': {'outer': 42, 'platform_inner': 26, 'expanded_local': 67,
+        'startup_handle_accounting': {'outer': count, 'platform_inner': 26, 'expanded_local': count + 25,
                                       'old_flat_would_exceed_64': True,
                                       'scope': 'Predicted from kernel FDT module filtering and26 actual prior J413 platform grants; actual new boot must confirm expanded names.'},
         'files': {name: {'sha256': sha(work / name), 'bytes': (work / name).stat().st_size}
