@@ -233,14 +233,11 @@ pub fn resources(fdt: &Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
             size: 4096,
         }))));
     }
-    // Query/fault pages are read-only Memory, not writable SGX or global
+    // Query pages are read-only Memory, not writable SGX or global
     // interrupt-controller resources. The reference reads only these registers
-    // for G14G identity and fault reporting (Aurora fc0a0695 regs.rs).
-    for (name, base) in [
-        ("gpu-id", 0x204d04000),
-        ("gpu-cores", 0x204d01000),
-        ("gpu-fault", 0x204017000),
-    ] {
+    // for G14G identity (Aurora fc0a0695 regs.rs). Core-domain fault registers
+    // require separate powered-domain evidence before they can be read.
+    for (name, base) in [("gpu-id", 0x204d04000), ("gpu-cores", 0x204d01000)] {
         super::devices::delegate_mmio_window(base, 4096);
         description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size 4096\n"));
         grants.push(Entry::with_rights(

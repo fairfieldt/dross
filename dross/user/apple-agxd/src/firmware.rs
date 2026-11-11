@@ -218,12 +218,10 @@ fn query_identity(b: &Bootstrap) -> Result<Identity, Error> {
     let cores = readonly_page(b, "gpu-cores", 0x204d01000)?;
     let masks = [io::read32(cores + 0x500), io::read32(cores + 0x514)];
     sys::vm_unmap(cores, 4096)?;
-    let fault = readonly_page(b, "gpu-fault", 0x204017000)?;
-    let fault_info = io::read64(fault + 0x30);
-    sys::vm_unmap(fault, 4096)?;
-    println!(
-        "agx identity: registers={registers:#x?} masks={masks:#x?} fault={fault_info:#x}; query pages deny writes"
-    );
+    // ASC/PPL readiness does not establish that the GPU core domain is powered.
+    // Reading SGX fault status here caused an external abort in the first native
+    // epoch; query that domain only after its power prerequisites are proven.
+    println!("agx identity: registers={registers:#x?} masks={masks:#x?}; query pages deny writes");
     let identity = Identity::decode(
         registers[0],
         registers[2],
