@@ -175,9 +175,10 @@ init refuses whole-owner shutdown until its stop proof is implemented.
 
 The shared power service now reads hallow's actual battery/charger data through
 the sole SMC owner, with two fresh generations and all eleven fields valid.
-Its restricted multi-client provider, bounded observation watches and shared
-coordinator are CPU-qualified;
-Apple suspend remains unsupported. The scoped shared PMGR owner has real
+Its restricted multi-client provider and bounded observation watches now pass
+two physical epochs, including independent queries and connection reuse after
+a consumed timeout. Real charger transitions remain open; the shared coordinator
+is CPU-qualified and Apple suspend remains unsupported. The scoped shared PMGR owner has real
 I2C1/I2C3 force-on/readback evidence. GPIO-bank power is observation only.
 Wi-Fi has a shared control/profile foundation, source-qualified Broadcom
 firmware codecs. An initial read-only PCIe probe reports link down, and a
@@ -188,12 +189,15 @@ The first run correctly stops at the root bridge's unassigned bus numbers.
 A subsequent version2 run assigns only tuple0/1/1, then reads actual
 Wi-Fi`14e4:4433` and Bluetooth`14e4:5f71`, both PCI revision7 with BME off.
 COMMAND/BAR/MSI/requester-route audits pass, as do three SSH captures and
-installed-m1n1 recovery after67.15s. BARs remain unsized/unassigned; chip/OTP,
+installed-m1n1 recovery after67.15s. A version3 gate measures Wi-Fi BAR0 as64KiB
+and BAR2 as16MiB, restores the exact inherited values with all COMMANDs0, and
+passes whole-group audits, four SSH captures and watchdog recovery. BARs remain
+unassigned; chip/OTP,
 PCIe/DART transport, firmware and radio operation remain separate gates.
 Asahi's J413 speaker thermal model and the native owner interlock run together
 in a CPU guest. Actual audio inventory confirms the I2C pin/controller state
-and asserted amplifier shutdown; it refuses controller initialization and codec
-transactions. The Apple audio transport, actual mute/timer and DSP paths are
+and asserted amplifier shutdown, including MCNT0/SADDR0 on both controllers;
+it refuses controller initialization and codec transactions. The Apple audio transport, actual mute/timer and DSP paths are
 still required before enabling speakers. See the [hardware checklist](HARDWARE.md).
 Passive NCO clock math also passes40,983 comparisons with pinned Linux. The
 [protection design](../../user/apple-audio/PROTECTION.md) explains the remaining
@@ -203,8 +207,12 @@ T8112 bootstrap now sends device grants through one bounded platform collection.
 Init expands the collection without changing any child rights. A native CPU
 fixture passes49 outer/32 inner transfers, yielding80 local handles while each
 message retains the64-handle limit. The current grouped kernel/init also boots
-on hallow with working USB Ethernet/SSH during the SMC ReadState test. The full
-desktop under this updated pair remains a separate regression gate.
+on hallow with working USB Ethernet/SSH. The full desktop now boots with67 local
+handles and passes standalone wgpu/GL/Surfman checks. Its concurrent animated3D
+and File80 test loses both clients after the80-device cycle, during the pixel
+stage. The owner remains live, proves quiescence and releases dynamic resources;
+seven SSH captures and watchdog recovery pass. The GPU concurrency failure
+remains open, with bounded owner diagnostics prepared for a repeat.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -268,6 +276,11 @@ and `platform-probes/build-3/` qualify the grouped bootstrap and combined kernel
 `wifi-link/bus-native-1/` records actual bridge assignment and both PCI functions;
 `platform-probes/build-4/` qualifies its matching kernel. Audio clock/design
 qualification and review are under `audio/protection-path-1/`.
+`telemetry/native-1/` records the combined power-watch/audio inventory and its
+late SSH timeout; `power-watch-report/native-1/` records the controlled power
+repeat. `wifi-transport/native-1/` records exact BAR sizes and restoration;
+`platform-probes/build-5/` qualifies its kernel. `desktop-grouped-regression/`
+preserves the combined desktop failure and subsequent diagnostic work.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

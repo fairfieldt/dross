@@ -9,7 +9,9 @@ feature of that subsystem.
 Hardware rendering through wgpu and shared OpenGL/GLES now has application
 evidence, including Quake. Current parallel work covers Wi-Fi, shared power
 management and protected audio. GPU lifetime, broader application and stability
-checks continue. Inherited panel scanout remains the initial presentation path;
+checks continue. A combined animated 3D/File lifetime test exposed a device-lost
+failure after its 80-device cycle; this concurrency gate remains open.
+Inherited panel scanout remains the initial presentation path;
 full DCP control follows separately.
 
 ## Working baseline
@@ -38,6 +40,9 @@ full DCP control follows separately.
   that a departed launcher with a live renderer blocks the shutdown claim.
 - [x] A bounded 30-minute desktop session and automatic return to m1n1. This does
   not establish a sustained file/network workload or resource-growth limits.
+- [x] Full desktop boot through the grouped platform bootstrap, with 67 local
+  startup handles, the twelve-entry catalog including 3D, USB/SSH, and standalone
+  wgpu, OpenGL/GLES and Surfman checks. The concurrent GPU gate below failed.
 
 Remaining baseline acceptance:
 
@@ -185,11 +190,18 @@ evaluate if needed, rather than an additional unproven supported backend.
 [Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
 
 GPU lifetime limits: private page-table/dummy pages remain pinned. The latest
-80-device run retains 1,175 table pages/22,052,864 static bytes; software VM rows
+isolated 80-device run retains 1,175 table pages/22,052,864 static bytes; software VM rows
 stay at two and dynamic backing, mappings, jobs and quota reach zero before
 process exit. Physical table reuse and long-session growth remain open.
 Bounded software-row reuse and command metadata retirement pass. These results
 do not establish read/texture/nonshader or general firmware isolation.
+
+The full desktop regression closes 80 logical devices while animated 3D runs,
+then loses both clients during the four-frame pixel stage. The owner remains
+responsive and proves both realms quiescent before reclaiming their dynamic
+resources; 28,508,160 static bytes remain until reset. All seven SSH captures and
+watchdog recovery pass. The first failing operation is under investigation;
+`-5` quarantine and client errno19 alone do not establish a hardware fault.
 
 ## Power management
 
@@ -200,17 +212,20 @@ do not establish read/texture/nonshader or general firmware isolation.
   charger changes need separate checks. See [powerd](../../user/powerd/POWER.md).
 - [x] Restricted multi-client OPWR provider, with independent connections,
   reply/freshness checks and source-loss handling. Native CPU-guest tests cover
-  concurrency and slow/disconnected peers; physical multi-client delivery is a
-  separate integration gate.
+  concurrency and slow/disconnected peers. Two physical epochs pass independent
+  client queries while another connection waits for an observation.
 - [x] Common bounded battery/charger watches with independent client cursors,
   coalesced observations and explicit stale/lost/invalid-source states. Host
-  and native multi-process fixtures pass; real charger transitions and physical
-  multi-client watch delivery remain separate hardware gates.
+  and native multi-process fixtures pass. Two physical epochs deliver two fresh
+  all-fields-valid observations, preserve cursors after a consumed timeout and
+  reuse the same connection successfully. Real charger transitions remain open.
 - [x] Shared scoped PMGR owner, with fixed domain authority, bounded parent-first
   force-on and retained state on uncertainty. Actual I2C1/I2C3 domains report
   active through this owner. GPIO power remains observation only.
-- [ ] Verify charge/discharge transitions and source changes, physical
-  multi-client reporting, external accuracy and unavailable/stale behavior.
+- [ ] Verify charge/discharge transitions and source changes, external accuracy
+  and physical unavailable/stale behavior. One late SSH probe in the combined
+  audio/power run timed out without output; the controlled power repeat passed
+  all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
 - [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
 - [ ] Lid state, power-button events, wake sources and user-visible power policy.
@@ -232,7 +247,9 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
   a read-only AP GPIO view. On hallow both I2C controllers report revision6,
   the four I2C pins use mux1 and shared AP88 shutdown is asserted. Direct and
   derived writable-map attempts are denied. This test initializes no controller
-  and sends no codec transaction.
+  and sends no codec transaction. A second physical inventory reads MCNT0 and
+  SADDR0 on both controllers, with CTL `0x904` and SMSTA `0x10106`; the shared
+  amplifier shutdown remains asserted.
 - [x] Passive J413 NCO rate encoding and rational readback, checked against
   40,983 pinned Linux C vectors, host tests and native compilation. This performs
   no clock enable or MMIO and does not establish a measured audio sample clock.
@@ -299,9 +316,12 @@ their write semantics still need qualification before admission changes.
   COMMAND0/BME off. The root `0x18` write reads back exactly; COMMAND, BAR0/1,
   MSI configuration and all64 raw requester routes remain unchanged. This
   second run trains in392.04ms, passes three SSH captures and returns to m1n1.
-- [ ] Size/program the approved BARs and bridge windows, then read actual
-  backplane chip/OTP/board data with DMA and RF still disabled. Current BARs are
-  unsized, unassigned and unmapped; PCI revision is not a silicon/OTP revision.
+- [x] Size the Wi-Fi BARs with all COMMAND registers zero, then restore their
+  exact inherited values and audit the whole shared PCI group. Hallow reports
+  BAR0 64 KiB and BAR2 16 MiB. Four SSH captures and watchdog recovery pass.
+- [ ] Assign the approved BARs and bridge windows, then read actual backplane
+  chip/OTP/board data with DMA and RF still disabled. BARs remain unassigned and
+  unmapped; PCI revision is not a silicon/OTP revision.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
 - [ ] Chip/board firmware, calibration and regulatory configuration.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
@@ -323,11 +343,13 @@ Apple radio service is running yet.
 
 The [cold-link gate](../../user/pcid/apple/LINK.md) owns fixed port/PHY and root
 bridge pages. Root writes are restricted by trusted code to bus register`0x18`;
-the kernel grants the whole page. Endpoint ECAM remains read-only. It uses the
+the kernel grants the whole page. The version3 sizing extension grants the Wi-Fi
+ECAM page writable for fixed BAR sizing/restoration; Bluetooth ECAM stays
+read-only. Whole-page authority remains part of the trusted owner. It uses the
 [AP166 owner](../../user/apple-pinctrl/README.md),
 [PMGR owner](../../user/apple-pmgr/README.md) and the sole
 [SMC radio endpoint](../../user/apple-smc/RADIO.md); applications receive none
-of those mechanisms. No MSI, requester route, BAR sizing, BME, firmware or DMA
+of those mechanisms. No MSI, requester route, BAR assignment, BME, firmware or DMA
 operation belongs to this gate. A possibly effective change retains all owners
 until watchdog reset, including on timeout or an unexpected readback.
 
