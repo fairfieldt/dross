@@ -1,0 +1,15 @@
+[package]
+name = "audio-cutoff-model-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[features]
+audio-cutoff-fixture = []
+
+[dependencies]
+dross-abi = { path = "../../../../../abi" }
+spin = "0.10"

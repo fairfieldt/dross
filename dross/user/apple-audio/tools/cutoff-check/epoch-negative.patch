@@ -1,0 +1,30 @@
+--- admission.rs
++++ admission.rs
+@@ -191,22 +191,15 @@
+         mut owner_dying: impl FnMut() -> bool,
+         call: impl FnOnce(&mut C, &mut A) -> Result<T, Error>,
+     ) -> Result<T, Error> {
+-        // A public epoch is correlation, not a teardown event. In particular a
+-        // guessed epoch while CLAIM is PENDING must not poison its publication.
+-        if !self.matches(lease.key) {
+-            return Err(Error::Owner);
+-        }
+-        if self.closing.load(Ordering::Acquire) || owner_dying() {
+-            // Repair the published current epoch, never the untrusted operand.
+-            let _ = self.close_under_gate(lease.key, core, io);
++        if !self.valid(lease) || owner_dying() {
++            self.mark_lost(lease.key);
++            let _ = core.owner_lost(lease.key.lease, lease.epoch, io);
+             return Err(Error::Closed);
+-        }
+-        if !self.valid(lease) {
+-            return Err(Error::Epoch);
+         }
+         let result = call(core, io);
+         if !self.valid(lease) || owner_dying() {
+-            let _ = self.close_under_gate(lease.key, core, io);
++            self.mark_lost(lease.key);
++            let _ = core.owner_lost(lease.key.lease, lease.epoch, io);
+             return Err(Error::Closed);
+         }
+         result
