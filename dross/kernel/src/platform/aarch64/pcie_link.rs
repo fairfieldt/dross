@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bootstrap scope for one trusted Wi-Fi/Bluetooth cold-link sequencer.
-//! No IRQ, DMA, DART, MSI, ECAM write or independent PMGR/GPIO/SMC authority.
+//! Root ECAM is writable for the fixed type-1 bus register at 0x18 only in the
+//! trusted carrier. No IRQ, DMA, DART, MSI or independent PMGR/GPIO/SMC owner.
 use super::pcie_link_inventory as inventory;
 use crate::{
     ipc::{ChannelEnd, Message},
@@ -28,8 +29,9 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
         return;
     }
     let mut description = format!(
-        "chip 33042\nboard apple,j413\nprofile {}\nversion 1\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding {}\npower-domain-bindings {}\n",
+        "chip 33042\nboard apple,j413\nprofile {}\nversion {}\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding {}\npower-domain-bindings {}\n",
         inventory::PROFILE,
+        inventory::VERSION,
         inventory.pwren_binding as u8,
         inventory.power_domain_count,
     );

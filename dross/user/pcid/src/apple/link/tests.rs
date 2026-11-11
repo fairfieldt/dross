@@ -13,7 +13,7 @@ enum Event {
 }
 struct Model {
     now: u64,
-    words: [u32; 8],
+    words: [u32; 10],
     routes: [u32; RID2SID_ENTRIES],
     gpio: GpioState,
     radio: RadioState,
@@ -37,7 +37,7 @@ struct Model {
 }
 impl Model {
     fn new() -> Self {
-        let mut words = [0; 8];
+        let mut words = [0; 10];
         words[Register::AppClock as usize] = 0x100101;
         words[Register::Status as usize] = 1;
         words[Register::Reset as usize] = 1;
@@ -665,3 +665,6 @@ fn action_readbacks_validate_known_controls_without_assuming_status_stability() 
         Err(Fault::Readback)
     );
 }
+
+#[path = "bus_tests.rs"]
+mod bus;

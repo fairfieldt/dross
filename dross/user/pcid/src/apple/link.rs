@@ -8,7 +8,12 @@ use super::{PortState, RID2SID_ENTRIES};
 pub const PHY_BASE: u64 = 0x680084000;
 pub const PORT_BASE: u64 = super::PORT_BASE;
 pub const PAGE_BYTES: u64 = 4096;
-pub const PROFILE: &str = "j413-pcie-cold-link-v1";
+pub const PROFILE: &str = "j413-pcie-cold-link-v2";
+pub const VERSION: u64 = 2;
+/// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
+pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
+mod bus;
+pub use bus::BusProof;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub name: &'static str,
@@ -29,7 +34,7 @@ pub const WINDOWS: [Window; 5] = [
     Window {
         name: "root",
         base: super::ECAM_BASE,
-        writable: false,
+        writable: true,
     },
     Window {
         name: "wifi",
@@ -64,6 +69,7 @@ pub const CONFIG_WAIT_NS: u64 = 100_000_000;
 pub enum Page {
     Port,
     Phy,
+    Root,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +82,8 @@ pub enum Register {
     Ltssm,
     PhyConfig,
     PhyControl,
+    MsiConfig,
+    RootBusNumbers,
 }
 impl Register {
     pub const fn location(self) -> (Page, u16) {
@@ -88,6 +96,8 @@ impl Register {
             Self::Ltssm => (Page::Port, 0x80),
             Self::PhyConfig => (Page::Phy, 0),
             Self::PhyControl => (Page::Phy, 4),
+            Self::MsiConfig => (Page::Port, 0x124),
+            Self::RootBusNumbers => (Page::Root, 0x18),
         }
     }
 }
@@ -107,6 +117,7 @@ pub enum Action {
     AllowRefClockGating,
     AllowAppClockGating,
     StartLtssm,
+    NumberRootBus { before: u32 },
 }
 impl Action {
     pub const fn register(self) -> Register {
@@ -117,6 +128,7 @@ impl Action {
             Self::EnablePortRef | Self::AllowRefClockGating => Register::RefClock,
             Self::ReleasePortReset => Register::Reset,
             Self::StartLtssm => Register::Ltssm,
+            Self::NumberRootBus { .. } => Register::RootBusNumbers,
         }
     }
     pub const fn apply(self, previous: u32) -> u32 {
@@ -131,6 +143,7 @@ impl Action {
             Self::EnablePhyRef => previous | (1 << 9) | (1 << 10),
             Self::AllowRefClockGating | Self::AllowAppClockGating => previous & !(1 << 8),
             Self::StartLtssm => 1,
+            Self::NumberRootBus { .. } => (previous & 0xff000000) | ROOT_BUS_NUMBERS,
         }
     }
     /// Only controls actually used by the selected t8103-compatible sequence.
@@ -141,7 +154,16 @@ impl Action {
             Register::PhyControl => 1 << 15,
             Register::PhyConfig => 3 | (1 << 9) | (1 << 10),
             Register::Reset => 1,
+            Register::RootBusNumbers => u32::MAX,
             _ => 0,
+        }
+    }
+    /// A bus assignment may only replace the exact unnumbered snapshot. This
+    /// check runs on the actual RMW read immediately before its store fence.
+    pub const fn before_allowed(self, actual: u32) -> bool {
+        match self {
+            Self::NumberRootBus { before } => actual == before && actual & 0x00ffffff == 0,
+            _ => true,
         }
     }
     pub const fn readback(self, before: u32, actual: u32) -> bool {
@@ -174,6 +196,7 @@ pub enum Fault {
     GpioBank,
     Reset,
     Radio,
+    Bridge,
     Reused,
 }
 
@@ -239,6 +262,9 @@ pub fn execute_action(
     if before == u32::MAX {
         return Err(Fault::Readback);
     }
+    if !action.before_allowed(before) {
+        return Err(Fault::Bridge);
+    }
     let written = action.apply(before);
     let preparation = io.prepare_store();
     clock.observe(io.now(), deadline)?;
@@ -279,6 +305,8 @@ pub enum Phase {
     Gating,
     Training,
     Complete,
+    Numbering,
+    Numbered,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -323,6 +351,7 @@ pub struct Engine<H> {
     used: bool,
     last_port: Option<PortState>,
     clock: ClockGuard,
+    deadline: Option<u64>,
 }
 impl<H: Hardware> Engine<H> {
     pub const fn new(hardware: H) -> Self {
@@ -333,6 +362,7 @@ impl<H: Hardware> Engine<H> {
             used: false,
             last_port: None,
             clock: ClockGuard::new(),
+            deadline: None,
         }
     }
     pub fn retained(&self) -> bool {
@@ -350,6 +380,7 @@ impl<H: Hardware> Engine<H> {
             return Err(self.failure(Fault::Reused));
         }
         self.used = true;
+        self.deadline = Some(deadline);
         self.run(deadline).map_err(|fault| self.failure(fault))
     }
     fn failure(&self, fault: Fault) -> Failure {
@@ -555,13 +586,13 @@ impl<H: Hardware> Engine<H> {
 }
 
 impl<H: Hardware + super::ReadHost> Engine<H> {
-    /// Only the completed link state may reach the existing read-only PCI path.
+    /// Only a verified fixed bridge tuple may reach the read-only endpoint path.
     /// Its native config reads independently recheck link state per word.
     pub fn inventory(&mut self) -> Result<super::Inventory, super::Error> {
-        if self.phase != Phase::Complete {
+        if self.phase != Phase::Numbered {
             return Err(super::Error::Scope);
         }
-        super::inventory(&mut self.hardware)
+        bus::inventory(&mut self.hardware)
     }
 }
 

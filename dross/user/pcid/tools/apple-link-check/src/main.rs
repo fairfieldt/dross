@@ -30,13 +30,16 @@ fn main() {
             (got.power_domain_count, got.pwren_binding),
             if modern { (2, true) } else { (1, false) }
         );
-        assert_eq!(inventory::PROFILE, "j413-pcie-cold-link-v1");
+        assert_eq!(inventory::PROFILE, apple::link::PROFILE);
+        assert_eq!(inventory::PROFILE, "j413-pcie-cold-link-v2");
+        assert_eq!(inventory::VERSION, apple::link::VERSION);
+        assert_eq!(inventory::VERSION, 2);
         assert_eq!(
             got.windows.map(|w| (w.name, w.base, w.writable)),
             [
                 ("port", 0x681000000, true),
                 ("phy", 0x680084000, true),
-                ("root", 0x690000000, false),
+                ("root", 0x690000000, true),
                 ("wifi", 0x690100000, false),
                 ("bluetooth", 0x690101000, false),
             ]
@@ -78,7 +81,11 @@ fn main() {
             let (page, offset) = action.register().location();
             println!(
                 "{},{},{},{}",
-                u8::from(page == Page::Phy),
+                match page {
+                    Page::Port => 0,
+                    Page::Phy => 1,
+                    Page::Root => 2,
+                },
                 offset,
                 old,
                 action.apply(old)
@@ -100,6 +107,24 @@ fn main() {
     ] {
         println!("mask,{}", action.stable_mask());
     }
+    for before in [0, 0x01000000, 0xa5000000, 0xff000000] {
+        let action = Action::NumberRootBus { before };
+        assert!(action.before_allowed(before));
+        let (page, offset) = action.register().location();
+        assert_eq!(page, Page::Root);
+        println!(
+            "bus,2,{offset},{before},{},{}",
+            action.apply(before),
+            action.stable_mask()
+        );
+    }
+    assert_eq!(apple::link::Register::MsiConfig.location().0, Page::Port);
+    println!(
+        "audit,{},{},{}",
+        apple::link::Register::MsiConfig.location().1,
+        apple::RID2SID,
+        1u32 << 31
+    );
     println!("phy,{}", apple::link::PHY_BASE);
     println!(
         "timing,{},{},{},{},{},{}",

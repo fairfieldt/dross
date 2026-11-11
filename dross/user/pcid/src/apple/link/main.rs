@@ -118,41 +118,62 @@ mod target {
                     observation.before,
                     observation.after
                 );
-                match engine.inventory() {
-                    Ok(inventory) => {
-                        header("root00:00.0", inventory.root);
-                        header("wifi01:00.0", inventory.wifi);
-                        header("bluetooth01:00.1", inventory.bluetooth);
-                        for cap in inventory.wifi_caps {
-                            println!(
-                                "apple-pcie-link: wifi capability offset={:#x} id={:#x} next={:#x} raw={:#x}",
-                                cap.offset, cap.id, cap.next, cap.header
-                            );
-                        }
-                        let both = inventory.blocked.is_none()
-                            && inventory
-                                .wifi
-                                .is_some_and(|h| h.bus_master_enabled() == Some(false))
-                            && inventory
-                                .bluetooth
-                                .is_some_and(|h| h.bus_master_enabled() == Some(false));
-                        if both {
-                            println!(
-                                "apple-pcie-link: OBSERVED expected Wi-Fi/BT PCI identities with BME off; chip/OTP and DMA transport remain unqualified"
-                            );
-                            if let Err(error) = engine.custody().ready() {
-                                println!(
-                                    "apple-pcie-link: ready delivery {error:?}; group retained"
-                                );
+                match engine.number_root_bus(deadline) {
+                    Ok(proof) => {
+                        println!(
+                            "apple-pcie-link: root buses before={:#010x} after={:#010x} assigned={} sampled={}..{}; command and BAR0/1 unchanged, MSICFG={:#x} unchanged",
+                            proof.before.words[6],
+                            proof.after.words[6],
+                            proof.assigned,
+                            proof.started_ns,
+                            proof.finished_ns,
+                            proof.msi_config
+                        );
+                        println!(
+                            "apple-pcie-link: all 64 raw RID2SID unchanged={:08x?}; no route/MSI/BME/BAR write",
+                            proof.routes
+                        );
+                        match engine.inventory() {
+                            Ok(inventory) => {
+                                header("root00:00.0", inventory.root);
+                                header("wifi01:00.0", inventory.wifi);
+                                header("bluetooth01:00.1", inventory.bluetooth);
+                                for cap in inventory.wifi_caps {
+                                    println!(
+                                        "apple-pcie-link: wifi capability offset={:#x} id={:#x} next={:#x} raw={:#x}",
+                                        cap.offset, cap.id, cap.next, cap.header
+                                    );
+                                }
+                                let both = inventory.blocked.is_none()
+                                    && inventory
+                                        .wifi
+                                        .is_some_and(|h| h.bus_master_enabled() == Some(false))
+                                    && inventory
+                                        .bluetooth
+                                        .is_some_and(|h| h.bus_master_enabled() == Some(false));
+                                if both {
+                                    println!(
+                                        "apple-pcie-link: OBSERVED expected Wi-Fi/BT PCI identities with BME off; chip/OTP and DMA transport remain unqualified"
+                                    );
+                                    if let Err(error) = engine.custody().ready() {
+                                        println!(
+                                            "apple-pcie-link: ready delivery {error:?}; group retained"
+                                        );
+                                    }
+                                } else {
+                                    println!(
+                                        "apple-pcie-link: UNAVAILABLE function missing/changed, BME state, or link loss; inherited group retained"
+                                    );
+                                }
                             }
-                        } else {
-                            println!(
-                                "apple-pcie-link: UNAVAILABLE function missing/changed, BME state, or link loss; inherited group retained"
-                            );
+                            Err(error) => println!(
+                                "apple-pcie-link: inventory UNAVAILABLE {error:?}; no BAR fallback; group retained"
+                            ),
                         }
                     }
                     Err(error) => println!(
-                        "apple-pcie-link: inventory UNAVAILABLE {error:?}; no bus-number/BAR fallback; group retained"
+                        "apple-pcie-link: bridge STOP phase={:?} fault={:?} possibly_mutated={} last_port={:?}; no endpoint read, rollback or retry",
+                        error.phase, error.fault, error.retained, error.last_port
                     ),
                 }
             }

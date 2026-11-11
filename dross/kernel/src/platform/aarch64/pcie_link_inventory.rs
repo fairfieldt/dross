@@ -2,7 +2,8 @@
 //! Exact J413 cold-link authority; no inferred DMA or radio-success grant.
 use super::pcie_inventory::layout;
 
-pub const PROFILE: &str = "j413-pcie-cold-link-v1";
+pub const PROFILE: &str = "j413-pcie-cold-link-v2";
+pub const VERSION: u64 = 2;
 pub const PAGE: u64 = 4096;
 pub const RC_BASE: u64 = 0x680000000;
 pub const RC_BYTES: u64 = 0x100000;
@@ -63,7 +64,7 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
             Window {
                 name: "root",
                 base: layout::ROOT_PAGE,
-                writable: false,
+                writable: true,
             },
             Window {
                 name: "wifi",

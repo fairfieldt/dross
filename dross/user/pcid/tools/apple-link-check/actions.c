@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "pcie-selected.h"
+#include "pci-selected.h"
 struct action { unsigned phy, offset, set, clear, direct; };
 static const struct action actions[] = {
     {0, PORT_APPCLK, PORT_APPCLK_EN, 0, 0},
@@ -39,6 +40,16 @@ int main(void) {
     };
     for (unsigned i = 0; i < sizeof(masks)/sizeof(*masks); ++i)
         printf("mask,%u\n", masks[i]);
+    const uint32_t bus_olds[] = {0, 0x01000000, 0xa5000000, 0xff000000};
+    for (unsigned i = 0; i < sizeof(bus_olds)/sizeof(*bus_olds); ++i) {
+        const uint32_t before = bus_olds[i];
+        const uint32_t value = (before & PCI_SEC_LATENCY_TIMER_MASK)
+            | (UINT32_C(0) & PCI_PRIMARY_BUS_MASK)
+            | ((UINT32_C(1) << (8 * (PCI_SECONDARY_BUS - PCI_PRIMARY_BUS))) & PCI_SECONDARY_BUS_MASK)
+            | ((UINT32_C(1) << (8 * (PCI_SUBORDINATE_BUS - PCI_PRIMARY_BUS))) & PCI_SUBORDINATE_BUS_MASK);
+        printf("bus,2,%u,%u,%u,%u\n", PCI_PRIMARY_BUS, before, value, UINT32_MAX);
+    }
+    printf("audit,%u,%u,%u\n", PORT_MSICFG, PORT_RID2SID, PORT_RID2SID_VALID);
     printf("phy,%llu\n", (unsigned long long)(UINT64_C(0x680000000) + CORE_PHY_DEFAULT_BASE(0)));
     printf("timing,%llu,%llu,%llu,%llu,%llu,%llu\n",
         (unsigned long long)SOURCE_ACK_US * 1000,

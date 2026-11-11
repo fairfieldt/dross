@@ -6,11 +6,14 @@ application interfaces; neither is admitted by this link gate.
 
 The native AArch64/none entry accepts only private `hardware`, `pmgr`, `pinctrl`
 and `radio` channels, plus an optional `ready` channel. It consumes the fixed
-`j413-pcie-cold-link-v1` kernel capsule. The two writable Physical resources are
-port0 `0x681000000` and RC PHY0 `0x680084000`, each 4 KiB with rights `0x13`
-(READ|WRITE|TRANSFER). The three ECAM pages remain READ-only (`0x31`). The
+version 2 `j413-pcie-cold-link-v2` kernel capsule. The writable Physical resources
+are port0 `0x681000000`, RC PHY0 `0x680084000` and root ECAM `0x690000000`,
+each 4 KiB with rights `0x13` (READ|WRITE|TRANSFER). Wi-Fi and Bluetooth ECAM
+pages remain READ-only (`0x31`). Root ECAM write authority is page-granular;
+the trusted carrier exposes only the typed bus-number action at offset `0x18`.
+The
 client checks actual Resource and derived Memory type, base, span and rights;
-all five EXEC map attempts and the three RO-page WRITE map attempts must fail
+all five EXEC map attempts and the two endpoint-page WRITE map attempts must fail
 before any register is read. Original resources, Memory views and mappings
 remain owned by the resident carrier.
 
@@ -37,7 +40,7 @@ required for deassertion.
 
 Typed `Action` values are the entire write surface: APPCLK enable, PHY CFGACC,
 two refclk requests/acknowledgments, PHY/refclk enables, port PERST release,
-source clock-gating policy and one LTSSM START. The source bounds are 50 ms per
+source clock-gating policy, one LTSSM START and the fixed root bus tuple. The source bounds are 50 ms per
 refclk acknowledgment, at least 100 ms powered/reset hold, 100 ms after PERST
 deassertion, 250 ms READY and 500 ms link training, within one 2 s deadline.
 The compiled C/Rust vector gate checks all action addresses/masks plus PHY
@@ -48,12 +51,21 @@ the store and after readback. Expired or regressed history cannot be rebased.
 Known source-used control bits must latch and remain preserved; ACK/unknown
 bits may change, and LTSSM START has no assumed readback lifetime.
 
-Successful training permits the existing read-only inventory, guarded again
-before every config word. Readiness requires both expected functions with BME
-off. An unnumbered root bus produces the actual raw header and a retained
-refusal; no ECAM write is available. BAR values are reported without sizing,
-relocation or mapping. There is no requester-route, MSI, BME, DART, firmware,
-RF, chip/OTP or DMA operation in this increment.
+Successful training first reads the actual root header. Bus assignment requires
+Apple `106b:100c`, class `060400`, a type-1 header, BME off and all 64 requester
+routes invalid. An all-zero bus tuple becomes primary 0, secondary 1,
+subordinate 1, matching the validated port DT bus-range `[1,1]`. The secondary
+latency byte is preserved. An already exact tuple is observed without a store;
+other inherited tuples are refused. The actual RMW read must still match the
+snapshot. One dword store and exact readback use the same original monotonic
+deadline as link training. COMMAND, BAR0/1, MSI configuration and all 64 raw
+requester routes must remain unchanged. No endpoint is read on a failed audit.
+
+Only a successful bus proof permits the existing read-only inventory, guarded
+again before every config word. Readiness requires both expected functions
+with BME off. BAR values are reported without sizing, relocation or mapping.
+There is no requester-route, MSI, BME, DART, firmware, RF, chip/OTP or DMA
+operation in this increment.
 
 A possibly effective request/store marks the group retained before execution.
 Loss, timeout, unexpected readback and success never imply quiescent teardown.
@@ -65,6 +77,12 @@ lease and observed installed-m1n1 recovery before release.
 
 CPU qualification is under `results/apple-m2/20261110-preflight/wifi-link/`;
 the earlier read-only actual LinkDown observation is in `wifi-hw/native-1/`.
-CPU tests and static linking do not establish physical link or radio support.
+The version 1 physical run in `wifi-link/native-1/` brought the link UP, then
+stopped at the measured all-zero bridge bus tuple without reading either
+endpoint. Its watchdog returned to installed m1n1 before lease release.
+Version 2 bus-assignment code requires its own source review and physical gate;
+CPU tests and static linking do not establish endpoint identity or radio support.
 Primary register/sequence provenance is `UPSTREAM.json`, Linux/Aurora
-`fc0a069587a6588426d9d9a87b6ad45389ef629d`, `pcie-apple.c`.
+`fc0a069587a6588426d9d9a87b6ad45389ef629d`, `pcie-apple.c`; standard bridge
+field masks and the latency-preserving single-dword bus write are from
+`include/uapi/linux/pci_regs.h` and `drivers/pci/probe.c` at the same pin.

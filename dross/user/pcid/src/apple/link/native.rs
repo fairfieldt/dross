@@ -300,7 +300,7 @@ impl<P: PinCtrl> Native<P> {
             || meta.value_u64("chip") != Some(0x8112)
             || meta.value("board") != Some("apple,j413")
             || meta.value("profile") != Some(link::PROFILE)
-            || meta.value_u64("version") != Some(1)
+            || meta.value_u64("version") != Some(link::VERSION)
             || meta.value("radio-power-provenance") != Some("pinned-j413-source-smc13")
             || !matches!(meta.value_u64("radio-power-dtb-binding"), Some(0 | 1))
             || !matches!(meta.value_u64("power-domain-bindings"), Some(1 | 2))
@@ -337,7 +337,11 @@ impl<P: PinCtrl> Native<P> {
         })
     }
     fn page(&self, register: Register) -> &MmioPage {
-        &self.pages[usize::from(register.location().0 == link::Page::Phy)]
+        &self.pages[match register.location().0 {
+            link::Page::Port => 0,
+            link::Page::Phy => 1,
+            link::Page::Root => 2,
+        }]
     }
     pub fn print_trace(&self) {
         for &(bdf, offset, value) in &self.trace {
@@ -398,6 +402,10 @@ impl<P: PinCtrl> Hardware for Native<P> {
             println!("apple-pcie-link: SMC ReadState {e:?}");
             Fault::Transport
         })?;
+        println!(
+            "apple-pcie-link: SMC preflight mode={:#x} latch={} sampled={}..{} (no physical voltage proof)",
+            value.raw_mode, value.raw_level, value.started_ns, value.finished_ns
+        );
         Ok(RadioState {
             output: value.output(),
             high: value.high(),
@@ -489,7 +497,7 @@ mod tests {
     #[test]
     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
         let mut text = alloc::string::String::from(
-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v1\nversion 1\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v2\nversion 2\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
         );
         for w in link::WINDOWS {
             text.push_str(&format!(
@@ -504,6 +512,7 @@ mod tests {
         let meta = metadata(text.as_bytes(), 5).unwrap();
         assert_eq!(meta.values.len(), 17);
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
+        assert_eq!(meta.value_u64("version"), Some(link::VERSION));
         assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));
         assert_eq!(meta.value_u64("power-domain-bindings"), Some(1));
         for w in link::WINDOWS {
