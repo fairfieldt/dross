@@ -99,8 +99,12 @@ Next physical dependency and acceptance order:
    windows are 0x690000000/0x680000000/0x681000000, root IRQ781, MSI base793
    count32; the actual boot capsule must independently validate its geometry.
 3. Admit DART at 0x681008000, fault IRQ782, stream0 for bus1; prove MSI ownership,
-   DMA translation and stop/quarantine. Current kernel `devices.rs` exports MTP
-   and USB groups, with no Wi-Fi PCIe group. USB/MTP acceptance is insufficient.
+   DMA translation and retention on uncertainty. Native run 45's guarded RO
+   inventory reports 16 streams, 16 KiB pages, 36-bit physical/32-bit I/O addresses,
+   zero stream enables, TCR 1 and TTBR 0 throughout. It is not a measured stop.
+   Current kernel `devices.rs` exports MTP and USB groups, with no Wi-Fi PCIe
+   group. Initial boot relies on the loader's trusted no-DMA contract; later
+   restart, unmap and reclaim need a separate proven stop/drain boundary.
    No unisolated fallback or unrelated function authority is allowed.
 4. Implement actual chip/TCM/backplane and PCIe shared-ring startup, retained
    request/response/event/RX/TX buffers, IDs, flow rings, IRQ/cache ordering and

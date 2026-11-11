@@ -284,6 +284,12 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
   GPIO power `0xff` unchanged; its low-store readback completes5.25µs after the
   deadline. Bad-epoch rejection and close pass. This is one already-low register
   observation, with no native high or physical speaker-mute timing admission.
+- [x] Guarded read-only transport inventory on the normal combined kernel.
+  Hallow returns 73 timestamped PMGR/GPIO, SIO DART and NCO observations, saves
+  and reads back the private snapshot, completes four wired captures and returns
+  to m1n1. ADMAC and six MCA/switch groups are skipped because their power
+  guards fail. Existing SIO DART configuration must be preserved; this accepts
+  no audio transport, clock rate, feedback or protection behavior.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -316,6 +322,10 @@ Asahi userspace boundary, real feedback/clock/DART dependencies and required
 independent physical cutoff. A generic Timer's EXPIRED signal cannot silence
 the amplifiers by itself. Pinned m1n1 names status bits `0x106` as STE/DCO/DDO;
 their write semantics still need qualification before admission changes.
+The [speaker feedback contract](../../user/apple-audio/IV.md) records the
+source-qualified channel order, slot positions, gain units, physical-readback
+requirements and muted-bootstrap prerequisites. Its model inputs do not
+establish actual I/V samples or codec state.
 
 The integrated [kernel cutoff](../../abi/src/audio_cutoff.rs) passes 42 model
 tests and 12 actual four-core guest wrapper cases, including owner death, a
@@ -396,6 +406,12 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   The actual template/MAC and 73 other accepted inputs match the pinned C
   implementation; 19 strict malformed/unsupported cases are rejected. The
   resulting 13,412-byte actual blob has not been sent to the device.
+- [x] Capture PCIe0 DART geometry and fixed-register state through the guarded
+  cold-link owner. The native 124-word snapshot reports 16 streams, 16 KiB pages,
+  36-bit physical and 32-bit I/O addresses. All stream enables are zero, all 16
+  TCRs are 1 and all 16 TTBRs are 0. Private save/readback, four wired captures
+  and watchdog recovery pass. This is an observation, not a measured device
+  stop or permission to reclaim backing.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
 - [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
   acknowledgements.
@@ -432,7 +448,9 @@ bridge pages. The initial root bus assignment writes register`0x18` in trusted
 code; the kernel grants the whole page. Version4 additionally permits fixed measured
 BAR/window/selector and memory-decode actions in trusted code, with halfword
 COMMAND stores that preserve adjacent status. Bluetooth ECAM and the first
-4 KiB BAR0 page stay read-only. Whole-page authority remains part of the trusted owner. It uses the
+4 KiB BAR0 page stay read-only. Version5 adds two read-only DART pages for the
+bounded inventory; the kernel exports no PCIe DMA group yet. Whole-page
+authority remains part of the trusted owner. It uses the
 [AP166 owner](../../user/apple-pinctrl/README.md),
 [PMGR owner](../../user/apple-pmgr/README.md) and the sole
 [SMC radio endpoint](../../user/apple-smc/RADIO.md); applications receive none
