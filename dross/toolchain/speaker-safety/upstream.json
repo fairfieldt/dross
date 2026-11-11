@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/AsahiLinux/speakersafetyd",
+  "revision": "a87e6da5627150edd3ac45c622739c5998ebc3a1",
+  "license": "GPL-2.0-only",
+  "files": {
+    "src/types.rs": "d3d3b7049beae7a64ceb87361be78cc7e14bcd1e76f36923a09f2fd6177e24a6",
+    "src/helpers.rs": "88d31bf23566c59ff40e4e136faf35a0a558cc0a82675df182a855e992ec65b2",
+    "conf/apple/j413.conf": "d7e3915375194c74cda8b17f48828dc057d441e5714813d07a3facab8fdbb193",
+    "LICENSE": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6"
+  }
+}

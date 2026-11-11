@@ -64,3 +64,63 @@ Validated in QEMU 11.1, Intel HDA 2668, codec 1af40012, SMP 1 and SMP 4. The cap
 The prior Linux logs identify INDITE's onboard controller as 00:1b.0 (8086:1d20) and the codec as CS4208. The driver still reads its identity and graph at runtime. Physical controller acceptance passed on enlight (MacPro6,1, 24 CPUs), with Intel 8086:1d20 and CS4208 codec 10134208/subsystem 106b7800. The client exercised an active playback timeout, successful reuse for 12,000 and 24,000 frames, four MSI completions and explicit DMA/interrupt teardown. The final IOC arrived before LPIB reached the silent-drain boundary; a bounded timer recheck observed completion without another interrupt. The prior interrupt-only wait timed out on the same machine. The exact logs, tested patch, EFI images and manifests are archived in `results/dross/enlight-audio-20261103` and `results/dross/enlight-audio-fix-20261103`. QEMU SMP 1/SMP 4 exact-PCM capture also passed after this correction. This proves the physical controller/codec command, DMA, interrupt and completion path. Audible output has not been captured or heard, and headphone switching has not been tested. The dedicated hardware image was selected for a one-time boot and returned to Linux.
 
 Remaining: audible CS4208 output and headphone switching, continuous queued streams with cancellation, volume/mixing policy, device change events, Doom sound integration, recording, resampling, hotplug and HDMI audio.
+
+## Protected Apple speaker interlock
+
+`protection` is a driver-side `no_std` policy foundation. It enables no hardware
+and adds no service messages, amplifier access or DMA ownership. There is no
+Apple audio backend yet; its tests prove policy and acknowledgment handling,
+not physical speaker safety. The existing HDA service is unchanged.
+
+The first profile is J413, 48 kHz, eight interleaved S16 feedback channels and
+4096 complete frames. The owner supplies actual four-amplifier gain metadata
+and minimum representable attenuations from codec controls. These are fixed for
+an epoch; changing them requires a new owner-authorized epoch. The model echoes
+the entire `FeedbackStamp` and supplies four signed milliBel reductions. A
+reduction below a codec's minimum is rejected with a mute request; it is never
+clamped upward to weaker protection. Shape, complete sample count, sequence,
+capture interval, freshness and original metadata are checked before admission.
+Capture times are sample-interval boundaries from one owner-validated sample
+clock epoch. Each block must span exactly 85,333,333 or 85,333,334 ns, and the next
+block must start at the previous block's end. IRQ/copy times do not meet this
+contract. Gaps, overlaps or other durations require mute and a fresh epoch/model
+warm start. A future Apple backend must prove the clock mapping before admission.
+
+The guard initially requests mute. Output is eligible only after actual mute
+readback and a complete attenuation readback plus matching independent timer-arm
+acknowledgment. A healthy update can keep the previous proven lease while its
+new command is pending, through the original deadline only. The new deadline is
+always capture completion plus 250 ms. The driver must read back all four gains
+before arming a later timer; an enqueue, repeated model result or daemon heartbeat
+cannot renew the lease. Every data/control entry checks expiry, and the driver's
+independent timer callback must also check it without model-daemon progress.
+Each actual gain must be at least the owner's codec minimum, no greater than
+the corresponding required reduction, and nonpositive. Thus a codec can round
+toward stronger attenuation, while rounding toward weaker protection fails.
+The command and timer identity/timing checks remain exact; the guard does not
+guess a hardware step or invent a quantizer.
+
+Failure, timeout, disconnect or suspend immediately blocks output and requests
+mute. Quiescence requires all four actual mute readbacks; pending or failed mute
+retains uncertainty. Recovery requires a fresh owner epoch, fresh feedback and
+new proofs. Suspend invalidates prior command generations. A stale acknowledgment
+cannot authorize a replacement command. The interlock never stops DMA or frees
+device backing, including on Drop. The trusted adapter must implement actual
+readback and independent enforcement; ordinary applications receive no such
+authority through this library.
+
+The 250 ms lock-expiry fact and independent timeout work are from
+[Asahi Linux macaudio.c](https://github.com/AsahiLinux/linux/blob/6ba0637d1ed9a2e3639dd3fc9eca6cd0483a6434/sound/soc/apple/macaudio.c#L60),
+especially `macaudio_vlimit_update`, `macaudio_vlimit_timeout_work` and
+`macaudio_slk_put`. Linux restores its protected volume limit on lock loss; the
+dross failure policy requests mute. J413 feedback shape comes from
+[speakersafetyd j413.conf](https://github.com/AsahiLinux/speakersafetyd/blob/a87e6da5627150edd3ac45c622739c5998ebc3a1/conf/apple/j413.conf)
+and its S16 capture setup. Upstream reads the actual sample rate dynamically;
+48 kHz is this initial native contract. This module is new MIT-licensed Rust,
+compatible with GPL-2.0, and contains no copied Linux implementation or thermal
+model. Reference hashes and scoped qualification are archived under
+`results/apple-m2/20261110-preflight/audio/` in the primary checkout.
+The bounded stronger-readback rule follows the stepped
+[TAS2764 speaker volume control](https://github.com/AsahiLinux/linux/blob/6ba0637d1ed9a2e3639dd3fc9eca6cd0483a6434/sound/soc/codecs/tas2764.c#L863)
+and speakersafetyd's
+[floor conversion](https://github.com/AsahiLinux/speakersafetyd/blob/a87e6da5627150edd3ac45c622739c5998ebc3a1/src/helpers.rs#L194).
