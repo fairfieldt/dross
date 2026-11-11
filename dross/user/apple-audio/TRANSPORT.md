@@ -224,3 +224,21 @@ worst-case workloads; AP88-low deadline receipts that straddle that work; all
 four actual SN012776 mode/gain/mute readbacks; SDZ propagation/mute timing for
 those modes; protected clock/codec initialization and the admission-to-feedback
 interval. One low-latch test or this CPU batch fixture closes none of those.
+
+## Reproduce the CPU qualification
+
+After applying the reviewed source proposal, place the pinned 25,776-byte
+`apple-admac.c` in the task's own reference directory. The script checks its
+SHA256 before extracting anything, and performs no network or hardware work:
+
+```sh
+python3 dross/user/apple-audio/tools/check-periods.py \
+  --work target/apple-m2/audio-periods/cpu \
+  --evidence /Users/fairfieldt/dev/dross/results/apple-m2/20261110-preflight/audio/transport-source-1/cpu-recheck \
+  --linux-admac target/apple-m2/audio-periods/reference/apple-admac.c
+```
+
+Use an empty `--work` directory. Host `cc`, `rustc` and the installed
+`aarch64-unknown-none` target are required. Keep evidence logs, then delete the
+consumed test executable, object, projected C and A64 library under `--work`.
+This command does not build a kernel, native driver or boot image.
