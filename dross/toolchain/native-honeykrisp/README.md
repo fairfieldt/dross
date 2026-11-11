@@ -102,3 +102,9 @@ Evidence is in primary
 `results/apple-m2/20261110-preflight/native-agx-wgpu/`. CPU compilation/linking
 does not establish native transport, graphics, GPU completion or FrameDone
 hardware acceptance. Root performs those gates against the real owner.
+
+The first native `oscar-wgpucheck` run admits the owner and exits at adapter
+discovery with no matching graphics adapter. It creates no VM/BO and submits no
+GPU job. The separate real-backend compute/store-isolation gate passes five
+jobs, but establishes no Vulkan, GL or rendered-pixel acceptance. Evidence is in
+primary `agx-wgpu-native-1/` and `agx-isolation-native-1/` under the M2 results root.

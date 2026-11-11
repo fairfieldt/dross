@@ -82,14 +82,20 @@ Native Oscar wgpu selects the [coherent Honeykrisp provider](../native-honeykris
 on AArch64. It owns one attenuated alias of the explicitly delegated `gpu`
 connection, requires a real owner Hello before enumeration, and retains resources
 on unknown completion. x86 retains RADV and RISC-V retains its remote path. All
-six AArch64 fixtures pass static link checks; none has run on the M2 GPU yet.
-The separate native fill and paired soft-fault checks prove first compute only.
-General client mappings and render execution remain owner-backend work.
+six AArch64 fixtures pass static link checks. The first native wgpu run admits
+the owner but returns no graphics adapter before any VM/BO or GPU job; discovery
+is the current application blocker. Render execution remains unproven.
 
 The per-client UAT implementation now passes an idle native metadata gate with
 two VMs at equal virtual addresses, distinct composed BOs, surviving ordinary
-client Memory aliases and real FWCtl/handoff cache retirement. It does not prove
-GPU execution through the general backend. The shared native GL/Surfman boundary
+client Memory aliases and real FWCtl/handoff cache retirement. The actual
+restricted service also passes its metadata/lifetime gate. A separate trusted
+harness completes five real compute jobs through the general backend with
+cross-VM store checks, foreign BO-ID rejection and intact full-page guards.
+Queues/VMs remain pinned until reset; post-job close is unproven.
+The shared native GL/Surfman boundary
 also passes actual software GL/GLES and Surfman fixtures in a CPU guest; the
 AGX hardware carrier has not executed. Evidence is in primary
-`agx-client-vm-native-2/` and `native-gl/` under the same M2 results root.
+`agx-client-vm-native-2/`, `agx-client-service-native-1/`,
+`agx-isolation-native-1/`, `agx-wgpu-native-1/` and `native-gl/` under the same
+M2 results root.

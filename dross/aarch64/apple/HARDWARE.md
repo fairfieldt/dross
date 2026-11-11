@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `ce8c0767` on `port/apple-m2-20261110`. Status below describes native dross on
+through `519ec954` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -83,8 +83,8 @@ Remaining baseline acceptance:
 - [x] Restricted client wire/lifetime core, binary/timeline synchronization state
   and native Mesa adapter pass CPU checks. The required-backend service and
   native broker also pass CPU/native-kernel tests, including async mutations,
-  connection isolation and reply loss. Their real hardware backend remains in
-  progress; those checks do not admit graphics applications.
+  connection isolation and reply loss. The real hardware backend now passes the
+  native metadata and compute gates below; graphics acceptance remains open.
 - [x] Native capability-envelope tests under ARM HVF validate real rights/type
   checks, a copied 1 MiB body, alias mutation, reply isolation and backpressure.
 - [x] Qualify a paired shader-store soft fault: actual copied `fault_control` is
@@ -107,6 +107,18 @@ Remaining baseline acceptance:
 - [x] Use the system's minimum CPU cache-line size for UAT cache maintenance.
   The native four-core VM smoke and hallow both report 64 bytes; no guessed
   cache-line fallback is used.
+- [x] Exercise the restricted renderer protocol through the real hardware
+  backend: calibrated parameters/time, composed client Memory, partial binds,
+  timestamp aliases, unused queue-context teardown and idle VM close. Dynamic
+  backing, mappings, records and quota return to zero. An ordinary client alias
+  retains its bytes after owner release and a subsequent allocation.
+- [x] Execute five real compute submissions through the general backend in two
+  application VMs. Equal virtual addresses remain separate; a store to a VA
+  mapped only in the other VM is discarded, and the valid control still writes.
+  Foreign BO map/bind requests return ENOENT without a Memory grant. Both
+  connections remain usable, all 16 KiB guards pass, and real output fences
+  complete after command metadata retires. Queues/VMs remain pinned until reset;
+  this does not prove post-job close, read confidentiality or nonshader isolation.
 - [ ] Qualify independent-VM, neighbor-buffer and nonshader fault protection.
 - [ ] Add command queues, events, checked GPU completion, faults and bounded
   reset/drain. First compute polling works; general render scheduling, scoped
@@ -122,7 +134,9 @@ Remaining baseline acceptance:
 - [ ] Run the existing native wgpu device/output API and its texture, depth,
   resize, synchronization and close fixtures; then real wgpu applications. The
   native Honeykrisp provider and six AArch64 binaries pass CPU/link checks,
-  including an admission guard; their hardware runtime remains untested.
+  including an admission guard. The first native wgpu run admits the owner but
+  returns no graphics adapter before creating any VM/BO or submitting work;
+  actual Vulkan discovery is the current application blocker.
 - [ ] Extend the shared native GL/Surfman path for M2 and run GL/GLES shader,
   framebuffer, threaded-context, resize and drain fixtures, then Servo workloads.
   The shared GL/Surfman boundary is integrated over one coherent
@@ -144,10 +158,11 @@ evaluate if needed, rather than an additional unproven supported backend.
 [Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
 
 GPU lifetime limits still needing acceptance: application VMs retain their
-private page-table/dummy pages, and completed software ledger rows need bounded
-reuse for long sessions. Idle BO/VA retirement is proven; metadata retirement
-after real execution, queue-context invalidation, repeated rendering and
-cross-client shader isolation remain separate hardware gates.
+private page-table/dummy pages. Bounded software-row reuse passes CPU stress;
+five native compute submissions also retire command metadata. Unused queue
+invalidation and idle VM close pass, while post-job queue/VM close and repeated
+rendering remain separate hardware gates. Cross-VM shader-store checks pass;
+read, texture, nonshader and general firmware isolation remain open.
 
 ## Power management
 

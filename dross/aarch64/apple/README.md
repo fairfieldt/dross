@@ -116,16 +116,31 @@ distinct 16 MiB + 16 KiB composed buffers. Idle unmap, timestamp-alias retention
 and ordinary client Memory lifetime after owner release all pass. A real cached
 owner buffer retires only after the FWCtl consumer and exact handoff state 2;
 both VMs retire and the pending vote returns to zero. This run submits no GPU
-job. Private page-table/dummy pages remain retained, and long-session software
-ledger reuse is outstanding. UAT cache maintenance now uses the kernel's actual
+job. Private page-table/dummy pages remain retained. Bounded software-row reuse
+now passes CPU stress. UAT cache maintenance uses the kernel's actual
 minimum CPU cache-line size, 64 bytes on hallow.
+
+The restricted protocol now runs through the real hardware backend. Its native
+client checks composed Memory, partial binds, timestamp aliases, unused
+queue-context invalidation and idle VM close; dynamic backing, mappings, records
+and client quota return to zero. An ordinary client mapping keeps its bytes
+after owner release and a subsequent allocation.
+
+A separate trusted harness runs five real compute jobs on two restricted
+connections. Equal virtual addresses resolve to distinct backing; an unmapped
+store aimed at the other VM's mapped page is discarded, its valid control
+writes, and foreign BO-ID operations are denied. Both connections remain usable,
+full 16 KiB guards pass and real output fences complete after command metadata
+retirement. The harness parks with queues/VMs retained until watchdog reset.
+This establishes bounded GPU-VM store protection, not read confidentiality,
+general firmware isolation or post-job VM close.
 
 The shared native GL/Surfman boundary is integrated over the same
 Zink/Honeykrisp provider. Actual software GL/GLES shader, framebuffer, resize,
-thread and Surfman snapshot fixtures pass in a native CPU VM. The restricted
-service/broker and async mutations pass native-kernel CPU tests. The required
-real hardware backend, render execution, post-job metadata retirement and
-application acceptance remain in progress.
+thread and Surfman snapshot fixtures pass in a native CPU VM. The first native
+wgpu application admits its owner but fails at Vulkan adapter discovery before
+creating any VM/BO or GPU job. Discovery, render execution, post-job queue/VM
+close and graphics application acceptance remain in progress.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -167,6 +182,12 @@ attempt stopped on a fixture handle-name mismatch before creating a client VM.
 `agx-native-broker/`, `agx-async-mutation/` and `agx-submission-plan/` contain
 the CPU/native-kernel service gates. `native-gl/` contains actual software
 GL/GLES/Surfman checks; `agx-full-compute/` contains full compute source vectors.
+`agx-client-service-native-1/` records the real backend's metadata/lifetime gate;
+`agx-isolation-native-1/` records the five compute/store-isolation checks;
+`agx-wgpu-native-1/` preserves the adapter-discovery failure. The hardware returns
+to installed m1n1 after each bounded run. `agx-service-fifo/` contains the
+same-queue dependency-ordering regressions; `agx-uat-ownership/` contains bounded
+software-ledger stress and complete desired-bind-set checks.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was
