@@ -23,6 +23,7 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('--initrd', type=Path)
     parser.add_argument('--runtime', type=int, default=0, help='interactive desktop lifetime in seconds, followed by clean shutdown')
+    parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
     parser.add_argument('--tools', type=Path, default=ROOT / 'target/apple-m2')
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
@@ -60,6 +61,7 @@ def main():
         'native_result': 'Screen review required; handoff and recovery alone are not kernel/app acceptance.',
         'recovered': False,
         'requested_runtime_seconds': args.runtime,
+        'camera_capture_enabled': not args.no_camera,
         'observation_grace_seconds': RECOVERY_GRACE_SECONDS,
     }
     env = dict(os.environ, M1N1DEVICE=args.port, LLDDIR=manifest['proxy_linker_dir'])
@@ -86,7 +88,7 @@ def main():
         metadata['watchdog_armed_monotonic'] = started
         metadata['preparation_seconds'] = started - preparing
         print('Native handoff accepted; observing the panel and watchdog.', flush=True)
-        captures = iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
+        captures = iter(()) if args.no_camera else iter(sorted({3, 12, 30, 50, *([args.runtime + 10] if args.runtime else [])}))
         capture_at = next(captures, None)
         while time.monotonic() < started + args.runtime + RECOVERY_GRACE_SECONDS:
             elapsed = time.monotonic() - started

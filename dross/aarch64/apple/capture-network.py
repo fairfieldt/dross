@@ -52,6 +52,7 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--runtime', type=int, default=0)
+    parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(CHECKOUT / 'target') or not all(
@@ -73,6 +74,8 @@ def main():
         '--tools', str(tools), '--ticket', ticket, '--runtime', str(args.runtime),
         '--port', '/dev/cu.usbmodemRP40JV9R5W1', '--out', str(out / 'hardware'),
     ]
+    if args.no_camera:
+        command.append('--no-camera')
     child = subprocess.Popen(command, cwd=CHECKOUT, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
     failures = []
