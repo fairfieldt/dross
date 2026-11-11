@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Bounded T8112/G14 firmware 13.5 handoff observation, before root publication.
+//! Bounded T8112/G14 firmware 13.5 handoff observation and ownership transactions.
 //!
 //! Source: Asahi Linux Contributors' m1n1 cf37927d (hw/asc.py), Aurora fc0a0695
 //! (driver.rs, regs.rs, mmu.rs). Exact hashes and the startup/cache contract are
-//! recorded in apple-agx/OPERATIONAL.md. No RTKit boot, DMA allocation or UAT write.
+//! recorded in apple-agx/OPERATIONAL.md and uat/OWNERSHIP.md. No RTKit transport
+//! or DMA allocation; prepared UAT mutations run only in bounded caller callbacks.
 use alloc::format;
 use apple_agx::{bootstrap as wire, handoff, uat};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -218,6 +219,119 @@ impl Preflight {
         drop(guard);
         Ok(result)
     }
+
+    /// Serialize a prepared mutation against the firmware using our complete
+    /// ownership ledger. Expected words are never learned from the live TTBAT.
+    /// The callback must not allocate, wait for protocols, or log under this lock.
+    pub(crate) fn under_owned_handoff<T>(
+        &self,
+        expected_root: [u64; 8],
+        expected_ttbat: [u64; 128],
+        action: impl FnOnce(Snapshot) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let layout = self.publication_layout()?;
+        if expected_root[..2] != layout.inherited[..2]
+            || expected_root[2] == 0
+            || expected_root[3..] != layout.inherited[3..]
+            || expected_ttbat[0] == 0
+            || expected_ttbat[1] == 0
+            || (1..64).any(|slot| expected_ttbat[slot * 2 + 1] != 0)
+        {
+            return Err(Error::AccessDenied);
+        }
+        let views = self.views()?;
+        let mut budget = Budget::new()?;
+        let guard = lock(views.handoff, &mut budget)?;
+        let observed = snapshot(views, true)?;
+        if observed.magic_ap != handoff::PPL_MAGIC
+            || observed.magic_fw != handoff::PPL_MAGIC
+            || !(observed.current_context < 64 || observed.current_context == u32::MAX)
+            || observed.upper_root != expected_root
+        {
+            return Err(Error::Busy);
+        }
+        for (index, expected) in expected_ttbat.into_iter().enumerate() {
+            if views.ttbs.read64(index as u64 * 8)? != expected {
+                return Err(Error::Busy);
+            }
+        }
+        budget.check()?;
+        let result = action(observed)?;
+        budget.check()?;
+        drop(guard);
+        Ok(result)
+    }
+
+    /// A stable owned slot lease must cover this call and the whole firmware
+    /// request. This does not acquire the AP peer lock or wait for firmware.
+    pub(crate) fn flush_record(&self, slot: u8) -> Result<FlushSnapshot, Error> {
+        self.publication_layout()?;
+        read_flush(self.views()?.handoff, slot)
+    }
+
+    /// Publish address/length before state=1, matching G14 HandoffFlush. The
+    /// caller has already downgraded cached PTEs and invalidated translations.
+    pub(crate) fn arm_flush(&self, slot: u8, range: uat::PageRange) -> Result<(), Error> {
+        self.publication_layout()?;
+        arm_flush_view(self.views()?.handoff, slot, range)
+    }
+
+    /// Ring consumption alone is insufficient: check firmware's exact range
+    /// and state=2 before acknowledging it. Errors leave the record untouched.
+    pub(crate) fn finish_flush(&self, slot: u8, range: uat::PageRange) -> Result<(), Error> {
+        self.publication_layout()?;
+        finish_flush_view(self.views()?.handoff, slot, range)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlushSnapshot {
+    pub state: u64,
+    pub address: u64,
+    pub bytes: u64,
+}
+fn flush_offset(slot: u8) -> Result<u64, Error> {
+    if !(1..=64).contains(&slot) {
+        return Err(Error::OutOfRange);
+    }
+    Ok((handoff::FLUSH_BASE + slot as usize * handoff::FLUSH_BYTES) as u64)
+}
+fn read_flush(view: View, slot: u8) -> Result<FlushSnapshot, Error> {
+    let at = flush_offset(slot)?;
+    Ok(FlushSnapshot {
+        state: view.read64(at)?,
+        address: view.read64(at + 8)?,
+        bytes: view.read64(at + 16)?,
+    })
+}
+fn arm_flush_view(view: View, slot: u8, range: uat::PageRange) -> Result<(), Error> {
+    let at = flush_offset(slot)?;
+    if range.pages() > u16::MAX as u64 || (slot == 64) != (range.start().indices()[0] == 1) {
+        return Err(Error::InvalidArgs);
+    }
+    if read_flush(view, slot)?.state != 0 {
+        return Err(Error::Busy);
+    }
+    view.write64(at + 8, range.start().canonical())?;
+    view.write64(at + 16, range.size())?;
+    io::device_fence();
+    view.write64(at, 1)?;
+    io::device_fence();
+    Ok(())
+}
+fn finish_flush_view(view: View, slot: u8, range: uat::PageRange) -> Result<(), Error> {
+    if read_flush(view, slot)?
+        != (FlushSnapshot {
+            state: 2,
+            address: range.start().canonical(),
+            bytes: range.size(),
+        })
+    {
+        return Err(Error::Busy);
+    }
+    view.write64(flush_offset(slot)?, 0)?;
+    io::device_fence();
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -857,6 +971,62 @@ mod tests {
         };
         (bytes, view)
     }
+    #[test]
+    fn live_flush_records_keep_other_slots_and_refuse_unproved_completion() {
+        let (mut data, view) = memory(1);
+        data.fill(0x123456789abcdef0);
+        let at = flush_offset(63).unwrap() as usize / 8;
+        data[at] = 0;
+        let before = data.clone();
+        let range = uat::PageRange::new(uat::GpuVa::new(0x3000000000).unwrap(), 2 * uat::PAGE_SIZE)
+            .unwrap();
+        arm_flush_view(view, 63, range).unwrap();
+        assert_eq!(
+            read_flush(view, 63),
+            Ok(FlushSnapshot {
+                state: 1,
+                address: 0x3000000000,
+                bytes: 2 * uat::PAGE_SIZE
+            })
+        );
+        for index in 0..data.len() {
+            if !(at..at + 3).contains(&index) {
+                assert_eq!(data[index], before[index]);
+            }
+        }
+        assert_eq!(arm_flush_view(view, 63, range), Err(Error::Busy));
+        assert_eq!(finish_flush_view(view, 63, range), Err(Error::Busy));
+        assert_eq!(data[at], 1);
+        data[at] = 2;
+        data[at + 2] += uat::PAGE_SIZE;
+        assert_eq!(finish_flush_view(view, 63, range), Err(Error::Busy));
+        assert_eq!(data[at], 2);
+        data[at + 2] = range.size();
+        finish_flush_view(view, 63, range).unwrap();
+        assert_eq!(data[at], 0);
+        assert_eq!(data[at + 1], range.start().canonical());
+        assert_eq!(data[at + 2], range.size());
+        let upper =
+            uat::PageRange::new(uat::GpuVa::new(0xffffffa000000000).unwrap(), uat::PAGE_SIZE)
+                .unwrap();
+        data[flush_offset(64).unwrap() as usize / 8] = 0;
+        assert_eq!(arm_flush_view(view, 64, range), Err(Error::InvalidArgs));
+        assert_eq!(arm_flush_view(view, 63, upper), Err(Error::InvalidArgs));
+        arm_flush_view(view, 64, upper).unwrap();
+        let readonly = View {
+            writable: false,
+            ..view
+        };
+        assert_eq!(finish_flush_view(readonly, 64, upper), Err(Error::Busy));
+        data[flush_offset(64).unwrap() as usize / 8] = 2;
+        assert_eq!(
+            finish_flush_view(readonly, 64, upper),
+            Err(Error::AccessDenied)
+        );
+        assert_eq!(flush_offset(0), Err(Error::OutOfRange));
+        assert_eq!(flush_offset(65), Err(Error::OutOfRange));
+    }
+
     fn budget() -> Budget {
         Budget {
             deadline: u64::MAX - 1,

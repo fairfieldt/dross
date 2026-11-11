@@ -7,6 +7,8 @@
 //! Source: Aurora fc0a069587a6588426d9d9a87b6ad45389ef629d,
 //! drivers/gpu/drm/asahi/{mmu.rs,pgtable.rs,gpu.rs,hw/t8112.rs}.
 //! See apple-agx/OPERATIONAL.md and results/apple-m2/20261110-preflight/agx-uat-bootstrap/.
+//! Per-client lifetime/flush qualification: uat/OWNERSHIP.md and
+//! results/apple-m2/20261110-preflight/agx-uat-ownership/.
 use crate::owner::{Preflight, PublicationLayout};
 use alloc::{format, vec::Vec};
 use apple_agx::{
@@ -29,6 +31,14 @@ pub const EXECUTION_USC_BASE: u64 = 0x1100000000;
 const BUFFER_MANAGER_FIRMWARE: u64 = 0xffffffaeffff0000;
 const IO_START: u64 = 0xffffffaf00000000;
 const IO_END: u64 = 0xffffffb000000000;
+
+#[path = "uat/client.rs"]
+mod client;
+pub(crate) use client::{
+    BackingId, FlushRequest, GpuAccess, ImportFailure, MapRequest, MappingId, OwnerBuffer,
+    OwnerRole, OwnerUseLease, TimestampAlias, UnmapId, UnmapProgress, UseLease, VmConfig,
+    VmCreateFailure, VmId,
+};
 
 fn protocol<T>(value: Result<T, apple_agx::Error>) -> Result<T, Error> {
     value.map_err(|_| Error::InvalidArgs)
@@ -109,6 +119,22 @@ struct Tables<M: Memory> {
     pages: Vec<TablePage>,
     lower: u64,
     upper_l2: u64,
+}
+
+/// Owner-created physical runs. These never cross the service boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PteRun {
+    address: GpuVa,
+    physical: u64,
+    bytes: u64,
+    repeat: bool,
+    protection: Protection,
+    attr: MemoryAttr,
+}
+impl PteRun {
+    fn physical_at(self, offset: u64) -> u64 {
+        self.physical + if self.repeat { 0 } else { offset }
+    }
 }
 impl<M: Memory> Tables<M> {
     fn new(memory: M) -> Result<Self, Error> {
@@ -272,6 +298,191 @@ impl<M: Memory> Tables<M> {
         }
         Ok(())
     }
+
+    fn validate_runs(&self, runs: &[PteRun], lower: u64) -> Result<(), Error> {
+        if runs.is_empty() {
+            return Err(Error::InvalidArgs);
+        }
+        for (index, run) in runs.iter().enumerate() {
+            let range = protocol(PageRange::new(run.address, run.bytes))?;
+            let physical_bytes = if run.repeat { PAGE } else { run.bytes };
+            if run.physical < 1 << 32
+                || run.physical % PAGE != 0
+                || run
+                    .physical
+                    .checked_add(physical_bytes)
+                    .is_none_or(|end| end > PHYSICAL_LIMIT)
+                || runs[..index].iter().any(|old| {
+                    run.address.raw() < old.address.raw() + old.bytes
+                        && old.address.raw() < range.end_raw()
+                })
+            {
+                return Err(Error::OutOfRange);
+            }
+            self.start_with(run.address, lower)?;
+            self.start_with(protocol(GpuVa::new(range.end_raw() - 1))?, lower)?;
+        }
+        Ok(())
+    }
+
+    /// Validate the complete scatter/repeated-page plan before any leaf changes.
+    /// Empty owned children are published before their parents; all children are
+    /// allocated before the first data leaf. A later failure is retained.
+    fn map_runs(&mut self, runs: &[PteRun], lower: u64) -> Result<(), Error> {
+        self.check_empty_runs(runs, lower)?;
+        for run in runs {
+            for offset in (0..run.bytes).step_by(PAGE as usize) {
+                let va = protocol(GpuVa::new(run.address.raw() + offset))?;
+                let indices = va.indices();
+                let (mut parent, l2, _) = self.start_with(va, lower)?;
+                if indices[0] == 0 {
+                    parent = self.ensure_child(parent, indices[1], 2)?;
+                }
+                self.ensure_child(parent, l2, 3)?;
+            }
+        }
+        for run in runs {
+            for offset in (0..run.bytes).step_by(PAGE as usize) {
+                let va = protocol(GpuVa::new(run.address.raw() + offset))?;
+                let (table, index) = self.leaf_location(va, lower)?;
+                let word = protocol(Leaf::new(
+                    run.physical_at(offset),
+                    run.protection,
+                    run.attr,
+                    va.indices()[0] == 0,
+                ))?
+                .bits();
+                self.memory.write64(table, index as u64 * 8, word)?;
+                self.memory.publish(table, index as u64 * 8, 8)?;
+            }
+        }
+        self.memory.barrier();
+        Ok(())
+    }
+
+    fn check_empty_runs(&self, runs: &[PteRun], lower: u64) -> Result<(), Error> {
+        self.validate_runs(runs, lower)?;
+        for run in runs {
+            for offset in (0..run.bytes).step_by(PAGE as usize) {
+                if self.lookup_with(protocol(GpuVa::new(run.address.raw() + offset))?, lower)? != 0
+                {
+                    return Err(Error::Busy);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn leaf_location(&self, address: GpuVa, lower: u64) -> Result<(u64, usize), Error> {
+        let indices = address.indices();
+        let (mut table, l2, l3) = self.start_with(address, lower)?;
+        if indices[0] == 0 {
+            table = self.child(table, indices[1], 2)?.ok_or(Error::NotFound)?;
+        }
+        Ok((self.child(table, l2, 3)?.ok_or(Error::NotFound)?, l3))
+    }
+
+    fn verify_runs(&self, runs: &[PteRun], lower: u64) -> Result<(), Error> {
+        self.validate_runs(runs, lower)?;
+        for run in runs {
+            for offset in (0..run.bytes).step_by(PAGE as usize) {
+                let va = protocol(GpuVa::new(run.address.raw() + offset))?;
+                let expected = protocol(Leaf::new(
+                    run.physical_at(offset),
+                    run.protection,
+                    run.attr,
+                    va.indices()[0] == 0,
+                ))?
+                .bits();
+                if self.lookup_with(va, lower)? != expected {
+                    return Err(Error::AccessDenied);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk only allocated subtrees, so removing a mostly empty user VA range
+    /// does not scan hundreds of GiB page by page. Every nonzero target leaf
+    /// must belong to the exact retirement plan; unknown words are preserved.
+    fn check_range_ledger(
+        &self,
+        range: PageRange,
+        runs: &[PteRun],
+        lower: u64,
+    ) -> Result<(), Error> {
+        let mut at = range.start().raw();
+        while at < range.end_raw() {
+            let va = protocol(GpuVa::new(at))?;
+            let indices = va.indices();
+            let (mut table, l2, _) = self.start_with(va, lower)?;
+            if indices[0] == 0 {
+                let Some(child) = self.child(table, indices[1], 2)? else {
+                    at = (((at >> 36) + 1) << 36).min(range.end_raw());
+                    continue;
+                };
+                table = child;
+            }
+            let Some(leaf) = self.child(table, l2, 3)? else {
+                at = (((at >> 25) + 1) << 25).min(range.end_raw());
+                continue;
+            };
+            let stop = (((at >> 25) + 1) << 25).min(range.end_raw());
+            while at < stop {
+                let index = ((at >> 14) & 2047) * 8;
+                let word = self.memory.read64(leaf, index)?;
+                if word != 0 {
+                    let run = runs
+                        .iter()
+                        .find(|run| at >= run.address.raw() && at < run.address.raw() + run.bytes)
+                        .ok_or(Error::AccessDenied)?;
+                    let expected = protocol(Leaf::new(
+                        run.physical_at(at - run.address.raw()),
+                        run.protection,
+                        run.attr,
+                        indices[0] == 0,
+                    ))?
+                    .bits();
+                    if word != expected {
+                        return Err(Error::AccessDenied);
+                    }
+                }
+                at += PAGE;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reprotect or remove only the exact leaves named by the ownership ledger.
+    /// An unexpected word refuses the whole edit before the first store.
+    fn edit_runs(
+        &mut self,
+        runs: &[PteRun],
+        lower: u64,
+        attr: Option<MemoryAttr>,
+    ) -> Result<(), Error> {
+        self.verify_runs(runs, lower)?;
+        for run in runs {
+            for offset in (0..run.bytes).step_by(PAGE as usize) {
+                let va = protocol(GpuVa::new(run.address.raw() + offset))?;
+                let (table, index) = self.leaf_location(va, lower)?;
+                let word = match attr {
+                    Some(attr) => protocol(Leaf::new(
+                        run.physical_at(offset),
+                        run.protection,
+                        attr,
+                        va.indices()[0] == 0,
+                    ))?
+                    .bits(),
+                    None => 0,
+                };
+                self.memory.write64(table, index as u64 * 8, word)?;
+                self.memory.publish(table, index as u64 * 8, 8)?;
+            }
+        }
+        self.memory.barrier();
+        Ok(())
+    }
 }
 
 fn map_firmware_io<M: Memory>(tables: &mut Tables<M>) -> Result<[GpuVa; 12], Error> {
@@ -312,8 +523,16 @@ struct NativeMemory {
     source_views: Vec<(Handle, u64, u64)>,
     line: u64,
 }
+fn cache_line_minimum(minimum: u64, local: u64) -> Result<u64, Error> {
+    // Each CPU view is 4 KiB aligned. A larger align-down stride could name
+    // an unmapped address before its first page during DC CVAC.
+    if !minimum.is_power_of_two() || !(4..=4096).contains(&minimum) || minimum > local {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(minimum)
+}
 impl NativeMemory {
-    fn new(resource: Handle) -> Result<Self, Error> {
+    fn new(resource: Handle, minimum: u64) -> Result<Self, Error> {
         #[cfg(target_arch = "aarch64")]
         let line = {
             let ctr: u64;
@@ -327,9 +546,7 @@ impl NativeMemory {
         return Err(Error::NotSupported);
         #[cfg(target_arch = "aarch64")]
         {
-            if !(16..=4096).contains(&line) {
-                return Err(Error::NotSupported);
-            }
+            let line = cache_line_minimum(minimum, line)?;
             Ok(Self {
                 resource,
                 blocks: Vec::new(),
@@ -477,16 +694,25 @@ struct Arena {
 }
 impl Arena {
     fn reserve(&mut self, bytes: u64) -> Result<GpuVa, Error> {
-        let bytes = rounded(bytes)?;
-        let end = self
+        self.reserve_aligned(rounded(bytes)?, PAGE)
+    }
+    fn reserve_aligned(&mut self, bytes: u64, alignment: u64) -> Result<GpuVa, Error> {
+        if bytes == 0 || bytes % PAGE != 0 || !alignment.is_power_of_two() || alignment < PAGE {
+            return Err(Error::InvalidArgs);
+        }
+        let address = self
             .next
+            .checked_add(alignment - 1)
+            .ok_or(Error::OutOfRange)?
+            & !(alignment - 1);
+        let end = address
             .checked_add(bytes)
             .and_then(|end| end.checked_add(PAGE))
             .ok_or(Error::OutOfRange)?;
         if end > self.end {
             return Err(Error::NoResources);
         }
-        let address = protocol(GpuVa::new(self.next))?;
+        let address = protocol(GpuVa::new(address))?;
         self.next = end;
         Ok(address)
     }
@@ -542,6 +768,13 @@ trait Publication {
     fn set_window(&mut self, word: u64) -> Result<(), Error>;
     fn set_context0(&mut self, lower: u64, upper: u64) -> Result<(), Error>;
     fn set_context1(&mut self, lower: u64) -> Result<(), Error>;
+    fn set_context(&mut self, slot: u8, lower: u64, upper: u64) -> Result<(), Error> {
+        match (slot, upper) {
+            (0, _) => self.set_context0(lower, upper),
+            (1, 0) => self.set_context1(lower),
+            _ => Err(Error::NotSupported),
+        }
+    }
     fn barrier(&mut self);
     fn invalidate(&mut self) -> Result<(), Error>;
 }
@@ -661,6 +894,15 @@ impl Publication for NativePublication<'_> {
         self.ttbs.write(24, 0)?;
         self.memory.clean_cpu(self.ttbs.cpu + 16, 16)
     }
+    fn set_context(&mut self, slot: u8, lower: u64, upper: u64) -> Result<(), Error> {
+        if slot >= 64 || (slot != 0 && upper != 0) {
+            return Err(Error::OutOfRange);
+        }
+        let offset = slot as u64 * 16;
+        self.ttbs.write(offset, lower)?;
+        self.ttbs.write(offset + 8, upper)?;
+        self.memory.clean_cpu(self.ttbs.cpu + offset, 16)
+    }
     fn barrier(&mut self) {
         io::device_fence();
     }
@@ -691,6 +933,7 @@ pub struct Uat {
     poisoned: bool,
     graph_ready: bool,
     execution: Option<Execution>,
+    clients: client::Clients,
 }
 impl Uat {
     pub fn prepare(b: &Bootstrap, preflight: &Preflight) -> Result<Self, Error> {
@@ -713,7 +956,11 @@ impl Uat {
             layout.ttbs_base,
             layout.ttbs_size,
         )?;
-        let memory = NativeMemory::new(layout.dma)?;
+        let memory = NativeMemory::new(
+            layout.dma,
+            b.value_u64("cpu-data-cache-line-min")
+                .ok_or(Error::NotFound)?,
+        )?;
         let tables = Tables::new(memory)?;
         Ok(Self {
             tables,
@@ -749,6 +996,7 @@ impl Uat {
             poisoned: false,
             graph_ready: false,
             execution: None,
+            clients: client::Clients::new(),
         })
     }
     pub fn published(&self) -> bool {
@@ -880,7 +1128,7 @@ impl Uat {
     }
     pub fn prepare_execution(&mut self) -> Result<(), Error> {
         self.healthy()?;
-        if !self.published || self.execution.is_some() {
+        if !self.published || self.execution.is_some() || self.clients.slot_reserved(1) {
             return Err(Error::Busy);
         }
         let result = (|| {
@@ -1821,6 +2069,7 @@ mod tests {
         ready: bool,
         published: bool,
         poisoned: bool,
+        fail_publish: Option<u64>,
     }
     impl GraphRecorder {
         fn new() -> Self {
@@ -1852,6 +2101,7 @@ mod tests {
                 ready: false,
                 published: false,
                 poisoned: false,
+                fail_publish: None,
             }
         }
         fn buffer(&self, address: u64) -> Buffer {
@@ -1973,6 +2223,9 @@ mod tests {
             self.write(buffer, offset, &value.to_le_bytes())
         }
         fn publish(&mut self, buffer: Buffer, offset: u64, bytes: u64) -> Result<(), Error> {
+            if self.fail_publish == Some(buffer.gpu_address()) {
+                return Err(Error::TimedOut);
+            }
             self.tables
                 .memory
                 .publish(buffer.block.physical, offset, bytes)?;
@@ -2173,6 +2426,103 @@ mod tests {
         let start = memory.tables.memory.events.len();
         assert_eq!(graph.poll_event_with(&mut memory), Err(Error::InvalidArgs));
         assert_eq!(memory.tables.memory.events.len(), start);
+        assert!(memory.poisoned);
+    }
+
+    #[test]
+    fn render_pipes_and_fwctl_publish_exact_ring_bytes_before_their_own_wptr() {
+        use crate::bootstrap::QueueKick;
+        use apple_agx::{event, mailbox::QueueKind, queue};
+        let mut memory = GraphRecorder::new();
+        let mut graph = Graph::build_with(&mut memory, &Bootstrap::parse(b"", &[])).unwrap();
+        memory.published = true;
+        let runtime = memory.data(memory.buffer(graph.runtime_gpu_address()));
+        let info = memory
+            .allocate(queue::QUEUE_INFO_BYTES, Usage::Private)
+            .unwrap()
+            .region()
+            .unwrap();
+        for (kind, index) in [(QueueKind::Tiler, 6), (QueueKind::Render, 7)] {
+            let state = memory.buffer(word(&runtime, index * 16));
+            let ring = memory.buffer(word(&runtime, index * 16 + 8));
+            let start = memory.tables.memory.events.len();
+            assert_eq!(
+                graph.queue_pipeline_with(
+                    &mut memory,
+                    QueueKick {
+                        kind,
+                        info,
+                        layout: queue::RingLayout::new(256).unwrap(),
+                        priority: queue::Priority::new(2).unwrap(),
+                        write_pointer: 1,
+                        event: event::Slot::new(7).unwrap(),
+                        is_new: true,
+                    }
+                ),
+                Ok(1)
+            );
+            let packet = memory.data(ring);
+            assert_eq!(
+                u32::from_le_bytes(packet[..4].try_into().unwrap()),
+                kind as u32
+            );
+            assert_eq!(word(&packet, 4), info.address().canonical());
+            assert_eq!(memory.read32(state, 0x20), Ok(1));
+            assert_eq!(
+                &memory.tables.memory.events[start..],
+                &[
+                    Event::Bytes(ring.block.physical, 0, 64),
+                    Event::Clean(ring.block.physical, 0, 64),
+                    Event::Barrier,
+                    Event::Bytes(state.block.physical, 0x20, 4),
+                    Event::Clean(state.block.physical, 0x20, 4),
+                    Event::Barrier,
+                ]
+            );
+        }
+        let status = memory.data(graph.firmware_status());
+        let state = memory.buffer(word(&status, 0));
+        let ring = memory.buffer(word(&status, 8));
+        let packet = wire::firmware_cache_flush(
+            apple_agx::handoff::FlushSlot::global(),
+            PageRange::new(GpuVa::new(0xffffffa000000000).unwrap(), 3 * PAGE).unwrap(),
+        )
+        .unwrap();
+        memory.write32(state, 0, 1).unwrap();
+        let start = memory.tables.memory.events.len();
+        assert_eq!(
+            graph.queue_firmware_control_with(&mut memory, packet),
+            Err(Error::ShouldWait)
+        );
+        assert_eq!(memory.tables.memory.events.len(), start);
+        memory.write32(state, 0, 0).unwrap();
+        let start = memory.tables.memory.events.len();
+        assert_eq!(
+            graph.queue_firmware_control_with(&mut memory, packet),
+            Ok(1)
+        );
+        assert_eq!(&memory.data(ring)[..0x14], &packet);
+        assert!(memory.data(ring)[0x14..].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            &memory.tables.memory.events[start..],
+            &[
+                Event::Bytes(ring.block.physical, 0, 0x14),
+                Event::Clean(ring.block.physical, 0, 0x14),
+                Event::Barrier,
+                Event::Bytes(state.block.physical, 0x10, 4),
+                Event::Clean(state.block.physical, 0x10, 4),
+                Event::Barrier,
+            ]
+        );
+        assert_eq!(graph.firmware_control_consumer_with(&memory), Ok(0));
+        memory.write32(state, 0, 1).unwrap();
+        assert_eq!(graph.firmware_control_consumer_with(&memory), Ok(1));
+        memory.fail_publish = Some(ring.gpu_address());
+        assert_eq!(
+            graph.queue_firmware_control_with(&mut memory, packet),
+            Err(Error::TimedOut)
+        );
+        assert_eq!(memory.read32(state, 0x10), Ok(1));
         assert!(memory.poisoned);
     }
 }
