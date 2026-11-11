@@ -40,10 +40,10 @@ def main():
   # resources() bridge unchanged: the malformed ADMAC status must be admitted
   # and make the grant fixture fail. No production/candidate source is edited.
   control=work/'status-control';crate=control/'dross/user/apple-audio/tools/transport-ro';kernel=control/'dross/kernel/src/platform/aarch64';kernel.mkdir(parents=True);(crate/'tests').mkdir(parents=True)
-  inventory=source/'kernel/src/platform/aarch64/audio_transport_inventory.rs';text=inventory.read_text();start=text.index('fn enabled(');brace=text.index('{',start);end=brace+1;depth=1
+  inventory=source/'kernel/src/platform/aarch64/audio_transport_inventory.rs';text=inventory.read_text();enabled_start=text.index('fn enabled(');brace=text.index('{',enabled_start);end=brace+1;depth=1
   while depth:
    depth+=(text[end]=='{')-(text[end]=='}');end+=1
-  (kernel/'audio_transport_inventory.rs').write_text(text[:start]+OLD_ENABLED+text[end:])
+  (kernel/'audio_transport_inventory.rs').write_text(text[:enabled_start]+OLD_ENABLED+text[end:])
   (kernel/'audio_transport.rs').write_bytes((source/'kernel/src/platform/aarch64/audio_transport.rs').read_bytes())
   for name in ['audio_inventory.rs','pmgr_inventory.rs']:(kernel/name).symlink_to(source/'kernel/src/platform/aarch64'/name)
   (crate/'tests/grants.rs').write_bytes((HERE/'tests/grants.rs').read_bytes())
