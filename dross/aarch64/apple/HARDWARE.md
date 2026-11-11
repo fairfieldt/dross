@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `519ec954` on `port/apple-m2-20261110`. Status below describes native dross on
+through `225d8503` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -119,6 +119,13 @@ Remaining baseline acceptance:
   connections remain usable, all 16 KiB guards pass, and real output fences
   complete after command metadata retires. Queues/VMs remain pinned until reset;
   this does not prove post-job close, read confidentiality or nonshader isolation.
+- [x] Repeat those five jobs, then explicitly destroy both queues, unmap the
+  application ranges, destroy syncs/VMs and close every BO. Full-page guards
+  remain valid through ordinary aliases after owner backing release; those
+  aliases then release successfully. The owner independently retires both
+  realms and reports zero dynamic bytes, mappings, jobs, records and quota.
+  The strong current-ASC-slot refusal remains unchanged. Static firmware and
+  29 table pages remain pinned until reset; whole-owner shutdown is separate.
 - [ ] Qualify independent-VM, neighbor-buffer and nonshader fault protection.
 - [ ] Add command queues, events, checked GPU completion, faults and bounded
   reset/drain. First compute polling works; general render scheduling, scoped
@@ -136,7 +143,9 @@ Remaining baseline acceptance:
   native Honeykrisp provider and six AArch64 binaries pass CPU/link checks,
   including an admission guard. The first native wgpu run admits the owner but
   returns no graphics adapter before creating any VM/BO or submitting work;
-  actual Vulkan discovery is the current application blocker.
+  a direct diagnostic narrows this to failed DRM version-query output while
+  Vulkan instance creation succeeds. Correct and qualify the native adapter's
+  copy-out mapping permissions before repeating discovery and rendering.
 - [ ] Extend the shared native GL/Surfman path for M2 and run GL/GLES shader,
   framebuffer, threaded-context, resize and drain fixtures, then Servo workloads.
   The shared GL/Surfman boundary is integrated over one coherent
@@ -147,6 +156,10 @@ Remaining baseline acceptance:
   render-to-display path before retaining performance options or extra backends.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
+- [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
+  graphics shutdown. Its existing registry covers launcher/session and gpud;
+  application exit or idle client-VM close does not establish AGX owner drain.
+  The firmware epoch remains pinned until reset during current bounded probes.
 
 The inspected Servo shell reference is `port/servo-browser-shell-20261110` at
 `19a49473`; its shared GL/Surfman inputs are unchanged from `2c7d6ac3`.
@@ -160,8 +173,9 @@ evaluate if needed, rather than an additional unproven supported backend.
 GPU lifetime limits still needing acceptance: application VMs retain their
 private page-table/dummy pages. Bounded software-row reuse passes CPU stress;
 five native compute submissions also retire command metadata. Unused queue
-invalidation and idle VM close pass, while post-job queue/VM close and repeated
-rendering remain separate hardware gates. Cross-VM shader-store checks pass;
+invalidation, idle VM close and bounded post-compute queue/VM/BO close pass;
+graphics close and repeated rendering remain separate hardware gates.
+Cross-VM shader-store checks pass;
 read, texture, nonshader and general firmware isolation remain open.
 
 ## Power management

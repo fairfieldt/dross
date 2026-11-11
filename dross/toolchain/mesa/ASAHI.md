@@ -92,10 +92,13 @@ client Memory aliases and real FWCtl/handoff cache retirement. The actual
 restricted service also passes its metadata/lifetime gate. A separate trusted
 harness completes five real compute jobs through the general backend with
 cross-VM store checks, foreign BO-ID rejection and intact full-page guards.
-Queues/VMs remain pinned until reset; post-job close is unproven.
+Its separate close gate then destroys queues/VMs/BOs and releases ordinary
+aliases with all dynamic owner accounting zero. Static firmware remains pinned
+until reset; whole-owner shutdown and graphics-after-render close are unproven.
 The shared native GL/Surfman boundary
 also passes actual software GL/GLES and Surfman fixtures in a CPU guest; the
 AGX hardware carrier has not executed. Evidence is in primary
 `agx-client-vm-native-2/`, `agx-client-service-native-1/`,
-`agx-isolation-native-1/`, `agx-wgpu-native-1/` and `native-gl/` under the same
+`agx-isolation-native-1/`, `agx-close-native-1/`, `agx-wgpu-native-1/`,
+`agx-discovery-native-1/` and `native-gl/` under the same
 M2 results root.

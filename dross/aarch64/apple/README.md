@@ -135,12 +135,22 @@ retirement. The harness parks with queues/VMs retained until watchdog reset.
 This establishes bounded GPU-VM store protection, not read confidentiality,
 general firmware isolation or post-job VM close.
 
+A second harness repeats the five jobs and explicitly closes both queues,
+application mappings, syncs, VMs and BOs, then checks and releases the ordinary
+Memory aliases. Both owner realms retire independently; dynamic backing,
+mappings, records, jobs and client quota reach zero. The current-slot guard is
+unchanged. Static firmware and 29 table pages remain pinned until reset;
+whole-owner shutdown and graphics-after-render close remain separate gates.
+
 The shared native GL/Surfman boundary is integrated over the same
 Zink/Honeykrisp provider. Actual software GL/GLES shader, framebuffer, resize,
 thread and Surfman snapshot fixtures pass in a native CPU VM. The first native
 wgpu application admits its owner but fails at Vulkan adapter discovery before
-creating any VM/BO or GPU job. Discovery, render execution, post-job queue/VM
-close and graphics application acceptance remain in progress.
+creating any VM/BO or GPU job. A direct diagnostic confirms Vulkan instance
+creation succeeds but DRM version-query output fails. The native adapter's
+copy-out alias requests WRITE alone while the kernel requires READ on accessible
+mappings; its correction and native regression are in progress. Discovery,
+render execution and graphics application acceptance remain open.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -184,7 +194,9 @@ the CPU/native-kernel service gates. `native-gl/` contains actual software
 GL/GLES/Surfman checks; `agx-full-compute/` contains full compute source vectors.
 `agx-client-service-native-1/` records the real backend's metadata/lifetime gate;
 `agx-isolation-native-1/` records the five compute/store-isolation checks;
-`agx-wgpu-native-1/` preserves the adapter-discovery failure. The hardware returns
+`agx-close-native-1/` records explicit post-compute client teardown;
+`agx-wgpu-native-1/` preserves the adapter-discovery failure and
+`agx-discovery-native-1/` narrows it to the DRM version query. The hardware returns
 to installed m1n1 after each bounded run. `agx-service-fifo/` contains the
 same-queue dependency-ordering regressions; `agx-uat-ownership/` contains bounded
 software-ledger stress and complete desired-bind-set checks.
