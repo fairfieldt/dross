@@ -625,6 +625,95 @@ fn take_result(c: &mut Connection<TestBackend>) -> (u64, Result<Reply, Errno>) {
 }
 
 #[test]
+fn reply_error_observation_preserves_real_status_and_unpublished_rollback() {
+    let (mut c, mut b, pool, _, _, _) = setup();
+    let before = c.client.allocation_bytes();
+    let bo = || Request::BoCreate {
+        size: wire::GRANULE,
+        flags: 0,
+        vm: 0,
+    };
+    for id in 20..23 {
+        b.create_prepare_error = Some(NO_MEMORY);
+        assert_eq!(
+            answer(&mut c, &mut b, id, bo(), 0).packet.result,
+            Err(NO_MEMORY)
+        );
+        assert_eq!(c.reply_errors.last, Some((Op::BoCreate, NO_MEMORY)));
+        assert_eq!(c.reply_errors.reports, 1);
+        assert_eq!(c.client.allocation_bytes(), before);
+        assert!(!b.pins.last().unwrap().pinned.load(Ordering::Acquire));
+        assert!(!c.is_lost());
+    }
+    b.create_prepare_error = Some(INVALID);
+    assert_eq!(
+        answer(&mut c, &mut b, 23, bo(), 0).packet.result,
+        Err(INVALID)
+    );
+    assert_eq!(c.reply_errors.last, Some((Op::BoCreate, INVALID)));
+    assert_eq!(c.reply_errors.reports, 2);
+    assert_eq!(
+        answer(&mut c, &mut b, 24, Request::GetCap { capability: 1 }, 0)
+            .packet
+            .result,
+        Err(-95)
+    );
+    assert_eq!(c.reply_errors.last, Some((Op::GetCap, -95)));
+    assert_eq!(c.reply_errors.reports, 3);
+    assert_eq!(
+        request(&mut c, &mut b, 25, Request::GetTime, 0),
+        Reply::Time(0xabcdef1234)
+    );
+    assert_eq!(c.reply_errors.last, Some((Op::GetCap, -95)));
+    assert_eq!(c.reply_errors.reports, 3);
+
+    // Observe the actual normalized outgoing status, not an invalid backend
+    // status or any client-controlled request field.
+    b.create_prepare_error = Some(7);
+    assert_eq!(answer(&mut c, &mut b, 26, bo(), 0).packet.result, Err(-5));
+    assert_eq!(c.reply_errors.last, Some((Op::BoCreate, -5)));
+    assert_eq!(c.reply_errors.reports, 4);
+    assert_eq!(c.client.allocation_bytes(), before);
+    assert!(!c.is_lost());
+
+    let mut other = Connection::new(&mut b, pool).ok().unwrap();
+    assert_eq!(
+        answer(&mut other, &mut b, 1, Request::GetCap { capability: 1 }, 0)
+            .packet
+            .result,
+        Err(-95)
+    );
+    assert_eq!(other.reply_errors.last, Some((Op::GetCap, -95)));
+    assert_eq!(other.reply_errors.reports, 1);
+    assert_eq!(c.reply_errors.reports, 4);
+}
+
+#[test]
+fn reply_error_observation_has_a_fixed_per_realm_report_bound() {
+    let mut errors = ReplyErrors::default();
+    for index in 0..u32::from(MAX_ERROR_REPORTS) * 4 {
+        let op = if index % 2 == 0 {
+            Op::BoCreate
+        } else {
+            Op::QueueCreate
+        };
+        let errno = -(index as i32 + 1);
+        assert_eq!(
+            errors.observe(op, errno),
+            index < u32::from(MAX_ERROR_REPORTS)
+        );
+        assert!(!errors.observe(op, errno));
+        assert_eq!(errors.last, Some((op, errno)));
+        assert_eq!(
+            errors.reports,
+            (index + 1).min(u32::from(MAX_ERROR_REPORTS)) as u8
+        );
+    }
+    assert_eq!(errors.reports, MAX_ERROR_REPORTS);
+    assert!(ReplyErrors::default().observe(Op::BoCreate, NO_MEMORY));
+}
+
+#[test]
 fn same_queue_fifo_waits_for_older_input_after_swap_remove_but_other_work_progresses() {
     let (mut c, mut b, pool, vm, _, queue) = setup();
     let Reply::QueueCreated(other) = request(

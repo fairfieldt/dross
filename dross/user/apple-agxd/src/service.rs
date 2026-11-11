@@ -22,6 +22,7 @@ const LOST: Errno = -19;
 const INVALID: Errno = -22;
 const NO_MEMORY: Errno = -12;
 const TIMED_OUT: Errno = -110;
+const MAX_ERROR_REPORTS: u8 = 16;
 static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
 
 /// Owner-created identity, never supplied or selected by a client packet.
@@ -453,6 +454,24 @@ struct Active {
     token: ReplyToken,
     id: u64,
 }
+#[derive(Default)]
+struct ReplyErrors {
+    last: Option<(Op, Errno)>,
+    reports: u8,
+}
+impl ReplyErrors {
+    fn observe(&mut self, op: Op, errno: Errno) -> bool {
+        if self.last == Some((op, errno)) {
+            return false;
+        }
+        self.last = Some((op, errno));
+        if self.reports == MAX_ERROR_REPORTS {
+            return false;
+        }
+        self.reports += 1;
+        true
+    }
+}
 struct Work<B: Backend> {
     sequence: u64,
     job: Job,
@@ -505,6 +524,7 @@ pub(crate) struct Connection<B: Backend> {
     active: Vec<Active>,
     pending: VecDeque<Pending>,
     ready: VecDeque<Answer<B::BoMemory>>,
+    reply_errors: ReplyErrors,
     jobs: Vec<Work<B>>,
     closed: Vec<(Id, u64)>,
     closed_cursor: usize,
@@ -570,6 +590,7 @@ impl<B: Backend> Connection<B> {
             active,
             pending,
             ready,
+            reply_errors: ReplyErrors::default(),
             jobs,
             closed,
             closed_cursor: 0,
@@ -707,6 +728,21 @@ impl<B: Backend> Connection<B> {
         result: Result<Reply, Errno>,
         memory: Option<BoMemory<B::BoMemory>>,
     ) {
+        // Report only actual queued negative statuses, never request payloads.
+        // Per-realm change suppression and a fixed budget bound faulty clients;
+        // successful replies neither consume the budget nor repeat old errors.
+        if let Err(errno) = &result {
+            if self.reply_errors.observe(context.op, *errno) {
+                #[cfg(not(test))]
+                dross_rt::println!(
+                    "agx service: reply-error realm={} op={:?} errno={} sequence={}",
+                    self.realm.raw(),
+                    context.op,
+                    errno,
+                    context.token.sequence
+                );
+            }
+        }
         self.ready.push_back(Answer {
             token: context.token,
             packet: ReplyPacket {
