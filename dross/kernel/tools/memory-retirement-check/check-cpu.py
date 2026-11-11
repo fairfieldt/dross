@@ -88,5 +88,5 @@ def main():
   artifacts={f.name:{'sha256':sha(f),'bytes':f.stat().st_size}for f in work.glob('*')if f.is_file()}
   result={'scope':'Actual kernel SVC close, last-map/process exit, account credits and immediate replacement allocation under RAM low-only100ms cutoff. Retained mapped sentinel read on3 other CPUs. No physical MMIO/high/codec/IRQ bound admission.','commands':records,'source_changes':changed,'checks':locals().get('checks',{}),'passed':passed and not changed and sha(Path(__file__))==tool_sha,'artifacts':artifacts,'tool_sha256':tool_sha,'tool_source_changed':sha(Path(__file__))!=tool_sha,'cache_scope':'fresh work/cargo below ROOT/target; no implicit shared parent cache','frozen_groups':'kernel/ABI/bootinfo/PMM/ACPI/deck-power/RT/init sources, explicit manifests/link/build tools and native fixture only'}
   (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
- if not passed:raise RuntimeError('CPU acceptance failed; see serial.log')
+ if not result['passed']:raise RuntimeError('CPU acceptance or source-identity check failed; see result.json')
 if __name__=='__main__':main()
