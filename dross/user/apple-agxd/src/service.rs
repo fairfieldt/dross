@@ -454,6 +454,7 @@ struct Active {
     id: u64,
 }
 struct Work<B: Backend> {
+    sequence: u64,
     job: Job,
     fence: OwnerFence,
     outputs: Option<OutputTicket>,
@@ -1172,6 +1173,19 @@ impl<B: Backend> Connection<B> {
                 }
             })
     }
+    fn earlier_unpublished_submit(&self, queue: u32, sequence: u64) -> bool {
+        // UAPI barrier zero refers to this queue's preceding submission.
+        // Preserve accepted order across dependency waits, busy retries and
+        // swap_remove; request IDs and Vec positions do not define that order.
+        self.pending.iter().any(|pending| {
+            pending.token.sequence < sequence
+                && matches!(pending.call.data.request(), Request::Submit { queue: other, .. } if *other == queue)
+        }) || self.jobs.iter().any(|work| {
+            work.sequence < sequence
+                && !work.published
+                && matches!(work.data.request(), Request::Submit { queue: other, .. } if *other == queue)
+        })
+    }
     fn defer(&mut self, mut pending: Pending, now: u64) -> Option<Pending> {
         if now < pending.deadline {
             pending.deferred = true;
@@ -1552,6 +1566,7 @@ impl<B: Backend> Connection<B> {
         };
         let reply = Self::context(&mut pending);
         self.jobs.push(Work {
+            sequence: pending.token.sequence,
             job,
             fence,
             outputs: Some(outputs),
@@ -1655,11 +1670,14 @@ impl<B: Backend> Connection<B> {
                     index += 1;
                     continue;
                 }
-                let vm = match self.jobs[index].data.request() {
-                    Request::Submit { queue, .. } => self.client.queue_vm(Id::from_raw(*queue)),
+                let (queue, vm) = match self.jobs[index].data.request() {
+                    Request::Submit { queue, .. } => {
+                        (*queue, self.client.queue_vm(Id::from_raw(*queue)))
+                    }
                     _ => unreachable!(),
                 };
-                let gated = vm.is_ok_and(|vm| self.mutation_gated(vm));
+                let gated = self.earlier_unpublished_submit(queue, self.jobs[index].sequence)
+                    || vm.is_ok_and(|vm| self.mutation_gated(vm));
                 let dependencies_ready =
                     !gated && self.jobs[index].inputs.iter().all(Snapshot::is_signaled);
                 if !dependencies_ready

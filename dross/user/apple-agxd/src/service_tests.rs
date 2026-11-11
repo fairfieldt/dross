@@ -591,6 +591,196 @@ fn submit(queue: u32, output: u32) -> Request {
     }
 }
 
+fn fifo_submit(queue: u32, input: Option<u32>, output: u32) -> Request {
+    let mut syncs = Vec::new();
+    if let Some(input) = input {
+        syncs.push(wire::SubmitSync {
+            timeline: true,
+            point: Point {
+                handle: input,
+                value: 1,
+            },
+        });
+    }
+    syncs.push(wire::SubmitSync {
+        timeline: true,
+        point: Point {
+            handle: output,
+            value: 1,
+        },
+    });
+    Request::Submit {
+        queue,
+        in_sync_count: u32::from(input.is_some()),
+        syncs,
+        // A compute command waiting on the preceding compute submission.
+        commands: alloc::vec![1, 0, 0, 0, 255, 255, 0, 0],
+    }
+}
+
+fn take_result(c: &mut Connection<TestBackend>) -> (u64, Result<Reply, Errno>) {
+    let answer = c.take_answer().expect("expected reply");
+    c.finish_reply(answer.token, true).unwrap();
+    (answer.packet.request_id, answer.packet.result)
+}
+
+#[test]
+fn same_queue_fifo_waits_for_older_input_after_swap_remove_but_other_work_progresses() {
+    let (mut c, mut b, pool, vm, _, queue) = setup();
+    let Reply::QueueCreated(other) = request(
+        &mut c,
+        &mut b,
+        5,
+        Request::QueueCreate {
+            vm,
+            priority: 1,
+            usc_base: 1 << 32,
+        },
+        0,
+    ) else {
+        panic!()
+    };
+    let input = sync(&mut c, &mut b, 6);
+    let old_out = sync(&mut c, &mut b, 7);
+    let young_out = sync(&mut c, &mut b, 8);
+    let other_out = sync(&mut c, &mut b, 9);
+    request(&mut c, &mut b, 88, submit(queue, input), 0);
+    enqueue(&mut c, 91, submit(other, other_out), 0);
+    let older = enqueue(&mut c, 90, fifo_submit(queue, Some(input), old_out), 0);
+    let younger = enqueue(&mut c, 10, fifo_submit(queue, None, young_out), 0);
+    assert!(
+        older.sequence < younger.sequence,
+        "request IDs are unordered"
+    );
+    enqueue(&mut c, 92, Request::GetTime, 0);
+    c.poll(&mut b, 0);
+    assert_eq!(take_result(&mut c), (92, Ok(Reply::Time(0xabcdef1234))));
+    assert_eq!(take_result(&mut c), (91, Ok(Reply::Empty)));
+    assert!(c.take_answer().is_none());
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "publish-submission").count(),
+        2,
+        "the unrelated queue publishes while this queue waits"
+    );
+
+    let mut other_backend = TestBackend::new();
+    let mut other_realm = Connection::new(&mut other_backend, pool).ok().unwrap();
+    assert_eq!(
+        request(&mut other_realm, &mut other_backend, 1, Request::GetTime, 1),
+        Reply::Time(0xabcdef1234)
+    );
+    b.complete = true;
+    // The first completed job swaps the youngest into index zero, ahead of
+    // its prepared predecessor. Publication must still use accepted order.
+    assert_eq!(c.jobs.last().unwrap().data.id(), 10);
+    c.poll(&mut b, 1);
+    assert_eq!(take_result(&mut c), (90, Ok(Reply::Empty)));
+    assert_eq!(take_result(&mut c), (10, Ok(Reply::Empty)));
+    assert!(c.take_answer().is_none());
+    assert_eq!(c.active_jobs(), 0);
+}
+
+#[test]
+fn same_queue_fifo_keeps_original_sequence_across_pending_busy_retry() {
+    let (mut c, mut b, _, _, _, queue) = setup();
+    let old_out = sync(&mut c, &mut b, 5);
+    let young_out = sync(&mut c, &mut b, 6);
+    b.submit_prepare_error = Some(-16);
+    let older = enqueue(&mut c, 90, fifo_submit(queue, None, old_out), 0);
+    let younger = enqueue(&mut c, 10, fifo_submit(queue, None, young_out), 0);
+    c.poll(&mut b, 0);
+    assert!(c.take_answer().is_none());
+    assert_eq!(c.pending.len(), 1);
+    assert_eq!(c.pending[0].token, older);
+    assert_eq!(c.jobs.len(), 1);
+    assert_eq!(c.jobs[0].data.id(), 10);
+    assert!(older.sequence < younger.sequence);
+    assert!(
+        !c.jobs[0].published,
+        "an older accepted pending call gates publication"
+    );
+    b.complete = true;
+    c.poll(&mut b, 1);
+    assert_eq!(take_result(&mut c), (90, Ok(Reply::Empty)));
+    c.poll(&mut b, 2);
+    assert_eq!(take_result(&mut c), (10, Ok(Reply::Empty)));
+    assert_eq!(c.active_jobs(), 0);
+    assert_eq!(c.pending_calls(), 0);
+}
+
+#[test]
+fn same_queue_fifo_releases_a_timed_out_unpublished_predecessor() {
+    let (mut c, mut b, _, _, _, queue) = setup();
+    let input = sync(&mut c, &mut b, 5);
+    let old_out = sync(&mut c, &mut b, 6);
+    let young_out = sync(&mut c, &mut b, 7);
+    request(&mut c, &mut b, 88, submit(queue, input), 0);
+    enqueue(&mut c, 90, fifo_submit(queue, Some(input), old_out), 0);
+    c.poll(&mut b, 0);
+    enqueue(
+        &mut c,
+        10,
+        fifo_submit(queue, None, young_out),
+        DRAIN_NS / 2,
+    );
+    c.poll(&mut b, DRAIN_NS / 2);
+    assert!(c.take_answer().is_none());
+    c.poll(&mut b, DRAIN_NS);
+    assert_eq!(take_result(&mut c), (90, Err(TIMED_OUT)));
+    assert_eq!(take_result(&mut c), (10, Ok(Reply::Empty)));
+    assert!(c.take_answer().is_none());
+    assert_eq!(c.active_jobs(), 2);
+    assert_eq!(c.sync.pending_outputs(), 0);
+    assert!(matches!(
+        c.sync.resolve(Point {
+            handle: old_out,
+            value: 1,
+        }),
+        Err(sync::Error::Invalid)
+    ));
+    assert_eq!(
+        b.log.iter().filter(|&&s| s == "publish-submission").count(),
+        2,
+        "only the earlier input producer and younger command reach the backend"
+    );
+    b.complete = true;
+    c.poll(&mut b, DRAIN_NS + 1);
+    assert_eq!(c.active_jobs(), 0);
+}
+
+#[test]
+fn same_queue_fifo_releases_a_rejected_unpublished_predecessor() {
+    for during_prepare in [false, true] {
+        let (mut c, mut b, _, _, _, queue) = setup();
+        let old_out = sync(&mut c, &mut b, 5);
+        let young_out = sync(&mut c, &mut b, 6);
+        if during_prepare {
+            b.submit_prepare_error = Some(INVALID);
+        } else {
+            b.submit_decision = Some(Decision::RejectedUnpublished(INVALID));
+        }
+        enqueue(&mut c, 90, fifo_submit(queue, None, old_out), 0);
+        enqueue(&mut c, 10, fifo_submit(queue, None, young_out), 0);
+        c.poll(&mut b, 0);
+        assert_eq!(take_result(&mut c), (90, Err(INVALID)));
+        assert_eq!(take_result(&mut c), (10, Ok(Reply::Empty)));
+        assert!(c.take_answer().is_none());
+        assert!(!c.is_lost());
+        assert_eq!(c.active_jobs(), 1);
+        assert_eq!(c.pending_calls(), 0);
+        assert!(matches!(
+            c.sync.resolve(Point {
+                handle: old_out,
+                value: 1,
+            }),
+            Err(sync::Error::Invalid)
+        ));
+        b.complete = true;
+        c.poll(&mut b, 1);
+        assert_eq!(c.active_jobs(), 0);
+    }
+}
+
 #[test]
 fn admission_and_identity_require_backend_contract_and_cpu_sync_can_progress_unordered() {
     let mut b = TestBackend::new();
