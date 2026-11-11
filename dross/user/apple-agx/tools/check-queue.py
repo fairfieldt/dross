@@ -126,10 +126,18 @@ def main():
     parser.add_argument("--aurora-reference",required=True,type=Path)
     parser.add_argument("--probe-out",required=True,type=Path)
     parser.add_argument("--vectors",required=True,type=Path)
+    parser.add_argument("--mesa-include",required=True,type=Path)
     args=parser.parse_args()
     for root,files in [(args.m1n1,M1N1_FILES),(args.aurora_reference,AURORA_FILES)]:
         for name,digest in files.items():check(sha256((root/name).read_bytes()).hexdigest(),digest,name)
     probe=layouts(args.m1n1,args.aurora_reference,args.probe_out)
+    check(sha256((args.mesa_include/'asahi_drm.h').read_bytes()).hexdigest(),
+          '69fe416b7294dfec4794217bd11379effd53caff4e86010bb803f1b34bdf5e89','qualified Mesa UAPI')
+    c_fixture=args.probe_out/'compute-uapi-fixture'
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-I',str(args.mesa_include),
+                    str(Path(__file__).with_name('compute-uapi-fixture.c')),'-o',str(c_fixture)],check=True,capture_output=True)
+    c_records=subprocess.check_output([str(c_fixture)])
+    check(len(c_records),128,'actual C compute records')
     sys.dont_write_bytecode=True
     sys.path.insert(0,str((args.m1n1/"proxyclient").resolve()))
     from m1n1.constructutils import Ver, ConstructClass
@@ -155,6 +163,8 @@ def main():
         counts[kind]+=1
         if kind=="globals-pending":check(int(data,16),probe["Globals.pending_submissions"],kind);continue
         actual=bytes.fromhex(data)
+        if kind=='full-params':
+            check(actual,c_records[number*64:(number+1)*64],kind+str(number));continue
         if kind=="shared-stamps":
             check(actual,b"".join((slot<<24).to_bytes(4,"little") for slot in range(128)),kind);continue
         private,shared,command,lower,slot,generation,counter,sequence,priority=cases[number]
@@ -171,7 +181,7 @@ def main():
             obj=q.CommandQueueInfo();obj.pointers_addr=shared+0x4000;obj.rb_addr=shared+0x8000;obj.job_list_addr=shared+0xc000;obj.gpu_buf_addr=private+0x18000;obj.gpu_context_addr=shared+0x10000;obj.uuid=generation;obj.set_prio(priority);obj.priority=0;obj.prio5=1;expected=obj.build()
         elif kind=="run-queue":
             obj=c.RunCmdQueueMsg();obj.queue_type=2;obj.cmdqueue_addr=private+0xc000;obj.head=1 if number==0 else 0x4ff;obj.event_number=slot;obj.new_queue=int(number==0);expected=obj.build()
-        elif kind=="command":
+        elif kind in ["command","full-command"]:
             obj=zeroed(PrimaryCommand,3);obj.counter=counter;obj.context_id=context;obj.event_control_addr=private+0x8000
             ci=obj.compute_info;ci.iogpu_deflake_1=lower;ci.encoder=lower+0x20000
             for index in range(2,6):setattr(ci,f"iogpu_deflake_{index}",lower+0x10000+(index-2)*8)
@@ -180,10 +190,19 @@ def main():
             obj.encoder_params.iogpu_compute_unk44=0xffffffff;obj.encoder_params.unk_1c=1<<32
             obj.job_meta.stamp_addr=m.WrappedPointer(shared+0x18000+slot*4);obj.job_meta.fw_stamp_addr=m.WrappedPointer(private+0x14000+slot*4);obj.job_meta.stamp_value=(slot<<24)+0x100;obj.job_meta.stamp_slot=slot;obj.job_meta.unk_20=1;obj.job_meta.queue_cmd_count=sequence&0xffffffff
             obj.ts_pointers=m.TimeStampPointers(shared+0x1c000,shared+0x1c008);obj.client_sequence=generation&255
+            if kind=='full-command':
+                record=c_records[number*64:(number+1)*64]
+                w=lambda at:int.from_bytes(record[at:at+4],'little')
+                d=lambda at:int.from_bytes(record[at:at+8],'little')
+                ci.helper_program=w(32);ci.helper_cfg=w(36);ci.helper_arg=d(40)
+                ci.encoder=d(8);obj.compute_info2.encoder_end=d(16)
+                obj.encoder_params.seq_buffer=d(24);obj.encoder_params.unk_1c=w(4)|((w(4)+1)<<32)
+                obj.job_meta.unk_20=int(number!=0)
+                obj.user_ts_pointers=m.TimeStampPointers(0xffffffae10001010 if number==0 else 0,0xffffffae10005018 if number==0 else 0)
             expected=obj.build()
             check(len(expected),0x320,"Python tail extent")
             check(actual+bytes(4),expected,kind+str(number));continue
-        elif kind=="microsequence":
+        elif kind in ["microsequence","full-microsequence"]:
             start=zeroed(m.StartComputeCmd,0x29);start.unk_buf_addr=command+0x1c;start.computeinfo_addr=command+0x70;start.stats_ptr=private+0x10000;start.cmdqueue_ptr=private+0xc000;start.context_id=context;start.unk_28=1;start.counter1=generation;start.counter2=sequence&0xffffffff;start.unk_34=sequence>>32;start.computeinfo2_addr=command+0x1fc
             start.attachments[0].address=lower+0x40000;start.attachments[0].size=2;start.attachments[0].unk_c=0x17;start.attachments[0].unk_e=1;start.num_attachments=1;start.unk_flag_addr=command+0x305;start.counter=counter;start.event_ctrl_buf_addr=private+0x80a8
             ts=[]
@@ -193,7 +212,7 @@ def main():
             expected=start.build()+ts[0]+m.WaitForInterruptCmd(0,0x80,0).build()+ts[1]+final.build()+m.EndCmd().build()
         else:raise SystemExit(f"Unknown vector kind {kind}")
         check(actual,expected,kind+str(number))
-    check(dict(counts),{kind:2 for kind in ["ring-state","context","notifier-list","notifier","queue-info","run-queue","command","microsequence"]}|{"shared-stamps":1,"globals-pending":1},"vector coverage")
+    check(dict(counts),{kind:2 for kind in ["ring-state","context","notifier-list","notifier","queue-info","run-queue","command","microsequence","full-params","full-command","full-microsequence"]}|{"shared-stamps":1,"globals-pending":1},"vector coverage")
     check("m1n1.setup" in sys.modules,False,"no setup import")
     print(f"PASS: {sum(counts.values())} source/differential vectors; G14/V13.5; no hardware access")
     print("Known normalizations: ring-state driver debug tail16 bytes; Python command extra zero tail4 bytes; duplicate Python padding dictionary keys.")

@@ -12,6 +12,9 @@ use crate::{
     queue::{self, disjoint, firmware},
     uat::{ContextId, GpuVa, HALF_SIZE},
 };
+#[path = "compute/parameters.rs"]
+mod parameters;
+pub use parameters::*;
 
 pub const COMMAND_BYTES: usize = 0x31c;
 pub const MICROSEQUENCE_BYTES: usize = 0x268;

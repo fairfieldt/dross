@@ -9,6 +9,12 @@ The library supplies:
 - AGX application endpoint message words and bounded queue channel identifiers.
 - Handoff register offsets and offline cache-flush/unmap record serialization.
 - [Firmware 13.5 bootstrap objects](BOOTSTRAP.md), channel layouts and explicit runtime patches for owned calibration copies.
+- Compute queues, events/stamps, the closed fill job and complete qualified Mesa
+  compute parameters, including helpers, samplers and resolved timestamps.
+- Complete vertex/fragment commands, microsequences, tiling, TVB lists and
+  barriers for the qualified 240-byte render request.
+- The pinned 592-byte global parameter record from actual identity and calibrated
+  frequency/fault-mode inputs, plus read-only G14G fault-word decoding.
 
 There are no device mappings, unsafe operations, locks, table allocators, cache operations, live ring access or capability grants. `ContextId` describes a representable slot; it does not allocate an application context. Aurora's G14 handoff path uses TTBAT slot 0 for the kernel and binds user VMs to slots 1 through 63. Its separate newer-firmware execution-context allocator is not used on G14. No allocation policy is encoded here.
 
@@ -64,3 +70,17 @@ target/apple-m2/venv/bin/python -B dross/user/apple-agx/tools/check-m1n1.py --m1
 ```
 
 Rust tests exercise invalid aliases, every VA/table boundary, context/queue limits, physical truncation, permission distinctions, half-crossing/range overflow, the upper initdata pointer and handoff serialization. The differential harness checks source hashes and 494 vectors against the pinned Python register definitions/access decoders and RAM-only handoff recorders. It never imports `m1n1.setup`, constructs a hardware-facing driver object or connects to hallow.
+
+For the queue/compute gate, use the pinned Aurora references named in
+`tools/check-queue.py` and Mesa26.1.6's qualified `include/drm-uapi` directory:
+
+```sh
+cargo run --offline --locked --manifest-path dross/Cargo.toml -p apple-agx --example queue_vectors --target-dir target/apple-m2/agx-protocol/cargo > target/apple-m2/agx-protocol/queue.tsv
+target/apple-m2/venv/bin/python -B dross/user/apple-agx/tools/check-queue.py --m1n1 target/apple-m2/vendor/m1n1 --aurora-reference target/apple-m2/agx-queue-protocol/reference --mesa-include target/apple-m2/mesa-integration/source/mesa-26.1.6/include/drm-uapi --probe-out target/apple-m2/agx-protocol/layouts --vectors target/apple-m2/agx-protocol/queue.tsv
+```
+
+This compiles the primary layouts and actual C request structures, then compares
+complete commands and microsequences. `FullJob` resolves every requested timestamp
+or rejects it; a caller must still prove each resource's VM, mapping and lifetime.
+None of these source checks establishes renderer admission, hardware completion,
+safe reclamation or application isolation.

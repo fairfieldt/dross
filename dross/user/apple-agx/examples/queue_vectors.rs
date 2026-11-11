@@ -112,6 +112,43 @@ fn main() {
         let encoded = job.encode().unwrap();
         emit("command", case, &encoded.command);
         emit("microsequence", case, &encoded.microsequence);
+        let mut request = [0; 64];
+        for (at, value) in [(8, lower + 0x20000), (16, lower + 0x2002c)] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let times = if case == 0 {
+            request[4..8].copy_from_slice(&7u32.to_le_bytes());
+            request[24..32].copy_from_slice(&(lower + 0x40000).to_le_bytes());
+            request[32..36].copy_from_slice(&0x1234001u32.to_le_bytes());
+            request[36..40].copy_from_slice(&0x40u32.to_le_bytes());
+            request[40..48].copy_from_slice(&(lower + 0x50000).to_le_bytes());
+            for (at, value) in [(48, 7u32), (52, 16), (56, 8), (60, 24)] {
+                request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            [
+                Some(apple_agx::render::TimestampObject {
+                    handle: 7,
+                    firmware_mapping: region(0xffffffae10001000, 64),
+                }),
+                Some(apple_agx::render::TimestampObject {
+                    handle: 8,
+                    firmware_mapping: region(0xffffffae10005000, 64),
+                }),
+            ]
+        } else {
+            [None, None]
+        };
+        emit("full-params", case, &request);
+        let full = compute::FullJob {
+            job,
+            parameters: compute::Parameters::decode_qualified_mesa(&request).unwrap(),
+            user_timestamps: times,
+            flush_stamps: case != 0,
+        }
+        .encode()
+        .unwrap();
+        emit("full-command", case, &full.command);
+        emit("full-microsequence", case, &full.microsequence);
     }
     emit("shared-stamps", 0, &event::initial_shared_stamps());
     println!(
