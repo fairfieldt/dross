@@ -31,6 +31,20 @@ test = false
 bench = false
 required-features = ["cpu-fixture"]
 
+[[bin]]
+name = "power-watchcheck"
+path = "src/watch.rs"
+test = false
+bench = false
+required-features = ["native"]
+
+[[bin]]
+name = "power-watchcheck-cpu"
+path = "src/watch_cpu.rs"
+test = false
+bench = false
+required-features = ["cpu-fixture"]
+
 [profile.release]
 panic = "abort"
 debug = 0
