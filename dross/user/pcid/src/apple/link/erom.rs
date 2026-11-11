@@ -50,8 +50,12 @@ pub struct Region {
     pub size_kind: SizeKind,
 }
 impl Region {
-    fn end(self) -> Option<u64> {
-        self.base.checked_add(self.bytes)
+    fn end(self) -> Option<u128> {
+        // A64 DMP regions can include the last u64 address. Their exclusive
+        // end is then exactly2^64, not a wraparound or an invalid aperture.
+        // Actual ticket40: results/apple-m2/20261110-preflight/wifi-otp/native-1/.
+        let end = self.base as u128 + self.bytes as u128;
+        (self.bytes != 0 && end <= 1u128 << 64).then_some(end)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +146,7 @@ impl<F: FnMut(usize) -> Result<u32, Kind>> Cursor<F> {
                 ((upper as u64) << 32) | (size & 0xfffff000) as u64
             }
         };
-        if bytes == 0 || base.checked_add(bytes).is_none() {
+        if bytes == 0 || base as u128 + bytes as u128 > 1u128 << 64 {
             return Err(self.error(Kind::Overflow));
         }
         Ok(Region {
@@ -329,19 +333,21 @@ impl Topology {
                 r.kind == RegionKind::Slave
                     && r.port == first.port
                     && r.base <= position
-                    && r.end().is_some_and(|end| end > position)
+                    && r.end().is_some_and(|end| end > position as u128)
             });
             let region = matches.next().ok_or(error(Kind::Aperture))?;
             if matches.next().is_some() {
                 return Err(error(Kind::Ambiguous));
             }
-            let next = region.end().ok_or(error(Kind::Overflow))?.min(end);
+            // min(end) is at most2^32 from the independent OTP address guard.
+            // No wide host/other-core extent can widen that read boundary.
+            let next = region.end().ok_or(error(Kind::Overflow))?.min(end as u128) as u64;
             if core.regions.iter().any(|r| {
                 r.kind == RegionKind::Slave
                     && r.port == first.port
                     && r != region
                     && r.base < next
-                    && r.end().is_some_and(|end| end > position)
+                    && r.end().is_some_and(|end| end > position as u128)
             }) {
                 return Err(error(Kind::Ambiguous));
             }

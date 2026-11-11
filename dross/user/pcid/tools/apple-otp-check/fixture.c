@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <setjmp.h>
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -12,6 +13,7 @@ typedef uint32_t u32;
 #define CAT(a,b) CAT_(a,b)
 #define PAD CAT(pad,__LINE__)
 #include "selected-defs.h"
+#include "observed-prefix.h"
 #define CORE_CC_REG(base, reg) ((base) + offsetof(struct chipcregs, reg))
 #define WARN_ON(x) (x)
 #define IS_ERR(x) (0)
@@ -33,6 +35,9 @@ static struct brcmf_core cores[8];
 static unsigned ncores, nwords, reads;
 static u32 words[32], otp_page;
 static unsigned otp_index;
+static u32 erom_page=0x18ef0000;
+static int observed_mode;
+static jmp_buf observed_stop;
 static struct brcmf_core *brcmf_chip_add_core(struct brcmf_chip_priv *ci, u16 id, u32 base, u32 wrap) {
     (void)ci; if (ncores == 8) abort();
     struct brcmf_core *core = &cores[ncores++];
@@ -46,9 +51,13 @@ static struct brcmf_core *brcmf_chip_get_core(struct brcmf_chip *ci, u32 id) {
 }
 static u32 read32(void *ctx, u32 at) {
     (void)ctx; if (++reads > 8192) abort();
-    if (at == 0x180000fc) return 0x18ef0000;
-    if (at < 0x18ef0000 || (at-0x18ef0000)/4 >= nwords || at%4) abort();
-    return words[(at-0x18ef0000)/4];
+    if (at == 0x180000fc) return erom_page;
+    if (observed_mode && at==erom_page+nwords*4) {
+        printf("prefix,%u,%u\n",nwords,(at-erom_page)/4);
+        longjmp(observed_stop,1);
+    }
+    if (at < erom_page || (at-erom_page)/4 >= nwords || at%4) abort();
+    return words[(at-erom_page)/4];
 }
 static struct brcmf_bus *dev_get_drvdata(const struct device *dev) { (void)dev; return NULL; }
 static void brcmf_pcie_select_core(struct brcmf_pciedev_info *d, u32 id) { (void)d; (void)id; abort(); }
@@ -94,5 +103,10 @@ int main(void) {
     fixture(0,9);if(brcmf_chip_dmp_erom_scan(&chip))abort();
     struct pci_dev pdev={0};struct brcmf_pciedev_info info={.pdev=&pdev,.ci=&chip.pub};
     if(brcmf_pcie_read_otp(&info))abort();
+    /* Exact actual20-word prefix. The complete pinned scanner must request
+     * word20; the RAM adapter supplies no fabricated continuation or EOT. */
+    nwords=20;ncores=reads=0;memcpy(words,observed_prefix,sizeof(observed_prefix));
+    erom_page=0x18105000;observed_mode=1;
+    if(setjmp(observed_stop)==0){brcmf_chip_dmp_erom_scan(&chip);abort();}
     return 0;
 }

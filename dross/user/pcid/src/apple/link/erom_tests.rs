@@ -1,6 +1,8 @@
 //! Synthetic DMP tables, never measured core bases from hallow or another Mac.
 use super::*;
 use alloc::vec;
+#[path = "ticket40_prefix.rs"]
+mod ticket40;
 
 const SYNTHETIC_GCI: u32 = 0x18824000;
 fn cia(id: u16) -> u32 {
@@ -327,4 +329,105 @@ fn observed_address_ports_must_fit_their_declared_component_ranges() {
         words[word] = value;
         assert_eq!(parse(&words).unwrap_err().kind, Kind::Descriptor);
     }
+}
+
+#[test]
+fn actual_ticket40_upper_half_extent_is_valid_but_prefix_is_still_incomplete() {
+    let mut calls = Vec::new();
+    assert_eq!(
+        scan(|index| {
+            calls.push(index);
+            ticket40::WORDS.get(index).copied().ok_or(Kind::Truncated)
+        }),
+        Err(Error {
+            kind: Kind::Truncated,
+            index: 20
+        })
+    );
+    assert_eq!(calls, (0..=20).collect::<Vec<_>>());
+    // Consume only the actual address and its three contextual payload words.
+    // No synthetic terminator or continuation fabricates a hardware topology.
+    let mut cursor = Cursor {
+        read: |i| ticket40::WORDS.get(16 + i).copied().ok_or(Kind::Truncated),
+        index: 0,
+        peek: None,
+    };
+    let parsed = cursor.region().unwrap();
+    assert_eq!(cursor.index, 4);
+    assert_eq!(
+        (
+            parsed.base,
+            parsed.bytes,
+            parsed.port,
+            parsed.kind,
+            parsed.size_kind
+        ),
+        (
+            1u64 << 63,
+            1u64 << 63,
+            1,
+            RegionKind::Slave,
+            SizeKind::Explicit
+        )
+    );
+    assert_eq!(parsed.end(), Some(1u128 << 64));
+    assert_eq!(ticket40::SNAPSHOT_SHA256.len(), 64);
+}
+
+#[test]
+fn full_u64_address_space_endpoint_is_permitted_but_larger_extents_and_zero_are_not() {
+    for (base, size, valid) in [
+        (1u64 << 63, 1u64 << 63, true),
+        (0xfffffffefffff000, 0x100001000, true),
+        (0xfffffffeffffe000, 4096, true),
+        (0xfffffffefffff000, 0x100002000, false),
+        ((1u64 << 63) + (1u64 << 32), 1u64 << 63, false),
+        (0, 0, false),
+    ] {
+        let words = [
+            (base as u32 & 0xfffff000) | 0x3d,
+            (base >> 32) as u32,
+            (size as u32 & 0xfffff000) | 8,
+            (size >> 32) as u32,
+        ];
+        let mut cursor = Cursor {
+            read: |i| words.get(i).copied().ok_or(Kind::Truncated),
+            index: 0,
+            peek: None,
+        };
+        match cursor.region() {
+            Ok(region) => {
+                assert!(valid);
+                assert_eq!(region.end(), Some(base as u128 + size as u128));
+            }
+            Err(error) => {
+                assert!(!valid);
+                assert_eq!(error.kind, Kind::Overflow);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wide_upper_half_region_never_expands_low_gci_otp_coverage() {
+    // This remains a synthetic negative coverage test, separate from the
+    // actual incomplete ticket40 prefix above.
+    let mut words = fixture();
+    words[6] = region(SYNTHETIC_GCI, 0, 0, 0);
+    words.pop();
+    words.extend_from_slice(&[
+        cia(0x855),
+        cib(1, 0),
+        0x0000003d,
+        0x80000000,
+        8,
+        0x80000000,
+        15,
+    ]);
+    let topology = parse(&words).unwrap();
+    assert_eq!(
+        topology.components.last().unwrap().regions[0].end(),
+        Some(1u128 << 64)
+    );
+    assert_eq!(topology.otp_region().unwrap_err().kind, Kind::Aperture);
 }

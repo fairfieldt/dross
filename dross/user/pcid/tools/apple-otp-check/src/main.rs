@@ -2,6 +2,9 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 extern crate alloc;
+#[cfg(not(target_os = "none"))]
+#[path = "../../../src/apple/link/ticket40_prefix.rs"]
+mod ticket40;
 
 #[cfg(test)]
 #[path = "../../../src/apple/link/native.rs"]
@@ -41,6 +44,34 @@ fn main() {
             let offset = region.offset as usize + index * 2;
             println!("otp,{},{offset},{}", region.page, (index as u16) ^ 0x5a5a);
         }
+        let snapshot = std::env::args_os()
+            .nth(2)
+            .expect("--vectors requires original ticket40 snapshot");
+        let frame = std::fs::read(snapshot).unwrap();
+        let capture = pcid::apple::link::DiscoveryCapture::decode(&frame).unwrap();
+        assert_eq!(capture.erom, ticket40::WORDS);
+        assert_eq!(ticket40::SNAPSHOT_SHA256.len(), 64);
+        assert!(!capture.hardware_complete && !capture.topology_complete && capture.otp.is_empty());
+        assert!(capture.qualified_data().is_err());
+        let mut calls = 0;
+        let error = pcid::apple::link::scan_erom(|index| {
+            calls += 1;
+            capture
+                .erom
+                .get(index)
+                .copied()
+                .ok_or(pcid::apple::link::EromErrorKind::Truncated)
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            pcid::apple::link::EromError {
+                kind: pcid::apple::link::EromErrorKind::Truncated,
+                index: 20
+            }
+        );
+        assert_eq!(calls, 21);
+        println!("prefix,20,20");
         return;
     }
     let path = std::env::args_os()

@@ -17,6 +17,8 @@ use pcid::apple::{
 };
 #[path = "../../../../src/apple/link/halfword.rs"]
 mod halfword;
+#[path = "../../../../src/apple/link/ticket40_prefix.rs"]
+mod ticket40;
 dross_rt::main!(main);
 
 struct Ram(Vec<u8>);
@@ -87,6 +89,27 @@ fn main(boot: Handle) -> i32 {
         );
     }
     println!("OTP CPU: 1280 synthetic topology vectors and exact 368 native halfword loads PASS");
+    let mut calls = 0;
+    let error = link::scan_erom(|index| {
+        calls += 1;
+        ticket40::WORDS
+            .get(index)
+            .copied()
+            .ok_or(link::EromErrorKind::Truncated)
+    })
+    .unwrap_err();
+    assert_eq!(
+        error,
+        link::EromError {
+            kind: link::EromErrorKind::Truncated,
+            index: 20
+        }
+    );
+    assert_eq!(calls, 21);
+    assert_eq!(ticket40::SNAPSHOT_SHA256.len(), 64);
+    println!(
+        "OTP CPU: actual ticket40 prefix consumed; next word20 required, no topology/GCI proof PASS"
+    );
     let mut tuple = vec![0x15, 0];
     tuple.extend_from_slice(&[8, 0, 0, 0]);
     tuple.extend_from_slice(b"synthetic\0M=TEST V=fixture m=1\0");
