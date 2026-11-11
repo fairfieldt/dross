@@ -11,3 +11,4 @@ bench = false
 apple-rtkit = {path="../apple-rtkit"}
 dross-rt = {path="../rt"}
 dross-abi = {path="../../abi"}
+powerd = {path="../powerd",default-features=false}

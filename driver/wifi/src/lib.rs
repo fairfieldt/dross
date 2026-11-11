@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod coex;
+pub mod control;
 pub mod credentials;
 pub mod efuse;
 pub mod ethernet_diag;

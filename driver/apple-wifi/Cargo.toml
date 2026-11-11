@@ -1,0 +1,11 @@
+[package]
+name = "apple-wifi"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Source-qualified Apple Broadcom firmware control codecs"
+
+[workspace]
+
+[dependencies]
+oscar-wifi-control = { path = "../../dross/user/wifi-control" }

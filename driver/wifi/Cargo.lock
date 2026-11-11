@@ -9,6 +9,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-ethernet",
+ "oscar-wifi-control",
 ]
 
 [[package]]
@@ -44,6 +45,13 @@ dependencies = [
 [[package]]
 name = "oscar-ethernet"
 version = "0.1.0"
+
+[[package]]
+name = "oscar-wifi-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
 
 [[package]]
 name = "scopeguard"

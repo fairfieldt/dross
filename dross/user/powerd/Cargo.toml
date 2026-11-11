@@ -1,0 +1,20 @@
+[package]
+name = "powerd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[features]
+default = ["native"]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "powerd"
+path = "src/main.rs"
+test = false
+bench = false
+required-features = ["native"]
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+dross-abi = { path = "../../abi" }

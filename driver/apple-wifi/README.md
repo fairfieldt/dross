@@ -1,0 +1,93 @@
+# Apple Wi-Fi bring-up
+
+This first increment implements firmware/control preparation for the J413 M2
+Air. It does not execute PCIe/DART operations, start a radio, associate or pass
+packets. The existing Deck DWFI bootstrap and OETH path remain operationally
+unchanged; `driver/wifi/src/control.rs` imports its private credentials into the
+shared [Wi-Fi control](../../dross/user/wifi-control/PROTOCOL.md) profile owner
+while retaining the Deck's explicit US/channel48 restriction.
+
+Implemented source-qualified pieces:
+
+- MSGbuf 40-byte control request and 24-byte response records, actual
+  transaction/command/interface/posted-buffer correlation, bounded single-flight
+  ordering and retained uncertain state after deadline or malformed matched
+  reply. Host-only unpublished rollback is separate from published work.
+- Exact 48-byte big-endian event-message decoding and distinct association,
+  supplicant-completed and disconnect facts. No fact individually authorizes
+  OETH. Firmware events lack a join-generation field; the executor must actually
+  fence/drain an old attempt instead of relabeling its events.
+- Passive escan versions 1–4 selected from the actual `scan_ver` response;
+  bounded partial BSS records, SSID/rates/IE offsets, d11ac control-channel
+  decoding and conservative security classification. Scan terminal/epoch
+  correlation and snapshot orchestration belong to the future executor.
+- BCM4387 OTP SYS_VENDOR decoding and the pinned Apple board/antenna/module
+  firmware filename specificity order. Placeholder `XX` antenna data and path
+  injection are rejected. Selection is not firmware verification or RF approval.
+- An erased-on-drop, non-Debug raw PMK command using the actual 262-byte pinned
+  `brcmf_wsec_pmk_le`. The executor must retain and erase any separate DMA secret
+  copy through actual completion/proven stop; a deadline is insufficient.
+
+The reference is Aurora Linux commit
+`fc0a069587a6588426d9d9a87b6ad45389ef629d`; exact primary URLs, sizes and SHA256s
+are in [UPSTREAM.json](UPSTREAM.json). Relevant files are `pcie.c`, `msgbuf.c/h`,
+`fwil.c/h`, `fwil_types.h`, `fweh.c/h`, `scan_param.c`, `cfg80211.c/h`, `feature.c`,
+`firmware.c`, `of.c`, `brcmu_d11.h`, `d11.c` and `pcie-apple.c`. Codecs encode
+fields explicitly and never copy Rust layouts.
+
+`tools/check-source.py` verifies the narrow source cache identities, extracts
+the actual C definitions/macros and compiles the independent fixture. The Rust
+example checks encoder bytes and decoded typed values against that fixture,
+including every BSS truncation and malformed boundaries. From the worktree:
+
+```
+python3 driver/apple-wifi/tools/fetch-reference.py \
+  --output target/apple-m2/wifi/reference
+python3 driver/apple-wifi/tools/check-source.py \
+  --reference target/apple-m2/wifi/reference \
+  --output target/apple-m2/wifi/source-vectors
+cd driver/apple-wifi
+cargo run --locked --example source-vectors \
+  --target-dir ../../target/apple-m2/wifi/apple-host \
+  -- ../../target/apple-m2/wifi/source-vectors/c-vectors.txt
+cargo test --locked --target-dir ../../target/apple-m2/wifi/apple-host
+cargo check --locked --lib --target aarch64-unknown-none \
+  --target-dir ../../target/apple-m2/wifi/apple-aarch64
+```
+
+Next physical dependency and acceptance order:
+
+1. Export a validated, narrowly scoped Apple PCIe0 host capsule and use an Apple
+   host backend. `pcid::designware` is FU740-specific; it is not the Apple host.
+   Pinned J413 DTS expects `pci14e4,4433` (BCM4387), board `apple,hokkaido`, Wi-Fi
+   function 01:00.0 and Bluetooth function 01:00.1. These are source expectations,
+   not an observed hallow PCI inventory. Capture actual PCI/chip revision/OTP,
+   loader MAC, antenna SKU, board/calibration and firmware cohort first.
+2. Coordinate SMC GPIO13 power and pinctrl166 reset, including shared Bluetooth
+   ownership, with the common power service. The source host's config/RC/port0
+   windows are 0x690000000/0x680000000/0x681000000, root IRQ781, MSI base793
+   count32; the actual boot capsule must independently validate its geometry.
+3. Admit DART at 0x681008000, fault IRQ782, stream0 for bus1; prove MSI ownership,
+   DMA translation and stop/quarantine. Current kernel `devices.rs` exports MTP
+   and USB groups, with no Wi-Fi PCIe group. USB/MTP acceptance is insufficient.
+   No unisolated fallback or unrelated function authority is allowed.
+4. Implement actual chip/TCM/backplane and PCIe shared-ring startup, retained
+   request/response/event/RX/TX buffers, IDs, flow rings, IRQ/cache ordering and
+   bounded shutdown. Match the observed ring/protocol version before publication.
+5. Load the exact private firmware/NVRAM/calibration/CLM/TXCAP assets. Query
+   `cap`, `scan_ver`, `join_ver`, `sup_wpa` and country/chanspec restrictions from
+   actual firmware. Firmware PSK offload needs support plus successful setup;
+   unsupported firmware must fail explicitly. The shared service still needs a
+   qualified WPA2 passphrase→PMK derivation path (the Deck has a hostap implementation).
+6. Implement the common Backend/Controller service, actual scan completion and
+   bounded snapshots, association fencing and both PSK/association proofs before
+   OETH link-up. Exercise scan, wrong credentials, successful join, reconnect,
+   radio disable, stale events, EOF, bounded stop and DART fault containment.
+7. Use the existing network service/OETH contract for DHCP/DNS/TCP and repeat a
+   measured transfer before adding roaming, system sleep and Bluetooth coexistence.
+
+CPU tests and AArch64 compilation do not establish hardware support. Open
+architecture work is the Apple PCIe authority/lifecycle backend, event/attempt
+fence and DMA retention proof, restricted firmware/profile asset supply, and
+shared Wi-Fi/Bluetooth power sequencing. This crate provides no successful
+fallback for any of those missing pieces.

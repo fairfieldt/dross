@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Shared power coordination and read-only state. Raw SMC/PMGR/ACPI authority
+//! belongs to platform owners, never to clients of this service.
+#![no_std]
+pub mod apple;
+pub mod battery;
+pub mod coordinator;
+pub mod smc;
+pub mod wire;

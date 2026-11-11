@@ -1,0 +1,133 @@
+{
+  "revision": "fc0a069587a6588426d9d9a87b6ad45389ef629d",
+  "repository": "https://github.com/aurora-silicon/linux",
+  "files": {
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c",
+      "sha256": "d22ce7f21610d6e23834e1de1dec948065025d77fbaa85a4df8ccef528633c94",
+      "bytes": 91893
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c",
+      "sha256": "774cc77d8e5153f1d1bacd1f4d575fbb66d5098bfe0673f3c140ce323709e092",
+      "bytes": 55497
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h",
+      "sha256": "c6ce6b4202b8b4111816a473c95cccf857026dc068c00d8dc2676a82f70cefd4",
+      "bytes": 1576
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.c",
+      "sha256": "beac47cfcdf1465e6a0dbf9886ce0f7134184d32efc0d99939de40417306327f",
+      "bytes": 11383
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h",
+      "sha256": "8d3c8168f5bb4ab9574ad14819982bd0d695cfab0ad279c0bf830742f78c8d4c",
+      "bytes": 7108
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h",
+      "sha256": "774050a9c7f1fcf75e8e53385852071a7056c448aa6d20c5a1c130b63acc7855",
+      "bytes": 49875
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h",
+      "sha256": "047f31d437e968d919ed84592455cc216be4fce63e3addb24e1873ea313f2077",
+      "bytes": 12132
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c",
+      "sha256": "7b25a18d8a40e41657235be54b0e680b4b04a948ead9ad6e540d2001015e6482",
+      "bytes": 16167
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c",
+      "sha256": "ad6e649040dd688fc70734aa61bfc48b99fde016d95794ab97a37df823f7c0c9",
+      "bytes": 260903
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/firmware.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/firmware.c",
+      "sha256": "f2b6fe570981bf69a81fd5965712f18840df9b97dabcdbd4aa4cf260b4e9760b",
+      "bytes": 21174
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/of.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/of.c",
+      "sha256": "c159d8ad74bd60594f22998e4837e4317f9c9cff95ac524345012fb059b4d0df",
+      "bytes": 4108
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c",
+      "sha256": "f16957c79212f5f5e4d3d3b4982566dff2f39f1ad2e55ae946ea98308c735d99",
+      "bytes": 12947
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcdc.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcdc.c",
+      "sha256": "0a84b6a881d46ba1f289eedbf95075e1c7495597ceb37db46a0d51758e854749",
+      "bytes": 13426
+    },
+    "drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h",
+      "sha256": "de58c78800df351ca4e2543699328ba617ae56bf638f1f1a56b217263775cbc5",
+      "bytes": 4208
+    },
+    "Documentation/devicetree/bindings/net/wireless/brcm,bcm4329-fmac.yaml": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/Documentation/devicetree/bindings/net/wireless/brcm,bcm4329-fmac.yaml",
+      "sha256": "82a4333d941e3c9870ff498751c87dd7f389aa6621f45174e4d114715e108d37",
+      "bytes": 5681
+    },
+    "drivers/pci/controller/pcie-apple.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/pci/controller/pcie-apple.c",
+      "sha256": "215a0d4d7042bab30b769f2877d3905582d25fc9991e56382a510f3eb134453c",
+      "bytes": 172937
+    },
+    "proto.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/proto.h",
+      "sha256": "91ddf666112bbe4d63715c268e912c7390c13883ec99071f22e699a86b8c4625",
+      "bytes": 4585
+    },
+    "brcmu_d11.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/include/brcmu_d11.h",
+      "sha256": "13801fb33eab2b2b5be1269586cc157cc52987ba4767a44ad6bf10c9694c00cf",
+      "bytes": 5489
+    },
+    "d11.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmutil/d11.c",
+      "sha256": "897f03e86908c31b0513071f3f61197d3646170d9d3c60050e3c0bca918eec27",
+      "bytes": 6662
+    },
+    "brcmu_wifi.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/include/brcmu_wifi.h",
+      "sha256": "7f105d7c0753733121d9ca802d7ec593c460dc496edfdd424d7f35b5ce5e8880",
+      "bytes": 8760
+    },
+    "scan_param.c": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/scan_param.c",
+      "sha256": "e64548895f81152d55e82d1ba0a6ee9426b78f6ae5f00e4469183820b198dd3b",
+      "bytes": 13764
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h",
+      "sha256": "a4a5f0e6ac50aff01bd9be97a6a51c83c7bf6b4fe99b8e9794d20944495f2216",
+      "bytes": 9632
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h",
+      "sha256": "e4dbb3d8c661b94387b27b6c610a4ad42c41e8bba3d6e293f127cb9db09fefb3",
+      "bytes": 2942
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h",
+      "sha256": "e4d18c919c6689a65f35915fa54d1897c12ff621153814f6ad485069eb95d00d",
+      "bytes": 10140
+    },
+    "drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h": {
+      "url": "https://raw.githubusercontent.com/aurora-silicon/linux/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h",
+      "sha256": "d2b1c805709a8fc2770c28a60d325fd0a2cca7b0c77e297410276dfa2e8cd628",
+      "bytes": 16050
+    }
+  },
+  "scope": "primary pinned driver/ABI references; no hardware executor",
+  "consumer": "Apple Wi-Fi control codecs and independent pinned C/Rust layout gate; no operational radio claim"
+}

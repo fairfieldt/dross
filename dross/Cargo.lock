@@ -69,6 +69,7 @@ dependencies = [
  "apple-rtkit",
  "dross-abi",
  "dross-rt",
+ "powerd",
 ]
 
 [[package]]
@@ -464,6 +465,13 @@ name = "oscar-ethernet"
 version = "0.1.0"
 
 [[package]]
+name = "oscar-wifi-control"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "pcid"
 version = "0.1.0"
 dependencies = [
@@ -489,6 +497,14 @@ dependencies = [
 [[package]]
 name = "pmm"
 version = "0.1.0"
+
+[[package]]
+name = "powerd"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
 
 [[package]]
 name = "ppv-lite86"

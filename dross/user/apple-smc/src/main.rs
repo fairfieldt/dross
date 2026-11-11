@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! SMC GPIO service, using Asahi Linux Contributors' SMC protocol (m1n1 cf37927d).
-//! Its sole client operation pulses J413's MTP AFE or STM reset; no arbitrary key access is exposed.
+//! Sole SMC owner, using Asahi Linux Contributors' protocol (m1n1 cf37927d).
+//! Separate scoped endpoints expose MTP resets and optional read-only power
+//! snapshots. Neither endpoint permits arbitrary SMC keys or register access.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -9,6 +10,7 @@ use apple_rtkit::Rtkit;
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
+mod battery;
 fn sleep(ms: u64) {
     dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(ms));
 }
@@ -83,28 +85,6 @@ impl Smc {
         let info: [u8; 5] = core::array::from_fn(|i| io::read8(self.shared + i as u64));
         (info == [4, b'f', b'l', b't', b' ']).then_some(key)
     }
-    fn temperatures(&mut self, keys: &[[u8; 4]]) {
-        let mut hottest: Option<([u8; 4], f32)> = None;
-        let mut valid = 0;
-        for &key in keys {
-            let Some(raw) = self.read32(key) else {
-                continue;
-            };
-            let value = f32::from_bits(raw);
-            if value.is_finite() && value > 0.0 && value < 150.0 {
-                valid += 1;
-                if hottest.is_none_or(|(_, old)| value > old) {
-                    hottest = Some((key, value));
-                }
-            }
-        }
-        if let Some((key, value)) = hottest {
-            println!(
-                "SMC: {valid} temperature sensors, highest {}={value:.2}",
-                core::str::from_utf8(&key).unwrap()
-            );
-        }
-    }
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("SMC bootstrap");
@@ -138,7 +118,7 @@ fn main(boot: Handle) -> i32 {
     );
     smc.shared = sram + address - region.0;
     println!("SMC GPIO service ready, shared SRAM {address:#x}");
-    // Read-only metadata discovery stays within this owner; clients still receive only the two reset operations.
+    // Read-only discovery and telemetry stay within this owner.
     let count = smc
         .read32(*b"#KEY")
         .map(u32::swap_bytes)
@@ -147,32 +127,52 @@ fn main(boot: Handle) -> i32 {
     let mut index = 0;
     let mut temperatures = Vec::new();
     let mut sample_at = 0;
+    let mut temperature_index = 0;
+    let mut hottest: Option<([u8; 4], f32)> = None;
+    let mut valid_temperatures = 0;
+    let mut power = b.handle("power");
+    let mut battery_sampler = powerd::smc::Sampler::new();
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
     }
-    let channel = b.handle("gpio").expect("scoped MTP reset channel");
+    let mut gpio = Some(b.handle("gpio").expect("scoped MTP reset channel"));
     loop {
         smc.rt.work();
         let mut bytes = [0u8; 16];
-        let mut handles = [Handle(0); 4];
-        match sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(20)) {
-            Ok((length, count)) => {
-                for handle in &handles[..count] {
-                    let _ = sys::close(*handle);
+        let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+        if let Some(channel) = gpio {
+            match sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(20)) {
+                Ok((length, count)) => {
+                    for handle in &handles[..count] {
+                        let _ = sys::close(*handle);
+                    }
+                    let result = if count == 0 && length == 1 && matches!(bytes[0], 8 | 24) {
+                        smc.write_gpio(bytes[0], 0x10001);
+                        sleep(10);
+                        smc.write_gpio(bytes[0], 0x10000);
+                        0i32
+                    } else {
+                        -13
+                    };
+                    if sys::channel_write(channel, &result.to_le_bytes(), &[]).is_err() {
+                        let _ = sys::close(channel);
+                        gpio = None;
+                    }
                 }
-                let result = if count == 0 && length == 1 && matches!(bytes[0], 8 | 24) {
-                    smc.write_gpio(bytes[0], 0x10001);
-                    sleep(10);
-                    smc.write_gpio(bytes[0], 0x10000);
-                    0i32
-                } else {
-                    -13
-                };
-                sys::channel_write(channel, &result.to_le_bytes(), &[]).expect("SMC GPIO reply");
+                Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
+                Err(_) => {
+                    let _ = sys::close(channel);
+                    gpio = None;
+                }
             }
-            Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
-            Err(_) => return 1,
+        } else {
+            sleep(20);
+        }
+        // A closed telemetry or GPIO peer never releases this sole raw owner.
+        battery::serve(&mut power, &battery_sampler);
+        if power.is_some() {
+            battery::sample(&mut smc, &mut battery_sampler);
         }
         // One enumeration step between client requests keeps reset latency bounded during input startup.
         if index < count {
@@ -180,9 +180,32 @@ fn main(boot: Handle) -> i32 {
                 temperatures.push(key);
             }
             index += 1;
-        } else if sys::clock() >= sample_at {
-            smc.temperatures(&temperatures);
-            sample_at = sys::after_ms(30_000);
+        } else if !temperatures.is_empty() && sys::clock() >= sample_at {
+            // One sensor per turn also bounds telemetry/reset latency after
+            // discovery, instead of monopolizing SMC for the entire scan.
+            let key = temperatures[temperature_index];
+            if let Some(raw) = smc.read32(key) {
+                let value = f32::from_bits(raw);
+                if value.is_finite() && value > 0.0 && value < 150.0 {
+                    valid_temperatures += 1;
+                    if hottest.is_none_or(|(_, old)| value > old) {
+                        hottest = Some((key, value));
+                    }
+                }
+            }
+            temperature_index += 1;
+            if temperature_index == temperatures.len() {
+                if let Some((key, value)) = hottest {
+                    println!(
+                        "SMC: {valid_temperatures} temperature sensors, highest {}={value:.2}",
+                        core::str::from_utf8(&key).unwrap()
+                    );
+                }
+                temperature_index = 0;
+                valid_temperatures = 0;
+                hottest = None;
+                sample_at = sys::after_ms(30_000);
+            }
         }
     }
 }
