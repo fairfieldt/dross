@@ -2,8 +2,8 @@
 //! Exact J413 cold-link authority; no inferred DMA or radio-success grant.
 use super::pcie_inventory::layout;
 
-pub const PROFILE: &str = "j413-pcie-cold-link-v3";
-pub const VERSION: u64 = 3;
+pub const PROFILE: &str = "j413-pcie-cold-link-v4";
+pub const VERSION: u64 = 4;
 pub const PAGE: u64 = 4096;
 pub const RC_BASE: u64 = 0x680000000;
 pub const RC_BYTES: u64 = 0x100000;
@@ -19,7 +19,7 @@ pub struct Window {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inventory {
-    pub windows: [Window; 5],
+    pub windows: [Window; 6],
     pub power_domain_count: u8,
     pub pwren_binding: bool,
 }
@@ -74,6 +74,13 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
             Window {
                 name: "bluetooth",
                 base: layout::BT_PAGE,
+                writable: false,
+            },
+            // Same strict DT ranges admission: bus c1000000 -> CPU6c1000000.
+            // Only the first ChipCommon register page, never BAR2 or DMA.
+            Window {
+                name: "bar0",
+                base: 0x6c1000000,
                 writable: false,
             },
         ],

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bootstrap scope for one trusted Wi-Fi/Bluetooth cold-link sequencer.
-//! Root ECAM is writable for the fixed type-1 bus register at 0x18 only in the
-//! trusted carrier. Wi-Fi ECAM permits fixed BAR0/BAR2 size/restore words at
-//! 0x10/0x14/0x18/0x1c with COMMAND0; Bluetooth stays read-only. These are code
+//! The trusted carrier uses root/Wi-Fi ECAM for fixed bus, measured BAR,
+//! bridge-window, selector and MSE-only actions. Bluetooth and one fixed4KiB
+//! BAR0 chip-register page stay read-only. ECAM/port restrictions are code
 //! restrictions within page-granular grants, not per-register kernel ACLs.
 //! No IRQ, DMA, DART, MSI or independent PMGR/GPIO/SMC owner.
 use super::pcie_link_inventory as inventory;

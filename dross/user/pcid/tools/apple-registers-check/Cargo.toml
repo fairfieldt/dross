@@ -1,0 +1,17 @@
+[package]
+name = "apple-registers-check"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+pcid = { path = "../..", default-features = false }
+
+[dev-dependencies]
+apple-pmgr = { path = "../../../apple-pmgr", default-features = false }
+apple-smc = { path = "../../../apple-smc", default-features = false }
+dross-abi = { path = "../../../../abi" }
+dross-rt = { path = "../../../rt", default-features = false }

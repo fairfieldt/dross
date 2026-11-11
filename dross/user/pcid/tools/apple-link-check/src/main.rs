@@ -31,9 +31,9 @@ fn main() {
             if modern { (2, true) } else { (1, false) }
         );
         assert_eq!(inventory::PROFILE, apple::link::PROFILE);
-        assert_eq!(inventory::PROFILE, "j413-pcie-cold-link-v3");
+        assert_eq!(inventory::PROFILE, "j413-pcie-cold-link-v4");
         assert_eq!(inventory::VERSION, apple::link::VERSION);
-        assert_eq!(inventory::VERSION, 3);
+        assert_eq!(inventory::VERSION, 4);
         assert_eq!(
             got.windows.map(|w| (w.name, w.base, w.writable)),
             [
@@ -42,6 +42,7 @@ fn main() {
                 ("root", 0x690000000, true),
                 ("wifi", 0x690100000, true),
                 ("bluetooth", 0x690101000, false),
+                ("bar0", 0x6c1000000, false),
             ]
         );
         assert_eq!(inventory::PHY0_BASE, apple::link::PHY_BASE);

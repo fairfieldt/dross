@@ -13,6 +13,9 @@ use pcid::apple::{
     self, ReadHost,
     link::{self, Action, Fault, GpioState, Hardware, RadioState, Register, Window},
 };
+#[cfg(target_arch = "aarch64")]
+#[path = "command.rs"]
+mod command;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -302,6 +305,114 @@ impl link::SizingIo for BarAccess<'_> {
         Ok(())
     }
 }
+
+/// Only the fixed Engine actions can construct this adapter. COMMAND uses a
+/// halfword store: a dword RMW would replay adjacent PCI_STATUS W1C bits.
+struct ConfigAccess<'a> {
+    pages: &'a [MmioPage],
+    action: link::ConfigAction,
+    before: Option<u32>,
+    written: Option<u32>,
+    actual: Option<u32>,
+}
+impl ConfigAccess<'_> {
+    fn checked_read(
+        &self,
+        page: usize,
+        offset: u16,
+        deadline: u64,
+        clock: &mut link::ClockGuard,
+    ) -> Result<u32, Fault> {
+        clock.observe(sys::clock(), deadline)?;
+        let result = self.pages[page].read(offset);
+        clock.observe(sys::clock(), deadline)?;
+        result
+    }
+    fn guard(&self, deadline: u64, clock: &mut link::ClockGuard) -> Result<(), Fault> {
+        for (offset, set, clear) in [
+            (apple::APPCLK, 1, 0),
+            (apple::STATUS, 1, 0),
+            (apple::RESET, 1, 0),
+            (apple::LINKSTS, 1, 4),
+        ] {
+            let raw = self.checked_read(0, offset, deadline, clock)?;
+            if raw == u32::MAX || raw & set != set || raw & clear != 0 {
+                return Err(Fault::Hardware);
+            }
+        }
+        let mut commands = self.action.expected_commands();
+        if self.written.is_some() {
+            match self.action {
+                link::ConfigAction::RootMemory => commands[0] = 2,
+                link::ConfigAction::WifiMemory => commands[1] = 2,
+                _ => (),
+            }
+        }
+        for ((page, id), command) in [(2, 0x100c106b), (3, 0x443314e4), (4, 0x5f7114e4)]
+            .into_iter()
+            .zip(commands)
+        {
+            if self.checked_read(page, 0, deadline, clock)? != id
+                || self.checked_read(page, 4, deadline, clock)? & 0xffff != command as u32
+            {
+                return Err(Fault::Config);
+            }
+        }
+        if self.checked_read(2, 0x18, deadline, clock)? & 0xffffff != link::ROOT_BUS_NUMBERS {
+            return Err(Fault::Bridge);
+        }
+        Ok(())
+    }
+    fn page(&self) -> usize {
+        match self.action.location().0 {
+            apple::ROOT_BDF => 2,
+            apple::WIFI_BDF => 3,
+            _ => unreachable!(),
+        }
+    }
+}
+impl link::ConfigIo for ConfigAccess<'_> {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn read(&mut self, deadline: u64, clock: &mut link::ClockGuard) -> Result<u32, Fault> {
+        self.guard(deadline, clock)?;
+        let result = self.checked_read(self.page(), self.action.location().1, deadline, clock)?;
+        if self.written.is_some() {
+            self.actual = Some(result);
+        } else {
+            self.before = Some(result);
+        }
+        Ok(result)
+    }
+    fn prepare_store(&mut self, deadline: u64, clock: &mut link::ClockGuard) -> Result<(), Fault> {
+        self.guard(deadline, clock)?;
+        io::device_fence();
+        Ok(())
+    }
+    fn write(&mut self, value: u32) -> Result<(), Fault> {
+        if value != self.action.written() {
+            return Err(Fault::Config);
+        }
+        self.written = Some(value);
+        let address = self.pages[self.page()].view.address() + self.action.location().1 as u64;
+        match self.action.location().2 {
+            link::AccessWidth::Dword32 => io::write32(address, value),
+            link::AccessWidth::Word16 => {
+                // SAFETY: this private adapter admits only root/WiFi COMMAND
+                // offset4, a naturally aligned device page and fixed value2.
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    command::memory_enable(address);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                return Err(Fault::Unsupported);
+            }
+        }
+        io::device_fence();
+        Ok(())
+    }
+}
 impl Seed {
     pub fn receive(boot: Handle) -> Result<Self, Error> {
         // SAFETY: runtime transfers the unique bootstrap handle to main.
@@ -373,7 +484,7 @@ impl<P: PinCtrl> Native<P> {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
-        if meta.values.len() != 17
+        if meta.values.len() != 19
             || meta.value_u64("chip") != Some(0x8112)
             || meta.value("board") != Some("apple,j413")
             || meta.value("profile") != Some(link::PROFILE)
@@ -411,7 +522,7 @@ impl<P: PinCtrl> Native<P> {
             ready,
             trace: {
                 let mut trace = Vec::new();
-                trace.try_reserve_exact(256).map_err(|_| Error::NoMemory)?;
+                trace.try_reserve_exact(512).map_err(|_| Error::NoMemory)?;
                 trace
             },
             seen_registers: 0,
@@ -542,7 +653,7 @@ impl<P: PinCtrl> ReadHost for Native<P> {
             _ => return Err(apple::Error::Scope),
         };
         apple::config_offset(offset)?;
-        if self.trace.len() >= 256 {
+        if self.trace.len() >= 512 {
             return Err(apple::Error::Scope);
         }
         if apple::PortState::read(self)?.block().is_some() {
@@ -599,6 +710,84 @@ impl<P: PinCtrl> link::BarHardware for Native<P> {
     }
 }
 
+impl<P: PinCtrl> link::RegisterHardware for Native<P> {
+    fn configure(
+        &mut self,
+        action: link::ConfigAction,
+        deadline: u64,
+        clock: &mut link::ClockGuard,
+    ) -> Result<(), Fault> {
+        let mut access = ConfigAccess {
+            pages: &self.pages,
+            action,
+            before: None,
+            written: None,
+            actual: None,
+        };
+        let result = link::execute_config_action(&mut access, action, deadline, clock);
+        match result {
+            Ok(value) => {
+                println!(
+                    "apple-pcie-link: config {action:?} bdf={:#x} offset={:#x} width={:?} before={:#x} write={:#x} actual={:#x} at={}; BME off",
+                    action.location().0,
+                    action.location().1,
+                    action.location().2,
+                    value.before,
+                    value.written,
+                    value.actual,
+                    value.measured_ns
+                );
+                Ok(())
+            }
+            Err(fault) => {
+                println!(
+                    "apple-pcie-link: config {action:?} fault={fault:?} before={:?} store_attempt={:?} actual={:?}; retained, no rollback/retry",
+                    access.before, access.written, access.actual
+                );
+                Err(fault)
+            }
+        }
+    }
+    fn chip_id(&mut self, deadline: u64, clock: &mut link::ClockGuard) -> Result<u32, Fault> {
+        let access = ConfigAccess {
+            pages: &self.pages,
+            action: link::ConfigAction::WifiMemory,
+            before: None,
+            written: Some(2),
+            actual: None,
+        };
+        access.guard(deadline, clock)?;
+        // A mapping is not proof of placement. Recheck every assigned word,
+        // root window and the fixed backplane selector before the sole load.
+        for (page, offset, expected) in [
+            (2, 0x20, 0xc100c000),
+            (2, 0x24, 0x0001fff1),
+            (2, 0x28, 0),
+            (2, 0x2c, 0),
+            (3, 0x10, 0xc1000004),
+            (3, 0x14, 0),
+            (3, 0x18, 0xc0000004),
+            (3, 0x1c, 0),
+            (3, 0x80, 0x18000000),
+        ] {
+            if access.checked_read(page, offset, deadline, clock)? != expected {
+                return Err(Fault::Config);
+            }
+        }
+        // No BAR2 page is granted. This is precisely BAR0+0: ChipCommon's
+        // chipid after fixed 0x18000000 enumeration-window selection.
+        clock.observe(sys::clock(), deadline)?;
+        let raw = self.pages[5].read(0);
+        let measured_ns = clock.observe(sys::clock(), deadline)?;
+        let raw = raw?;
+        println!(
+            "apple-pcie-link: BAR0 RO chipid cpu={:#x} offset=0 raw={raw:#010x} at={measured_ns}",
+            link::WINDOWS[5].base
+        );
+        Ok(raw)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,7 +810,7 @@ mod tests {
     #[test]
     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
         let mut text = alloc::string::String::from(
-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v3\nversion 3\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v4\nversion 4\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
         );
         for w in link::WINDOWS {
             text.push_str(&format!(
@@ -633,8 +822,8 @@ mod tests {
                 link::PAGE_BYTES
             ));
         }
-        let meta = metadata(text.as_bytes(), 5).unwrap();
-        assert_eq!(meta.values.len(), 17);
+        let meta = metadata(text.as_bytes(), 6).unwrap();
+        assert_eq!(meta.values.len(), 19);
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
         assert_eq!(meta.value_u64("version"), Some(link::VERSION));
         assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));

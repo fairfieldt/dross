@@ -1,6 +1,6 @@
 # J413 WiFi BAR sizing and transport gates
 
-The current increment measures and restores Wi-Fi BAR0/BAR2 with PCI memory
+The version 3 increment measures and restores Wi-Fi BAR0/BAR2 with PCI memory
 decoding and bus mastering disabled. Assignment, BAR mapping, backplane
 selection, chip/OTP reads, firmware and DMA remain separate gates. Actual
 enumeration is `14e4:4433` and Bluetooth `14e4:5f71`, both revision7, with raw
@@ -49,6 +49,13 @@ the same. The current kernel must be rebuilt and qualified with this descriptor
 before a physical sizing run; an old profile2 producer is rejected.
 
 ## Subsequent BAR mapping and chip discovery
+
+The actual version 3 run passed: BAR0 mask `ffff0004:ffffffff` gives 64 KiB;
+BAR2 `ff000004:ffffffff` gives 16 MiB. Exact restore and the full group audit
+passed; evidence is `results/apple-m2/20261110-preflight/wifi-transport/native-1/`.
+The next [register gate](REGISTERS.md) requires those exact measurements again
+within its own original epoch and deadline. Its placement and first READ-only
+ChipCommon load are a separate hardware milestone.
 
 The existing kernel layout validator checks both host `ranges`. The
 nonprefetchable window translates PCI bus `0xc0000000..0x100000000` to CPU

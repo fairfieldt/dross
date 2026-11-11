@@ -188,7 +188,7 @@ impl BarSnapshot {
             && self.msi_config & 1 == 0
             && self.routes.iter().all(|r| r & (1 << 31) == 0)
     }
-    fn unchanged(self, after: Self) -> bool {
+    pub(super) fn stable_eq(self, after: Self) -> bool {
         fn header(a: Header, b: Header, bridge: bool) -> bool {
             a.words
                 .iter()
@@ -204,13 +204,21 @@ impl BarSnapshot {
                     x & mask == y & mask
                 })
         }
-        after.admitted()
-            && header(self.root, after.root, true)
+        header(self.root, after.root, true)
             && header(self.wifi, after.wifi, false)
             && header(self.bluetooth, after.bluetooth, false)
             && self.msi_config == after.msi_config
             && self.routes == after.routes
     }
+    fn unchanged(self, after: Self) -> bool {
+        after.admitted() && self.stable_eq(after)
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) struct SizeReceipt {
+    pub snapshot: BarSnapshot,
+    pub sizes: [BarSize; 2],
+    pub finished_ns: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SizingProof {
@@ -222,7 +230,7 @@ pub struct SizingProof {
     pub finished_ns: u64,
 }
 impl<H: BarHardware> Engine<H> {
-    fn sizing_snapshot(&mut self, deadline: u64) -> Result<BarSnapshot, Fault> {
+    pub(super) fn sizing_snapshot(&mut self, deadline: u64) -> Result<BarSnapshot, Fault> {
         if self.port(deadline)?.block().is_some() {
             return Err(Fault::Hardware);
         }
@@ -298,6 +306,11 @@ impl<H: BarHardware> Engine<H> {
             return Err(Fault::Bar);
         }
         let finished_ns = self.time(deadline)?;
+        self.sized = Some(SizeReceipt {
+            snapshot: after,
+            sizes,
+            finished_ns,
+        });
         self.phase = Phase::Sized;
         Ok(SizingProof {
             before,

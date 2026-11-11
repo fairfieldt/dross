@@ -170,10 +170,39 @@ mod target {
                                                 "apple-pcie-link: sizing audit PASS sampled={}..{}; root/Wi-Fi/BT COMMANDs zero, complete BARs restored, port-MSICFG/RID/windows/other function unchanged; no MMIO chip/OTP access",
                                                 proof.started_ns, proof.finished_ns
                                             );
-                                            if let Err(error) = engine.custody().ready() {
-                                                println!(
-                                                    "apple-pcie-link: ready delivery {error:?}; group retained"
-                                                );
+                                            match engine.identify_chip(deadline) {
+                                                Ok(registers) => {
+                                                    println!(
+                                                        "apple-pcie-link: OBSERVED chipid raw={:#010x} chip={:#x} revision={} package={} core_count_field={} soc_type={} sampled={}..{}; BAR0 bus={:#x} cpu={:#x} BAR2 bus={:#x} root MEM={:#x} prefetch={:#x} selector={:#x}->{:#x}; BME off, BT/MSI/RIDs unchanged, no firmware/RF/DMA",
+                                                        registers.identity.raw,
+                                                        registers.identity.chip,
+                                                        registers.identity.revision,
+                                                        registers.identity.package,
+                                                        registers.identity.core_count_field,
+                                                        registers.identity.soc_type,
+                                                        registers.started_ns,
+                                                        registers.finished_ns,
+                                                        registers.placement.bar0_bus,
+                                                        registers.placement.bar0_cpu,
+                                                        registers.placement.bar2_bus,
+                                                        registers.placement.memory_window,
+                                                        registers.placement.disabled_prefetch,
+                                                        registers.selector_before,
+                                                        registers.selector_after
+                                                    );
+                                                    if let Err(error) = engine.custody().ready() {
+                                                        println!(
+                                                            "apple-pcie-link: ready delivery {error:?}; group retained"
+                                                        );
+                                                    }
+                                                }
+                                                Err(error) => println!(
+                                                    "apple-pcie-link: registers STOP phase={:?} fault={:?} possibly_mutated={} last_port={:?}; no late store, rollback, retry or DMA",
+                                                    error.phase,
+                                                    error.fault,
+                                                    error.retained,
+                                                    error.last_port
+                                                ),
                                             }
                                         }
                                         Err(error) => println!(

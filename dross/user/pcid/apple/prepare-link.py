@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compose the reviewed fixed bridge-bus gate from explicit frozen inputs."""
+"""Compose the reviewed fixed chip-register gate from frozen inputs."""
 import argparse
 import hashlib
 import json
@@ -103,11 +103,18 @@ def main():
                            for name, path in modules.items()},
         'files': {name: {'sha256': sha(inputs / name), 'bytes': (inputs / name).stat().st_size}
                   for name in ['kernel.Image', 'desktop.bundle', 'init.conf']},
-        'operation_scope': 'Wi-Fi/BT cold link, fixed root0x18 bus0/1/1 assignment, Wi-Fi BAR0/BAR2 dword sizing and exact restore with decoding off; qualified USB/MTP baseline unchanged',
-        'root_ecam_write_offsets': [0x18], 'root_bus_numbers': [0, 1, 1],
+        'operation_scope': 'Wi-Fi/BT cold link and bus0/1/1, exact fresh64KiB/16MiB BAR sizing/restore, fixed BAR/window assignment and ChipCommon selection, root/Wi-Fi MSE-only halfword stores, sole BAR0+0 RO chip-ID load; qualified USB/MTP baseline unchanged',
+        'root_ecam_write_offsets': [0x04, 0x18, 0x20, 0x24], 'root_bus_numbers': [0, 1, 1],
         'wifi_bar_sizing_offsets': [0x10, 0x14, 0x18, 0x1c], 'wifi_bar_restore_exact': True,
+        'wifi_ecam_write_offsets': [0x04, 0x10, 0x14, 0x18, 0x1c, 0x80],
+        'command_write_width_bits': 16, 'root_wifi_command_final': 2,
+        'wifi_bar0_bus': 0xc1000000, 'wifi_bar2_bus': 0xc0000000,
+        'wifi_bar0_cpu_read_only_page': [0x6c1000000, 4096], 'wifi_bar0_read_offsets': [0],
+        'root_memory_window': 0xc100c000, 'root_disabled_prefetch_window': 0x0001fff1,
+        'wifi_chipcommon_selector': 0x18000000,
         'bluetooth_endpoint_ecam_read_only': True, 'wifi_bt_dma_or_irq_grants': False,
-        'wifi_bt_bus_master_msi_or_bar_assignment': False, 'wifi_bt_rf_or_firmware_start': False,
+        'wifi_bt_bus_master_or_msi_enable': False, 'wifi_bar_assignment': True,
+        'wifi_bt_rf_or_firmware_start': False,
         'usb_writable': False, 'watchdog_runtime_seconds': 0,
         'mutation_failure_retention': 'nonblocking readiness wait, then resident until external watchdog reset',
     }

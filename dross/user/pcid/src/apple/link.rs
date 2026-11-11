@@ -2,15 +2,15 @@
 //! One bounded cold link sequence for the J413 Wi-Fi/Bluetooth group.
 //! Source: fc0a0695 pcie-apple.c setup_refclk/setup_link/setup_port;
 //! identities and source-vector checks: results/apple-m2/20261110-preflight/wifi-link/.
-//! BAR sizing restores the original words with decoding disabled. Assignment,
-//! requester routes, interrupts, DMA, firmware and RF remain unavailable.
+//! A fixed measured BAR plan permits one read-only ChipCommon ID load.
+//! Requester routes, interrupts, DMA, firmware and RF remain unavailable.
 use super::{PortState, RID2SID_ENTRIES};
 
 pub const PHY_BASE: u64 = 0x680084000;
 pub const PORT_BASE: u64 = super::PORT_BASE;
 pub const PAGE_BYTES: u64 = 4096;
-pub const PROFILE: &str = "j413-pcie-cold-link-v3";
-pub const VERSION: u64 = 3;
+pub const PROFILE: &str = "j413-pcie-cold-link-v4";
+pub const VERSION: u64 = 4;
 /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
 pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
@@ -19,13 +19,18 @@ mod bars;
 pub use bars::{
     BarHardware, BarSize, BarSnapshot, BarWord, SizingIo, SizingProof, WordSize, execute_size_word,
 };
+mod registers;
+pub use registers::{
+    AccessWidth, ChipIdentity, ConfigAction, ConfigIo, ConfigReadback, Placement, RegisterHardware,
+    RegisterProof, execute_config_action, measured_placement,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub name: &'static str,
     pub base: u64,
     pub writable: bool,
 }
-pub const WINDOWS: [Window; 5] = [
+pub const WINDOWS: [Window; 6] = [
     Window {
         name: "port",
         base: PORT_BASE,
@@ -49,6 +54,11 @@ pub const WINDOWS: [Window; 5] = [
     Window {
         name: "bluetooth",
         base: super::ECAM_BASE + 0x101000,
+        writable: false,
+    },
+    Window {
+        name: "bar0",
+        base: 0x6c1000000,
         writable: false,
     },
 ];
@@ -203,6 +213,8 @@ pub enum Fault {
     Radio,
     Bridge,
     Bar,
+    Config,
+    Chip,
     Reused,
 }
 
@@ -315,6 +327,8 @@ pub enum Phase {
     Numbered,
     Sizing,
     Sized,
+    Configuring,
+    ChipIdentified,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -360,6 +374,7 @@ pub struct Engine<H> {
     last_port: Option<PortState>,
     clock: ClockGuard,
     deadline: Option<u64>,
+    sized: Option<bars::SizeReceipt>,
 }
 impl<H: Hardware> Engine<H> {
     pub const fn new(hardware: H) -> Self {
@@ -371,6 +386,7 @@ impl<H: Hardware> Engine<H> {
             last_port: None,
             clock: ClockGuard::new(),
             deadline: None,
+            sized: None,
         }
     }
     pub fn retained(&self) -> bool {

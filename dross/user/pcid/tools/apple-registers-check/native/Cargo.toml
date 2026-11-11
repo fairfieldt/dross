@@ -1,0 +1,18 @@
+[package]
+name = "apple-registers-cpucheck"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "apple-registers-cpucheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+pcid = { path = "../../..", default-features = false }
+dross-rt = { path = "../../../../rt" }

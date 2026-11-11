@@ -257,6 +257,16 @@ struct BarsModel {
     mutate: Option<usize>,
     late: Option<u64>,
     config_reads: usize,
+    masks: [u32; 2],
+    selector: u32,
+    actions: Vec<ConfigAction>,
+    config_stores: usize,
+    config_fail: Option<(usize, usize)>,
+    config_late: Option<(usize, usize, u64)>,
+    config_mutate: Option<(usize, usize)>,
+    chip_reads: usize,
+    chip_raw: u32,
+    chip_mutate: Option<usize>,
 }
 impl BarsModel {
     fn new() -> Self {
@@ -282,6 +292,16 @@ impl BarsModel {
             mutate: None,
             late: None,
             config_reads: 0,
+            masks: [0xffff8004, 0xffc00004],
+            selector: 0,
+            actions: Vec::new(),
+            config_stores: 0,
+            config_fail: None,
+            config_late: None,
+            config_mutate: None,
+            chip_reads: 0,
+            chip_raw: 0x10774387,
+            chip_mutate: None,
         }
     }
     fn numbered() -> Engine<Self> {
@@ -366,6 +386,9 @@ impl ReadHost for BarsModel {
         if let Some(now) = self.late {
             self.core.now = now;
         }
+        if bdf == apple::WIFI_BDF && offset == 0x80 {
+            return Ok(self.selector);
+        }
         self.headers[index]
             .words
             .get(offset as usize / 4)
@@ -384,8 +407,8 @@ impl BarHardware for BarsModel {
             return Err(Fault::Bar);
         }
         let mask = match word {
-            BarWord::Bar0Low => 0xffff8004,
-            BarWord::Bar2Low => 0xffc00004,
+            BarWord::Bar0Low => self.masks[0],
+            BarWord::Bar2Low => self.masks[1],
             _ => u32::MAX,
         };
         let mut io = SizeIo::new(word, mask);
@@ -422,6 +445,9 @@ impl BarHardware for BarsModel {
         result
     }
 }
+
+#[path = "registers_tests.rs"]
+mod registers;
 
 #[test]
 fn actual_numbered_engine_sizes_four_words_and_audits_the_whole_group() {
