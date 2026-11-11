@@ -208,20 +208,29 @@ still required before enabling speakers. See the [hardware checklist](HARDWARE.m
 Passive NCO clock math also passes40,983 comparisons with pinned Linux. The
 [protection design](../../user/apple-audio/PROTECTION.md) explains the remaining
 native feedback and independently enforced physical mute boundary.
+A separate [controller-only gate](../../user/apple-audio/CONTROLLER.md) now
+passes on hallow: four IMASK/reset stores,82 fresh power/pin admissions and
+both controls`0x904`→`0x90f`, with shutdown/status/counts unchanged. Four SSH
+captures and recovery pass; no codec transaction or speaker protection is claimed.
 
 T8112 bootstrap now sends device grants through one bounded platform collection.
 Init expands the collection without changing any child rights. A native CPU
 fixture passes49 outer/32 inner transfers, yielding80 local handles while each
 message retains the64-handle limit. The current grouped kernel/init also boots
 on hallow with working USB Ethernet/SSH. The full desktop now boots with67 local
-handles and passes standalone wgpu/GL/Surfman checks. Its concurrent animated3D
-and File80 test loses both clients after the80-device cycle, during the pixel
-stage. The owner remains live, proves quiescence and releases dynamic resources;
-seven SSH captures and watchdog recovery pass. The GPU concurrency failure
-remains open.
-The diagnostic repeat measures a2.54s service poll spanning both client losses;
-late SyncQuery/BoClose replies find closed peers. A CPU regression reproduces
-2.56s of aggregate cleanup; the fixed-budget candidate awaits native acceptance.
+handles and passes standalone wgpu/GL/Surfman checks. Two independent boots also
+pass concurrent animated3D plus File80, four pixel-checked frames, device close
+and a six-second same-connection check. All14SSHcaptures and both recoveries pass.
+Shared cleanup budgeting and exact retained-physical/table indexing reduce the
+80-cycle phase from83.15s to15.18–15.20s, with maximum observed service polls19.1ms
+instead of2.54s. Scalar validation, memory custody and original deadlines remain.
+This is end-to-end fixture timing; sustained GPU clocks/throughput are unmeasured.
+Failed unbounded and budget-only epochs remain archived, including the latter's
+original500ms VmDestroy timeout. Static tables and the whole GPU epoch stay pinned.
+
+The [desktop preparation helper](prepare-desktop-regression.py) now requires an
+explicit qualified `--owner-build` record. `--power-lid-handoff` composes the
+qualified sole SMC/power provider/reporter for a combined input/power regression.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -290,9 +299,13 @@ late SSH timeout; `power-watch-report/native-1/` records the controlled power
 repeat. `wifi-transport/native-1/` records exact BAR sizes and restoration;
 `platform-probes/build-5/` qualifies its kernel. `desktop-grouped-regression/`
 preserves the combined desktop failure and subsequent diagnostic work.
+Its `native-index-1/`, `native-index-repeat-1/` and
+`index-performance-acceptance.json` record the retained fix and repeated full pass.
 `wifi-registers/native-1/` records actual chip access and its partial network
 gate; `platform-probes/build-6/` qualifies the matching six-page profile.
 `power-lid/native-1/` records actual current-lid queries.
+`audio/controller-only/native-1/` records controller reset/configuration and its
+matching source/CPU review under `audio/controller-configure-source-2/`.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

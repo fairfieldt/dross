@@ -8,9 +8,9 @@ feature of that subsystem.
 
 Hardware rendering through wgpu and shared OpenGL/GLES now has application
 evidence, including Quake. Current parallel work covers Wi-Fi, shared power
-management and protected audio. GPU lifetime, broader application and stability
-checks continue. A combined animated 3D/File lifetime test exposed a device-lost
-failure after its 80-device cycle; this concurrency gate remains open.
+management and protected audio. The combined animated 3D/File lifetime gate now
+passes in two independent boots. Broader application, long-session memory growth
+and recovery checks continue.
 Inherited panel scanout remains the initial presentation path;
 full DCP control follows separately.
 
@@ -42,7 +42,7 @@ full DCP control follows separately.
   not establish a sustained file/network workload or resource-growth limits.
 - [x] Full desktop boot through the grouped platform bootstrap, with 67 local
   startup handles, the twelve-entry catalog including 3D, USB/SSH, and standalone
-  wgpu, OpenGL/GLES and Surfman checks. The concurrent GPU gate below failed.
+  wgpu, OpenGL/GLES and Surfman checks. The concurrent GPU gate also passes below.
 
 Remaining baseline acceptance:
 
@@ -196,17 +196,20 @@ process exit. Physical table reuse and long-session growth remain open.
 Bounded software-row reuse and command metadata retirement pass. These results
 do not establish read/texture/nonshader or general firmware isolation.
 
-The full desktop regression closes 80 logical devices while animated 3D runs,
-then loses both clients during the four-frame pixel stage. The owner remains
-responsive and proves both realms quiescent before reclaiming their dynamic
-resources; 28,508,160 static bytes remain until reset. All seven SSH captures and
-watchdog recovery pass. The first failing operation is under investigation;
-`-5` quarantine and client errno19 alone do not establish a hardware fault.
-An owner-only diagnostic repeat reproduces the failure and measures a 2.54 s
-realm6 service poll spanning both client losses. Late SyncQuery and BoClose
-replies then encounter closed peers. A deterministic CPU fixture reproduces
-2.56 s of aggregate cleanup work; a bounded cleanup candidate is under test.
-No RPC or hardware timeout has been extended.
+The full desktop concurrency regression now passes in two independent boots:
+80 logical device cycles, four pixel-checked frames, device close and a six-second
+same-connection check while animated 3D continues. File renderer retirement follows
+actual owner quiescence; all fourteen SSH captures and both watchdog recoveries pass.
+The owner shares a fixed cleanup budget and indexes exact retained physical/table
+metadata, preserving all scalar reads, bounds, levels and custody checks.
+
+The previously failing 80-cycle phase takes15.18–15.20 s instead of83.15 s;
+maximum observed service polls fall from2.54 s to19.1 ms. This measures the existing
+combined application workload, not GPU throughput or sustained clocks. Original
+500 ms drain,1 s RPC and hardware-operation deadlines stay unchanged. Static
+28,508,160 bytes/1,541 table pages remain pinned, and 3D still owns live resources.
+The failed unbounded and budget-only cases remain in the evidence archive; the
+budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
 
 ## Power management
 
@@ -264,6 +267,11 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
 - [x] Passive J413 NCO rate encoding and rational readback, checked against
   40,983 pinned Linux C vectors, host tests and native compilation. This performs
   no clock enable or MMIO and does not establish a measured audio sample clock.
+- [x] Separate controller-only reset/configuration on both amplifier I2C buses.
+  Exactly four source-defined IMASK/CTL stores complete in164 ms, with82 fresh
+  power/pin admissions. Both CTLs change `0x904`→`0x90f`; SMSTA `0x10106`, empty
+  FIFOs, slave mode and AP88-low remain unchanged. Four SSH captures and recovery
+  pass. This sends no codec request and establishes no speaker-protection lease.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
