@@ -29,6 +29,13 @@ coverage requires mute and a fresh epoch/model. The guard accepts stronger
 codec-rounded reductions within the actual lower bound; it never permits
 rounding toward less protection.
 
+The future capture owner must provide stable completed feedback: copy device
+data into an immutable snapshot before creating ordinary Rust slices or
+forwarding Memory, and retain each buffer until its consumer is finished.
+This model adapter provides neither DMA synchronization nor buffer ownership.
+The original daemon loop and its deployment sanity limits, board DSP/high-pass
+configuration and codec interlocks remain separate integration requirements.
+
 The host/native qualification uses synthetic feedback and gain metadata.
 It establishes execution and model behavior, not speaker protection or output.
 Linux uclamp, device discovery, signals, ALSA capture/controls and the main

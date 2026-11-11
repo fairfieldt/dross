@@ -168,7 +168,8 @@ with WRITE under the existing permission ceiling, and device-ID lookup resolves
 only the current delegated connection. Native CPU permission tests and actual
 foreign-ID rejection pass. The private per-open adapter now completes 80 device
 lifetimes and four pixel checks on one live connection. Dynamic state reaches
-zero before process exit, with the connection still usable six seconds later.
+zero before process exit; that connection remains usable after a six-second
+post-close observation interval.
 Private page-table/dummy pages and the static firmware epoch remain pinned;
 init refuses whole-owner shutdown until its stop proof is implemented.
 
