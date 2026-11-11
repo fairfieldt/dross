@@ -69,7 +69,7 @@ length, signed status, transport flags and zero reserved word). Request IDs are
 nonzero and unique per connection; concurrent RPCs may arrive out of numeric
 order. There is no client-ID selector or privileged maintenance operation.
 
-Every request transfers a fresh reply Channel with WRITE authority. This keeps
+Every request transfers a fresh reply Channel with WRITE and WAIT authority. This keeps
 one waiting ioctl from holding a global connection mutex that would block a
 different thread's signal. Inline messages contain header and body. Bodies larger
 than the native 64 KiB message limit use a second READ/MAP Memory attachment and

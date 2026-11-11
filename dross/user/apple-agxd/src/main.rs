@@ -15,6 +15,7 @@ mod firmware;
 mod memory;
 mod owner;
 mod payload;
+mod rpc;
 mod uat;
 dross_rt::main!(main);
 
