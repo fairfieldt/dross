@@ -18,6 +18,12 @@ pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
     dross_native_mesa::initialize(boot).map_err(|e| anyhow!(e))
 }
 
+/// Admit this renderer's explicitly delegated Apple GPU owner connection.
+#[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+pub fn initialize(boot: &dross_rt::bootstrap::Bootstrap) -> Result<()> {
+    dross_native_honeykrisp::initialize(boot).map_err(|e| anyhow!(e))
+}
+
 struct Mapping {
     memory: Handle,
     at: u64,

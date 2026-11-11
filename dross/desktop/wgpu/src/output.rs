@@ -1,5 +1,5 @@
 //! Backend-neutral offscreen target and tight-row native presentation copies.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
 pub struct Output {
@@ -8,6 +8,36 @@ pub struct Output {
     pub height: u32,
     transfer: wgpu::Buffer,
     pitch: u32,
+}
+
+fn row_layout(width: u32, height: u32) -> Result<(u32, u64)> {
+    ensure!(width > 0 && height > 0, "invalid output size");
+    let row = width.checked_mul(4).context("output row size overflow")?;
+    let pitch = row
+        .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        .context("output row alignment overflow")?;
+    Ok((pitch, u64::from(pitch) * u64::from(height)))
+}
+
+fn tight_pixels(data: &[u8], pitch: u32, width: u32, height: u32) -> Result<Vec<u32>> {
+    let (expected_pitch, size) = row_layout(width, height)?;
+    ensure!(
+        pitch == expected_pitch && u64::try_from(data.len())? == size,
+        "invalid completed output mapping"
+    );
+    let count = usize::try_from(u64::from(width) * u64::from(height))?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(count)?;
+    for row in data.chunks_exact(pitch as usize) {
+        pixels.extend(
+            row[..width as usize * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| u32::from_le_bytes(*pixel)),
+        );
+    }
+    Ok(pixels)
 }
 impl Output {
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -19,6 +49,7 @@ impl Output {
                 && height <= device.limits().max_texture_dimension_2d,
             "invalid output size"
         );
+        let (pitch, size) = row_layout(width, height)?;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Oscar output"),
             size: wgpu::Extent3d {
@@ -35,10 +66,9 @@ impl Output {
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let transfer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Oscar padded transfer"),
-            size: pitch as u64 * height as u64,
+            size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -130,18 +160,36 @@ impl Output {
         crate::gpu::wait(device, submission);
         recv.recv_timeout(Duration::from_millis(500))??;
         let data = buffer.slice(..).get_mapped_range()?;
-        let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
-        for row in data.chunks_exact(self.pitch as usize) {
-            pixels.extend(
-                row[..self.width as usize * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|p| u32::from_le_bytes(*p)),
-            );
-        }
+        let pixels = tight_pixels(&data, self.pitch, self.width, self.height);
         drop(data);
         buffer.unmap();
-        Ok(pixels)
+        pixels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn completed_readback_discards_padding_and_preserves_bgra_words() {
+        let (pitch, size) = row_layout(65, 2).unwrap();
+        assert_eq!((pitch, size), (512, 1024));
+        let expected: Vec<_> = (0..130).map(|i| 0xff112200u32 + i).collect();
+        let mut bytes = vec![0xa5; size as usize];
+        for (i, pixel) in expected.iter().enumerate() {
+            let offset = (i / 65) * pitch as usize + (i % 65) * 4;
+            bytes[offset..offset + 4].copy_from_slice(&pixel.to_le_bytes());
+        }
+        assert_eq!(tight_pixels(&bytes, pitch, 65, 2).unwrap(), expected);
+        assert!(tight_pixels(&bytes[..1023], pitch, 65, 2).is_err());
+        assert!(tight_pixels(&bytes, 256, 65, 2).is_err());
+    }
+    #[test]
+    fn row_limits_fail_before_allocating_or_wrapping() {
+        assert_eq!(row_layout(513, 337).unwrap(), (2304, 776448));
+        assert!(row_layout(0, 1).is_err());
+        assert!(row_layout(1, 0).is_err());
+        assert!(row_layout(u32::MAX, 1).is_err());
+        assert!(row_layout(u32::MAX / 4, 1).is_err());
     }
 }

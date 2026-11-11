@@ -39,6 +39,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "apple-agx-service"
+version = "0.1.0"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +302,27 @@ dependencies = [
 name = "dross-host"
 version = "0.1.0"
 dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-agx"
+version = "0.1.0"
+dependencies = [
+ "apple-agx-service",
+ "dross-abi",
+ "dross-c-runtime",
+ "dross-rt",
+]
+
+[[package]]
+name = "dross-native-honeykrisp"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "dross-abi",
+ "dross-host",
+ "dross-native-agx",
  "dross-rt",
 ]
 
@@ -1780,6 +1805,7 @@ dependencies = [
  "anyhow",
  "ash",
  "dross-abi",
+ "dross-native-honeykrisp",
  "dross-native-mesa",
  "dross-rt",
  "oscar-desktop",

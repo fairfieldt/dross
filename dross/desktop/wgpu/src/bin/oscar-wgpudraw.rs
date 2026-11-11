@@ -1,6 +1,8 @@
 //! Native window demo: import Memory when supported, otherwise present completed readback.
 use anyhow::{Result, anyhow};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+use dross_rt::Error;
+#[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
+use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event, Window};
 use oscar_wgpu::{Backend, Renderer, native};
 fn output(gpu: &Renderer, window: &Window) -> Result<Option<wgpu::Buffer>> {
@@ -16,7 +18,16 @@ fn output(gpu: &Renderer, window: &Window) -> Result<Option<wgpu::Buffer>> {
     }))
 }
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    let b = {
+        let boot = dross_native_honeykrisp::take_bootstrap()
+            .ok_or_else(|| anyhow!("missing native bootstrap"))?;
+        native::initialize(&boot)?;
+        boot
+    };
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
     let b = Bootstrap::read(Handle(1)).map_err(|e| anyhow!("bootstrap: {e:?}"))?;
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
     let _ = sys::close(Handle(1));
     let mut window = Window::open(
         b.handle("window")

@@ -2,6 +2,14 @@
 use anyhow::Result;
 use oscar_wgpu::Renderer;
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+    let bootstrap = {
+        let boot = dross_native_honeykrisp::take_bootstrap()
+            .ok_or_else(|| anyhow::anyhow!("missing native bootstrap"))?;
+        oscar_wgpu::native::initialize(&boot)?;
+        Some(boot)
+    };
+    #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
     let bootstrap = if std::env::var("DROSS_BOOTSTRAP").as_deref() == Ok("1") {
         let b = dross_rt::bootstrap::Bootstrap::read(dross_rt::Handle(1))
             .map_err(|e| anyhow::anyhow!("bootstrap: {e:?}"))?;

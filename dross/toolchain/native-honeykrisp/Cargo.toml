@@ -1,0 +1,20 @@
+[package]
+name = "dross-native-honeykrisp"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+links = "dross_native_honeykrisp"
+
+[workspace]
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+dross-rt = { path = "../../user/rt", default-features = false }
+
+[target.'cfg(all(target_os = "dross", target_arch = "aarch64"))'.dependencies]
+dross-native-agx = { path = "../native-agx" }
+dross-host = { path = "../host" }
+dross-abi = { path = "../../abi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("dross"))'] }

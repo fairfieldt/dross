@@ -3,14 +3,28 @@
 use anyhow::{Result, ensure};
 use wgpu::util::DeviceExt;
 
-#[cfg(any(not(target_os = "dross"), target_arch = "x86_64"))]
+#[cfg(any(
+    not(target_os = "dross"),
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+))]
 mod gpu;
-#[cfg(all(target_os = "dross", not(target_arch = "x86_64")))]
+#[cfg(all(
+    target_os = "dross",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[path = "gpu_remote.rs"]
 mod gpu;
-#[cfg(any(not(target_os = "dross"), target_arch = "x86_64"))]
+#[cfg(any(
+    not(target_os = "dross"),
+    target_arch = "x86_64",
+    target_arch = "aarch64"
+))]
 pub mod native;
-#[cfg(all(target_os = "dross", not(target_arch = "x86_64")))]
+#[cfg(all(
+    target_os = "dross",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
 #[path = "native_remote.rs"]
 pub mod native;
 pub use gpu::{Backend, Gpu};

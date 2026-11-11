@@ -587,12 +587,27 @@ impl super::Instance {
         .map_err(|err| {
             crate::InstanceError::with_source(String::from("missing Vulkan entry points"), err)
         })?;
-        #[cfg(target_os = "dross")]
+        #[cfg(all(target_os = "dross", not(target_arch = "aarch64")))]
         let entry = unsafe {
             unsafe extern "system" {
                 fn radv_GetInstanceProcAddr(instance: vk::Instance, name: *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
             }
             ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: radv_GetInstanceProcAddr })
+        };
+        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+        let entry = unsafe {
+            unsafe extern "C" {
+                fn dross_honeykrisp_initialized() -> i32;
+            }
+            unsafe extern "system" {
+                fn hk_GetInstanceProcAddr(instance: vk::Instance, name: *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
+            }
+            if dross_honeykrisp_initialized() != 1 {
+                return Err(crate::InstanceError::new(String::from(
+                    "native Apple GPU connection is not initialized",
+                )));
+            }
+            ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: hk_GetInstanceProcAddr })
         };
         let version = {
             profiling::scope!("vkEnumerateInstanceVersion");

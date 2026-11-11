@@ -41,6 +41,15 @@ impl Gpu {
         bus: Option<u32>,
         desc: &wgpu::DeviceDescriptor<'_>,
     ) -> Result<Self> {
+        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+        {
+            dross_native_honeykrisp::require_initialized().map_err(anyhow::Error::msg)?;
+            ensure!(backend == Backend::Vulkan, "select Vulkan for this GPU");
+            ensure!(
+                bus.is_none(),
+                "PCI bus selection is unavailable for this GPU"
+            );
+        }
         let backends = match backend {
             Backend::Vulkan => wgpu::Backends::VULKAN,
             Backend::Gles => wgpu::Backends::GL,
@@ -154,7 +163,21 @@ pub(crate) fn wait(device: &wgpu::Device, submission: wgpu::SubmissionIndex) {
         submission_index: Some(submission),
         timeout: Some(Duration::from_millis(500)),
     }) {
-        eprintln!("GPU completion failed: {error}; aborting before imported resources are freed");
-        std::process::abort();
+        #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
+        {
+            eprintln!("GPU completion failed: {error}; retaining resources");
+            // A failed wait cannot retire a running/unknown owner job. Keep
+            // the renderer and its resource graph alive for the supervisor.
+            loop {
+                std::thread::park();
+            }
+        }
+        #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
+        {
+            eprintln!(
+                "GPU completion failed: {error}; aborting before imported resources are freed"
+            );
+            std::process::abort();
+        }
     }
 }
