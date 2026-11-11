@@ -1,5 +1,9 @@
 # J413 audio codec inventory
 
+See [the protected-speaker integration design](PROTECTION.md) for the actual
+MCA/ADMAC/NCO/DART dependencies and independent mute boundary. The passive
+`nco` helper implements source-checked clock math only; it enables no device.
+
 This is the trusted native owner's bounded identification transport. It has
 no playback service, speaker-enable operation, DMA, MCA, codec reset, GPIO
 write, page/book selection or speaker-protection claim. The four codec

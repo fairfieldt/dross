@@ -4,6 +4,7 @@
 pub mod i2c;
 #[cfg(feature = "native")]
 pub mod native;
+pub mod nco;
 pub mod pins;
 pub mod probe;
 #[cfg(test)]

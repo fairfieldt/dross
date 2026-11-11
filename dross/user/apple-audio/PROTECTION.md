@@ -1,0 +1,171 @@
+# J413 protected speaker path
+
+The current owner identifies controller prerequisites only. The actual native
+inventory left AP88 low and performed no codec transfer or initialization.
+Both controllers reported revision6 and SMSTA `0x10106`; bits`0x106` have no
+accepted meaning in the current transport. AP88 shutdown is the first blocker;
+the unknown status remains a separate blocker after it. Neither is bypassed by
+the work here. No speaker output, AP88 release, codec write or DMA is enabled.
+Exact observations are in primary
+`results/apple-m2/20261110-preflight/audio-hw/native-3/acceptance.json`.
+
+## Hosting and ownership
+
+Asahi's speaker path combines four distinct parts: the Linux MCA/ADMAC/codec
+drivers, the speaker feedback thermal daemon, sound/DSP routing, and kernel
+volume interlocks. The upstream daemon opens an ALSA capture PCM, locks mixer
+controls, reads the current playback sample rate, consumes4096frame S16
+interleaved periods and writes hardware attenuations plus the volume-unlock
+control. Its ALSA ownership, capture and lock behavior cannot be supplied by
+the current finite-clip HDA protocol. See pinned speakersafetyd
+`src/main.rs:197–216,237–347` and `src/helpers.rs:18–40,166–198`.
+
+Keep the shared native application contract in `audiod`. Its Apple backend
+must provide continuous playback/capture, bounded queue ownership, explicit
+completion/cancellation and routing. Extend this existing `apple-audio` owner
+for MCA, clocks, codecs and feedback; do not create another raw I2C or AP bank
+owner. Keep the reused native `speaker-safety` model outside the hardware
+owner. Only that trusted owner may supply completed feedback and gain metadata
+or consume model decisions. Applications receive PCM connections, never
+speaker unlock, raw register, feedback-provenance or protection-renewal grants.
+
+The model adapter and `audiod::protection` guard already exist. They use the
+fixed48kHz J413 profile, four speakers and4096frames of eight-channel S16 data
+(65,536bytes). Current/voltage channel pairs are0/1 left woofer,2/3 right
+woofer,4/5 left tweeter and6/7 right tweeter. The pinned model configuration
+supplies the scaling and thermal constants; do not duplicate that math in a
+driver. Full sample intervals must be contiguous within a validated clock
+epoch. A DMA IRQ or copy completion timestamp alone is not that epoch.
+
+## Concrete hardware dependencies
+
+These are source-derived J413/T8112 bindings, not measured running state:
+
+| Resource | Fixed binding and dependency |
+| --- | --- |
+| MCA | `0x238400000/0x18000` clusters plus `0x238300000/0x30000` switch; cluster stride`0x4000`, six clusters. Speaker ports0/1; headphone port2 is a separate endpoint. |
+| ADMAC | `0x238200000/0x34000`,24channels, IRQ output1 on AIC760; even channels transmit, odd channels receive. |
+| Feedback | Machine driver sense PCM2, MCA RXB; `rx2b` maps ADMAC11. Sense borrows speaker port clocks and produces no data when speaker playback is inactive. |
+| Playback | FE PCM0 or PCM1 routes to speaker ports0/1. PCM1 supplies256bit frames; this is the useful initial four-speaker route. Its TXA uses ADMAC4. Do not silently combine unrelated FE clocks. |
+| NCO | `0x23b044000/0x14000`, channel stride`0x4000`, J413 nominal reference900MHz. A48kHz/256bit frame requests12.288MHz. Nominal register math does not measure the actual reference or sample-clock phase. |
+| DMA isolation | SIO DART `0x235004000/0x4000`, compatible`apple,t8110-dart`, ADMAC stream2, IRQ769. It is shared hardware; other stream roots must not be cleared or inferred idle. |
+| PMGR | `audio_p@218` depends on SIO; `sio_adma@2a8` on SPI_P and AUDIO_P; MCA0/1/2 at`2c0/2c8/2d0` depend on SIO_ADMA/AUDIO_P and are externally clocked. DART uses SIO_CPU. |
+| Codecs | I2C1`0x38/0x39` left woofer/tweeter, I2C3`0x3b/0x3c` right woofer/tweeter; all share AP88 shutdown and AP11 fault IRQ. Actual silicon IDs remain unmeasured. |
+
+Board I/V transmit byte-slot starts are0/2,4/6,8/10,12/14 in model speaker
+order. Both speaker ports participate in sense capture. The machine driver
+sets16sense slots of16bits and RX mask`0xffff`; MCA crops the mask to the
+requested capture channels. The board's zero-idle masks`0xf0f0/0x0f0f` are
+part of the two-port configuration, not decorative settings. Source bindings:
+`t8112-j413.dts:105–150,190–218`, `t8112.dtsi:787–795,957–1052`,
+`t8112-pmgr.dtsi:272–279,434–478`, `macaudio.c:649–708,1055–1066` and
+`mca.c:mca_request_dma_channel/mca_configure_serdes`.
+
+Clock/power order matters. Linux enables the NCO parent before taking an
+externally clocked MCA power domain, then selects/enables the sync generator
+and MCLK. Codec mute/unmute needs clocks present. FE start resets SERDES,
+waits50us, selects sync and waits100us before ADMAC starts. Shutdown keeps
+clocks until codec mute completes. These must become checked, bounded owner
+transitions with actual observations, not a list of unverified register writes.
+The shared AUDIO_P reset affects MCA and ADMAC; neither may reset it
+independently while the other or display audio may still be active.
+
+The existing kernel DART master variants are USB and ASC. Audio needs a real
+ADMAC master quiescence/retention contract, scoped private DMA and stream2
+authority. Reusing an ASC grant or identity mapping is incorrect. ADMAC has a
+four-entry descriptor/report FIFO. A period descriptor contains address low,
+address high, byte length and NOTIFY flag. Linux consumes four report words
+and advances by completed period count. It logs the report counter without
+using it as a calibrated sample timestamp. m1n1 describes a24MHz counter and
+uses report deltas for rate estimation; that is a starting reference, not an
+accepted dross sample-clock mapping. Ring errors, overflow, partial report or
+lost period must mute and invalidate the epoch, never invent missing feedback.
+
+## Independent mute boundary
+
+The existing kernel `Timer` sets an EXPIRED signal. It does not change hardware.
+An owner thread noticing that signal is independent of the model process only
+while the owner continues to run. It is insufficient against a stuck or dead
+audio owner. The current session-reset watchdog is also not a250ms speaker
+mute actuator.
+
+Pinned Linux uses250ms kernel delayed work, independent of speakersafetyd.
+Expiry removes the unlocked volume limit. In this source,
+`snd_soc_limit_volume` reads/clamps/writes each codec control; it is more than
+changing a userspace range. This is not evidence of an amplifier-internal
+watchdog or AP88 timer. Dross requests mute on protection failure and must
+implement its own physical adapter and independent deadline enforcement.
+
+The recommended minimal kernel mechanism is a board-fixed, one-way emergency
+AP88-low action on an absolute protection deadline or owner loss. It exposes
+no arbitrary GPIO, high/enable operation, I2C script or normal audio policy.
+It must be qualified before implementation or use. Required contract:
+
+- Validate J413/shared wiring, GPIO output semantics, LOCK/IRQ state and actual
+  shutdown readback. Preserve other pin bits and pins. A latch observation alone
+  must not be represented as four codec readbacks or DMA quiescence.
+- Keep the GPIO domain available and nonautomatic for the lease. Deadline
+  enforcement cannot wait for PMGR IPC or I2C. The sole PMGR owner needs an
+  explicit no-off/no-reset retention contract; a past ReadState is insufficient.
+- Sample one validated monotonic clock before/after arm and cutoff. Reject
+  stale epoch/generation or expired renewal. Check that late cutoff actually
+  happened; retain fault/custody rather than return a successful safety proof.
+- Renew only from a new owner-completed continuous feedback interval and four
+  sufficient actual gain readbacks. A model heartbeat or repeated decision
+  cannot arm a later deadline. Keep the old deadline during a pending update.
+- On deadline, owner loss, model loss, discontinuity or suspend, cut output and
+  remain blocked. Re-enable needs a new owner-controlled initialization epoch;
+  no stale acknowledgment or destructor may undo cutoff.
+
+The trusted GPIO166 owner currently holds an entire AP page. Its code accesses
+only166, but page granularity places it in the same hardware TCB: kernel AP88
+enforcement is not protection from an arbitrarily malicious holder of that
+page. Both trusted owners must preserve each other's pin words; PMGR retains
+the bank. State this boundary explicitly. No generic GPIO service is needed.
+
+AP88-low disables codec access, so bootstrap needs a separately qualified muted
+initialization sequence before feedback can exist. Do not assume generic
+TAS2764 reset defaults describe SN012776, or use a low-volume test as protection
+proof. The present read-only inventory cannot perform that sequence.
+
+## Passive NCO prerequisite
+
+`nco` builds only the four rate words DIV/INC1/INC2/ACCINIT for the fixed J413
+nominal900MHz reference. It performs no CTRL/enable, MMIO, PMGR or live update.
+Readback returns an exact rational rate and Linux-compatible integer floor;
+an unfamiliar DIV bit or unsupported accumulator sign is refused. The result
+does not establish a live sample clock, phase, capture timestamp or mute proof.
+
+`tools/check-nco.py` compiles the pinned Linux definitions and actual rate
+functions with local-RAM MMIO stubs, then compares their outputs with the real
+Rust module. It exercises all divisor states and boundaries and malformed
+accumulators. It never runs a device driver on hardware.
+
+```sh
+python3 dross/user/apple-audio/tools/check-nco.py \
+  --reference target/apple-m2/audio-protection/reference/linux/drivers/clk/clk-apple-nco.c \
+  --work target/apple-m2/audio-protection/nco-differential \
+  --evidence /absolute/primary/results/audio-nco-differential
+```
+
+## Next acceptance sequence
+
+First qualify the independent cutoff and no-output initialization contract;
+keep output unavailable meanwhile. Resolve SMSTA semantics and identify all
+four codecs in a separately authorized bounded hardware stage. Then provide
+the fixed PMGR/NCO/MCA/ADMAC/DART/IRQ graph and scoped DMA retention. Prove zero
+TX and complete guarded RX, including ring fault, overrun and clock/sequence
+discontinuity. Only after actual sample-clock mapping, gain readbacks and
+independent expiry pass may the existing model/guard authorize speaker drive.
+Client disconnect and suspend must use the same cutoff and retain backing
+until separate ADMAC/DART quiescence proof. Acoustic output/DSP, headphone
+routing and AOP microphones have separate acceptance.
+
+Sources are pinned to Asahi Linux
+[`6ba0637d`](https://github.com/AsahiLinux/linux/tree/6ba0637d1ed9a2e3639dd3fc9eca6cd0483a6434),
+speakersafetyd
+[`a87e6da`](https://github.com/AsahiLinux/speakersafetyd/tree/a87e6da5627150edd3ac45c622739c5998ebc3a1),
+and m1n1
+[`cf37927d`](https://github.com/AsahiLinux/m1n1/tree/cf37927d6bf47c502136e7d2c9e61f946b0b8745).
+Exact source hashes, line findings and qualification are retained under primary
+`results/apple-m2/20261110-preflight/audio/protection-path-1/`.
