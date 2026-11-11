@@ -1,0 +1,83 @@
+{
+  "classification": "UNAPPLIED_SOURCE_CPU_DENY_ENGINE; NO_NATIVE_RESOURCE_OR_WRITE_AUTHORITY",
+  "fixed_target": {
+    "board": "apple,j413",
+    "soc": "T8112",
+    "dart_base": "0x235004000",
+    "dart_bytes": "0x4000",
+    "sid": 2,
+    "sid_count": 16,
+    "admac_channels": 24,
+    "dart_fault_aic": 769,
+    "admac_aic": 760
+  },
+  "measured_trigger": "Actual46 RO snapshot has SIO_ADMA0x200 and ADMAC/MCA/switch groups skipped; SID2 TCR0x106, TTBR0, enable bitmap sample0. These are sequential observations, not drain/idle or a live admission receipt.",
+  "scope": "Install a source-defined denied SID2 before any future retained-power audit. No map, root/table allocation, TTBR, ADMAC access, PMGR store, clock, codec, AP88 store or high operation exists in this engine.",
+  "source_semantics": [
+    {
+      "source": "AsahiLinux/linux@6ba0637d/drivers/iommu/apple-dart.c:364-371,947-966,1681",
+      "claim": "Blocked T8110 DMA writes tcr_disabled0 to the selected TCR, disabling translation/bypass/remap."
+    },
+    {
+      "source": "same:607-628",
+      "claim": "Linux enables streams globally because TCR controls isolation. This proposal enables only SID2 after TCR2 is zero; it never performs that global reset/root clear."
+    },
+    {
+      "source": "AsahiLinux/m1n1@cf37927d/proxyclient/m1n1/hw/dart8110.py:277-279",
+      "claim": "Enable uses read/OR/write. No W1S assumption: compare the current full bitmap with admitted expected before writing expected|4."
+    },
+    {
+      "source": "current dross/kernel/src/platform/aarch64/dart.rs:Stream::flush",
+      "claim": "Use dsb oshst, SID-local command0x102, BUSY clear, dsb sy. The candidate exposes mandatory barrier callbacks and two such points."
+    }
+  ],
+  "fixed_transaction": [
+    "Before any store, the kernel wrapper preallocates and permanently reserves controller metadata/MMIO views, owner/control tombstone, AIC769 first-fault latch and masked ADMAC760 reservation. The CPU core unsafe claim is unavailable until these actual conditions are satisfied.",
+    "Capture two identical complete54-word baselines, one action per advance: fresh GPIO/SIO/DART-parent power, SIO_ADMA still target/actual0 with no reset/disable/auto/parent-off, AP88 output-low, DART header/error/protection/enable and all16 TCR/TTBR words. No assumption that off or disabled means drained.",
+    "For this first observed-state scope require16 SIDs, no enabled stream bits, no sampled valid TTBR, TCR2 exactly0x106 and TTBR2 exactly0. Existing retained raw addresses, other TCRs and protection bit1 are allowed only as preserved metadata. Reject any unsupported state without writes.",
+    "Attempt exactly TCR2 offset0x1008=0, then require actual readback0. An attempted store is retained even if its backend returns failure.",
+    "First barrier/flush point: dsb oshst, command0x102 at0x80, bounded BUSY polling by separate advance calls, then dsb sy. No kernel busy loop or lock held across return to EL0. Recheck deadline after a late load/barrier before advancing.",
+    "The backend immediately re-reads0xc00 and compares the complete admitted bitmap; mismatch refuses the store. Otherwise write expected|4. No arbitrary stream bitmap is accepted from a user.",
+    "Second barrier/flush point is identical and independently required after enable. It is not a DMA bus-drain receipt.",
+    "Capture a complete after image. Only TCR2\u21920, enable bitmap\u21924 and last TLB command\u21920x102 may differ. Every other SID raw TCR/TTBR, own TTBR, protection, error/mask/address and power/pin word must match. Publish diagnostic DenyRetained only after this succeeds and no first-fault latch is pending.",
+    "Any failed/late/uncertain read, barrier, store, preservation check, hardware fault or exact owner loss permanently enters FaultRetained. Never retry partial writes, restore inherited bypass/enable state, clear global errors, release ownership or authorize power. Reset/reclaim is reboot only."
+  ],
+  "resource_and_lifecycle_contract": {
+    "candidate_status": "Only the allocation-free engine, fault-latch storage and CPU qualifier are supplied. No native MMIO backend, object kind, syscall, process hook, AIC hook or bootstrap grant is implemented/applied.",
+    "narrow_interface": "Use existing typed Resource and bootstrap envelope mechanisms, following audio-cutoff. A proposed dedicated SioAdmacDeny resource exposes CLAIM, ADVANCE and QUERY for one fixed scope; no SID/offset/address/store value or PMGR selector on the wire. READ queries, WRITE claims/advances, initial TRANSFER only for bootstrap. No MAP/Physical/DmaDomain/PrivateDma/IRQ grant. Allocate a distinct ABI entry during integration; do not reuse AUDIO_CUTOFF117.",
+    "incarnation": "One resource/control incarnation and one epoch per boot. Store the exact held Process/Resource Arc plus a nonreusable kernel owner-incarnation token; do not trust public process IDs. Wrong/stale/zero epoch correlation is rejected without poisoning the healthy owner.",
+    "claim_close_race": "Before publishing a live claim, strip transfer/duplication from the bound handle under handles.lock and serialize a permanent closing tombstone with CLAIM publication. Process.dying must be acquired even during reservation. Close/death can set the tombstone before any command takes the transaction lock; recheck before/after advancing. No later CLAIM or queued ADVANCE may revive a closing control.",
+    "loss_hook": "Route handle close and Process.begin_dying/thread-last-exit/release_references to the exact bound incarnation outside process/handle/runqueue locks, as existing cutoff hooks demonstrate. Claim/close/death wrapper fixtures are required; core owner_lost boundary tests do not qualify those actual hooks.",
+    "serialization": "Reject public wrong-CPU operations before the controller lock, then serialize short CPU0 advances. Keep an atomic controller reservation through all phases and reboot; no spinlock across EL0, PMGR IPC, usercopy or allocation. Common dart.rs/iommu/AIC ownership changes must be merged with the separate PCIe proposal by root.",
+    "retention": "Engine arrays and FaultLatch are fixed storage. Preallocate any future resource/reply/channel bookkeeping before the first store. Keep owner/metadata/device mappings/IRQ reservations in a static kernel holder even after endpoint or process death. No destructor hardware action or dynamic quarantine allocation is allowed.",
+    "controller_exclusion": "Reserve this SIO DART scope before exposing any modifying control. Existing USB/ASC Domain creation must not be reused: it allocates a root and enables translation. Deny raw Physical/RW/other group overlap while retaining the existing trusted RO reporter views. Other-SID admission is deliberately strict: all enable bits must be clear in the first scope; active shared owners need a later separately qualified coordination design."
+  },
+  "aic_and_fault_rules": {
+    "before_any_future_wake": "Install the real fixed769 kernel handler and reserve760 masked before publishing any deny state or future wake eligibility. Normal Interrupt::bind immediately unmasks and is unsuitable as a masked760 reservation.",
+    "shared_fault": "AIC event read already acknowledges/masks769. Record the first raw DART ERROR/ADDR plus timestamp in preallocated lock-free storage; mark later records duplicate. Treat SID2, another SID, uncorrelated FLAG or pending partial publication as fatal to this audit.",
+    "no_shared_damage": "Do not clear DART ERROR, ERROR_MASK, PROTECT, LOCK, TTBR or any other SID in the handler. Keep769 masked and the control failed through reboot. Capture/diagnose an unexpected other-SID fault without pretending this is an isolated private fault source.",
+    "current_handler_gap": "Existing dart::handle_fault dynamically finds registered groups, maps views, disables streams and clears shared ERROR. Do not route this shared audit through that body unchanged. A dedicated fixed branch/latch and masked ownership interface are required; this proposal does not yet implement them.",
+    "irq_no_lock": "No transaction lock, heap allocation, process/handle lookup, usercopy, slow logging, flush polling or PMGR IPC from the handler. A completed native handler/dispatch fixture is required before a powered DMA block can expose retained activity."
+  },
+  "timing_limits": {
+    "overall_cpu_transaction_ns": 1000000000,
+    "each_flush_completion_ns": 100000000,
+    "basis": "Finite diagnostic limits consistent with the existing DART flush budget; they are not a250ms speaker deadline or native latency guarantee.",
+    "step_bound": "No polling loop. Each advance has a fixed number of accesses/barriers; a volatile device read or dsb can still stall/abort. Native aborts do not become Rust Io errors automatically. Actual per-step CPU0 DAIF/IRQ latency and fault-route timing remain required."
+  },
+  "subsequent_retained_power_audit": {
+    "not_implemented_or_authorized": true,
+    "minimal_power_need": "Current SIO_ADMA is off, so a qualified retained force-active prerequisite is needed to read ADMAC. It would extend the sole PMGR owner with the validated SIO_BUSIF\u2192SIO\u2192SPI_P/AUDIO_P\u2192SIO_ADMA closure only, retaining no-off/no-reset through reboot. No MCA/NCO/codec/ADMAC start/reset or IRQ unmask follows.",
+    "no_pmgr_edit_yet": "The current nine-node I2C/PCIe schema and Audio authority cannot ensure SIO_ADMA. Validate the complete exact legacy topology plus conservative runtime dependencies separately; do not silently import the newer SIO_CPU graph or repurpose I2C authority.",
+    "deny_prerequisite": "A future PMGR request must be mediated by the live kernel owner/incarnation and current denied SID2/fault state. DenyRetained diagnostic bytes are not a transferable wake capability. No blind EnsureOn and no userspace promise that bypass is harmless.",
+    "audit": "With native deny/fault containment qualified and the minimal parent closure force-active/retained, rerun only the existing nonconsuming ADMAC global/all24-channel register plan with fresh guards and before/after DART preservation. Report inherited enables/rings/SRAM; unexpected activity is a failed audit, never permission to stop/reset/reclaim. ADMAC760 remains masked, REPORT_READ/FIFO pages absent, no descriptors or DMA memory."
+  },
+  "acceptance": {
+    "current_cpu": "14 exact candidate tests, two rejected ordering controls, A64 no_std module build. Synthetic RAM projects recorded actual46 values; no device/backend/wrapper behavior is inferred.",
+    "required_before_native_deny": "Independent source review of this core, exact native backend/fences and fixed grant; actual wrapper tests for transfer/claim/close/death/late IRQ, no new allocations after first store, wrong-CPU rejection, AIC reservations and interaction with existing DART users.",
+    "first_native_deny": "Root-controlled bounded boot, AP88 low, SIO_ADMA remains off. Exact four intended DART stores and two completed SID2 flushes, live scope/epoch/raw pre/post identities, all-other-SID and power/pin/protection/error preservation, no root map or other hardware action. Retain even on failure; watchdog recovery. Native deny must not be promoted to DMA drain or power eligibility.",
+    "before_power": "Separately qualify real AIC769 containment and the retained PMGR prerequisite. No power-on acceptance is claimed by the CPU core or actual46."
+  },
+  "primary_evidence": "results/apple-m2/20261110-preflight/audio/transport-native-interpretation-1/",
+  "production_baseline_at_contract": "86e86ae8c8bc7dc9ca09b2d95a638889ad899171"
+}
