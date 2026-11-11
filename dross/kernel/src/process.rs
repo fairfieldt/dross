@@ -240,6 +240,9 @@ impl Process {
             drop(threads);
             self.ioports.lock().take();
             drop(self.set_supervisor(None));
+            // Only called from after_switch with the old execution detached.
+            // Preserve credit/reclamation completion before publishing exit.
+            crate::memory::retirement_finish();
             let code = self.code.lock().unwrap_or(0);
             self.exit.update(|c| {
                 *c = Some(code);

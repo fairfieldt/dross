@@ -242,6 +242,8 @@ pub fn dispatch() {
             let entry_ns=crate::time::now_ns();
             crate::generic_timer::fired();
             crate::board::audio_cutoff::timer_irq(entry_ns);
+            #[cfg(feature="memory-retirement-fixture")]
+            crate::memory::fixture::timer_irq(entry_ns);
             eoi(id);
             crate::sched::timer_interrupt();
         } else {

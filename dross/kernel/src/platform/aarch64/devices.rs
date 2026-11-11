@@ -72,6 +72,8 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::pcie_inventory::resources(fdt, text, handles);
     super::audio::resources(fdt, text, handles);
     super::audio_cutoff::resources(fdt,text,handles);
+    #[cfg(feature="memory-retirement-fixture")]
+    crate::memory::fixture::resources(fdt,text,handles);
     super::pinctrl::resources(fdt, text, handles);
     super::pcie_link::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);

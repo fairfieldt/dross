@@ -936,6 +936,7 @@ fn after_switch() {
         }
     }
     drop(r);
+    crate::memory::retirement_safe_point();
     crate::ipc::reap_deferred();
     crate::mem::reap_stack_tables();
     crate::heap::reap_deferred();
@@ -1040,6 +1041,7 @@ pub fn idle() -> ! {
         // Post-switch reclamation can publish process exit and wake a waiter on
         // this CPU after schedule selected idle. Run it before halting.
         crate::ipc::collect_idle();
+        crate::memory::retirement_idle_point();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
         // Programs' log lines, a slice at a time so that a woken thread runs between them.
@@ -1050,6 +1052,7 @@ pub fn idle() -> ! {
         if collection.is_some_and(|due| crate::time::now_ns() >= due)
             || partial.is_some_and(|due| crate::time::now_ns() >= due)
             || crate::log_ring::pending()
+            || crate::memory::retirement_pending()
             || crate::heap::has_retired()
             || crate::mem::stack_reclaim_pending()
             || !cpu::this().sched.rq.lock().queue.is_empty()

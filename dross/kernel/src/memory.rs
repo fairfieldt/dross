@@ -11,6 +11,13 @@ use dross_abi::Error;
 
 use crate::mem;
 
+#[path = "memory/retirement.rs"]
+mod retirement;
+#[cfg(feature="memory-retirement-fixture")]
+#[path="memory/fixture.rs"]
+pub(crate) mod fixture;
+pub(crate) use retirement::{pending as retirement_pending, safe_point as retirement_safe_point, stats as retirement_stats, finish as retirement_finish, start_runtime as retirement_start_runtime, idle_point as retirement_idle_point};
+
 const PAGE: u64 = 4096;
 const MAX_VIEW_DEPTH: u8 = 16;
 pub(crate) const VIEW_METADATA: u64 = 256;
@@ -753,6 +760,7 @@ pub struct Memory {
     paged: bool,
     depth: u8,
     _metadata: Option<Charge>,
+    retirement: Option<retirement::Reserve>,
     _lease: Option<Arc<crate::ipc::ChannelEnd>>,
     size: u64,
     kind: Kind,
@@ -773,8 +781,12 @@ fn allocate(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
 
 fn reclaim_memory() -> bool {
     crate::heap::drain_classes();
+    let before = mem::free_bytes();
     let reclaimed = crate::ipc::collect_cycles() != 0;
-    reclaimed
+    // No interrupt window is permitted by arbitrary allocation callers. This
+    // preserves synchronous pressure reclaim and remains an explicit gap.
+    retirement::pressure_finish();
+    reclaimed || mem::free_bytes() > before
 }
 fn ensure_free(bytes: u64) -> Result<(), Error> {
     if bytes > mem::free_bytes() {
@@ -822,7 +834,16 @@ impl Memory {
         if size == 0 || size % PAGE != 0 || size > 1 << 40 {
             return Err(Error::InvalidArgs);
         }
-        let charge = account.reserve(size)?;
+        let charge = match account.reserve(size) {
+            Ok(charge) => charge,
+            Err(error) if retirement::pending() => {
+                retirement::pressure_finish();
+                account.reserve(size).map_err(|_| error)?
+            }
+            Err(error) => return Err(error),
+        };
+        // Reserve cleanup custody before acquiring any frame.
+        let mut retirement = if contiguous { None } else { Some(retirement::Reserve::new()?) };
         ensure_free(size)?;
         let pages = (size / PAGE) as usize;
         let ceiling = if below_4g { 1 << 32 } else { u64::MAX };
@@ -842,7 +863,10 @@ impl Memory {
             Kind::Contiguous(p)
         } else {
             let mut v = Vec::new();
-            v.try_reserve_exact(pages).map_err(|_| Error::NoMemory)?;
+            if v.try_reserve_exact(pages).is_err() {
+                retirement::pressure_finish();
+                v.try_reserve_exact(pages).map_err(|_| Error::NoMemory)?;
+            }
             ensure_free(size)?;
             for i in 0..pages {
                 if preemptible && i % WINDOW_PAGES == 0 {
@@ -854,9 +878,11 @@ impl Memory {
                         v.push(p);
                     }
                     None => {
-                        for p in v {
-                            mem::free_phys(p, 1);
-                        }
+                        // No scan, allocation or interrupt window under an
+                        // arbitrary constructor caller's locks. Unpublished
+                        // backing and its full reservation stay owned together.
+                        retirement.take().expect("owned rollback reserve").retire(
+                            v, Some(charge), None);
                         return Err(Error::NoMemory);
                     }
                 }
@@ -867,6 +893,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement,
             _lease: None,
             size,
             kind,
@@ -894,6 +921,7 @@ impl Memory {
             paged: true,
             depth: 0,
             _metadata: Some(metadata),
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::SharedPages(PageArray::demand_zero(count, account)?),
@@ -1124,6 +1152,7 @@ impl Memory {
             paged: demand_zero,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size: len,
             kind: Kind::SharedPages(pages),
@@ -1230,6 +1259,7 @@ impl Memory {
             paged: demand_zero,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size: count as u64 * PAGE,
             kind: Kind::SharedPages(array),
@@ -1270,6 +1300,7 @@ impl Memory {
             paged: self.paged,
             depth: 0,
             _metadata: Some(metadata),
+            retirement: None,
             _lease: None,
             size: len,
             kind: Kind::SharedPages(pages.view((offset / PAGE) as usize, (len / PAGE) as usize)),
@@ -1312,6 +1343,7 @@ impl Memory {
             paged: true,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Paged(paged),
@@ -1529,6 +1561,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size: size.next_multiple_of(PAGE),
             kind: Kind::Module(phys),
@@ -1556,6 +1589,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Borrowed(phys),
@@ -1569,6 +1603,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Device(phys),
@@ -1582,6 +1617,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind: Kind::Display(phys),
@@ -1815,30 +1851,28 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        if let Some(lease) = &self._lease {
-            lease.release();
-        }
-        if let Kind::Paged(paged) = &self.kind {
-            paged.pager.release();
+        if let Some(lease) = &self._lease { lease.release(); }
+        if let Kind::Paged(paged) = &self.kind { paged.pager.release(); }
+        if let Kind::Pages(frames) = &mut self.kind {
+            // These constructors never attach pager/lease/child-Memory state.
+            // Existing mapping/DMA Arcs still define the last-release boundary.
+            debug_assert!(self._lease.is_none());
+            let reserve = self.retirement.take().expect("owned retirement reserve");
+            reserve.retire(core::mem::take(frames), self._charge.take(), self._metadata.take());
+            return;
         }
         match &self.kind {
-            Kind::Slice(_, _) => {}
-            Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
             Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
-            Kind::SharedPages(_)
-            | Kind::Module(_)
-            | Kind::Borrowed(_)
-            | Kind::Device(_)
-            | Kind::Display(_) => {}
-            Kind::View(_) => {}
             Kind::Paged(paged) => {
+                // Pager metadata/capability cascades remain outside this slice.
                 for frame in &paged.frames {
-                    let phys = frame.load(Ordering::Relaxed);
-                    if phys != 0 {
-                        mem::free_phys(phys, 1);
-                    }
+                    let physical = frame.load(Ordering::Relaxed);
+                    if physical != 0 { mem::free_phys(physical, 1); }
                 }
             }
+            Kind::Pages(_) => unreachable!(),
+            Kind::Slice(_, _) | Kind::SharedPages(_) | Kind::Module(_)
+            | Kind::Borrowed(_) | Kind::Device(_) | Kind::Display(_) | Kind::View(_) => {}
         }
     }
 }
@@ -1877,6 +1911,7 @@ impl Memory {
             paged,
             depth,
             _metadata: Some(metadata),
+            retirement: None,
             writable: source.writable(),
             size,
             kind: Kind::Slice(source, offset),
@@ -1907,6 +1942,7 @@ impl Memory {
             paged: false,
             depth: 0,
             _metadata: None,
+            retirement: None,
             _lease: None,
             size,
             kind,
@@ -1945,6 +1981,7 @@ impl Memory {
             paged,
             depth,
             _metadata: Some(metadata),
+            retirement: None,
             size,
             kind: Kind::View(parts),
             writable,

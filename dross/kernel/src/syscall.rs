@@ -373,10 +373,14 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
 /// Work before every return to user mode: system calls, traps, and a new thread's first entry. A thread can be killed
 /// while it waits for the CPU, where a kill neither wakes nor interrupts it, so check again after every switch.
 pub(crate) fn complete() {
+    crate::memory::retirement_start_runtime();
     loop {
         crate::ipc::reap_deferred();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
+        // No existing locks span the finite Pages completion barrier. Recheck
+        // killed/preemption state afterwards, since its windows may schedule.
+        crate::memory::retirement_finish();
         let me = sched::current();
         if me.killed() {
             drop(me);
