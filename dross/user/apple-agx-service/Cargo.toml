@@ -1,0 +1,9 @@
+[package]
+name = "apple-agx-service"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "Restricted native Mesa AGX wire codec and allocation-custody model"
+
+# Kept standalone until the owner/adapter integration is ready.
+[workspace]
