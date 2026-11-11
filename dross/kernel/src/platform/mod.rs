@@ -96,3 +96,24 @@ pub(crate) fn pcie_dma_process_dying(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::iommu::pcie_process_dying(p);
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
+
+pub(crate) fn sio_admac_deny_home()->Result<(),dross_abi::Error>{
+    #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::home();
+    #[cfg(not(target_arch="aarch64"))] Err(dross_abi::Error::NotSupported)
+}
+pub(crate) fn sio_admac_deny_request(p:&alloc::sync::Arc<crate::process::Process>,h:u32,op:u64,epoch:u64)->Result<u64,dross_abi::Error>{
+    #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::request(p,h,op,epoch);
+    #[cfg(not(target_arch="aarch64"))] {let _=(p,h,op,epoch);Err(dross_abi::Error::NotSupported)}
+}
+pub(crate) fn sio_admac_deny_query(p:&alloc::sync::Arc<crate::process::Process>,h:u32,epoch:u64)->Result<dross_abi::sio_admac_deny::Snapshot,dross_abi::Error>{
+    #[cfg(target_arch="aarch64")] return crate::board::sio_admac_deny::query(p,h,epoch);
+    #[cfg(not(target_arch="aarch64"))] {let _=(p,h,epoch);Err(dross_abi::Error::NotSupported)}
+}
+pub(crate) fn sio_admac_deny_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
+    #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::handle_closed(p,h,e);
+    #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);
+}
+pub(crate) fn sio_admac_deny_process_dying(p:&crate::process::Process){
+    #[cfg(target_arch="aarch64")] crate::board::sio_admac_deny::process_dying(p);
+    #[cfg(not(target_arch="aarch64"))] let _=p;
+}
