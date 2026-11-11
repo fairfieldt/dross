@@ -90,3 +90,9 @@ pub(crate) fn audio_cutoff_process_dying(p:&crate::process::Process){
     #[cfg(target_arch="aarch64")] crate::board::audio_cutoff::process_dying(p);
     #[cfg(not(target_arch="aarch64"))] let _=p;
 }
+
+/// PCIe has no runtime stop receipt. Death seals the exact epoch and retains.
+pub(crate) fn pcie_dma_process_dying(p:&crate::process::Process){
+    #[cfg(target_arch="aarch64")] crate::iommu::pcie_process_dying(p);
+    #[cfg(not(target_arch="aarch64"))] let _=p;
+}

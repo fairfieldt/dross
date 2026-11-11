@@ -1,0 +1,65 @@
+# Initial PCIe mapping boundary
+
+This proposal owns J413 PCIe0 bus1 as one Wi-Fi/Bluetooth group, SID0 on
+DART0. It uses existing SocDma, DMA_DOMAIN_CREATE and DMA_MAP operations. The
+initial grant is one use per boot, bound to an exact Process allocation and
+internal epoch1. It does not authorize a restart, unmap or reclaim.
+
+The authorized m1n1/native boot chain is trusted to provide initial DMA
+quiescence. This is an explicit initial-boot assumption, not an observation or
+a runtime stop receipt. cf379 m1n1 kboot does not itself provide a complete
+function/DART inventory or runtime drain proof. Physical45's inactive context
+snapshot supplies the fixed geometry: page14, PA36, VA32,16 SIDs/clients and
+one port. PARAMS are exactly 9ed83020/30110002/24200101/00100010. No counters,
+BME0, PERST or all-zero enabled masks are treated as a later stop proof.
+Sources and original observations: results/apple-m2/20261110-preflight/
+wifi-dma-authority/{kernel-design-1,kernel-proposal-1} and
+wifi-dart-native/native-1. Pinned register definitions are Linux fc0a0695
+apple-dart.c, io-pgtable-dart.c, pcie-apple.c and pci_regs.h.
+
+DT admission registers kernel custody without reading DART and masks
+781/782/793..824. Generic BDF attachment/config ownership covers the entire
+bus1; generic IRQ/MSI binding and raw DART mappings are denied. Profile6
+exports only the six original cold-link windows, plus a separate restricted
+SocDma capsule. Profile5/AWDO consumers are incompatible after registration.
+The trusted six-window reporter still has full raw pages; its fixed code is
+part of the TCB. Physical scope cannot enforce per-register restrictions.
+
+CREATE checks fresh power/link/clock guards around every register operation,
+all256 function slots, exact root/Wi-Fi/Bluetooth headers, conventional and
+extended capabilities, all advertised SID enable/TCR/TTBR banks, protection,
+fault and MSI/RID state before installing a new empty root. The only allowed
+absent ID is guarded ffffffff. Zero, unknown IDs, unreadable extended space,
+cycles/overlapping known capabilities, ARI forwarding, virtualization or
+message-enabled state reject before publication. Every unused SID remains
+TCR1/TTBR0; invalid RID low bits and stale invalid error residues are preserved.
+The complete config inventory is rechecked byte-for-byte, not hashed.
+
+MAP accepts only charged, unleased owned contiguous RAM. Offset/length/IOVA
+are16KiB aligned; all physical bytes must fit PA36 and the42-bit PTE format.
+IOVA0 and the complete MSI16KiB granule ffffc000..100000000 are excluded.
+The fixed aperture is [4000,ffffc000), at most16MiB and256 maps. Metadata has
+a fixed256KiB charge; table frames and Memory backing retain their own Charge.
+All fallible reservation and retained records precede visibility. Root/leaf
+installation followed by a bounded flush is table-install qualification;
+there is no endpoint DMA or cache-coherency claim.
+
+Kernel CREATE/MAP each start an intrinsic fixed2s budget. The ABI carries no
+userspace cold-link epoch deadline. The caller can reject late syscall success
+and park, but cannot claim no DART stores occurred after its earlier epoch.
+No deadline is extended or supplied by an untrusted caller.
+
+Close/death/fault closes a permanent lease bit, best-effort blocks the owned
+SID only while fresh fixed guards admit I/O, and retains all possibly visible
+maps/tables/charges until reset. A reentrant callback never spins on its own
+Gate; post-unlock repair covers the tail race. Close is not a DMA-stop receipt.
+Early events permanently refuse admission without DART reads. Even fault782
+stays masked in this mapping-only proposal. Mandatory before any firmware/BME
+integration: actual782 delivery/poison and late-ACK qualification, endpoint DMA
+and cache synchronization, reserved MSI delivery, and a separately proved
+runtime stop/restart/reclaim protocol. No USB/ASC halted predicate is reused.
+
+CPU backends model returned read/store errors and actual source custody.
+Synchronous native MMIO aborts or stalled loads are not converted into those
+Results; they may prevent a normal return. No native high/sleep admission,
+firmware, BME, MSI, endpoint IRQ, RF, GPIO, PMGR or codec write is added here.

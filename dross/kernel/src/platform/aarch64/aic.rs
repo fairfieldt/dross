@@ -87,6 +87,10 @@ pub fn configure(source: u32, _: bool) {
     // Level and implicit edge sources share the mask/ack protocol; AIC has no programmable trigger bit.
     assert!(source < controller().sources, "AIC source out of range");
 }
+pub fn mask_kernel_irq(source:u32){
+    assert!(source<controller().sources&&crate::iommu::owns_irq(source));
+    enable(source,false);
+}
 pub fn enable_kernel_irq(source: u32) {
     assert!(source < controller().sources && crate::iommu::owns_irq(source));
     enable(source, true);

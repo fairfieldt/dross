@@ -12,6 +12,7 @@ pub(crate) mod audio_cutoff;
 mod pinctrl;
 mod pcie_link_inventory;
 mod pcie_link;
+pub(crate) mod pcie_dma;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]

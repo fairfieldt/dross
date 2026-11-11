@@ -1,0 +1,115 @@
+use super::{account, policy::*};
+use dross_abi::{Error, dma};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+
+pub(crate) struct Device {
+    config: BTreeMap<u16, Vec<u32>>,
+    config_ids:BTreeMap<u16,usize>,
+    dart: Vec<u32>, port: Vec<u32>,
+    now: u64, reverse: bool, expired: bool, power: bool,
+    reads: usize, writes: Vec<(Register, u32)>, ptes: Vec<(u64, usize, u64)>,
+    fail_store: Option<usize>, fail_table: Option<usize>, table_calls: usize,
+    death_store: Option<(usize, Arc<Lease>)>,
+}
+impl Device {
+    fn new() -> Self {
+        let mut config = BTreeMap::new();
+        for (rid,id,command) in [(0,0x100c106b,2),(0x100,0x443314e4,2),(0x101,0x5f7114e4,0)] {
+            let mut words=vec![0;1024];words[0]=id;words[1]=command;
+            if rid==0 {words[1]|=0x10<<16;words[3]=1<<16;words[6]=0x10100;words[8]=0xc100c000;words[9]=0x1fff1;words[13]=0x40;words[0x40/4]=0x00420010;}
+            if rid!=0{words[1]|=0x10<<16;words[13]=0x40;words[0x40/4]=0x00020010;}
+            if rid==0x100 {words[3]=1<<23;words[4..8].copy_from_slice(&[0xc1000004,0,0xc0000004,0]);}
+            config.insert(rid,words);
+        }
+        let mut dart=vec![0;4096];dart[..4].copy_from_slice(&J413.params);
+        for sid in 0..16 {dart[0x1000/4+sid]=1;}
+        dart[0x80/4]=0x30b;dart[0x100/4]=0xf00000;dart[0x170/4]=0x1dfff677;
+        let mut port=vec![0;1024];for(o,v)in[(0x800,1),(0x804,1),(0x814,1),(0x208,1)]{port[o/4]=v}
+        port[(0x828+17*4)/4]=1;port[(0x828+18*4)/4]=2;
+        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,reads:0,writes:vec![],ptes:vec![],fail_store:None,fail_table:None,table_calls:0,death_store:None}
+    }
+}
+pub(crate) struct Memory { pa:u64,size:u64,contiguous:bool,_charge:account::Charge }
+pub(crate) struct Table { pa:u64,index:usize,_charge:account::Charge }
+pub(crate) struct Cpu { device:Arc<Mutex<Device>>, account:Arc<account::Account>, next:u64 }
+impl Backend for Cpu {
+    type Memory=Arc<Memory>;type Table=Table;type Charge=account::Charge;
+    fn now(&mut self)->u64{let mut d=self.device.lock().unwrap();d.now+=1;if d.reverse&&d.now>100{0}else if d.expired{u64::MAX-1}else{d.now}}
+    fn read(&mut self,r:Register)->Result<u32,Error>{let mut d=self.device.lock().unwrap();d.reads+=1;if let Register::Config(rid,0)=r{*d.config_ids.entry(rid).or_default()+=1}Ok(match r{Register::Power(_)=>if d.power{255}else{0},Register::Port(o)=>d.port[o as usize/4],Register::Dart(o)=>d.dart[o as usize/4],Register::Config(r,o)=>d.config.get(&r).map_or(u32::MAX,|v|v[o as usize/4])})}
+    fn store(&mut self,r:Register,value:u32)->Result<(),Error>{let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));let Register::Dart(o)=r else{panic!("no PCIe/PMGR/IRQ writes")};match o{0xc20=>d.dart[0xc00/4]&=!value,0xc00=>d.dart[0xc00/4]|=value,_=>d.dart[o as usize/4]=value};if let Some((at,lease))=&d.death_store{if *at==n{lease.close()}}if d.fail_store==Some(n){Err(Error::TimedOut)}else{Ok(())}}
+    fn metadata(&mut self,bytes:u64)->Result<Self::Charge,Error>{self.account.reserve(bytes)}
+    fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{let mut d=self.device.lock().unwrap();let n=d.table_calls;d.table_calls+=1;if d.fail_table==Some(n){return Err(Error::NoMemory)}let pa=self.next;self.next+=GRANULE;assert!(pa+GRANULE<=ceiling);Ok(Table{pa,index,_charge:self.account.reserve(GRANULE)?})}
+    fn table_index(t:&Table)->usize{t.index}fn table_physical(t:&Table)->u64{t.pa}
+    fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);self.device.lock().unwrap().ptes.push((t.pa,index,value));}
+    fn barrier(&mut self){}
+    fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{if !m.contiguous||offset.checked_add(length)?>m.size{return None}m.pa.checked_add(offset)}
+}
+pub(crate) fn make()->(Engine<Cpu>,Arc<Mutex<Device>>,Arc<account::Account>,Arc<Lease>){let d=Arc::new(Mutex::new(Device::new()));let a=account::Account::new(32<<20);let lease=Arc::new(Lease::new(7,1));(Engine::new(Cpu{device:d.clone(),account:a.clone(),next:0x800100000},J413),d,a,lease)}
+pub(crate) fn memory(a:&Arc<account::Account>,pa:u64,size:u64)->Arc<Memory>{Arc::new(Memory{pa,size,contiguous:true,_charge:a.reserve(size).unwrap()})}
+
+#[test]fn actual45_inactive_contexts_are_preserved_and_only_owned_sid_is_installed(){let(mut e,d,_,l)=make();let before=d.lock().unwrap().config.clone();e.claim(&l).unwrap();assert_eq!(e.phase(),Phase::Active);let d=d.lock().unwrap();assert_eq!(d.config,before);assert_eq!(d.dart[0xc00/4],1);assert!(d.dart[0x1004/4..0x1040/4].iter().all(|v|*v==1));assert!(d.dart[0x1404/4..0x1440/4].iter().all(|v|*v==0));assert_eq!(d.port[(0x828+17*4)/4],1);assert_eq!(d.port[(0x828+18*4)/4],2);assert!(d.writes.iter().all(|(r,_)|matches!(r,Register::Dart(0x80|0xc00|0xc20|0x1000|0x1400))));}
+#[test]fn mapping_holds_actual_account_and_memory_through_close_unmap_and_engine_drop(){let(mut e,d,a,l)=make();e.claim(&l).unwrap();let m=memory(&a,0x800800000,GRANULE);let weak=Arc::downgrade(&m);e.map(&l,m.clone(),0,GRANULE,GRANULE,dma::READ).unwrap();drop(m);assert!(weak.upgrade().is_some());assert_eq!(e.unmap(&l),Err(Error::NotSupported));assert_eq!(e.counts(),(2,1,GRANULE));assert!(d.lock().unwrap().ptes.iter().any(|(_,_,v)|v&5==5));l.close();e.seal(&l);assert_eq!(e.phase(),Phase::Sealed);let charged=a.stats()[0];drop(e);assert!(weak.upgrade().is_some());assert_eq!(a.stats()[0],charged);}
+#[test]fn every_first_transaction_store_failure_retains_without_restart(){for n in 0..initial_store_count(){let(mut e,d,a,l)=make();d.lock().unwrap().fail_store=Some(n);assert!(e.claim(&l).is_err());assert_eq!(e.phase(),Phase::Sealed);assert!(a.stats()[0]>=METADATA_BYTES+GRANULE);assert_eq!(e.claim(&l),Err(Error::Busy));}}
+#[test]fn unpublished_root_allocation_failure_returns_all_credits_without_store(){let(mut e,d,a,l)=make();d.lock().unwrap().fail_table=Some(0);assert_eq!(e.claim(&l),Err(Error::NoMemory));assert_eq!(a.stats()[0],0);assert!(d.lock().unwrap().writes.is_empty());}
+#[test]fn invalid_input_or_foreign_owner_cannot_poison_live_owner(){let(mut e,d,a,l)=make();e.claim(&l).unwrap();let m=memory(&a,0x800800000,GRANULE);let before=d.lock().unwrap().writes.len();for other in[Lease::new(8,1),Lease::new(7,2)]{assert_eq!(e.map(&other,m.clone(),0,GRANULE,GRANULE,3),Err(Error::AccessDenied));e.seal(&other);assert_eq!(e.phase(),Phase::Active)}for(iova,len)in[(0,GRANULE),(MSI_START,GRANULE),(MSI_START-GRANULE,2*GRANULE),(u64::MAX-GRANULE+1,GRANULE)]{assert_eq!(e.map(&l,m.clone(),0,len,iova,3),Err(Error::InvalidArgs));}assert_eq!(e.phase(),Phase::Active);assert_eq!(d.lock().unwrap().writes.len(),before);e.map(&l,m,0,GRANULE,GRANULE,3).unwrap();}
+#[test]fn death_before_claim_performs_no_allocation_or_hardware_store(){let(mut e,d,a,l)=make();l.close();assert_eq!(e.claim(&l),Err(Error::AccessDenied));assert_eq!(a.stats()[0],0);assert!(d.lock().unwrap().writes.is_empty());}
+#[test]fn death_during_every_initial_store_is_repaired_and_retains(){for n in 0..initial_store_count(){let(mut e,d,a,l)=make();d.lock().unwrap().death_store=Some((n,l.clone()));assert!(e.claim(&l).is_err());assert_eq!(e.phase(),Phase::Sealed);assert!(a.stats()[0]>=METADATA_BYTES+GRANULE);let d=d.lock().unwrap();assert_eq!(d.dart[0xc00/4]&1,0);assert_eq!(d.dart[0x1000/4],0);}}
+#[test]fn foreign_sid_lock_geometry_and_valid_fault_fail_before_any_store(){for case in 0..6{let(mut e,d,a,l)=make();{let mut d=d.lock().unwrap();match case{0=>d.dart[0xc00/4]=1<<15,1=>d.dart[0x1000/4+15]=2,2=>d.dart[0x1400/4+15]=1,3=>d.dart[0x208/4]=1,4=>d.dart[2]^=1<<24,_=>d.dart[0x100/4]|=1<<31}}assert!(e.claim(&l).is_err());assert!(d.lock().unwrap().writes.is_empty());assert_eq!(a.stats()[0],0);}}
+#[test]fn unknown_function_ari_virtualization_or_enabled_message_never_admits(){for case in 0..8{let(mut e,d,_,l)=make();{let mut d=d.lock().unwrap();match case{0=>{d.config.insert(0x102,vec![0;1024]);},1=>d.config.get_mut(&0).unwrap()[0x68/4]=0x20,2=>{let w=d.config.get_mut(&0x100).unwrap();w[1]|=0x10<<16;w[13]=0x40;w[0x40/4]=0x00010005;},3=>{let w=d.config.get_mut(&0x100).unwrap();w[0x100/4]=0x00010010;w[0x108/4]=1;},4=>{let w=d.config.get_mut(&0x101).unwrap();w[0x100/4]=0x0001000f;w[0x104/4]=0x80000000;},5=>{let w=d.config.get_mut(&0x101).unwrap();w[0x100/4]=0x00010013;w[0x104/4]=1;},6=>{let w=d.config.get_mut(&0x101).unwrap();w[0x100/4]=0x0001001b;w[0x104/4]=1<<16;},_=>d.config.get_mut(&0x100).unwrap()[3]=0}}assert!(e.claim(&l).is_err());assert!(d.lock().unwrap().writes.is_empty());}}
+#[test]fn capability_cycles_and_unreadable_extended_space_stop_bounded(){for case in 0..3{let(mut e,d,_,l)=make();{let mut d=d.lock().unwrap();match case{0=>d.config.get_mut(&0).unwrap()[0x40/4]|=0x4000,1=>d.config.get_mut(&0x100).unwrap()[0x100/4]=0x10010001,_=>d.config.get_mut(&0x100).unwrap()[0x100/4]=u32::MAX}}assert!(e.claim(&l).is_err());assert!(d.lock().unwrap().reads<100000);assert!(d.lock().unwrap().writes.is_empty());}}
+
+fn initial_store_count()->usize{let(mut e,d,_,l)=make();e.claim(&l).unwrap();let count=d.lock().unwrap().writes.len();assert!(count>0);count}
+
+pub(crate) fn io_counts(d:&Arc<Mutex<Device>>)->(usize,usize){let d=d.lock().unwrap();(d.reads,d.writes.len())}
+pub(crate) fn disable_power(d:&Arc<Mutex<Device>>){d.lock().unwrap().power=false}
+
+fn translated(d:&Device,iova:u64)->Option<(u64,bool,bool)>{
+ let root=((d.dart[0x1400/4]&!1)as u64)<<12;
+ let latest=|pa:u64,index:usize|d.ptes.iter().rev().find(|(p,i,_)|*p==pa&&*i==index).map(|(_,_,v)|*v).unwrap_or(0);
+ let branch=latest(root,(iova>>25)as usize);if branch&1==0{return None}
+ let mask=((1u64<<38)-1)&!0x3ff;
+ let leaf=latest((branch&mask)<<4,(iova>>14&2047)as usize);if leaf&1==0{return None}
+ Some((((leaf&mask)<<4)|(iova&(GRANULE-1)),leaf&8==0,leaf&4==0))
+}
+#[test]fn actual_pte_walk_exposes_only_owned_granules_across_child_boundary(){
+ let(mut e,d,a,l)=make();e.claim(&l).unwrap();let base=0x800800000;
+ e.map(&l,memory(&a,base,2*GRANULE),0,2*GRANULE,(1<<25)-GRANULE,dma::READ).unwrap();
+ let d=d.lock().unwrap();for at in [0,4095,4096,GRANULE-1,GRANULE,2*GRANULE-1]{assert_eq!(translated(&d,(1<<25)-GRANULE+at),Some((base+at,true,false)))}
+ for at in [0,GRANULE,(1<<25)-2*GRANULE,(1<<25)+GRANULE,MSI_START]{assert_eq!(translated(&d,at),None)}
+}
+#[test]fn post_pte_flush_failure_retains_memory_tables_and_account_after_error(){
+ let(mut e,d,a,l)=make();e.claim(&l).unwrap();let m=memory(&a,0x800800000,GRANULE);let weak=Arc::downgrade(&m);
+ {let mut d=d.lock().unwrap();d.fail_store=Some(d.writes.len());}
+ assert!(e.map(&l,m,0,GRANULE,GRANULE,3).is_err());assert_eq!(e.phase(),Phase::Sealed);assert!(weak.upgrade().is_some());
+ let credit=a.stats()[0];drop(e);assert!(weak.upgrade().is_some());assert_eq!(a.stats()[0],credit);
+}
+#[test]fn mapped_byte_limit_and_overlap_fail_without_new_exposure_or_poison(){
+ let(mut e,d,a,l)=make();e.claim(&l).unwrap();e.map(&l,memory(&a,0x800800000,MAX_MAPPED),0,MAX_MAPPED,GRANULE,3).unwrap();
+ let m=memory(&a,0x802000000,GRANULE);let before=d.lock().unwrap().ptes.len();
+ assert_eq!(e.map(&l,m,0,GRANULE,2*GRANULE,3),Err(Error::NoResources));assert_eq!(e.phase(),Phase::Active);assert_eq!(d.lock().unwrap().ptes.len(),before);
+}
+#[test]fn owned_contiguous_pa_width_and_noncontiguous_backing_are_required(){
+ for(pa,contiguous)in[((1<<36)-GRANULE,true),(1<<36,true),(0x800800001,true),(0x800800000,false)]{
+  let(mut e,d,a,l)=make();e.claim(&l).unwrap();let m=Arc::new(Memory{pa,size:2*GRANULE,contiguous,_charge:a.reserve(2*GRANULE).unwrap()});let before=d.lock().unwrap().ptes.len();
+  assert_eq!(e.map(&l,m,0,2*GRANULE,GRANULE,3),Err(Error::InvalidArgs));assert_eq!(e.phase(),Phase::Active);assert_eq!(d.lock().unwrap().ptes.len(),before);
+ }
+}
+#[test]fn algorithm_checks_every_sid_enable_bank_without_first_word_shortcut(){
+ let(_,d,a,l)=make();let profile=Profile{params:[J413.params[0],J413.params[1],J413.params[2],0x00400040]};
+ let mut e=Engine::new(Cpu{device:d.clone(),account:a.clone(),next:0x800100000},profile);
+ {let mut d=d.lock().unwrap();d.dart[..4].copy_from_slice(&profile.params);for sid in 0..64{d.dart[0x1000/4+sid]=1}d.dart[0xc04/4]=1<<31;}
+ assert!(e.claim(&l).is_err());assert!(d.lock().unwrap().writes.is_empty());assert_eq!(a.stats()[0],0);
+}
+#[test]fn regressing_or_unrepresentable_absolute_clock_never_publishes(){
+ for reverse in [false,true]{let(mut e,d,a,l)=make();{let mut d=d.lock().unwrap();d.reverse=reverse;d.expired=!reverse;}
+ assert_eq!(e.claim(&l),Err(Error::TimedOut));assert!(d.lock().unwrap().writes.is_empty());assert_eq!(a.stats()[0],0);}
+}
+
+#[test]fn complete_rid_inventory_observes_all_256_slots_and_ambiguous_absence_rejects(){
+ let(mut e,d,_,l)=make();e.claim(&l).unwrap();for rid in 0x100..=0x1ff{assert!(d.lock().unwrap().config_ids.get(&rid).copied().unwrap_or(0)>=2,"RID {rid:x}")}
+ for value in [0,0xffff0000,0x123414e4]{let(mut e,d,_,l)=make();let mut unknown=vec![0;1024];unknown[0]=value;d.lock().unwrap().config.insert(0x1ff,unknown);assert!(e.claim(&l).is_err());assert!(d.lock().unwrap().writes.is_empty());}
+}
+#[test]fn known_capability_bodies_cannot_alias_another_header(){
+ for extended in [false,true]{let(mut e,d,_,l)=make();{let mut d=d.lock().unwrap();let w=d.config.get_mut(&0).unwrap();if extended{w[0x100/4]=0x10410010;w[0x104/4]=0x00010001;}else{w[0x40/4]|=0x4400;w[0x44/4]=5;}}
+ assert!(e.claim(&l).is_err());assert!(d.lock().unwrap().writes.is_empty());}
+}

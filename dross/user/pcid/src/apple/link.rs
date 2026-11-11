@@ -2,19 +2,20 @@
 //! One bounded cold link sequence for the J413 Wi-Fi/Bluetooth group.
 //! Source: fc0a0695 pcie-apple.c setup_refclk/setup_link/setup_port;
 //! identities and source-vector checks: results/apple-m2/20261110-preflight/wifi-link/.
-//! A fixed measured BAR plan permits a read-only ChipCommon ID gate and an
-//! optional bounded EROM/OTP capture through the same READ-only BAR0 page.
-//! Requester routes, interrupts, DMA, firmware and RF remain unavailable.
+//! A fixed measured BAR plan permits a read-only ChipCommon ID gate and a
+//! bounded kernel-owned mapping-only gate through a separate exact SocDma scope.
+//! Requester route, interrupt, firmware, data and RF activation remain unavailable.
 use super::{PortState, RID2SID_ENTRIES};
 
 pub const PHY_BASE: u64 = 0x680084000;
 pub const PORT_BASE: u64 = super::PORT_BASE;
 pub const PAGE_BYTES: u64 = 4096;
-pub const PROFILE: &str = "j413-pcie-cold-link-v5";
-pub const VERSION: u64 = 5;
+pub const PROFILE: &str = "j413-pcie-cold-link-v6";
+pub const VERSION: u64 = 6;
 /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
 pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
+pub mod retained_map;
 pub use bus::BusProof;
 mod bars;
 pub use bars::{
@@ -55,7 +56,7 @@ pub struct Window {
     pub base: u64,
     pub writable: bool,
 }
-pub const WINDOWS: [Window; 8] = [
+pub const WINDOWS: [Window; 6] = [
     Window {
         name: "port",
         base: PORT_BASE,
@@ -84,16 +85,6 @@ pub const WINDOWS: [Window; 8] = [
     Window {
         name: "bar0",
         base: 0x6c1000000,
-        writable: false,
-    },
-    Window {
-        name: "dart0",
-        base: 0x681008000,
-        writable: false,
-    },
-    Window {
-        name: "dart1",
-        base: 0x681009000,
         writable: false,
     },
 ];
@@ -374,6 +365,10 @@ pub enum Phase {
     Discovered,
     DartObserving,
     DartObserved,
+    DmaPreparing,
+    DmaCreating,
+    DmaMapping,
+    DmaMapped,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {

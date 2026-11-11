@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Trusted, one-epoch J413 Wi-Fi/Bluetooth cold-link sequencer; no DMA/RF.
+//! Trusted, one-epoch J413 cold-link and retained mapping-only caller; no data/RF.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -100,59 +100,17 @@ mod target {
         }
     }
     fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
-        if engine.custody().dart_requested() {
-            let result = engine.observe_dart(deadline);
-            match result {
-                Ok(geometry) => println!(
-                    "apple-pcie-link: DART read-only geometry {geometry:?}; no translation, DMA, stop or RF admission"
-                ),
-                Err(error) => println!(
-                    "apple-pcie-link: DART STOP {error:?}; no retry, fault acknowledgement or cleanup stores"
-                ),
-            }
-            let saved = match engine.dart_capture() {
-                Some(capture) => engine.custody().publish_dart(capture),
-                None => Err(dross_rt::Error::InvalidArgs),
-            };
-            if result.is_err() || saved.is_err() {
+        match engine.map_retained_probe(deadline) {
+            Ok(proof) => println!(
+                "apple-pcie-link: retained mapping only group={:#x} IOVA={:#x} bytes={} sampled={}..{}; no BME/MSI/RID/firmware/data activation",
+                proof.group, proof.iova, proof.bytes, proof.started_ns, proof.finished_ns
+            ),
+            Err(error) => {
                 println!(
-                    "apple-pcie-link: DART private diagnostic saved={saved:?}; group retained"
+                    "apple-pcie-link: retained mapping STOP {error:?}; no retry/unmap/reclaim; reset required"
                 );
                 return;
             }
-            println!("apple-pcie-link: DART private snapshot saved/readback ACK; observation only");
-        }
-        if engine.custody().discovery_requested() {
-            let result = engine.discover(deadline);
-            match result {
-                Ok(proof) => println!(
-                    "apple-pcie-link: OBSERVED read-only discovery components={} EROM_words={} GCI={:#x} OTP_halfwords={} sampled={}..{}; group preserved, selector restored, no firmware/RF/DMA",
-                    proof.components,
-                    proof.erom_words,
-                    proof.gci_base,
-                    proof.otp_words,
-                    proof.started_ns,
-                    proof.finished_ns
-                ),
-                Err(error) => println!(
-                    "apple-pcie-link: discovery STOP {error:?}; raw diagnostic retained, no late restore/retry"
-                ),
-            }
-            let saved = match engine.discovery_capture() {
-                Some(capture) => engine.custody().publish_discovery(capture),
-                None => Err(dross_rt::Error::InvalidArgs),
-            };
-            if let Err(error) = saved {
-                println!(
-                    "apple-pcie-link: private snapshot delivery/save {error:?}; group retained"
-                );
-            }
-            if result.is_err() || saved.is_err() {
-                return;
-            }
-            println!(
-                "apple-pcie-link: private snapshot confirmed saved; data capture is not operational Wi-Fi"
-            );
         }
         if let Err(error) = engine.custody().ready() {
             println!("apple-pcie-link: ready delivery {error:?}; group retained");
@@ -164,8 +122,6 @@ mod target {
         let pins = apple_pinctrl::client::Client::new(owned.as_handle().as_raw())?;
         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
         let hardware = Native::new(seed, Pins(pins))?;
-        hardware.snapshot_admission()?;
-        hardware.dart_admission()?;
         let mut engine = Engine::new(hardware);
         let deadline = sys::clock()
             .checked_add(MAX_RUN_NS)

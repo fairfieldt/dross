@@ -2,8 +2,8 @@
 //! Exact J413 cold-link authority; no inferred DMA or radio-success grant.
 use super::pcie_inventory::layout;
 
-pub const PROFILE: &str = "j413-pcie-cold-link-v5";
-pub const VERSION: u64 = 5;
+pub const PROFILE: &str = "j413-pcie-cold-link-v6";
+pub const VERSION: u64 = 6;
 pub const PAGE: u64 = 4096;
 pub const RC_BASE: u64 = 0x680000000;
 pub const RC_BYTES: u64 = 0x100000;
@@ -19,7 +19,7 @@ pub struct Window {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inventory {
-    pub windows: [Window; 8],
+    pub windows: [Window; 6],
     pub power_domain_count: u8,
     pub pwren_binding: bool,
 }
@@ -105,18 +105,6 @@ pub fn inspect(tree: &fdt::Fdt<'_>) -> Result<Inventory, Error> {
             Window {
                 name: "bar0",
                 base: 0x6c1000000,
-                writable: false,
-            },
-            // RO pages cover common registers, all256 TCR/TTBR slots. No
-            // command, fault-ack, bypass or translation store is authorized.
-            Window {
-                name: "dart0",
-                base: 0x681008000,
-                writable: false,
-            },
-            Window {
-                name: "dart1",
-                base: 0x681009000,
                 writable: false,
             },
         ],

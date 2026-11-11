@@ -76,6 +76,7 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     #[cfg(feature="memory-retirement-fixture")]
     crate::memory::fixture::resources(fdt,text,handles);
     super::pinctrl::resources(fdt, text, handles);
+    crate::iommu::pcie_resources(fdt,text,handles);
     super::pcie_link::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
     super::gpu::resources(fdt, text, handles);

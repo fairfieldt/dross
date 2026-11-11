@@ -581,3 +581,6 @@ fn late_or_regressed_snapshot_never_rebases_the_write_deadline() {
 
 #[path = "dart_tests.rs"]
 mod dart;
+
+#[path = "retained_map_tests.rs"]
+mod retained_mapping;

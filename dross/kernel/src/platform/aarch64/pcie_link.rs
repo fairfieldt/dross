@@ -4,7 +4,7 @@
 //! bridge-window, selector and MSE-only actions. Bluetooth and one fixed4KiB
 //! BAR0 chip-register page stay read-only. ECAM/port restrictions are code
 //! restrictions within page-granular grants, not per-register kernel ACLs.
-//! Two DART parameter/stream pages are read-only; no DART register store.
+//! DART is exclusively kernel-owned; profile6 exports no DART page.
 //! No IRQ, DMA, MSI or independent PMGR/GPIO/SMC owner.
 use super::pcie_link_inventory as inventory;
 use crate::{

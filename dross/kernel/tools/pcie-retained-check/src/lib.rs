@@ -1,0 +1,40 @@
+//! Actual kernel policy, owner, bootstrap and Account with CPU-only adapters.
+extern crate alloc;
+#[path="../../../src/platform/aarch64/pcie_dma/config.rs"]pub mod config;
+#[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
+pub use policy as core;
+#[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
+#[path="../../../src/account.rs"]pub mod account;
+pub mod process{
+ use alloc::sync::Arc;
+ use ::core::sync::atomic::{AtomicBool,Ordering};
+ use dross_abi::Error;
+ pub struct Process{pub account:Arc<crate::account::Account>,pub threads:spin::Mutex<()>,pub dying:AtomicBool}
+ impl Process{
+  pub fn new(account:Arc<crate::account::Account>)->Arc<Self>{Arc::new(Self{account,threads:spin::Mutex::new(()),dying:AtomicBool::new(false)})}
+  pub fn is_dying(&self)->bool{self.dying.load(Ordering::Acquire)}
+ }
+ include!(concat!(env!("OUT_DIR"),"/publication.rs"));
+}
+pub use process::Process;
+pub mod sched{pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{None}}
+pub static REGISTERED: ::core::sync::atomic::AtomicUsize=::core::sync::atomic::AtomicUsize::new(0);
+pub static OVERLAP:spin::Mutex<Option<(u64,u64)>>=spin::Mutex::new(None);
+pub mod mem{pub fn overlaps_ram(pa:u64,len:u64)->bool{crate::OVERLAP.lock().is_some_and(|(base,size)|pa<base+size&&pa+len>base)}}
+pub mod resource{#[derive(Debug)]pub enum Kind{SocDma}#[derive(Debug)]pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
+pub mod object{
+ use alloc::sync::Arc;
+ pub enum Object{Resource(Arc<crate::resource::Resource>),Channel(Arc<crate::ipc::ChannelEnd>)}
+ pub struct Entry{pub object:Object,pub rights:u32}
+ impl Entry{pub fn with_rights(object:Object,rights:u32)->Self{Self{object,rights}}pub fn new(object:Object)->Self{Self{object,rights:dross_abi::rights::ALL}}}
+}
+pub mod ipc{
+ use alloc::{vec::Vec,sync::Arc};
+ pub struct Message{pub data:Vec<u8>,pub handles:Vec<crate::object::Entry>}
+ impl Message{pub fn new(data:Vec<u8>,handles:Vec<crate::object::Entry>)->Self{Self{data,handles}}}
+ pub struct ChannelEnd(Arc<spin::Mutex<Option<Message>>>);
+ impl ChannelEnd{pub fn pair()->(Arc<Self>,Arc<Self>){let slot=Arc::new(spin::Mutex::new(None));(Arc::new(Self(slot.clone())),Arc::new(Self(slot)))}pub fn write(&self,m:Message)->Result<(),()>{*self.0.lock()=Some(m);Ok(())}pub fn take(&self)->Message{self.0.lock().take().unwrap()}}
+}
+include!(concat!(env!("OUT_DIR"),"/modules.rs"));
+#[cfg(test)]pub(crate) mod tests;
+#[cfg(test)]mod bootstrap_tests;

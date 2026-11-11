@@ -1,0 +1,20 @@
+# PCIe retained-mapping qualification
+
+Run qualify.py with a fresh task directory under this checkout's
+`target/apple-m2/pcie-retained-check`, a primary results directory, the pinned
+bootstrap DTB, and a qualified same-checkout AArch64 init ELF. It runs the
+actual core/config/owner/Account/bootstrap sources, extracts the exact Process
+publication method, and records all commands and source identities. Native MMIO
+is replaced by a CPU backend. The hosted bootstrap uses ordinary RAM channel
+and resource doubles; it does not register a hardware group.
+
+The29 host tests include complete256-slot inventory, malformed status/graph
+and capability rejection, PA/aperture/table walks, actual Account retention,
+post-PTE error, owner death/close/fault, and reentrant close at the operation's
+last success. Two generated negative controls must fail independently when
+post-unlock repair or pre-publication backing custody is removed. AArch64,
+x86 and RISC-V kernel checks use task-owned caches; RISC-V builds its own real
+init. No guest, hardware, new opcode, runtime selector or timing claim is used.
+
+After review consumers finish, delete the task Cargo directories, generated
+control source and init ELF. Retain primary logs/receipts and source in Git.

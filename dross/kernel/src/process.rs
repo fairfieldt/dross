@@ -77,12 +77,23 @@ impl Process {
         allowed
     }
 
+    /// Fixed PCIe initial-owner publication only: caller preallocates every
+    /// object; the closure may publish immutable pointers/CAS, never I/O,
+    /// allocation, a device Gate or another Process lock.
+    #[cfg(target_arch="aarch64")]
+    pub(crate) fn pcie_initial_publish(&self,publish:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
+        let _threads=self.threads.lock();
+        if self.is_dying(){return Err(Error::AccessDenied)}
+        publish()
+    }
+
     pub fn is_dying(&self)->bool{self.dying.load(Ordering::Acquire)}
     /// Close thread publication first, then notify fixed actuator hooks outside
     /// process/handle/runqueue locks. The flag never clears for this exact Arc.
     pub(crate) fn begin_dying(&self)->bool{
         let idle={let _threads=self.threads.lock();self.dying.store(true,Ordering::Release);self.live.load(Ordering::Acquire)==0};
-        crate::platform::audio_cutoff_process_dying(self);idle
+        crate::platform::audio_cutoff_process_dying(self);
+        crate::platform::pcie_dma_process_dying(self);idle
     }
     pub fn live_threads(&self) -> u32 {
         self.live.load(Ordering::Acquire)
@@ -189,6 +200,7 @@ impl Process {
         };
         if last {
             crate::platform::audio_cutoff_process_dying(self);
+        crate::platform::pcie_dma_process_dying(self);
             self.release_references();
         }
     }

@@ -28,6 +28,10 @@ pub fn init_cpu() {
 pub fn configure(source: u32, edge: bool) {
     if APPLE.load(Ordering::Acquire) { aic::configure(source, edge) } else { gic::configure(source, edge) }
 }
+pub fn mask_reserved_dart_irq(source:u32){
+    assert!(APPLE.load(Ordering::Acquire));
+    aic::mask_kernel_irq(source);
+}
 pub fn enable_dart_irq(source: u32) {
     assert!(APPLE.load(Ordering::Acquire));
     aic::enable_kernel_irq(source);

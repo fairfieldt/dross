@@ -36,12 +36,12 @@ fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> u64 {
     groups.push(Arc::new(Group { master, streams, irq, busy: AtomicBool::new(false), failed: AtomicBool::new(false) }));
     index
 }
-pub fn present() -> bool { !GROUPS.lock().is_empty() }
-pub fn bdf_kernel_owned(_: u16) -> bool { false }
+pub fn present() -> bool { pcie::present() || !GROUPS.lock().is_empty() }
+pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
 pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {
-    GROUPS.lock().iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
+    pcie::kernel_mmio_owned(phys,len) || GROUPS.lock().iter().any(|g| g.streams.iter().any(|&(base, _)| phys < base + 0x4000 && phys.saturating_add(len) > base))
 }
-pub fn owns_irq(source: u32) -> bool { GROUPS.lock().iter().any(|g| g.irq == source) }
+pub fn owns_irq(source: u32) -> bool { pcie::owns_irq(source) || GROUPS.lock().iter().any(|g| g.irq == source) }
 
 #[derive(Clone, Copy)]
 struct Stream { base: u64, sid: u32 }
@@ -81,9 +81,9 @@ struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
 struct State { tables: Vec<Table>, mappings: Vec<Mapping> }
 // A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
 static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
-pub struct Domain { group: Arc<Group>, streams: Vec<Stream>, state: Mutex<State> }
+struct LegacyDomain { group: Arc<Group>, streams: Vec<Stream>, state: Mutex<State> }
 
-impl Domain {
+impl LegacyDomain {
     pub fn new() -> Result<Self, Error> { Err(Error::NotFound) }
     pub fn attach(&self, _: u16) -> Result<(), Error> { Err(Error::NotSupported) }
 
@@ -197,7 +197,7 @@ impl Domain {
         Ok(())
     }
 }
-impl Drop for Domain {
+impl Drop for LegacyDomain {
     fn drop(&mut self) {
         for stream in &self.streams { stream.disable(); let _ = stream.flush(); }
         let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
@@ -207,6 +207,7 @@ impl Drop for Domain {
 }
 
 pub fn handle_fault(source: u32) -> bool {
+    if pcie::handle_fault(source) { return true; }
     let groups = GROUPS.lock();
     let Some(group) = groups.iter().find(|g| g.irq == source) else { return false; };
     group.failed.store(true, Ordering::Release);
@@ -219,4 +220,22 @@ pub fn handle_fault(source: u32) -> bool {
         crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
     }
     true
+}
+
+use crate::board::pcie_dma as pcie;
+pub(crate) use pcie::{resources as pcie_resources,process_dying as pcie_process_dying};
+enum DomainKind {Legacy(LegacyDomain),Pcie(pcie::View)}
+pub struct Domain(DomainKind);
+impl Domain {
+    pub fn new()->Result<Self,Error>{LegacyDomain::new().map(|d|Self(DomainKind::Legacy(d)))}
+    pub fn new_platform_for(p:&Arc<crate::process::Process>,device:u64)->Result<Self,Error>{
+        if device==pcie::SCOPE{return pcie::View::create(p,device).map(|v|Self(DomainKind::Pcie(v)))}
+        LegacyDomain::new_platform(device).map(|d|Self(DomainKind::Legacy(d)))
+    }
+    pub fn retained_pcie(&self)->bool{matches!(self.0,DomainKind::Pcie(_))}
+    pub fn authorize(&self,p:&crate::process::Process)->Result<(),Error>{match &self.0{DomainKind::Legacy(_)=>Ok(()),DomainKind::Pcie(v)=>v.authorize(p)}}
+    pub fn attach(&self,bdf:u16)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.attach(bdf),DomainKind::Pcie(_)=>Err(Error::NotSupported)}}
+    pub fn map_for(&self,p:&crate::process::Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.map(m,o,l,i,f),DomainKind::Pcie(v)=>v.map(p,m,o,l,i,f)}}
+    pub fn unmap(&self,i:u64,l:u64)->Result<(),Error>{match &self.0{DomainKind::Legacy(d)=>d.unmap(i,l),DomainKind::Pcie(_)=>Err(Error::NotSupported)}}
+    pub fn close_for(&self,p:&crate::process::Process){if let DomainKind::Pcie(v)=&self.0{v.close_for(p)}}
 }

@@ -1,0 +1,26 @@
+use std::{path::PathBuf,fs};
+fn main(){
+ let root=PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..").canonicalize().unwrap();
+ let process=root.join("src/process.rs");let text=fs::read_to_string(&process).unwrap();
+ let a=text.find("    pub(crate) fn pcie_initial_publish").unwrap();
+ let b=a+text[a..].find("\n    pub fn is_dying").unwrap();
+ let method=&text[a..b];
+ let out=PathBuf::from(std::env::var("OUT_DIR").unwrap());
+ fs::write(out.join("publication.rs"),format!("impl Process{{\n{method}\n}}\n")).unwrap();
+ println!("cargo:rerun-if-changed={}",process.display());
+ let a64=root.join("src/platform/aarch64");
+ let modules=format!(r#"
+ pub mod board {{
+  #[path={layout:?}]pub mod layout;
+  pub mod pcie_inventory{{pub use super::layout;}}
+  #[path={link:?}]pub mod pcie_link_inventory;
+  pub mod pcie_dma{{
+   pub use crate::policy as core;
+   #[path={capsule:?}]pub mod capsule;
+   pub mod native{{pub fn register(){{crate::REGISTERED.fetch_add(1,::core::sync::atomic::Ordering::SeqCst);}}}}
+   #[path={bootstrap:?}]pub mod bootstrap;
+  }}
+ }}
+ "#,layout=a64.join("pcie_inventory/layout.rs"),link=a64.join("pcie_link_inventory.rs"),capsule=a64.join("pcie_dma/capsule.rs"),bootstrap=a64.join("pcie_dma/bootstrap.rs"));
+ fs::write(out.join("modules.rs"),modules).unwrap();
+}

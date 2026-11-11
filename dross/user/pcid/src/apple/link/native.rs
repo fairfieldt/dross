@@ -16,10 +16,10 @@ use pcid::apple::{
 #[cfg(target_arch = "aarch64")]
 #[path = "command.rs"]
 mod command;
-#[path = "native_dart.rs"]
-mod dart;
-#[path = "native_discovery.rs"]
-mod discovery;
+#[path = "dma_call.rs"]
+pub(crate) mod dma_call;
+#[path = "native_map.rs"]
+mod retained_map;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -69,6 +69,15 @@ fn metadata(bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
     }
     Ok(parsed)
 }
+pub(crate) fn dma_descriptor(bytes: &[u8], count: usize) -> Result<Bootstrap, Error> {
+    // Bootstrap::parse by itself truncates unmatched attachment annotations.
+    // The actual raw-message cardinality/uniqueness gate must run first.
+    let meta = metadata(bytes, count)?;
+    if !link::retained_map::descriptor(&meta) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(meta)
+}
 fn take(seed: &mut owned::Message, meta: &Bootstrap, name: &str) -> Result<OwnedHandle, Error> {
     let at = meta
         .handles
@@ -90,13 +99,28 @@ fn seed_roles(meta: &Bootstrap) -> bool {
     meta.handles.iter().all(|v| {
         matches!(
             v.0.as_str(),
-            "hardware" | "pmgr" | "pinctrl" | "radio" | "ready" | "snapshot" | "dart-snapshot"
+            "hardware" | "dma" | "pmgr" | "pinctrl" | "radio" | "ready"
         )
-    }) && !(meta.handles.iter().any(|h| h.0 == "snapshot")
-        && meta.handles.iter().any(|h| h.0 == "dart-snapshot"))
-        && ["hardware", "pmgr", "pinctrl", "radio"]
-            .iter()
-            .all(|name| meta.handles.iter().any(|v| v.0 == *name))
+    }) && ["hardware", "dma", "pmgr", "pinctrl", "radio"]
+        .iter()
+        .all(|name| meta.handles.iter().any(|v| v.0 == *name))
+}
+
+fn link_descriptor(meta: &Bootstrap) -> bool {
+    meta.handles.len() == link::WINDOWS.len()
+        && meta.values.len() == 19
+        && meta.value_u64("chip") == Some(0x8112)
+        && meta.value("board") == Some("apple,j413")
+        && meta.value("profile") == Some(link::PROFILE)
+        && meta.value_u64("version") == Some(link::VERSION)
+        && meta.value("radio-power-provenance") == Some("pinned-j413-source-smc13")
+        && matches!(meta.value_u64("radio-power-dtb-binding"), Some(0 | 1))
+        && matches!(meta.value_u64("power-domain-bindings"), Some(1 | 2))
+        && link::WINDOWS.iter().enumerate().all(|(index, w)| {
+            meta.handles[index].0 == w.name
+                && meta.value_u64(&format!("{}-base", w.name)) == Some(w.base)
+                && meta.value_u64(&format!("{}-size", w.name)) == Some(link::PAGE_BYTES)
+        })
 }
 
 struct MmioPage {
@@ -243,8 +267,7 @@ pub struct Seed {
     pub pinctrl: Option<OwnedHandle>,
     pub radio: OwnedHandle,
     pub ready: Option<OwnedHandle>,
-    pub snapshot: Option<OwnedHandle>,
-    pub dart_snapshot: Option<OwnedHandle>,
+    pub dma: OwnedHandle,
 }
 
 /// The fixed sizing path revalidates link, identity, the fixed bus tuple and
@@ -437,7 +460,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 4 | 5 | 6) {
+        if !matches!(seed.handle_count(), 5 | 6) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -454,16 +477,7 @@ impl Seed {
             } else {
                 None
             },
-            dart_snapshot: if meta.handles.iter().any(|v| v.0 == "dart-snapshot") {
-                Some(take(&mut seed, &meta, "dart-snapshot")?)
-            } else {
-                None
-            },
-            snapshot: if meta.handles.iter().any(|v| v.0 == "snapshot") {
-                Some(take(&mut seed, &meta, "snapshot")?)
-            } else {
-                None
-            },
+            dma: take(&mut seed, &meta, "dma")?,
         };
         for c in [
             &out.capsule,
@@ -476,11 +490,8 @@ impl Seed {
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
         }
-        if let Some(c) = &out.dart_snapshot {
-            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
-        }
-        if let Some(c) = &out.snapshot {
-            channel(c, rights::READ | rights::WRITE | rights::WAIT)?;
+        if info(out.dma.as_handle().as_raw())?[..2] != [2, rights::ALL as u64] {
+            return Err(Error::AccessDenied);
         }
         Ok(out)
     }
@@ -493,8 +504,8 @@ pub struct Native<P> {
     radio: apple_smc::radio::Client,
     pins: P,
     ready: Option<OwnedHandle>,
-    snapshot: Option<OwnedHandle>,
-    dart_snapshot: Option<OwnedHandle>,
+    dma: dma_call::Caller<dma_call::Syscalls>,
+    _dma_capsule: OwnedHandle,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -506,8 +517,7 @@ impl<P: PinCtrl> Native<P> {
             pinctrl,
             radio,
             ready,
-            snapshot,
-            dart_snapshot,
+            dma,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
         // pinctrl Client before supplying P; no duplicate raw owner or alias.
@@ -522,17 +532,12 @@ impl<P: PinCtrl> Native<P> {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(message.bytes(), message.handle_count())?;
-        if meta.values.len() != 23
-            || meta.value_u64("chip") != Some(0x8112)
-            || meta.value("board") != Some("apple,j413")
-            || meta.value("profile") != Some(link::PROFILE)
-            || meta.value_u64("version") != Some(link::VERSION)
-            || meta.value("radio-power-provenance") != Some("pinned-j413-source-smc13")
-            || !matches!(meta.value_u64("radio-power-dtb-binding"), Some(0 | 1))
-            || !matches!(meta.value_u64("power-domain-bindings"), Some(1 | 2))
-        {
+        if !link_descriptor(&meta) {
             return Err(Error::InvalidArgs);
         }
+        let dma_capsule = dma;
+        let dma_authority = retained_map::receive_dma(&dma_capsule)?;
+        let dma = dma_call::Caller::new(dma_authority, dma_call::Syscalls::default())?;
         let mut pages = Vec::new();
         for w in link::WINDOWS {
             if meta.value_u64(&format!("{}-base", w.name)) != Some(w.base)
@@ -558,8 +563,8 @@ impl<P: PinCtrl> Native<P> {
             radio: radio_client,
             pins,
             ready,
-            snapshot,
-            dart_snapshot,
+            dma,
+            _dma_capsule: dma_capsule,
             trace: {
                 let mut trace = Vec::new();
                 trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
@@ -850,7 +855,7 @@ mod tests {
     #[test]
     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
         let mut text = alloc::string::String::from(
-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v5\nversion 5\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v6\nversion 6\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
         );
         for w in link::WINDOWS {
             text.push_str(&format!(
@@ -862,8 +867,29 @@ mod tests {
                 link::PAGE_BYTES
             ));
         }
+        for (old, wrong) in [
+            ("j413-pcie-cold-link-v6", "j413-pcie-cold-link-v5"),
+            ("version 6", "version 5"),
+            ("chip 33042", "chip 33041"),
+            ("apple,j413", "apple,j415"),
+            ("radio-power-dtb-binding 0", "radio-power-dtb-binding 2"),
+            ("power-domain-bindings 1", "power-domain-bindings 0"),
+        ] {
+            let changed = text.replace(old, wrong);
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+        }
+        let extra = format!("{text}@dart0\ndart0-base 27934064640\ndart0-size 4096\n");
+        assert!(!link_descriptor(&metadata(extra.as_bytes(), 7).unwrap()));
+        for window in link::WINDOWS {
+            let changed = text.replace(
+                &format!("{}-size 4096", window.name),
+                &format!("{}-size 8192", window.name),
+            );
+            assert!(!link_descriptor(&metadata(changed.as_bytes(), 6).unwrap()));
+        }
         let meta = metadata(text.as_bytes(), link::WINDOWS.len()).unwrap();
-        assert_eq!(meta.values.len(), 23);
+        assert_eq!(meta.values.len(), 19);
+        assert!(link_descriptor(&meta));
         assert_eq!(meta.value("profile"), Some(link::PROFILE));
         assert_eq!(meta.value_u64("version"), Some(link::VERSION));
         assert_eq!(meta.value_u64("radio-power-dtb-binding"), Some(0));
@@ -901,41 +927,26 @@ mod tests {
         );
     }
     #[test]
-    fn optional_private_snapshot_does_not_substitute_hardware_owners() {
-        let owners = "@hardware\n@pmgr\n@pinctrl\n@radio\n";
-        for extras in ["", "@ready\n", "@snapshot\n", "@ready\n@snapshot\n"] {
-            let text = format!("{owners}{extras}");
+    fn fixed_dma_role_never_substitutes_mechanism_owners_or_accepts_old_collectors() {
+        let owners = "@hardware\n@dma\n@pmgr\n@pinctrl\n@radio\n";
+        for extra in ["", "@ready\n"] {
+            let text = format!("{owners}{extra}");
             assert!(seed_roles(
-                &metadata(text.as_bytes(), 4 + extras.lines().count()).unwrap()
+                &metadata(text.as_bytes(), text.lines().count()).unwrap()
             ));
         }
-        for missing in ["hardware", "pmgr", "pinctrl", "radio"] {
-            let text = owners.replace(&format!("@{missing}\n"), "") + "@snapshot\n";
+        for missing in ["hardware", "dma", "pmgr", "pinctrl", "radio"] {
+            let text = owners.replace(&format!("@{missing}\n"), "");
             assert!(!seed_roles(&metadata(text.as_bytes(), 4).unwrap()));
         }
-        assert!(!seed_roles(
-            &metadata(format!("{owners}@unknown\n").as_bytes(), 5).unwrap()
-        ));
-        assert!(metadata(format!("{owners}@snapshot\n@snapshot\n").as_bytes(), 6).is_err());
-    }
-}
-
-#[cfg(test)]
-mod dart_seed_tests {
-    use super::*;
-    #[test]
-    fn distinct_dart_endpoint_never_aliases_or_substitutes_otp_or_mechanism_owners() {
-        let owners = "@hardware\n@pmgr\n@pinctrl\n@radio\n";
-        for extra in ["@dart-snapshot\n", "@ready\n@dart-snapshot\n"] {
+        for extra in [
+            "@snapshot\n",
+            "@dart-snapshot\n",
+            "@irq\n",
+            "@resource/dma\n",
+        ] {
             let text = format!("{owners}{extra}");
-            let count = text.lines().count();
-            assert!(seed_roles(&metadata(text.as_bytes(), count).unwrap()));
-        }
-        let text = format!("{owners}@snapshot\n@dart-snapshot\n");
-        assert!(!seed_roles(&metadata(text.as_bytes(), 6).unwrap()));
-        for role in ["hardware", "pmgr", "pinctrl", "radio"] {
-            let text = owners.replace(&format!("@{role}\n"), "") + "@dart-snapshot\n";
-            assert!(!seed_roles(&metadata(text.as_bytes(), 4).unwrap()));
+            assert!(!seed_roles(&metadata(text.as_bytes(), 6).unwrap()));
         }
     }
 }

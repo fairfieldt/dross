@@ -1643,6 +1643,15 @@ impl Memory {
     }
 
     /// RAM the kernel can copy (not device registers or the framebuffer).
+    /// Kernel-only proof for initial PCIe DMA. Borrowed/leased views, pagers,
+    /// COW/shared pages and MMIO cannot grant backing custody to this path.
+    #[cfg(target_arch="aarch64")]
+    pub(crate) fn owned_contiguous_dma_range(&self, offset:u64, length:u64)->Option<u64>{
+        if self._charge.is_none() || self._lease.is_some() || length==0
+            || offset.checked_add(length)? > self.size { return None; }
+        match self.kind { Kind::Contiguous(pa)=>pa.checked_add(offset), _=>None }
+    }
+
     pub fn is_ram(&self) -> bool {
         match &self.kind {
             Kind::Slice(source, _) => source.is_ram(),

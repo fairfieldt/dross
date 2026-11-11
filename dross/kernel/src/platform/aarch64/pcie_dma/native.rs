@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Fixed J413 one-use initial-boot owner. It never exports DART/IRQ views.
+use alloc::sync::Arc;
+use core::arch::asm;
+use spin::Once;
+use dross_abi::{Error, io};
+use crate::{account, mem, memory::Memory, process::Process};
+use super::core::{self as policy, Backend, Engine, Register};
+
+use super::owner;
+static GROUP: Once<owner::Group<Native>> = Once::new();
+pub(super) fn register() {
+    // Device mapping allocation only. No device read or DART access here.
+    GROUP.call_once(|| owner::Group::new(Engine::new(Native {
+        power: mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
+        root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),
+        dart:mem::map_mmio(0x681008000,16384),
+    },policy::J413)));
+    for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
+}
+pub fn present()->bool{GROUP.get().is_some()}
+pub fn kernel_mmio_owned(pa:u64,len:u64)->bool{present()&&pa<0x68100c000&&pa.saturating_add(len)>0x681008000}
+pub fn bdf_kernel_owned(bdf:u16)->bool{present()&&(0x100..=0x1ff).contains(&bdf)}
+pub fn owns_irq(source:u32)->bool{present()&&(matches!(source,781|782)||(793..825).contains(&source))}
+pub fn process_dying(p:&Process){if let Some(g)=GROUP.get(){g.process_dying(p)}}
+pub fn handle_fault(source:u32)->bool{
+    if !owns_irq(source){return false}
+    GROUP.get().unwrap().fault();true // AIC already masked; no ACK/unmask.
+}
+pub struct View(owner::View<Native>);
+impl View{
+    pub fn create(p:&Arc<Process>,device:u64)->Result<Self,Error>{owner::View::create(GROUP.get().ok_or(Error::NotFound)?,p,device).map(Self)}
+    pub fn authorize(&self,p:&Process)->Result<(),Error>{self.0.authorize(p)}
+    pub fn map(&self,p:&Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{self.0.map(p,m,o,l,i,f)}
+    pub fn close_for(&self,p:&Process){self.0.close_for(p)}
+}
+
+pub struct Table { physical:u64,index:usize,_charge:account::Charge }
+impl Drop for Table {fn drop(&mut self){mem::free_phys(self.physical,4)}}
+struct Native {power:u64,port:u64,root:u64,bus:u64,dart:u64}
+impl Backend for Native {
+    type Memory=Arc<Memory>;type Table=Table;type Charge=account::Charge;
+    fn now(&mut self)->u64 {crate::time::now_ns()}
+    fn read(&mut self,r:Register)->Result<u32,Error> {
+        let address=match r {
+            Register::Power(o) if [0x198,0x1a8,0x348,0x400].contains(&o)=>self.power+o as u64,
+            Register::Port(o) if o<4096&&o%4==0=>self.port+o as u64,
+            Register::Config(0,o) if o<=0xffc&&o%4==0=>self.root+o as u64,
+            Register::Config(rid,o) if (0x100..=0x1ff).contains(&rid)&&o<=0xffc&&o%4==0=>self.bus+(rid as u64-0x100)*4096+o as u64,
+            Register::Dart(o) if o<16384&&o%4==0=>self.dart+o as u64,
+            _=>return Err(Error::AccessDenied),
+        };
+        io::device_fence();let value=io::read32(address);io::device_fence();Ok(value)
+    }
+    fn store(&mut self,r:Register,value:u32)->Result<(),Error> {
+        let Register::Dart(o @ (0x80|0xc00|0xc20|0x1000|0x1400))=r else{return Err(Error::AccessDenied)};
+        io::device_fence();io::write32(self.dart+o as u64,value);io::device_fence();Ok(())
+    }
+    fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
+    fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
+        let charge=account::current().reserve(policy::GRANULE)?;
+        let physical=mem::alloc_phys(4,policy::GRANULE,ceiling).ok_or(Error::NoMemory)?;
+        mem::zero_phys(physical,4);
+        Ok(Table{physical,index,_charge:charge})
+    }
+    fn table_index(t:&Table)->usize{t.index}
+    fn table_physical(t:&Table)->u64{t.physical}
+    fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);unsafe{((mem::virt(t.physical)+index as u64*8)as*mut u64).write_volatile(value)}}
+    fn barrier(&mut self){unsafe{asm!("dsb sy",options(nostack,preserves_flags))}}
+    fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
+}

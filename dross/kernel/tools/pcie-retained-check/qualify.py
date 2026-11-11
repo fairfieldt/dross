@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Source-bound host/cross qualification; never accesses a physical device."""
+import argparse, hashlib, json, os, shlex, shutil, subprocess, time
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[4]
+GROUPS=('dross/kernel','dross/abi','dross/bootinfo','dross/pmm','dross/acpi','dross/acpi-runtime','dross/user/rt','dross/user/init','dross/user/deck-power')
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def freeze():
+ files={ROOT/p for p in ('dross/Cargo.toml','dross/Cargo.lock','dross/.cargo/config.toml','dross/user/user.ld')}
+ for group in GROUPS:
+  files.update(p for p in (ROOT/group).rglob('*') if p.is_file() and not {'target','__pycache__'}.intersection(p.relative_to(ROOT/group).parts))
+ return {str(p.relative_to(ROOT)):sha(p) for p in sorted(files)}
+def coverage(work,sources):
+ owned={};generated={};external={};missing=[]
+ for dep in work.rglob('*.d'):
+  text=dep.read_text(errors='replace').split('\n\n',1)[0].replace('\\\n',' ')
+  if ': 'not in text:continue
+  for raw in shlex.split(text.split(': ',1)[1]):
+   p=Path(raw);p=(ROOT/'dross'/p if not p.is_absolute()else p).resolve()
+   if not p.is_file():continue
+   if p.is_relative_to(work):generated[str(p.relative_to(work))]=sha(p)
+   elif p.is_relative_to(ROOT):
+    rel=str(p.relative_to(ROOT));owned[rel]=sha(p)
+    if sources.get(rel)!=owned[rel]:missing.append(rel)
+   else:external[str(p)]=sha(p)
+ if missing:raise RuntimeError(f'unbound compiler inputs: {sorted(set(missing))}')
+ return {'workspace':owned,'generated':generated,'external':external,'missing':missing}
+def main():
+ ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--work',type=Path,required=True);ap.add_argument('--results',type=Path,required=True);ap.add_argument('--dtb',type=Path,required=True);ap.add_argument('--a64-init',type=Path,required=True);a=ap.parse_args()
+ work=a.work.resolve();namespace=(ROOT/'target/apple-m2/pcie-retained-check').resolve()
+ if work==namespace or not work.is_relative_to(namespace) or work.exists():raise SystemExit('work must be a fresh child of this checkout target/apple-m2/pcie-retained-check')
+ a.results.mkdir(parents=True,exist_ok=True);work.mkdir(parents=True)
+ if sha(a.dtb)!='b1ad35f2a9b8b012112429e0c789261dc37d88bec2c24d3d1df291f1530d2577':raise SystemExit('wrong mandatory bootstrap DTB fixture')
+ init=a.a64_init.resolve();raw=init.read_bytes()
+ if raw[:4]!=b'\x7fELF' or int.from_bytes(raw[18:20],'little')!=183:raise SystemExit('A64 init must be a real AArch64 ELF')
+ before=freeze();inputs={str(p.resolve()):sha(p) for p in (a.dtb,init)};records=[]
+ def run(label,cmd,env=None,expected=0,marker=None):
+  t=time.monotonic();path=a.results/(label+'.log')
+  with path.open('w')as log:r=subprocess.run(cmd,cwd=ROOT/'dross',env=env,stdout=log,stderr=subprocess.STDOUT,timeout=180)
+  text=path.read_text();ok=r.returncode==expected and (marker is None or marker in text)
+  record={'label':label,'command':list(map(str,cmd)),'cwd':str(ROOT/'dross'),'status':r.returncode,'expected':expected,'seconds':time.monotonic()-t,'passed':ok,'log_sha256':sha(path)};records.append(record)
+  (a.results/(label+'.json')).write_text(json.dumps(record,indent=2)+'\n')
+  if not ok:raise RuntimeError(f'{label}: qualification failed; see {path}')
+ env=os.environ.copy();env['DROSS_PCIE_TEST_DTB']=str(a.dtb.resolve());env['DROSS_A64_INIT']=str(init)
+ host=['cargo','test','--offline','--locked','--manifest-path',str(ROOT/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'host-cargo')]
+ run('host',host+['--','--test-threads=1'],env,marker='29 passed; 0 failed; 0 ignored')
+ # Actual source negative controls, never production changes or runtime knobs.
+ control=work/'control';shutil.copytree(ROOT/'dross/kernel',control/'dross/kernel',ignore=shutil.ignore_patterns('target','__pycache__'))
+ shutil.copytree(ROOT/'dross/abi',control/'dross/abi')
+ owner=control/'dross/kernel/src/platform/aarch64/pcie_dma/owner.rs';text=owner.read_text();needle='if lease.closing.load(Ordering::Acquire){self.engine.lock().seal(lease);return Err(Error::AccessDenied)}';assert text.count(needle)==1;owner.write_text(text.replace(needle,'if false && lease.closing.load(Ordering::Acquire){self.engine.lock().seal(lease);return Err(Error::AccessDenied)}'))
+ core=control/'dross/kernel/src/platform/aarch64/pcie_dma/core.rs';text=core.read_text();hold='        state.mappings.push(Mapping { _memory: memory, iova, length });';assert text.count(hold)==1;text=text.replace(hold,'        // Negative control: backing custody deferred until success.');needle='''        if result.is_err() || !lease.live() { self.seal(lease); return result.and(Err(Error::AccessDenied)); }
+        Ok(())''';assert text.count(needle)==1;text=text.replace(needle,needle.replace('        Ok(())','        self.state.as_mut().unwrap().mappings.push(Mapping { _memory: memory, iova, length });\n        Ok(())'));core.write_text(text)
+ controls={str(p.relative_to(control)):sha(p) for p in (owner,core)}
+ controlcmd=['cargo','test','--offline','--locked','--manifest-path',str(control/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'control-cargo')]
+ for label,test in [('control-tail','callback_after_final_success_under_gate_repairs_before_return'),('control-custody','post_pte_flush_failure_retains_memory_tables_and_account_after_error')]:
+  run(label,controlcmd+[test,'--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ cargo=['cargo','check','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','dross','--features','audit-test','--target-dir',str(work/'kernel-cargo')]
+ run('a64',cargo+['--target','aarch64-unknown-none'],env)
+ run('x86',cargo+['--target','x86_64-unknown-none'],env)
+ rvtarget='riscv64gc-unknown-none-elf';rvcargo=work/'rv-cargo'
+ run('rv-init',['cargo','build','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','init','--target',rvtarget,'--release','--target-dir',str(rvcargo)],env)
+ rvinit=rvcargo/rvtarget/'release/init';rv=rvinit.read_bytes();assert rv[:4]==b'\x7fELF' and int.from_bytes(rv[18:20],'little')==243
+ env['DROSS_RV_INIT']=str(rvinit);run('rv',cargo+['--target',rvtarget],env)
+ depinfo=coverage(work,before)
+ (a.results/'depinfo.json').write_text(json.dumps(depinfo,indent=2)+'\n')
+ after=freeze();changes=[p for p in before.keys()|after.keys() if before.get(p)!=after.get(p)]
+ assert not changes and all(sha(Path(p))==v for p,v in inputs.items())
+ (a.results/'sources.json').write_text(json.dumps(before,indent=2)+'\n')
+ result={'passed':True,'root':str(ROOT),'work':str(work),'tool_sha256':sha(Path(__file__)),'sources_sha256':sha(a.results/'sources.json'),'source_count':len(before),'actual_depinfo_workspace_count':len(depinfo['workspace']),'depinfo_sha256':sha(a.results/'depinfo.json'),'source_changes':changes,'inputs':inputs,'commands':records,'control_sources':controls,'rv_init_sha256':sha(rvinit),'scope':'actual-source CPU table/owner/Account/bootstrap policy and cross typechecks only; no physical MMIO, endpoint DMA, IRQ delivery or stop proof'}
+ (a.results/'acceptance.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'passed':True,'acceptance':str(a.results/'acceptance.json')}))
+if __name__=='__main__':main()

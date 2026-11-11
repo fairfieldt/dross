@@ -1,0 +1,12 @@
+[package]
+name = "pcie-retained-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[workspace]
+[dependencies]
+dross-abi = { path = "../../../abi" }
+spin = "0.10"
+fdt = "0.1.5"
+[features]
+audit-test = []
