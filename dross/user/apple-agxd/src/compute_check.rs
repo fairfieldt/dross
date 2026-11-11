@@ -78,22 +78,90 @@ fn payload(b: &Bootstrap) -> Result<Vec<u8>, Error> {
     println!("agx compute: pinned Mesa fill payload sha256={digest:x}");
     Ok(bytes)
 }
+/// Called only after this epoch's queue produced an event while our pending
+/// submission vote is still held. Early ASC/PPL readiness is insufficient.
+fn fault_after_job(b: &Bootstrap) -> Result<Option<apple_agx::fault::Fault>, Error> {
+    let memory = b.handle("gpu-fault-after-job").ok_or(Error::NotFound)?;
+    if b.value_u64("gpu-fault-after-job-base") != Some(0x204017000)
+        || b.value_u64("gpu-fault-after-job-size") != Some(4096)
+        || sys::mem_size(memory)? != 4096
+    {
+        return Err(Error::InvalidArgs);
+    }
+    let at = sys::vm_map(memory, 0, 4096, 0, vm::READ)?;
+    let word = io::read64(at + 0x30);
+    sys::vm_unmap(at, 4096)?;
+    let fault = apple_agx::fault::g14g(word);
+    println!("agx compute: post-job fault-status={word:#x} decoded={fault:?}");
+    Ok(fault)
+}
 impl Check {
     fn run(
         &mut self,
         b: &Bootstrap,
         report: &Preflight,
+        identity: apple_agx::identity::Identity,
         space: Rc<RefCell<Uat>>,
         graph: &mut Graph,
         kit: &mut apple_rtkit::Rtkit,
     ) -> Result<(), Error> {
         let bytes = payload(b)?;
         let payload = Payload::parse(&bytes).map_err(|_| Error::InvalidArgs)?;
+        {
+            let memory = space.borrow();
+            let mut a = alloc::vec![0; apple_agx::bootstrap::HW_CAL_A_BYTES];
+            let mut c = alloc::vec![0; apple_agx::bootstrap::HW_CAL_B_BYTES];
+            let mut globals = alloc::vec![0; apple_agx::bootstrap::GLOBALS_BYTES];
+            memory.read_bytes(graph.calibration_a(), 0, &mut a)?;
+            memory.read_bytes(graph.calibration_b(), 0, &mut c)?;
+            memory.read_bytes(graph.globals(), 0, &mut globals)?;
+            let calibration = protocol(apple_agx::params::Calibration::decode(&a, &c, &globals))?;
+            let parameters = protocol(apple_agx::params::Parameters::new(identity, calibration))?;
+            println!(
+                "agx compute: actual G14G mask={:#x}, calibrated max={}kHz soft-faults={} params={}B sha256={:x}; no renderer admission",
+                identity.core_mask,
+                calibration.max_frequency_khz,
+                calibration.shader_soft_faults,
+                parameters.bytes().len(),
+                Sha256::digest(parameters.bytes())
+            );
+        }
+        let timestamp = b.handle("timestamp").ok_or(Error::NotFound)?;
+        let cpu_before = sys::clock();
+        let physical_before = sys::device_timestamp(timestamp)?;
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10));
+        let physical_after = sys::device_timestamp(timestamp)?;
+        let cpu_after = sys::clock();
+        let elapsed = physical_after
+            .checked_sub(physical_before)
+            .ok_or(Error::OutOfRange)?;
+        if !(1_000_000..500_000_000).contains(&elapsed)
+            || elapsed.abs_diff(cpu_after - cpu_before) > 5_000_000
+        {
+            return Err(Error::OutOfRange);
+        }
+        println!(
+            "agx compute: PASS scoped physical timestamp ns {physical_before}->{physical_after}, delta={elapsed}, scheduler-delta={}; counter controls unchanged",
+            cpu_after - cpu_before
+        );
         let deny = match b.value("compute-case") {
             None | Some("fill") => false,
             Some("unmapped-guard") => true,
             _ => return Err(Error::InvalidArgs),
         };
+        // The pinned m1n1 builder requests soft shader faults. Such stores are
+        // discarded without a Fault event or valid FAULT_INFO. Read the actual
+        // copied firmware input; never infer this mode from the completion flag.
+        let fault_control = space.borrow().read32(
+            graph.globals(),
+            apple_agx::bootstrap::GLOBALS_FAULT_CONTROL as u64,
+        )?;
+        if fault_control != 0xb {
+            return Err(Error::NotSupported);
+        }
+        println!(
+            "agx compute: actual Globals.fault_control={fault_control:#x}; shader soft faults enabled"
+        );
         let slot = protocol(event::Slot::new(0))?;
         let expected = slot.initial_stamp().next();
         let priority = protocol(queue::Priority::new(2))?; // Aurora's default medium queue.
@@ -284,9 +352,20 @@ impl Check {
                         break;
                     };
                     println!("agx compute: event={message:?}");
+                    let fault = fault_after_job(b)?;
+                    let guard_fault = fault.is_some_and(|f| {
+                        f.context == 1
+                            && !f.read
+                            && f.reason == apple_agx::fault::Reason::Unmapped
+                            && (payload.output + 16384..payload.output + 32768).contains(&f.address)
+                    });
                     let memory_error = matches!(message,
                         event::Event::ChannelError { error:event::ChannelError::Memory,pipe:mailbox::QueueKind::Compute,slot:failed,.. } if failed==slot);
-                    if deny && (matches!(message, event::Event::Fault { .. }) || memory_error) {
+                    if deny
+                        && (guard_fault
+                            || matches!(message, event::Event::Fault { .. })
+                            || memory_error)
+                    {
                         let mut unchanged = [0; 160];
                         memory.read_bytes(output, 0, &mut unchanged)?;
                         self.stamp = memory.read32(shared_stamps, slot.stamp_offset() as u64)?;
@@ -301,6 +380,9 @@ impl Check {
                         );
                         return Ok(());
                     }
+                    if fault.is_some() {
+                        return Err(Error::InvalidArgs);
+                    }
                     match message {
                         event::Event::Flag { firing, .. } if firing.contains(slot) => {
                             self.event_seen = true
@@ -311,7 +393,20 @@ impl Check {
                 }
                 self.stamp = memory.read32(shared_stamps, slot.stamp_offset() as u64)?;
                 let reached = self.stamp == expected.raw();
-                if self.event_seen && reached && !deny {
+                if self.event_seen && reached {
+                    if deny {
+                        let mut unchanged = [0; 160];
+                        memory.read_bytes(output, 0, &mut unchanged)?;
+                        if unchanged != [payload.initial; 160] {
+                            return Err(Error::InvalidArgs);
+                        }
+                        self.stage = Stage::Denied;
+                        println!(
+                            "agx compute: PASS paired soft-fault store discarded; event0 stamp={:#x}, original160B unchanged, target guard PTE0; no cross-VM/recovery/reclaim proof, epoch retained",
+                            self.stamp
+                        );
+                        return Ok(());
+                    }
                     break;
                 }
             }
@@ -366,7 +461,11 @@ pub fn probe(b: &Bootstrap, report: &Preflight, firmware: &mut Firmware) -> Chec
         may_be_visible: false,
     };
     check.error = firmware
-        .with_ready(|space, graph, kit| check.run(b, report, space, graph, kit))
+        .identity()
+        .and_then(|identity| {
+            firmware
+                .with_ready(|space, graph, kit| check.run(b, report, identity, space, graph, kit))
+        })
         .err();
     println!(
         "agx compute: stage={:?} error={:?} may-be-visible={}; retaining epoch",

@@ -56,6 +56,9 @@ pub struct Probe {
     mailbox_address: u64,
 }
 impl Probe {
+    pub(crate) fn identity(&self) -> Result<Identity, Error> {
+        self.identity.ok_or(Error::NotFound)
+    }
     pub(crate) fn with_ready<T>(
         &mut self,
         action: impl FnOnce(Rc<RefCell<Uat>>, &mut Graph, &mut apple_rtkit::Rtkit) -> Result<T, Error>,
