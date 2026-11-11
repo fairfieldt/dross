@@ -202,6 +202,10 @@ do not establish read/texture/nonshader or general firmware isolation.
   reply/freshness checks and source-loss handling. Native CPU-guest tests cover
   concurrency and slow/disconnected peers; physical multi-client delivery is a
   separate integration gate.
+- [x] Common bounded battery/charger watches with independent client cursors,
+  coalesced observations and explicit stale/lost/invalid-source states. Host
+  and native multi-process fixtures pass; real charger transitions and physical
+  multi-client watch delivery remain separate hardware gates.
 - [x] Shared scoped PMGR owner, with fixed domain authority, bounded parent-first
   force-on and retained state on uncertainty. Actual I2C1/I2C3 domains report
   active through this owner. GPIO power remains observation only.
@@ -229,6 +233,9 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
   the four I2C pins use mux1 and shared AP88 shutdown is asserted. Direct and
   derived writable-map attempts are denied. This test initializes no controller
   and sends no codec transaction.
+- [x] Passive J413 NCO rate encoding and rational readback, checked against
+  40,983 pinned Linux C vectors, host tests and native compilation. This performs
+  no clock enable or MMIO and does not establish a measured audio sample clock.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -255,6 +262,11 @@ The actual AP88-low observation deliberately stops codec initialization. The
 observed controller status `0x10106` also needs source qualification before any
 future initialization changes the conservative accepted-status mask. Neither
 an output latch observation nor a CPU model test proves speaker protection.
+The [protected-audio design](../../user/apple-audio/PROTECTION.md) records the
+Asahi userspace boundary, real feedback/clock/DART dependencies and required
+independent physical cutoff. A generic Timer's EXPIRED signal cannot silence
+the amplifiers by itself. Pinned m1n1 names status bits `0x106` as STE/DCO/DDO;
+their write semantics still need qualification before admission changes.
 
 ## Internal storage
 
@@ -281,11 +293,15 @@ an output latch observation nor a CPU model test proves speaker protection.
   and sole SMC owners. Actual pin/rail-command/refclk readbacks and all eleven
   typed register actions complete; link UP arrives after398.79ms. Three SSH
   captures and installed-m1n1 watchdog recovery pass. Root bridge identification
-  succeeds; its bus-number register is zero, so endpoint ECAM remains unread.
-- [ ] Assign only the source-qualified root bridge bus numbers, then identify
-  both PCI functions with bus mastering disabled. Root `0x18` configuration is
-  a separate authority and write/readback gate; the completed cold-link carrier
-  exposes only read-only ECAM pages.
+  succeeds; the first run stops at its all-zero bus-number register.
+- [x] Assign only the fixed root bridge bus tuple0/1/1 and identify both PCI
+  functions: Wi-Fi `14e4:4433`, Bluetooth `14e4:5f71`, PCI revision7, both
+  COMMAND0/BME off. The root `0x18` write reads back exactly; COMMAND, BAR0/1,
+  MSI configuration and all64 raw requester routes remain unchanged. This
+  second run trains in392.04ms, passes three SSH captures and returns to m1n1.
+- [ ] Size/program the approved BARs and bridge windows, then read actual
+  backplane chip/OTP/board data with DMA and RF still disabled. Current BARs are
+  unsized, unassigned and unmapped; PCI revision is not a silicon/OTP revision.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
 - [ ] Chip/board firmware, calibration and regulatory configuration.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
@@ -305,8 +321,10 @@ independent C/Rust vectors and cross-builds pass. Apple PCIe/DART/MSI execution,
 actual firmware assets and radio/association acceptance remain open; no native
 Apple radio service is running yet.
 
-The [cold-link gate](../../user/pcid/apple/LINK.md) owns only its fixed port/PHY
-pages. It uses the [AP166 owner](../../user/apple-pinctrl/README.md),
+The [cold-link gate](../../user/pcid/apple/LINK.md) owns fixed port/PHY and root
+bridge pages. Root writes are restricted by trusted code to bus register`0x18`;
+the kernel grants the whole page. Endpoint ECAM remains read-only. It uses the
+[AP166 owner](../../user/apple-pinctrl/README.md),
 [PMGR owner](../../user/apple-pmgr/README.md) and the sole
 [SMC radio endpoint](../../user/apple-smc/RADIO.md); applications receive none
 of those mechanisms. No MSI, requester route, BAR sizing, BME, firmware or DMA

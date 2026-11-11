@@ -175,7 +175,8 @@ init refuses whole-owner shutdown until its stop proof is implemented.
 
 The shared power service now reads hallow's actual battery/charger data through
 the sole SMC owner, with two fresh generations and all eleven fields valid.
-Its restricted multi-client provider and shared coordinator are CPU-qualified;
+Its restricted multi-client provider, bounded observation watches and shared
+coordinator are CPU-qualified;
 Apple suspend remains unsupported. The scoped shared PMGR owner has real
 I2C1/I2C3 force-on/readback evidence. GPIO-bank power is observation only.
 Wi-Fi has a shared control/profile foundation, source-qualified Broadcom
@@ -183,14 +184,20 @@ firmware codecs. An initial read-only PCIe probe reports link down, and a
 separate SMC query finds `gP0d` configured as an output with a low latch and
 four-byte `ui32` metadata. The subsequent bounded cold-link carrier completes
 the reset, power and clock sequence on hallow and observes link UP after398.79ms.
-The root bridge identifies as106b:100c but has no bus numbers assigned; the
-carrier correctly stops before endpoint ECAM reads. Narrow bus configuration,
-PCIe/DART transport and radio operation remain separate gates.
+The first run correctly stops at the root bridge's unassigned bus numbers.
+A subsequent version2 run assigns only tuple0/1/1, then reads actual
+Wi-Fi`14e4:4433` and Bluetooth`14e4:5f71`, both PCI revision7 with BME off.
+COMMAND/BAR/MSI/requester-route audits pass, as do three SSH captures and
+installed-m1n1 recovery after67.15s. BARs remain unsized/unassigned; chip/OTP,
+PCIe/DART transport, firmware and radio operation remain separate gates.
 Asahi's J413 speaker thermal model and the native owner interlock run together
 in a CPU guest. Actual audio inventory confirms the I2C pin/controller state
 and asserted amplifier shutdown; it refuses controller initialization and codec
 transactions. The Apple audio transport, actual mute/timer and DSP paths are
 still required before enabling speakers. See the [hardware checklist](HARDWARE.md).
+Passive NCO clock math also passes40,983 comparisons with pinned Linux. The
+[protection design](../../user/apple-audio/PROTECTION.md) explains the remaining
+native feedback and independently enforced physical mute boundary.
 
 T8112 bootstrap now sends device grants through one bounded platform collection.
 Init expands the collection without changing any child rights. A native CPU
@@ -251,12 +258,16 @@ to installed m1n1 after each bounded run. `agx-service-fifo/` contains the
 same-queue dependency-ordering regressions; `agx-uat-ownership/` contains bounded
 software-ledger stress and complete desired-bind-set checks.
 `power-integration/` records the restricted multi-client OPWR service;
+`power-events/` qualifies bounded watches and their independent review.
 `pmgr/` records the shared fixed-domain mechanism and native channel fixtures.
 `audio-hw/native-3/` records actual pin/controller inventory and shutdown refusal;
 `wifi-hw/native-1/` records the actual down link. `pinctrl/` and `wifi-link/`
 contain source/CPU qualification for the reset/link owners. `platform-collection/`
 and `platform-probes/build-3/` qualify the grouped bootstrap and combined kernel;
 `radio-smc/native-1/` records real SMC metadata/state and watchdog recovery.
+`wifi-link/bus-native-1/` records actual bridge assignment and both PCI functions;
+`platform-probes/build-4/` qualifies its matching kernel. Audio clock/design
+qualification and review are under `audio/protection-path-1/`.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

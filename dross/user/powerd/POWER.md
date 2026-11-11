@@ -220,8 +220,9 @@ app receives only its Directory view and a private test coordination channel.
 The fixture proves independent concurrent request/reply streams, denied raw
 SMC/control/admin access, bad-peer isolation, explicit reconnect, bounded16
 admission/slot reuse, source timeout/late-reply poisoning, and continued client
-service after Directory exits. It also executes the unchanged committed
-`power-statecheck` against direct status and two fresh generations. Its SMC
+service after Directory exits. It also executes the rebuilt
+`power-statecheck`, which accepts additive Describe operations, against direct
+status and two fresh generations. Its SMC
 peer supplies fixed test data, and no process has physical power authority.
 
 Evidence is under `results/apple-m2/20261110-preflight/power-integration/` in the
