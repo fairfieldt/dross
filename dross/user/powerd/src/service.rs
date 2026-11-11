@@ -44,20 +44,45 @@ fn valid_channel(kind: u64, actual: u64) -> bool {
 enum Pending {
     Call(wire::Request),
     Watch(wire::WatchRequest),
-    Rejection { reply: wire::Reply, deadline: u64 },
+    Lid {
+        request: wire::Request,
+        reply: Option<wire::Reply>,
+    },
+    Rejection {
+        reply: wire::Reply,
+        deadline: u64,
+    },
 }
 impl Pending {
     fn deadline(&self) -> u64 {
         match self {
             Self::Call(r) => r.deadline,
             Self::Watch(r) => r.request.deadline,
+            Self::Lid { request, .. } => request.deadline,
             Self::Rejection { deadline, .. } => *deadline,
         }
     }
-    fn reply(&self, now: u64, event: Event, control: bool) -> Option<wire::Reply> {
+    fn reply(&self, now: u64, event: Event, control: bool, lid: bool) -> Option<wire::Reply> {
         match self {
-            Self::Call(r) => Some(wire::respond(*r, event.snapshot, now, control)),
+            Self::Call(r) => Some(wire::respond_with_lid(
+                *r,
+                event.snapshot,
+                now,
+                control,
+                lid,
+            )),
             Self::Watch(r) => wire::collect(*r, event, now),
+            Self::Lid { request, reply } => {
+                if lid {
+                    reply.clone()
+                } else {
+                    Some(wire::Reply::status(
+                        request.ordinal,
+                        request.id,
+                        dross_rt::protocol::schema::STATUS_UNSUPPORTED,
+                    ))
+                }
+            }
             Self::Rejection { reply, .. } => Some(reply.clone()),
         }
     }
@@ -72,14 +97,14 @@ struct Session {
 impl Session {
     /// One pending send and at most one receive per turn. A stalled reader does
     /// not hold a mutex or delay another connection/source/provider turn.
-    fn flush(&mut self, now: u64, event: Event) -> bool {
+    fn flush(&mut self, now: u64, event: Event, lid: bool) -> bool {
         let Some(pending) = &self.pending else {
             return true;
         };
         if now >= pending.deadline() {
             return false;
         }
-        let Some(reply) = pending.reply(now, event, self.control) else {
+        let Some(reply) = pending.reply(now, event, self.control, lid) else {
             return true;
         };
         match sys::channel_write(self.endpoint.as_handle().as_raw(), reply.bytes(), &[]) {
@@ -89,11 +114,11 @@ impl Session {
         }
         true
     }
-    fn step(&mut self, now: u64, event: Event) -> bool {
+    fn step(&mut self, now: u64, event: Event, lid: bool) -> bool {
         if !self.active {
             return true;
         }
-        if !self.flush(now, event) {
+        if !self.flush(now, event, lid) {
             return false;
         }
         if self.pending.is_some() {
@@ -116,6 +141,14 @@ impl Session {
         }
         let now = sys::clock();
         self.pending = Some(match wire::incoming(&bytes[..length], count, now) {
+            Ok(wire::Incoming::Call(request))
+                if request.ordinal == dross_rt::protocol::schema::POWER_LID_STATE =>
+            {
+                Pending::Lid {
+                    request,
+                    reply: None,
+                }
+            }
             Ok(wire::Incoming::Call(request)) => Pending::Call(request),
             Ok(wire::Incoming::Watch(request)) => Pending::Watch(request),
             Err(Some(rejection)) => Pending::Rejection {
@@ -128,7 +161,7 @@ impl Session {
             },
             Err(None) => return false,
         });
-        self.flush(now, event)
+        self.flush(now, event, lid)
     }
 }
 
@@ -136,6 +169,9 @@ pub struct Service {
     sessions: [Option<Session>; MAX_SESSIONS],
     next: u64,
     cache: Cache,
+    lid: Option<crate::lid::SourceClient>,
+    lid_inflight: Option<(Id, u64)>,
+    lid_cursor: usize,
 }
 impl Default for Service {
     fn default() -> Self {
@@ -148,7 +184,18 @@ impl Service {
             sessions: core::array::from_fn(|_| None),
             next: 1,
             cache: Cache::new(),
+            lid: None,
+            lid_inflight: None,
+            lid_cursor: 0,
         }
+    }
+    /// Bootstrap-only private route; ordinary provider offers cannot set it.
+    pub fn set_lid_source(&mut self, endpoint: OwnedHandle) -> Result<(), Error> {
+        if self.lid.is_some() {
+            return Err(Error::Busy);
+        }
+        self.lid = Some(crate::lid::SourceClient::new(endpoint)?);
+        Ok(())
     }
     /// Provider offers are staged inactive until the broker setup ACK is sent.
     /// Their authority is always read-only, irrespective of offer/packet bits.
@@ -226,9 +273,95 @@ impl Service {
                 self.sessions.fill_with(|| None);
                 return;
             };
-            if slot.as_mut().is_some_and(|s| !s.step(now, event)) {
+            if slot
+                .as_mut()
+                .is_some_and(|s| !s.step(now, event, self.lid.is_some()))
+            {
                 *slot = None;
             }
+        }
+        self.step_lid(sys::clock());
+    }
+    fn deliver_lid(&mut self, token: (Id, u64), value: Result<crate::lid::State, i32>) {
+        for session in self.sessions.iter_mut().flatten() {
+            if session.id != token.0 {
+                continue;
+            }
+            if let Some(Pending::Lid { request, reply }) = &mut session.pending {
+                if request.id == token.1 && reply.is_none() {
+                    *reply = Some(match value {
+                        Ok(state) => wire::lid_state(*request, state),
+                        Err(status) => wire::Reply::status(request.ordinal, request.id, status),
+                    });
+                }
+            }
+        }
+    }
+    fn step_lid(&mut self, now: u64) {
+        use crate::lid::SourceError;
+        use dross_rt::protocol::schema::{STATUS_TIMED_OUT, STATUS_UNAVAILABLE};
+        let Some(source) = self.lid.as_mut() else {
+            return;
+        };
+        let completion = if self.lid_inflight.is_some() {
+            match source.poll(now) {
+                Ok(Some(state)) => Some(Ok(state)),
+                Ok(None) => None,
+                Err(SourceError::Status(crate::lid::Status::TimedOut)) => {
+                    Some(Err(STATUS_TIMED_OUT))
+                }
+                Err(_) => Some(Err(STATUS_UNAVAILABLE)),
+            }
+        } else {
+            None
+        };
+        if let Some(value) = completion {
+            if let Some(token) = self.lid_inflight.take() {
+                self.deliver_lid(token, value);
+            }
+        }
+        let lost = self.lid.as_ref().unwrap().lost();
+        if self.lid_inflight.is_some() {
+            return;
+        }
+        // poll() observes the clock again after receiving. A subsequent caller
+        // must begin from a fresh observation, never the older pre-poll time.
+        let now = sys::clock();
+        // Round robin selects at most one queued caller per turn. There is no
+        // unbounded queue and no cached lid sample shared with a later call.
+        for offset in 0..MAX_SESSIONS {
+            let index = (self.lid_cursor + offset) % MAX_SESSIONS;
+            let Some(session) = &self.sessions[index] else {
+                continue;
+            };
+            let Some(Pending::Lid {
+                request,
+                reply: None,
+            }) = session.pending.as_ref()
+            else {
+                continue;
+            };
+            let request = *request;
+            let token = (session.id, request.id);
+            self.lid_cursor = (index + 1) % MAX_SESSIONS;
+            // A tiny public wait is answered before publication. Once sent,
+            // the private operation runs to its own fixed intrinsic deadline;
+            // a public timeout/disconnect cannot cancel or shorten raw I/O.
+            if request.deadline.saturating_sub(now) < 250_000_000 {
+                self.deliver_lid(token, Err(STATUS_TIMED_OUT));
+                return;
+            }
+            if lost {
+                self.deliver_lid(token, Err(STATUS_UNAVAILABLE));
+                return;
+            }
+            let deadline = now.saturating_add(1_000_000_000);
+            match self.lid.as_mut().unwrap().begin(now, deadline) {
+                Ok(()) => self.lid_inflight = Some(token),
+                Err(SourceError::Transport(Error::ShouldWait)) => (),
+                Err(_) => self.deliver_lid(token, Err(STATUS_UNAVAILABLE)),
+            }
+            return;
         }
     }
 }

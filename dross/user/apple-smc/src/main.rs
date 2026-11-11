@@ -7,7 +7,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use apple_rtkit::Rtkit;
-use apple_smc::radio;
+use apple_smc::{lid, radio};
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
@@ -27,6 +27,7 @@ struct Smc {
     shared: u64,
     id: u8,
     radio_metadata_reported: bool,
+    lid_metadata_reported: bool,
     radio_clock: apple_rtkit::checked::Clock,
 }
 impl Smc {
@@ -219,6 +220,73 @@ impl radio::Source for Smc {
         command.decode(self.id, reply, metadata)
     }
 }
+impl lid::Source for Smc {
+    fn now(&mut self) -> u64 {
+        self.radio_now()
+    }
+    fn transaction(
+        &mut self,
+        command: lid::Command,
+        deadline: u64,
+    ) -> Result<lid::Completion, lid::Fault> {
+        self.radio_check(deadline);
+        self.id = self.id.wrapping_add(1) & 15;
+        let Some(message) = command.message(self.id) else {
+            self.retain_radio_fault("SMC: invalid fixed lid command; owner retained until reset");
+        };
+        if let Err(error) =
+            self.rt
+                .send_checked(0x20, message, None, &mut self.radio_clock, deadline)
+        {
+            self.radio_transport_fault(error);
+        }
+        let until = deadline.min(self.radio_now().saturating_add(1_000_000_000));
+        let reply = loop {
+            self.radio_check(until);
+            if let Err(error) = self.rt.work_checked(&mut self.radio_clock, until) {
+                self.radio_transport_fault(error);
+            }
+            if let Some((ep, message)) = self.rt.receive() {
+                self.radio_check(until);
+                if ep != 0x20 {
+                    self.retain_radio_fault(
+                        "SMC: lid unexpected endpoint; owner retained until reset",
+                    );
+                }
+                if message & 255 == 0x18 {
+                    if !lid::known_notification(message) {
+                        self.retain_radio_fault(
+                            "SMC: lid unknown notification shape; owner retained until reset",
+                        );
+                    }
+                    // Known lid event is separate from a fixed-key reply. The
+                    // query state comes only from READ_KEY; until is unchanged.
+                    continue;
+                }
+                break message;
+            }
+            sleep(1);
+        };
+        if (reply >> 12) & 15 != self.id as u64 {
+            self.retain_radio_fault("SMC: lid identity mismatch; owner retained until reset");
+        }
+        let metadata = if command.action() == lid::Action::Metadata && reply & 255 == 0 {
+            self.radio_check(deadline);
+            io::device_fence();
+            let info: [u8; 6] = core::array::from_fn(|i| io::read8(self.shared + i as u64));
+            self.radio_check(deadline);
+            if !self.lid_metadata_reported {
+                println!("SMC lid: MSLD metadata raw={info:02x?}");
+                self.lid_metadata_reported = true;
+            }
+            Some(info)
+        } else {
+            None
+        };
+        self.radio_check(deadline);
+        command.decode(self.id, reply, metadata)
+    }
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("SMC bootstrap");
     let mailbox = mapping(&b, "mailbox");
@@ -232,6 +300,7 @@ fn main(boot: Handle) -> i32 {
         shared: 0,
         id: 0,
         radio_metadata_reported: false,
+        lid_metadata_reported: false,
         radio_clock: apple_rtkit::checked::Clock::new(),
     };
     smc.rt.send(0, (6 << 52) | 0x220);
@@ -286,6 +355,21 @@ fn main(boot: Handle) -> i32 {
             }
         }
     });
+    let mut lid = b.handle("lid").and_then(|channel| {
+        if !lid::profile_matches(b.value_u64("chip"), b.value("board")) {
+            let _ = sys::close(channel);
+            println!("SMC: lid profile unavailable; existing owners retained");
+            return None;
+        }
+        match lid::Service::new(channel) {
+            Ok(service) => Some(service),
+            Err(_) => {
+                let _ = sys::close(channel);
+                None
+            }
+        }
+    });
+    let mut lid_last_turn = false;
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
@@ -332,6 +416,16 @@ fn main(boot: Handle) -> i32 {
         if !mtp_reset && radio.as_mut().is_some_and(|service| service.step(&mut smc)) {
             continue;
         }
+        // Public lid reads cannot monopolize the owner: at most one checked
+        // transaction every other turn, with MTP and existing radio priority.
+        if !mtp_reset
+            && !lid_last_turn
+            && lid.as_mut().is_some_and(|service| service.step(&mut smc))
+        {
+            lid_last_turn = true;
+            continue;
+        }
+        lid_last_turn = false;
         if power.is_some() {
             battery::sample(&mut smc, &mut battery_sampler);
         }

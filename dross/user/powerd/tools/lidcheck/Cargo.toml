@@ -1,0 +1,36 @@
+[package]
+name = "power-lidcheck"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+autobins = false
+
+[workspace]
+
+[features]
+default = []
+native = ["dross-rt/runtime"]
+
+[dependencies]
+powerd = { path = "../..", default-features = false }
+apple-smc = { path = "../../../apple-smc", default-features = false }
+dross-rt = { path = "../../../rt", default-features = false }
+dross-abi = { path = "../../../../abi" }
+
+[[bin]]
+name = "power-lidcheck"
+path = "src/main.rs"
+test = false
+bench = false
+required-features = ["native"]
+
+[[bin]]
+name = "power-lidcheck-cpu"
+path = "src/cpu.rs"
+test = false
+bench = false
+required-features = ["native"]
+
+[profile.release]
+panic = "abort"
+debug = 0

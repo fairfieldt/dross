@@ -70,15 +70,16 @@ major1, Request/Reply kinds and nonzero request IDs. Every request starts with
 one absolute monotonic `u64` transport deadline (finite, at most2s ahead), no attachments.
 Replies start with the shared signed `i32` status; errors have no payload or
 attachments. Operations are generated centrally in `protocol/schema.def`.
-Describe/State/Suspend keep their exact8-byte request bodies. Watch adds its
+Describe/State/Suspend/LidState keep their exact8-byte request bodies. Watch adds its
 two fixed fields as described below.
 
 | Operation | Successful payload | Current behavior |
 | --- | --- | --- |
-| Describe0 | 16bytes: `u32 potential_fields`, `u32 supported_operations`, `u32 platform`, `u32 zero` | operations bits0/1/3, mask0xb; Apple platform1 |
+| Describe0 | 16bytes: `u32 potential_fields`, `u32 supported_operations`, `u32 platform`, `u32 zero` | operations bits0/1/3, mask0xb; bit4 added when private lid route exists; Apple platform1 |
 | State1 | 64-byte snapshot below | Unavailable if no fresh valid fields/source |
 | Suspend2 | No successful response yet | Denied on status; Unsupported on control |
 | Watch3 | 88-byte observation below | Read-only bounded wait, independent on each connection |
+| LidState4 | 24bytes: `u32 closed`, `u32 zero`, `u64 started_ns`, `u64 finished_ns` | Current fixed-key observation; Unsupported without route, Unavailable on source/metadata failure |
 
 Describe's field mask is the adapter's possible set; Snapshot.valid is the
 actual independently qualified set. There is no synthetic `battery_present`,
@@ -170,13 +171,40 @@ require the baseline operations and accept extra bits. The previously retained
 statecheck ELF hardcoded mask3 and must be rebuilt before pairing with this
 new powerd; its old artifact identity is not changed or silently reused.
 
-The pinned Aurora `fc0a0695` macsmc-input.c reads MSLD as u8 (nonzero closed),
-and lid notification0x7203 carries the Boolean in bits8..15. macsmc.c enables
-SMC notifications by writing NTAP. Hallow's MSLD metadata/values and this
-notification route are not qualified here. No new key query, NTAP write,
-lid/wake field or automatic lid/sleep policy is added. Those require a separate
-sole-owner source/metadata contract, not decoding arbitrary packet bytes as
-hardware ownership. Source provenance is retained in the power-events evidence.
+## Current lid state
+
+The optional private `lid` channel connects only `powerd` and the existing sole
+`apple-smc` owner. The owner's kernel-derived chip/board must match T8112/J413.
+No second SMC owner, caller-selected key, GPIO, event enable or suspend route is
+introduced. The fixed query first checks MSLD metadata: exact1byte `ui8 ` or
+`flag`, with READABLE set, then READ_KEY length1. Other metadata/key failures
+return Unavailable with no value, never a fabricated Open. Source semantics
+come from pinned Aurora
+[macsmc-input.c](https://github.com/aurora-silicon/linux/blob/fc0a069587a6588426d9d9a87b6ad45389ef629d/drivers/input/misc/macsmc-input.c):
+MSLD is u8 and any nonzero value means closed. Public closed is canonical0/1.
+
+The private request is exact32bytes `SLQ1`,4zero bytes, nonzero increasing
+`u64 id`, `u64 deadline`,8zero bytes. The reply is exact40bytes `SLP1`,
+`i32 status`, echoed `u64 id`, `u64 started_ns`, `u64 finished_ns`, `u32 raw_u8`,
+4zero bytes. Error payloads are zero. The fixed intrinsic private deadline is1s
+from publication, independent of the public wait. Public waits with less250ms
+remaining get a consumed TimedOut before publication. An accepted public wait
+may expire sooner than its private operation; only that public waiter is lost.
+The service continues polling the private request through completion/deadline,
+retains its endpoint on loss, never reconnects/replays, and answers only the
+still-live session/request incarnation. There is no cached lid value supplied
+to a later caller. Explicit source failure is terminal for this fixed route.
+
+Lid metadata and value use at most one transaction every other SMC owner turn,
+behind the existing MTP8/24 pulse and radio13 priorities. The original checked
+clock/deadline guards cover the complete operation and each actual RTKit I/O.
+Uncertain raw transport/correlation failure retains the raw owner. Known
+SMC_NOTIFICATION0x18 frames with event0x7203 are separately discarded without
+completing a command, publishing a state, or extending its deadline; unknown
+shapes retain the owner. No NTAP write enables notifications. Existing battery
+Snapshot64, Watch88 and private SPQ1 bytes stay unchanged. The query adds no lid
+event, wake/sleep policy, automatic close action or public UI. See
+`tools/lidcheck/README.md` for CPU gates and the separate physical gate.
 
 ## Coordination boundary
 

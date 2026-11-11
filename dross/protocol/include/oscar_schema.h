@@ -124,4 +124,5 @@
 #define OSCAR_POWER_STATE (1)
 #define OSCAR_POWER_SUSPEND (2)
 #define OSCAR_POWER_WATCH (3)
+#define OSCAR_POWER_LID_STATE (4)
 #endif

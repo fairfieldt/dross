@@ -121,3 +121,4 @@ pub const POWER_DESCRIBE: u32 = 0;
 pub const POWER_STATE: u32 = 1;
 pub const POWER_SUSPEND: u32 = 2;
 pub const POWER_WATCH: u32 = 3;
+pub const POWER_LID_STATE: u32 = 4;

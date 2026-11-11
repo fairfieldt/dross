@@ -57,7 +57,15 @@ pub fn incoming(bytes: &[u8], handles: usize, now: u64) -> Result<Incoming, Opti
     if handles != 0 {
         return Err(fail(STATUS_MALFORMED));
     }
-    if ![POWER_DESCRIBE, POWER_STATE, POWER_SUSPEND, POWER_WATCH].contains(&frame.header.ordinal) {
+    if ![
+        POWER_DESCRIBE,
+        POWER_STATE,
+        POWER_SUSPEND,
+        POWER_WATCH,
+        POWER_LID_STATE,
+    ]
+    .contains(&frame.header.ordinal)
+    {
         return Err(fail(STATUS_UNSUPPORTED));
     }
     let expected = if frame.header.ordinal == POWER_WATCH {
@@ -204,6 +212,18 @@ pub fn collect(request: WatchRequest, event: Event, now: u64) -> Option<Reply> {
 /// Read-only endpoint policy is distinct from transport WRITE rights. The
 /// control endpoint still cannot suspend on this unsupported Apple backend.
 pub fn respond(request: Request, snapshot: Option<Snapshot>, now: u64, control: bool) -> Reply {
+    respond_with_lid(request, snapshot, now, control, false)
+}
+pub fn lid_state(request: Request, state: crate::lid::State) -> Reply {
+    Reply::new(request.ordinal, request.id, STATUS_OK, &state.encode())
+}
+pub fn respond_with_lid(
+    request: Request,
+    snapshot: Option<Snapshot>,
+    now: u64,
+    control: bool,
+    lid: bool,
+) -> Reply {
     if now >= request.deadline {
         return Reply::status(request.ordinal, request.id, STATUS_TIMED_OUT);
     }
@@ -211,7 +231,9 @@ pub fn respond(request: Request, snapshot: Option<Snapshot>, now: u64, control: 
         POWER_DESCRIBE => {
             let mut info = [0; 16];
             info[..4].copy_from_slice(&battery::FIELDS.to_le_bytes());
-            info[4..8].copy_from_slice(&OPERATIONS.to_le_bytes());
+            info[4..8].copy_from_slice(
+                &(OPERATIONS | if lid { 1 << POWER_LID_STATE } else { 0 }).to_le_bytes(),
+            );
             info[8..12].copy_from_slice(&PLATFORM_APPLE.to_le_bytes());
             Reply::new(request.ordinal, request.id, STATUS_OK, &info)
         }
@@ -311,6 +333,43 @@ mod tests {
         };
         assert_eq!(status(&respond(req, None, 1, false)), STATUS_DENIED);
         assert_eq!(status(&respond(req, None, 1, true)), STATUS_UNSUPPORTED);
+    }
+    #[test]
+    fn lid_is_additive_and_success_has_no_battery_or_watch_fields() {
+        let describe = Request {
+            ordinal: POWER_DESCRIBE,
+            id: 7,
+            deadline: 100,
+        };
+        for (configured, operations) in [(false, 0xb), (true, 0x1b)] {
+            let reply = respond_with_lid(describe, None, 1, false, configured);
+            assert_eq!(
+                u32::from_le_bytes(reply.bytes()[40..44].try_into().unwrap()),
+                operations
+            );
+        }
+        let call = Request {
+            ordinal: POWER_LID_STATE,
+            ..describe
+        };
+        assert_eq!(
+            decode(&request(POWER_LID_STATE, 7, 100).unwrap(), 0, 1),
+            Ok(call)
+        );
+        assert_eq!(status(&respond(call, None, 1, false)), STATUS_UNSUPPORTED);
+        let state = crate::lid::State {
+            closed: false,
+            started_ns: 2,
+            finished_ns: 3,
+        };
+        let reply = lid_state(call, state);
+        assert_eq!(reply.bytes().len(), 36 + 24);
+        assert_eq!(
+            crate::lid::State::decode(&reply.bytes()[36..], 4),
+            Some(state)
+        );
+        assert_eq!(battery::BYTES, 64);
+        assert_eq!(crate::events::BYTES, 88);
     }
     #[test]
     fn watch_has_exact_extra_fields_and_separate_wait_transport_deadlines() {

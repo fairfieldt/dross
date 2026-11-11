@@ -7,6 +7,7 @@ pub mod battery;
 pub mod client;
 pub mod coordinator;
 pub mod events;
+pub mod lid;
 pub mod provider;
 pub mod service;
 pub mod smc;

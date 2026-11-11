@@ -24,6 +24,11 @@ fn main(boot: Handle) -> i32 {
     let mut b = Bootstrap::read(boot).expect("power bootstrap");
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
     let mut service = Service::new();
+    if let Some(lid) = take(&mut b, "lid") {
+        service
+            .set_lid_source(lid)
+            .expect("private fixed lid source");
+    }
     if let Some(status) = take(&mut b, "status") {
         service.add_status(status).expect("power status channel");
     }

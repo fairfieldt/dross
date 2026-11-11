@@ -42,6 +42,7 @@ enum Value {
     Description(Description),
     State(Snapshot),
     Event(Event),
+    Lid(crate::lid::State),
     Status(i32),
 }
 fn parse(bytes: &[u8], handles: usize, op: u32, id: u64, now: u64) -> Result<Value, ProtocolError> {
@@ -91,6 +92,9 @@ fn parse(bytes: &[u8], handles: usize, op: u32, id: u64, now: u64) -> Result<Val
         }
         POWER_WATCH => Ok(Value::Event(
             Event::decode(data, now).ok_or(ProtocolError::Freshness)?,
+        )),
+        POWER_LID_STATE => Ok(Value::Lid(
+            crate::lid::State::decode(data, now).ok_or(ProtocolError::Freshness)?,
         )),
         _ => Err(ProtocolError::Shape),
     }
@@ -247,6 +251,11 @@ impl Client {
                 }
                 observe_event(&mut self.event, event).map_err(ClientError::InvalidReply)?;
             }
+            if let Value::Lid(state) = value {
+                if state.started_ns < started {
+                    return Err(ClientError::InvalidReply(ProtocolError::Freshness));
+                }
+            }
             Ok(value)
         })();
         if matches!(
@@ -287,6 +296,12 @@ impl Client {
     }
     pub fn last_event(&self) -> Option<Event> {
         self.event
+    }
+    pub fn lid_state(&mut self, deadline: Deadline) -> Result<crate::lid::State, ClientError> {
+        match self.call(POWER_LID_STATE, deadline, None)? {
+            Value::Lid(state) => Ok(state),
+            _ => unreachable!(),
+        }
     }
 }
 #[cfg(test)]
