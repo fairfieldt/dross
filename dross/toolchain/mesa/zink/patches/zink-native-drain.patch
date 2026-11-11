@@ -1,0 +1,183 @@
+--- a/src/gallium/drivers/zink/zink_public.h
++++ b/src/gallium/drivers/zink/zink_public.h
+@@ -29,6 +29,32 @@
+ struct sw_winsys;
+ struct pipe_screen_config;
+ 
++#if defined(__dross__)
++#include <stdbool.h>
++#include <stdint.h>
++enum zink_native_drain_stage {
++   ZINK_NATIVE_DRAIN_NONE,
++   ZINK_NATIVE_DRAIN_UNPROVEN,
++   ZINK_NATIVE_DRAIN_DEVICE_LOST,
++   ZINK_NATIVE_DRAIN_GRAPHICS_QUEUE,
++   ZINK_NATIVE_DRAIN_SPARSE_QUEUE,
++   ZINK_NATIVE_DRAIN_CONTEXT_GRAPHICS,
++   ZINK_NATIVE_DRAIN_CONTEXT_SPARSE,
++   ZINK_NATIVE_DRAIN_SCREEN_GRAPHICS,
++   ZINK_NATIVE_DRAIN_SCREEN_SPARSE,
++};
++struct zink_native_drain_error {
++   enum zink_native_drain_stage stage;
++   /* Meaningful only for queue stages, never an invented lost-device cause. */
++   int32_t driver_status;
++};
++bool zink_native_drain(struct pipe_screen *screen, struct zink_native_drain_error *error);
++/* A destructor has no error return. The native owner must retain custody before
++ * a failed/unknown drain can delete resources or return a successful teardown. */
++void dross_zink_drain_failed(enum zink_native_drain_stage stage, int32_t driver_status)
++   __attribute__((noreturn));
++#endif
++
+ struct pipe_screen *
+ zink_create_screen(struct sw_winsys *winsys, const struct pipe_screen_config *config);
+ 
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -30,6 +30,9 @@
+ #include "zink_inlines.h"
+ #include "zink_kopper.h"
+ #include "zink_program.h"
++#if defined(__dross__)
++#include "zink_public.h"
++#endif
+ #include "zink_query.h"
+ #include "zink_render_pass.h"
+ #include "zink_resource.h"
+@@ -125,21 +128,33 @@
+ 
+    if (util_queue_is_initialized(&screen->flush_queue))
+       util_queue_finish(&screen->flush_queue);
++#if defined(__dross__)
++   if (screen->device_lost)
++      dross_zink_drain_failed(ZINK_NATIVE_DRAIN_DEVICE_LOST, 0);
++#endif
+    if (ctx->bs && !screen->device_lost) {
+       simple_mtx_lock(screen->queue_lock);
+       VkResult result = VKSCR(QueueWaitIdle)(screen->queue);
+       simple_mtx_unlock(screen->queue_lock);
+ 
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));
++#if defined(__dross__)
++         dross_zink_drain_failed(ZINK_NATIVE_DRAIN_CONTEXT_GRAPHICS, result);
++#endif
++      }
+ 
+       if (screen->queue_sparse && screen->queue_sparse != screen->queue) {
+          simple_mtx_lock(screen->queue_lock);
+          VkResult result = VKSCR(QueueWaitIdle)(screen->queue_sparse);
+          simple_mtx_unlock(screen->queue_lock);
+ 
+-         if (result != VK_SUCCESS)
++         if (result != VK_SUCCESS) {
+             mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));
++#if defined(__dross__)
++            dross_zink_drain_failed(ZINK_NATIVE_DRAIN_CONTEXT_SPARSE, result);
++#endif
++         }
+       }
+    }
+ 
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1542,11 +1542,59 @@
+                      damage.height != res->base.b.height0;
+ }
+ 
++#if defined(__dross__)
++bool
++zink_native_drain(struct pipe_screen *pscreen, struct zink_native_drain_error *error)
++{
++   struct zink_screen *screen = zink_screen(pscreen);
++   *error = (struct zink_native_drain_error){0};
++   /* The owner first synchronizes and flushes its real pipe context. Finish
++    * the driver's submit workers before checking Vulkan's actual queues. */
++   if (util_queue_is_initialized(&screen->flush_queue))
++      util_queue_finish(&screen->flush_queue);
++   if (screen->device_lost) {
++      error->stage = ZINK_NATIVE_DRAIN_DEVICE_LOST;
++      return false;
++   }
++   if (!screen->dev || !screen->queue) {
++      error->stage = ZINK_NATIVE_DRAIN_UNPROVEN;
++      return false;
++   }
++   simple_mtx_lock(screen->queue_lock);
++   VkResult result = VKSCR(QueueWaitIdle)(screen->queue);
++   simple_mtx_unlock(screen->queue_lock);
++   if (result != VK_SUCCESS) {
++      error->stage = ZINK_NATIVE_DRAIN_GRAPHICS_QUEUE;
++      error->driver_status = result;
++      return false;
++   }
++   if (screen->queue_sparse && screen->queue_sparse != screen->queue) {
++      simple_mtx_lock(screen->queue_lock);
++      result = VKSCR(QueueWaitIdle)(screen->queue_sparse);
++      simple_mtx_unlock(screen->queue_lock);
++      if (result != VK_SUCCESS) {
++         error->stage = ZINK_NATIVE_DRAIN_SPARSE_QUEUE;
++         error->driver_status = result;
++         return false;
++      }
++   }
++   if (screen->device_lost) {
++      error->stage = ZINK_NATIVE_DRAIN_DEVICE_LOST;
++      return false;
++   }
++   return true;
++}
++#endif
++
+ static void
+ zink_destroy_screen(struct pipe_screen *pscreen)
+ {
+    struct zink_screen *screen = zink_screen(pscreen);
+ 
++#if defined(__dross__)
++   if (screen->device_lost)
++      dross_zink_drain_failed(ZINK_NATIVE_DRAIN_DEVICE_LOST, 0);
++#endif
+    if (!screen->device_lost && screen->queue) {
+       // Multiple screens can share a queue, so we need to lock queue_lock even
+       // in the screen destructor
+@@ -1554,16 +1602,24 @@
+       VkResult result = VKSCR(QueueWaitIdle)(screen->queue);
+       simple_mtx_unlock(screen->queue_lock);
+ 
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));
++#if defined(__dross__)
++         dross_zink_drain_failed(ZINK_NATIVE_DRAIN_SCREEN_GRAPHICS, result);
++#endif
++      }
+ 
+       if (screen->queue_sparse && screen->queue_sparse != screen->queue) {
+          simple_mtx_lock(screen->queue_lock);
+          result = VKSCR(QueueWaitIdle)(screen->queue_sparse);
+          simple_mtx_unlock(screen->queue_lock);
+ 
+-         if (result != VK_SUCCESS)
++         if (result != VK_SUCCESS) {
+             mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));
++#if defined(__dross__)
++            dross_zink_drain_failed(ZINK_NATIVE_DRAIN_SCREEN_SPARSE, result);
++#endif
++         }
+       }
+    }
+ 
+@@ -1640,6 +1696,10 @@
+    if (screen->bindless_layout)
+       VKSCR(DestroyDescriptorSetLayout)(screen->dev, screen->bindless_layout, NULL);
+ 
++#if defined(__dross__)
++   if (screen->device_lost)
++      dross_zink_drain_failed(ZINK_NATIVE_DRAIN_DEVICE_LOST, 0);
++#endif
+    if (screen->dev) {
+       simple_mtx_lock(&device_lock);
+       set_foreach(&device_table, entry) {

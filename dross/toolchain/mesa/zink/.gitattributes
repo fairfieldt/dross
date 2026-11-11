@@ -1,0 +1,2 @@
+# Preserve imported unified patches, including empty context and final lines.
+*.patch whitespace=-blank-at-eol,-blank-at-eof

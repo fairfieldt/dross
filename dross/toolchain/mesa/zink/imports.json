@@ -1,0 +1,43 @@
+{
+  "frontend_files": {
+    "context.c": "dross/toolchain/native-gl/context.c",
+    "include/dross_gl.h": "dross/toolchain/native-gl/include/dross_gl.h",
+    "zink-honeykrisp.c": "dross/toolchain/native-gl/zink-radv.c",
+    "zink-honeykrisp.h": "dross/toolchain/native-gl/zink-radv.h"
+  },
+  "inputs": {
+    "dross/toolchain/gl/patches/softpipe-thread-init.patch": {
+      "blob": "334cd1cd21223cf1c5116b6427487004ebd45d1b",
+      "sha256": "e224d61f746359f0185a1679cb3e558bd260df2ee0d34283fa1fe4fbf6d8f7a5"
+    },
+    "dross/toolchain/gl/patches/zink-host-visible-heap.patch": {
+      "blob": "9bbe81a83ce681ff992a8fbb5687b003ae79ab68",
+      "sha256": "eb71f978effbcc9397a3f6926b56943252654a258360c2a1bf45b274a5008c32"
+    },
+    "dross/toolchain/gl/patches/zink-native-drain.patch": {
+      "blob": "c9efa84fbaacb47309d4683a37009d7cdf604a78",
+      "sha256": "6e3289a84d9190384a0c9efb10c0a6199cfe307df4feba4da4212b8c4ecf933a"
+    },
+    "dross/toolchain/gl/patches/zink-native-loader.patch": {
+      "blob": "d001c686d59a90a0b0dfd1817c0f0dabed259af6",
+      "sha256": "d12a37c37107ab3778dbcb117ad56c67505bfbbcf669f8a12efcd909c8a67c33"
+    },
+    "dross/toolchain/native-gl/context.c": {
+      "blob": "8f33cf6fe8e4fde0105510a336fd030bbc983f7e",
+      "sha256": "2c69372b4e9ffd99dcb1116bc7f4474b5de67689a1127af7e576f0c17893e6b2"
+    },
+    "dross/toolchain/native-gl/include/dross_gl.h": {
+      "blob": "276627b397bbf3eb3fa124cf858de3ea0da5cd4d",
+      "sha256": "6bde29906aa58fc33c69048cc5915c144afab69fc9523cc3a64afda9e0985982"
+    },
+    "dross/toolchain/native-gl/zink-radv.c": {
+      "blob": "dce6f44b3502dce4580cc521c63b95055934866e",
+      "sha256": "1a897176ab9f20f318b8d48eb1c466adcd2066bb0decf0ed2cef6072051839bb"
+    },
+    "dross/toolchain/native-gl/zink-radv.h": {
+      "blob": "14cf8caa205b83f50ba5bc61fbb2216e43207ea6",
+      "sha256": "d47037cbde86851c13226b62bc073add7dea3e5f799b85635ea3ebb78b89c7be"
+    }
+  },
+  "servo_commit": "2c7d6ac31f67fdf17208f3d8637837a87f383017"
+}

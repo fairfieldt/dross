@@ -1,0 +1,24 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3520,16 +3520,18 @@
+       if (screen->heap_map[i][0] == UINT8_MAX) {
+          /* only cached mem has a failure case for now */
+          assert(i == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED || i == ZINK_HEAP_DEVICE_LOCAL_LAZY ||
+                 i == ZINK_HEAP_DEVICE_LOCAL_VISIBLE);
+-         if (i == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED) {
++         if (i == ZINK_HEAP_HOST_VISIBLE_COHERENT_CACHED || i == ZINK_HEAP_DEVICE_LOCAL_VISIBLE) {
++            /* CPU access is required for a visible heap; device-local-only
++             * memory cannot replace it when visible VRAM is unavailable. */
+             memcpy(screen->heap_map[i], screen->heap_map[ZINK_HEAP_HOST_VISIBLE_COHERENT], screen->heap_count[ZINK_HEAP_HOST_VISIBLE_COHERENT]);
+             screen->heap_count[i] = screen->heap_count[ZINK_HEAP_HOST_VISIBLE_COHERENT];
++            if (i == ZINK_HEAP_DEVICE_LOCAL_VISIBLE)
++               maybe_has_rebar = false;
+          } else {
+             memcpy(screen->heap_map[i], screen->heap_map[ZINK_HEAP_DEVICE_LOCAL], screen->heap_count[ZINK_HEAP_DEVICE_LOCAL]);
+             screen->heap_count[i] = screen->heap_count[ZINK_HEAP_DEVICE_LOCAL];
+-            if (i == ZINK_HEAP_DEVICE_LOCAL_VISIBLE)
+-               maybe_has_rebar = false;
+          }
+       }
+    }
+    if (maybe_has_rebar) {

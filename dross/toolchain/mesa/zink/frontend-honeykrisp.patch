@@ -1,0 +1,168 @@
+--- a/context.c
++++ b/context.c
+@@ -19,8 +19,8 @@
+ #include "glapi/glapi/glapi.h"
+ #include "util/u_atomic.h"
+ #include "util/u_inlines.h"
+-#ifdef DROSS_GL_ZINK_RADV_ENABLED
+-#include "zink-radv.h"
++#ifdef DROSS_GL_ZINK_HONEYKRISP_ENABLED
++#include "zink-honeykrisp.h"
+ #endif
+ 
+ struct dross_gl_context {
+@@ -67,7 +67,7 @@
+     if (context) {
+         struct dross_gl_drain_error drain_error;
+         if (dross_gl_destroy_checked(context, &drain_error) < 0) {
+-#ifdef DROSS_GL_ZINK_RADV_ENABLED
++#ifdef DROSS_GL_ZINK_HONEYKRISP_ENABLED
+             dross_gl_retain_gpu_custody(&drain_error);
+ #endif
+         }
+@@ -159,8 +159,8 @@
+             return create_failed(context, error, DROSS_GL_CREATE_WINSYS, -1);
+         context->frontend.screen = softpipe_create_screen(context->software_winsys);
+     } else {
+-#ifdef DROSS_GL_ZINK_RADV_ENABLED
+-        context->frontend.screen = dross_gl_zink_radv_screen();
++#ifdef DROSS_GL_ZINK_HONEYKRISP_ENABLED
++        context->frontend.screen = dross_gl_zink_honeykrisp_screen();
+ #else
+         errno = ENOTSUP;
+         return create_failed(context, error, DROSS_GL_CREATE_BACKEND, -1);
+@@ -221,7 +221,7 @@
+     enum dross_gl_api api, unsigned major, unsigned minor,
+     unsigned width, unsigned height, struct dross_gl_create_error *error)
+ {
+-    if (driver != DROSS_GL_ZINK_RADV) {
++    if (driver != DROSS_GL_ZINK_HONEYKRISP) {
+         errno = EINVAL;
+         return create_failed(NULL, error, DROSS_GL_CREATE_ARGUMENTS, -1);
+     }
+@@ -308,9 +308,9 @@
+          * command queue, then executes the real driver's flush before return. */
+         st_flush(context->st, NULL, PIPE_FLUSH_HINT_FINISH);
+     }
+-#ifdef DROSS_GL_ZINK_RADV_ENABLED
+-    if (context->driver == DROSS_GL_ZINK_RADV && context->frontend.screen &&
+-        !dross_gl_zink_radv_drain(context->frontend.screen, &failure)) {
++#ifdef DROSS_GL_ZINK_HONEYKRISP_ENABLED
++    if (context->driver == DROSS_GL_ZINK_HONEYKRISP && context->frontend.screen &&
++        !dross_gl_zink_honeykrisp_drain(context->frontend.screen, &failure)) {
+         context->drain_error = failure;
+         context->lost = true;
+         if (error)
+@@ -327,8 +327,8 @@
+ {
+     if (!owned(context))
+         return dross_gl_drain(context, error);
+-#ifdef DROSS_GL_ZINK_RADV_ENABLED
+-    if (context->driver == DROSS_GL_ZINK_RADV && !dross_gl_drain(context, error))
++#ifdef DROSS_GL_ZINK_HONEYKRISP_ENABLED
++    if (context->driver == DROSS_GL_ZINK_HONEYKRISP && !dross_gl_drain(context, error))
+         return -1;
+ #endif
+     if (error)
+@@ -343,9 +343,9 @@
+         pipe_resource_reference(&context->attachments[i], NULL);
+     st_screen_destroy(&context->frontend);
+     if (context->frontend.screen) {
+-#ifdef DROSS_GL_ZINK_RADV_ENABLED
+-        if (context->driver == DROSS_GL_ZINK_RADV)
+-            dross_gl_zink_radv_screen_release(context->frontend.screen);
++#ifdef DROSS_GL_ZINK_HONEYKRISP_ENABLED
++        if (context->driver == DROSS_GL_ZINK_HONEYKRISP)
++            dross_gl_zink_honeykrisp_screen_release(context->frontend.screen);
+         else
+ #endif
+             context->frontend.screen->destroy(context->frontend.screen);
+--- a/include/dross_gl.h
++++ b/include/dross_gl.h
+@@ -17,7 +17,7 @@
+ 
+ /* Explicit implementations, not a device search or a fallback preference. */
+ enum dross_gl_driver {
+-    DROSS_GL_ZINK_RADV = 1,
++    DROSS_GL_ZINK_HONEYKRISP = 2,
+ };
+ 
+ enum dross_gl_create_stage {
+--- a/zink-honeykrisp.c
++++ b/zink-honeykrisp.c
+@@ -1,6 +1,6 @@
+ /* Private implementation of an explicitly selected native Gallium backend.
+  * Vulkan stays behind the shared GL API; no ICD path or dynamic loader exists. */
+-#include "zink-radv.h"
++#include "zink-honeykrisp.h"
+ #include <errno.h>
+ #include <limits.h>
+ #include <pthread.h>
+@@ -46,7 +46,7 @@
+     return error;
+ }
+ 
+-int dross_gl_zink_radv_drain(struct pipe_screen *screen, struct dross_gl_drain_error *error)
++int dross_gl_zink_honeykrisp_drain(struct pipe_screen *screen, struct dross_gl_drain_error *error)
+ {
+     struct zink_native_drain_error native;
+     if (zink_native_drain(screen, &native)) {
+@@ -64,24 +64,24 @@
+ }
+ 
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+-radv_GetInstanceProcAddr(VkInstance instance, const char *name);
++hk_GetInstanceProcAddr(VkInstance instance, const char *name);
+ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ vk_common_GetDeviceProcAddr(VkDevice device, const char *name);
+ 
+ PFN_vkGetInstanceProcAddr dross_zink_instance_proc_addr(void)
+ {
+-    return radv_GetInstanceProcAddr;
++    return hk_GetInstanceProcAddr;
+ }
+ 
+ PFN_vkGetDeviceProcAddr dross_zink_device_proc_addr(void)
+ {
+-    /* RADV installs Mesa's common implementation in its device dispatch
+-     * table. It applies the real device's API/extension checks; RADV has no
++    /* Honeykrisp installs Mesa's common implementation in its device dispatch
++     * table. It applies the real device's API/extension checks; Honeykrisp has no
+      * separate GetDeviceProcAddr definition behind its weak entrypoint. */
+     return vk_common_GetDeviceProcAddr;
+ }
+ 
+-struct pipe_screen *dross_gl_zink_radv_screen(void)
++struct pipe_screen *dross_gl_zink_honeykrisp_screen(void)
+ {
+     lock_screen();
+     if (screen_state == SCREEN_LIVE) {
+@@ -113,7 +113,7 @@
+     return screen;
+ }
+ 
+-void dross_gl_zink_radv_screen_release(struct pipe_screen *screen)
++void dross_gl_zink_honeykrisp_screen_release(struct pipe_screen *screen)
+ {
+     lock_screen();
+     if (screen_state != SCREEN_LIVE || screen != shared_screen || !screen_users)
+--- a/zink-honeykrisp.h
++++ b/zink-honeykrisp.h
+@@ -1,12 +1,12 @@
+-#ifndef DROSS_GL_ZINK_RADV_H
+-#define DROSS_GL_ZINK_RADV_H
++#ifndef DROSS_GL_ZINK_HONEYKRISP_H
++#define DROSS_GL_ZINK_HONEYKRISP_H
+ #include <vulkan/vulkan_core.h>
+ #include "dross_gl.h"
+ 
+ struct pipe_screen;
+-struct pipe_screen *dross_gl_zink_radv_screen(void);
+-void dross_gl_zink_radv_screen_release(struct pipe_screen *screen);
+-int dross_gl_zink_radv_drain(struct pipe_screen *screen, struct dross_gl_drain_error *error);
++struct pipe_screen *dross_gl_zink_honeykrisp_screen(void);
++void dross_gl_zink_honeykrisp_screen_release(struct pipe_screen *screen);
++int dross_gl_zink_honeykrisp_drain(struct pipe_screen *screen, struct dross_gl_drain_error *error);
+ void dross_gl_retain_gpu_custody(const struct dross_gl_drain_error *error) __attribute__((noreturn));
+ PFN_vkGetInstanceProcAddr dross_zink_instance_proc_addr(void);
+ PFN_vkGetDeviceProcAddr dross_zink_device_proc_addr(void);

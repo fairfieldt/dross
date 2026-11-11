@@ -1,0 +1,44 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -32,6 +32,13 @@
+ #include "zink_format.h"
+ #include "zink_program.h"
+ #include "zink_public.h"
++
++#if defined(__dross__)
++/* The native embedder supplies a statically linked implementation. Device
++ * discovery stays inside its explicitly initialized capability transport. */
++extern PFN_vkGetInstanceProcAddr dross_zink_instance_proc_addr(void);
++extern PFN_vkGetDeviceProcAddr dross_zink_device_proc_addr(void);
++#endif
+ #include "zink_query.h"
+ #include "zink_resource.h"
+ #include "zink_state.h"
+@@ -3403,6 +3410,10 @@
+ 
+    u_trace_state_init();
+ 
++#if defined(__dross__)
++   screen->vk_GetInstanceProcAddr = dross_zink_instance_proc_addr();
++   screen->vk_GetDeviceProcAddr = dross_zink_device_proc_addr();
++#else
+    screen->loader_lib = util_dl_open(VK_LIBNAME);
+    if (!screen->loader_lib) {
+       if (!screen->driver_name_is_inferred)
+@@ -3412,6 +3423,7 @@
+ 
+    screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+    screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
++#endif
+    if (!screen->vk_GetInstanceProcAddr ||
+        !screen->vk_GetDeviceProcAddr) {
+       if (!screen->driver_name_is_inferred)
+@@ -3847,7 +3859,7 @@
+       ret->drm_fd = -1;
+    }
+ 
+-   return &ret->base;
++   return ret ? &ret->base : NULL;
+ }
+ 
+ static inline int
