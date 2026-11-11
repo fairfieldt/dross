@@ -13,6 +13,30 @@ Tools that make and check a phone boot image, and the first image to run on a ph
 
 **Dross needs the 11.1.2.2 ABL.** 10.3.12 writes no `rng-seed`, and dross refuses to boot without one.
 
+## Host setup (Pinkerton)
+
+Build on Pinkerton and use its USB connection to the phone. On macOS:
+
+```sh
+brew install --cask android-platform-tools
+rustup target add aarch64-unknown-none aarch64-unknown-none-softfloat
+adb version
+fastboot --version
+adb devices -l
+```
+
+On the phone, enable Developer options by tapping **Build number** seven times
+in **Settings → About phone**. Enable **USB debugging** under
+**Settings → System → Developer options**, unlock the screen, and accept the
+computer's debugging prompt. Select the phone explicitly with `adb -s SERIAL`
+when collecting its model, firmware, slot, and battery state. An empty ADB list
+with the phone visible in USB inventory means the debugging connection is not
+ready; `unauthorized` means the phone still needs to approve the computer.
+
+The build and test commands below need no bootloader changes. QEMU tests need
+`qemu-system-aarch64` with HVF. Complete the first-contact checks before sending
+an image to the phone. Unlocking erases user data; host setup does not require it.
+
 ## Build and test
 
 From `dross/`, with Python 3 and the Rust target `aarch64-unknown-none-softfloat`:
