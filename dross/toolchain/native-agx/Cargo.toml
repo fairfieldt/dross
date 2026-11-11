@@ -1,0 +1,19 @@
+[package]
+name = "dross-native-agx"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+links = "dross_native_agx"
+
+[workspace]
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+apple-agx-service = { path = "../../user/apple-agx-service" }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-c-runtime = { path = "../c-runtime" }

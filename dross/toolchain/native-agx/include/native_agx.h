@@ -1,0 +1,31 @@
+#ifndef DROSS_NATIVE_AGX_H
+#define DROSS_NATIVE_AGX_H
+#include <stddef.h>
+#include <stdint.h>
+
+/* Internal C/Rust ABI. Negative returns are errno; no Linux handles cross it. */
+int dross_agx_initialize(uint32_t channel);
+int dross_agx_default_fd(void);
+int dross_agx_fd_duplicate(int fd, int minimum);
+int dross_agx_fd_close(int fd);
+int dross_agx_fd_valid(int fd);
+int dross_agx_identity_word(int fd, uint32_t field, uint64_t *value);
+int dross_agx_identity_text(int fd, uint32_t field, uint8_t *out, size_t capacity, size_t *length);
+int dross_agx_copy_user(uint64_t address, uint8_t *bytes, size_t count, int write);
+int dross_agx_rpc_body(int fd, uint16_t op, const uint8_t *body, size_t count,
+                     uint8_t *reply, size_t capacity, size_t *reply_count);
+int dross_agx_map_cookie(int fd, uint32_t bo, uint64_t *cookie);
+int dross_agx_map(int fd, int64_t offset, size_t count, int prot, int flags, void **address);
+int dross_agx_unmap(uint64_t address, size_t count);
+int dross_agx_uapi_ioctl(int fd, uint32_t request, void *argument);
+
+enum agx_operation {
+    AGX_HELLO=1, AGX_GET_CAP, AGX_GET_PARAMS, AGX_GET_TIME, AGX_VM_CREATE,
+    AGX_VM_DESTROY, AGX_VM_BIND, AGX_BO_CREATE, AGX_BO_MAP, AGX_BO_CLOSE,
+    AGX_OBJECT_BIND, AGX_OBJECT_UNBIND, AGX_QUEUE_CREATE, AGX_QUEUE_DESTROY,
+    AGX_SUBMIT, AGX_SYNC_CREATE, AGX_SYNC_DESTROY, AGX_SYNC_RESET,
+    AGX_SYNC_SIGNAL, AGX_SYNC_TRANSFER, AGX_SYNC_WAIT, AGX_SYNC_QUERY,
+};
+#define AGX_MAX_BODY (1u << 20)
+#define AGX_MAX_ARRAY 4096u
+#endif
