@@ -25,7 +25,7 @@ def block(text, marker):
  return text[start:end]
 def main():
  p=argparse.ArgumentParser(description=__doc__)
- for name in ['reference','observed-snapshot','work','out']:p.add_argument('--'+name,type=Path,required=True)
+ for name in ['reference','observed-snapshot','observed-snapshot-41','work','out']:p.add_argument('--'+name,type=Path,required=True)
  a=p.parse_args();work,out=a.work.resolve(),a.out.resolve()
  if work.exists() or not work.is_relative_to(ROOT/'target'):p.error('--work must be NEW under this checkout target/')
  if out.exists() or 'results' not in out.parts or 'target' in out.parts:p.error('--out must be NEW persistent results/')
@@ -51,17 +51,25 @@ def main():
  assert zlib.crc32(observed[:-4])==struct.unpack_from('<I',observed,len(observed)-4)[0]
  prefix=struct.unpack_from('<20I',observed,96+452)
  (work/'observed-prefix.h').write_text('static const u32 observed_prefix[20]={'+','.join(hex(v)for v in prefix)+'};\n')
+ observed41=a.observed_snapshot_41.read_bytes()
+ assert hashlib.sha256(observed41).hexdigest()=='eafb8761650c66e8f221c57ff52197381057eb332b8a195fed58b886330e7e52'
+ assert len(observed41)==1164 and observed41[:4]==b'AWOT' and struct.unpack_from('<I',observed41,12)[0]==1
+ assert struct.unpack_from('<HH',observed41,32)==(153,0) and struct.unpack_from('<I',observed41,24)[0]==0x18105000
+ assert zlib.crc32(observed41[:-4])==struct.unpack_from('<I',observed41,len(observed41)-4)[0]
+ prefix41=struct.unpack_from('<153I',observed41,96+452)
+ with(work/'observed-prefix.h').open('a')as file:file.write('static const u32 observed_prefix41[153]={'+','.join(hex(v)for v in prefix41)+'};\n')
  (work/'selected-defs.h').write_text('\n'.join(defs)+'\n');(work/'selected-functions.h').write_text(funcs)
  here=Path(__file__).resolve().parent
  ccmd=['cc','-std=c11','-O2','-Wall','-Wextra','-Werror','-Wno-unused-variable','-I',str(work),str(here/'fixture.c'),'-o',str(work/'c-check')]
  with(out/'compile.log').open('w')as log:result=subprocess.run(ccmd,stdout=log,stderr=subprocess.STDOUT)
  assert result.returncode==0,(out/'compile.log').read_text()
  c=subprocess.check_output([str(work/'c-check')]);(out/'c-vectors.log').write_bytes(c)
- rcmd=['cargo','run','--offline','--locked','--manifest-path',str(here/'Cargo.toml'),'--target-dir',str(work/'cargo'),'--','--vectors',str(a.observed_snapshot.resolve())]
+ rcmd=['cargo','run','--offline','--locked','--manifest-path',str(here/'Cargo.toml'),'--target-dir',str(work/'cargo'),'--','--vectors',str(a.observed_snapshot.resolve()),str(a.observed_snapshot_41.resolve())]
  with(out/'rust-build.log').open('w')as log:result=subprocess.run(rcmd,stdout=subprocess.PIPE,stderr=log)
  assert result.returncode==0,(out/'rust-build.log').read_text()
  (out/'rust-vectors.log').write_bytes(result.stdout);assert c==result.stdout,'Pinned C and Rust differ'
  (out/'result.json').write_text(json.dumps({'scope':'Actual pinned whole brcmfmac EROM scanner/get-regaddr/get-desc and4387 OTP reader over bounded RAM stubs. Comparisons include all256 revisions, master/slave wrappers, inline4K+adjacent8Kcoverage, explicit4K/8K-before-inline selection, exact368 real16-bit source loads. Dross cardinality/extent/deadline/group checks are extra guards, not Linux behavior. No physical availability or provenance proof.','pin':PIN,'inputs':{**SOURCES,'include/linux/bcma/bcma.h':sha(a.reference/'include/linux/bcma/bcma.h')},'selected':{n:sha(work/n)for n in ['selected-defs.h','selected-functions.h']},'fixture_sha256':sha(here/'fixture.c'),'commands':[ccmd,rcmd],'core_vectors':2560,'otp_halfword_vectors':368,'exact_match':True},indent=2)+'\n')
  (out/'observed-prefix-result.json').write_text(json.dumps({'scope':'Exact actual ticket40 prefix, no fabricated continuation or EOT. The pinned complete Linux scanner and production Rust both request next word20. Prefix remains incomplete and supplies no GCI/OTP authority.','snapshot':str(a.observed_snapshot),'sha256':sha(a.observed_snapshot),'retained_words':20,'next_word':20,'source_macro_payloads':'AD AG32 consumes upper address; explicit SD SG32 consumes upper size. Source Linux skips explicit descriptor for register-base selection.','base':1<<63,'bytes':1<<63,'exclusive_end':1<<64,'last_address':(1<<64)-1,'exact_match':True},indent=2)+'\n')
- print('PASS pinned scanner:2560 core vectors,368 OTP reads, actual prefix next-word20')
+ (out/'observed-prefix-41-result.json').write_text(json.dumps({'scope':'Exact actual ticket41 prefix, no fabricated continuation or EOT. Pinned complete Linux scanner and production Rust both request next CIB word153. Prefix remains incomplete and supplies no GCI/OTP authority.','snapshot':str(a.observed_snapshot_41),'sha256':sha(a.observed_snapshot_41),'retained_words':153,'next_word':153,'component_CIA':'43b03101','component_CIB':'00080011','wrapper':'1810a085','source_rule':'BCMA skips NSP0 components before applying register-core wrapper-port workaround; brcmfmac consumes their metadata without that port-label check.','exact_match':True},indent=2)+'\n')
+ print('PASS pinned scanner:2560 core vectors,368 OTP reads, actual prefixes next-word20/153')
 if __name__=='__main__':main()

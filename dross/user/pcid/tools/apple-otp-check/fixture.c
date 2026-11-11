@@ -31,15 +31,15 @@ struct pci_dev { struct device dev; };
 struct brcmf_chip_ops { u32 (*read32)(void *, u32); };
 struct brcmf_chip_priv { struct brcmf_chip pub; const struct brcmf_chip_ops *ops; void *ctx; };
 struct brcmf_pciedev_info { struct pci_dev *pdev; struct brcmf_chip *ci; };
-static struct brcmf_core cores[8];
+static struct brcmf_core cores[64];
 static unsigned ncores, nwords, reads;
-static u32 words[32], otp_page;
+static u32 words[1024], otp_page;
 static unsigned otp_index;
 static u32 erom_page=0x18ef0000;
 static int observed_mode;
 static jmp_buf observed_stop;
 static struct brcmf_core *brcmf_chip_add_core(struct brcmf_chip_priv *ci, u16 id, u32 base, u32 wrap) {
-    (void)ci; if (ncores == 8) abort();
+    (void)ci; if (ncores == 64) abort();
     struct brcmf_core *core = &cores[ncores++];
     *core = (struct brcmf_core){ .id=id, .base=base, .wrap=wrap };
     return core;
@@ -81,7 +81,7 @@ static int brcmf_pcie_parse_otp(struct brcmf_pciedev_info *d, u8 *data, u32 leng
 #include "selected-functions.h"
 static u32 cia(u32 id) { return 0x4bf00000 | id<<8 | 1; }
 static u32 cib(unsigned rev) { return rev<<24 | 1<<9 | 1; }
-static void put(u32 value) { if (nwords==32) abort(); words[nwords++]=value; }
+static void put(u32 value) { if (nwords==1024) abort(); words[nwords++]=value; }
 static void fixture(unsigned c, unsigned rev) {
     nwords=ncores=reads=0;
     put(cia(0x800));put(cib(71)|(c==4?(1<<14|1<<4):(1<<19)));
@@ -107,6 +107,9 @@ int main(void) {
      * word20; the RAM adapter supplies no fabricated continuation or EOT. */
     nwords=20;ncores=reads=0;memcpy(words,observed_prefix,sizeof(observed_prefix));
     erom_page=0x18105000;observed_mode=1;
+    if(setjmp(observed_stop)==0){brcmf_chip_dmp_erom_scan(&chip);abort();}
+    /* Exact actual153-word prefix. No next CIB or EOT is invented. */
+    nwords=153;ncores=reads=0;memcpy(words,observed_prefix41,sizeof(observed_prefix41));
     if(setjmp(observed_stop)==0){brcmf_chip_dmp_erom_scan(&chip);abort();}
     return 0;
 }

@@ -252,7 +252,11 @@ pub fn scan(read: impl FnMut(usize) -> Result<u32, Kind>) -> Result<Topology, Er
                 RegionKind::Slave | RegionKind::Bridge => (0, component.slave_ports),
                 RegionKind::MasterWrapper => (0, component.master_wrappers),
                 RegionKind::SlaveWrapper => (
-                    u8::from(component.slave_ports != 1),
+                    // BCMA skips zero-slave components before its register-
+                    // core port workaround. Their metadata wrapper ordinal
+                    // starts at0 (actual ARM031 in ticket41), not port1.
+                    // This supplies no regular-slave register/GCI base.
+                    u8::from(component.slave_ports > 1),
                     component.slave_wrappers,
                 ),
             };

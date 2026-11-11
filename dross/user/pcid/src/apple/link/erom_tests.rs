@@ -3,6 +3,8 @@ use super::*;
 use alloc::vec;
 #[path = "ticket40_prefix.rs"]
 mod ticket40;
+#[path = "ticket41_prefix.rs"]
+mod ticket41;
 
 const SYNTHETIC_GCI: u32 = 0x18824000;
 fn cia(id: u16) -> u32 {
@@ -430,4 +432,70 @@ fn a_wide_upper_half_region_never_expands_low_gci_otp_coverage() {
         Some(1u128 << 64)
     );
     assert_eq!(topology.otp_region().unwrap_err().kind, Kind::Aperture);
+}
+
+#[test]
+fn actual_ticket41_zero_slave_component_remains_metadata_and_prefix_needs_its_next_word() {
+    let mut calls = Vec::new();
+    assert_eq!(
+        scan(|index| {
+            calls.push(index);
+            ticket41::WORDS.get(index).copied().ok_or(Kind::Truncated)
+        }),
+        Err(Error {
+            kind: Kind::Truncated,
+            index: 153
+        })
+    );
+    assert_eq!(calls, (0..=153).collect::<Vec<_>>());
+    assert_eq!(
+        &ticket41::WORDS[148..],
+        &[0x43b03101, 0x00080011, 0x00000b03, 0x1810a085, 0x43b03101]
+    );
+    assert_eq!(ticket41::SNAPSHOT_SHA256.len(), 64);
+}
+
+#[test]
+fn zero_slave_metadata_uses_wrapper_ordinals_without_relaxing_register_core_ports() {
+    // Independent synthetic policy matrix, never a completed hardware prefix.
+    for (slaves, wrappers, port, valid) in [
+        (0, 1, 0, true),
+        (0, 1, 1, false),
+        (0, 0, 0, false),
+        (1, 1, 0, true),
+        (1, 1, 1, false),
+        (2, 1, 0, false),
+        (2, 1, 1, true),
+    ] {
+        let words = vec![
+            0x43b03101,
+            ((slaves as u32) << 9) | ((wrappers as u32) << 19) | 1,
+            region(0x1810a000, 0, 2, port),
+            15,
+        ];
+        match parse(&words) {
+            Ok(topology) => {
+                assert!(valid);
+                let core = &topology.components[0];
+                assert!(core.register_region().is_none());
+            }
+            Err(error) => {
+                assert!(!valid);
+                assert_eq!(error.kind, Kind::Descriptor);
+            }
+        }
+    }
+    for kind in [0, 1] {
+        let words = vec![0x43b03101, 0x00080001, region(0x1810a000, 0, kind, 0), 15];
+        assert_eq!(parse(&words).unwrap_err().kind, Kind::Descriptor);
+    }
+    // A GCI-shaped component with no slave/register space cannot acquire OTP
+    // authority merely because its wrapper metadata is well formed.
+    let mut words = fixture();
+    words[5] = 1 << 19 | 1;
+    words[6] = region(SYNTHETIC_GCI, 0, 2, 0);
+    assert_eq!(
+        parse(&words).unwrap().otp_region().unwrap_err().kind,
+        Kind::Missing
+    );
 }
