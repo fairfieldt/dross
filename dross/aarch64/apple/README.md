@@ -180,6 +180,9 @@ two physical epochs, including independent queries and connection reuse after
 a consumed timeout. Real charger transitions remain open; the shared coordinator
 is CPU-qualified and Apple suspend remains unsupported. The scoped shared PMGR owner has real
 I2C1/I2C3 force-on/readback evidence. GPIO-bank power is observation only.
+The additive current-lid query also passes on hallow: one-byte MSLD metadata,
+two independent open-lid samples, timeout reuse, four SSH captures and recovery.
+Physical transitions, notifications and combined MTP regression remain open.
 Wi-Fi has a shared control/profile foundation, source-qualified Broadcom
 firmware codecs. An initial read-only PCIe probe reports link down, and a
 separate SMC query finds `gP0d` configured as an output with a low latch and
@@ -191,9 +194,12 @@ Wi-Fi`14e4:4433` and Bluetooth`14e4:5f71`, both PCI revision7 with BME off.
 COMMAND/BAR/MSI/requester-route audits pass, as do three SSH captures and
 installed-m1n1 recovery after67.15s. A version3 gate measures Wi-Fi BAR0 as64KiB
 and BAR2 as16MiB, restores the exact inherited values with all COMMANDs0, and
-passes whole-group audits, four SSH captures and watchdog recovery. BARs remain
-unassigned; chip/OTP,
-PCIe/DART transport, firmware and radio operation remain separate gates.
+passes whole-group audits, four SSH captures and watchdog recovery. Version4
+assigns the measured BARs/windows with BME off, then reads raw ChipCommon
+`0x10074387` (chip4387, backplane revision7) through a fixed RO page. Bluetooth,
+MSI and requester routes remain unchanged; recovery passes. Three SSH captures
+pass and one times out during key exchange. Core topology/OTP, PCIe/DART
+transport, firmware and radio operation remain separate gates.
 Asahi's J413 speaker thermal model and the native owner interlock run together
 in a CPU guest. Actual audio inventory confirms the I2C pin/controller state
 and asserted amplifier shutdown, including MCNT0/SADDR0 on both controllers;
@@ -212,7 +218,10 @@ handles and passes standalone wgpu/GL/Surfman checks. Its concurrent animated3D
 and File80 test loses both clients after the80-device cycle, during the pixel
 stage. The owner remains live, proves quiescence and releases dynamic resources;
 seven SSH captures and watchdog recovery pass. The GPU concurrency failure
-remains open, with bounded owner diagnostics prepared for a repeat.
+remains open.
+The diagnostic repeat measures a2.54s service poll spanning both client losses;
+late SyncQuery/BoClose replies find closed peers. A CPU regression reproduces
+2.56s of aggregate cleanup; the fixed-budget candidate awaits native acceptance.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -281,6 +290,9 @@ late SSH timeout; `power-watch-report/native-1/` records the controlled power
 repeat. `wifi-transport/native-1/` records exact BAR sizes and restoration;
 `platform-probes/build-5/` qualifies its kernel. `desktop-grouped-regression/`
 preserves the combined desktop failure and subsequent diagnostic work.
+`wifi-registers/native-1/` records actual chip access and its partial network
+gate; `platform-probes/build-6/` qualifies the matching six-page profile.
+`power-lid/native-1/` records actual current-lid queries.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was

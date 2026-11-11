@@ -202,6 +202,11 @@ responsive and proves both realms quiescent before reclaiming their dynamic
 resources; 28,508,160 static bytes remain until reset. All seven SSH captures and
 watchdog recovery pass. The first failing operation is under investigation;
 `-5` quarantine and client errno19 alone do not establish a hardware fault.
+An owner-only diagnostic repeat reproduces the failure and measures a 2.54 s
+realm6 service poll spanning both client losses. Late SyncQuery and BoClose
+replies then encounter closed peers. A deterministic CPU fixture reproduces
+2.56 s of aggregate cleanup work; a bounded cleanup candidate is under test.
+No RPC or hardware timeout has been extended.
 
 ## Power management
 
@@ -228,7 +233,13 @@ watchdog recovery pass. The first failing operation is under investigation;
   all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
 - [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
-- [ ] Lid state, power-button events, wake sources and user-visible power policy.
+- [x] Read-only current lid state through the sole SMC owner and common OPWR
+  interface. Actual MSLD metadata is one-byte `ui8 ` with flags `0xd0`; two
+  independent clients read the open lid and reuse a connection after a consumed
+  timeout. All four SSH captures and watchdog recovery pass.
+- [ ] Physical lid transitions/notifications, power-button events, wake sources
+  and user-visible power policy. The new SMC query path still needs a combined
+  built-in-input regression; this first physical probe does not start MTP.
 - [ ] Coordinated suspend/resume across cores, timers, interrupts, memory
   translation, firmware services and all active device owners.
 - [ ] Real shutdown/power-off and normal restart. The current watchdog reset
@@ -319,9 +330,16 @@ their write semantics still need qualification before admission changes.
 - [x] Size the Wi-Fi BARs with all COMMAND registers zero, then restore their
   exact inherited values and audit the whole shared PCI group. Hallow reports
   BAR0 64 KiB and BAR2 16 MiB. Four SSH captures and watchdog recovery pass.
-- [ ] Assign the approved BARs and bridge windows, then read actual backplane
-  chip/OTP/board data with DMA and RF still disabled. BARs remain unassigned and
-  unmapped; PCI revision is not a silicon/OTP revision.
+- [x] Assign the measured BARs and fixed bridge windows, enable only memory
+  decoding, and identify the chip through one read-only BAR0 register page.
+  Hallow returns raw `0x10074387`: chip `0x4387`, backplane revision7, package0,
+  SoC type1. BAR0 bus `0xc1000000` maps to CPU `0x6c1000000`; BAR2 is assigned
+  `0xc0000000` and remains unmapped. Bluetooth, MSI and requester routes stay
+  unchanged; BME stays off. Three SSH captures pass, one times out during key
+  exchange, and watchdog recovery succeeds. This accepts chip access only.
+- [ ] Read actual core topology, OTP/board data and loader antenna/MAC metadata
+  before firmware selection. A PCI revision alone is insufficient; the chip's
+  core-count field0 does not establish its topology.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
 - [ ] Chip/board firmware, calibration and regulatory configuration.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
@@ -342,14 +360,15 @@ actual firmware assets and radio/association acceptance remain open; no native
 Apple radio service is running yet.
 
 The [cold-link gate](../../user/pcid/apple/LINK.md) owns fixed port/PHY and root
-bridge pages. Root writes are restricted by trusted code to bus register`0x18`;
-the kernel grants the whole page. The version3 sizing extension grants the Wi-Fi
-ECAM page writable for fixed BAR sizing/restoration; Bluetooth ECAM stays
-read-only. Whole-page authority remains part of the trusted owner. It uses the
+bridge pages. The initial root bus assignment writes register`0x18` in trusted
+code; the kernel grants the whole page. Version4 additionally permits fixed measured
+BAR/window/selector and memory-decode actions in trusted code, with halfword
+COMMAND stores that preserve adjacent status. Bluetooth ECAM and the first
+4 KiB BAR0 page stay read-only. Whole-page authority remains part of the trusted owner. It uses the
 [AP166 owner](../../user/apple-pinctrl/README.md),
 [PMGR owner](../../user/apple-pmgr/README.md) and the sole
 [SMC radio endpoint](../../user/apple-smc/RADIO.md); applications receive none
-of those mechanisms. No MSI, requester route, BAR assignment, BME, firmware or DMA
+of those mechanisms. No MSI, requester route, BME, firmware or DMA
 operation belongs to this gate. A possibly effective change retains all owners
 until watchdog reset, including on timeout or an unexpected readback.
 
