@@ -132,7 +132,16 @@ impl Inputs {
         }
         let factory = channel(factory.ok_or(Failure::Protocol("factory"))?, false)?;
         let result = channel(result.ok_or(Failure::Protocol("result"))?, false)?;
-        let payload = payload.ok_or(Failure::Protocol("payload"))?;
+        let mut payload = payload.ok_or(Failure::Protocol("payload"))?;
+        // Boot modules carry EXECUTE as well as read/map rights. Keep only
+        // data access before inspecting or using this immutable payload.
+        let received = info(payload.as_handle().as_raw())?;
+        if received[0] == 1 && received[1] & u64::from(rights::EXECUTE) != 0 {
+            let reduced = sys::dup(payload.as_handle().as_raw(), rights::READ | rights::MAP)?;
+            // SAFETY: DUP returned a fresh uniquely owned slot; its actual
+            // Memory type and reduced rights are checked below.
+            payload = unsafe { OwnedHandle::from_raw(reduced) };
+        }
         let words = info(payload.as_handle().as_raw())?;
         let required = u64::from(rights::READ | rights::MAP);
         if words[0] != 1
