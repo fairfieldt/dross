@@ -27,7 +27,9 @@ fn run(boot: Handle) -> Result<i32, Error> {
         return Err(Error::InvalidArgs);
     }
     let timeout = b.value_u64("timeout-ms").unwrap_or(20_000);
-    if timeout == 0 || timeout > 60_000 {
+    // results/apple-m2/20261110-preflight/agx-files-native-1 records ~48s for
+    // 80 device lifetimes, followed by pixel and six-second liveness checks.
+    if timeout == 0 || timeout > 120_000 {
         return Err(Error::InvalidArgs);
     }
     let park = sys::notify_create()?;
