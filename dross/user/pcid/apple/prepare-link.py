@@ -103,10 +103,11 @@ def main():
                            for name, path in modules.items()},
         'files': {name: {'sha256': sha(inputs / name), 'bytes': (inputs / name).stat().st_size}
                   for name in ['kernel.Image', 'desktop.bundle', 'init.conf']},
-        'operation_scope': 'Wi-Fi/BT cold link, fixed root0x18 bus0/1/1 assignment, endpoint read-only inventory; qualified USB/MTP baseline unchanged',
+        'operation_scope': 'Wi-Fi/BT cold link, fixed root0x18 bus0/1/1 assignment, Wi-Fi BAR0/BAR2 dword sizing and exact restore with decoding off; qualified USB/MTP baseline unchanged',
         'root_ecam_write_offsets': [0x18], 'root_bus_numbers': [0, 1, 1],
-        'wifi_bt_endpoint_ecam_read_only': True, 'wifi_bt_dma_or_irq_grants': False,
-        'wifi_bt_bus_master_msi_bar_writes': False, 'wifi_bt_rf_or_firmware_start': False,
+        'wifi_bar_sizing_offsets': [0x10, 0x14, 0x18, 0x1c], 'wifi_bar_restore_exact': True,
+        'bluetooth_endpoint_ecam_read_only': True, 'wifi_bt_dma_or_irq_grants': False,
+        'wifi_bt_bus_master_msi_or_bar_assignment': False, 'wifi_bt_rf_or_firmware_start': False,
         'usb_writable': False, 'watchdog_runtime_seconds': 0,
         'mutation_failure_retention': 'nonblocking readiness wait, then resident until external watchdog reset',
     }

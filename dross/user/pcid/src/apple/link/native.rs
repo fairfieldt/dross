@@ -225,6 +225,83 @@ pub struct Seed {
     pub radio: OwnedHandle,
     pub ready: Option<OwnedHandle>,
 }
+
+/// The fixed sizing path revalidates link, identity, the fixed bus tuple and
+/// disabled decoding before every BAR load or store. Each physical read shares
+/// the caller's original sticky clock, including guard reads inside one call.
+struct BarAccess<'a> {
+    pages: &'a [MmioPage],
+    word: link::BarWord,
+    reads: u8,
+    writes: u8,
+    last_read: Option<u32>,
+    last_write: Option<u32>,
+}
+impl BarAccess<'_> {
+    fn checked_read(
+        &self,
+        page: usize,
+        offset: u16,
+        deadline: u64,
+        clock: &mut link::ClockGuard,
+    ) -> Result<u32, Fault> {
+        clock.observe(sys::clock(), deadline)?;
+        let value = self.pages[page].read(offset);
+        clock.observe(sys::clock(), deadline)?;
+        value
+    }
+    fn guard(&self, deadline: u64, clock: &mut link::ClockGuard) -> Result<(), Fault> {
+        for (offset, set, clear) in [
+            (apple::APPCLK, 1, 0),
+            (apple::STATUS, 1, 0),
+            (apple::RESET, 1, 0),
+            (apple::LINKSTS, 1, 4),
+        ] {
+            let value = self.checked_read(0, offset, deadline, clock)?;
+            if value == u32::MAX || value & set != set || value & clear != 0 {
+                return Err(Fault::Hardware);
+            }
+        }
+        for (page, id) in [(2, 0x100c106b), (3, 0x443314e4), (4, 0x5f7114e4)] {
+            if self.checked_read(page, 0, deadline, clock)? != id
+                || self.checked_read(page, 4, deadline, clock)? & 0xffff != 0
+            {
+                return Err(Fault::Bar);
+            }
+        }
+        if self.checked_read(2, 0x18, deadline, clock)? & 0x00ffffff != link::ROOT_BUS_NUMBERS {
+            return Err(Fault::Bridge);
+        }
+        Ok(())
+    }
+}
+impl link::SizingIo for BarAccess<'_> {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn read(&mut self, deadline: u64, clock: &mut link::ClockGuard) -> Result<u32, Fault> {
+        self.guard(deadline, clock)?;
+        let value = self.checked_read(3, self.word.offset(), deadline, clock)?;
+        self.reads += 1;
+        self.last_read = Some(value);
+        Ok(value)
+    }
+    fn prepare_store(&mut self, deadline: u64, clock: &mut link::ClockGuard) -> Result<(), Fault> {
+        self.guard(deadline, clock)?;
+        io::device_fence();
+        Ok(())
+    }
+    fn write(&mut self, value: u32) -> Result<(), Fault> {
+        self.writes += 1;
+        self.last_write = Some(value);
+        io::write32(
+            self.pages[3].view.address() + self.word.offset() as u64,
+            value,
+        );
+        io::device_fence();
+        Ok(())
+    }
+}
 impl Seed {
     pub fn receive(boot: Handle) -> Result<Self, Error> {
         // SAFETY: runtime transfers the unique bootstrap handle to main.
@@ -332,7 +409,11 @@ impl<P: PinCtrl> Native<P> {
             radio: radio_client,
             pins,
             ready,
-            trace: Vec::new(),
+            trace: {
+                let mut trace = Vec::new();
+                trace.try_reserve_exact(256).map_err(|_| Error::NoMemory)?;
+                trace
+            },
             seen_registers: 0,
         })
     }
@@ -461,7 +542,7 @@ impl<P: PinCtrl> ReadHost for Native<P> {
             _ => return Err(apple::Error::Scope),
         };
         apple::config_offset(offset)?;
-        if self.trace.len() >= 128 {
+        if self.trace.len() >= 256 {
             return Err(apple::Error::Scope);
         }
         if apple::PortState::read(self)?.block().is_some() {
@@ -472,6 +553,49 @@ impl<P: PinCtrl> ReadHost for Native<P> {
             .map_err(|_| apple::Error::Read)?;
         self.trace.push((bdf, offset, value));
         Ok(value)
+    }
+}
+
+impl<P: PinCtrl> link::BarHardware for Native<P> {
+    fn size_word(
+        &mut self,
+        word: link::BarWord,
+        deadline: u64,
+        clock: &mut link::ClockGuard,
+    ) -> Result<link::WordSize, Fault> {
+        let mut access = BarAccess {
+            pages: &self.pages,
+            word,
+            reads: 0,
+            writes: 0,
+            last_read: None,
+            last_write: None,
+        };
+        match link::execute_size_word(&mut access, word, deadline, clock) {
+            Ok(value) => {
+                println!(
+                    "apple-pcie-link: size {word:?} wifi offset={:#x} original={:#x} mask={:#x} restored={:#x} sample={}..{}; no assignment/decode enable",
+                    word.offset(),
+                    value.original,
+                    value.mask,
+                    value.restored,
+                    value.started_ns,
+                    value.finished_ns
+                );
+                Ok(value)
+            }
+            Err(fault) => {
+                println!(
+                    "apple-pcie-link: size {word:?} wifi offset={:#x} fault={fault:?} reads={} stores={} last_read={:?} last_store={:?}; retained, no late restore/retry",
+                    word.offset(),
+                    access.reads,
+                    access.writes,
+                    access.last_read,
+                    access.last_write
+                );
+                Err(fault)
+            }
+        }
     }
 }
 
@@ -497,7 +621,7 @@ mod tests {
     #[test]
     fn source_profile_text_is_distinct_from_radio_power_dtb_evidence() {
         let mut text = alloc::string::String::from(
-            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v2\nversion 2\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
+            "chip 33042\nboard apple,j413\nprofile j413-pcie-cold-link-v3\nversion 3\nradio-power-provenance pinned-j413-source-smc13\nradio-power-dtb-binding 0\npower-domain-bindings 1\n",
         );
         for w in link::WINDOWS {
             text.push_str(&format!(

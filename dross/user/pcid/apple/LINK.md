@@ -6,14 +6,15 @@ application interfaces; neither is admitted by this link gate.
 
 The native AArch64/none entry accepts only private `hardware`, `pmgr`, `pinctrl`
 and `radio` channels, plus an optional `ready` channel. It consumes the fixed
-version 2 `j413-pcie-cold-link-v2` kernel capsule. The writable Physical resources
-are port0 `0x681000000`, RC PHY0 `0x680084000` and root ECAM `0x690000000`,
-each 4 KiB with rights `0x13` (READ|WRITE|TRANSFER). Wi-Fi and Bluetooth ECAM
-pages remain READ-only (`0x31`). Root ECAM write authority is page-granular;
-the trusted carrier exposes only the typed bus-number action at offset `0x18`.
+version 3 `j413-pcie-cold-link-v3` kernel capsule. The writable Physical resources
+are port0 `0x681000000`, RC PHY0 `0x680084000`, root ECAM `0x690000000`
+and Wi-Fi ECAM `0x690100000`, each 4 KiB with rights `0x13`
+(READ|WRITE|TRANSFER). Bluetooth ECAM remains READ-only (`0x31`). ECAM write
+authority is page-granular; the trusted carrier exposes only the root
+bus-number action at `0x18` and Wi-Fi BAR sizing/restoration at `0x10..0x1c`.
 The
 client checks actual Resource and derived Memory type, base, span and rights;
-all five EXEC map attempts and the two endpoint-page WRITE map attempts must fail
+all five EXEC map attempts and the Bluetooth-page WRITE map attempt must fail
 before any register is read. Original resources, Memory views and mappings
 remain owned by the resident carrier.
 
@@ -62,8 +63,10 @@ deadline as link training. COMMAND, BAR0/1, MSI configuration and all 64 raw
 requester routes must remain unchanged. No endpoint is read on a failed audit.
 
 Only a successful bus proof permits the existing read-only inventory, guarded
-again before every config word. Readiness requires both expected functions
-with BME off. BAR values are reported without sizing, relocation or mapping.
+again before every config word. Both expected functions must have BME off.
+The [BAR sizing gate](SIZING.md) then measures and restores four Wi-Fi BAR
+dwords with all three COMMAND registers zero. Readiness follows its complete
+restore/group audit. There is no BAR assignment, mapping or decode enable.
 There is no requester-route, MSI, BME, DART, firmware, RF, chip/OTP or DMA
 operation in this increment.
 
@@ -80,8 +83,10 @@ the earlier read-only actual LinkDown observation is in `wifi-hw/native-1/`.
 The version 1 physical run in `wifi-link/native-1/` brought the link UP, then
 stopped at the measured all-zero bridge bus tuple without reading either
 endpoint. Its watchdog returned to installed m1n1 before lease release.
-Version 2 bus-assignment code requires its own source review and physical gate;
-CPU tests and static linking do not establish endpoint identity or radio support.
+The version 2 physical gate in `wifi-link/bus-native-1/` assigns `0/1/1`
+and reads both exact PCI identities with BME off. Version 3 sizing requires a
+matching kernel grant, independent review and its own physical gate. CPU tests
+and static linking do not establish actual BAR sizes or radio support.
 Primary register/sequence provenance is `UPSTREAM.json`, Linux/Aurora
 `fc0a069587a6588426d9d9a87b6ad45389ef629d`, `pcie-apple.c`; standard bridge
 field masks and the latency-preserving single-dword bus write are from

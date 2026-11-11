@@ -2,18 +2,23 @@
 //! One bounded cold link sequence for the J413 Wi-Fi/Bluetooth group.
 //! Source: fc0a0695 pcie-apple.c setup_refclk/setup_link/setup_port;
 //! identities and source-vector checks: results/apple-m2/20261110-preflight/wifi-link/.
-//! No BAR, requester route, interrupt, DMA, firmware or RF operation is present.
+//! BAR sizing restores the original words with decoding disabled. Assignment,
+//! requester routes, interrupts, DMA, firmware and RF remain unavailable.
 use super::{PortState, RID2SID_ENTRIES};
 
 pub const PHY_BASE: u64 = 0x680084000;
 pub const PORT_BASE: u64 = super::PORT_BASE;
 pub const PAGE_BYTES: u64 = 4096;
-pub const PROFILE: &str = "j413-pcie-cold-link-v2";
-pub const VERSION: u64 = 2;
+pub const PROFILE: &str = "j413-pcie-cold-link-v3";
+pub const VERSION: u64 = 3;
 /// Standard type-1 bridge fields, matching the validated port bus-range [1, 1].
 pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
 pub use bus::BusProof;
+mod bars;
+pub use bars::{
+    BarHardware, BarSize, BarSnapshot, BarWord, SizingIo, SizingProof, WordSize, execute_size_word,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub name: &'static str,
@@ -39,7 +44,7 @@ pub const WINDOWS: [Window; 5] = [
     Window {
         name: "wifi",
         base: super::ECAM_BASE + 0x100000,
-        writable: false,
+        writable: true,
     },
     Window {
         name: "bluetooth",
@@ -197,6 +202,7 @@ pub enum Fault {
     Reset,
     Radio,
     Bridge,
+    Bar,
     Reused,
 }
 
@@ -307,6 +313,8 @@ pub enum Phase {
     Complete,
     Numbering,
     Numbered,
+    Sizing,
+    Sized,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {

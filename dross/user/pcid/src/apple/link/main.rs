@@ -155,10 +155,34 @@ mod target {
                                     println!(
                                         "apple-pcie-link: OBSERVED expected Wi-Fi/BT PCI identities with BME off; chip/OTP and DMA transport remain unqualified"
                                     );
-                                    if let Err(error) = engine.custody().ready() {
-                                        println!(
-                                            "apple-pcie-link: ready delivery {error:?}; group retained"
-                                        );
+                                    match engine.size_wifi_bars(deadline) {
+                                        Ok(proof) => {
+                                            for size in proof.sizes {
+                                                println!(
+                                                    "apple-pcie-link: OBSERVED Wi-Fi BAR offset={:#x} mask_low={:#x} mask_high={:#x} bytes={:#x}; exact original restored, no BAR assignment/mapping",
+                                                    size.offset,
+                                                    size.mask_low,
+                                                    size.mask_high,
+                                                    size.bytes
+                                                );
+                                            }
+                                            println!(
+                                                "apple-pcie-link: sizing audit PASS sampled={}..{}; root/Wi-Fi/BT COMMANDs zero, complete BARs restored, port-MSICFG/RID/windows/other function unchanged; no MMIO chip/OTP access",
+                                                proof.started_ns, proof.finished_ns
+                                            );
+                                            if let Err(error) = engine.custody().ready() {
+                                                println!(
+                                                    "apple-pcie-link: ready delivery {error:?}; group retained"
+                                                );
+                                            }
+                                        }
+                                        Err(error) => println!(
+                                            "apple-pcie-link: sizing STOP phase={:?} fault={:?} possibly_mutated={} last_port={:?}; no assignment, late restore or retry",
+                                            error.phase,
+                                            error.fault,
+                                            error.retained,
+                                            error.last_port
+                                        ),
                                     }
                                 } else {
                                     println!(

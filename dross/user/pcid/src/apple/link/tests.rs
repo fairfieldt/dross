@@ -666,5 +666,7 @@ fn action_readbacks_validate_known_controls_without_assuming_status_stability() 
     );
 }
 
+#[path = "bars_tests.rs"]
+mod bars;
 #[path = "bus_tests.rs"]
 mod bus;
