@@ -10,6 +10,7 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use sha2::{Digest, Sha256};
 mod bo;
 mod bootstrap;
+mod client_check;
 mod compute_check;
 mod firmware;
 mod memory;
@@ -128,6 +129,13 @@ fn firmware_preflight(b: &Bootstrap, initialize: bool, compute: bool) -> Result<
     } else {
         None
     };
+    let clients = if b.value("mode") == Some("client-vm-check") {
+        epoch
+            .as_mut()
+            .map(|firmware| client_check::probe(b, &report, firmware))
+    } else {
+        None
+    };
     if report.asc_may_be_running {
         println!(
             "agx owner: preflight {:?}, error {:?}; retaining live views until full watchdog reset",
@@ -137,6 +145,7 @@ fn firmware_preflight(b: &Bootstrap, initialize: bool, compute: bool) -> Result<
             core::hint::black_box(&report);
             core::hint::black_box(&epoch);
             core::hint::black_box(&check);
+            core::hint::black_box(&clients);
             let _ = sys::notify_wait(park, dross_rt::FOREVER);
         }
     }
@@ -158,6 +167,7 @@ fn main(boot: Handle) -> i32 {
             Some("firmware-preflight") => firmware_preflight(&b, false, false),
             Some("firmware-init") => firmware_preflight(&b, true, false),
             Some("compute-check") => firmware_preflight(&b, true, true),
+            Some("client-vm-check") => firmware_preflight(&b, true, false),
             Some("inventory") => inventory(&b),
             _ => Err(Error::NotSupported),
         }

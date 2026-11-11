@@ -130,11 +130,23 @@ pub struct Graph {
     globals: Buffer,
     calibration_a: Buffer,
     calibration_b: Buffer,
+    stats_vertex: Buffer,
+    stats_fragment: Buffer,
     stats_compute: Buffer,
     channels: [Channel; 18],
     tx_wptr: [u32; 13],
     event_rptr: u32,
+    fwctl_wptr: u32,
     submission_vote: bool,
+}
+pub struct QueueKick {
+    pub kind: QueueKind,
+    pub info: wire::Region,
+    pub layout: queue::RingLayout,
+    pub priority: queue::Priority,
+    pub write_pointer: u32,
+    pub event: event::Slot,
+    pub is_new: bool,
 }
 pub struct ComputeKick {
     pub info: Buffer,
@@ -187,11 +199,10 @@ impl Graph {
                 descriptors.try_into().map_err(|_| Error::InvalidArgs)?,
             ))?;
 
-            // These checked wire lengths are smaller than Aurora's deliberately
-            // opaque statistics structs. Each private backing is a full zeroed
-            // 16KiB page, covering Aurora's 0x3004/0x1124-byte records as well.
-            let stats_vertex = memory.allocate(wire::VERTEX_STATS_BYTES, Usage::Private)?;
-            let stats_fragment = memory.allocate(wire::FRAGMENT_STATS_BYTES, Usage::Private)?;
+            // Expose the complete source opaque extents to render encoders;
+            // the known fragment prefix is initialized separately below.
+            let stats_vertex = memory.allocate(0x3004, Usage::Private)?;
+            let stats_fragment = memory.allocate(0x1124, Usage::Private)?;
             let mut fragment = vec![0; wire::FRAGMENT_STATS_BYTES];
             protocol(wire::initialize_fragment_stats(&mut fragment))?;
             memory.write(stats_fragment, 0, &fragment)?;
@@ -253,10 +264,13 @@ impl Graph {
                 globals,
                 calibration_a,
                 calibration_b,
+                stats_vertex,
+                stats_fragment,
                 stats_compute,
                 channels,
                 tx_wptr: [0; 13],
                 event_rptr: 0,
+                fwctl_wptr: 0,
                 submission_vote: false,
             })
         })();
@@ -285,6 +299,44 @@ impl Graph {
     }
     pub fn compute_stats(&self) -> Buffer {
         self.stats_compute
+    }
+    pub fn vertex_stats(&self) -> Buffer {
+        self.stats_vertex
+    }
+    pub fn fragment_stats(&self) -> Buffer {
+        self.stats_fragment
+    }
+    /// Trusted owner starts one serialized hardware operation, including cache
+    /// retirement. No application can request this independently of its work.
+    pub(crate) fn begin_device_operation(&mut self, memory: &mut Uat) -> Result<(), Error> {
+        self.begin_submission_with(memory)
+    }
+    /// Call only after actual completion and all required retirement operations.
+    /// Unknown/faulted operations retain their vote through recovery or reset.
+    pub(crate) fn owner_finish_device_operation(&mut self, memory: &mut Uat) -> Result<(), Error> {
+        self.finish_operation_with(memory)
+    }
+    pub(crate) fn finish_operation_with<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+    ) -> Result<(), Error> {
+        if !memory.command_ready() || !self.submission_vote {
+            return Err(Error::Busy);
+        }
+        let result = (|| {
+            let offset = queue::GLOBALS_PENDING_SUBMISSIONS as u64;
+            if memory.read32(self.globals, offset)? != 1 {
+                return Err(Error::InvalidArgs);
+            }
+            memory.write32(self.globals, offset, 0)?;
+            memory.publish(self.globals, offset, 4)
+        })();
+        if result.is_err() {
+            memory.poison();
+        } else {
+            self.submission_vote = false;
+        }
+        result
     }
     pub fn begin_submission(&mut self, memory: &mut Uat) -> Result<(), Error> {
         if !memory.execution_published() {
@@ -393,10 +445,38 @@ impl Graph {
         memory: &mut A,
         kick: ComputeKick,
     ) -> Result<u32, Error> {
+        self.queue_pipeline_with(
+            memory,
+            QueueKick {
+                kind: QueueKind::Compute,
+                info: kick.info.region()?,
+                layout: kick.layout,
+                priority: kick.priority,
+                write_pointer: kick.write_pointer,
+                event: kick.event,
+                is_new: kick.is_new,
+            },
+        )
+    }
+    pub(crate) fn queue_pipeline(
+        &mut self,
+        memory: &mut Uat,
+        kick: QueueKick,
+    ) -> Result<u32, Error> {
+        if !self.submission_vote {
+            return Err(Error::Busy);
+        }
+        self.queue_pipeline_with(memory, kick)
+    }
+    pub(crate) fn queue_pipeline_with<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+        kick: QueueKick,
+    ) -> Result<u32, Error> {
         let packet = protocol(
             queue::RunQueue {
-                kind: QueueKind::Compute,
-                queue: kick.info.region()?,
+                kind: kick.kind,
+                queue: kick.info,
                 layout: kick.layout,
                 write_pointer: kick.write_pointer,
                 event: kick.event,
@@ -404,11 +484,89 @@ impl Graph {
             }
             .encode(),
         )?;
-        let id = protocol(wire::ChannelId::queue(
-            kick.priority.index(),
-            QueueKind::Compute,
-        ))?;
+        let id = protocol(wire::ChannelId::queue(kick.priority.index(), kick.kind))?;
         self.queue(memory, id.index(), packet)
+    }
+    pub(crate) fn queue_grow_ack(
+        &mut self,
+        memory: &mut Uat,
+        ack: apple_agx::render::GrowAck,
+    ) -> Result<u32, Error> {
+        if !self.submission_vote {
+            return Err(Error::Busy);
+        }
+        let bytes = ack.encode().map_err(|_| Error::InvalidArgs)?;
+        self.queue(memory, wire::ChannelId::DEVICE_CONTROL.index(), bytes)
+    }
+    pub(crate) fn queue_context_invalidation(
+        &mut self,
+        memory: &mut Uat,
+        context: wire::Region,
+        current: [u8; 4],
+    ) -> Result<u32, Error> {
+        if !self.submission_vote {
+            return Err(Error::Busy);
+        }
+        let packet = protocol(queue::invalidate_context(context, current))?;
+        self.queue(memory, wire::ChannelId::DEVICE_CONTROL.index(), packet)
+    }
+    pub(crate) fn queue_firmware_control(
+        &mut self,
+        memory: &mut Uat,
+        packet: [u8; 0x14],
+    ) -> Result<u32, Error> {
+        if !self.submission_vote {
+            return Err(Error::Busy);
+        }
+        self.queue_firmware_control_with(memory, packet)
+    }
+    pub(crate) fn queue_firmware_control_with<A: GraphMemory>(
+        &mut self,
+        memory: &mut A,
+        packet: [u8; 0x14],
+    ) -> Result<u32, Error> {
+        if !memory.command_ready() {
+            return Err(Error::Busy);
+        }
+        let channel = self.channels[wire::ChannelId::FW_CONTROL.index()];
+        let layout = channel.id.layout();
+        let rptr = memory.read32(channel.state, 0)?;
+        let wptr = memory.read32(channel.state, layout.write_pointer() as u64)?;
+        if rptr >= layout.entries() || wptr != self.fwctl_wptr {
+            memory.poison();
+            return Err(Error::InvalidArgs);
+        }
+        let next = (wptr + 1) % layout.entries();
+        if next == rptr {
+            return Err(Error::ShouldWait);
+        }
+        let offset = protocol(layout.entry_offset(0, wptr))? as u64;
+        let result = (|| {
+            memory.write(channel.ring, offset, &packet)?;
+            memory.publish(channel.ring, offset, 0x14)?;
+            memory.write32(channel.state, layout.write_pointer() as u64, next)?;
+            memory.publish(channel.state, layout.write_pointer() as u64, 4)
+        })();
+        if let Err(error) = result {
+            memory.poison();
+            return Err(error);
+        }
+        self.fwctl_wptr = next;
+        Ok(next)
+    }
+    pub(crate) fn firmware_control_consumer(&self, memory: &Uat) -> Result<u32, Error> {
+        self.firmware_control_consumer_with(memory)
+    }
+    pub(crate) fn firmware_control_consumer_with<A: GraphMemory>(
+        &self,
+        memory: &A,
+    ) -> Result<u32, Error> {
+        let channel = self.channels[wire::ChannelId::FW_CONTROL.index()];
+        let rptr = memory.read32(channel.state, 0)?;
+        if !memory.command_ready() || rptr >= channel.id.layout().entries() {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(rptr)
     }
     pub fn poll_event(&mut self, memory: &mut Uat) -> Result<Option<event::Event>, Error> {
         self.poll_event_with(memory)

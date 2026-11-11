@@ -18,6 +18,21 @@ pub const THRESHOLD_BYTES: usize = 8;
 /// G14/13.5 calibrated Globals field used by Gpu::start_op/OpGuard.
 pub const GLOBALS_PENDING_SUBMISSIONS: usize = 0x8974;
 
+/// Source G14/13.5 DeviceControl DestroyContext. Read the four byte fields
+/// from the live context in order0,1,4,0x23 after all its jobs complete. The
+/// returned packet is not an invalidation proof; await its actual consumption.
+pub fn invalidate_context(context: Region, current: [u8; 4]) -> Result<[u8; 0x40], Error> {
+    firmware(context, CONTEXT_BYTES, 4)?;
+    let mut packet = [0; 0x40];
+    word(&mut packet, 0, 0x17);
+    packet[8] = current[3];
+    packet[0x11] = current[0];
+    packet[0x12] = current[1];
+    packet[0x13] = current[2];
+    pointer(&mut packet, 0x14, context);
+    Ok(packet)
+}
+
 fn word(out: &mut [u8], offset: usize, value: u32) {
     out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
