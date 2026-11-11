@@ -91,7 +91,8 @@ dependency selection confirm the remote/RADV/Honeykrisp split.
 
 `oscar-wgpu-agxguard` is a native CPU admission probe: it supplies no GPU
 capability and verifies both Oscar and direct HAL enumeration stay unavailable.
-It is compiled and ELF-audited here; no native probe was executed by this task.
+It is compiled and ELF-audited here. Root's separate four-core native CPU VM
+gate executes it and passes both rejection checks; it has no GPU authority.
 `oscar-wgpucheck` and `oscar-wgpudraw` use the native runtime's retained bootstrap
 on AArch64, admit its GPU capability, then use the existing scene/readback API.
 The older Linux-personality acceptance/launcher and Cedar-specific fixtures

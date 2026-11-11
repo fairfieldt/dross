@@ -1,7 +1,7 @@
 # M2 Air hardware checklist
 
 Target: hallow, 13-inch MacBook Air M2, J413/T8112, 24 GiB. Reviewed 2026-11-10
-through `f6c2737f` on `port/apple-m2-20261110`. Status below describes native dross on
+through `ce8c0767` on `port/apple-m2-20261110`. Status below describes native dross on
 this machine. The [runbook](README.md) records evidence; the [bring-up plan](../APPLE-M2-PLAN.md)
 records implementation phases. A checked item covers the stated test, not every
 feature of that subsystem.
@@ -81,8 +81,10 @@ Remaining baseline acceptance:
   guards intact; firmware event and exact stamp `0x100` agree. USB/SSH remain
   live and watchdog recovery succeeds. No rendered desktop pixels are claimed.
 - [x] Restricted client wire/lifetime core, binary/timeline synchronization state
-  and native Mesa adapter pass CPU checks. A native owner dispatcher and executor
-  must still provide their hardware behavior before admitting applications.
+  and native Mesa adapter pass CPU checks. The required-backend service and
+  native broker also pass CPU/native-kernel tests, including async mutations,
+  connection isolation and reply loss. Their real hardware backend remains in
+  progress; those checks do not admit graphics applications.
 - [x] Native capability-envelope tests under ARM HVF validate real rights/type
   checks, a copied 1 MiB body, alias mutation, reply isolation and backpressure.
 - [x] Qualify a paired shader-store soft fault: actual copied `fault_control` is
@@ -95,6 +97,16 @@ Remaining baseline acceptance:
 - [x] Compile complete vertex/fragment commands, microsequences and TVB codecs:
   490 source layout checks and 28 complete differential vectors pass. These
   codecs have not yet executed a render pass.
+- [x] Qualify the complete 64-byte Mesa compute parameters, including helper
+  sidebands, samplers and timestamp fields, against independent source vectors.
+- [x] On hallow, publish two owned application VMs at the same virtual address
+  with distinct composed BOs. Idle unmap, timestamp-alias retention and ordinary
+  client Memory surviving owner release pass. Real firmware cache retirement
+  observes both the FWCtl consumer and handoff state 2 before PTE removal/TLBI.
+  Both idle VMs retire. No GPU job or shader isolation test ran in this gate.
+- [x] Use the system's minimum CPU cache-line size for UAT cache maintenance.
+  The native four-core VM smoke and hallow both report 64 bytes; no guessed
+  cache-line fallback is used.
 - [ ] Qualify independent-VM, neighbor-buffer and nonshader fault protection.
 - [ ] Add command queues, events, checked GPU completion, faults and bounded
   reset/drain. First compute polling works; general render scheduling, scoped
@@ -113,21 +125,29 @@ Remaining baseline acceptance:
   including an admission guard; their hardware runtime remains untested.
 - [ ] Extend the shared native GL/Surfman path for M2 and run GL/GLES shader,
   framebuffer, threaded-context, resize and drain fixtures, then Servo workloads.
-  A coherent GL/Zink/Honeykrisp archive set and actual frontend pass CPU/link
-  checks; runtime GL admission, presentation and pixels remain untested.
+  The shared GL/Surfman boundary is integrated over one coherent
+  GL/Zink/Honeykrisp provider. Actual software GL/GLES and Surfman shader, pixel,
+  framebuffer, resize and thread fixtures pass in a native CPU VM. The hardware
+  carrier compiles; AGX GL admission, presentation and pixels remain untested.
 - [ ] Accelerate Oscar composition and presentation. Measure the complete
   render-to-display path before retaining performance options or extra backends.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 
-The current Servo shell reference is `port/servo-browser-shell-20261110` at
-`2c7d6ac3`. Its `toolchain/native-gl`, `toolchain/gl` and Surfman adapter are
-shared infrastructure. The D700 candidate uses Zink over RADV; those commits are
-not integrated into this M2 branch. The first M2 candidate is the same context
-boundary over Honeykrisp. Direct Asahi Gallium GL remains an alternative to
+The inspected Servo shell reference is `port/servo-browser-shell-20261110` at
+`19a49473`; its shared GL/Surfman inputs are unchanged from `2c7d6ac3`.
+The relevant shared context boundary is imported and qualified here; the whole
+Servo branch is not merged. The D700 candidate uses Zink over RADV, and the M2
+uses that same context boundary over Honeykrisp. Direct Asahi Gallium GL remains an alternative to
 evaluate if needed, rather than an additional unproven supported backend.
 [Zink](https://docs.mesa3d.org/drivers/zink.html) supplies GL over Vulkan;
 [Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
+
+GPU lifetime limits still needing acceptance: application VMs retain their
+private page-table/dummy pages, and completed software ledger rows need bounded
+reuse for long sessions. Idle BO/VA retirement is proven; metadata retirement
+after real execution, queue-context invalidation, repeated rendering and
+cross-client shader isolation remain separate hardware gates.
 
 ## Power management
 

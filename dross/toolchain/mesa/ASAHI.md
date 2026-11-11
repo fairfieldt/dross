@@ -85,3 +85,11 @@ on unknown completion. x86 retains RADV and RISC-V retains its remote path. All
 six AArch64 fixtures pass static link checks; none has run on the M2 GPU yet.
 The separate native fill and paired soft-fault checks prove first compute only.
 General client mappings and render execution remain owner-backend work.
+
+The per-client UAT implementation now passes an idle native metadata gate with
+two VMs at equal virtual addresses, distinct composed BOs, surviving ordinary
+client Memory aliases and real FWCtl/handoff cache retirement. It does not prove
+GPU execution through the general backend. The shared native GL/Surfman boundary
+also passes actual software GL/GLES and Surfman fixtures in a CPU guest; the
+AGX hardware carrier has not executed. Evidence is in primary
+`agx-client-vm-native-2/` and `native-gl/` under the same M2 results root.

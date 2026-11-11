@@ -106,10 +106,26 @@ Actual calibrated tables agree on a 1,398,000 kHz maximum and ten enabled cores.
 The owner encodes the pinned 592-byte Mesa parameters with an independent C byte
 comparison. A separate read-only capability returns physical-counter nanoseconds
 from EL1; hallow samples pass a 10 ms elapsed-time check without changing EL0
-counter controls. The full render codec passes source/layout checks, and native
-Oscar wgpu binaries link through one admitted Honeykrisp provider. General
-client VM/BO mappings, native render execution and application acceptance remain
-in progress.
+counter controls. The full render and compute codecs pass source/layout checks,
+and native Oscar wgpu binaries link through one guarded Honeykrisp provider.
+The admission guard has executed in a CPU VM and rejects missing GPU authority,
+including direct HAL enumeration.
+
+The next native metadata gate passes two application VMs at an equal VA with
+distinct 16 MiB + 16 KiB composed buffers. Idle unmap, timestamp-alias retention
+and ordinary client Memory lifetime after owner release all pass. A real cached
+owner buffer retires only after the FWCtl consumer and exact handoff state 2;
+both VMs retire and the pending vote returns to zero. This run submits no GPU
+job. Private page-table/dummy pages remain retained, and long-session software
+ledger reuse is outstanding. UAT cache maintenance now uses the kernel's actual
+minimum CPU cache-line size, 64 bytes on hallow.
+
+The shared native GL/Surfman boundary is integrated over the same
+Zink/Honeykrisp provider. Actual software GL/GLES shader, framebuffer, resize,
+thread and Surfman snapshot fixtures pass in a native CPU VM. The restricted
+service/broker and async mutations pass native-kernel CPU tests. The required
+real hardware backend, render execution, post-job metadata retirement and
+application acceptance remain in progress.
 
 These are intermediate results. The owner's first milestone is the full desktop
 with applications, USB and wired Ethernet; its core functions now have hardware
@@ -143,6 +159,14 @@ or application-isolation acceptance.
 records the actual guarded GPU fill, and `agx-compute-deny-native-1/` preserves
 the inconclusive first guard probe. `native-zink/` records the coherent GL/HK
 CPU/link checks; `agx-native-rpc/` records real native envelope acceptance.
+`agx-runtime-inputs-native-1/` records actual calibration and physical time;
+`agx-client-vm-native-2/` records the idle VM/cache-retirement gate. Its first
+attempt stopped on a fixture handle-name mismatch before creating a client VM.
+`cache-minimum/final-2/` records the four-core cache-line/kernel smoke;
+`agx-admission-guard-vm/` records the real native admission rejection.
+`agx-native-broker/`, `agx-async-mutation/` and `agx-submission-plan/` contain
+the CPU/native-kernel service gates. `native-gl/` contains actual software
+GL/GLES/Surfman checks; `agx-full-compute/` contains full compute source vectors.
 
 Target: `hallow`, J413/T8112 (`Mac14,2`), 24 GiB RAM, 1 TB SSD. Host: `pinkerton`
 (`ms.tdf.sh`). On 2026-11-10, the online SSH node was
