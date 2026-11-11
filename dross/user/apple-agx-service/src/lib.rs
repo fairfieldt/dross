@@ -5,4 +5,5 @@
 extern crate alloc;
 
 pub mod lifetime;
+pub mod sync;
 pub mod wire;

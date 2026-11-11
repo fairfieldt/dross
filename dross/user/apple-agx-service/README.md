@@ -1,8 +1,9 @@
 # Restricted native AGX clients
 
-This standalone `no_std` + `alloc` crate contains a pointer-free codec and
-per-connection lifetime bookkeeping. It has no transport server, GPU executor,
-parameter provider, DRM sync engine, firmware structures or hardware access.
+This standalone `no_std` + `alloc` crate contains a pointer-free codec,
+per-connection lifetime bookkeeping and bounded binary/timeline sync state.
+It has no transport server, GPU executor, parameter provider, firmware structures
+or hardware access.
 No method in this crate establishes rendering, hardware isolation or completion.
 Do not admit a Mesa device until the real owner implements the required calls.
 
@@ -120,10 +121,48 @@ completion releases a running job. Fault/unknown publication and channel loss
 quarantine references; the owner must prove quiescence/reset and remove mappings
 before `owner_release_after_quiescence`. No client packet can supply that proof.
 
-The operational owner still needs a real sync engine, full typed-command/VA
-validation, cache/coherency handling, UAT/backend transactions, finite hardware
-waits and completion/error handling. A real server must bound total clients and
-fund its metadata. None is replaced by successful placeholder replies here.
+The operational owner still needs full typed-command/VA validation,
+cache/coherency handling, UAT/backend transactions, finite hardware waits and
+completion/error handling. A real server must bound total clients, fund metadata
+and drive sync waits from its clock/wakeup loop. None is replaced by successful
+placeholder replies here.
+
+## Sync state
+
+`sync::Engine` uses the lifetime core's fresh sync `Id`s. Insert/remove both
+records before replying to create/destroy. Its state supports host reset/signal,
+transfer, completed/last-submitted query and binary/timeline waits. It does not
+dispatch wire requests or run hardware. The relevant reference behavior is in
+[DRM syncobjs](https://docs.kernel.org/gpu/drm-mm.html#drm-sync-objects) and the
+[DRM syncobj](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_syncobj.c)
+and [fence-chain](https://github.com/torvalds/linux/blob/master/drivers/dma-buf/dma-fence-chain.c)
+implementations; external fd and eventfd paths are outside this cohort.
+
+`begin_wait` validates every input and captures available payloads.
+WAIT_FOR_SUBMIT and timeline WAIT_AVAILABLE can await missing publication;
+publication captures the first matching payload immediately, before a later
+reset or replacement. `poll_wait` returns Pending, Ready with a valid index, or
+Expired (`-ETIME`). Pending is not a successful reply. The caller drops its lock
+between polls, arranges wakeups and uses the service monotonic clock. A zero-time
+probe checks actual ready state first. Connection loss returns Lost, including
+waits whose deadlines have elapsed; it never manufactures completion.
+
+Binary host signal/reset replaces visible state. Transfer keeps the resolved
+payload; transferring a timeline fence to binary point zero preserves that
+fence's sequence range. Timeline append retains previous pending dependencies,
+uses a monotonic effective submitted value and collects completed prefixes.
+Duplicate/backward points start a new chain context without discarding pending
+dependencies. Immutable payloads use flat leaf sets, avoiding recursive teardown.
+
+Before backend publication, `owner_new_fence` allocates a private fence token and
+payload. `owner_prepare_outputs` reserves destination objects and all output
+metadata. Reset/signal/destroy/other publications on those destinations are Busy.
+`owner_commit_outputs` allocates nothing and publishes only after real backend
+acceptance. Cancel is safe only before publication; uncertainty quarantines the
+plan. Only `owner_complete_after_verified_completion` marks that private leaf;
+host signal/transfer/reset cannot access it. No sync method retires a lifetime
+job, unmaps UAT or reclaims DMA. The owner must independently retain those leases
+and apply genuine completion/quiescence proofs through their separate APIs.
 
 ## First-cohort bounds
 
@@ -139,6 +178,13 @@ fund its metadata. None is replaced by successful placeholder replies here.
   blocks. The current early private-pin pool is still 64 MiB until a backed BO
   allocator and larger fixed budget are qualified. Large BOs may compose several
   owned pin chunks; no memory-hint workaround or app API change is required.
+- Sync state has at most 64 waits, 4096 total retained wait entries, 64 output
+  plans, 4096 private hardware fences and 16 MiB charged metadata. Captured
+  payloads keep their charge until the last lease drops. Object/chain/dependency
+  and wait/output backing is charged; server queues and external wrapper storage
+  still need funding. Nonempty reset/signal/query/wait arrays are the first
+  cohort, matching the adapter; pinned Mesa bypasses those operations at count
+  zero. Empty native ioctls and wait-deadline hints are not advertised.
 
 These are resource/codec bounds, not claims about firmware throughput or supported
 graphics versions. GetParams/Hello must report actual operational capabilities.
