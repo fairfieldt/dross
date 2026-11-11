@@ -616,6 +616,7 @@ fn start_broker(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> bool 
             let protocol = match rule.split_once(':') {
                 Some((service, "network")) => Some((service, schema::PROTOCOL_NETWORK)),
                 Some((service, "files")) => Some((service, schema::PROTOCOL_FILES)),
+                Some((service, "power")) => Some((service, schema::PROTOCOL_POWER)),
                 _ => None,
             };
             let Some((service, protocol)) = protocol else {

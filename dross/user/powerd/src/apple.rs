@@ -21,6 +21,7 @@ pub struct StateSource {
     channel: Handle,
     sequence: u64,
     lost: bool,
+    pending: Option<(u64, u64)>,
 }
 impl StateSource {
     /// One private point-to-point owner connection; no client receives it.
@@ -29,25 +30,30 @@ impl StateSource {
             channel,
             sequence: 0,
             lost: false,
+            pending: None,
         }
     }
     pub fn lost(&self) -> bool {
         self.lost
     }
     pub fn query(&mut self, deadline: u64) -> Result<Snapshot, Error> {
+        self.begin(sys::clock(), deadline)?;
+        loop {
+            if let Some(snapshot) = self.poll(sys::clock())? {
+                return Ok(snapshot);
+            }
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
+        }
+    }
+    /// Nonblocking publication. A failure before accepted send has no queued
+    /// request; once sent, only matching reply consumption may clear pending.
+    pub fn begin(&mut self, now: u64, deadline: u64) -> Result<(), Error> {
         if self.lost {
             return Err(Error::PeerClosed);
         }
-        let result = self.query_inner(deadline);
-        // After an accepted send a missing reply is not retried against a
-        // possibly queued stale reply. Read-only data becomes unavailable.
-        if result.is_err() {
-            self.lost = true;
+        if self.pending.is_some() {
+            return Err(Error::Busy);
         }
-        result
-    }
-    fn query_inner(&mut self, deadline: u64) -> Result<Snapshot, Error> {
-        let now = sys::clock();
         if deadline <= now {
             return Err(Error::TimedOut);
         }
@@ -56,14 +62,55 @@ impl StateSource {
         }
         self.sequence = self.sequence.checked_add(1).ok_or(Error::NoResources)?;
         let bytes = smc::request(self.sequence).ok_or(Error::InvalidArgs)?;
-        sys::channel_write(self.channel, &bytes, &[])?;
+        if let Err(error) = sys::channel_write(self.channel, &bytes, &[]) {
+            if error != Error::ShouldWait {
+                self.lost = true;
+            }
+            return Err(error);
+        }
+        self.pending = Some((self.sequence, deadline));
+        Ok(())
+    }
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    /// One bounded receive attempt. Post-send timeout, closed/wrong response or
+    /// unexpected attachments permanently poison the source; no automatic retry
+    /// or raw-owner release is inferred. Held channel custody remains intact.
+    pub fn poll(&mut self, now: u64) -> Result<Option<Snapshot>, Error> {
+        if self.lost {
+            return Err(Error::PeerClosed);
+        }
+        let Some((sequence, deadline)) = self.pending else {
+            return Ok(None);
+        };
+        if now >= deadline {
+            self.lost = true;
+            return Err(Error::TimedOut);
+        }
         let mut bytes = [0; smc::REPLY_BYTES];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-        let (length, count) = sys::channel_read(self.channel, &mut bytes, &mut handles, deadline)?;
+        let (length, count) = match sys::channel_read(self.channel, &mut bytes, &mut handles, 0) {
+            Ok(value) => value,
+            Err(Error::ShouldWait | Error::TimedOut) => return Ok(None),
+            Err(error) => {
+                self.lost = true;
+                return Err(error);
+            }
+        };
         for handle in &handles[..count] {
             let _ = sys::close(*handle);
         }
-        smc::parse_reply(&bytes[..length], count, self.sequence).ok_or(Error::InvalidArgs)
+        if sys::clock() >= deadline {
+            self.lost = true;
+            return Err(Error::TimedOut);
+        }
+        let Some(snapshot) = smc::parse_reply(&bytes[..length], count, sequence) else {
+            self.lost = true;
+            return Err(Error::InvalidArgs);
+        };
+        self.pending = None;
+        Ok(Some(snapshot))
     }
 }
 

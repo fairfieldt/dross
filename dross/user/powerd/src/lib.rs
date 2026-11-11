@@ -4,6 +4,9 @@
 #![no_std]
 pub mod apple;
 pub mod battery;
+pub mod client;
 pub mod coordinator;
+pub mod provider;
+pub mod service;
 pub mod smc;
 pub mod wire;

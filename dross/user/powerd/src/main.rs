@@ -1,51 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Native service: explicit SMC state channel and two independently restricted
-//! endpoints. No hardware address, allocation domain, reset or sleep capability.
+//! One SMC state source, independent broker status sessions and a separate
+//! supervisor control channel. No raw hardware or sleep capability is present.
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, sys};
-use powerd::{apple::StateSource, battery::Snapshot, wire};
+use dross_rt::{
+    Error, Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println, sys,
+};
+use powerd::{apple::StateSource, provider::Provider, service::Service};
 dross_rt::main!(main);
 
-fn poll(channel: &mut Option<Handle>, control: bool, snapshot: Option<Snapshot>) {
-    let Some(endpoint) = *channel else {
-        return;
-    };
-    let mut bytes = [0; wire::MAX_REQUEST_BYTES];
-    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-    let received = sys::channel_read(endpoint, &mut bytes, &mut handles, 0);
-    let reply = match received {
-        Ok((length, count)) => {
-            for handle in &handles[..count] {
-                let _ = sys::close(*handle);
-            }
-            let now = sys::clock();
-            match wire::decode(&bytes[..length], count, now) {
-                Ok(request) => Some(wire::respond(request, snapshot, now, control)),
-                Err(Some(rejection)) => Some(wire::Reply::status(
-                    rejection.header.ordinal,
-                    rejection.header.request_id,
-                    rejection.status,
-                )),
-                Err(None) => None,
-            }
-        }
-        Err(Error::TimedOut | Error::ShouldWait) => return,
-        Err(_) => None,
-    };
-    if reply.is_none_or(|r| sys::channel_write(endpoint, r.bytes(), &[]).is_err()) {
-        // A malformed/stalled peer loses only this read-only/control endpoint.
-        // It cannot stop SMC, free driver custody or initiate a power transition.
-        let _ = sys::close(endpoint);
-        *channel = None;
-    }
+fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
+    let index = b.handles.iter().position(|(n, _)| n == name)?;
+    let (_, handle) = b.handles.remove(index);
+    // SAFETY: entry transferred these unique bootstrap slots to this process.
+    Some(unsafe { OwnedHandle::from_raw(handle) })
 }
 fn main(boot: Handle) -> i32 {
-    let b = Bootstrap::read(boot).expect("power bootstrap");
+    let mut b = Bootstrap::read(boot).expect("power bootstrap");
     let mut source = StateSource::new(b.handle("smc").expect("restricted SMC state channel"));
-    let mut status = Some(b.handle("status").expect("read-only power endpoint"));
-    let mut control = b.handle("control");
+    let mut service = Service::new();
+    if let Some(status) = take(&mut b, "status") {
+        service.add_status(status).expect("power status channel");
+    }
+    if let Some(control) = take(&mut b, "control") {
+        service
+            .add_control(control)
+            .expect("private power control channel");
+    }
+    let mut provider = take(&mut b, "services/broker-admin").map(|admin| {
+        Provider::register(admin, Deadline::from_now(Duration::from_secs(2)))
+            .expect("power registration")
+    });
+    assert!(
+        provider.is_some() || service.count() != 0,
+        "power endpoint required"
+    );
     let mut snapshot = None;
     let mut query_at = 0;
     println!("powerd: read-only Apple state; suspend unsupported");
@@ -54,13 +48,31 @@ fn main(boot: Handle) -> i32 {
     }
     loop {
         let now = sys::clock();
-        if !source.lost() && now >= query_at {
-            snapshot = source.query(sys::after_ms(1000)).ok();
-            query_at = sys::after_ms(1000);
+        if !source.lost() {
+            match source.poll(now) {
+                Ok(Some(value)) => {
+                    snapshot = Some(value);
+                    query_at = sys::after_ms(1000);
+                }
+                Err(_) => snapshot = None,
+                Ok(None) => {}
+            }
+            if !source.lost() && !source.pending() && now >= query_at {
+                match source.begin(now, sys::after_ms(1000)) {
+                    Ok(()) => {}
+                    Err(Error::ShouldWait) => query_at = sys::after_ms(20),
+                    Err(_) => {
+                        snapshot = None;
+                        query_at = sys::after_ms(1000);
+                    }
+                }
+            }
         }
-        poll(&mut status, false, snapshot);
-        poll(&mut control, true, snapshot);
-        // Raw owner transport stays held even after public/control disconnect.
-        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
+        if let Some(provider) = &mut provider {
+            provider.step(&mut service, sys::clock());
+        }
+        service.step(snapshot);
+        // Public/provider/SMC loss never implies driver quiescence or exit.
+        dross_rt::thread::sleep(Duration::from_millis(5));
     }
 }

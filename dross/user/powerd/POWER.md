@@ -18,20 +18,50 @@ loop alongside GPIO and incremental thermal work. GPIO/power peer loss closes
 that endpoint without releasing the raw owner. Its existing fatal RTKit/SMC
 transport checks remain fatal; no data is fabricated after firmware failure.
 
-`powerd` requires `smc` and a point-to-point `status` channel; optional `control`
-is a separate supervisor endpoint. Optional `ready` receives exact `ready`
-after endpoints are installed. This means service readiness, not valid battery
-data. No ambient image/file/service lookup occurs. Keep each connection serial;
-request IDs correlate replies and need not arrive in numeric order. An ordinary
-application must receive a separate restricted status connection. Broker
-provider/factory integration is a later step, not a grant to alias one reply
-channel across applications. Never forward `smc` or `control` to applications.
+`powerd` requires `smc` and at least one of `services/broker-admin`, direct
+`status`, or private `control`. The optional Directory admin endpoint registers
+the exact service `power`, protocol OPWR. It is trusted registration authority,
+not a name-restricted application view. Direct `status` remains compatible with
+the standalone `power-statecheck`; `control` is a separate supervisor endpoint.
+Optional `ready` receives exact `ready` after endpoints are installed and any
+Directory registration succeeds. This means service readiness, not valid
+battery data. No ambient image/file lookup occurs.
 
-The service holds its source connection for its lifetime. A missing, malformed
-or mismatched private reply permanently marks that source unavailable rather
-than retrying against a possibly queued old response. Status/control errors
-close only the affected endpoint. There is no owner-stop acknowledgement or
-global suspend/shutdown completion in this cohort.
+Give applications a Directory view with only the `power:power` rule, or an
+explicit fresh direct status connection. `client::Client::connect` obtains a
+fresh endpoint through the existing Directory/Provider protocol;
+`from_endpoint` accepts the direct compatibility route. Each connection has
+one reader and serial requests. Independent connections may use the same IDs;
+the service does not require IDs to arrive in numeric order. Aliasing one
+endpoint does not create independent reply streams. Never forward registration
+admin, `smc`, `control`, or raw hardware authority to applications.
+
+`provider::Provider` checks the offer's protocol, transport rights and nonzero
+stable instance, then verifies the actual kernel Channel type and READ/WRITE/
+WAIT rights. It stages a status-only session before ACK and activates it only
+after the setup ACK is sent. No packet or offered transport right selects
+control policy. At most16 sessions, including direct/private endpoints, are
+admitted; closed slots are reusable. A stalled reader has one fixed pending
+reply with the caller's deadline and does not block other sessions or SMC
+progress. Offers have a separate bounded setup ACK. Losing the provider drops
+only staged admission; existing status connections remain independent.
+
+The service holds its source connection for its lifetime. Its asynchronous
+begin/poll adapter checks one fixed private request at a time, so Describe and
+cached State remain responsive while SMC is pending. A missing, malformed or
+mismatched private reply permanently marks the source unavailable rather than
+retrying against a possibly queued old response. A late reply cannot resurrect
+the source. The cache is queried once a second; the SMC owner's actual sampling
+cadence and measurement times remain authoritative.
+
+Client calls use one finite caller deadline across send, receive and decode.
+After accepted send, timeout, reply mismatch or allocation failure retires that
+client endpoint without automatic replay. A new connection requires an explicit
+Directory call. Replies bind protocol, major, operation and request ID; State
+also checks field shape, oldest-sample freshness and immutable nondecreasing
+generations. Status/control errors close only the affected endpoint. Losing all
+clients or Directory does not release the source or exit the service. There is
+no owner-stop acknowledgement or global suspend/shutdown completion here.
 
 ## Common wire
 
@@ -118,21 +148,45 @@ does not retire its static firmware epoch, and init's existing refusal remains.
 
 ## Qualification and next work
 
-Run `tools/check-power.py --work target/apple-power/qualification --evidence
-<primary-results-directory>`. It checks host ordering/failure/validity/framing,
-the existing Deck regression, A64/RV64/x86 builds and an actual powerd process
-in an HVF8 CPU guest. The fixture's SMC peer uses fixed test data, and child
-bootstrap contains only four channels. It checks capability rejection, split
-authority, endpoint independence and actual source disconnect. CPU/model gates
-do not accept M2 keys, battery accuracy, power savings or sleep/wake.
+The original `tools/check-power.py` checks host ordering/failure/validity/framing,
+the existing Deck regression, A64/RV64/x86 builds and direct status/control in
+an HVF8 CPU guest. The broker cohort uses:
+
+```sh
+python3 dross/user/powerd/tools/check-provider.py \
+  --base dross/target/apple-m2-desktop \
+  --work target/apple-power-integration \
+  --evidence <primary-results-directory>
+```
+
+This imports hash-verified existing kernel/init artifacts from the same
+checkout; it does not rebuild a moving kernel or SDK. It builds actual powerd,
+serviced and a native fixture with two separate restricted app processes. Each
+app receives only its Directory view and a private test coordination channel.
+The fixture proves independent concurrent request/reply streams, denied raw
+SMC/control/admin access, bad-peer isolation, explicit reconnect, bounded16
+admission/slot reuse, source timeout/late-reply poisoning, and continued client
+service after Directory exits. It also executes the unchanged committed
+`power-statecheck` against direct status and two fresh generations. Its SMC
+peer supplies fixed test data, and no process has physical power authority.
+
+Evidence is under `results/apple-m2/20261110-preflight/power-integration/` in the
+primary checkout. CPU/model gates do not accept M2 keys, battery accuracy,
+power savings or sleep/wake. The guest's eventual reset is a fixture boundary,
+not proof of a hardware owner's shutdown or a system sleep contract.
 
 Remaining work:
 
 - Native read-only key/type/value comparison against macOS on hallow, with
   charger attach/detach, freshness and missing-key observations.
-- Broker status-provider integration and common Deck telemetry adapter; migrate
-  its private native coordinator only with equivalent phase/proof evidence.
-- Restricted lid/power-button events and battery/thermal/idle/docked policy.
+- Route the qualified provider into a native desktop pack and compare concurrent
+  real hallow status observations without forwarding private control/SMC.
+- Common Deck telemetry adapter; migrate its private native coordinator only
+  with equivalent phase/proof evidence.
+- Restricted lid/power-button telemetry and battery/thermal/idle/docked policy.
+  The fixed11-field battery wire is unchanged; no lid field or SMC notification
+  enable write is added by the broker cohort. Charger/adapter flags remain
+  independently valid measurements in the existing snapshot.
 - Actual Apple entry/wake/CPU/IRQ/translation mechanism and retained-resource
   restoration. Kernel and raw SMC/PMGR owners must remain singular.
 - Real quiesce/resume contracts for every DMA/firmware owner, including protected
