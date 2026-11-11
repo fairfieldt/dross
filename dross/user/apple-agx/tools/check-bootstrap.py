@@ -85,6 +85,10 @@ fn main() {
     println!("HW_CAL_A_BYTES\t{:x}",size_of::<HwDataAG14V13_5>());
     println!("HW_CAL_B_BYTES\t{:x}",size_of::<HwDataBG14V13_5>());
     println!("GLOBALS_BYTES\t{:x}",size_of::<GlobalsG14V13_5>());
+    println!("GLOBALS_FAULT_CONTROL\t{:x}",offset_of!(GlobalsG14V13_5,fault_control));
+    println!("HW_A_MAX_FREQUENCY_MHZ\t{:x}",offset_of!(HwDataAG14V13_5,max_freq_mhz));
+    println!("HW_B_MAX_PSTATE\t{:x}",offset_of!(HwDataBG14V13_5,max_pstate));
+    println!("HW_B_FREQUENCIES_MHZ\t{:x}",offset_of!(HwDataBG14V13_5,frequencies));
     println!("HW_B_UNKNOWN_PAGE\t{:x}",offset_of!(HwDataBG14V13_5,unk_30));
     println!("HW_B_TIMESTAMP_BASE\t{:x}",offset_of!(HwDataBG14V13_5,timestamp_area_base));
     println!("HW_B_IO_MAPPINGS\t{:x}",offset_of!(HwDataBG14V13_5,io_mappings));
@@ -143,6 +147,17 @@ def main():
     for rust_name, python_type in [("HW_CAL_A_BYTES", d.AGXHWDataA), ("HW_CAL_B_BYTES", d.AGXHWDataB), ("GLOBALS_BYTES", d.InitData_RegionC)]:
         check(probe[rust_name], python_type.sizeof(), rust_name)
     d.AGXHWDataB._reloadcls()
+    for rust_name, python_type, field in [
+        ("GLOBALS_FAULT_CONTROL", d.InitData_RegionC, "fault_control"),
+        ("HW_A_MAX_FREQUENCY_MHZ", d.AGXHWDataA, "max_freq_mhz"),
+        ("HW_B_MAX_PSTATE", d.AGXHWDataB, "max_pstate"),
+        ("HW_B_FREQUENCIES_MHZ", d.AGXHWDataB, "frequencies"),
+    ]:
+        python_type._reloadcls()
+        check(probe[rust_name], python_type._off[field][0], rust_name)
+        source = Path(__file__).resolve().parents[1] / "src" / ("bootstrap.rs" if rust_name == "GLOBALS_FAULT_CONTROL" else "params.rs")
+        match = re.search(r"pub const " + rust_name + r": usize = (0x[0-9a-f]+);", source.read_text())
+        check(probe[rust_name], int(match[1], 16), "native " + rust_name)
     for rust_name, field in [("HW_B_UNKNOWN_PAGE", "unk_30"), ("HW_B_TIMESTAMP_BASE", "timestamp_region_base"), ("HW_B_IO_MAPPINGS", "io_mappings"), ("HW_B_SRAM_POINTER", "sgx_sram_ptr"), ("HW_B_CHIP_ID", "chip_id"), ("HW_B_TTBAT_PHYSICAL", "gpu_region_base")]:
         check(probe[rust_name], d.AGXHWDataB._off[field][0], rust_name)
     check(probe["IO_MAPPING_BYTES"], d.IOMapping.sizeof(), "IO mapping size")

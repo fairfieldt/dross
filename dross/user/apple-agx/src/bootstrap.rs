@@ -15,6 +15,8 @@ pub const PREEMPT_BYTES: usize = 0x4000;
 pub const HW_CAL_A_BYTES: usize = 0x421c;
 pub const HW_CAL_B_BYTES: usize = 0x1884;
 pub const GLOBALS_BYTES: usize = 0x12394;
+/// Compiled GlobalsG14V13_5 field. 0xb requests shader load/store soft faults.
+pub const GLOBALS_FAULT_CONTROL: usize = 0x10fd8;
 pub const VERTEX_STATS_BYTES: usize = 0x690;
 pub const FRAGMENT_STATS_BYTES: usize = 0x748;
 /// Aurora's deliberately overallocated opaque compute statistics buffer, not an asserted wire size.

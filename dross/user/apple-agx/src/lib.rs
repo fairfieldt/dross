@@ -8,10 +8,13 @@
 pub mod bootstrap;
 pub mod compute;
 pub mod event;
+pub mod fault;
 pub mod handoff;
 pub mod identity;
 pub mod mailbox;
+pub mod params;
 pub mod queue;
+pub mod render;
 pub mod uat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
