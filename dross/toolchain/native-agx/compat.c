@@ -44,7 +44,7 @@ int open(const char *path, int flags, ...)
         errno = ENOTSUP; return -1;
     }
     int fd = token(path);
-    return fd < 0 ? result(fd) : result(dross_agx_fd_duplicate(fd, 0));
+    return fd < 0 ? result(fd) : result(dross_agx_fd_open(fd));
 }
 int close(int fd) { return result(dross_agx_fd_close(fd)); }
 int dup(int fd) { return result(dross_agx_fd_duplicate(fd, 0)); }

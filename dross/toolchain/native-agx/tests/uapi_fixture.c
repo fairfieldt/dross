@@ -6,6 +6,11 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Wide inert token detects accidental truncation back to a numeric fd. */
+#define CALL_TOKEN UINT64_C(0x811200001024)
+static int fixture_fd(const struct dross_agx_call *call)
+{ assert((uintptr_t)call==CALL_TOKEN); return 1024; }
+
 static unsigned calls;
 static int wait_error;
 static uint32_t word(const uint8_t *p)
@@ -24,19 +29,20 @@ int dross_agx_copy_user(uint64_t address,uint8_t *bytes,size_t count,int write)
     }
     return 0;
 }
-int dross_agx_identity_word(int fd,uint32_t field,uint64_t *out)
-{ assert(fd==1024 && field<3); *out=field+1; return 0; }
-int dross_agx_identity_text(int fd,uint32_t field,uint8_t *out,size_t cap,size_t *len)
+int dross_agx_call_identity_word(const struct dross_agx_call *call,uint32_t field,uint64_t *out)
+{ int fd=fixture_fd(call); assert(fd==1024 && field<3); *out=field+1; return 0; }
+int dross_agx_call_identity_text(const struct dross_agx_call *call,uint32_t field,uint8_t *out,size_t cap,size_t *len)
 {
+    int fd=fixture_fd(call);
     const char *values[]={"asahi","fixture","CPU fixture"}; assert(fd==1024 && field<3);
     *len=strlen(values[field]); memcpy(out,values[field],cap<*len ? cap : *len); return 0;
 }
-int dross_agx_map_cookie(int fd,uint32_t bo,uint64_t *out)
-{ assert(fd==1024 && bo==55); *out=1ull<<32; return 0; }
-int dross_agx_rpc_body(int fd,uint16_t op,const uint8_t *body,size_t count,
+int dross_agx_call_map_cookie(const struct dross_agx_call *call,uint32_t bo,uint64_t *out)
+{ int fd=fixture_fd(call); assert(fd==1024 && bo==55); *out=1ull<<32; return 0; }
+int dross_agx_call_rpc_body(const struct dross_agx_call *call,uint16_t op,const uint8_t *body,size_t count,
                        uint8_t *reply,size_t capacity,size_t *reply_count)
 {
-    assert(fd==1024); ++calls;
+    int fd=fixture_fd(call); assert(fd==1024); ++calls;
     if (op==AGX_SYNC_WAIT && wait_error) return wait_error;
     printf("%u:",op); for (size_t i=0;i<count;++i) printf("%02x",body[i]); puts("");
     *reply_count=0;
@@ -58,6 +64,13 @@ int dross_agx_rpc_body(int fd,uint16_t op,const uint8_t *body,size_t count,
     default: break;
     }
     assert(*reply_count<=capacity); return 0;
+}
+
+/* Host fixture wrapper; production admits a real Rust File operation here. */
+int dross_agx_uapi_ioctl(int fd,uint32_t request,void *argument)
+{
+    if (dross_agx_fd_valid(fd)<0) return -EBADF;
+    return dross_agx_uapi_project((const struct dross_agx_call *)(uintptr_t)CALL_TOKEN,request,argument);
 }
 
 int main(void)

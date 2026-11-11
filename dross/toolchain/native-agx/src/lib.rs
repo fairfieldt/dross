@@ -5,6 +5,8 @@
 mod client;
 #[cfg(any(target_os = "dross", test))]
 mod descriptors;
+#[cfg(any(target_os = "dross", test))]
+mod files;
 #[cfg(target_os = "dross")]
 mod ffi;
 #[cfg(target_os = "dross")]

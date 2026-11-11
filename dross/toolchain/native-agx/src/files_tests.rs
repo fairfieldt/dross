@@ -1,0 +1,665 @@
+//! Host-only transport/ownership fixtures. No GPU execution is supplied here.
+use super::*;
+use crate::client::Received;
+use apple_agx_service::wire::{self, Encoded, Op, Point};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+    thread,
+};
+
+#[derive(Clone)]
+struct Memory {
+    bytes: u64,
+    byte: Arc<AtomicU8>,
+}
+#[derive(Default)]
+struct Block {
+    op: Option<Op>,
+    entered: bool,
+    released: bool,
+}
+#[derive(Default)]
+struct Server {
+    next: AtomicU32,
+    clock: AtomicU64,
+    rows: Mutex<BTreeMap<u32, (Kind, u32)>>,
+    bos: Mutex<BTreeMap<u32, Memory>>,
+    calls: Mutex<Vec<Request>>,
+    fail: Mutex<Option<(Op, Error)>>,
+    lose: Mutex<Option<Op>>,
+    expire_after: Mutex<Option<Op>>,
+    block: Mutex<Block>,
+    changed: Condvar,
+}
+impl Server {
+    fn create(&self, kind: Kind, vm: u32) -> u32 {
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(self.rows.lock().unwrap().insert(id, (kind, vm)).is_none());
+        id
+    }
+    fn remove(&self, id: u32, kind: Kind) {
+        assert_eq!(self.rows.lock().unwrap().remove(&id).unwrap().0, kind);
+    }
+    fn block(&self, op: Op) {
+        *self.block.lock().unwrap() = Block {
+            op: Some(op),
+            ..Default::default()
+        };
+    }
+    fn wait_blocked(&self) {
+        let mut block = self.block.lock().unwrap();
+        while !block.entered {
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(block, Duration::from_secs(2))
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "fixture did not reach actual transport call"
+            );
+            block = next;
+        }
+    }
+    fn release(&self) {
+        self.block.lock().unwrap().released = true;
+        self.changed.notify_all();
+    }
+    fn pause(&self, op: Op) {
+        let mut block = self.block.lock().unwrap();
+        if block.op == Some(op) {
+            block.entered = true;
+            self.changed.notify_all();
+            while !block.released {
+                block = self.changed.wait(block).unwrap();
+            }
+        }
+    }
+    fn count(&self, op: Op) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.op() == op)
+            .count()
+    }
+}
+#[derive(Clone)]
+struct Owner(Arc<Server>);
+impl Transport for Owner {
+    type Memory = Memory;
+    fn clock(&self) -> u64 {
+        self.0.clock.load(Ordering::SeqCst)
+    }
+    fn memory_size(&self, memory: &Memory) -> Result<u64> {
+        Ok(memory.bytes)
+    }
+    fn exchange(&self, packet: &Encoded, deadline: u64) -> Result<Received<Memory>> {
+        assert!(deadline > self.clock());
+        let request = wire::decode_request(
+            &packet.channel_bytes().unwrap(),
+            packet.header.body_memory.then_some(packet.body.as_slice()),
+        )
+        .unwrap();
+        let op = request.request.op();
+        self.0.calls.lock().unwrap().push(request.request.clone());
+        self.0.pause(op);
+        let failed = {
+            let mut failure = self.0.fail.lock().unwrap();
+            if failure.is_some_and(|(expected, _)| expected == op) {
+                failure.take()
+            } else {
+                None
+            }
+        };
+        let mut memory = None;
+        let reply = if let Some((_, error)) = failed {
+            Err(-error.0)
+        } else {
+            Ok(match request.request {
+                Request::Hello => Reply::Hello(Hello {
+                    uapi_sha256: wire::MESA_UAPI_SHA256,
+                    features: wire::REQUIRED_MESA_FEATURES,
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
+                    name: "asahi".into(),
+                    date: "host fixture".into(),
+                    description: "no GPU executor".into(),
+                    compatible: "test,agx".into(),
+                }),
+                Request::GetTime => Reply::Time(19),
+                Request::VmCreate { .. } => Reply::VmCreated(self.0.create(Kind::Vm, 0)),
+                Request::QueueCreate { vm, .. } => {
+                    Reply::QueueCreated(self.0.create(Kind::Queue, vm))
+                }
+                Request::ObjectBind { .. } => Reply::ObjectBound(self.0.create(Kind::Object, 0)),
+                Request::SyncCreate { .. } => Reply::SyncCreated(self.0.create(Kind::Sync, 0)),
+                Request::BoCreate { size, vm, .. } => {
+                    let size = (size + 16383) & !16383;
+                    let bo = self.0.create(Kind::Bo, vm);
+                    self.0.bos.lock().unwrap().insert(
+                        bo,
+                        Memory {
+                            bytes: size,
+                            byte: Arc::new(AtomicU8::new(0x51)),
+                        },
+                    );
+                    Reply::BoCreated { bo, size }
+                }
+                Request::BoMap { bo } => {
+                    let grant = self.0.bos.lock().unwrap().get(&bo).unwrap().clone();
+                    let size = grant.bytes;
+                    memory = Some(grant);
+                    Reply::BoMap { size }
+                }
+                Request::QueueDestroy { queue } => {
+                    self.0.remove(queue, Kind::Queue);
+                    Reply::Empty
+                }
+                Request::ObjectUnbind { object } => {
+                    self.0.remove(object, Kind::Object);
+                    Reply::Empty
+                }
+                Request::VmDestroy { vm } => {
+                    assert!(
+                        !self
+                            .0
+                            .rows
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .any(|&(kind, parent)| kind == Kind::Queue && parent == vm)
+                    );
+                    self.0.remove(vm, Kind::Vm);
+                    Reply::Empty
+                }
+                Request::SyncDestroy { sync } => {
+                    self.0.remove(sync, Kind::Sync);
+                    Reply::Empty
+                }
+                Request::BoClose { bo } => {
+                    self.0.remove(bo, Kind::Bo);
+                    self.0.bos.lock().unwrap().remove(&bo);
+                    Reply::Empty
+                }
+                Request::SyncSignal { .. } => {
+                    self.0.release();
+                    Reply::Empty
+                }
+                Request::SyncWait { .. } => Reply::Wait { first_signaled: 0 },
+                _ => return Err(Error::UNSUPPORTED),
+            })
+        };
+        {
+            let mut loss = self.0.lose.lock().unwrap();
+            if *loss == Some(op) {
+                loss.take();
+                return Err(Error::NO_DEVICE);
+            }
+        }
+        if *self.0.expire_after.lock().unwrap() == Some(op) {
+            self.0.clock.store(CLOSE_NS + 1, Ordering::SeqCst);
+        }
+        let reply = wire::encode_reply(&wire::ReplyPacket {
+            request_id: request.request_id,
+            op,
+            result: reply,
+        })
+        .unwrap();
+        Ok(Received {
+            bytes: reply.channel_bytes().unwrap(),
+            memory,
+        })
+    }
+}
+type Registry = Mutex<Files<Owner>>;
+fn fixture() -> (Arc<Registry>, Arc<Server>, i32) {
+    let server = Arc::new(Server::default());
+    let connection = Connection::admit(Owner(server.clone())).unwrap();
+    let mut files = Files::default();
+    let anchor = files.initialize(connection).unwrap();
+    (Arc::new(Mutex::new(files)), server, anchor)
+}
+fn call(files: &Registry, fd: i32, request: Request) -> Result<Reply> {
+    let operation = files.lock().unwrap().acquire(fd)?;
+    operation.request(request)
+}
+fn close(files: &Registry, fd: i32) -> Result<()> {
+    let final_file = files.lock().unwrap().close(fd)?;
+    if let Some(file) = final_file {
+        file.finish_close()?;
+    }
+    Ok(())
+}
+fn vm(files: &Registry, fd: i32) -> u32 {
+    let Reply::VmCreated(id) = call(
+        files,
+        fd,
+        Request::VmCreate {
+            kernel_start: 0x3000000000,
+            kernel_end: 0x3800000000,
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+    id
+}
+fn bo(files: &Registry, fd: i32) -> u32 {
+    let Reply::BoCreated { bo, .. } = call(
+        files,
+        fd,
+        Request::BoCreate {
+            size: 16384,
+            flags: 0,
+            vm: 0,
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+    bo
+}
+
+#[test]
+fn open_scopes_are_distinct_dup_is_an_alias_and_anchor_stays_metadata_only() {
+    let (files, server, anchor) = fixture();
+    assert_eq!(
+        call(
+            &files,
+            anchor,
+            Request::VmCreate {
+                kernel_start: 0x3000000000,
+                kernel_end: 0x3800000000
+            }
+        ),
+        Err(Error::ACCESS)
+    );
+    let a = files.lock().unwrap().open(anchor).unwrap();
+    let b = files.lock().unwrap().open(anchor).unwrap();
+    assert_eq!(
+        files
+            .lock()
+            .unwrap()
+            .acquire(a)
+            .unwrap()
+            .identity()
+            .compatible,
+        "test,agx"
+    );
+    let duplicate = files.lock().unwrap().duplicate(a, 4096).unwrap();
+    let avm = vm(&files, a);
+    let bvm = vm(&files, b);
+    assert_eq!(server.count(Op::Hello), 1);
+    close(&files, a).unwrap();
+    assert_eq!(server.count(Op::VmDestroy), 0);
+    assert_eq!(
+        call(&files, duplicate, Request::GetTime),
+        Ok(Reply::Time(19))
+    );
+    assert_eq!(
+        call(&files, b, Request::VmDestroy { vm: avm }),
+        Err(Error::BAD_FD)
+    );
+    close(&files, duplicate).unwrap();
+    assert!(!server.rows.lock().unwrap().contains_key(&avm));
+    assert!(server.rows.lock().unwrap().contains_key(&bvm));
+    assert_eq!(call(&files, b, Request::GetTime), Ok(Reply::Time(19)));
+    close(&files, b).unwrap();
+    assert!(server.rows.lock().unwrap().is_empty());
+    assert!(matches!(
+        files.lock().unwrap().close(anchor),
+        Err(Error::ACCESS)
+    ));
+}
+
+#[test]
+fn final_close_uses_attested_names_in_dependency_order() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let vm = vm(&files, fd);
+    let bo = bo(&files, fd);
+    call(
+        &files,
+        fd,
+        Request::QueueCreate {
+            vm,
+            priority: 1,
+            usc_base: 0x1100000000,
+        },
+    )
+    .unwrap();
+    call(
+        &files,
+        fd,
+        Request::ObjectBind {
+            bo,
+            offset: 0,
+            bytes: 8,
+        },
+    )
+    .unwrap();
+    call(&files, fd, Request::SyncCreate { signaled: false }).unwrap();
+    close(&files, fd).unwrap();
+    let ops: Vec<_> = server
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Request::op)
+        .collect();
+    assert_eq!(
+        &ops[ops.len() - 5..],
+        &[
+            Op::QueueDestroy,
+            Op::ObjectUnbind,
+            Op::VmDestroy,
+            Op::SyncDestroy,
+            Op::BoClose
+        ]
+    );
+    assert!(server.rows.lock().unwrap().is_empty());
+}
+
+#[test]
+fn explicit_destroy_is_not_repeated_by_final_close() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let vm = vm(&files, fd);
+    let bo = bo(&files, fd);
+    call(&files, fd, Request::BoClose { bo }).unwrap();
+    call(&files, fd, Request::VmDestroy { vm }).unwrap();
+    close(&files, fd).unwrap();
+    assert_eq!(server.count(Op::BoClose), 1);
+    assert_eq!(server.count(Op::VmDestroy), 1);
+}
+
+#[test]
+fn partial_initialization_failure_retires_the_prior_vm() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, fd);
+    *server.fail.lock().unwrap() = Some((Op::BoCreate, Error::NO_MEMORY));
+    assert_eq!(
+        call(
+            &files,
+            fd,
+            Request::BoCreate {
+                size: 16384,
+                flags: 0,
+                vm: 0
+            }
+        ),
+        Err(Error::NO_MEMORY)
+    );
+    close(&files, fd).unwrap();
+    assert_eq!(server.count(Op::VmDestroy), 1);
+    assert_eq!(server.count(Op::BoClose), 0);
+    assert!(server.rows.lock().unwrap().is_empty());
+}
+
+#[test]
+fn successful_create_is_owned_before_c_copyout_can_fail() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    // Discard the successful reply, as a caller whose later copy-out faults does.
+    let _ = vm(&files, fd);
+    close(&files, fd).unwrap();
+    assert_eq!(server.count(Op::VmDestroy), 1);
+    assert!(server.rows.lock().unwrap().is_empty());
+}
+
+#[test]
+fn lost_create_reply_never_invents_an_id_or_proves_close() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    *server.lose.lock().unwrap() = Some(Op::VmCreate);
+    assert_eq!(
+        call(
+            &files,
+            fd,
+            Request::VmCreate {
+                kernel_start: 0x3000000000,
+                kernel_end: 0x3800000000
+            }
+        ),
+        Err(Error::NO_DEVICE)
+    );
+    let retained = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(retained.finish_close(), Err(Error::NO_DEVICE));
+    let state = retained.state.lock().unwrap();
+    assert_eq!(state.phase, Phase::Retained);
+    assert_eq!(state.resources.len(), 1);
+    assert!(state.resources[0].id.is_none());
+    assert_eq!(server.count(Op::VmDestroy), 0);
+    assert_eq!(server.rows.lock().unwrap().len(), 1);
+    assert!(matches!(
+        files.lock().unwrap().open(anchor),
+        Err(Error::NO_DEVICE)
+    ));
+}
+
+#[test]
+fn final_close_waits_for_admitted_create_without_holding_registry_lock() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    server.block(Op::VmCreate);
+    let operation = files.lock().unwrap().acquire(fd).unwrap();
+    let worker = thread::spawn(move || {
+        operation.request(Request::VmCreate {
+            kernel_start: 0x3000000000,
+            kernel_end: 0x3800000000,
+        })
+    });
+    server.wait_blocked();
+    let closing = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(closing.state.lock().unwrap().in_flight, 1);
+    let closer = thread::spawn(move || closing.finish_close());
+    assert_eq!(call(&files, anchor, Request::GetTime), Ok(Reply::Time(19)));
+    assert!(files.lock().unwrap().acquire(fd).is_err());
+    server.release();
+    worker.join().unwrap().unwrap();
+    closer.join().unwrap().unwrap();
+    assert_eq!(server.count(Op::VmDestroy), 1);
+    assert!(server.rows.lock().unwrap().is_empty());
+}
+
+#[test]
+fn admitted_wait_and_signal_can_finish_while_last_close_waits() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let Reply::SyncCreated(sync) =
+        call(&files, fd, Request::SyncCreate { signaled: false }).unwrap()
+    else {
+        panic!()
+    };
+    let waiting = files.lock().unwrap().acquire(fd).unwrap();
+    let signaling = files.lock().unwrap().acquire(fd).unwrap();
+    server.block(Op::SyncWait);
+    let worker = thread::spawn(move || {
+        waiting.request(Request::SyncWait {
+            timeline: true,
+            points: vec![Point {
+                handle: sync,
+                value: 9,
+            }],
+            flags: 4,
+            absolute_timeout_ns: i64::MAX,
+        })
+    });
+    server.wait_blocked();
+    let closing = files.lock().unwrap().close(fd).unwrap().unwrap();
+    let closer = thread::spawn(move || closing.finish_close());
+    assert_eq!(
+        signaling.request(Request::SyncSignal {
+            timeline: true,
+            points: vec![Point {
+                handle: sync,
+                value: 9
+            }]
+        }),
+        Ok(Reply::Empty)
+    );
+    drop(signaling);
+    worker.join().unwrap().unwrap();
+    closer.join().unwrap().unwrap();
+    assert_eq!(server.count(Op::SyncDestroy), 1);
+}
+
+#[test]
+fn dup_and_final_close_race_cannot_close_or_retire_twice() {
+    for _ in 0..32 {
+        let (files, server, anchor) = fixture();
+        let fd = files.lock().unwrap().open(anchor).unwrap();
+        vm(&files, fd);
+        let table = files.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let other = barrier.clone();
+        let duplicate = thread::spawn(move || {
+            other.wait();
+            table.lock().unwrap().duplicate(fd, 0)
+        });
+        barrier.wait();
+        close(&files, fd).unwrap();
+        match duplicate.join().unwrap() {
+            Ok(alias) => close(&files, alias).unwrap(),
+            Err(error) => assert_eq!(error, Error::BAD_FD),
+        }
+        assert_eq!(server.count(Op::VmDestroy), 1);
+        assert!(server.rows.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn ordinary_cpu_memory_alias_survives_file_and_gem_retirement() {
+    let (files, server, anchor) = fixture();
+    let a = files.lock().unwrap().open(anchor).unwrap();
+    let b = files.lock().unwrap().open(anchor).unwrap();
+    let bo = bo(&files, a);
+    let operation = files.lock().unwrap().acquire(a).unwrap();
+    let cookie = operation.map_cookie(bo).unwrap();
+    let (mapping, offset) = operation.memory(cookie, 4096).unwrap();
+    assert_eq!(offset, 0);
+    let other = files.lock().unwrap().acquire(b).unwrap();
+    assert!(matches!(other.memory(cookie, 4096), Err(Error::BAD_FD)));
+    drop(other);
+    mapping.byte.store(0xa5, Ordering::SeqCst);
+    drop(operation);
+    close(&files, a).unwrap();
+    assert!(server.bos.lock().unwrap().is_empty());
+    assert_eq!(mapping.byte.load(Ordering::SeqCst), 0xa5);
+    mapping.byte.store(0x17, Ordering::SeqCst);
+    assert_eq!(mapping.byte.load(Ordering::SeqCst), 0x17);
+    close(&files, b).unwrap();
+}
+
+#[test]
+fn cleanup_failure_retains_names_and_poisons_other_files() {
+    let (files, server, anchor) = fixture();
+    let a = files.lock().unwrap().open(anchor).unwrap();
+    let b = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, a);
+    *server.fail.lock().unwrap() = Some((Op::VmDestroy, Error(5)));
+    let retained = files.lock().unwrap().close(a).unwrap().unwrap();
+    assert_eq!(retained.finish_close(), Err(Error(5)));
+    assert_eq!(retained.state.lock().unwrap().phase, Phase::Retained);
+    assert_eq!(server.rows.lock().unwrap().len(), 1);
+    assert!(matches!(
+        files.lock().unwrap().acquire(b),
+        Err(Error::NO_DEVICE)
+    ));
+}
+
+#[test]
+fn cleanup_deadline_never_claims_remaining_resources_released() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    vm(&files, fd);
+    call(&files, fd, Request::SyncCreate { signaled: false }).unwrap();
+    *server.expire_after.lock().unwrap() = Some(Op::VmDestroy);
+    let retained = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(retained.finish_close(), Err(Error::NO_DEVICE));
+    assert_eq!(server.count(Op::SyncDestroy), 0);
+    assert_eq!(server.rows.lock().unwrap().len(), 1);
+    assert_eq!(retained.state.lock().unwrap().phase, Phase::Retained);
+}
+
+#[test]
+fn lost_destroy_reply_is_not_retried_or_accepted_as_retirement() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let vm = vm(&files, fd);
+    *server.lose.lock().unwrap() = Some(Op::VmDestroy);
+    let retained = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(retained.finish_close(), Err(Error::NO_DEVICE));
+    assert_eq!(server.count(Op::VmDestroy), 1);
+    // The test owner completed the effect; the client did not receive its proof.
+    assert!(server.rows.lock().unwrap().is_empty());
+    let state = retained.state.lock().unwrap();
+    assert_eq!(state.phase, Phase::Retained);
+    assert_eq!(state.resources.len(), 1);
+    assert_eq!(state.resources[0].id, Some(vm));
+}
+
+#[test]
+fn admitted_call_timeout_roots_a_later_attested_resource_without_normal_close() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    server.block(Op::VmCreate);
+    let operation = files.lock().unwrap().acquire(fd).unwrap();
+    let worker = thread::spawn(move || {
+        operation.request(Request::VmCreate {
+            kernel_start: 0x3000000000,
+            kernel_end: 0x3800000000,
+        })
+    });
+    server.wait_blocked();
+    let retained = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(retained.finish_close(), Err(Error::NO_DEVICE));
+    assert_eq!(retained.state.lock().unwrap().phase, Phase::Retained);
+    server.release();
+    assert_eq!(worker.join().unwrap(), Err(Error::NO_DEVICE));
+    assert_eq!(server.count(Op::VmDestroy), 0);
+    assert_eq!(server.rows.lock().unwrap().len(), 1);
+    let state = retained.state.lock().unwrap();
+    assert_eq!(state.resources.len(), 1);
+    assert!(state.resources[0].id.is_some());
+    assert_eq!(state.in_flight, 0);
+}
+
+#[test]
+fn ioctl_lease_extends_through_post_reply_copyout() {
+    let (files, server, anchor) = fixture();
+    let fd = files.lock().unwrap().open(anchor).unwrap();
+    let operation = files.lock().unwrap().acquire(fd).unwrap();
+    let (replied, received) = std::sync::mpsc::channel();
+    let (copyout, continue_copyout) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        let Reply::VmCreated(id) = operation
+            .request(Request::VmCreate {
+                kernel_start: 0x3000000000,
+                kernel_end: 0x3800000000,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        replied.send(id).unwrap();
+        continue_copyout.recv().unwrap();
+        // The native wrapper similarly retains this operation until the C
+        // projector finishes STORE, even though its RPC reply arrived earlier.
+        let caller_output = id;
+        drop(operation);
+        caller_output
+    });
+    let id = received.recv().unwrap();
+    let final_file = files.lock().unwrap().close(fd).unwrap().unwrap();
+    assert_eq!(final_file.state.lock().unwrap().in_flight, 1);
+    let closer = thread::spawn(move || final_file.finish_close());
+    assert_eq!(server.count(Op::VmDestroy), 0);
+    copyout.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), id);
+    closer.join().unwrap().unwrap();
+    assert_eq!(server.count(Op::VmDestroy), 1);
+}

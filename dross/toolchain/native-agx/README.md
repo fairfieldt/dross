@@ -21,13 +21,31 @@ binary/timeline sync, WAIT_FOR_SUBMIT, WAIT_AVAILABLE and transfer support.
 
 Strong libdrm platform discovery enumerates that admitted connection. Its
 `native-agx:<private descriptor>` render token carries no ambient filesystem
-authority. `open`, `dup` and supported `fcntl` duplication alias the same
-connection and owner object namespaces. The initial descriptor anchors the
-connection for process lifetime; closing an alias does not close other aliases.
+authority. `open` creates a private File ownership scope over that same
+connection and owner object namespace. `dup` and supported `fcntl` duplication
+alias the same File. The initial descriptor anchors admission and discovery for
+process lifetime; it accepts metadata queries rather than device allocations.
 Driver identity and platform compatibility strings come from the owner.
 Logical-device creation resolves `drmGetDeviceFromDevId` only for the admitted
 connection's current private `fstat` identity, with flags zero. Other identities
 do not acquire a connection or ambient discovery authority.
+
+The final File alias closes only after all admitted operations finish and its
+actual reply-attested queue, timestamp-object, VM, sync and BO names retire
+through the existing owner requests. In particular, VM destruction waits for
+the real unmap/FWCtl/handoff/TLBI and current-slot proof. No descriptor-table or
+File mutex is held while waiting for operations or owner replies. Creates reserve
+tracking storage before transmission and record successful replies before C
+copy-out, so partial initialization and failed output copies retain ownership.
+The Rust ioctl wrapper lends one operation to the synchronous C projector until
+its final copy-out returns, including when the numeric descriptor closes earlier.
+
+Close has a one-second total budget, also applied to its RPC deadlines. A lost
+reply, failed retirement or admitted operation exceeding that budget poisons the
+connection and roots the File before parking; a void Mesa destructor cannot turn
+unknown cleanup into ordinary close. BO CPU Memory mappings retain independent
+kernel-backed leases until their explicit unmap and survive GPU name/VM teardown.
+Ordinary File closure grants no factory access or new renderer connection.
 
 Each RPC has a fresh reply channel and a unique request ID. Requests may arrive
 or complete out of order. Neither the send channel nor the descriptor table is

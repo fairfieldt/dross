@@ -11,6 +11,11 @@ pub(crate) struct Descriptors<T> {
     entries: BTreeMap<i32, Arc<T>>,
 }
 
+pub(crate) struct Closed<T> {
+    pub value: Arc<T>,
+    pub last_alias: bool,
+}
+
 impl<T> Default for Descriptors<T> {
     fn default() -> Self {
         Self {
@@ -41,8 +46,13 @@ impl<T> Descriptors<T> {
         self.insert(self.get(fd)?, minimum)
     }
 
-    pub fn close(&mut self, fd: i32) -> Result<()> {
-        self.entries.remove(&fd).map(|_| ()).ok_or(Error::BAD_FD)
+    pub fn close(&mut self, fd: i32) -> Result<Closed<T>> {
+        let value = self.entries.remove(&fd).ok_or(Error::BAD_FD)?;
+        let last_alias = !self
+            .entries
+            .values()
+            .any(|other| Arc::ptr_eq(other, &value));
+        Ok(Closed { value, last_alias })
     }
 }
 
@@ -128,7 +138,7 @@ impl<M> Buffers<M> {
         Ok(cookie)
     }
 
-    pub fn lookup(&self, cookie: u64, bytes: u64) -> Result<(Arc<M>, u64)> {
+    pub fn lookup(&self, cookie: u64, bytes: u64) -> Result<(u32, Arc<M>, u64)> {
         if bytes == 0 || !cookie.is_multiple_of(PAGE) || !bytes.is_multiple_of(PAGE) {
             return Err(Error::INVALID);
         }
@@ -142,7 +152,7 @@ impl<M> Buffers<M> {
         if offset.checked_add(bytes).is_none_or(|end| end > bo.bytes) {
             return Err(Error::INVALID);
         }
-        Ok((bo.memory.clone().ok_or(Error::PROTOCOL)?, offset))
+        Ok((handle, bo.memory.clone().ok_or(Error::PROTOCOL)?, offset))
     }
 
     pub fn close(&mut self, handle: u32) -> Result<()> {
@@ -190,7 +200,7 @@ mod tests {
         a.publish(1, 32768).unwrap();
         b.publish(1, 32768).unwrap();
         let cookie = a.authorize(1, 32768, Arc::new(7)).unwrap();
-        assert_eq!(*a.lookup(cookie + PAGE, PAGE).unwrap().0, 7);
+        assert_eq!(*a.lookup(cookie + PAGE, PAGE).unwrap().1, 7);
         assert!(a.lookup(cookie + 32768, PAGE).is_err());
         assert!(b.lookup(cookie, PAGE).is_err());
         assert!(a.lookup(cookie + 1, PAGE).is_err());
@@ -204,7 +214,7 @@ mod tests {
         assert_eq!(table.authorize(1, 32768, Arc::new(1)), Err(Error::PROTOCOL));
         let memory = Arc::new(1);
         let first = table.authorize(1, 16384, memory.clone()).unwrap();
-        let held_mapping = table.lookup(first, 16384).unwrap().0;
+        let held_mapping = table.lookup(first, 16384).unwrap().1;
         assert_eq!(table.authorize(1, 16384, Arc::new(2)).unwrap(), first);
         table.close(1).unwrap();
         assert_eq!(table.publish(1, 16384), Err(Error::PROTOCOL));

@@ -6,6 +6,7 @@
 /* Internal C/Rust ABI. Negative returns are errno; no Linux handles cross it. */
 int dross_agx_initialize(uint32_t channel);
 int dross_agx_default_fd(void);
+int dross_agx_fd_open(int fd);
 int dross_agx_fd_duplicate(int fd, int minimum);
 int dross_agx_fd_close(int fd);
 int dross_agx_fd_valid(int fd);
@@ -18,6 +19,18 @@ int dross_agx_map_cookie(int fd, uint32_t bo, uint64_t *cookie);
 int dross_agx_map(int fd, int64_t offset, size_t count, int prot, int flags, void **address);
 int dross_agx_unmap(uint64_t address, size_t count);
 int dross_agx_uapi_ioctl(int fd, uint32_t request, void *argument);
+
+/* Borrowed only during the Rust ioctl wrapper's synchronous C projection.
+ * This is never a wire token, descriptor or authority passed to the owner. */
+struct dross_agx_call;
+int dross_agx_uapi_project(const struct dross_agx_call *call, uint32_t request, void *argument);
+int dross_agx_call_identity_word(const struct dross_agx_call *call, uint32_t field, uint64_t *value);
+int dross_agx_call_identity_text(const struct dross_agx_call *call, uint32_t field,
+                               uint8_t *out, size_t capacity, size_t *length);
+int dross_agx_call_map_cookie(const struct dross_agx_call *call, uint32_t bo, uint64_t *cookie);
+int dross_agx_call_rpc_body(const struct dross_agx_call *call, uint16_t op,
+                          const uint8_t *body, size_t count, uint8_t *reply,
+                          size_t capacity, size_t *reply_count);
 
 enum agx_operation {
     AGX_HELLO=1, AGX_GET_CAP, AGX_GET_PARAMS, AGX_GET_TIME, AGX_VM_CREATE,

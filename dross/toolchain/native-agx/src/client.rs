@@ -37,6 +37,7 @@ fn exchange<T: Transport>(
     transport: &T,
     next: &AtomicU64,
     request: Request,
+    deadline_limit: Option<u64>,
 ) -> Result<(Reply, Option<T::Memory>)> {
     let request_id = next
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -51,6 +52,10 @@ fn exchange<T: Transport>(
             .max(transport.clock().saturating_add(RPC_MARGIN_NS)),
         _ => transport.clock().saturating_add(RPC_MARGIN_NS),
     };
+    let deadline = deadline_limit.map_or(deadline, |limit| deadline.min(limit));
+    if deadline <= transport.clock() {
+        return Err(Error::NO_DEVICE);
+    }
     let packet = wire::encode_request(&RequestPacket {
         request_id,
         request,
@@ -78,7 +83,7 @@ fn exchange<T: Transport>(
 impl<T: Transport> Connection<T> {
     pub fn admit(transport: T) -> Result<Self> {
         let next_request = AtomicU64::new(1);
-        let (reply, memory) = exchange(&transport, &next_request, Request::Hello)?;
+        let (reply, memory) = exchange(&transport, &next_request, Request::Hello, None)?;
         let Reply::Hello(identity) = reply else {
             return Err(Error::PROTOCOL);
         };
@@ -111,10 +116,30 @@ impl<T: Transport> Connection<T> {
     }
 
     pub fn request(&self, request: Request) -> Result<Reply> {
-        self.observe(self.request_inner(request))
+        self.observe(self.request_inner(request, None))
     }
 
-    fn request_inner(&self, request: Request) -> Result<Reply> {
+    pub fn request_before(&self, request: Request, deadline: u64) -> Result<Reply> {
+        self.observe(self.request_inner(request, Some(deadline)))
+    }
+
+    pub fn clock(&self) -> u64 {
+        self.transport.clock()
+    }
+
+    pub fn live(&self) -> Result<()> {
+        if self.lost.load(Ordering::Acquire) {
+            Err(Error::NO_DEVICE)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn poison(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    fn request_inner(&self, request: Request, deadline: Option<u64>) -> Result<Reply> {
         if matches!(request, Request::Hello | Request::BoMap { .. }) {
             return Err(Error::INVALID);
         }
@@ -144,7 +169,7 @@ impl<T: Transport> Connection<T> {
                 capability: 0x13 | 0x14
             }
         );
-        let (reply, memory) = self.exchange(request)?;
+        let (reply, memory) = self.exchange_before(request, deadline)?;
         if memory.is_some() {
             return Err(Error::PROTOCOL);
         }
@@ -238,10 +263,23 @@ impl<T: Transport> Connection<T> {
     }
 
     fn exchange(&self, request: Request) -> Result<(Reply, Option<T::Memory>)> {
+        self.exchange_before(request, None)
+    }
+
+    fn exchange_before(
+        &self,
+        request: Request,
+        deadline: Option<u64>,
+    ) -> Result<(Reply, Option<T::Memory>)> {
         if self.lost.load(Ordering::Acquire) {
             return Err(Error::NO_DEVICE);
         }
-        self.observe(exchange(&self.transport, &self.next_request, request))
+        self.observe(exchange(
+            &self.transport,
+            &self.next_request,
+            request,
+            deadline,
+        ))
     }
 
     fn observe<U>(&self, result: Result<U>) -> Result<U> {
@@ -472,7 +510,7 @@ mod tests {
                 .unwrap()
                 .lookup(cookie, 16384)
                 .unwrap()
-                .0,
+                .1,
             16384
         );
     }

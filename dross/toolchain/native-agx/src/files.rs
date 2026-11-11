@@ -1,0 +1,469 @@
+//! Private DRM open-file lifetime over one already admitted renderer channel.
+//! No new owner connection, factory capability or implicit VM sharing is used.
+use crate::{
+    Error, Result,
+    client::{Connection, Transport},
+    descriptors::Descriptors,
+};
+use apple_agx_service::wire::{Hello, Reply, Request};
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+
+const CLOSE_NS: u64 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Queue,
+    Object,
+    Vm,
+    Sync,
+    Bo,
+}
+impl Kind {
+    fn order(self) -> u8 {
+        match self {
+            Self::Queue => 0,
+            Self::Object => 1,
+            Self::Vm => 2,
+            Self::Sync => 3,
+            Self::Bo => 4,
+        }
+    }
+    fn destroy(self, id: u32) -> Request {
+        match self {
+            Self::Queue => Request::QueueDestroy { queue: id },
+            Self::Object => Request::ObjectUnbind { object: id },
+            Self::Vm => Request::VmDestroy { vm: id },
+            Self::Sync => Request::SyncDestroy { sync: id },
+            Self::Bo => Request::BoClose { bo: id },
+        }
+    }
+    fn created(self, reply: &Reply) -> Result<u32> {
+        let id = match (self, reply) {
+            (Self::Queue, Reply::QueueCreated(id))
+            | (Self::Object, Reply::ObjectBound(id))
+            | (Self::Vm, Reply::VmCreated(id))
+            | (Self::Sync, Reply::SyncCreated(id)) => *id,
+            (Self::Bo, Reply::BoCreated { bo, .. }) => *bo,
+            _ => return Err(Error::PROTOCOL),
+        };
+        if id == 0 {
+            Err(Error::PROTOCOL)
+        } else {
+            Ok(id)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Open,
+    Closing,
+    Closed,
+    Retained,
+}
+#[derive(Clone, Copy)]
+struct Resource {
+    ticket: u64,
+    kind: Kind,
+    // Reserved before a create RPC. Only a correlated successful owner reply
+    // supplies an ID. Lost replies must never invent a name to destroy.
+    id: Option<u32>,
+}
+struct State {
+    phase: Phase,
+    in_flight: usize,
+    next: u64,
+    resources: Vec<Resource>,
+}
+#[derive(Clone, Copy)]
+enum Effect {
+    None,
+    Create { ticket: u64, kind: Kind },
+    Destroy { kind: Kind, id: u32 },
+}
+impl State {
+    fn owns(&self, kind: Kind, id: u32) -> Result<()> {
+        if self
+            .resources
+            .iter()
+            .any(|r| r.kind == kind && r.id == Some(id))
+        {
+            Ok(())
+        } else {
+            Err(Error::BAD_FD)
+        }
+    }
+    fn prepare(&mut self, request: &Request, anchor: bool) -> Result<Effect> {
+        if !matches!(self.phase, Phase::Open | Phase::Closing) {
+            return Err(Error::NO_DEVICE);
+        }
+        let create = match request {
+            Request::GetCap { .. } | Request::GetParams { .. } | Request::GetTime => {
+                return Ok(Effect::None);
+            }
+            _ if anchor => return Err(Error::ACCESS),
+            Request::Hello | Request::BoMap { .. } => return Err(Error::INVALID),
+            Request::VmCreate { .. } => Some(Kind::Vm),
+            Request::BoCreate { vm, .. } => {
+                if *vm != 0 {
+                    self.owns(Kind::Vm, *vm)?;
+                }
+                Some(Kind::Bo)
+            }
+            Request::QueueCreate { vm, .. } => {
+                self.owns(Kind::Vm, *vm)?;
+                Some(Kind::Queue)
+            }
+            Request::ObjectBind { bo, .. } => {
+                self.owns(Kind::Bo, *bo)?;
+                Some(Kind::Object)
+            }
+            Request::SyncCreate { .. } => Some(Kind::Sync),
+            Request::VmDestroy { vm } => return self.destroy(Kind::Vm, *vm),
+            Request::BoClose { bo } => return self.destroy(Kind::Bo, *bo),
+            Request::QueueDestroy { queue } => return self.destroy(Kind::Queue, *queue),
+            Request::ObjectUnbind { object } => return self.destroy(Kind::Object, *object),
+            Request::SyncDestroy { sync } => return self.destroy(Kind::Sync, *sync),
+            Request::VmBind { vm, binds } => {
+                self.owns(Kind::Vm, *vm)?;
+                for bind in binds {
+                    if bind.bo != 0 {
+                        self.owns(Kind::Bo, bind.bo)?;
+                    }
+                }
+                None
+            }
+            Request::Submit { queue, syncs, .. } => {
+                self.owns(Kind::Queue, *queue)?;
+                for sync in syncs {
+                    self.owns(Kind::Sync, sync.point.handle)?;
+                }
+                // Flat command bytes remain validated by the actual owner. A
+                // local File is a cleanup scope, not a new security boundary
+                // inside this already-authorized renderer connection.
+                None
+            }
+            Request::SyncSignal { points, .. } | Request::SyncWait { points, .. } => {
+                for point in points {
+                    self.owns(Kind::Sync, point.handle)?;
+                }
+                None
+            }
+            Request::SyncTransfer {
+                source,
+                destination,
+            } => {
+                self.owns(Kind::Sync, source.handle)?;
+                self.owns(Kind::Sync, destination.handle)?;
+                None
+            }
+            Request::SyncReset { handles } | Request::SyncQuery { handles, .. } => {
+                for handle in handles {
+                    self.owns(Kind::Sync, *handle)?;
+                }
+                None
+            }
+        };
+        if let Some(kind) = create {
+            self.resources
+                .try_reserve(1)
+                .map_err(|_| Error::NO_MEMORY)?;
+            let ticket = self.next;
+            self.next = ticket.checked_add(1).ok_or(Error::OVERFLOW)?;
+            self.resources.push(Resource {
+                ticket,
+                kind,
+                id: None,
+            });
+            Ok(Effect::Create { ticket, kind })
+        } else {
+            Ok(Effect::None)
+        }
+    }
+    fn destroy(&self, kind: Kind, id: u32) -> Result<Effect> {
+        self.owns(kind, id)?;
+        Ok(Effect::Destroy { kind, id })
+    }
+    fn finish(&mut self, effect: Effect, reply: &Result<Reply>, lost: bool) -> Result<()> {
+        match effect {
+            Effect::None => {}
+            Effect::Create { ticket, kind } => {
+                let index = self
+                    .resources
+                    .iter()
+                    .position(|r| r.ticket == ticket)
+                    .ok_or(Error::PROTOCOL)?;
+                match reply {
+                    Ok(reply) => {
+                        let id = kind.created(reply)?;
+                        if self.resources.iter().any(|r| r.id == Some(id)) {
+                            return Err(Error::PROTOCOL);
+                        }
+                        self.resources[index].id = Some(id);
+                    }
+                    Err(_) if !lost => {
+                        self.resources.swap_remove(index);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Effect::Destroy { kind, id } if reply.is_ok() => {
+                if reply != &Ok(Reply::Empty) {
+                    return Err(Error::PROTOCOL);
+                }
+                let index = self
+                    .resources
+                    .iter()
+                    .position(|r| r.kind == kind && r.id == Some(id))
+                    .ok_or(Error::PROTOCOL)?;
+                self.resources.swap_remove(index);
+            }
+            Effect::Destroy { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct File<T: Transport> {
+    connection: Arc<Connection<T>>,
+    anchor: bool,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+impl<T: Transport> File<T> {
+    fn new(connection: Arc<Connection<T>>, anchor: bool) -> Self {
+        Self {
+            connection,
+            anchor,
+            state: Mutex::new(State {
+                phase: Phase::Open,
+                in_flight: 0,
+                next: 1,
+                resources: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+    fn available(&self) -> Result<()> {
+        self.connection.live()?;
+        if self.state.lock().unwrap().phase == Phase::Open {
+            Ok(())
+        } else {
+            Err(Error::NO_DEVICE)
+        }
+    }
+    fn acquire(self: Arc<Self>) -> Result<Operation<T>> {
+        self.connection.live()?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.phase != Phase::Open {
+                return Err(Error::NO_DEVICE);
+            }
+            state.in_flight = state.in_flight.checked_add(1).ok_or(Error::OVERFLOW)?;
+        }
+        Ok(Operation { file: self })
+    }
+    fn begin_close(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase == Phase::Open {
+            state.phase = Phase::Closing;
+        }
+    }
+    fn retain(&self, error: Error) -> Error {
+        self.connection.poison();
+        self.state.lock().unwrap().phase = Phase::Retained;
+        self.changed.notify_all();
+        error
+    }
+    /// Called outside the descriptor-table mutex. No local lock is held while
+    /// an admitted operation or an actual owner retirement reply is awaited.
+    pub fn finish_close(&self) -> Result<()> {
+        let result = (|| {
+            let started = Instant::now();
+            let deadline = self
+                .connection
+                .clock()
+                .checked_add(CLOSE_NS)
+                .ok_or(Error::OVERFLOW)?;
+            let mut state = self.state.lock().unwrap();
+            loop {
+                self.connection.live()?;
+                match state.phase {
+                    Phase::Closed => return Ok(()),
+                    Phase::Closing => {}
+                    _ => return Err(Error::NO_DEVICE),
+                }
+                if state.in_flight == 0 {
+                    break;
+                }
+                let remaining = Duration::from_nanos(CLOSE_NS).saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(Error::NO_DEVICE);
+                }
+                let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+            drop(state);
+            loop {
+                self.connection.live()?;
+                if started.elapsed() >= Duration::from_nanos(CLOSE_NS) {
+                    return Err(Error::NO_DEVICE);
+                }
+                let next = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.phase != Phase::Closing {
+                        return Err(Error::NO_DEVICE);
+                    }
+                    if state.resources.iter().any(|r| r.id.is_none()) {
+                        return Err(Error::PROTOCOL);
+                    }
+                    let next = state
+                        .resources
+                        .iter()
+                        .min_by_key(|r| r.kind.order())
+                        .copied();
+                    if next.is_none() {
+                        state.phase = Phase::Closed;
+                    }
+                    next
+                };
+                let Some(resource) = next else {
+                    return Ok(());
+                };
+                let id = resource.id.ok_or(Error::PROTOCOL)?;
+                let reply = self
+                    .connection
+                    .request_before(resource.kind.destroy(id), deadline)?;
+                if reply != Reply::Empty {
+                    return Err(Error::PROTOCOL);
+                }
+                let mut state = self.state.lock().unwrap();
+                let index = state
+                    .resources
+                    .iter()
+                    .position(|r| r.ticket == resource.ticket)
+                    .ok_or(Error::PROTOCOL)?;
+                state.resources.swap_remove(index);
+            }
+        })();
+        result.map_err(|error| self.retain(error))
+    }
+}
+
+/// An operation admitted atomically with descriptor lookup. In-flight leases
+/// count separately from descriptor aliases and keep partial-create custody.
+pub(crate) struct Operation<T: Transport> {
+    file: Arc<File<T>>,
+}
+impl<T: Transport> Operation<T> {
+    pub fn identity(&self) -> &Hello {
+        &self.file.connection.identity
+    }
+    pub fn request(&self, request: Request) -> Result<Reply> {
+        self.file.connection.live()?;
+        let effect = self
+            .file
+            .state
+            .lock()
+            .unwrap()
+            .prepare(&request, self.file.anchor)?;
+        let reply = self.file.connection.request(request);
+        let lost = self.file.connection.live().is_err();
+        let recorded = self.file.state.lock().unwrap().finish(effect, &reply, lost);
+        if let Err(error) = recorded {
+            return Err(self.file.retain(error));
+        }
+        if lost {
+            self.file.retain(Error::NO_DEVICE);
+            return Err(Error::NO_DEVICE);
+        }
+        reply
+    }
+    fn owns_bo(&self, bo: u32) -> Result<()> {
+        self.file.connection.live()?;
+        self.file.state.lock().unwrap().owns(Kind::Bo, bo)
+    }
+    pub fn map_cookie(&self, bo: u32) -> Result<u64> {
+        self.owns_bo(bo)?;
+        self.file.connection.map_cookie(bo)
+    }
+    pub fn memory(&self, cookie: u64, bytes: u64) -> Result<(Arc<T::Memory>, u64)> {
+        let (bo, memory, offset) = self
+            .file
+            .connection
+            .buffers
+            .lock()
+            .unwrap()
+            .lookup(cookie, bytes)?;
+        self.owns_bo(bo)?;
+        Ok((memory, offset))
+    }
+}
+impl<T: Transport> Drop for Operation<T> {
+    fn drop(&mut self) {
+        let mut state = self.file.state.lock().unwrap();
+        state.in_flight -= 1;
+        if state.in_flight == 0 {
+            self.file.changed.notify_all();
+        }
+    }
+}
+
+/// The caller serializes only these short table operations. Final retirement
+/// always runs after releasing that mutex, through the returned File token.
+pub(crate) struct Files<T: Transport> {
+    descriptors: Descriptors<File<T>>,
+    anchor: Option<i32>,
+}
+impl<T: Transport> Default for Files<T> {
+    fn default() -> Self {
+        Self {
+            descriptors: Descriptors::default(),
+            anchor: None,
+        }
+    }
+}
+impl<T: Transport> Files<T> {
+    pub fn initialize(&mut self, connection: Connection<T>) -> Result<i32> {
+        if self.anchor.is_some() {
+            return Err(Error::BUSY);
+        }
+        let fd = self
+            .descriptors
+            .insert(Arc::new(File::new(Arc::new(connection), true)), 0)?;
+        self.anchor = Some(fd);
+        Ok(fd)
+    }
+    pub fn open(&mut self, source: i32) -> Result<i32> {
+        let file = self.descriptors.get(source)?;
+        file.available()?;
+        self.descriptors
+            .insert(Arc::new(File::new(file.connection.clone(), false)), 0)
+    }
+    pub fn duplicate(&mut self, fd: i32, minimum: i32) -> Result<i32> {
+        self.descriptors.get(fd)?.available()?;
+        self.descriptors.duplicate(fd, minimum)
+    }
+    pub fn acquire(&self, fd: i32) -> Result<Operation<T>> {
+        self.descriptors.get(fd)?.acquire()
+    }
+    pub fn close(&mut self, fd: i32) -> Result<Option<Arc<File<T>>>> {
+        if self.anchor == Some(fd) {
+            return Err(Error::ACCESS);
+        }
+        let closed = self.descriptors.close(fd)?;
+        if closed.last_alias {
+            closed.value.begin_close();
+            Ok(Some(closed.value))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "files_tests.rs"]
+mod tests;

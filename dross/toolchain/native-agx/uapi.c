@@ -27,33 +27,33 @@ static uint32_t get32(const uint8_t *in)
 static uint64_t get64(const uint8_t *in)
 { uint64_t value=0; for (unsigned i=0; i<8; ++i) value |= (uint64_t)in[i] << (8*i); return value; }
 
-static int rpc(int fd, uint16_t op, const uint8_t *body, size_t count,
+static int rpc(const struct dross_agx_call *fd, uint16_t op, const uint8_t *body, size_t count,
                uint8_t *reply, size_t expected)
 {
     size_t written=0;
-    int status=dross_agx_rpc_body(fd, op, body, count, reply, expected, &written);
+    int status=dross_agx_call_rpc_body(fd, op, body, count, reply, expected, &written);
     return status < 0 ? status : written == expected ? 0 : -EPROTO;
 }
-static int one(int fd, uint16_t op, uint32_t handle)
+static int one(const struct dross_agx_call *fd, uint16_t op, uint32_t handle)
 { uint8_t body[4]; put32(body, handle); return rpc(fd,op,body,4,NULL,0); }
 
 #define LOAD(type) struct type a; int status=copy_in((uintptr_t)argument,&a,sizeof(a)); if (status<0) return status
 #define STORE() return copy_out((uintptr_t)argument,&a,sizeof(a))
 #define CHECK(expr) do { status=(expr); if (status<0) return status; } while (0)
 
-static int version(int fd, void *argument)
+static int version(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_version);
     uint64_t word;
-    CHECK(dross_agx_identity_word(fd,0,&word)); a.version_major=(int)word;
-    CHECK(dross_agx_identity_word(fd,1,&word)); a.version_minor=(int)word;
-    CHECK(dross_agx_identity_word(fd,2,&word)); a.version_patchlevel=(int)word;
+    CHECK(dross_agx_call_identity_word(fd,0,&word)); a.version_major=(int)word;
+    CHECK(dross_agx_call_identity_word(fd,1,&word)); a.version_minor=(int)word;
+    CHECK(dross_agx_call_identity_word(fd,2,&word)); a.version_patchlevel=(int)word;
     size_t limits[3]={a.name_len,a.date_len,a.desc_len};
     char *pointers[3]={a.name,a.date,a.desc};
     size_t lengths[3];
     for (unsigned i=0; i<3; ++i) {
         uint8_t text[256];
-        CHECK(dross_agx_identity_text(fd,i,text,sizeof(text),&lengths[i]));
+        CHECK(dross_agx_call_identity_text(fd,i,text,sizeof(text),&lengths[i]));
         if (lengths[i]>sizeof(text)) return -EPROTO;
         size_t count=limits[i]<lengths[i] ? limits[i] : lengths[i];
         /* Linux permits a null buffer when only asking for its full length. */
@@ -63,14 +63,14 @@ static int version(int fd, void *argument)
     STORE();
 }
 
-static int get_cap(int fd, void *argument)
+static int get_cap(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_get_cap);
     uint8_t body[8],reply[8]; put64(body,a.capability);
     CHECK(rpc(fd,AGX_GET_CAP,body,8,reply,8)); a.value=get64(reply);
     STORE();
 }
-static int params(int fd, void *argument)
+static int params(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_get_params);
     if (a.param_group || a.pad) return -EINVAL;
@@ -80,7 +80,7 @@ static int params(int fd, void *argument)
     uint8_t *reply=malloc(capacity),body[4];
     if (!reply) return -ENOMEM;
     put32(body,(uint32_t)a.size);
-    status=dross_agx_rpc_body(fd,AGX_GET_PARAMS,body,4,reply,capacity,&count);
+    status=dross_agx_call_rpc_body(fd,AGX_GET_PARAMS,body,4,reply,capacity,&count);
     if (status>=0) {
         if (count<8 || count!=8+(uint64_t)get32(reply+4) || get32(reply+4)>a.size
             || get32(reply+4)>get32(reply)) status=-EPROTO;
@@ -92,22 +92,22 @@ static int params(int fd, void *argument)
     }
     free(reply); return status;
 }
-static int time_query(int fd, void *argument)
+static int time_query(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_get_time);
     if (a.flags) return -EINVAL;
     uint8_t reply[8]; CHECK(rpc(fd,AGX_GET_TIME,NULL,0,reply,8));
     a.gpu_timestamp=get64(reply); STORE();
 }
-static int vm_create(int fd, void *argument)
+static int vm_create(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_vm_create); if (a.pad) return -EINVAL;
     uint8_t body[16],reply[4]; put64(body,a.kernel_start); put64(body+8,a.kernel_end);
     CHECK(rpc(fd,AGX_VM_CREATE,body,16,reply,4)); a.vm_id=get32(reply); STORE();
 }
-static int vm_destroy(int fd, void *argument)
+static int vm_destroy(const struct dross_agx_call *fd, void *argument)
 { LOAD(drm_asahi_vm_destroy); if (a.pad) return -EINVAL; return one(fd,AGX_VM_DESTROY,a.vm_id); }
-static int vm_bind(int fd, void *argument)
+static int vm_bind(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_vm_bind); if (a.pad) return -EINVAL;
     if (!a.num_binds || a.num_binds>AGX_MAX_ARRAY) return -EINVAL;
@@ -128,7 +128,7 @@ static int vm_bind(int fd, void *argument)
     if (status>=0) status=rpc(fd,AGX_VM_BIND,body,size,NULL,0);
     free(body); return status;
 }
-static int bo_create(int fd, void *argument)
+static int bo_create(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_gem_create);
     if (a.pad || !a.size || a.size>UINT64_MAX-16383) return -EINVAL;
@@ -138,14 +138,14 @@ static int bo_create(int fd, void *argument)
     CHECK(rpc(fd,AGX_BO_CREATE,body,16,reply,12));
     a.handle=get32(reply); a.size=get64(reply+4); STORE();
 }
-static int bo_offset(int fd, void *argument)
+static int bo_offset(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_gem_mmap_offset); if (a.flags) return -EINVAL;
-    uint64_t cookie; CHECK(dross_agx_map_cookie(fd,a.handle,&cookie)); a.offset=cookie; STORE();
+    uint64_t cookie; CHECK(dross_agx_call_map_cookie(fd,a.handle,&cookie)); a.offset=cookie; STORE();
 }
-static int bo_close(int fd, void *argument)
+static int bo_close(const struct dross_agx_call *fd, void *argument)
 { LOAD(drm_gem_close); if (a.pad) return -EINVAL; return one(fd,AGX_BO_CLOSE,a.handle); }
-static int object_bind(int fd, void *argument)
+static int object_bind(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_gem_bind_object); if (a.pad || a.vm_id) return -EINVAL;
     if (a.op==DRM_ASAHI_BIND_OBJECT_OP_UNBIND) {
@@ -157,15 +157,15 @@ static int object_bind(int fd, void *argument)
     uint8_t body[20],reply[4]; put32(body,a.handle); put64(body+4,a.offset); put64(body+12,a.range);
     CHECK(rpc(fd,AGX_OBJECT_BIND,body,20,reply,4)); a.object_handle=get32(reply); STORE();
 }
-static int queue_create(int fd, void *argument)
+static int queue_create(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_queue_create); if (a.flags) return -EINVAL;
     uint8_t body[16],reply[4]; put32(body,a.vm_id); put32(body+4,a.priority); put64(body+8,a.usc_exec_base);
     CHECK(rpc(fd,AGX_QUEUE_CREATE,body,16,reply,4)); a.queue_id=get32(reply); STORE();
 }
-static int queue_destroy(int fd, void *argument)
+static int queue_destroy(const struct dross_agx_call *fd, void *argument)
 { LOAD(drm_asahi_queue_destroy); if (a.pad) return -EINVAL; return one(fd,AGX_QUEUE_DESTROY,a.queue_id); }
-static int submit(int fd, void *argument)
+static int submit(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_asahi_submit); if (a.flags || a.pad) return -EINVAL;
     uint64_t n=(uint64_t)a.in_sync_count+a.out_sync_count;
@@ -190,13 +190,13 @@ static int submit(int fd, void *argument)
     if (status>=0) status=rpc(fd,AGX_SUBMIT,body,size,NULL,0);
     free(body); return status;
 }
-static int sync_create(int fd, void *argument)
+static int sync_create(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_syncobj_create); if (a.flags&~DRM_SYNCOBJ_CREATE_SIGNALED) return -ENOTSUP;
     uint8_t body[4],reply[4]; put32(body,a.flags!=0);
     CHECK(rpc(fd,AGX_SYNC_CREATE,body,4,reply,4)); a.handle=get32(reply); STORE();
 }
-static int sync_destroy(int fd, void *argument)
+static int sync_destroy(const struct dross_agx_call *fd, void *argument)
 { LOAD(drm_syncobj_destroy); if (a.pad) return -EINVAL; return one(fd,AGX_SYNC_DESTROY,a.handle); }
 
 /* Copy the two pointer arrays into canonical Point records before the RPC. */
@@ -212,7 +212,7 @@ static int points(uint8_t *body, uint64_t handles, uint64_t values, uint32_t cou
     }
     return 0;
 }
-static int sync_array(int fd, void *argument, bool reset)
+static int sync_array(const struct dross_agx_call *fd, void *argument, bool reset)
 {
     LOAD(drm_syncobj_array); if (a.pad || !a.count_handles || a.count_handles>AGX_MAX_ARRAY) return -EINVAL;
     size_t size=(reset ? 4 : 8)+(size_t)a.count_handles*(reset ? 4 : 12);
@@ -227,7 +227,7 @@ static int sync_array(int fd, void *argument, bool reset)
     if (status>=0) status=rpc(fd,reset ? AGX_SYNC_RESET : AGX_SYNC_SIGNAL,body,size,NULL,0);
     free(body); return status;
 }
-static int timeline_array(int fd, void *argument, bool query)
+static int timeline_array(const struct dross_agx_call *fd, void *argument, bool query)
 {
     LOAD(drm_syncobj_timeline_array);
     if (!a.count_handles || a.count_handles>AGX_MAX_ARRAY) return -EINVAL;
@@ -246,14 +246,14 @@ static int timeline_array(int fd, void *argument, bool query)
     }
     free(body); free(reply); return status;
 }
-static int sync_transfer(int fd, void *argument)
+static int sync_transfer(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_syncobj_transfer); if (a.pad) return -EINVAL; if (a.flags) return -ENOTSUP;
     uint8_t body[24]; put32(body,a.src_handle); put64(body+4,a.src_point);
     put32(body+12,a.dst_handle); put64(body+16,a.dst_point);
     return rpc(fd,AGX_SYNC_TRANSFER,body,24,NULL,0);
 }
-static int wait_points(int fd, bool timeline, uint64_t handles, uint64_t values, uint32_t count,
+static int wait_points(const struct dross_agx_call *fd, bool timeline, uint64_t handles, uint64_t values, uint32_t count,
                        uint32_t flags, int64_t timeout, uint32_t *first)
 {
     if (!count || count>AGX_MAX_ARRAY) return -EINVAL;
@@ -266,22 +266,22 @@ static int wait_points(int fd, bool timeline, uint64_t handles, uint64_t values,
     if (status>=0) { *first=get32(reply); if (*first>=count) status=-EPROTO; }
     free(body); return status;
 }
-static int sync_wait(int fd, void *argument)
+static int sync_wait(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_syncobj_wait); if (a.pad) return -EINVAL; if (a.deadline_nsec) return -ENOTSUP;
     CHECK(wait_points(fd,false,a.handles,0,a.count_handles,a.flags,a.timeout_nsec,&a.first_signaled));
     STORE();
 }
-static int timeline_wait(int fd, void *argument)
+static int timeline_wait(const struct dross_agx_call *fd, void *argument)
 {
     LOAD(drm_syncobj_timeline_wait); if (a.pad) return -EINVAL; if (a.deadline_nsec) return -ENOTSUP;
     CHECK(wait_points(fd,true,a.handles,a.points,a.count_handles,a.flags,a.timeout_nsec,&a.first_signaled));
     STORE();
 }
 
-int dross_agx_uapi_ioctl(int fd, uint32_t request, void *argument)
+int dross_agx_uapi_project(const struct dross_agx_call *fd, uint32_t request, void *argument)
 {
-    int status=dross_agx_fd_valid(fd); if (status<0) return status;
+    /* The Rust wrapper owns the admitted File operation through final STORE. */
     switch (request) {
     case DRM_IOCTL_VERSION: return version(fd,argument);
     case DRM_IOCTL_GET_CAP: return get_cap(fd,argument);

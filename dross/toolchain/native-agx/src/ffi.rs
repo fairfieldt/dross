@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     client::Connection,
-    descriptors::Descriptors,
+    files::{File, Files, Operation},
     native::{NativeMemory, NativeTransport, channel_from_raw, copy_user},
 };
 use apple_agx_service::wire::{self, Op};
@@ -15,9 +15,11 @@ use std::{
     },
 };
 
-type Client = Connection<NativeTransport>;
-static FILES: LazyLock<Mutex<Descriptors<Client>>> =
-    LazyLock::new(|| Mutex::new(Descriptors::default()));
+type ClientFile = File<NativeTransport>;
+static FILES: LazyLock<Mutex<Files<NativeTransport>>> =
+    LazyLock::new(|| Mutex::new(Files::default()));
+static RETAINED_FILES: LazyLock<Mutex<Vec<Arc<ClientFile>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 static DEFAULT: OnceLock<i32> = OnceLock::new();
 static INITIALIZING: AtomicBool = AtomicBool::new(false);
 
@@ -28,8 +30,8 @@ struct Mapping {
 static MAPPINGS: LazyLock<Mutex<BTreeMap<u64, Mapping>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn client(fd: i32) -> Result<Arc<Client>> {
-    FILES.lock().unwrap().get(fd)
+fn client(fd: i32) -> Result<Operation<NativeTransport>> {
+    FILES.lock().unwrap().acquire(fd)
 }
 fn status(result: Result<()>) -> i32 {
     result.map_or_else(|e| -e.0, |_| 0)
@@ -57,8 +59,8 @@ pub unsafe fn initialize_channel(channel: u32) -> Result<()> {
         }
     }
     let _guard = Guard;
-    let connection = Arc::new(Connection::admit(NativeTransport::new(channel))?);
-    let fd = FILES.lock().unwrap().insert(connection, 0)?;
+    let connection = Connection::admit(NativeTransport::new(channel))?;
+    let fd = FILES.lock().unwrap().initialize(connection)?;
     DEFAULT.set(fd).map_err(|_| Error::PROTOCOL)?;
     Ok(())
 }
@@ -71,6 +73,11 @@ pub unsafe extern "C" fn dross_agx_initialize(channel: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dross_agx_default_fd() -> i32 {
     DEFAULT.get().copied().unwrap_or(-Error::NO_DEVICE.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dross_agx_fd_open(fd: i32) -> i32 {
+    FILES.lock().unwrap().open(fd).unwrap_or_else(|e| -e.0)
 }
 
 #[unsafe(no_mangle)]
@@ -89,7 +96,37 @@ pub extern "C" fn dross_agx_fd_close(fd: i32) -> i32 {
     if DEFAULT.get().is_some_and(|&root| root == fd) {
         return -Error::ACCESS.0;
     }
-    status(FILES.lock().unwrap().close(fd))
+    let closed = match FILES.lock().unwrap().close(fd) {
+        Ok(file) => file,
+        Err(error) => return -error.0,
+    };
+    if let Some(file) = closed {
+        if let Err(error) = file.finish_close() {
+            retain_file(file, error);
+        }
+    }
+    0
+}
+
+fn retain_file(file: Arc<ClientFile>, error: Error) -> ! {
+    // A void Mesa destructor must not turn unknown retirement into an ordinary
+    // close. Root even allocation-failure custody before parking this thread.
+    let mut retained = RETAINED_FILES.lock().unwrap_or_else(|p| p.into_inner());
+    if retained.try_reserve(1).is_ok() {
+        retained.push(file);
+    } else {
+        std::mem::forget(file);
+    }
+    drop(retained);
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "native-agx: FILE_CUSTODY_RETAINED errno={}",
+        error.0
+    );
+    loop {
+        std::thread::park();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -97,17 +134,137 @@ pub extern "C" fn dross_agx_fd_valid(fd: i32) -> i32 {
     status(client(fd).map(|_| ()))
 }
 
+fn with_client(fd: i32, body: impl FnOnce(&Operation<NativeTransport>) -> i32) -> i32 {
+    match client(fd) {
+        Ok(call) => body(&call),
+        Err(error) => -error.0,
+    }
+}
+
+// SAFETY: only synchronous C projection callbacks borrow this opaque pointer;
+// the Rust ioctl wrapper owns its Operation until that entire call returns.
+unsafe fn with_call(
+    pointer: *const c_void,
+    body: impl FnOnce(&Operation<NativeTransport>) -> i32,
+) -> i32 {
+    match unsafe { (pointer as *const Operation<NativeTransport>).as_ref() } {
+        Some(call) => body(call),
+        None => -Error::FAULT.0,
+    }
+}
+
+unsafe extern "C" {
+    fn dross_agx_uapi_project(call: *const c_void, request: u32, argument: *mut c_void) -> i32;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_uapi_ioctl(fd: i32, request: u32, argument: *mut c_void) -> i32 {
+    with_client(fd, |call| unsafe {
+        dross_agx_uapi_project(
+            call as *const Operation<NativeTransport> as *const c_void,
+            request,
+            argument,
+        )
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dross_agx_identity_word(fd: i32, field: u32, out: *mut u64) -> i32 {
+    with_client(fd, |call| unsafe { identity_word(call, field, out) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_call_identity_word(
+    call: *const c_void,
+    field: u32,
+    out: *mut u64,
+) -> i32 {
+    unsafe { with_call(call, |call| identity_word(call, field, out)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_identity_text(
+    fd: i32,
+    field: u32,
+    out: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    with_client(fd, |call| unsafe {
+        identity_text(call, field, out, capacity, length)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_call_identity_text(
+    call: *const c_void,
+    field: u32,
+    out: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    unsafe {
+        with_call(call, |call| {
+            identity_text(call, field, out, capacity, length)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_rpc_body(
+    fd: i32,
+    op: u16,
+    body: *const u8,
+    bytes: usize,
+    output: *mut u8,
+    capacity: usize,
+    output_bytes: *mut usize,
+) -> i32 {
+    with_client(fd, |call| unsafe {
+        rpc_body(call, op, body, bytes, output, capacity, output_bytes)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_call_rpc_body(
+    call: *const c_void,
+    op: u16,
+    body: *const u8,
+    bytes: usize,
+    output: *mut u8,
+    capacity: usize,
+    output_bytes: *mut usize,
+) -> i32 {
+    unsafe {
+        with_call(call, |call| {
+            rpc_body(call, op, body, bytes, output, capacity, output_bytes)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_map_cookie(fd: i32, bo: u32, out: *mut u64) -> i32 {
+    with_client(fd, |call| unsafe { map_cookie(call, bo, out) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_agx_call_map_cookie(
+    call: *const c_void,
+    bo: u32,
+    out: *mut u64,
+) -> i32 {
+    unsafe { with_call(call, |call| map_cookie(call, bo, out)) }
+}
+
+unsafe fn identity_word(c: &Operation<NativeTransport>, field: u32, out: *mut u64) -> i32 {
     status((|| {
         if out.is_null() {
             return Err(Error::FAULT);
         }
-        let c = client(fd)?;
         let value = match field {
-            0 => c.identity.major as u64,
-            1 => c.identity.minor as u64,
-            2 => c.identity.patch as u64,
+            0 => c.identity().major as u64,
+            1 => c.identity().minor as u64,
+            2 => c.identity().patch as u64,
             // A private render-token identity, not physical GPU capability data.
             3 => *DEFAULT.get().ok_or(Error::NO_DEVICE)? as u64,
             _ => return Err(Error::INVALID),
@@ -119,9 +276,8 @@ pub unsafe extern "C" fn dross_agx_identity_word(fd: i32, field: u32, out: *mut 
     })())
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dross_agx_identity_text(
-    fd: i32,
+unsafe fn identity_text(
+    c: &Operation<NativeTransport>,
     field: u32,
     out: *mut u8,
     capacity: usize,
@@ -131,12 +287,11 @@ pub unsafe extern "C" fn dross_agx_identity_text(
         if length.is_null() || capacity > 256 || capacity > 0 && out.is_null() {
             return Err(Error::FAULT);
         }
-        let c = client(fd)?;
         let text = match field {
-            0 => &c.identity.name,
-            1 => &c.identity.date,
-            2 => &c.identity.description,
-            3 => &c.identity.compatible,
+            0 => &c.identity().name,
+            1 => &c.identity().date,
+            2 => &c.identity().description,
+            3 => &c.identity().compatible,
             _ => return Err(Error::INVALID),
         };
         unsafe {
@@ -201,9 +356,8 @@ fn operation(value: u16) -> Result<Op> {
 
 /// C supplies a canonical pointer-free body. Decode it with the actual service
 /// codec before sending; no C layout or caller pointer crosses the channel.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dross_agx_rpc_body(
-    fd: i32,
+unsafe fn rpc_body(
+    call: &Operation<NativeTransport>,
     op: u16,
     body: *const u8,
     bytes: usize,
@@ -246,7 +400,7 @@ pub unsafe extern "C" fn dross_agx_rpc_body(
         let request = wire::decode_request(&channel, memory.then_some(body))
             .map_err(crate::input_error)?
             .request;
-        let reply = client(fd)?.request(request)?;
+        let reply = call.request(request)?;
         let packet = wire::encode_reply(&wire::ReplyPacket {
             request_id: 1,
             op,
@@ -266,13 +420,12 @@ pub unsafe extern "C" fn dross_agx_rpc_body(
     })())
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dross_agx_map_cookie(fd: i32, bo: u32, out: *mut u64) -> i32 {
+unsafe fn map_cookie(call: &Operation<NativeTransport>, bo: u32, out: *mut u64) -> i32 {
     status((|| {
         if out.is_null() {
             return Err(Error::FAULT);
         }
-        let cookie = client(fd)?.map_cookie(bo)?;
+        let cookie = call.map_cookie(bo)?;
         unsafe {
             out.write(cookie);
         }
@@ -303,15 +456,17 @@ pub unsafe extern "C" fn dross_agx_map(
             .checked_add(4095)
             .map(|n| n & !4095)
             .ok_or(Error::OVERFLOW)?;
-        let (memory, at) = if fd == -1 && flags == (2 | 0x20) && offset == 0 {
+        let anonymous = fd == -1 && flags == (2 | 0x20) && offset == 0;
+        let call = if anonymous { None } else { Some(client(fd)?) };
+        let (memory, at) = if anonymous {
             (Arc::new(NativeMemory::anonymous(bytes)?), 0)
         } else {
             if flags != 1 {
                 return Err(Error::UNSUPPORTED);
             }
-            let c = client(fd)?;
-            let found = c.buffers.lock().unwrap().lookup(offset as u64, bytes)?;
-            found
+            call.as_ref()
+                .ok_or(Error::BAD_FD)?
+                .memory(offset as u64, bytes)?
         };
         let permissions =
             if prot & 1 != 0 { vm::READ } else { 0 } | if prot & 2 != 0 { vm::WRITE } else { 0 };
