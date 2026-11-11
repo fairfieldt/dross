@@ -311,6 +311,18 @@ fn actual_kernel_bridge_couples_every_grant_to_exact_geometry_and_parent_binding
         "status",
         Some(b"disabled\0"),
     ));
+    for node in [
+        "/soc/dma-controller@238200000",
+        "/soc/power-management@23b700000/power-controller@2c0",
+        "/soc/pinctrl@23c100000",
+        "/clock-ref-nco",
+        "/soc/i2c@235014000",
+        "/soc",
+        "/",
+    ] {
+        bad.push(altered(&original, node, "status", Some(&[0xff, 0])));
+    }
+    assert_eq!(bad.len(), 30);
     for (case, bytes) in bad.into_iter().enumerate() {
         let (text, handles) = emit(&bytes);
         assert!(text.is_empty(), "negative case {case} admitted");

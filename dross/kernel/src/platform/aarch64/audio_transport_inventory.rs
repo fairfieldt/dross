@@ -122,9 +122,10 @@ fn compatible(n: FdtNode<'_, '_>, value: &str) -> bool {
     n.compatible().is_some_and(|c| c.all().any(|s| s == value))
 }
 fn enabled(n: FdtNode<'_, '_>) -> bool {
-    n.property("status")
-        .and_then(|p| p.as_str())
-        .is_none_or(|s| s == "okay" || s == "ok")
+    match n.property("status") {
+        None => true,
+        Some(property) => property.as_str().is_some_and(|s| s == "okay" || s == "ok"),
+    }
 }
 fn cell(n: FdtNode<'_, '_>, key: &str) -> Option<u32> {
     Some(u32::from_be_bytes(n.property(key)?.value.try_into().ok()?))
@@ -194,8 +195,28 @@ pub fn inspect<'a>(
     overlaps_ram: impl Fn(u64, u64) -> bool,
 ) -> Result<[Window; 20], &'static str> {
     codec_inventory::validate(tree)?;
+    // Recheck inherited statuses with this profile's strict present/absent
+    // distinction; the existing codec/PMGR helpers remain byte-compatible.
+    if !enabled(tree.find_node("/").ok_or("missing root")?) {
+        return Err("root status");
+    }
+    node(
+        tree,
+        0x23c100000,
+        &["apple,t8112-pinctrl", "apple,pinctrl"],
+        &[(0x23c100000, 0x100000)],
+    )?;
+    for base in [0x235014000, 0x23501c000] {
+        node(
+            tree,
+            base,
+            &["apple,t8112-i2c", "apple,i2c"],
+            &[(base, 0x4000)],
+        )?;
+    }
     let soc = tree.find_node("/soc").ok_or("missing soc")?;
-    if cell(soc, "#address-cells") != Some(2)
+    if !enabled(soc)
+        || cell(soc, "#address-cells") != Some(2)
         || cell(soc, "#size-cells") != Some(2)
         || soc.property("ranges").is_none_or(|p| !p.value.is_empty())
     {

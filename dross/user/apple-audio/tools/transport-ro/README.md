@@ -94,9 +94,13 @@ Capture has one fixed1s monotonic deadline. Every load checks the clock before
 and after. Required power is checked twice, AP88 is verified output-low/unlocked,
 and MCA's nominal NCO configuration is checked before and after each observed
 word. A source-known unavailable domain/clock skips its block before touching
-it. An I/O error, reversed/expired clock, changed postcheck or other uncertainty
-ends the capture without retry; its exact raw prefix remains diagnostic. A
-postcheck failure does not become a valid powered observation.
+it. An error returned through ReadIo, reversed/expired clock, changed postcheck
+or other returned uncertainty ends the capture without retry; already recorded
+samples can be exported as diagnostics. A postcheck failure does not become a
+valid powered observation. The returned-I/O-error prefix tests use CPU fixtures.
+Native direct volatile loads cannot catch a synchronous MMIO abort or enforce
+the deadline while a load stalls. Such a failure may prevent encoding/export
+entirely, so no partial-file prefix is promised for native bus aborts/stalls.
 
 This is a timestamped sequence of raw observations, not an atomic/coherent
 hardware image. It does not infer idle DMA from enable0/empty rings, qualify
@@ -144,7 +148,7 @@ after adoption it works directly from the repository. It uses a separate Cargo
 target, never edits production source and never accesses hardware/camera.
 
 Host tests exercise actual kernel `resources()` with RAM-only object stubs:
-valid DTB gives exactly20 RO Memory grants;23 geometry/identity/power/route/status
+valid DTB gives exactly20 RO Memory grants;30 geometry/identity/power/route/status
 mutations and each of20 RAM-overlap positions give no grant or mapping
 registration. Additional tests exercise all guards, unsafe offsets, partial
 faults, bounds, file exclusivity and exact save/readback rules. The new kernel

@@ -4,6 +4,7 @@
 import argparse,hashlib,json,os,subprocess,sys,time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
+OLD_ENABLED='fn enabled(n: FdtNode<\'_, \'_>) -> bool {\n    n.property("status")\n        .and_then(|p| p.as_str())\n        .is_none_or(|s| s == "okay" || s == "ok")\n}'
 UNIXD_SHA='b98a56ec97b70ac489a55b1d978e8f40c01eecb91e400bd5d8145e221cfacf18'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():
@@ -26,15 +27,31 @@ def main():
   if p.is_file()and 'target'not in p.relative_to(source).parts:before[str(p)]=sha(p)
  before[str(a.dtb.resolve())]=sha(a.dtb);work.mkdir(parents=True);out.mkdir(parents=True);commands=[];passed=False;checks={};start=time.monotonic()
  (out/'qualified-before.json').write_text(json.dumps(before,indent=2)+'\n')
- def run(name,cmd,env=None,timeout=60):
+ def run(name,cmd,env=None,timeout=60,expect=0):
   actual=dict(os.environ,**(env or{}));argv=list(map(str,cmd));t=time.monotonic()
   with(out/(name+'.log')).open('w')as log:r=subprocess.run(argv,cwd=repo,env=actual,stdout=log,stderr=subprocess.STDOUT,timeout=timeout)
   commands.append({'name':name,'argv':argv,'status':r.returncode,'elapsed_seconds':time.monotonic()-t,'RUSTFLAGS':actual.get('RUSTFLAGS'),'DROSS_A64_INIT':actual.get('DROSS_A64_INIT')});(out/'commands.json').write_text(json.dumps(commands,indent=2)+'\n')
-  if r.returncode:raise RuntimeError(name+' failed; primary log retained')
+  if r.returncode!=expect:raise RuntimeError(name+' unexpected status; primary log retained')
  try:
   common=['cargo','--offline','--locked']
   run('host',['cargo','test','--offline','--locked','--manifest-path',HERE/'Cargo.toml','--target-dir',work/'cargo','--','--test-threads=1'],{'AUDIO_TRANSPORT_DTB':str(a.dtb.resolve())})
   run('export-host',['cargo','test','--offline','--locked','--manifest-path',HERE/'Cargo.toml','--features','export','--bin','apple-audio-transport-export','--target-dir',work/'cargo','--','--test-threads=1'],{'AUDIO_TRANSPORT_FILE_TEST':str(work/'export-file-test')})
+  # Exactly the prior enabled() body, with all new mutations and the actual
+  # resources() bridge unchanged: the malformed ADMAC status must be admitted
+  # and make the grant fixture fail. No production/candidate source is edited.
+  control=work/'status-control';crate=control/'dross/user/apple-audio/tools/transport-ro';kernel=control/'dross/kernel/src/platform/aarch64';kernel.mkdir(parents=True);(crate/'tests').mkdir(parents=True)
+  inventory=source/'kernel/src/platform/aarch64/audio_transport_inventory.rs';text=inventory.read_text();start=text.index('fn enabled(');brace=text.index('{',start);end=brace+1;depth=1
+  while depth:
+   depth+=(text[end]=='{')-(text[end]=='}');end+=1
+  (kernel/'audio_transport_inventory.rs').write_text(text[:start]+OLD_ENABLED+text[end:])
+  (kernel/'audio_transport.rs').write_bytes((source/'kernel/src/platform/aarch64/audio_transport.rs').read_bytes())
+  for name in ['audio_inventory.rs','pmgr_inventory.rs']:(kernel/name).symlink_to(source/'kernel/src/platform/aarch64'/name)
+  (crate/'tests/grants.rs').write_bytes((HERE/'tests/grants.rs').read_bytes())
+  (crate/'Cargo.toml').write_text('[package]\nname="audio-status-control"\nversion="0.1.0"\nedition="2024"\n[workspace]\n[dependencies]\nfdt="=0.1.5"\nbootinfo={path='+json.dumps(str(source/'bootinfo'))+'}\ndross-abi={path='+json.dumps(str(source/'abi'))+'}\napple-audio-transport-ro={path='+json.dumps(str(HERE))+'}\n[[test]]\nname="grants"\npath="tests/grants.rs"\n')
+  run('status-control-lock',['cargo','generate-lockfile','--offline','--manifest-path',crate/'Cargo.toml'])
+  run('status-control',['cargo','test','--offline','--locked','--manifest-path',crate/'Cargo.toml','--test','grants','--target-dir',work/'cargo','--','--test-threads=1'],{'AUDIO_TRANSPORT_DTB':str(a.dtb.resolve())},expect=101)
+  control_log=(out/'status-control.log').read_text()
+  if 'negative case 23 admitted'not in control_log or 'test result: FAILED'not in control_log:raise RuntimeError('control did not fail at the malformed-status grant')
   flags='-C link-arg=-zmax-page-size=4096'
   run('reporter',['cargo','build','--offline','--locked','--release','--manifest-path',HERE/'Cargo.toml','--features','native','--bin','apple-audio-transport-ro','--target','aarch64-unknown-none','--target-dir',work/'cargo'],{'RUSTFLAGS':flags})
   run('fixture',['cargo','build','--offline','--locked','--release','--manifest-path',HERE/'native/Cargo.toml','--target','aarch64-unknown-none','--target-dir',work/'cargo'],{'RUSTFLAGS':flags})
