@@ -71,6 +71,7 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::pmgr::resources(fdt, text, handles);
     super::pcie_inventory::resources(fdt, text, handles);
     super::audio::resources(fdt, text, handles);
+    super::audio_transport::resources(fdt, text, handles);
     super::audio_cutoff::resources(fdt,text,handles);
     super::pinctrl::resources(fdt, text, handles);
     super::pcie_link::resources(fdt, text, handles);
