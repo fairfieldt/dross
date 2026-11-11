@@ -68,12 +68,7 @@ impl Parameters {
         if self.sampler_count == u32::MAX {
             return Err(ParameterError::Overflow);
         }
-        for address in [
-            self.cdm_base,
-            self.cdm_end,
-            self.sampler_heap,
-            self.helper.data,
-        ] {
+        for address in [self.cdm_base, self.cdm_end, self.sampler_heap] {
             if address != 0 && GpuVa::new(address)?.raw() >= HALF_SIZE {
                 return Err(ParameterError::Address);
             }
@@ -190,6 +185,17 @@ mod tests {
         assert_eq!(
             Parameters::decode_qualified_mesa(&bytes),
             Err(ParameterError::Address)
+        );
+        // UAPI helper.data is opaque sideband, not a firmware pointer. The
+        // helper's own memory accesses remain subject to its application UAT.
+        bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
+        bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            Parameters::decode_qualified_mesa(&bytes)
+                .unwrap()
+                .helper
+                .data,
+            u64::MAX
         );
     }
     #[test]
