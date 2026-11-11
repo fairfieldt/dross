@@ -1,0 +1,68 @@
+# Native Honeykrisp preparation
+
+`build-asahi.py` prepares an isolated AArch64 Honeykrisp closure. It builds no
+kernel, prepares no Rust SDK, and performs no GPU operations. The AGX owner and
+client transport are separate work; the AMDGPU transport in `native-mesa` is
+not used here.
+
+The sources are Mesa 26.1.6 and libdrm 2.4.131, using the same archive pins as
+the existing native RADV work. Target C/C++ code uses Zig 0.14.1, the canonical
+native pthread/FILE ABI and native C/C++ archives. Target LLVM is disabled.
+The private OS-facing GPU symbols use `native-gpu/symbols.map`.
+
+The macOS host shader tools are built from that Mesa source. Their qualified
+dependency cohort is LLVM 20.1.8, libclc's pkg-config version 0.2.0,
+LLVMSPIRVLib 20.1.0.0 and SPIRV-Tools 2025.2.1. The build records real library
+paths and hashes, including libclc SPIR-V. LLVM and the SPIR-V translator must
+use the same LLVM installation: loading both Homebrew `llvm` and `llvm@20`
+caused `mesa_clc` to crash during helper generation, even though both reported
+20.1.8. These dependencies are host tools, never target runtime libraries.
+
+Use an existing AArch64 native C runtime archive from a completed SDK build.
+SDK preparation within one checkout must be serialized with other SDK users.
+The Mesa builder does not acquire that window or invoke the SDK itself.
+
+```sh
+python3 dross/toolchain/mesa/build-asahi.py \
+  --build-root target/apple-m2/mesa-integration \
+  --runtime-archive /absolute/path/to/libdross_c_runtime.a \
+  --out /absolute/path/to/primary/results/apple-m2/asahi-build-1
+```
+
+`--host-tools-only` qualifies the host shader tools before an SDK archive is
+available. Each invocation requires a new evidence directory. Source copies,
+host tools, objects and archives stay under the disposable build root. The
+record includes thin-archive member hashes, not just archive headers.
+
+The native patch provides a source/runtime build identity for the static entry,
+empty loader-layer enumeration and internal image modifier storage. It leaves
+Linux fd import/export and placed-map extensions unavailable. Display WSI and
+KMS are not enabled. Native device admission accepts Asahi; virtio's socket
+transport is unavailable. GPU-owned staging readback followed by a CPU copy
+into Oscar Memory is the first presentation path. Wait for successful GPU
+completion before copying and honor `FrameDone` before reusing window pixels.
+
+After the archive build, use the link fixture to identify the remaining native
+boundary without substitute implementations:
+
+```sh
+python3 dross/toolchain/mesa/link-asahi.py \
+  --build-root target/apple-m2/mesa-integration \
+  --build-record /absolute/path/to/asahi-build-1/build.json \
+  --runtime-archive /absolute/path/to/libdross_c_runtime.a \
+  --out /absolute/path/to/primary/results/apple-m2/asahi-link-1
+```
+
+An unresolved boundary fails the link and is recorded in `link.json`. The
+carrier has no native startup contract and must not be booted. A successful
+archive or link check does not establish GPU initialization, rendering,
+isolation, completion/error handling or supported GL/Vulkan versions.
+The link fixture includes `libhk.a` whole to retain actual dispatch, then links
+its dependencies normally. Converting the public shared ICD to a static
+aggregate and including it whole repeats generated helper definitions.
+
+The shared compiler boundary checks are `test_gpu_namespace.py`; they include
+real x86 and AArch64 ELF objects and preserve C++ member names. Set
+`DROSS_TEST_OBJCOPY` to the qualified absolute `llvm-objcopy` path and
+`DROSS_TEST_BUILD_ROOT` to the task's disposable directory. The numeric C fixture
+is `c-runtime/tests/numbers.c`; its native execution is a separate VM gate.

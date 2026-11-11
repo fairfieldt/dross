@@ -52,7 +52,9 @@ fn main() {
     ] {
         sources.push(musl.join(format!("src/string/{name}.c")));
     }
-    for name in ["qsort", "qsort_nr", "bsearch", "abs", "labs", "llabs"] {
+    for name in [
+        "qsort", "qsort_nr", "bsearch", "abs", "labs", "llabs", "div",
+    ] {
         sources.push(musl.join(format!("src/stdlib/{name}.c")));
     }
     sources.push(musl.join("src/ctype/tolower.c"));
@@ -66,6 +68,7 @@ fn main() {
         "internal/floatscan.c",
         "internal/shgetc.c",
         "stdlib/strtol.c",
+        "stdlib/strtod.c",
     ];
     for name in scanner {
         sources.push(musl.join("src").join(name));
@@ -76,12 +79,79 @@ fn main() {
         let suffix = if arch == "riscv64" { "S" } else { "s" };
         sources.push(musl.join(format!("src/setjmp/{arch}/{name}.{suffix}")));
     }
-    for name in ["isalnum", "isblank", "isxdigit", "isspace"] {
+    for name in [
+        "isalnum", "isblank", "isdigit", "isxdigit", "isspace", "islower",
+    ] {
         sources.push(musl.join(format!("src/ctype/{name}.c")));
     }
-    for name in ["scalbnl", "copysignl", "fabsl", "fmodl", "__fpclassifyl"] {
+    for name in [
+        "scalbnl",
+        "copysignl",
+        "fabsl",
+        "fmodl",
+        "__fpclassify",
+        "__fpclassifyl",
+    ] {
         sources.push(musl.join(format!("src/math/{name}.c")));
     }
+    let rounding: Vec<_> = [
+        "rint",
+        "rintf",
+        "round",
+        "roundf",
+        "lrint",
+        "lrintf",
+        "llrint",
+        "lround",
+        "lroundf",
+        "llround",
+        "nearbyint",
+        "nearbyintf",
+    ]
+    .into_iter()
+    .map(|name| {
+        let native = musl.join(format!("src/math/{arch}/{name}.c"));
+        if native.is_file() {
+            native
+        } else {
+            musl.join(format!("src/math/{name}.c"))
+        }
+    })
+    .collect();
+    sources.extend(rounding.iter().cloned());
+    // These are CPU FP-environment operations, not Unix interfaces. The x86
+    // musl leaf functions use the SysV red zone; native code keeps temporaries
+    // on its explicit stack instead, as the Rust and C target flags require.
+    let fenv = musl.join(format!(
+        "src/fenv/{arch}/fenv.{}",
+        if arch == "riscv64" { "S" } else { "s" }
+    ));
+    if arch == "x86_64" {
+        let original = fs::read_to_string(&fenv).unwrap();
+        assert_eq!(
+            original.matches("-8(%rsp)").count(),
+            8,
+            "pinned musl fenv layout changed"
+        );
+        let patched = original
+            .replace("feclearexcept:\n", "feclearexcept:\n\tpush %rax\n")
+            .replace("feraiseexcept:\n", "feraiseexcept:\n\tpush %rax\n")
+            .replace("-8(%rsp)", "(%rsp)")
+            .replace(
+                "1:\txor %eax,%eax\n\tret\n\n.global feraiseexcept",
+                "1:\txor %eax,%eax\n\tpop %rcx\n\tret\n\n.global feraiseexcept",
+            )
+            .replace(
+                "\txor %eax,%eax\n\tret\n\n.global __fesetround",
+                "\txor %eax,%eax\n\tpop %rcx\n\tret\n\n.global __fesetround",
+            );
+        let native = out.join("fenv-native.s");
+        fs::write(&native, patched).unwrap();
+        sources.push(native);
+    } else {
+        sources.push(fenv);
+    }
+    sources.push(musl.join("src/fenv/fesetround.c"));
     sources.push(musl.join("src/time/__secs_to_tm.c"));
     sources.push(root.join("c/clock.c"));
     let mut objects = Vec::new();
@@ -134,6 +204,11 @@ fn main() {
         }
         if src.starts_with(&musl) || src.ends_with("c/scan.c") {
             cmd.arg("-I").arg(musl.join("src/include"));
+        }
+        if rounding.contains(src) {
+            // Mesa changes the FP control state. Keep musl's dynamic rounding
+            // operations intact rather than compiling under round-to-nearest assumptions.
+            cmd.args(["-frounding-math", "-ffp-contract=off"]);
         }
         if arch == "x86_64" {
             cmd.arg("-mno-red-zone");

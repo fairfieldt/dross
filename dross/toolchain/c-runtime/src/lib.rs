@@ -140,6 +140,11 @@ unsafe extern "C" {
 }
 /// Initialize once during process startup, before entering C/C++ or creating threads.
 pub fn link() {
+    static INITIALIZED: std::sync::Once = std::sync::Once::new();
+    INITIALIZED.call_once(initialize);
+}
+
+fn initialize() {
     static NAME: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
     let name = NAME.get_or_init(|| {
         let arg = std::env::args_os().next().unwrap_or_else(|| "app".into());

@@ -1,0 +1,11 @@
+--- a/src/asahi/meson.build
++++ b/src/asahi/meson.build
+@@ -21,7 +21,7 @@
+ if with_gallium_asahi or with_asahi_vk
+    subdir('layout')
+    subdir('lib')
+-elif dep_iokit.found()
++elif dep_iokit.found() and not with_tools.contains('asahi')
+    # Just build enough for libwrap.dylib
+    subdir('genxml')
+    subdir('lib')

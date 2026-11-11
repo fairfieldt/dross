@@ -1,0 +1,250 @@
+--- a/src/asahi/vulkan/hk_instance.c
++++ b/src/asahi/vulkan/hk_instance.c
+@@ -76,6 +76,18 @@
+    return vk_enumerate_instance_extension_properties(
+       &instance_extensions, pPropertyCount, pProperties);
+ }
++
++#if defined(__dross__)
++VKAPI_ATTR VkResult VKAPI_CALL
++hk_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
++                                     VkLayerProperties *pProperties)
++{
++   /* The native static entry has no loader layers. */
++   (void)pProperties;
++   *pPropertyCount = 0;
++   return VK_SUCCESS;
++}
++#endif
+ 
+ /* clang-format off */
+ static const driOptionDescription hk_dri_options[] = {
+@@ -161,6 +173,14 @@
+       hk_create_drm_physical_device;
+    instance->vk.physical_devices.destroy = hk_physical_device_destroy;
+ 
++#if defined(__dross__)
++#ifndef HK_NATIVE_BUILD_ID
++#error "Native Honeykrisp requires a source/runtime build identity"
++#endif
++   /* The static native image has no dynamic-loader build-id lookup. */
++   static_assert(sizeof(HK_NATIVE_BUILD_ID) == BLAKE3_HEX_LEN);
++   _mesa_blake3_hex_to_blake3(instance->driver_build_sha, HK_NATIVE_BUILD_ID);
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(hk_CreateInstance);
+    if (!note) {
+@@ -178,11 +198,14 @@
+ 
+    static_assert(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
+    copy_build_id_to_sha1(instance->driver_build_sha, note);
++#endif
+ 
+    *pInstance = hk_instance_to_handle(instance);
+    return VK_SUCCESS;
+ 
++#if !defined(__dross__)
+ fail_init:
++#endif
+    vk_instance_finish(&instance->vk);
+ fail_alloc:
+    vk_free(pAllocator, instance);
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -64,11 +64,11 @@
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      .KHR_external_fence_fd = !DETECT_OS_DROSS,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = !DETECT_OS_DROSS,
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = !DETECT_OS_DROSS,
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shader_barycentric = false,
+       .KHR_get_memory_requirements2 = true,
+@@ -158,7 +158,7 @@
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = !DETECT_OS_DROSS,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -174,7 +174,7 @@
+       .EXT_inline_uniform_block = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = !DETECT_OS_DROSS,
+       .EXT_memory_budget = false,
+       .EXT_multi_draw = true,
+       .EXT_mutable_descriptor_type = true,
+@@ -183,7 +183,7 @@
+       .EXT_pipeline_creation_feedback = true,
+       .EXT_pipeline_protected_access = true,
+       .EXT_pipeline_robustness = true,
+-      .EXT_physical_device_drm = true,
++      .EXT_physical_device_drm = !DETECT_OS_DROSS,
+ #ifdef HK_USE_WSI_PLATFORM
+       .EXT_present_timing = true,
+ #endif
+@@ -1224,7 +1224,7 @@
+    }
+ 
+    bool is_asahi = (strcmp(version->name, "asahi") == 0);
+-   is_asahi |= strcmp(version->name, "virtio_gpu") == 0;
++   is_asahi |= !DETECT_OS_DROSS && strcmp(version->name, "virtio_gpu") == 0;
+    drmFreeVersion(version);
+ 
+    if (!is_asahi) {
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -14,6 +14,12 @@
+ 
+ #ifndef DETECT_OS_H
+ #define DETECT_OS_H
++
++#if defined(__dross__)
++#define DETECT_OS_DROSS 1
++#else
++#define DETECT_OS_DROSS 0
++#endif
+ 
+ #if defined(__dross__)
+ #define DETECT_OS_POSIX 1
+--- a/src/virtio/vdrm/vdrm.c
++++ b/src/virtio/vdrm/vdrm.c
+@@ -7,6 +7,8 @@
+ #include "util/perf/cpu_trace.h"
+ 
+ #include "vdrm.h"
++
++#include <sched.h>
+ 
+ struct vdrm_device * vdrm_virtgpu_connect(int fd, uint32_t context_type);
+ struct vdrm_device * vdrm_vpipe_connect(uint32_t context_type);
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -76,7 +76,7 @@
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_DROSS
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -23,7 +23,7 @@
+ 
+ #include "vk_image.h"
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_DROSS
+ #include <drm-uapi/drm_fourcc.h>
+ #endif
+ 
+@@ -96,7 +96,7 @@
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_DROSS
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+@@ -175,7 +175,7 @@
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_DROSS
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -43,7 +43,7 @@
+ static inline int
+ asahi_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
+ {
+-   if (dev->is_virtio) {
++   if (!DETECT_OS_DROSS && dev->is_virtio) {
+       return agx_virtio_simple_ioctl(dev, cmd, req);
+    } else {
+       return drmIoctl(dev->fd, cmd, req);
+@@ -310,7 +310,7 @@
+          abort();
+       }
+ 
+-      if (dev->is_virtio) {
++      if (!DETECT_OS_DROSS && dev->is_virtio) {
+          bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, bo->handle);
+       } else {
+          bo->uapi_handle = bo->handle;
+@@ -519,7 +519,7 @@
+       if (!strcmp(version->name, "asahi")) {
+          dev->is_virtio = false;
+          dev->ops = agx_device_drm_ops;
+-      } else if (!strcmp(version->name, "virtio_gpu")) {
++      } else if (!DETECT_OS_DROSS && !strcmp(version->name, "virtio_gpu")) {
+          dev->is_virtio = true;
+          if (!agx_virtio_open_device(dev)) {
+             fprintf(
+--- a/src/asahi/vulkan/hk_device_memory.c
++++ b/src/asahi/vulkan/hk_device_memory.c
+@@ -78,7 +78,7 @@
+ static void
+ hk_add_ext_bo(struct hk_device *dev, struct agx_bo *bo)
+ {
+-   if (dev->dev.is_virtio) {
++   if (!DETECT_OS_DROSS && dev->dev.is_virtio) {
+       u_rwlock_wrlock(&dev->external_bos.lock);
+       hk_add_ext_bo_locked(dev, bo);
+       u_rwlock_wrunlock(&dev->external_bos.lock);
+@@ -114,7 +114,7 @@
+ static void
+ hk_remove_ext_bo(struct hk_device *dev, struct agx_bo *bo)
+ {
+-   if (dev->dev.is_virtio) {
++   if (!DETECT_OS_DROSS && dev->dev.is_virtio) {
+       u_rwlock_wrlock(&dev->external_bos.lock);
+       hk_remove_ext_bo_locked(dev, bo);
+       u_rwlock_wrunlock(&dev->external_bos.lock);
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -262,7 +262,7 @@
+ {
+    struct agx_submit_virt virt = {.ring_idx = ring_idx};
+ 
+-   if (dev->dev.is_virtio) {
++   if (!DETECT_OS_DROSS && dev->dev.is_virtio) {
+       u_rwlock_rdlock(&dev->external_bos.lock);
+       virt.extres_count = util_dynarray_num_elements(
+          &dev->external_bos.list, struct asahi_ccmd_submit_res);
+@@ -271,7 +271,7 @@
+ 
+    int ret = dev->dev.ops.submit(&dev->dev, submit, &virt);
+ 
+-   if (dev->dev.is_virtio)
++   if (!DETECT_OS_DROSS && dev->dev.is_virtio)
+       u_rwlock_rdunlock(&dev->external_bos.lock);
+ 
+    /* XXX: don't trap */
+--- a/src/asahi/vulkan/hk_wsi.c
++++ b/src/asahi/vulkan/hk_wsi.c
+@@ -21,7 +21,7 @@
+ hk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
+ {
+    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
+-   if (pdev->dev.is_virtio) {
++   if (!DETECT_OS_DROSS && pdev->dev.is_virtio) {
+       return false;
+    }
+ 

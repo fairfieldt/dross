@@ -1,0 +1,388 @@
+--- a/src/gallium/auxiliary/rtasm/rtasm_execmem.c
++++ b/src/gallium/auxiliary/rtasm/rtasm_execmem.c
+@@ -47,7 +47,25 @@
+ #include <windows.h>
+ #endif
+ 
+-#if DETECT_OS_POSIX
++#if defined(__dross__)
++
++/* The native runtime does not provide a writable+executable mmap heap. This is
++ * the optional x86 vertex-format translator, whose caller falls back to the
++ * portable translator; it is not the GL shader implementation. */
++void *
++rtasm_exec_malloc(size_t size)
++{
++   (void)size;
++   return NULL;
++}
++
++void
++rtasm_exec_free(void *addr)
++{
++   (void)addr;
++}
++
++#elif DETECT_OS_POSIX
+ 
+ 
+ /*
+--- a/src/gallium/auxiliary/translate/translate.c
++++ b/src/gallium/auxiliary/translate/translate.c
+@@ -38,7 +38,9 @@
+ {
+    struct translate *translate = NULL;
+ 
+-#if DETECT_ARCH_X86 || DETECT_ARCH_X86_64
++   /* Native dross uses the same portable conversion path as non-x86 targets.
++    * No GL operation depends on the optional RWX x86 translator. */
++#if (DETECT_ARCH_X86 || DETECT_ARCH_X86_64) && !defined(__dross__)
+    translate = translate_sse2_create( key );
+    if (translate)
+       return translate;
+--- a/src/mesa/main/externalobjects.c
++++ b/src/mesa/main/externalobjects.c
+@@ -59,6 +59,7 @@
+    return obj;
+ }
+ 
++#if !defined(__dross__)
+ static void
+ import_memoryobj_fd(struct gl_context *ctx,
+                     struct gl_memory_object *obj,
+@@ -83,6 +84,8 @@
+    close(fd);
+ #endif
+ }
++
++#endif
+ 
+ static void
+ import_memoryobj_win32(struct gl_context *ctx,
+@@ -626,6 +629,7 @@
+    return obj;
+ }
+ 
++#if !defined(__dross__)
+ static void
+ import_semaphoreobj_fd(struct gl_context *ctx,
+                           struct gl_semaphore_object *semObj,
+@@ -640,6 +644,8 @@
+    close(fd);
+ #endif
+ }
++
++#endif
+ 
+ static void
+ import_semaphoreobj_win32(struct gl_context *ctx,
+@@ -1153,6 +1159,13 @@
+ {
+    GET_CURRENT_CONTEXT(ctx);
+ 
++#if defined(__dross__)
++   (void)memory;
++   (void)size;
++   (void)handleType;
++   (void)fd;
++   _mesa_error(ctx, GL_INVALID_OPERATION, "glImportMemoryFdEXT(native fd imports unavailable)");
++#else
+    const char *func = "glImportMemoryFdEXT";
+ 
+    if (!_mesa_has_EXT_memory_object_fd(ctx)) {
+@@ -1171,6 +1184,7 @@
+ 
+    import_memoryobj_fd(ctx, memObj, size, fd);
+    memObj->Immutable = GL_TRUE;
++#endif
+ }
+ 
+ void GLAPIENTRY
+@@ -1242,6 +1256,12 @@
+ {
+    GET_CURRENT_CONTEXT(ctx);
+ 
++#if defined(__dross__)
++   (void)semaphore;
++   (void)handleType;
++   (void)fd;
++   _mesa_error(ctx, GL_INVALID_OPERATION, "glImportSemaphoreFdEXT(native fd imports unavailable)");
++#else
+    const char *func = "glImportSemaphoreFdEXT";
+ 
+    if (!_mesa_has_EXT_semaphore_fd(ctx)) {
+@@ -1264,6 +1284,7 @@
+       return;
+ 
+    import_semaphoreobj_fd(ctx, semObj, fd);
++#endif
+ }
+ 
+ void GLAPIENTRY
+--- a/src/mesa/program/program_lexer.l
++++ b/src/mesa/program/program_lexer.l
+@@ -40,6 +40,13 @@
+ #define require_shadow (yyextra->option.Shadow)
+ #define require_rect   (yyextra->option.TexRect)
+ #define require_texarray        (yyextra->option.TexArray)
++
++#if defined(__dross__)
++/* Flex 2.6 generates a terminal probe even though assembly programs enter via
++ * yy_scan_bytes. Native FILE streams have no terminal descriptor. Select the
++ * scanner's buffered path locally; discarding the argument also avoids fileno. */
++#define isatty(fd) 0
++#endif
+ 
+ #ifndef HAVE_UNISTD_H
+ #define YY_NO_UNISTD_H
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -732,6 +732,12 @@
+    st->bitmap.cache.empty = true;
+ 
+    _mesa_override_extensions(ctx);
++#if defined(__dross__)
++   /* Native Memory capabilities are not fd imports. Keep these unavailable
++    * even if a development environment requests an extension override. */
++   ctx->Extensions.EXT_memory_object_fd = false;
++   ctx->Extensions.EXT_semaphore_fd = false;
++#endif
+    _mesa_compute_version(ctx);
+ 
+    if (ctx->Version == 0 ||
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1102,17 +1102,17 @@
+    EXT_CAP(EXT_disjoint_timer_query,         query_timestamp);
+    EXT_CAP(EXT_draw_buffers2,                indep_blend_enable);
+    EXT_CAP(EXT_memory_object,                memobj);
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__dross__)
+    EXT_CAP(EXT_memory_object_fd,             memobj);
+-#else
++#elif defined(_WIN32)
+    EXT_CAP(EXT_memory_object_win32,          memobj);
+ #endif
+    EXT_CAP(EXT_mesh_shader,                  mesh_shader);
+    EXT_CAP(EXT_multisampled_render_to_texture, surface_sample_count);
+    EXT_CAP(EXT_semaphore,                    fence_signal);
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__dross__)
+    EXT_CAP(EXT_semaphore_fd,                 fence_signal);
+-#else
++#elif defined(_WIN32)
+    EXT_CAP(EXT_semaphore_win32,              fence_signal);
+ #endif
+    EXT_CAP(EXT_shader_pixel_local_storage,   shader_pixel_local_storage_size);
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -31,7 +31,7 @@
+ #include "util/ralloc.h"
+ #include "util/u_debug.h"
+ 
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX && !defined(__dross__)
+ #include <syslog.h>
+ #include "util/u_process.h"
+ #endif
+@@ -116,6 +116,16 @@
+    mesa_log_control = parse_debug_string(os_get_option("MESA_LOG"),
+          mesa_log_control_options);
+ 
++#if defined(__dross__)
++   if (mesa_log_control & MESA_LOG_CONTROL_SYSLOG) {
++      /* No syslog service is delegated. Preserve diagnostics through native
++       * stderr instead of pretending that a POSIX logging endpoint exists. */
++      fprintf(stderr, "Mesa: syslog unavailable; using the file logger\n");
++      mesa_log_control &= ~MESA_LOG_CONTROL_SYSLOG;
++      mesa_log_control |= MESA_LOG_CONTROL_FILE;
++   }
++#endif
++
+    if (!(mesa_log_control & MESA_LOG_CONTROL_LOGGER_MASK)) {
+       /* pick the default loggers */
+ #if DETECT_OS_ANDROID
+@@ -147,6 +157,10 @@
+       FILE *fp = NULL;
+ 
+       if (os_get_option("MESA_LOG_FILE_AUTO")) {
++#if defined(__dross__)
++         /* There is no atomic temporary-file/descriptor-to-FILE operation. */
++         fprintf(stderr, "Mesa: automatic log files unavailable on native dross\n");
++#else
+          char log_file[512];
+          int fd;
+ 
+@@ -155,6 +169,7 @@
+          fd = mkstemps(log_file, 4);
+          if (fd >= 0)
+             fp = fdopen(fd, "w");
++#endif
+       } else {
+          const char *log_file = os_get_option("MESA_LOG_FILE");
+          if (log_file)
+@@ -168,7 +183,7 @@
+    }
+ #endif
+ 
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX && !defined(__dross__)
+    if (mesa_log_control & MESA_LOG_CONTROL_SYSLOG)
+       openlog(util_get_process_name(), LOG_NDELAY | LOG_PID, LOG_USER);
+ #endif
+@@ -316,7 +331,7 @@
+       free(msg);
+ }
+ 
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX && !defined(__dross__)
+ 
+ static inline int
+ level_to_syslog(enum mesa_log_level l)
+@@ -452,7 +467,7 @@
+                   va_list va);
+    } loggers[] = {
+       { MESA_LOG_CONTROL_FILE, logger_file },
+-#if DETECT_OS_POSIX
++#if DETECT_OS_POSIX && !defined(__dross__)
+       { MESA_LOG_CONTROL_SYSLOG, logger_syslog },
+ #endif
+ #if DETECT_OS_ANDROID
+--- a/src/util/os_file.c
++++ b/src/util/os_file.c
+@@ -10,6 +10,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
++#include <stdint.h>
+ #include <sys/stat.h>
+ 
+ #if DETECT_OS_WINDOWS
+@@ -38,14 +39,32 @@
+ FILE *
+ os_file_create_unique(const char *filename, int filemode)
+ {
++#if defined(__dross__)
++   /* Native fopen has no exclusive-create mode, and there is no fdopen bridge.
++    * Do not weaken this operation into a check followed by truncating fopen. */
++   (void)filename;
++   (void)filemode;
++   errno = EACCES;
++   return NULL;
++#else
+    int fd = open(filename, O_CREAT | O_EXCL | O_WRONLY, filemode);
+    if (fd == -1)
+       return NULL;
+    return fdopen(fd, "w");
+-}
+-
+-
+-#if DETECT_OS_WINDOWS
++#endif
++}
++
++
++#if defined(__dross__)
++int
++os_dupfd_cloexec(int fd)
++{
++   /* Native capability handles are not POSIX descriptors. */
++   (void)fd;
++   errno = ENOTSUP;
++   return -1;
++}
++#elif DETECT_OS_WINDOWS
+ int
+ os_dupfd_cloexec(int fd)
+ {
+@@ -95,6 +114,7 @@
+ typedef ptrdiff_t ssize_t;
+ #endif
+ 
++#if !defined(__dross__)
+ static ssize_t
+ readN(int fd, char *buf, size_t len)
+ {
+@@ -124,6 +144,7 @@
+ 
+    return total ? (ssize_t)total : err;
+ }
++#endif
+ 
+ #ifndef O_BINARY
+ /* Unix makes no distinction between text and binary files. */
+@@ -133,6 +154,54 @@
+ char *
+ os_read_file(const char *filename, size_t *size)
+ {
++#if defined(__dross__)
++   /* Native stdio reaches only the explicitly delegated filesystem root. */
++   FILE *file = fopen(filename, "rb");
++   if (!file)
++      return NULL;
++   size_t capacity = 64, length = 0;
++   char *buffer = malloc(capacity);
++   if (!buffer) {
++      fclose(file);
++      errno = ENOMEM;
++      return NULL;
++   }
++   for (;;) {
++      size_t available = capacity - length - 1;
++      size_t count = fread(buffer + length, 1, available, file);
++      length += count;
++      if (count < available) {
++         if (ferror(file)) {
++            int saved_errno = errno;
++            free(buffer);
++            fclose(file);
++            errno = saved_errno;
++            return NULL;
++         }
++         break;
++      }
++      if (capacity > SIZE_MAX / 2) {
++         free(buffer);
++         fclose(file);
++         errno = EFBIG;
++         return NULL;
++      }
++      char *larger = realloc(buffer, capacity * 2);
++      if (!larger) {
++         free(buffer);
++         fclose(file);
++         errno = ENOMEM;
++         return NULL;
++      }
++      buffer = larger;
++      capacity *= 2;
++   }
++   fclose(file);
++   buffer[length] = '\0';
++   if (size)
++      *size = length;
++   return buffer;
++#else
+    /* Note that this also serves as a slight margin to avoid a 2x grow when
+     * the file is just a few bytes larger when we read it than when we
+     * fstat'ed it.
+@@ -198,6 +267,7 @@
+       *size = offset;
+ 
+    return buf;
++#endif
+ }
+ 
+ #if (DETECT_OS_LINUX || DETECT_OS_FREEBSD) && ALLOW_KCMP
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -47,7 +47,8 @@
+ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
+ {
+    int ret = thrd_error;
+-#if defined(HAVE_PTHREAD) && !DETECT_OS_FUCHIA
++   /* Native threads have no POSIX signal mask to inherit or restore. */
++#if defined(HAVE_PTHREAD) && !DETECT_OS_FUCHIA && !defined(__dross__)
+    sigset_t saved_set, new_set;
+ 
+    sigfillset(&new_set);
