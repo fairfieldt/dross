@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 [workspace]
+[[bin]]
+name = "dross-quake-native-close"
+path = "src/bin/native-close.rs"
+test = false
+bench = false
 [dependencies]
 dross-rt = { path = "../../user/rt" }
 dross-abi = { path = "../../abi" }
