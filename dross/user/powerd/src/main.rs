@@ -11,7 +11,7 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use powerd::{apple::StateSource, provider::Provider, service::Service};
+use powerd::{apple::StateSource, events::Input, provider::Provider, service::Service};
 dross_rt::main!(main);
 
 fn take(b: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
@@ -71,7 +71,14 @@ fn main(boot: Handle) -> i32 {
         if let Some(provider) = &mut provider {
             provider.step(&mut service, sys::clock());
         }
-        service.step(snapshot);
+        service.step_source(if source.lost() {
+            Input::Lost
+        } else {
+            snapshot.map_or(Input::Pending, Input::Snapshot)
+        });
+        if service.source_failed() {
+            source.retire();
+        }
         // Public/provider/SMC loss never implies driver quiescence or exit.
         dross_rt::thread::sleep(Duration::from_millis(5));
     }

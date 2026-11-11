@@ -66,16 +66,19 @@ no owner-stop acknowledgement or global suspend/shutdown completion here.
 ## Common wire
 
 Use the existing 32-byte OSCP header with generated `PROTOCOL_POWER` (OPWR),
-major1, Request/Reply kinds and nonzero request IDs. Every request has exactly
-one absolute monotonic `u64` deadline (finite, at most2s ahead), no attachments.
+major1, Request/Reply kinds and nonzero request IDs. Every request starts with
+one absolute monotonic `u64` transport deadline (finite, at most2s ahead), no attachments.
 Replies start with the shared signed `i32` status; errors have no payload or
 attachments. Operations are generated centrally in `protocol/schema.def`.
+Describe/State/Suspend keep their exact8-byte request bodies. Watch adds its
+two fixed fields as described below.
 
 | Operation | Successful payload | Current behavior |
 | --- | --- | --- |
-| Describe0 | 16bytes: `u32 potential_fields`, `u32 supported_operations`, `u32 platform`, `u32 zero` | operations bits0/1 only; Apple platform1 |
+| Describe0 | 16bytes: `u32 potential_fields`, `u32 supported_operations`, `u32 platform`, `u32 zero` | operations bits0/1/3, mask0xb; Apple platform1 |
 | State1 | 64-byte snapshot below | Unavailable if no fresh valid fields/source |
 | Suspend2 | No successful response yet | Denied on status; Unsupported on control |
+| Watch3 | 88-byte observation below | Read-only bounded wait, independent on each connection |
 
 Describe's field mask is the adapter's possible set; Snapshot.valid is the
 actual independently qualified set. There is no synthetic `battery_present`,
@@ -123,6 +126,57 @@ than15s from the **oldest** read, future times and generation0 are unavailable.
 Fields are sampled serially over that bounded interval, not atomically by the
 hardware. A failed refresh clears a field's validity rather than carrying an
 old value into a new generation.
+
+## Battery and charger watches
+
+`client::Client::watch(wait_until, deadline)` blocks one independent status
+connection until the service has a newer observation or the bounded wait ends.
+The exact24-byte request body is `u64 transport_deadline`, `u64 after_revision`,
+`u64 wait_until`. Both times are absolute monotonic values; wait_until must be
+strictly before the finite transport deadline (at most2s ahead). The client
+keeps its connection-local cursor; a fresh connection begins at0. A future
+cursor is Malformed. A consumed wait timeout returns TimedOut and leaves the
+connection/cursor usable. Post-send transport loss, mismatch or timeout retires
+the endpoint without replay, just as for State.
+
+The88-byte successful payload is `u64 revision`, `u64 observed_ns`,
+`u32 availability`, `u32 zero`, then the unchanged64-byte Snapshot. Availability
+is Available0, NotReady1, Stale2, SourceLost3 or InvalidSource4. Only Available
+contains a fresh usable Snapshot; every unavailable payload has64zero bytes.
+The service timestamp is capture time, and never refreshes the snapshot's
+oldest measurement time. An event captured after wait_until cannot turn an
+expired wait into success. No event carries an attachment or new authority.
+
+One current observation is retained, rather than a change-history queue.
+Repeated cached source replies neither advance the revision nor refresh data.
+Each complete new batch does advance it, including unchanged measurements;
+staleness, validity loss and source loss also advance it. Slow consumers can
+skip intermediate revisions and receive the current state. `changed_fields`
+compares complete observations, including lost validity; it does not claim to
+reconstruct missed transitions. Client cursors and pending waits are independent,
+and a waiting or stalled client cannot block another connection/source turn.
+Each session holds at most one pending call/watch. An abandoned wait is retired
+within its bounded transport deadline, with no hardware cancellation or stop.
+
+New malformed, future, regressed or mutated source generations permanently make
+telemetry InvalidSource. Private source loss is also terminal. The service
+retains that private connection, stops querying after invalid source, and offers
+no implicit reconnect. A merely aged sample reports Stale and may recover from
+a later genuine generation. Clock regression or revision exhaustion closes
+public sessions and retains source custody; it cannot publish fresh data.
+
+Describe's supported-operation mask is additive. Source clients/checkers now
+require the baseline operations and accept extra bits. The previously retained
+statecheck ELF hardcoded mask3 and must be rebuilt before pairing with this
+new powerd; its old artifact identity is not changed or silently reused.
+
+The pinned Aurora `fc0a0695` macsmc-input.c reads MSLD as u8 (nonzero closed),
+and lid notification0x7203 carries the Boolean in bits8..15. macsmc.c enables
+SMC notifications by writing NTAP. Hallow's MSLD metadata/values and this
+notification route are not qualified here. No new key query, NTAP write,
+lid/wake field or automatic lid/sleep policy is added. Those require a separate
+sole-owner source/metadata contract, not decoding arbitrary packet bytes as
+hardware ownership. Source provenance is retained in the power-events evidence.
 
 ## Coordination boundary
 
@@ -194,3 +248,13 @@ Remaining work:
   participant must continue to block system sleep.
 
 There are no new user architecture decisions required for this first cohort.
+
+The Watch cohort uses `tools/check-events.py` with the same `--base`, `--work`
+and `--evidence` contract. It imports verified existing kernel/init artifacts,
+builds no kernel/SDK, reruns the existing provider/direct-statecheck CPU gate,
+and runs a separate HVF8 guest with two real restricted app processes. That
+guest checks concurrent waits, consumed wait timeout, actual15s oldest-sample
+expiry despite repeated owner replies, peer progress, genuine new-generation
+recovery, explicit transport loss/late-reply poison and invalid-generation
+retention. Its source is fixed synthetic data; none of these are physical
+lid/battery/SMC, suspend, power-saving or whole-owner-shutdown acceptance.

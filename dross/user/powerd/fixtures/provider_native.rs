@@ -146,7 +146,7 @@ fn app(mut b: Bootstrap) -> i32 {
     let control = channel(take(&mut b, "test"));
     let mut directory = Some(directory::Client::new(take(&mut b, "services")));
     let mut client = Client::connect(directory.as_mut().unwrap(), soon()).unwrap();
-    assert_eq!(client.describe(soon()).unwrap().operations, 3);
+    assert_eq!(client.describe(soon()).unwrap().operations, 0xb);
     ready_state(&mut client);
     for name in ["smc", "power-control"] {
         assert!(matches!(
@@ -194,7 +194,7 @@ fn app(mut b: Bootstrap) -> i32 {
             b"run" => {
                 for n in 0..12 {
                     if (n % 2 == 0) == left {
-                        assert_eq!(client.describe(soon()).unwrap().operations, 3);
+                        assert_eq!(client.describe(soon()).unwrap().operations, 0xb);
                     } else {
                         let s = client.state(soon()).unwrap();
                         assert_eq!(
@@ -223,12 +223,12 @@ fn app(mut b: Bootstrap) -> i32 {
                 assert_eq!(c.receive(soon()).unwrap_err(), Error::PeerClosed);
                 drop(c);
                 client = Client::connect(directory.as_mut().unwrap(), soon()).unwrap();
-                assert_eq!(client.describe(soon()).unwrap().operations, 3);
+                assert_eq!(client.describe(soon()).unwrap().operations, 0xb);
                 ready_state(&mut client);
                 send(&control, b"reconnected");
             }
             b"responsive" => {
-                assert_eq!(client.describe(short()).unwrap().operations, 3);
+                assert_eq!(client.describe(short()).unwrap().operations, 0xb);
                 send(&control, b"responsive");
             }
             b"unavailable" => {
@@ -237,7 +237,7 @@ fn app(mut b: Bootstrap) -> i32 {
                     Err(ClientError::Status(STATUS_UNAVAILABLE))
                 );
                 assert!(!client.retired());
-                assert_eq!(client.describe(soon()).unwrap().operations, 3);
+                assert_eq!(client.describe(soon()).unwrap().operations, 0xb);
                 send(&control, b"unavailable");
             }
             b"detach" => {
@@ -345,7 +345,7 @@ fn direct_status_regression(b: &Bootstrap) {
     worker.join().unwrap();
     assert_eq!(owner.wait_until(Deadline::IMMEDIATE), Err(Error::TimedOut));
     sys::log(
-        "power broker CPU: committed standalone statecheck/direct-status two-generation compatibility PASS",
+        "power broker CPU: standalone statecheck/direct-status two-generation compatibility PASS",
     );
 }
 fn supervisor(b: Bootstrap) -> i32 {

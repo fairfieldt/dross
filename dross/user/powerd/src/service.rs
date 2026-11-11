@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bounded independent OPWR connections. Transport rights do not select power
 //! policy: only the supervisor may call the separate control admission method.
-use crate::{battery::Snapshot, wire};
+use crate::{
+    battery::Snapshot,
+    events::{Cache, Event, Input},
+    wire,
+};
 use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
@@ -37,9 +41,26 @@ fn valid_channel(kind: u64, actual: u64) -> bool {
     let required = (rights::READ | rights::WRITE | rights::WAIT) as u64;
     kind == 2 && actual & required == required
 }
-struct Pending {
-    reply: wire::Reply,
-    deadline: u64,
+enum Pending {
+    Call(wire::Request),
+    Watch(wire::WatchRequest),
+    Rejection { reply: wire::Reply, deadline: u64 },
+}
+impl Pending {
+    fn deadline(&self) -> u64 {
+        match self {
+            Self::Call(r) => r.deadline,
+            Self::Watch(r) => r.request.deadline,
+            Self::Rejection { deadline, .. } => *deadline,
+        }
+    }
+    fn reply(&self, now: u64, event: Event, control: bool) -> Option<wire::Reply> {
+        match self {
+            Self::Call(r) => Some(wire::respond(*r, event.snapshot, now, control)),
+            Self::Watch(r) => wire::collect(*r, event, now),
+            Self::Rejection { reply, .. } => Some(reply.clone()),
+        }
+    }
 }
 struct Session {
     id: Id,
@@ -51,23 +72,32 @@ struct Session {
 impl Session {
     /// One pending send and at most one receive per turn. A stalled reader does
     /// not hold a mutex or delay another connection/source/provider turn.
-    fn step(&mut self, now: u64, snapshot: Option<Snapshot>) -> bool {
+    fn flush(&mut self, now: u64, event: Event) -> bool {
+        let Some(pending) = &self.pending else {
+            return true;
+        };
+        if now >= pending.deadline() {
+            return false;
+        }
+        let Some(reply) = pending.reply(now, event, self.control) else {
+            return true;
+        };
+        match sys::channel_write(self.endpoint.as_handle().as_raw(), reply.bytes(), &[]) {
+            Ok(()) => self.pending = None,
+            Err(Error::ShouldWait) => (),
+            Err(_) => return false,
+        }
+        true
+    }
+    fn step(&mut self, now: u64, event: Event) -> bool {
         if !self.active {
             return true;
         }
-        if let Some(pending) = &self.pending {
-            if now >= pending.deadline {
-                return false;
-            }
-            match sys::channel_write(
-                self.endpoint.as_handle().as_raw(),
-                pending.reply.bytes(),
-                &[],
-            ) {
-                Ok(()) => self.pending = None,
-                Err(Error::ShouldWait) => return true,
-                Err(_) => return false,
-            }
+        if !self.flush(now, event) {
+            return false;
+        }
+        if self.pending.is_some() {
+            return true;
         }
         let mut bytes = [0; wire::MAX_REQUEST_BYTES];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -85,35 +115,27 @@ impl Session {
             let _ = sys::close(handle);
         }
         let now = sys::clock();
-        let (reply, deadline) = match wire::decode(&bytes[..length], count, now) {
-            Ok(request) => (
-                wire::respond(request, snapshot, now, self.control),
-                request.deadline,
-            ),
-            Err(Some(rejection)) => (
-                wire::Reply::status(
+        self.pending = Some(match wire::incoming(&bytes[..length], count, now) {
+            Ok(wire::Incoming::Call(request)) => Pending::Call(request),
+            Ok(wire::Incoming::Watch(request)) => Pending::Watch(request),
+            Err(Some(rejection)) => Pending::Rejection {
+                reply: wire::Reply::status(
                     rejection.header.ordinal,
                     rejection.header.request_id,
                     rejection.status,
                 ),
-                now.saturating_add(REJECTION_WAIT_NS),
-            ),
+                deadline: now.saturating_add(REJECTION_WAIT_NS),
+            },
             Err(None) => return false,
-        };
-        match sys::channel_write(self.endpoint.as_handle().as_raw(), reply.bytes(), &[]) {
-            Ok(()) => true,
-            Err(Error::ShouldWait) => {
-                self.pending = Some(Pending { reply, deadline });
-                true
-            }
-            Err(_) => false,
-        }
+        });
+        self.flush(now, event)
     }
 }
 
 pub struct Service {
     sessions: [Option<Session>; MAX_SESSIONS],
     next: u64,
+    cache: Cache,
 }
 impl Default for Service {
     fn default() -> Self {
@@ -125,6 +147,7 @@ impl Service {
         Self {
             sessions: core::array::from_fn(|_| None),
             next: 1,
+            cache: Cache::new(),
         }
     }
     /// Provider offers are staged inactive until the broker setup ACK is sent.
@@ -140,6 +163,9 @@ impl Service {
         self.add(endpoint, true, true)
     }
     fn add(&mut self, endpoint: OwnedHandle, control: bool, active: bool) -> Result<Id, Error> {
+        if self.cache.failed() {
+            return Err(Error::PeerClosed);
+        }
         let slot = self
             .sessions
             .iter_mut()
@@ -184,11 +210,23 @@ impl Service {
         self.sessions.iter().flatten().count()
     }
     pub fn step(&mut self, snapshot: Option<Snapshot>) {
+        self.step_source(snapshot.map_or(Input::Pending, Input::Snapshot));
+    }
+    pub fn source_failed(&self) -> bool {
+        self.cache.invalid_source() || self.cache.failed()
+    }
+    pub fn step_source(&mut self, input: Input) {
+        if self.cache.update(input, sys::clock()).is_err() {
+            self.sessions.fill_with(|| None);
+            return;
+        }
         for slot in &mut self.sessions {
-            if slot
-                .as_mut()
-                .is_some_and(|s| !s.step(sys::clock(), snapshot))
-            {
+            let now = sys::clock();
+            let Ok(event) = self.cache.update(Input::Pending, now) else {
+                self.sessions.fill_with(|| None);
+                return;
+            };
+            if slot.as_mut().is_some_and(|s| !s.step(now, event)) {
                 *slot = None;
             }
         }

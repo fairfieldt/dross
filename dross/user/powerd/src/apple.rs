@@ -36,6 +36,11 @@ impl StateSource {
     pub fn lost(&self) -> bool {
         self.lost
     }
+    /// A malformed generation is terminal too. Retain the private endpoint and
+    /// any accepted request; do not reconnect/replay or release the SMC owner.
+    pub fn retire(&mut self) {
+        self.lost = true;
+    }
     pub fn query(&mut self, deadline: u64) -> Result<Snapshot, Error> {
         self.begin(sys::clock(), deadline)?;
         loop {

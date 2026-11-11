@@ -3,6 +3,7 @@
 //! retires this client; recovery explicitly obtains another Directory endpoint.
 use crate::{
     battery::{self, Snapshot},
+    events::{Availability, Event},
     provider, service, wire,
 };
 use dross_rt::{
@@ -40,6 +41,7 @@ pub enum ClientError {
 enum Value {
     Description(Description),
     State(Snapshot),
+    Event(Event),
     Status(i32),
 }
 fn parse(bytes: &[u8], handles: usize, op: u32, id: u64, now: u64) -> Result<Value, ProtocolError> {
@@ -71,7 +73,7 @@ fn parse(bytes: &[u8], handles: usize, op: u32, id: u64, now: u64) -> Result<Val
     match op {
         POWER_DESCRIBE if data.len() == 16 => {
             let d = |at| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-            if (d(0), d(4), d(8), d(12)) != (battery::FIELDS, 3, wire::PLATFORM_APPLE, 0) {
+            if (d(0), d(8), d(12)) != (battery::FIELDS, wire::PLATFORM_APPLE, 0) || d(4) & 3 != 3 {
                 return Err(ProtocolError::Shape);
             }
             Ok(Value::Description(Description {
@@ -87,6 +89,9 @@ fn parse(bytes: &[u8], handles: usize, op: u32, id: u64, now: u64) -> Result<Val
             }
             Ok(Value::State(snapshot))
         }
+        POWER_WATCH => Ok(Value::Event(
+            Event::decode(data, now).ok_or(ProtocolError::Freshness)?,
+        )),
         _ => Err(ProtocolError::Shape),
     }
 }
@@ -103,6 +108,20 @@ fn observe(previous: &mut Option<Snapshot>, snapshot: Snapshot) -> Result<(), Pr
     *previous = Some(snapshot);
     Ok(())
 }
+fn observe_event(previous: &mut Option<Event>, event: Event) -> Result<(), ProtocolError> {
+    if previous.is_some_and(|old| {
+        event.revision <= old.revision
+            || event.observed_ns < old.observed_ns
+            || matches!(
+                old.availability,
+                Availability::SourceLost | Availability::InvalidSource
+            ) && event.availability != old.availability
+    }) {
+        return Err(ProtocolError::Generation);
+    }
+    *previous = Some(event);
+    Ok(())
+}
 fn valid_deadline(now: u64, deadline: u64) -> Result<(), Error> {
     if deadline <= now {
         return Err(Error::TimedOut);
@@ -116,6 +135,7 @@ pub struct Client {
     endpoint: Option<Channel>,
     next: u64,
     previous: Option<Snapshot>,
+    event: Option<Event>,
 }
 impl Client {
     pub fn connect(
@@ -141,30 +161,56 @@ impl Client {
             endpoint: Some(endpoint),
             next: 1,
             previous: None,
+            event: None,
         })
     }
     pub fn retired(&self) -> bool {
         self.endpoint.is_none()
     }
-    fn call(&mut self, ordinal: u32, deadline: Deadline) -> Result<Value, ClientError> {
+    fn call(
+        &mut self,
+        ordinal: u32,
+        deadline: Deadline,
+        wait_until: Option<Deadline>,
+    ) -> Result<Value, ClientError> {
         if self.endpoint.is_none() {
             return Err(ClientError::Retired);
         }
-        valid_deadline(sys::clock(), deadline.as_monotonic_ns()).map_err(ClientError::NotSent)?;
+        let started = sys::clock();
+        valid_deadline(started, deadline.as_monotonic_ns()).map_err(ClientError::NotSent)?;
+        if wait_until.is_some_and(|w| {
+            w.as_monotonic_ns() <= started || w.as_monotonic_ns() >= deadline.as_monotonic_ns()
+        }) {
+            return Err(ClientError::NotSent(Error::InvalidArgs));
+        }
         let Some(next) = self.next.checked_add(1) else {
             self.endpoint.take();
             return Err(ClientError::Retired);
         };
         let id = self.next;
         self.next = next;
-        let bytes = wire::request(ordinal, id, deadline.as_monotonic_ns())
+        let mut bytes = [0; wire::MAX_REQUEST_BYTES];
+        let length = if let Some(wait) = wait_until {
+            bytes = wire::watch_request(
+                id,
+                deadline.as_monotonic_ns(),
+                self.event.map_or(0, |e| e.revision),
+                wait.as_monotonic_ns(),
+            )
             .ok_or(ClientError::NotSent(Error::InvalidArgs))?;
+            wire::MAX_REQUEST_BYTES
+        } else {
+            let call = wire::request(ordinal, id, deadline.as_monotonic_ns())
+                .ok_or(ClientError::NotSent(Error::InvalidArgs))?;
+            bytes[..call.len()].copy_from_slice(&call);
+            call.len()
+        };
         let endpoint = self.endpoint.as_ref().unwrap();
         loop {
             if deadline.has_elapsed() {
                 return Err(ClientError::NotSent(Error::TimedOut));
             }
-            match sys::channel_write(endpoint.as_handle().as_raw(), &bytes, &[]) {
+            match sys::channel_write(endpoint.as_handle().as_raw(), &bytes[..length], &[]) {
                 Ok(()) => break,
                 Err(Error::ShouldWait) => dross_rt::thread::sleep(Duration::from_millis(1)),
                 Err(error) => {
@@ -192,6 +238,15 @@ impl Client {
             if let Value::State(snapshot) = value {
                 observe(&mut self.previous, snapshot).map_err(ClientError::InvalidReply)?;
             }
+            if let Value::Event(event) = value {
+                if event.observed_ns > wait_until.unwrap().as_monotonic_ns() {
+                    return Err(ClientError::InvalidReply(ProtocolError::Freshness));
+                }
+                if let Some(snapshot) = event.snapshot {
+                    observe(&mut self.previous, snapshot).map_err(ClientError::InvalidReply)?;
+                }
+                observe_event(&mut self.event, event).map_err(ClientError::InvalidReply)?;
+            }
             Ok(value)
         })();
         if matches!(
@@ -206,16 +261,32 @@ impl Client {
         }
     }
     pub fn describe(&mut self, deadline: Deadline) -> Result<Description, ClientError> {
-        match self.call(POWER_DESCRIBE, deadline)? {
+        match self.call(POWER_DESCRIBE, deadline, None)? {
             Value::Description(value) => Ok(value),
             _ => unreachable!(),
         }
     }
     pub fn state(&mut self, deadline: Deadline) -> Result<Snapshot, ClientError> {
-        match self.call(POWER_STATE, deadline)? {
+        match self.call(POWER_STATE, deadline, None)? {
             Value::State(value) => Ok(value),
             _ => unreachable!(),
         }
+    }
+    /// Blocks only this independent status connection. TimedOut from the
+    /// service leaves the cursor/endpoint intact; transport loss retires it.
+    /// Reconnect starts at revision0 and cannot reuse a previous incarnation.
+    pub fn watch(
+        &mut self,
+        wait_until: Deadline,
+        deadline: Deadline,
+    ) -> Result<Event, ClientError> {
+        match self.call(POWER_WATCH, deadline, Some(wait_until))? {
+            Value::Event(event) => Ok(event),
+            _ => unreachable!(),
+        }
+    }
+    pub fn last_event(&self) -> Option<Event> {
+        self.event
     }
 }
 #[cfg(test)]
@@ -300,5 +371,85 @@ mod tests {
             Err(Error::InvalidArgs)
         );
         assert!(valid_deadline(1, 2).is_ok());
+    }
+    #[test]
+    fn event_revisions_are_connection_local_monotonic_and_terminal_loss_is_sticky() {
+        let event = Event {
+            revision: 7,
+            observed_ns: 10,
+            availability: Availability::NotReady,
+            snapshot: None,
+        };
+        let mut first = None;
+        let mut second = None;
+        observe_event(&mut first, event).unwrap();
+        observe_event(&mut second, event).unwrap();
+        assert_eq!(
+            observe_event(&mut first, event),
+            Err(ProtocolError::Generation)
+        );
+        assert_eq!(
+            observe_event(
+                &mut first,
+                Event {
+                    revision: 8,
+                    observed_ns: 9,
+                    ..event
+                }
+            ),
+            Err(ProtocolError::Generation)
+        );
+        let lost = Event {
+            revision: 8,
+            observed_ns: 11,
+            availability: Availability::SourceLost,
+            snapshot: None,
+        };
+        observe_event(&mut first, lost).unwrap();
+        assert_eq!(
+            observe_event(
+                &mut first,
+                Event {
+                    revision: 9,
+                    observed_ns: 12,
+                    ..event
+                }
+            ),
+            Err(ProtocolError::Generation)
+        );
+        let request = wire::WatchRequest {
+            request: wire::Request {
+                ordinal: POWER_WATCH,
+                id: 1,
+                deadline: 100,
+            },
+            after_revision: 0,
+            wait_until: 50,
+        };
+        let reply = wire::watched(request, event);
+        assert_eq!(
+            parse(reply.bytes(), 0, POWER_WATCH, 1, 11),
+            Ok(Value::Event(event))
+        );
+        assert!(parse(reply.bytes(), 1, POWER_WATCH, 1, 11).is_err());
+        assert!(parse(reply.bytes(), 0, POWER_WATCH, 2, 11).is_err());
+    }
+    #[test]
+    fn describe_negotiates_additive_operations_without_changing_state_shape() {
+        let request = wire::Request {
+            ordinal: POWER_DESCRIBE,
+            id: 2,
+            deadline: 100,
+        };
+        let reply = wire::respond(request, None, 1, false);
+        let Value::Description(description) =
+            parse(reply.bytes(), 0, POWER_DESCRIBE, 2, 1).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(description.operations, 0xb);
+        let mut future = reply.bytes().to_vec();
+        future[40..44].copy_from_slice(&(0x8000_000b_u32).to_le_bytes());
+        assert!(parse(&future, 0, POWER_DESCRIBE, 2, 1).is_ok());
     }
 }

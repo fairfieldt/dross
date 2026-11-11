@@ -162,7 +162,7 @@ fn check(child: &Process, status_channel: Channel, control: Channel) {
     assert_eq!(description.bytes().len(), 52);
     assert_eq!(
         u32::from_le_bytes(description.bytes()[40..44].try_into().unwrap()),
-        3
+        0xb
     );
     assert_eq!(
         status(&rpc(&status_channel, POWER_SUSPEND, 73)),

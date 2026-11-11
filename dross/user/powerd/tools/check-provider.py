@@ -136,7 +136,7 @@ with subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,st
         except subprocess.TimeoutExpired:guest.kill();status=guest.wait()
         select.close()
 text=output.decode(errors='replace')
-markers=['committed standalone statecheck/direct-status two-generation compatibility PASS',
+markers=['standalone statecheck/direct-status two-generation compatibility PASS',
          'real Directory/powerd/two restricted app processes; concurrent independent replies and denied control/admin PASS',
          'exact client loss/correlation/type checks poison without replay PASS',
          'bad-peer isolation, explicit reconnect, bounded16 admission and slot reuse PASS',

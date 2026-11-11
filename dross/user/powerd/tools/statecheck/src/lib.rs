@@ -81,7 +81,7 @@ pub fn parse(
                 return Err(Error::Description);
             }
             let d = |n| u32::from_le_bytes(data[n..n + 4].try_into().unwrap());
-            if (d(0), d(4), d(8), d(12)) != (battery::FIELDS, 3, wire::PLATFORM_APPLE, 0) {
+            if (d(0), d(8), d(12)) != (battery::FIELDS, wire::PLATFORM_APPLE, 0) || d(4) & 3 != 3 {
                 return Err(Error::Description);
             }
             Ok(Reply::Description {
@@ -215,7 +215,10 @@ mod tests {
         );
         assert!(matches!(
             parse(r.bytes(), 0, Operation::Describe, 1, 3),
-            Ok(Reply::Description { operations: 3, .. })
+            Ok(Reply::Description {
+                operations: 0xb,
+                ..
+            })
         ));
         let r = wire::respond(
             Request {
