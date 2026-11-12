@@ -10,6 +10,9 @@ mod handoff;
 mod inventory;
 #[path = "smmu_model.rs"]
 mod model;
+#[path = "smmu_wlan.rs"]
+mod wlan;
+use wlan::{prepare_wlan, wlan_namespace_unchanged, wlan_only_own_rows_changed};
 #[cfg(test)]
 use crate::smmu_test_io as io;
 use crate::{account, mem, memory::Memory};
@@ -38,6 +41,9 @@ enum Master {
     Ufs,
     AdrenoGpu,
     AdrenoGmu,
+    /// WCN3990 copy engines, Apps stream 0x40/1: a kernel-owned private bank
+    /// with its own unused VMID, beside the installed Apps/UFS domain.
+    Wlan,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformPowerProfile {
@@ -52,6 +58,7 @@ pub fn platform_power_profile(index: u64) -> Result<PlatformPowerProfile, Error>
     Ok(match group.master {
         Master::Ufs => PlatformPowerProfile::Ufs,
         Master::AdrenoGpu | Master::AdrenoGmu => PlatformPowerProfile::Gpu,
+        Master::Wlan => return Err(Error::NotSupported),
     })
 }
 struct Group {
@@ -64,6 +71,10 @@ struct Group {
     namespace: Option<Mutex<handoff::Namespace>>,
     clean: Mutex<Option<Arc<handoff::Clean>>>,
     guard: Mutex<Option<crate::board::UfsHandoffGuard>>,
+    /// WLAN only: the installed Apps/UFS group whose power and aperture it relies on.
+    peer: Option<Arc<Group>>,
+    /// WLAN only: the complete namespace snapshot its bank/SMR choice was made from.
+    snapshot: Mutex<Option<inventory::Snapshot>>,
 }
 #[derive(Clone, Copy)]
 struct Binding {
@@ -73,6 +84,8 @@ struct Binding {
     smr: usize,
     asid: u32,
     irq: u32,
+    /// CBAR VMID: 0 for the fixed Apps/UFS and Adreno policies; WLAN's is unused elsewhere.
+    vmid: u8,
 }
 static GROUPS: Mutex<Vec<Arc<Group>>> = Mutex::new(Vec::new());
 // Serialize context/SMR selection across different devices on one SMMU.
@@ -108,8 +121,27 @@ pub fn register_adreno(stream: u32, irq: u32) -> Result<u64, Error> {
         UfsScope { controller: 0x506a000, gcc: 0x100000, smmu: 0x5040000, smmu_size: 0x10000, stream, mask: 0, irq },
     )
 }
+/// WCN3990 CE stream 0x40/1 on the Apps SMMU (stock qcom,icnss iommus). Metadata
+/// only; requires the Apps/UFS group, whose installed domain proves the aperture.
+pub fn register_wlan() -> Result<u64, Error> {
+    register(
+        Master::Wlan,
+        UfsScope { controller: 0x18800000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream: 0x40, mask: 1, irq: 0 },
+    )
+}
 fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
     let mut groups = GROUPS.lock();
+    let peer = if master == Master::Wlan {
+        Some(
+            groups
+                .iter()
+                .find(|g| g.master == Master::Ufs && g.scope.smmu == scope.smmu && g.scope.smmu_size == scope.smmu_size)
+                .cloned()
+                .ok_or(Error::NotSupported)?,
+        )
+    } else {
+        None
+    };
     for (i, g) in groups.iter().enumerate() {
         if g.master == master && g.scope == scope {
             return Ok(TAG | i as u64);
@@ -132,6 +164,8 @@ fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
         namespace: (master == Master::Ufs).then(|| Mutex::new(unsafe { handoff::Namespace::new_owner() })),
         clean: Mutex::new(None),
         guard: Mutex::new(None),
+        peer,
+        snapshot: Mutex::new(None),
     }));
     Ok(TAG | index as u64)
 }
@@ -161,6 +195,15 @@ fn branch_on(physical: u64) -> bool {
     v & 1 != 0 && v & (1 << 31) == 0
 }
 fn power_ready(group: &Group) -> Result<(), Error> {
+    if group.master == Master::Wlan {
+        // The Apps SMMU stays reachable only while the Apps/UFS domain it was
+        // proven with stays installed, healthy and powered.
+        let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
+        if peer.active.lock().is_none() || peer.failed.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        return power_ready(peer);
+    }
     // GCC is the always-on configuration block. Check it before touching any
     // power-gated master/GMU registers; SMMU accesses follow these checks.
     let gcc = group.scope.gcc;
@@ -183,6 +226,11 @@ fn power_ready(group: &Group) -> Result<(), Error> {
 }
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
+    if group.master == Master::Wlan {
+        // Before binding, no host CE ring exists, so stream 0x40 cannot address
+        // host memory. After binding, unmap refuses separately.
+        return Ok(());
+    }
     if group.master == Master::Ufs {
         let base = mem::map_mmio(group.scope.controller, 4096);
         // HCE may remain enabled: stopped transfer/task lists and zero
@@ -326,6 +374,11 @@ impl Domain {
     pub fn attach(&self, _: u16) -> Result<(), Error> {
         Err(Error::NotSupported)
     }
+    /// The kernel-owned WLAN copy-engine domain (register_wlan first).
+    pub fn new_wlan() -> Result<Self, Error> {
+        let index = GROUPS.lock().iter().position(|g| g.master == Master::Wlan).ok_or(Error::NotSupported)?;
+        Self::new_platform(index as u64)
+    }
     pub fn new_platform(index: u64) -> Result<Self, Error> {
         let group = GROUPS
             .lock()
@@ -421,11 +474,19 @@ impl Domain {
         if root >= 1u64 << self.geometry.physical_bits {
             return Err(Error::OutOfRange);
         }
+        if self.group.master == Master::Wlan {
+            // Re-read the complete namespace immediately before the first write.
+            wlan_namespace_unchanged(&self.group, b.base)?;
+        }
         self.trace.lock().stage = InstallStage::Irq;
         crate::irq::enable_iommu_irq(b.irq)?;
         self.trace.lock().stage = InstallStage::PrivateRegisters;
+        let cbar = (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid); // stage1, stage2 bypass only
         io::write32(gr1 + 0x800 + b.bank as u64 * 4, 1); // CBA2R.VA64
-        io::write32(gr1 + b.bank as u64 * 4, (1 << 16) | (15 << 12) | (3 << 8)); // stage1, stage2 bypass only
+        io::write32(gr1 + b.bank as u64 * 4, cbar);
+        if self.group.master == Master::Wlan {
+            wlan::configured(b, cbar)?;
+        }
         io::write32(
             b.cb + 0x10,
             (7 << 15) | (1 << 4) | self.geometry.output_encoding,
@@ -504,7 +565,11 @@ impl Domain {
             }
         }
         self.trace.lock().stage = InstallStage::FinalAsidFlush;
-        self.flush_owned()
+        self.flush_owned()?;
+        if self.group.master == Master::Wlan {
+            wlan_only_own_rows_changed(&self.group, b)?;
+        }
+        Ok(())
     }
     fn report_install_failure(&self, error: Error) {
         let t = *self.trace.lock(); // Cached values only, no diagnostic MMIO.
@@ -538,6 +603,11 @@ impl Domain {
         }
     }
     fn owned_namespace_valid(&self) -> bool {
+        if self.group.master == Master::Wlan {
+            let b = self.binding;
+            return io::read32(b.base + 0x1000 + b.bank as u64 * 4) == (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid)
+                && io::read32(b.base + 0x1800 + b.bank as u64 * 4) == 1;
+        }
         if self.group.master != Master::Ufs {
             return true;
         }
@@ -695,6 +765,10 @@ impl Domain {
         Ok(())
     }
     pub fn unmap(&self, iova: u64, len: u64) -> Result<(), Error> {
+        if self.group.master == Master::Wlan {
+            // Copy engines may still own any mapped buffer; nothing is unmapped.
+            return Err(Error::Busy);
+        }
         self.healthy()?;
         master_quiescent(&self.group)?;
         let mut state = self.state.lock();
@@ -899,6 +973,7 @@ fn prepare_apps(group: &Group, base: u64, geometry: model::Geometry) -> Result<P
         smr,
         asid: u32::from(clean.asid()),
         irq,
+        vmid: clean.vmid(),
     };
     // Initial namespace cleanliness precedes even private table allocation.
     // Any allocation/cache failure leaves the real Clean+guard in Group.
@@ -943,6 +1018,9 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
     }
     if group.master == Master::Ufs {
         return prepare_apps(group, base, geometry);
+    }
+    if group.master == Master::Wlan {
+        return prepare_wlan(group, base, geometry);
     }
     let mut occupied = [false; 64];
     let mut free_smr = None;
@@ -997,7 +1075,7 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
         Error::NoResources
     })?;
     let candidates = match group.master {
-        Master::Ufs => geometry.stage2..geometry.contexts,
+        Master::Ufs | Master::Wlan => geometry.stage2..geometry.contexts,
         Master::AdrenoGpu => 0..1,
         Master::AdrenoGmu => 1..2,
     };
@@ -1022,7 +1100,7 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
         crate::println!("smmu: root table allocation/cache refused {error:?}");
         error
     })?;
-    Ok((Binding { base, cb, bank, smr, asid: bank as u32 + 1, irq }, geometry, root, None))
+    Ok((Binding { base, cb, bank, smr, asid: bank as u32 + 1, irq, vmid: 0 }, geometry, root, None))
 }
 /// Read-only Apps SMMU stream query: sCR0 and each valid SMR that matches
 /// `stream`, with its S2CR. Only after the Apps/UFS domain is installed (its

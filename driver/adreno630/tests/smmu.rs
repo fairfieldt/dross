@@ -793,3 +793,61 @@ fn apps_inventory_is_two_read_only_public_snapshots_with_a_use_summary() {
     assert_eq!(pauses, 0, "this small namespace fits one 25-row page");
     drop(d);
 }
+#[test]
+fn wlan_bank_gets_a_free_bank_unused_vmid_and_its_smr_last() {
+    let _guard = setup();
+    // Metadata needs the Apps/UFS group; configuration needs it installed.
+    assert_eq!(smmu::register_wlan().err(), Some(Error::NotSupported));
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_wlan().unwrap();
+    assert!(matches!(smmu::Domain::new_wlan(), Err(Error::Busy)));
+    let ufs = open().unwrap();
+    hooks().lock().unwrap().events.clear();
+    let wlan = smmu::Domain::new_wlan().unwrap();
+    let events = trace();
+    let writes: Vec<(u64, u64)> =
+        events.iter().filter_map(|e| if let Event::Write(p, v) = e { Some((*p, *v)) } else { None }).collect();
+    // Bank 4 (first CBAR-0, unreferenced, disabled), SMR6 (first invalid),
+    // VMID1 (the banks name only VMIDs 3 and 0).
+    assert_eq!(writes[0], (0x15001810, 1), "CBA2R.VA64 first");
+    assert_eq!(writes[1], (0x15001010, 0x1f301), "CBAR stage1 with VMID1");
+    let tlbiall = event_at(&events, Event::Write(0x15044618, 0));
+    let sctlr = events.iter().position(|e| matches!(e, Event::Write(0x15044000, v) if v & 1 == 1)).unwrap();
+    let s2cr = event_at(&events, Event::Write(0x15000c18, (2 << 24) | 4));
+    let smr = event_at(&events, Event::Write(0x15000818, (1 << 31) | (1 << 16) | 0x40));
+    assert!(tlbiall < sctlr && sctlr < s2cr && s2cr < smr, "{tlbiall} {sctlr} {s2cr} {smr}");
+    // Nothing outside bank 4, SMR/S2CR6 and their GR1 attributes is written.
+    for (p, _) in &writes {
+        let o = p - 0x15000000;
+        assert!([0x818, 0xc18, 0x1010, 0x1810].contains(&o) || (0x44000..0x45000).contains(&o), "write {o:#x}");
+    }
+    assert_eq!(read(0x15000818), 0x80010040);
+    // Mapped buffers are never unmapped while the copy engines may own them.
+    let m = std::sync::Arc::new(memory::Memory::new(1));
+    wlan.map(m.clone(), 0, 4096, 0x10000000, dma::READ | dma::WRITE).unwrap();
+    assert_eq!(wlan.unmap(0x10000000, 4096), Err(Error::Busy));
+    drop(wlan);
+    drop(m);
+    drop(ufs);
+}
+#[test]
+fn wlan_bank_refuses_overlap_or_no_free_bank_without_writing() {
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_wlan().unwrap();
+    let ufs = open().unwrap();
+    // A valid SMR already matching 0x40/1 refuses before any write.
+    write(0x15000818, (1 << 31) | 0x41);
+    hooks().lock().unwrap().events.clear();
+    assert!(smmu::Domain::new_wlan().is_err());
+    assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))));
+    write(0x15000818, 0);
+    // No free bank: every bank 4..44 carries a CBAR.
+    for b in 4..45u64 {
+        write(0x15001000 + b * 4, 0x10000 | b as u32);
+    }
+    hooks().lock().unwrap().events.clear();
+    assert!(smmu::Domain::new_wlan().is_err());
+    assert!(trace().iter().all(|e| !matches!(e, Event::Write(..))));
+    drop(ufs);
+}

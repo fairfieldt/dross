@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Private Apps-SMMU bank for the WCN3990 copy engines (stream 0x40/1), the
+//! "candidate_mutation_only_after_review" path of results/oneplus-6/
+//! port-20261111/storage/smmu-namespace-next-policy.json: two equal complete
+//! snapshots, a VMID no bank names, only a proven-free bank and SMR, a fresh
+//! re-read before the first write, readback, the bank's own TLBIALL+SYNC after
+//! its CBAR carries the new VMID, the SMR published last, and a final check that
+//! only the chosen rows changed. Writes happen in smmu.rs `install`.
+use super::{Binding, Group, Master, PAGE, Prepared, Table, apps_profile_owner, handoff_error, inventory, model, stream_control};
+use dross_abi::Error;
+#[cfg(test)]
+use crate::smmu_test_io as io;
+#[cfg(not(test))]
+use dross_abi::io;
+struct ReadOnly(u64);
+impl inventory::ReadRegisters for ReadOnly {
+    fn read32(&mut self, offset: u64) -> Result<u32, inventory::Error> {
+        if offset & 3 != 0 || offset >= 0x80000 {
+            return Err(inventory::Error::Unsupported);
+        }
+        Ok(io::read32(self.0 + offset))
+    }
+}
+pub(super) fn observe_twice(base: u64) -> Result<inventory::Snapshot, Error> {
+    let mut reader = ReadOnly(base);
+    // SAFETY: fixed FDT-admitted Apps 15000000+80000 with the installed UFS
+    // domain's power, the caller's finite guard and the sole CONFIG lock held.
+    let (first, second) = unsafe {
+        inventory::observe(&mut reader).and_then(|first| inventory::observe(&mut reader).map(|second| (first, second)))
+    }
+    .map_err(handoff_error)?;
+    if !same(&first, &second) {
+        crate::println!("smmu: Wlan namespace changed between reads");
+        return Err(Error::Busy);
+    }
+    Ok(first)
+}
+/// The private WLAN choice, from two equal complete snapshots: no valid SMR may
+/// match stream 0x40/1; the lowest invalid SMR; the lowest bank with CBAR and
+/// CBA2R zero, SCTLR.M clear, no stream referencing it and not the UFS bank; and
+/// the lowest nonzero VMID that no bank's CBAR names. Reserves nothing in hardware.
+pub(super) fn choose_wlan(s: &inventory::Snapshot, stream: u32, mask: u32, exclude: usize) -> Result<(usize, usize, u8), Error> {
+    if s.streams.iter().any(|st| st.valid() && model::overlap(st.smr & 0xffff, (st.smr >> 16) & 0x7fff, stream, mask)) {
+        return Err(Error::Busy);
+    }
+    let smr = s.streams.iter().position(|st| !st.valid()).ok_or(Error::NoResources)?;
+    let mut referenced = [false; inventory::BANKS];
+    for st in s.streams.iter().filter(|st| st.valid()) {
+        if st.bank() < inventory::BANKS {
+            referenced[st.bank()] = true;
+        }
+    }
+    let bank = (0..inventory::BANKS)
+        .find(|&b| {
+            let k = s.banks[b];
+            b != exclude && k.cbar == 0 && k.cba2r == 0 && k.sctlr & 1 == 0 && !referenced[b]
+        })
+        .ok_or(Error::NoResources)?;
+    let vmid = (1..=255u8).find(|v| !s.banks.iter().any(|k| k.vmid() == *v)).ok_or(Error::NoResources)?;
+    Ok((bank, smr, vmid))
+}
+pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) -> Result<Prepared, Error> {
+    let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
+    // Same caller custody as the Apps/UFS handoff: the current process owns the UFS lease.
+    apps_profile_owner(peer)?;
+    let ufs_bank = peer.active.lock().as_ref().map(|b| b.bank).ok_or(Error::Busy)?;
+    let snapshot = observe_twice(base)?;
+    let (bank, smr, vmid) = choose_wlan(&snapshot, group.scope.stream, group.scope.mask, ufs_bank).inspect_err(|e| {
+        crate::println!("smmu: Wlan no free bank/SMR/VMID {e:?}");
+    })?;
+    let irq = model::context_irq(false, bank).ok_or(Error::NotSupported)?;
+    let cb = base + geometry.context_offset + bank as u64 * PAGE;
+    let fault = io::read32(cb + 0x58);
+    if fault & 0xc00001fe != 0 {
+        crate::println!("smmu: Wlan CB{bank} FSR={fault:08x} not clean");
+        return Err(Error::Busy);
+    }
+    *group.snapshot.lock() = Some(snapshot);
+    let root = Table::new(1, 0)?;
+    crate::println!("smmu: Wlan SMR{smr} CB{bank} VMID{vmid} chosen; UFS CB{ufs_bank}");
+    Ok((Binding { base, cb, bank, smr, asid: bank as u32 + 1, irq, vmid }, geometry, root, None))
+}
+pub(super) fn wlan_namespace_unchanged(group: &Group, base: u64) -> Result<(), Error> {
+    let now = observe_twice(base)?;
+    if !group.snapshot.lock().as_ref().is_some_and(|before| same(before, &now)) {
+        crate::println!("smmu: Wlan namespace changed before configuration");
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+/// After publication, only the chosen SMR/S2CR and bank may differ from the
+/// snapshot, and they must hold exactly what was written.
+pub(super) fn wlan_only_own_rows_changed(group: &Group, b: Binding) -> Result<(), Error> {
+    let after = observe_twice(b.base)?;
+    let before = group.snapshot.lock().clone().ok_or(Error::Busy)?;
+    let smr = 1 << 31 | (group.scope.mask << 16) | group.scope.stream;
+    let ok = (after.control ^ before.control) & !CONTROL_VARIES == 0
+        && (0..inventory::STREAMS).all(|i| {
+            if i == b.smr {
+                after.streams[i].smr == smr && after.streams[i].s2cr == stream_control(Master::Wlan, b.bank)
+            } else {
+                after.streams[i] == before.streams[i]
+            }
+        })
+        && (0..inventory::BANKS).all(|i| {
+            if i == b.bank {
+                after.banks[i].cbar == (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid)
+                    && after.banks[i].cba2r == 1
+                    && after.banks[i].enabled()
+            } else {
+                after.banks[i] == before.banks[i]
+            }
+        });
+    if !ok {
+        crate::println!("smmu: Wlan foreign namespace changed during configuration");
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
+/// After CBAR/CBA2R: exact readback, then the bank's own S1 TLBIALL (all
+/// entries tagged with its new VMID) and TLBSYNC, bounded to 100 ms.
+pub(super) fn configured(b: Binding, cbar: u32) -> Result<(), Error> {
+    let gr1 = b.base + PAGE;
+    if io::read32(gr1 + 0x800 + b.bank as u64 * 4) != 1 || io::read32(gr1 + b.bank as u64 * 4) != cbar {
+        crate::println!("smmu: Wlan CB{} CBAR/CBA2R readback refused", b.bank);
+        return Err(Error::AccessDenied);
+    }
+    io::write32(b.cb + 0x618, 0);
+    io::write32(b.cb + 0x7f0, 0);
+    let start = crate::platform::ticks();
+    let bound = (crate::time::tick_hz() / 10).max(1);
+    while io::read32(b.cb + 0x7f4) & 1 != 0 {
+        if crate::platform::ticks().wrapping_sub(start) >= bound {
+            crate::println!("smmu: Wlan CB{} TLBIALL sync timed out", b.bank);
+            return Err(Error::TimedOut);
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+/// sCR0 bit 18 was seen both set and clear across boots (002b0406, 002f0406);
+/// every other word of the snapshot must match exactly.
+const CONTROL_VARIES: u32 = 1 << 18;
+pub(super) fn same(a: &inventory::Snapshot, b: &inventory::Snapshot) -> bool {
+    (a.control ^ b.control) & !CONTROL_VARIES == 0 && a.streams == b.streams && a.banks == b.banks
+}
