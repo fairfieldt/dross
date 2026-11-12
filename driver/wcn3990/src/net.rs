@@ -286,6 +286,25 @@ pub fn parse_udp<'a>(ip: &Ipv4<'a>) -> Result<Udp<'a>> {
     })
 }
 
+/// The UDP datagram in an IPv4 payload without rejecting a bad checksum:
+/// returns whether the checksum verified (true when it is absent).
+pub fn parse_udp_unchecked<'a>(ip: &Ipv4<'a>) -> Result<(Udp<'a>, bool)> {
+    if ip.protocol != PROTO_UDP {
+        return Err(Error::Unsupported);
+    }
+    let b = ip.payload;
+    if b.len() < UDP_HEADER_LEN {
+        return Err(Error::Length);
+    }
+    let length = usize::from(be16(b, 4)).clamp(UDP_HEADER_LEN, b.len());
+    let datagram = &b[..length];
+    let ok = be16(b, 6) == 0 || {
+        let acc = pseudo_header_sum(ip.src, ip.dst, PROTO_UDP, be16(b, 4));
+        usize::from(be16(b, 4)) == length && finish(sum16(acc, datagram)) == 0
+    };
+    Ok((Udp { src_port: be16(b, 0), dst_port: be16(b, 2), payload: &datagram[UDP_HEADER_LEN..] }, ok))
+}
+
 /// ICMP echo request (type 8, code 0) with its checksum.
 pub fn icmp_echo_request(ident: u16, seq: u16, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ICMP_ECHO_HEADER_LEN + data.len());
@@ -411,18 +430,17 @@ fn option_addrs(value: &[u8]) -> Result<impl Iterator<Item = [u8; 4]> + '_> {
     Ok(addrs.iter().copied())
 }
 
-/// Parses a server's DHCP message (OFFER, ACK or NAK). Requires op 2
-/// (BOOTREPLY), Ethernet addresses, the magic cookie and option 53. Option
-/// overload (52) is not followed: options in sname and file are ignored. The
-/// first instance of each option wins.
+/// Parses a server's DHCP message (OFFER, ACK or NAK) as leniently as RFC
+/// 2131 allows: op 2 and the magic cookie are required, option 53 must be
+/// present; options may come in any order with padding; option overload (52)
+/// is followed into file and sname; the first instance of each option wins;
+/// an option with an unexpected length is skipped, and a truncated option
+/// ends the walk instead of failing the message.
 pub fn parse_dhcp(b: &[u8]) -> Result<DhcpReply> {
     if b.len() < DHCP_OPTIONS_OFFSET {
         return Err(Error::Length);
     }
     if b[0] != 2 {
-        return Err(Error::Unsupported);
-    }
-    if b[1] != 1 || b[2] != 6 {
         return Err(Error::Unsupported);
     }
     if b[DHCP_COOKIE_OFFSET..DHCP_OPTIONS_OFFSET] != DHCP_MAGIC_COOKIE {
@@ -442,37 +460,46 @@ pub fn parse_dhcp(b: &[u8]) -> Result<DhcpReply> {
         dns: Vec::new(),
     };
     let mut message_type = None;
+    let mut overload = 0u8;
     let mut have_dns = false;
-    let mut at = DHCP_OPTIONS_OFFSET;
-    while at < b.len() {
-        let code = b[at];
-        if code == 0 {
-            at += 1;
-            continue;
-        }
-        if code == 255 {
-            break;
-        }
-        let len = usize::from(*b.get(at + 1).ok_or(Error::Length)?);
-        let value = b.get(at + 2..at + 2 + len).ok_or(Error::Length)?;
-        at += 2 + len;
-        match code {
-            1 if reply.subnet_mask.is_none() => reply.subnet_mask = Some(option_addr(value)?),
-            3 if reply.router.is_none() => reply.router = option_addrs(value)?.next(),
-            6 if !have_dns => {
-                reply.dns.extend(option_addrs(value)?);
-                have_dns = true;
+    let mut walk = |area: &[u8], reply: &mut DhcpReply, overload: &mut u8| {
+        let mut at = 0;
+        while at < area.len() {
+            let code = area[at];
+            if code == 0 {
+                at += 1;
+                continue;
             }
-            51 if reply.lease_seconds.is_none() => {
-                reply.lease_seconds = Some(u32::from_be_bytes(option_addr(value)?));
+            if code == 255 {
+                break;
             }
-            53 if message_type.is_none() => {
-                let [kind] = value else { return Err(Error::Malformed) };
-                message_type = Some(*kind);
+            let Some(&len) = area.get(at + 1) else { break };
+            let Some(value) = area.get(at + 2..at + 2 + usize::from(len)) else { break };
+            at += 2 + usize::from(len);
+            match code {
+                1 if reply.subnet_mask.is_none() => reply.subnet_mask = option_addr(value).ok(),
+                3 if reply.router.is_none() => reply.router = option_addrs(value).ok().and_then(|mut a| a.next()),
+                6 if !have_dns => {
+                    if let Ok(a) = option_addrs(value) {
+                        reply.dns.extend(a);
+                        have_dns = true;
+                    }
+                }
+                51 if reply.lease_seconds.is_none() => reply.lease_seconds = option_addr(value).ok().map(u32::from_be_bytes),
+                52 if value.len() == 1 => *overload = value[0],
+                53 if message_type.is_none() && value.len() == 1 => message_type = Some(value[0]),
+                54 if reply.server_id.is_none() => reply.server_id = option_addr(value).ok(),
+                _ => {}
             }
-            54 if reply.server_id.is_none() => reply.server_id = Some(option_addr(value)?),
-            _ => {}
         }
+    };
+    walk(&b[DHCP_OPTIONS_OFFSET..], &mut reply, &mut overload);
+    let mut ignored = 0;
+    if overload & 1 != 0 {
+        walk(&b[108..236], &mut reply, &mut ignored);
+    }
+    if overload & 2 != 0 {
+        walk(&b[44..108], &mut reply, &mut ignored);
     }
     reply.message_type = message_type.ok_or(Error::Missing)?;
     Ok(reply)
@@ -836,19 +863,46 @@ mod tests {
         let mut request = good.clone();
         request[0] = 1;
         assert_eq!(parse_dhcp(&request), Err(Error::Unsupported));
-        // Router option claims 8 bytes, only 4 follow.
+        // A truncated last option ends the walk; what came before stands.
         let truncated = server_reply(DHCP_OFFER, &[3, 8, 192, 168, 0, 1]);
-        assert_eq!(parse_dhcp(&truncated), Err(Error::Length));
-        // Option code with no length byte.
-        assert_eq!(parse_dhcp(&server_reply(DHCP_OFFER, &[3])), Err(Error::Length));
+        assert_eq!(parse_dhcp(&truncated).map(|r| (r.message_type, r.router)), Ok((DHCP_OFFER, None)));
+        assert_eq!(parse_dhcp(&server_reply(DHCP_OFFER, &[3])).map(|r| r.message_type), Ok(DHCP_OFFER));
         // No message type.
         let mut untyped = good.clone();
         untyped.drain(240..243);
         assert_eq!(parse_dhcp(&untyped), Err(Error::Missing));
-        // Wrong option lengths.
-        assert_eq!(parse_dhcp(&server_reply(DHCP_ACK, &[1, 3, 255, 255, 255])), Err(Error::Malformed));
-        assert_eq!(parse_dhcp(&server_reply(DHCP_ACK, &[6, 6, 1, 1, 1, 1, 8, 8])), Err(Error::Malformed));
+        // Options with unexpected lengths are skipped, not fatal.
+        let r = parse_dhcp(&server_reply(DHCP_ACK, &[1, 3, 255, 255, 255, 3, 4, 10, 0, 0, 1])).unwrap();
+        assert_eq!((r.subnet_mask, r.router), (None, Some([10, 0, 0, 1])));
+        assert_eq!(parse_dhcp(&server_reply(DHCP_ACK, &[6, 6, 1, 1, 1, 1, 8, 8])).unwrap().dns, Vec::<[u8; 4]>::new());
         assert_eq!(parse_dhcp(&good[..239]), Err(Error::Length));
+    }
+    /// RFC 2132 9.3: option overload moves options into file and sname.
+    #[test]
+    fn dhcp_option_overload_and_any_order() {
+        let mut b = server_reply(DHCP_OFFER, &[52, 1, 3]);
+        b[108..115].copy_from_slice(&[54, 4, 192, 168, 0, 1, 255]);
+        b[44..51].copy_from_slice(&[3, 4, 192, 168, 0, 254, 255]);
+        let r = parse_dhcp(&b).unwrap();
+        assert_eq!((r.message_type, r.server_id, r.router), (DHCP_OFFER, Some([192, 168, 0, 1]), Some([192, 168, 0, 254])));
+        // Server ID before message type, pads between, no end option.
+        let mut c = server_reply(DHCP_ACK, &[]);
+        c.truncate(240);
+        c.extend_from_slice(&[0, 0, 54, 4, 10, 0, 0, 1, 0, 53, 1, DHCP_ACK, 51, 4, 0, 0, 0x0e, 0x10]);
+        let r = parse_dhcp(&c).unwrap();
+        assert_eq!((r.message_type, r.server_id, r.lease_seconds), (DHCP_ACK, Some([10, 0, 0, 1]), Some(3600)));
+    }
+    #[test]
+    fn udp_unchecked_reports_the_checksum() {
+        let (src, dst) = ([192, 168, 0, 1], [255, 255, 255, 255]);
+        let u = udp(src, dst, 67, 68, &[1, 2, 3]);
+        let ip = ipv4(src, dst, PROTO_UDP, 1, &u);
+        let p = parse_ipv4(&ip).unwrap();
+        assert_eq!(parse_udp_unchecked(&p).map(|(u, ok)| (u.dst_port, u.payload.len(), ok)), Ok((68, 3, true)));
+        let mut bad = ip.clone();
+        bad[30] ^= 1;
+        let p = parse_ipv4(&bad).unwrap();
+        assert_eq!(parse_udp_unchecked(&p).map(|(_, ok)| ok), Ok(false));
     }
 
     #[test]

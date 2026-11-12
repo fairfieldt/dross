@@ -224,6 +224,9 @@ impl Assoc {
             "wlan-rx: wrong-bssid={} not-from-ds={} wrong-da={} eapol={} ipv4={} arp={} other-type={} own-sa={}",
             r.wrong_bssid, r.not_from_ds, r.wrong_da, r.eapol, r.ipv4, r.arp, r.other_type, r.own_sa
         );
+        if let Some(net) = self.net.as_ref() {
+            net.report();
+        }
     }
     fn fail(&mut self, why: &'static str, e: Error) {
         self.failed_step = why;

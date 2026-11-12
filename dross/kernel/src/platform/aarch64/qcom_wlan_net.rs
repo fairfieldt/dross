@@ -13,6 +13,7 @@ const DHCP_RETRY_NS: u64 = 1_000_000_000;
 const ARP_RETRY_NS: u64 = 500_000_000;
 const PING_WAIT_NS: u64 = 1_000_000_000;
 const TRIES: u32 = 3;
+const DISCOVER_TRIES: u32 = 5;
 const BROADCAST: [u8; 6] = [0xff; 6];
 const PING_DATA: &[u8] = b"dross wlan ping";
 
@@ -45,7 +46,13 @@ pub(super) struct Net {
     outcome: Option<Result<(), Error>>,
     rx: u32,
     failed_step: &'static str,
+    /// IPv4 frames by protocol (ICMP, IGMP, TCP, UDP, other) and UDP by
+    /// destination port; DHCP server frames printed.
+    proto: [u32; 5],
+    udp_ports: Vec<(u16, u32)>,
+    dhcp_seen: u32,
 }
+const DHCP_PRINT_LIMIT: u32 = 6;
 fn ms(t: u64) -> u64 {
     t / 1_000_000
 }
@@ -79,6 +86,9 @@ impl Net {
             outcome: None,
             rx: 0,
             failed_step: "net",
+            proto: [0; 5],
+            udp_ports: Vec::new(),
+            dhcp_seen: 0,
         };
         net.discover(now);
         net
@@ -88,6 +98,20 @@ impl Net {
     }
     pub(super) fn outcome(&self) -> Option<Result<(), Error>> {
         self.outcome
+    }
+    /// IPv4 protocol and UDP port histogram.
+    pub(super) fn report(&self) {
+        let ports: Vec<String> = self.udp_ports.iter().map(|(p, n)| format!("{p}x{n}")).collect();
+        crate::println!(
+            "wlan-net: ipv4 icmp/igmp/tcp/udp/other={}/{}/{}/{}/{} udp-dst {} dhcp-server-frames={}",
+            self.proto[0],
+            self.proto[1],
+            self.proto[2],
+            self.proto[3],
+            self.proto[4],
+            ports.join(" "),
+            self.dhcp_seen
+        );
     }
     pub(super) fn failed_step(&self) -> &'static str {
         self.failed_step
@@ -150,13 +174,23 @@ impl Net {
             n::ETHERTYPE_ARP => self.arp(l, now),
             n::ETHERTYPE_IPV4 => {
                 let Ok(ip) = n::parse_ipv4(l.payload) else { return };
+                self.proto[match ip.protocol {
+                    1 => 0,
+                    2 => 1,
+                    6 => 2,
+                    17 => 3,
+                    _ => 4,
+                }] += 1;
                 match ip.protocol {
                     17 => {
-                        let Ok(u) = n::parse_udp(&ip) else { return };
-                        if u.dst_port == 68 && u.src_port == 67 {
-                            if let Ok(d) = n::parse_dhcp(u.payload) {
-                                self.dhcp_reply(d, now);
-                            }
+                        let Ok((u, checksum_ok)) = n::parse_udp_unchecked(&ip) else { return };
+                        if let Some(e) = self.udp_ports.iter_mut().find(|e| e.0 == u.dst_port) {
+                            e.1 += 1;
+                        } else if self.udp_ports.len() < 12 {
+                            self.udp_ports.push((u.dst_port, 1));
+                        }
+                        if u.src_port == 67 || u.dst_port == 68 {
+                            self.dhcp_frame(&l, &ip, &u, checksum_ok, now);
                         }
                     }
                     1 => {
@@ -198,6 +232,50 @@ impl Net {
             self.gateway_mac = Some(a.sender_mac);
             self.tries = 0;
             self.ping(now);
+        }
+    }
+    /// A DHCP server frame (UDP source 67 or destination 68): its fields and
+    /// the verdict, then the reply handling. A bad UDP checksum is reported
+    /// but not fatal: the frame already passed the FCS and the CCMP MIC.
+    fn dhcp_frame(&mut self, l: &Llc<'_>, ip: &n::Ipv4<'_>, u: &n::Udp<'_>, checksum_ok: bool, now: u64) {
+        self.dhcp_seen += 1;
+        let b = u.payload;
+        let parsed = n::parse_dhcp(b);
+        let verdict: String = match &parsed {
+            Err(e) => format!("parse {e:?}"),
+            Ok(d) if d.xid != self.xid => String::from("xid mismatch"),
+            Ok(d) if d.chaddr != self.mac => String::from("chaddr mismatch"),
+            Ok(d) if d.message_type == n::DHCP_OFFER && self.state != State::Discover => String::from("offer not awaited"),
+            Ok(d) if d.message_type == n::DHCP_OFFER && d.server_id.is_none() => String::from("no option 54 (using IP source)"),
+            Ok(d) if matches!(d.message_type, n::DHCP_ACK | n::DHCP_NAK) && self.state != State::Request => String::from("ack not awaited"),
+            Ok(_) => String::from("ok"),
+        };
+        if self.dhcp_seen <= DHCP_PRINT_LIMIT {
+            let field = |at: usize, n: usize| b.get(at..at + n).map_or(String::from("-"), |v| v.iter().map(|x| format!("{x:02x}")).collect());
+            crate::println!(
+                "wlan-dhcp: rx t={}ms {}->{} {}->{} l2dst={} csum={} op={} xid={} flags={} yiaddr={} chaddr={} type={} verdict={verdict}",
+                ms(now),
+                u.src_port,
+                u.dst_port,
+                n::ip_text(ip.src),
+                n::ip_text(ip.dst),
+                mac_text(l.dst),
+                if checksum_ok { "ok" } else { "bad" },
+                field(0, 1),
+                field(4, 4),
+                field(10, 2),
+                field(16, 4),
+                field(28, 6),
+                parsed.as_ref().map_or(0, |d| d.message_type)
+            );
+            let head: String = l.payload.iter().take(64).map(|x| format!("{x:02x}")).collect();
+            crate::println!("wlan-dhcp: head {head}");
+        }
+        if let Ok(mut d) = parsed {
+            if d.server_id.is_none() {
+                d.server_id = Some(ip.src);
+            }
+            self.dhcp_reply(d, now);
         }
     }
     fn dhcp_reply(&mut self, d: n::DhcpReply, now: u64) {
@@ -253,7 +331,10 @@ impl Net {
         if !retry {
             return;
         }
-        if self.tries >= TRIES {
+        // Discover keeps going while the WLAN window lasts (dhclient keeps
+        // retransmitting); the other steps give up after TRIES.
+        let limit = if self.state == State::Discover { DISCOVER_TRIES } else { TRIES };
+        if self.tries >= limit {
             let what = match self.state {
                 State::Discover => "no DHCP offer",
                 State::Request => "no DHCP ack",
