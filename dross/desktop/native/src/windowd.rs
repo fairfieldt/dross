@@ -30,8 +30,11 @@ struct Surface {
 impl Surface {
     /// Makes a surface, and returns it with the capability for its client.
     fn new(window: u32, generation: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
-        let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
-        let memory = sys::mem_create(size, 0)?;
+        // Whole, aligned, contiguous 16 KiB granules let an Apple GPU import the
+        // surface (VK_EXT_external_memory_host) instead of reading pixels back.
+        // Fragmented memory falls back to ordinary pages and that readback.
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(16384);
+        let memory = sys::mem_create(size, dross_abi::vm::CONTIGUOUS).or_else(|_| sys::mem_create(size, 0))?;
         let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
             Ok(at) => at,
             Err(e) => {
