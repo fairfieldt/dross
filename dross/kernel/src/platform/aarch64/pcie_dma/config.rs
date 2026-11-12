@@ -12,6 +12,7 @@ const MAX_WORDS: usize = 4096;
 pub trait Read {
     /// The native adapter performs fresh power/link/clock guards around loads.
     fn config32(&mut self, rid: u16, offset: u16) -> Result<u32, Error>;
+    fn refused(&mut self,_rid:u16,_offset:u16,_expected:u32,_mask:u32,_observed:u32){}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Word { pub rid: u16, pub offset: u16, pub value: u32 }
@@ -27,18 +28,23 @@ impl<R: Read> Recorder<'_, R> {
         self.words.push(Word { rid, offset, value });
         Ok(value)
     }
+    fn busy(&mut self,rid:u16,offset:u16,expected:u32,mask:u32,observed:u32)->Error{self.io.refused(rid,offset,expected,mask,observed);Error::Busy}
     fn header(&mut self, rid: u16, id: u32) -> Result<[u32; 16], Error> {
         let mut words = [0; 16];
         for (i, word) in words.iter_mut().enumerate() { *word = self.read(rid, i as u16 * 4)?; }
-        if words[0] != id { return Err(Error::Busy); }
+        if words[0]!=id{return Err(self.busy(rid,0,id,u32::MAX,words[0]))}
         let expected_command = if rid == BLUETOOTH { 0 } else { 2 };
-        if words[1] & 0xffff != expected_command { return Err(Error::Busy); }
+        if words[1]&0xffff!=expected_command{return Err(self.busy(rid,4,expected_command,0xffff,words[1]))}
         let kind = (words[3] >> 16) & 0x7f;
         if kind != u32::from(rid == ROOT) { return Err(Error::NotSupported); }
         if rid == ROOT && (words[6] & 0xff_ffff != 0x010100
             || words[8] != 0xc100c000 || words[9] != 0x1fff1
-            || words[10] != 0 || words[11] != 0) { return Err(Error::Busy); }
+            || words[10] != 0 || words[11] != 0) {
+            for(i,expected,mask)in[(6,0x010100,0xff_ffff),(8,0xc100c000,u32::MAX),(9,0x1fff1,u32::MAX),(10,0,u32::MAX),(11,0,u32::MAX)]{if words[i]&mask!=expected{return Err(self.busy(rid,i as u16*4,expected,mask,words[i]))}}
+            return Err(Error::Busy);
+        }
         if rid == WIFI && (words[4..8] != [0xc1000004, 0, 0xc0000004, 0]) {
+            for(i,expected)in[0xc1000004,0,0xc0000004,0].into_iter().enumerate(){if words[4+i]!=expected{return Err(self.busy(rid,16+i as u16*4,expected,u32::MAX,words[4+i]))}}
             return Err(Error::Busy);
         }
         Ok(words)
@@ -77,15 +83,15 @@ impl<R: Read> Recorder<'_, R> {
                 if rid!=ROOT&&(!(1..=2).contains(&(control&15))||control>>4&15!=0){return Err(Error::NotSupported)}
                 express=true;
             }
-            if id == 5 && control & 1 != 0 { return Err(Error::Busy); }
-            if id == 0x11 && control & 0x8000 != 0 { return Err(Error::Busy); }
+            if id==5&&control&1!=0{return Err(self.busy(rid,at,0,1<<16,value))}
+            if id==0x11&&control&0x8000!=0{return Err(self.busy(rid,at,0,1<<31,value))}
             if id == 0x10 && rid == ROOT {
                 // The fixed initial profile requires a v2 root port, so ARI
                 // forwarding can actually be observed, not guessed absent.
                 if control & 15 != 2 || control >> 4 & 15 != 4 || at > 0xd4 {
                     return Err(Error::NotSupported);
                 }
-                if self.read(rid, at + 0x28)? & 0x20 != 0 { return Err(Error::Busy); }
+                let found=self.read(rid,at+0x28)?;if found&0x20!=0{return Err(self.busy(rid,at+0x28,0,0x20,found))}
                 express = true;
             }
             at = (value >> 8) as u8 as u16;
@@ -119,16 +125,15 @@ impl<R: Read> Recorder<'_, R> {
                 this.read(rid, offset)
             };
             match id {
-                0xe => { if read(self, 4)? >> 16 & 0x73 != 0 { return Err(Error::Busy); } }
-                0xf => { if read(self, 4)? & 0x8000_0000 != 0 { return Err(Error::Busy); } }
+                0xe=>{let found=read(self,4)?;if found>>16&0x73!=0{return Err(self.busy(rid,at+4,0,0x73<<16,found))}}
+                0xf=>{let found=read(self,4)?;if found&0x8000_0000!=0{return Err(self.busy(rid,at+4,0,0x8000_0000,found))}}
                 0x10 => {
-                    if read(self, 8)? & 0x1f != 0 || read(self, 0x10)? & 0xffff != 0 {
-                        return Err(Error::Busy);
-                    }
+                    let found=read(self,8)?;if found&0x1f!=0{return Err(self.busy(rid,at+8,0,0x1f,found))}
+                    let found=read(self,0x10)?;if found&0xffff!=0{return Err(self.busy(rid,at+0x10,0,0xffff,found))}
                 }
                 0x11 => return Err(Error::NotSupported), // MR-IOV has no initial profile.
-                0x13 => { if read(self, 4)? & 3 != 0 { return Err(Error::Busy); } }
-                0x1b => { if read(self, 4)? >> 16 & 7 != 0 { return Err(Error::Busy); } }
+                0x13=>{let found=read(self,4)?;if found&3!=0{return Err(self.busy(rid,at+4,0,3,found))}}
+                0x1b=>{let found=read(self,4)?;if found>>16&7!=0{return Err(self.busy(rid,at+4,0,7<<16,found))}}
                 _ => {}
             }
             let next = (value >> 20) as u16;

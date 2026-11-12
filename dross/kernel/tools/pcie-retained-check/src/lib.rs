@@ -4,6 +4,7 @@ extern crate alloc;
 #[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
 pub use policy as core;
 #[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
+#[path="../../../src/platform/aarch64/pcie_dma/trace.rs"]pub mod trace;
 #[path="../../../src/account.rs"]pub mod account;
 pub mod process{
  use alloc::sync::Arc;
@@ -38,3 +39,6 @@ pub mod ipc{
 include!(concat!(env!("OUT_DIR"),"/modules.rs"));
 #[cfg(test)]pub(crate) mod tests;
 #[cfg(test)]mod bootstrap_tests;
+
+include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
+#[cfg(test)]mod diagnostic_tests;

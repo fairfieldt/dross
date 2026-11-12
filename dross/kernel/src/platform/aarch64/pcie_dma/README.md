@@ -63,3 +63,20 @@ CPU backends model returned read/store errors and actual source custody.
 Synchronous native MMIO aborts or stalled loads are not converted into those
 Results; they may prevent a normal return. No native high/sleep admission,
 firmware, BME, MSI, endpoint IRQ, RF, GPIO, PMGR or codec write is added here.
+
+
+The refusal diagnostic retains one fixed first-refusal record: stage, snapshot
+number, rule and cached register/expected/mask/observed values. It separately
+counts attempted stores at first refusal and total attempts including seal.
+Native CREATE/MAP print one bounded line after the Engine lock is released.
+There are no diagnostic register rereads or ISR log calls. Root primary and
+secondary PCI status remain compared in full. An injected status-half change
+during absent-RID probes still returns Busy before any DART store; this CPU
+case is a hypothesis control and does not describe an observed hardware cause.
+Actual48 supplied no kernel-scan register values. Side-by-side immutable365
+source controls preserve exact reads/stores, acceptance and memory custody.
+
+Diagnostic copying uses try_lock. A rejected owner never waits for another or
+its own Engine Gate just to print. Contended evidence is Owner/Unavailable
+with values=0; a normally returned CREATE failure still copies the exact
+first-refusal record when its released Gate is available.

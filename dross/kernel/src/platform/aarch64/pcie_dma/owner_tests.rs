@@ -47,3 +47,17 @@ fn setup()->(&'static Group<crate::tests::Cpu>,Arc<Process>,Arc<std::sync::Mutex
  p.dying.store(true,Ordering::Release);drop(threads);
  assert_eq!(worker.join().unwrap(),Err(Error::AccessDenied));assert_eq!(io_counts(&d),(0,0));assert!(g.owner.get().is_none());
 }
+#[test]fn diagnostic_reporter_runs_after_engine_unlock_without_device_rereads(){let(g,p,d)=setup();let _v=View::create(g,&p,SCOPE).unwrap();let before=io_counts(&d);g.report(|trace|{assert!(g.engine.try_lock().is_some());assert!(trace.first.is_none());});assert_eq!(io_counts(&d),before);}
+
+#[test]fn rejected_owner_diagnostic_never_waits_for_same_context_engine(){
+ let(g,p,d)=setup();let _view=View::create(g,&p,SCOPE).unwrap();let before=io_counts(&d);let(tx,rx)=std::sync::mpsc::channel();
+ let worker=std::thread::spawn(move||{let _held=g.engine.lock();
+  for(device,expected)in[(SCOPE,Error::Busy),(0,Error::NotFound)]{
+   let(error,trace)=View::create_diagnosed(g,&p,device).err().unwrap();assert_eq!(error,expected);let first=trace.first.unwrap();assert_eq!((first.stage,first.rule),(crate::trace::Stage::Owner,crate::trace::Rule::Unavailable));assert!(!first.values);
+  }
+  p.dying.store(true,Ordering::Release);let(error,trace)=View::create_diagnosed(g,&p,SCOPE).err().unwrap();assert_eq!(error,Error::AccessDenied);assert_eq!(trace.first.unwrap().rule,crate::trace::Rule::Unavailable);
+  g.report(|t|assert_eq!(t.first.unwrap().rule,crate::trace::Rule::Unavailable));assert_eq!(io_counts(&d),before);tx.send(()).unwrap();
+ });
+ // A deliberately blocking-report control must fail promptly, not hang Cargo.
+ rx.recv_timeout(std::time::Duration::from_millis(500)).expect("diagnostic waited for its own Engine Gate");worker.join().unwrap();
+}

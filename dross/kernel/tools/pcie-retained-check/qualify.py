@@ -43,17 +43,28 @@ def main():
   if not ok:raise RuntimeError(f'{label}: qualification failed; see {path}')
  env=os.environ.copy();env['DROSS_PCIE_TEST_DTB']=str(a.dtb.resolve());env['DROSS_A64_INIT']=str(init)
  host=['cargo','test','--offline','--locked','--manifest-path',str(ROOT/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'host-cargo')]
- run('host',host+['--','--test-threads=1'],env,marker='29 passed; 0 failed; 0 ignored')
+ run('host',host+['--','--test-threads=1'],env,marker='36 passed; 0 failed; 0 ignored')
  # Actual source negative controls, never production changes or runtime knobs.
  control=work/'control';shutil.copytree(ROOT/'dross/kernel',control/'dross/kernel',ignore=shutil.ignore_patterns('target','__pycache__'))
  shutil.copytree(ROOT/'dross/abi',control/'dross/abi')
  owner=control/'dross/kernel/src/platform/aarch64/pcie_dma/owner.rs';text=owner.read_text();needle='if lease.closing.load(Ordering::Acquire){self.engine.lock().seal(lease);return Err(Error::AccessDenied)}';assert text.count(needle)==1;owner.write_text(text.replace(needle,'if false && lease.closing.load(Ordering::Acquire){self.engine.lock().seal(lease);return Err(Error::AccessDenied)}'))
- core=control/'dross/kernel/src/platform/aarch64/pcie_dma/core.rs';text=core.read_text();hold='        state.mappings.push(Mapping { _memory: memory, iova, length });';assert text.count(hold)==1;text=text.replace(hold,'        // Negative control: backing custody deferred until success.');needle='''        if result.is_err() || !lease.live() { self.seal(lease); return result.and(Err(Error::AccessDenied)); }
+ core=control/'dross/kernel/src/platform/aarch64/pcie_dma/core.rs';text=core.read_text();hold='        state.mappings.push(Mapping { _memory: memory, iova, length });';assert text.count(hold)==1;text=text.replace(hold,'        // Negative control: backing custody deferred until success.');needle='''        if result.is_err() || !lease.live() { self.trace.returned();self.seal(lease); return result.and(Err(Error::AccessDenied)); }
         Ok(())''';assert text.count(needle)==1;text=text.replace(needle,needle.replace('        Ok(())','        self.state.as_mut().unwrap().mappings.push(Mapping { _memory: memory, iova, length });\n        Ok(())'));core.write_text(text)
  controls={str(p.relative_to(control)):sha(p) for p in (owner,core)}
  controlcmd=['cargo','test','--offline','--locked','--manifest-path',str(control/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'control-cargo')]
  for label,test in [('control-tail','callback_after_final_success_under_gate_repairs_before_return'),('control-custody','post_pte_flush_failure_retains_memory_tables_and_account_after_error')]:
   run(label,controlcmd+[test,'--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ # A rejected owner may already hold Engine in the same context: logging
+ # must return unavailable without waiting. The control fails within500ms.
+ owner_text=owner.read_text();needle='self.engine.try_lock().map(|engine|engine.diagnostic()).unwrap_or_else(Trace::unavailable)';assert owner_text.count(needle)==1;owner.write_text(owner_text.replace(needle,'self.engine.lock().diagnostic()'))
+ run('control-report-wait',controlcmd+['rejected_owner_diagnostic_never_waits_for_same_context_engine','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ owner.write_text(owner_text)
+ # Deliberately unsupported status masking must fail the exact raw-manifest test.
+ config=control/'dross/kernel/src/platform/aarch64/pcie_dma/config.rs';text=config.read_text();needle='#[derive(Debug, PartialEq, Eq)]\npub struct Manifest';assert text.count(needle)==1
+ text=text.replace(needle,'#[derive(Debug)]\npub struct Manifest')
+ text+='\nimpl PartialEq for Manifest{fn eq(&self,b:&Self)->bool{self.words.len()==b.words.len()&&self.words.iter().zip(&b.words).all(|(a,b)|{let mask=if a.rid==0&&matches!(a.offset,4|0x1c){0xffff}else{u32::MAX};a.rid==b.rid&&a.offset==b.offset&&a.value&mask==b.value&mask})}}\nimpl Eq for Manifest{}\n';config.write_text(text)
+ controls[str(config.relative_to(control))]=sha(config)
+ run('control-status-mask',controlcmd+['root_status_change_during_absent_scan_remains_busy_with_distinct_cached_manifests','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
  cargo=['cargo','check','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','dross','--features','audit-test','--target-dir',str(work/'kernel-cargo')]
  run('a64',cargo+['--target','aarch64-unknown-none'],env)
  run('x86',cargo+['--target','x86_64-unknown-none'],env)

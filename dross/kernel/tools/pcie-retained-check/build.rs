@@ -7,6 +7,13 @@ fn main(){
  let method=&text[a..b];
  let out=PathBuf::from(std::env::var("OUT_DIR").unwrap());
  fs::write(out.join("publication.rs"),format!("impl Process{{\n{method}\n}}\n")).unwrap();
+ let baseline="365f9a444b894e7cd7fcd85b28c5b4c6e1a064ac";
+ for name in ["core","config"]{
+  let spec=format!("{baseline}:dross/kernel/src/platform/aarch64/pcie_dma/{name}.rs");
+  let result=std::process::Command::new("git").args(["show",&spec]).current_dir(&root).output().unwrap();assert!(result.status.success(),"immutable365 source required");
+  fs::write(out.join(format!("baseline-{name}.rs")),result.stdout).unwrap();
+ }
+ fs::write(out.join("baseline.rs"),format!("pub mod baseline{{#[path={:?}]pub mod config;#[path={:?}]pub mod policy;}}",out.join("baseline-config.rs"),out.join("baseline-core.rs"))).unwrap();
  println!("cargo:rerun-if-changed={}",process.display());
  let a64=root.join("src/platform/aarch64");
  let modules=format!(r#"
