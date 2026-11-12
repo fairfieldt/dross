@@ -70,8 +70,9 @@ def configuration(base,fonts,apps):
         'native-check apple-ans 0 ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
                                                for n in ('coprocessor', 'nvme', 'sart'))
         + ' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset %check=1',
-        # An installed boot's watchdog has no lifetime and never reports done; the launcher's menu ends it.
-        'require sessiondone 90000000 646f6e65','reboot powersystem'])
+        # An installed boot's watchdog has no lifetime and never reports done; the launcher's menu ends it. A year,
+        # so an installed machine is never restarted by this wait (90000000 ms would be 25 hours).
+        'require sessiondone 31536000000 646f6e65','reboot powersystem'])
     return '\n'.join(lines)+'\n'
 
 
