@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Compile actual isolated MSS modules; instrument only SMC/MMIO boundaries on host."""
-import argparse,json,re,subprocess,sys,hashlib
+import argparse,json,re,subprocess,sys,hashlib,os
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);p.add_argument('--session-source',type=Path);a=p.parse_args();repo=Path(__file__).resolve().parents[3];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);platform=repo/'dross/kernel/src/platform/aarch64'
 # qcom-platform registration stays untouched during the parent integration freeze.
 shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
 (shim/'Cargo.toml').write_text('[package]\nname="mss-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(repo/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\nextern crate alloc;\npub use real_platform::*;\n#[path='+json.dumps(str(repo/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
-(out/'Cargo.toml').write_text('[package]\nname="kernel-mss-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\ndross-abi={path='+json.dumps(str(repo/'dross/abi'))+'}\nqcom-mdt={path='+json.dumps(str(repo/'driver/qcom-mdt'))+'}\nqcom-mss={path='+json.dumps(str(repo/'driver/qcom-mss'))+'}\nwcn3990={path='+json.dumps(str(repo/'driver/wcn3990'))+'}\nqcom-platform={package="mss-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-modules=['qcom_mss_io','qcom_mss_irq','qcom_mss_assign','qcom_mss_smem','qcom_mss_staging','qcom_mss_power','qcom_mss_session']
+(out/'Cargo.toml').write_text('[package]\nname="kernel-mss-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\ndross-abi={path='+json.dumps(str(repo/'dross/abi'))+'}\nqcom-mdt={path='+json.dumps(str(repo/'driver/qcom-mdt'))+'}\nqcom-mss={path='+json.dumps(str(repo/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(repo/'driver/qcom-audio'))+'}\nwcn3990={path='+json.dumps(str(repo/'driver/wcn3990'))+'}\nqcom-platform={package="mss-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
+modules=['qcom_mss_io','qcom_mss_irq','qcom_mss_assign','qcom_mss_smem','qcom_mss_staging','qcom_aop','qcom_adsp_power','qcom_mss_power','qcom_mss_session']
 for name in modules:
  s=(a.session_source if name=='qcom_mss_session' and a.session_source else platform/(name+'.rs')).read_text()
  if name=='qcom_mss_assign':
@@ -36,6 +36,7 @@ for name in modules:
  (out/(name+'.rs')).write_text(s)
 # The registered child is compiled unchanged; only its device boundaries use
 # the same refusal-only host owners as the parent MSS module.
+(out/'qcom_aop_tests.rs').write_text((platform/'qcom_aop_tests.rs').read_text())
 (out/'qcom_adsp_inventory_tests.rs').write_text((platform/'qcom_adsp_inventory_tests.rs').read_text())
 (out/'qcom_wlan_asset.rs').write_text((platform/'qcom_wlan_asset.rs').read_text())
 (out/'qcom_wlfw.rs').write_text((platform/'qcom_wlfw.rs').read_text()+r'''
@@ -58,6 +59,7 @@ for name in modules:
 source='''#![no_std]
 #![allow(dead_code)]
 extern crate alloc;
+#[cfg(test)]extern crate std;
 #[macro_export] macro_rules! println {($($arg:tt)*)=>{{let _=core::hint::black_box(format_args!($($arg)*));}}}
 use dross_abi::Error;
 pub mod memory {
@@ -153,6 +155,8 @@ source+='''#[cfg(test)] mod tests{use super::*;
 proof=(repo/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('/// # Safety',1)[0]
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):].replace('use super::*;','')
 (out/'reservations.rs').write_text(proof)
+guard_match=re.search(r'pub unsafe trait OperationGuard: Send \{.*?\n\}',(platform/'qcom_power.rs').read_text(),re.S);assert guard_match
+source=source.replace('  pub struct Lease;',guard_match[0]+'\n  pub struct Lease;')
 (out/'lib.rs').write_text(source)
 sys.path.insert(0,str(repo/'dross/phone'));import fdt
 current=(repo/'dross/target/port-integration/dross-enchilada.dtb').read_bytes();(out/'current.dtb').write_bytes(current);(out/'stock.dtb').write_bytes((repo/'dross/target/phone-bringup/stock-merged.dtb').read_bytes())
@@ -162,6 +166,7 @@ t=fdt.parse(current);t.find('/soc/qcom,mss@4080000/qcom,mba-mem@0').set('memory-
 
 t=fdt.parse(current);parent=t.find('/reserved-memory');mba=next(n for n in parent.children if n.props.get('reg')==(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));parent.children.remove(mba);t.find('/soc').children.append(mba)
 replacement=fdt.Node('test-unreferenced-mba@96600000');replacement.set('reg',(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));replacement.set('no-map',b'');parent.children.append(replacement);(out/'bad-moved.dtb').write_bytes(t.pack())
-subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host'),'--','--test-threads=1'],check=True)
+env=dict(os.environ,ADSP_TEST_DTB=str(out/'current.dtb'))
+subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host'),'--','--test-threads=1'],check=True,env=env)
 subprocess.run(['cargo','check','--manifest-path',str(out/'Cargo.toml'),'--target','aarch64-unknown-none','--target-dir',str(out/'aarch64')],check=True)
-print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_wlfw','qcom_wlan_asset']},'physical_calls':0,'boundary':'Actual ADSP read-only model and shared-lock CPU-fixture tests also execute;synthetic test-only Mapping is not native no-WB/admission proof. Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))
+print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_aop_tests','qcom_wlfw','qcom_wlan_asset']},'actual_operation_guard_trait_sha256':hashlib.sha256(guard_match[0].encode()).hexdigest(),'physical_calls':0,'boundary':'Actual ADSP read-only model and shared-lock CPU-fixture tests also execute;synthetic test-only Mapping is not native no-WB/admission proof. Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))
