@@ -17,7 +17,8 @@ use crate::{
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use dross_abi::rights;
 
-pub const NAME: &[u8] = b"@hardware/apple-audio-playback";
+/// Matched with or without the move marker (`@!`) init.conf uses for sole owners.
+pub const NAME: &[u8] = b"hardware/apple-audio-playback=";
 const WINDOWS: [(&str, u64, u64); 4] = [
     ("admac", 0x238200000, 0x34000),
     ("mca", 0x238400000, 0x18000),
