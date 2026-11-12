@@ -44,17 +44,35 @@ impl Stream {
 }
 
 /// `charge` is None for a root another owner allocated: it is never freed here.
-struct Table { physical: u64, index: usize, charge: Option<account::Charge> }
+struct Table { physical: u64, at: u64, index: usize, charge: Option<account::Charge> }
+/// Where the kernel reaches a 16 KiB table page another owner placed: in RAM
+/// through the direct map, or in a firmware carveout of DRAM (iBoot keeps the
+/// display DARTs' tables above the RAM it hands over) through an uncached
+/// mapping. Never MMIO: T8112's DRAM starts at 0x8_0000_0000.
+fn foreign_table(physical: u64) -> Option<u64> {
+    const DRAM: u64 = 0x8_0000_0000;
+    if physical % PAGE != 0 || physical < DRAM || physical >= 1 << 39 { return None; }
+    let frames = (0..4).filter(|i| mem::overlaps_ram(physical + i * 4096, 4096)).count();
+    match frames {
+        4 => Some(mem::virt(physical)),
+        0 => Some(mem::map_mmio(physical, PAGE)),
+        _ => None,
+    }
+}
+/// A stream's table base: TTBR holds the address shifted right 14, at bit 2 (Linux apple-dart.c, T8110).
+fn ttbr_root(ttbr: u32) -> Option<u64> {
+    (ttbr & 1 != 0).then_some(((ttbr >> 2) as u64) << 14)
+}
 impl Table {
     fn new(index: usize) -> Result<Self, Error> {
         let charge = account::current().reserve(PAGE)?;
         let physical = mem::alloc_phys(4, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
         mem::zero_phys(physical, 4);
-        Ok(Self { physical, index, charge: Some(charge) })
+        Ok(Self { physical, at: mem::virt(physical), index, charge: Some(charge) })
     }
     fn entry(&self, index: usize) -> *mut u64 {
         assert!(index < ENTRIES);
-        (mem::virt(self.physical) + index as u64 * 8) as *mut u64
+        (self.at + index as u64 * 8) as *mut u64
     }
 }
 impl Drop for Table { fn drop(&mut self) { if self.charge.is_some() { mem::free_phys(self.physical, 4); } } }
@@ -105,7 +123,8 @@ impl LegacyDomain {
                 }
                 if adopted {
                     // Locked configuration is expected here: nothing below writes it.
-                    if io::read32(base + 0x1000 + sid as u64 * 4) != 1 || io::read32(base + 0x1400 + sid as u64 * 4) & 1 == 0 {
+                    // Translating, not bypassed; iBoot also sets the DAPF bypass on the display stream.
+                    if io::read32(base + 0x1000 + sid as u64 * 4) & 3 != 1 || io::read32(base + 0x1400 + sid as u64 * 4) & 1 == 0 {
                         return Err(Error::NotSupported);
                     }
                 } else {
@@ -116,9 +135,9 @@ impl LegacyDomain {
             }
             if !adopted { return Ok((streams, Table::new(usize::MAX)?)); }
             let [stream] = streams[..] else { return Err(Error::NotSupported); };
-            let root = ((io::read32(stream.base + 0x1400 + stream.sid as u64 * 4) & !1) as u64) << 12;
-            if root % PAGE != 0 || !mem::overlaps_ram(root, PAGE) { return Err(Error::NotSupported); }
-            Ok((streams, Table { physical: root, index: usize::MAX, charge: None }))
+            let root = ttbr_root(io::read32(stream.base + 0x1400 + stream.sid as u64 * 4)).ok_or(Error::NotSupported)?;
+            let at = foreign_table(root).ok_or(Error::NotSupported)?;
+            Ok((streams, Table { physical: root, at, index: usize::MAX, charge: None }))
         };
         let (streams, root) = match prepare() {
             Ok(value) => value,
@@ -221,20 +240,22 @@ impl Drop for LegacyDomain {
 }
 
 /// A running stream's own tables, which another owner built. Reads only; they may change after a read.
+/// `root` is where the kernel reaches the stream's root table.
 struct Foreign { root: u64 }
 impl Foreign {
     const ADDRESS: u64 = 0x3f_ffff_fc00;
     fn of(base: u64, sid: u32) -> Option<Self> {
-        let ttbr = io::read32(mem::map_mmio(base, 0x4000) + 0x1400 + sid as u64 * 4);
-        let root = ((ttbr & !1) as u64) << 12;
-        (ttbr & 1 != 0 && mem::overlaps_ram(root, PAGE)).then_some(Self { root })
+        let root = ttbr_root(io::read32(mem::map_mmio(base, 0x4000) + 0x1400 + sid as u64 * 4))?;
+        Some(Self { root: foreign_table(root)? })
     }
     fn read(table: u64, index: usize) -> u64 {
-        unsafe { ((mem::virt(table) + index as u64 * 8) as *const u64).read_volatile() }
+        // SAFETY: `table` maps a whole 16 KiB table page and `index` < ENTRIES.
+        unsafe { ((table + index as u64 * 8) as *const u64).read_volatile() }
     }
+    /// Where the kernel reaches the second-level table an entry points to.
     fn table(entry: u64) -> Option<u64> {
-        let table = (entry & Self::ADDRESS) << 4;
-        (entry & 1 != 0 && mem::overlaps_ram(table, PAGE)).then_some(table)
+        if entry & 1 == 0 { return None; }
+        foreign_table((entry & Self::ADDRESS) << 4)
     }
     /// The 16 KiB page `iova` translates to.
     fn translate(&self, iova: u64) -> Option<u64> {
