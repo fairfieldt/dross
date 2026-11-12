@@ -272,6 +272,9 @@ other end of channel NAME at PATH (`unix` kernels); `%KEY=VALUE` passes a value,
 kernel's `display-width` and so on); a `native usbd` line replaces the usbd init starts by itself; then, in order, `wait CHANNEL
 [MS]` (init's end of the channel gets a message, e.g. netd's `ready`), the remaining `start` lines, `check PROG
 CODE ARGS`, `native-check PROG CODE ARGS`, `sleep MS` and `reboot`.
+Use `@!NAME=HANDLE` to transfer one bootstrap handle without duplicating it. This consumes NAME and all
+aliases of its slot before sending. A failed launch closes the owned move; the source cannot be retried.
+It does not consult named channels. `@NAME=HANDLE` and retained `@+NAME=HANDLE` keep their duplicate behavior.
 `native-check` starts a native program, waits for its exit code and supplies only
 the capabilities named on that line; it does not add a PCI connection.
 `check-timeout MS` sets the deadline for subsequent `check` and `native-check`
