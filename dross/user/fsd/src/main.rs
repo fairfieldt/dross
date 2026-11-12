@@ -1447,6 +1447,14 @@ fn main(boot: Handle) -> i32 {
             return 1;
         }
     }
+    // What a refused mount needs to be explained: needs_recovery is incompat bit 2; a valid, unmounted state is 1.
+    let mut superblock = [0u8; 1024];
+    if disk.start.checked_add(1024).is_some_and(|at| disk.read_disk(at, &mut superblock).is_ok()) {
+        let word = |at: usize| u32::from_le_bytes(superblock[at..at + 4].try_into().unwrap());
+        println!("ext4: state {:#x} errors {:#x} incompat {:#x} ro_compat {:#x} compat {:#x} last_orphan {} mounts {}",
+            u16::from_le_bytes([superblock[58], superblock[59]]), u16::from_le_bytes([superblock[60], superblock[61]]),
+            word(96), word(100), word(92), word(232), u16::from_le_bytes([superblock[52], superblock[53]]));
+    }
     let block_size = disk.block_size;
     let blocks = disk.len / block_size as u64;
     // Read-only remains the default. Writable mounts must be requested explicitly.
