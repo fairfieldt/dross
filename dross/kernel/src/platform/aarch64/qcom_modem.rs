@@ -13,7 +13,7 @@
 //! time are the same facts that must hold one frame later, and a held `Glink`
 //! would say otherwise.
 use super::{glink_attach, qcom_watchdog_runtime, with_glink, wlfw};
-use crate::process::Process;
+use crate::{memory::Memory, process::Process};
 use alloc::sync::Arc;
 use dross_abi::Error;
 use spin::Mutex;
@@ -188,4 +188,58 @@ pub(crate) fn serve(link: &Arc<Link>, bound_ns: u64) -> Result<u64, Error> {
     }
     guard.complete_after_healthy_operation()?;
     Ok(completed)
+}
+
+/// Hold a local port to a service the modem has announced.
+///
+/// The router is the one that knows what is announced, so this asks it and
+/// nothing else: a port for a service that is not there is refused now, at the
+/// call that would have waited for it, rather than by a later send that would
+/// have nowhere to put the datagram.
+pub(crate) fn open(link: &Arc<Link>, service: u32) -> Result<u32, Error> {
+    let mut state = link.state.lock();
+    state.router.open(service).map_err(wlfw::convert)
+}
+
+/// One datagram out of a port, to the service that port is bound to.
+///
+/// `confirm_rx` is asked for on the caller's behalf. It is not a courtesy the
+/// caller can arrange better than we can: the router holds the queue, so it is
+/// the router that must know whether the peer took the datagram, and the same
+/// router that answers the indication for a datagram it drops. A caller that
+/// could set this flag could also fail to, and then nothing would answer.
+pub(crate) fn send(link: &Arc<Link>, port: u32, body: &[u8]) -> Result<u64, Error> {
+    let mut state = link.state.lock();
+    let packet = state.router.send(port, body, true).map_err(wlfw::convert)?;
+    // Queued, not written. Whether the peer has room is a question for the next
+    // step, which is the only thing that is bounded; a send that wrote to the
+    // edge here would put an unbounded wait inside a call that promises one.
+    state.pump.send(packet).map_err(wlfw::convert)?;
+    Ok(body.len() as u64)
+}
+
+/// One datagram out of a port's queue, oldest first, into the caller's memory.
+///
+/// A response to the request outstanding on that port is never dropped; the
+/// oldest indication is, and that is the router's rule, kept where the queue is.
+/// Nothing waiting is not an error and writes nothing: it returns zero, so a
+/// caller that has stepped and finds nothing can stop instead of parsing an
+/// empty buffer.
+pub(crate) fn receive(link: &Arc<Link>, port: u32, out: &Memory) -> Result<u64, Error> {
+    let datagram = {
+        let mut state = link.state.lock();
+        state.router.receive(port).map_err(wlfw::convert)?
+    };
+    let Some((_, body)) = datagram else {
+        return Ok(0);
+    };
+    if (body.len() as u64) > out.size() {
+        // The datagram is not trimmed into a buffer that cannot hold it: a
+        // caller with the wrong-sized buffer has a bug, and a short read would
+        // hide it as a truncated message.
+        crate::println!("qcom-modem: refused port {port} output too small for {}", body.len());
+        return Err(Error::InvalidArgs);
+    }
+    out.write(0, &body)?;
+    Ok(body.len() as u64)
 }

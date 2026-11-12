@@ -1862,6 +1862,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]
             { Err(Error::NotSupported) }
         },
+        sys::QRTR_OPEN => {
+            modem::open(&p, a)
+        },
+        sys::QRTR_SEND => {
+            modem::send(&p, a)
+        },
+        sys::QRTR_RECV => {
+            modem::receive(&p, a)
+        },
         sys::MODEM_SERVE => {
             #[cfg(target_arch="aarch64")]
             { modem::serve(&p, a) }

@@ -83,9 +83,12 @@ pub mod sys {
     /// it delivers.
     pub const QRTR_SEND: u64 = 134;
     /// (authenticated modem link READ, local port number, writable output Memory WRITE,0,0,0) -> bytes.
-    /// One datagram from a port's bounded queue, oldest first, and the peer it
-    /// came from. A response to the request outstanding on that port is never
-    /// dropped; the oldest indication is. Nothing waiting returns zero.
+    /// One datagram from a port's bounded queue, oldest first. A response to the
+    /// request outstanding on that port is never dropped; the oldest indication
+    /// is. Nothing waiting returns zero and writes nothing. The peer's address is
+    /// not returned: a QMI client matches on the transaction inside the reply,
+    /// and a number the caller cannot read from anywhere is a promise the ABI
+    /// should not make.
     pub const QRTR_RECV: u64 = 135;
     /// (fixed MssStart authority WRITE,0,0,0,0,0) -> authenticated modem link.
     /// Attach the QRTR edge to the retained modem session and open a link that
