@@ -75,6 +75,8 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     super::audio::resources(fdt, text, handles);
     super::audio_transport::resources(fdt, text, handles);
     super::audio_cutoff::resources(fdt,text,handles);
+    // Before the SID2 deny: a boot that asks for playback owns SIO DART stream 2.
+    super::audio_playback::resources(fdt,text,handles);
     super::sio_admac_deny::resources(fdt,text,handles);
     #[cfg(feature="memory-retirement-fixture")]
     crate::memory::fixture::resources(fdt,text,handles);
