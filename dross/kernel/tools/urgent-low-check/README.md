@@ -8,8 +8,8 @@ Its boot gate requires J413/T8112, the exact private `/chosen` marker
 `dross,urgent-low-qualification=DROSS_APPLE_URGENT_LOW_QUALIFICATION_V1`, guest
 watchdog seconds0 and independent recovery watchdog60. A mismatched native
 image parks; it cannot silently run the ordinary LOW test. QEMU dummy-virt is
-accepted only for CPU/source checks and does not supply Apple evidence. Loader
-support and a physical packet are intentionally left for review.
+accepted only for CPU/source checks and does not supply Apple evidence. The purpose-specific host admission is in `urgent_low_qualification.py`;
+its exact builder/packet remains subject to source and artifact review.
 
 The existing native low capability, resource, process, handle and epoch are
 unchanged. Before the first epoch1 LOW_CHECK, the private wrapper consumes its boot
@@ -103,3 +103,43 @@ a secondary ordinary timer after CPU0 capture and after CPU0 timer_begin, reject
 secondary-only events, and reject a secondary completion attempting to borrow a
 live CPU0 witness. Four guard-removal controls must fail those specific cases.
 Evidence: results/apple-m2/20261110-preflight/audio/urgent-low-next/cpu0-root0f9/.
+
+## Exact paired hardware inputs (Root consumer only)
+
+`build-urgent-low-qualification.py` builds every selected actor from clean pinned
+Git source, one production init and shared fixed recovery bundle, normal/private
+kernels, and separate stack-metadata builds. It records dependency closure and
+actual Cargo feature fingerprints. `source_projection_verified` is trusted
+producer evidence, not compiler/toolchain attestation. Host admission also
+checks the selected loader/caller/kernel Git projection. Independent review
+must cover the producer receipt as well as that projection.
+
+The packet's `normal-control/` and `urgent-window/` each contain `kernel.Image`,
+`kernel.elf`, `qualification.json`, and hardlinks to the same `desktop.bundle`
+and `init.conf`. Root copies the packet under its own checkout target before
+using the existing wired capture runner, with an already authorized lease/port:
+
+```sh
+python3 -B dross/aarch64/apple/capture-network.py \
+  --ticket "$TICKET" --inputs "$INPUTS/urgent-window" --runtime 0 --no-camera \
+  --urgent-low-qualification "$INPUTS/urgent-window/qualification.json" \
+  --urgent-low-elf "$INPUTS/urgent-window/kernel.elf" --out "$RESULTS/urgent-window"
+```
+
+Use `normal-control` in all paths for the exact ordinary control. Admission is
+repeated before capture starts a child/queue, before run enumerates ports, and
+before probe imports m1n1. Ordinary private Images without their explicit
+manifest, mismatched ELF/Image/source, extra feature/grant/module, and nonzero
+runtime are refused. The normal control's explicit manifest is required to
+classify it as the paired control; generic ordinary loading remains available
+for other existing uses. Probe adds the exact private chosen marker only for
+the private cohort and records recovery60 for either pair member. The external
+60s watchdog programming is unchanged. This source does not execute hardware.
+
+The client/Gate `cpu/daif` fields are latest Gate acquisition observations,
+potentially from QUERY, not interrupted PSTATE. Only the private tagged receipt
+and exact `classify.py` ELF/PC binding establish this candidate's observed
+urgent-copy context. Missing or failed private receipt is a nonpass; ordinary
+Low success, network recovery and SID2 denial stay separate verdicts. No High,
+MMIO completion/remote Gate/paging/SError guarantee or electrical-mute claim
+follows. Keep the retained packet immutable until Root consumes it.

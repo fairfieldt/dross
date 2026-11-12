@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from restart_qualification import admit as admit_restart, MARKER
+from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -23,6 +24,8 @@ def main():
     parser.add_argument('--initrd', type=Path, help='DROSSRV1 RAM-loaded application bundle')
     parser.add_argument('--runtime', type=int, default=0, help='interactive watchdog session in seconds; requires apple-watchdog in the desktop')
     parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
+    parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
+    parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
@@ -34,8 +37,11 @@ def main():
     if struct.unpack_from('<Q', header, 24)[0] >> 1 & 3 != 1:
         parser.error('The entry probe requires a 4 KiB page Image.')
     try:
+        if args.urgent_low_qualification and args.restart_qualification:
+            raise ValueError('Qualification profiles cannot be combined')
+        urgent = admit_urgent(args.image, args.initrd, args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
         qualification = admit_restart(image, args.initrd, args.restart_qualification, args.runtime)
-    except (ValueError, KeyError, OSError) as error:
+    except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
     if not os.environ.get('M1N1DEVICE'):
         parser.error('Set M1N1DEVICE to the verified m1n1 proxy port.')
@@ -93,6 +99,11 @@ def main():
             chosen('dross,recovery-watchdog-seconds', 60)
             subprocess.run(['fdtput', '-ts', str(boot_dtb), '/chosen', 'dross,restart-qualification', MARKER.decode()], check=True)
             print(f'Restart qualification: cohort={qualification["cohort"]}; kernel reset inhibited; source={qualification["source_commit"]}; Image={qualification["image_sha256"]}', flush=True)
+        if urgent:
+            chosen('dross,recovery-watchdog-seconds', 60)
+            if urgent['cohort'] == 'urgent-window':
+                subprocess.run(['fdtput', '-ts', str(boot_dtb), '/chosen', 'dross,urgent-low-qualification', URGENT_MARKER.decode()], check=True)
+            print(f'Urgent LOW cohort={urgent["cohort"]}; source={urgent["source_commit"]}; Image={urgent["image_sha256"]}', flush=True)
         prepared_size = boot_dtb.stat().st_size
         original_prepare = M1N1Proxy.kboot_prepare_dt
 

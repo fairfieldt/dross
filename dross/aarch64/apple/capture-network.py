@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from urgent_low_qualification import admit as admit_urgent
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKOUT = ROOT.parent
@@ -24,6 +25,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--runtime', type=int, default=0)
     parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
+    parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control manifest')
+    parser.add_argument('--urgent-low-elf', type=Path, help='ELF bound to this LOW/control Image')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(CHECKOUT / 'target') or not all(
@@ -34,6 +37,10 @@ def main():
         parser.error('--out must be a new persistent results directory')
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
+    try:
+        urgent = admit_urgent(inputs / 'kernel.Image', inputs / 'desktop.bundle', args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
+    except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
+        parser.error(str(error))
     observer_path = Path(__file__).with_name('network-progress.py')
     run_path = Path(__file__).with_name('run.py')
     transport_path = Path(__file__).with_name('kmsg_transport.py')
@@ -63,6 +70,9 @@ def main():
     ]
     if args.no_camera:
         command.append('--no-camera')
+    if args.urgent_low_qualification:
+        command += ['--urgent-low-qualification', str(args.urgent_low_qualification.resolve()),
+                    '--urgent-low-elf', str(args.urgent_low_elf.resolve())]
     child = subprocess.Popen(command, cwd=CHECKOUT, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
     failures = []
