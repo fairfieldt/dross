@@ -4,7 +4,7 @@
 //! The inherited legacy fault handler in dart.rs still holds GROUPS across
 //! MMIO/logging; this module does not change that path.
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool,Ordering};
 use spin::Mutex;
 use dross_abi::Error;
 #[derive(Clone, Copy)]
@@ -24,6 +24,9 @@ pub(super) struct Registry {
 pub(super) static GROUPS: Mutex<Registry> = Mutex::new(Registry {
     groups: Vec::new(), sio_reserved: false, pcie_reserved: false,
 });
+// Published only by reserve_pcie after exclusion is established under GROUPS.
+// Nothing clears the reservation or permits a later conflicting registration.
+static PCIE_EXCLUSIVE:AtomicBool=AtomicBool::new(false);
 fn conflicts(streams: &[(u64, u32)], irq: u32) -> bool {
     matches!(irq, 769 | 760) || streams.iter().any(|&(base, _)|
         base < 0x235008000 && base.saturating_add(0x4000) > 0x235004000)
@@ -46,10 +49,17 @@ pub(crate) fn pcie_available() -> bool {
     let r = GROUPS.lock();
     !r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq))
 }
+/// Reservation is permanent; registration and lookup reject every subsequent
+/// conflicting legacy group under this same registry lock. A live cold caller
+/// must not acquire that legacy lock: its ISR also holds it across MMIO.
+pub(crate) fn pcie_reserved_exclusive()->bool{
+    PCIE_EXCLUSIVE.load(Ordering::Acquire)
+}
 pub(crate) fn reserve_pcie() -> bool {
     let mut r = GROUPS.lock();
     if r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq)) { return false; }
     r.pcie_reserved = true;
+    PCIE_EXCLUSIVE.store(true,Ordering::Release);
     true
 }
 pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32) -> Result<u64, Error> {

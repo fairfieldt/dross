@@ -81,6 +81,8 @@ impl Interrupt {
 }
 
 pub(crate) use aic::SioFaultSource;
+pub(crate) use aic::PcieFaultSources;
+pub(crate) fn pcie_fault_sources()->Option<PcieFaultSources>{if APPLE.load(Ordering::Acquire){aic::pcie_fault_sources()}else{None}}
 pub(crate) fn sio_fault_source() -> Option<SioFaultSource> {
     if APPLE.load(Ordering::Acquire) { aic::sio_fault_source() } else { None }
 }
