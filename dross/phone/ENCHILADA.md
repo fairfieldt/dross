@@ -126,6 +126,11 @@ The healthy profile5 lease, checker exit0 and automatic authorized ADB return
 after 40.06 seconds passed. The AVDD request is the actual DT value of 3,008,000 µV.
 This establishes sensor identity and transport; F12 contact decoding, a touch
 input service and physical touch-to-compositor delivery remain unverified.
+The same immutable kernel then passed a combined sensor/GPU boot
+(`touch-gpu-coexist-1/`): cold5 completed first and retained its sensor owner;
+the unchanged separate windowd/client fixture completed eight GPU presentations
+and clean CP/GMU shutdown. Both native checks passed and authorized ADB returned
+after 40.40 seconds. The two windows updated visibly; input remained synthetic.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
