@@ -56,16 +56,16 @@ impl<A: Io> Io for LiveIo<'_, A> {
     }
 }
 #[derive(Clone)]
-struct Binding {
-    process: Arc<Process>,
-    resource: Arc<Resource>,
-    key: Key,
+pub(super) struct Binding {
+    pub(super) process: Arc<Process>,
+    pub(super) resource: Arc<Resource>,
+    pub(super) key: Key,
 }
 pub struct Controller<A> {
-    admission: Admission,
-    binding: Mutex<Option<Binding>>,
-    gate: Mutex<(Engine, A)>,
-    latch: &'static FaultLatch,
+    pub(super) admission: Admission,
+    pub(super) binding: Mutex<Option<Binding>>,
+    pub(super) gate: Mutex<(Engine, A)>,
+    pub(super) latch: &'static FaultLatch,
 }
 impl<A: Io> Controller<A> {
     pub fn new(io: A, latch: &'static FaultLatch) -> Self {
@@ -156,7 +156,7 @@ impl<A: Io> Controller<A> {
         }
         result.map_err(map_error)
     }
-    fn lookup(&self, p: &Arc<Process>, h: u32, need: u32) -> Result<Binding, Error> {
+    pub(super) fn lookup(&self, p: &Arc<Process>, h: u32, need: u32) -> Result<Binding, Error> {
         let resource = {
             let handles = p.handles.lock();
             Self::checked_entry(handles.get(h)?, need)?

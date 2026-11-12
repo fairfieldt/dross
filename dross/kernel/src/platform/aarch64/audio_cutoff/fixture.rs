@@ -552,3 +552,10 @@ fn report_high_close() -> Result<u64, Error> {
     );
     Ok(1)
 }
+
+pub(super) fn service_pending(){
+    if let Some(c)=LOW.get(){c.service_pending()}
+    if let Some(c)=OWNER.get(){c.service_pending()}
+    if let Some(c)=CLOSE_OWNER.get(){c.service_pending()}
+    if let Some(cases)=CASES.get(){for c in cases{c.service_pending()}}
+}

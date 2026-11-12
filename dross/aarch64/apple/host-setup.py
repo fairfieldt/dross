@@ -72,8 +72,25 @@ def main():
         if not shutil.which(tool):
             parser.error(f'Missing {tool}; see aarch64/apple/README.md.')
     out = args.out.resolve()
-    source = out / 'vendor/m1n1'
+    if not (out.is_relative_to(ROOT / 'target') or out.is_relative_to(ROOT.parent / 'target')):
+        parser.error('Output must be under this checkout target/.')
+    # Rust rejects m1n1/rust nested below Dross's Cargo workspace. Keep its
+    # self-contained source/build in the repository target, and expose the
+    # historical host-tools path as an owned symlink for manifest consumers.
+    cache = ROOT.parent / 'target/apple-host-source' / hashlib.sha256(str(out).encode()).hexdigest()[:16]
+    source = cache / 'm1n1'
+    exposed = out / 'vendor/m1n1'
     source.parent.mkdir(parents=True, exist_ok=True)
+    exposed.parent.mkdir(parents=True, exist_ok=True)
+    if exposed.exists() and not exposed.is_symlink():
+        if source.exists():
+            parser.error('Both source caches exist; use a fresh output directory.')
+        shutil.move(exposed, source)
+    if exposed.is_symlink() and exposed.resolve() != source.resolve():
+        parser.error('Host source link points outside its owned cache.')
+    if not exposed.exists() and not exposed.is_symlink():
+        exposed.symlink_to(source)
+
     if not source.exists():
         run('git', 'init', source)
         run('git', '-C', source, 'remote', 'add', 'origin', 'https://github.com/AsahiLinux/m1n1.git')
@@ -109,6 +126,7 @@ def main():
     image = source / 'build/m1n1.bin'
     manifest = {
         'm1n1_revision': revision,
+        'source_cache': str(source),
         'dross_initrd_alignment': 16384,
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),

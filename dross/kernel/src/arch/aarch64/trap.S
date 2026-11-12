@@ -44,6 +44,17 @@ a64_vectors:
 a64_kernel_sync:
     msr sp_el0, x0
     mrs x0, tpidr_el1
+    // PerCpu blocks are 4096-aligned. Tag this fatal-entry probe while I/F
+    // stay masked: an abort during either early load stops before another load.
+    tbnz x0, #0, a64_cutoff_fault_stop
+    orr x0, x0, #1
+    msr tpidr_el1, x0
+    isb
+    sub x0, x0, #1
+    ldrb w0, [x0, #{CUTOFF_ACTIVE}]
+    cbnz w0, a64_cutoff_fault_stop
+    mrs x0, tpidr_el1
+    sub x0, x0, #1
     ldr x0, [x0, #{PANIC_STACK}]
     // Swap x0 and sp with no third register: sp becomes the panic stack's top, and x0 the stack pointer it had.
     add sp, sp, x0
@@ -55,6 +66,12 @@ a64_kernel_sync:
     b.ls a64_panic_stop
     sub x0, sp, x0
     str x0, [sp, #-16]!
+    // The ordinary fatal path has a panic stack now. Restore the untagged CPU
+    // pointer before Rust or any ordinary handler can inspect it.
+    mrs x0, tpidr_el1
+    sub x0, x0, #1
+    msr tpidr_el1, x0
+    isb
     mrs x0, sp_el0
     sub sp, sp, #288
     stp x0, x1, [sp, #0]
@@ -126,6 +143,15 @@ trap_return:
     ldp x28, x29, [sp, #224]
     add sp, sp, #288
     eret
+
+// No stack, memory, formatting, acknowledgement, reclamation or Low attempt.
+// Nested entry may have lost SP_EL0 scratch; this path must never return.
+.global a64_cutoff_fault_stop
+a64_cutoff_fault_stop:
+    msr daifset, #3
+    isb
+1:  wfi
+    b 1b
 
 a64_panic_stop:
     wfe

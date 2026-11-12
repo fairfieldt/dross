@@ -10,3 +10,6 @@ spin = "0.10"
 fdt = "0.1.5"
 [features]
 audit-test = []
+
+[dev-dependencies]
+pcid={path="../../../user/pcid",default-features=false}

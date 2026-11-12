@@ -1,52 +1,21 @@
+use dross_host::allocator::{
+    dross_host_alloc, dross_host_allocation_size, dross_host_free, dross_host_realloc,
+};
 use std::{
-    alloc::{Layout, alloc, alloc_zeroed, dealloc},
     cell::RefCell,
     collections::BTreeMap,
     ffi::{c_int, c_void},
 };
-#[repr(C)]
-struct Header {
-    base: *mut u8,
-    size: usize,
-    align: usize,
-    length: usize,
-}
 unsafe fn allocate(size: usize, alignment: usize, zero: bool) -> *mut c_void {
-    let align = alignment.max(std::mem::align_of::<Header>());
     if !alignment.is_power_of_two() {
         *super::__errno_location() = super::EINVAL;
         return std::ptr::null_mut();
     }
-    let Some(total) = size
-        .max(1)
-        .checked_add(align)
-        .and_then(|n| n.checked_add(std::mem::size_of::<Header>()))
-    else {
+    let pointer = dross_host_alloc(size, alignment, zero);
+    if pointer.is_null() {
         *super::__errno_location() = super::ENOMEM;
-        return std::ptr::null_mut();
-    };
-    let Ok(layout) = Layout::from_size_align(total, align) else {
-        *super::__errno_location() = super::ENOMEM;
-        return std::ptr::null_mut();
-    };
-    let base = if zero {
-        alloc_zeroed(layout)
-    } else {
-        alloc(layout)
-    };
-    if base.is_null() {
-        *super::__errno_location() = super::ENOMEM;
-        return base.cast();
     }
-    let ptr =
-        ((base as usize + std::mem::size_of::<Header>() + align - 1) & !(align - 1)) as *mut u8;
-    ptr.cast::<Header>().sub(1).write(Header {
-        base,
-        size: total,
-        align,
-        length: size,
-    });
-    ptr.cast()
+    pointer.cast()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(n: usize) -> *mut c_void {
@@ -64,10 +33,13 @@ pub unsafe extern "C" fn calloc(n: usize, size: usize) -> *mut c_void {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(p: *mut c_void) {
-    if !p.is_null() {
-        let h = p.cast::<Header>().sub(1).read();
-        dealloc(h.base, Layout::from_size_align_unchecked(h.size, h.align));
-    }
+    dross_host_free(p.cast());
+}
+/// Exact requested writable bytes for a live native C or std/System allocation.
+/// Null reports zero; other pointers must have this allocator's provenance.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malloc_usable_size(p: *mut c_void) -> usize {
+    dross_host_allocation_size(p.cast())
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
@@ -78,13 +50,11 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
         free(p);
         return std::ptr::null_mut();
     }
-    let h = &*p.cast::<Header>().sub(1);
-    let new = allocate(n, h.align, false);
-    if !new.is_null() {
-        std::ptr::copy_nonoverlapping(p.cast::<u8>(), new.cast(), h.length.min(n));
-        free(p);
+    let new = dross_host_realloc(p.cast(), n);
+    if new.is_null() {
+        *super::__errno_location() = super::ENOMEM;
     }
-    new
+    new.cast()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aligned_alloc(a: usize, n: usize) -> *mut c_void {

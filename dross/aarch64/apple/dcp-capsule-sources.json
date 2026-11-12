@@ -1,0 +1,45 @@
+{
+  "revision": "cf37927d6bf47c502136e7d2c9e61f946b0b8745",
+  "sources": {
+    "src/asc.c": {
+      "sha256": "15168596b55ac0088cbea265750f97f89b44293a516882149b740c2d3f4c90b2",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/asc.c"
+    },
+    "src/dcp.c": {
+      "sha256": "986212665c4238d824a9583bbd75a3fd5bfcac541e7884738a74ccc950b9e160",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/dcp.c"
+    },
+    "src/dart.c": {
+      "sha256": "7a9b6fefcd7498c9f875c8d5ec7b6b2feea802a67667bbe9b438282751014d56",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/dart.c"
+    },
+    "src/aic.c": {
+      "sha256": "9f55456f1d2fb0adae555a3a6ef4af7794b07c1b9af3106a430223025f57cbcf",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/aic.c"
+    },
+    "src/aic_regs.h": {
+      "sha256": "0690b0c7238e12d8d69f395c99b540643ac36d8dc347061c1d4ed4082d30f5bd",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/aic_regs.h"
+    },
+    "src/pmgr.c": {
+      "sha256": "fc7e81f4b694fa0ee63c9395102ff00aace418faf1957e6a57b183ca163da816",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/pmgr.c"
+    },
+    "src/pmgr.h": {
+      "sha256": "c36b5a4fde38162cb820b8c6222a23bf468c7cb8bec9643accc2e3f4f3b4d869",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/pmgr.h"
+    },
+    "src/display.c": {
+      "sha256": "33e73c60c1e1f07e949542424b83298d89384bfe92588eaec44bc9feaa809b0d",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/display.c"
+    },
+    "src/kboot.c": {
+      "sha256": "a50da548d43e690869c7ffea71b105bebd56f9d12e1b13c731a517f149393d78",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/kboot.c"
+    },
+    "proxyclient/m1n1/adt.py": {
+      "sha256": "c5afaa78c0181c127056e33dc3b15510dc85721543b74791d8e7580de0195d77",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/proxyclient/m1n1/adt.py"
+    }
+  }
+}

@@ -377,6 +377,16 @@ impl Device {
         })
     }
 
+    /// Prove native queue completion before publishing pixels read by an embedder.
+    /// Failure leaves the context and all its resources owned by the caller.
+    pub fn finish_context(&self, context: &Context) -> Result<(), Error> {
+        self.make_context_current(context)?;
+        self.inner(context)?
+            .native
+            .drain()
+            .map_err(Error::NativeGlDrain)
+    }
+
     /// Destroy the context and its attached surface on the creating thread.
     pub fn destroy_context(&self, context: &mut Context) -> Result<(), Error> {
         self.make_context_current(context)?;

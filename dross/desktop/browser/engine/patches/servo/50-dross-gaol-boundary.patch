@@ -1,0 +1,136 @@
+--- a/components/constellation/sandboxing.rs
++++ b/components/constellation/sandboxing.rs
+@@ -2,9 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++#[cfg(not(target_os = "dross"))]
+ use std::ffi::OsStr;
++#[cfg(not(target_os = "dross"))]
+ use std::{env, process};
+ 
++#[cfg(not(target_os = "dross"))]
+ #[cfg(any(
+     target_os = "macos",
+     all(
+@@ -47,6 +50,23 @@
+             UnprivilegedContent::ServiceWorker(content) => &content.prefs,
+         }
+     }
++}
++
++/// Gaol profiles cannot encode delegated native image and process authority.
++#[cfg(target_os = "dross")]
++pub fn content_process_sandbox_profile() -> gaol::profile::Profile {
++    panic!("Gaol path profiles require delegated native process policy on Dross");
++}
++
++/// Reject before creating named IPC, resolving an image path or starting a child.
++#[cfg(target_os = "dross")]
++pub fn spawn_multiprocess(
++    _content: UnprivilegedContent,
++) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
++    Err(ipc_channel::IpcError::Io(std::io::Error::new(
++        std::io::ErrorKind::Unsupported,
++        "Servo multiprocess requires delegated native image, IPC and process policy on Dross",
++    )))
+ }
+ 
+ /// Our content process sandbox profile on Mac. As restrictive as possible.
+@@ -92,6 +112,7 @@
+ }
+ 
+ /// Our content process sandbox profile on Linux. As restrictive as possible.
++#[cfg(not(target_os = "dross"))]
+ #[cfg(all(
+     not(target_os = "macos"),
+     not(target_os = "windows"),
+@@ -126,6 +147,7 @@
+     Profile::new(operations).expect("Failed to create sandbox profile!")
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ #[cfg(any(
+     target_os = "windows",
+     target_os = "ios",
+@@ -143,6 +165,7 @@
+     process::exit(1);
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ #[cfg(any(
+     target_os = "windows",
+     target_os = "android",
+@@ -177,6 +200,7 @@
+     Ok(crate::process_manager::Process::Unsandboxed(child))
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ #[cfg(all(
+     not(target_os = "windows"),
+     not(target_os = "ios"),
+@@ -255,6 +279,7 @@
+     process::exit(1);
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ fn setup_common<C: CommandMethods>(command: &mut C, token: String) {
+     C::arg(command, "--content-process");
+     C::arg(command, token);
+@@ -269,6 +294,7 @@
+ }
+ 
+ /// A trait to unify commands launched as multiprocess with or without a sandbox.
++#[cfg(not(target_os = "dross"))]
+ trait CommandMethods {
+     /// A command line argument.
+     fn arg<T>(&mut self, arg: T)
+@@ -282,6 +308,7 @@
+         U: AsRef<OsStr>;
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ impl CommandMethods for process::Command {
+     fn arg<T>(&mut self, arg: T)
+     where
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -24,6 +24,7 @@
+     not(target_arch = "riscv64"),
+     not(target_env = "ohos"),
+ ))]
++#[cfg(not(target_os = "dross"))]
+ use gaol::sandbox::{ChildSandbox, ChildSandboxMethods};
+ #[cfg(feature = "multiprocess")]
+ use ipc_channel::ipc::{self, IpcSender};
+@@ -77,6 +78,7 @@
+     not(target_arch = "riscv64"),
+     not(target_env = "ohos"),
+ ))]
++#[cfg(not(target_os = "dross"))]
+ use servo_constellation::content_process_sandbox_profile;
+ use servo_constellation::{
+     Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
+@@ -1526,6 +1528,7 @@
+     not(target_arch = "riscv64"),
+     not(target_env = "ohos"),
+ ))]
++#[cfg(not(target_os = "dross"))]
+ fn create_sandbox() {
+     ChildSandbox::new(content_process_sandbox_profile())
+         .activate()
+@@ -1542,8 +1545,14 @@
+     target_arch = "riscv64",
+     target_env = "ohos",
+ ))]
++#[cfg(not(target_os = "dross"))]
+ fn create_sandbox() {
+     panic!("Sandboxing is not supported on Windows, iOS, ARM, RISC-V targets and android.");
++}
++
++#[cfg(all(feature = "multiprocess", target_os = "dross"))]
++fn create_sandbox() {
++    panic!("Gaol activation requires delegated native process policy on Dross");
+ }
+ 
+ struct DefaultEventLoopWaker;

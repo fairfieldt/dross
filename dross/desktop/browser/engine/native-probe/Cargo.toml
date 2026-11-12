@@ -1,0 +1,25 @@
+[package]
+name = "dross-mozjs-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+dross-host = { path = "../../../../toolchain/host" }
+dross-c-runtime = { path = "../../../../toolchain/c-runtime" }
+dross-rt = { path = "../../../../user/rt", default-features = false }
+mozjs = { version = "=0.26.14", default-features = false, features = ["jit", "intl", "libz-sys"] }
+
+[patch.crates-io]
+mozjs_sys = { path = "../../target/native-sources/mozjs_sys-153.6.0-2" }
+mozjs_icu_collator = { path = "../../target/native-sources/mozjs_icu_collator-153.6.0" }
+mozjs_icu_normalizer = { path = "../../target/native-sources/mozjs_icu_normalizer-153.6.0" }
+libc = { path = "../../target/native-sources/libc-0.2.191" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
