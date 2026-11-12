@@ -182,8 +182,14 @@ Remaining baseline acceptance:
   RAM asset service acknowledges its own clean exit. Independent driver
   diagnostics show zero dynamic allocations afterward; watchdog recovery to
   installed m1n1 also passes. Static firmware/table backing remains pinned.
-- [ ] Interactive GPU-window input/resize/close, Servo and longer mixed
-  application/file/network sessions.
+- [x] Real offscreen Servo page on the native GPU. Native64 observes the local
+  HTML/DOM/JavaScript title and load completion, checks all 128×96 green pixels
+  through shared GL/Surfman/Zink/Honeykrisp, then shuts down the engine, context
+  and fault worker. Child and supervisor exit zero with no faults. All seven
+  wired captures and installed m1n1 recovery pass. This is a simple offscreen
+  page, not browser-window, network/TLS or persistent-profile acceptance.
+- [ ] Interactive GPU-window input/resize/close, Servo window integration and
+  longer mixed application/file/network sessions.
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process
@@ -197,6 +203,9 @@ Remaining baseline acceptance:
   the unverified GPU control completes118 callbacks before the same timeout.
   All fourteen compressed wired captures pass the unchanged8s bound. The
   full-frame GPU candidate is rejected; the production CPU damage path remains.
+  A separate retained-buffer, damaged-region candidate has CPU/model evidence
+  and is awaiting native correctness and the same complete-workload comparison.
+  It is not selected by the production desktop.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
@@ -214,19 +223,22 @@ Remaining baseline acceptance:
 
 The inspected Servo shell reference is `port/servo-browser-shell-20261110` at
 `19a49473`; its shared GL/Surfman inputs are unchanged from `2c7d6ac3`.
-The relevant shared context boundary is imported and qualified here; the whole
-Servo branch is not merged. The D700 candidate uses Zink over RADV, and the M2
+The shared context boundary and required native runtime are integrated here;
+the reference shell's window integration continues separately. The D700
+candidate uses Zink over RADV, and the M2
 uses that same context boundary over Honeykrisp. Direct Asahi Gallium GL remains an alternative to
 evaluate if needed, rather than an additional unproven supported backend.
 [Zink](https://docs.mesa3d.org/drivers/zink.html) supplies GL over Vulkan;
 [Mesa Asahi](https://docs.mesa3d.org/drivers/asahi.html) documents the GPU driver.
 
-The newer Servo runtime candidate has actual four-CPU ARM64 guest acceptance:
+The integrated Servo runtime has actual four-CPU ARM64 guest acceptance:
 assertion-enabled SpiderMonkey Ion/GC and four recovered Wasm traps, followed
 by a real software WebView exercising HTML/DOM/JavaScript/layout and exact
 128×96 green pixels with clean shutdown. A configured-profile denial fails
-startup. These are software/VM results; the source union, M2 GPU browser,
-window integration, network/TLS and persistent SQLite remain separate gates.
+startup. Native64 separately qualifies the simple offscreen page on M2 hardware.
+Window integration, network/TLS and persistent SQLite remain separate gates.
+Evidence is in `results/apple-m2/20261110-preflight/servo-m2/native-page-1/`;
+the joint runtime/topology CPU checks are in `joint-servo-topology-0f9/`.
 
 GPU lifetime limits: private page-table/dummy pages remain pinned. The latest
 isolated 80-device run retains 1,175 table pages/22,052,864 static bytes; software VM rows
@@ -313,6 +325,13 @@ and four executables. SMC publication/acknowledgement and reset-domain coverage
 remain unobserved. The integrated private terminal-custody prototype passes39
 CPU guests and preserves admission/resources irreversibly, but ends in
 `ResetHeld`; it supplies no physical reset backend, firmware stop or DMA drain.
+The separate reviewed five-ELF qualification now supports a held prefix with
+no actuator and a reset-after-matching-seal continuation, each with its own
+no-request control. Both retain the original epoch and two-second request
+deadline after a fixed five-second startup allowance. CPU guests and loader
+controls pass; the combined-source packets and physical held trial remain
+separate gates. Platform restart via `phra` is an explicit architectural premise,
+not proof of DMA cessation, reset-domain coverage or reusable RAM.
 
 ## Audio
 
@@ -351,7 +370,15 @@ CPU guests and preserves admission/resources irreversibly, but ends in
   fault-injection, drain, codec, playback or native-high protection proof.
   Native59's separate muted-wake attempt returns `Guard` before attempting the
   PMGR power store. All four wired captures and recovery pass. The exact failed
-  deny/fresh-guard stage needs additional diagnostics; ADMAC wake is unaccepted.
+  deny/fresh-guard stage remains unknown.
+- [x] Native63's separate muted ADMAC power/RO-size prefix passes under the
+  unchanged deny guards. The run completes 20 fresh guard generations. In the
+  54-word before/after snapshot, only the PMGR leaf changes `0x200`→`0x2ff`;
+  AP88 remains `0x76a02`, SID2 TCR remains zero and
+  ERROR_MASK remains zero. Both raw size words are 16,384. Four complete wired
+  captures and recovery pass. Native59's refusal did not recur; its cause is
+  still unknown. This accepts no DMA mapping/start, capture/playback, codec,
+  sample clock, SRAM geometry, electrical mute or protection timing.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -498,8 +525,15 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   receipts agree across two captures. Later config-log streaming exceeds8s;
   watchdog recovery passes. There is no MAP conversion, BME/MSI/RID enabling,
   firmware or RF. This qualifies installation/readback, not all-requester or
-  continuous-reset enforcement. The next epoch observes topology/wrappers
-  through this same controller before passive/reset/RAM work.
+  continuous-reset enforcement.
+- [x] Native63's same-epoch topology continuation passes before the original
+  deadline, with 1.129s remaining. Complete 190-word EROM capture and reread
+  agree; the selected CR4 wrapper reads IOCTL/reset `0x21/0`, and all three D11
+  wrappers read `0/1`. Four complete wired captures and recovery pass. These
+  are guarded observations, not a passive receipt or RAM capacity measurement.
+  The reviewed typed Passive1 kernel prefix is integrated, with no production
+  caller yet. Its bounded waits restore caller DAIF and do not force interrupt
+  delivery. Core mutation, reset and RAM discovery need their own native gates.
 - [ ] Measure installed RAM after a qualified same-session passive sequence.
   EROM apertures are address windows, not capacity. The reference chip reset
   sequence must be reconciled with retained DMA ownership before core stores;
