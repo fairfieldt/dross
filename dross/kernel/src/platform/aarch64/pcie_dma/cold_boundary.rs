@@ -21,7 +21,33 @@ impl TopologyRead {
     pub fn page(self)->Page { self.page }
     pub fn offset(self)->u16 { self.offset }
 }
+use super::cold_passive::{Core, Word, Write, Delay};
+fn passive_page(core:Core)->Page{match core{Core::Cr4=>Page::Cr4,Core::D11_0=>Page::D11_0,Core::D11_1=>Page::D11_1,Core::D11_2=>Page::D11_2}}
+fn core_index(core:Core)->usize{match core{Core::Cr4=>0,Core::D11_0=>1,Core::D11_1=>2,Core::D11_2=>3}}
+fn word_offset(word:Word)->u16{match word{Word::Ioctl=>0x408,Word::Reset=>0x800}}
+/// Source-created wrapper store. No caller-selected address or value.
+#[derive(Clone,Copy,Debug)]
+pub struct PassiveStore{core:Core,write:Write,halt:u32}
+impl PassiveStore{
+    pub fn core(self)->Core{self.core}
+    pub fn write(self)->Write{self.write}
+    pub fn page(self)->Page{passive_page(self.core)}
+    pub fn offset(self)->u16{match self.write{Write::AssertReset|Write::ReleaseReset=>0x800,_=>0x408}}
+    pub fn value(self)->u32{self.write.value(self.core,self.halt).unwrap_or(u32::MAX)}
+    pub fn valid(self)->bool{matches!(self.halt,0|0x20)&&self.write.value(self.core,self.halt).is_some()}
+}
+const PASSIVE_EVENTS:usize=512;
+#[derive(Clone,Copy,Debug)]
+struct PassiveEvent{packed:u64,clock:u64}
+#[derive(Clone,Copy,Debug)]
+pub struct PassiveEvidence{complete:bool,events:usize,audit:usize,attempts:usize,deadline:u64,watermark:u64,error:i64,wrappers:[u32;8],valid:u8}
+impl PassiveEvidence{
+    fn new(deadline:u64)->Self{Self{complete:false,events:0,audit:0,attempts:0,deadline,watermark:0,error:0,wrappers:[0;8],valid:0}}
+    pub fn word(&self,index:u64)->Result<u64,Error>{Ok(match index{0=>self.complete as u64,1=>self.events as u64,2=>self.audit as u64,3=>self.attempts as u64,4=>self.deadline,5=>self.watermark,6=>self.error as u64,7=>PASSIVE_EVENTS as u64,8..=15=>self.wrappers[(index-8)as usize]as u64,16=>self.valid as u64,_=>return Err(Error::OutOfRange)})}
+}
+struct PassiveCapture{summary:PassiveEvidence,events:alloc::vec::Vec<PassiveEvent>,audit:alloc::vec::Vec<u32>}
 pub trait Io: Send {
+    fn passive_store(&mut self,_store:PassiveStore)->Result<(),Error>{Err(Error::NotSupported)}
     fn topology_select(&mut self, _page:Page)->Result<(),Error>{Err(Error::NotSupported)}
     fn topology_read(&mut self, _read:TopologyRead)->Result<u32,Error>{Err(Error::NotSupported)}
     fn now(&mut self) -> u64;
@@ -124,6 +150,10 @@ struct State<I> {
     topology_started: bool,
     topology_capture: Option<TopologyEvidence>,
     topology_sample: Option<Sample>,
+    passive_started:bool,
+    passive_capture:Option<PassiveCapture>,
+    passive_halt:Option<u32>,
+    passive_page:Option<Page>,
 }
 pub struct Controller<I> {
     state: IrqMutex<State<I>>,
@@ -146,6 +176,10 @@ impl<I: Io> Controller<I> {
                 topology_started: false,
                 topology_capture: None,
                 topology_sample: None,
+                passive_started:false,
+                passive_capture:None,
+                passive_halt:None,
+                passive_page:None,
             }),
             scope,
         }
@@ -485,12 +519,17 @@ impl<I: Io> Controller<I> {
         let result=(||{
             Self::guard(&mut s,self.scope,true)?;
             Self::tick(&mut s,self.scope)?;
+            // Passive continuation never repairs an unexpected selector.
+            if s.passive_started{
+                let expected=s.passive_page.ok_or(Error::AccessDenied)?;
+                Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),expected.address(),u32::MAX)?;
+            }
             // Only selector configuration stores; no BAR/core store exists here.
             s.io.topology_select(page)?;
             Self::guard(&mut s,self.scope,true)?;
             Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),page.address(),u32::MAX)
         })();
-        if result.is_err(){s.closed=true;}
+        if result.is_err(){s.closed=true;}else if s.passive_started{s.passive_page=Some(page);}
         result
     }
     /// Single fixed continuation. Every individual access reacquires the close
@@ -567,5 +606,188 @@ impl<I: Io> Controller<I> {
         if result.is_err(){s.closed=true;}
         s.topology_capture=Some(retained);
         result.map(|watermark|(capture,watermark))
+    }
+    pub fn passive_word(&self,index:u64)->Result<u64,Error>{
+        let s=self.state.lock();let p=s.passive_capture.as_ref().ok_or(Error::NotFound)?;
+        match index{
+            32..=543=>p.events.get((index-32)as usize).map(|e|e.packed).ok_or(Error::OutOfRange),
+            1024..=2047=>p.audit.get((index-1024)as usize).map(|v|*v as u64).ok_or(Error::OutOfRange),
+            0x2000..=0x21ff=>p.events.get((index-0x2000)as usize).map(|e|e.clock).ok_or(Error::OutOfRange),
+            0x10000..=0x10005=>s.topology_sample.ok_or(Error::NotFound)?.word(index),
+            _=>p.summary.word(index),
+        }
+    }
+    fn passive_now(&self,c:&ColdContext)->Result<u64,Error>{
+        let mut s=self.state.lock();if !Self::matches(&s,c)||!s.passive_started{return Err(Error::AccessDenied)}
+        Self::tick(&mut s,self.scope)?;Ok(s.last.unwrap())
+    }
+    fn passive_select(&self,c:&ColdContext,core:Core)->Result<(),Error>{
+        let page=passive_page(core);
+        let mut s=self.state.lock();
+        if !Self::matches(&s,c)||!s.passive_started{return Err(Error::AccessDenied)}
+        Self::guard(&mut s,self.scope,true)?;
+        let expected=s.passive_page.ok_or(Error::AccessDenied)?;
+        Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),expected.address(),u32::MAX)?;
+        if expected==page{return Ok(())}
+        drop(s);self.topology_select(c,page)
+    }
+    fn passive_event(s:&mut State<I>,core:Core,kind:u16,operation:u16,raw:u32)->Result<usize,Error>{
+        let clock=s.last.unwrap_or(0);let p=s.passive_capture.as_mut().ok_or(Error::AccessDenied)?;
+        if p.events.len()>=PASSIVE_EVENTS{s.closed=true;return Err(Error::OutOfRange)}
+        let index=p.events.len();let tag=kind|((core_index(core)as u16)<<4)|(operation<<8);
+        p.events.push(PassiveEvent{packed:((tag as u64)<<48)|raw as u64,clock});p.summary.events=p.events.len();Ok(index)
+    }
+    fn passive_event_done(s:&mut State<I>,index:usize,result:Result<(),Error>){
+        let watermark=s.last.unwrap_or(0);let p=s.passive_capture.as_mut().unwrap();
+        let status=match result{Ok(())=>1i16,Err(e)=>e as i16};
+        p.events[index].packed=(p.events[index].packed&!0xffff00000000)|((status as u16 as u64)<<32);
+        p.summary.watermark=watermark;
+        if let Err(e)=result{p.summary.error=e as i64;s.closed=true;}
+    }
+    fn passive_read(&self,c:&ColdContext,core:Core,word:Word)->Result<u32,Error>{
+        self.passive_select(c,core)?;
+        let mut s=self.state.lock();let index=Self::passive_event(&mut s,core,1,match word{Word::Ioctl=>0,Word::Reset=>1},0)?;
+        let page=passive_page(core);
+        let result=(||{
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),page.address(),u32::MAX)?;
+            Self::tick(&mut s,self.scope)?;
+            let clock=s.last.unwrap();s.passive_capture.as_mut().unwrap().events[index].clock=clock;
+            let raw=s.io.topology_read(TopologyRead{page,offset:word_offset(word)})?;
+            s.passive_capture.as_mut().unwrap().events[index].packed|=(1u64<<62)|raw as u64;
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),page.address(),u32::MAX)?;
+            if raw==u32::MAX{return Err(Error::Busy)}
+            if core==Core::Cr4&&word==Word::Ioctl&&s.passive_halt.is_none(){s.passive_halt=Some(raw&0x20);}
+            let wi=core_index(core)*2+usize::from(word==Word::Reset);
+            let p=s.passive_capture.as_mut().unwrap();p.summary.wrappers[wi]=raw;p.summary.valid|=1<<wi;
+            Ok(raw)
+        })();
+        Self::passive_event_done(&mut s,index,result.map(|_|()));result
+    }
+    fn passive_write(&self,c:&ColdContext,core:Core,write:Write)->Result<(),Error>{
+        self.passive_select(c,core)?;
+        let mut s=self.state.lock();
+        let halt=if core==Core::Cr4{s.passive_halt.ok_or(Error::AccessDenied)?}else{0};
+        let store=PassiveStore{core,write,halt};
+        if !store.valid(){s.closed=true;return Err(Error::AccessDenied)}
+        let index=Self::passive_event(&mut s,core,2,write as u16,store.value())?;
+        let result=(||{
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),store.page().address(),u32::MAX)?;
+            Self::tick(&mut s,self.scope)?;
+            // Mark an uncertain store before calling the device adapter.
+            let clock=s.last.unwrap();let p=s.passive_capture.as_mut().unwrap();
+            p.events[index].packed|=1u64<<63;p.events[index].clock=clock;p.summary.attempts+=1;
+            s.io.passive_store(store)?;
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),store.page().address(),u32::MAX)
+        })();Self::passive_event_done(&mut s,index,result);result
+    }
+    fn passive_wait(&self,c:&ColdContext,core:Core,delay:Delay)->Result<(),Error>{
+        let index={let mut s=self.state.lock();Self::passive_event(&mut s,core,3,delay as u16,delay.ns()as u32)?};
+        let result=(||{
+            {let mut s=self.state.lock();Self::guard(&mut s,self.scope,true)?;
+                Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),passive_page(core).address(),u32::MAX)?;}
+            let start=self.passive_now(c)?;let until=start.checked_add(delay.ns()).ok_or(Error::TimedOut)?;
+            let mut complete=false;
+            // Each clock check releases the IRQ/FIQ gate. No host event or
+            // device polling occurs while the gate is held across a wait.
+            for _ in 0..1_000_000{
+                if self.passive_now(c)? >=until{complete=true;break}
+                core::hint::spin_loop();
+            }
+            if !complete{return Err(Error::TimedOut)}
+            let mut s=self.state.lock();Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),passive_page(core).address(),u32::MAX)
+        })();let mut s=self.state.lock();Self::passive_event_done(&mut s,index,result);result
+    }
+    /// Endpoint-local wrapper operations are assumed not to bypass retained
+    /// upstream isolation. This architectural premise is not requester proof.
+    pub fn passive1(&self,c:&ColdContext,not_before:u64)->Result<(PassiveEvidence,u64),Error>{
+        let mut capture=PassiveCapture{summary:PassiveEvidence::new(c.deadline()),events:alloc::vec::Vec::new(),audit:alloc::vec::Vec::new()};
+        capture.events.try_reserve_exact(PASSIVE_EVENTS).map_err(|_|Error::NoMemory)?;
+        capture.audit.try_reserve_exact(super::cold_topology::MAX_WORDS).map_err(|_|Error::NoMemory)?;
+        let qualified={
+            let mut s=self.state.lock();
+            if !Self::matches(&s,c)||!s.finished||s.step!=49||s.passive_started{return Err(Error::AccessDenied)}
+            let t=s.topology_capture.as_ref().ok_or(Error::AccessDenied)?;
+            if !t.complete||t.wrapper_valid!=0xff||t.raw!=t.audit{return Err(Error::AccessDenied)}
+            let qualified=t.qualified.ok_or(Error::AccessDenied)?;
+            s.passive_started=true;s.passive_page=Some(Page::Chip);s.passive_capture=Some(capture);
+            s.last=Some(s.last.unwrap_or(0).max(not_before));qualified
+        };
+        let result=(||{
+            {let mut s=self.state.lock();Self::guard(&mut s,self.scope,true)?;}
+            self.topology_select(c,Page::Chip)?;
+            if self.topology_access(c,TopologyRead{page:Page::Chip,offset:0})?!=super::cold_topology::CHIP
+                ||self.topology_access(c,TopologyRead{page:Page::Chip,offset:0xfc})?!=Page::Erom.address(){return Err(Error::Busy)}
+            self.topology_select(c,Page::Erom)?;
+            let mut io_error=None;
+            let fresh=super::cold_topology::scan(super::cold_topology::CHIP,|index|{
+                let value=match self.topology_access(c,TopologyRead{page:Page::Erom,offset:(index*4)as u16}){Ok(v)=>v,Err(e)=>{io_error=Some(e);return Err(super::cold_topology::Kind::Io)}};
+                let mut s=self.state.lock();let old=s.topology_capture.as_ref().unwrap().raw.get(index).copied();
+                let p=s.passive_capture.as_mut().unwrap();p.audit.push(value);p.summary.audit=p.audit.len();
+                if old!=Some(value){io_error=Some(Error::Busy);return Err(super::cold_topology::Kind::Io)}
+                Ok(value)
+            }).map_err(|_|io_error.unwrap_or(Error::NotSupported))?;
+            if fresh!=qualified{return Err(Error::Busy)}
+            struct Executor<'a,I>{controller:&'a Controller<I>,context:&'a ColdContext}
+            impl<I:Io> super::cold_passive::Executor for Executor<'_,I>{
+                fn now(&mut self)->Result<u64,Error>{self.controller.passive_now(self.context)}
+                fn read(&mut self,c:Core,w:Word)->Result<u32,Error>{self.controller.passive_read(self.context,c,w)}
+                fn write(&mut self,c:Core,w:Write)->Result<(),Error>{self.controller.passive_write(self.context,c,w)}
+                fn wait(&mut self,c:Core,d:Delay)->Result<(),Error>{self.controller.passive_wait(self.context,c,d)}
+            }
+            let floor=self.passive_now(c)?;
+            super::cold_passive::run(&mut Executor{controller:self,context:c},c.deadline(),floor)?;
+            {let mut s=self.state.lock();Self::guard(&mut s,self.scope,true)?;}
+            Ok(())
+        })();
+        let mut s=self.state.lock();let watermark=s.last.unwrap_or(0);
+        let p=s.passive_capture.as_mut().unwrap();p.summary.watermark=watermark;
+        match result{Ok(())=>p.summary.complete=true,Err(e)=>p.summary.error=e as i64}
+        let summary=p.summary;if result.is_err(){s.closed=true;}
+        result.map(|_|(summary,watermark))
+    }
+
+}
+
+#[cfg(test)]
+mod passive_token_tests {
+    use super::*;
+    #[test]
+    fn passive_token_exact_core_word_value_whitelist_and_small_summary() {
+        assert!(core::mem::size_of::<PassiveEvidence>()<=128);
+        for (core,page) in [(Core::Cr4,Page::Cr4),(Core::D11_0,Page::D11_0),
+            (Core::D11_1,Page::D11_1),(Core::D11_2,Page::D11_2)] {
+            for halt in [0,0x20] {
+                for write in [Write::PreReset,Write::AssertReset,Write::InReset,Write::ReleaseReset,Write::FinalIoctl] {
+                    let token=PassiveStore{core,write,halt};
+                    let expected=match(core,write){
+                        (Core::Cr4,Write::PreReset)=>Some((0x408,halt|3)),
+                        (Core::Cr4,Write::AssertReset)=>Some((0x800,1)),
+                        (Core::Cr4,Write::InReset)=>Some((0x408,0x23)),
+                        (Core::Cr4,Write::ReleaseReset)=>Some((0x800,0)),
+                        (Core::Cr4,Write::FinalIoctl)=>Some((0x408,0x21)),
+                        (_,Write::PreReset)=>Some((0x408,0xf)),
+                        (_,Write::AssertReset)=>Some((0x800,1)),
+                        (_,Write::InReset)=>Some((0x408,7)),
+                        _=>None,
+                    };
+                    assert_eq!(token.valid(),expected.is_some());
+                    assert_eq!(token.page(),page);
+                    if let Some((offset,value))=expected{assert_eq!(token.offset(),offset);assert_eq!(token.value(),value);}
+                }
+            }
+            for halt in [1,2,0x21,0x40,0x80,u32::MAX] {
+                for write in [Write::PreReset,Write::AssertReset,Write::InReset,Write::ReleaseReset,Write::FinalIoctl] {
+                    assert!(!PassiveStore{core,write,halt}.valid());
+                }
+            }
+        }
+        for initial in [0,3,0x20,0x23,0xffff_ffdf,0xffff_fffe] {
+            assert_eq!(Write::PreReset.value(Core::Cr4,initial),Some((initial&0x20)|3));
+        }
     }
 }

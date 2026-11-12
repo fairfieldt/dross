@@ -16,7 +16,7 @@ pub struct Window {
     pub base: u64,
 }
 // No mailbox page: RECV0 consumes data. No doorbell/invalidation access in the read set.
-pub const WINDOWS: [Window; 5] = [
+pub const WINDOWS: [Window; 4] = [
     Window {
         name: "control",
         base: 0x27bcc0000,
@@ -24,10 +24,6 @@ pub const WINDOWS: [Window; 5] = [
     Window {
         name: "boot",
         base: 0x27bcc1000,
-    },
-    Window {
-        name: "nvmmu",
-        base: 0x27bce8000,
     },
     Window {
         name: "asc",
@@ -115,7 +111,7 @@ pub struct Qualified {
     _private: (),
 }
 impl Qualified {
-    pub fn windows(&self) -> &'static [Window; 5] {
+    pub fn windows(&self) -> &'static [Window; 4] {
         &WINDOWS
     }
 }
@@ -179,44 +175,68 @@ pub fn inspect(t: &Fdt<'_>) -> Result<Qualified, Error> {
     cells(pmgr, "reg", &[2, 0x3b700000, 0, 0x14000])?;
     cells(pmgr, "#address-cells", &[1])?;
     cells(pmgr, "#size-cells", &[1])?;
-    let powers = property(nvme, "power-domains")?;
-    if powers.len() != 8 {
-        return Err(Error::Link);
-    }
-    let mut ids = [0u32; 2];
-    for (i, (label, reg)) in [("ans", 0x428), ("apcie_st", 0x450)]
-        .into_iter()
-        .enumerate()
+    let mut ids = [0u32; 5];
+    for (i, (label, offset, parents)) in [
+        ("pcie_ref", 0x198, &[][..]),
+        ("imx", 0x1a8, &[][..]),
+        ("apcie", 0x348, &[1usize, 0][..]),
+        ("ans", 0x428, &[1usize][..]),
+        ("apcie_st", 0x450, &[2usize, 3][..]),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        ids[i] = u32::from_be_bytes(powers[i * 4..i * 4 + 4].try_into().unwrap());
-        let path = if i == 0 {
-            "/soc/power-management@23b700000/power-controller@428"
-        } else {
-            "/soc/power-management@23b700000/power-controller@450"
-        };
-        let n = t.find_node(path).ok_or(Error::Link)?;
-        if id(t, n)? != ids[i]
+        let mut matches = pmgr
+            .children()
+            .filter(|n| n.property("label").and_then(|p| p.as_str()) == Some(label));
+        let n = matches.next().ok_or(Error::Link)?;
+        if matches.next().is_some()
             || !enabled(n)
             || !compatible(n, "apple,t8112-pmgr-pwrstate")
             || !compatible(n, "apple,pmgr-pwrstate")
         {
             return Err(Error::Link);
         }
-        let mut name = [0u8; 16];
-        name[..label.len()].copy_from_slice(label.as_bytes());
-        bytes(n, "label", &name[..label.len() + 1])?;
-        cells(n, "reg", &[reg, 4])?;
+        ids[i] = id(t, n)?;
+        cells(n, "reg", &[offset, 4])?;
         cells(n, "#power-domain-cells", &[0])?;
-        if i == 0 {
-            cells(n, "#reset-cells", &[0])?;
+        cells(n, "#reset-cells", &[0])?;
+        let raw = n.property("power-domains").map(|p| p.value).unwrap_or(&[]);
+        if raw.len() != parents.len() * 4
+            || !raw
+                .chunks_exact(4)
+                .zip(parents)
+                .all(|(v, p)| u32::from_be_bytes(v.try_into().unwrap()) == ids[*p])
+        {
+            return Err(Error::Link);
         }
     }
-    if ids[0] == ids[1] {
+    cells(nvme, "power-domains", &[ids[3], ids[4]])?;
+    bytes(nvme, "power-domain-names", b"ans\0apcie0\0")?;
+    cells(nvme, "resets", &[ids[3]])?;
+    cells(sart, "power-domains", &[ids[3]])?;
+    cells(mbox, "power-domains", &[ids[3]])?;
+    Ok(Qualified { _private: () })
+}
+
+/// Fresh loader handoff metadata is necessary, never sufficient authority.
+/// The custodian must bind these tags/digests to the actual current kernel boot.
+pub fn inspect_bound(t: &Fdt<'_>, boot: u64, adt: [u64; 4]) -> Result<Qualified, Error> {
+    let q = inspect(t)?;
+    let n = t.find_node("/chosen").ok_or(Error::Link)?;
+    let epoch = property(n, "dross,ans-boot-epoch")?;
+    if boot == 0 || epoch != boot.to_be_bytes() {
         return Err(Error::Link);
     }
-    bytes(nvme, "power-domain-names", b"ans\0apcie0\0")?;
-    cells(nvme, "resets", &[ids[0]])?;
-    cells(sart, "power-domains", &[ids[0]])?;
-    cells(mbox, "power-domains", &[ids[0]])?;
-    Ok(Qualified { _private: () })
+    let raw = property(n, "dross,ans-adt-sha256")?;
+    if raw.len() != 32
+        || adt == [0; 4]
+        || !raw
+            .chunks_exact(8)
+            .zip(adt)
+            .all(|(b, v)| b == v.to_be_bytes())
+    {
+        return Err(Error::Link);
+    }
+    Ok(q)
 }

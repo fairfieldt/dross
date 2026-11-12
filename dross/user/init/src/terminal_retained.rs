@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Distinct private terminal custody transaction. The reset gate is permanently
-//! held here; this does not extend the RAM-only restart inventory or ordinary stop.
+//! held by default; a separate five-ELF qualification can delegate the sole SMC
+//! actuator after a matching owner seal. Ordinary stop and RAM inventory stay separate.
 use super::Args;
 use alloc::{string::String, vec::Vec};
 use core::mem::ManuallyDrop;
@@ -20,6 +21,8 @@ struct Owner {
     agx: Handle,
     agx_child: Option<Handle>,
     blocked: bool,
+    qualification: bool,
+    reset_after_seal: bool,
     planned: u8,
     launched: u8,
     ready: bool,
@@ -57,6 +60,22 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
     if !requested {
         return;
     }
+    let qualification = conf.lines().any(|line| {
+        let mut w = line.split_whitespace();
+        w.next() == Some("native")
+            && w.next() == Some("power-terminalcheck")
+            && w.any(|v| v == "%qualification-profile=agx-five-elf-v1")
+    });
+    let reset_after_seal = conf.lines().any(|line| {
+        let mut w = line.split_whitespace();
+        w.next() == Some("native")
+            && w.next() == Some("powerd")
+            && w.any(|v| {
+                v.strip_prefix('@')
+                    .and_then(|v| v.split_once('='))
+                    .is_some_and(|(_, v)| v == "sealed-smc-restart")
+            })
+    });
     let mut blocked = b.value_u64("apple-smc-chip") != Some(0x8112)
         || b.value("apple-smc-board") != Some("apple,j413")
         || b.handle("module/unixd").is_some()
@@ -65,6 +84,7 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
         || b.handles
             .iter()
             .any(|(name, _)| name.starts_with("module/test-"));
+    blocked |= reset_after_seal && !qualification;
     let mut planned = 0;
     for line in conf.lines() {
         let mut w = line.split_whitespace();
@@ -111,6 +131,8 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
             agx,
             agx_child: Some(agx_child),
             blocked,
+            qualification,
+            reset_after_seal,
             planned,
             launched: 0,
             ready: false,
@@ -149,7 +171,9 @@ pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
             o.blocked = true;
         }
         let allowed: &[&str] = match bit {
+            1 if o.reset_after_seal => &["mailbox", "sram", "gpio", "power", "ready", "restart"],
             1 => &["mailbox", "sram", "gpio", "power", "ready"],
+            2 if o.reset_after_seal => &["smc", "terminal-control", "ready", "sealed-smc-restart"],
             2 => &["smc", "terminal-control", "ready"],
             4 => &["hardware", "factory"],
             _ => &["control"],
@@ -182,7 +206,9 @@ pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
             }
         }
         let required = match bit {
+            1 if o.reset_after_seal => 63,
             1 => 31,
+            2 if o.reset_after_seal => 11,
             2 => 3,
             4 => 3,
             _ => 1,
@@ -202,11 +228,32 @@ pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
                 ]
                 .contains(&key.as_str()),
                 4 => key == "mode" && value == "serve",
+                8 if o.qualification => {
+                    (key == "qualification-profile" && value == "agx-five-elf-v1")
+                        || (key == "qualification-mode" && value == "no-request-control")
+                }
                 _ => false,
             };
             if !allowed {
                 o.blocked = true;
             }
+        }
+        if bit == 8
+            && o.qualification
+            && (args
+                .values
+                .iter()
+                .filter(|(k, v)| k == "qualification-profile" && v == "agx-five-elf-v1")
+                .count()
+                != 1
+                || args
+                    .values
+                    .iter()
+                    .filter(|(k, _)| k == "qualification-mode")
+                    .count()
+                    > 1)
+        {
+            o.blocked = true;
         }
         if bit == 4
             && args

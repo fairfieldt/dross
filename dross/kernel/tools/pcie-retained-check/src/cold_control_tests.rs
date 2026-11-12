@@ -402,6 +402,11 @@ mod begin_clock {
         clock_reads: usize,
         checks: usize,
         begin_args: Option<[u64; 6]>,
+        topology_args: Option<[u64;6]>,
+        topology_watermark:u64,
+        regress_topology_entry:bool,
+        regress_topology_clock:bool,
+        diagnostics:usize,
     }
     struct Transport {
         process: Arc<crate::Process>,
@@ -429,6 +434,13 @@ mod begin_clock {
             floor: u64,
         ) -> Result<u64, Error> {
             let args = abi::arguments(*h as u64, op, epoch, arg, index, floor);
+            if op==abi::INFO || op==abi::WORD || op==abi::FAULT || op==abi::TOPOLOGY_WORD{
+                self.history.borrow_mut().diagnostics+=1;
+            }
+            if op==abi::TOPOLOGY{
+                self.history.borrow_mut().topology_args=Some(args);
+                if self.history.borrow().regress_topology_entry{self.device.lock().unwrap().now=floor-2;}
+            }
             if op == abi::BEGIN {
                 self.history.borrow_mut().begin_args = Some(args)
             }
@@ -439,6 +451,7 @@ mod begin_clock {
                 self.device.lock().unwrap().now = self.history.borrow().watermark + 1;
             }
             let result = current(&self.process, || syscall::call(&self.process, args));
+            if op==abi::TOPOLOGY{if let Ok(watermark)=result{self.history.borrow_mut().topology_watermark=watermark;}}
             if op == abi::BEGIN && result.is_ok() {
                 let cached = current(&self.process, || {
                     syscall::call(
@@ -466,6 +479,11 @@ mod begin_clock {
             if n == 0 {
                 return history.floor;
             }
+            if history.regress_topology_clock && history.topology_watermark!=0{
+                let floor=history.topology_args.unwrap()[5];
+                history.rewind=floor+(history.topology_watermark-floor)/2;
+                return history.rewind;
+            }
             if self.regress_return && n == 1 {
                 history.rewind = history.floor + (history.watermark - history.floor) / 2;
                 return history.rewind;
@@ -477,6 +495,9 @@ mod begin_clock {
         }
         fn check(&mut self) -> Result<u64, Error> {
             self.caller.check()
+        }
+        fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+            self.caller.topology(floor,deadline)
         }
     }
     fn engine(
@@ -569,6 +590,49 @@ mod begin_clock {
                 assert!(bridge.controller.closed());
             }
             assert_eq!(io_counts(&d).1,49);
+        }
+    }
+
+    #[test]
+    fn coupled_engine_topology_marshalling_and_clock_history_precede_diagnostics_or_success(){
+        for mode in 0..4{
+            let (_,bridge,p,d,_,h)=fixture();
+            *bridge.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();
+            let history=Rc::new(RefCell::new(History{floor:1,..History::default()}));
+            let caller=client::Caller::new(h,Transport{process:p,device:d.clone(),history:history.clone()}).unwrap();
+            let mut e=user::Engine::new(Hardware{caller,device:d.clone(),history:history.clone(),regress_return:false});
+            e.begin_cold_deny(DEADLINE).unwrap();
+            history.borrow_mut().diagnostics=0;
+            history.borrow_mut().regress_topology_entry=mode==1;
+            history.borrow_mut().regress_topology_clock=mode==3;
+            if mode==2{bridge.signals.return_regress.store(4,Ordering::Release);}
+            let before=io_counts(&d);
+            let result=e.qualify_cold_topology(DEADLINE);
+            let hist=history.borrow();
+            let args=hist.topology_args.unwrap();
+            assert_eq!(&args[..5],&[h as u64,abi::TOPOLOGY,1,0,0]);
+            assert!(args[5]>0 && args[5]<DEADLINE);
+            assert_eq!(hist.checks,1);
+            assert_eq!(hist.diagnostics,0);
+            if mode==0{
+                assert_eq!(result,Ok(1));assert_eq!(e.phase(),user::Phase::ColdTopologyQualified);
+            }else{
+                assert!(result.is_err());assert_eq!(e.phase(),user::Phase::ColdTopologyObserving);
+                if mode==1{
+                    assert_eq!(io_counts(&d),before);assert_eq!(bridge.signals.topology_ops.load(Ordering::Acquire),0);
+                }
+                if mode==2{
+                    let returned=bridge.signals.returned.lock().unwrap().unwrap();
+                    assert_eq!(io_counts(&d),(returned.reads,returned.stores));
+                }
+                if mode==3{
+                    assert!(args[5]<hist.rewind && hist.rewind<hist.topology_watermark);
+                    assert_eq!(result.unwrap_err().fault,user::Fault::Clock);
+                }
+            }
+            assert_eq!(io_counts(&d).1,49);
+            drop(hist);
+            let after=io_counts(&d);assert!(e.qualify_cold_topology(DEADLINE).is_err());assert_eq!(io_counts(&d),after);
         }
     }
 
@@ -848,6 +912,9 @@ fn topology_review_evidence_uses_only_four_prereserved_fallible_allocations(){
         let (_,b,p,d,_,_,floor)=topology_fixture();
         let context=b.signals.context.lock().unwrap().as_ref().unwrap().clone();
         d.lock().unwrap().read_trace.reserve(500_000);
+        // Exclude the host fixture mutex's first-lock allocation from the
+        // production evidence-reservation count.
+        drop(b.signals.wrappers.lock().unwrap());
         if fail_after_load{review_inject(b,8,InjectionMoment::Loaded,TopologyDrift::Expiry);}
         let mut result=None;
         let allocations=crate::allocation_count(||{
@@ -897,4 +964,186 @@ fn topology_review_pending_raw_sample_survives_cpu_guard_unwind_without_capture_
     assert_eq!(g.cached_info(&p,4),Ok(abi::PHASE_DENY_ONLY));
     // Host unwind is a diagnostic fixture, not a native fault recovery path.
     b.controller.close();
+}
+
+fn passive_call(p:&Arc<crate::Process>,h:u32,floor:u64)->Result<u64,Error>{
+    current(p,||syscall::call(p,abi::arguments(h as u64,abi::PASSIVE1,1,0,0,floor)))
+}
+fn passive_fixture(alternate:bool)->(&'static Bridge,Arc<crate::Process>,Arc<Mutex<Device>>,u32,u64){
+    let (_,b,p,d,_,h,floor)=topology_fixture();
+    if alternate{*b.signals.wrappers.lock().unwrap()=[(1,0),(0,0),(0,0),(0,0)];}
+    let floor=topology_call(&p,h,floor).unwrap();
+    (b,p,d,h,floor)
+}
+fn passive_stores(b:&Bridge)->Vec<(crate::cold_boundary::Page,u16,u32)>{
+    b.signals.passive_events.lock().unwrap().iter().filter_map(|e|match e{PassiveEvent::Store(page,offset,value)=>Some((*page,*offset,*value)),_=>None}).collect()
+}
+fn passive_word(p:&Arc<crate::Process>,h:u32,index:u64)->Result<u64,Error>{call(p,h,abi::PASSIVE_WORD,1,0,index)}
+#[test]
+fn passive1_actual_syscall_runs_full_cr4_reset_and_both_d11_source_branches_without_enabling(){
+    use crate::cold_boundary::Page::*;
+    for alternate in [false,true]{
+        let (b,p,d,h,floor)=passive_fixture(alternate);
+        let watermark=passive_call(&p,h,floor).unwrap();assert!(watermark>floor && watermark<DEADLINE);
+        assert_eq!(call(&p,h,abi::INFO,1,0,4),Ok(abi::PHASE_PASSIVE1));
+        assert_eq!(call(&p,h,abi::INFO,1,0,3),Ok(DEADLINE));
+        assert_eq!(*b.signals.wrappers.lock().unwrap(),[(0x21,0),(7,1),(7,1),(7,1)]);
+        let mut expected=vec![(Cr4,0x408,if alternate{3}else{0x23}),(Cr4,0x800,1),(Cr4,0x408,0x23),(Cr4,0x800,0),(Cr4,0x408,0x21)];
+        for page in [D11_0,D11_1,D11_2]{
+            if alternate{expected.extend([(page,0x408,0xf),(page,0x800,1)]);}
+            expected.push((page,0x408,7));
+        }
+        assert_eq!(passive_stores(b),expected);
+        assert_eq!(passive_word(&p,h,0),Ok(1));assert_eq!(passive_word(&p,h,3),Ok(expected.len() as u64));
+        assert_eq!(io_counts(&d).1,49);assert!(d.lock().unwrap().ptes.is_empty());assert_eq!(d.lock().unwrap().table_calls,0);
+        let before=io_counts(&d);let events=b.signals.passive_events.lock().unwrap().len();
+        assert!(passive_call(&p,h,watermark).is_err());assert_eq!(io_counts(&d),before);assert_eq!(b.signals.passive_events.lock().unwrap().len(),events);
+    }
+}
+#[test]
+fn passive1_requires_topology_phase_exact_owner_slot_epoch_and_reserved_operands(){
+    let (_,_,p,d,_,h,floor)=topology_fixture();
+    let before=io_counts(&d);assert!(passive_call(&p,h,floor).is_err());assert_eq!(io_counts(&d),before);
+    let (b,p,d,h,floor)=passive_fixture(false);let before=io_counts(&d);
+    for (epoch,arg,index) in [(0,0,0),(2,0,0),(1,1,0),(1,0,1),(1,0x18130408,0x21),(1,0x18130800,0),(1,0,0x18130000)]{
+        assert!(current(&p,||syscall::call(&p,abi::arguments(h as u64,abi::PASSIVE1,epoch,arg,index,floor))).is_err());
+    }
+    let alias={let mut t=p.handles.lock();let entry=t.get(h).unwrap().clone();t.insert(entry).unwrap()};
+    assert!(passive_call(&p,alias,floor).is_err());
+    let other=crate::Process::new(p.account.clone());
+    assert!(current(&other,||syscall::call(&p,abi::arguments(h as u64,abi::PASSIVE1,1,0,0,floor))).is_err());
+    p.handles.lock().get_mut(h).unwrap().rights=rights::READ;
+    assert!(passive_call(&p,h,floor).is_err());assert_eq!(io_counts(&d),before);assert!(passive_stores(b).is_empty());
+}
+#[test]
+fn passive1_clock_history_crosses_entry_and_return_hooks_without_late_access(){
+    for mode in 0..3{
+        let (b,p,d,h,floor)=passive_fixture(false);let before=io_counts(&d);
+        if mode==0{d.lock().unwrap().now=floor-2;}
+        if mode==1{b.signals.regress.store(5,Ordering::Release);}
+        if mode==2{b.signals.return_regress.store(5,Ordering::Release);}
+        assert!(passive_call(&p,h,floor).is_err());assert!(b.controller.closed());assert_eq!(io_counts(&d).1,before.1);
+        if mode==0{assert_eq!(io_counts(&d),before);}
+        if mode<2{assert!(passive_stores(b).is_empty());}
+        else{let r=b.signals.returned.lock().unwrap().unwrap();assert_eq!(io_counts(&d),(r.reads,r.stores));}
+    }
+}
+#[test]
+fn passive1_every_transport_operation_failure_late_raw_or_regression_seals_without_retry(){
+    let (b,p,_,h,floor)=passive_fixture(true);passive_call(&p,h,floor).unwrap();
+    let events=b.signals.passive_events.lock().unwrap().clone();
+    for mode in 0..3{
+        for at in 0..events.len(){
+            let (b,p,d,h,floor)=passive_fixture(true);
+            match mode{0=>b.signals.passive_fail.store(at,Ordering::Release),1=>b.signals.passive_late.store(at,Ordering::Release),_=>b.signals.passive_clock_regress.store(at,Ordering::Release)}
+            assert!(passive_call(&p,h,floor).is_err(),"mode={mode} at={at} {:?}",events[at]);
+            assert!(b.controller.closed());assert_eq!(b.signals.passive_events.lock().unwrap().len(),at+1);
+            assert_eq!(io_counts(&d).1,49);let before=io_counts(&d);let retained=p.account.stats()[0];
+            assert!(passive_call(&p,h,floor).is_err());assert_eq!(io_counts(&d),before);assert_eq!(p.account.stats()[0],retained);
+            assert_eq!(passive_word(&p,h,0),Ok(0));
+            assert_eq!(passive_word(&p,h,3),Ok(passive_stores(b).len() as u64));
+            let recorded=passive_word(&p,h,1).unwrap();
+            if let PassiveEvent::Read(_,_,raw)=events[at]{
+                if mode!=0{
+                    if recorded==0{
+                        assert_eq!(passive_word(&p,h,0x10002),Ok(1));
+                        assert_eq!(passive_word(&p,h,0x10003),Ok(raw as u64));
+                        assert_eq!(passive_word(&p,h,0x10004),Ok(2));
+                    }else{
+                        let packed=passive_word(&p,h,32+recorded-1).unwrap();
+                        assert_eq!((packed>>48)&0xf,1);assert_ne!(packed&(1<<62),0);
+                        assert_eq!(packed as u32,raw);assert!(((packed>>32)as i16)<0);
+                    }
+                }
+            }
+            if matches!(events[at],PassiveEvent::Store(..)){
+                let packed=passive_word(&p,h,32+recorded-1).unwrap();
+                assert_eq!((packed>>48)&0xf,2);assert_ne!(packed&(1<<63),0);
+                assert!(((packed>>32)as i16)<0);
+                assert!(passive_word(&p,h,0x2000+recorded-1).unwrap()<DEADLINE);
+            }
+        }
+    }
+}
+#[test]
+fn passive1_guard_drift_after_each_store_stops_before_any_next_core_access(){
+    let (b,p,_,h,floor)=passive_fixture(true);passive_call(&p,h,floor).unwrap();
+    let events=b.signals.passive_events.lock().unwrap().clone();
+    for (at,event) in events.iter().enumerate(){
+        if !matches!(event,PassiveEvent::Store(..)){continue;}
+        let (b,p,d,h,floor)=passive_fixture(true);b.signals.passive_guard_drift.store(at,Ordering::Release);
+        assert!(passive_call(&p,h,floor).is_err());assert!(b.controller.closed());
+        assert_eq!(b.signals.passive_events.lock().unwrap().len(),at+1);assert_eq!(io_counts(&d).1,49);
+    }
+}
+#[test]
+fn passive1_slot_loss_and_observed_reserved_source_prevent_all_core_stores(){
+    for mode in 0..3{
+        let (b,p,d,h,floor)=passive_fixture(false);
+        match mode{0=>{syscall::close_handle(&p,h).unwrap();},1=>{b.signals.pending.store(782,Ordering::Release);},_=>{p.dying.store(true,Ordering::Release);}}
+        let before=io_counts(&d);assert!(passive_call(&p,h,floor).is_err());assert_eq!(io_counts(&d),before);assert!(passive_stores(b).is_empty());
+    }
+}
+#[test]
+fn passive1_wait_releases_controller_close_gate_and_original_deadline_is_not_renewed(){
+    let (b,p,d,h,floor)=passive_fixture(false);
+    b.signals.passive_pause_wait.store(true,Ordering::Release);
+    let worker=std::thread::spawn(move||{
+        let start=std::time::Instant::now();
+        while !b.signals.passive_wait_seen.load(Ordering::Acquire) && start.elapsed()<std::time::Duration::from_secs(2){std::thread::yield_now();}
+        let saw_wait=b.signals.passive_wait_seen.load(Ordering::Acquire);
+        b.controller.close();saw_wait
+    });
+    assert_eq!(passive_call(&p,h,floor),Err(Error::AccessDenied));assert!(worker.join().unwrap());
+    assert!(b.controller.closed());assert!(passive_stores(b).len()<8);assert_eq!(io_counts(&d).1,49);
+}
+#[test]
+fn passive1_bounded_assertion_and_release_poll_exhaustion_never_report_success(){
+    for stuck in [1,2]{
+        let (b,p,d,h,floor)=passive_fixture(false);b.signals.passive_stuck.store(stuck,Ordering::Release);
+        assert!(passive_call(&p,h,floor).is_err());assert!(b.controller.closed());
+        let events=b.signals.passive_events.lock().unwrap();assert!(events.len()<512);
+        assert_eq!(io_counts(&d).1,49);assert_eq!(passive_word(&p,h,0),Ok(0));
+    }
+}
+
+#[test]
+fn passive1_original_deadline_and_clock_regression_inside_wait_stop_before_inreset_store(){
+    for mode in [1,2]{
+        let (b,p,d,h,floor)=passive_fixture(false);b.signals.passive_wait_failure.store(mode,Ordering::Release);
+        assert!(passive_call(&p,h,floor).is_err());assert!(b.signals.passive_wait_seen.load(Ordering::Acquire));
+        assert!(b.controller.closed());assert_eq!(passive_stores(b).len(),2);assert_eq!(io_counts(&d).1,49);
+        assert_eq!(call(&p,h,abi::INFO,1,0,3),Ok(DEADLINE));assert_eq!(passive_word(&p,h,0),Ok(0));
+    }
+}
+
+#[test]
+fn passive1_fresh_complete_erom_audit_rejects_stale_topology_before_any_core_store(){
+    for mode in 0..4{
+        let (b,p,d,h,floor)=passive_fixture(false);
+        {let mut words=b.signals.topology_words.lock().unwrap();match mode{
+            0=>words[1]^=1<<24,
+            1=>words[3]^=0x1000,
+            2=>words.truncate(153),
+            _=>{let last=words.len()-1;words[last]=0;},
+        }}
+        assert!(passive_call(&p,h,floor).is_err());assert!(b.controller.closed());assert!(passive_stores(b).is_empty());
+        assert_eq!(io_counts(&d).1,49);assert_eq!(passive_word(&p,h,0),Ok(0));
+    }
+}
+
+#[test]
+fn passive1_power_link_bar_selector_and_dart_drift_after_wrapper_load_and_store_stop(){
+    let (b,p,_,h,floor)=passive_fixture(false);passive_call(&p,h,floor).unwrap();
+    let events=b.signals.passive_events.lock().unwrap().clone();
+    let read=events.iter().position(|e|matches!(e,PassiveEvent::Read(crate::cold_boundary::Page::Cr4,0x408,_))).unwrap();
+    let store=events.iter().position(|e|matches!(e,PassiveEvent::Store(..))).unwrap();
+    for at in [read,store]{
+        for drift in [TopologyDrift::Power,TopologyDrift::Link,TopologyDrift::Bar,TopologyDrift::Dart,TopologyDrift::Selector]{
+            let (b,p,d,h,floor)=passive_fixture(false);review_inject(b,at,InjectionMoment::Loaded,drift);
+            assert!(passive_call(&p,h,floor).is_err(),"{at} {drift:?}");assert!(b.controller.closed());
+            assert_eq!(b.signals.passive_events.lock().unwrap().len(),at+1);assert_eq!(io_counts(&d).1,49);
+            assert_eq!(passive_word(&p,h,0),Ok(0));
+        }
+    }
 }
