@@ -44,3 +44,5 @@ pub mod bundle;
 pub mod qmp;
 #[cfg(test)]
 mod qmp_tests;
+
+pub mod immutable;

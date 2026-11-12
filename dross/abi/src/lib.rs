@@ -28,6 +28,9 @@ pub mod sys {
     /// (opaque GPU PowerLease WRITE, ENSURE_GX_RETENTION=0, 0,0,0,0).
     /// Fixed retention-bit operation; no arbitrary clock register/power value.
     pub const GPU_GX_CONTROL:u64=121;
+    /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
+    /// Status only; the authenticated session remains kernel-owned until reset.
+    pub const MSS_START: u64 = 122;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

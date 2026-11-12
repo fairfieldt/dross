@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Fixed ABI122 backend. No registration/dispatch or physical call is wired here.
+//! Fixed status-only ABI122 backend. No transport/public epoch is returned.
 use super::{
     qcom_mss_assign::Assignments,
     qcom_mss_io::Mmio,
@@ -19,7 +19,6 @@ use dross_abi::Error;
 use qcom_mss::{
     self as mss,
     assign::{Assignment, Range},
-    bundle::Bundle,
     reset,
     smp2p::Receiver,
     startup::{self, Power, Progress, Startup},
@@ -77,14 +76,17 @@ impl Backend {
     }
     fn prepare_steps(&mut self) -> mss::Result<()> {
         self.valid()?;
+        crate::println!("qcom-mss: proxy clocks");
         power::mss_proxy_clocks(&self.owned.process, &self.owned.power)
             .map_err(|_| mss::Error::Backend)?;
         self.valid()?;
+        crate::println!("qcom-mss: reset clocks");
         power::mss_reset_clocks(&self.owned.process, &self.owned.power)
             .map_err(|_| mss::Error::Backend)?;
         let baseline = self.owned.smem.snapshot_remote(self.owned.epoch)?;
         self.owned.receiver = Some(unsafe { Receiver::before_boot(self.owned.epoch, baseline) }?);
         let mut reset = unsafe { reset::Reset::new() };
+        crate::println!("qcom-mss: reset/host SMP2P428");
         let mut initialized = false;
         let mut completed = false;
         for _ in 0..1_000_000 {
@@ -118,6 +120,7 @@ impl Backend {
             return Err(mss::Error::Deadline);
         }
         self.valid()?;
+        crate::println!("qcom-mss: reset complete/active clocks");
         unsafe { power::mss_reset_completed(&self.owned.process, &self.owned.power) }
             .map_err(|_| mss::Error::Backend)?;
         power::mss_active_clocks(&self.owned.process, &self.owned.power)
@@ -134,6 +137,7 @@ impl Backend {
             return Err(mss::Error::State);
         }
         let deadline = self.owned.deadline;
+        crate::println!("qcom-mss: confirm MBA HLOS->Q6");
         unsafe { self.owned.assign.confirm_mba_to_q6(deadline) }?;
         self.valid()?;
         if self
@@ -144,6 +148,7 @@ impl Backend {
         {
             return Err(mss::Error::State);
         }
+        crate::println!("qcom-mss: confirm MBA Q6->HLOS");
         unsafe { self.owned.assign.confirm_mba_to_hlos(deadline) }?;
         self.valid()?;
         Ok(())
@@ -195,10 +200,9 @@ impl startup::Backend for Backend {
     }
     fn complete_running(&mut self) -> mss::Result<()> {
         self.valid()?;
-        let epoch = unsafe { wcn3990::smem_owner::Epoch::authenticated_glink(self.owned.epoch) }
-            .map_err(|_| mss::Error::Epoch)?;
-        let glink = Glink::attach(&self.owned.smem, epoch).map_err(|_| mss::Error::Backend)?;
-        self.owned.glink = Some(glink);
+        // First startup is status-only. No descriptor478/FIFO479 publication or
+        // transport epoch is granted by firmware authentication. A separately
+        // reviewed transport activation must establish that custody later.
         self.owned
             .guard
             .complete_after_healthy_operation()
@@ -226,17 +230,68 @@ impl startup::Backend for Backend {
         Ok(effects.events())
     }
 }
+fn validate_input_backing(input: &Memory) -> Result<(), Error> {
+    // Metadata-only PFN inspection before reading immutable bytes. An input
+    // module must not alias the protected output/SMEM reservations whose access
+    // receipts do not exist yet. No target page is dereferenced here.
+    let pages = input.size().div_ceil(4096);
+    for index in 0..pages {
+        let physical = input.page_phys(index as usize);
+        let end = physical.checked_add(4096).ok_or(Error::OutOfRange)?;
+        for (base, bytes) in [
+            (mss::MBA_BASE, mss::MBA_BYTES),
+            (mss::MPSS_BASE, mss::MPSS_BYTES),
+            (0x86000000, 0x200000),
+            (0x8df00000, 0x100000),
+        ] {
+            if physical < base + bytes && base < end {
+                return Err(Error::AccessDenied);
+            }
+        }
+    }
+    Ok(())
+}
 fn convert(_: mss::Error) -> Error {
     Error::Busy
+}
+/// Honor the source FSM's poll interval without repeatedly allocating/reading
+/// remote SMEM during the wait. No hardware access is performed here. The next
+/// service_events checks the sticky IRQ plus current SMP2P before any effect.
+fn wait_before_poll(
+    wake_us: u64,
+    deadline_ns: u64,
+    mut clock: impl FnMut() -> u64,
+) -> mss::Result<()> {
+    let wake_ns = wake_us.checked_mul(1000).ok_or(mss::Error::Overflow)?;
+    let mut previous = clock();
+    for _ in 0..1_000_000 {
+        let now = clock();
+        if now < previous {
+            return Err(mss::Error::Epoch);
+        }
+        if now >= deadline_ns {
+            return Err(mss::Error::Deadline);
+        }
+        if now >= wake_ns {
+            return Ok(());
+        }
+        previous = now;
+        core::hint::spin_loop();
+    }
+    Err(mss::Error::Deadline)
 }
 /// Root dispatch must first validate the fixed MSS_START authority, process
 /// WRITE rights and exactly immutable MBA/bundle handles. No PA/PAS/VMID operand.
 pub(super) fn start(
     process: &Arc<Process>,
-    _authority: &Resource,
+    authority: &Resource,
     mba: Arc<Memory>,
     bundle: Arc<Memory>,
-) -> Result<u64, Error> {
+) -> Result<(), Error> {
+    // The backend repeats authority validation before lease/QMP observation.
+    // Rights are checked by the syscall boundary; Resource itself stores none.
+    if authority.kind != crate::resource::Kind::MssStart { return Err(Error::WrongType); }
+    if authority.base != 1 || authority.size != 1 { return Err(Error::AccessDenied); }
     let power = power::mss_lease_for(process)?;
     power.verify_mss_owner(process)?;
     let resources = power::mss_resources(process, &power)?;
@@ -247,21 +302,28 @@ pub(super) fn start(
         return Err(Error::Busy);
     }
     if !mba.is_immutable()
+        || mba.writable()
         || !bundle.is_immutable()
+        || bundle.writable()
         || mba.size() == 0
         || mba.size() > 1 << 20
         || bundle.size() > mss::bundle::MAX_BYTES as u64
     {
         return Err(Error::InvalidArgs);
     }
+    validate_input_backing(&mba)?;
+    validate_input_backing(&bundle)?;
     let mut mba_bytes = vec![0; mba.size() as usize];
     mba.read(0, &mut mba_bytes)?;
     let mut bundle_bytes = vec![0; bundle.size() as usize];
     bundle.read(0, &mut bundle_bytes)?;
-    let firmware = Bundle::parse(&bundle_bytes)
+    let mba_image = mss::immutable::mba(&mba_bytes).map_err(convert)?;
+    let firmware = mss::immutable::modem(&bundle_bytes)
         .map_err(convert)?
-        .firmware(&mba_bytes)
+        .firmware(mba_image)
         .map_err(convert)?;
+    drop(bundle_bytes);
+    drop(mba_bytes);
     let metadata = Arc::new(Memory::dma_noncached(firmware.metadata_allocation_bytes())?);
     let guard = qcom_watchdog_runtime::borrow_mss()?;
     let deadline = guard.deadline();
@@ -301,32 +363,108 @@ pub(super) fn start(
             epoch,
         }),
     };
-    backend.prepare().map_err(convert)?;
+    crate::println!("qcom-mss: admitted finite startup deadline_ns={deadline}");
+    if let Err(error) = backend.prepare() {
+        crate::println!("qcom-mss: preparation failed {error:?}; owners retained");
+        return Err(convert(error));
+    }
     let startup = unsafe { Startup::from_prepared_epoch(backend, firmware, range, epoch) }
         .map_err(convert)?;
     let mut session = Box::new(Session { startup, epoch });
+    let mut reported = None;
     for _ in 0..1_000_000 {
-        if session.startup.service_events().is_err() {
+        if let Err(error) = session.startup.service_events() {
+            crate::println!(
+                "qcom-mss: events failed phase={:?} {error:?}; owners retained",
+                session.startup.phase()
+            );
             *RETAINED.lock() = Some(session);
             return Err(Error::Busy);
+        }
+        let phase = session.startup.phase();
+        if reported != Some(phase)
+            && matches!(
+                phase,
+                startup::Phase::StageMba
+                    | startup::Phase::ProgramMba
+                    | startup::Phase::Pbl
+                    | startup::Phase::MbaReady
+                    | startup::Phase::MetadataAuth
+                    | startup::Phase::MpssShared
+                    | startup::Phase::ImageAuth
+                    | startup::Phase::StartReady
+                    | startup::Phase::MbaToHlos
+            )
+        {
+            crate::println!("qcom-mss: phase {phase:?}");
+            reported = Some(phase);
         }
         match session.startup.step(crate::time::now_ns() / 1000) {
             Progress::Running => {
                 let completed = session.startup.complete_running().map_err(convert);
                 *RETAINED.lock() = Some(session);
                 completed?;
-                return Ok(epoch);
+                crate::println!("qcom-mss: authentication4/fresh-ready; private session retained");
+                return Ok(());
             }
-            Progress::Quarantined(_) => {
+            Progress::Quarantined(error) => {
+                crate::println!("qcom-mss: failed phase={phase:?} {error:?}; owners retained");
                 *RETAINED.lock() = Some(session);
                 return Err(Error::Busy);
+            }
+            Progress::Waiting { wake_at_us } => {
+                if let Err(error) = wait_before_poll(wake_at_us, deadline, crate::time::now_ns) {
+                    crate::println!(
+                        "qcom-mss: wait failed phase={phase:?} {error:?}; owners retained"
+                    );
+                    session.startup.quarantine_external();
+                    *RETAINED.lock() = Some(session);
+                    return Err(convert(error));
+                }
             }
             _ => core::hint::spin_loop(),
         }
     }
     session.startup.quarantine_external();
+    crate::println!("qcom-mss: step ceiling; owners retained");
     *RETAINED.lock() = Some(session);
     Err(Error::TimedOut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn poll_wait_obeys_source_interval_absolute_deadline_and_stopped_clock_bound() {
+        let mut now = 0;
+        let mut samples = 0;
+        assert_eq!(
+            wait_before_poll(1000, 2_000_000, || {
+                samples += 1;
+                now += 100_000;
+                now
+            }),
+            Ok(())
+        );
+        assert!(now >= 1_000_000 && samples < 20);
+        assert_eq!(
+            wait_before_poll(1000, 500_000, || 500_000),
+            Err(mss::Error::Deadline)
+        );
+        assert_eq!(
+            wait_before_poll(1, 2_000_000, || 0),
+            Err(mss::Error::Deadline)
+        );
+        let mut values = [100, 99].into_iter();
+        assert_eq!(
+            wait_before_poll(1, 2_000_000, || values.next().unwrap()),
+            Err(mss::Error::Epoch)
+        );
+        assert_eq!(
+            wait_before_poll(u64::MAX, u64::MAX, || 0),
+            Err(mss::Error::Overflow)
+        );
+    }
 }
 
 fn with_glink<T>(

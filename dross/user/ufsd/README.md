@@ -133,3 +133,15 @@ latches status with interrupts masked, as UFSHCI says a controller does, where U
 Phases 3 and 6 have the rest: which partitions share a logical unit, whether a phone's backup GPT sits at the end (if not, this
 refuses), and whether READ CAPACITY and the unit descriptor agree. Then link startup, real timing, the device's reset, and
 everything in `qcom.rs`.
+
+## Finite OnePlus6 SCSI qualification
+
+`ufsd-sdm845-scsi-check` is a separate finite probe for the observed A6003 controller. It acquires the real kernel power/list-stop lease, then requests the existing scoped SMMU domain. Foreign overlapping SMRs, unknown translating contexts/ASIDs, unsupported geometry and active engines still refuse; there is no physical DMA fallback.
+
+The probe allocates one 8 KiB control buffer, with independently owned 128-byte cache regions and privileged PoC maintenance. It issues NOP, read-only fDeviceInit/Unit0 queries, bounded TEST UNIT READY, INQUIRY and READ CAPACITY(10). REQUEST SENSE is allowed only for missing inline sense. Unit0 must be enabled and nonboot, and its descriptor geometry must match READ CAPACITY. No block read/write, REPORT LUNS, other LUN, flag/descriptor/calibration write or READ CAPACITY(16) fallback is available.
+
+It programs only its owned stopped list addresses, masks interrupts, starts the transfer list and rings slot0. The task engine remains stopped. It never writes HCE, UIC, IS or UTRLCLR, and never reads UIC error-history registers. Requests have 500 ms deadlines and an independent poll limit; the entire probe has a 4 s deadline. Unknown DMA completion permanently poisons the probe and retains its process/handles until the independently armed finite boot watchdog resets the phone. A successful result requires its transfer list stopped again, task list0 and both doorbells0 before exit.
+
+Build with `cargo build --release --target aarch64-unknown-none -p ufsd --features native --bin ufsd-sdm845-scsi-check`. It needs `resource/qcom-ufs-power`, `resource/qcom-ufs-regs`, `resource/qcom-ufs-dma`, and the exact dynamic `qcom-ufs-dma-group`/4096-byte `qcom-ufs-dma-granule` values. Copy the group value from kernel bootstrap rather than inventing a stream/context number. The kernel owns the fault IRQ; this polled probe needs no user IRQ grant or raw SMMU registers.
+
+Primary evidence is `results/oneplus-6/port-20261111/storage/ufs-scsi-probe-manifest.json`, `ufs-scsi-scope-audit.json` and `scsi-probe-tests-2.log`. The host suite passes 149 tests, including exact command scope, boot-unit refusal, cache visibility, geometry mismatch, terminal timeout and no reset/clear/error-history access. Native AArch64 compilation passes. These checks establish no physical DMA acceptance; root controls the hardware test and keeps the accepted finite boot recovery enabled.

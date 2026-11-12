@@ -18,10 +18,12 @@ impl MssRange {
     }
 }
 /// # Safety
-/// Caller admitted the complete exact FDT no-map reservation, owns the actual
-/// MSS HLOS/shared VMID stage (or scoped locked SMEM authority), and holds the
-/// accepted whole-boot guard. No user Memory is created. This never allocates
-/// RAM or obtains HLOS ownership; source VMID receipt is required before writes.
+/// Caller admitted the complete exact FDT no-map reservation and allocator
+/// exclusion, owns the exclusive MSS lifecycle and accepted finite guard. This
+/// only installs private NC/NX PTEs: it never touches target payloads or creates
+/// data access/write authority. Actual MBA/MPSS secure ownership receipts and
+/// SMEM lock/epoch custody remain mandatory at their later access methods.
+/// No user Memory, physical allocation or initial HLOS proof is created here.
 pub(crate) unsafe fn map_mss(range: MssRange) -> Result<u64, Error> {
     let (base, bytes) = range.extent();
     if !ready() {

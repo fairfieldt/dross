@@ -139,6 +139,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     if ufs.is_some() {
         let matches = fdt.all_nodes().any(|n| compatible(&n,&["qcom,qsmmu-v500"])
             && extent(&n,0,0x15000000,0x80000)
+            && n.property("qcom,enable-static-cb").is_none()
+            && n.property("qcom,static-ns-cbs").is_none()
             && n.property("#global-interrupts").and_then(|p|p.as_usize()) == Some(1)
             && n.property("interrupts").is_some_and(|p| {
                 if p.value.len() != 65*12 { return false; }
@@ -175,6 +177,16 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         if super::qcom_power::register(snapshot.clone(),size,ufs.is_some(),gpu_admitted).is_ok() {
             if ufs.is_some(){power_authority(&mut description,&mut grants,"qcom-ufs-power",super::qcom_power::UFS);}
             if gpu_admitted{power_authority(&mut description,&mut grants,"qcom-gpu-power",super::qcom_power::GPU);}
+            match super::qcom_power::register_optional_mss(fdt) {
+                Ok(()) => {
+                    power_authority(&mut description,&mut grants,"qcom-mss-power",super::qcom_power::MSS);
+                    description.push_str("@resource/qcom-mss-start\n");
+                    grants.push(Entry::new(Object::Resource(Arc::new(Resource{
+                        kind:Kind::MssStart,base:1,size:1,
+                    }))));
+                },
+                Err(error) => crate::println!("qcom-mss-power: metadata refused {error:?}"),
+            }
         }
         description.push_str(&format!("@hardware/qcom-cmd-db\nqcom-cmd-db-bytes {size}\n"));
         grants.push(Entry::with_rights(Object::Memory(snapshot),

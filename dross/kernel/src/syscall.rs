@@ -16,6 +16,7 @@ use crate::sched::{self, WaitError};
 use crate::{mem, println, time};
 
 mod task;
+mod mss;
 
 type R = Result<u64, Error>;
 
@@ -1692,6 +1693,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::MSS_START => {
+            #[cfg(target_arch="aarch64")]
+            { mss::start(&p,a,crate::board::mss_start) }
+            #[cfg(not(target_arch="aarch64"))]
+            { Err(Error::NotSupported) }
+        },
         sys::GPU_GX_CONTROL=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]

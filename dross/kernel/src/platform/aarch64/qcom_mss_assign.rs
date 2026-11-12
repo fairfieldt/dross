@@ -174,6 +174,15 @@ impl Assignments {
                 frame[6] = resume;
                 continue;
             }
+            crate::println!(
+                "qcom-mss-assign: {:?} {:?}->{:?} a0={:016x} a1={:016x} a2={:016x}",
+                request.range.kind,
+                request.from,
+                request.to,
+                frame[0],
+                frame[1],
+                frame[2]
+            );
             // Every nonzero/unknown transport remains conservatively quarantined. A
             // definitive response releases the common call lane, never its DMA owners.
             if frame[0] == 0 {

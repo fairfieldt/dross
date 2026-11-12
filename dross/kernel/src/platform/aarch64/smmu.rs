@@ -5,6 +5,8 @@
 //! and target-independent upstream references in driver/adreno630/UPSTREAM.json.
 #[path = "smmu_model.rs"]
 mod model;
+#[path = "smmu_inventory.rs"]
+mod inventory;
 use crate::{account, mem, memory::Memory};
 use alloc::{sync::Arc, vec::Vec};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
@@ -24,7 +26,7 @@ pub struct UfsScope {
     pub mask: u32,
     pub irq: u32,
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Master {
     Ufs,
     AdrenoGpu,
@@ -191,7 +193,9 @@ fn master_quiescent(group: &Group) -> Result<(), Error> {
     } else {
         let base = mem::map_mmio(0x506a000, 0x30000);
         if group.master == Master::AdrenoGmu {
-            if io::read32(base + qcom_platform::adreno::addresses::CM3_SYSRESET_OFFSET as u64) & 1 == 0 {
+            if io::read32(base + qcom_platform::adreno::addresses::CM3_SYSRESET_OFFSET as u64) & 1
+                == 0
+            {
                 return Err(Error::Busy);
             }
         } else if io::read32(base + 0x50d0 * 4) & 0xc0 != 0xc0 {
@@ -304,6 +308,7 @@ impl Domain {
         let (binding, geometry, root) = match prepared {
             Ok(v) => v,
             Err(e) => {
+                crate::println!("smmu: {:?} attach prepare refused {e:?}", group.master);
                 group.busy.store(false, Ordering::Release);
                 return Err(e);
             }
@@ -322,6 +327,11 @@ impl Domain {
         *group.active.lock() = Some(binding);
         let result = domain.install();
         if let Err(e) = result {
+            crate::println!(
+                "smmu: {:?} install context {} refused {e:?}",
+                group.master,
+                binding.bank
+            );
             group.failed.store(true, Ordering::Release);
             return Err(e);
         }
@@ -539,18 +549,108 @@ fn stream_control(master: Master, bank: usize) -> u32 {
         2 << 24
     }) | bank as u32
 }
+/// Read-only public GR1 metadata for the source-admitted Apps SMMU only.
+/// Arm IHI0062D.c §§2.6.2,8.2,9.6.24,10.1: NS NUMCB includes CBAR/CBA2R;
+/// GASRAE restricts architected GR0 and GR1 together. The caller has already
+/// read valid architected GR0 IDs/control/SMR/S2CR, not peripheral ID aliases.
+/// This diagnostic proves no namespace availability and never authorizes DMA.
+fn foreign_attributes(
+    master: Master,
+    geometry: model::Geometry,
+    bank: usize,
+    id2: u32,
+    control: u32,
+    mut read: impl FnMut(u64) -> u32,
+) -> Option<(u32, u32)> {
+    // The physical Apps observation is VMID8. Do not extend this new read
+    // scope to Adreno, VMID16, an invisible bank or a guessed secure alias.
+    if master != Master::Ufs
+        || bank >= geometry.contexts
+        || id2 & (1 << 15) != 0
+        || control & (1 << 31) != 0
+    {
+        return None;
+    }
+    let cbar = read(PAGE + bank as u64 * 4);
+    let cba2r = read(PAGE + 0x800 + bank as u64 * 4);
+    Some((cbar, cba2r))
+}
+fn report_namespace_row(row: inventory::Row) {
+    match row {
+        inventory::Row::Control(value) => crate::println!("ns: sCR0={value:08x}"),
+        inventory::Row::Streams { first, last, smr, s2cr } =>
+            crate::println!("ns: S{first:02}-{last:02} {smr:08x} {s2cr:08x}"),
+        inventory::Row::Banks { first, last, cbar, cba2r, sctlr } =>
+            crate::println!("ns: B{first:02}-{last:02} {cbar:08x} {cba2r:08x} {sctlr:08x}"),
+        inventory::Row::Counts(c) => {
+            crate::println!("ns: VMID0 enabled={} referenced={}", c.vmid0_enabled, c.vmid0_referenced);
+            crate::println!("ns: unreferenced disabled VMID0 S1={}", c.disabled_unreferenced_vmid0_s1);
+        }
+    }
+}
+fn report_foreign_apps_inventory(group: &Group, base: u64) {
+    if group.master != Master::Ufs || group.scope.smmu != 0x15000000
+        || group.scope.smmu_size != 0x80000 { return; }
+    struct ReadOnly(u64);
+    impl inventory::ReadRegisters for ReadOnly {
+        fn read32(&mut self, offset: u64) -> Result<u32, inventory::Error> {
+            Ok(io::read32(self.0 + offset))
+        }
+    }
+    let mut reader = ReadOnly(base);
+    // SAFETY: Group admission is fixed Apps15000000+80000 with non-static NS
+    // context policy from FDT. Actual power/master-stop and CONFIG are held by
+    // prepare. Reader rechecks exact IDs/VMID8 before expanded public reads;
+    // only NS-visible45 SCTLR and GR1 pairs, never TTBR/foreignFSR/securealias.
+    let snapshots = unsafe {
+        inventory::observe(&mut reader).and_then(|first|
+            inventory::observe(&mut reader).map(|second| (first, second)))
+    };
+    match snapshots {
+        Ok((first, second)) => {
+            crate::println!("ns: inventory stable={}", first == second);
+            first.report(report_namespace_row);
+            if first != second {
+                crate::println!("ns: changed rows");
+                second.report_changes(&first, report_namespace_row);
+            }
+        }
+        Err(error) => crate::println!("ns: inventory refused {error:?}"),
+    }
+}
 fn prepare(group: &Group) -> Result<(Binding, model::Geometry, Table), Error> {
-    master_quiescent(group)?;
+    master_quiescent(group).map_err(|error| {
+        crate::println!(
+            "smmu: {:?} master readiness/quiescence refused {error:?}",
+            group.master
+        );
+        error
+    })?;
     let base = mem::map_mmio(group.scope.smmu, group.scope.smmu_size);
-    let geometry = model::Geometry::decode(
-        io::read32(base + 0x20),
-        io::read32(base + 0x24),
-        io::read32(base + 0x28),
-        io::read32(base),
+    // These are exactly the four reads previously passed directly to decode.
+    // Retain their values for bounded diagnostics. The only additional
+    // foreign metadata reads are the source-qualified public GR1 pair below;
+    // no foreign context payload/TTBR or secure alias is probed.
+    let id0 = io::read32(base + 0x20);
+    let id1 = io::read32(base + 0x24);
+    let id2 = io::read32(base + 0x28);
+    let control = io::read32(base);
+    crate::println!(
+        "smmu: {:?} base={:x} bytes={:x} stream={:x}",
+        group.master,
+        group.scope.smmu,
         group.scope.smmu_size,
-    )
-    .ok_or(Error::NotSupported)?;
+        group.scope.stream
+    );
+    crate::println!("smmu: ID0={id0:08x} ID1={id1:08x}");
+    crate::println!("smmu: ID2={id2:08x} sCR0={control:08x}");
+    let geometry = model::Geometry::decode(id0, id1, id2, control, group.scope.smmu_size)
+        .ok_or_else(|| {
+            crate::println!("smmu: geometry/global state refused");
+            Error::NotSupported
+        })?;
     if (group.scope.stream | group.scope.mask) & !geometry.sid_mask != 0 {
+        crate::println!("smmu: SID width refused mask={:x}", geometry.sid_mask);
         return Err(Error::NotSupported);
     }
     let mut occupied = [false; 64];
@@ -564,12 +664,17 @@ fn prepare(group: &Group) -> Result<(Binding, model::Geometry, Table), Error> {
         let sid = smr & 0xffff;
         let mask = (smr >> 16) & 0x7fff;
         if model::overlap(sid, mask, group.scope.stream, group.scope.mask) {
+            crate::println!("smmu: foreign overlapping SMR{index}={smr:08x}");
             return Err(Error::Busy);
         }
         let s2cr = io::read32(base + 0xc00 + index as u64 * 4);
         if (s2cr >> 16) & 3 == 0 {
             let cb = (s2cr & 255) as usize;
             if cb >= geometry.contexts {
+                crate::println!(
+                    "smmu: S2CR{index}={s2cr:08x} exceeds {} contexts",
+                    geometry.contexts
+                );
                 return Err(Error::NotSupported);
             }
             // TLBs can be tagged by ASID+VMID across context banks. Linux's
@@ -583,15 +688,28 @@ fn prepare(group: &Group) -> Result<(Binding, model::Geometry, Table), Error> {
                     })
             });
             if !known {
+                // Existing public mapping observations only: do not read a
+                // foreign CB/TTBR or change policy to obtain more diagnostics.
+                crate::println!("smmu: foreign SMR{index}={smr:08x} S2CR={s2cr:08x}");
                 crate::println!(
-                    "smmu: foreign context {cb} retains unknown ASID/VMID; refusing coexistence"
+                    "smmu: SID={sid:04x} mask={mask:04x} CB={cb}; unknown ASID/VMID, refused"
                 );
+                if let Some((cbar, cba2r)) = foreign_attributes(
+                    group.master, geometry, cb, id2, control,
+                    |offset| io::read32(base + offset),
+                ) {
+                    crate::println!("smmu: CB{cb} CBAR={cbar:08x} CBA2R={cba2r:08x} VMID8");
+                }
+                report_foreign_apps_inventory(group, base);
                 return Err(Error::Busy);
             }
             occupied[cb] = true;
         }
     }
-    let smr = free_smr.ok_or(Error::NoResources)?;
+    let smr = free_smr.ok_or_else(|| {
+        crate::println!("smmu: no free SMR");
+        Error::NoResources
+    })?;
     let candidates = match group.master {
         Master::Ufs => geometry.stage2..geometry.contexts,
         Master::AdrenoGpu => 0..1,
@@ -600,13 +718,24 @@ fn prepare(group: &Group) -> Result<(Binding, model::Geometry, Table), Error> {
     let bank = candidates
         .filter(|&b| b < geometry.contexts && !occupied[b])
         .find(|&b| io::read32(base + geometry.context_offset + b as u64 * PAGE) & 1 == 0)
-        .ok_or(Error::Busy)?;
-    let irq = model::context_irq(group.master != Master::Ufs, bank).ok_or(Error::NotSupported)?;
+        .ok_or_else(|| {
+            crate::println!("smmu: no inactive owned candidate CB");
+            Error::Busy
+        })?;
+    let irq = model::context_irq(group.master != Master::Ufs, bank).ok_or_else(|| {
+        crate::println!("smmu: context {bank} IRQ unavailable");
+        Error::NotSupported
+    })?;
     let cb = base + geometry.context_offset + bank as u64 * PAGE;
-    if io::read32(cb + 0x58) & 0xc00001fe != 0 {
+    let fault = io::read32(cb + 0x58);
+    if fault & 0xc00001fe != 0 {
+        crate::println!("smmu: context {bank} FSR={fault:08x} not clean");
         return Err(Error::Busy);
     }
-    let root = Table::new(1, 0)?;
+    let root = Table::new(1, 0).map_err(|error| {
+        crate::println!("smmu: root table allocation/cache refused {error:?}");
+        error
+    })?;
     Ok((
         Binding {
             base,
@@ -697,4 +826,37 @@ fn device_fence() {
 pub fn test_reset() {
     QUARANTINE.lock().clear();
     GROUPS.lock().clear();
+}
+
+#[cfg(test)]
+mod foreign_metadata_tests {
+    use super::*;
+    fn apps() -> model::Geometry {
+        model::Geometry::decode(0x4c017e4c, 0x5000002d, 0x5555, 0x002b0406, 0x80000).unwrap()
+    }
+    #[test]
+    fn foreign_metadata_reads_only_two_public_gr1_words_at_visible_boundaries() {
+        for bank in [0, 44] {
+            let mut reads = Vec::new();
+            let raw = foreign_attributes(Master::Ufs, apps(), bank, 0x5555, 0x002b0406,
+                |offset| { reads.push(offset); offset as u32 });
+            let expected = [0x1000 + bank as u64 * 4, 0x1800 + bank as u64 * 4];
+            assert_eq!(reads.as_slice(), expected);
+            assert_eq!(raw, Some((expected[0] as u32, expected[1] as u32)));
+        }
+    }
+    #[test]
+    fn foreign_metadata_refuses_other_masters_modes_and_invisible_banks_without_reads() {
+        for (master, bank, id2, control) in [
+            (Master::AdrenoGpu, 0, 0x5555, 0x002b0406),
+            (Master::AdrenoGmu, 0, 0x5555, 0x002b0406),
+            (Master::Ufs, 45, 0x5555, 0x002b0406),
+            (Master::Ufs, usize::MAX, 0x5555, 0x002b0406),
+            (Master::Ufs, 0, 0xd555, 0x002b0406),
+            (Master::Ufs, 0, 0x5555, 0x802b0406),
+        ] {
+            assert_eq!(foreign_attributes(master, apps(), bank, id2, control,
+                |_| panic!("unqualified GR1 read")), None);
+        }
+    }
 }

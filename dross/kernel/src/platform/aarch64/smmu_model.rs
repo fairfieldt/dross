@@ -20,7 +20,9 @@ impl Geometry {
         {
             return None;
         }
-        let total = 1u64 << (((id1 >> 28) & 7) + 13);
+        // Linux first computes1<<(NUMPAGENDXB+1) pages per half, then
+        // total=2*size<<pgshift. Both global/context halves count here.
+        let total = 1u64 << (((id1 >> 28) & 7) + 14);
         if total != size || ![0x10000, 0x80000].contains(&total) {
             return None;
         }
@@ -98,7 +100,11 @@ pub fn leaf_permissions(
 mod tests {
     use super::*;
     fn ids() -> (u32, u32, u32) {
-        ((1 << 30) | (1 << 27) | (15 << 9) | 128, (6 << 28) | 64, (1 << 12) | (2 << 4) | 2)
+        (
+            (1 << 30) | (1 << 27) | (15 << 9) | 128,
+            (5 << 28) | 64,
+            (1 << 12) | (2 << 4) | 2,
+        )
     }
     #[test]
     fn rejects_unsupported_global_state_and_geometry() {
@@ -113,6 +119,43 @@ mod tests {
         assert!(Geometry::decode(a, b | 1 << 31, c, 0, 0x80000).is_none());
         assert!(Geometry::decode(a, b, c & !(1 << 12), 0, 0x80000).is_none());
         assert!(Geometry::decode(a, b, c, 0, 0x10000).is_none());
+    }
+    #[test]
+    fn captured_sdm845_adreno_geometry_matches_both_register_halves() {
+        let g = Geometry::decode(0x48016605, 0x20000005, 0x00007511, 0x00200626, 0x10000).unwrap();
+        assert_eq!(g.context_offset, 0x8000);
+        assert_eq!(g.contexts, 5);
+        assert_eq!(g.groups, 5);
+        assert_eq!(g.stage2, 0);
+        assert_eq!(g.sid_mask, 7);
+        assert_eq!(g.physical_bits, 36);
+        assert_eq!(g.output_encoding, 1);
+        assert!(
+            Geometry::decode(0x48016605, 0x20000005, 0x00007511, 0x00200627, 0x10000).is_none()
+        );
+        assert!(
+            Geometry::decode(0x48016605, 0x20000005, 0x00007511, 0x0020062e, 0x10000).is_none()
+        );
+        assert!(Geometry::decode(0x48016605, 0x20000005, 0x00007511, 0x00200626, 0x8000).is_none());
+    }
+    #[test]
+    fn captured_sdm845_apps_geometry_uses_full512k_aperture() {
+        let g = Geometry::decode(0x4c017e4c, 0x5000002d, 0x00005555, 0x002b0406, 0x80000).unwrap();
+        assert_eq!(
+            (
+                g.context_offset,
+                g.contexts,
+                g.groups,
+                g.sid_mask,
+                g.physical_bits
+            ),
+            (0x40000, 45, 76, 0x7fff, 48)
+        );
+        assert_eq!(g.stage2, 0);
+        assert_eq!(g.output_encoding, 5);
+        assert!(
+            Geometry::decode(0x4c017e4c, 0x5000002d, 0x00005555, 0x002b0407, 0x80000).is_none()
+        );
     }
     #[test]
     fn masked_stream_intersection_matches_every_low_sid() {
@@ -137,7 +180,14 @@ mod tests {
         assert_eq!(ro & 0x0000fffffffff000, 0x81234000);
         assert!(leaf(0x81234001, true, 40).is_none());
         assert!(leaf(1 << 40, true, 40).is_none());
-        for (cb, irq) in [(0, 128), (22, 150), (23, 213), (34, 224), (35, 347), (63, 375)] {
+        for (cb, irq) in [
+            (0, 128),
+            (22, 150),
+            (23, 213),
+            (34, 224),
+            (35, 347),
+            (63, 375),
+        ] {
             assert_eq!(context_irq(false, cb), Some(irq));
         }
         assert_eq!(context_irq(true, 0), Some(396));

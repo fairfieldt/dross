@@ -163,7 +163,7 @@ fn setup() -> MutexGuard<'static, ()> {
     mem::map_mmio(0x15000000, 0x80000);
     // Canonical 4KiB SMMUv2 page geometry, stage1+SMRs, 48-bit output.
     write(0x15000020, (1 << 30) | (1 << 27) | (15 << 9) | 128);
-    write(0x15000024, (6 << 28) | 64);
+    write(0x15000024, (5 << 28) | 64);
     write(0x15000028, (1 << 12) | (5 << 4) | 5);
     write(0x177008, 1 << 16);
     write(0x177010, 1);
@@ -304,7 +304,7 @@ fn gpu_instruction_privilege_leaves_are_scoped_and_gmu_remains_data_only() {
     mem::map_mmio(0x5040000, 0x10000);
     mem::map_mmio(0x506a000, 0x30000);
     write(0x5040020, (1 << 30) | (1 << 27) | (4 << 9) | 8);
-    write(0x5040024, (3 << 28) | 4);
+    write(0x5040024, (2 << 28) | 4);
     write(0x5040028, (1 << 12) | (5 << 4) | 5);
     for address in [0x171004, 0x17100c, 0x5091098, 0x509109c] {
         write(address, 1);
@@ -349,4 +349,18 @@ fn ufs_refuses_gpu_instruction_and_privilege_flags() {
         assert_eq!(domain.map(page.clone(), 0, 4096, 0x1000000, dma::READ | extra), Err(Error::InvalidArgs));
     }
     assert_eq!(std::sync::Arc::strong_count(&page), 1);
+}
+
+#[test]
+fn captured_apps_foreign_display_inventory_keeps_all_smmu_words_and_dma_untouched() {
+    let _guard = setup();
+    for (at,value) in [(0x15000020,0x4c017e4c),(0x15000024,0x5000002d),
+        (0x15000028,0x5555),(0x15000000,0x002b0406),(0x15000800,0x80000880),
+        (0x15000c00,0),(0x15001000,0x10003),(0x15001800,1),(0x15040000,1)] {
+        write(at,value);
+    }
+    let before = bus().lock().unwrap().get(&0x15000000).unwrap().data.clone();
+    assert!(matches!(open(),Err(Error::Busy)));
+    assert_eq!(bus().lock().unwrap().get(&0x15000000).unwrap().data,before);
+    assert!(ram().lock().unwrap().is_empty());
 }

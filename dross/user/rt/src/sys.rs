@@ -386,6 +386,12 @@ pub fn gpu_gx_control(lease:Handle)->Result<()>{
     syscall(n::GPU_GX_CONTROL,[lease.0 as u64,0,0,0,0,0]).map(|_|())
 }
 
+/// Start the board's one fixed MSS firmware session under this process's held
+/// profile3 power lease. No transport handle, epoch or physical address returns.
+pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Handle) -> Result<()> {
+    syscall(n::MSS_START,[authority.0 as u64,immutable_mba.0 as u64,immutable_bundle.0 as u64,0,0,0]).map(|_|())
+}
+
 /// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
 pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {
     syscall(n::DMA_MEMORY_NC_CREATE, [domain.0 as u64, bytes, 0, 0, 0, 0]).map(|h| Handle(h as u32))

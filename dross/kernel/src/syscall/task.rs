@@ -205,6 +205,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::DeviceTimestamp => 10,
                         Kind::GpuZapAuth => 11,
                         Kind::PlatformPower => 12,
+                        Kind::MssStart => 13,
                     },
                 ),
                 _ => (0, 0, 0),

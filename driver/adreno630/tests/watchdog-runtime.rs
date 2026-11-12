@@ -72,6 +72,7 @@ mod qcom_recovery {
 mod qcom_power {
     pub const UFS: u64 = 1;
     pub const GPU: u64 = 2;
+    pub const MSS: u64 = 3;
     pub unsafe trait OperationGuard: Send {
         fn complete_after_healthy_publication(&mut self) -> Result<(), dross_abi::Error>;
     }
@@ -277,6 +278,12 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_mss().is_err());
     guard.complete_after_healthy_publication().unwrap();
     drop(guard);
+    assert!(provider(4).is_err());
+    let mut mss_power = provider(qcom_power::MSS).unwrap();
+    assert!(runtime::borrow_mss().is_err());
+    mss_power.complete_after_healthy_publication().unwrap();
+    drop(mss_power);
+    assert_eq!(RESETS.load(Ordering::SeqCst), 1);
     let mut mss = runtime::borrow_mss().unwrap();
     let n = time::now_ns();
     mss.verify_deadline(n, n + 1_000_000_000).unwrap();

@@ -10,6 +10,7 @@ pub mod block;
 pub mod gpt;
 pub mod hci;
 pub mod qcom;
+pub mod probe;
 pub mod safety;
 pub mod scsi;
 pub mod ufs;

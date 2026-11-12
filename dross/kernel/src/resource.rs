@@ -41,6 +41,8 @@ pub enum Kind {
     /// Fixed platform-issued GPU PAS13 authentication. No root resource,
     /// physical mapping, caller-selected PAS ID or raw secure-call authority.
     GpuZapAuth,
+    /// One fixed SDM845 MSS startup. No root grant, raw SMC, target range or transport authority.
+    MssStart,
     /// Reset, power off, ending a QEMU run.
     System,
 }

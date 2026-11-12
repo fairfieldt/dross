@@ -143,7 +143,13 @@ impl Receiver {
                 self.poisoned = true;
                 return Err(Error::Uncertain);
             }
-            return Ok(Effects { rising: 0, restart: false, ack_flags: None, qualified: false, negotiated_features: 0 });
+            return Ok(Effects {
+                rising: 0,
+                restart: false,
+                ack_flags: None,
+                qualified: false,
+                negotiated_features: 0,
+            });
         };
         let supports_ssr = s.features & SSR_ACK != 0;
         let changed_restart = supports_ssr && (s.flags ^ self.flags) & 1 != 0;

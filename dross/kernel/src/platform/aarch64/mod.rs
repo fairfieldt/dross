@@ -12,6 +12,11 @@ mod qcom_mss_assign;
 mod qcom_mss_smem;
 mod qcom_mss_staging;
 mod qcom_mss_session;
+pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
+    authority:&crate::resource::Resource,mba:alloc::sync::Arc<crate::memory::Memory>,
+    bundle:alloc::sync::Arc<crate::memory::Memory>)->Result<(),dross_abi::Error>{
+    qcom_mss_session::start(process,authority,mba,bundle)
+}
 mod qcom_gpu_power;
 mod qcom_watchdog;
 mod qcom_watchdog_runtime;

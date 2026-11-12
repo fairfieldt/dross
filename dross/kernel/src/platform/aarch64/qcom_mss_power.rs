@@ -25,17 +25,60 @@ fn common(e: qcom_platform::Error) -> Error {
 }
 fn modem_on<R: Registers>(resources: Resources, io: &mut R) -> Result<(), Error> {
     let mut owner = AOP.lock();
+    let start = io.now_us();
+    let deadline = start.checked_add(2_000_000).ok_or(Error::TimedOut)?;
     if owner.is_none() {
-        *owner = Some(unsafe { Mailbox::new(Mmio::new(resources)) })
+        let mut aop = unsafe { Mmio::new(resources) };
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = qcom_mss::qmp::Registers::read32(&mut aop, index as u32 * 4)
+                .map_err(|_| Error::NotSupported)?;
+        }
+        crate::println!(
+            "qcom-mss-qmp: magic={:08x} v={} features={:08x}",
+            words[0],
+            words[1],
+            words[2]
+        );
+        crate::println!(
+            "qcom-mss-qmp: tx offset={:x} bytes={} rx offset={:x} bytes={}",
+            words[14],
+            words[13],
+            words[8],
+            words[7]
+        );
+        *owner = Some(unsafe { Mailbox::new(aop) })
     }
     let mailbox = owner.as_mut().ok_or(Error::NotSupported)?;
+    // Qualification is stricter than the source phase limits: the complete
+    // QMP transaction must fit 2s inside the real 5s power operation guard. No
+    // timeout erases/replays a published message, resets AOP or sends an off-vote.
+    let mut previous = mailbox.phase();
     for _ in 0..1_000_000 {
+        if io.now_us() >= deadline {
+            break;
+        }
         if mailbox.phase() == Phase::On {
             return Ok(());
         }
-        mailbox.step(io.now_us()).map_err(|_| Error::Busy)?;
+        if let Err(error) = mailbox.step(io.now_us()) {
+            crate::println!(
+                "qcom-mss-qmp: failed {:?} {error:?} elapsed_us={}",
+                previous,
+                io.now_us().saturating_sub(start)
+            );
+            return Err(Error::Busy);
+        }
+        if mailbox.phase() != previous {
+            previous = mailbox.phase();
+            crate::println!(
+                "qcom-mss-qmp: {previous:?} elapsed_us={}",
+                io.now_us().saturating_sub(start)
+            );
+        }
         io.pause();
     }
+    crate::println!("qcom-mss-qmp: bounded timeout {:?}", mailbox.phase());
     Err(Error::TimedOut)
 }
 /// Pure source/FDT admission, no MMIO. Called before any profile can write.
@@ -64,7 +107,12 @@ pub(super) fn acquire<R: Registers>(
     let mut power = MssPower::prepare(db).map_err(common)?;
     // Source prepare notifies AOP before proxy resource/clock/reset bring-up.
     modem_on(resources, io)?;
-    power.hold_domains(io, rsc).map_err(common)?;
+    crate::println!("qcom-mss-power: ARC begin mx/cx/mss/xo");
+    if let Err(error) = power.hold_domains(io, rsc) {
+        crate::println!("qcom-mss-power: ARC failed {error:?}");
+        return Err(common(error));
+    }
+    crate::println!("qcom-mss-power: ARC acknowledged");
     Ok(MssHeld {
         power,
         resources,
