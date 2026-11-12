@@ -54,7 +54,7 @@ pub struct Raw {
     pub at_us: u64,
 }
 impl Raw {
-    fn new(b: &[u8], at_us: u64) -> Self {
+    pub fn new(b: &[u8], at_us: u64) -> Self {
         let mut bytes = [0; RAW_BYTES];
         let n = b.len().min(RAW_BYTES);
         bytes[..n].copy_from_slice(&b[..n]);

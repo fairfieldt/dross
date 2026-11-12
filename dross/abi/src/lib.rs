@@ -97,6 +97,12 @@ pub mod sys {
     /// QRTR_SEND and QRTR_RECV are called on the link this returns.
     pub const MODEM_ATTACH: u64 = 136;
     // 137-143 are held for the Wi-Fi path's own calls (scan, association).
+    /// (AdspRunning READ,0,0,0,0,0) -> 0. Once per Running, after ADSP_CORE_STATE:
+    /// one fixed 0.5 s, -30 dBFS, 1 kHz speaker test tone over the open APR
+    /// channel (OnePlus 6 MAX98927 on QUAT MI2S, lowest gains), then everything
+    /// closed and the amplifier off. Needs this process's Apps/UFS DMA domain
+    /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
+    pub const ADSP_SPEAKER_TONE: u64 = 144;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

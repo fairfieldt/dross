@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed cold LOAD/Auth/host2-ready transaction, then one read-only APR core
-//! query over the LPASS GLINK edge. No AFE, ASM, ADM or playback operation.
+//! query over the LPASS GLINK edge, then optionally one short speaker test
+//! tone over the same channel (qcom_adsp_tone.rs).
 use super::{qcom_adsp_prepare::{InitializedSession,StartCustody,Authenticated},qcom_adsp_irqs,qcom_mss_smem};
 use crate::{memory::Memory,process::Process,resource::{Resource,Kind},account::Charge};
 use alloc::{sync::Arc,vec::Vec};
@@ -54,12 +55,16 @@ pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
     [(0x8c500000u64,0x1a00000u64),(0x86000000,0x200000),(0x17990000,4096),(0x1f43000,4096)].iter().any(|&(p,n)|base<p+n&&p<end)
 }
 pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qcom_adsp_prepare::input_handles(args)}
-#[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Apr,Queried,Quarantined}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Apr,Queried,Tone,Played,Quarantined}
+#[path="qcom_adsp_tone.rs"]
+mod tone;
 struct Inner{
     custody:ManuallyDrop<StartCustody>,firmware:Arc<Firmware>,_input:Arc<Memory>,
     image:Option<crate::paging::adsp::Image>,smem:Option<crate::paging::adsp::Smem>,
     irqs:Option<qcom_adsp_irqs::Owned>,edge:Option<qcom_mss_smem::adsp::Session>,
     receiver:Option<Receiver>,auth:Option<Authenticated>,phase:Phase,
+    /// The open apr_audio_svc channel after GET_STATE, kept for the tone.
+    apr:Option<(qcom_mss_smem::adsp::Glink,Probe)>,
 }
 pub(crate) struct RunningSession{process:Arc<Process>,inner:UnsafeCell<Inner>,executing:AtomicBool,quarantined:AtomicBool,_charge:Charge}
 // All mutable/non-Sync custody is serialized by one nonspinning CAS. At SMC
@@ -293,7 +298,7 @@ impl RunningSession{
                     Ok(Some(state))=>{
                         if let Some(r)=probe.observed().reply{crate::println!("qcom-adsp-apr: reply {} bytes: {}",r.len,Hex(r.bytes()))}
                         crate::println!("qcom-adsp-apr: PASS AVCS state={state:#x} after {after} ms; ignored intents {}, foreign commands {}",probe.ignored_intents(),probe.foreign_commands());
-                        return Ok(state)
+                        return Ok((state,window,probe))
                     }
                     Ok(None)=>{}
                     Err(e)=>{failure.cause="GLINK/APR";failure.detail=Some(e);report(&probe,irqs);return Err(audio_error(e))}
@@ -302,7 +307,7 @@ impl RunningSession{
             }
         })();
         match result{
-            Ok(state)=>{inner.phase=Phase::Queried;Ok(state)}
+            Ok((state,window,probe))=>{inner.apr=Some((window,probe));inner.phase=Phase::Queried;Ok(state)}
             Err(error)=>{
                 let after=ms(crate::time::now_ns().saturating_sub(started));
                 match (failure.detail,failure.stage){
@@ -381,7 +386,7 @@ pub(crate) fn start(process:&Arc<Process>,authority:&Resource,initialized:Arc<In
     let firmware=Arc::new(Firmware::parse(&metadata,|index|parsed.segment(index)).map_err(|_|Error::InvalidArgs)?);
     custody.verify()?;
     crate::println!("qcom-adsp-start: bundle checked in {} ms; lifecycle left {} ms",ms(crate::time::now_ns().saturating_sub(preflight)),ms(custody.deadline()?.saturating_sub(crate::time::now_ns())));
-    let session=Arc::new(RunningSession{process:process.clone(),inner:UnsafeCell::new(Inner{custody:ManuallyDrop::new(custody),firmware,_input:bundle,image:None,smem:None,irqs:None,edge:None,receiver:None,auth:None,phase:Phase::Pinned}),executing:AtomicBool::new(false),quarantined:AtomicBool::new(false),_charge:charge});
+    let session=Arc::new(RunningSession{process:process.clone(),inner:UnsafeCell::new(Inner{custody:ManuallyDrop::new(custody),firmware,_input:bundle,image:None,smem:None,irqs:None,edge:None,receiver:None,auth:None,phase:Phase::Pinned,apr:None}),executing:AtomicBool::new(false),quarantined:AtomicBool::new(false),_charge:charge});
     *RETAINED.lock()=Some(session.clone());
     session.execute()?;Ok(PendingRunning{session,complete:false})
 }

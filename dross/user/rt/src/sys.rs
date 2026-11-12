@@ -421,6 +421,10 @@ pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Han
 pub fn adsp_core_state(running:Handle)->Result<u32>{
     syscall(n::ADSP_CORE_STATE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u32)
 }
+/// The fixed speaker test tone on a Running ADSP after adsp_core_state.
+pub fn adsp_speaker_tone(running:Handle)->Result<u64>{
+    syscall(n::ADSP_SPEAKER_TONE,[running.0 as u64,0,0,0,0,0])
+}
 
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
