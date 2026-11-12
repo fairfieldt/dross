@@ -6,6 +6,8 @@ use crate::{Bus, controller, i2c, pins, probe};
 use alloc::format;
 use dross_abi::{io, rights, vm};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+#[path = "lease.rs"]
+mod lease;
 
 pub struct DeviceRegisters {
     base: u64,

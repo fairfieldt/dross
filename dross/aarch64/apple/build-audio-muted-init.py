@@ -25,7 +25,10 @@ AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio
                    '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
          # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
          'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-                       '@!hardware/apple-audio-playback=playback %cpu=0')}
+                       '@!hardware/apple-audio-playback=playback %cpu=0'),
+         # Muted amplifiers, sense capture and kernel lease renewal, then a planned cut.
+         'lease': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                   '@hardware/apple-audio-muted-init=cutoff @!hardware/apple-audio-playback=playback %cpu=0')}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
           ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr')]
 # RAM root and wired SSH only: no internal or external disk, display, SMC or MTP.

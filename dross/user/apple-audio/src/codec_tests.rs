@@ -129,3 +129,22 @@ fn reserved_interrupt_mask_bits_are_recorded_not_refused() {
     let r = muted_init(&mut amp, 0x3b).unwrap();
     assert_eq!(r.int_masks, [0x00, 0x00, 0xff, 0xff, 0xff]);
 }
+#[test]
+fn right_woofer_gets_slot_one_and_zero_idle_mask() {
+    let mut amp = Amp::new();
+    muted_init(&mut amp, 0x3b).unwrap();
+    amp.log.clear();
+    let cfg = tdm_config(&mut amp, 0x3b).unwrap();
+    assert_eq!(cfg, [0x08, 0x03, 0x0e, 0x11, 0x00]);
+    assert!(amp.log.contains(&(1, SDOUT_HIZ_1, 0x0f)));
+    assert!(amp.log.contains(&(1, SDOUT_HIZ_1 + 1, 0x0f)));
+    assert!(amp.log.contains(&(1, SDOUT_HIZ_9, 0x80)));
+    assert_eq!(amp.page, 0);
+    assert_eq!(mute(&mut amp, 0x3b).unwrap(), 0x99);
+    assert!(amp.log.iter().all(|&(p, o, v)| (p, o) != (0, PWR_CTRL) || v & 7 != 0));
+}
+#[test]
+fn speaker_slots_follow_macaudio_masks() {
+    assert_eq!([0x38, 0x39, 0x3b, 0x3c].map(|a| playback_slot(a).unwrap().0), [0, 2, 1, 3]);
+    assert_eq!(idle_mask(0x39), None);
+}

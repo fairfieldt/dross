@@ -205,6 +205,82 @@ pub fn muted_init<A: Access>(io: &mut A, address: u8) -> Result<Report, Error> {
     Ok(c.report)
 }
 
+/// J413 speaker BE TDM slot and BE slot count (macaudio masks 0x5 left, 0xa right).
+pub const fn playback_slot(address: u8) -> Option<(u8, u8)> {
+    match address {
+        0x38 => Some((0, 3)),
+        0x39 => Some((2, 3)),
+        0x3b => Some((1, 4)),
+        0x3c => Some((3, 4)),
+        _ => None,
+    }
+}
+/// Board `dai-tdm-slot-tx-idle-mask`: the woofers drive zeros in the other
+/// side's sense byte-slots, so the two SDOUT lines can be combined.
+pub const fn idle_mask(address: u8) -> Option<u32> {
+    match address {
+        0x38 => Some(0xf0f0),
+        0x3b => Some(0x0f0f),
+        _ => None,
+    }
+}
+pub const TDM_CFG0: u8 = 0x08;
+pub const TDM_CFG1: u8 = 0x09;
+pub const TDM_CFG2: u8 = 0x0a;
+pub const TDM_CFG3: u8 = 0x0c;
+pub const TDM_CFG4: u8 = 0x0d;
+pub const DVC: u8 = 0x1a;
+pub const CHNL_0: u8 = 0x03;
+pub const SDOUT_HIZ_1: u8 = 0x3d;
+pub const SDOUT_HIZ_9: u8 = 0x45;
+pub const PWR_CTRL_MUTE: u8 = 0x01;
+
+/// macaudio's I2S | IB_IF format at 48 kHz, 32-bit words in 32-bit slots:
+/// CFG0 48 kHz ramp, frame start 0; CFG1 RX start slot 1, RX falling edge;
+/// CFG4 TX rising edge; CFG2 RXW/RXS 32 bits; CFG3 left = right = slot.
+/// Returns CFG0..CFG4 as read back. Expects page 0 selected (after muted_init).
+pub fn tdm_config<A: Access>(io: &mut A, address: u8) -> Result<[u8; 5], Error> {
+    let (slot, _) = playback_slot(address).ok_or(Error::UnknownAddress)?;
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    c.update(TDM_CFG0, 0x2f, 0x08)?;
+    c.update(TDM_CFG1, 0x3f, (1 << 1) | 1)?;
+    c.update(TDM_CFG4, 0x01, 0)?;
+    c.update(TDM_CFG2, 0x0f, 0x0c | 0x02)?;
+    c.write(0, TDM_CFG3, (slot << 4) | slot)?;
+    if let Some(mask) = idle_mask(address) {
+        for i in 0..4 {
+            c.write(1, SDOUT_HIZ_1 + i, (mask >> (8 * i)) as u8)?;
+        }
+        let hiz9 = c.read(1, SDOUT_HIZ_9)?;
+        c.write(1, SDOUT_HIZ_9, hiz9 | 0x80)?;
+        c.expect(1, SDOUT_HIZ_1, mask as u8)?;
+    }
+    let mut cfg = [0; 5];
+    for (i, offset) in [TDM_CFG0, TDM_CFG1, TDM_CFG2, TDM_CFG3, TDM_CFG4].into_iter().enumerate() {
+        cfg[i] = c.read(0, offset)?;
+    }
+    if cfg[3] != (slot << 4) | slot || cfg[2] & 0x0f != 0x0e {
+        return Err(Error::Readback(0, TDM_CFG3, (slot << 4) | slot, cfg[3]));
+    }
+    Ok(cfg)
+}
+/// Software shutdown -> mute (mode 1): powered with the DAC muted. There is
+/// deliberately no active-mode setter until the protection loop admits output.
+pub fn mute<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    let p = c.update(PWR_CTRL, PWR_CTRL_MODE, PWR_CTRL_MUTE)?;
+    let read = c.read(0, PWR_CTRL)?;
+    if read != p || read & PWR_CTRL_MODE != PWR_CTRL_MUTE {
+        return Err(Error::Readback(0, PWR_CTRL, p, read));
+    }
+    Ok(read)
+}
+/// DVC (digital volume) and CHNL_0 (amplifier gain) as read now.
+pub fn gains<A: Access>(io: &mut A, address: u8) -> Result<(u8, u8), Error> {
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    Ok((c.read(0, DVC)?, c.read(0, CHNL_0)?))
+}
+
 #[cfg(test)]
 #[path = "codec_tests.rs"]
 mod tests;
