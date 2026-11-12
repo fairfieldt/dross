@@ -273,6 +273,24 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             panic!("validated SMEM firmware view unavailable");
         }
     }
+    // SPMI read-only grants for the PMIC inventory, only in a finite probe boot.
+    if super::qcom_pmic::register(fdt).is_ok() {
+        for (name,slave,first,length) in qcom_spmi::inventory::READ_GRANTS {
+            description.push_str(&format!("@resource/{name}\n"));
+            grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{
+                kind:Kind::PmicRead,base:(slave as u64)<<16|first as u64,size:length as u64,
+            })),rights::READ | rights::TRANSFER | rights::DUPLICATE));
+        }
+    }
+    // PMIC GPIO key pins, volume-key and slider/hall TLMM pins: pages the user program reads, never writes.
+    // The TLMM pages are in the stock tree's pinctrl@03400000 (pin page = base + tile + 0x1000*pin).
+    if fdt.find_node("/soc/pinctrl@03400000").is_some_and(|n| compatible(&n,&["qcom,sdm845-pinctrl-v2"]))
+        && fdt.find_node("/chosen").is_some_and(|c| c.property("dross,native-probe-watchdog").is_some())
+    {
+        for (pin,page) in [(24u32,0x03D1_8000u64),(52,0x0393_4000),(124,0x0357_C000),(126,0x0357_E000)] {
+            readonly(&mut description,&mut grants,&format!("qcom-tlmm-gpio{pin}"),page,4096);
+        }
+    }
     if let Err(error) = super::qcom_watchdog_runtime::arm_if_requested(fdt) {
         crate::println!("qcom-probe-guard: refusing finite boot: {}", error);
         super::power::psci_reset();

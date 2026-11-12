@@ -9,6 +9,7 @@ pub mod pm;
 pub mod task;
 pub mod io;
 pub mod touch;
+pub mod pmic;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -103,6 +104,10 @@ pub mod sys {
     /// closed and the amplifier off. Needs this process's Apps/UFS DMA domain
     /// for the ADSP's SMMU bank. No sample, gain, route or timing operand.
     pub const ADSP_SPEAKER_TONE: u64 = 144;
+    /// (exact PmicRead resource READ, operation, a, b, 0, 0) -> value; operations in `pmic`.
+    /// Read-only SPMI PMIC access through the kernel-held arbiter, only inside the resource's flat
+    /// address range and the kernel's fixed read table. Number provisional: #2020 assigns it at merge.
+    pub const PMIC: u64 = 145;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

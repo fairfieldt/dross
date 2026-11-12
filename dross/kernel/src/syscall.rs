@@ -1788,6 +1788,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
+        sys::PMIC=>{
+            if a[4..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
+            #[cfg(target_arch="aarch64")]{
+                let authority=get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_|Error::BadHandle)?,Resource,rights::READ)?;
+                crate::board::qcom_pmic::call(&authority,a[1],a[2],a[3])
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
         sys::ADSP_SPEAKER_TONE=>{
             if a[1..].iter().any(|&n|n!=0){return Err(Error::InvalidArgs);}
             #[cfg(target_arch="aarch64")]{

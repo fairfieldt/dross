@@ -308,6 +308,7 @@ dependencies = [
  "qcom-mss",
  "qcom-platform",
  "qcom-rmtfs",
+ "qcom-spmi",
  "rand_chacha",
  "rand_core",
  "spin",
@@ -635,6 +636,10 @@ version = "0.1.0"
 dependencies = [
  "wcn3990",
 ]
+
+[[package]]
+name = "qcom-spmi"
+version = "0.1.0"
 
 [[package]]
 name = "quote"

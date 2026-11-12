@@ -1,0 +1,12 @@
+[package]
+name = "qcom-spmi"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Qualcomm SPMI PMIC arbiter (version 5) engine over a register trait, with a fake arbiter"
+
+[features]
+# The fake arbiter and PMIC, for host tests of other crates.
+fake = []
+
+[workspace]

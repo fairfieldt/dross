@@ -54,6 +54,8 @@ pub enum Kind {
     /// One platform-issued trusted NV publisher bootstrap. Transferable once to
     /// its native producer; sub-resources cannot create another grant.
     RmtfsPublisher,
+    /// A flat range (`slave << 16 | address`) of SPMI PMIC registers readable through `PMIC`.
+    PmicRead,
     /// Reset, power off, ending a QEMU run.
     System,
 }
