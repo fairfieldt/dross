@@ -24,11 +24,34 @@ pub struct Script {
     pub open: bool,
     pub intents: bool,
     pub others: usize,
+    /// The ADSP's channel id for apr_audio_svc, and its VERSION features.
+    pub rcid: u16,
+    pub features: u32,
+    /// Extra one-intent INTENT commands after our OPEN_ACK, and after our
+    /// GET_STATE arrives (before the reply), as the ADSP sent in adsp-apr-1.
+    pub single_intents: usize,
+    pub late_intents: usize,
+    /// Commands for channels we never opened: INTENT, SIGNALS, data, RX_DONE,
+    /// INTENT_REQ(_ACK), CLOSE and CLOSE_ACK.
+    pub foreign: bool,
     pub reply: Reply,
 }
 impl Default for Script {
     fn default() -> Self {
-        Self { fifo_at: 0, rx_bytes: 16384, version: true, open: true, intents: true, others: 2, reply: Reply::State(1, 0) }
+        Self {
+            fifo_at: 0,
+            rx_bytes: 16384,
+            version: true,
+            open: true,
+            intents: true,
+            others: 2,
+            rcid: PEER,
+            features: 1,
+            single_intents: 0,
+            late_intents: 0,
+            foreign: false,
+            reply: Reply::State(1, 0),
+        }
     }
 }
 pub struct World {
@@ -64,6 +87,9 @@ pub fn open(ch: u16, name: &[u8]) -> Vec<u8> {
     b.resize((b.len() + 7) & !7, 0);
     b
 }
+/// Channels the ADSP opened besides apr_audio_svc on the phone (adsp-apr-1).
+pub const PHONE_CHANNELS: [&[u8]; 5] =
+    [b"fastrpcglink-apps-dsp\0", b"glink_ssr\0", b"IPCRTR\0", b"LOOPBACK_CTL_LPASS\0", b"apr_apps2\0"];
 pub fn word(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
@@ -142,12 +168,36 @@ impl Peer {
     }
     fn deliver(&mut self, w: &mut World, packet: &[u8]) {
         let (_, id) = self.host_intents.remove(0);
-        let mut f = control(9, PEER, id);
+        let mut f = control(9, self.s.rcid, id);
         f.extend_from_slice(&(packet.len() as u32).to_le_bytes());
         f.extend_from_slice(&0u32.to_le_bytes());
         f.extend_from_slice(packet);
         f.resize((f.len() + 7) & !7, 0);
         self.send(w, &f);
+    }
+    pub fn single_intent(&mut self, w: &mut World, id: u32) {
+        let mut b = control(5, self.s.rcid, 1);
+        b.extend_from_slice(&512u32.to_le_bytes());
+        b.extend_from_slice(&id.to_le_bytes());
+        self.send(w, &b);
+    }
+    /// Linux drops these for channels it has no endpoint on.
+    pub fn foreign(&mut self, w: &mut World) {
+        let mut b = control(5, 20, 1);
+        b.extend_from_slice(&1024u32.to_le_bytes());
+        b.extend_from_slice(&7u32.to_le_bytes());
+        self.send(w, &b);
+        self.send(w, &control(15, 21, 3));
+        let mut d = control(9, 22, 1);
+        d.extend_from_slice(&8u32.to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&[0xab; 8]);
+        self.send(w, &d);
+        self.send(w, &control(14, 20, 1));
+        self.send(w, &control(7, 21, 64));
+        self.send(w, &control(8, 22, 1));
+        self.send(w, &control(3, 23, 0));
+        self.send(w, &control(11, 9, 0));
     }
     pub fn run(&mut self, w: &mut World, now: u64) {
         if now < self.s.fifo_at {
@@ -156,14 +206,14 @@ impl Peer {
         if !self.started {
             self.started = true;
             if self.s.version {
-                self.send(w, &control(0, 1, 1));
+                self.send(w, &control(0, 1, self.s.features));
             }
             for n in 0..self.s.others {
-                let name: &[u8] = [&b"IPCRTR\0"[..], b"glink_ssr\0", b"adsprpc-smd\0"][n % 3];
+                let name: &[u8] = PHONE_CHANNELS[n % PHONE_CHANNELS.len()];
                 self.send(w, &open(20 + n as u16, name));
             }
             if self.s.open {
-                self.send(w, &open(PEER, b"apr_audio_svc\0"));
+                self.send(w, &open(self.s.rcid, b"apr_audio_svc\0"));
             }
         }
         for f in self.host_frames(w) {
@@ -172,16 +222,22 @@ impl Peer {
             let value = word(&f, 4);
             self.seen.push(cmd);
             match cmd {
-                0 if self.s.version => self.send(w, &control(1, 1, value & 1)),
+                0 if self.s.version => self.send(w, &control(1, 1, value & self.s.features)),
                 2 => {
                     assert_eq!(&f[8..8 + value as usize], b"apr_audio_svc\0");
                     self.host_channel = Some(ch);
                     self.send(w, &control(4, ch, 0));
                 }
                 4 => {
-                    assert_eq!(ch, PEER);
+                    assert_eq!(ch, self.s.rcid);
+                    if self.s.foreign {
+                        self.foreign(w);
+                    }
+                    for n in 0..self.s.single_intents {
+                        self.single_intent(w, 100 + n as u32);
+                    }
                     if self.s.intents {
-                        let mut b = control(5, PEER, 2);
+                        let mut b = control(5, self.s.rcid, 2);
                         for id in [50u32, 51] {
                             b.extend_from_slice(&512u32.to_le_bytes());
                             b.extend_from_slice(&id.to_le_bytes());
@@ -196,16 +252,22 @@ impl Peer {
                     self.host_intent_count += value as usize;
                 }
                 7 => {
-                    let mut b = control(5, PEER, 1);
+                    let mut b = control(5, self.s.rcid, 1);
                     b.extend_from_slice(&value.to_le_bytes());
                     b.extend_from_slice(&60u32.to_le_bytes());
                     self.send(w, &b);
-                    self.send(w, &control(8, PEER, 1));
+                    self.send(w, &control(8, self.s.rcid, 1));
                 }
                 9 => {
                     let n = word(&f, 8) as usize;
                     let packet = f[16..16 + n].to_vec();
-                    self.send(w, &control(14, PEER, value));
+                    for n in 0..self.s.late_intents {
+                        self.single_intent(w, 200 + n as u32);
+                    }
+                    if self.s.foreign {
+                        self.foreign(w);
+                    }
+                    self.send(w, &control(14, self.s.rcid, value));
                     self.request = Some((packet, now));
                 }
                 6 | 14 => self.host_rx_done += 1,

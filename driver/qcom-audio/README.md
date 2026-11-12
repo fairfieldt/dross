@@ -10,7 +10,7 @@
 - `pas_prepare`: fixed cold Probe64→InitImage→MemSetup sequencing with original absolute lifecycle and strict raw transport/result checks. This pure state is not an initialized capability; the native kernel retains actual process/power/private NC ownership. Initial shutdown is absent from the matching R11 cold loader.
 - `q6core`: one read-only GET_STATE packet and a bounded response reducer. It preserves the raw AVCS value (the first payload word; R11 refuses only payloads under 4 bytes); an ACK, ACCEPTED, event or unsupported query never substitutes for a state response. It opens no transport and grants no ADSP lifecycle authority.
 - `adsp_glink`: the LPASS GLINK SMEM edge (host items 478/479, remote FIFO 480, doorbell 0x1799000c bit 8) over platform-supplied volatile access. It checks every index, writes only the host TX head/RX tail and TX FIFO, and poisons itself on a foreign write.
-- `adsp_apr`: one `apr_audio_svc` exchange over that edge: VERSION, OPEN/OPEN_ACK, 20 x 512 intents, one GET_STATE under the q6core 100 ms bound (plus 0.4 s to report a late reply). It keeps counters and raw bytes for the console. Host tests run it against a simulated ADSP (`tests/adsp_apr.rs`).
+- `adsp_apr`: one `apr_audio_svc` exchange over that edge: VERSION, OPEN/OPEN_ACK, 20 x 512 intents, one GET_STATE under the q6core 100 ms bound (plus 0.4 s to report a late reply). As Linux qcom_glink_native.c does, the APR endpoint drops commands for channels it does not serve (the ADSP opens five others) and keeps at most 64 remote intents, ignoring further, duplicate or unusable ones instead of failing (adsp-apr-1 stopped at the 65th); the modem profile keeps its strict checks. It keeps counters and raw bytes for the console. Host tests run it against a simulated ADSP (`tests/adsp_apr.rs`).
 
 Owners are retained until reset. There is no automatic retry, release/off sequence, new RSC writer, QMP link or SMEM backend. The physically qualified profile6 ADSP power owner shares the sole kernel AOP/QMP broker with MSS. Cold PAS1 initialization is under qualification; it grants no DSP/SMEM write or audio readiness.
 
@@ -105,10 +105,10 @@ APR stage, after the start lines:
 - progress: `qcom-adsp-apr: GLINK items 478/479 allocated at ...`, `... ADSP FIFO 480 at ...`,
   `... GLINK version agreed, features ...`, `... apr_audio_svc open after N ms; ADSP channels ...`,
   `... GET_STATE sent after N ms ...`
-- pass: `qcom-adsp-apr: reply 24 bytes: <hex>`, `qcom-adsp-apr: PASS AVCS state=0xS after N ms`,
+- pass: `qcom-adsp-apr: reply 24 bytes: <hex>`, `qcom-adsp-apr: PASS AVCS state=0xS after N ms; ignored intents I, foreign commands F`,
   then `phone-adsp-startcheck: PASS ADSP ready, APR GET_STATE state=0xS; left running for the reboot`
 - fail: `qcom-adsp-apr: rx480=... frames rx/tx=... cmds=... last=... version=... apr remote-open/ack=...
-  intents=... irq=... channels ...`, optional `last data`/`reply` hex lines, then
+  intents=... ignored=... foreign=... irq=... channels ...`, optional `last data`/`reply` hex lines, then
   `qcom-adsp-apr: FAIL <error> [<detail>], <cause> at <stage> after N ms` and
   `phone-adsp-startcheck: FAIL at APR core state: <error>; waiting for the watchdog reset`.
   Stage is RxFifo (no FIFO 480), Version, Channel, Intent or Reply; cause is `timed out`,

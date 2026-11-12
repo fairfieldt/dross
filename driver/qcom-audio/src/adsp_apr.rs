@@ -83,7 +83,7 @@ pub struct Observed {
     pub open_at: Option<u64>,
     pub sent_at: Option<u64>,
     pub timeout_at: Option<u64>,
-    /// Payload of the last TX_DATA frame, before any APR check.
+    /// Payload of the last TX_DATA frame on apr_audio_svc, before any APR check.
     pub data: Option<Raw>,
     /// APR packets handed to the q6core reducer, and the last of them.
     pub packets: u32,
@@ -131,6 +131,14 @@ impl Probe {
     }
     pub fn open_acked(&self) -> bool {
         self.link.endpoint().open_acked()
+    }
+    /// Remote intents beyond what the endpoint stores, ignored as Linux does.
+    pub fn ignored_intents(&self) -> u32 {
+        self.link.endpoint().ignored_intents()
+    }
+    /// Commands for channels we never opened, dropped as Linux does.
+    pub fn foreign_commands(&self) -> u32 {
+        self.link.endpoint().foreign_commands()
     }
     pub fn needs_rx(&self) -> bool {
         self.edge.rx().is_none()
@@ -271,7 +279,7 @@ impl Probe {
                 }
                 prefix = { let r = self.edge.peek(io, 0, 16); self.io(r)? };
             }
-            let size = match glink::wire_size(&prefix) {
+            let size = match glink::wire_size_with(&prefix, glink::APR_INTENTS_PER_COMMAND) {
                 Ok(n) if n <= length - 8 => n,
                 _ => {
                     self.link.transport_failed();
@@ -295,6 +303,7 @@ impl Probe {
     }
     fn observe(&mut self, frame: &[u8], h: Header, now: u64) {
         let at = self.since(now);
+        let ours = self.link.endpoint().remote_id() == Some(h.channel);
         let o = &mut self.observed;
         o.rx_frames = o.rx_frames.saturating_add(1);
         if h.command < 16 {
@@ -315,7 +324,7 @@ impl Probe {
                     o.channel_count += 1;
                 }
             }
-            9 => {
+            9 if ours => {
                 let chunk = u32::from_le_bytes(frame[8..12].try_into().unwrap()) as usize;
                 o.data = Some(Raw::new(&frame[16..16 + chunk], at));
             }

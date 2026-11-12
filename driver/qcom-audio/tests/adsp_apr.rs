@@ -41,7 +41,7 @@ fn version_open_intents_and_one_get_state_return_the_raw_state() {
     assert_eq!(probe.features(), Some(1));
     assert!(o.apr_remote_open);
     assert_eq!(o.channel_count, 2);
-    assert_eq!(&o.channels[0][..6], b"IPCRTR");
+    assert_eq!(&o.channels[0][..21], b"fastrpcglink-apps-dsp");
     assert_eq!(&o.channels[1][..10], b"glink_ssr\0");
     assert_eq!(o.remote_version, Some((1, 1)));
     let reply = o.reply.unwrap();
@@ -152,4 +152,40 @@ fn a_foreign_write_to_a_host_index_poisons_the_edge() {
     assert_eq!(probe.step(&mut w, STEP_US), Err(Error::Poisoned));
     assert!(probe.edge().poisoned());
     assert_eq!(probe.step(&mut w, 2 * STEP_US), Err(Error::Poisoned));
+}
+/// adsp-apr-1 on the phone: VERSION features 7, five other channels,
+/// apr_audio_svc on ADSP channel 5, intents one per INTENT command and more
+/// than 64 in all (8 before GET_STATE, 60 after it), plus commands for
+/// channels we never opened. The first run stopped at the 65th intent with
+/// `FAIL PeerClosed Poisoned, GLINK/APR at Reply`; Linux keeps going.
+#[test]
+fn phone_sequence_more_than_64_intents_and_foreign_channels_completes() {
+    let s = Script { others: 5, rcid: 5, features: 7, intents: false, single_intents: 8, late_intents: 60, foreign: true, ..Script::default() };
+    let (probe, peer, _, _, result) = run(s, 6_000_000);
+    assert_eq!(result, Ok(1));
+    let o = probe.observed();
+    assert_eq!(o.remote_version, Some((1, 7)));
+    assert_eq!(probe.features(), Some(1));
+    assert_eq!(o.channel_count, 5);
+    assert_eq!(&o.channels[3][..18], b"LOOPBACK_CTL_LPASS");
+    assert_eq!(o.data.unwrap().len, 24, "only apr_audio_svc data is recorded");
+    assert_eq!(peer.seen.iter().filter(|&&c| c == 9).count(), 1);
+    // Eight foreign commands, sent twice; none answered.
+    assert_eq!(probe.foreign_commands(), 16);
+    assert_eq!(probe.ignored_intents(), 4);
+    assert!(!peer.seen.contains(&8) && !peer.seen.contains(&11));
+}
+/// The same intents without foreign commands: the phone's cmds=0x0037 shows
+/// only VERSION, VERSION_ACK, OPEN, OPEN_ACK and INTENT arrived.
+#[test]
+fn phone_intents_alone_keep_64_and_ignore_the_rest() {
+    let s = Script { others: 5, rcid: 5, features: 7, intents: false, single_intents: 8, late_intents: 60, ..Script::default() };
+    let (probe, _, _, _, result) = run(s, 6_000_000);
+    assert_eq!(result, Ok(1));
+    // The phone's set, plus the reply (9) and the RX_DONE for GET_STATE (14).
+    assert_eq!(probe.observed().commands, 0x0037 | 1 << 9 | 1 << 14);
+    assert_eq!(probe.foreign_commands(), 0);
+    // 8 + 60 announced: 64 kept, 4 ignored; GET_STATE's came back reusable.
+    assert_eq!(probe.ignored_intents(), 4);
+    assert_eq!(probe.free_remote_intents(), 64);
 }

@@ -204,8 +204,8 @@ fn audio_error(e:qcom_audio::Error)->Error{
 fn report(probe:&Probe,irqs:&qcom_adsp_irqs::Owned){
     let o=probe.observed();
     let glink=irqs.pending_snapshot().map(|p|p[2] as u8).unwrap_or(9);
-    crate::println!("qcom-adsp-apr: rx480={:x?} frames rx/tx={}/{} cmds={:#06x} last={:x?} version={:x?} apr remote-open/ack={}/{} intents={} irq={} channels {}",
-        probe.edge().rx(),o.rx_frames,o.tx_frames,o.commands,o.last_header,o.remote_version,o.apr_remote_open as u8,probe.open_acked() as u8,probe.free_remote_intents(),glink,Channels(o));
+    crate::println!("qcom-adsp-apr: rx480={:x?} frames rx/tx={}/{} cmds={:#06x} last={:x?} version={:x?} apr remote-open/ack={}/{} intents={} ignored={} foreign={} irq={} channels {}",
+        probe.edge().rx(),o.rx_frames,o.tx_frames,o.commands,o.last_header,o.remote_version,o.apr_remote_open as u8,probe.open_acked() as u8,probe.free_remote_intents(),probe.ignored_intents(),probe.foreign_commands(),glink,Channels(o));
     if let Some(d)=o.data{crate::println!("qcom-adsp-apr: last data {} bytes: {}",d.len,Hex(d.bytes()))}
     if let Some(r)=o.reply{crate::println!("qcom-adsp-apr: reply {} ms after start, {} bytes: {}",r.at_us/1000,r.len,Hex(r.bytes()))}
 }
@@ -292,7 +292,7 @@ impl RunningSession{
                 match step{
                     Ok(Some(state))=>{
                         if let Some(r)=probe.observed().reply{crate::println!("qcom-adsp-apr: reply {} bytes: {}",r.len,Hex(r.bytes()))}
-                        crate::println!("qcom-adsp-apr: PASS AVCS state={state:#x} after {after} ms");
+                        crate::println!("qcom-adsp-apr: PASS AVCS state={state:#x} after {after} ms; ignored intents {}, foreign commands {}",probe.ignored_intents(),probe.foreign_commands());
                         return Ok(state)
                     }
                     Ok(None)=>{}

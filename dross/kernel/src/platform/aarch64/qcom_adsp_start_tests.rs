@@ -10,7 +10,7 @@ use super::*;
     let grant=Resource{kind:Kind::AdspStart,base:1,size:1};
     for invalid in [[1,1,3,0,0,0],[1,2,3,1,0,0],[1,2,3,0,0,1]]{assert_eq!(input_handles(invalid),Err(Error::InvalidArgs));}
     let result=start(&process,&grant,init,bundle);
-    let ready=["apr-healthy","apr-wrong-process","apr-no-fifo","apr-silent","apr-unsupported","apr-items-fail","apr-fatal","apr-wdog","healthy","publish-expired","publish-drop","busy-then-ready","unpublished-then-ready","features0"];
+    let ready=["apr-healthy","apr-phone","apr-wrong-process","apr-no-fifo","apr-silent","apr-unsupported","apr-items-fail","apr-fatal","apr-wdog","healthy","publish-expired","publish-drop","busy-then-ready","unpublished-then-ready","features0"];
     if ready.contains(&case.as_str()) {
         let mut pending=result.unwrap();
         let session=pending.session();
@@ -50,7 +50,8 @@ fn apr_stage(case:&str,session:&Arc<RunningSession>,process:&Arc<crate::process:
     }
     let result=session.core_state(process);
     let expected=match case{
-        "apr-healthy"|"apr-wrong-process"=>Ok(1),
+        // apr-phone: the adsp-apr-1 sequence (more than 64 intents, five other channels).
+        "apr-healthy"|"apr-wrong-process"|"apr-phone"=>Ok(1),
         "apr-no-fifo"|"apr-silent"=>Err(Error::TimedOut),
         "apr-unsupported"=>Err(Error::NotSupported),
         "apr-items-fail"|"apr-wdog"=>Err(Error::Busy),
