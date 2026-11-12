@@ -1,0 +1,487 @@
+//! Private candidate for an end-to-end comparison, with integer Canvas semantics.
+//! No imported mappings: only completed owned readback reaches Display.
+use anyhow::{Result, ensure};
+use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
+use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
+use oscar_wgpu::Gpu;
+use wgpu::util::DeviceExt;
+const MAX_WORDS: usize = oscar_desktop::server::TOTAL_PIXELS + 1024 * 1024;
+const MAX_DRAWS: usize = 65536;
+const SHADER: &str = include_str!("composition.wgsl");
+
+pub struct Frame {
+    width: u32,
+    height: u32,
+    words: Vec<u32>,
+    draws: Vec<[u32; 12]>,
+    failed: bool,
+}
+impl Frame {
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        ensure!(
+            width > 0 && height > 0 && width <= 4096 && height <= 4096,
+            "frame dimensions"
+        );
+        Ok(Self {
+            width,
+            height,
+            words: Vec::new(),
+            draws: Vec::new(),
+            failed: false,
+        })
+    }
+    pub fn reset(&mut self) {
+        self.words.clear();
+        self.draws.clear();
+        self.failed = false;
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(!self.failed, "recording budget exhausted");
+        Ok(())
+    }
+    // Tight clipped snapshots bound upload cost and avoid signed arithmetic in the shader.
+    fn record(&mut self, rect: Rect, clip: Rect, mode: u32, color: u32, source: Option<&[u32]>) {
+        let area = rect.intersect(clip).intersect(self.bounds());
+        if area.w == 0 || area.h == 0 || self.failed {
+            return;
+        }
+        let count = area.w as usize * area.h as usize;
+        let offset = self.words.len();
+        if source.is_some() {
+            if count > MAX_WORDS.saturating_sub(offset) || self.words.try_reserve(count).is_err() {
+                self.failed = true;
+                return;
+            }
+            let source = source.unwrap();
+            for y in 0..area.h {
+                let start = (i64::from(area.y) - i64::from(rect.y) + i64::from(y)) as usize
+                    * rect.w as usize
+                    + (i64::from(area.x) - i64::from(rect.x)) as usize;
+                self.words
+                    .extend_from_slice(&source[start..start + area.w as usize]);
+            }
+        }
+        // At most 4096 * 64 invocations per dispatch. Batches below also bound
+        // total pixel work; physical queue duration still needs qualification.
+        for y in (0..area.h).step_by(64) {
+            if self.draws.len() == MAX_DRAWS || self.draws.try_reserve(1).is_err() {
+                self.failed = true;
+                return;
+            }
+            self.draws.push([
+                area.x as u32,
+                area.y as u32 + y,
+                area.w,
+                (area.h - y).min(64),
+                offset as u32 + y * area.w,
+                area.w,
+                0,
+                mode,
+                self.width,
+                color,
+                0,
+                0,
+            ]);
+        }
+    }
+}
+impl Painter for Frame {
+    fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height)
+    }
+    fn fill(&mut self, r: Rect, color: u32) {
+        self.record(r, self.bounds(), 0, color & 0xffffff, None);
+    }
+    fn desktop(&mut self, color: u32) {
+        self.record(self.bounds(), self.bounds(), 3, color & 0xffffff, None);
+    }
+    fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
+        self.record(
+            Rect::new(x, y, source.width(), source.height()),
+            self.bounds(),
+            1,
+            0,
+            Some(source.pixels()),
+        );
+    }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        let n = u64::from(width) * u64::from(height);
+        if n > coverage.len() as u64 {
+            return;
+        }
+        if Rect::new(x, y, width, height)
+            .intersect(clip)
+            .intersect(self.bounds())
+            .w
+            == 0
+        {
+            return;
+        }
+        if n > MAX_WORDS as u64 {
+            self.failed = true;
+            return;
+        }
+        let words: Vec<_> = coverage[..n as usize]
+            .iter()
+            .map(|&a| (u32::from(a) << 24) | (color & 0xffffff))
+            .collect();
+        self.record(Rect::new(x, y, width, height), clip, 2, 0, Some(&words));
+    }
+    fn text(&mut self, mut x: i32, y: i32, text: &str, color: u32, clip: Rect) {
+        for ch in text.chars() {
+            if i64::from(x) >= i64::from(clip.x) + i64::from(clip.w) {
+                break;
+            }
+            if let Some(g) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
+                let coverage: Vec<_> = g.rows().flat_map(|r| r.iter().copied()).collect();
+                self.mask(
+                    x,
+                    y,
+                    g.width() as u32,
+                    g.height() as u32,
+                    &coverage,
+                    color,
+                    clip,
+                );
+            } else {
+                notdef_box(self, x, y, color, clip);
+            }
+            x = x.saturating_add(char_w());
+        }
+    }
+}
+fn bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+pub struct Renderer {
+    gpu: Gpu,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    output: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    width: u32,
+    height: u32,
+}
+impl Renderer {
+    pub fn new(gpu: Gpu, width: u32, height: u32) -> Result<Self> {
+        Frame::new(width, height)?;
+        let size = u64::from(width) * u64::from(height) * 4;
+        ensure!(
+            size <= u64::from(gpu.device.limits().max_storage_buffer_binding_size),
+            "output storage limit"
+        );
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: wgpu::BufferSize::new(48),
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            });
+        let pl = gpu
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Ok(Self {
+            gpu,
+            pipeline,
+            layout,
+            output,
+            readback,
+            width,
+            height,
+        })
+    }
+    pub fn render(&mut self, frame: &Frame) -> Result<Vec<u32>> {
+        frame.check()?;
+        ensure!(
+            (frame.width, frame.height) == (self.width, self.height),
+            "frame dimensions changed"
+        );
+        let device = &self.gpu.device;
+        let source = bytes(if frame.words.is_empty() {
+            &[0]
+        } else {
+            &frame.words
+        });
+        ensure!(
+            source.len() as u64 <= u64::from(device.limits().max_storage_buffer_binding_size),
+            "snapshot storage limit"
+        );
+        let stride =
+            48u32.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment) as usize;
+        let mut params = vec![0; stride * frame.draws.len().max(1)];
+        for (i, d) in frame.draws.iter().enumerate() {
+            params[i * stride..i * stride + 48].copy_from_slice(&bytes(d));
+        }
+        let source = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &source,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &params,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: source.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(48),
+                    }),
+                },
+            ],
+        });
+        let mut first = 0;
+        while first < frame.draws.len() {
+            let mut end = first;
+            let mut work = 0;
+            while end < frame.draws.len() && end - first < 64 {
+                let d = frame.draws[end];
+                if work + d[2] * d[3] > 1024 * 1024 {
+                    break;
+                }
+                work += d[2] * d[3];
+                end += 1;
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for i in first..end {
+                // Separate passes give overlapping draws a storage dependency.
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bindings, &[(i * stride) as u32]);
+                let d = frame.draws[i];
+                pass.dispatch_workgroups(d[2].div_ceil(8), d[3].div_ceil(8), 1);
+            }
+            self.gpu.wait(self.gpu.queue.submit([encoder.finish()]));
+            first = end;
+        }
+        let size = u64::from(self.width) * u64::from(self.height) * 4;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, size);
+        let submission = self.gpu.queue.submit([encoder.finish()]);
+        let (send, recv) = std::sync::mpsc::channel();
+        self.readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = send.send(r);
+            });
+        self.gpu.wait(submission);
+        recv.recv_timeout(std::time::Duration::from_millis(500))??;
+        let data = self.readback.slice(..).get_mapped_range()?;
+        let result = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        drop(data);
+        self.readback.unmap();
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // CPU interpretation of the upload ABI, independent of Canvas's raster loops.
+    // This tests recording, not actual GPU execution or its ordering guarantees.
+    fn replay(f: &Frame) -> Vec<u32> {
+        f.check().unwrap();
+        let mut out = vec![0; (f.width * f.height) as usize];
+        for d in &f.draws {
+            for y in 0..d[3] {
+                for x in 0..d[2] {
+                    let (px, py) = (d[0] + x, d[1] + y);
+                    let at = (py * f.width + px) as usize;
+                    let mode = d[7];
+                    let mut v = d[9];
+                    if mode == 1 || mode == 2 {
+                        v = f.words[(d[4] + y * d[5] + x) as usize];
+                    }
+                    if mode == 3 && py % 4 == 0 && px % 4 == py % 8 / 4 * 2 {
+                        v = 0x555d61;
+                    }
+                    if mode == 2 {
+                        let a = v >> 24;
+                        if a == 0 {
+                            continue;
+                        }
+                        v = [0, 8, 16]
+                            .into_iter()
+                            .map(|s| {
+                                ((((out[at] >> s) & 255) * (255 - a) + ((v >> s) & 255) * a) / 255)
+                                    << s
+                            })
+                            .fold(0, |a, b| a | b);
+                    }
+                    out[at] = v;
+                }
+            }
+        }
+        out
+    }
+    fn scene(p: &mut impl Painter) {
+        p.desktop(0x234567);
+        p.fill(Rect::new(-3, 7, 27, 80), 0xffabcdef);
+        let mut src = Canvas::new(70, 90).unwrap();
+        for (i, v) in src.pixels_mut().iter_mut().enumerate() {
+            *v = (i as u32).wrapping_mul(0x1234567);
+        }
+        p.blit(&src, -13, -3);
+        // Destroy the source immediately: the recorder must own the snapshot.
+        src.pixels_mut().fill(0);
+        let alpha: Vec<_> = (0..=255).collect();
+        p.mask(-5, 26, 32, 8, &alpha, 0xffa71b, Rect::new(2, 27, 27, 6));
+        p.mask(0, 0, 32, 8, &alpha, 0x123456, p.bounds());
+        p.text(-4, 17, "Text café 🦀", 0xff8844, Rect::new(3, 18, 59, 21));
+        p.fill(Rect::new(i32::MIN, 0, u32::MAX, 1), 0xaaff11);
+        p.fill(Rect::new(i32::MAX, i32::MAX, 1, 1), 0xffffff);
+        p.mask(0, 0, 2, 2, &[255], 0xffffff, p.bounds());
+    }
+    #[test]
+    fn recorded_pixels_match_canvas_after_clipping_alpha_text_and_source_drop() {
+        for (w, h) in [(1, 1), (65, 137), (257, 17)] {
+            let mut f = Frame::new(w, h).unwrap();
+            let mut c = Canvas::new(w, h).unwrap();
+            scene(&mut f);
+            scene(&mut c);
+            assert_eq!(replay(&f), c.pixels());
+            f.reset();
+            f.desktop(0x000102);
+            c.desktop(0x000102);
+            assert_eq!(replay(&f), c.pixels());
+        }
+    }
+    #[test]
+    fn every_alpha_uses_truncated_integer_channels_and_zero_preserves_high_byte() {
+        let mut source = Canvas::new(256, 1).unwrap();
+        source.pixels_mut().fill(0xa5123456);
+        let alpha: Vec<_> = (0..=255).collect();
+        let mut f = Frame::new(256, 1).unwrap();
+        let mut c = Canvas::new(256, 1).unwrap();
+        f.blit(&source, 0, 0);
+        c.blit(&source, 0, 0);
+        f.mask(0, 0, 256, 1, &alpha, 0xfedcba, f.bounds());
+        let bounds = c.bounds();
+        c.mask(0, 0, 256, 1, &alpha, 0xfedcba, bounds);
+        assert_eq!(replay(&f), c.pixels());
+        assert_eq!(replay(&f)[0], 0xa5123456);
+    }
+    #[test]
+    fn server_scene_matches_independent_reference() {
+        let mut server = oscar_desktop::server::Server::new(513, 337).unwrap();
+        let mut reference = Canvas::new(513, 337).unwrap();
+        let mut f = Frame::new(513, 337).unwrap();
+        server.paint_reference(&mut reference);
+        server.paint(&mut f).unwrap();
+        assert_eq!(replay(&f), reference.pixels());
+    }
+    #[test]
+    fn budgets_and_geometry_fail_closed_and_reset_recovers() {
+        assert!(Frame::new(0, 1).is_err());
+        assert!(Frame::new(4097, 1).is_err());
+        let mut f = Frame::new(1, 1).unwrap();
+        for _ in 0..=MAX_DRAWS {
+            f.fill(f.bounds(), 1);
+        }
+        assert!(f.check().is_err());
+        f.reset();
+        f.fill(f.bounds(), 2);
+        assert_eq!(replay(&f), [2]);
+    }
+    #[test]
+    fn shader_parses_and_validates_without_a_gpu() {
+        let module = naga::front::wgsl::parse_str(SHADER).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+    }
+}
