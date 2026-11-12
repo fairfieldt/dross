@@ -23,12 +23,12 @@ struct Status {
     cause: Option<i32>,
 }
 
-fn factory(boot: &mut Bootstrap) -> Result<Channel, Error> {
+fn private_endpoint(boot: &mut Bootstrap, name: &str) -> Result<Channel, Error> {
     let mut matches = boot
         .handles
         .iter()
         .enumerate()
-        .filter(|(_, (name, _))| name == "factory");
+        .filter(|(_, (slot, _))| slot == name);
     let (index, (_, handle)) = matches.next().ok_or(Error::NotFound)?;
     if matches.next().is_some()
         || handle.0 == 0
@@ -54,7 +54,13 @@ fn park<T>(event: Handle, custody: &T) -> ! {
     }
 }
 
-fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), Error> {
+fn run(
+    hardware: Hardware<'_>,
+    endpoint: Channel,
+    control: Channel,
+    epoch: u64,
+    event: Handle,
+) -> Result<(), Error> {
     let mut broker = Broker::new(hardware, Native).map_err(|_| Error::NoMemory)?;
     let realm = broker
         .add_factory(endpoint)
@@ -63,12 +69,22 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
         "agx service: ready; restricted factory realm={}",
         realm.raw()
     );
+    let mut stop = crate::owner_stop::OwnerStop::new(epoch).ok_or(Error::InvalidArgs)?;
     let mut previous = [None; crate::service::MAX_CONNECTIONS];
     let mut retirement_errors = [None; crate::service::MAX_CONNECTIONS];
     let mut next_retirement = 0;
     let mut next_diagnostics = 0;
     loop {
         let now = sys::clock();
+        let mut request = [0u8; 16];
+        if sys::channel_read(control.as_handle().as_raw(), &mut request, &mut [], now)
+            == Ok((16, 0))
+            && stop.request(&request)
+        {
+            broker.begin_owner_stop();
+            let reply = stop.reply(broker.owner_realms_empty());
+            let _ = sys::channel_write(control.as_handle().as_raw(), &reply, &[]);
+        }
         if let Err(error) = broker.backend_mut().owner_step(now) {
             println!(
                 "agx service: owner progress {error:?}; retaining broker and firmware until reset"
@@ -149,7 +165,12 @@ fn run(hardware: Hardware<'_>, endpoint: Channel, event: Handle) -> Result<(), E
 
 pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
     let event = sys::notify_create()?;
-    let endpoint = factory(boot)?;
+    let endpoint = private_endpoint(boot, "factory")?;
+    let control = private_endpoint(boot, "owner-stop")?;
+    let stop_epoch = boot
+        .value_u64("owner-stop-epoch")
+        .filter(|epoch| *epoch != 0)
+        .ok_or(Error::InvalidArgs)?;
     let report = owner::preflight(boot);
     let mut epoch = report
         .error
@@ -159,7 +180,7 @@ pub(crate) fn serve(boot: &mut Bootstrap) -> Result<(), Error> {
         epoch.identity().and_then(|identity| {
             epoch.with_ready(|space, graph, kit| {
                 let hardware = Hardware::new(boot, &report, identity, space, graph, kit)?;
-                run(hardware, endpoint, event)
+                run(hardware, endpoint, control, stop_epoch, event)
             })
         })
     } else {

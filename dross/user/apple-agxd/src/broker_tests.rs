@@ -460,3 +460,30 @@ fn fixed_global_connection_bound_counts_pending_and_quarantined_realms() {
     child(&mut b);
     assert_eq!(b.io.pairs, pairs + 1);
 }
+
+#[test]
+fn owner_stop_closes_all_admission_and_retains_every_realm_until_verified() {
+    let (mut b, factory) = setup();
+    let (first, ep) = child(&mut b);
+    let (second, _) = child(&mut b);
+    b.io.call(ep, 101, Request::Hello);
+    b.io.input(1, Incoming::Connect);
+    let reads = b.io.reads.clone();
+    b.begin_owner_stop();
+    b.begin_owner_stop();
+    assert!(b.owner_stopping());
+    b.step(10);
+    assert_eq!(b.io.reads, reads);
+    assert!(b.add_factory(Endpoint(99)).is_err());
+    assert!(b.child().is_err());
+    for realm in [factory, first, second] {
+        assert_eq!(b.owner_release_after_quiescence(realm), Err(-16));
+    }
+    assert!(!b.owner_realms_empty());
+    b.backend.quiescent = true;
+    for realm in [factory, first, second] {
+        b.owner_release_after_quiescence(realm).unwrap();
+    }
+    assert!(b.owner_realms_empty());
+    assert!(b.add_factory(Endpoint(100)).is_err());
+}
