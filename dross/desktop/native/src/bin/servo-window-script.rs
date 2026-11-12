@@ -27,11 +27,49 @@ fn colored(d:&Display,at:u64,phase:Phase)->bool {
     let (r,g,b)=match phase{Phase::Initial=>(255,0,0),Phase::Key=>(0,255,0),Phase::Click=>(0,0,255),Phase::Resize=>(255,255,0),_=>return false};
     (190..230).all(|y|(34..74).all(|x|d.color(sample(d,at,PAGE_X+x,PAGE_Y+y),r,g,b)))
 }
+// Observe the ordinary launcher's real APPC registration. Replace only its
+// transferred endpoint with a connected relay pair; retain both genuine ends.
+// ACTV replies and all other launcher packets are forwarded unchanged.
+fn launched(windowd:&Channel,launcher:&Channel)->(Channel,Channel) {
+    let until=sys::after_ms(20000);let(mut to_server,mut to_client)=(VecDeque::new(),VecDeque::new());
+    loop {
+        assert!(sys::clock()<until,"ordinary launcher APPC deadline");
+        match launcher.receive(Deadline::IMMEDIATE) {
+            Ok(mut message)=>{
+                if message.bytes()==b"APPCoscar-browser-window" {
+                    assert_eq!(message.remaining_handles(),1);
+                    let original=message.take_handle(0).unwrap();
+                    sys::channel_progress(original.as_handle().as_raw()).unwrap();
+                    let browser=unsafe{Channel::from_raw(original.into_raw())};
+                    let (server,relay)=Channel::pair().unwrap();
+                    let mut registration=Message::try_from_bytes(message.bytes()).unwrap();
+                    registration.try_push_handle(server.into_untyped()).unwrap();queue(&mut to_server,registration);
+                    while !to_server.is_empty(){flush(windowd,&mut to_server).unwrap();assert!(sys::clock()<until);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));}
+                    assert!(to_client.is_empty());
+                    println!("servo-script: ordinary launcher APPC registration PASS");
+                    return (browser,relay);
+                }
+                assert_eq!(message.remaining_handles(),0);
+                assert_eq!(message.bytes(),b"ACTVoscar-browser-window");queue(&mut to_server,message);
+            },
+            Err(Error::ShouldWait|Error::TimedOut)=>{},Err(e)=>panic!("launcher relay {e:?}"),
+        }
+        flush(windowd,&mut to_server).unwrap();
+        match windowd.receive(Deadline::IMMEDIATE){
+            Ok(message)=>{assert_eq!(message.remaining_handles(),0);assert_eq!(message.bytes(),b"ACTV\0");queue(&mut to_client,message);},
+            Err(Error::ShouldWait|Error::TimedOut)=>{},Err(e)=>panic!("windowd launcher relay {e:?}"),
+        }
+        flush(launcher,&mut to_client).unwrap();
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
+    }
+}
 fn main(h:Handle)->i32 {
     let mut b=Bootstrap::read(h).unwrap();sys::close(h).unwrap();
-    assert_eq!(b.handles.len(),5);let roles=["framebuffer","seat","windowd","browser","done"];
+    let launch=b.value("launch")==Some("browser");
+    let roles:&[&str]=if launch {&["framebuffer","seat","windowd","launcher","control","done"]}else{&["framebuffer","seat","windowd","browser","done"]};
+    assert_eq!(b.handles.len(),roles.len());
     assert!(b.handles.iter().enumerate().all(|(i,(n,raw))|roles.contains(&n.as_str()) && !b.handles[..i].iter().any(|(other,r)|other==n||r==raw)));
-    for (i,(key,_)) in b.values.iter().enumerate(){assert!(["program","boot-epoch","width","height","stride","offset","format"].contains(&key.as_str())&&!b.values[..i].iter().any(|(k,_)|k==key));}
+    for (i,(key,_)) in b.values.iter().enumerate(){assert!(["program","boot-epoch","width","height","stride","offset","format","launch"].contains(&key.as_str())&&!b.values[..i].iter().any(|(k,_)|k==key));}
     assert!(b.value_u64("boot-epoch").is_some_and(|v|v>0));
     let raw=take(&mut b,"framebuffer").try_into_memory().unwrap();
     let display=Display{width:b.value_u64("width").unwrap().try_into().unwrap(),height:b.value_u64("height").unwrap().try_into().unwrap(),stride:b.value_u64("stride").unwrap().try_into().unwrap(),offset:b.value_u64("offset").unwrap_or(0),bytes:raw.size().unwrap(),format:match b.value("format").unwrap(){"bgr"=>bootinfo::PixelFormat::Bgr,"rgb"=>bootinfo::PixelFormat::Rgb,"x2r10g10b10"=>bootinfo::PixelFormat::Bgr10,_=>panic!("script pixel format")}};
@@ -44,7 +82,12 @@ fn main(h:Handle)->i32 {
     assert!(matches!(seat.receive(Deadline::IMMEDIATE),Err(Error::AccessDenied)));
     assert!(matches!(done.receive(Deadline::IMMEDIATE),Err(Error::AccessDenied)));
     assert!(matches!(memory.try_duplicate(dross_rt::abi::rights::ALL),Err(Error::AccessDenied)));
-    let browser=channel(&mut b,"browser",rw);let windowd=channel(&mut b,"windowd",rw);
+    let server=channel(&mut b,"windowd",rw);
+    let mut links=None;let mut control=None;
+    let (browser,windowd)=if launch {
+        let launcher=channel(&mut b,"launcher",rw);control=Some(channel(&mut b,"control",rw));
+        let pair=launched(&server,&launcher);links=Some((server,launcher));pair
+    }else{(channel(&mut b,"browser",rw),server)};
     assert!(b.handles.is_empty());let mut state=Proof::new();let(mut to_server,mut to_client,mut inputs)=(VecDeque::new(),VecDeque::new(),VecDeque::new());
     let mut peer_closed=false;let started=sys::clock();let mut deadline=sys::after_ms(20000);let mut stable=0;
     loop {
@@ -82,5 +125,13 @@ fn main(h:Handle)->i32 {
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(20));
     }
     drop(browser);drop(windowd);drop(seat);drop(mapping);drop(memory);
+    if let Some(control)=control {
+        // The ordinary launcher ACK follows real wait/reap of its supervisor.
+        control.try_send(Message::try_from_bytes(b"stop").unwrap()).unwrap();
+        let reply=control.receive(Deadline::from_now(dross_rt::deadline::Duration::from_secs(20))).unwrap();
+        assert_eq!(reply.remaining_handles(),0);assert_eq!(reply.bytes(),&0i64.to_le_bytes());
+        println!("servo-script: ordinary launcher supervised retirement PASS");
+    }
+    drop(links);
     done.try_send(Message::try_from_bytes(proof::DONE).unwrap()).unwrap();println!("servo-script: bounded interaction acceptance PASS");0
 }

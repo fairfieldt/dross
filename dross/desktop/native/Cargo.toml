@@ -54,3 +54,15 @@ name = "servo-window-script"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "servo-launcher-check"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "servo-launcher-authority"
+required-features = ["native"]
+test = false
+bench = false

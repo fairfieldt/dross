@@ -86,7 +86,15 @@ fn run(mut b:Bootstrap)->Result<(),Error> {
     for role in roles {
         let index=b.handles.iter().position(|(k,_)|k==role).unwrap();
         let memory=b.handles.swap_remove(index).1;
-        assert!(sys::mem_size(memory)?>0);
+        let key=if *role=="asset/tls-roots" {"asset-bytes/tls-roots"}else if *role=="font/noto-sans" {"font-bytes/noto-sans"}else{"font-bytes/noto-sans-bold"};
+        let declared=b.value(key).unwrap().parse::<u64>().unwrap();
+        let span=declared.next_multiple_of(4096);
+        assert_eq!(sys::mem_size(memory)?,span,"extra asset container pages escaped");
+        let at=sys::vm_map(memory,0,span,0,vm::READ)?;
+        for offset in declared..span {
+            assert_eq!(unsafe{core::ptr::read_volatile((at as *const u8).add(offset as usize))},0,"asset padding leaked container bytes");
+        }
+        sys::vm_unmap(at,span)?;
         assert!(matches!(sys::vm_map(memory,0,4096,0,vm::READ|vm::WRITE),Err(Error::AccessDenied)));
         assert!(matches!(sys::vm_map(memory,0,4096,0,vm::READ|vm::EXECUTE),Err(Error::AccessDenied)));
         assert!(matches!(sys::dup(memory,rights::ALL),Err(Error::AccessDenied)));
