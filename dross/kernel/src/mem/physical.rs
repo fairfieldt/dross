@@ -127,6 +127,15 @@ pub fn record_ram(info: &MemoryMap<'_>) {
     layout.sort_unstable();
 }
 
+/// Original managed/releasable geometry, independent of current allocation.
+/// This readonly metadata query never changes mapping, cache or free policy.
+pub(crate) fn allocator_overlaps_releasable(phys:u64,size:u64)->Result<bool,Error> {
+    let end=phys.checked_add(size).filter(|_|size!=0).ok_or(Error::OutOfRange)?;
+    let layout=ALLOCATOR_LAYOUT.lock();
+    if layout.is_empty(){return Err(Error::NotSupported)}
+    Ok(layout.iter().any(|&(start,finish,_,released)|released && phys<finish && end>start))
+}
+
 /// Full actual Kernel reservation coverage, with no overlapping range that the
 /// allocator initially releases or may reclaim later. Never dereferences RAM.
 pub(crate) fn allocator_reserved(phys: u64, size: u64) -> Result<bool, Error> {

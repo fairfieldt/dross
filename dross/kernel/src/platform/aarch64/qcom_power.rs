@@ -63,6 +63,7 @@ struct Registration {
     ufs: bool,
     gpu: bool,
     mss: bool,
+    touch: bool,
 }
 struct Registry {
     registration: Option<Registration>,
@@ -89,6 +90,7 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         ufs,
         gpu,
         mss: false,
+        touch: false,
     });
     ADMITTED.store(true, Ordering::Release);
     Ok(())
@@ -109,13 +111,25 @@ pub(super) fn register_optional_mss(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let mut database = vec![0; registration.bytes as usize];
     registration.snapshot.read(0, &mut database)?;
     let db = Database::parse(&database).map_err(common_error)?;
-    let (_, _, _, mss) = prepare_policy(&db, registration.ufs, registration.gpu, true)?;
+    let (_, _, _, mss, _) = prepare_policy(&db, registration.ufs, registration.gpu, true, registration.touch)?;
     if !mss {
         return Err(Error::NotSupported);
     }
     super::qcom_mss_power::register(tree)?;
     registration.mss = true;
     Ok(())
+}
+
+/// Optional fixed controller-only metadata/policy admission. Transactional
+/// ledger failure never disables UFS/GPU/MSS; registration reads no MMIO.
+pub(super) fn register_optional_touch(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    let mut registry=REGISTRY.lock();if registry.owner.is_some(){return Err(Error::Busy)}
+    let r=registry.registration.as_mut().ok_or(Error::NotSupported)?;if r.touch{return Err(Error::Busy)}
+    let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;let db=Database::parse(&bytes).map_err(common_error)?;
+    super::qcom_geni_power::report_command_db(&db);
+    common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-geni-db: plan refused {e:?}");common_error(e)})?;
+    let (_,_,_,_,touch)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true)?;if !touch{return Err(Error::NotSupported)}
+    super::qcom_geni_power::register(tree)?;r.touch=true;Ok(())
 }
 
 pub struct KernelRegisters;
@@ -131,11 +145,11 @@ impl KernelRegisters {
             Block::Gcc => {
                 let page = offset & !4095;
                 if ![
-                    0, 0x34000, 0x38000, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000, 0x8a000,
+                    0, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000, 0x8a000,
                     0x8c000,
                 ]
                 .contains(&page)
-                    || write && page == 0
+                    || write && (page == 0 || page == 0x18000)
                 {
                     return Err(common::Error::Mapping);
                 }
@@ -188,14 +202,16 @@ struct Owner {
     ufs: Option<UfsPower>,
     gpu: bool,
     mss: bool,
+    touch: bool,
     host: UfsController,
     stopper: Stopper,
-    leases: [Option<LeaseArc>; 3],
+    leases: [Option<LeaseArc>; 4],
 }
 enum Receipt {
     Ufs(Held<Stopped>),
     Gpu(Held<super::qcom_gpu_power::GpuHeld>),
     Mss(Held<Mutex<super::qcom_mss_power::MssHeld>>),
+    Touch(Held<super::qcom_geni_power::ControllerHeld>),
 }
 pub struct Lease {
     ready: common::publication::Publication,
@@ -244,7 +260,8 @@ fn prepare_policy(
     ufs_requested: bool,
     gpu_requested: bool,
     mss_requested: bool,
-) -> Result<(Ledger, Option<UfsPower>, bool, bool), Error> {
+    touch_requested: bool,
+) -> Result<(Ledger, Option<UfsPower>, bool, bool, bool), Error> {
     let ufs = if ufs_requested {
         Some(UfsPower::prepare(db).map_err(common_error)?)
     } else {
@@ -273,7 +290,9 @@ fn prepare_policy(
                 ledger.register_profile(|candidate| plan.register_boot_policy(db, candidate))
             })
             .is_ok();
-    Ok((ledger, ufs, gpu, mss))
+    let touch=touch_requested && common::geni::TouchPower::prepare(db)
+        .and_then(|plan|ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))).is_ok();
+    Ok((ledger, ufs, gpu, mss, touch))
 }
 
 impl Owner {
@@ -281,9 +300,9 @@ impl Owner {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let (ufs, gpu, mss, ledger) = {
-            let (ledger, ufs, gpu, mss) = prepare_policy(&db, r.ufs, r.gpu, r.mss)?;
-            (ufs, gpu, mss, ledger)
+        let (ufs, gpu, mss, touch, ledger) = {
+            let (ledger, ufs, gpu, mss, touch) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch)?;
+            (ufs, gpu, mss, touch, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -307,9 +326,10 @@ impl Owner {
             ufs,
             gpu,
             mss,
+            touch,
             host: UfsController,
             stopper: Stopper::new(),
-            leases: [None, None, None],
+            leases: [None, None, None, None],
         })
     }
     fn index(profile: u64) -> Result<usize, Error> {
@@ -317,6 +337,7 @@ impl Owner {
             UFS => Ok(0),
             GPU => Ok(1),
             MSS => Ok(2),
+            TOUCH => Ok(3),
             _ => Err(Error::NotSupported),
         }
     }
@@ -325,6 +346,7 @@ impl Owner {
             UFS => Ok(Profile::Ufs),
             GPU => Ok(Profile::Adreno),
             MSS => Ok(Profile::Wcn3990),
+            TOUCH => Ok(Profile::Touch),
             _ => Err(Error::NotSupported),
         }
     }
@@ -341,6 +363,7 @@ impl Owner {
         {
             return Err(Error::Busy);
         }
+        if let Receipt::Touch(held)=&lease.receipt {held.receipt().verify_held()?;}
         Ok(())
     }
     fn acquire(&mut self, profile: u64, process: &Arc<Process>) -> Result<LeaseArc, Error> {
@@ -416,6 +439,16 @@ impl Owner {
                     })
                 };
                 Receipt::Mss(held.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))?)
+            }
+            TOUCH => {
+                if !self.touch {return Err(Error::NotSupported)}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: actual fixed controller-only adapter under this sole
+                // RSC owner, finite guard and retained process/epoch receipt.
+                let held=unsafe{self.coordinator.acquire(Profile::Touch,|io,rsc|{
+                    super::qcom_geni_power::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Touch(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
             _ => return Err(Error::NotSupported),
         };
@@ -534,13 +567,13 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     Owner::index(authority.base)?;
     // Optional unsupported metadata is refused before a guard/gate is consumed.
     // No source admission or numeric profile can publish an MSS authority.
-    if authority.base == MSS {
+    if authority.base == MSS || authority.base == TOUCH {
         let registry = REGISTRY.lock();
         let available = registry
             .owner
             .as_ref()
-            .map(|owner| owner.mss)
-            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r| r.mss));
+            .map(|owner| if authority.base==MSS{owner.mss}else{owner.touch})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r| if authority.base==MSS{r.mss}else{r.touch}));
         if !available {
             return Err(Error::NotSupported);
         }
@@ -670,7 +703,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_mss_power::kernel_mmio_owned(physical, bytes) {
+    if super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {

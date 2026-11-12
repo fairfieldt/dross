@@ -56,3 +56,10 @@ path = "src/bin/qcom-mss-power-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "qcom-touch-controller-check"
+path = "src/bin/qcom-touch-controller-check.rs"
+required-features = ["native"]
+test = false
+bench = false
