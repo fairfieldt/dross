@@ -248,6 +248,11 @@ impl Fake {
             }
             after.push((69, 0, Vec::new()));
         }
+        if cmd == C_SET_SSID {
+            after.push((0, 0, Vec::new()));
+            after.push((16, 0, Vec::new()));
+            after.push((46, 6, Vec::new()));
+        }
         let (id, buf) = self.resp_bufs.remove(0);
         self.dma_write(buf, &reply);
         let mut c = [0u8; 24];
@@ -387,6 +392,14 @@ fn cold_start_preinit_and_scan_run_against_the_model() {
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].ssid, b"home");
     assert_eq!(seen[1].rssi, -52);
+    assert_eq!(join(&mut dev, b"home", Security::Wpa2Psk(b"correct horse"), 1_000_000_000).unwrap(), Joined::Authorized);
+    let pmk = dev.bus.ioctls.iter().find(|(c, _)| *c == control::SET_WSEC_PMK).unwrap();
+    assert_eq!(&pmk.1[..4], &[13, 0, 1, 0]);
+    assert_eq!(&pmk.1[4..17], b"correct horse");
+    let ssid = dev.bus.ioctls.iter().find(|(c, _)| *c == C_SET_SSID).unwrap();
+    assert_eq!(&ssid.1[..8], &[4, 0, 0, 0, b'h', b'o', b'm', b'e']);
+    assert_eq!(&ssid.1[36..42], &[0xff; 6]);
+    assert!(matches!(join(&mut dev, b"x", Security::Wpa2Psk(b"short"), 1), Err(Error::Malformed)));
     // Every control buffer was reposted after use.
     assert_eq!(dev.bus.resp_bufs.len(), CTL_BUFFERS);
     assert_eq!(dev.bus.event_bufs.len(), CTL_BUFFERS);

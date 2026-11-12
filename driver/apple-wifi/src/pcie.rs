@@ -1083,6 +1083,118 @@ pub fn escan<B: Bus>(dev: &mut Device<B>, timeout_ns: u64) -> Result<Vec<Seen>> 
     Ok(seen)
 }
 
+/// Station security for [`join`]; secrets are passed through to firmware.
+pub enum Security<'a> {
+    Open,
+    /// WPA2-Personal CCMP with an 8..63 byte passphrase, firmware supplicant.
+    Wpa2Psk(&'a [u8]),
+    /// WPA3-Personal SAE with firmware SAE and supplicant.
+    Wpa3Sae(&'a [u8]),
+}
+
+/// Outcome of a join attempt, from firmware events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// Association succeeded and, for protected networks, the firmware
+    /// supplicant completed the 4-way handshake.
+    Authorized,
+    Failed { event: u32, status: u32, reason: u32 },
+    TimedOut,
+}
+
+const E_SET_SSID: u32 = 0;
+const E_LINK: u32 = 16;
+const E_PSK_SUP: u32 = 46;
+const E_DEAUTH: u32 = 5;
+const E_DEAUTH_IND: u32 = 6;
+const E_DISASSOC_IND: u32 = 12;
+const FWSUP_COMPLETED: u32 = 6;
+
+/// brcmf_cfg80211_connect for a single SSID with firmware supplicant offload.
+pub fn join<B: Bus>(dev: &mut Device<B>, ssid: &[u8], security: Security<'_>, timeout_ns: u64) -> Result<Joined> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err(Error::Malformed);
+    }
+    let (wpa_auth, auth, wsec, mfp, secured) = match security {
+        Security::Open => (0u32, 0u32, 0u32, None, false),
+        Security::Wpa2Psk(p) => {
+            if !(8..=63).contains(&p.len()) {
+                return Err(Error::Malformed);
+            }
+            (0x80, 0, 4, Some(1u32), true)
+        }
+        Security::Wpa3Sae(p) => {
+            if p.is_empty() || p.len() > 128 {
+                return Err(Error::Malformed);
+            }
+            (0x40000, 3, 4, Some(2u32), true)
+        }
+    };
+    dev.set_var("wpa_auth", &wpa_auth.to_le_bytes())?;
+    dev.set_var("auth", &auth.to_le_bytes())?;
+    dev.set_var("wsec", &wsec.to_le_bytes())?;
+    if let Some(mfp) = mfp {
+        if let Err(e) = dev.set_var("mfp", &mfp.to_le_bytes()) {
+            log!(dev.bus, "wifi: mfp {mfp} not accepted: {e:?}");
+            if mfp == 2 {
+                return Err(e);
+            }
+        }
+    }
+    dev.set_var("sup_wpa", &(secured as u32).to_le_bytes())?;
+    match security {
+        Security::Open => {}
+        Security::Wpa2Psk(p) => {
+            // brcmf_wsec_pmk_le with BRCMF_WSEC_PASSPHRASE
+            let mut pmk = [0u8; 68];
+            pmk[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
+            pmk[2..4].copy_from_slice(&1u16.to_le_bytes());
+            pmk[4..4 + p.len()].copy_from_slice(p);
+            let result = dev.ioctl(0, control::SET_WSEC_PMK, &pmk, 0);
+            pmk.fill(0);
+            result?;
+        }
+        Security::Wpa3Sae(p) => {
+            let mut pwd = [0u8; 130];
+            pwd[..2].copy_from_slice(&(p.len() as u16).to_le_bytes());
+            pwd[2..2 + p.len()].copy_from_slice(p);
+            let result = dev.set_var("sae_password", &pwd);
+            pwd.fill(0);
+            result?;
+        }
+    }
+    // brcmf_join_params: ssid_le, then assoc params with broadcast BSSID and
+    // no channel list.
+    let mut params = [0u8; 48];
+    params[..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
+    params[4..4 + ssid.len()].copy_from_slice(ssid);
+    params[36..42].fill(0xff);
+    let first = dev.events.len();
+    dev.ioctl(0, C_SET_SSID, &params, 0)?;
+    let (mut associated, mut keyed) = (false, !secured);
+    let mut failure = None;
+    let done = dev.wait_events(timeout_ns, |e| {
+        match (e.kind, e.status) {
+            (E_SET_SSID, 0) => associated = true,
+            (E_SET_SSID, _) => failure = Some((e.kind, e.status, e.reason)),
+            (E_PSK_SUP, FWSUP_COMPLETED) => keyed = true,
+            (E_PSK_SUP, _) => failure = Some((e.kind, e.status, e.reason)),
+            (E_DEAUTH | E_DEAUTH_IND | E_DISASSOC_IND, _) => failure = Some((e.kind, e.status, e.reason)),
+            (E_LINK, 3) => failure = Some((e.kind, e.status, e.reason)),
+            _ => {}
+        }
+        failure.is_some() || (associated && keyed)
+    })?;
+    for e in &dev.events[first..] {
+        log!(dev.bus, "wifi: join event kind={} status={} reason={} flags={:#x}", e.kind, e.status, e.reason, e.flags);
+    }
+    Ok(match (done, failure) {
+        (_, Some((event, status, reason))) => Joined::Failed { event, status, reason },
+        (true, None) => Joined::Authorized,
+        (false, None) => Joined::TimedOut,
+    })
+}
+
 pub fn describe(seen: &Seen) -> String {
     let ssid: String = seen.ssid.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '?' }).collect();
     format!("ssid={ssid:?} rssi={} chanspec={:#06x} cap={:#06x} security={:?} bssid={:02x}:{:02x}:{:02x}:xx:xx:xx",
