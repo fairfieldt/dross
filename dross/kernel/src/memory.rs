@@ -1782,6 +1782,8 @@ impl Memory {
         }
         // A demand-zero page without a frame reads as zeroes, without being given one.
         self.fault_in_with(offset, buf.len() as u64, false)?;
+        #[cfg(target_arch="aarch64")]
+        let _cutoff=crate::irq::cutoff_window();
         let mut done = 0;
         while done < buf.len() {
             let at = offset + done as u64;
@@ -1817,6 +1819,8 @@ impl Memory {
         src.fault_in(src_off, len)?;
         self.fault_in(off, len)?;
         self.private_for_write(off, len)?;
+        #[cfg(target_arch="aarch64")]
+        let _cutoff=crate::irq::cutoff_window();
         let mut done = 0;
         while done < len {
             let (d, s) = (off + done, src_off + done);
@@ -1845,6 +1849,8 @@ impl Memory {
         }
         self.fault_in(offset, data.len() as u64)?;
         self.private_for_write(offset, data.len() as u64)?;
+        #[cfg(target_arch="aarch64")]
+        let _cutoff=crate::irq::cutoff_window();
         let mut done = 0;
         while done < data.len() {
             let at = offset + done as u64;

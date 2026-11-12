@@ -211,6 +211,7 @@ impl Low {
             }
         }
     }
+    pub fn deadline(&self)->Option<u64>{self.deadline}
     pub fn snapshot(&self, io: &impl LowActuator) -> Snapshot {
         let mut s = self.snapshot;
         s.epoch = self.epoch;
