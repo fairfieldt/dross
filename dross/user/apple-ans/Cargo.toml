@@ -1,0 +1,15 @@
+[package]
+name = "apple-ans"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+[[bin]]
+name = "apple-ans"
+test = false
+bench = false
+[dependencies]
+dross-rt = {path="../rt"}
+dross-abi = {path="../../abi"}
+apple-rtkit = {path="../apple-rtkit"}
+nvmed = {path="../nvmed", default-features=false}
+sha2 = { version = "0.10.9", default-features = false }
