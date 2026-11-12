@@ -12,6 +12,12 @@ MARKER = 'dross.installed=1\n'
 GATE_MS = 5000
 PRODUCT = 'm1n1 uartproxy dross-installed '
 VERSION = 'dross-installed-usb-gate-v1'
+ASAHI_STAGE1 = 'm1n1 uartproxy v1.6.1'
+
+
+def installed_proxy(description):
+    """The installed proxy: Asahi's v1.6.1 stage 1, or this gate with a development host attached."""
+    return description == ASAHI_STAGE1 or (description or '').startswith(PRODUCT)
 
 USB_C = r'''
 /* DROSS-INSTALLED-V1: wait for a USB host to configure a device port. */

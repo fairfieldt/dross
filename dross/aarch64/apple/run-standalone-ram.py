@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from m1n1_installed import installed_proxy
 from ram_guard import admit,sha,timer,preserved,installed_matches,CASES
 
 
@@ -59,7 +60,7 @@ class DeviceIO:
     def ports_ready(self):
         from serial.tools import list_ports
         rows={p.device:p for p in list_ports.comports()}
-        return all(port in rows and rows[port].vid==0x1209 and rows[port].pid==0x316d and rows[port].description=='m1n1 uartproxy v1.6.1' for port in (self.primary,self.secondary))
+        return all(port in rows and rows[port].vid==0x1209 and rows[port].pid==0x316d and installed_proxy(rows[port].description) for port in (self.primary,self.secondary))
     def snapshot(self,port):
         # No setup/PMU/ProxyUtils import. NOP and narrowly selected read-only RAM/register observations.
         interface=self.Interface(port)
@@ -114,7 +115,7 @@ def main():
     if a.primary==a.secondary or a.ticket<1 or a.out.exists() or 'results' not in a.out.parts or 'target' in a.out.parts:raise ValueError('distinct verified ports, positive granted ticket and new persistent evidence required')
     manifest,host,guard_sha=admit(a.packet,a.tools)
     io=DeviceIO(a,host,guard_sha,a.out);io.packet_manifest=manifest
-    if not io.ports_ready():raise ValueError('both installed v1.6.1 ports required')
+    if not io.ports_ready():raise ValueError('both installed proxy ports required')
     baseline={port:io.snapshot(port) for port in (a.primary,a.secondary)}
     if len({row['base'] for row in baseline.values()})!=1:raise ValueError('ports must belong to the same installed boot instance')
     if any(row['guard_probe_sha256']==guard_sha or row['timer']['control']!=0 for row in baseline.values()):raise ValueError('start from distinguishable installed m1n1 with disabled primary watchdog')
