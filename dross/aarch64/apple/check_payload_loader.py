@@ -42,7 +42,7 @@ def main():
 #include <string.h>
 #include "libfdt.h"
 #include "tinf.h"
-typedef uint8_t u8;typedef unsigned long u64;
+typedef uint8_t u8;typedef uint32_t u32;typedef unsigned long u64;
 #define SZ_16K 16384
 struct kernel_header {uint32_t code[2];u64 text_offset,image_size,flags,res2,res3,res4;uint32_t magic,res5;};
 static unsigned char *heap;static size_t used;
