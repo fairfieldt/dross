@@ -4,7 +4,7 @@
 use super::*;
 use crate::board::qcom_adsp_prepare::StartCustody;
 use dross_abi::Error;
-use qcom_audio::adsp_smp2p::{self as edge,Snapshot};
+use qcom_audio::{adsp_glink as glink,adsp_smp2p::{self as edge,Snapshot}};
 pub(crate) struct Session { mapping:Arc<Mapping>, host:Item, remote:Option<Item>, out_flags:u32, out_word:u32 }
 fn error(_:wlan::Error)->Error{Error::InvalidArgs}
 fn with_metadata<T>(mapping:&Arc<Mapping>,custody:&StartCustody,f:impl FnOnce(&[u8],&[core::ops::Range<usize>],wcn3990::smem::Partition)->Result<T,Error>)->Result<T,Error>{
@@ -117,5 +117,70 @@ impl Session {
         // This is exclusively owned new host429 data, not allocator metadata.
         unsafe{((self.mapping.base+self.host.offset as u64+16)as *mut u32).write_volatile(flags.to_le())};
         barrier();self.out_flags=flags;self.kick(custody)
+    }
+    /// One host item in the APPS-ADSP partition, allocated as Linux
+    /// qcom_smem_alloc does (header, release barrier, then the free pointer),
+    /// or the existing item of the same size (Linux treats -EEXIST as success).
+    /// `zero` clears the payload before it is published.
+    fn allocate(&self,custody:&StartCustody,id:u16,bytes:usize,zero:bool)->Result<(Item,bool),Error>{
+        with_metadata(&self.mapping,custody,|data,valid,part|{
+            if let Some(item)=part.item_sparse(data,valid,id).map_err(error)?{
+                if item.cached||item.size!=bytes{return Err(Error::NotSupported)}
+                return Ok((item,true));
+            }
+            let plan=part.plan_allocation_sparse(data,valid,id,bytes).map_err(error)?;
+            if zero{
+                for at in (plan.data.start..plan.data.end).step_by(4){write_word(&self.mapping,at,0)?;}
+                barrier();
+            }
+            for (n,b) in plan.header.chunks_exact(4).enumerate(){write_word(&self.mapping,plan.header_offset+n*4,u32::from_le_bytes(b.try_into().unwrap()))?;}
+            barrier();
+            if self.mapping.read(plan.publish_offset).map_err(error)?!=plan.old_free{return Err(Error::Busy)}
+            write_word(&self.mapping,plan.publish_offset,plan.new_free)?;barrier();
+            if self.mapping.read(plan.publish_offset).map_err(error)?!=plan.new_free{return Err(Error::Busy)}
+            Ok((Item{offset:plan.data.start,size:bytes,cached:false},false))
+        })
+    }
+    /// Linux qcom_glink_smem_register and R11 glink_smem_native_probe: the
+    /// 32-byte descriptor (478) and the 16 KiB TX FIFO (479). The descriptor
+    /// is zeroed before it is published; Linux leaves the FIFO as found.
+    pub(crate) fn glink_attach(&mut self,custody:&StartCustody)->Result<Glink,Error>{
+        let (descriptor,a)=self.allocate(custody,glink::DESCRIPTOR_ITEM,glink::DESCRIPTOR_BYTES,true)?;
+        let (tx,b)=self.allocate(custody,glink::TX_ITEM,glink::TX_BYTES,false)?;
+        custody.verify()?;
+        Ok(Glink{mapping:self.mapping.clone(),descriptor,tx,rx:None,existing:a||b})
+    }
+    /// The ADSP's FIFO 480 once it has allocated it. R11 get_rx_fifo accepts
+    /// a cached or an uncached item; the edge checks size and alignment.
+    pub(crate) fn glink_rx(&mut self,custody:&StartCustody,edge:&mut Glink)->Result<Option<Item>,Error>{
+        if edge.rx.is_some(){return Ok(edge.rx)}
+        let item=with_metadata(&self.mapping,custody,|data,valid,part|part.item_sparse(data,valid,glink::RX_ITEM).map_err(error))?;
+        edge.rx=item;
+        Ok(item)
+    }
+}
+/// The LPASS GLINK edge's SMEM window. Reads: the descriptor and both FIFOs.
+/// Writes: the host TX head and RX tail words and the TX FIFO. No SMEM lock is
+/// held for these, as in Linux qcom_glink_smem.
+pub(crate) struct Glink{mapping:Arc<Mapping>,pub(crate) descriptor:Item,pub(crate) tx:Item,rx:Option<Item>,pub(crate) existing:bool}
+fn inside(item:Item,offset:usize)->bool{offset>=item.offset&&offset+4<=item.offset+item.size}
+impl glink::Shared for Glink{
+    fn read32(&mut self,offset:usize)->qcom_audio::Result<u32>{
+        if offset&3!=0||!(inside(self.descriptor,offset)||inside(self.tx,offset)||self.rx.is_some_and(|r|inside(r,offset))){return Err(qcom_audio::Error::Invalid)}
+        self.mapping.read(offset).map_err(|_|qcom_audio::Error::Invalid)
+    }
+    fn write32(&mut self,offset:usize,value:u32)->qcom_audio::Result<()>{
+        let host=offset==self.descriptor.offset+4||offset==self.descriptor.offset+8;
+        if offset&3!=0||!(host||inside(self.tx,offset)){return Err(qcom_audio::Error::Invalid)}
+        // SAFETY: inside this edge's own host items in the admitted NC SMEM mapping.
+        unsafe{((self.mapping.base+offset as u64)as *mut u32).write_volatile(value.to_le())};
+        Ok(())
+    }
+    fn barrier(&mut self){barrier()}
+    fn kick(&mut self)->qcom_audio::Result<()>{
+        barrier();
+        let ipc=crate::mem::map_mmio(0x17990000,4096)+12;
+        dross_abi::io::write32(ipc,glink::IPC_MASK);dross_abi::io::write32(ipc,0);barrier();
+        Ok(())
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Fixed cold LOAD/Auth/host2-ready transaction. No GLINK/APR/audio operation.
+//! Fixed cold LOAD/Auth/host2-ready transaction, then one read-only APR core
+//! query over the LPASS GLINK edge. No AFE, ASM, ADM or playback operation.
 use super::{qcom_adsp_prepare::{InitializedSession,StartCustody,Authenticated},qcom_adsp_irqs,qcom_mss_smem};
 use crate::{memory::Memory,process::Process,resource::{Resource,Kind},account::Charge};
 use alloc::{sync::Arc,vec::Vec};
@@ -18,8 +19,9 @@ const POLL_NS:u64=1_000_000;
 const MAX_POLLS:u32=20_000;
 const PACE_SPINS:u32=2_000_000;
 fn ms(ns:u64)->u64{ns/1_000_000}
-fn pace(from:u64){
-    let until=from.saturating_add(POLL_NS);
+fn pace(from:u64){pace_for(from,POLL_NS)}
+fn pace_for(from:u64,period:u64){
+    let until=from.saturating_add(period);
     for _ in 0..PACE_SPINS{if crate::time::now_ns()>=until{break}core::hint::spin_loop()}
 }
 struct Watch{polls:u32,transient:u32,last:Option<Snapshot>,ready_at:Option<u64>}
@@ -52,7 +54,7 @@ pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
     [(0x8c500000u64,0x1a00000u64),(0x86000000,0x200000),(0x17990000,4096),(0x1f43000,4096)].iter().any(|&(p,n)|base<p+n&&p<end)
 }
 pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qcom_adsp_prepare::input_handles(args)}
-#[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Quarantined}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Apr,Queried,Quarantined}
 struct Inner{
     custody:ManuallyDrop<StartCustody>,firmware:Arc<Firmware>,_input:Arc<Memory>,
     image:Option<crate::paging::adsp::Image>,smem:Option<crate::paging::adsp::Smem>,
@@ -160,6 +162,159 @@ impl RunningSession{
             inner.custody.quarantine();inner.phase=Phase::Quarantined;self.quarantined.store(true,Ordering::Release);
         }
         result
+    }
+}
+/// APR stage: R11 APR_OPEN_TIMEOUT_MS (5 s) bounds the channel open and
+/// q6core 100 ms the reply, plus 0.4 s to see a late reply. It ends 3 s before
+/// the lifecycle guard so that the reboot still comes first.
+const APR_BUDGET_NS:u64=6_000_000_000;
+const APR_END_MARGIN_NS:u64=3_000_000_000;
+const APR_MIN_NS:u64=1_000_000_000;
+const APR_POLL_NS:u64=200_000;
+const APR_MAX_POLLS:u32=40_000;
+/// SMEM-lock lookups of the ADSP FIFO and peer443 checks, at most this often.
+const APR_LOOKUP_NS:u64=5_000_000;
+const APR_HEALTH_NS:u64=10_000_000;
+struct Hex<'a>(&'a [u8]);
+impl core::fmt::Display for Hex<'_>{
+    fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result{
+        for (n,b) in self.0.iter().enumerate(){if n>0&&n%4==0{f.write_str(" ")?}write!(f,"{b:02x}")?}
+        Ok(())
+    }
+}
+/// Names of the other channels the ADSP opened.
+struct Channels<'a>(&'a apr::Observed);
+impl core::fmt::Display for Channels<'_>{
+    fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result{
+        let o=self.0;
+        if o.channel_count==0{return f.write_str("none")}
+        for (n,name) in o.channels.iter().take(o.channel_count.min(apr::CHANNELS)).enumerate(){
+            if n>0{f.write_str(",")?}
+            for &b in name.iter().take_while(|&&b|b!=0){write!(f,"{}",if b.is_ascii_graphic(){b as char}else{'?'})?}
+        }
+        if o.channel_count>apr::CHANNELS{write!(f,",+{}",o.channel_count-apr::CHANNELS)?}
+        Ok(())
+    }
+}
+fn audio_error(e:qcom_audio::Error)->Error{
+    use qcom_audio::Error as E;
+    match e{E::Timeout=>Error::TimedOut,E::Busy=>Error::Busy,E::Dsp(_)=>Error::NotSupported,E::Poisoned=>Error::PeerClosed,E::Invalid|E::Malformed=>Error::InvalidArgs,_=>Error::AccessDenied}
+}
+/// Diagnostic lines before the final FAIL line.
+fn report(probe:&Probe,irqs:&qcom_adsp_irqs::Owned){
+    let o=probe.observed();
+    let glink=irqs.pending_snapshot().map(|p|p[2] as u8).unwrap_or(9);
+    crate::println!("qcom-adsp-apr: rx480={:x?} frames rx/tx={}/{} cmds={:#06x} last={:x?} version={:x?} apr remote-open/ack={}/{} intents={} irq={} channels {}",
+        probe.edge().rx(),o.rx_frames,o.tx_frames,o.commands,o.last_header,o.remote_version,o.apr_remote_open as u8,probe.open_acked() as u8,probe.free_remote_intents(),glink,Channels(o));
+    if let Some(d)=o.data{crate::println!("qcom-adsp-apr: last data {} bytes: {}",d.len,Hex(d.bytes()))}
+    if let Some(r)=o.reply{crate::println!("qcom-adsp-apr: reply {} ms after start, {} bytes: {}",r.at_us/1000,r.len,Hex(r.bytes()))}
+}
+use qcom_audio::adsp_apr::{self as apr,Probe,Stage};
+struct Failure{cause:&'static str,detail:Option<qcom_audio::Error>,stage:Option<Stage>}
+impl RunningSession{
+    /// One read-only AVCS GET_STATE after a published start: attach the LPASS
+    /// GLINK edge, negotiate, open apr_audio_svc and return the raw state.
+    /// Every failure quarantines the session; the ADSP stays as it is.
+    pub(crate) fn core_state(&self,process:&Arc<Process>)->Result<u32,Error>{
+        if !Arc::ptr_eq(process,&self.process){return Err(Error::AccessDenied)}
+        let mut inner=self.transaction()?;
+        if inner.phase!=Phase::Published{return Err(Error::Busy)}
+        inner.phase=Phase::Apr;
+        let started=crate::time::now_ns();
+        let mut failure=Failure{cause:"setup",detail:None,stage:None};
+        let result=(||{
+            self.check(&inner)?;
+            let deadline=inner.custody.deadline()?;
+            let end=started.saturating_add(APR_BUDGET_NS).min(deadline.saturating_sub(APR_END_MARGIN_NS));
+            if end<started.saturating_add(APR_MIN_NS){
+                failure.cause="lifecycle too short";
+                return Err(Error::TimedOut)
+            }
+            let Inner{edge,custody,irqs,receiver,..}=&mut*inner;
+            let edge=edge.as_mut().ok_or(Error::Busy)?;
+            let irqs=irqs.as_ref().ok_or(Error::Busy)?;
+            let receiver=receiver.as_mut().ok_or(Error::Busy)?;
+            failure.cause="GLINK items";
+            let mut window=edge.glink_attach(custody)?;
+            let mut channel=qcom_audio::adsp_glink::Edge::new(window.descriptor.offset,window.tx.offset).map_err(audio_error)?;
+            channel.activate(&mut window).map_err(|e|{failure.detail=Some(e);audio_error(e)})?;
+            crate::println!("qcom-adsp-apr: GLINK items 478/479 {} at {:#x}/{:#x}; lifecycle left {} ms",if window.existing{"found"}else{"allocated"},window.descriptor.offset,window.tx.offset,ms(deadline.saturating_sub(crate::time::now_ns())));
+            let mut probe=Probe::new(channel,crate::time::now_ns()/1000,end/1000).map_err(audio_error)?;
+            let (mut polls,mut next_lookup,mut next_health,mut stage)=(0u32,0u64,0u64,Stage::RxFifo);
+            loop{
+                let now=crate::time::now_ns();
+                failure.stage=Some(probe.stage());
+                if now>=end||polls>=APR_MAX_POLLS{failure.cause="timed out";report(&probe,irqs);return Err(Error::TimedOut)}
+                polls+=1;
+                if irqs.pending_snapshot()?[0]{failure.cause="ADSP watchdog IRQ";report(&probe,irqs);return Err(Error::Busy)}
+                if now>=next_health{
+                    next_health=now.saturating_add(APR_HEALTH_NS);
+                    if self.quarantined.load(Ordering::Acquire){return Err(Error::Busy)}
+                    failure.cause="custody";
+                    custody.verify()?;
+                    match edge.snapshot(custody){
+                        Ok(snapshot)=>match receiver.observe(1,snapshot,edge.flags()){
+                            Ok(effects)=>{
+                                if effects.restart{failure.cause="ADSP restarted";report(&probe,irqs);return Err(Error::Busy)}
+                                if let Some(flags)=effects.ack_flags{edge.acknowledge(custody,flags)?;}
+                            }
+                            Err(_)=>{failure.cause="ADSP fatal or item lost";report(&probe,irqs);return Err(Error::AccessDenied)}
+                        },
+                        Err(Error::Busy)=>{}
+                        Err(e)=>return Err(e),
+                    }
+                }
+                if probe.needs_rx()&&now>=next_lookup{
+                    next_lookup=now.saturating_add(APR_LOOKUP_NS);
+                    failure.cause="FIFO 480 lookup";
+                    match edge.glink_rx(custody,&mut window){
+                        Ok(Some(item))=>{
+                            if let Err(e)=probe.attach_rx(item.offset,item.size){
+                                failure.cause="ADSP FIFO 480";failure.detail=Some(e);report(&probe,irqs);
+                                crate::println!("qcom-adsp-apr: ADSP FIFO 480 at {:#x}, {} bytes, cached list {}",item.offset,item.size,item.cached as u8);
+                                return Err(audio_error(e))
+                            }
+                            crate::println!("qcom-adsp-apr: ADSP FIFO 480 at {:#x}, {} bytes, cached list {}, after {} ms",item.offset,item.size,item.cached as u8,ms(now.saturating_sub(started)));
+                        }
+                        Ok(None)|Err(Error::Busy)=>{}
+                        Err(e)=>return Err(e),
+                    }
+                }
+                let step=probe.step(&mut window,now/1000);
+                let after=ms(crate::time::now_ns().saturating_sub(started));
+                let next=probe.stage();failure.stage=Some(next);
+                if next!=stage{
+                    if stage<=Stage::Version&&next>Stage::Version{crate::println!("qcom-adsp-apr: GLINK version agreed, features {:#x}, after {} ms",probe.features().unwrap_or(0),after)}
+                    if stage<=Stage::Channel&&next>Stage::Channel{crate::println!("qcom-adsp-apr: apr_audio_svc open after {} ms; ADSP channels {}",after,Channels(probe.observed()))}
+                    if stage<=Stage::Intent&&next>Stage::Intent&&next!=Stage::Done{crate::println!("qcom-adsp-apr: GET_STATE sent after {} ms, remote intents {}",after,probe.free_remote_intents())}
+                    stage=next;
+                }
+                match step{
+                    Ok(Some(state))=>{
+                        if let Some(r)=probe.observed().reply{crate::println!("qcom-adsp-apr: reply {} bytes: {}",r.len,Hex(r.bytes()))}
+                        crate::println!("qcom-adsp-apr: PASS AVCS state={state:#x} after {after} ms");
+                        return Ok(state)
+                    }
+                    Ok(None)=>{}
+                    Err(e)=>{failure.cause="GLINK/APR";failure.detail=Some(e);report(&probe,irqs);return Err(audio_error(e))}
+                }
+                pace_for(now,APR_POLL_NS);
+            }
+        })();
+        match result{
+            Ok(state)=>{inner.phase=Phase::Queried;Ok(state)}
+            Err(error)=>{
+                let after=ms(crate::time::now_ns().saturating_sub(started));
+                match (failure.detail,failure.stage){
+                    (Some(d),Some(s))=>crate::println!("qcom-adsp-apr: FAIL {error:?} {d:?}, {} at {s:?} after {after} ms",failure.cause),
+                    (None,Some(s))=>crate::println!("qcom-adsp-apr: FAIL {error:?}, {} at {s:?} after {after} ms",failure.cause),
+                    (Some(d),None)=>crate::println!("qcom-adsp-apr: FAIL {error:?} {d:?}, {} after {after} ms",failure.cause),
+                    (None,None)=>crate::println!("qcom-adsp-apr: FAIL {error:?}, {} after {after} ms",failure.cause),
+                }
+                inner.custody.quarantine();inner.phase=Phase::Quarantined;self.quarantined.store(true,Ordering::Release);
+                Err(error)
+            }
+        }
     }
 }
 unsafe impl crate::paging::adsp::Owner for StartCustody{

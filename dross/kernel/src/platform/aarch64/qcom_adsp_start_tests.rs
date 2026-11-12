@@ -10,7 +10,7 @@ use super::*;
     let grant=Resource{kind:Kind::AdspStart,base:1,size:1};
     for invalid in [[1,1,3,0,0,0],[1,2,3,1,0,0],[1,2,3,0,0,1]]{assert_eq!(input_handles(invalid),Err(Error::InvalidArgs));}
     let result=start(&process,&grant,init,bundle);
-    let ready=["healthy","publish-expired","publish-drop","busy-then-ready","unpublished-then-ready","features0"];
+    let ready=["apr-healthy","apr-wrong-process","apr-no-fifo","apr-silent","apr-unsupported","apr-items-fail","apr-fatal","apr-wdog","healthy","publish-expired","publish-drop","busy-then-ready","unpublished-then-ready","features0"];
     if ready.contains(&case.as_str()) {
         let mut pending=result.unwrap();
         let session=pending.session();
@@ -22,6 +22,7 @@ use super::*;
         if case=="publish-expired"{crate::fixture::LIVE.store(false,Ordering::Release);assert!(pending.complete_after_install().is_err());drop(pending);assert!(session.quarantined.load(Ordering::Acquire));}
         else if case=="publish-drop"{drop(pending);assert!(session.quarantined.load(Ordering::Acquire));}
         else{pending.complete_after_install().unwrap();assert!(pending.complete_after_install().is_err());assert_eq!(session.transaction().unwrap().phase,Phase::Published);drop(pending);assert!(!session.quarantined.load(Ordering::Acquire));}
+        if case.starts_with("apr-"){apr_stage(&case,&session,&process);}
     }else{
         let error=result.err().unwrap_or_else(||panic!("negative case {case}"));
         match case.as_str(){
@@ -38,4 +39,33 @@ use super::*;
     }
     assert_eq!(crate::fixture::BORROWS.load(Ordering::Acquire),1,"Start cannot borrow/renew lifecycle");
     assert_eq!(crate::fixture::DROPS.load(Ordering::Acquire),0,"all actual custody retained to reset");
+}
+/// The APR stage after a published start, against the simulated ADSP peer.
+fn apr_stage(case:&str,session:&Arc<RunningSession>,process:&Arc<crate::process::Process>){
+    assert!(!crate::fixture::EVENTS.lock().contains(&"glink-attach"),"start never touches GLINK");
+    if case=="apr-wrong-process"{
+        assert_eq!(session.core_state(&crate::process::Process::fixture()),Err(Error::AccessDenied));
+        assert!(!session.quarantined.load(Ordering::Acquire));
+        assert_eq!(session.transaction().unwrap().phase,Phase::Published);
+    }
+    let result=session.core_state(process);
+    let expected=match case{
+        "apr-healthy"|"apr-wrong-process"=>Ok(1),
+        "apr-no-fifo"|"apr-silent"=>Err(Error::TimedOut),
+        "apr-unsupported"=>Err(Error::NotSupported),
+        "apr-items-fail"|"apr-wdog"=>Err(Error::Busy),
+        "apr-fatal"=>Err(Error::AccessDenied),
+        _=>unreachable!(),
+    };
+    assert_eq!(result,expected,"{case}");
+    assert!(crate::fixture::EVENTS.lock().contains(&"glink-attach"));
+    if result.is_ok(){
+        assert_eq!(session.transaction().unwrap().phase,Phase::Queried);
+        assert!(!session.quarantined.load(Ordering::Acquire));
+        assert_eq!(session.core_state(process),Err(Error::Busy),"one query per Running");
+    }else{
+        assert!(session.quarantined.load(Ordering::Acquire));
+        assert_eq!(session.transaction().unwrap().phase,Phase::Quarantined);
+        assert!(session.core_state(process).is_err());
+    }
 }
