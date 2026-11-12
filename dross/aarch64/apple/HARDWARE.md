@@ -266,6 +266,11 @@ The shared coordinator's dependency order and retained-failure rules are
 implemented. Host tests, cross-builds and an actual CPU-guest service pass;
 the Deck's existing suspend path is unchanged. Apple entry/wake and complete
 owner quiescence are unavailable, so suspend is rejected before pausing devices.
+The separate terminal-restart path now has CPU qualification through production
+init and the sole SMC owner, including readiness failures and early child death.
+It accepts only a minimal RAM-resident graph. Physical SMC command completion,
+reset coverage and observation distinct from a panic/watchdog reset remain open;
+this does not admit normal desktop restart or sleep.
 
 ## Audio
 
@@ -295,6 +300,12 @@ owner quiescence are unavailable, so suspend is rejected before pausing devices.
   to m1n1. ADMAC and six MCA/switch groups are skipped because their power
   guards fail. Existing SIO DART configuration must be preserved; this accepts
   no audio transport, clock rate, feedback or protection behavior.
+- [ ] Native SID2 deny-only transition while ADMAC stays off and AP88 stays low.
+  The fixed kernel operation and independent client pass CPU checks. Run 51's
+  Low117 check and four wired captures pass, but init cannot duplicate the
+  deliberately nonduplicable descriptor. The client parks before any118 call;
+  no SID2 mutation or successful deny receipt is established. Init needs a
+  one-use transfer route that preserves the descriptor's restricted rights.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -331,6 +342,11 @@ The [speaker feedback contract](../../user/apple-audio/IV.md) records the
 source-qualified channel order, slot positions, gain units, physical-readback
 requirements and muted-bootstrap prerequisites. Its model inputs do not
 establish actual I/V samples or codec state.
+The private feedback IPC bridge also passes a native CPU guest: copied RAM,
+read-only delivery, digest/correlation checks, bounded backpressure and deadlines
+are exercised against the Asahi model. Timing remains modeled, and the fixture
+uses real IPC within one process; physical capture and cross-process service
+integration remain separate work.
 
 The integrated [kernel cutoff](../../abi/src/audio_cutoff.rs) passes 42 model
 tests and 12 actual four-core guest wrapper cases, including owner death, a
