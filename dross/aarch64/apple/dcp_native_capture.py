@@ -146,8 +146,13 @@ class NativeTransport:
         self.interface.dev.close()
 
 
-def capture(config, directory, factory=NativeTransport, verifier=verify_sources, clock=time.monotonic):
-    """Actual adapter body, tested with an injected transport (no fake CLI flag)."""
+def capture(config, directory, factory=NativeTransport, verifier=verify_sources, clock=time.monotonic,
+            *, capture_hook=None, receipt_hook=None):
+    """Shared bounded read schedule; protocol hooks cannot widen the admitted reads.
+
+    Hooks are private Python injection seams, never selected by CLI arguments.
+    Defaults retain the DCP parser and receipt.
+    """
     handoff.require(math.isfinite(config['deadline_seconds']) and 0 < config['deadline_seconds'] <= 60,
                     'invalid-deadline')
     timer = TimedCalls(clock() + config['deadline_seconds'], clock)
@@ -214,7 +219,8 @@ def capture(config, directory, factory=NativeTransport, verifier=verify_sources,
                                      (address,size,'bootargs-repeat.bin'),
                                      (adt_base,adt_size,'adt-repeat.bin')])
                 return raw
-            result = handoff.capture_normal_ram(reader,address,revision,config['normal_ram'])
+            hook = capture_hook or handoff.capture_normal_ram
+            result = hook(reader,address,revision,config['normal_ram'])
             handoff.require(logical == 4, 'incomplete-logical-reads')
             private_json(directory / 'descriptor.json', {
                 'descriptor': result['descriptor'], 'reads': reads, 'bytes_requested': total,
@@ -223,7 +229,7 @@ def capture(config, directory, factory=NativeTransport, verifier=verify_sources,
                                       'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
                               for p in directory.glob('*.bin')},
             })
-            return handoff.receipt(result['descriptor'])
+            return (receipt_hook or handoff.receipt)(result['descriptor'])
         finally:
             # This closes only the host serial object, never a firmware endpoint.
             # The independent supervisor also bounds a stuck close operation.
@@ -258,10 +264,13 @@ def public_receipt(status, result=None):
     return value
 
 
-def supervise(config, directory, command_factory=None):
+def supervise(config, directory, command_factory=None, *,
+              worker_module='dcp_native_capture', receipt_hook=None):
     """Independent process deadline includes source checks/imports/port open/close."""
     handoff.require(math.isfinite(config['deadline_seconds']) and 0 < config['deadline_seconds'] <= 60,
                     'invalid-deadline')
+    handoff.require(worker_module in ['dcp_native_capture', 'ans_native_capture'], 'invalid-worker-module')
+    receipt = receipt_hook or public_receipt
     directory = Path(directory)
     directory.mkdir(mode=0o700)
     os.chmod(directory,0o700)
@@ -269,7 +278,7 @@ def supervise(config, directory, command_factory=None):
     private_json(config_path,config)
     if command_factory is None:
         code = ('import sys;sys.path.insert(0,' + repr(str(Path(__file__).resolve().parent)) + ');'
-                'import dcp_native_capture as m;sys.exit(m.worker_main(sys.argv[1]))')
+                'import ' + worker_module + ' as m;sys.exit(m.worker_main(sys.argv[1]))')
         command = [sys.executable,'-I','-B','-u','-c',code,str(config_path)]
     else:
         command = command_factory(config_path)  # Tests only; never exposed as a CLI option.
@@ -280,7 +289,7 @@ def supervise(config, directory, command_factory=None):
             returncode = child.wait(timeout=config['deadline_seconds'])
             if returncode == 0:
                 result = json.loads(bounded_file(directory / 'result.json',4096))
-                return public_receipt('complete',result)
+                return receipt('complete',result)
         except subprocess.TimeoutExpired:
             status = 'timed-out'
         finally:
@@ -289,7 +298,7 @@ def supervise(config, directory, command_factory=None):
             if child.poll() is None:
                 with contextlib.suppress(ProcessLookupError):os.killpg(child.pid,signal.SIGKILL)
                 child.wait()
-    return public_receipt(status)
+    return receipt(status)
 
 
 def parse_ram(value):

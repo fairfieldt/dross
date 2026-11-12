@@ -108,7 +108,10 @@ def parse_adt(raw):
         for _ in range(children):
             node(path, depth + 1)
     node('', 0)
-    require(at == len(raw), 'adt-trailing-data')
+    # Pinned m1n1 adt.py's CLI permits only an all-zero allocation suffix
+    # after the complete rebuilt tree. Keep the full input/BootArgs bound;
+    # do not strip zeros before parsing or trim incomplete structures.
+    require(not any(raw[at:]), 'adt-trailing-data')
     return nodes
 
 
