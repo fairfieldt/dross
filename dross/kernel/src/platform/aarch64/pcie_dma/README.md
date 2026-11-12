@@ -80,3 +80,17 @@ Diagnostic copying uses try_lock. A rejected owner never waits for another or
 its own Engine Gate just to print. Contended evidence is Owner/Unavailable
 with values=0; a normally returned CREATE failure still copies the exact
 first-refusal record when its released Gate is available.
+
+
+Actual49's first full config inventory captured secondary-status0 and the
+repeat captured0x20000000 at root dword0x1c, with no DART store attempted.
+PCI_SEC_STATUS is the upper half at0x1e and REC_MASTER_ABORT is0x2000. The
+interval is observed; which configuration access caused the flag is inferred.
+
+A fixed read-only256-ID discovery sweep now runs once before the initial
+Snapshot in the same Access and original2s deadline. It allows a probe's own
+sticky status to exist before either complete baseline manifest. Every existing
+root-first raw manifest, mask, guard and comparison remains unchanged. No
+status clear/ack or per-manifest priming is used; later status clears/toggles
+must still produce exact raw mismatch evidence before any later reassertion.
+There are no new grants, selectors, firmware/BME/MSI/RID or power writes.

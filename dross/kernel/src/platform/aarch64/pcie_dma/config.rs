@@ -143,6 +143,18 @@ impl<R: Read> Recorder<'_, R> {
         Err(Error::NotSupported)
     }
 }
+/// One initial read-only discovery pass, before any baseline is captured.
+/// Unknown ECAM probes may set sticky bridge status (actual49 interval).
+/// Do not prime later manifests: that could hide a post-baseline status clear.
+pub fn discover(io:&mut impl Read)->Result<(),Error>{
+    for rid in WIFI..=0x1ff{
+        let expected=match rid{WIFI=>0x443314e4,BLUETOOTH=>0x5f7114e4,_=>u32::MAX};
+        let observed=io.config32(rid,0)?;
+        if observed!=expected{io.refused(rid,0,expected,u32::MAX,observed);return Err(Error::NotSupported)}
+    }
+    Ok(())
+}
+
 pub fn inspect(io: &mut impl Read) -> Result<Manifest, Error> {
     let mut r = Recorder { io, words: Vec::new() };
     r.words.try_reserve_exact(MAX_WORDS).map_err(|_| Error::NoMemory)?;

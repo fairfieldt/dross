@@ -43,7 +43,7 @@ def main():
   if not ok:raise RuntimeError(f'{label}: qualification failed; see {path}')
  env=os.environ.copy();env['DROSS_PCIE_TEST_DTB']=str(a.dtb.resolve());env['DROSS_A64_INIT']=str(init)
  host=['cargo','test','--offline','--locked','--manifest-path',str(ROOT/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'host-cargo')]
- run('host',host+['--','--test-threads=1'],env,marker='36 passed; 0 failed; 0 ignored')
+ run('host',host+['--','--test-threads=1'],env,marker='40 passed; 0 failed; 0 ignored')
  # Actual source negative controls, never production changes or runtime knobs.
  control=work/'control';shutil.copytree(ROOT/'dross/kernel',control/'dross/kernel',ignore=shutil.ignore_patterns('target','__pycache__'))
  shutil.copytree(ROOT/'dross/abi',control/'dross/abi')
@@ -64,7 +64,21 @@ def main():
  text=text.replace(needle,'#[derive(Debug)]\npub struct Manifest')
  text+='\nimpl PartialEq for Manifest{fn eq(&self,b:&Self)->bool{self.words.len()==b.words.len()&&self.words.iter().zip(&b.words).all(|(a,b)|{let mask=if a.rid==0&&matches!(a.offset,4|0x1c){0xffff}else{u32::MAX};a.rid==b.rid&&a.offset==b.offset&&a.value&mask==b.value&mask})}}\nimpl Eq for Manifest{}\n';config.write_text(text)
  controls[str(config.relative_to(control))]=sha(config)
- run('control-status-mask',controlcmd+['root_status_change_during_absent_scan_remains_busy_with_distinct_cached_manifests','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ run('control-status-mask',controlcmd+['later_status_clear_and_toggle_remain_exact_busy_even_when_probes_reassert','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ # Restore unmodified candidate before the new ordering controls.
+ config.write_text((ROOT/'dross/kernel/src/platform/aarch64/pcie_dma/config.rs').read_text())
+ core_text=(ROOT/'dross/kernel/src/platform/aarch64/pcie_dma/core.rs').read_text();needle='a.trace.stage(Stage::Discovery);config::discover(&mut a)?;';assert core_text.count(needle)==1
+ core.write_text(core_text.replace(needle,'a.trace.stage(Stage::Discovery);'))
+ run('control-no-initial-sweep',controlcmd+['actual49_self_set_status_old_busy_new_claim_preserves_both_full_raw_manifests','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(core.relative_to(control))+'-no-discovery']=sha(core);core.write_text(core_text)
+ config_text=config.read_text();needle='pub fn inspect(io: &mut impl Read) -> Result<Manifest, Error> {';assert config_text.count(needle)==1
+ config.write_text(config_text.replace(needle,needle+'\n    discover(io)?; // forbidden per-manifest priming control'))
+ run('control-per-manifest-prime',controlcmd+['later_status_clear_and_toggle_remain_exact_busy_even_when_probes_reassert','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(config.relative_to(control))+'-per-manifest']=sha(config);config.write_text(config_text)
+ core.write_text(core_text.replace('config::discover(&mut a)?;','config::discover(&mut a)?;a.until=a.last.saturating_add(LIMIT_NS);'))
+ run('control-renewed-budget',controlcmd+['initial_presweep_cost_is_bounded_and_uses_original_deadline','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(core.relative_to(control))+'-renewed-budget']=sha(core);core.write_text(core_text)
+ run('presweep-cost',host+['initial_presweep_cost_is_bounded_and_uses_original_deadline','--','--test-threads=1','--nocapture'],env,marker='1 passed; 0 failed')
  cargo=['cargo','check','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','dross','--features','audit-test','--target-dir',str(work/'kernel-cargo')]
  run('a64',cargo+['--target','aarch64-unknown-none'],env)
  run('x86',cargo+['--target','x86_64-unknown-none'],env)

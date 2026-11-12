@@ -7,7 +7,7 @@ pub(crate) struct Device {
     config_ids:BTreeMap<u16,usize>,
     dart: Vec<u32>, port: Vec<u32>,
     now: u64, reverse: bool, expired: bool, power: bool,
-    read_trace:Vec<Register>,sticky:Option<(u16,u32)>,mutate_store:Option<usize>,
+    clock_step:u64,late_case:Option<usize>,dart_zero_reads:usize,read_trace:Vec<Register>,sticky:Option<(u16,u32)>,mutate_store:Option<usize>,
     reads: usize, writes: Vec<(Register, u32)>, ptes: Vec<(u64, usize, u64)>,
     fail_store: Option<usize>, fail_table: Option<usize>, table_calls: usize,
     death_store: Option<(usize, Arc<Lease>)>,
@@ -27,7 +27,7 @@ impl Device {
         dart[0x80/4]=0x30b;dart[0x100/4]=0xf00000;dart[0x170/4]=0x1dfff677;
         let mut port=vec![0;1024];for(o,v)in[(0x800,1),(0x804,1),(0x814,1),(0x208,1)]{port[o/4]=v}
         port[(0x828+17*4)/4]=1;port[(0x828+18*4)/4]=2;
-        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],fail_store:None,fail_table:None,table_calls:0,death_store:None}
+        Self{config,config_ids:BTreeMap::new(),dart,port,now:1,reverse:false,expired:false,power:true,clock_step:1,late_case:None,dart_zero_reads:0,read_trace:vec![],sticky:None,mutate_store:None,reads:0,writes:vec![],ptes:vec![],fail_store:None,fail_table:None,table_calls:0,death_store:None}
     }
 }
 pub(crate) struct Memory { pa:u64,size:u64,contiguous:bool,_charge:account::Charge }
@@ -35,8 +35,28 @@ pub(crate) struct Table { pa:u64,index:usize,_charge:account::Charge }
 pub(crate) struct Cpu { device:Arc<Mutex<Device>>, account:Arc<account::Account>, next:u64 }
 impl Backend for Cpu {
     type Memory=Arc<Memory>;type Table=Table;type Charge=account::Charge;
-    fn now(&mut self)->u64{let mut d=self.device.lock().unwrap();d.now+=1;if d.reverse&&d.now>100{0}else if d.expired{u64::MAX-1}else{d.now}}
-    fn read(&mut self,r:Register)->Result<u32,Error>{let mut d=self.device.lock().unwrap();d.reads+=1;d.read_trace.push(r);if let Register::Config(rid,0)=r{if rid>0x101{if let Some((offset,bits))=d.sticky{d.config.get_mut(&0).unwrap()[offset as usize/4]|=bits;}}}if let Register::Config(rid,0)=r{*d.config_ids.entry(rid).or_default()+=1}Ok(match r{Register::Power(_)=>if d.power{255}else{0},Register::Port(o)=>d.port[o as usize/4],Register::Dart(o)=>d.dart[o as usize/4],Register::Config(r,o)=>d.config.get(&r).map_or(u32::MAX,|v|v[o as usize/4])})}
+    fn now(&mut self)->u64{let mut d=self.device.lock().unwrap();let step=d.clock_step;d.now+=step;if d.reverse&&d.now>100{0}else if d.expired{u64::MAX-1}else{d.now}}
+    fn read(&mut self,r:Register)->Result<u32,Error>{
+        let mut d=self.device.lock().unwrap();d.reads+=1;d.read_trace.push(r);
+        if let Register::Config(rid,0)=r{
+            if rid>0x101{if let Some((offset,bits))=d.sticky{d.config.get_mut(&0).unwrap()[offset as usize/4]|=bits;}}
+            *d.config_ids.entry(rid).or_default()+=1;
+        }
+        let value=match r{Register::Power(_)=>if d.power{255}else{0},Register::Port(o)=>d.port[o as usize/4],Register::Dart(o)=>d.dart[o as usize/4],Register::Config(r,o)=>d.config.get(&r).map_or(u32::MAX,|v|v[o as usize/4])};
+        if r==Register::Dart(0){d.dart_zero_reads+=1;if d.dart_zero_reads==1{if let Some(case)=d.late_case{match case{
+            0=>d.config.get_mut(&0).unwrap()[0x1c/4]^=1<<29,
+            1=>d.config.get_mut(&0).unwrap()[0x1c/4]^=1<<30,
+            2=>d.config.get_mut(&0).unwrap()[1]|=4,
+            3=>d.config.get_mut(&0).unwrap()[8]^=1,
+            4=>d.port[0x124/4]=1,
+            5=>d.config.get_mut(&0x100).unwrap()[0]=0x123414e4,
+            6=>{let mut w=vec![0;1024];w[0]=0x123414e4;d.config.insert(0x1ff,w);},
+            7=>d.config.get_mut(&0).unwrap()[0x68/4]=0x20,
+            _=>panic!("late fixture")
+        }}}}
+        Ok(value)
+    }
+
     fn store(&mut self,r:Register,value:u32)->Result<(),Error>{let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));let Register::Dart(o)=r else{panic!("no PCIe/PMGR/IRQ writes")};match o{0xc20=>d.dart[0xc00/4]&=!value,0xc00=>d.dart[0xc00/4]|=value,_=>d.dart[o as usize/4]=value};if let Some((at,lease))=&d.death_store{if *at==n{lease.close()}}if d.mutate_store==Some(n){d.dart[0x1000/4+15]=2;}if d.fail_store==Some(n){Err(Error::TimedOut)}else{Ok(())}}
     fn metadata(&mut self,bytes:u64)->Result<Self::Charge,Error>{self.account.reserve(bytes)}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{let mut d=self.device.lock().unwrap();let n=d.table_calls;d.table_calls+=1;if d.fail_table==Some(n){return Err(Error::NoMemory)}let pa=self.next;self.next+=GRANULE;assert!(pa+GRANULE<=ceiling);Ok(Table{pa,index,_charge:self.account.reserve(GRANULE)?})}
@@ -127,3 +147,7 @@ pub(crate) fn diagnostic_setup(case:usize)->(Cpu,Arc<Mutex<Device>>,Arc<account:
  }}(Cpu{device:d.clone(),account:a.clone(),next:0x800100000},d,a)
 }
 pub(crate) fn diagnostic_observed(d:&Arc<Mutex<Device>>)->(Vec<Register>,Vec<(Register,u32)>,Vec<u32>,u64){let d=d.lock().unwrap();(d.read_trace.clone(),d.writes.clone(),d.dart.clone(),d.now)}
+
+pub(crate) fn late_setup(case:usize)->(Cpu,Arc<Mutex<Device>>,Arc<account::Account>){let(cpu,d,a)=diagnostic_setup(if case<2{2}else{0});d.lock().unwrap().late_case=Some(case);(cpu,d,a)}
+pub(crate) fn set_clock_step(d:&Arc<Mutex<Device>>,step:u64){d.lock().unwrap().clock_step=step}
+pub(crate) fn secondary_status(d:&Arc<Mutex<Device>>)->u32{d.lock().unwrap().config[&0][0x1c/4]}
