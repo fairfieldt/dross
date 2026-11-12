@@ -13,6 +13,9 @@ import struct
 
 from dcp_handoff import Invalid, require, extent
 
+MAX_PROPERTY_BYTES = 4096
+MAX_REG_ENTRIES = MAX_PROPERTY_BYTES // 16
+
 PIN = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
 PATHS = {'/','/arm-io','/arm-io/dcp','/arm-io/dcp0','/arm-io/dart-dcp',
          '/arm-io/dart-dcp0','/arm-io/dart-disp0','/arm-io/aic',
@@ -52,7 +55,7 @@ def enrich(data):
         require(type(props) is dict and set(props) <= PROPERTIES,'property-selection')
         decoded = {}
         for key,value in props.items():
-            require(type(value) is str and len(value) <= 8192 and len(value)%2 == 0 and
+            require(type(value) is str and len(value) <= 2 * MAX_PROPERTY_BYTES and len(value)%2 == 0 and
                     re.fullmatch('[0-9a-f]*',value) is not None,'property-hex')
             decoded[key] = bytes.fromhex(value)
         nodes[path] = decoded
@@ -68,6 +71,21 @@ def enrich(data):
             pair.append(struct.unpack('<I',raw)[0])
         return tuple(pair)
 
+    range_cache,overlap_audit = {},[]
+    def bus_ranges(bus,raw):
+        if bus in range_cache:return range_cache[bus]
+        require(len(raw)%24 == 0 and len(raw)//24 <= 64,'ranges-layout')
+        ranges = list(struct.iter_unpack('<QQQ',raw))
+        for child,physical,n in ranges:
+            extent(child,n);extent(physical,n)
+        # Audit every overlap once, without using it to select a register's
+        # mapping. Preserve original property order and byte offsets.
+        pairs = [{'byte_offsets':[i*24,j*24]} for i,(a,b,n) in enumerate(ranges)
+                 for j,(c,d,m) in enumerate(ranges) if i<j and a<c+m and c<a+n]
+        if pairs:overlap_audit.append({'node':bus,'property':'ranges','overlap_pairs':pairs})
+        range_cache[bus] = ranges
+        return ranges
+
     def translate(bus,address,size):
         trace = []
         while bus != '/':
@@ -78,18 +96,19 @@ def enrich(data):
             raw = nodes[bus].get('ranges')
             if raw is None:return None,trace,'missing-ranges'
             if not raw:return None,trace,'empty-ranges'
-            require(len(raw)%24 == 0 and len(raw)//24 <= 64,'ranges-layout')
-            ranges = list(struct.iter_unpack('<QQQ',raw))
-            spans = []
-            for child,physical,n in ranges:
-                spans.append(extent(child,n));extent(physical,n)
-            spans.sort()
-            require(all(a[1] <= b[0] for a,b in zip(spans,spans[1:])),'overlapping-ranges')
+            ranges = bus_ranges(bus,raw)
             end = extent(address,size)[1]
-            matches = [(i,a,b,n) for i,(a,b,n) in enumerate(ranges) if a <= address < a+n]
-            if not matches:return None,trace,'unmapped-register'
-            index,child,physical,n = matches[0]
-            if end > child+n:return None,trace,'register-crosses-range'
+            touching = [(i,a,b,n) for i,(a,b,n) in enumerate(ranges)
+                        if address<a+n and a<end]
+            covering = [i for i,a,b,n in touching if a<=address and end<=a+n]
+            if len(touching) != 1 or not covering:
+                trace.append({'node':bus,'property':'ranges',
+                              'intersecting_byte_offsets':[i*24 for i,a,b,n in touching],
+                              'fully_covering_byte_offsets':[i*24 for i in covering]})
+                reason = ('unmapped-register' if not touching else
+                          'ambiguous-register-ranges' if len(touching)>1 else 'register-crosses-range')
+                return None,trace,reason
+            index,child,physical,n = touching[0]
             address = address-child+physical
             extent(address,size)
             trace.append({'node':bus,'property':'ranges','byte_offset':index*24})
@@ -106,7 +125,7 @@ def enrich(data):
                                   'reason':'unsupported-or-missing-parent-cells'})
             else:
                 raw = props['reg']
-                require(raw and len(raw)%16 == 0 and len(raw)//16 <= 32,'reg-layout')
+                require(raw and len(raw)%16 == 0 and len(raw)//16 <= MAX_REG_ENTRIES,'reg-layout')
                 for i,(address,size) in enumerate(struct.iter_unpack('<QQ',raw)):
                     extent(address,size)
                     physical,trace,reason = translate(bus,address,size)
@@ -121,7 +140,8 @@ def enrich(data):
     return {'schema':1,'kind':'dcp-resource-enrichment','m1n1_revision':PIN,
             'claimed_source_snapshot_sha256':digest,'root_address_space':'caller-asserted-physical',
             'ownership_open':False,'runtime_usable':False,'live_fdt_enriched':False,
-            'register_descriptions':resources,'unresolved_dependencies':dependencies,
+            'register_descriptions':resources,'range_overlaps':overlap_audit,
+            'unresolved_dependencies':dependencies,
             'remaining_requirements':['qualified-resource-roles','controller-specific-interrupts',
                 'mapper-and-memory-custody','firmware-and-session-handoff']}
 
