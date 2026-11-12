@@ -2,6 +2,7 @@
 """Make check or repair variants of the independent desktop for the external data disk; no hardware access.
 
 check:  fsd mounts the disk read-only, as the tethered desktops do; nothing is written.
+ans:    check, keeping the read-only apple-ans internal-SSD check.
 repair: fsd mounts it writable, which replays an outstanding ext4 journal; init then exits, so the kernel unmounts it
         cleanly before resetting through the watchdog.
 
@@ -29,7 +30,7 @@ def variant(conf, mode):
         words = line.split()
         if not words:
             continue
-        if words[0] == 'native-check' and words[1] in ('apple-boot-state', 'apple-ans'):
+        if words[0] == 'native-check' and (words[1] == 'apple-boot-state' or words[1] == 'apple-ans' and mode != 'ans'):
             continue
         if words[0] in ('wait', 'start', 'check') and ('netready' in words or 'dropbear' in line or 'busybox' in line):
             continue
@@ -48,7 +49,7 @@ def variant(conf, mode):
             lines += ['wait netready 30000', *SSH]
     lines = [line for line in lines if line != 'channel bootstate']
     out = '\n'.join(lines) + '\n'
-    if mode == 'check' and '%writable' in out:
+    if mode != 'repair' and '%writable' in out:
         raise ValueError('check variant must not write')
     return out
 
@@ -56,7 +57,7 @@ def variant(conf, mode):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--desktop', type=Path, required=True, help='prepare_independent.py output')
-    p.add_argument('--mode', choices=('check', 'repair'), required=True)
+    p.add_argument('--mode', choices=('check', 'ans', 'repair'), required=True)
     p.add_argument('--out', type=Path, required=True)
     a = p.parse_args()
     if not a.out.resolve().is_relative_to(ROOT / 'target') or a.out.exists():

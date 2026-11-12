@@ -131,8 +131,22 @@ static void run_insert_fails(void){
     puts("extent insert failed after a run: every block back");
 }
 uint32_t oscar_replayed_blocks(void);
+int oscar_format(uint32_t block_size,uint64_t blocks,const char *label,const uint8_t uuid[16]);
 int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
+    /* A new dross partition: lwext4's mkfs over whatever was there, then an ordinary writable session. */
+    if(!strcmp(argv[2],"format")){
+        static const uint8_t uuid[16]={0x54,0x27,0xc8,0x68,0x97,0xce,0x40,0xd8,0x8a,0xda,0x0c,0xab,0x94,0xb3,0x57,0x36};
+        ok(oscar_format(512,st.st_size/512,"dross-data",uuid));
+        ok(oscar_mount(512,st.st_size/512,0));
+        size_t n;ok(oscar_create("/home",0040755,0,0));ok(oscar_create("/home/note",0100644,0,0));
+        ok(oscar_write("/home/note",0,"formatted by fsd",16,&n));assert(n==16);
+        ok(oscar_sync());ok(oscar_unmount());puts("format: new filesystem mounted, written and unmounted");return 0;
+    }
+    if(!strcmp(argv[2],"format-refuse")){
+        static const uint8_t uuid[16]={1};
+        assert(oscar_format(512,st.st_size/512,"dross-data",uuid)==EEXIST);puts("format: existing filesystem refused");return 0;
+    }
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity") || !strcmp(argv[2],"replay-readonly")));
     if(!strcmp(argv[2],"directory-rename")){

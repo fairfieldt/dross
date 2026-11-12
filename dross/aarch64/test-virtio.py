@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Checks virtiod's devices end to end on QEMU virt, under HVF: an ext4 disk through fsd, across a reboot; Ethernet through
+"""Checks virtiod's devices end to end on QEMU virt, under HVF: an ext4 disk through fsd, across a reboot; fsd making a
+new filesystem on a disk that held other bytes; Ethernet through
 Netstack3, by SSH from this host into the guest; and the desktop's terminal on the GPU, typed into from the keyboard and
 pointed at with the tablet. Needs aarch64/build.sh virtio and unix/build.py --arch aarch64."""
 import argparse
@@ -74,6 +75,40 @@ def block(work, accel):
     if result.returncode != 0:
         raise RuntimeError('e2fsck: ' + result.stdout + result.stderr)
     print('ok e2fsck on the host', flush=True)
+
+
+def formatted(work, accel):
+    """fsd's %format=1 on a disk that held other bytes, as a new partition does: a new filesystem, written; then the
+    same disk read-only by UUID; then %format=1 again, which must keep what is there."""
+    image = work / 'blank.img'
+    image.write_bytes(os.urandom(256 << 20))
+    uuid = '5427c868-97ce-40d8-8ada-0cab94b35737'
+    start = 'channel disk\nmount root /disk\n' + VIRTIOD.format(extra='@disk=disk')
+    fsd = f'native fsd @disk=block @root=service %uuid={uuid}'
+    boots = [
+        ('format', ' %writable=1 %format=1', ['mkdir /disk/formatted', 'cp /etc/os-release /disk/formatted/os-release']),
+        ('read-only', '', ['test -f /disk/formatted/os-release', 'cmp /etc/os-release /disk/formatted/os-release']),
+        ('format-again', ' %writable=1 %format=1', ['cmp /etc/os-release /disk/formatted/os-release']),
+    ]
+    for phase, options, commands in boots:
+        checks = ''.join(f'check /bin/busybox 0 {command}\n' for command in commands)
+        guest = Guest(work, start + fsd + options + '\n' + checks + 'reboot\n', disk=image, accel=accel)
+        try:
+            guest.finish(120)
+        finally:
+            guest.close()
+        shutil.copy(guest.log, work / f'{phase}.log')
+        made = b'format: new ext4 filesystem' in guest.output
+        if made != (phase == 'format'):
+            raise RuntimeError(f'{phase}: format ran {made}; see {work / (phase + ".log")}')
+        print(f'ok format {phase}', flush=True)
+    sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+    subprocess.run([sys.executable, str(ROOT / 'user/fsd/tests/check-recovery.py'), str(image)], check=True,
+                   env=dict(os.environ, E2FSCK=str(sbin / 'e2fsck')), stdout=subprocess.DEVNULL)
+    header = subprocess.run([str(sbin / 'dumpe2fs'), '-h', str(image)], capture_output=True, text=True).stdout
+    if f'Filesystem UUID:          {uuid}' not in header or 'Filesystem volume name:   dross-data' not in header:
+        raise RuntimeError('format: label or UUID\n' + header)
+    print('ok format: e2fsck, label and UUID on the host', flush=True)
 
 
 def network(work, accel):
@@ -296,7 +331,7 @@ def main():
                 work = args.keep / name
                 shutil.rmtree(work, ignore_errors=True)
                 work.mkdir(parents=True)
-            {'block': block, 'network': network, 'desktop': desktop}[name](work, args.accel)
+            {'block': block, 'format': formatted, 'network': network, 'desktop': desktop}[name](work, args.accel)
     print('PASS: virtiod', flush=True)
 
 

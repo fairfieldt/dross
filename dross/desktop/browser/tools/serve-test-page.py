@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Serve the browser's scripted test page over HTTP or HTTPS, and log each request.
+
+The page is engine/m2/window-page.html with its title replaced, so the window
+script can tell it from the built-in copy and run the same interaction on it.
+Every request is appended to --log as one JSON line (client, method, path,
+user agent, status), which records what the browser actually fetched.
+"""
+import argparse
+import html
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import ssl
+import time
+
+PAGE = Path(__file__).resolve().parents[1]/'engine/m2/window-page.html'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bind', required=True, help='Address to listen on')
+    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--title', required=True, help='Title for the served page')
+    parser.add_argument('--log', type=Path, required=True)
+    parser.add_argument('--cert', type=Path, help='PEM certificate chain: serve HTTPS')
+    parser.add_argument('--key', type=Path, help='PEM private key for --cert')
+    args = parser.parse_args()
+    assert bool(args.cert) == bool(args.key), '--cert and --key go together'
+    page = PAGE.read_text()
+    assert page.count('Local page') == 2
+    body = page.replace('<title>Local page</title>', f'<title>{html.escape(args.title)}</title>').encode()
+    log = args.log.open('a', buffering=1)
+    # /storage?nonce=N keeps N in localStorage (title Stored-N); /storage shows what
+    # an earlier browser process left there (Restored-N, or Empty). Either reports its
+    # title back as /report?state=TITLE, which the log records.
+    storage = (b'<!doctype html><meta charset="utf-8"><title>Loading</title><body>'
+               b'<h1 id="state">Loading</h1><script>'
+               b'const nonce = new URLSearchParams(location.search).get("nonce");'
+               b'const kept = localStorage.getItem("nonce");'
+               b'if (nonce) { localStorage.setItem("nonce", nonce); document.title = "Stored-" + nonce; }'
+               b'else { document.title = kept ? "Restored-" + kept : "Empty"; }'
+               b'document.getElementById("state").textContent = document.title;'
+               b'fetch("/report?state=" + encodeURIComponent(document.title));'
+               b'</script>')
+    # /long: a text field and a tall page. It reports typed-TEXT once five characters are in
+    # the field and scrolled-Y after scrolling stops. /second reports second-loaded.
+    report = b'const report = s => fetch("/report?state=" + encodeURIComponent(s));'
+    long = (b'<!doctype html><meta charset="utf-8"><title>Long page</title>'
+            b'<body style="margin:0;font:24px sans-serif"><input id="text" style="font-size:24px;margin:16px">'
+            b'<div style="height:6000px;background:linear-gradient(#fff,#36c)"></div><script>' + report +
+            b'const text = document.getElementById("text"); text.focus();'
+            b'text.addEventListener("input", () => { if (text.value.length >= 5) report("typed-" + text.value); });'
+            b'let timer; addEventListener("scroll", () => { clearTimeout(timer);'
+            b' timer = setTimeout(() => report("scrolled-" + Math.round(scrollY)), 400); });'
+            b'report("long-loaded");</script>')
+    second = (b'<!doctype html><meta charset="utf-8"><title>Second page</title><h1>Second page</h1><script>'
+              + report + b'report("second-loaded");</script>')
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_GET(self):
+            path = self.path.split('?')[0]
+            data = {'/page': body, '/storage': storage, '/long': long, '/second': second,
+                    '/report': b'ok\n'}.get(path)
+            status = 200 if data else 404
+            data = data or b'not found\n'
+            self.send_response(status)
+            self.send_header('Content-Type', 'text/html; charset=utf-8' if status == 200 else 'text/plain')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
+            log.write(json.dumps({'time': time.time(), 'client': self.client_address[0],
+                                  'method': 'GET', 'path': self.path, 'status': status,
+                                  'user_agent': self.headers.get('User-Agent'),
+                                  'tls': args.cert is not None}) + '\n')
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    if args.cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.cert, args.key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    print(f"serving {'https' if args.cert else 'http'}://{args.bind}:{args.port}/page title={args.title!r}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

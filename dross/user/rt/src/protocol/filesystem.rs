@@ -43,6 +43,7 @@ pub mod directory_ops {
     pub const REMOVE: u32 = 6;
     pub const RENAME: u32 = 7;
     pub const SYNC: u32 = 8;
+    pub const REMOVE_TREE: u32 = super::super::schema::FILES_REMOVE_TREE;
 }
 pub mod file_ops {
     pub const READ: u32 = 1;

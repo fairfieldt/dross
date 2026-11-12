@@ -36,20 +36,27 @@ def sha(data):return hashlib.sha256(data).hexdigest()
 def configuration(base,fonts,apps):
     # Keep the reviewed per-board service wiring. Replace the timed control UI
     # and developer SSH commands with the ordinary software desktop/service graph.
-    lines=['channel bootstate']
+    # powerd ends the session (watchdog lifetime, launcher Restart/Shut Down) and restarts through the SMC after init
+    # has unmounted the disks; that returns hallow to m1n1 in about 27 s instead of a watchdog reset.
+    lines=['channel bootstate','channel smcpower','channel smcsystem','channel powersystem','channel powermenu','channel powerready']
+    if 'channel sessiondone\n' in base:base=base.replace('channel sessiondone\n','channel sessiondone 2\n')
     for line in base.splitlines():
         if line.startswith(('native-check oscar-composition','sleep ','check ','start ','require netready')):continue
         if line.startswith('broker '):line+=' @bootstate=view/bootstate %rules/bootstate=files:files'
+        if line.startswith('native apple-smc '):line+=' @smcpower=power @smcsystem=restart'
         if line.startswith('native fsd '):
             if f'%uuid={UUID}' not in line or '%partition=2' not in line or '%files-root=/dross-m2/home' not in line:raise ValueError('external filesystem identity changed')
             line+=' %writable=1'
         lines.append(line)
+        if line.startswith('require smcready '):
+            lines+=['native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @sessiondone=session @powermenu=power-menu @powerready=ready',
+                    'require powerready 5000 7265616479']
         if line.startswith('require fsready '):lines.append('native-check apple-boot-state 0 @bootstate=services')
     grants=' '.join('@module/'+name+'=module/'+name for name in apps)
     fonts=' '.join('@/usr/share/fonts/'+name+'=file/'+name for name in fonts)
     lines.extend([
         'native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %offset=$display-offset %format=$display-format %scale=2',
-        f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=notepad %source-path=/disk/dross-m2/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe',
+        f'native oscar-launcher @launch=windowd @services=services @module/apps.conf=apps {grants} {fonts} @module/en-words.txt=grant/oscar-scrawl/file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca @module/lichess-ca=grant/oscar-lichess/ca %start=notepad %source-path=/disk/dross-m2/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe @powermenu=power-menu',
         # SSH after the desktop: the wait is bounded and non-fatal without Ethernet. The
         # host key is created on first use (-R) under /etc/dropbear, which points at the
         # external disk outside the Files root, so it persists across boots and updates.
@@ -63,7 +70,9 @@ def configuration(base,fonts,apps):
         'native-check apple-ans 0 ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
                                                for n in ('coprocessor', 'nvme', 'sart'))
         + ' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset %check=1',
-        'sleep 604800000','reboot'])
+        # An installed boot's watchdog has no lifetime and never reports done; the launcher's menu ends it. A year,
+        # so an installed machine is never restarted by this wait (90000000 ms would be 25 hours).
+        'require sessiondone 31536000000 646f6e65','reboot powersystem'])
     return '\n'.join(lines)+'\n'
 
 
@@ -78,7 +87,7 @@ def main():
     native=ROOT/'target/independent-cargo/aarch64-unknown-none/release'
     desktop=ROOT/'target/independent-desktop/aarch64-unknown-none/release'
     hosted=ROOT/'target/independent-hosted/aarch64-unknown-linux-musl/release'
-    paths={name:native/name for name in ('init','unixd','fsd','serviced','apple-watchdog','apple-usbd','apple-smc','apple-mtp','apple-boot-state','apple-ans')}
+    paths={name:native/name for name in ('init','unixd','fsd','serviced','apple-watchdog','apple-usbd','apple-smc','apple-mtp','apple-boot-state','apple-ans','powerd')}
     paths.update({name:desktop/name for name in ('oscar-session','oscar-windowd','oscar-launcher','oscar-notepad','oscar-scrawl','oscar-six','oscar-controls','oscar-webb3','oscar-lichess','oscar-chat-gui','oscar-terminal')})
     paths.update({name:hosted/name for name in ('oscar-term','six-run','oscar-doom')})
     paths.update({'oscar-python':ROOT/'dross/target/micropython/cargo/aarch64-unknown-none/release/oscar-python',

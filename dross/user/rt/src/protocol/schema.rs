@@ -131,3 +131,4 @@ pub const FILE_SET_LOCKS: u32 = 7;
 pub const FILE_HAS_CONFLICT: u32 = 8;
 pub const FILE_SHARED_REGION: u32 = 9;
 pub const FILE_RELEASE_SHARED: u32 = 10;
+pub const FILES_REMOVE_TREE: u32 = 9;

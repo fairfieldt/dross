@@ -24,23 +24,30 @@ from firmware import FIRMWARE_SHA256
 
 
 def startup(value):
-    allowed = {'terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake'}
+    allowed = {'terminal', 'notepad', 'scrawl', 'six', 'controls', 'webb3', 'lichess', 'chat', 'python', 'doom', 'quake', 'browser'}
     entries = value.split(',')
     if not entries or len(entries) != len(set(entries)) or not set(entries) <= allowed:
         raise argparse.ArgumentTypeError('Use unique application names separated by commas: ' + ', '.join(sorted(allowed)))
     return ','.join('oscar-chat-gui' if entry == 'chat' else entry for entry in entries)
 
 
-def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None):
+def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None, agx=False, browser_url=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
-    result = ['channel sessiondone']
+    # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
+    # then restarts or powers off through the SMC.
+    result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
+              'channel powersystem', 'channel powermenu', 'channel powerready'] + (['channel agx'] if agx else [])
+    power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
+             '@sessiondone=session @powermenu=power-menu @powerready=ready')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
            '%width=$display-width %height=$display-height')
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
-           '%sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready')
+           '%sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart '
+           '@smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board '
+           '@resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size')
     mtp = ['native apple-mtp']
     for name in ['asc', 'mailbox', 'dockirq', 'fifo']:
         mtp += [f'@resource/apple-mtp-{name}={name}', f'%{name}-base=$apple-mtp-{name}-base',
@@ -55,11 +62,14 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if line.startswith('native virtiod '):
             result += ['native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
                        '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
-                       usb, smc, 'require smcready 5000 7265616479', ' '.join(mtp)]
+                       usb, smc, 'require smcready 5000 7265616479', power, 'require powerready 5000 7265616479',
+                       ' '.join(mtp)]
             continue
         if line.startswith('sleep '):
             result.append('require sessiondone 90000000 646f6e65')
             continue
+        if line == 'reboot':
+            line = 'reboot powersystem'
         if line.startswith('native fsd '):
             line = line.replace('%writable=1 ', '').replace('%files-root=/home %source-root=/home',
                                                           f'%partition=2 %files-root={writable_root or "/"} %source-root={writable_root or "/"}')
@@ -68,6 +78,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if writable_root:
                 line += ' %writable=1'
         if line.startswith('native unix-netd '):
+            # The VM's resolver address gives way to the wired network's.
+            line = re.sub(r' %dns-server=\S+', '', line)
             line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
         if line.startswith('native oscar-session '):
             result += ['require netready 30000 7265616479',
@@ -75,12 +87,23 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
                        f'start /usr/sbin/dropbear -F -s -p {address.ip}:22 -r /tmp/m2-hostkey',
                        'check /usr/bin/kmsg 0 /tmp/boot.log']
             line += ' %offset=$display-offset %scale=2'
+            if agx:
+                # The sole AGX owner; native GPU programs get renderer connections through the launcher.
+                result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
         if line.startswith('native oscar-launcher '):
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
-            line = line.replace(' %proxy=127.0.0.1:1055', '')
+            line = line.replace(' %proxy=127.0.0.1:1055', '') + ' @powermenu=power-menu'
+            # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
+            line = line.replace(' %gpu-software=1', '')
+            if agx:
+                line += ' @+agx=gpu'
+            if browser_url:
+                line += f' %browser-url={browser_url}'
         result.append(line)
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
+            or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
+            or text.count('@powermenu=power-menu') != 2
             or text.count('%writable=1') != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
@@ -96,11 +119,15 @@ def main():
     parser.add_argument('--start', type=startup, default='terminal', help='application names, separated by commas')
     parser.add_argument('--filesystem-uuid', type=uuid.UUID, help='required ext4 identity on USB partition 2')
     parser.add_argument('--writable-files-root', help='existing app directory within the external filesystem; requires --filesystem-uuid')
+    parser.add_argument('--browser-url', help='page Browser opens instead of a blank one, e.g. when started with --start')
+    parser.add_argument('--agx', action='store_true', help='start the AGX owner; the launcher gets its GPU factory (Browser needs it)')
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2-desktop')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(ROOT / 'target') or not out.is_relative_to(ROOT / 'target'):
         parser.error('Inputs and output must be under this checkout\'s target/.')
+    if args.browser_url and not re.fullmatch(r'https?://\S{1,2000}', args.browser_url):
+        parser.error('--browser-url takes an absolute http(s) URL without spaces')
     if args.gateway not in args.address.network:
         parser.error('Gateway must be on the selected wired subnet.')
     if args.writable_files_root is not None:
@@ -135,7 +162,11 @@ def main():
         target.write_bytes(payload)
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
-    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog']:
+    services = ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd'] + (['apple-agxd'] if args.agx else [])
+    subprocess.run(['cargo', 'build', '--locked', '--release', '--target', 'aarch64-unknown-none',
+                    '--config', 'profile.release.debug=0', *[a for name in services for a in ('-p', name)]],
+                   cwd=ROOT, check=True)
+    for name in services:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
         modules[name] = target
@@ -151,7 +182,7 @@ def main():
         archive.addfile(entry, io.BytesIO(resolv))
     conf = out / 'init.conf'
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
-                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid))
+                                  args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid, args.agx, args.browser_url))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
     # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
     root_records = root_manifest({name: path.read_bytes() for name, path in modules.items()})
@@ -169,7 +200,7 @@ def main():
         'application_source': manifest['source_sha'], 'board': 'apple,j413', 'usb_partition': 2,
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
-        'network': str(args.address), 'start': args.start,
+        'network': str(args.address), 'start': args.start, 'agx': args.agx, 'browser_url': args.browser_url,
         'root_services': root_records,
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},
