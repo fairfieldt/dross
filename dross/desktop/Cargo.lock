@@ -1604,7 +1604,9 @@ dependencies = [
 name = "oscar-notepad"
 version = "0.1.0"
 dependencies = [
+ "dross-abi",
  "dross-rt",
+ "oscar-desktop-native",
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",
