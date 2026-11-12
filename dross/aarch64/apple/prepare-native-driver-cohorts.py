@@ -22,11 +22,13 @@ BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a
 COMMON = ('init','unixd','fsd','serviced','unix-netd','apple-watchdog','apple-usbd',
           'apple-mtp','apple-pmgr','apple-pinctrl','apple-smc','apple-audio-cutoff-low-check')
 PROBES = {'wifi-deny':'apple-pcie-link', 'admac-muted':'apple-admac-muted-probe',
-          'wifi-topology':'apple-pcie-link'}
+          'wifi-topology':'apple-pcie-link', 'wifi-passive1':'apple-pcie-link'}
 DEFAULT_COHORTS = ('wifi-deny', 'admac-muted')
 WIFI = ('native apple-pcie-link %mode=cold-deny @hardware/apple-pcie-link=hardware '
         '@!hardware/apple-pcie-cold-deny=deny @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio')
-WIFI_MODES = {'wifi-deny': WIFI, 'wifi-topology': WIFI.replace('%mode=cold-deny', '%mode=cold-topology')}
+WIFI_MODES = {'wifi-deny': WIFI,
+              'wifi-topology': WIFI.replace('%mode=cold-deny', '%mode=cold-topology'),
+              'wifi-passive1': WIFI.replace('%mode=cold-deny', '%mode=cold-passive1')}
 MUTED = 'native apple-admac-muted-probe @admac-muted=owner %cpu=0'
 
 SMC_RADIO=' @smcradio=radio %chip=$apple-smc-chip %board=$apple-smc-board %radio-profile=$apple-smc-radio-profile'
@@ -48,6 +50,12 @@ def record(path):
 
 def load(path,name):
     spec=importlib.util.spec_from_file_location(name,path);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
+
+
+def modules_for(cohorts):
+    require(all(mode in PROBES for mode in cohorts), 'unknown cohort')
+    require(bool(cohorts) and len(set(cohorts)) == len(cohorts), 'empty or duplicate cohort')
+    return (*COMMON, *dict.fromkeys(PROBES[mode] for mode in cohorts))
 
 
 def _configuration(mode, low):
@@ -144,7 +152,7 @@ def readback(path, selected):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--cache',type=Path,required=True);ap.add_argument('--modules',type=Path,required=True);ap.add_argument('--image',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--evidence',type=Path,required=True);ap.add_argument('--cohort',action='append',choices=tuple(PROBES),help='select one cohort; repeat for multiple (default: wifi-deny and admac-muted)');a=ap.parse_args()
     cohorts=tuple(a.cohort or DEFAULT_COHORTS)
-    require(len(set(cohorts))==len(cohorts),'duplicate cohort')
+    module_names=modules_for(cohorts)
     head=subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip()
     require(not subprocess.check_output(['git','-C',str(ROOT),'status','--porcelain'],text=True),'clean committed source required')
     for path in (a.cache,a.modules,a.image):require(path.resolve().is_relative_to(ROOT/'target'),'inputs must be own task cache')
@@ -156,7 +164,7 @@ def main():
     elf=load(ROOT/'dross/aarch64/apple/native_elf.py','native_elf');packer=load(ROOT/'dross/rv64/pack.py','driver_pack')
     source_id=bytes.fromhex(head)+b'AMW1'+bytes(8)
     native={}
-    for name in (*COMMON,*dict.fromkeys(PROBES[mode] for mode in cohorts)):
+    for name in module_names:
         path=a.modules/name
         require(path.resolve().is_relative_to(a.modules.resolve()),'native ELF must be an own-cache copy '+name)
         native[name]=elf.inspect(path.read_bytes())

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from restart_qualification import admit as admit_restart
+from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
 
 ROOT = Path(__file__).resolve().parents[2]
 # apple-watchdog feeds for 45 seconds after the session deadline while init
@@ -29,6 +30,8 @@ def main():
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
     parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
+    parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
+    parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
@@ -45,8 +48,11 @@ def main():
         if not path.is_file():
             parser.error(f'Missing input: {path}')
     try:
+        if args.urgent_low_qualification and args.restart_qualification:
+            raise ValueError('Qualification profiles cannot be combined')
+        urgent = admit_urgent(args.image, args.initrd, args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
         qualification = admit_restart(args.image, args.initrd, args.restart_qualification, args.runtime)
-    except (ValueError, KeyError, OSError) as error:
+    except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
     out = args.out.resolve()
     if 'results' not in out.parts or 'target' in out.parts or out.exists():
@@ -68,6 +74,7 @@ def main():
         'recovered': False,
         'requested_runtime_seconds': args.runtime,
         'restart_qualification': qualification,
+        'urgent_low_qualification': urgent,
         'camera_capture_enabled': not args.no_camera,
         'observation_grace_seconds': RECOVERY_GRACE_SECONDS,
     }
@@ -87,6 +94,7 @@ def main():
         command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
         if args.runtime: command += ['--runtime', str(args.runtime)]
         if args.restart_qualification: command += ['--restart-qualification', args.restart_qualification.resolve()]
+        if args.urgent_low_qualification: command += ['--urgent-low-qualification', args.urgent_low_qualification.resolve(), '--urgent-low-elf', args.urgent_low_elf.resolve()]
         if args.initrd: command += ['--initrd', args.initrd.resolve()]
         with (out / 'native.log').open('w') as log:
             target(command, stdout=log, stderr=subprocess.STDOUT, timeout=180)

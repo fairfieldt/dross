@@ -1,0 +1,63 @@
+{
+  "revision": "cf37927d6bf47c502136e7d2c9e61f946b0b8745",
+  "filter_commit": "915695414f1ac55e8528dfb0de790aa0d10448cd",
+  "filter_sha256": "b08c110d7e42fe86b40d07d37caa6426fb3f673a70b8a44408a385a3068d592e",
+  "sources": {
+    "src/aic.c": {
+      "sha256": "9f55456f1d2fb0adae555a3a6ef4af7794b07c1b9af3106a430223025f57cbcf",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/aic.c"
+    },
+    "src/aic.h": {
+      "sha256": "d97e4ea69fdc3f19b7f1396f7421305192e611c8cac0ad905a398435f4478e08",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/aic.h"
+    },
+    "src/adt.h": {
+      "sha256": "5752ff2a1e8b7823a0cdc9a34e65ac30e10afb01e9c8ecddb9e119c88bc2518f",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/adt.h"
+    },
+    "rust/src/adt.rs": {
+      "sha256": "59102f1827e8e441840b3539a2a37203b73064cdac2e9c26356e188fad372ab1",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/rust/src/adt.rs"
+    },
+    "src/pmgr.c": {
+      "sha256": "fc7e81f4b694fa0ee63c9395102ff00aace418faf1957e6a57b183ca163da816",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/pmgr.c"
+    },
+    "src/pmgr.h": {
+      "sha256": "c36b5a4fde38162cb820b8c6222a23bf468c7cb8bec9643accc2e3f4f3b4d869",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/pmgr.h"
+    },
+    "src/dart.c": {
+      "sha256": "7a9b6fefcd7498c9f875c8d5ec7b6b2feea802a67667bbe9b438282751014d56",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/dart.c"
+    },
+    "src/dcp.c": {
+      "sha256": "986212665c4238d824a9583bbd75a3fd5bfcac541e7884738a74ccc950b9e160",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/dcp.c"
+    },
+    "src/kboot.c": {
+      "sha256": "a50da548d43e690869c7ffea71b105bebd56f9d12e1b13c731a517f149393d78",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/kboot.c"
+    },
+    "src/asc.c": {
+      "sha256": "15168596b55ac0088cbea265750f97f89b44293a516882149b740c2d3f4c90b2",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/asc.c"
+    },
+    "requirements.txt": {
+      "sha256": "e77e020a47078663875beb3a8232f5d72c6f12cd5a1a6233ba97f2fc9e5db664",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/requirements.txt"
+    },
+    "src/memory.c": {
+      "sha256": "a3a07cf06c0b16c0964c0e894a11914fd62900a1494b4e3cfaa184e2642b6609",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/memory.c"
+    },
+    "proxyclient/m1n1/tgtypes.py": {
+      "sha256": "4faaf21d5d5d093d246cc988cf0693ff0b3945d832b5ff61386317572300055e",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/proxyclient/m1n1/tgtypes.py"
+    }
+  },
+  "reviewed_schema1_filter": {
+    "commit": "dbdd9f1918060ad7aa0481e5d9ee984d78946850",
+    "sha256": "4237d5a25109065f0bb5514a386afdde581a8f25490a99e0d65682be828bbe5d"
+  }
+}

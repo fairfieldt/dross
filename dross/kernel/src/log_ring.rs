@@ -42,6 +42,16 @@ impl Ring {
     }
 }
 
+/// Private cold-owner progress publication after exact capability authentication.
+/// One try-lock and a fixed numeric record: no heap, console drain, device access,
+/// or operation Gate. Missing records (including lock contention) prove nothing.
+pub(crate) fn cold_progress(user: u64, kernel: u64) -> bool {
+    let Some(mut ring) = RING.try_lock() else { return false; };
+    ring.record(crate::time::now_ns() / 1000,
+        format_args!("apple-pcie-cold-progress: user={user:#018x} kernel={kernel:#018x}"));
+    true
+}
+
 /// The record at `cursor` (a byte position, 0 for the oldest kept), with the cursor moved past it.
 pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
     let r = RING.lock();
