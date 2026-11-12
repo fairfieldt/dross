@@ -397,6 +397,7 @@ dependencies = [
  "qcom-mdt",
  "qcom-platform",
  "sha2",
+ "wcn3990",
 ]
 
 [[package]]
@@ -568,6 +569,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
+]
+
+[[package]]
+name = "wcn3990"
+version = "0.1.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]

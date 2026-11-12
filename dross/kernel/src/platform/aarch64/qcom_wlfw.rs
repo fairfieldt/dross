@@ -413,10 +413,8 @@ pub(crate) fn acquire(
         let runtime = session.runtime.lock();
         runtime.claim.poison();
         let observed = runtime.protocol.observed();
-        crate::println!(
-            "qcom-wlfw: firmware {:?}",
-            runtime.protocol.firmware_observed()
-        );
+        let firmware=runtime.protocol.firmware_observed();
+        crate::println!("qcom-wlfw: firmware {:?}",firmware);
         crate::println!(
             "qcom-wlfw: discovery failed {error:?} rx={} tx={} cmd={:?} hello={} last={:?}; custody retained",
             observed.rx,
@@ -435,6 +433,12 @@ pub(crate) fn acquire(
             observed.higher_services,
             observed.wlfw
         );
+        // Last, compact and failure-only, so the causal metadata stays on camera.
+        crate::println!("qcom-wlfw: fail-stage={} glink={:?}",firmware.failure_stage,firmware.last_glink);
+        if let Some(packet)=firmware.last_parsed_packet{crate::println!("qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",packet.kind,packet.source.node,packet.source.port,packet.destination.node,packet.destination.port,packet.bytes,packet.qmi);}
+        let files=firmware.files_diagnostic;
+        crate::println!("qcom-wlfw: files={} failed={} expectedR={:?} RF={:?}",files.stage,files.failed,files.expected_rmtfs,files.expected_rfsa);
+        if let Some(request)=files.request{crate::println!("qcom-wlfw: attempt{} {}:{} n={} qmi={:?}",request.local,request.peer.node,request.peer.port,request.bytes,request.header);}
         return Err(error);
     }
     Ok(Acquisition { attempt })

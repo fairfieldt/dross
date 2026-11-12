@@ -240,6 +240,13 @@ impl MaskedInterrupt {
         source: u32,
         verify: impl Fn() -> Result<(), Error>,
     ) -> Result<Self, Error> {
+        Self::claim_inner(source, verify, false)
+    }
+    /// ADSP cold edge: pending is foreign state too, never cleared/adopted.
+    pub(super) fn claim_quiet(source:u32,verify:impl Fn()->Result<(),Error>)->Result<Self,Error>{
+        Self::claim_inner(source,verify,true)
+    }
+    fn claim_inner(source:u32,verify:impl Fn()->Result<(),Error>,quiet:bool)->Result<Self,Error>{
         if source < FIRST_SPI || source as usize >= SOURCES_MAX || dist() == 0 {
             return Err(Error::InvalidArgs);
         }
@@ -258,6 +265,7 @@ impl MaskedInterrupt {
         // polling a masked peripheral may leave a pending GIC latch untouched.
         if io::read32(dist() + GICD_ISACTIVER + word) & bit != 0
             || io::read32(dist() + GICD_ISENABLER + word) & bit != 0
+            || quiet && io::read32(dist() + GICD_ISPENDR + word) & bit != 0
         {
             return Err(Error::Busy);
         }
@@ -289,6 +297,23 @@ impl MaskedInterrupt {
         owner.verify_disabled()?;
         verify()?;
         Ok(owner)
+    }
+    pub(super) fn configure_owned_edge(&self)->Result<(),Error>{
+        self.verify_disabled()?;
+        let sources=SOURCES.lock();
+        let binding=sources[self.source as usize].as_ref().ok_or(Error::AccessDenied)?;
+        if !binding.poll_only || !Arc::ptr_eq(&binding.notification,&self.notification){return Err(Error::Busy)}
+        let register=dist()+GICD_ICFGR+(self.source/16) as u64*4;
+        let bit=1u32<<(self.source%16*2+1);
+        io::write32(register,io::read32(register)|bit);
+        if io::read32(register)&bit==0{return Err(Error::Busy)}
+        drop(sources);
+        self.verify_disabled()
+    }
+    pub(super) fn pending(&self)->Result<bool,Error>{
+        self.verify_disabled()?;
+        let word=(self.source/32) as u64*4;
+        Ok(io::read32(dist()+GICD_ISPENDR+word)&(1u32<<(self.source%32))!=0)
     }
     pub(super) fn verify_disabled(&self) -> Result<(), Error> {
         let sources = SOURCES.lock();

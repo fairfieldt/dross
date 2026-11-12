@@ -52,6 +52,10 @@ pub mod sys {
     /// Fixed cold PAS1 InitImage+MemSetup -> opaque process/epoch-bound initialized session.
     /// No DSP LOAD/Auth/SMEM mapping, IRQ, raw SMC/address or timer operand.
     pub const ADSP_PREPARE:u64=128;
+    /// (exact AdspStart WRITE, Initialized READ, fixed immutable LOAD bundle READ,0,0,0).
+    /// Same original lifecycle; fixed PAS1 Auth/fresh host2 Ready -> opaque Running.
+    /// No caller address, PAS selector, timing, IRQ or APR operands.
+    pub const ADSP_START:u64=129;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

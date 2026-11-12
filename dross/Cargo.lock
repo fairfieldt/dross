@@ -600,6 +600,7 @@ dependencies = [
  "qcom-mdt",
  "qcom-platform",
  "sha2",
+ "wcn3990",
 ]
 
 [[package]]

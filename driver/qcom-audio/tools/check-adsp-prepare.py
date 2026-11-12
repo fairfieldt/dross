@@ -53,6 +53,7 @@ mod memory{
  }}
 mod process{pub struct Process{pub account:alloc::sync::Arc<crate::account::Account>,pub handles:spin::Mutex<crate::object::HandleTable>}impl Process{pub fn fixture()->alloc::sync::Arc<Self>{let account=crate::account::Account::new(64<<20);alloc::sync::Arc::new(Self{account:account.clone(),handles:spin::Mutex::new(crate::object::HandleTable::new(account))})}}}
 mod board{
+ pub mod qcom_adsp_start{pub struct RunningSession;}
  pub mod qcom_wlfw{pub struct Session;}pub mod qcom_rmtfs{pub struct Issuer;pub struct Backing;}
  pub mod qcom_power{
   use alloc::sync::Arc;use core::sync::atomic::{AtomicBool,Ordering};use crate::process::Process;use dross_abi::Error;
@@ -104,7 +105,7 @@ source+=r'''pub(crate) fn fixture_publication(p:&Arc<Process>,entry:Entry,comple
 (out/'src/lib.rs').write_text(source)
 (out/'Cargo.toml').write_text('[package]\nname="adsp-prepare-native-source-model"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nsha2={version="0.10",default-features=false}\nfdt="0.1.5"\nqcom-mdt={path='+json.dumps(str(root/'driver/qcom-mdt'))+'}\ndross-abi={path='+json.dumps(str(root/'dross/abi'))+'}\n')
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','--test-threads=1','--nocapture']
-cases=['healthy','lane-busy','no-guard','guard-before','guard-after','probe-unavailable','secure-error','transport-error','unknown-positive','interrupted-deadline','busy-exhausted','continuation','publication-drop','publication-deadline','syscall','observer','observer-failure','publication-cancel','preempted-observer','preempted-quarantine','init-secure-error']
+cases=['start-auth','start-refused','start-unknown','start-expired','start-drop','start-lane-busy','healthy','lane-busy','no-guard','guard-before','guard-after','probe-unavailable','secure-error','transport-error','unknown-positive','interrupted-deadline','busy-exhausted','continuation','publication-drop','publication-deadline','syscall','observer','observer-failure','publication-cancel','preempted-observer','preempted-quarantine','init-secure-error']
 for case in cases:
     print('CPU scenario:',case,flush=True)
     result=subprocess.run(command,env=dict(os.environ,ADSP_STOP_FIXTURES=str(out),ADSP_STOP_CASE=case,ADSP_PREPARE_MDT=str(a.metadata.resolve())),timeout=120,capture_output=True,text=True)

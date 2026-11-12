@@ -22,6 +22,7 @@ pub(super) struct Backend {
 pub(super) struct InitializedReturn {
     _private: (),
 }
+pub(super) struct AuthReturn { _private: () }
 fn error(e: qcom_audio::pas_prepare::Error) -> Error {
     use qcom_audio::pas_prepare::Error as E;
     match e {
@@ -143,6 +144,19 @@ impl Backend {
             return Err(Error::AccessDenied);
         }
         Ok(InitializedReturn { _private: () })
+    }
+    pub(super) fn claim_auth_lane(&mut self, owned_metadata_address: u64) -> Result<(), Error> {
+        self.initialized_return(owned_metadata_address)?;
+        if self.lane.is_some() { return Err(Error::Busy); }
+        self.lane = Some(Serialization::acquire().map_err(|_|Error::Busy)?);
+        Ok(())
+    }
+    pub(super) fn auth_return(&self) -> Result<AuthReturn, Error> {
+        let call=self.call()?;
+        let response=call.response().ok_or(Error::AccessDenied)?;
+        if call.request()!=Request::AuthAndReset || call.issued()==0 || call.state()!=State::Complete
+            || response.a0!=0 || response.a1!=0 {return Err(Error::AccessDenied)}
+        Ok(AuthReturn{_private:()})
     }
     /// Explicit release only after definitive return or no issued instruction.
     /// Uncertain continuations keep the SAME lane owned until hardware reset.

@@ -408,6 +408,11 @@ pub fn adsp_prepare(authority:Handle,power:Handle,metadata:Handle)->Result<Handl
     syscall(n::ADSP_PREPARE,[authority.0 as u64,power.0 as u64,metadata.0 as u64,0,0,0]).map(|h|Handle(h as u32))
 }
 
+/// Exact OEM LOAD/Auth and fresh LPASS ready under the original initialization lifecycle.
+pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Handle>{
+    syscall(n::ADSP_START,[authority.0 as u64,initialized.0 as u64,bundle.0 as u64,0,0,0]).map(|h|Handle(h as u32))
+}
+
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
     syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))

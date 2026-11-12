@@ -1,0 +1,27 @@
+{
+  "scope": "Implemented unregistered native fixed MAX98927L muted revision backend; no production module/profile/guard/authority publication and no hardware operation.",
+  "source": ["src/speaker_power.rs", "../../dross/kernel/src/platform/aarch64/qcom_speaker_probe.rs", "../../dross/kernel/src/platform/aarch64/qcom_speaker_probe_tests.rs", "tools/check-speaker-probe.py", "tools/check-speaker-source.py"],
+  "actual_owner_contract": {
+    "registration": "Actual handed FDT admission plus original managed/releasable RAM exclusions; optional profile, raw Physical/MMIO derivation exclusions, sole coordinator policy and private registration must be installed atomically. Resources is private metadata until then, not a user power receipt.",
+    "power": "SpeakerPower receives the existing sole APSS Rsc. Prepare all3 ARC and5 scalar BCM resources; transactionally merge policy before singleton freezes ledger. Retain maximum CX/MX/XO and existing boot-floor BCM union. No second Rsc or analog/supply vote.",
+    "coordinator": "Future fixed optional speaker-revision profile must retain actual same-Process/epoch lease, power receipt, these private SE/GPIO reservations and masked IRQ637. No generic request addresses or user MMIO grants. No profile number/ABI allocated here.",
+    "guard": "Acquire borrows one existing actual OperationGuard and checks it before clock/RSC/SE/GPIO IO. First independent cold revision may use separately reviewed finite factory. Combined playback must borrow Graphics' actual ADSP lifecycle guard; never create or renew a competing active ticket, pet or extend18s boot guard.",
+    "custody": "One Arc<Mutex<Pending>> pinned globally before first IRQ/clock effect; actual SpeakerPower, MaskedInterrupt637 and nonClone ControllerState retained until reset. Any error sticky; no second acquire/reattach, Drop rollback, off-vote or raw register export.",
+    "supply": "Exact R11 amp regulator section is #if0 and exact child has no supply metadata. This path retains board power and merely observes a readable muted amp; it never claims an invented rail or voltage. Added/unknown amp properties, including a supply, refuse admission."
+  },
+  "fixed_metadata": {
+    "controller": "GENI4 0x890000+0x4000, SPI605/INTID637; Linux Android bus2 is not GENI index4",
+    "wrapper": "wrap0 0x8c0000+0x6000, master86/slave512",
+    "clock": "GCC SE4 id84, mAHB108/sAHB109; APSS0x5200c bits6/7/14; branch17004/17008/174f0; RCG174f4. Preserve live RCG/DFS, never reprogram rate/parent.",
+    "amp": "one enabled maxim,max98927L child@3a, mono_stereo_mode0, reset GPIO69; no extra children/unknown properties",
+    "pins": "Exact qcom,sdm845-pinctrl-v2 only. GPIO89 SOUTH03d59000 qup4mux2, GPIO90 SOUTH03d5a000 qup4mux3;2mA/no bias/OE0. GPIO69 EAST03545000 GPIO function0/OE1/latch high. No pad/reset writes; inactive/unknown state refuses.",
+    "gpio_interrupts": "Read fixed CTL/IO/INTR_CFG offsets0/4/8 only; require every routing raw&0x101==0. No status/ACK/unmask/shared TLMM parent claim/direct-selector access. Compare cached pad/routing snapshots before and after probe.",
+    "source": "Two stable actual controller observations and source snapshots. DFS off uses live static RCG fields; DFS on uses bank0/selected performance fields. Require selector0, CXO19.2MHz, mode0,HID0/1 only. Refuse unknown/inactive clocks; do not infer rate from static CFG when DFS active."
+  },
+  "operation_order": ["admit all metadata/RAM/allocator scopes, resolve full source power plan", "pin pending custody, claim masked IRQ637", "sole RSC ACK3 ARC plus scalar BCM batch; GCC vote bits and branch readbacks", "snapshot known source and fixed GPIO pages; refuse any inactive/mismatched/reset-low/routed pin", "GENI inventory: protocol3, idle, FIFO width32/depth16, DMA0,GSI0; attach bounded polling once", "MAX 16BE pointer/read8 GLOBAL00ff, AMP003a; require both bit0 zero", "read REV_ID01ff once; no revision whitelist and no retry", "reread GLOBAL00ff,AMP003a; require both zero", "compare source and pin snapshots, retain ControllerState/owners, publish only successful identity under caller's healthy lease publication"],
+  "pio_fence": "Private Register adapter only permits existing bounded GENI FIFO initialization and read transactions: txlen2/rxlen1, slave3a write-hold then read-stop, TX_FIFO wordsff00/3a00/ff01. No3-byte register-value writes, DMA-address/control operands, GSI activation, arbitrary slave/address/length or raw user mapping.",
+  "failure_diagnostics": "Only cached stage/source/pads, completed amp pointer/value slots and last GENI read/status/IRQ. No extra failure reads and no guard completion on failed path.",
+  "validation": "7 actual-source CPU groups cover metadata/RAM/allocator, v2 pins/routing, all5 read failures/active bits, full pointer/length/slave/DMA gate, real common RSC/ledger4ACK/power mutation failures, live-static-vs-DFS sources, and real outer-acquire guard/IRQ failure retention. Isolated A64 compiles actual backend against refusal-only map/IRQ boundaries; this is not a whole-kernel/native ownership acceptance. Original C oracle compiles MAX readable/config and regmap_i2c_read, and verifies v2 pin/GCC rows.",
+  "activation_review_remaining": ["root review of these exact sources", "optional fixed coordinator/ledger/private reservation+profile/guard wiring and real type link", "immutable actual whole-kernel native/checker/handed-FDT capture", "root finite physical revision qualification; no speaker enable or tone"],
+  "hardware_operations": 0
+}

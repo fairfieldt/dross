@@ -39,6 +39,8 @@ struct Transfer {
     incoming: VecDeque<Vec<u8>>,
     done: bool,
 }
+#[derive(Clone,Copy,Debug)]
+pub struct PacketMeta{pub kind:u32,pub source:Address,pub destination:Address,pub bytes:usize,pub qmi:Option<(u8,u16,u16,u16)>}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FirmwareObserved {
     pub advertised: bool,
@@ -58,6 +60,10 @@ pub struct FirmwareObserved {
     pub sent_bytes: u64,
     pub finished: u32,
     pub raw: Option<Error>,
+    pub failure_stage:&'static str,
+    pub last_parsed_packet:Option<PacketMeta>,
+    pub files_diagnostic:files::Diagnostic,
+    pub last_glink:Option<(u16,u16,u32)>,
 }
 pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     protocol: Discovery,
@@ -242,6 +248,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             Sent::RmtfsAdvertisement => self.observed.rmtfs_advertised = true,
             Sent::RfsaAdvertisement => self.observed.rfsa_advertised = true,
             Sent::FilesReply(ticket, local) => {
+                self.observed.failure_stage="file/send-receipt";
                 self.files.sent(ticket)?;
                 if local == files::RMTFS_PORT {
                     self.observed.rmtfs_sent = self.observed.rmtfs_sent.saturating_add(1)
@@ -250,6 +257,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 }
             }
             Sent::LocatorReply(ticket) => {
+                self.observed.failure_stage="locator/send-receipt";
                 self.locator.as_mut().ok_or(Error::Missing)?.sent(ticket)?;
                 self.observed.locator_query = self.locator.as_ref().and_then(|l| l.last_query());
                 self.observed.locator_sent = self.observed.locator_sent.saturating_add(1);
@@ -282,6 +290,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         }
         if self.frames.is_empty() {
             if let Some(message) = self.messages.front() {
+                self.observed.failure_stage="GLINK/data-prepare";
                 match self.protocol.endpoint.send(&message.bytes) {
                     Ok(frames) => {
                         if frames.len() > QUEUE_MAX
@@ -313,6 +322,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
         }
         while let Some(frame) = self.frames.front() {
+            self.observed.failure_stage="GLINK/data-publish";
             match Edge::write(edge, &frame.bytes) {
                 Ok(()) => {
                     let frame = self.frames.pop_front().unwrap();
@@ -447,6 +457,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         if !self.messages.is_empty() {
             return Ok(());
         }
+        self.observed.failure_stage="file/commit";
         if let Some(reply) = self.files.poll(edge)? {
             let bytes = Packet {
                 kind: 1,
@@ -477,7 +488,11 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         Ok(())
     }
     fn packet(&mut self, bytes: Vec<u8>) -> Result<()> {
+        self.observed.failure_stage="QRTR/parse";
         let packet = Packet::parse(&bytes)?;
+        let qmi=if [files::RMTFS_PORT,files::RFSA_PORT,servreg::LISTENER].contains(&packet.destination.port){files::RequestMeta::capture(packet.destination.port,packet.source,packet.body).header}else{None};
+        self.observed.last_parsed_packet=Some(PacketMeta{kind:packet.kind,source:packet.source,destination:packet.destination,bytes:packet.body.len(),qmi});
+        self.observed.failure_stage="QRTR/control";
         if bytes[0] == 3 && bytes[3] != 0 {
             return Err(Error::Unsupported);
         }
@@ -501,6 +516,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
             return Ok(());
         }
+        self.observed.failure_stage="QRTR/data-admission";
         if Some(packet.source.node) != self.peer
             || packet.destination.node != LOCAL.node
             || [0, LEGACY_CONTROL, qrtr::CONTROL_PORT, u32::MAX].contains(&packet.source.port)
@@ -512,6 +528,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 return Err(Error::Correlation);
             }
             let locator = self.locator.as_mut().ok_or(Error::Missing)?;
+            self.observed.failure_stage="locator/receive";
             let ticket = locator.receive(packet.source, packet.body)?;
             self.observed.locator_query = locator.last_query();
             self.observed.locator_requests = self.observed.locator_requests.saturating_add(1);
@@ -533,11 +550,13 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 self.message(bytes, Sent::LocatorReply(ticket))?;
             }
         } else if [files::RMTFS_PORT, files::RFSA_PORT].contains(&packet.destination.port) {
+            self.observed.failure_stage="file/advertisement-admission";
             if (packet.destination.port == files::RMTFS_PORT && !self.observed.rmtfs_advertised)
                 || (packet.destination.port == files::RFSA_PORT && !self.observed.rfsa_advertised)
             {
                 return Err(Error::Correlation);
             }
+            self.observed.failure_stage="file/receive";
             self.files
                 .receive(packet.destination.port, packet.source, packet.body)?;
             if packet.destination.port == files::RMTFS_PORT {
@@ -629,6 +648,8 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             return Ok(None);
         }
         let bytes = edge.peek(0, size)?;
+        self.observed.failure_stage="GLINK/receive";
+        self.observed.last_glink=Some((header.command,header.channel,header.value));
         let effects = self.protocol.endpoint.receive(&bytes)?;
         self.protocol.frames(effects.transmit)?;
         edge.consume(size)?;
@@ -652,6 +673,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         let result = self.poll_inner(edge);
         if let Err(e) = result {
             self.observed.raw = Some(e);
+            self.observed.files_diagnostic=self.files.diagnostic();
             self.protocol.quarantine();
             if let Some(locator) = &mut self.locator {
                 locator.quarantine();

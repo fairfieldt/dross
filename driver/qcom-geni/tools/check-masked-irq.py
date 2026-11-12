@@ -10,7 +10,7 @@ def extract(needle):
 dispatch=extract('pub fn dispatch()')
 dispatch,n=re.subn(r'let id: u64;\s*unsafe \{\s*asm!\("mrs \{\}, s3_0_c12_c12_0", out\(reg\) id\);\s*\}', 'let id:u64=crate::model_iar();',dispatch);assert n==1
 parts=[extract('struct Binding {'),extract('pub(super) struct MaskedInterrupt {'),extract('impl MaskedInterrupt {'),extract('fn wait_dist()'),extract('fn enable('),extract('pub struct Interrupt {'),extract('impl Interrupt {'),extract('impl Drop for Interrupt {'),dispatch]
-consts='\n'.join(re.search(r'^const '+n+r':[^\n]+',s,re.M)[0] for n in ['SOURCES_MAX','FIRST_SPI','GICD_CTLR','GICD_ISENABLER','GICD_ICENABLER','GICD_ISACTIVER','GICD_ISPENDR','GICD_IROUTER','GICD_RWP'])
+consts='\n'.join(re.search(r'^const '+n+r':[^\n]+',s,re.M)[0] for n in ['SOURCES_MAX','FIRST_SPI','GICD_CTLR','GICD_ISENABLER','GICD_ICENABLER','GICD_ISACTIVER','GICD_ISPENDR','GICD_IROUTER','GICD_RWP','GICD_ICFGR'])
 (out/'Cargo.toml').write_text(f'''[package]\nname="geni-masked-irq-host"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="=0.10.1"\ndross-abi={{path={json.dumps(str(root/'dross/abi'))}}}\n''');(out/'src').mkdir(exist_ok=True)
 pre=r'''
 extern crate alloc;
@@ -35,7 +35,7 @@ mod generic_timer {pub fn fired(){}}
 mod iommu {pub fn owns_irq(source:u32)->bool {source==131}pub fn handle_fault(_:u32){}}
 mod io {
  pub fn read32(a:u64)->u32 {super::READS.lock().unwrap().push(a);*super::REGS.lock().unwrap().get(&a).unwrap_or(&0)}
- pub fn write32(a:u64,v:u32){super::WRITES.lock().unwrap().push((a,v));super::EVENTS.lock().unwrap().push(format!("write:{a:x}:{v:x}"));let mut regs=super::REGS.lock().unwrap();if (0x1180..0x1200).contains(&a){let enable=a-0x80;let old=*regs.get(&enable).unwrap_or(&0);regs.insert(enable,old&!v);}else if (0x1100..0x1180).contains(&a){let old=*regs.get(&a).unwrap_or(&0);regs.insert(a,old|v);}else{panic!("unexpected register write {a:x}")}if super::MODE.load(super::Ordering::SeqCst)==1 {regs.insert(0x1130,0x20);}if super::MODE.load(super::Ordering::SeqCst)==2 {regs.insert(0x1330,0x20);}}
+ pub fn write32(a:u64,v:u32){super::WRITES.lock().unwrap().push((a,v));super::EVENTS.lock().unwrap().push(format!("write:{a:x}:{v:x}"));let mut regs=super::REGS.lock().unwrap();if (0x1180..0x1200).contains(&a){let enable=a-0x80;let old=*regs.get(&enable).unwrap_or(&0);regs.insert(enable,old&!v);}else if (0x1100..0x1180).contains(&a){let old=*regs.get(&a).unwrap_or(&0);regs.insert(a,old|v);}else if (0x1c00..0x1d00).contains(&a){regs.insert(a,v);}else{panic!("unexpected register write {a:x}")}if super::MODE.load(super::Ordering::SeqCst)==1 {regs.insert(0x1130,0x20);}if super::MODE.load(super::Ordering::SeqCst)==2 {regs.insert(0x1330,0x20);}}
  pub fn write64(a:u64,v:u64){assert_eq!((a,v),(0x7c80,0));super::EVENTS.lock().unwrap().push(format!("route:{a:x}:{v:x}"));}
 
 }
@@ -76,6 +76,17 @@ pub(super) fn signal(){SOURCES.lock()[389].as_ref().unwrap().notification.0.stor
  assert!(matches!(actual::MaskedInterrupt::claim(131,||Ok(())),Err(Error::AccessDenied)));
  assert!(READS.lock().unwrap().is_empty()&&WRITES.lock().unwrap().is_empty());
  for a in [0x1130,0x1330] {actual::reset();REGS.lock().unwrap().insert(a,0x20);assert!(matches!(actual::MaskedInterrupt::claim(389,||Ok(())),Err(Error::Busy)));assert!(!actual::retained()&&WRITES.lock().unwrap().is_empty());}
+ actual::reset();REGS.lock().unwrap().insert(0x1230,0x20);
+ assert!(matches!(actual::MaskedInterrupt::claim_quiet(389,||Ok(())),Err(Error::Busy)));
+ assert!(!actual::retained()&&WRITES.lock().unwrap().is_empty());
+ // Touch's original masked poll owner still permits a pending peripheral.
+ let touch=actual::MaskedInterrupt::claim(389,||Ok(())).unwrap();assert!(touch.pending().unwrap());drop(touch);
+ actual::reset();let adsp=actual::MaskedInterrupt::claim_quiet(389,||Ok(())).unwrap();
+ adsp.configure_owned_edge().unwrap();assert!(!adsp.pending().unwrap());
+ assert_eq!(REGS.lock().unwrap().get(&0x1c60),Some(&(1<<11)));
+ assert_eq!(*WRITES.lock().unwrap(),[(0x11b0,0x20),(0x1c60,1<<11)]);
+ REGS.lock().unwrap().insert(0x1230,0x20);assert!(adsp.pending().unwrap());
+ assert!(!WRITES.lock().unwrap().iter().any(|(a,_)|*a==0x1230||*a==0x12b0));
  actual::reset();let owner=actual::MaskedInterrupt::claim(389,||Ok(())).unwrap();owner.verify_disabled().unwrap();
  assert_eq!(*WRITES.lock().unwrap(),[(0x11b0,0x20)]);
  assert!(READS.lock().unwrap().iter().all(|a|[0x1000,0x1130,0x1330].contains(a)));
@@ -84,8 +95,30 @@ pub(super) fn signal(){SOURCES.lock()[389].as_ref().unwrap().notification.0.stor
  for fail in 1..=3 {actual::reset();let calls=std::cell::Cell::new(0);let r=actual::MaskedInterrupt::claim(389,||{let n=calls.get()+1;calls.set(n);if n==fail {Err(Error::TimedOut)}else{Ok(())}});assert!(r.is_err());assert_eq!(actual::retained(),fail!=1);assert_eq!(WRITES.lock().unwrap().len(),usize::from(fail==3));}
  for mode in [1,2] {actual::reset();MODE.store(mode,Ordering::SeqCst);assert!(matches!(actual::MaskedInterrupt::claim(389,||Ok(())),Err(Error::Busy)));assert!(actual::retained());assert_eq!(WRITES.lock().unwrap().len(),1);}
  actual::reset();REGS.lock().unwrap().insert(0x1000,1<<31);assert!(matches!(actual::MaskedInterrupt::claim(389,||Ok(())),Err(Error::TimedOut)));assert!(actual::retained());assert_eq!(WRITES.lock().unwrap().len(),1);
+ actual::reset();REGS.lock().unwrap().insert(0x1230,0x20);
+ assert!(matches!(actual::MaskedInterrupt::claim_quiet(389,||Ok(())),Err(Error::Busy)));
+ assert!(!actual::retained()&&WRITES.lock().unwrap().is_empty());
+ // Touch's original masked poll owner still permits a pending peripheral.
+ let touch=actual::MaskedInterrupt::claim(389,||Ok(())).unwrap();assert!(touch.pending().unwrap());drop(touch);
+ actual::reset();let adsp=actual::MaskedInterrupt::claim_quiet(389,||Ok(())).unwrap();
+ adsp.configure_owned_edge().unwrap();assert!(!adsp.pending().unwrap());
+ assert_eq!(REGS.lock().unwrap().get(&0x1c60),Some(&(1<<11)));
+ assert_eq!(*WRITES.lock().unwrap(),[(0x11b0,0x20),(0x1c60,1<<11)]);
+ REGS.lock().unwrap().insert(0x1230,0x20);assert!(adsp.pending().unwrap());
+ assert!(!WRITES.lock().unwrap().iter().any(|(a,_)|*a==0x1230||*a==0x12b0));
  actual::reset();let owner=actual::MaskedInterrupt::claim(389,||Ok(())).unwrap();REGS.lock().unwrap().insert(0x1230,0x20);owner.verify_disabled().unwrap(); // pending is never read/cleared
  IARS.lock().unwrap().extend([389,1023]);actual::dispatch();assert!(matches!(owner.verify_disabled(),Err(Error::Busy)));assert_eq!(WRITES.lock().unwrap().len(),2);
+ actual::reset();REGS.lock().unwrap().insert(0x1230,0x20);
+ assert!(matches!(actual::MaskedInterrupt::claim_quiet(389,||Ok(())),Err(Error::Busy)));
+ assert!(!actual::retained()&&WRITES.lock().unwrap().is_empty());
+ // Touch's original masked poll owner still permits a pending peripheral.
+ let touch=actual::MaskedInterrupt::claim(389,||Ok(())).unwrap();assert!(touch.pending().unwrap());drop(touch);
+ actual::reset();let adsp=actual::MaskedInterrupt::claim_quiet(389,||Ok(())).unwrap();
+ adsp.configure_owned_edge().unwrap();assert!(!adsp.pending().unwrap());
+ assert_eq!(REGS.lock().unwrap().get(&0x1c60),Some(&(1<<11)));
+ assert_eq!(*WRITES.lock().unwrap(),[(0x11b0,0x20),(0x1c60,1<<11)]);
+ REGS.lock().unwrap().insert(0x1230,0x20);assert!(adsp.pending().unwrap());
+ assert!(!WRITES.lock().unwrap().iter().any(|(a,_)|*a==0x1230||*a==0x12b0));
  actual::reset();let owner=actual::MaskedInterrupt::claim(389,||Ok(())).unwrap();REGS.lock().unwrap().insert(0x1130,0x20);assert!(owner.verify_disabled().is_err());
 }
 '''

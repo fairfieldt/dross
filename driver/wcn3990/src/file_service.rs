@@ -23,6 +23,37 @@ pub trait Memory {
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()>;
     fn end(&mut self) -> Result<()>;
 }
+/// Cached protocol metadata only, never file contents or IOVEC payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestMeta {
+    pub local: u32,
+    pub peer: Address,
+    pub bytes: usize,
+    pub header: Option<(u8, u16, u16, u16)>,
+}
+impl RequestMeta {
+    pub fn capture(local: u32, peer: Address, bytes: &[u8]) -> Self {
+        let header = if bytes.len() >= 7 {
+            Some((
+                bytes[0],
+                u16::from_le_bytes([bytes[1], bytes[2]]),
+                u16::from_le_bytes([bytes[3], bytes[4]]),
+                u16::from_le_bytes([bytes[5], bytes[6]]),
+            ))
+        } else {
+            None
+        };
+        Self { local, peer, bytes: bytes.len(), header }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Diagnostic {
+    pub stage: &'static str,
+    pub failed: bool,
+    pub request: Option<RequestMeta>,
+    pub expected_rmtfs: Option<Address>,
+    pub expected_rfsa: Option<Address>,
+}
 /// One mandatory real provider, serialized commit and actual send receipts.
 /// An unavailable provider may exist as an explicit test fixture only.
 pub trait Services {
@@ -32,4 +63,7 @@ pub trait Services {
     fn sent(&mut self, ticket: Ticket) -> Result<()>;
     fn drained(&self) -> bool;
     fn quarantine(&mut self);
+    fn diagnostic(&self) -> Diagnostic {
+        Diagnostic::default()
+    }
 }
