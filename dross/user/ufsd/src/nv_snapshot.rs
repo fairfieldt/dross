@@ -8,7 +8,48 @@ pub const PAYLOAD_BLOCKS: u32 = 1568;
 const SIZES: [usize; 4] = [2097152, 2097152, 2097152, 131072];
 pub struct NvStaging {
     images: [Vec<u8>; 4],
+    #[cfg(feature = "native")]
+    native: Option<[NativeImage; 4]>,
 }
+#[cfg(feature = "native")]
+struct NativeImage {
+    memory: dross_rt::Handle,
+    address: u64,
+    bytes: usize,
+}
+#[cfg(feature = "native")]
+impl NativeImage {
+    fn allocate(bytes: usize) -> Result<Self> {
+        use dross_abi::vm;
+        use dross_rt::sys;
+        let memory = sys::mem_create(bytes as u64, 0).map_err(|_| Error::BadMemory)?;
+        match sys::vm_map(memory, 0, bytes as u64, 0, vm::READ | vm::WRITE) {
+            Ok(address) => Ok(Self {
+                memory,
+                address,
+                bytes,
+            }),
+            Err(_) => {
+                let _ = sys::close(memory);
+                Err(Error::BadMemory)
+            }
+        }
+    }
+    fn zero(&mut self) {
+        for at in 0..self.bytes {
+            unsafe { core::ptr::write_volatile((self.address as *mut u8).add(at), 0) }
+        }
+    }
+}
+#[cfg(feature = "native")]
+impl Drop for NativeImage {
+    fn drop(&mut self) {
+        self.zero();
+        let _ = dross_rt::sys::vm_unmap(self.address, self.bytes as u64);
+        let _ = dross_rt::sys::close(self.memory);
+    }
+}
+
 impl NvStaging {
     /// Ordinary CPU RAM only. No mapping, device address, output or digest API.
     pub fn allocate() -> Result<Self> {
@@ -19,9 +60,56 @@ impl NvStaging {
                 .map_err(|_| Error::BadMemory)?;
             image.resize(size, 0);
         }
-        Ok(Self { images })
+        Ok(Self {
+            images,
+            #[cfg(feature = "native")]
+            native: None,
+        })
+    }
+    /// Four ordinary private Memory owners, mapped only as CPU staging. They
+    /// are never members of the UFS DMA space and expose no payload API.
+    #[cfg(feature = "native")]
+    pub fn allocate_native() -> Result<Self> {
+        let mut owners = Vec::new();
+        owners.try_reserve_exact(4).map_err(|_| Error::BadMemory)?;
+        for size in SIZES {
+            owners.push(NativeImage::allocate(size)?);
+        }
+        Ok(Self {
+            images: core::array::from_fn(|_| Vec::new()),
+            native: Some(owners.try_into().map_err(|_| Error::BadMemory)?),
+        })
+    }
+    fn len(&self, index: usize) -> usize {
+        #[cfg(feature = "native")]
+        if let Some(images) = &self.native {
+            return images[index].bytes;
+        }
+        self.images[index].len()
+    }
+    fn write(&mut self, index: usize, at: usize, bytes: &[u8]) {
+        #[cfg(feature = "native")]
+        if let Some(images) = &self.native {
+            assert!(at + bytes.len() <= images[index].bytes);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (images[index].address as *mut u8).add(at),
+                    bytes.len(),
+                );
+            }
+            return;
+        }
+        self.images[index][at..at + bytes.len()].copy_from_slice(bytes);
     }
     fn zero(&mut self) {
+        #[cfg(feature = "native")]
+        if let Some(images) = &mut self.native {
+            for image in images {
+                image.zero();
+            }
+            return;
+        }
         for image in &mut self.images {
             for byte in image {
                 unsafe { core::ptr::write_volatile(byte, 0) }
@@ -35,6 +123,7 @@ enum State {
     Capturing,
     Complete,
     Failed,
+    Drained,
     Stopped,
 }
 pub struct NvSnapshot<H: Hardware, C: DmaMemory> {
@@ -130,9 +219,9 @@ impl<H: Hardware, C: DmaMemory> NvSnapshot<H, C> {
         probe.nv_next = Some(32);
         for path in Path::ALL {
             let span = accepted.span(path);
-            let image = &mut self.staging.images[path.index()];
+            let image_len = self.staging.len(path.index());
             if span.lun != 5
-                || span.bytes as usize != image.len()
+                || span.bytes as usize != image_len
                 || probe.nv_next != Some(span.first)
             {
                 return probe.fail(Error::Refused(Refusal::Gate));
@@ -144,7 +233,7 @@ impl<H: Hardware, C: DmaMemory> NvSnapshot<H, C> {
                     Err(e) => return probe.fail(e),
                 };
                 let at = offset as usize * 4096;
-                image[at..at + 4096].copy_from_slice(&bytes);
+                self.staging.write(path.index(), at, &bytes);
                 for byte in &mut bytes {
                     unsafe { core::ptr::write_volatile(byte, 0) }
                 }
@@ -156,6 +245,38 @@ impl<H: Hardware, C: DmaMemory> NvSnapshot<H, C> {
             return probe.fail(Error::Malformed);
         }
         Ok(())
+    }
+    /// Trusted source-only publisher path. The real fixed driver must have
+    /// completed capture before any handle is sealed. No payload returns.
+    #[cfg(all(feature = "native", target_arch = "aarch64"))]
+    pub fn seal_backing(
+        &mut self,
+        issuer: dross_rt::Handle,
+    ) -> core::result::Result<dross_rt::Handle, dross_rt::Error> {
+        use dross_abi::{Error as NativeError, rights};
+        use dross_rt::sys;
+        if self.state != State::Complete || self.staging.native.is_none() {
+            return Err(NativeError::AccessDenied);
+        }
+        self.inventory.finish().map_err(|_| NativeError::Busy)?;
+        self.inventory
+            .0
+            .control
+            .write(0, &[0; super::CONTROL_BYTES]);
+        self.inventory.0.control.flush(0, super::CONTROL_BYTES);
+        self.state = State::Drained;
+        let mut sources = [dross_rt::Handle(0); 4];
+        for (i, image) in self.staging.native.as_ref().unwrap().iter().enumerate() {
+            sources[i] = sys::dup(image.memory, rights::READ | rights::DUPLICATE)?;
+        }
+        let result = sys::rmtfs_backing_seal(issuer, sources);
+        if result.is_ok() {
+            self.staging.zero();
+            self.state = State::Stopped;
+        } else {
+            self.state = State::Failed;
+        }
+        result
     }
     /// May stop a known metadata refusal, but never clears/retries uncertainty.
     /// No successful zero/release is reported until the actual lists are stopped.

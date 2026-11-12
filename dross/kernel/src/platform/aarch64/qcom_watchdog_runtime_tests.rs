@@ -274,3 +274,13 @@ fn adsp_power_is_exclusive_five_seconds_without_pet_or_disarm() {
     let(mut c,m)=fixture();at(&m,10_000_000_000);
     assert_eq!(c.borrow(Kind::Power(6),10_000_000_000,POWER_BUDGET_NS),Err(Error::TimedOut));assert!(c.active.is_none());
 }
+#[test]
+fn rmtfs_snapshot_is_distinct_one_shot_clipped_and_never_renews_or_pets(){
+    let(mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);
+    let t=c.borrow_rmtfs_snapshot(10_000_000).unwrap();assert_eq!(t.kind,Kind::RmtfsSnapshot);assert_eq!(t.expires,4_010_000_000);
+    assert_eq!(c.borrow(Kind::UfsHandoff,10_000_000,UFS_HANDOFF_BUDGET_NS),Err(Error::Busy));
+    c.complete(t,10_000_000).unwrap();assert_eq!(c.borrow_rmtfs_snapshot(10_000_000),Err(Error::AccessDenied));assert_eq!(m.borrow().writes,writes);
+    let(mut c,m)=fixture();at(&m,11_000_000_000);let t=c.borrow_rmtfs_snapshot(11_000_000_000).unwrap();let bark=u64::from(c.profile.bark_ticks())*1_000_000_000/MAX_HZ;
+    assert_eq!(t.expires,bark-MARGIN_NS);assert!(t.expires-11_000_000_000>=RMTFS_SNAPSHOT_MIN_NS);assert_eq!(c.borrow_rmtfs_snapshot(11_000_000_000),Err(Error::AccessDenied));
+    let(mut c,m)=fixture();at(&m,11_500_000_000);assert_eq!(c.borrow_rmtfs_snapshot(11_500_000_000),Err(Error::TimedOut));assert!(!c.rmtfs_used);assert!(c.active.is_none());
+}

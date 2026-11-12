@@ -145,6 +145,12 @@ mod tests {
         }
     }
     #[test]
+    fn fixed_rmtfs_bootstrap_metadata_routes_one_transferable_grant(){
+        let parsed=description(&parent(0),b"qcom-platform-version 1\n@resource/qcom-rmtfs-publisher\nqcom-rmtfs-publisher-schema 1\nqcom-rmtfs-snapshot-bytes 6422528\n",1).unwrap();
+        assert_eq!(parsed.handles[0].0,"resource/qcom-rmtfs-publisher");
+        assert_eq!(parsed.value_u64("qcom-rmtfs-publisher-schema"),Some(1));
+    }
+    #[test]
     fn collisions_extra_handles_recursion_and_unknown_versions_fail_before_transfer() {
         let mut p = parent(1);
         p.handles.push((String::from("display"), Handle(2)));

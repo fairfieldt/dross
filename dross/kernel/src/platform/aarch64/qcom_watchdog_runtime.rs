@@ -28,6 +28,8 @@ const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
+const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
+const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -40,6 +42,7 @@ enum Kind {
     UfsHandoff,
     WlfwDiscovery,
     AdspInventory,
+    RmtfsSnapshot,
     TouchDiscover,
     TouchConfigure,
     TouchPoll,
@@ -67,6 +70,7 @@ struct Core<R> {
     active: Option<Ticket>,
     mss_used: bool,
     wlfw_used: bool,
+    rmtfs_used:bool,
     ready: bool,
     state: State,
 }
@@ -99,6 +103,7 @@ impl<R: Registers> Core<R> {
             active: None,
             mss_used: false,
             wlfw_used: false,
+            rmtfs_used:false,
             ready: false,
             state: State::Armed,
         })
@@ -195,6 +200,15 @@ impl<R: Registers> Core<R> {
         let ticket = self.reserve(Kind::Mss, now, budget, remaining)?;
         self.mss_used = true;
         Ok(ticket)
+    }
+    fn borrow_rmtfs_snapshot(&mut self,now:u64)->Result<Ticket,Error>{
+        if !self.ready{return Err(Error::NotSupported)}
+        if self.rmtfs_used{return Err(Error::AccessDenied)}
+        if self.active.is_some(){return Err(Error::Busy)}
+        let remaining=self.health(now)?;
+        let budget=remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(RMTFS_SNAPSHOT_BUDGET_NS);
+        if budget<RMTFS_SNAPSHOT_MIN_NS{return Err(Error::TimedOut)}
+        let ticket=self.reserve(Kind::RmtfsSnapshot,now,budget,remaining)?;self.rmtfs_used=true;Ok(ticket)
     }
     fn borrow_wlfw_discovery(&mut self, now: u64) -> Result<Ticket, Error> {
         if self.wlfw_used {
@@ -545,6 +559,9 @@ pub(super) fn borrow_wlfw_discovery() -> Result<FiniteGuard, Error> {
 }
 /// Fixed metadata-only operation; not ADSP power/PAS authority. The consumer
 /// retains this actual ticket through shared-lock release and page publication.
+pub(super) fn borrow_rmtfs_snapshot()->Result<FiniteGuard,Error>{
+    with_core(|c|c.borrow_rmtfs_snapshot(crate::time::now_ns())).map(|ticket|FiniteGuard{ticket,completed:false})
+}
 pub(super) fn borrow_adsp_inventory() -> Result<FiniteGuard, Error> {
     borrow(Kind::AdspInventory, ADSP_INVENTORY_BUDGET_NS)
 }

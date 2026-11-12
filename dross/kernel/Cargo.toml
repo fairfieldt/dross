@@ -41,5 +41,6 @@ fdt = "0.1.5"
 qcom-geni = { path = "../../driver/qcom-geni" }
 qcom-audio = { path = "../../driver/qcom-audio" }
 qcom-mss = { path = "../../driver/qcom-mss" }
+qcom-rmtfs = { path = "../../driver/qcom-rmtfs" }
 wcn3990 = { path = "../../driver/wcn3990" }
 qcom-mdt = { path = "../../driver/qcom-mdt" }

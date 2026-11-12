@@ -18,6 +18,7 @@ use crate::{mem, println, time};
 mod task;
 mod mss;
 mod wlfw;
+#[cfg(target_arch="aarch64")]mod rmtfs;
 mod touch;
 
 type R = Result<u64, Error>;
@@ -131,6 +132,21 @@ impl IncomingHandles {
         }
         Ok(id as u64)
     }
+    /// Atomic fixed publisher input consumption and output install. Rights and
+    /// distinct input identities were validated before reservation/effects.
+    #[cfg(target_arch="aarch64")]
+    fn one_guarded_consuming(&mut self,entry:Entry,inputs:&mut rmtfs::ReservedInputs,complete:impl FnOnce()->Result<(),Error>)->R{
+        let index=self.ids.iter().position(|h|*h!=0).ok_or(Error::NoResources)?;let id=self.ids[index];
+        let mut table=self.process.handles.lock();
+        if !inputs.belongs(&self.process)||!table.reserved(id,self.token)||!inputs.valid(&table){return Err(Error::PeerClosed)}
+        assert!(table.finish_transfer(id,self.token,Some(entry)).is_none());self.ids[index]=0;
+        inputs.consume_locked(&mut table);
+        if let Err(error)=complete(){
+            inputs.restore_consumed_locked(&mut table);let closed=table.remove(id);drop(table);drop(closed);return Err(error)
+        }
+        inputs.consumed();drop(table);Ok(id as u64)
+    }
+
 }
 impl Drop for IncomingHandles {
     fn drop(&mut self) {
@@ -543,7 +559,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
-        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY => 1,
+        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY
+        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -1745,6 +1762,22 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch = "aarch64"))]
             { Err(Error::NotSupported) }
+        },
+        sys::RMTFS_PUBLISHER_BIND=>{
+            #[cfg(target_arch="aarch64")]{
+                let mut input=rmtfs::bind(&p,a)?;
+                let mut pending=crate::board::qcom_rmtfs::bind(&p,&input.authority,input.lease,input.domain)?;
+                incoming.one_guarded_consuming(Entry::new(Object::RmtfsIssuer(pending.issuer())),&mut input.reserved,||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
+        },
+        sys::RMTFS_BACKING_SEAL=>{
+            #[cfg(target_arch="aarch64")]{
+                let mut input=rmtfs::seal(&p,a)?;
+                let mut pending=crate::board::qcom_rmtfs::seal(&p,input.issuer,input.images)?;
+                incoming.one_guarded_consuming(Entry::new(Object::RmtfsBacking(pending.backing())),&mut input.reserved,||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::WLFW_DISCOVER => {
             let inputs=wlfw::inputs(&p,a)?;

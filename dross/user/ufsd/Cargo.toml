@@ -82,3 +82,10 @@ path = "src/bin/ufsd-sdm845-nv-snapshot-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "ufsd-sdm845-rmtfs-seal-check"
+path = "src/bin/ufsd-sdm845-rmtfs-seal-check.rs"
+required-features = ["native"]
+test = false
+bench = false

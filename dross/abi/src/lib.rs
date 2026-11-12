@@ -42,6 +42,12 @@ pub mod sys {
     /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
     /// DISCOVER0, CONFIGURE1 or POLL2 only; no caller I2C/MMIO/value/timing operands.
     pub const TOUCH_SESSION: u64 = 125;
+    /// (one-shot transferable publisher grant WRITE, actual UFS PowerLease WRITE,
+    /// actual UFS Domain WRITE,0,0,0) -> process-bound nontransferable issuer.
+    pub const RMTFS_PUBLISHER_BIND:u64=126;
+    /// (issuer WRITE,fs1 READ/noWRITE,fs2 READ/noWRITE,fsg READ/noWRITE,fsc READ/noWRITE,0).
+    /// Trusted finite user-driver attestation; kernel private copy, no media-read proof.
+    pub const RMTFS_BACKING_SEAL:u64=127;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

@@ -35,6 +35,8 @@ pub enum Domain {
     Smmu(smmu::Domain),
 }
 impl Domain {
+    pub(crate) fn rmtfs_source_scope(&self)->Result<(),Error>{match self{Self::Smmu(d)=>d.rmtfs_source_scope(),Self::Dart(_)=>Err(Error::WrongType)}}
+    pub(crate) fn verify_rmtfs_source(&self)->Result<(),Error>{match self{Self::Smmu(d)=>d.verify_rmtfs_source(),Self::Dart(_)=>Err(Error::WrongType)}}
     pub fn new() -> Result<Self, Error> {
         dart::Domain::new().map(Self::Dart)
     }

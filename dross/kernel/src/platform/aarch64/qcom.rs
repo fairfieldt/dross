@@ -136,6 +136,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
         // Its cold name is intentionally distinct from ufsd's powered contract.
         physical(&mut description,&mut grants,"qcom-ufs-regs",0x01d84000,0x3000);
     }
+    let mut ufs_dma_admitted=false;
     if ufs.is_some() {
         let matches = fdt.all_nodes().any(|n| compatible(&n,&["qcom,qsmmu-v500"])
             && extent(&n,0,0x15000000,0x80000)
@@ -161,6 +162,7 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 controller:0x01d84000,gcc:0x100000,smmu:0x15000000,
                 smmu_size:0x80000,stream:0x100,mask:15,irq:128,
             }) {
+                ufs_dma_admitted=true;
                 description.push_str(&format!("@resource/qcom-ufs-dma\nqcom-ufs-dma-group {group}\nqcom-ufs-dma-granule 4096\n"));
                 grants.push(Entry::new(Object::Resource(Arc::new(Resource {
                     kind:Kind::SocDma,base:group,size:1,
@@ -176,6 +178,10 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     if let Some((snapshot,size)) = command_db(fdt) {
         if super::qcom_power::register(snapshot.clone(),size,ufs.is_some(),gpu_admitted).is_ok() {
             if ufs.is_some(){power_authority(&mut description,&mut grants,"qcom-ufs-power",super::qcom_power::UFS);}
+            if ufs_dma_admitted&&super::qcom_rmtfs::register(fdt).is_ok(){
+                description.push_str("@resource/qcom-rmtfs-publisher\nqcom-rmtfs-publisher-schema 1\nqcom-rmtfs-snapshot-bytes 6422528\n");
+                grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::RmtfsPublisher,base:1,size:1})),rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER));
+            }
             if gpu_admitted{power_authority(&mut description,&mut grants,"qcom-gpu-power",super::qcom_power::GPU);}
             match super::qcom_power::register_optional_touch(fdt) {
                 Ok(())=>{

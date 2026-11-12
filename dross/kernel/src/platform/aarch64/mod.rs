@@ -5,6 +5,7 @@ mod map;
 mod watchdog;
 mod qcom;
 pub(crate) mod qcom_power;
+pub(crate) mod qcom_rmtfs;
 mod qcom_mss_io;
 mod qcom_mss_irq;
 mod qcom_mss_power;

@@ -34,6 +34,10 @@ pub enum Object {
     PowerLease(Arc<crate::board::qcom_power::Lease>),
     #[cfg(target_arch = "aarch64")]
     WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
+    #[cfg(target_arch="aarch64")]
+    RmtfsIssuer(Arc<crate::board::qcom_rmtfs::Issuer>),
+    #[cfg(target_arch="aarch64")]
+    RmtfsBacking(Arc<crate::board::qcom_rmtfs::Backing>),
 }
 
 #[derive(Clone)]
@@ -51,6 +55,8 @@ impl Entry {
 
     pub fn new(object: Object) -> Entry {
         let r = match &object {
+            #[cfg(target_arch = "aarch64")]
+            Object::RmtfsIssuer(_)|Object::RmtfsBacking(_)=>rights::READ|rights::WRITE|rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             #[cfg(target_arch = "aarch64")]

@@ -730,6 +730,20 @@ fn require(process: &Arc<Process>, profile: u64) -> Result<LeaseArc, Error> {
         Ok(lease.clone())
     })
 }
+impl Lease {
+    /// Check THIS passed receipt, not merely some process-held UFS lease.
+    pub(crate) fn verify_rmtfs_source(&self,process:&Arc<Process>)->Result<(),Error>{
+        self.bound(process)?;
+        if self.profile!=UFS{return Err(Error::WrongType)}
+        with_existing_owner(|owner|{
+            owner.verify(self)?;
+            match &self.receipt {
+                Receipt::Ufs(held) if held.receipt().after().transfer_run==0&&held.receipt().after().task_run==0=>Ok(()),
+                _=>Err(Error::AccessDenied),
+            }
+        })
+    }
+}
 pub fn require_ufs_owner(process: &Arc<Process>) -> Result<(), Error> {
     let lease = require(process, UFS)?;
     match &lease.receipt {

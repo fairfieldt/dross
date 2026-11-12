@@ -208,6 +208,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::MssStart => 13,
                         Kind::WlfwDiscovery => 14,
                         Kind::AdspInventory => 15,
+                        Kind::RmtfsPublisher => 16,
                     },
                 ),
                 _ => (0, 0, 0),

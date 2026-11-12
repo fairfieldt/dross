@@ -311,6 +311,18 @@ pub struct Domain {
     trace: Mutex<InstallTrace>,
 }
 impl Domain {
+    /// Fixed actual group metadata only; creates no new mapping/ownership claim.
+    pub(super) fn rmtfs_source_scope(&self)->Result<(),Error>{
+        if self.group.master!=Master::Ufs||self.group.scope!=(UfsScope{controller:0x1d84000,gcc:0x100000,smmu:0x15000000,smmu_size:0x80000,stream:0x100,mask:15,irq:128}){return Err(Error::WrongType)}
+        Ok(())
+    }
+    /// Actual namespace/fault and final list-state observations on this retained
+    /// domain. A trusted user MMIO writer is still obligated not to restart DMA.
+    pub(super) fn verify_rmtfs_source(&self)->Result<(),Error>{
+        self.rmtfs_source_scope()?;
+        if !self.installed.load(Ordering::Acquire){return Err(Error::AccessDenied)}
+        self.healthy()?;master_quiescent(&self.group)
+    }
     pub fn attach(&self, _: u16) -> Result<(), Error> {
         Err(Error::NotSupported)
     }

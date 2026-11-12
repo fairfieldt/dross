@@ -307,6 +307,7 @@ dependencies = [
  "qcom-mdt",
  "qcom-mss",
  "qcom-platform",
+ "qcom-rmtfs",
  "rand_chacha",
  "rand_core",
  "spin",

@@ -48,6 +48,9 @@ pub enum Kind {
     /// One fixed copied ADSP metadata inventory. No power, PAS, mapping,
     /// caller-selected SMEM host/range or transport authority.
     AdspInventory,
+    /// One platform-issued trusted NV publisher bootstrap. Transferable once to
+    /// its native producer; sub-resources cannot create another grant.
+    RmtfsPublisher,
     /// Reset, power off, ending a QEMU run.
     System,
 }
@@ -68,6 +71,7 @@ impl Resource {
     }
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
+        if self.kind==Kind::RmtfsPublisher{return Err(Error::AccessDenied)}
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

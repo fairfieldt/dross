@@ -403,6 +403,16 @@ pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
 
+/// Bind a transferable one-shot publisher grant to this process's actual owners.
+pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
+    syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))
+}
+/// Consume issuer/source views into opaque private backing. No transfer, mapping,
+/// payload output, media writes or per-CDB provenance is granted.
+pub fn rmtfs_backing_seal(issuer:Handle,images:[Handle;4])->Result<Handle>{
+    syscall(n::RMTFS_BACKING_SEAL,[issuer.0 as u64,images[0].0 as u64,images[1].0 as u64,images[2].0 as u64,images[3].0 as u64,0]).map(|h|Handle(h as u32))
+}
+
 /// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
 pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {
     syscall(n::DMA_MEMORY_NC_CREATE, [domain.0 as u64, bytes, 0, 0, 0, 0]).map(|h| Handle(h as u32))
