@@ -15,7 +15,7 @@ const LEAF_END: u64 = 0xfff << 40;
 mod groups;
 use groups::{Master, Group, GROUPS};
 pub use groups::{register, register_asc};
-pub(crate) use groups::{sio_available, reserve_sio};
+pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
 pub fn kernel_mmio_owned(phys: u64, len: u64) -> bool {

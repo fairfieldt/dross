@@ -1,5 +1,8 @@
 //! Actual kernel policy, owner, bootstrap and Account with CPU-only adapters.
 extern crate alloc;
+#[path="../../../src/platform/aarch64/dart_groups.rs"] pub mod dart_groups;
+pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie}; }
+
 #[path="../../../src/platform/aarch64/pcie_dma/config.rs"]pub mod config;
 #[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
 pub use policy as core;
