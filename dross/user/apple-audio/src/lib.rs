@@ -7,6 +7,7 @@ pub mod i2c;
 pub mod native;
 pub mod nco;
 pub mod pins;
+pub mod periods;
 pub mod probe;
 #[cfg(test)]
 extern crate std;
