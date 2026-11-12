@@ -2,13 +2,13 @@
 """Exact observed-held init/Unix/AGX integration; CPU hardware and Linux setup substitutions only."""
 import argparse,hashlib,importlib.util,json,os,selectors,subprocess,tarfile,time
 from pathlib import Path
-CASES=['native-root-custody','held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure','readiness-bad','checked-exit-failure','malformed-supervisor','supervisor-peer-loss']
+CASES=['reset','reset-control','reset-owner-death','reset-owner-timeout','reset-late-proof','reset-wrong-epoch','reset-wrong-route','reset-readiness-bad','reset-checked-exit-failure','reset-smc-failure','reset-smc-late','reset-config-extra','reset-actuator','native-root-custody','held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure','readiness-bad','checked-exit-failure','malformed-supervisor','supervisor-peer-loss']
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source-commit',required=True);p.add_argument('--work',type=Path,required=True);p.add_argument('--evidence',type=Path,required=True);p.add_argument('--rootfs',type=Path,required=True);p.add_argument('--cases',nargs='+',choices=CASES,default=CASES);p.add_argument('--cpus',nargs='+',type=int,choices=[1,4],default=[1,4]);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source-commit',required=True);p.add_argument('--work',type=Path,required=True);p.add_argument('--evidence',type=Path,required=True);p.add_argument('--rootfs',type=Path,required=True);p.add_argument('--kernel-mode',choices=['normal','inhibited'],default='normal');p.add_argument('--cases',nargs='+',choices=CASES,default=CASES);p.add_argument('--cpus',nargs='+',type=int,choices=[1,4],default=[1,4]);a=p.parse_args()
     repo=Path(__file__).resolve().parents[4];work=a.work.resolve();evidence=a.evidence.resolve()
     assert work.is_relative_to(repo/'target') and not work.exists();work.mkdir(parents=True);evidence.mkdir(parents=True,exist_ok=False)
     commit=subprocess.check_output(['git','rev-parse',a.source_commit+'^{commit}'],cwd=repo,text=True).strip();source=work/'projection';source.mkdir()
@@ -21,7 +21,7 @@ def main():
         meta,name=entry.split(b'\t');mode,kind,blob=meta.split()
         if kind!=b'blob':continue
         path=source/os.fsdecode(name);data=path.read_bytes();assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==blob.decode();identities[os.fsdecode(name)]=sha(path)
-    manifest={'source_commit':commit,'sources':identities,'physical_eligible':False,'hardware_actions':0,'kernel_mode':'normal','reset_actuator_present':False,'commands':[],'guests':[],'synthetic_scope':'Exact production configuration and unchanged readiness budgets; actual init/Unixd/serviced/kmsg/powerd/requester and AGX Endpoint/Broker with idle Cpu backend. Native hardware actors and every Apple hardware grant are explicitly Channel/Notify stand-ins. Linux setup exits0 (or injected exit7); SSH is inert. SMC stand-in accepts state polling only and has no restart route. Wrong/late proofs substitute private responses after actual Broker seal. Two malformed/lost supervisor cases substitute powerd only to exercise the actual init private boundary. Fixed startup5s and original2s request remain unchanged. No physical eligibility or firmware/DMA stop proof.'}
+    manifest={'source_commit':commit,'sources':identities,'physical_eligible':False,'hardware_actions':0,'kernel_mode':a.kernel_mode,'reset_actuator_present':'CPU SMC Source model only, for explicit reset cases','commands':[],'guests':[],'synthetic_scope':'Exact production configuration and unchanged readiness budgets; actual init/Unixd/serviced/kmsg/powerd/requester and AGX Endpoint/Broker with idle Cpu backend. Native hardware actors and every Apple hardware grant are explicitly Channel/Notify stand-ins. Linux setup exits0 (or injected exit7); SSH is inert. SMC stand-in accepts state polling only and has no restart route. Wrong/late proofs substitute private responses after actual Broker seal. Two malformed/lost supervisor cases substitute powerd only to exercise the actual init private boundary. Fixed startup5s and original2s request remain unchanged. No physical eligibility or firmware/DMA stop proof.'}
     def save():(evidence/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     def run(name,cmd,env=None):
         log=evidence/(name+'.log');start=time.monotonic()
@@ -61,7 +61,7 @@ debug=0
         dep=raw.with_suffix('.d');assert dep.exists();deps=dep.read_text();assert str(source/'dross/user/rt/src/lib.rs') in deps
         if name not in ['unixd','serviced']:assert str(source/'dross/user/powerd/src/retained.rs') in deps
         manifest['executables'][name]={'raw_sha256':sha(raw),'compact_sha256':sha(path),'elf':elf(path.read_bytes()),'depinfo_sha256':sha(dep),'depinfo':deps}
-    run('kernel',['cargo' ,'build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross'],{'DROSS_A64_INIT':str(binaries['terminal-retained-cpu'])})
+    run('kernel',['cargo' ,'build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross']+(['--features','apple-restart-qualification']if a.kernel_mode=='inhibited'else[]),{'DROSS_A64_INIT':str(binaries['terminal-retained-cpu'])})
     image=inputs/'kernel.Image';run('image',['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
     # CPU-only archive: actual kmsg from the admitted archive; setup exits0 and
     # SSH is an inert Linux process. This cannot pass physical data-hash gates.
@@ -96,7 +96,7 @@ debug=0
     pack=load('pack',source/'dross/rv64/pack.py').pack
     for case in a.cases:
         casefile=inputs/'case';casefile.write_text(case);bundle=inputs/(case+'.bundle')
-        pack(bundle,[('init',binaries['terminal-retained-cpu']),('model',binaries['terminal-retained-cpu']),('production-init',binaries['init']),('powerd',binaries['powerd']),('power-terminalcheck',binaries['power-terminalcheck']),('unixd',binaries['unixd']),('serviced',binaries['serviced']),('rootfs.tar',failed_rootfs if case=='checked-exit-failure'else rootfs),('tpmtfw-j413.bin',firmware),('case',casefile)],include_entropy=False)
+        pack(bundle,[('init',binaries['terminal-retained-cpu']),('model',binaries['terminal-retained-cpu']),('production-init',binaries['init']),('powerd',binaries['powerd']),('power-terminalcheck',binaries['power-terminalcheck']),('unixd',binaries['unixd']),('serviced',binaries['serviced']),('rootfs.tar',failed_rootfs if case in ['checked-exit-failure','reset-checked-exit-failure']else rootfs),('tpmtfw-j413.bin',firmware),('case',casefile)],include_entropy=False)
         for cpus in a.cpus:
             cmd=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','1G','-kernel',str(image),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none'];log=evidence/f'{case}-{cpus}.log';start=time.monotonic();output=bytearray();passed_at=None
             with subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)as child,log.open('wb')as out:
@@ -118,7 +118,8 @@ debug=0
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
                     selector.close()
             text=output.decode(errors='replace')
-            checks={'verdict':f'observed CPU: {case} PASS;'in text,'retained':not exited and passed_at is not None and status in [-15,0],'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'no_actuator':'fixed SMC request eligible'not in text}
+            checks={'verdict':f'observed CPU: {case} PASS;'in text,'retained':not exited and passed_at is not None and status in [-15,0],'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'actuator_scope':('fixed SMC request eligible'in text)==(case in ['reset','reset-smc-failure','reset-smc-late'])}
+            checks['kernel_marker']=('DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED'in text)==(a.kernel_mode=='inhibited')
             manifest['guests'].append({'case':case,'cpus':cpus,'command':cmd,'checks':checks,'status':status,'seconds':time.monotonic()-start,'log_sha256':sha(log),'bundle_sha256':sha(bundle)});save();print(case,cpus,checks,flush=True)
             if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)
     manifest['source_changes']=[name for name,digest in identities.items()if sha(source/name)!=digest];assert not manifest['source_changes'];manifest['passed']=True;save()

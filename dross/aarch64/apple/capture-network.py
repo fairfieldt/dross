@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from held_observation import admit as admit_observed, receipts as held_receipts
+from observed_reset_qualification import admit as admit_observed_reset
 from urgent_low_qualification import admit as admit_urgent
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,6 +30,7 @@ def main():
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='ELF bound to this LOW/control Image')
     parser.add_argument('--agx-held-observation',type=Path,help='exact held-only observation manifest')
+    parser.add_argument('--agx-observed-reset',type=Path,help='exact inhibited observed reset/control manifest')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(CHECKOUT / 'target') or not all(
@@ -40,8 +42,9 @@ def main():
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
     try:
-        if args.urgent_low_qualification and args.agx_held_observation:raise ValueError('Observation and Low qualification cannot combine')
+        if sum(bool(v)for v in [args.urgent_low_qualification,args.agx_held_observation,args.agx_observed_reset])>1:raise ValueError('Observation and Low qualification cannot combine')
         urgent = admit_urgent(inputs / 'kernel.Image', inputs / 'desktop.bundle', args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
+        observed_reset=admit_observed_reset(inputs/'kernel.Image',inputs/'desktop.bundle',args.agx_observed_reset,args.runtime)
         observation=admit_observed(inputs/'kernel.Image',inputs/'desktop.bundle',args.agx_held_observation,args.runtime)
     except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
@@ -49,7 +52,7 @@ def main():
     run_path = Path(__file__).with_name('run.py')
     transport_path = Path(__file__).with_name('kmsg_transport.py')
     sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-    loaded_sources = {str(p.resolve()): sha(p) for p in [Path(__file__), observer_path, transport_path, run_path, Path(__file__).with_name('held_observation.py')]}
+    loaded_sources = {str(p.resolve()): sha(p) for p in [Path(__file__), observer_path, transport_path, run_path, Path(__file__).with_name('held_observation.py'),Path(__file__).with_name('observed_reset_qualification.py')]}
     packet_before = {str(inputs / name): sha(inputs / name)
                      for name in ['kernel.Image', 'desktop.bundle', 'init.conf']}
     spec = importlib.util.spec_from_file_location('network_progress', observer_path)
@@ -72,6 +75,8 @@ def main():
         '--tools', str(tools), '--ticket', ticket, '--runtime', str(args.runtime),
         '--port', '/dev/cu.usbmodemRP40JV9R5W1', '--out', str(out / 'hardware'),
     ]
+    if args.agx_observed_reset:
+        command += ['--agx-observed-reset',str(args.agx_observed_reset.resolve())]
     if args.agx_held_observation:
         command += ['--agx-held-observation',str(args.agx_held_observation.resolve())]
     if args.no_camera:
@@ -176,6 +181,7 @@ def main():
         failures.append('loaded source or packet changed during capture')
     (out / 'driver.json').write_text(json.dumps({
         'command': command, 'status': status, 'observer_errors': failures,
+        'agx_observed_reset': observed_reset,
         'agx_held_observation': observation, 'observed_held_captures': held_captures,
         'source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'loaded_sources': loaded_sources, 'packet_before': packet_before,

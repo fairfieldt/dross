@@ -325,7 +325,7 @@ impl Service {
         })
     }
     /// Sole private actuator capability, never a public request flag. Init's
-    /// exact five-ELF qualification inventory must independently authorize it.
+    /// exact qualification inventory must independently authorize it; observers alone never enable reset.
     pub fn with_restart(control: Handle, supervisor: Handle, smc: Handle) -> Result<Self, Error> {
         for h in [control, supervisor, smc] {
             crate::restart::check_channel(h)?;
