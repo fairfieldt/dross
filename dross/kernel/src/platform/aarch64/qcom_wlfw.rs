@@ -578,10 +578,8 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                 return Err(Error::PeerClosed);
             }
             let now = crate::time::now_ns();
-            let action = inner.protocol.handshake_next(now).map_err(|e| {
-                crate::println!("wlfw-qmi: refused raw={e:?}");
-                Error::Busy
-            })?;
+            // A failure is recorded in the handshake and reported by acquire's error path.
+            let action = inner.protocol.handshake_next(now).map_err(|_| Error::Busy)?;
             let observed = inner.protocol.handshake().map(|h| h.observed()).unwrap_or_default();
             if observed.stage != stage {
                 for done in Stage::ALL.into_iter().filter(|s| (stage..observed.stage).contains(s)) {
@@ -612,7 +610,6 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                 Action::Board(id) => {
                     let Ok(data) = inner.board.select(id) else {
                         crate::println!("wlfw-qmi: no exact board data for board_id {id:#x}");
-                        report(&observed, &inner.protocol.firmware_observed(), Some(Error::NotFound));
                         return Err(Error::NotFound);
                     };
                     if let Some(name) = wlan::board_data::name(id) {
