@@ -14,6 +14,7 @@ dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
 oscar-desktop-native = { path = "../../desktop/native" }
 oscar-desktop = { path = "../../desktop/core" }
+qcom-platform = { path = "../../user/qcom-platform", features = ["native-api"] }
 
 [profile.release]
 panic = "abort"

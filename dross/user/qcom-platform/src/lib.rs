@@ -21,6 +21,8 @@ pub mod native;
 pub mod rpmh;
 pub mod ufs_handoff;
 pub mod ufs;
+#[cfg(feature = "native-api")]
+pub mod touch_ipc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block {

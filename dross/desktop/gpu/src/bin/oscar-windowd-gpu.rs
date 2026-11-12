@@ -109,6 +109,8 @@ fn main() {
     let report = b.handle("compositor-report");
     #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
     let mut completed_presents = 0u64;
+    #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
+    let mut ready = b.handle("compositor-ready");
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
         turns.run(&mut renderer, &mut frame, server, |pixels| {
             if let Some(output) = &mut scanout {
@@ -117,7 +119,16 @@ fn main() {
                 display.present_pixels(pixels, width);
             }
             #[cfg(all(target_os = "dross", target_arch = "aarch64", feature = "turnip"))]
-            { completed_presents = completed_presents.saturating_add(1); }
+            {
+                completed_presents = completed_presents.saturating_add(1);
+                if let Some(channel) = ready.take() {
+                    // This callback follows the actual GPU completion/readback
+                    // and display copy. FrameDone alone cannot authorize touch.
+                    let bytes = qcom_platform::touch_ipc::ready_record(width, height, completed_presents)?;
+                    dross_rt::sys::channel_write(channel, &bytes, &[])?;
+                    dross_rt::sys::close(channel)?;
+                }
+            }
             Ok(())
         })
     });

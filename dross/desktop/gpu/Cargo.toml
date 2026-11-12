@@ -16,6 +16,7 @@ oscar-desktop = { path = "../core" }
 oscar-desktop-native = { path = "../native" }
 dross-rt = { path = "../../user/rt", default-features = false }
 dross-abi = { path = "../../abi" }
+qcom-platform = { path = "../../user/qcom-platform", features = ["native-api"] }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
 
 [target.'cfg(not(target_os = "dross"))'.dependencies]

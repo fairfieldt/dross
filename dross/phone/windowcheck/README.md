@@ -1,32 +1,35 @@
-# Finite native window IPC check
+# Finite native window and touch check
 
-This CPU-only controller launches the actual `oscar-windowd-gpu` in a separate
-process. It does not link Mesa, Adreno or a Vulkan provider, call GPU admission,
-or map the display. Bootstrap channel writes move the original GPU, firmware
-and display authorities into the child; no duplicate GPU owner is created.
+The CPU supervisor launches the accelerated `oscar-windowd-gpu` in a separate
+process. Original GPU, firmware and display authorities move to that child;
+the supervisor never maps the display or initializes the GPU.
 
-Two real OSCR `Window` clients in the controller obtain shared CPU memory,
-update checker patterns and follow Present/FrameDone credits. A separate trusted
-seat channel delivers pointer events. FrameDone establishes a server-owned
-snapshot and is deliberately not treated as GPU completion.
+Two OSCR windows use shared CPU surfaces and Present/FrameDone credits. The
+compositor sends a private, one-shot `CPRD` receipt only after its first actual
+completed GPU presentation and display copy. The supervisor validates the
+receipt and channel closure before giving a separate `qcom-touchd` process the
+Cold5 authority. FrameDone alone cannot start the touch sensor.
 
-A fixed private `compositor-report` channel supplies the distinction. The child
-counts only actual completed GPU presentation closures. It reports that count
-only after normal protocol termination, bounded renderer drain, object
-retirement and actual CP halt / GMU slumber-reset. The controller requires two
-or more completed presents, the valid fixed receipt and child exit0. It cannot
-kill the child or destroy its GPU objects. Errors park the controller and retain
-the child/lifetime graph until the independently qualified 15/18-second boot
-guard resets the board.
+The worker publishes a complete seed, then complete contact snapshots for two
+seconds. NoFrame sends nothing; an empty snapshot means lift. Records carry a
+fixed version, epoch, sequence and timestamp. The supervisor alone writes the
+trusted OSCR seat. Windowd converts primary touch to pointer down/move/up and
+uses cancellation without activation when the worker ends or fails.
 
-This is a finite qualification of separate window-server and client processes,
-not a long-lived session or touchscreen proof. Its seat events are injected;
-firmware DPU scanout remains unchanged and presentation uses completed GPU
-readback followed by CPU framebuffer copies. The clients have two connections
-inside one CPU process; this does not claim two independent application
-executables.
+Boundary frames are never coalesced or silently dropped. Decode, worker,
+window-protocol and seat-backpressure failures converge on a bounded prioritized
+cancel attempt and GUI lifetime closure. A rejected terminal cancel remains
+pending for that attempt. Missing clean shutdown evidence retains the owner
+graph until the independent boot watchdog resets the board.
 
-Build with the private Dross SDK and native `user.ld` linker script used for
-`native-turnip`. The child uses its qualified Turnip archive environment; this
-controller needs only the CPU C runtime. Keep exact module/config/source hashes
-and hardware receipts under the primary `results/oneplus-6/port-20261111/` tree.
+Success requires a real completed-presentation startup receipt, complete worker
+seed/terminal stream and exit0, FrameDone credits, final `CPGM` proof after real
+GPU drain/CP halt/GMU stop, and compositor exit0. An idle automatic test proves
+this process integration; real contact coordinates and GUI interaction have
+separate hardware receipts. Presentation remains GPU readback followed by a CPU
+copy to the firmware framebuffer.
+
+Build with `capture.py` using the qualified private Turnip SDK. Keep exact
+module, source, archive, configuration and hardware receipts in the primary
+`results/oneplus-6/port-20261111/` tree. No hardware command is run by the capture
+tool.

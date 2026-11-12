@@ -1506,6 +1506,7 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "oscar-desktop",
  "oscar-desktop-native",
+ "qcom-platform",
 ]
 
 [[package]]
