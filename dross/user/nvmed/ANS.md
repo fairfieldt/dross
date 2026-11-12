@@ -122,3 +122,10 @@ vectors, malformed identity, every accepted tag, terminal uncertainty and
 namespace/extent/window/protocol boundaries alongside existing controller tests.
 Commands, source hashes, initial fixture failure and final logs are retained in
 `results/apple-m2/20261110-preflight/internal-ssd/` in the primary checkout.
+
+## Integration scope
+
+The passive namespace decoder is retained for ANS planning. The existing
+standard NVMe controller keeps its prior Identify behavior in this integration;
+the stricter shared-decoder runtime change from d10e9fba remains held pending
+independent compatibility qualification. No ANS executor is added.
