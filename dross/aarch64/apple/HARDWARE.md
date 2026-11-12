@@ -188,8 +188,15 @@ Remaining baseline acceptance:
   and fault worker. Child and supervisor exit zero with no faults. All seven
   wired captures and installed m1n1 recovery pass. This is a simple offscreen
   page, not browser-window, network/TLS or persistent-profile acceptance.
-- [ ] Interactive GPU-window input/resize/close, Servo window integration and
-  longer mixed application/file/network sessions.
+- [x] Native72 starts a real Servo browser through the private window carrier
+  and shared hardware renderer, loads the local page and publishes four frames
+  to the production CPU window server. Public fonts, two GL readbacks, zero
+  pending snapshots and clean child/supervisor shutdown are recorded. Seven
+  wired captures and recovery pass. This was a bounded-lifetime startup test:
+  input and text packet counts are zero; panel visibility was not captured.
+- [ ] Native browser keyboard, click, resize and title-bar close, followed by
+  longer mixed application/file/network sessions. The software guest already
+  exercises those interactions; the native scripted-controller cohort is next.
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process
@@ -203,9 +210,16 @@ Remaining baseline acceptance:
   the unverified GPU control completes118 callbacks before the same timeout.
   All fourteen compressed wired captures pass the unchanged8s bound. The
   full-frame GPU candidate is rejected; the production CPU damage path remains.
-  A separate retained-buffer, damaged-region candidate has CPU/model evidence
-  and is awaiting native correctness and the same complete-workload comparison.
-  It is not selected by the production desktop.
+  Native65 then passes48 exact headless damage frames, and Native66 compares52
+  window frames during36 verification updates before display publication.
+  Native67 completes the same1,440-update CPU control, with1.938ms median
+  callback time; one early wired capture fails and six later captures pass.
+  Native68's damage candidate completes only348 callbacks before failure.
+  Its warm median callback is472.226ms, including408.212ms accumulated host
+  queue-submit time and47.956ms explicit waits. These are host intervals, not
+  shader durations. The damage candidate is also rejected for adoption. A
+  replacement-only diagnostic measures submission stages; CPU damage remains
+  the production path and GPU applications retain their hardware renderer.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
@@ -213,6 +227,9 @@ Remaining baseline acceptance:
   resource enrichment now resolves93 register descriptions against the pinned
   translator, retaining unrelated-overlap and unresolved-dependency provenance.
   This supplies neither a live DCP FDT node nor ownership or mailbox authority.
+  The schema2 offline qualifier also checks saved RAM field witnesses and five
+  raw carveout bounds. Historical reference and layout checks pass; live AIC,
+  DART mappings, callback/session custody and backing aliases remain unqualified.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
@@ -236,7 +253,10 @@ assertion-enabled SpiderMonkey Ion/GC and four recovered Wasm traps, followed
 by a real software WebView exercising HTML/DOM/JavaScript/layout and exact
 128×96 green pixels with clean shutdown. A configured-profile denial fails
 startup. Native64 separately qualifies the simple offscreen page on M2 hardware.
-Window integration, network/TLS and persistent SQLite remain separate gates.
+The software window guest additionally checks DOM keyboard input, a click,
+resize,15 completed frames and clean close. Native72 separately establishes
+hardware window startup/publication, with no interaction packets. Native
+interaction, network/TLS and persistent SQLite remain separate gates.
 Evidence is in `results/apple-m2/20261110-preflight/servo-m2/native-page-1/`;
 the joint runtime/topology CPU checks are in `joint-servo-topology-0f9/`.
 
@@ -379,6 +399,13 @@ not proof of DMA cessation, reset-domain coverage or reusable RAM.
   captures and recovery pass. Native59's refusal did not recur; its cause is
   still unknown. This accepts no DMA mapping/start, capture/playback, codec,
   sample clock, SRAM geometry, electrical mute or protection timing.
+- [x] Native71 observes one private NoHigh timer/Low event while interrupted
+  in the exact audited zero-stack memcpy leaf of the read window. The same
+  receipt appears in four complete captures: epoch1, Low1/High0 and readback
+  5.292µs after the original deadline. Exact-ELF classification and recovery
+  pass; the paired normal control has no private marker. This is one observed
+  software/register event, not electrical mute or a worst-case timing bound.
+  Physical stack, High, paging, SError and remote-Gate behavior remain open.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -531,9 +558,13 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   agree; the selected CR4 wrapper reads IOCTL/reset `0x21/0`, and all three D11
   wrappers read `0/1`. Four complete wired captures and recovery pass. These
   are guarded observations, not a passive receipt or RAM capacity measurement.
-  The reviewed typed Passive1 kernel prefix is integrated, with no production
-  caller yet. Its bounded waits restore caller DAIF and do not force interrupt
-  delivery. Core mutation, reset and RAM discovery need their own native gates.
+  The typed Passive1 kernel prefix and private caller are integrated. Its
+  bounded waits restore caller DAIF and do not force interrupt delivery.
+  Native69 returns early without a BEGIN, topology or Passive1 receipt. Wired
+  logs end Wi-Fi reporting before the unobserved PMGR/group-guard/BEGIN boundary;
+  other services continue. Recovery is verified, but the cause and reached
+  phase remain unknown. Cached progress instrumentation precedes another trial.
+  Core mutation, reset and RAM discovery still need their own native gates.
 - [ ] Measure installed RAM after a qualified same-session passive sequence.
   EROM apertures are address windows, not capacity. The reference chip reset
   sequence must be reconciled with retained DMA ownership before core stores;

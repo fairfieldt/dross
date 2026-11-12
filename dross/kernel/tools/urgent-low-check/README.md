@@ -172,10 +172,10 @@ that would invalidate the packet source projection. Put only the standalone
 version, then run the unchanged 9351 classifier on the separately saved bodies:
 
 ```sh
-python3 -B "$ANALYSIS/observations.py" --format kmsg \\
-  --input "$COMPLETE_KMSG" --output "$ANALYSIS/bodies.log" \\
+python3 -B "$ANALYSIS/observations.py" --format kmsg \
+  --input "$COMPLETE_KMSG" --output "$ANALYSIS/bodies.log" \
   --provenance "$ANALYSIS/normalization.json"
-python3 -B dross/kernel/tools/urgent-low-check/classify.py \\
+python3 -B dross/kernel/tools/urgent-low-check/classify.py \
   --audit-dir "$AUDIT" --elf "$ELF" --serial "$ANALYSIS/bodies.log"
 ```
 
