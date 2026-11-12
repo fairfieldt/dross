@@ -17,8 +17,6 @@ extern crate alloc;
 pub use wcn3990::*;
 #[path = "../src/discovery.rs"]
 mod discovery;
-#[path = "../src/discovery_tftp.rs"]
-mod discovery_tftp;
 #[path = "../src/wlan_asset.rs"]
 mod wlan_asset;
 use alloc::{vec, vec::Vec};
@@ -32,7 +30,7 @@ struct Asset(Vec<u8>);
 /// # Safety
 /// Cloning copies the same bytes and nothing else reads or writes them; the
 /// contents behind a `Verified` cannot change while it exists.
-unsafe impl ImmutableSource for Asset {
+unsafe impl wlan_asset::ImmutableSource for Asset {
     fn len(&self) -> u64 {
         self.0.len() as u64
     }
@@ -71,7 +69,7 @@ impl file_service::Services for Services {
         self.bind = Some(node);
         Ok(())
     }
-    fn receive(&mut self, _local: u32, _peer: Address, _request: &[u8]) -> Result<()> {
+    fn receive(&mut self, _local: u32, _peer: qrtr::Address, _request: &[u8]) -> Result<()> {
         self.asked += 1;
         Ok(())
     }
@@ -103,11 +101,17 @@ struct Pipe {
     room: usize,
     notifications: usize,
     kicks: usize,
+    /// The window the file service reads and writes through, in place of the
+    /// kernel's scoped DMA. The same object is both the byte edge and the
+    /// memory, exactly as the kernel's `Scoped` is: a run is handed one thing
+    /// and asks it two questions, and a fixture that split them would not be
+    /// testing the shape the real path has.
+    dma: Vec<u8>,
 }
 
 impl Pipe {
     fn open() -> Self {
-        Self { room: usize::MAX, ..Default::default() }
+        Self { room: usize::MAX, dma: vec![0u8; 64 * 1024], ..Default::default() }
     }
 }
 
@@ -146,6 +150,31 @@ impl Edge for Pipe {
     }
 }
 
+impl file_service::Memory for Pipe {
+    fn begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<()> {
+        let end = offset.checked_add(out.len()).ok_or(Error::Range)?;
+        if end > self.dma.len() {
+            return Err(Error::Range);
+        }
+        out.copy_from_slice(&self.dma[offset..end]);
+        Ok(())
+    }
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let end = offset.checked_add(bytes.len()).ok_or(Error::Range)?;
+        if end > self.dma.len() {
+            return Err(Error::Range);
+        }
+        self.dma[offset..end].copy_from_slice(bytes);
+        Ok(())
+    }
+    fn end(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// A firmware image with the right shape for the layers above it: bytes the file
 /// service can slice and TFTP can read a block out of, with no claim about the
 /// modem's digest.
@@ -153,7 +182,7 @@ fn asset() -> Asset {
     Asset(vec![0x5a; 64 * 1024])
 }
 
-type Firmware = discovery_tftp::FirmwareDiscovery<Asset, Services>;
+type Firmware = discovery::firmware::FirmwareDiscovery<Asset, Services>;
 
 /// Builds the run that had never been built on a host.
 ///
@@ -162,7 +191,7 @@ type Firmware = discovery_tftp::FirmwareDiscovery<Asset, Services>;
 /// question of what a run needs to start.
 fn run() -> (Firmware, Pipe) {
     let verified = wlan_asset::Verified::assume_verified(asset());
-    let firmware = discovery_tftp::FirmwareDiscovery::new(verified, Services::new()).expect("a run builds");
+    let firmware = discovery::firmware::FirmwareDiscovery::new(verified, Services::new()).expect("a run builds");
     (firmware, Pipe::open())
 }
 
