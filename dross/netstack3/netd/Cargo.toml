@@ -22,6 +22,12 @@ dross-rt = { path = "../../user/rt" }
 dross-abi = { path = "../../abi" }
 
 [[bin]]
+name = "wifi-http-check"
+path = "src/bin/wifi-http.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "native-net-test"
 path = "src/bin/network-test.rs"
 test = false

@@ -49,18 +49,20 @@ def main():
     ap.add_argument('--inputs', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--start', type=float, default=6.0, help='seconds after watchdog arming to start SSH')
+    ap.add_argument('--runtime', type=int, default=100, help='seconds the guest feeds the watchdog before shutdown')
     a = ap.parse_args()
     inputs, out = a.inputs.resolve(), a.out.resolve()
     if out.exists() or 'results' not in out.parts:
         ap.error('--out must be a new directory under results/')
     out.mkdir(parents=True)
+    # The guest must feed the watchdog for --runtime; a 0 runtime keeps the loader's 60 s timer.
     tools = CHECKOUT / 'target/apple-m2'
     credentials = Path.home() / '.config/dross/apple-m2-20261110/aarch64'
     ticket = str(a.ticket)
     command = ['gpuq', '--on', 'hallow', 'run', ticket, '--',
                str(tools / 'venv/bin/python'), '-u', str(ROOT / 'aarch64/apple/run.py'),
                str(inputs / 'kernel.Image'), '--initrd', str(inputs / 'desktop.bundle'),
-               '--tools', str(tools), '--ticket', ticket, '--runtime', '0',
+               '--tools', str(tools), '--ticket', ticket, '--runtime', str(a.runtime),
                '--port', '/dev/cu.usbmodemRP40JV9R5W1', '--out', str(out / 'hardware'), '--no-camera']
     child = subprocess.Popen(command, cwd=CHECKOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     # The raw stream stays outside results/; only redacted copies are saved.

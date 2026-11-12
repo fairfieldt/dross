@@ -55,7 +55,11 @@ def normalize_nvram(text):
     return ('\n'.join(lines) + '\n').encode()
 
 
-WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1')
+WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready '
+            '@wifinetadmin=services @wifiresolver=native/resolver %dns-server=1.1.1.1 %dhcp=1')
+WIFI_BROKER = 'broker @wifinetadmin=admin/wifi @wifiview=view/wifitest %rules/wifitest=net/connect:network'
+WIFI_CHECK = 'native wifi-http-check @wifiview=view @wifiresolver=resolver'
+
 
 
 def firmware_module(source, private, credentials=None):
@@ -131,13 +135,14 @@ def main():
             command += ['--features', ','.join(features)]
         run(command, extra={'RUSTFLAGS': FLAGS})
     net = work / 'net'
-    run(common + ['--target-dir', net, '-p', 'oscar-netd', '--bin', 'unix-netd'], cwd=ROOT / 'dross/netstack3')
+    run(common + ['--target-dir', net, '-p', 'oscar-netd', '--bin', 'unix-netd', '--bin', 'wifi-http-check'],
+        cwd=ROOT / 'dross/netstack3')
     compact = load('wifi_compact', ROOT / 'dross/rv64/module.py').compact
     modules = out / 'modules'
     modules.mkdir()
-    names = (*recipe.COMMON, 'apple-pcie-link')
+    names = (*recipe.COMMON, 'apple-pcie-link', *(('wifi-http-check',) if a.credentials else ()))
     for name in names:
-        raw = (net if name == 'unix-netd' else actors) / 'aarch64-unknown-none/release' / name
+        raw = (net if name in ('unix-netd', 'wifi-http-check') else actors) / 'aarch64-unknown-none/release' / name
         (modules / name).write_bytes(compact(raw.read_bytes()))
     kernel = work / 'kernel'
     run(['cargo', 'build', '--locked', '--release', '--config', 'profile.release.debug=0',
@@ -158,8 +163,14 @@ def main():
     if lines.count(owner) != 1:
         raise SystemExit('recipe has no apple-pcie-link line')
     if a.credentials:
-        lines = ['channel wifiethernet', 'channel wifinetservice', 'channel wifinetready', *lines]
-        lines.insert(lines.index(owner) + 1, WIFI_NET)
+        lines = ['channel wifiethernet', 'channel wifinetservice', 'channel wifinetready', 'channel wifinetadmin',
+                 'channel wifiview', 'channel wifiresolver', *lines, ]
+        lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, WIFI_BROKER)
+        at = lines.index(owner)
+        lines[at + 1:at + 1] = [WIFI_NET, WIFI_CHECK]
+    # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime).
+    lines = [l.replace('%seconds=0', '%seconds=$apple-watchdog-seconds') if l.startswith('native apple-watchdog ') else l
+             for l in lines]
     conf = '\n'.join(lines) + '\n'
     (out / 'init.conf').write_text(conf)
     selected = {name: modules / name for name in names}
