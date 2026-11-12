@@ -1,4 +1,7 @@
 //! Real Servo local-page fixture. Offscreen native GL; no window/composition service.
+// Link the real capability VFS; absent namespace authority fails SQLite initialization.
+extern crate dross_sqlite;
+
 mod context;
 use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 use dpi::PhysicalSize;
@@ -34,6 +37,11 @@ fn main() {
     // Unique bootstrap slot removed above; type/rights checked before adoption.
     let endpoint = unsafe { dross_rt::owned::Channel::from_raw(raw) };
     dross_c_runtime::faults::install(endpoint).expect("fault route handshake");
+    // The cohort receives no Files namespace. Exercise the real VFS's denial
+    // before Servo starts; this does not qualify persistent storage.
+    assert_eq!(unsafe { dross_sqlite::ffi::sqlite3_initialize() },
+               dross_sqlite::ffi::SQLITE_CANTOPEN);
+    println!("servo-cohort: SQLite denied without a delegated namespace");
     let context = Rc::new(match mode.as_str() {
         "--software" => context::NativeRenderingContext::software(PhysicalSize::new(128, 96)),
         "--hardware" => {

@@ -24,3 +24,4 @@ dross-host = { path = "../../../../../../toolchain/host" }
 dross-c-runtime = { path = "../../../../../../toolchain/c-runtime" }
 dross-native-honeykrisp = { path = "../../../../../../toolchain/native-honeykrisp" }
 dross-rt = { path = "../../../../../../user/rt", default-features = false }
+dross-sqlite = { path = "../../../../../../toolchain/sqlite" }

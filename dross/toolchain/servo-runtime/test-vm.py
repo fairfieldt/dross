@@ -26,11 +26,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['kernel', 'init', 'vm', 'spawn', 'numbers', 'lifecycle', 'network', 'root', 'out']:
         parser.add_argument('--'+name, type=Path, required=True)
-    parser.add_argument('--engine', type=Path)
+    apps = parser.add_mutually_exclusive_group()
+    apps.add_argument('--engine', type=Path)
+    apps.add_argument('--servo', type=Path)
     parser.add_argument('--supervisor', type=Path)
     args = parser.parse_args()
-    if bool(args.engine) != bool(args.supervisor):
-        parser.error('engine and supervisor are required together')
+    application = args.engine or args.servo
+    if bool(application) != bool(args.supervisor):
+        parser.error('application and supervisor are required together')
     root, out = args.root.resolve(), args.out.resolve()
     root.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
@@ -38,7 +41,7 @@ def main():
     inputs = {}
     for name, path in [('init', args.init), ('dross-c-native-vm', args.vm),
                        ('native-spawn-probe', args.spawn), ('dross-c-numbers', args.numbers), ('dross-c-fault-lifecycle', args.lifecycle), ('dross-c-network-authority', args.network),
-                       *([('engine', args.engine), ('oscar-native-supervisor', args.supervisor)] if args.engine else [])]:
+                       *([('engine', application), ('oscar-native-supervisor', args.supervisor)] if application else [])]:
         path = path.resolve()
         target = root/(name+'.elf')
         data = path.read_bytes()
@@ -56,7 +59,8 @@ def main():
         'native-check dross-c-network-authority 0\n' +
         ('channel engine-owner\n'
          'native-check oscar-native-supervisor 0 @module/engine=child '
-         '@engine-owner=session-control %child-name=dross-mozjs-probe %run-ms=30000\n' if args.engine else '') +
+         '@engine-owner=session-control %child-name=' + ('oscar-browser-native %arg=--software' if args.servo else 'dross-mozjs-probe') +
+         ' %run-ms=45000\n' if application else '') +
         'reboot\n')
     modules.append(('init.conf', configuration))
     bundle = root/'modules.bundle'
@@ -86,11 +90,17 @@ def main():
                      'native-mozjs: passed (evaluation/GC/thread/JIT/Wasm gate)',
                      'native-supervisor: child exit=0 faults=4 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
+    if args.servo:
+        required += ['servo-cohort: local HTML/DOM/JavaScript/layout/native-GL pixels passed --software',
+                     'servo-cohort: clean engine/context/fault shutdown PASS --software',
+                     'native-supervisor: child exit=0 faults=0 failure=None',
+                     'oscar-native-supervisor exited with Ok(0)']
     inputs[str(kernel)] = sha(kernel)
     source_paths = ['dross/Cargo.toml', 'dross/Cargo.lock', 'dross/.cargo', '.cargo', 'dross/kernel', 'dross/abi', 'dross/user/rt', 'dross/user/init',
                     'dross/user/user.ld', 'dross/desktop/supervisor',
                     'dross/toolchain/c-runtime', 'dross/toolchain/host',
-                    'dross/toolchain/std', 'dross/toolchain/c-smoke',
+                    'dross/toolchain/std', 'dross/toolchain/c-smoke', 'dross/toolchain/sqlite',
+                    'dross/desktop/browser/engine/m2', 'dross/desktop/browser/engine/native/context.rs',
                     'dross/toolchain/native-spawn-probe', 'dross/toolchain/servo-runtime',
                     'dross/toolchain/prepare.py', 'dross/toolchain/mesa/compiler.py',
                     'dross/toolchain/mesa/build-cxx.py', 'dross/toolchain/elf.py']

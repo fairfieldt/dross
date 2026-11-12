@@ -106,7 +106,16 @@ def main():
                    str(source/'ports/oscar/Cargo.toml'), '--bin', 'oscar-browser-native',
                    '--target', str(target), '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                    '-Zbuild-std-features=compiler-builtins-mem']
-        record = {'command':command, 'cwd':str(REPO), 'configuration':configuration,
+        paths = ['.cargo', 'dross/abi', 'dross/user/rt', 'dross/user/user.ld',
+                 'dross/toolchain', 'dross/protocol', 'dross/desktop/browser/tools',
+                 'dross/desktop/browser/engine', 'dross/desktop/browser/UPSTREAM.json']
+        names = subprocess.check_output(['git', 'ls-files', '--cached', '--others',
+                                        '--exclude-standard', '--', *paths], cwd=REPO, text=True).splitlines()
+        source_files = {name:sha256(REPO/name) for name in sorted(set(names))
+                        if (REPO/name).is_file() and 'target' not in Path(name).parts}
+        record = {'source_files':source_files, 'head':subprocess.check_output(
+                  ['git','rev-parse','HEAD'], cwd=REPO, text=True).strip(),
+                  'command':command, 'cwd':str(REPO), 'configuration':configuration,
                   'environment':{key:env[key] for key in env if key.startswith(('DROSS_','CARGO_','RUST','MOZJS','LIBCLANG','__CARGO'))},
                   'hardware_operations':0, 'probe_observer':False}
         (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
@@ -115,6 +124,11 @@ def main():
             record['returncode'] = subprocess.run(command, cwd=REPO, env=env, stdout=log,
                                                   stderr=subprocess.STDOUT).returncode
         record['seconds'] = time.monotonic()-started
+        record['source_unchanged'] = all(sha256(REPO/name) == digest
+                                          for name,digest in source_files.items())
+        if not record['source_unchanged']:
+            record['returncode'] = 1
+            record['error'] = 'owned source inputs changed during build'
         validate_dependency_fetch(fetch)
         assert lock == validate_lock(source/'Cargo.lock')
         definitions = tomllib.loads((source/'components/servo/Cargo.toml').read_text())['features']

@@ -127,3 +127,7 @@ pub const POWER_STATE: u32 = 1;
 pub const POWER_SUSPEND: u32 = 2;
 pub const POWER_WATCH: u32 = 3;
 pub const POWER_LID_STATE: u32 = 4;
+pub const FILE_SET_LOCKS: u32 = 7;
+pub const FILE_HAS_CONFLICT: u32 = 8;
+pub const FILE_SHARED_REGION: u32 = 9;
+pub const FILE_RELEASE_SHARED: u32 = 10;
