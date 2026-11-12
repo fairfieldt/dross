@@ -6577,7 +6577,10 @@ dependencies = [
  "gleam",
  "glow",
  "image",
+ "rustls",
+ "rustls-platform-verifier",
  "servo",
+ "sha2 0.11.1",
  "surfman",
  "url",
 ]
