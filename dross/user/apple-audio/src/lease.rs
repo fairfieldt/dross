@@ -350,6 +350,7 @@ impl Owner {
                     civac(rx.ptr + slot, sense::PERIOD_BYTES);
                     let mut gain_mask = 0u64;
                     let mut gain_values = [(0u8, 0u8); 4];
+                    let mut fault_values = [[0u8; 5]; 4];
                     for (i, &(bus, address)) in AMPS.iter().enumerate() {
                         let mut delay = |ms: u64| sleep(ms);
                         let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
@@ -357,6 +358,9 @@ impl Owner {
                         if let Ok(g) = codec::gains(&mut a, address) {
                             gain_mask |= 1 << i;
                             gain_values[i] = g;
+                        }
+                        if let Ok(f) = codec::faults(&mut a, address) {
+                            fault_values[i] = f;
                         }
                     }
                     let observed = sys::clock();
@@ -368,7 +372,7 @@ impl Owner {
                     let volume_muted = gain_values.iter().all(|&(dvc, _)| !active || dvc == codec::DVC_MUTE);
                     let ok = renewing && continuous && sensed && volume_muted && gain_mask == 15 && k <= RENEWALS;
                     dross_rt::println!(
-                        "audio-lease: period {k} active={active} continuous={continuous} untouched={untouched} gains={gain_values:x?} mask={gain_mask:#x} sense={stats:?} margin={}ns",
+                        "audio-lease: period {k} active={active} continuous={continuous} untouched={untouched} gains={gain_values:x?} faults={fault_values:x?} mask={gain_mask:#x} sense={stats:?} margin={}ns",
                         last_deadline as i64 - observed as i64
                     );
                     if renewing && k <= RENEWALS && !(sensed && volume_muted) {

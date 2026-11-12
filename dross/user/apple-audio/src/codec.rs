@@ -37,8 +37,12 @@ pub const TDM_CFG6: u8 = 0x0f;
 pub const SENSE_ENABLE: u8 = 0x40;
 pub const SLOT_MASK: u8 = 0x3f;
 pub const BOP_CFG0: u8 = 0x1d;
-/// INT_MASK0..4 in Linux write order: unmask group 0, mask the rest.
-pub const INT_MASKS: [(u8, u8); 5] = [(0x3b, 0x00), (0x3c, 0xff), (0x40, 0xff), (0x41, 0xff), (0x3d, 0xff)];
+/// INT_MASK0..4 in Linux write order. Linux unmasks group 0 because it has an
+/// AP11 handler; this owner has none, so every amplifier interrupt stays masked
+/// and faults are read from the latches (`faults`) instead.
+pub const INT_MASKS: [(u8, u8); 5] = [(0x3b, 0xff), (0x3c, 0xff), (0x40, 0xff), (0x41, 0xff), (0x3d, 0xff)];
+/// INT_LTCH0..4: latched fault flags (over-current, over-temperature, clock, ...).
+pub const INT_LATCHES: [u8; 5] = [0x49, 0x4a, 0x4f, 0x50, 0x51];
 pub const BOP_PRESETS: [u8; 24] = [
     0x01, 0x32, 0x02, 0x22, 0x83, 0x2d, 0x80, 0x02, 0x06, 0x32, 0x46, 0x30, 0x02, 0x06, 0x38, 0x40,
     0x30, 0x02, 0x06, 0x3e, 0x37, 0x30, 0xff, 0xe6,
@@ -291,6 +295,16 @@ pub fn activate_digitally_muted<A: Access>(io: &mut A, address: u8) -> Result<u8
         return Err(Error::Readback(0, PWR_CTRL, p, read));
     }
     Ok(read)
+}
+/// Latched fault flags as read now (reading does not clear them on SN012776
+/// without INT_CLK_CFG's clear bit, which this owner never writes).
+pub fn faults<A: Access>(io: &mut A, address: u8) -> Result<[u8; 5], Error> {
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    let mut out = [0; 5];
+    for (i, offset) in INT_LATCHES.into_iter().enumerate() {
+        out[i] = c.read(0, offset)?;
+    }
+    Ok(out)
 }
 /// DVC (digital volume) and CHNL_0 (amplifier gain) as read now.
 pub fn gains<A: Access>(io: &mut A, address: u8) -> Result<(u8, u8), Error> {

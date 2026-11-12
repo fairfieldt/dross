@@ -127,7 +127,7 @@ fn reserved_interrupt_mask_bits_are_recorded_not_refused() {
     let mut amp = Amp::new();
     amp.ignore = Some((0, 0x3c));
     let r = muted_init(&mut amp, 0x3b).unwrap();
-    assert_eq!(r.int_masks, [0x00, 0x00, 0xff, 0xff, 0xff]);
+    assert_eq!(r.int_masks, [0xff, 0x00, 0xff, 0xff, 0xff]);
 }
 #[test]
 fn right_woofer_gets_slot_one_and_zero_idle_mask() {
