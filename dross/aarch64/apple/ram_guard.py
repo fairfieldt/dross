@@ -22,6 +22,23 @@ def arm(proxy):
     return sample
 
 
+def reset_panic_counter(pmu):
+    """Clear the primary PMU's boot-failure count, as stock m1n1 setup does for every proxy session.
+
+    iBoot counts watchdog resets and panics there; enough in a row without a clear send the Mac to Recovery
+    Assistant instead of the selected boot volume. Every chainload must clear it before dispatch.
+    """
+    if not pmu.primary or pmu.bus_type != 'spmi':
+        raise ValueError('J413 primary SPMI PMU required')
+    at = pmu.node.info_leg__scrpad[0] + 2
+    before = pmu.spmi.read8(pmu.reg, at)
+    pmu.reset_panic_counter()
+    after = pmu.spmi.read8(pmu.reg, at)
+    if after != 0:
+        raise ValueError(f'PMU panic counter still {after} after reset')
+    return {'before': before, 'after': after}
+
+
 def timer(proxy):
     return {'alarm':proxy.read32(BASE+0x14),'control':proxy.read32(BASE+0x1c),'counter':proxy.read32(BASE+0x10)}
 

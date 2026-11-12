@@ -13,6 +13,10 @@ static COHERENT_DMA: AtomicBool = AtomicBool::new(false);
 pub fn physical_dma_supported() -> bool {
     COHERENT_DMA.load(Ordering::Acquire)
 }
+/// Physical DMA buffers stay below 4 GiB for 32-bit controllers.
+pub fn physical_dma_below_4g() -> bool {
+    true
+}
 
 static WINDOWS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
 

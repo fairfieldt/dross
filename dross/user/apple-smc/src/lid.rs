@@ -8,12 +8,6 @@ pub fn profile_matches(chip: Option<u64>, board: Option<&str>) -> bool {
     chip == Some(0x8112) && board == Some("apple,j413")
 }
 const KEY: u32 = u32::from_be_bytes(*b"MSLD");
-/// Linux routes SMC_NOTIFICATION data[31:16]=0x7203 separately from command
-/// replies and reads the state byte in data[15:8]. Here it is only discarded:
-/// no sample, policy or extended deadline can arise from a notification.
-pub fn known_notification(message: u64) -> bool {
-    message & 0xffff_ffff & !0xf000 == 0x18 && message >> 48 == 0x7203
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Metadata,
@@ -379,20 +373,6 @@ mod tests {
             assert_eq!(reply.status, Status::Ok);
             assert_eq!(reply.sample.unwrap().state().closed, raw != 0);
             assert_eq!(source.commands, [Action::Metadata, Action::Read]);
-        }
-    }
-    #[test]
-    fn only_source_qualified_notifications_are_demultiplexed() {
-        for id in 0..16 {
-            for data in [0, 1, 0x100, 0xffff] {
-                let message = (0x7203u64 << 48) | (data << 32) | (id << 12) | 0x18;
-                assert!(known_notification(message));
-                // Commands, unrelated notifications and reserved low bits are
-                // never excused as a known asynchronous lid notification.
-                assert!(!known_notification(message ^ (1 << 48)));
-                assert!(!known_notification(message | (1 << 16)));
-                assert!(!known_notification(message ^ 0x18));
-            }
         }
     }
     #[test]

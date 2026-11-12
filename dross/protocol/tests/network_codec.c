@@ -13,5 +13,6 @@ int main(int argc,char**argv){if(argc<3)return 2;size_t n=unhex(argv[2]);size_t 
  else if(!strcmp(argv[1],"read")){oscar_network_read r;printf("%d\n",oscar_network_read_decode(bytes,n,handles,16384,&r));}
  else if(!strcmp(argv[1],"write")){int32_t status;uint32_t count;printf("%d\n",oscar_network_write_decode(bytes,n,handles,16384,&status,&count));}
  else if(!strcmp(argv[1],"grant")){int32_t status;uint32_t granted;printf("%d\n",oscar_network_grant_decode(bytes,n,handles,127,&status,&granted));}
- else return 2;return 0;
+ else return 2;
+ return 0;
 }

@@ -954,7 +954,14 @@ impl Desktop<'_> {
             intl,
         };
         let mut ui = Ui::open(backend, options)?;
-        let programs = self.programs();
+        let mut programs = self.programs();
+        // With powerd's `power-menu` route, the list also ends the session.
+        let power = self.b.handle("power-menu");
+        if power.is_some() {
+            let intl = Intl::new(&tags);
+            programs.push(Program { command: "restart".into(), name: intl.format(&m::restart()) });
+            programs.push(Program { command: "shut down".into(), name: intl.format(&m::shut_down()) });
+        }
         let mut launcher = Launcher::build(&mut ui, &programs);
         loop {
             if self.stop_requested() {
@@ -966,6 +973,13 @@ impl Desktop<'_> {
                 event => match launcher.handle(&mut ui, event) {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
+                    Outcome::Launch(index) if index >= self.available.len() => {
+                        let request: &[u8] = if programs[index].command == "restart" { b"rest" } else { b"poff" };
+                        if let Some(channel) = power {
+                            let _ = sys::channel_write(channel, request, &[]);
+                        }
+                        return Ok(None);
+                    }
                     Outcome::Launch(index) => return Ok(Some(self.available[index].clone())),
                 },
             }

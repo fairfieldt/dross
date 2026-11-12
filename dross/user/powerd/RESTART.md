@@ -113,8 +113,9 @@ Write replies are firmware status, not an invented inline read length.
 Linux enters atomic mode for its final kernel callback and disables NTAP there.
 This userspace backend has one serialized polling owner and checked notification
 handling, so it does not copy the kernel atomic switch or add NTAP writes.
-It also omits PMU/NVMEM boot-stage/error/shutdown-flag writes. No poweroff/off1,
-sleep/slpw/susp, key enumeration change or watchdog reset is exposed.
+It also omits PMU/NVMEM boot-stage/error/shutdown-flag writes. The same SMC
+endpoint also accepts `SOQ1` (offw, off1) for the end-of-session route in
+[POWER.md](POWER.md); no sleep/slpw/susp or key enumeration change is exposed.
 Actual MBSE metadata/firmware acceptance and this reduced sequence on hallow
 remain physical qualification questions.
 

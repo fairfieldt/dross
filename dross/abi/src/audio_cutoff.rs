@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fixed AP88 actuator authority. This is neither a codec-mute nor a DMA-stop ABI.
-//! No native high-capable profile is admitted. The native grant is low-check only.
+//! Native grants: the low-check, and one bounded muted-init window with no RENEW.
 pub const VERSION: u64 = 1;
 pub const NATIVE_LOW_SCOPE: u64 = 0x8112_0088;
+/// J413 muted codec bring-up: CLAIM, one BEGIN_MUTED_INIT window (kernel cutoff
+/// at its deadline or on owner loss), REVOKE and QUERY. RENEW is refused.
+pub const NATIVE_MUTED_INIT_SCOPE: u64 = 0x8112_0089;
 pub const CLAIM: u64 = 0;
 pub const BEGIN_MUTED_INIT: u64 = 1;
 pub const RENEW: u64 = 2;
@@ -23,6 +26,8 @@ pub const FLAG_LOW_ONLY: u64 = 1;
 pub const FLAG_RAM_ONLY: u64 = 2;
 pub const FLAG_GPIO_PMGR_RAW_PAGE_TCB: u64 = 4;
 pub const FLAG_NO_NATIVE_HIGH_PROFILE: u64 = 8;
+/// High only inside one kernel-enforced initialization window; no RENEW.
+pub const FLAG_MUTED_INIT_ONLY: u64 = 16;
 /// (cap, operation, epoch, input-or-output pointer, exact bytes, 0).
 /// CLAIM: epoch/pointer/bytes zero; returns epoch. BEGIN/REVOKE/LOW_CHECK:
 /// pointer/bytes zero. BEGIN and LOW_CHECK return cutoff deadline; REVOKE

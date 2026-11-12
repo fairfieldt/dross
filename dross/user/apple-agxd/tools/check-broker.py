@@ -163,6 +163,7 @@ run("rv64-library", ["cargo", "check", *common, "--target", "riscv64gc-unknown-n
 manifest["inputs"] = {}
 for name, markers in [
     ("broker-native", ["agx broker: actual bootstrap type/rights and operational admission passed",
+                       "agx broker: endpoint arrivals and closure wake the owner",
                        "agx broker: fresh realms, DUP alias, unordered IDs, deferred waits and >64KiB snapshot passed",
                        "agx broker: per-realm lookup grants exact ordinary Memory only; aliases survive owner release",
                        "agx broker: native reply backpressure permits independent progress; failed reply retains custody",

@@ -18,7 +18,11 @@ use dross_rt::{println, sys, Handle};
 dross_rt::main!(main);
 // Private controls are held by init, never delegated to applications.
 static NATIVE_GRAPHICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// init's end of unixd's native-shutdown channel (0: none), so a `sleep` can answer a reboot.
+static SHUTDOWN_LISTENER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static GRAPHICS: dross_rt::Lock<alloc::vec::Vec<(&'static str, Handle, Handle)>> = dross_rt::Lock::new(alloc::vec::Vec::new());
+/// `reboot CHANNEL` / `poweroff CHANNEL`: init's end of powerd's `system` route, used once the disks finish.
+static PLATFORM_POWER: dross_rt::Lock<Option<(powerd::system::Action, Handle)>> = dross_rt::Lock::new(None);
 
 
 fn main(boot: Handle) -> i32 {
@@ -57,6 +61,9 @@ fn main(boot: Handle) -> i32 {
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
     NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
     let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
+    if let Some((listener, _)) = shutdown {
+        SHUTDOWN_LISTENER.store(listener.0, core::sync::atomic::Ordering::Relaxed);
+    }
     // Install the Unix service before any Linux process starts.
     if b.handle("module/unixd").is_some() {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
@@ -261,7 +268,8 @@ fn main(boot: Handle) -> i32 {
     }
     // Then init.conf's `check`, `sleep MS`, `wait CHANNEL [MS]` (one message from the program holding the
     // channel's other end, e.g. netd's `ready`), the remaining `start` lines and `reboot` in order (`reboot` ends
-    // the run when everything else is done: QEMU exits, hardware resets).
+    // the run when everything else is done: QEMU exits, hardware resets). `reboot CHANNEL` and `poweroff CHANNEL`
+    // ask powerd, holding the channel's other end as `system`, to restart or power off the machine instead.
     let mut reboot = false;
     let mut check_timeout_ms = 600_000;
     let mut li = 0;
@@ -323,7 +331,17 @@ fn main(boot: Handle) -> i32 {
             }
             "sleep" => sleep(words),
             // The verdict so far, before any last `sleep`, while the machine can still be asked for its log.
-            "reboot" => {
+            "reboot" | "poweroff" if words.len() <= 2 => {
+                if let Some(name) = words.get(1) {
+                    let action = if words[0] == "reboot" { powerd::system::Action::Restart } else { powerd::system::Action::PowerOff };
+                    match channels.iter_mut().find(|(n, _)| n == name).and_then(|(_, e)| e.pop()) {
+                        Some(end) => PLATFORM_POWER.with(|p| *p = Some((action, end))),
+                        None => { println!("init.conf: {}: no free end of channel {name}", words[0]); ok = false; }
+                    }
+                } else if words[0] == "poweroff" {
+                    println!("init.conf: poweroff needs powerd's system channel");
+                    ok = false;
+                }
                 // Keep network/log access alive through the configured final
                 // observation sleep, after the graphics drain proof exists.
                 if native_graphics { ensure_graphics_drained(); }
@@ -400,7 +418,12 @@ fn drain_graphics() -> bool {
         // stopping any other graphics owner; an idle client graph or process
         // exit0 cannot substitute for that missing handshake. Keep init's real
         // Process authority and the complete epoch until watchdog/reset.
-        if owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
+        // A platform restart or power-off resets the GPU with the machine, so the
+        // AGX owner and its memory stay as they are until then.
+        let platform_reset = PLATFORM_POWER.with(|p| p.is_some());
+        if platform_reset && owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
+            println!("graphics shutdown: apple-agxd retained until the platform resets");
+        } else if owners.iter().any(|(name, process, _)| *name == graphics::RETAINED_AGX && process.0 != 0) {
             println!("graphics shutdown: apple-agxd has no owner-stop proof; custody retained until reset");
             return false;
         }
@@ -454,7 +477,33 @@ fn ensure_graphics_drained() {
 fn checked_exit(system: Handle, status: u64) -> ! {
     if terminal::enabled() {terminal::retain();}
     ensure_graphics_drained();
+    let platform = PLATFORM_POWER.with(|p| p.take());
+    if let Some((action, channel)) = platform {
+        platform_power(system, action, channel);
+    }
     sys::system_exit(system, status)
+}
+/// Finish the disks, then ask powerd to restart or power off. If the machine is
+/// still running afterwards, the kernel's own exit path follows.
+fn platform_power(system: Handle, action: powerd::system::Action, channel: Handle) {
+    use powerd::restart::{Reply, Request, Status, REPLY_BYTES};
+    if let Err(e) = sys::system_prepare_exit(system) {
+        println!("power: disks did not finish ({e:?}); no platform {action:?}");
+        return;
+    }
+    let request = Request { epoch: sys::clock().max(1), deadline: sys::after_ms(1900) };
+    let route = action.route();
+    let status = sys::channel_write(channel, &request.encode(route), &[]).and_then(|()| {
+        let mut bytes = [0u8; REPLY_BYTES];
+        let (n, h) = sys::channel_read(channel, &mut bytes, &mut [], request.deadline)?;
+        Reply::decode(&bytes[..n], h, route, request, sys::clock()).map(|r| r.status).ok_or(dross_rt::Error::InvalidArgs)
+    });
+    println!("power: platform {action:?}: {status:?}");
+    if status == Ok(Status::CommandAcknowledged) {
+        let wait = sys::notify_create().expect("platform power wait");
+        let _ = sys::notify_wait(wait, sys::after_ms(2000));
+        println!("power: still running 2 s after the platform accepted {action:?}");
+    }
 }
 
 type Channels<'a> = alloc::vec::Vec<(&'a str, alloc::vec::Vec<Handle>)>;
@@ -514,7 +563,24 @@ fn wait(channels: &mut Channels, words: &[&str]) -> bool {
 
 fn sleep(words: &[&str]) {
     let ms = words.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
+    let end = sys::after_ms(ms);
+    // A reboot (unixd's reset) asks init to drain native graphics and waits for the
+    // answer, so a configured sleep must serve that request rather than outlast it.
+    let listener = Handle(SHUTDOWN_LISTENER.load(core::sync::atomic::Ordering::Relaxed));
+    while listener.0 != 0 && sys::clock() < end {
+        let mut request = [0u8; 4];
+        match sys::channel_read(listener, &mut request, &mut [], end) {
+            Ok((4, 0)) if &request == b"stop" => {
+                let status = if drain_graphics() { 0i64 } else { -16i64 };
+                let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if sys::clock() < end {
+        let _ = sys::notify_wait(sys::notify_create().unwrap(), end);
+    }
 }
 
 /// A file on the root as memory, for a program's image or for a program to read. Unix kernels only.
