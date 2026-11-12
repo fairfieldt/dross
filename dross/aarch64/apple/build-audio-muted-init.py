@@ -19,30 +19,40 @@ sys.path.insert(0, str(DROSS / 'rv64'))
 from module import compact  # noqa: E402
 from pack import pack, unpack  # noqa: E402
 
-BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318',
-             'tpmtfw-j413.bin': 'f06776c81796d4da6cd80efbbb4f773f545c97a6c9ac58a3ea69938e830f6c5d'}
-BASE_CONF = DROSS / 'kernel/tools/cutoff-latency-check/native-low-cohort.conf'
+BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318'}
 LOW = 'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0'
 AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
                    '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
          # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
          'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
                        '@hardware/apple-audio-playback=playback %cpu=0')}
-ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('fsd', 'fsd'), ('dross-serviced', 'serviced'),
-          ('apple-watchdog', 'apple-watchdog'), ('apple-usbd', 'apple-usbd'), ('apple-mtp', 'apple-mtp'),
-          ('apple-pmgr', 'apple-pmgr'), ('apple-smc', 'apple-smc')]
+ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('dross-serviced', 'serviced'),
+          ('apple-usbd', 'apple-usbd'), ('apple-pmgr', 'apple-pmgr')]
+# RAM root and wired SSH only: no internal or external disk, display, SMC or MTP.
+BASE = """channel ethernet
+channel netready
+channel pmgraudio
+channel pmgrready
+netservice netservice
+native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq @resource/apple-usb-1-dma=resource/dma @ethernet=ethernet %base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule %width=$display-width %height=$display-height
+native unix-netd @ethernet=ethernet @netservice=service @netready=ready %ip=192.168.0.206 %prefix=24 %gateway=192.168.0.1 %dns-server=192.168.0.1
+require netready 30000 7265616479
+check /usr/sbin/dropbearconvert 0 openssh dropbear /etc/test-hostkey /tmp/m2-hostkey
+start /usr/sbin/dropbear -F -s -p 192.168.0.206:22 -r /tmp/m2-hostkey
+check /usr/bin/kmsg 0 /tmp/boot.log
+native apple-pmgr @hardware/apple-pmgr=hardware @pmgrready=ready @pmgraudio=audio
+require pmgrready 5000 7265616479
+""" + LOW + """
+check /bin/busybox 0 uname -a
+sleep 604800000
+"""
 
 
 def configuration(mode):
-    lines = [line for line in BASE_CONF.read_text().splitlines()
-             if line not in ('channel sio-deny-ready', 'wait sio-deny-ready 4000')
-             and not line.startswith('native apple-sio-admac-deny-probe ')]
-    lines.insert(0, 'channel pmgraudio')
-    lines = [line + ' @pmgraudio=audio' if line.startswith('native apple-pmgr ') else line
-             for line in lines]
+    lines = BASE.splitlines()
     lines.insert(lines.index(LOW) + 1, AUDIO[mode])
     text = '\n'.join(lines) + '\n'
-    for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'reboot'):
+    for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'reboot', 'fsd', 'disk'):
         assert word not in text.lower(), word
     assert text.count('native apple-audio ') == 1 and lines[-1] == 'sleep 604800000'
     return text
