@@ -20,5 +20,7 @@
 extern crate alloc;
 
 pub mod protocol;
+pub mod service;
 
 pub use protocol::{Decode, Encode, Error, Message, Position, State, MAX_MESSAGE};
+pub use service::{Service, Step, Source};
