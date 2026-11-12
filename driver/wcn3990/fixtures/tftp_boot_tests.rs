@@ -59,6 +59,11 @@ struct Pipe {
     waiting: bool,
     hello: bool,
     advertised: bool,
+    locator_advertised: bool,
+    locator_answered: bool,
+    locator_fault: bool,
+    locator_ad_fault: bool,
+    server_check: bool,
     full: bool,
     bad_peer: bool,
     uncertain: bool,
@@ -84,6 +89,11 @@ impl Pipe {
             waiting: false,
             hello: false,
             advertised: false,
+            locator_advertised: false,
+            locator_answered: false,
+            locator_fault: false,
+            locator_ad_fault: false,
+            server_check: false,
             full,
             bad_peer: false,
             uncertain: false,
@@ -120,6 +130,7 @@ impl Pipe {
         self.feed()
     }
     fn request(&self) -> Vec<u8> {
+        if self.server_check { return packet(1,99,2,b"\0\x02/readwrite/server_check.txt\0octet\0tsize\x001\0"); }
         let mut body = vec![0, 1];
         body.extend(tftp::FIRMWARE_PATH);
         body.extend(b"\0octet\0blksize\x007680\0tsize\x000\0wsize\x0010\0");
@@ -175,6 +186,15 @@ impl Pipe {
             if p.kind == 4 {
                 assert_eq!(&raw[12..16], &0xffffu32.to_le_bytes());
                 let words: Vec<_> = p.body.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+                if words[1] == 64 {
+                    assert_eq!(words, vec![4, 64, 257, 1, 67]);
+                    if self.locator_ad_fault { return Err(Error::Uncertain); }
+                    self.locator_advertised = true;
+                    let mut query = qmi::Builder::new(qmi::Kind::Request, 0x1234, 0x21);
+                    query.field(1, b"kernel/elf_loader")?;
+                    self.peer(packet(1, 88, 67, &query.finish()));
+                    return Ok(());
+                }
                 assert_eq!(words, vec![4, 4096, 1, 1, 2]);
                 if let Ok(path)=std::env::var("TFTP_C_VECTORS"){
                     let text=std::fs::read_to_string(path).unwrap();let hex=text.lines().find_map(|s|s.strip_prefix("advertisement ")).unwrap();let body:Vec<_>=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect();assert_eq!(p.body,body);
@@ -188,16 +208,31 @@ impl Pipe {
                     self.peer(control(3, 0, 0));
                     return Ok(());
                 }
-                self.peer(self.request());
+                // The real OEM loader waits on locator metadata before RFS.
             }
             if p.kind == 1 {
+                if p.source.port == 67 {
+                    assert!(self.locator_advertised);
+                    assert_eq!(p.destination, qrtr::Address {node:0, port:88});
+                    let mut query = qmi::Builder::new(qmi::Kind::Request, 0x1234, 0x21);
+                    query.field(1, b"kernel/elf_loader")?;
+                    assert_eq!(p.body, servreg::domain_list(&query.finish())?);
+                    if self.locator_fault { return Err(Error::Uncertain); }
+                    self.locator_answered = true;
+                    self.peer(self.request());
+                    return Ok(());
+                }
+                assert!(self.locator_answered);
                 self.transfer_port = p.source.port;
                 if self.ports.last() != Some(&self.transfer_port) {
                     self.ports.push(self.transfer_port)
                 }
                 assert!((3..67).contains(&self.transfer_port));
                 let body = p.body;
-                if body[..2] == [0, 6] {
+                if body[..2] == [0, 5] {
+                    assert!(self.server_check);
+                    assert_eq!(&body[2..4], &[0,2]);
+                } else if body[..2] == [0, 6] {
                     self.peer(packet(1, if self.bad_port { 100 } else { 99 }, self.transfer_port, &[0, 4, 0, 0]));
                 } else if body[..2] == [0, 3] {
                     let block = u16::from_be_bytes([body[2], body[3]]) as usize;
@@ -273,7 +308,8 @@ fn actual_oem_full_transfer_then_real_advertisement_is_required() {
     assert_eq!(s.service, 0x45);
     assert_eq!(p.data, bytes);
     let o = b.firmware_observed();
-    assert!(o.advertised);
+    assert!(o.advertised && o.locator_advertised);
+    assert_eq!((o.locator_requests, o.locator_sent), (1, 1));
     assert_eq!((o.requests, o.finished, o.sent_bytes), (1, 1, 3035876));
 }
 #[test]
@@ -349,4 +385,35 @@ fn completed_file_without_service_advertisement_does_not_make_ready() {
     assert_eq!(p.data, &bytes[..52]);
     assert_eq!(b.firmware_observed().finished, 1);
     assert_eq!(b.server(), None);
+}
+
+#[test]
+fn partial_locator_publication_never_replays_or_makes_ready() {
+    let (mut b, reads, _) = boot(); let hashed=reads.load(Acquire);
+    let mut p=Pipe::new(false); p.locator_fault=true;
+    assert!(run(&mut b,&mut p).is_err());
+    assert_eq!(b.firmware_observed().locator_sent,0);
+    let before=p.tx.len(); assert_eq!(b.poll(&mut p),Err(Error::Uncertain));
+    assert_eq!(p.tx.len(),before); assert_eq!(b.server(),None);
+    assert_eq!(reads.load(Acquire),hashed); assert!(p.data.is_empty());
+}
+
+#[test]
+fn locator_advertisement_requires_an_actual_successful_publication_receipt() {
+    let (mut b, reads, _) = boot(); let hashed=reads.load(Acquire);
+    let mut p=Pipe::new(false); p.locator_ad_fault=true;
+    assert!(run(&mut b,&mut p).is_err()); let o=b.firmware_observed();
+    assert!(!o.locator_advertised); assert_eq!(o.locator_requests,0);
+    let before=p.tx.len(); assert_eq!(b.poll(&mut p),Err(Error::Uncertain));
+    assert_eq!(p.tx.len(),before); assert_eq!(b.server(),None); assert_eq!(reads.load(Acquire),hashed);
+}
+#[test]
+fn actual_fixed_wrq_is_observed_and_still_refused_without_asset_reads() {
+    let (mut b, reads, _) = boot(); let hashed=reads.load(Acquire);
+    let mut p=Pipe::new(false); p.server_check=true;
+    assert_eq!(run(&mut b,&mut p).unwrap(),None); let o=b.firmware_observed();
+    let request=o.last_request.unwrap();
+    assert_eq!((request.opcode,request.path,request.tsize),(2,rfs_request::Path::ServerCheck,Some(1)));
+    assert_eq!((o.requests,o.rejected,o.sent_bytes,o.finished),(1,1,0,0));
+    assert_eq!(b.server(),None); assert_eq!(reads.load(Acquire),hashed); assert!(p.data.is_empty());
 }

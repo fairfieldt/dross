@@ -41,7 +41,8 @@ support are broader than this Dross milestone needs.
 This establishes a concrete source-qualified missing host service, rather than
 a reason to extend a wait. At the diagnostic2 checkpoint the handset had not yet requested that file from
 a Dross TFTP server: that image published no such service. The subsequent
-software-qualified image adds it; hardware acceptance remains pending. RMTFS, PD-mapper or other
+software-qualified image adds it and physically published its advertisement,
+but received zero requests. RMTFS, PD-mapper or other
 modem prerequisites have not been ruled out by this evidence; add them only
 from an actual qualified dependency/request, not as blind bringup actions.
 
@@ -84,3 +85,12 @@ and no45 candidate. Authorized Android ADB returned in40.14s without manual
 recovery. This narrows the next investigation to source-qualified namespace
 handling or a prior modem dependency; neither a longer wait nor speculative
 additional services is justified by this result.
+
+The matching signed OEM loader also has a concrete earlier domain-locator
+gate: it requests `kernel/elf_loader`, matches `msm/modem/wlan_pd` and waits
+for success before the first RFS stat. [LOCATOR-PROPOSAL.md](LOCATOR-PROPOSAL.md)
+records reproducible binary/control-flow checks and the exact fixed metadata
+proposal. The pinned host publishes service64/version257/instance0 as raw0x101;
+TFTPraw1 remains correct. The locator source is integrated and software qualified; its first physical
+diagnostic is pending.
+It reports location metadata only, with no fabricated PD-UP or Ready state.

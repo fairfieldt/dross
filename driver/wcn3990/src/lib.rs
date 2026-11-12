@@ -46,3 +46,6 @@ pub mod transport;
 pub mod discovery;
 pub mod tftp;
 pub mod wlan_asset;
+
+pub mod servreg;
+pub mod rfs_request;
