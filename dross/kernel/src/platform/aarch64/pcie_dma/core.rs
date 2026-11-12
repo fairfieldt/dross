@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::{Error, dma};
-use super::config;
+use super::{config,trace::{Trace,Stage,Rule}};
 
 pub const GRANULE: u64 = 16 << 10;
 pub const SCOPE: u64 = 0x8112_0001;
@@ -67,22 +67,23 @@ pub trait Backend {
     /// Only charged, exclusively owned contiguous RAM; never views/pagers/MMIO.
     fn contiguous(memory: &Self::Memory, offset: u64, length: u64) -> Option<u64>;
 }
-struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool }
+struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, trace: &'a mut Trace }
 impl<'a, B: Backend> Access<'a, B> {
-    fn new(io: &'a mut B, lease: &'a Lease, closing_ok: bool) -> Result<Self, Error> {
+    fn new(io: &'a mut B, lease: &'a Lease, closing_ok: bool, trace: &'a mut Trace) -> Result<Self, Error> {
         let now = io.now();
-        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok })
+        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, trace })
     }
     fn tick(&mut self) -> Result<(), Error> {
         if !self.closing_ok && !self.lease.live() { return Err(Error::AccessDenied); }
         let now = self.io.now();
-        if now < self.last || now >= self.until { return Err(Error::TimedOut); }
+        if now < self.last || now >= self.until { self.trace.fail(Rule::Clock,None,self.until,u64::MAX,now,true);return Err(Error::TimedOut); }
         self.last = now;
         Ok(())
     }
     fn raw(&mut self, r: Register) -> Result<u32, Error> {
         self.tick()?;
-        let value = self.io.read(r)?;
+        let value = match self.io.read(r){Ok(value)=>value,Err(error)=>{self.trace.fail(Rule::Read,Some(r),0,0,0,false);return Err(error)}};
+        self.trace.observe(r,value);
         self.tick()?;
         Ok(value)
     }
@@ -91,6 +92,7 @@ impl<'a, B: Backend> Access<'a, B> {
         for (word, offset) in words.iter_mut().zip(POWER) {
             *word = self.raw(Register::Power(offset))?;
             if *word & 255 != 255 || *word & ((1 << 31) | (1 << 28) | (1 << 11) | (1 << 10)) != 0 {
+                self.trace.fail(Rule::Masked,Some(Register::Power(offset)),255,255|((1<<31)|(1<<28)|(1<<11)|(1<<10)),*word as u64,true);
                 return Err(Error::NotSupported);
             }
         }
@@ -100,20 +102,26 @@ impl<'a, B: Backend> Access<'a, B> {
         let power = self.power()?;
         for (offset, set, clear) in [(0x800, 1, 0), (0x804, 1, 0), (0x814, 1, 0), (0x208, 1, 4)] {
             let value = self.raw(Register::Port(offset))?;
-            if value == u32::MAX || value & set != set || value & clear != 0 { return Err(Error::Busy); }
-        }
-        for (rid, id, command) in [(0, 0x100c106b, 2), (0x100, 0x443314e4, 2), (0x101, 0x5f7114e4, 0)] {
-            if self.raw(Register::Config(rid, 0))? != id || self.raw(Register::Config(rid, 4))? & 0xffff != command {
-                return Err(Error::Busy);
+            if value == u32::MAX || value & set != set || value & clear != 0 {
+                self.trace.fail(if value==u32::MAX{Rule::NotAllOnes}else{Rule::Masked},Some(Register::Port(offset)),if value==u32::MAX{u32::MAX as u64}else{set as u64},(set|clear)as u64,value as u64,true);return Err(Error::Busy);
             }
         }
-        if self.raw(Register::Config(0, 0x18))? & 0xff_ffff != 0x010100 { return Err(Error::Busy); }
+        for (rid, id, command) in [(0, 0x100c106b, 2), (0x100, 0x443314e4, 2), (0x101, 0x5f7114e4, 0)] {
+            let found=self.raw(Register::Config(rid,0))?;
+            if found!=id{self.trace.fail(Rule::Equal,Some(Register::Config(rid,0)),id as u64,u32::MAX as u64,found as u64,true);return Err(Error::Busy)}
+            let found=self.raw(Register::Config(rid,4))?;
+            if found&0xffff!=command{self.trace.fail(Rule::Masked,Some(Register::Config(rid,4)),command as u64,0xffff,found as u64,true);return Err(Error::Busy)}
+        }
+        let found=self.raw(Register::Config(0,0x18))?;
+        if found&0xff_ffff!=0x010100{self.trace.fail(Rule::Masked,Some(Register::Config(0,0x18)),0x010100,0xff_ffff,found as u64,true);return Err(Error::Busy)}
         Ok(power)
     }
     fn read(&mut self, r: Register) -> Result<u32, Error> {
         let before = self.fixed()?;
         let value = self.raw(r)?;
-        if before != self.fixed()? { return Err(Error::Busy); }
+        let after=self.fixed()?;
+        if before!=after{for(i,(a,b))in before.iter().zip(after).enumerate(){if *a!=b{self.trace.fail(Rule::Equal,Some(Register::Power(POWER[i])),*a as u64,u32::MAX as u64,b as u64,true);break}}return Err(Error::Busy)}
+        self.trace.observe(r,value);
         Ok(value)
     }
     fn write_dart(&mut self, offset: u16, value: u32) -> Result<(), Error> {
@@ -121,11 +129,14 @@ impl<'a, B: Backend> Access<'a, B> {
         let before = self.fixed()?;
         self.tick()?;
         self.io.barrier();
-        self.io.store(Register::Dart(offset), value)?;
+        self.trace.attempted();
+        if let Err(error)=self.io.store(Register::Dart(offset),value){self.trace.fail(Rule::Write,Some(Register::Dart(offset)),value as u64,u32::MAX as u64,0,false);return Err(error)}
         self.tick()?;
-        if before != self.fixed()? { return Err(Error::Busy); }
+        let after=self.fixed()?;
+        if before!=after{for(i,(a,b))in before.iter().zip(after).enumerate(){if *a!=b{self.trace.fail(Rule::Equal,Some(Register::Power(POWER[i])),*a as u64,u32::MAX as u64,b as u64,true);break}}return Err(Error::Busy)}
         Ok(())
     }
+    fn expect(&mut self,r:Register,expected:u32,mask:u32,error:Error)->Result<(),Error>{let found=self.read(r)?;if found&mask!=expected{self.trace.fail(if mask==u32::MAX{Rule::Equal}else{Rule::Masked},Some(r),expected as u64,mask as u64,found as u64,true);return Err(error)}Ok(())}
     fn flush(&mut self) -> Result<(), Error> {
         self.write_dart(0x80, 0x100)?; // FLUSH_SID, exact owned SID0.
         while self.read(Register::Dart(0x80))? & (1 << 31) != 0 {}
@@ -134,6 +145,7 @@ impl<'a, B: Backend> Access<'a, B> {
     }
 }
 impl<B: Backend> config::Read for Access<'_, B> {
+    fn refused(&mut self,rid:u16,offset:u16,expected:u32,mask:u32,observed:u32){self.trace.fail(if mask==u32::MAX{Rule::Equal}else{Rule::Masked},Some(Register::Config(rid,offset)),expected as u64,mask as u64,observed as u64,true)}
     fn config32(&mut self, rid: u16, offset: u16) -> Result<u32, Error> {
         if (rid != 0 && !(0x100..=0x1ff).contains(&rid)) || offset > 0xffc || offset % 4 != 0 {
             return Err(Error::AccessDenied);
@@ -145,38 +157,52 @@ impl<B: Backend> config::Read for Access<'_, B> {
 struct Snapshot { config: config::Manifest, enables: Vec<u32>, tcr: Vec<u32>, ttbr: Vec<u32>, routes: [u32; 64] }
 impl Snapshot {
     fn read<B: Backend>(a: &mut Access<'_, B>, profile: Profile, geometry: Geometry) -> Result<Self, Error> {
-        let config = config::inspect(a)?;
+        a.trace.snapshot();a.trace.stage(Stage::ConfigFirst);
+        let config = config::inspect(a)?;a.trace.stage(Stage::Parameters);
         for (i, value) in profile.params.into_iter().enumerate() {
-            if a.read(Register::Dart(i as u16 * 4))? != value { return Err(Error::NotSupported); }
+            a.expect(Register::Dart(i as u16*4),value,u32::MAX,Error::NotSupported)?;
         }
-        if a.read(Register::Dart(0x200))? != 0 || a.read(Register::Dart(0x208))? != 0
-            || a.read(Register::Dart(0x80))? & (1 << 31) != 0
-            || a.read(Register::Dart(0x100))? & (1 << 31) != 0 { return Err(Error::Busy); }
+        a.trace.stage(Stage::Protection);
+        a.expect(Register::Dart(0x200),0,u32::MAX,Error::Busy)?;a.expect(Register::Dart(0x208),0,u32::MAX,Error::Busy)?;
+        a.expect(Register::Dart(0x80),0,1<<31,Error::Busy)?;a.expect(Register::Dart(0x100),0,1<<31,Error::Busy)?;
         // Stale invalid error/FAR and completed TLB opcode residues are not
         // normalized to zero, acknowledged, or promoted into a drain receipt.
-        for offset in [0x124, 0x128, 0x168] {
-            if a.read(Register::Port(offset))? != 0 { return Err(Error::Busy); }
-        }
+        a.trace.stage(Stage::Routes);
+        for offset in [0x124,0x128,0x168]{a.expect(Register::Port(offset),0,u32::MAX,Error::Busy)?;}
         let mut routes = [0; 64];
         for (i, value) in routes.iter_mut().enumerate() {
             *value = a.read(Register::Port(0x828 + i as u16 * 4))?;
-            if *value & (1 << 31) != 0 { return Err(Error::Busy); }
+            if *value&(1<<31)!=0{a.trace.fail(Rule::Masked,Some(Register::Port(0x828+i as u16*4)),0,1<<31,*value as u64,true);return Err(Error::Busy)}
         }
         let (mut enables, mut tcr, mut ttbr) = (Vec::new(), Vec::new(), Vec::new());
         enables.try_reserve_exact(geometry.sids.div_ceil(32)).map_err(|_| Error::NoMemory)?;
         tcr.try_reserve_exact(geometry.sids).map_err(|_| Error::NoMemory)?;
         ttbr.try_reserve_exact(geometry.sids).map_err(|_| Error::NoMemory)?;
+        a.trace.stage(Stage::Streams);
         for i in 0..geometry.sids.div_ceil(32) { enables.push(a.read(Register::Dart(0xc00 + i as u16 * 4))?); }
         for i in 0..geometry.sids {
             tcr.push(a.read(Register::Dart(0x1000 + i as u16 * 4))?);
             ttbr.push(a.read(Register::Dart(0x1400 + i as u16 * 4))?);
         }
-        if config != config::inspect(a)? { return Err(Error::Busy); }
+        a.trace.stage(Stage::ConfigRepeat);let repeated=config::inspect(a)?;
+        if config!=repeated{a.trace.manifests(&config,&repeated);return Err(Error::Busy)}
         Ok(Self { config, enables, tcr, ttbr, routes })
     }
     fn inactive(&self) -> bool {
         self.enables.iter().all(|v| *v == 0) && self.tcr.iter().all(|v| *v == 1)
             && self.ttbr.iter().all(|v| *v == 0)
+    }
+    fn inactive_refusal(&self,t:&mut Trace){
+        for(values,base,expected)in[(&self.enables,0xc00,0),(&self.tcr,0x1000,1),(&self.ttbr,0x1400,0)]{
+            for(i,&value)in values.iter().enumerate(){if value!=expected{t.fail(Rule::Equal,Some(Register::Dart(base+i as u16*4)),expected as u64,u32::MAX as u64,value as u64,true);return}}
+        }
+    }
+    fn owned_refusal(&self,old:&Self,root:u32,t:&mut Trace){
+        if self.config!=old.config{t.manifests(&old.config,&self.config);return}
+        for(i,(&expected,&value))in old.routes.iter().zip(&self.routes).enumerate(){if value!=expected{t.fail(Rule::Equal,Some(Register::Port(0x828+i as u16*4)),expected as u64,u32::MAX as u64,value as u64,true);return}}
+        for(i,&value)in self.tcr.iter().enumerate(){if value!=1{t.fail(Rule::Equal,Some(Register::Dart(0x1000+i as u16*4)),1,u32::MAX as u64,value as u64,true);return}}
+        for(i,&value)in self.enables.iter().enumerate(){let expected=u32::from(i==0);if value!=expected{t.fail(Rule::Equal,Some(Register::Dart(0xc00+i as u16*4)),expected as u64,u32::MAX as u64,value as u64,true);return}}
+        for(i,&value)in self.ttbr.iter().enumerate(){let expected=if i==0{root}else{0};if value!=expected{t.fail(Rule::Equal,Some(Register::Dart(0x1400+i as u16*4)),expected as u64,u32::MAX as u64,value as u64,true);return}}
     }
     fn owned(&self, old: &Self, root: u32) -> bool {
         self.config == old.config && self.routes == old.routes && self.tcr.iter().all(|v| *v == 1)
@@ -208,21 +234,23 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>> }
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new() } }
+    pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
     pub fn counts(&self) -> (usize, usize, u64) { self.state.as_ref().map_or((0, 0, 0), |s| (s.tables.len(), s.mappings.len(), s.bytes)) }
     fn authorize(&self, lease: &Lease) -> Result<(), Error> {
         if !lease.live() || self.owner != lease.owner || self.epoch != lease.epoch { Err(Error::AccessDenied) } else { Ok(()) }
     }
     pub fn claim(&mut self, lease: &Lease) -> Result<(), Error> {
-        if self.phase != Phase::Fresh { return Err(Error::Busy); }
+        self.trace.begin(Stage::Claim);
+        if self.phase!=Phase::Fresh{self.trace.fail(Rule::Phase,None,Phase::Fresh as u64,u64::MAX,self.phase as u64,true);return Err(Error::Busy)}
         if lease.owner == 0 || lease.epoch != 1 || !lease.live() { return Err(Error::AccessDenied); }
         self.owner = lease.owner; self.epoch = lease.epoch; self.phase = Phase::Preparing;
         let result = self.claim_inner(lease);
         if result.is_err() || !lease.live() {
-            self.seal(lease);
+            self.trace.returned();self.seal(lease);
             if self.state.as_ref().is_some_and(|s| !s.published) { self.state.take(); }
             return result.and(Err(Error::AccessDenied));
         }
@@ -237,9 +265,10 @@ impl<B: Backend> Engine<B> {
         state.mappings.try_reserve_exact(MAX_MAPS).map_err(|_| Error::NoMemory)?;
         self.state = Some(state);
         let state = self.state.as_mut().unwrap();
-        let mut a = Access::new(&mut self.backend, lease, false)?;
+        let mut a = Access::new(&mut self.backend, lease, false,&mut self.trace)?;
         let baseline = Snapshot::read(&mut a, self.profile, geometry)?;
-        if !baseline.inactive() { return Err(Error::Busy); }
+        a.trace.stage(Stage::Inactive);
+        if !baseline.inactive(){baseline.inactive_refusal(a.trace);return Err(Error::Busy)}
         state.baseline = Some(baseline);
         let table = a.io.table(usize::MAX, 1 << geometry.pa)?;
         let physical = B::table_physical(&table);
@@ -249,7 +278,7 @@ impl<B: Backend> Engine<B> {
         let root = u32::try_from(physical >> 12).map_err(|_| Error::OutOfRange)? | 1;
         state.tables.push(table);
         // Custody and full reservation precede the first attempted store.
-        state.published = true;
+        state.published = true;a.trace.stage(Stage::Install);
         a.write_dart(0xc20, 1)?;
         a.write_dart(0x1000, 0)?;
         a.flush()?;
@@ -258,11 +287,12 @@ impl<B: Backend> Engine<B> {
         a.write_dart(0xc00, 1)?;
         a.flush()?;
         let after = Snapshot::read(&mut a, self.profile, geometry)?;
-        if !after.owned(state.baseline.as_ref().unwrap(), root) { return Err(Error::Busy); }
+        a.trace.stage(Stage::Owned);
+        if !after.owned(state.baseline.as_ref().unwrap(),root){after.owned_refusal(state.baseline.as_ref().unwrap(),root,a.trace);return Err(Error::Busy)}
         a.tick()
     }
     pub fn map(&mut self, lease: &Lease, memory: B::Memory, offset: u64, length: u64, iova: u64, flags: u64) -> Result<(), Error> {
-        self.authorize(lease)?;
+        self.trace.begin(Stage::Map);self.authorize(lease)?;
         if self.phase != Phase::Active { return Err(Error::AccessDenied); }
         if length == 0 || (offset | length | iova) % GRANULE != 0 || iova < GRANULE
             || iova.checked_add(length).is_none_or(|v| v > MSI_START)
@@ -285,10 +315,11 @@ impl<B: Backend> Engine<B> {
         state.mappings.push(Mapping { _memory: memory, iova, length });
         state.bytes += length;
         let result = (|| {
-            let mut a = Access::new(&mut self.backend, lease, false)?;
+            let mut a = Access::new(&mut self.backend, lease, false,&mut self.trace)?;
             let before = Snapshot::read(&mut a, self.profile, geometry)?;
             let root = u32::try_from(B::table_physical(&state.tables[0]) >> 12).map_err(|_| Error::OutOfRange)? | 1;
-            if !before.owned(state.baseline.as_ref().unwrap(), root) { return Err(Error::Busy); }
+            a.trace.stage(Stage::Owned);
+            if !before.owned(state.baseline.as_ref().unwrap(),root){before.owned_refusal(state.baseline.as_ref().unwrap(),root,a.trace);return Err(Error::Busy)}
             for table in added {
                 let physical = B::table_physical(&table);
                 if physical % GRANULE != 0 || physical.checked_add(GRANULE).is_none_or(|v| v > 1 << geometry.pa) { return Err(Error::OutOfRange); }
@@ -309,22 +340,23 @@ impl<B: Backend> Engine<B> {
             }
             a.flush()?;
             let after = Snapshot::read(&mut a, self.profile, geometry)?;
-            if !after.owned(state.baseline.as_ref().unwrap(), root) { return Err(Error::Busy); }
+            a.trace.stage(Stage::Owned);
+        if !after.owned(state.baseline.as_ref().unwrap(),root){after.owned_refusal(state.baseline.as_ref().unwrap(),root,a.trace);return Err(Error::Busy)}
             a.tick()
         })();
-        if result.is_err() || !lease.live() { self.seal(lease); return result.and(Err(Error::AccessDenied)); }
+        if result.is_err() || !lease.live() { self.trace.returned();self.seal(lease); return result.and(Err(Error::AccessDenied)); }
         Ok(())
     }
     pub fn unmap(&self, lease: &Lease) -> Result<(), Error> { self.authorize(lease)?; Err(Error::NotSupported) }
     pub fn seal(&mut self, lease: &Lease) {
         if self.owner != lease.owner || self.epoch != lease.epoch { return; }
         if self.phase == Phase::Sealed { return; }
-        self.phase = Phase::Sealed;
+        self.phase = Phase::Sealed;self.trace.stage(Stage::Seal);
         if !self.state.as_ref().is_some_and(|s| s.published) { return; }
         // No translation flush, endpoint/host command, IRQ ACK or reclamation.
         // If power/clock is uncertain, keep all custody without speculative I/O.
         let _ = (|| {
-            let mut a = Access::new(&mut self.backend, lease, true)?;
+            let mut a = Access::new(&mut self.backend, lease, true,&mut self.trace)?;
             a.write_dart(0xc20, 1)?;
             a.write_dart(0x1000, 0)?;
             Ok::<(), Error>(())

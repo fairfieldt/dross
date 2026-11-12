@@ -29,9 +29,11 @@ pub fn handle_fault(source:u32)->bool{
 }
 pub struct View(owner::View<Native>);
 impl View{
-    pub fn create(p:&Arc<Process>,device:u64)->Result<Self,Error>{owner::View::create(GROUP.get().ok_or(Error::NotFound)?,p,device).map(Self)}
+    pub fn create(p:&Arc<Process>,device:u64)->Result<Self,Error>{
+        match owner::View::create_diagnosed(GROUP.get().ok_or(Error::NotFound)?,p,device){Ok(view)=>Ok(Self(view)),Err((error,trace))=>{report("create",error,trace);Err(error)}}
+    }
     pub fn authorize(&self,p:&Process)->Result<(),Error>{self.0.authorize(p)}
-    pub fn map(&self,p:&Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{self.0.map(p,m,o,l,i,f)}
+    pub fn map(&self,p:&Process,m:Arc<Memory>,o:u64,l:u64,i:u64,f:u64)->Result<(),Error>{match self.0.map_diagnosed(p,m,o,l,i,f){Ok(())=>Ok(()),Err((error,trace))=>{report("map",error,trace);Err(error)}}}
     pub fn close_for(&self,p:&Process){self.0.close_for(p)}
 }
 
@@ -68,4 +70,10 @@ impl Backend for Native {
     fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);unsafe{((mem::virt(t.physical)+index as u64*8)as*mut u64).write_volatile(value)}}
     fn barrier(&mut self){unsafe{asm!("dsb sy",options(nostack,preserves_flags))}}
     fn contiguous(m:&Arc<Memory>,offset:u64,length:u64)->Option<u64>{m.owned_contiguous_dma_range(offset,length)}
+}
+
+/// Native callers invoke this after owner::Group's Engine guard is gone. IRQ
+/// fault/death paths never call it. One bounded line; no register reread/dump.
+fn report(operation:&str,error:Error,t:super::trace::Trace){
+    if let Some(r)=t.first{crate::println!("pcie-dma-refuse op={} error={:?} stage={:?} snap={} rule={:?} reg={:?} values={} expected={:#x} mask={:#x} observed={:#x} stores_first={} stores_total={}",operation,error,r.stage,r.snapshot,r.rule,r.register,r.values as u8,r.expected,r.mask,r.observed,r.stores,t.attempts);}
 }

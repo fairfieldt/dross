@@ -8,13 +8,15 @@ publication method, and records all commands and source identities. Native MMIO
 is replaced by a CPU backend. The hosted bootstrap uses ordinary RAM channel
 and resource doubles; it does not register a hardware group.
 
-The29 host tests include complete256-slot inventory, malformed status/graph
+The36 host tests include complete256-slot inventory, malformed status/graph
 and capability rejection, PA/aperture/table walks, actual Account retention,
 post-PTE error, owner death/close/fault, and reentrant close at the operation's
-last success. Two generated negative controls must fail independently when
-post-unlock repair or pre-publication backing custody is removed. AArch64,
+last success. Four generated negative controls must fail independently when
+post-unlock repair or pre-publication backing custody is removed, or when a generated candidate masks raw root PCI status. The diagnostic matrix executes actual immutable365 source and compares admission, every MMIO read/store, clock calls and Account custody across15 cases. AArch64,
 x86 and RISC-V kernel checks use task-owned caches; RISC-V builds its own real
 init. No guest, hardware, new opcode, runtime selector or timing claim is used.
 
 After review consumers finish, delete the task Cargo directories, generated
 control source and init ELF. Retain primary logs/receipts and source in Git.
+
+Rejected owner calls and reporters also run while their same-context Engine Gate is held. try_lock returns explicit unavailable evidence; a generated blocking-report control fails within500ms without hanging qualification.
