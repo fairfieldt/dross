@@ -411,3 +411,23 @@ fn low_stack_keeps_byte_copies_masked_and_intact() {
         FOREIGN.store(false, Ordering::Release);
     }
 }
+
+#[test]
+fn unsupported_or_wrong_cpu_urgent_fiq_stops_without_ordinary_work() {
+    for cpu in [0, 1, 64, u32::MAX] {
+        reset();
+        cpu::set(cpu);
+        // The valid CPU has no recognized source; other CPUs must stop before
+        // reading a source or indexing the per-CPU timer/barrier arrays.
+        let stopped = std::panic::catch_unwind(|| aic::run(true)).unwrap_err();
+        assert!(stopped.is::<cpu::TerminalStop>());
+        assert_eq!(DAIF.load(Ordering::Acquire) & 0xc0, 0xc0);
+        assert_eq!(ORDINARY.load(Ordering::Acquire), 0);
+        assert_eq!(ACKS.load(Ordering::Acquire), 0);
+        assert_eq!(RESCHED.load(Ordering::Acquire), 0);
+    }
+    reset();
+    // Ordinary FIQ diagnostics retain their previous behavior.
+    let ordinary = std::panic::catch_unwind(|| aic::run(false)).unwrap_err();
+    assert!(!ordinary.is::<cpu::TerminalStop>());
+}

@@ -36,7 +36,7 @@ def main():
   controls.append({'name':name,'test':test,'sources':{str(p.relative_to(work)):sha(p)for p in directory.rglob('*')if p.is_file()}})
   run(name,['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo',test,'--','--exact','--test-threads=1'],env={'CUTOFF_LATENCY_SOURCES':str(directory)},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
  try:
-  run('host',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],marker='51 passed; 0 failed')
+  run('host',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],marker='52 passed; 0 failed')
   control('late-publish','platform/aarch64/audio_cutoff/pending.rs','''        self.publish(entry_ns);
         // Store/load handshake with notify_pending after the owner unlocks.
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -53,6 +53,7 @@ def main():
   directory=work/'controls/no-copy-window';p=directory/'memory.rs';p.parent.mkdir(parents=True);text=(ROOT/'dross/kernel/src/memory.rs').read_text();assert text.count('let _cutoff=crate::irq::cutoff_window();')==3;p.write_text(text.replace('let _cutoff=crate::irq::cutoff_window();','let _cutoff=();'))
   controls.append({'name':'no-copy-window','sources':{str(p.relative_to(work)):sha(p)}})
   run('no-copy-window',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','tests::actual_ram_byte_loops_keep_bytes_and_deliver_only_cutoff_inside_foreign_lock','--','--exact','--test-threads=1'],env={'CUTOFF_LATENCY_SOURCES':str(directory)},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
+  control('urgent-formatting','platform/aarch64/aic.rs','if urgent && !handled {','if false {','tests::unsupported_or_wrong_cpu_urgent_fiq_stops_without_ordinary_work')
   control('misclassify-context','platform/aarch64/fiq.rs','pstate & 0xf == 5 && pstate & (1 << 7) != 0','false','tests::masked_copy_scope_expiry_does_not_enter_scheduler_or_foreign_lock')
   control('callback-window','mem/address_space.rs','''            // The callback may wake an indirect Waiter; its stack is not a closed leaf.
             return Ok(with_sum(|| f(ptr as *mut u8)));''','''            return Ok(with_sum(|| { let _cutoff=crate::irq::cutoff_window(); f(ptr as *mut u8) }));''','tests::actual_usercopy_callbacks_stay_masked_even_for_valid_ram')
