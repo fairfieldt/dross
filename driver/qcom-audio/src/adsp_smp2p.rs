@@ -86,6 +86,22 @@ pub fn outbound_image() -> [u8; ITEM_BYTES] {
     b[20..33].copy_from_slice(b"master-kernel");
     b
 }
+/// Version/features word of `outbound_image`: version 1, SSR_ACK offered.
+pub const OUTBOUND_WORD: u32 = 0x101;
+/// Linux v6.12 qcom_smp2p_negotiate (`out->features &= in->features`) and R11
+/// smp2p_do_negotiation: once the peer has published version 1, the outbound
+/// features become the common subset. A peer that waits for equal feature
+/// words would otherwise never finish negotiating or create slave-kernel.
+/// Returns the word to publish at offset 4 when it differs from `current`.
+pub fn negotiated_word(current: u32, peer: &Snapshot) -> Option<u32> {
+    let word = (current & 0xff) | ((((current >> 8) & peer.features) & SSR_ACK) << 8);
+    (word != current).then_some(word)
+}
+/// Peer slave-kernel bits (R11 qcom,gpio-err-fatal/err-ready/proxy-unvote/stop-ack).
+pub const FATAL: u32 = 1 << 0;
+pub const READY: u32 = 1 << 1;
+pub const HANDOVER: u32 = 1 << 2;
+pub const STOP_ACK: u32 = 1 << 3;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Effects {
     pub rising: u32,
@@ -279,6 +295,19 @@ mod tests {
         unsafe { r.authenticated(2) }.unwrap();
         assert_eq!(r.observe(2, Some(peer(1, 0)), 0), Err(Error::Uncertain));
         assert!(r.observe(2, Some(peer(2, 1)), 0).is_err());
+    }
+    #[test]
+    fn features_negotiate_to_the_common_subset_once() {
+        let out = outbound_image();
+        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), OUTBOUND_WORD);
+        assert_eq!(negotiated_word(OUTBOUND_WORD, &peer(0, 0)), None);
+        let plain = Snapshot { features: 0, ..peer(0, 0) };
+        assert_eq!(negotiated_word(OUTBOUND_WORD, &plain), Some(1));
+        assert_eq!(negotiated_word(1, &plain), None);
+        // Features never grow back after narrowing, and unknown peer bits are ignored.
+        assert_eq!(negotiated_word(1, &Snapshot { features: 0xff_ffff, ..peer(0, 0) }), None);
+        assert_eq!(negotiated_word(OUTBOUND_WORD, &Snapshot { features: 0xfe, ..peer(0, 0) }), Some(1));
+        assert_eq!(READY | FATAL, 3);
     }
     #[test]
     fn wrong_epoch_cannot_auth_or_observe() {

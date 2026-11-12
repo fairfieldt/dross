@@ -5,7 +5,7 @@ use super::*;
 use crate::board::qcom_adsp_prepare::StartCustody;
 use dross_abi::Error;
 use qcom_audio::adsp_smp2p::{self as edge,Snapshot};
-pub(crate) struct Session { mapping:Arc<Mapping>, host:Item, remote:Option<Item>, out_flags:u32 }
+pub(crate) struct Session { mapping:Arc<Mapping>, host:Item, remote:Option<Item>, out_flags:u32, out_word:u32 }
 fn error(_:wlan::Error)->Error{Error::InvalidArgs}
 fn with_metadata<T>(mapping:&Arc<Mapping>,custody:&StartCustody,f:impl FnOnce(&[u8],&[core::ops::Range<usize>],wcn3990::smem::Partition)->Result<T,Error>)->Result<T,Error>{
     custody.verify()?;
@@ -36,7 +36,7 @@ impl Session {
             if part.item_sparse(data,valid,edge::OUTBOUND_ITEM).map_err(error)?.is_some(){return Err(Error::Busy)}
             let plan=part.plan_allocation_sparse(data,valid,edge::OUTBOUND_ITEM,edge::ITEM_BYTES).map_err(error)?;
             let remote=part.item_sparse(data,valid,edge::INBOUND_ITEM).map_err(error)?;
-            if remote.is_some_and(|r|r.cached||r.size!=edge::ITEM_BYTES){return Err(Error::NotSupported)}
+            if remote.is_some_and(|r|r.cached||r.size<edge::ITEM_BYTES){return Err(Error::NotSupported)}
             let image=edge::outbound_image();
             // No version/public frontier until all payload and allocation
             // metadata is visible. The 4B allocation padding is zero too.
@@ -55,7 +55,7 @@ impl Session {
             if mapping.read(plan.publish_offset).map_err(error)?!=plan.new_free{return Err(Error::Busy)}
             Ok((Item{offset:plan.data.start,size:edge::ITEM_BYTES,cached:false},remote))
         })?;
-        let session=Self{mapping,host,remote,out_flags:0};
+        let session=Self{mapping,host,remote,out_flags:0,out_word:edge::OUTBOUND_WORD};
         session.kick(custody)?;
         Ok(session)
     }
@@ -70,7 +70,9 @@ impl Session {
             let host=part.item_sparse(data,valid,edge::OUTBOUND_ITEM).map_err(error)?.ok_or(Error::Busy)?;
             if host!=self.host{return Err(Error::Busy)}
             let item=part.item_sparse(data,valid,edge::INBOUND_ITEM).map_err(error)?;
-            if item.is_some_and(|r|r.cached||r.size!=edge::ITEM_BYTES){return Err(Error::NotSupported)}
+            // Linux qcom_smp2p reads the peer item without a size check; the peer may
+            // round its allocation up, so accept any item that holds 16 entries.
+            if item.is_some_and(|r|r.cached||r.size<edge::ITEM_BYTES){return Err(Error::NotSupported)}
             Ok(item)
         })?;Ok(())
     }
@@ -98,6 +100,17 @@ impl Session {
     }
 
     pub(crate) fn flags(&self)->u32{self.out_flags}
+    /// Narrow the outbound features to the peer's once it has published
+    /// (Linux qcom_smp2p_negotiate), then kick so the peer sees equal words.
+    pub(crate) fn negotiate(&mut self,custody:&StartCustody,peer:&Snapshot)->Result<(),Error>{
+        let Some(word)=edge::negotiated_word(self.out_word,peer) else{return Ok(())};
+        custody.verify()?;
+        // Exclusively owned new host429 data: version stays 1, only features change.
+        unsafe{((self.mapping.base+self.host.offset as u64+4)as *mut u32).write_volatile(word.to_le())};
+        barrier();self.out_word=word;
+        crate::println!("qcom-adsp-start: peer443 features {:#x}; host429 narrowed to {:#x}",peer.features,word>>8);
+        self.kick(custody)
+    }
     pub(crate) fn acknowledge(&mut self,custody:&StartCustody,flags:u32)->Result<(),Error>{
         custody.verify()?;
         if flags&!2!=0{return Err(Error::InvalidArgs)}

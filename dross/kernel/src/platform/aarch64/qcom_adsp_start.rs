@@ -5,7 +5,33 @@ use crate::{memory::Memory,process::Process,resource::{Resource,Kind},account::C
 use alloc::{sync::Arc,vec::Vec};
 use core::{cell::UnsafeCell,mem::ManuallyDrop,sync::atomic::{AtomicBool,Ordering}};
 use dross_abi::Error;
-use qcom_audio::{adsp::{Firmware},adsp_load::{self,Stager,Progress},adsp_smp2p::Receiver};
+use qcom_audio::{adsp::{Firmware},adsp_load::{self,Stager,Progress},adsp_smp2p::{self as edge,Receiver,Snapshot}};
+/// R11 subsystem_restart wait_for_err_ready: 10 s (Linux qcom_q6v5_pas: 5 s).
+const READY_BUDGET_NS:u64=10_000_000_000;
+/// Stop polling this long before the lifecycle guard expires.
+const END_MARGIN_NS:u64=100_000_000;
+/// After the ready bit, keep watching fatal/watchdog/restart this long.
+const WATCH_NS:u64=500_000_000;
+/// Poll period: lets the DSP take the SMEM lock between our TOC reads.
+const POLL_NS:u64=1_000_000;
+/// Backstops if the clock stalls: polls, and spins per pause.
+const MAX_POLLS:u32=20_000;
+const PACE_SPINS:u32=2_000_000;
+fn ms(ns:u64)->u64{ns/1_000_000}
+fn pace(from:u64){
+    let until=from.saturating_add(POLL_NS);
+    for _ in 0..PACE_SPINS{if crate::time::now_ns()>=until{break}core::hint::spin_loop()}
+}
+struct Watch{polls:u32,transient:u32,last:Option<Snapshot>,ready_at:Option<u64>}
+/// Compact peer item 443 state for the console.
+struct Peer(Option<Snapshot>);
+impl core::fmt::Display for Peer{
+    fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result{
+        let Some(s)=self.0 else{return f.write_str("peer443 absent")};
+        let Some(v)=s.slave_kernel else{return write!(f,"peer443 without slave-kernel, entries={} flags={:#x}",s.valid_entries,s.flags)};
+        write!(f,"slave-kernel={:#x} (fatal={} ready={} handover={}) flags={:#x} features={:#x}",v,(v&edge::FATAL!=0) as u8,(v&edge::READY!=0) as u8,(v&edge::HANDOVER!=0) as u8,s.flags,s.features)
+    }
+}
 use spin::Mutex;
 struct Platform{mapping:crate::paging::adsp::Admission,irqs:qcom_adsp_irqs::Admission}
 static PLATFORM:Mutex<Option<Platform>>=Mutex::new(None);
@@ -57,50 +83,80 @@ impl RunningSession{
             inner.smem=Some(crate::paging::adsp::map_smem(&mapping,&*inner.custody)?);
             inner.irqs=Some(qcom_adsp_irqs::Owned::claim(&irq_admission,||inner.custody.verify())?);
             inner.phase=Phase::Mapped;
-            crate::println!("qcom-adsp-start: fixed NC/NX mapping and masked IRQ custody elapsed_ns={} remaining_ns={}",crate::time::now_ns().saturating_sub(started),inner.custody.deadline()?.saturating_sub(crate::time::now_ns()));
+            crate::println!("qcom-adsp-start: image and SMEM mapped, 3 LPASS IRQs held masked in {} ms; lifecycle left {} ms",ms(crate::time::now_ns().saturating_sub(started)),ms(inner.custody.deadline()?.saturating_sub(crate::time::now_ns())));
             let load_start=crate::time::now_ns();
             let mut stager=Stager::new(inner.firmware.clone());
             let mut ops=LoadOps{custody:&inner.custody,image:inner.image.as_ref().ok_or(Error::Busy)?};
             while stager.step(&mut ops).map_err(load_error)?!=Progress::Complete{}
             inner.phase=Phase::Loaded;
             self.check(&inner)?;
-            crate::println!("qcom-adsp-start: exact13 LOADs {} bytes readback matched; gaps/hash untouched elapsed_ns={} remaining_ns={}",stager.written(),crate::time::now_ns().saturating_sub(load_start),inner.custody.deadline()?.saturating_sub(crate::time::now_ns()));
+            crate::println!("qcom-adsp-start: loaded 13 segments, {} bytes, read back equal in {} ms; lifecycle left {} ms",stager.written(),ms(crate::time::now_ns().saturating_sub(load_start)),ms(inner.custody.deadline()?.saturating_sub(crate::time::now_ns())));
             inner.edge=Some(qcom_mss_smem::adsp::Session::create(inner.smem.as_ref().ok_or(Error::Busy)?,&inner.custody)?);
             let baseline={let Inner{edge,custody,..}=&mut*inner;edge.as_mut().ok_or(Error::Busy)?.snapshot(custody)?};
             inner.receiver=Some(unsafe{Receiver::before_auth(1,baseline)}.map_err(|_|Error::InvalidArgs)?);
             inner.phase=Phase::HostPublished;
             self.check(&inner)?;
-            crate::println!("qcom-adsp-start: new host429 published; fresh peer443 baseline {:?}; original lifecycle remaining_ns={}",baseline,inner.custody.deadline()?.saturating_sub(crate::time::now_ns()));
+            crate::println!("qcom-adsp-start: SMP2P host429 published, peer443 before auth: {}; lifecycle left {} ms",Peer(baseline),ms(inner.custody.deadline()?.saturating_sub(crate::time::now_ns())));
             // SAFETY: exact immutable LOAD completed/readback, new host429 and
             // captured baseline, all three owned masked sources verified above;
             // all mapping/allocator/hardware/registry locks are released.
+            let auth_start=crate::time::now_ns();
             inner.auth=Some(unsafe{inner.custody.auth()}?);
             inner.phase=Phase::Authenticated;
             unsafe{inner.receiver.as_mut().ok_or(Error::Busy)?.authenticated(1)}.map_err(|_|Error::AccessDenied)?;
             let ready_start=crate::time::now_ns();
-            for _ in 0..1_000_000u32{
+            let deadline=inner.custody.deadline()?;
+            crate::println!("qcom-adsp-start: AuthAndReset ok in {} ms; waiting for ready, lifecycle left {} ms",ms(ready_start.saturating_sub(auth_start)),ms(deadline.saturating_sub(ready_start)));
+            // Linux waits 5 s for the ready bit, R11 10 s. End before the
+            // lifecycle guard does, so this loop reports what it saw.
+            let ready_end=ready_start.saturating_add(READY_BUDGET_NS).min(deadline.saturating_sub(END_MARGIN_NS));
+            let mut watch=Watch{polls:0,transient:0,last:None,ready_at:None};
+            loop{
+                let now=crate::time::now_ns();
+                if let Some(at)=watch.ready_at{
+                    if now>=at.saturating_add(WATCH_NS)||now>=ready_end||watch.polls>=MAX_POLLS{break}
+                }else if now>=ready_end||watch.polls>=MAX_POLLS{
+                    let pending=inner.irqs.as_ref().ok_or(Error::Busy)?.pending_snapshot()?;
+                    crate::println!("qcom-adsp-start: no ready bit after {} ms: {}; irq wdog/smp2p/glink={}/{}/{} retries={} polls={}",ms(now.saturating_sub(ready_start)),Peer(watch.last),pending[0] as u8,pending[1] as u8,pending[2] as u8,watch.transient,watch.polls);
+                    return Err(Error::TimedOut)
+                }
+                watch.polls+=1;
+                if inner.irqs.as_ref().ok_or(Error::Busy)?.pending_snapshot()?[0]{
+                    crate::println!("qcom-adsp-start: ADSP watchdog IRQ pending after {} ms: {}",ms(now.saturating_sub(ready_start)),Peer(watch.last));
+                    return Err(Error::Busy)
+                }
                 self.check(&inner)?;
                 let Inner{edge,custody,receiver,..}=&mut*inner;
                 let edge=edge.as_mut().ok_or(Error::Busy)?;
-                let snapshot=edge.snapshot(custody)?;
+                // Busy here is SMEM lock contention with the booting DSP, or its
+                // header changing during the copy: poll again.
+                let snapshot=match edge.snapshot(custody){Ok(s)=>s,Err(Error::Busy)=>{watch.transient+=1;pace(now);continue}Err(e)=>return Err(e)};
+                if let Some(peer)=&snapshot{watch.last=Some(*peer);edge.negotiate(custody,peer)?;}
                 let receiver=receiver.as_mut().ok_or(Error::Busy)?;
-                let effects=receiver.observe(1,snapshot,edge.flags()).map_err(|_|Error::AccessDenied)?;
-                if effects.restart{return Err(Error::Busy)}
+                let effects=match receiver.observe(1,snapshot,edge.flags()){
+                    Ok(effects)=>effects,
+                    Err(_)=>{crate::println!("qcom-adsp-start: ADSP fatal or item lost after {} ms: {}",ms(now.saturating_sub(ready_start)),Peer(watch.last));return Err(Error::AccessDenied)}
+                };
+                if effects.restart{crate::println!("qcom-adsp-start: ADSP restarted after {} ms: {}",ms(now.saturating_sub(ready_start)),Peer(watch.last));return Err(Error::Busy)}
                 if let Some(flags)=effects.ack_flags{edge.acknowledge(custody,flags)?;}
-                if receiver.qualified_ready(){
+                if watch.ready_at.is_none()&&receiver.qualified_ready(){
                     self.check(&inner)?;
                     let Inner{custody,auth,..}=&mut*inner;
                     unsafe{custody.mark_running(auth.as_ref().ok_or(Error::AccessDenied)?)}?;
                     inner.phase=Phase::Ready;
-                    crate::println!("qcom-adsp-start: actual PAS1 Auth raw0/0 and fresh peer443 ready/fatal0; masked watchdog quiet elapsed_ns={}",crate::time::now_ns().saturating_sub(ready_start));
-                    return Ok(())
+                    watch.ready_at=Some(now);
+                    crate::println!("qcom-adsp-start: ready bit after {} ms: {}",ms(now.saturating_sub(ready_start)),Peer(watch.last));
                 }
-                core::hint::spin_loop();
+                pace(now);
             }
-            Err(Error::TimedOut)
+            self.check(&inner)?;
+            if !inner.receiver.as_ref().is_some_and(|r|r.qualified_ready()){return Err(Error::Busy)}
+            let at=watch.ready_at.ok_or(Error::Busy)?;
+            crate::println!("qcom-adsp-start: PASS ADSP running: ready after {} ms, then {} ms without fatal or watchdog; {}",ms(at.saturating_sub(ready_start)),ms(crate::time::now_ns().saturating_sub(at)),Peer(watch.last));
+            Ok(())
         })();
         if let Err(error)=result{
-            crate::println!("qcom-adsp-start: failed {error:?} phase={:?}; original session/mappings/IRQs retained until reset",inner.phase);
+            crate::println!("qcom-adsp-start: FAIL {error:?} in phase {:?}; ADSP left as is until reset",inner.phase);
             inner.custody.quarantine();inner.phase=Phase::Quarantined;self.quarantined.store(true,Ordering::Release);
         }
         result
@@ -127,12 +183,21 @@ pub(crate) struct PendingRunning{session:Arc<RunningSession>,complete:bool}
 impl PendingRunning{
     pub(crate) fn session(&self)->Arc<RunningSession>{self.session.clone()}
     pub(crate) fn complete_after_install(&mut self)->Result<(),Error>{
+        let result=self.recheck();
+        if let Err(error)=result{crate::println!("qcom-adsp-start: FAIL {error:?} rechecking ready before returning the handle");}
+        result
+    }
+    fn recheck(&mut self)->Result<(),Error>{
         let mut inner=self.session.transaction()?;
         if inner.phase!=Phase::Ready||inner.auth.is_none()||!inner.receiver.as_ref().is_some_and(|r|r.qualified_ready()){return Err(Error::Busy)}
         self.session.check(&inner)?;
         let Inner{edge,custody,receiver,..}=&mut*inner;
         let edge=edge.as_mut().ok_or(Error::Busy)?;
-        let snapshot=edge.snapshot(custody)?;
+        // SMEM lock contention with the running DSP is transient; each
+        // attempt already waits up to 10 ms for the hardware lock.
+        let mut snapshot=Err(Error::Busy);
+        for _ in 0..3{snapshot=edge.snapshot(custody);if snapshot!=Err(Error::Busy){break}}
+        let snapshot=snapshot?;
         let receiver=receiver.as_mut().ok_or(Error::Busy)?;
         let effects=receiver.observe(1,snapshot,edge.flags()).map_err(|_|Error::AccessDenied)?;
         if effects.restart||effects.ack_flags.is_some()||!receiver.qualified_ready(){return Err(Error::Busy)}
@@ -160,7 +225,7 @@ pub(crate) fn start(process:&Arc<Process>,authority:&Resource,initialized:Arc<In
     custody.image().read(0,&mut metadata)?;
     let firmware=Arc::new(Firmware::parse(&metadata,|index|parsed.segment(index)).map_err(|_|Error::InvalidArgs)?);
     custody.verify()?;
-    crate::println!("qcom-adsp-start: sealed bundle preflight elapsed_ns={} remaining_ns={}",crate::time::now_ns().saturating_sub(preflight),custody.deadline()?.saturating_sub(crate::time::now_ns()));
+    crate::println!("qcom-adsp-start: bundle checked in {} ms; lifecycle left {} ms",ms(crate::time::now_ns().saturating_sub(preflight)),ms(custody.deadline()?.saturating_sub(crate::time::now_ns())));
     let session=Arc::new(RunningSession{process:process.clone(),inner:UnsafeCell::new(Inner{custody:ManuallyDrop::new(custody),firmware,_input:bundle,image:None,smem:None,irqs:None,edge:None,receiver:None,auth:None,phase:Phase::Pinned}),executing:AtomicBool::new(false),quarantined:AtomicBool::new(false),_charge:charge});
     *RETAINED.lock()=Some(session.clone());
     session.execute()?;Ok(PendingRunning{session,complete:false})

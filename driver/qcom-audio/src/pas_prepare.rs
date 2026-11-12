@@ -7,6 +7,12 @@ pub const CALL_BUDGET_NS: u64 = 2_000_000_000;
 const BACKOFF_NS: u64 = 30_000_000;
 const BUSY_RETRIES: u32 = 20;
 const INTERRUPT_RESUMES: u32 = 64;
+/// AuthAndReset hashes the whole 26 MiB image in TZ. Each non-secure IRQ that
+/// arrives meanwhile (a 10 ms scheduler slice alone gives ~100 per second)
+/// returns QCOM_SCM_INTERRUPTED; Linux resumes without a count limit. The call
+/// stays bounded by CALL_BUDGET_NS, so a 64 cap would only refuse a slow but
+/// healthy authentication and leave TZ mid-operation.
+const AUTH_INTERRUPT_RESUMES: u32 = 4096;
 const POLLS: u32 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,7 +165,8 @@ impl Call {
             0 => self.state = State::Complete,
             1 => {
                 self.interrupts += 1;
-                if now >= self.deadline || self.interrupts > INTERRUPT_RESUMES {
+                let limit = if self.request == Request::AuthAndReset { AUTH_INTERRUPT_RESUMES } else { INTERRUPT_RESUMES };
+                if now >= self.deadline || self.interrupts > limit {
                     self.state = State::Quarantined;
                     return Err(Error::Uncertain);
                 }
@@ -359,6 +366,32 @@ mod tests {
         assert_eq!(c.next(3).unwrap().unwrap(), [1, 0x82, 1, 4096, 0, 0, 0xfeed, 0]);
         c.returned(r(0, 0, 0), 4).unwrap();
         assert!(c.accepted().is_ok());
+    }
+    #[test]
+    fn auth_resumes_every_interrupt_until_its_deadline() {
+        let mut c = Call::new(Request::AuthAndReset, 0, 2_000_000_000).unwrap();
+        let mut t = 1;
+        assert_eq!(c.next(t).unwrap().unwrap(), [0x42000205, 1, 1, 0, 0, 0, 0, 0]);
+        for n in 0..300u64 {
+            t += 1_000_000;
+            c.returned(r(1, 0, n), t).unwrap();
+            assert_eq!(c.next(t).unwrap().unwrap(), [1, 1, 1, 0, 0, 0, n, 0]);
+        }
+        c.returned(r(0, 0, 0), t + 1).unwrap();
+        assert!(c.accepted().is_ok());
+        // The time bound still holds: an interruption at the deadline quarantines.
+        let mut c = Call::new(Request::AuthAndReset, 0, 100).unwrap();
+        c.next(1).unwrap();
+        assert_eq!(c.returned(r(1, 0, 7), 100), Err(Error::Uncertain));
+        assert!(!c.definitive());
+        // Other requests keep the original 64 cap.
+        let mut c = Call::new(Request::MemSetup, 0, u64::MAX).unwrap();
+        c.next(1).unwrap();
+        for n in 0..64u64 {
+            c.returned(r(1, 0, n), 2 + n).unwrap();
+            c.next(2 + n).unwrap();
+        }
+        assert_eq!(c.returned(r(1, 0, 0), 100), Err(Error::Uncertain));
     }
     #[test]
     fn unknown_positive_is_not_wrapper_success() {

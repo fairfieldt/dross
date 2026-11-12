@@ -61,3 +61,31 @@ authenticate signed bytes or authorize overwriting a warm ADSP reservation.
 Native writes require separately reviewed actual PAS1 quiescence, power,
 allocator and independent recovery custody. No PAS1 or audio hardware call has
 been added by these helpers.
+
+## ADSP start image
+
+`phone-adsp-startcheck` acquires ADSP power, runs PAS1 InitImage/MemSetup,
+loads the 13 OEM segments, issues AuthAndReset and waits for the SMP2P
+ready bit (10 s, as R11; Linux uses 5 s), then watches 0.5 s for fatal,
+watchdog or restart. It never calls the PAS1 shutdown: on success the phone
+reboots with the ADSP running; on failure the checker parks and the armed
+watchdog resets the phone. Build the image (no phone commands) with:
+
+```sh
+python3 driver/qcom-audio/tools/capture-start-image.py \
+  --firmware RESULTS/oneplus-6/port-20261111/audio/adsp-start-inputs-takeover-1 \
+  --stock RESULTS/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb \
+  --mainline RESULTS/oneplus-6/port-20261111/wifi/rfsa-inputs/mainline-input.dtb \
+  --out target/phone-audio/start-image --record target/phone-audio/start-image.json
+python3 driver/qcom-audio/tools/check-adsp-start.py --out target/phone-audio/start-model \
+  --dtb target/phone-audio/start-image/dross-enchilada.dtb \
+  --bundle target/phone-audio/start-image/adsp-loads.bin \
+  --metadata target/phone-audio/start-image/adsp.mdt
+```
+
+Console result lines, last on screen:
+
+- `qcom-adsp-start: PASS ADSP running: ...` then `phone-adsp-startcheck: PASS ...`
+- `qcom-adsp-start: no ready bit after N ms: ...` (peer item 443 state and pending LPASS IRQs)
+- `qcom-adsp-start: ADSP watchdog IRQ pending ...`, `... fatal or item lost ...`, `... restarted ...`
+- `qcom-adsp-start: FAIL <error> in phase <phase>` then `phone-adsp-startcheck: FAIL at <stage>: <error>`
