@@ -32,6 +32,8 @@ audit-test = []
 apple-restart-qualification = []
 # Qualification only: hard-gated to QEMU RAM; kernel refuses Apple boards.
 audio-cutoff-fixture = []
+# Private one-shot LOW-only urgent-window qualification; never a normal image.
+apple-urgent-low-qualification = []
 # CPU qualification only; inherits Apple-board refusal and RAM cutoff.
 memory-retirement-fixture = ["audio-cutoff-fixture"]
 pm-probe = []
