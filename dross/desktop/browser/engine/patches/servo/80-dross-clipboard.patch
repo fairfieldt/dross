@@ -1,0 +1,136 @@
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -193,8 +193,10 @@
+ [target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
+ webxr = { workspace = true, optional = true }
+ 
++[target.'cfg(not(any(target_os = "dross", target_os = "android", target_env = "ohos")))'.dependencies]
++arboard = { workspace = true, optional = true }
++
+ [target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
+-arboard = { workspace = true, optional = true }
+ gstreamer = { workspace = true, optional = true }
+ servo-media-gstreamer = { workspace = true, optional = true }
+ webxr = { workspace = true, optional = true, features = ["glwindow", "headless"] }
+--- a/components/servo/clipboard_delegate.rs
++++ b/components/servo/clipboard_delegate.rs
+@@ -45,7 +45,7 @@
+ /// A delegate that is responsible for accessing the system clipboard. On Mac, Windows, and
+ /// Linux if the `clipboard` feature is enabled, a default delegate is automatically used
+ /// that implements clipboard support. An embedding application can override this delegate
+-/// by using this trait.
++/// by using this trait. On Dross an explicit delegate is required when building a WebView.
+ pub trait ClipboardDelegate {
+     /// A request to clear all contents of the system clipboard.
+     fn clear(&self, _webview: WebView) {}
+@@ -59,8 +59,10 @@
+     fn set_text(&self, _webview: WebView, _new_contents: String) {}
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ pub(crate) struct DefaultClipboardDelegate;
+ 
++#[cfg(not(target_os = "dross"))]
+ impl ClipboardDelegate for DefaultClipboardDelegate {
+     fn clear(&self, _webview: WebView) {
+         clipboard::clear();
+@@ -75,6 +77,7 @@
+     }
+ }
+ 
++#[cfg(not(target_os = "dross"))]
+ mod fallback_clipboard {
+     use std::sync::{LockResult, Mutex, OnceLock};
+ 
+@@ -111,7 +114,7 @@
+ 
+ #[cfg(all(
+     feature = "clipboard",
+-    not(any(target_os = "android", target_env = "ohos"))
++    not(any(target_os = "dross", target_os = "android", target_env = "ohos"))
+ ))]
+ mod clipboard {
+     use std::sync::OnceLock;
+@@ -158,7 +161,11 @@
+     }
+ }
+ 
+-#[cfg(all(feature = "clipboard", target_env = "ohos"))]
++#[cfg(all(
++    feature = "clipboard",
++    target_env = "ohos",
++    not(target_os = "dross")
++))]
+ mod clipboard {
+     use super::StringRequest;
+     use crate::clipboard_delegate::fallback_clipboard;
+@@ -195,9 +202,12 @@
+     }
+ }
+ 
+-#[cfg(any(
+-    not(feature = "clipboard"),
+-    all(feature = "clipboard", target_os = "android")
++#[cfg(all(
++    not(target_os = "dross"),
++    any(
++        not(feature = "clipboard"),
++        all(feature = "clipboard", target_os = "android")
++    )
+ ))]
+ mod clipboard {
+     use super::StringRequest;
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -36,7 +36,9 @@
+ use url::Url;
+ use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceSize};
+ 
+-use crate::clipboard_delegate::{ClipboardDelegate, DefaultClipboardDelegate};
++use crate::clipboard_delegate::ClipboardDelegate;
++#[cfg(not(target_os = "dross"))]
++use crate::clipboard_delegate::DefaultClipboardDelegate;
+ #[cfg(feature = "gamepad")]
+ use crate::gamepad_delegate::{DefaultGamepadDelegate, GamepadDelegate};
+ use crate::geolocation_delegate::{DefaultGeolocationDelegate, GeolocationDelegate};
+@@ -154,6 +156,11 @@
+ 
+ impl WebView {
+     pub(crate) fn new(mut builder: WebViewBuilder) -> Self {
++        #[cfg(target_os = "dross")]
++        let clipboard_delegate = builder
++            .clipboard_delegate
++            .take()
++            .expect("Dross WebView requires an explicit clipboard delegate");
+         let servo = builder.servo;
+         let painter_id = servo
+             .paint_mut()
+@@ -165,6 +172,9 @@
+             servo: servo.clone(),
+             rendering_context: builder.rendering_context,
+             delegate: builder.delegate,
++            #[cfg(target_os = "dross")]
++            clipboard_delegate,
++            #[cfg(not(target_os = "dross"))]
+             clipboard_delegate: builder
+                 .clipboard_delegate
+                 .unwrap_or_else(|| Rc::new(DefaultClipboardDelegate)),
+@@ -1185,6 +1195,7 @@
+ 
+     /// Set the [`ClipboardDelegate`] for the `WebView` being created. The same
+     /// [`ClipboardDelegate`] can be shared among multiple `WebView`s.
++    /// On Dross this delegate must be supplied before building a WebView.
+     pub fn clipboard_delegate(mut self, clipboard_delegate: Rc<dyn ClipboardDelegate>) -> Self {
+         self.clipboard_delegate = Some(clipboard_delegate);
+         self
+@@ -1209,6 +1220,10 @@
+     }
+ 
+     /// Create the [`WebView`] using the configuration specified in this [`WebViewBuilder`].
++    ///
++    /// # Panics
++    ///
++    /// On Dross, panics if no clipboard delegate was supplied.
+     pub fn build(self) -> WebView {
+         WebView::new(self)
+     }

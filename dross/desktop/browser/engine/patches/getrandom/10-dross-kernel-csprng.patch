@@ -1,0 +1,24 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -169,4 +169,9 @@
+     "cfg(getrandom_test_netbsd_fallback)",
+     'cfg(target_os, values("cygwin"))',
+     'cfg(target_os, values("motor"))',
++    'cfg(target_os, values("dross"))',
+ ]
++
++[target.'cfg(target_os = "dross")'.dependencies.dross-rt]
++path = "../../../../../user/rt"
++default-features = false
+--- a/src/backends.rs
++++ b/src/backends.rs
+@@ -35,6 +35,9 @@
+     } else if #[cfg(getrandom_backend = "extern_impl")] {
+         pub(crate) mod extern_impl;
+         pub use extern_impl::*;
++    } else if #[cfg(target_os = "dross")] {
++        mod dross;
++        pub use dross::*;
+     } else if #[cfg(all(target_os = "linux", target_env = ""))] {
+         mod linux_raw;
+         pub use linux_raw::*;

@@ -1,0 +1,44 @@
+--- a/mozjs/js/src/jit/riscv64/Architecture-riscv64.cpp
++++ b/mozjs/js/src/jit/riscv64/Architecture-riscv64.cpp
+@@ -13,6 +13,10 @@
+ #include "jit/RegisterSets.h"
+ #include "jit/riscv64/Assembler-riscv64.h"
+ #include "jit/Simulator.h"
++
++#ifdef XP_DROSS
++#  include <dross/native_vm.h>
++#endif
+ 
+ #if defined(__linux__) && !defined(JS_SIMULATOR_RISCV64) && \
+     __has_include(<asm/hwprobe.h>)
+@@ -90,6 +94,10 @@
+ void FlushICache(void* code, size_t size) {
+ #if defined(JS_SIMULATOR)
+   js::jit::SimulatorProcess::FlushICache(code, size);
++
++#elif defined(XP_DROSS)
++  MOZ_RELEASE_ASSERT(dross_vm_sync_instruction_cache(code, size) == 0,
++                     "native instruction-cache publication failed");
+ 
+ #elif defined(__linux__) || defined(__OpenBSD__)
+ #  if defined(__GNUC__)
+--- a/mozjs/js/src/jit/ProcessExecutableMemory.cpp
++++ b/mozjs/js/src/jit/ProcessExecutableMemory.cpp
+@@ -971,7 +971,7 @@
+   // Flush ICache when making code executable, before we modify |size|.
+   if (flushICache == MustFlushICache::Yes) {
+     MOZ_ASSERT(protection == ProtectionSetting::Executable);
+-#if !(defined(XP_DROSS) && defined(JS_CODEGEN_ARM64))
++#if !(defined(XP_DROSS) && (defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_RISCV64)))
+     jit::FlushICache(start, size);
+ #endif
+   }
+@@ -1040,7 +1040,7 @@
+ #  endif
+ #endif  // __wasi__
+ 
+-#if defined(XP_DROSS) && defined(JS_CODEGEN_ARM64)
++#if defined(XP_DROSS) && (defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_RISCV64))
+   // Native cache control validates RX mappings. The native protection change
+   // cleans before making pages executable; publish the checked RX range now.
+   if (flushICache == MustFlushICache::Yes) {

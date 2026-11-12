@@ -1,0 +1,28 @@
+--- a/src/jsapi.cpp
++++ b/src/jsapi.cpp
+@@ -53,7 +53,25 @@
+ #include "js/shadow/Shape.h"
+ #include "jsfriendapi.h"
+ 
++#if defined(XP_DROSS) && defined(DROSS_MOZJS_PROBE) && !defined(RUST_BINDGEN)
++#  include "vm/FrameIter-inl.h"
++#endif
++
+ namespace glue {
++
++#if defined(XP_DROSS) && defined(DROSS_MOZJS_PROBE)
++bool DrossProbeInIon(JSContext* cx, unsigned argc, JS::Value* vp);
++#  ifndef RUST_BINDGEN
++// Only the native engine probe builds this observer. It verifies the caller's
++// actual Ion frame; hot-loop output alone cannot prove native JIT execution.
++bool DrossProbeInIon(JSContext* cx, unsigned argc, JS::Value* vp) {
++  JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
++  js::FrameIter caller(cx);
++  args.rval().setBoolean(!caller.done() && caller.isIon());
++  return true;
++}
++#  endif
++#endif
+ 
+ // Reexport some functions that are marked inline.
+ 

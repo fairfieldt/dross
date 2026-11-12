@@ -1,0 +1,114 @@
+--- a/mozjs/js/src/jit/arm64/vixl/MozCpu-vixl.cpp
++++ b/mozjs/js/src/jit/arm64/vixl/MozCpu-vixl.cpp
+@@ -25,6 +25,10 @@
+ // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "jit/arm64/vixl/Cpu-vixl.h"
++
++#ifdef XP_DROSS
++#  include <dross/native_vm.h>
++#endif
+ #if defined(JS_SIMULATOR_ARM64)
+ #  include "jit/arm64/vixl/Simulator-vixl.h"
+ #endif
+@@ -70,7 +74,10 @@
+ 
+ 
+ uint32_t CPU::GetCacheType() {
+-#if defined(__aarch64__) && !defined(_MSC_VER) && !defined(XP_DARWIN) && !defined(__OpenBSD__)
++#if defined(XP_DROSS)
++  // Cache geometry is owned by the native kernel, not an EL0 register contract.
++  return 0;
++#elif defined(__aarch64__) && !defined(_MSC_VER) && !defined(XP_DARWIN) && !defined(__OpenBSD__)
+   uint64_t cache_type_register;
+   // Copy the content of the cache type register to a core register.
+   __asm__ __volatile__ ("mrs %[ctr], ctr_el0"  // NOLINT
+@@ -111,6 +118,9 @@
+   if (sim) {
+     sim->FlushICache();
+   }
++#elif defined(XP_DROSS) && defined(__aarch64__)
++  MOZ_RELEASE_ASSERT(dross_vm_sync_instruction_cache(address, length) == 0,
++                     "native instruction-cache publication failed");
+ #elif defined(_MSC_VER) && defined(_M_ARM64)
+   FlushInstructionCache(GetCurrentProcess(), address, length);
+ #elif defined(XP_DARWIN)
+--- a/mozjs/js/src/jit/arm64/Architecture-arm64.cpp
++++ b/mozjs/js/src/jit/arm64/Architecture-arm64.cpp
+@@ -116,6 +116,11 @@
+ #ifdef JS_SIMULATOR_ARM64
+   // Enable all features for the Simulator.
+   vixl::CPUFeatures cpu_features = vixl::CPUFeatures::All();
++#elif defined(XP_DROSS)
++  // The native ABI guarantees and saves FP/NEON. No optional CPU extensions
++  // (including CRC, SVE or SME) are inferred from a Linux or simulator baseline.
++  vixl::CPUFeatures cpu_features(vixl::CPUFeatures::kFP,
++                                vixl::CPUFeatures::kNEON);
+ #else
+   vixl::CPUFeatures cpu_features = vixl::CPUFeatures::AArch64LegacyBaseline();
+ 
+--- a/mozjs/js/src/jit/FlushICache.cpp
++++ b/mozjs/js/src/jit/FlushICache.cpp
+@@ -14,6 +14,10 @@
+ #endif
+ 
+ #if defined(JS_CODEGEN_ARM) || defined(JS_CODEGEN_ARM64)
++
++#  if defined(XP_DROSS) && defined(JS_CODEGEN_ARM64)
++#    include <dross/native_vm.h>
++#  endif
+ 
+ #  ifdef __linux__
+ #    include <linux/version.h>
+@@ -59,7 +63,12 @@
+ namespace jit {
+ 
+ bool CanFlushExecutionContextForAllThreads() {
+-#  if (LINUX_HAS_MEMBARRIER || defined(__android__))
++#  if defined(XP_DROSS) && defined(JS_CODEGEN_ARM64)
++  // Prove this kernel implements the bounded native operation. Older kernels
++  // must not advertise a successful process-wide execution-context flush.
++  static const bool available = dross_vm_sync_execution() == 0;
++  return available;
++#  elif (LINUX_HAS_MEMBARRIER || defined(__android__))
+   // We only need to decide this once, but we don't know which thread will ask
+   // first.  Hence the atomic.
+   enum class MemBarrierAvailable : uint32_t { Unset, No, Yes };
+@@ -125,7 +134,10 @@
+   // Callers must check that this operation is available.
+   MOZ_RELEASE_ASSERT(CanFlushExecutionContextForAllThreads());
+ 
+-#  if defined(JS_SIMULATOR_ARM64) && defined(JS_CACHE_SIMULATOR_ARM64)
++#  if defined(XP_DROSS) && defined(JS_CODEGEN_ARM64)
++  MOZ_RELEASE_ASSERT(dross_vm_sync_execution() == 0,
++                     "native execution-context synchronization failed");
++#  elif defined(JS_SIMULATOR_ARM64) && defined(JS_CACHE_SIMULATOR_ARM64)
+   // Emulate what the real hardware would do by emitting a membarrier that'll
+   // interrupt and flush the execution context of all threads.
+   using js::jit::SimulatorProcess;
+--- a/mozjs/js/src/jit/ProcessExecutableMemory.cpp
++++ b/mozjs/js/src/jit/ProcessExecutableMemory.cpp
+@@ -971,7 +971,9 @@
+   // Flush ICache when making code executable, before we modify |size|.
+   if (flushICache == MustFlushICache::Yes) {
+     MOZ_ASSERT(protection == ProtectionSetting::Executable);
++#if !(defined(XP_DROSS) && defined(JS_CODEGEN_ARM64))
+     jit::FlushICache(start, size);
++#endif
+   }
+ 
+   // Calculate the start of the page containing this region,
+@@ -1038,6 +1040,13 @@
+ #  endif
+ #endif  // __wasi__
+ 
++#if defined(XP_DROSS) && defined(JS_CODEGEN_ARM64)
++  // Native cache control validates RX mappings. The native protection change
++  // cleans before making pages executable; publish the checked RX range now.
++  if (flushICache == MustFlushICache::Yes) {
++    jit::FlushICache(pageStart, size);
++  }
++#endif
+   execMemory.assertValidAddress(pageStart, size);
+   return true;
+ }

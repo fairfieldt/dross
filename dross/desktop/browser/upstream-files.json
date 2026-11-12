@@ -1,0 +1,9 @@
+{
+  "Cargo.toml": "73f8b50467f11060fa03bea144776615a9d5e0b197bf40aec34ff1c1ce0053c5",
+  "Cargo.lock": "38ce3aca4a86e106937fdcae9fb704f2cc936202329b58db6c419c90963bd1e1",
+  "rust-toolchain.toml": "24ba41c4b8236c5a95cd0cc6c8a309bd2aa1ac6eaa55145b39a3b6f2f55b9d4f",
+  "components/servo/Cargo.toml": "9823a866565c830ff04f373c72453df40c7826bc979cfb72806dbe03aa3ed582",
+  "components/net/Cargo.toml": "c7f1ae0d1ebc799461fc8b99de76c20fdaab12ddbb4a862dd812f3490e5ae8bb",
+  "components/fonts/platform/mod.rs": "451821c0af8a2a46427420c67754eb10d7004a3298e765e7ed33003517996680",
+  "components/shared/paint/rendering_context.rs": "cae6f1c974eb41f5b56002eddd729c6277ebe1b2e5d74e7eba3e25508b1f2f0c"
+}

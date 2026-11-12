@@ -1,11 +1,13 @@
-//! UDP descriptions backed by an explicitly delegated native Network factory.
+//! Socket descriptions backed by explicitly delegated native network services.
+pub(crate) mod resolver;
+pub(crate) mod tcp;
 use alloc::boxed::Box;
 use core::slice;
 use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     protocol::{
-        datagram::{self, Datagram, DatagramSocket},
+        datagram::{self, DatagramSocket},
         network::{self, Endpoint, Network, NetworkError, Observation},
     },
     sync::Mutex,
@@ -28,23 +30,41 @@ fn error(e: NetworkError) -> i32 {
         NetworkError::WouldBlock => 1,
         NetworkError::TimedOut | NetworkError::NotSent(dross_rt::Error::TimedOut) => 2,
         NetworkError::NotSent(dross_rt::Error::ShouldWait) => 1,
-        NetworkError::Denied => 3,
-        NetworkError::Unsupported => 4,
+        NetworkError::Denied | NetworkError::NotSent(dross_rt::Error::AccessDenied) => 3,
+        NetworkError::Unsupported
+        | NetworkError::NotSent(dross_rt::Error::NotSupported)
+        | NetworkError::Protocol(dross_rt::protocol::ProtocolError::Unsupported) => 4,
         NetworkError::NotConnected => 5,
         NetworkError::AddressInUse => 6,
         NetworkError::Refused => 7,
         NetworkError::Reset => 8,
         NetworkError::MessageTooLarge => 9,
         NetworkError::Unreachable => 10,
-        NetworkError::NoResources => 11,
-        NetworkError::Closed => 12,
+        NetworkError::NoResources
+        | NetworkError::NotSent(dross_rt::Error::NoMemory | dross_rt::Error::NoResources)
+        | NetworkError::Protocol(dross_rt::protocol::ProtocolError::Allocation) => 11,
+        NetworkError::Closed
+        | NetworkError::Retired
+        | NetworkError::NotSent(dross_rt::Error::PeerClosed) => 12,
+        NetworkError::Protocol(
+            dross_rt::protocol::ProtocolError::Malformed | dross_rt::protocol::ProtocolError::Limit,
+        )
+        | NetworkError::NotSent(dross_rt::Error::InvalidArgs) => 14,
         _ => 13,
     }
 }
+fn factory() -> Result<dross_rt::sync::MutexGuard<'static, Option<Network>>, i32> {
+    let mut root = ROOT.lock();
+    if root.is_none() {
+        let handle = PENDING.with(Option::take).ok_or(3)?;
+        *root = Some(Network::new(unsafe { OwnedHandle::from_raw(handle) }).map_err(error)?);
+    }
+    Ok(root)
+}
 struct Socket {
     rpc: Mutex<DatagramSocket>,
-    // Serializes readers and preserves the entire head packet across peeks.
-    receive: Mutex<Option<Datagram>>,
+    // Serialize receivers while leaving the RPC available to senders.
+    receive: Mutex<()>,
 }
 unsafe fn socket<'a>(id: usize) -> &'a Socket {
     unsafe { &*(id as *const Socket) }
@@ -56,11 +76,7 @@ unsafe fn endpoint(ptr: *const u8) -> Result<Endpoint, i32> {
 unsafe extern "C" fn dross_host_udp_open(address: *const u8, out: *mut usize) -> i32 {
     let result = (|| {
         let local = unsafe { endpoint(address) }?;
-        let mut root = ROOT.lock();
-        if root.is_none() {
-            let handle = PENDING.with(Option::take).ok_or(3)?;
-            *root = Some(Network::new(unsafe { OwnedHandle::from_raw(handle) }).map_err(error)?);
-        }
+        let mut root = factory()?;
         let rpc = root
             .as_mut()
             .unwrap()
@@ -69,7 +85,7 @@ unsafe extern "C" fn dross_host_udp_open(address: *const u8, out: *mut usize) ->
         unsafe {
             *out = Box::into_raw(Box::new(Socket {
                 rpc: Mutex::new(rpc),
-                receive: Mutex::new(None),
+                receive: Mutex::new(()),
             })) as usize;
         }
         Ok(())
@@ -92,6 +108,52 @@ unsafe extern "C" fn dross_host_udp_addr(id: usize, out: *mut u8) -> i32 {
             None => 13,
         },
         Err(e) => error(e),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_subscribe(
+    id: usize,
+    queue: u32,
+    signals: u64,
+    key: u64,
+    out: *mut u64,
+) -> i32 {
+    let allowed = dross_rt::abi::event::SOCKET_READABLE
+        | dross_rt::abi::event::SOCKET_WRITABLE
+        | dross_rt::abi::event::SOCKET_ERROR
+        | dross_rt::abi::event::SOCKET_HANGUP
+        | dross_rt::abi::event::PEER_CLOSED;
+    if signals == 0 || signals & !allowed != 0 {
+        return 14;
+    }
+    let rpc = unsafe { socket(id) }.rpc.lock();
+    let Some(source) = rpc.as_handle() else {
+        return 12;
+    };
+    match dross_rt::sys::object_subscribe(dross_rt::Handle(queue), source.as_raw(), signals, key) {
+        Ok(subscription) => {
+            unsafe {
+                *out = subscription;
+            }
+            0
+        }
+        Err(failure) => error(NetworkError::NotSent(failure)),
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dross_host_udp_error(id: usize, out: *mut i32) -> i32 {
+    match unsafe { socket(id) }.rpc.lock().info(deadline()) {
+        Ok(info) => {
+            unsafe {
+                *out = if info.error == 0 {
+                    0
+                } else {
+                    error(network::status_error(info.error))
+                };
+            }
+            0
+        }
+        Err(failure) => error(failure),
     }
 }
 #[unsafe(no_mangle)]
@@ -145,7 +207,7 @@ unsafe extern "C" fn dross_host_udp_receive(
         };
         let socket = unsafe { socket(id) };
         let end = Deadline::at_monotonic_ns(end);
-        let mut cached = loop {
+        let _receive = loop {
             if let Some(guard) = socket.receive.try_lock() {
                 break guard;
             }
@@ -160,39 +222,58 @@ unsafe extern "C" fn dross_host_udp_receive(
         let mut watch: Option<Observation> = None;
         let mut dequeued = false;
         let result = loop {
-            if let Some(packet) = cached.as_ref() {
-                if peer.is_some_and(|p| p != packet.metadata().sender) {
-                    *cached = None;
-                    if end.has_elapsed() {
-                        break Err(if nonblocking { 1 } else { 2 });
-                    }
-                    continue;
-                }
-                if packet.metadata().truncated && len > packet.len() {
-                    *cached = None;
-                    break Err(9);
-                }
-                let n = len.min(packet.len());
-                unsafe {
-                    core::ptr::copy_nonoverlapping(packet.bytes().as_ptr(), bytes, n);
-                    core::ptr::copy_nonoverlapping(
-                        packet.metadata().sender.encode().as_ptr(),
-                        address,
-                        24,
-                    );
-                }
-                if !peek {
-                    *cached = None;
-                }
-                break Ok(n);
-            }
             // The control RPC lock is never held across the readiness wait: a
             // second thread can send on this socket while this thread receives.
-            let received = socket.rpc.lock().receive(datagram::MAX_INLINE, deadline());
+            let received = {
+                let mut rpc = socket.rpc.lock();
+                if peek || peer.is_some() {
+                    rpc.peek(datagram::MAX_INLINE, deadline())
+                } else {
+                    rpc.receive(datagram::MAX_INLINE, deadline())
+                }
+            };
             match received {
                 Ok(packet) => {
-                    *cached = Some(packet);
-                    continue;
+                    if peer.is_some_and(|peer| peer != packet.metadata().sender) {
+                        // Connected UDP filters the actual service queue. The
+                        // receive lock excludes a competing reader between the
+                        // peek and discard of this wrong-peer packet.
+                        socket
+                            .rpc
+                            .lock()
+                            .receive(datagram::MAX_INLINE, deadline())
+                            .map_err(error)?;
+                        if end.has_elapsed() {
+                            break Err(if nonblocking { 1 } else { 2 });
+                        }
+                        continue;
+                    }
+                    if !peek && peer.is_some() {
+                        // Consume the same head after checking its sender.
+                        let consumed = socket
+                            .rpc
+                            .lock()
+                            .receive(datagram::MAX_INLINE, deadline())
+                            .map_err(error)?;
+                        if consumed.metadata().sender != packet.metadata().sender
+                            || consumed.bytes() != packet.bytes()
+                        {
+                            break Err(16);
+                        }
+                    }
+                    if packet.metadata().truncated && len > packet.len() {
+                        break Err(9);
+                    }
+                    let n = len.min(packet.len());
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(packet.bytes().as_ptr(), bytes, n);
+                        core::ptr::copy_nonoverlapping(
+                            packet.metadata().sender.encode().as_ptr(),
+                            address,
+                            24,
+                        );
+                    }
+                    break Ok(n);
                 }
                 Err(NetworkError::WouldBlock) if !nonblocking => {}
                 Err(e) => break Err(error(e)),
@@ -238,13 +319,10 @@ unsafe extern "C" fn dross_host_udp_receive(
         if let Some(mut observer) = watch {
             // Cancel explicitly; do not depend on service-side peer cleanup
             // before a subsequent read registers its own observation.
-            let canceled = socket
+            let _ = socket
                 .rpc
                 .lock()
                 .cancel_observation(&mut observer, deadline());
-            if result.is_ok() {
-                canceled.map_err(error)?;
-            }
         }
         result
     })();

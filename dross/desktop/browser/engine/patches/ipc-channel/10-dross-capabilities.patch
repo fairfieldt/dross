@@ -1,0 +1,124 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -98,7 +98,7 @@
+ [dependencies.thiserror]
+ version = "2.0.12"
+ 
+-[dependencies.uuid]
++[target.'cfg(not(target_os = "dross"))'.dependencies.uuid]
+ version = "<1.27.0"
+ features = ["v4"]
+ 
+@@ -148,3 +148,7 @@
+     "Win32_Storage_FileSystem",
+     "Win32_Security",
+ ]
++
++[target.'cfg(target_os = "dross")'.dependencies.dross-rt]
++path = "../../../../../user/rt"
++default-features = false
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -45,7 +45,6 @@
+ postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+ serde_core = "1.0"
+ thiserror = "2.0.12"
+-uuid = { version = "<1.27.0", features = ["v4"] }
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "openbsd", target_os = "freebsd", target_os = "illumos"))'.dependencies]
+ mio = { version = "1.0", default-features = false, features = ["os-ext"] }
+@@ -75,3 +74,9 @@
+     "Win32_Storage_FileSystem",
+     "Win32_Security",
+ ]
++
++[target.'cfg(not(target_os = "dross"))'.dependencies]
++uuid = { version = "<1.27.0", features = ["v4"] }
++
++[target.'cfg(target_os = "dross")'.dependencies]
++dross-rt = { path = "../../../../../user/rt", default-features = false }
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -47,7 +47,7 @@
+ }
+ 
+ #[cfg(any(
+-    feature = "force-inprocess",
++    all(feature = "force-inprocess", not(target_os = "dross")),
+     target_os = "android",
+     target_os = "ios",
+     target_os = "wasi",
+@@ -55,7 +55,7 @@
+ ))]
+ mod inprocess;
+ #[cfg(any(
+-    feature = "force-inprocess",
++    all(feature = "force-inprocess", not(target_os = "dross")),
+     target_os = "android",
+     target_os = "ios",
+     target_os = "wasi",
+@@ -65,6 +65,16 @@
+     pub use super::inprocess::*;
+ }
+ 
++#[cfg(all(target_os = "dross", feature = "force-inprocess"))]
++compile_error!("Dross IPC requires its native capability transport");
++
++#[cfg(target_os = "dross")]
++mod dross;
++#[cfg(target_os = "dross")]
++mod os {
++    pub use super::dross::*;
++}
++
+ pub use self::os::{channel, OsOpaqueIpcChannel};
+ pub use self::os::{OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcReceiverSet};
+ pub use self::os::{OsIpcSelectionResult, OsIpcSender, OsIpcSharedMemory, OsTrySelectError};
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -191,6 +191,22 @@
+     phantom: PhantomData<T>,
+ }
+ 
++/// Native bootstrap interoperability. Import consumes the delegated capability
++/// and narrows its authority to the receiving role.
++#[cfg(target_os = "dross")]
++impl<T> IpcReceiver<T> {
++    pub fn from_native_channel(channel: dross_rt::owned::Channel) -> Result<Self, io::Error> {
++        Ok(Self {
++            os_receiver: OsIpcReceiver::from_native_channel(channel)?,
++            phantom: PhantomData,
++        })
++    }
++
++    pub fn into_native_channel(self) -> Result<dross_rt::owned::Channel, io::Error> {
++        Ok(self.os_receiver.into_native_channel()?)
++    }
++}
++
+ impl<T> IpcReceiver<T>
+ where
+     T: for<'de> Deserialize<'de> + Serialize,
+@@ -282,6 +298,22 @@
+ pub struct IpcSender<T> {
+     os_sender: OsIpcSender,
+     phantom: PhantomData<T>,
++}
++
++/// Native bootstrap interoperability. Import consumes the delegated capability
++/// and narrows its authority to the sending role.
++#[cfg(target_os = "dross")]
++impl<T> IpcSender<T> {
++    pub fn from_native_channel(channel: dross_rt::owned::Channel) -> Result<Self, io::Error> {
++        Ok(Self {
++            os_sender: OsIpcSender::from_native_channel(channel)?,
++            phantom: PhantomData,
++        })
++    }
++
++    pub fn into_native_channel(self) -> Result<dross_rt::owned::Channel, io::Error> {
++        Ok(self.os_sender.into_native_channel()?)
++    }
+ }
+ 
+ impl<T> Clone for IpcSender<T>

@@ -1,0 +1,76 @@
+--- a/mozjs/build/autoconf/config.sub
++++ b/mozjs/build/autoconf/config.sub
+@@ -1996,6 +1996,7 @@
+ 	| dicos* \
+ 	| dnix* \
+ 	| domain* \
++	| dross* \
+ 	| dragonfly* \
+ 	| drops* \
+ 	| ebmon* \
+--- a/mozjs/python/mozbuild/mozbuild/configure/constants.py
++++ b/mozjs/python/mozbuild/mozbuild/configure/constants.py
+@@ -34,6 +34,7 @@
+     POSSIBLE_VALUES = (
+         "Android",
+         "DragonFly",
++        "Dross",
+         "FreeBSD",
+         "GNU",
+         "iOS",
+@@ -50,6 +51,7 @@
+     POSSIBLE_VALUES = (
+         "Darwin",
+         "DragonFly",
++        "Dross",
+         "FreeBSD",
+         "kFreeBSD",
+         "Linux",
+@@ -139,6 +141,7 @@
+ kernel_preprocessor_checks = {
+     "Darwin": "__APPLE__",
+     "DragonFly": "__DragonFly__",
++    "Dross": "__dross__",
+     "FreeBSD": "__FreeBSD__",
+     "kFreeBSD": "__FreeBSD_kernel__",
+     "Linux": "__linux__",
+--- a/mozjs/build/moz.configure/init.configure
++++ b/mozjs/build/moz.configure/init.configure
+@@ -517,6 +517,8 @@
+         # former as --target, but we need to make clang happy.
+         if os == "ios-sim":
+             os = "ios-simulator"
++    elif os == "dross":
++        canonical_os = canonical_kernel = "Dross"
+     elif os.startswith("dragonfly"):
+         canonical_os = canonical_kernel = "DragonFly"
+     elif os.startswith("freebsd"):
+@@ -868,6 +870,14 @@
+ 
+ 
+ @depends(target)
++def target_is_dross(target):
++    return target.kernel == "Dross"
++
++
++set_define("XP_DROSS", target_is_dross)
++
++
++@depends(target)
+ def target_is_darwin(target):
+     if target.kernel == "Darwin":
+         return True
+--- a/build.rs
++++ b/build.rs
+@@ -493,6 +493,11 @@
+         println!("cargo:rustc-link-lib=c++");
+     } else if target.contains("windows") && target.contains("gnu") {
+         println!("cargo:rustc-link-lib=stdc++");
++    } else if target.contains("dross") {
++        let archive = std::path::PathBuf::from(env::var_os("DROSS_NATIVE_CXX_ARCHIVE")
++            .expect("native dross requires its pinned static C++ runtime archive"));
++        println!("cargo:rustc-link-search=native={}", archive.parent().unwrap().display());
++        println!("cargo:rustc-link-lib=static=nativecxx");
+     } else if !target.contains("windows") && !target.contains("wasi") {
+         // The build works without this for WASI, and specifying it means
+         // needing to use the WASI-SDK's clang for linking, which is annoying.

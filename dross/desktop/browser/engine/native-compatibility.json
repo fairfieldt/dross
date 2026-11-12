@@ -1,0 +1,84 @@
+{
+  "format": "dross-native-compatibility-pins-v1",
+  "upstream_lock_sha256": "38ce3aca4a86e106937fdcae9fb704f2cc936202329b58db6c419c90963bd1e1",
+  "reason": "Align the native Servo ICU family with the existing Oscar text/UI graph; Mozilla153.6 sources remain unchanged.",
+  "registry": [
+    {
+      "name": "diplomat",
+      "version": "0.17.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "61a80510e6103d35c5cd031c0e3f21165b32742c301ee3dafdbb5904c6dca46a",
+      "authority": "https://crates.io/api/v1/crates/diplomat/0.17.0"
+    },
+    {
+      "name": "diplomat-runtime",
+      "version": "0.16.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "d9d981121ba76150987fda68185b37853c0b928a55dfdc28897348cd068440be",
+      "authority": "https://crates.io/api/v1/crates/diplomat-runtime/0.16.1"
+    },
+    {
+      "name": "diplomat_core",
+      "version": "0.17.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "bfa5c594efd1d097105255fc325c430a517c97b7b7c69f8727f653593e1ce726",
+      "authority": "https://crates.io/api/v1/crates/diplomat_core/0.17.0"
+    },
+    {
+      "name": "icu_capi",
+      "version": "2.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "afb03872bfe480d71e6a40065eae10b085ed8e35628f068b8c5cd0abab9686b2",
+      "authority": "https://crates.io/api/v1/crates/icu_capi/2.4.0"
+    },
+    {
+      "name": "icu_experimental",
+      "version": "0.7.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "64423d9f65806f0a864c4d1f156a46b910cba98b6cf6a764f3297f671423b7ec",
+      "authority": "https://crates.io/api/v1/crates/icu_experimental/0.7.0"
+    },
+    {
+      "name": "icu_experimental_data",
+      "version": "0.7.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "3028e254d20c6c04d2ff4f59f13cce34e3f147dfcc3a80b82441256c22181722",
+      "authority": "https://crates.io/api/v1/crates/icu_experimental_data/0.7.0"
+    },
+    {
+      "name": "icu_list",
+      "version": "2.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "61b7401916042e00e2ff603d4a1dd4767772ec361d341a03e549ed2879b56591",
+      "authority": "https://crates.io/api/v1/crates/icu_list/2.4.0"
+    },
+    {
+      "name": "icu_list_data",
+      "version": "2.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "22b55746bcc43fb7397bc6590980c78a4981d62c04bd7a0db1e3cbc1d2d63457",
+      "authority": "https://crates.io/api/v1/crates/icu_list_data/2.4.0"
+    },
+    {
+      "name": "icu_locale",
+      "version": "2.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "fe8fa57bcddc15cb921582ee5259c5b77da39f946f188ca5213fad24d9241236",
+      "authority": "https://crates.io/api/v1/crates/icu_locale/2.4.0"
+    },
+    {
+      "name": "icu_locale_data",
+      "version": "2.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a64014dac577a11d8d2cee48517c73c1984bd72ab11031e934269bd3cefb2ad9",
+      "authority": "https://crates.io/api/v1/crates/icu_locale_data/2.4.0"
+    },
+    {
+      "name": "icu_provider_adapters",
+      "version": "2.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "6a43e786b401d18f9a4f4ae6b40ed961110a2c78d71356c11514741286c0e3d4",
+      "authority": "https://crates.io/api/v1/crates/icu_provider_adapters/2.4.0"
+    }
+  ]
+}

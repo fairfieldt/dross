@@ -1,0 +1,30 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -235,7 +235,15 @@
+ pub use new::*;
+ 
+ cfg_if! {
+-    if #[cfg(windows)] {
++    if #[cfg(target_os = "dross")] {
++        mod primitives;
++        pub use crate::primitives::*;
++
++        mod dross;
++        pub use crate::dross::*;
++
++        prelude!();
++    } else if #[cfg(windows)] {
+         mod primitives;
+         pub use crate::primitives::*;
+ 
+--- a/build.rs
++++ b/build.rs
+@@ -125,7 +125,7 @@
+         "target_os",
+         &[
+             "switch", "aix", "ohos", "hurd", "rtems", "visionos", "nuttx", "cygwin", "qurt", "qnx",
+-            "helenos",
++            "helenos", "dross",
+         ],
+     ),
+     (
