@@ -1,4 +1,4 @@
-//! Finite fixed power/Init/LOAD/Auth and fresh host2 Ready. No GLINK/APR/playback.
+//! Power, PAS1 init, load, auth and wait for the ADSP ready bit. No GLINK/APR/playback.
 #![no_std]
 #![no_main]
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
@@ -27,9 +27,11 @@ fn log(args: core::fmt::Arguments<'_>) {
             .unwrap_or("ADSP cold initialization diagnostic"),
     );
 }
-fn park(error: Error) -> ! {
+/// Never exits on failure: the hardware may be mid-operation, so the armed
+/// watchdog resets the phone instead of a normal shutdown.
+fn park(stage: &str, error: Error) -> ! {
     log(format_args!(
-        "phone-adsp-startcheck: refused {error:?}; custody retained until finite recovery"
+        "phone-adsp-startcheck: FAIL at {stage}: {error:?}; waiting for the watchdog reset"
     ));
     sys::log_written();
     loop {
@@ -37,30 +39,30 @@ fn park(error: Error) -> ! {
     }
 }
 fn required(boot: &Bootstrap, name: &str) -> Handle {
-    boot.handle(name).unwrap_or_else(|| park(Error::BadHandle))
+    boot.handle(name).unwrap_or_else(|| park(name, Error::BadHandle))
 }
 fn run(handle: Handle) -> i32 {
-    let boot = Bootstrap::read(handle).unwrap_or_else(|e| park(e));
+    let boot = Bootstrap::read(handle).unwrap_or_else(|e| park("bootstrap", e));
+    // Every input before the first hardware call.
     let power = required(&boot, "resource/qcom-adsp-power");
     let authority = required(&boot, "resource/qcom-adsp-prepare");
-    let lease = sys::platform_power_acquire(power).unwrap_or_else(|e| park(e));
+    let start = required(&boot, "resource/qcom-adsp-start");
     let metadata = required(&boot, "mdt");
-    let initialized = sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| park(e));
-    let start=required(&boot,"resource/qcom-adsp-start");
-    let loads=required(&boot,"loads");
-    let running=sys::adsp_start(start,initialized,loads).unwrap_or_else(|e|park(e));
-    log(format_args!("phone-adsp-startcheck: actual fixed PAS1 Auth and fresh host2 Ready Running receipt received; no GLINK/APR/audio"));
-    if let Err(e)=sys::close(running){park(e)}
-    // The actual kernel receipt and lifecycle ticket remain pinned to reset;
-    // closing this opaque handle cannot restart a DSP or release its custody.
-    if let Err(e) = sys::close(initialized) {
-        park(e)
-    }
-    if let Err(e) = sys::close(lease) {
-        park(e)
+    let loads = required(&boot, "loads");
+    let lease = sys::platform_power_acquire(power).unwrap_or_else(|e| park("power", e));
+    let initialized =
+        sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| park("init image", e));
+    let running =
+        sys::adsp_start(start, initialized, loads).unwrap_or_else(|e| park("load/auth/ready", e));
+    // Closing the handles neither stops the DSP nor releases the kernel's
+    // custody; the ADSP keeps running until the reboot resets the SoC.
+    for (stage, handle) in [("close", running), ("close", initialized), ("close", lease)] {
+        if let Err(e) = sys::close(handle) {
+            park(stage, e)
+        }
     }
     log(format_args!(
-        "phone-adsp-startcheck: guarded ADSP Running receipt closed; actual lifecycle retained until reset"
+        "phone-adsp-startcheck: PASS ADSP loaded, authenticated and ready; left running for the reboot"
     ));
     0
 }
