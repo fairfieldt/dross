@@ -39,7 +39,7 @@ unknown=[info(f)for f in sorted(linked)if f not in before]
 changed=[info(f)for f in sorted(linked|metadata)if f in before and info(f)!=before[f]]
 module=out/'qcom-touch-contact-check.elf'
 subprocess.run(['python3',str(root/'dross/rv64/module.py'),str(out/'cargo/aarch64-unknown-none/release/qcom-touch-contact-check'),str(module)],check=True)
-conf=out/'init.conf';conf.write_text('native-check qcom-touch-contact-check 0 @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power\n')
+conf=out/'init.conf';conf.write_text('native-check qcom-touch-contact-check 0 @resource/qcom-touch-cold-power=resource/qcom-touch-cold-power @display=display %width=$display-width %height=$display-height %stride=$display-stride %offset=$display-offset %format=$display-format\n')
 d={'pass':not(unknown or changed),'command':command,'started_ns':started,'finished_ns':time.time_ns(),'rustc':subprocess.check_output(['rustc','-vV'],text=True),'linked':[before[f]for f in sorted(linked)if f in before],'metadata':[before[f]for f in sorted(metadata)],'tool':before[pathlib.Path(__file__).resolve()],'module_tool':before[root/'dross/rv64/module.py'],'unknown':unknown,'changed':changed,'artifacts':{n:info(out/n)for n in ['qcom-touch-contact-check.elf','init.conf','build.log']},'scope':'Only CPU finite contact checker built. Same qualified kernel125 APIs/Cold5 authority; no kernel/device operation or GUI event. Root must separately pack against a qualified immutable kernel/init/DTB.'}
 record.write_text(json.dumps(d,indent=2)+'\n');print(json.dumps({'pass':d['pass'],'linked_inputs':len(linked),'unknown':len(unknown),'changed':len(changed),'artifacts':d['artifacts']},indent=2))
 if unknown or changed:raise SystemExit('Refuse source-drift/unknown-input capture')

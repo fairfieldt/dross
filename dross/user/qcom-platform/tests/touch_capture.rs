@@ -1,6 +1,8 @@
 #![cfg(feature = "native-api")]
 #[path = "../src/touch_capture.rs"]
 mod touch_capture;
+#[path = "../src/touch_cue.rs"]
+mod touch_cue;
 use dross_abi::touch::{Contact, Contacts, Report};
 use touch_capture::Capture;
 fn frame(points: &[(u8, u16, u16)], time: u64, seed: bool) -> Report {
@@ -115,5 +117,43 @@ fn seed_requires_complete_healthy_epoch_record() {
             _ => r.status = 2,
         };
         assert!(Capture::seed(r).is_err())
+    }
+}
+
+#[test]
+fn cue_preserves_offset_padding_and_is_conspicuous() {
+    let layout =
+        touch_cue::Layout::new(1080, 2280, 1088, 16, (16 + 1088 * 2280 * 4) as u64).unwrap();
+    let mut pixels = vec![0x12345678u32; 4 + 1088 * 2280];
+    layout.paint(|at, color| pixels[at] = color);
+    assert_eq!(&pixels[..4], &[0x12345678; 4]);
+    let (mut green, mut black) = (0, 0);
+    for y in 0..2280 {
+        for x in 0..1088 {
+            let p = pixels[4 + y * 1088 + x];
+            if x >= 1080 {
+                assert_eq!(p, 0x12345678)
+            } else {
+                match p {
+                    0xff20d060 => green += 1,
+                    0xff000000 => black += 1,
+                    _ => panic!("unexpected cue color"),
+                }
+            }
+        }
+    }
+    assert!(green > 2_000_000 && black > 30_000);
+}
+#[test]
+fn cue_refuses_short_misaligned_and_overflow_layouts() {
+    for (w, h, s, o, b) in [
+        (0, 2, 2, 0, 16),
+        (2, 0, 2, 0, 16),
+        (2, 2, 1, 0, 16),
+        (2, 2, 2, 1, 20),
+        (2, 2, 2, 0, 12),
+        (1, u64::MAX, u64::MAX, 0, u64::MAX),
+    ] {
+        assert!(touch_cue::Layout::new(w, h, s, o, b).is_none())
     }
 }
