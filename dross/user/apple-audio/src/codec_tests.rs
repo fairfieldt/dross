@@ -140,7 +140,7 @@ fn right_woofer_gets_slot_one_and_zero_idle_mask() {
     assert!(amp.log.contains(&(1, SDOUT_HIZ_1 + 1, 0x0f)));
     assert!(amp.log.contains(&(1, SDOUT_HIZ_9, 0x80)));
     assert_eq!(amp.page, 0);
-    assert_eq!(mute(&mut amp, 0x3b).unwrap(), 0x99);
+    assert_eq!(mute(&mut amp, 0x3b).unwrap(), 0x81);
     assert!(amp.log.iter().all(|&(p, o, v)| (p, o) != (0, PWR_CTRL) || v & 7 != 0));
 }
 #[test]
@@ -155,6 +155,9 @@ fn active_mode_is_only_entered_with_the_digital_volume_at_mute() {
     amp.log.clear();
     assert_eq!(activate_digitally_muted(&mut amp, 0x3b).unwrap(), 0x98);
     assert_eq!(amp.log, [(0, DVC, DVC_MUTE), (0, PWR_CTRL, 0x98)]);
+    amp.log.clear();
+    mute(&mut amp, 0x3b).unwrap();
+    assert_eq!(activate_digitally_muted(&mut amp, 0x3b).unwrap(), 0x80);
     let mut stuck = Amp::new();
     muted_init(&mut stuck, 0x3b).unwrap();
     stuck.ignore = Some((0, DVC));

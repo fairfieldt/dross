@@ -29,6 +29,9 @@ pub const PWR_CTRL: u8 = 0x02;
 pub const PWR_CTRL_MODE: u8 = 0x07;
 pub const PWR_CTRL_SHUTDOWN: u8 = 0x02;
 pub const PWR_CTRL_BOP_SRC: u8 = 0x80;
+/// VSENSE (bit3) and ISENSE (bit4) power-down; reset leaves both set. Linux's
+/// "VSENSE/ISENSE Switch" (inverted DAPM controls) clears them.
+pub const PWR_CTRL_SENSE_PD: u8 = 0x18;
 pub const TDM_CFG5: u8 = 0x0e;
 pub const TDM_CFG6: u8 = 0x0f;
 pub const SENSE_ENABLE: u8 = 0x40;
@@ -264,12 +267,12 @@ pub fn tdm_config<A: Access>(io: &mut A, address: u8) -> Result<[u8; 5], Error> 
     }
     Ok(cfg)
 }
-/// Software shutdown -> mute (mode 1): powered with the DAC muted.
+/// Software shutdown -> mute (mode 1) with V/I sense powered: the DAC is muted.
 pub fn mute<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
     let mut c = Paged { io, address, page: 0, report: Report::default() };
-    let p = c.update(PWR_CTRL, PWR_CTRL_MODE, PWR_CTRL_MUTE)?;
+    let p = c.update(PWR_CTRL, PWR_CTRL_MODE | PWR_CTRL_SENSE_PD, PWR_CTRL_MUTE)?;
     let read = c.read(0, PWR_CTRL)?;
-    if read != p || read & PWR_CTRL_MODE != PWR_CTRL_MUTE {
+    if read != p || read & (PWR_CTRL_MODE | PWR_CTRL_SENSE_PD) != PWR_CTRL_MUTE {
         return Err(Error::Readback(0, PWR_CTRL, p, read));
     }
     Ok(read)
