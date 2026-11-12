@@ -16,14 +16,31 @@ Root's session receipt privately. Source/build pin verification is **not**
 runtime build attestation. Root must bind its reviewed chainload to this exact
 session. `--source-identity` records Root's source commit, not a target API.
 
-Only three proxy RPCs are called, once each and in order:
+First, one bounded **transport feature handshake** calls
+`UartInterface.nop()` (`REQ_NOP`) with debug/TTY disabled. It synchronizes
+`enabled_features` with the target's returned feature mask before metadata or
+RAM reads. It is distinct from proxy `P_NOP` and initializes no hardware.
+
+Then three proxy RPCs are called, once each and in order:
 `p.nop()`, `p.get_chipid()` (must return T8112), `p.get_bootargs()`.
-There is no feature negotiation via interface.nop, runtime-version query,
-get_bootargs_rev/read8, setup, ProxyUtils, heap allocation, prepare/boot,
-DCP/RTKit helpers, scanner, DCP ACK, MMIO, firmware write or reset. The pinned
-UartInterface constructor opens the supplied exact host port and flushes its
-host serial buffers. This is why Root must start from a fresh admitted proxy,
-not attach alongside live firmware/service traffic. No target mailbox is read.
+There is no runtime-version query, get_bootargs_rev/read8, setup, ProxyUtils,
+heap allocation, prepare/boot, DCP/RTKit helper, scanner, DCP ACK, MMIO,
+firmware write or reset. The pinned UartInterface constructor opens the supplied
+exact host port and flushes its host serial buffers. This is why Root must
+start from a fresh admitted proxy, not attach alongside live firmware/service
+traffic. No target mailbox is read.
+
+The previous adapter skipped transport negotiation. Root's native54 report
+observed `UartChecksumError` on the first revision-header read, with zero
+header bytes returned, after all three proxy RPCs succeeded. A prior host can
+leave target `DISABLE_DATA_CSUMS` enabled while a newly constructed host
+interface starts with features zero. Proxy `P_NOP` does not synchronize those
+flags. The transport handshake now stores the returned mask on the interface; pinned
+`readmem()` then accepts the negotiated checksum sentinel and drains the extra
+data-end sentinel. Checksummed peers returning feature mask zero still work.
+The handshake is journaled separately as `transport_operation: feature-nop`,
+gets the same 3-second call limit and whole-worker deadline, and is never
+retried. A failed handshake prevents all proxy RPCs and RAM reads.
 
 `debug=False` is passed to both transport constructors; interface debug and
 TTY output are explicitly disabled. Serial read/write timeouts are 3 seconds.
@@ -54,7 +71,7 @@ invalid addresses, changed snapshots, extra/reordered requests and bad sizes
 stop capture. Full BootArgs and its ADT pointer are independently checked by
 the hook and adapter before advancing the schedule. Every physical read is
 at most 64 KiB. The maximum is **67 physical RAM reads**, **4 MiB + 2306
-requested bytes**, plus the three metadata RPCs. There are no FDT reads in
+requested bytes**, plus one transport feature handshake and the three metadata RPCs. There are no FDT reads in
 this adapter, no FDT pointer option, and no prepared-FDT inference.
 
 Root supplies a new `--private-out` below an existing trusted private parent.
@@ -116,8 +133,25 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dross/aarch64/apple -p
 ```
 
 Tests execute the actual adapter body and supervisor with fake transports,
-including maximum-size ADT, exact RPC order, chunk/read/byte limits, invalid
+including maximum-size ADT, transport-handshake/proxy-RPC order, chunk/read/byte limits, invalid
 address rejection before reads, unexpected-read rejection, raw parse-failure
 retention, partial-read retention, per-call alarm and whole-process kill,
 constructor timeout/debug/TTY flags, private permissions, and redaction of
 worker stdout/stderr/import diagnostics/exceptions. No test opens a port.
+
+
+The discriminating wire regression runs the **actual hash-pinned proxy.py**
+with an in-memory serial peer, including fragmented frames, command/reply
+checksums, negotiated feature masks and data-end sentinels:
+
+```
+"$DCP_TOOLS/venv/bin/python" -B dross/aarch64/apple/check_dcp_transport_wire.py --m1n1 "$DCP_TOOLS/vendor/m1n1"
+```
+
+Its negative control omits only the feature handshake and reproduces the
+first-header checksum failure, zero returned header bytes and queued end
+sentinel despite successful proxy metadata RPCs. With negotiation enabled,
+the first header drains its sentinel and the following proxy command succeeds.
+Full adapter captures are checked against both feature masks zero and one;
+a corrupt data-end sentinel still fails closed. All RAM and serial data in
+these tests are synthetic; the checker never opens a port or imports setup.

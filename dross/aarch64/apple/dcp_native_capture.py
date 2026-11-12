@@ -111,7 +111,7 @@ class TimedCalls:
 class NativeTransport:
     def __init__(self, source, port):
         # Transport imports run in the worker with both OS streams private.
-        # No setup, ProxyUtils, DCP/ASC helpers, serial scan or feature NOP.
+        # No setup, ProxyUtils, DCP/ASC helpers or serial scan.
         sys.path.insert(0, str(source / 'proxyclient'))
         import m1n1.proxy as module
         handoff.require(Path(module.__file__).resolve() ==
@@ -124,6 +124,11 @@ class NativeTransport:
         self.interface.dev.timeout = 3
         self.interface.dev.write_timeout = 3
         self.proxy = module.M1N1Proxy(self.interface, debug=False)
+
+    def transport_nop(self):
+        # Synchronize fresh host framing with persistent target transport state.
+        # This is REQ_NOP feature negotiation, distinct from proxy P_NOP.
+        return self.interface.nop()
 
     def nop(self):
         return self.proxy.nop()
@@ -179,6 +184,8 @@ def capture(config, directory, factory=NativeTransport, verifier=verify_sources,
                     parts.append(bytes(value))
             return b''.join(parts)
         try:
+            event({'transport_operation': 'feature-nop'})
+            timer.invoke(transport.transport_nop)
             for name in ['nop','get_chipid','get_bootargs']:
                 event({'metadata_operation': name})
                 value = timer.invoke(getattr(transport, name))
