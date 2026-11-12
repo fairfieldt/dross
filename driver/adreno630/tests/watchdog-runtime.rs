@@ -5,6 +5,9 @@ extern crate alloc;
 mod qcom_watchdog;
 #[path = "../../../dross/kernel/src/platform/aarch64/qcom_watchdog_runtime.rs"]
 mod runtime;
+use runtime as qcom_watchdog_runtime;
+#[path = "../../../dross/kernel/src/platform/aarch64/qcom_ufs_guard.rs"]
+mod qcom_ufs_guard;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[repr(align(4096))]
@@ -282,7 +285,7 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert!(runtime::borrow_mss().is_err());
     guard.complete_after_healthy_publication().unwrap();
     drop(guard);
-    let mut ufs = runtime::borrow_ufs_handoff().unwrap();
+    let mut ufs = qcom_ufs_guard::borrow_ufs_handoff().unwrap();
     let now = time::now_ns();
     assert!(ufs.deadline() > now && ufs.deadline() <= now + 2_000_000_000);
     ufs.verify_deadline(now, ufs.deadline()).unwrap();
