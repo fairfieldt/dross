@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Trusted, one-epoch J413 cold-link and retained mapping-only caller; no data/RF.
+//! Trusted J413 cold-link, retained mapping and read-only topology diagnostics.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -111,6 +111,45 @@ mod target {
                 );
                 return;
             }
+        }
+        let inventory = engine.inventory_retained_topology(deadline);
+        println!(
+            "apple-pcie-link: retained topology result={inventory:?}; diagnostic inventory only"
+        );
+        // Raw diagnostics are emitted after the bounded hardware operation.
+        // They grant no passive/RAM, DMA or current kernel fault eligibility.
+        if let Some(capture) = engine.retained_topology_capture() {
+            println!(
+                "apple-pcie-link: retained topology complete={} fault={:?} parser={:?} chip={:#x} chip_sample={} map_sample={}..{} sample={}..{} deadline={} pointer={:?}->{:?} cores={:?}",
+                capture.complete,
+                capture.fault,
+                capture.parser_error,
+                capture.chip_raw,
+                capture.chip_finished_ns,
+                capture.mapping.started_ns,
+                capture.mapping.finished_ns,
+                capture.started_ns,
+                capture.finished_ns,
+                capture.deadline,
+                capture.erom_pointer,
+                capture.erom_pointer_after,
+                capture.cores
+            );
+            println!(
+                "apple-pcie-link: retained topology group before={:08x?} after={:08x?}",
+                capture.before, capture.after
+            );
+            for (name, words) in [("raw", &capture.raw), ("audit", &capture.audit)] {
+                for (index, chunk) in words.chunks(8).enumerate() {
+                    println!(
+                        "apple-pcie-link: retained topology {name} index={} words={chunk:08x?}",
+                        index * 8
+                    );
+                }
+            }
+        }
+        if inventory.is_err() {
+            return;
         }
         if let Err(error) = engine.custody().ready() {
             println!("apple-pcie-link: ready delivery {error:?}; group retained");

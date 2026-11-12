@@ -2,9 +2,6 @@
 //! Fixed native selector and READ-only BAR0 adapter; no core/MMIO store.
 use super::*;
 use dross_rt::println;
-#[cfg(target_arch = "aarch64")]
-#[path = "halfword.rs"]
-mod halfword;
 
 fn active(pages: &[MmioPage], deadline: u64, clock: &mut link::ClockGuard) -> Result<(), Fault> {
     let access = ConfigAccess {
@@ -46,13 +43,19 @@ fn selected(
     }
     Ok(())
 }
-impl<P: PinCtrl> link::DiscoveryHardware for Native<P> {
-    fn select_window(
+impl<P: PinCtrl> link::RetainedTopologyHardware for Native<P> {
+    fn topology_select(
         &mut self,
         action: link::WindowSelect,
         deadline: u64,
         clock: &mut link::ClockGuard,
     ) -> Result<(), Fault> {
+        if !matches!(
+            (action.before(), action.page()),
+            (0x18000000, 0x18105000) | (0x18105000, 0x18000000)
+        ) {
+            return Err(Fault::Topology);
+        }
         struct Access<'a> {
             pages: &'a [MmioPage],
             action: link::WindowSelect,
@@ -99,7 +102,7 @@ impl<P: PinCtrl> link::DiscoveryHardware for Native<P> {
         };
         let result = link::execute_window(&mut access, action, deadline, clock);
         println!(
-            "apple-pcie-link: discovery selector offset=0x80 before={:#x} target={:#x} store_attempt={} actual={:?} result={result:?}; no BAR-MMIO store",
+            "apple-pcie-link: retained topology selector offset=0x80 before={:#x} target={:#x} store_attempt={} actual={:?} result={result:?}; no BAR-MMIO store",
             action.before(),
             action.page(),
             access.written,
@@ -107,87 +110,30 @@ impl<P: PinCtrl> link::DiscoveryHardware for Native<P> {
         );
         result
     }
-    fn backplane32(
+    fn topology_read(
         &mut self,
-        page: u32,
-        offset: u16,
+        read: link::TopologyRead,
         deadline: u64,
         clock: &mut link::ClockGuard,
     ) -> link::Sample<u32> {
         let mut raw = None;
+        let page = read.page();
+        let offset = read.offset();
         let outcome = (|| {
-            if offset & 3 != 0 || offset > 4092 {
+            if !matches!(page, 0x18000000 | 0x18105000)
+                || (page == 0x18000000 && !matches!(offset, 0 | 0xfc))
+                || offset & 3 != 0
+                || offset > 4092
+            {
                 return Err(Fault::Hardware);
             }
             selected(&self.pages, page, deadline, clock)?;
             clock.observe(sys::clock(), deadline)?;
             raw = Some(self.pages[5].read(offset)?);
             clock.observe(sys::clock(), deadline)?;
-            Ok(())
-        })();
-        link::Sample { raw, outcome }
-    }
-    fn backplane16(
-        &mut self,
-        page: u32,
-        offset: u16,
-        deadline: u64,
-        clock: &mut link::ClockGuard,
-    ) -> link::Sample<u16> {
-        let mut raw = None;
-        let outcome = (|| {
-            if offset & 1 != 0 || offset > 4094 {
-                return Err(Fault::Hardware);
-            }
             selected(&self.pages, page, deadline, clock)?;
-            clock.observe(sys::clock(), deadline)?;
-            io::device_fence();
-            #[cfg(target_arch = "aarch64")]
-            {
-                raw = Some(unsafe { halfword::read(self.pages[5].view.address() + offset as u64) });
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                return Err(Fault::Unsupported);
-            }
-            io::device_fence();
-            clock.observe(sys::clock(), deadline)?;
             Ok(())
         })();
         link::Sample { raw, outcome }
-    }
-}
-impl<P: PinCtrl> Native<P> {
-    pub fn discovery_requested(&self) -> bool {
-        self.snapshot.is_some()
-    }
-    /// Collector opens its narrow private RAM file before any hardware work.
-    pub fn snapshot_admission(&self) -> Result<(), Error> {
-        if let Some(endpoint) = &self.snapshot {
-            let message = owned::receive(
-                endpoint.as_handle(),
-                Deadline::from_now(Duration::from_secs(5)),
-            )?;
-            if message.handle_count() != 0 || message.bytes() != link::SNAPSHOT_READY {
-                return Err(Error::InvalidArgs);
-            }
-        }
-        Ok(())
-    }
-    /// Publication/confirmed RAM-file readback is software-only, after bounded
-    /// hardware work. A peer failure never causes a hardware retry or teardown.
-    pub fn publish_discovery(&self, capture: &link::DiscoveryCapture) -> Result<(), Error> {
-        let endpoint = self.snapshot.as_ref().ok_or(Error::AccessDenied)?;
-        let frame = capture.encode().map_err(|_| Error::InvalidArgs)?;
-        let expected = link::snapshot_saved_ack(&frame).ok_or(Error::InvalidArgs)?;
-        sys::channel_write(endpoint.as_handle().as_raw(), &frame, &[])?;
-        let reply = owned::receive(
-            endpoint.as_handle(),
-            Deadline::from_now(Duration::from_secs(5)),
-        )?;
-        if reply.handle_count() != 0 || reply.bytes() != expected {
-            return Err(Error::InvalidArgs);
-        }
-        Ok(())
     }
 }

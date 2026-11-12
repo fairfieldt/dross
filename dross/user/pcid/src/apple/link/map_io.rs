@@ -14,7 +14,7 @@ fn read(address: u64, deadline: u64, clock: &mut ClockGuard) -> Result<u32, Faul
     Ok(value)
 }
 fn fixed(pages: &[u64; 6], deadline: u64, clock: &mut ClockGuard) -> Result<(), Fault> {
-    // Same masks and tuple as ConfigAccess::guard + native_discovery::active.
+    // Same masks and tuple as ConfigAccess::guard + native_topology::active.
     for (offset, set, clear) in [(0x800, 1, 0), (0x804, 1, 0), (0x814, 1, 0), (0x208, 1, 4)] {
         let raw = read(pages[0] + offset, deadline, clock)?;
         if raw == u32::MAX || raw & set != set || raw & clear != 0 {

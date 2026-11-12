@@ -8,7 +8,7 @@ pub struct WindowSelect {
     page: u32,
 }
 impl WindowSelect {
-    fn new(before: u32, page: u32) -> Result<Self, Fault> {
+    pub(super) fn new(before: u32, page: u32) -> Result<Self, Fault> {
         if before & 0xfff != 0 || page == 0 || page & 0xfff != 0 {
             return Err(Fault::Config);
         }

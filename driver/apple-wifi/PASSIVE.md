@@ -1,12 +1,14 @@
 # Native passive RAM discovery prerequisites
 
-There is no qualified native passive RAM executor at `c6c00e2b`. The `ram`
+There is no qualified native passive RAM executor. The `ram`
 module remains an offline description and decoder. A successful CREATE/MAP
 does not establish CR4/D11 passive state or installed RAM capacity.
 
 Review evidence: `results/apple-m2/20261110-preflight/wifi-next-native-passive/`.
 The tested geometry implementation is the six-file change from `c5923b00`.
 No hardware operations were performed for this review.
+The subsequent CPU-only retained inventory checks are recorded in
+`results/apple-m2/20261110-preflight/wifi-retained-topology/`.
 
 ## Source contract
 
@@ -61,21 +63,53 @@ resetting every wrapper. Any adapter must reproduce that selection from fresh
 same-session EROM and reject ambiguity/unsupported topology. The old receipt
 is a test input only. Its RAM apertures remain decode windows, not capacity.
 
-## Current authority gaps
+## Retained read-only inventory
+
+`Engine::inventory_retained_topology` now follows the successful native MAP
+on that same Engine. A private receipt binds the original chip observation,
+deadline, MAP timestamps and a unique software object tag. No public proof,
+persisted capture, supplied phase or identical timestamp can replace it.
+The tag identifies one Engine's call history; it is not a kernel epoch.
+
+The included `native_topology.rs` adapter extracts only the selector/32-bit
+read path from the obsolete `native_discovery.rs`. There is no OTP access,
+snapshot endpoint, collector admission, firmware path or core/wrapper access.
+It permits exactly the ChipCommon/EROM selector transitions, ChipCommon ID and
+EROM-pointer reads, and up to 1,024 words from the observed `0x18105000` page.
+The actual pointer must match that supported page before changing the selector.
+Opaque read descriptions have no public address constructor. Profile6 and its
+BAR0 rights remain unchanged.
+
+Power and the complete function/config/MSI/RID group are checked before and
+after inventory. Native selector/read accesses retain the existing active-link,
+identity, command, BAR/window and sticky clock guards; loads also recheck the
+selected page/config afterward. The existing bounded parser captures raw words
+once, selects the supported CR4/three D11 identities and first master wrappers,
+and then rereads every captured word to detect drift. Unsupported identity,
+missing/duplicate cores or advertised wrappers, ambiguous register/wrapper
+regions and changed words refuse completion. Full raw topology retains the
+secondary D11 wrapper descriptors without accessing them.
+
+All work uses the original cold deadline and one attempt. Success restores the
+ChipCommon selector and audits chip/pointer/group. Failure performs no restore,
+retry, reset, CREATE/MAP replay or teardown. Partial/failed/late samples remain
+diagnostic; only a successful complete audit sets the capture's `complete`
+field. The native caller prints raw/audit data after bounded hardware work.
+Printing does not authorize more hardware access.
+
+No kernel change is needed for this diagnostic inventory. Kernel `pcie_dma`
+continues to retain DART/fault/tables/backing ownership. Its current fault or
+epoch state is not exported or asserted by this inventory; a completed record
+and local `Caller::Mapped` state do not prove either. The capture has no
+conversion to passive, RAM, DMA or fault eligibility.
+
+## Remaining authority gaps
 
 - Kernel `pcie_link_inventory.rs` and user `link::WINDOWS` grant a read-only
   `0x6c1000000` BAR0 page under profile6. `MmioPage::map` verifies that writable
   mapping is denied. Changing a trait or casting its address cannot add store
   authority. Widening that page to RW would expose every register reachable
   through the selector; it would not be a per-register capability.
-- `native_discovery.rs` is unreferenced by the current native module graph.
-  Its snapshot transport and `Native.snapshot` field no longer exist in the
-  active carrier. `main.rs` calls `map_retained_probe` after identification.
-  There is no live EROM-to-passive-to-RAM route to connect with one call.
-- `discover` and `map_retained_probe` both require `ChipIdentified`, then end
-  at `Discovered` and `DmaMapped` respectively. Resetting that phase or supplying
-  public `DiscoveryProof`/mapping `Proof` values cannot join their ownership.
-  The private original deadline and receipt must stay on the same Engine.
 - Kernel `pcie_dma` owns DART, faults, tables and backing. Its `View` API offers
   CREATE/MAP and process authorization, not passive core operations. User
   `dma_call::Caller::Mapped` records a completed call; it is not a current
@@ -85,16 +119,7 @@ Ticket50 physically demonstrated only retained CREATE and one 16KiB MAP at
 IOVA `0x4000`. It did not test endpoint DMA, new fault delivery, firmware,
 requester routing, BME, MSI or radio. Keep that acceptance boundary unchanged.
 
-## Smallest next patch
-
-First restore bounded **read-only EROM inventory** on the actual retained
-native owner. Extract only selector/read access from the obsolete adapter;
-do not restore its absent collector or require OTP. Add a private retained
-mapping receipt to Engine and a one-shot topology phase from `DmaMapped`.
-Bind raw words, selected CR4/all D11 identities and wrapper addresses to that
-Engine's chip receipt, original deadline, and current retained resources.
-This patch can retain the read-only BAR0 capability and can be CPU-tested
-without claiming passive state or changing `main.rs` hardware behavior.
+## Before a passive executor
 
 Before any passive/core store patch, resolve the PCIe watchdog sequence against
 the kernel's one-use initial DMA contract. The pinned source does not establish
@@ -138,5 +163,21 @@ changed topology, cross-session receipt attempts and fault/owner loss before
 requesting a separate root-owned physical qualification.
 
 The writable operation authority, watchdog ordering and physical passive
-qualification are missing today. No new executable adapter is retained here
-because those preconditions have not been established.
+qualification remain missing. The retained read-only inventory cannot discharge
+those prerequisites.
+
+## CPU checks
+
+```
+cargo test --manifest-path dross/user/pcid/Cargo.toml --no-default-features --lib --target-dir target/wifi-topology/host
+cargo test --manifest-path dross/user/pcid/Cargo.toml --no-default-features --doc --target-dir target/wifi-topology/host
+cargo check --manifest-path dross/user/pcid/Cargo.toml --target aarch64-unknown-none --bin apple-pcie-link --target-dir target/wifi-topology/a64
+```
+
+The tests run the original cold/chip/MAP Engine followed by the inventory over
+CPU models. They cover the captured 190-word topology, exact source-selected
+core addresses, every I/O failure/expiry/regression prefix, every reread word's
+drift, missing samples, group/chip/pointer changes, unsupported and ambiguous
+cores/wrappers, failed MAP, and cross-Engine receipt substitution even with
+identical timestamps. The compile-fail check rejects importing public capture
+data into Engine. None is physical qualification of the new native path.
