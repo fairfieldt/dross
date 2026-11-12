@@ -25,8 +25,14 @@ dir=/tmp/dross-kmsg-{nonce}
 b=/bin/busybox
 $b mkdir "$dir" || exit 71
 file="$dir/payload"
+stage() {{
+    IFS=' ' read -r up idle < /proc/uptime || return 78
+    printf '{prefix} STAGE %s %s\\n' "$1" "$up" >&2
+}}
+stage EXEC || exit 78
 printf '{prefix} EXEC\n'
 /usr/bin/kmsg "$file" || exit 72
+stage SNAPSHOT_DONE || exit 78
 printf '{prefix} KMSG_DONE\n'
 $b chmod 400 "$file" || exit 73
 size=$($b wc -c < "$file") || exit 74
@@ -34,10 +40,14 @@ size=$((size + 0))
 [ "$size" -le {MAX_PLAIN_BYTES} ] || exit 75
 sum=$($b sha256sum "$file") || exit 76
 sum=${{sum%% *}}
+stage HASH_DONE || exit 78
 printf '{prefix} FILE %s %s\n' "$size" "$sum"
 printf '{prefix} GZIP\n'
+stage GZIP_BEGIN || exit 78
 $b gzip -c "$file" || exit 77
+stage GZIP_DONE || exit 78
 printf '{prefix} END\n'
+stage END || exit 78
 '''
 
 
@@ -122,6 +132,106 @@ def decode(raw, nonce):
     return bytes(plain), result
 
 
+SSH_EVENTS = (
+    (b'Connecting to ', 'tcp_connect_started'),
+    (b'Connection established.', 'tcp_connected'),
+    (b'SSH2_MSG_KEXINIT sent', 'kexinit_sent'),
+    (b'SSH2_MSG_KEXINIT received', 'kexinit_received'),
+    (b'expecting SSH2_MSG_KEX_ECDH_REPLY', 'waiting_kex_reply'),
+    (b'SSH2_MSG_KEX_ECDH_REPLY received', 'kex_reply_received'),
+    (b'SSH2_MSG_NEWKEYS received', 'newkeys_received'),
+    (b'SSH2_MSG_SERVICE_ACCEPT received', 'service_accept_received'),
+    (b'Authenticated to ', 'authenticated'),
+    (b'channel 0: request exec confirm 1', 'exec_requested'),
+    (b'channel 0: rcvd eof', 'channel_eof_received'),
+    (b'Exit status ', 'exit_status_observed'),
+)
+GUEST_STAGES = ('EXEC', 'SNAPSHOT_DONE', 'HASH_DONE', 'GZIP_BEGIN', 'GZIP_DONE', 'END')
+
+
+def timing(stdout, stderr, nonce, observed, decoded):
+    """Read-observed milestones, never inferred wire/guest emission timestamps."""
+    events, errors = [], []
+    streams = {stream: [c for c in observed['chunks'] if c['stream'] == stream]
+               for stream in ('stdout', 'stderr')}
+    positions = dict(stdout=0, stderr=0)
+    def event(stream, end, name, **extra):
+        # Per-stream line ends are monotonic; visit each chunk at most once.
+        chunks = streams[stream]
+        at = positions[stream]
+        while at < len(chunks) and chunks[at]['offset'] + chunks[at]['bytes'] < end:
+            at += 1
+        positions[stream] = at
+        chunk = chunks[at] if at < len(chunks) and chunks[at]['offset'] < end else None
+        events.append(dict(stream=stream, end_offset=end, event=name,
+                           host_observed_elapsed_ns=chunk['elapsed_ns'] if chunk else None,
+                           phase=chunk['phase'] if chunk else None, **extra))
+    offset, guest_previous, guest_seen = 0, None, []
+    marker = f'DROSS_KMSG_{nonce} STAGE '.encode()
+    for line in stderr.splitlines(keepends=True):
+        offset += len(line)
+        if not line.endswith(b'\n'):
+            continue
+        for pattern, name in SSH_EVENTS:
+            if pattern in line and (line.startswith(b'debug') or line.startswith(b'Authenticated')):
+                event('stderr', offset, 'ssh_' + name)
+                break
+        if line.startswith(marker):
+            match = re.fullmatch(re.escape(marker) + rb'([A-Z_]+) ([0-9]{1,12})\.([0-9]{2})\n', line)
+            if not match or match[1].decode() not in GUEST_STAGES:
+                errors.append('invalid_guest_stage_line')
+                continue
+            stage = match[1].decode()
+            stamp = int(match[2]) * 1_000_000_000 + int(match[3]) * 10_000_000
+            if guest_previous is not None and stamp < guest_previous:
+                errors.append('guest_uptime_regression')
+            if len(guest_seen) >= len(GUEST_STAGES) or stage != GUEST_STAGES[len(guest_seen)]:
+                errors.append('guest_stage_order')
+            guest_seen.append(stage)
+            guest_previous = stamp
+            event('stderr', offset, 'guest_' + stage.lower(), guest_uptime_ns=stamp)
+    offset, body_start = 0, None
+    prefix = f'DROSS_KMSG_{nonce} '.encode()
+    for name in [b'EXEC', b'KMSG_DONE', b'FILE', b'GZIP']:
+        end = stdout.find(b'\n', offset, offset + 513)
+        if end < 0:
+            break
+        line = stdout[offset:end]
+        if not (line.startswith(prefix + b'FILE ') if name == b'FILE' else line == prefix + name):
+            break
+        offset = end + 1
+        event('stdout', offset, 'stdout_' + name.decode().lower())
+        if name == b'GZIP':
+            body_start = offset
+    body_end = (decoded['gzip_stdout_offset'] + decoded['gzip_bytes']
+                if decoded.get('gzip_complete') else len(stdout))
+    body_chunks = []
+    if body_start is not None:
+        for chunk in observed['chunks']:
+            if chunk['stream'] != 'stdout':
+                continue
+            count = max(0, min(chunk['offset'] + chunk['bytes'], body_end)
+                        - max(chunk['offset'], body_start))
+            if count:
+                body_chunks.append({'host_observed_elapsed_ns': chunk['elapsed_ns'],
+                                    'bytes': count, 'phase': chunk['phase']})
+    events.sort(key=lambda e: e['host_observed_elapsed_ns'] if e['host_observed_elapsed_ns'] is not None else -1)
+    last = body_chunks[-1]['host_observed_elapsed_ns'] if body_chunks else None
+    cutoff = observed['bounds_ns']['observation_ns']
+    return {
+        'events': events, 'guest_stages_received': guest_seen,
+        'guest_timing_errors': sorted(set(errors)),
+        'guest_timing_complete': guest_seen == list(GUEST_STAGES) and not errors
+            and all(e['host_observed_elapsed_ns'] is not None for e in events
+                    if e['event'].startswith('guest_')),
+        'gzip_stdout_chunks': body_chunks,
+        'gzip_bytes_observed': sum(c['bytes'] for c in body_chunks),
+        'last_gzip_read_to_cutoff_ns': max(0, cutoff - last) if last is not None else None,
+        'last_ssh_event': next((e['event'] for e in reversed(events) if e['event'].startswith('ssh_')), None),
+        'scope': 'Host times are completed pipe-read observations on the original observer clock, including wrapper delay. Guest /proc/uptime is a separate Unix monotonic clock rounded to 10ms; no clock synchronization or wire timing is claimed. Missing milestones do not identify packet loss, scheduling, CPU or backpressure cause. Diagnostics never promote a failed capture.',
+    }
+
+
 def capture(observer, command, out, nonce, *, bounds=None):
     """Fixed eight-second production bound; bounds injection is host-test only."""
     if bounds is None:
@@ -130,9 +240,12 @@ def capture(observer, command, out, nonce, *, bounds=None):
         stream_limits={'stdout': MAX_RAW_BYTES, 'stderr': MAX_STDERR_BYTES})
     raw = (out / 'stdout.bin').read_bytes()  # Observer retains at most cap + one byte.
     plain, decoded = decode(raw, nonce)
+    diagnostics = timing(raw, (out / 'stderr.bin').read_bytes(), nonce, transport, decoded)
     passed = (transport['passed'] and transport['completed_before_original_cutoff']
-              and decoded['integrity_passed'])
+              and decoded['integrity_passed'] and diagnostics['guest_timing_complete'])
     errors = list(decoded['errors'])
+    if not diagnostics['guest_timing_complete']:
+        errors.append('guest_timing_incomplete_or_invalid')
     if transport['timed_out'] or transport['original_cutoff'] is not None:
         errors.append('original_deadline_not_met')
     if not transport['passed']:
@@ -154,6 +267,7 @@ def capture(observer, command, out, nonce, *, bounds=None):
         'plain_log': {'path': str(path), 'bytes': len(plain),
                       'sha256': hashlib.sha256(plain).hexdigest(), 'complete': passed},
         'decoded': decoded,
+        'timing': diagnostics,
         'scope': 'Lossless selected-file transport integrity and observed host cleanup only; no native receipt or hardware acceptance.',
     }
     (out / 'capture.json').write_text(json.dumps(result, indent=2) + '\n')

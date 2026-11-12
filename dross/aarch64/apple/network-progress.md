@@ -104,3 +104,36 @@ compression/budget option is introduced.
 ```sh
 python3 -B dross/aarch64/apple/test-kmsg-transport.py -v
 ```
+
+
+The normal capture wrapper also records bounded failure-localization milestones.
+SSH `-vvv` diagnostics now pass through the observer's stderr pipe instead of an
+untimed `-E` file. Original stderr bytes, hashes and chunk offsets/times are
+retained; `ssh-N.debug.log` is an exact compatibility copy after the attempt.
+The existing 64 KiB stderr cap applies to both SSH diagnostics and guest stages.
+The guest emits six nonce-bound stderr stages: EXEC, SNAPSHOT_DONE, HASH_DONE,
+GZIP_BEGIN, GZIP_DONE and END. Each reads the existing Unixd `/proc/uptime`, whose
+source rounds its monotonic clock to 10 ms. The exact Native78 BusyBox/Unixd
+components ran this script in a CPU guest before adoption. No guest binary or
+native owner interface is changed.
+
+`capture.json` and `network-log-N.json` include `timing`: SSH milestones, complete
+header-read times, guest uptime stamps, gzip chunk sizes/times and silence to the
+unchanged cutoff. A line's host timestamp is when the pipe read containing its
+last byte completed. Split lines retain the final chunk's time. Guest uptime is
+a separate clock; there is no clock synchronization or wire-time claim. Missing,
+malformed, out-of-order or regressing guest stages make the new capture nonpass.
+A complete late trace cannot promote a timeout. The original raw bytes and
+failed/partial files remain the evidence; there is no retry or renewed budget.
+
+Existing Native78 evidence distinguishes awaiting the SSH key-exchange reply
+(capture 2) from post-snapshot/hash gzip truncation after 8 KiB (capture 3).
+Native67's initial timeout progressed through key exchange into the pre-auth
+service exchange. Native79 separately has an awaiting-key-exchange timeout, a
+post-exec truncation, and a final success close to the gate. These records do not
+establish one cause. Missing gzip completion can reflect compression, blocked
+output, transport delay or other scheduling; it does not establish CPU slowness.
+The new timing records localize observations without asserting a transport fix.
+See `results/apple-m2/20261110-preflight/wifi-cold-topology-next/capture-failure-localization/`.
+The extra bounded diagnostic bytes can change near-cutoff outcomes; those remain
+failures under the same eight-second rule.
