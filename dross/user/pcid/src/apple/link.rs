@@ -379,6 +379,8 @@ pub enum Phase {
     RetainedTopologyComplete,
     ColdBeginning,
     ColdDenyRetained,
+    ColdTopologyObserving,
+    ColdTopologyQualified,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
