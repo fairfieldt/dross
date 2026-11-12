@@ -23,6 +23,11 @@ pub(crate) fn database() -> Vec<u8> {
                 ("ldoa26", &[]),
                 ("ldoa20", &[]),
                 ("ldoa28", &[]),
+                ("ldoa5", &[]),
+                ("ldoa7", &[]),
+                ("ldoa17", &[]),
+                ("ldoa25", &[]),
+                ("rfclka2", &[]),
             ],
         ),
         (
