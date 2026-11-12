@@ -7,6 +7,7 @@ mod watchdog;
 mod restart_qualification;
 mod gpu;
 mod pmgr;
+pub(crate) mod pmgr_owner;
 mod pcie_inventory;
 mod ans_inventory;
 mod audio;

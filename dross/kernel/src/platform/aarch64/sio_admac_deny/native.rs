@@ -62,9 +62,10 @@ pub(crate) fn handle_fault(source: u32) -> bool {
     });
     true
 }
-/// Only constructed by the admitted bootstrap. Core wraps every DART read,
-/// store and barrier with fresh PMGR/AP88/still-off ADMA checks. These private
-/// raw methods cannot be reached from a syscall, offset, SID or userspace flag.
+/// Only constructed by admitted bootstrap. ABI118 Core wraps its DART accesses
+/// with the unchanged ADMAC-off guard. The separate post-wake sampler reaches
+/// only ReadIo, with its own fixed ADMAC-on headers and immutable deny comparison.
+/// No syscall accepts a raw offset, SID, value or publication operation.
 /// Bus abort/stall is not recoverable as a Rust Err or a bounded completion.
 pub(super) struct Native {
     power: u64,
@@ -152,5 +153,14 @@ impl Io for Native {
             io::device_fence();
         }
         self.observe()
+    }
+}
+
+impl super::fresh::ReadIo for Native {
+    fn now(&mut self)->u64 { crate::time::now_ns() }
+    fn read(&mut self,r:super::fresh::Register)->Result<u32,()> {
+        let r=match r {super::fresh::Register::Power(o)=>Read::Power(o),
+            super::fresh::Register::Shutdown=>Read::Shutdown,super::fresh::Register::Dart(o)=>Read::Dart(o)};
+        <Self as Io>::read(self,r)
     }
 }

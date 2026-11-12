@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Trusted native owner only: kernel status plus independent fresh RO loads.
 //! QUERY is used for exact owner/epoch/closure, never hardware freshness.
+extern crate alloc;
 use crate::diagnostic::{Diagnostic, Site};
 use crate::muted_guard::{LiveGuard, SourceIo};
 use admac_muted_plan::{Binding, Fault};
@@ -195,4 +196,79 @@ impl crate::muted_deny::Ops for DenyCalls {
     fn query(&mut self, h: u32, e: u64) -> Result<abi::Snapshot, dross_rt::Error> {
         sys::sio_admac_deny_query(Handle(h), e)
     }
+}
+
+impl LiveGuard<Raw> {
+    pub(crate) fn kernel_enroll(
+        &mut self,
+        pmgr: Handle,
+        route: Handle,
+        deadline: u64,
+    ) -> Result<crate::guard_reply::Enrollment, Fault> {
+        use dross_abi::sio_admac_guard as g;
+        let request = g::Request {
+            op: g::ENROLL,
+            deny: self.io.deny.0,
+            pmgr: pmgr.0,
+            route: route.0,
+            deny_epoch: self.binding.deny_epoch,
+            deadline,
+            epoch: 0,
+        };
+        let before = sys::clock();
+        let reply = kernel_call(request)?;
+        let now = sys::clock();
+        crate::guard_reply::Enrollment::checked(request, reply, before, now)
+    }
+    pub(crate) fn kernel_capture_pair(
+        &mut self,
+        mut enrollment: crate::guard_reply::Enrollment,
+    ) -> Result<(), Fault> {
+        for _ in 0..2 {
+            let before = sys::clock();
+            let reply = kernel_call(enrollment.request)?;
+            let now = sys::clock();
+            enrollment.capture(&reply, before, now, &self.before)?;
+            dross_rt::println!(
+                "admac-guard: epoch={} generation={} floor={} deadline={} watermark={}..{}..{} loads={} root_bytes={}; zero stores, no publication",
+                reply.epoch,
+                reply.generation,
+                reply.floor,
+                reply.deadline,
+                reply.previous_end,
+                reply.started,
+                reply.finished,
+                reply.loads,
+                reply.root_bytes
+            );
+        }
+        Ok(())
+    }
+}
+fn kernel_call(
+    r: dross_abi::sio_admac_guard::Request,
+) -> Result<dross_abi::sio_admac_guard::Reply, Fault> {
+    use dross_abi::sio_admac_guard as g;
+    let input = r.encode();
+    let mut output = [0; g::Reply::BYTES];
+    sys::raw(
+        nr::SIO_ADMAC_GUARD,
+        [
+            input.as_ptr() as u64,
+            input.len() as u64,
+            output.as_mut_ptr() as u64,
+            output.len() as u64,
+            0,
+            0,
+        ],
+    )
+    .map_err(|e| {
+        dross_rt::println!(
+            "admac-guard: op={} failed errno={}; retained, no publication",
+            r.op,
+            e as i64
+        );
+        Fault::Guard
+    })?;
+    g::Reply::decode(&output).ok_or(Fault::Guard)
 }

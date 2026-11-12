@@ -122,6 +122,7 @@ pub struct NativeBackend {
     pub transport: Option<Handle>,
     pub boot: u64,
     pub diagnostic: Diagnostic,
+    pub guard_pmgr: Option<Handle>,
 }
 #[cfg(feature = "native")]
 impl<R: Registers> Backend<R> for NativeBackend {
@@ -150,10 +151,24 @@ impl<R: Registers> Backend<R> for NativeBackend {
     ) -> (Result<[u32; 2], Fault>, bool, Capture) {
         let armed = owner.arm_channel(self.channel, r.session, r.deadline);
         let mut plan = admac_muted_plan::Plan::new(owner.binding, owner.before);
-        let result = armed.and_then(|_| {
-            owner.diagnostic.enter(Site::Policy);
-            engine.muted_probe(&mut plan, owner, r.deadline)
+        let enrolled = armed.and_then(|_| {
+            self.guard_pmgr
+                .map(|pmgr| owner.kernel_enroll(pmgr, self.channel, r.deadline))
+                .transpose()
         });
+        let mut guard_request = None;
+        let result = enrolled
+            .and_then(|request| {
+                guard_request = request;
+                owner.diagnostic.enter(Site::Policy);
+                engine.muted_probe(&mut plan, owner, r.deadline)
+            })
+            .and_then(|sizes| {
+                if let Some(request) = guard_request {
+                    owner.kernel_capture_pair(request)?;
+                }
+                Ok(sizes)
+            });
         self.diagnostic.policy = plan.diagnostic_step;
         if result.is_err() && owner.diagnostic.site == Site::GuardComplete {
             owner.diagnostic.enter(Site::Policy);

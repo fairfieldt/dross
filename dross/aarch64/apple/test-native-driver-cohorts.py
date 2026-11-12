@@ -68,6 +68,15 @@ class Scope(unittest.TestCase):
    good=m.configuration(mode,LOW)
    for extra in ['app shell /bin/sh','grant raw resource/physical','channel surprise','start /bin/sh -c true','check /usr/bin/true 0']:
     with self.assertRaises(ValueError):m.validate(mode,good.replace('sleep 604800000',extra+'\nsleep 604800000'))
+ def test_guard_flag_is_only_an_exact_private_owner_selection(self):
+  good=m.configuration('admac-guard',LOW)
+  self.assertEqual(good,m.configuration('admac-muted',LOW).replace(m.MUTED_OWNER,m.MUTED_OWNER+' %sio-guard=v1'))
+  for mode in m.PROBES:
+   conf=m.configuration(mode,LOW)
+   for bad in [conf.replace('native apple-pmgr ','native apple-pmgr %sio-guard=v2 '),conf+'native apple-admac-muted-probe @admac-muted=owner %cpu=0 %sio-guard=v1\n']:
+    with self.assertRaises(ValueError):m.validate(mode,bad)
+  for bad in [good.replace(' %sio-guard=v1',''),good.replace(' %sio-guard=v1',' %sio-guard=v1 %sio-guard=v1')]:
+   with self.assertRaises(ValueError):m.validate('admac-guard',bad)
  def test_existing_default_cohorts_unchanged(self):
   self.assertEqual(m.DEFAULT_COHORTS,('wifi-deny','admac-muted'))
   self.assertEqual(m.PROBES['wifi-topology'],'apple-pcie-link')

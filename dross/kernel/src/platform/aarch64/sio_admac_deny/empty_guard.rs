@@ -34,6 +34,15 @@ impl Bound {
         b.tick(now)?;
         Ok(b)
     }
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+    pub fn deadline(&self) -> u64 {
+        self.deadline
+    }
     pub fn tick(&mut self, now: u64) -> Result<(), Fault> {
         if now < self.floor || now < self.last {
             return Err(Fault::Clock);

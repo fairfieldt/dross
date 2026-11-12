@@ -8,6 +8,8 @@ mod native;
 mod empty;
 mod empty_bridge;
 mod empty_guard;
+mod fresh;
+mod guard_control;
 #[cfg(feature="audit-test")]
 mod empty_fixture;
 #[cfg(feature="audit-test")]
@@ -33,6 +35,7 @@ pub(crate) fn query(p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapsho
         .query(p, h, epoch)
 }
 pub(crate) fn handle_closed(p: &Process, h: u32, e: &Entry) {
+    empty::ROOT.handle_closed(p,h,e);
     if let Some(c) = native::controller() {
         c.handle_closed(p, h, e)
     }
@@ -42,3 +45,10 @@ pub(crate) fn process_dying(p: &Process) {
         c.process_dying(p)
     }
 }
+
+pub(crate) fn guard(p:&Arc<Process>,r:dross_abi::sio_admac_guard::Request)->Result<dross_abi::sio_admac_guard::Reply,Error>{
+    home()?;native::controller().ok_or(Error::NotSupported)?.guard_request(p,r).map_err(|f|match f {
+        empty_guard::Fault::Binding=>Error::AccessDenied,empty_guard::Fault::Clock|empty_guard::Fault::Deadline=>Error::TimedOut,
+        empty_guard::Fault::Closed=>Error::PeerClosed,_=>Error::Busy})
+}
+pub(crate) fn guard_output_failed(){if let Some(c)=native::controller(){c.guard_output_failed();}}

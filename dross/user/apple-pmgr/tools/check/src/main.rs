@@ -234,7 +234,7 @@ fn muted_initialization_controls() {
                     deny: Some(deny),
                     transport: if timeout { Some(transport) } else { None },
                     boot: 7,
-                    diagnostic: Default::default(),
+                    diagnostic: Default::default(), guard_pmgr:None,
                 },
             )
             .unwrap();

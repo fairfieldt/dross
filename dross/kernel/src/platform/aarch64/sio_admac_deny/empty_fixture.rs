@@ -21,6 +21,8 @@ struct Bus {
     words: [u32; 54],
     now: u64,
     calls: usize,
+    guard_clock: Option<u64>,
+    trip: Option<&'static FaultLatch>,
 }
 fn original() -> [u32; 54] {
     let mut v = [0; 54];
@@ -117,6 +119,8 @@ impl Case {
                 words: original(),
                 now: 1000,
                 calls: 0,
+                guard_clock: None,
+                trip: None,
             },
             Box::leak(Box::new(FaultLatch::new())),
         );
@@ -160,6 +164,8 @@ impl Case {
 }
 pub(crate) fn run() {
     assert_eq!(crate::cpu::index(), 0);
+    enrollment_cases();
+    enrollment_failures();
     // Success owns actual four pmm frames and keeps all kernel object references
     // after every transient controller/session/caller reference is dropped.
     let c = Case::new();
@@ -397,5 +403,254 @@ pub(crate) fn run() {
     assert!(!root.fixture_reserved());
     crate::println!(
         "sio-empty: actual deadlines/channel closure retained; native correlation/fresh hardware boundary remains closed"
+    );
+}
+
+impl super::fresh::ReadIo for Bus {
+    fn now(&mut self) -> u64 {
+        self.guard_clock.unwrap_or_else(crate::time::now_ns)
+    }
+    fn read(&mut self, r: super::fresh::Register) -> Result<u32, ()> {
+        let r = match r {
+            super::fresh::Register::Power(o) => Read::Power(o),
+            super::fresh::Register::Shutdown => Read::Shutdown,
+            super::fresh::Register::Dart(o) => Read::Dart(o),
+        };
+        self.calls += 1;
+        let value = unsafe { (&self.words[index(r)] as *const u32).read_volatile() };
+        if let Some(l) = self.trip.take() {
+            l.record(super::core::IrqRecord {
+                source: 769,
+                ..Default::default()
+            });
+        }
+        Ok(value)
+    }
+}
+fn enrollment_cases() {
+    use crate::board::pmgr_owner::Ledger;
+    use bootinfo::apple_pmgr::{BASE, PAGE_BYTES};
+    use dross_abi::sio_admac_guard as g;
+    let c = Case::new();
+    let ledger = Ledger::fixture();
+    let issued = ledger.issue().unwrap();
+    assert!(ledger.issue().is_none());
+    let pmgr =
+        c.p.handles
+            .lock()
+            .insert(Entry::with_rights(
+                Object::Resource(issued),
+                rights::READ | rights::WRITE | rights::TRANSFER,
+            ))
+            .unwrap();
+    let entry = ledger.map(&c.p, pmgr, BASE, PAGE_BYTES).unwrap().unwrap();
+    assert_eq!(entry.rights, rights::READ | rights::WRITE | rights::MAP);
+    let Object::Memory(memory) = &entry.object else {
+        panic!("PMGR Memory")
+    };
+    ledger.permit_mapping(&c.p, memory).unwrap();
+    let outsider = Process::new_in("pmgr-outsider", Account::new(1 << 20)).unwrap();
+    assert_eq!(
+        ledger.permit_mapping(&outsider, memory),
+        Err(dross_abi::Error::AccessDenied)
+    );
+    assert!(crate::memory::Memory::sliced(memory.clone(), 0, PAGE_BYTES).is_err());
+    // QEMU only admits its UART Device extent. Build page-table metadata but
+    // never load/store that device; prepare_copy rejects every !is_ram mapping.
+    let copy_device=Arc::new(crate::memory::Memory::device(0x09000000,4096));
+    c.p.aspace
+        .map_restricted(
+            copy_device,
+            0,
+            4096,
+            0,
+            dross_abi::vm::READ | dross_abi::vm::WRITE,
+            dross_abi::vm::READ | dross_abi::vm::WRITE,
+            entry.rights,
+        )
+        .unwrap();
+    assert!(
+        c.p.aspace
+            .prepare_copy(outsider.account.clone(), outsider.account.clone(), false)
+            .is_err()
+    );
+    assert!(
+        c.p.aspace
+            .prepare_copy(outsider.account.clone(), outsider.account.clone(), true)
+            .is_err()
+    );
+    assert_eq!(
+        c.p.handles.lock().get(pmgr).unwrap().rights,
+        rights::READ | rights::WRITE
+    );
+    assert!(ledger.map(&c.p, pmgr, BASE, PAGE_BYTES).is_err());
+    let fake =
+        c.p.handles
+            .lock()
+            .insert(Entry::with_rights(
+                Object::Resource(Arc::new(Resource {
+                    kind: Kind::Physical,
+                    base: BASE,
+                    size: PAGE_BYTES,
+                })),
+                rights::READ | rights::WRITE,
+            ))
+            .unwrap();
+    assert!(ledger.map(&c.p, fake, BASE, PAGE_BYTES).is_err());
+    assert!(ledger.authenticate(&c.p, fake).is_err());
+    assert!(ledger.map(&c.p, pmgr, BASE - 4096, PAGE_BYTES * 2).is_err());
+    let route =
+        c.p.handles
+            .lock()
+            .insert(Entry::new(Object::Channel(c.route.clone())))
+            .unwrap();
+    let root = Registry::fixture_new();
+    let mut r = g::Request {
+        op: g::ENROLL,
+        deny: c.h,
+        pmgr,
+        route,
+        deny_epoch: c.epoch,
+        deadline: crate::time::now_ns() + 100_000_000,
+        epoch: 0,
+    };
+    let enrolled = c.c.fixture_guard(root, ledger, &c.p, r).unwrap();
+    assert_eq!(enrolled.phase, g::PHASE_ROOT_RETAINED);
+    assert_eq!(enrolled.root_bytes, 16384);
+    let physical = root.fixture_state().3;
+    c.c.gate.lock().1.words[8] = 0x2ff;
+    let calls = c.calls();
+    r.op = g::CAPTURE;
+    r.epoch = 1;
+    let a = c.c.fixture_guard(root, ledger, &c.p, r).unwrap();
+    assert_eq!(a.generation, 1);
+    assert_eq!(a.loads, 944);
+    assert!(a.started >= a.previous_end && a.finished >= a.started);
+    let b = c.c.fixture_guard(root, ledger, &c.p, r).unwrap();
+    assert_eq!(b.generation, 2);
+    assert!(b.previous_end >= a.finished && b.started >= b.previous_end);
+    assert_eq!(c.calls() - calls, 1888);
+    assert_eq!(root.fixture_state().3, physical);
+    assert!(c.c.fixture_guard(root, ledger, &c.p, r).is_err());
+    assert_eq!(c.calls() - calls, 1888);
+    let mut wrong = r;
+    wrong.pmgr = fake;
+    assert!(c.c.fixture_guard(root, ledger, &c.p, wrong).is_err());
+    let e = c.p.handles.lock().remove(pmgr).unwrap();
+    ledger.closed(&c.p, pmgr, &e);
+    assert!(!ledger.authenticate(&c.p, pmgr).is_ok());
+    assert!(c.c.fixture_guard(root, ledger, &c.p, r).is_err());
+    assert_eq!(root.fixture_state().3, physical);
+    crate::println!(
+        "sio-enroll: real PMGR provenance/nondelegable writer, native context, two fresh944-load frames, watermarks and no publication passed"
+    );
+}
+
+fn native_case() -> (Case, &'static crate::board::pmgr_owner::Ledger, u32, u32) {
+    use bootinfo::apple_pmgr::{BASE, PAGE_BYTES};
+    let c = Case::new();
+    let l = crate::board::pmgr_owner::Ledger::fixture();
+    let h =
+        c.p.handles
+            .lock()
+            .insert(Entry::with_rights(
+                Object::Resource(l.issue().unwrap()),
+                rights::READ | rights::WRITE | rights::TRANSFER,
+            ))
+            .unwrap();
+    let _permanent = l.map(&c.p, h, BASE, PAGE_BYTES).unwrap().unwrap();
+    let route =
+        c.p.handles
+            .lock()
+            .insert(Entry::new(Object::Channel(c.route.clone())))
+            .unwrap();
+    (c, l, h, route)
+}
+fn enrollment_failures() {
+    use dross_abi::sio_admac_guard as g;
+    for mode in 0..9 {
+        let (c, l, pmgr, route) = native_case();
+        let root = Registry::fixture_new();
+        let mut r = g::Request {
+            op: g::ENROLL,
+            deny: c.h,
+            pmgr,
+            route,
+            deny_epoch: c.epoch,
+            deadline: crate::time::now_ns() + 100_000_000,
+            epoch: 0,
+        };
+        let enrolled = c.c.fixture_guard(root, l, &c.p, r).unwrap();
+        let physical = root.fixture_state().3;
+        c.c.gate.lock().1.words[8] = 0x2ff;
+        r.op = g::CAPTURE;
+        r.epoch = 1;
+        match mode {
+            0 => c.c.gate.lock().1.guard_clock = Some(r.deadline + 1),
+            1 => c.c.gate.lock().1.guard_clock = Some(enrolled.floor - 1),
+            2 => c.c.gate.lock().1.words[9] |= 1,
+            3 => c.c.gate.lock().1.words[24] = 0x106,
+            4 => c.c.gate.lock().1.trip = Some(c.c.latch),
+            5 => {
+                drop(c._peer.borrow_mut().take());
+            }
+            6 => {
+                let e = c.p.handles.lock().remove(pmgr).unwrap();
+                l.closed(&c.p, pmgr, &e);
+            }
+            7 => {
+                let e = c.p.handles.lock().remove(route).unwrap();
+                root.handle_closed(&c.p, route, &e);
+            }
+            _ => r.deadline += 1,
+        }
+        assert!(
+            c.c.fixture_guard(root, l, &c.p, r).is_err(),
+            "native guard failure {mode}"
+        );
+        let calls = c.calls();
+        assert!(c.c.fixture_guard(root, l, &c.p, r).is_err());
+        assert_eq!(c.calls(), calls, "no loads after observed closure/failure");
+        assert_eq!(
+            root.fixture_state().3,
+            physical,
+            "permanent root on failure {mode}"
+        );
+        assert!(root.report().unwrap().5.is_none(), "no successful frame");
+    }
+    for point in 0..4 {
+        let (c, l, pmgr, route) = native_case();
+        let root = Registry::fixture_new();
+        let held = c.c.empty_held(&c.p, c.h, c.epoch).unwrap();
+        let now = crate::time::now_ns();
+        let session = Arc::new(
+            super::empty::PmgrSession::native(
+                &held,
+                l.authenticate(&c.p, pmgr).unwrap(),
+                c.route.clone(),
+                route,
+                now,
+                now + 100_000_000,
+            )
+            .unwrap(),
+        );
+        let before = c.calls();
+        assert_eq!(
+            c.c.fixture_empty(root, &c.p, c.h, c.epoch, session, |at| {
+                assert!(c.c.gate.try_lock().is_some());
+                if at == point {
+                    let e = c.p.handles.lock().remove(pmgr).unwrap();
+                    l.closed(&c.p, pmgr, &e);
+                }
+            }),
+            Err(Fault::Closed)
+        );
+        let state = root.fixture_state();
+        assert_eq!(state.2, ROOT_BYTES);
+        assert_eq!(state.3.is_some(), point >= 2);
+        assert_eq!(c.calls(), before);
+    }
+    crate::println!(
+        "sio-enroll: actual clock/fault/route/writer/epoch failures and allocation uncertainty retained; no publication/stores/retry passed"
     );
 }

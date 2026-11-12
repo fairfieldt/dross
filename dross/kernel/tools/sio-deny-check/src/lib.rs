@@ -185,6 +185,7 @@ pub mod fixture {
     }
 }
 pub mod platform {
+    pub fn pmgr_handle_closed(_: &crate::process::Process,_:u32,_:&crate::object::Entry){}
     use crate::{Error, object::Entry, process::Process};
     fn owner() -> Option<&'static crate::sio::control::Controller<crate::tests::Bus>> {
         *crate::fixture::ACTIVE.lock()

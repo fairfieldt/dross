@@ -35,14 +35,8 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     super::devices::delegate_mmio_window(BASE, PAGE_BYTES);
     let description =
         format!("chip 33042\n@mmio\nbase {BASE}\nsize {PAGE_BYTES}\ntopology {TOPOLOGY}\n");
-    let grant = Entry::with_rights(
-        Object::Resource(Arc::new(Resource {
-            kind: Kind::Physical,
-            base: BASE,
-            size: PAGE_BYTES,
-        })),
-        rights::READ | rights::WRITE | rights::TRANSFER,
-    );
+    let Some(resource)=super::pmgr_owner::LEDGER.issue() else {return;};
+    let grant=Entry::with_rights(Object::Resource(resource),rights::READ|rights::WRITE|rights::TRANSFER);
     let (producer, consumer) = ChannelEnd::pair();
     producer
         .write(Message::new(description.into_bytes(), alloc::vec![grant]))

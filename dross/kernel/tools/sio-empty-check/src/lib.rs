@@ -5,6 +5,9 @@
 pub mod policy;
 #[path = "../../../src/platform/aarch64/sio_admac_deny/empty_guard.rs"]
 pub mod post_deny_guard;
+pub use post_deny_guard as empty_guard;
+#[path = "../../../src/platform/aarch64/sio_admac_deny/fresh.rs"]
+pub mod fresh;
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]
