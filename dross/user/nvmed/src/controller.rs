@@ -302,8 +302,14 @@ impl<H: Hw> Controller<H> {
             return Err(Error::Unsupported("queue entry sizes"));
         }
         id.volatile_cache = self.data8(525) & 1 != 0;
-        self.admin_command(ADMIN_IDENTIFY, 0, self.data_bus(), [2, 0])?;
-        id.namespace = self.data32(0);
+        // ANS2 rejects the active namespace list (CNS 2) with Invalid Namespace or Format, as Linux's
+        // NVME_QUIRK_IDENTIFY_CNS records; its one namespace is 1.
+        id.namespace = if self.apple {
+            1
+        } else {
+            self.admin_command(ADMIN_IDENTIFY, 0, self.data_bus(), [2, 0])?;
+            self.data32(0)
+        };
         if id.namespace == 0 {
             return Err(Error::Unsupported("no active namespace"));
         }

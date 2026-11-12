@@ -256,7 +256,11 @@ impl State {
                 }
             } else {
                 self.admin_opcodes.push(opcode);
-                match opcode {
+                if self.apple.is_some() && opcode == ADMIN_IDENTIFY && words[10] & 0xff == 2 {
+                    // ANS2: Invalid Namespace or Format.
+                    field = 0x0b;
+                }
+                if field == 0 { match opcode {
                     ADMIN_IDENTIFY => self.identify(prp1, words[10] & 0xff, words[1]),
                     ADMIN_SET_FEATURES => assert_eq!(words[10], FEATURE_QUEUES),
                     ADMIN_CREATE_CQ => {
@@ -270,7 +274,7 @@ impl State {
                     }
                     ADMIN_DELETE_SQ | ADMIN_DELETE_CQ => assert_eq!(words[10], 1),
                     _ => panic!("admin opcode {opcode}"),
-                }
+                } }
             }
             let queues = self.queues[queue];
             let (position, phase) = (queues.5 >> 1, queues.5 & 1);

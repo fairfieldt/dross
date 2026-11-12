@@ -65,7 +65,21 @@ def boot(args, case, payload, out):
         raise RuntimeError('payload was not dispatched; see chainload.log')
     armed = json.loads((out / 'armed.json').read_text())['monotonic']
     if case == 'installed-gate':
-        found = wait_ports(args.primary, args.secondary, 'm1n1 uartproxy dross-installed', armed + 55)
+        # Record every change of the m1n1 ports, and whether dross answers instead.
+        seen, last, found = [], None, None
+        while time.monotonic() < armed + 55 and not found:
+            current = ports()
+            if current != last:
+                seen.append({'seconds': round(time.monotonic() - armed, 2), 'ports': current})
+                last = current
+            if all(current.get(port, '').startswith('m1n1 uartproxy dross-installed') for port in (args.primary, args.secondary)):
+                found = current
+            elif time.monotonic() > armed + 25 and 'ssh' not in record:
+                result = ssh(out, False, 'uname -a; /usr/bin/kmsg /tmp/k.log; head -c 3000 /tmp/k.log', timeout=8)
+                record['ssh'] = result.returncode
+                (out / 'ssh.txt').write_bytes(result.stdout + result.stderr)
+            time.sleep(0.5)
+        record['port_changes'] = seen
         record['gate_proxy'] = found
         record['gate_proxy_seconds'] = time.monotonic() - armed if found else None
     else:
