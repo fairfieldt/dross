@@ -47,7 +47,7 @@ int main(void){run("kernel/elf_loader",-1);run("wlan/fw",-1);run("tms/servreg",-
 subprocess.run(['cc','-std=gnu11','-w','-I'+str(out),'-I'+str((a.reference/'qrtr/include').resolve()),'-I'+str((a.reference/'pd-mapper').resolve()),str(out/'oracle.c'),str((a.reference/'qrtr/lib/qmi.c').resolve()),str((a.reference/'pd-mapper/servreg_loc.c').resolve()),'-o',str(out/'oracle')],check=True)
 v=subprocess.check_output([str(out/'oracle')],text=True);(out/'vectors.txt').write_text(v);print(v)
 (out/'Cargo.toml').write_text('[package]\nname="servreg-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nwcn3990={path='+json.dumps(str(root/'driver/wcn3990'))+'}\n[lib]\npath="lib.rs"\n')
-(out/'lib.rs').write_text('#![no_std]\nextern crate alloc;\npub use wcn3990::{Error,Result,qmi,qrtr};\n#[path='+json.dumps(str(root/'driver/wcn3990/src/servreg.rs'))+']pub mod servreg;\n#[cfg(test)]extern crate std;\n#[cfg(test)]mod tests{\n'+r'''
+(out/'lib.rs').write_text('#![no_std]\nextern crate alloc;\npub use wcn3990::{Error,Result,qmi,qrtr,servreg};\n#[cfg(test)]extern crate std;\n#[cfg(test)]mod tests{\n'+r'''
  use super::*;
  fn request(name:&[u8],offset:Option<u32>)->alloc::vec::Vec<u8>{let mut b=qmi::Builder::new(qmi::Kind::Request,0x1234,0x21);b.field(1,name).unwrap();if let Some(n)=offset{b.field(16,&n.to_le_bytes()).unwrap()}b.finish()}
  #[test]fn actual_c_codec_and_handler_vectors(){let v=std::fs::read_to_string(std::env::var("SERVREG_VECTORS").unwrap()).unwrap();let mut lines=v.lines();for(name,off)in[("kernel/elf_loader",None),("wlan/fw",None),("tms/servreg",None),("unknown/service",None),("kernel/elf_loader",Some(1))]{let l=lines.next().unwrap();let(_,hex)=l.split_once(' ').unwrap();let bytes:alloc::vec::Vec<_>=hex.as_bytes().chunks_exact(2).map(|x|u8::from_str_radix(core::str::from_utf8(x).unwrap(),16).unwrap()).collect();assert_eq!(servreg::domain_list(&request(name.as_bytes(),off)).unwrap(),bytes);}}
@@ -59,4 +59,4 @@ with (out/'lib.rs').open('a') as f:f.write('#[cfg(test)]#[path='+json.dumps(str(
 env=dict(os.environ);env['SERVREG_VECTORS']=str(out/'vectors.txt')
 subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo')],check=True,env=env)
 subprocess.run(['cargo','check','--manifest-path',str(out/'Cargo.toml'),'--target','aarch64-unknown-none-softfloat','--target-dir',str(out/'a64')],check=True)
-print('Fixed locator metadata only; unregistered source, no advertisement/PD-UP/MSS mutation/WLFW readiness claim.')
+print('Actual registered fixed locator metadata/custody; no physical advertisement/PD-UP/MSS mutation/WLFW readiness claim.')

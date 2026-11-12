@@ -2,7 +2,9 @@
 
 Status: integrated and software qualified after parent review. The actual
 registered AArch64 kernel and checker built with stable linked source hashes;
-the first physical locator diagnostic is pending. The123 ABI is unchanged. The first TFTP cohort
+the first physical locator cohort completed a query/reply but requested no
+file. A cached-query diagnostic is software qualified for the next cohort.
+The123 ABI is unchanged. The first TFTP cohort
 published service4096/raw1, received GLINK completion, and saw zero file
 requests or WLFW45/v1. It returned to authorized Android automatically.
 
@@ -118,3 +120,13 @@ Immutable native artifacts, commands and linked-source hashes are recorded in
 primary `wifi/locator-native-acceptance.json`; the root application record is
 `wifi/locator-root-application.json`. No physical locator request, server-check
 write, domain state or WLFW endpoint is established by these software tests.
+
+The first actual locator cohort (`wlfw-locator-1/`) physically completed both
+advertisements and one locator query/reply, but observed zero TFTP requests,
+no file bytes and no45 endpoint before the fixed deadline. Android authorized
+ADB returned automatically in40.13s. Its first instrumentation did not retain
+the query name, so this does not prove that the WLAN loader was unblocked.
+The query-only diagnostic now caches the known name or an8-byte SHA256 prefix,
+actual transaction/peer/offset, encoded domain count/instance, and a sent flag
+set only by the matching response's actual final-fragment receipt. Response
+bytes, fixed mappings, readiness predicates, guard and WRQ refusal are unchanged.

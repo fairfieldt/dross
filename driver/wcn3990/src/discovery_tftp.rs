@@ -41,6 +41,7 @@ pub struct FirmwareObserved {
     pub locator_advertised: bool,
     pub locator_requests: u32,
     pub locator_sent: u32,
+    pub locator_query: Option<servreg::QueryObserved>,
     pub last_request: Option<rfs_request::Observed>,
     pub requests: u32,
     pub rejected: u32,
@@ -158,6 +159,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             Sent::LocatorAdvertisement => self.observed.locator_advertised = true,
             Sent::LocatorReply(ticket) => {
                 self.locator.as_mut().ok_or(Error::Missing)?.sent(ticket)?;
+                self.observed.locator_query = self.locator.as_ref().and_then(|l| l.last_query());
                 self.observed.locator_sent = self.observed.locator_sent.saturating_add(1);
             }
             Sent::Oack(i) => {
@@ -375,6 +377,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             if !self.observed.locator_advertised { return Err(Error::Correlation); }
             let locator = self.locator.as_mut().ok_or(Error::Missing)?;
             let ticket = locator.receive(packet.source, packet.body)?;
+            self.observed.locator_query = locator.last_query();
             self.observed.locator_requests = self.observed.locator_requests.saturating_add(1);
             if let Some(ticket) = ticket {
                 // Begin before any QRTR/GLINK publication. Retain the ledger

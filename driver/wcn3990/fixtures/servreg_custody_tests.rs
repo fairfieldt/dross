@@ -1,5 +1,5 @@
 use crate::{Error, qmi, servreg};
-use wcn3990::qrtr::Address;
+use crate::qrtr::Address;
 fn request(name: &[u8], txn: u16) -> alloc::vec::Vec<u8> {
     let mut b = qmi::Builder::new(qmi::Kind::Request, txn, 0x21);
     b.field(1, name).unwrap();
@@ -54,4 +54,31 @@ fn bounded_requests_and_retries_keep_peer_transaction_identity() {
     }
     assert_eq!(l.receive(peer, &request(b"kernel/elf_loader", 10)), Err(Error::Busy));
     assert!(l.drained());
+}
+
+#[test]
+fn query_diagnostics_classify_actual_response_and_require_its_sent_receipt() {
+    for (name,kind) in [(b"kernel/elf_loader".as_slice(),servreg::QueryName::ElfLoader),
+        (b"tms/servreg".as_slice(),servreg::QueryName::Servreg),(b"wlan/fw".as_slice(),servreg::QueryName::WlanFw)] {
+        let mut l=servreg::Ledger::new(0); assert_eq!(l.last_query(),None);
+        let t=l.receive(Address{node:0,port:9},&request(name,17)).unwrap().unwrap();
+        let q=l.last_query().unwrap(); assert_eq!(q.name,kind); assert_eq!(q.unknown_hash,0);
+        assert_eq!((q.name_bytes,q.transaction,q.peer_node,q.peer_port),(name.len()as u16,17,0,9));
+        assert_eq!((q.offset,q.domains,q.instance,q.sent),(None,1,Some(180),false));
+        l.begin(t).unwrap(); assert!(!l.last_query().unwrap().sent); l.sent(t).unwrap();
+        assert!(l.last_query().unwrap().sent);
+        let fresh=l.receive(Address{node:0,port:9},&request(name,17)).unwrap().unwrap();
+        assert!(!l.last_query().unwrap().sent); assert_eq!(l.sent(t),Err(Error::Correlation));
+        assert!(!l.last_query().unwrap().sent); l.begin(fresh).unwrap(); l.sent(fresh).unwrap();
+        assert!(l.last_query().unwrap().sent);
+    }
+}
+#[test]
+fn unknown_query_name_is_hashed_not_logged_and_zero_domains_remain_truthful() {
+    let mut l=servreg::Ledger::new(0);
+    let mut b=qmi::Builder::new(qmi::Kind::Request,42,0x21);b.field(1,b"mystery/service").unwrap();b.field(16,&7u32.to_le_bytes()).unwrap();
+    let t=l.receive(Address{node:0,port:77},&b.finish()).unwrap().unwrap();let q=l.last_query().unwrap();
+    assert_eq!(q.name,servreg::QueryName::Unknown);assert_eq!(q.unknown_hash,14379510406895901672);
+    assert_eq!((q.transaction,q.peer_port,q.offset,q.domains,q.instance,q.sent),(42,77,Some(7),0,None,false));
+    l.begin(t).unwrap();l.sent(t).unwrap();assert!(l.last_query().unwrap().sent);
 }

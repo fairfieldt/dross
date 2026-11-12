@@ -15,6 +15,48 @@ pub const DOMAIN: &[u8] = b"msm/modem/wlan_pd";
 pub const DOMAIN_INSTANCE: u32 = 180;
 const SERVICES: [&[u8]; 3] = [b"kernel/elf_loader", b"tms/servreg", b"wlan/fw"];
 
+/// Cached diagnostic only: fixed names or a SHA256 prefix, never freeform text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryName { ElfLoader, Servreg, WlanFw, Unknown }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueryObserved {
+    pub name: QueryName,
+    pub unknown_hash: u64,
+    pub name_bytes: u16,
+    pub transaction: u16,
+    pub peer_node: u32,
+    pub peer_port: u32,
+    pub offset: Option<u32>,
+    pub domains: u16,
+    pub instance: Option<u32>,
+    pub sent: bool,
+}
+fn observe(source: crate::qrtr::Address, bytes: &[u8], response: &[u8]) -> Option<QueryObserved> {
+    use sha2::{Digest, Sha256};
+    let query = qmi::Message::parse(bytes).ok()?;
+    let name = query.required(1).ok()?;
+    let kind = match name {
+        b"kernel/elf_loader" => QueryName::ElfLoader,
+        b"tms/servreg" => QueryName::Servreg,
+        b"wlan/fw" => QueryName::WlanFw,
+        _ => QueryName::Unknown,
+    };
+    let unknown_hash = if kind == QueryName::Unknown {
+        let digest = Sha256::digest(name);
+        u64::from_be_bytes(digest[..8].try_into().ok()?)
+    } else { 0 };
+    let offset = query.field(0x10).ok()?.and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let reply = qmi::Message::parse(response).ok()?;
+    let domains = u16::from_le_bytes(reply.required(0x10).ok()?.try_into().ok()?);
+    let instance = reply.field(0x12).ok()?.and_then(|b| {
+        let name_bytes = usize::from(*b.get(1)?);
+        Some(u32::from_le_bytes(b.get(2+name_bytes..6+name_bytes)?.try_into().ok()?))
+    });
+    Some(QueryObserved { name: kind, unknown_hash, name_bytes: name.len() as u16,
+        transaction: query.transaction, peer_node: source.node, peer_port: source.port,
+        offset, domains, instance, sent: false })
+}
+
 /// Respond only to a bounded GET_DOMAIN_LIST request. The transport must first
 /// prove current remote-peer, private listener and retained MSS/power custody.
 /// No response here advertises a server, authenticates firmware or makes WLFW ready.
@@ -85,10 +127,11 @@ pub struct Ledger {
     serial: u64,
     slots: Vec<Pending>,
     faulted: bool,
+    last_query: Option<(Ticket, QueryObserved)>,
 }
 impl Ledger {
     pub fn new(peer: u32) -> Self {
-        Self { peer, serial: 0, slots: Vec::new(), faulted: false }
+        Self { peer, serial: 0, slots: Vec::new(), faulted: false, last_query: None }
     }
     pub fn receive(&mut self, source: crate::qrtr::Address, bytes: &[u8]) -> Result<Option<Ticket>> {
         if self.faulted {
@@ -99,11 +142,13 @@ impl Ledger {
         }
         let response = domain_list(bytes)?;
         let transaction = qmi::Message::parse(bytes)?.transaction;
+        let observed = observe(source, bytes, &response);
         if let Some(slot) = self.slots.iter_mut().find(|s| s.peer == source && s.transaction == transaction) {
             if slot.request != bytes {
                 return Err(Error::Correlation);
             }
             if slot.state != State::Sent {
+                self.last_query = observed.map(|o| (slot.ticket, o));
                 return Ok(None);
             }
             if slot.replies >= REPLY_LIMIT {
@@ -113,6 +158,7 @@ impl Ledger {
             slot.ticket = Ticket(self.serial);
             slot.state = State::Queued;
             slot.replies += 1;
+            self.last_query = observed.map(|o| (slot.ticket, o));
             return Ok(Some(slot.ticket));
         }
         if self.slots.len() >= SLOT_LIMIT {
@@ -129,6 +175,7 @@ impl Ledger {
             replies: 1,
             state: State::Queued,
         });
+        self.last_query = observed.map(|o| (ticket, o));
         Ok(Some(ticket))
     }
     /// Begin before the first transport effect, retaining the exact response.
@@ -155,12 +202,16 @@ impl Ledger {
             return Err(Error::Correlation);
         }
         slot.state = State::Sent;
+        if let Some((last, query)) = &mut self.last_query {
+            if *last == ticket { query.sent = true; }
+        }
         Ok(())
     }
     /// Retain all bytes after a partial/unknown publication or remote restart.
     pub fn quarantine(&mut self) {
         self.faulted = true;
     }
+    pub fn last_query(&self) -> Option<QueryObserved> { self.last_query.map(|(_, query)| query) }
     pub fn drained(&self) -> bool {
         !self.faulted && self.slots.iter().all(|s| s.state == State::Sent)
     }
