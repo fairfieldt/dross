@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the J413 muted codec-identification boot: kernel.Image, desktop.bundle, init.conf.
+"""Build a J413 audio boot (--mode codec or transport): kernel.Image, desktop.bundle, init.conf.
 
 The kernel raises the shared amplifier shutdown line (AP88) for one bounded
 window; apple-audio reads the four codec IDs inside it and then watches the
@@ -23,21 +23,24 @@ BASE_DATA = {'rootfs.tar': '90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a
              'tpmtfw-j413.bin': 'f06776c81796d4da6cd80efbbb4f773f545c97a6c9ac58a3ea69938e830f6c5d'}
 BASE_CONF = DROSS / 'kernel/tools/cutoff-latency-check/native-low-cohort.conf'
 LOW = 'native-check apple-audio-cutoff-low-check 0 @hardware/apple-audio-cutoff-low-check=descriptor %cpu=0'
-AUDIO = ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
-         '@hardware/apple-audio-muted-init=cutoff %cpu=0')
+AUDIO = {'codec': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                   '@hardware/apple-audio-muted-init=cutoff %cpu=0'),
+         # AP88 stays low: NCO, MCA and ADMAC run a silent buffer with every amplifier shut down.
+         'transport': ('native apple-audio @hardware/apple-audio=hardware @pmgraudio=power '
+                       '@hardware/apple-audio-playback=playback %cpu=0')}
 ACTORS = [('init', 'init'), ('dross-unixd', 'unixd'), ('fsd', 'fsd'), ('dross-serviced', 'serviced'),
           ('apple-watchdog', 'apple-watchdog'), ('apple-usbd', 'apple-usbd'), ('apple-mtp', 'apple-mtp'),
           ('apple-pmgr', 'apple-pmgr'), ('apple-smc', 'apple-smc')]
 
 
-def configuration():
+def configuration(mode):
     lines = [line for line in BASE_CONF.read_text().splitlines()
              if line not in ('channel sio-deny-ready', 'wait sio-deny-ready 4000')
              and not line.startswith('native apple-sio-admac-deny-probe ')]
     lines.insert(0, 'channel pmgraudio')
     lines = [line + ' @pmgraudio=audio' if line.startswith('native apple-pmgr ') else line
              for line in lines]
-    lines.insert(lines.index(LOW) + 1, AUDIO)
+    lines.insert(lines.index(LOW) + 1, AUDIO[mode])
     text = '\n'.join(lines) + '\n'
     for word in ('apple-pcie', 'admac', 'transport', 'mca', 'nco', 'reboot'):
         assert word not in text.lower(), word
@@ -60,6 +63,7 @@ def main():
     ap.add_argument('--netd', type=Path, required=True, help='unix-netd from netstack3/build-netd.py')
     ap.add_argument('--work', type=Path, default=ROOT / 'target/audio-muted-init')
     ap.add_argument('--out', type=Path, required=True, help='new inputs directory under target/')
+    ap.add_argument('--mode', choices=sorted(AUDIO), default='codec')
     a = ap.parse_args()
     out = a.out.resolve()
     assert out.is_relative_to(ROOT / 'target') and not out.exists(), 'fresh --out under target/'
@@ -95,7 +99,7 @@ def main():
          work / 'kernel/aarch64-unknown-none-softfloat/release/dross', out / 'kernel.Image'])
     assert (out / 'kernel.Image').read_bytes().count((modules / 'init').read_bytes()) == 1
     base_data(a.base_bundle, modules)
-    (out / 'init.conf').write_text(configuration())
+    (out / 'init.conf').write_text(configuration(a.mode))
     selected = [(n, modules / n) for n in names + ['unix-netd', *BASE_DATA]] + [('init.conf', out / 'init.conf')]
     pack(out / 'desktop.bundle', sorted(selected), include_entropy=False)
     head = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()

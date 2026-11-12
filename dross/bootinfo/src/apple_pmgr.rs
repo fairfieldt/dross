@@ -90,7 +90,7 @@ pub const NODES: [Node; 13] = [
         parents: &[9, 10],
         always_on: false,
     },
-    /// Externally clocked: enable NCO channel 1 before requesting it.
+    // Externally clocked: enable NCO channel 1 before requesting it.
     Node {
         label: "mca1",
         offset: 0x2c8,
