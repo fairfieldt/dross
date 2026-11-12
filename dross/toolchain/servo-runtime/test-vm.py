@@ -29,6 +29,7 @@ def main():
     apps = parser.add_mutually_exclusive_group()
     apps.add_argument('--engine', type=Path)
     apps.add_argument('--servo', type=Path)
+    parser.add_argument('--normal-kernel', action='store_true', help='Use production kernel; paging self-audits are checked separately')
     parser.add_argument('--supervisor', type=Path)
     parser.add_argument('--tls-roots', type=Path)
     parser.add_argument('--servo-profile-denied', action='store_true')
@@ -103,6 +104,8 @@ def main():
                 'paging: CoW completion respects concurrent protection revocation',
                 'paging: sparse icache overlap visits requested pages and preserves empty-range convention',
                 'all checks passed', 'aarch64: shutdown (success)']
+    if args.normal_kernel:
+        required = [message for message in required if not message.startswith('paging:')]
     if args.engine:
         required += ['native-mozjs: actual Ion frame entry passed',
                      'native-mozjs: Wasm load, OOB and illegal-instruction traps passed',
@@ -143,7 +146,7 @@ def main():
     (out/'inputs.json').write_text(json.dumps({'command':command, 'inputs':inputs,
         'test_helper_sha256':sha(Path(__file__)), 'init_configuration':configuration.read_text(),
         'bundle_sha256':sha(bundle), 'required':required, 'timeout_s':60,
-        'hardware_gpu_operations':0, 'sdk_preparation':False}, indent=2)+'\n')
+        'hardware_gpu_operations':0, 'normal_kernel':args.normal_kernel, 'sdk_preparation':False}, indent=2)+'\n')
     output = bytearray()
     started = time.monotonic()
     timed_out = early_failure = False
