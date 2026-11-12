@@ -33,11 +33,19 @@ Implemented:
   assignment, MSA ready, capability, then on the MSA_READY indication board data
   (`board_data.rs`, exact board ID only, see `BOARD-DATA.json`) and the empty
   calibration report. The kernel runs it right after discovery in the same window.
+- Mode-on after FW_READY, as ath10k_snoc_hif_power_up does it: the executor
+  votes the WLAN rails and RF_CLK2 (`qcom_platform::wlan`), then WLAN_CFG with
+  the exact snoc.c CE pipe, service-map and shadow-register tables (`snoc.rs`,
+  byte-compared with the Linux encoder by `tools/check-source.py`) and
+  WLAN_MODE mission. `snoc::regs` is the WCN3990 CE register map from hw.c/ce.c.
 
-This has not discovered a WLFW endpoint on Dross hardware, started WLAN,
-associated, or transferred packets. Tests establish source-qualified protocol
-and transport behavior. No physical register, firmware-memory or radio action
-is performed by this crate's tools or examples.
+The phone reached FW_READY with this code (results/oneplus-6/port-20261111/
+wlfw-qmi-2). It has not associated or transferred packets. Copy engines need
+DMA through an Apps SMMU context for stream 0x40, which Dross does not provide
+yet, so start-up stops after mission mode with read-only CE and SMMU checks.
+Tests establish source-qualified protocol and transport behavior. No physical
+register, firmware-memory or radio action is performed by this crate's tools
+or examples.
 
 ## Validate
 

@@ -121,7 +121,7 @@ pub(super) fn register_optional_mss(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let mut database = vec![0; registration.bytes as usize];
     registration.snapshot.read(0, &mut database)?;
     let db = Database::parse(&database).map_err(common_error)?;
-    let (_, _, _, mss, _, _) = prepare_policy(&db, registration.ufs, registration.gpu, true, registration.touch, registration.adsp)?;
+    let (_, _, _, mss, _, _, _) = prepare_policy(&db, registration.ufs, registration.gpu, true, registration.touch, registration.adsp)?;
     if !mss {
         return Err(Error::NotSupported);
     }
@@ -138,7 +138,7 @@ pub(super) fn register_optional_touch(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;let db=Database::parse(&bytes).map_err(common_error)?;
     super::qcom_geni_power::report_command_db(&db);
     common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-geni-db: plan refused {e:?}");common_error(e)})?;
-    let (_,_,_,_,touch,_)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true,r.adsp)?;if !touch{return Err(Error::NotSupported)}
+    let (_,_,_,_,touch,_,_)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true,r.adsp)?;if !touch{return Err(Error::NotSupported)}
     super::qcom_geni_power::register(tree)?;r.touch=true;r.touch_cold=super::qcom_geni_power::cold_admitted();Ok(())
 }
 
@@ -151,7 +151,7 @@ pub(super) fn register_optional_adsp(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     if registration.adsp{return Err(Error::Busy);}
     let mut bytes=vec![0;registration.bytes as usize];registration.snapshot.read(0,&mut bytes)?;
     let db=Database::parse(&bytes).map_err(common_error)?;
-    let (_,_,_,_,_,adsp)=prepare_policy(&db,registration.ufs,registration.gpu,registration.mss,registration.touch,true)?;
+    let (_,_,_,_,_,adsp,_)=prepare_policy(&db,registration.ufs,registration.gpu,registration.mss,registration.touch,true)?;
     if !adsp{return Err(Error::NotSupported);}
     super::qcom_adsp_power::register(tree)?;
     registration.adsp=true;Ok(())
@@ -231,6 +231,8 @@ struct Owner {
     ufs: Option<UfsPower>,
     gpu: bool,
     mss: bool,
+    /// The WCN3990 rail/clock votes are in the frozen ledger.
+    wlan: bool,
     touch: bool,
     touch_cold: bool,
     adsp: bool,
@@ -302,7 +304,7 @@ fn prepare_policy(
     mss_requested: bool,
     touch_requested: bool,
     adsp_requested: bool,
-) -> Result<(Ledger, Option<UfsPower>, bool, bool, bool, bool), Error> {
+) -> Result<(Ledger, Option<UfsPower>, bool, bool, bool, bool, bool), Error> {
     let ufs = if ufs_requested {
         Some(UfsPower::prepare(db).map_err(common_error)?)
     } else {
@@ -335,7 +337,14 @@ fn prepare_policy(
         .and_then(|plan|ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))).is_ok();
     let adsp=adsp_requested && qcom_audio::power::Plan::prepare(db)
         .and_then(|plan|plan.register_boot_policy(db,&mut ledger)).is_ok();
-    Ok((ledger, ufs, gpu, mss, touch, adsp))
+    // WCN3990 rails/clock join last, with MSS, as a separate transactional
+    // profile: a missing resource, conflicting floor or full ledger refuses only
+    // these votes and keeps every other profile, MSS and WLFW start-up.
+    let wlan = mss
+        && common::wlan::WlanPower::prepare(db)
+            .and_then(|plan| ledger.register_profile(|candidate| plan.register_boot_policy(candidate)))
+            .is_ok();
+    Ok((ledger, ufs, gpu, mss, touch, adsp, wlan))
 }
 
 impl Owner {
@@ -343,9 +352,9 @@ impl Owner {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let (ufs, gpu, mss, touch, adsp, ledger) = {
-            let (ledger, ufs, gpu, mss, touch, adsp) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
-            (ufs, gpu, mss, touch, adsp, ledger)
+        let (ufs, gpu, mss, touch, adsp, wlan, ledger) = {
+            let (ledger, ufs, gpu, mss, touch, adsp, wlan) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
+            (ufs, gpu, mss, touch, adsp, wlan, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -369,6 +378,7 @@ impl Owner {
             ufs,
             gpu,
             mss,
+            wlan,
             touch,
             touch_cold:touch&&r.touch_cold,
             adsp,
@@ -799,7 +809,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) || super::qcom_wlfw::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {
@@ -923,6 +933,54 @@ impl Lease {
             result.map_err(|e| exact_error.unwrap_or_else(|| common_error(e)))
         })
     }
+}
+/// WCN3990 rails and reference clock (ath10k_hw_power_on) under the retained
+/// MSS lease, after FW_READY. Votes only the plan frozen into the ledger at
+/// admission; a second call or a missing plan refuses without RPMh traffic.
+pub(super) fn mss_wlan_rails(process: &Arc<Process>, lease: &LeaseArc) -> Result<(), Error> {
+    lease.bound(process)?;
+    if lease.profile != MSS {
+        return Err(Error::WrongType);
+    }
+    with_existing_owner(|owner| {
+        owner.verify(lease)?;
+        if !owner.wlan {
+            crate::println!("wlan-power: rail plan not in the frozen RPMh policy");
+            return Err(Error::NotSupported);
+        }
+        let Receipt::Mss(held) = &lease.receipt else {
+            return Err(Error::WrongType);
+        };
+        let db = Database::parse(&owner.database).map_err(common_error)?;
+        let mut plan = common::wlan::WlanPower::prepare(&db).map_err(common_error)?;
+        let mut receipt = held.receipt().lock();
+        receipt.verify_held()?;
+        receipt.claim_wlan_rails()?;
+        let before = owner.coordinator.completed();
+        let mut exact_error = None;
+        // SAFETY: fixed source-qualified plan already in the frozen ledger, the
+        // actual retained MSS receipt and the singleton writer lock.
+        let result = unsafe {
+            owner.coordinator.retained_operation(Profile::Wcn3990, |io, rsc| {
+                plan.hold(io, rsc).map_err(|e| {
+                    exact_error = Some(e);
+                    e
+                })
+            })
+        };
+        crate::println!(
+            "wlan-power: {} of {} RPMh votes acknowledged",
+            owner.coordinator.completed() - before,
+            common::wlan::COMMANDS
+        );
+        if let Err(e) = result {
+            crate::println!("wlan-power: refused {:?}", exact_error.unwrap_or(e));
+            lease.ready.quarantine();
+            QUARANTINED.store(true, Ordering::Release);
+            return Err(common_error(e));
+        }
+        Ok(())
+    })
 }
 pub(super) fn mss_lease_for(process: &Arc<Process>) -> Result<LeaseArc, Error> {
     let lease = require(process, MSS)?;

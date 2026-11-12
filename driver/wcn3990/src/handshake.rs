@@ -3,12 +3,15 @@
 //! IND_REGISTER, HOST_CAP, MSA_INFO, waits 20 ms, assigns each MSA region, then
 //! MSA_READY and CAP. The MSA_READY indication (enchilada has no
 //! qcom,no-msa-ready-indicator) starts board data download and the calibration
-//! report; FW_READY ends start-up. WLAN mode and configuration come later, from
-//! hif_power_up, and are not sent here. The WLAN rails stay as the bootloader left
-//! them: v6.12 snoc.c powers them only in hif_power_up, after FW_READY.
+//! report. After FW_READY, ath10k_core_register reaches ath10k_snoc_hif_power_up:
+//! ath10k_hw_power_on (rails and clocks, `Action::PowerUp`), then
+//! ath10k_snoc_wlan_enable sends the snoc.c CE/service/shadow WLAN configuration
+//! and mission mode (`snoc::configuration`, `Request::Mission`). Mode-on ends
+//! here; copy-engine set-up (ath10k_ce_alloc_rri, init_pipes) follows it in Linux.
 //!
 //! Pure protocol state. The executor publishes the returned request bytes, proves
-//! each SCM assignment and supplies the exact verified board data.
+//! each SCM assignment, supplies the exact verified board data and reports the
+//! acknowledged rail votes.
 use crate::{
     Error, Result,
     qmi::{Kind, Message},
@@ -40,10 +43,13 @@ pub enum Stage {
     BoardData,
     CalReport,
     FwReadyInd,
+    PowerUp,
+    WlanConfig,
+    WlanMode,
     Ready,
 }
 impl Stage {
-    pub const ALL: [Stage; 11] = [
+    pub const ALL: [Stage; 14] = [
         Stage::Register,
         Stage::HostCap,
         Stage::MsaInfo,
@@ -54,6 +60,9 @@ impl Stage {
         Stage::BoardData,
         Stage::CalReport,
         Stage::FwReadyInd,
+        Stage::PowerUp,
+        Stage::WlanConfig,
+        Stage::WlanMode,
         Stage::Ready,
     ];
 }
@@ -68,7 +77,9 @@ pub enum Action {
     Assign(MsaRegion),
     /// Supply the exact board data for this capability board ID with `board`.
     Board(u32),
-    /// FW_READY received.
+    /// FW_READY received: enable the WLAN rails and clocks, then call `powered`.
+    PowerUp,
+    /// Mission mode acknowledged.
     Ready,
 }
 
@@ -106,6 +117,12 @@ pub struct Observed {
     /// ath10k ignores the calibration report result.
     pub cal_error: Option<Error>,
     pub started: u64,
+    /// FW_READY indication handled (ath10k_snoc_fw_indication).
+    pub fw_ready_at: Option<u64>,
+    /// Rails and clock acknowledged by the executor.
+    pub powered_at: Option<u64>,
+    /// WLAN_CFG and WLAN_MODE(mission) acknowledged.
+    pub config_at: Option<u64>,
     pub ready_at: Option<u64>,
 }
 
@@ -227,10 +244,13 @@ impl Handshake {
                 if !self.observed.fw_ready_ind {
                     return Ok(Action::Wait);
                 }
-                self.stage = Stage::Ready;
-                self.observed.ready_at = Some(now);
-                Ok(Action::Ready)
+                self.stage = Stage::PowerUp;
+                self.observed.fw_ready_at = Some(now);
+                Ok(Action::PowerUp)
             }
+            Stage::PowerUp => Ok(Action::PowerUp),
+            Stage::WlanConfig => self.send(Request::Configuration(crate::snoc::configuration()), now),
+            Stage::WlanMode => self.send(Request::Mission, now),
             Stage::Ready => Ok(Action::Ready),
         }
     }
@@ -240,6 +260,15 @@ impl Handshake {
             return self.fail(Error::Correlation);
         }
         self.observed.assigned += 1;
+        Ok(())
+    }
+    /// The executor's acknowledged rail and clock votes for `Action::PowerUp`.
+    pub fn powered(&mut self, now: u64) -> Result<()> {
+        if self.stage != Stage::PowerUp {
+            return self.fail(Error::Correlation);
+        }
+        self.observed.powered_at = Some(now);
+        self.stage = Stage::WlanConfig;
         Ok(())
     }
     /// Exact board data for the board ID requested by `next`.
@@ -285,10 +314,11 @@ impl Handshake {
             Stage::Register => {
                 let status = wlfw::registered_status(message)?;
                 self.observed.fw_status = status;
-                // ath10k_qmi_event_server_arrive: an already ready firmware skips set-up.
+                // ath10k_qmi_event_server_arrive: an already ready firmware skips set-up
+                // and goes straight to the FW_READY handling (power-up, mode-on).
                 if status.is_some_and(|s| s & wlfw::FW_STATUS_READY != 0) {
-                    self.stage = Stage::Ready;
-                    self.observed.ready_at = Some(now);
+                    self.stage = Stage::PowerUp;
+                    self.observed.fw_ready_at = Some(now);
                 } else {
                     self.stage = Stage::HostCap;
                 }
@@ -347,6 +377,24 @@ impl Handshake {
                 // ath10k_qmi_event_msa_ready ignores the report's result.
                 self.observed.cal_error = message.status().err();
                 self.stage = Stage::FwReadyInd;
+            }
+            // ath10k_qmi_cfg_send_sync_msg and ath10k_qmi_mode_send_sync_msg: any
+            // failure result fails hif_power_up.
+            Stage::WlanConfig => {
+                if message.id != wlfw::WLAN_CONFIG {
+                    return Err(Error::Correlation);
+                }
+                message.status()?;
+                self.observed.config_at = Some(now);
+                self.stage = Stage::WlanMode;
+            }
+            Stage::WlanMode => {
+                if message.id != wlfw::WLAN_MODE {
+                    return Err(Error::Correlation);
+                }
+                message.status()?;
+                self.observed.ready_at = Some(now);
+                self.stage = Stage::Ready;
             }
             _ => return Err(Error::Correlation),
         }

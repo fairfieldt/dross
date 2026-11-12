@@ -1024,6 +1024,42 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
     })?;
     Ok((Binding { base, cb, bank, smr, asid: bank as u32 + 1, irq }, geometry, root, None))
 }
+/// Read-only Apps SMMU stream query: sCR0 and each valid SMR that matches
+/// `stream`, with its S2CR. Only after the Apps/UFS domain is installed (its
+/// power and aperture are proven) and under CONFIG; reads the approved
+/// SMR/S2CR words only and writes nothing.
+pub fn apps_stream_matches(stream: u32) -> Result<(u32, Vec<(usize, u32, u32)>), Error> {
+    let group = GROUPS
+        .lock()
+        .iter()
+        .find(|g| g.master == Master::Ufs && g.scope.smmu == 0x15000000)
+        .cloned()
+        .ok_or(Error::NotSupported)?;
+    let _configuration = CONFIG.lock();
+    if group.active.lock().is_none() || group.failed.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    power_ready(&group)?;
+    let base = mem::map_mmio(group.scope.smmu, group.scope.smmu_size);
+    let control = io::read32(base);
+    let geometry = model::Geometry::decode(
+        io::read32(base + 0x20),
+        io::read32(base + 0x24),
+        io::read32(base + 0x28),
+        control,
+        group.scope.smmu_size,
+    )
+    .ok_or(Error::NotSupported)?;
+    let mut matches = Vec::new();
+    for index in 0..geometry.groups {
+        let smr = io::read32(base + 0x800 + index as u64 * 4);
+        if smr & (1 << 31) != 0 && model::overlap(smr & 0xffff, (smr >> 16) & 0x7fff, stream, 0) {
+            matches.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            matches.push((index, smr, io::read32(base + 0xc00 + index as u64 * 4)));
+        }
+    }
+    Ok((control, matches))
+}
 fn flush(binding: Binding, diagnostic: Option<&Mutex<InstallTrace>>) -> Result<(), Error> {
     device_fence();
     io::write32(binding.cb + 0x610, binding.asid);

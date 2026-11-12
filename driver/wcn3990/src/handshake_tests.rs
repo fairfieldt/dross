@@ -142,19 +142,91 @@ fn ath10k_order_from_arrival_to_fw_ready() {
     assert_eq!(h.stage(), Stage::CalReport);
     h.receive(&reply(t, id, 1, 2, &[]), now);
     now += MS;
-    assert_eq!(h.next(now).unwrap(), Action::Ready);
+    assert_eq!(h.next(now).unwrap(), Action::PowerUp);
     let o = h.observed();
-    assert_eq!((o.stage, o.board_sent, o.board_segments, o.board_tolerated), (Stage::Ready, 4, 4, Some(1)));
+    assert_eq!((o.stage, o.board_sent, o.board_segments, o.board_tolerated), (Stage::PowerUp, 4, 4, Some(1)));
     assert_eq!((o.cal_error, o.other_indications, o.last_indication), (Some(Error::Remote { result: 1, error: 2 }), 1, Some(0x38)));
-    assert_eq!((o.sent, o.ready_at, o.failure), (10, Some(now), None));
+    assert_eq!((o.sent, o.fw_ready_at, o.ready_at, o.failure), (10, Some(now), None, None));
+    mode_on(&mut h, now, 11);
+}
+/// ath10k_snoc_hif_power_up after FW_READY: rails, WLAN_CFG, WLAN_MODE(mission).
+fn mode_on(h: &mut Handshake, mut now: u64, first: u16) {
+    // Nothing is sent until the executor reports the acknowledged votes.
+    assert_eq!(h.next(now).unwrap(), Action::PowerUp);
+    assert_eq!(h.next(now).unwrap(), Action::PowerUp);
+    now += MS;
+    h.powered(now).unwrap();
+    let (t, id, _) = sent(h, now);
+    assert_eq!((t, id), (first, wlfw::WLAN_CONFIG));
+    h.receive(&reply(t, id, 0, 0, &[]), now);
+    let (t, id, _) = sent(h, now);
+    assert_eq!((t, id), (first + 1, wlfw::WLAN_MODE));
+    h.receive(&reply(t, id, 0, 0, &[]), now);
+    assert_eq!(h.next(now).unwrap(), Action::Ready);
+    assert_eq!(h.next(now).unwrap(), Action::Ready);
+    assert_eq!(h.powered(now), Err(Error::Correlation), "one power-up receipt");
 }
 #[test]
-fn already_ready_firmware_skips_start_up() {
+fn mode_on_sends_the_snoc_configuration_then_mission_mode() {
+    let mut h = start(0);
+    let (t, id, _) = sent(&mut h, 0);
+    // An already ready firmware goes straight to power-up (server_arrive).
+    h.receive(&reply(t, id, 0, 0, &[(0x10, wlfw::FW_STATUS_READY.to_le_bytes().to_vec())]), 0);
+    assert_eq!(h.next(1).unwrap(), Action::PowerUp);
+    assert_eq!(h.observed().fw_ready_at, Some(0));
+    h.powered(2).unwrap();
+    let (t, id, body) = sent(&mut h, 3);
+    assert_eq!((t, id), (2, wlfw::WLAN_CONFIG));
+    assert_eq!(body, crate::wlfw::Request::Configuration(crate::snoc::configuration()).encode(2).unwrap());
+    assert_eq!(h.next(3).unwrap(), Action::Wait, "one request at a time");
+    h.receive(&reply(t, id, 0, 0, &[]), 4);
+    let (t, id, body) = sent(&mut h, 5);
+    assert_eq!((t, id), (3, wlfw::WLAN_MODE));
+    // mode QMI_WLFW_MISSION_V01 (0), hw_debug_valid 1, hw_debug 0.
+    assert_eq!(&body[7..], &[1, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 0]);
+    h.receive(&reply(t, id, 0, 0, &[]), 6);
+    assert_eq!(h.next(7).unwrap(), Action::Ready);
+    let o = h.observed();
+    assert_eq!((o.stage, o.sent, o.powered_at, o.config_at, o.ready_at), (Stage::Ready, 3, Some(2), Some(4), Some(6)));
+    assert_eq!(o.failure, None);
+}
+#[test]
+fn rejected_configuration_or_mode_stops_before_mission() {
+    for (stage, reject) in [(Stage::WlanConfig, 0), (Stage::WlanMode, 1)] {
+        let mut h = start(0);
+        let (t, id, _) = sent(&mut h, 0);
+        h.receive(&reply(t, id, 0, 0, &[(0x10, wlfw::FW_STATUS_READY.to_le_bytes().to_vec())]), 0);
+        assert_eq!(h.next(1).unwrap(), Action::PowerUp);
+        h.powered(1).unwrap();
+        for step in 0..=reject {
+            let (t, id, _) = sent(&mut h, 2);
+            if step == reject {
+                h.receive(&reply(t, id, 1, 0x1f, &[]), 3);
+            } else {
+                h.receive(&reply(t, id, 0, 0, &[]), 3);
+            }
+        }
+        assert_eq!(h.observed().failure, Some((stage, Error::Remote { result: 1, error: 0x1f })));
+        assert!(h.next(4).is_err());
+        assert_eq!(h.observed().ready_at, None);
+    }
+    // A mode request left unanswered is bounded like every other request.
     let mut h = start(0);
     let (t, id, _) = sent(&mut h, 0);
     h.receive(&reply(t, id, 0, 0, &[(0x10, wlfw::FW_STATUS_READY.to_le_bytes().to_vec())]), 0);
-    assert_eq!(h.next(1).unwrap(), Action::Ready);
-    assert_eq!(h.observed().sent, 1);
+    h.next(0).unwrap();
+    h.powered(0).unwrap();
+    let (t, id, _) = sent(&mut h, 0);
+    h.receive(&reply(t, id, 0, 0, &[]), 0);
+    sent(&mut h, 0);
+    assert_eq!(h.next(REQUEST_NS), Err(Error::Uncertain));
+    assert_eq!(h.observed().failure, Some((Stage::WlanMode, Error::Uncertain)));
+}
+#[test]
+fn power_up_receipt_only_at_its_stage() {
+    let mut h = start(0);
+    assert_eq!(h.powered(0), Err(Error::Correlation));
+    assert_eq!(h.observed().failure, Some((Stage::Register, Error::Correlation)));
 }
 #[test]
 fn rejections_stop_at_their_stage() {

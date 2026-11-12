@@ -32,8 +32,10 @@ use wcn3990::{
     handshake::{Action, Observed as HandshakeObserved, Stage},
     qrtr::Server,
     smem_owner::Epoch,
+    snoc::regs,
     wlfw::MsaRange,
 };
+use dross_abi::io;
 const SOURCE: u32 = 481;
 /// Time kept after the WLFW start-up deadline for its report and completion checks.
 const HANDSHAKE_MARGIN_NS: u64 = 300_000_000;
@@ -43,6 +45,8 @@ static LINK: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 struct Metadata {
     rfsa: rfsa::Metadata,
+    /// The stock qcom,icnss node, its supplies and the WLAN membase are admitted.
+    wlan: bool,
 }
 fn prop(n: &fdt::node::FdtNode<'_, '_>, name: &str, value: &[u8]) -> bool {
     n.property(name).is_some_and(|p| p.value == value)
@@ -94,9 +98,71 @@ fn admit(tree: &fdt::Fdt<'_>) -> Result<Metadata, Error> {
     if msa.next().is_none() || msa.next().is_some() {
         return Err(Error::NotSupported);
     }
+    let wlan = admit_wlan(tree)
+        .inspect_err(|e| crate::println!("wlan: qcom,icnss metadata refused {e:?}"))
+        .is_ok();
     Ok(Metadata {
         rfsa: rfsa::Metadata::admit(tree)?,
+        wlan,
     })
+}
+/// The stock R11 qcom,icnss node ABL hands over: WLAN membase, the twelve CE
+/// interrupts (SPI414-425), Apps SMMU stream 0x40/1 and the four supplies the
+/// rail plan votes (qcom_platform::wlan). Metadata only; no MMIO.
+fn admit_wlan(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
+    let node = tree
+        .find_node("/soc/qcom,icnss@18800000")
+        .ok_or(Error::NotSupported)?;
+    let irqs: Vec<u32> = (414..426).flat_map(|spi| [0, spi, 0]).collect();
+    if !prop(&node, "compatible", b"qcom,icnss\0")
+        || !cells(
+            &node,
+            "reg",
+            &[regs::MEMBASE as u32, regs::MEMBASE_BYTES as u32, 0xa0000000, 0x10000000, 0xb0000000, 0x10000],
+        )
+        || !cells(&node, "interrupts", &irqs)
+        || !node
+            .property("iommus")
+            .is_some_and(|p| p.value.len() == 12 && p.value[4..] == [0, 0, 0, 0x40, 0, 0, 0, 1])
+        || !cells(&node, "qcom,wlan-msa-memory", &[0x100000])
+    {
+        return Err(Error::NotSupported);
+    }
+    for (supply, owner, rail, name) in [
+        ("vdd-0.8-cx-mx-supply", "/soc/rpmh-regulator-ldoa5", "regulator-l5", "ldoa5"),
+        ("vdd-1.8-xo-supply", "/soc/rpmh-regulator-ldoa7", "regulator-l7", "ldoa7"),
+        ("vdd-1.3-rfa-supply", "/soc/rpmh-regulator-ldoa17", "regulator-l17", "ldoa17"),
+        ("vdd-3.3-ch0-supply", "/soc/rpmh-regulator-ldoa25", "regulator-l25", "ldoa25"),
+    ] {
+        let id = node
+            .property(supply)
+            .and_then(|p| p.as_usize())
+            .filter(|v| *v <= u32::MAX as usize)
+            .ok_or(Error::NotSupported)? as u32;
+        let owner = tree.find_node(owner).ok_or(Error::NotSupported)?;
+        let mut resource = alloc::vec::Vec::from(name.as_bytes());
+        resource.push(0);
+        if !prop(&owner, "qcom,resource-name", &resource)
+            || !prop(&owner, "qcom,regulator-type", b"pmic4-ldo\0")
+            || !owner.children().any(|c| c.name == rail && cells(&c, "phandle", &[id]))
+        {
+            return Err(Error::NotSupported);
+        }
+    }
+    if crate::mem::overlaps_ram(regs::MEMBASE, regs::MEMBASE_BYTES)
+        || crate::mem::allocator_overlaps_releasable(regs::MEMBASE, regs::MEMBASE_BYTES)?
+    {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
+/// The admitted WLAN membase stays kernel-only: no physical capability maps it.
+pub(crate) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
+    if !METADATA.lock().is_some_and(|m| m.wlan) {
+        return false;
+    }
+    let end = base.checked_add(bytes).unwrap_or(u64::MAX);
+    base < regs::MEMBASE + regs::MEMBASE_BYTES && end > regs::MEMBASE
 }
 /// Metadata only; optional failure does not change the already admitted MSS owner.
 pub(crate) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
@@ -589,7 +655,27 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             }
             match action {
                 Action::Wait | Action::Send(_) => {}
+                Action::PowerUp => {
+                    // ath10k_hw_power_on: rails and reference clock before WLAN_CFG.
+                    if !(*METADATA.lock()).is_some_and(|m| m.wlan) {
+                        crate::println!("wlan-power: no admitted qcom,icnss node");
+                        return Err(Error::NotSupported);
+                    }
+                    at(
+                        "WLAN rails",
+                        super::super::qcom_power::mss_wlan_rails(&session.process, &backend.owned.power),
+                    )?;
+                    let now = crate::time::now_ns();
+                    inner.protocol.handshake_mut().ok_or(Error::Busy)?.powered(now).map_err(convert)?;
+                    continue;
+                }
                 Action::Ready => {
+                    // Mission mode is on. Linux continues with ath10k_ce_alloc_rri and
+                    // init_pipes; those need DMA through an Apps SMMU context for
+                    // stream 0x40, which no Dross owner provides yet. Stop here after
+                    // read-only checks of the CE block and that stream.
+                    ce_report(ce_probe());
+                    smmu_report();
                     report(&observed, &inner.protocol.firmware_observed(), None);
                     return Ok(());
                 }
@@ -670,7 +756,63 @@ fn progress(from: Stage, o: &HandshakeObserved) {
             o.board_tolerated
         ),
         Stage::CalReport => crate::println!("wlfw-qmi: cal-report error={:?}", o.cal_error),
-        Stage::FwReadyInd | Stage::Ready => {}
+        Stage::FwReadyInd => crate::println!(
+            "wlfw-qmi: PASS FW_READY t={}ms",
+            o.fw_ready_at.unwrap_or(o.started).saturating_sub(o.started) / 1_000_000
+        ),
+        Stage::PowerUp => {
+            let mut line = alloc::string::String::from("wlan-power: on");
+            for (name, mv) in qcom_platform::wlan::RAILS {
+                line.push_str(&alloc::format!(" {name} {mv}mV"));
+            }
+            crate::println!("{line} HPM, {}", qcom_platform::wlan::CLOCK);
+        }
+        Stage::WlanConfig => crate::println!(
+            "wlan-mode: config ok ce={} svc={} shadow={} t={ms}ms",
+            wlan::snoc::TARGET_CE_CONFIG.len(),
+            wlan::snoc::SERVICE_TO_CE.len(),
+            wlan::snoc::SHADOW.len()
+        ),
+        Stage::WlanMode | Stage::Ready => {}
+    }
+}
+/// Read-only first contact with the CE block after mission mode: per CE the
+/// words ath10k reads or programs next (sizes, CTRL1, read indices). No write.
+fn ce_probe() -> [[u32; 5]; regs::CE_COUNT as usize] {
+    let base = crate::mem::map_mmio(regs::MEMBASE + u64::from(regs::CE0), u64::from(regs::CE_COUNT) * 0x1000);
+    let mut out = [[0; 5]; regs::CE_COUNT as usize];
+    for (n, row) in out.iter_mut().enumerate() {
+        for (word, offset) in row.iter_mut().zip(regs::PROBE) {
+            *word = io::read32(base + n as u64 * 0x1000 + u64::from(offset));
+        }
+    }
+    out
+}
+fn ce_report(ce: [[u32; 5]; regs::CE_COUNT as usize]) {
+    let column = |i: usize, hex: bool| {
+        ce.iter()
+            .map(|row| if hex { alloc::format!("{:08x}", row[i]) } else { alloc::format!("{:x}", row[i]) })
+            .collect::<Vec<_>>()
+    };
+    let ctrl1 = column(2, true);
+    crate::println!("wlan-ce: ctrl1 0-5 {}", ctrl1[..6].join(" "));
+    crate::println!("wlan-ce: ctrl1 6-11 {}", ctrl1[6..].join(" "));
+    crate::println!("wlan-ce: size sr {} dr {}", column(0, false).join(","), column(1, false).join(","));
+    crate::println!("wlan-ce: rri sr {} dr {}", column(3, false).join(","), column(4, false).join(","));
+}
+/// Whether any Apps SMMU stream match exists for the WLAN CE master (SID 0x40).
+fn smmu_report() {
+    match crate::iommu::apps_stream_matches(0x40) {
+        Ok((control, matches)) if matches.is_empty() => crate::println!(
+            "wlan-ce: SID 0x40 no SMR; sCR0={control:08x} unmatched={}",
+            if control & (1 << 10) != 0 { "fault" } else { "bypass" }
+        ),
+        Ok((control, matches)) => {
+            for (index, smr, s2cr) in matches {
+                crate::println!("wlan-ce: SID 0x40 SMR{index}={smr:08x} S2CR={s2cr:08x} sCR0={control:08x}");
+            }
+        }
+        Err(e) => crate::println!("wlan-ce: SID 0x40 SMMU read refused {e:?}"),
     }
 }
 /// Final compact result: the last console lines the camera must read.
@@ -689,10 +831,11 @@ fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved
         f.requests,
         f.rejected
     );
+    let prefix = if o.stage >= Stage::PowerUp { "wlan-mode" } else { "wlfw-qmi" };
     match (error, o.failure) {
-        (None, _) => crate::println!("wlfw-qmi: PASS FW_READY t={ms}ms"),
-        (Some(e), Some((stage, raw))) => crate::println!("wlfw-qmi: FAIL stage={stage:?} raw={raw:?} t={ms}ms ({e:?})"),
-        (Some(e), None) => crate::println!("wlfw-qmi: FAIL stage={:?} {e:?} t={ms}ms", o.stage),
+        (None, _) => crate::println!("wlan-mode: PASS MISSION t={ms}ms"),
+        (Some(e), Some((stage, raw))) => crate::println!("{prefix}: FAIL stage={stage:?} raw={raw:?} t={ms}ms ({e:?})"),
+        (Some(e), None) => crate::println!("{prefix}: FAIL stage={:?} {e:?} t={ms}ms", o.stage),
     }
 }
 

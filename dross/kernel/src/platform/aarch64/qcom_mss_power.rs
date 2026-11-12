@@ -38,6 +38,8 @@ pub(super) struct MssHeld {
     resources: Resources,
     reset_completed: bool,
     proxy_transferred: bool,
+    /// WCN3990 rails/clock were attempted once; never repeated or undone.
+    wlan_rails: bool,
 }
 pub(super) fn acquire<R: Registers>(
     io: &mut R,
@@ -65,6 +67,7 @@ pub(super) fn acquire<R: Registers>(
         resources,
         reset_completed: false,
         proxy_transferred: false,
+        wlan_rails: false,
     })
 }
 impl MssHeld {
@@ -76,6 +79,14 @@ impl MssHeld {
         } else {
             Ok(())
         }
+    }
+    /// One-shot custody for the WLAN rail votes; only after the modem is active.
+    pub(super) fn claim_wlan_rails(&mut self) -> Result<(), Error> {
+        if self.power.state() != State::Active || self.wlan_rails {
+            return Err(Error::Busy);
+        }
+        self.wlan_rails = true;
+        Ok(())
     }
     pub(super) fn resources(&self) -> Resources {
         self.resources
