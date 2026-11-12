@@ -17,8 +17,9 @@ spec.loader.exec_module(checker)
 def main():
     packet = Path(sys.argv[1])
     image = (packet / 'kernel.Image').read_bytes()
-    bundle = (packet / 'wifi-deny-progress.bundle').read_bytes()
     manifest = json.loads((packet / 'manifest.json').read_text())
+    mode = next(iter(manifest['cohorts']))
+    bundle = (packet / (mode + '.bundle')).read_bytes()
     positive = checker.check(image, bundle, manifest)
     rejected = []
 
@@ -41,7 +42,7 @@ def main():
 
     def cohort_field(key, value):
         def mutate(m, i, b):
-            m['cohorts']['wifi-deny-progress'][key] = value
+            m['cohorts'][mode][key] = value
             return i, b
         return mutate
 
@@ -57,14 +58,14 @@ def main():
             data = bytearray(b)
             struct.pack_into('<Q', data, offset, value)
             b = bytes(data)
-            m['cohorts']['wifi-deny-progress']['bundle'] = dict(bytes=len(b), sha256=checker.digest(b))
+            m['cohorts'][mode]['bundle'] = dict(bytes=len(b), sha256=checker.digest(b))
             return i, b
         return mutate
 
     reject('private kernel features', field('kernel_features', ['cold-progress-fixture']), 'normal restricted')
     reject('runtime watchdog enabled', field('runtime_seconds', 60), 'normal restricted')
     reject('writable root', field('rootfs_read_only', False), 'normal restricted')
-    reject('extra continuation', cohort_field('cold_syscall_prefix', ['BEGIN', 'CHECK', 'TOPOLOGY']), 'diagnostic prefix')
+    reject('extra continuation', cohort_field('cold_syscall_prefix', manifest['cohorts'][mode]['cold_syscall_prefix'] + ['PASSIVE1']), 'diagnostic prefix')
     reject('false terminal phase', cohort_field('expected_terminal_phase', 'ColdPassive1'), 'diagnostic prefix')
     reject('Image changed', lambda m, i, b: (i + b'x', b), 'Image binding')
     reject('CPU feature marker despite forged Image hash', replace_image(lambda i: i + b'DROSS_COLD_PROGRESS_CPU_FIXTURE_V1'), 'CPU or private')

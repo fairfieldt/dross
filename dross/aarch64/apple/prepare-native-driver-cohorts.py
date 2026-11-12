@@ -23,13 +23,14 @@ COMMON = ('init','unixd','fsd','serviced','unix-netd','apple-watchdog','apple-us
           'apple-mtp','apple-pmgr','apple-pinctrl','apple-smc','apple-audio-cutoff-low-check')
 PROBES = {'wifi-deny':'apple-pcie-link', 'admac-muted':'apple-admac-muted-probe',
           'wifi-topology':'apple-pcie-link', 'wifi-passive1':'apple-pcie-link',
-          'wifi-deny-progress':'apple-pcie-link'}
+          'wifi-deny-progress':'apple-pcie-link', 'wifi-topology-progress':'apple-pcie-link'}
 DEFAULT_COHORTS = ('wifi-deny', 'admac-muted')
 WIFI = ('native apple-pcie-link %mode=cold-deny @hardware/apple-pcie-link=hardware '
         '@!hardware/apple-pcie-cold-deny=deny @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio')
 WIFI_MODES = {'wifi-deny': WIFI,
               'wifi-deny-progress': WIFI.replace('%mode=cold-deny', '%mode=cold-deny-progress'),
               'wifi-topology': WIFI.replace('%mode=cold-deny', '%mode=cold-topology'),
+              'wifi-topology-progress': WIFI.replace('%mode=cold-deny', '%mode=cold-topology-progress'),
               'wifi-passive1': WIFI.replace('%mode=cold-deny', '%mode=cold-passive1')}
 MUTED = 'native apple-admac-muted-probe @admac-muted=owner %cpu=0'
 
@@ -137,11 +138,16 @@ def validate(mode,text):
 
 
 def diagnostic_contract(mode):
-    if mode != 'wifi-deny-progress': return {}
-    return {'diagnostic_mode':'cold-deny-progress','cold_syscall_prefix':['BEGIN','CHECK'],
-            'expected_terminal_phase':'ColdDenyRetained','user_terminal_stage':15,
-            'user_terminal_opcode':1,
-            'terminal_log_prefix':'apple-pcie-link: cold-deny-progress terminal phase='}
+    contracts = {
+        'wifi-deny-progress': ('cold-deny-progress', ['BEGIN','CHECK'], 'ColdDenyRetained', 1),
+        'wifi-topology-progress': ('cold-topology-progress', ['BEGIN','CHECK','TOPOLOGY'], 'ColdTopologyQualified', 5),
+    }
+    if mode not in contracts: return {}
+    name,prefix,phase,opcode = contracts[mode]
+    return {'diagnostic_mode':name,'cold_syscall_prefix':prefix,
+            'expected_terminal_phase':phase,'user_terminal_stage':15,
+            'user_terminal_opcode':opcode,
+            'terminal_log_prefix':'apple-pcie-link: '+name+' terminal phase='}
 
 
 def readback(path, selected):
