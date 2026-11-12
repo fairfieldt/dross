@@ -152,6 +152,14 @@ pub mod generic_timer {
 }
 pub static APPLE: AtomicBool = AtomicBool::new(true);
 pub static DAIF: AtomicU64 = AtomicU64::new(0xc0);
+pub static STACK_SP: AtomicU64 = AtomicU64::new(8192);
+pub static STACK_LIMIT: AtomicU64 = AtomicU64::new(4096);
+pub static STACK_TOP: AtomicU64 = AtomicU64::new(12288);
+pub static COPY_IRQ_INJECT: AtomicBool = AtomicBool::new(false);
+pub static COPY_IRQ_DELIVERED: AtomicBool = AtomicBool::new(false);
+pub fn read_stack() -> (u64, u64, u64) {
+    (STACK_SP.load(Ordering::Acquire), STACK_LIMIT.load(Ordering::Acquire), STACK_TOP.load(Ordering::Acquire))
+}
 pub fn read_daif() -> u64 {
     DAIF.load(Ordering::Acquire)
 }
@@ -160,6 +168,13 @@ pub fn mask_fiq(masked: bool) {
         DAIF.fetch_or(0x40, Ordering::AcqRel);
     } else {
         DAIF.fetch_and(!0x40, Ordering::AcqRel);
+        if COPY_IRQ_INJECT.swap(false, Ordering::AcqRel) {
+            let saved = DAIF.swap(0xc0, Ordering::AcqRel);
+            *SOURCES.lock() = (0, 5);
+            aic::run(fiq::urgent(5 | saved));
+            DAIF.store(saved, Ordering::Release);
+            COPY_IRQ_DELIVERED.store(true, Ordering::Release);
+        }
     }
 }
 pub fn fiq_sync() {}
@@ -250,7 +265,6 @@ pub mod byte_copy {
         size: u64,
         paged: bool,
         bytes: UnsafeCell<Vec<u8>>,
-        pub injected: ::core::cell::Cell<bool>,
     }
     impl Memory {
         pub fn new() -> Self {
@@ -259,7 +273,6 @@ pub mod byte_copy {
                 size: 16384,
                 paged: false,
                 bytes: UnsafeCell::new((0..16384).map(|n| (n % 251) as u8).collect()),
-                injected: ::core::cell::Cell::new(false),
             }
         }
         pub fn bytes(&self) -> &[u8] {
@@ -278,15 +291,8 @@ pub mod byte_copy {
             Ok(())
         }
         fn page_phys(&self, n: usize) -> u64 {
-            if !self.injected.get()
-                && crate::DAIF.load(::core::sync::atomic::Ordering::Acquire) & 0x40 == 0
-            {
-                self.injected.set(true);
-                *crate::SOURCES.lock() = (0, 5);
-                crate::aic::run(crate::fiq::urgent(
-                    5 | crate::DAIF.load(::core::sync::atomic::Ordering::Acquire),
-                ));
-            }
+            assert_ne!(crate::DAIF.load(::core::sync::atomic::Ordering::Acquire) & 0x40, 0,
+                       "page lookup must remain F-masked");
             unsafe { (&mut *self.bytes.get()).as_mut_ptr() as u64 + n as u64 * PAGE }
         }
     }

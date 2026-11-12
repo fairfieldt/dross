@@ -34,7 +34,7 @@ def main():
   controls.append({'name':name,'test':test,'sources':{str(p.relative_to(work)):sha(p)for p in directory.rglob('*')if p.is_file()}})
   run(name,['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo',test,'--','--exact','--test-threads=1'],env={'CUTOFF_LATENCY_SOURCES':str(directory)},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
  try:
-  run('host',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],marker='49 passed; 0 failed')
+  run('host',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','--','--test-threads=1'],marker='51 passed; 0 failed')
   control('late-publish','platform/aarch64/audio_cutoff/pending.rs','''        self.publish(entry_ns);
         // Store/load handshake with notify_pending after the owner unlocks.
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -52,7 +52,9 @@ def main():
   controls.append({'name':'no-copy-window','sources':{str(p.relative_to(work)):sha(p)}})
   run('no-copy-window',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','tests::actual_ram_byte_loops_keep_bytes_and_deliver_only_cutoff_inside_foreign_lock','--','--exact','--test-threads=1'],env={'CUTOFF_LATENCY_SOURCES':str(directory)},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
   control('misclassify-context','platform/aarch64/fiq.rs','pstate & 0xf == 5 && pstate & (1 << 7) != 0','false','tests::masked_copy_scope_expiry_does_not_enter_scheduler_or_foreign_lock')
-  control('device-copy-window','mem/address_space.rs','let _cutoff=if cutoff_ram{Some(crate::irq::cutoff_window())}else{None};','let _cutoff=Some(crate::irq::cutoff_window());','tests::actual_usercopy_gate_opens_only_for_valid_ram_and_keeps_mapping_lock')
+  control('callback-window','mem/address_space.rs','''            // The callback may wake an indirect Waiter; its stack is not a closed leaf.
+            return Ok(with_sum(|| f(ptr as *mut u8)));''','''            return Ok(with_sum(|| { let _cutoff=crate::irq::cutoff_window(); f(ptr as *mut u8) }));''','tests::actual_usercopy_callbacks_stay_masked_even_for_valid_ram')
+  control('omit-stack-reserve','platform/aarch64/irq.rs','if !cutoff_stack_room(sp, limit, top) {','if false {','tests::stack_reserve_boundary_and_invalid_bounds_keep_f_masked')
   run('old42',['cargo','test','--offline','--locked','--manifest-path',ROOT/'dross/user/apple-audio/tools/cutoff-check/model/Cargo.toml','--target-dir',work/'old-model','--','--test-threads=1'],marker='42 passed; 0 failed')
   flags='-C link-arg=-zmax-page-size=4096';target='aarch64-unknown-none';kernel_target='aarch64-unknown-none-softfloat'
   run('a64-rv-smoke',['cargo','build','--offline','--locked','--release','--manifest-path',ROOT/'dross/Cargo.toml','-p','rv-smoke','--target',target,'--target-dir',work/'cargo'],env={'RUSTFLAGS':flags})
