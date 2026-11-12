@@ -2,7 +2,7 @@
 //! Fixed GENI4 controller votes, for the sole kernel APSS coordinator only.
 //! No independent RSC, rail, pad/reset, RCG/DFS write or amplifier authority.
 use qcom_platform::{
-    self as common, Block, Error, Registers, Result,
+    Block, Error, Registers, Result,
     cmd_db::{ARC, Database},
     geni::{ClockObservation, Engine, observe_clock, stable_controller},
     ledger::{BcmEncoding, Ledger},

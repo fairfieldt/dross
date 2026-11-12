@@ -101,8 +101,78 @@ pub const PHONE_CHANNELS: [&[u8]; 5] =
 pub fn word(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
+/// After GET_STATE, the simulated ADSP's AFE/ASM/ADM services: every command
+/// is answered as the phone's ADSP answers (APR version 1, 8-word header),
+/// WRITE_DONE `write_us` after each write, RENDERED_EOS `eos_us` after EOS.
+#[derive(Clone, Default)]
+pub struct AudioDsp {
+    /// Opcode to answer with a nonzero status instead, and that status.
+    pub fail: Option<(u32, u32)>,
+    /// Opcodes never answered.
+    pub silent: Vec<u32>,
+    pub write_us: u64,
+    pub eos_us: u64,
+    /// Every request received, in order.
+    pub requests: Vec<Vec<u8>>,
+    pub queue: Vec<(u64, Vec<u8>)>,
+}
+pub const MAP_HANDLE: u32 = 0x5a5a_0001;
+pub const COPP_ID: u16 = 2;
+impl AudioDsp {
+    fn answer(&mut self, request: &[u8], now: u64) {
+        self.requests.push(request.to_vec());
+        let op = word(request, 16);
+        if self.silent.contains(&op) {
+            return;
+        }
+        let mut basic = |status: u32| {
+            let mut p = op.to_le_bytes().to_vec();
+            p.extend_from_slice(&status.to_le_bytes());
+            (0x0001_10e8, p, 0)
+        };
+        let (opcode, payload, delay): (u32, Vec<u8>, u64) = match self.fail {
+            Some((f, status)) if f == op => basic(status),
+            _ => match op {
+                0x0001_0d92 => (0x0001_0d93, MAP_HANDLE.to_le_bytes().to_vec(), 0),
+                0x0001_0326 => {
+                    let mut p = 0u32.to_le_bytes().to_vec();
+                    p.extend_from_slice(&COPP_ID.to_le_bytes());
+                    p.extend_from_slice(&0u16.to_le_bytes());
+                    (0x0001_0329, p, 0)
+                }
+                0x0001_0dab => {
+                    let mut p = request[20..32].to_vec();
+                    p.extend_from_slice(&0u32.to_le_bytes());
+                    (0x0001_0d99, p, self.write_us)
+                }
+                0x0001_0bdb => (0x0001_0c1c, Vec::new(), self.eos_us),
+                _ => basic(0),
+            },
+        };
+        let mut p = vec![0u8; 32];
+        p[0..2].copy_from_slice(&if opcode == 0x0001_0c1c || opcode == 0x0001_0d99 { 0x0081u16 } else { 0x0181u16 }.to_le_bytes());
+        p[2..4].copy_from_slice(&((32 + payload.len()) as u16).to_le_bytes());
+        p[4] = request[8];
+        p[5] = 4;
+        p[6..8].copy_from_slice(&request[10..12]);
+        p[8] = request[4];
+        p[9] = 5;
+        p[10..12].copy_from_slice(&request[6..8]);
+        let token = if opcode == 0x0001_0c1c { 0 } else { word(request, 12) };
+        p[12..16].copy_from_slice(&token.to_le_bytes());
+        p[16..20].copy_from_slice(&opcode.to_le_bytes());
+        p.extend_from_slice(&payload);
+        self.queue.push((now + delay, p));
+    }
+    fn due(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let (ready, later): (Vec<_>, Vec<_>) = self.queue.drain(..).partition(|(at, _)| *at <= now);
+        self.queue = later;
+        ready.into_iter().map(|(_, p)| p).collect()
+    }
+}
 /// Simulated ADSP: its TX FIFO is our RX FIFO at `RX`.
 pub struct Peer {
+    pub audio: Option<AudioDsp>,
     pub s: Script,
     pub head: usize,
     pub host_channel: Option<u16>,
@@ -116,7 +186,7 @@ pub struct Peer {
 }
 impl Peer {
     pub fn new(s: Script) -> Self {
-        Self { s, head: 0, host_channel: None, host_intents: Vec::new(), started: false, request: None, replied: false, host_rx_done: 0, host_intent_count: 0, seen: Vec::new() }
+        Self { audio: None, s, head: 0, host_channel: None, host_intents: Vec::new(), started: false, request: None, replied: false, host_rx_done: 0, host_intent_count: 0, seen: Vec::new() }
     }
     pub fn send(&mut self, w: &mut World, frame: &[u8]) {
         let n = self.s.rx_bytes;
@@ -276,10 +346,26 @@ impl Peer {
                         self.foreign(w);
                     }
                     self.send(w, &control(14, self.s.rcid, value));
-                    self.request = Some((packet, now));
+                    match self.audio.as_mut() {
+                        Some(audio) if self.replied => audio.answer(&packet, now),
+                        _ => self.request = Some((packet, now)),
+                    }
                 }
-                6 | 14 => self.host_rx_done += 1,
+                6 | 14 => {
+                    self.host_rx_done += 1;
+                    if cmd == 14 && self.audio.is_some() {
+                        self.host_intents.push((512, value));
+                    }
+                }
                 _ => {}
+            }
+        }
+        if self.replied {
+            if let Some(mut audio) = self.audio.take() {
+                for p in audio.due(now) {
+                    self.deliver(w, &p);
+                }
+                self.audio = Some(audio);
             }
         }
         if let Some((request, at)) = self.request.clone() {

@@ -9,7 +9,8 @@ use wcn3990::glink::{Endpoint, Event, State};
 
 const FRAMES: usize = 64;
 const RECEIVED: usize = 20;
-const POLLS: u32 = 131_072;
+/// Backstop on checked calls if the clock stalls; the deadline is the real bound.
+const POLLS: u32 = 1 << 20;
 const OPEN_US: u64 = 5_000_000; // R11 APR_OPEN_TIMEOUT_MS, clipped to actual owner.
 
 struct Frame { sequence: u64, bytes: Vec<u8>, ticket: Option<u64> }
@@ -80,6 +81,15 @@ impl Link {
     /// Admission requires the channel handshake AND all locally queued control
     /// frames published. Actual remote intent availability is tested by send.
     pub fn opened(&self)->bool{!self.poisoned&&self.endpoint.state()==State::Open&&self.frames.is_empty()}
+    /// `submit` would accept a message now.
+    pub fn can_submit(&self)->bool{self.opened()&&self.waiting.is_none()}
+    /// Move the outer deadline later, for further commands on an open channel.
+    /// Never earlier, never on a poisoned link.
+    pub fn extend_deadline(&mut self,deadline:u64)->Result<()>{
+        if self.poisoned{return Err(Error::Poisoned)}
+        if deadline<self.deadline{return Err(Error::Invalid)}
+        self.deadline=deadline;Ok(())
+    }
     fn validate(packet:&[u8],incoming:bool)->Result<()> {
         let h=apr::Header::parse(packet)?;
         let (source,destination)=if incoming{(4,5)}else{(5,4)};

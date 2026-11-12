@@ -239,6 +239,46 @@ impl Probe {
             Err(e) => Err(e),
         }
     }
+    /// After GET_STATE the channel stays open for further APR commands (the
+    /// speaker tone). Extends the link's outer bound; never shortens it.
+    pub fn extend_deadline(&mut self, deadline_us: u64) -> Result<()> {
+        if self.observed.state.is_none() {
+            return Err(Error::Busy);
+        }
+        self.link.extend_deadline(deadline_us)
+    }
+    /// A command can be queued now: GET_STATE answered, channel open, nothing
+    /// queued or waiting for a remote intent.
+    pub fn can_send(&self) -> bool {
+        self.observed.state.is_some() && self.link.can_submit()
+    }
+    /// Queue one complete APR command and publish what the FIFO takes.
+    pub fn send(&mut self, io: &mut impl Shared, packet: &[u8], now_us: u64) -> Result<()> {
+        if !self.can_send() {
+            return Err(Error::Busy);
+        }
+        self.link.submit(packet, EPOCH, now_us)?;
+        self.flush(io, now_us)
+    }
+    /// One bounded poll after GET_STATE: publish queued frames, read at most
+    /// 32 commands, return one received APR packet if any.
+    pub fn poll(&mut self, io: &mut impl Shared, now_us: u64) -> Result<Option<alloc::vec::Vec<u8>>> {
+        if self.observed.state.is_none() {
+            return Err(Error::Busy);
+        }
+        self.flush(io, now_us)?;
+        self.receive(io, now_us)?;
+        self.link.pump(EPOCH, now_us)?;
+        self.flush(io, now_us)?;
+        match self.link.take_packet(EPOCH, now_us) {
+            Ok(Some(packet)) => {
+                self.observed.packets += 1;
+                Ok(Some(packet))
+            }
+            Ok(None) | Err(Error::Busy) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     fn flush(&mut self, io: &mut impl Shared, now: u64) -> Result<()> {
         for _ in 0..FRAMES_PER_STEP {
             let Some((sequence, frame)) = self.link.front() else { break };

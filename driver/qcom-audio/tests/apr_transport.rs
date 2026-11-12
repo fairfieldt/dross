@@ -45,7 +45,7 @@ fn stale_epoch_deadline_reversed_and_stopped_time_are_bounded(){
     let mut l=opened(true);assert_eq!(l.pump(8,1),Err(Error::Invalid));assert!(l.poisoned());
     let mut l=opened(true);l.pump(7,2).unwrap();assert_eq!(l.pump(7,1),Err(Error::Timeout));
     let mut l=Link::new(7,0,8_000_000).unwrap();assert_eq!(l.pump(7,5_000_000),Err(Error::Timeout));
-    let mut l=opened(true);let mut expired=false;for _ in 0..140_000{if l.pump(7,1).is_err(){expired=true;break}}assert!(expired&&l.poisoned());
+    let mut l=opened(true);let mut expired=false;for _ in 0..1_100_000{if l.pump(7,1).is_err(){expired=true;break}}assert!(expired&&l.poisoned());
 }
 #[test]
 fn malformed_foreign_and_reset_packets_poison_instead_of_becoming_audio_ready(){
