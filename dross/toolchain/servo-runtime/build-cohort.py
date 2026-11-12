@@ -27,6 +27,10 @@ def main():
  gates=a.gate_root.resolve();checks={}
  for name in ['union-runtime-vm-1','union-page-vm-1','union-engine-vm-1','union-profile-denied-vm-1','private-cohort-vm-4']:
   path=gates/name/'result.json';record=json.loads(path.read_text());assert record['passed'] and record['source_unchanged'];checks[name]={'path':str(path),'sha256':sha(path),'passed':True}
+ private_inputs=json.loads((gates/'private-cohort-vm-4/inputs.json').read_text());assert private_inputs['inputs'][str(a.carrier.resolve())]==sha(a.carrier)
+ private_sources=json.loads((gates/'private-cohort-vm-4/source.json').read_text())
+ for name,wanted in private_sources['files'].items():
+  if name.startswith(('dross/desktop/supervisor/','dross/kernel/','dross/abi/','dross/user/rt/','dross/user/init/')):assert sha(REPO/name)==wanted,name
  restart=gates/'union-restart-build-1/build.json';assert json.loads(restart.read_text())['passed'];checks['restart-build']={'path':str(restart),'sha256':sha(restart)}
  low=gates/'union-low-codegen-1/audit.json';audit=json.loads(low.read_text());assert audit['stack']['scope_guard_sufficient_for_admitted_graph'];binding=gates/'union-low-codegen-1/final-pt-load-comparison.json';assert json.loads(binding.read_text())['normal']['sha256']==sha(a.normal_kernel)
  kernel_sources=json.loads((gates/'union-kernel-build-1/source.json').read_text())
@@ -72,7 +76,7 @@ def main():
  record={'source':head,'root_union':ROOT_PIN,'source_pin':{'path':str(e/'source.json'),'sha256':sha(e/'source.json')},'state':'source/CPU qualified; HELD for Root source review and complete packet/hardware admission','hardware_actions':0,'remote_actions':0,'normal_kernel_features':[],
   'kernel':{'path':str(image),'sha256':sha(image),'elf_path':str(normal_elf),'elf_sha256':sha(normal_elf),'embedded_production_init_sha256':digest(modules['init']),'embedded_init_occurrences':1},
   'bundle':{'path':str(packet),'sha256':sha(packet),'bytes':packet.stat().st_size,'full_readback':True,'modules':{n:{'sha256':digest(v),'bytes':len(v)}for n,v in modules.items()}},'configuration':configuration,'routing_baseline':{'path':str(routing),'sha256':ROUTING_SHA,'only_changes':['add private servo-control channel','replace composition check with supervised offscreen Servo']},
-  'native_elf':elf,'native_depfiles':depfiles,'cpu_gates':checks,'guarded_low_audit':{'path':str(low),'sha256':sha(low),'binding_sha256':sha(binding),'stack':audit['stack']},
+  'native_elf':elf,'native_depfiles':depfiles,'input_receipts':{name:{'path':str(gates/name),'sha256':sha(gates/name)}for name in ['union-kernel-build-1/source.json','union-kernel-build-1/commands.json','cohort-actors-build-1/commands.json','cohort-actors-build-1/network-command-2.json','network-upstream-copy.json','cohort-network-dependencies-1/directory-source.json','union-dependencies-1/directory-source.json','hardware-base-copy.json','tls-root-copy.json','renderer-retention-control.json']},'cpu_gates':checks,'guarded_low_audit':{'path':str(low),'sha256':sha(low),'binding_sha256':sha(binding),'stack':audit['stack']},
   'sdk_provider':{'app_build':str(app_path),'app_build_sha256':sha(app_path),'exact_configuration':app['configuration'],'default_features':app['actual_servo_features'],'provider_link_plan':str(plan),'provider_link_plan_sha256':sha(plan),'mesa_copy_manifest':str(gates/'runtime-mesa-copy.json'),'mesa_copy_manifest_sha256':sha(gates/'runtime-mesa-copy.json')},
   'grants':{'private_carrier':['child image Memory','session-control Channel','factory Channel (closed before launch)','TLS input Memory (bounded immutable snapshot)'],'servo_child':['one attenuated renderer Channel','readonly TLS Memory','private native-fault Channel','private app-control Channel'],'never_to_child':['factory','device','display','input','files','network','system','raw hardware']},
   'entropy_epoch':'No frozen entropy/epoch module; loader supplies fresh seed/epoch, init injects boot-epoch once. No explicit duplicate metadata.',
