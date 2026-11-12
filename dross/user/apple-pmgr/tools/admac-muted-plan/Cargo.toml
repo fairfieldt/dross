@@ -1,0 +1,11 @@
+[package]
+name = "admac-muted-plan"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+[workspace]
+[dependencies]
+apple-sio-admac-deny-probe = { path = "../../../apple-audio/tools/sio-deny-probe" }
+[dev-dependencies]
+apple-sio-admac-deny-probe = { path = "../../../apple-audio/tools/sio-deny-probe", features = ["cpu-model"] }
