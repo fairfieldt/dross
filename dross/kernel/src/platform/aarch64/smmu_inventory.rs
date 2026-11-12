@@ -224,3 +224,24 @@ impl Snapshot {
         output(Row::Counts(self.counts()));
     }
 }
+
+/// Camera output pacing for already-cached rows only. Every25rows the caller
+/// pauses before the next page. It never re-observes hardware, drops a row or
+/// accepts a runtime page-size option. Maximum123rows/full snapshot =>4pauses.
+pub struct CameraPages<F, P> {
+    output: F,
+    pause: P,
+    rows: usize,
+}
+impl<F: FnMut(Row), P: FnMut()> CameraPages<F, P> {
+    pub fn new(output: F, pause: P) -> Self {
+        Self { output, pause, rows: 0 }
+    }
+    pub fn row(&mut self, row: Row) {
+        if self.rows != 0 && self.rows % 25 == 0 {
+            (self.pause)();
+        }
+        (self.output)(row);
+        self.rows += 1;
+    }
+}

@@ -588,6 +588,18 @@ fn report_namespace_row(row: inventory::Row) {
         }
     }
 }
+fn namespace_camera_pause() {
+    // CPU generic counter only: all SMMU reads are already complete. Actual
+    // 19.2MHz timebase is initialized before this diagnostic. A finite poll
+    // backstop and the independent18s BootGuard also bound a stopped counter;
+    // no watchdog pet, SMMU access or clock/power operation occurs here.
+    let bound = crate::time::tick_hz().max(1);
+    let start = crate::platform::ticks();
+    for _ in 0..2_000_000_000u64 {
+        if crate::platform::ticks().wrapping_sub(start) >= bound { break; }
+        core::hint::spin_loop();
+    }
+}
 fn report_foreign_apps_inventory(group: &Group, base: u64) {
     if group.master != Master::Ufs || group.scope.smmu != 0x15000000
         || group.scope.smmu_size != 0x80000 { return; }
@@ -609,10 +621,17 @@ fn report_foreign_apps_inventory(group: &Group, base: u64) {
     match snapshots {
         Ok((first, second)) => {
             crate::println!("ns: inventory stable={}", first == second);
-            first.report(report_namespace_row);
+            crate::println!("ns: page 1; S=SMR/S2CR B=CBAR/CBA2R/SCTLR");
+            let mut page = 1;
+            let mut camera = inventory::CameraPages::new(report_namespace_row, || {
+                namespace_camera_pause();
+                page += 1;
+                crate::println!("ns: page {page}");
+            });
+            first.report(|row| camera.row(row));
             if first != second {
                 crate::println!("ns: changed rows");
-                second.report_changes(&first, report_namespace_row);
+                second.report_changes(&first, |row| camera.row(row));
             }
         }
         Err(error) => crate::println!("ns: inventory refused {error:?}"),
@@ -628,9 +647,9 @@ fn prepare(group: &Group) -> Result<(Binding, model::Geometry, Table), Error> {
     })?;
     let base = mem::map_mmio(group.scope.smmu, group.scope.smmu_size);
     // These are exactly the four reads previously passed directly to decode.
-    // Retain their values for bounded diagnostics. The only additional
-    // foreign metadata reads are the source-qualified public GR1 pair below;
-    // no foreign context payload/TTBR or secure alias is probed.
+    // Retain values for bounded diagnostics. The foreign Apps refusal below
+    // additionally observes source-qualified public GR1/SCTLR metadata twice;
+    // no TTBR/CONTEXTIDR/foreignFSR or secure alias is probed.
     let id0 = io::read32(base + 0x20);
     let id1 = io::read32(base + 0x24);
     let id2 = io::read32(base + 0x28);
