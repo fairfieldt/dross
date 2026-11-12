@@ -331,7 +331,8 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     drop(mss);
     let mut link = runtime::borrow_wlfw_discovery().unwrap();
     let now = time::now_ns();
-    assert!(link.deadline() > now && link.deadline() <= now + 6_000_000_000);
+    // The window takes what the watchdog has left, at least 6 s and at most 10 s.
+    assert!(link.deadline() >= now + 6_000_000_000 - 100_000_000 && link.deadline() <= now + 10_000_000_000);
     link.verify_deadline(now, link.deadline()).unwrap();
     link.complete_after_healthy_operation().unwrap();
     drop(link);
