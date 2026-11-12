@@ -168,7 +168,8 @@ The existing560-byte snapshot is wrapped in a fixed152-byte AMD1 trailer
 must be rebuilt together. The original deadline/source/session/epoch checks
 and snapshot predicates remain; an old or malformed envelope is rejected.
 The trailer contains a typed failure site, policy step, availability bits,
-returned syscall/cache-query errors, cached kernel deny epoch/phase/error,
+returned syscall/cache-query errors (logged as signed ABI status values),
+cached kernel deny epoch/phase/error,
 irq_seen/irq_at/irq_duplicate/irq_source/attempted_store, attempted ADVANCE count
 and last returned phase, and an optional first mismatched54-word index with
 reference/raw values. `word_index` in the log is zero-based; -1 means absent.
