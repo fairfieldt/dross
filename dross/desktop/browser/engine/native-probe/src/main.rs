@@ -62,6 +62,44 @@ fn evaluate(runtime: &mut Runtime, script: &str, expected: i32) {
     }
 }
 
+fn wasm_traps(runtime: &mut Runtime) {
+    // A real Wasm memory load and two different trap paths. OOB and
+    // unreachable must become catchable RuntimeErrors through native fault
+    // recovery, rather than kill the process or silently return a value.
+    evaluate(
+        runtime,
+        r#"
+        (() => {
+          const bytes = new Uint8Array([
+            0,97,115,109,1,0,0,0,
+            1,10,2,96,1,127,1,127,96,0,1,127,
+            3,3,2,0,1,
+            5,3,1,0,1,
+            7,24,3,4,108,111,97,100,0,0,
+              4,116,114,97,112,0,1,6,109,101,109,111,114,121,2,0,
+            10,13,2,7,0,32,0,40,2,0,11,3,0,0,11
+          ]);
+          const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+          new Uint8Array(e.memory.buffer)[0] = 42;
+          if (e.load(0) !== 42) throw new Error('native wasm load');
+          let traps = 0;
+          try { e.load(65536); } catch (err) {
+            if (!(err instanceof WebAssembly.RuntimeError)) throw err;
+            traps++;
+          }
+          try { e.trap(); } catch (err) {
+            if (!(err instanceof WebAssembly.RuntimeError)) throw err;
+            traps++;
+          }
+          if (traps !== 2) throw new Error('native wasm traps');
+          return 42;
+        })()
+    "#,
+        42,
+    );
+    println!("native-mozjs: Wasm load, OOB and illegal-instruction traps passed");
+}
+
 unsafe extern "C" {
     fn tmpfile() -> *mut c_void;
     fn fwrite(data: *const c_void, size: usize, count: usize, file: *mut c_void) -> usize;
@@ -186,45 +224,13 @@ fn main() {
             42,
         );
         println!("native-mozjs: actual Ion frame entry passed");
-        // A real Wasm memory load and two different trap paths. OOB and
-        // unreachable must become catchable RuntimeErrors through native fault
-        // recovery, rather than kill the process or silently return a value.
-        evaluate(
-            &mut runtime,
-            r#"
-            (() => {
-              const bytes = new Uint8Array([
-                0,97,115,109,1,0,0,0,
-                1,10,2,96,1,127,1,127,96,0,1,127,
-                3,3,2,0,1,
-                5,3,1,0,1,
-                7,24,3,4,108,111,97,100,0,0,
-                  4,116,114,97,112,0,1,6,109,101,109,111,114,121,2,0,
-                10,13,2,7,0,32,0,40,2,0,11,3,0,0,11
-              ]);
-              const e = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
-              new Uint8Array(e.memory.buffer)[0] = 42;
-              if (e.load(0) !== 42) throw new Error('native wasm load');
-              let traps = 0;
-              try { e.load(65536); } catch (err) {
-                if (!(err instanceof WebAssembly.RuntimeError)) throw err;
-                traps++;
-              }
-              try { e.trap(); } catch (err) {
-                if (!(err instanceof WebAssembly.RuntimeError)) throw err;
-                traps++;
-              }
-              if (traps !== 2) throw new Error('native wasm traps');
-              return 42;
-            })()
-        "#,
-            42,
-        );
-        println!("native-mozjs: Wasm load, OOB and illegal-instruction traps passed");
+        wasm_traps(&mut runtime);
         let parent = runtime.prepare_for_new_child();
         std::thread::spawn(move || {
             let mut child = unsafe { Runtime::create_with_parent(parent) };
             evaluate(&mut child, "6 * 7", 42);
+            wasm_traps(&mut child);
+            println!("native-mozjs: worker Wasm owner traps passed");
         })
         .join()
         .expect("native engine worker");
