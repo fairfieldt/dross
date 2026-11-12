@@ -2,6 +2,8 @@
 //! J413 codec identification transport. No playback or speaker safety claim.
 #![no_std]
 pub mod controller;
+#[path = "feedback/wire.rs"]
+pub mod feedback;
 pub mod i2c;
 #[cfg(feature = "native")]
 pub mod native;

@@ -8,4 +8,6 @@ fn main() {
     dross_c_runtime::link();
     dross_speaker_model::qualify_model();
     dross_speaker_model::qualify_boundary();
+    #[cfg(target_os = "dross")]
+    dross_speaker_model::qualify_ipc();
 }
