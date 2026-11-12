@@ -46,9 +46,14 @@ fn main(boot: Handle) -> i32 {
     let mut retained = match (
         b.handle("terminal-control"),
         b.handle("retained-supervisor"),
+        b.handle("sealed-smc-restart"),
     ) {
-        (None, None) => None,
-        (Some(control), Some(supervisor)) => Some(
+        (None, None, None) => None,
+        (Some(control), Some(supervisor), Some(smc)) => Some(
+            powerd::retained::Service::with_restart(control, supervisor, smc)
+                .expect("private sealed restart route"),
+        ),
+        (Some(control), Some(supervisor), None) => Some(
             powerd::retained::Service::new(control, supervisor).expect("private retained routes"),
         ),
         _ => loop {

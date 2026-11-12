@@ -11,7 +11,31 @@ fn main(boot: Handle) -> i32 {
     assert_eq!(b.handles.len(), 1, "sole private terminal control");
     let channel = b.handle("control").expect("private terminal control");
     powerd::restart::check_channel(channel).expect("terminal channel rights/type");
-    dross_rt::thread::sleep(Duration::from_millis(100));
+    let qualification = match b.value("qualification-profile") {
+        None => false,
+        Some("agx-five-elf-v1") => true,
+        _ => panic!("fixed qualification profile"),
+    };
+    let no_request = match b.value("qualification-mode") {
+        None => false,
+        Some("no-request-control") if qualification => true,
+        _ => panic!("fixed qualification mode"),
+    };
+    // Fixed startup allowance is outside the request. Never renewed on missing
+    // readiness/owner; the one request still has only its original two seconds.
+    dross_rt::thread::sleep(Duration::from_millis(if qualification {
+        5000
+    } else {
+        100
+    }));
+    if no_request {
+        powerd::restart::receipt(format_args!(
+            "terminal client: no-request control; sole channel retained; zero terminal IPC"
+        ));
+        loop {
+            dross_rt::thread::sleep(Duration::from_secs(1));
+        }
+    }
     let result = retained::call(
         channel,
         Route::Control,
@@ -21,7 +45,7 @@ fn main(boot: Handle) -> i32 {
         },
     );
     powerd::restart::receipt(format_args!(
-        "terminal client: {result:?}; reset gate held; custody retained"
+        "terminal client: {result:?}; all custody retained"
     ));
     loop {
         dross_rt::thread::sleep(Duration::from_secs(1));
