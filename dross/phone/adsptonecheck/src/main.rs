@@ -1,6 +1,6 @@
 //! UFS power and its Apps SMMU domain (the ADSP's SMMU bank sits beside it),
 //! then ADSP power, PAS1 init, load, auth, ready and APR GET_STATE, then one
-//! short quiet speaker test tone with the amplifier off afterwards.
+//! 2 s, -20 dBFS speaker listening-test tone with the amplifier off afterwards.
 #![no_std]
 #![no_main]
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};

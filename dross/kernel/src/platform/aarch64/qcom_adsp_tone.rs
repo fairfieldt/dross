@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One short, quiet speaker test tone over the apr_audio_svc channel that
+//! One 2 s, -20 dBFS speaker listening-test tone over the apr_audio_svc channel that
 //! core_state left open, inside the same ADSP lifecycle window.
 //!
 //! 1. Apps SMMU: a private bank for the ADSP's ASM stream 0x1821 (smmu_wlan.rs
@@ -9,7 +9,7 @@
 //! 2. Amplifier: qcom_speaker_amp prepares the MAX98927 muted at the lowest
 //!    gains, then the QUAT MI2S RX pads go to qua_mi2s.
 //! 3. qcom_audio::tone's APR sequence (Linux q6dsp order): clock, AFE port,
-//!    ASM map/open, ADM open/route, format, run, amplifier on, five 100 ms
+//!    ASM map/open, ADM open/route, format, run, amplifier on, twenty 100 ms
 //!    writes, EOS, amplifier off and reset low, then close everything.
 //! 4. Pads back to their boot values. The ADSP keeps running for the reboot.
 //!
@@ -26,7 +26,7 @@ use super::super::qcom_speaker_amp as speaker;
 
 const TONE_BUDGET_NS: u64 = 6_000_000_000;
 const TONE_END_MARGIN_NS: u64 = 3_000_000_000;
-const TONE_MIN_NS: u64 = 2_500_000_000;
+const TONE_MIN_NS: u64 = 4_000_000_000;
 const TONE_POLL_NS: u64 = 250_000;
 const TONE_HEALTH_NS: u64 = 10_000_000;
 const TONE_MAX_POLLS: u32 = 40_000;
@@ -329,7 +329,8 @@ impl RunningSession {
         }
         if played && teardown == 0 && safe && pads.is_ok() && cause.is_none() {
             crate::println!(
-                "qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms"
+                "qcom-tone: PASS {} ms 1 kHz at -20 dBFS; {off}; stream, map, COPP, port and clock closed; {after} ms",
+                tone::PCM_BYTES / 4 * 1000 / tone::RATE as usize
             );
             return Ok(());
         }

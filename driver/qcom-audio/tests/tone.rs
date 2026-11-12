@@ -20,11 +20,11 @@ fn word(b: &[u8], at: usize) -> u32 {
 }
 /// Packets compiled from R11 apr_audio-v2.h structs with Linux values by
 /// tools/check-tone.py (tokens from 100, map handle 0x76543210, COPP 2).
-const EXPECTED: [(&str, &str); 20] = [
+const EXPECTED: [(&str, &str); 35] = [
     ("ClockOn", "50024400040500000404000064000000f3000100200000000000000000000000000000008f02010090020100140000000100000006010000007017000100000001000000"),
     ("PortConfig", "50024400040500000404000065000000ef000100061020000000000000000000000000000c0201000d0201001400000001000000100002000100010080bb000000000000"),
     ("PortStart", "50021800040500000404000066000000e500010006100000"),
-    ("Map", "50022800070500000704000067000000920d01000300010000000000000000100100000000800100"),
+    ("Map", "50022800070500000704000067000000920d01000300010000000000000000100100000000e00500"),
     ("Open", "50022400070501010704010168000000b30d01000000000000001000680c0100a50d0100"),
     ("CoppOpen", "50023000080506100804061069000000260301000000010006100000120301000200100080bb00000102000000000000"),
     ("Route", "5002240008050000080400006a0000002503010000000000010000000100010002000000"),
@@ -35,12 +35,27 @@ const EXPECTED: [(&str, &str); 20] = [
     ("Write", "5002340007050101070401016f000000ab0d0100009600100100000010325476004b000002000000000000000000000000000000"),
     ("Write", "50023400070501010704010170000000ab0d010000e100100100000010325476004b000003000000000000000000000000000000"),
     ("Write", "50023400070501010704010171000000ab0d0100002c01100100000010325476004b000004000000000000000000000000000000"),
-    ("Eos", "50021400070501010704010172000000db0b0100"),
-    ("Close", "50021400070501010704010173000000cd0b0100"),
-    ("Unmap", "50021800070500000704000074000000940d010010325476"),
-    ("CoppClose", "5002140008050610080402007500000027030100"),
-    ("PortStop", "50021800040500000404000076000000e600010006100000"),
-    ("ClockOff", "50024400040500000404000077000000f3000100200000000000000000000000000000008f02010090020100140000000100000006010000007017000100000000000000"),
+    ("Write", "50023400070501010704010172000000ab0d0100007701100100000010325476004b000005000000000000000000000000000000"),
+    ("Write", "50023400070501010704010173000000ab0d010000c201100100000010325476004b000006000000000000000000000000000000"),
+    ("Write", "50023400070501010704010174000000ab0d0100000d02100100000010325476004b000007000000000000000000000000000000"),
+    ("Write", "50023400070501010704010175000000ab0d0100005802100100000010325476004b000008000000000000000000000000000000"),
+    ("Write", "50023400070501010704010176000000ab0d010000a302100100000010325476004b000009000000000000000000000000000000"),
+    ("Write", "50023400070501010704010177000000ab0d010000ee02100100000010325476004b00000a000000000000000000000000000000"),
+    ("Write", "50023400070501010704010178000000ab0d0100003903100100000010325476004b00000b000000000000000000000000000000"),
+    ("Write", "50023400070501010704010179000000ab0d0100008403100100000010325476004b00000c000000000000000000000000000000"),
+    ("Write", "5002340007050101070401017a000000ab0d010000cf03100100000010325476004b00000d000000000000000000000000000000"),
+    ("Write", "5002340007050101070401017b000000ab0d0100001a04100100000010325476004b00000e000000000000000000000000000000"),
+    ("Write", "5002340007050101070401017c000000ab0d0100006504100100000010325476004b00000f000000000000000000000000000000"),
+    ("Write", "5002340007050101070401017d000000ab0d010000b004100100000010325476004b000010000000000000000000000000000000"),
+    ("Write", "5002340007050101070401017e000000ab0d010000fb04100100000010325476004b000011000000000000000000000000000000"),
+    ("Write", "5002340007050101070401017f000000ab0d0100004605100100000010325476004b000012000000000000000000000000000000"),
+    ("Write", "50023400070501010704010180000000ab0d0100009105100100000010325476004b000013000000000000000000000000000000"),
+    ("Eos", "50021400070501010704010181000000db0b0100"),
+    ("Close", "50021400070501010704010182000000cd0b0100"),
+    ("Unmap", "50021800070500000704000083000000940d010010325476"),
+    ("CoppClose", "5002140008050610080402008400000027030100"),
+    ("PortStop", "50021800040500000404000085000000e600010006100000"),
+    ("ClockOff", "50024400040500000404000086000000f3000100200000000000000000000000000000008f02010090020100140000000100000006010000007017000100000000000000"),
 ];
 
 /// A reply as the phone's ADSP sends it (APR v1, 8-word header).
@@ -159,8 +174,9 @@ fn linux_order_with_the_amplifier_only_around_the_writes() {
     assert_eq!(
         stages(&seen),
         [
-            "ClockOn", "PortConfig", "PortStart", "Map", "Open", "CoppOpen", "Route", "Format", "Run", "AmpOn", "Write",
-            "Write", "Write", "Write", "Write", "Eos", "AmpOff", "Close", "Unmap", "CoppClose", "PortStop", "ClockOff"
+            "ClockOn", "PortConfig", "PortStart", "Map", "Open", "CoppOpen", "Route", "Format", "Run", "AmpOn", "Write", "Write", "Write", "Write", "Write",
+            "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write", "Write",
+            "Write", "Eos", "AmpOff", "Close", "Unmap", "CoppClose", "PortStop", "ClockOff"
         ]
     );
 }
@@ -306,26 +322,26 @@ fn reset_event_is_transport_loss() {
     assert!(t.done());
 }
 #[test]
-fn pcm_is_half_a_second_of_1khz_at_minus_30_dbfs_with_fades() {
+fn pcm_is_two_seconds_of_1khz_at_minus_20_dbfs_with_fades() {
     let mut pcm = vec![0xa5u8; tone::MAPPING_BYTES];
     tone::fill_pcm(&mut pcm).unwrap();
-    assert_eq!(tone::PCM_BYTES, 96_000);
-    assert_eq!(tone::MAPPING_BYTES, 98_304);
+    assert_eq!(tone::PCM_BYTES, 384_000);
+    assert_eq!(tone::MAPPING_BYTES, 385_024);
     assert!(pcm[tone::PCM_BYTES..].iter().all(|&b| b == 0));
     let samples: Vec<i16> = pcm[..tone::PCM_BYTES].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
     let frames: Vec<(i16, i16)> = samples.chunks(2).map(|c| (c[0], c[1])).collect();
-    assert_eq!(frames.len(), 24_000);
+    assert_eq!(frames.len(), 96_000);
     assert!(frames.iter().all(|(l, r)| l == r));
     let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
-    assert_eq!(peak, 1036);
-    assert!((20.0 * (f64::from(peak) / 32768.0).log10() + 30.0).abs() < 0.01);
+    assert_eq!(peak, 3277);
+    assert!((20.0 * (f64::from(peak) / 32768.0).log10() + 20.0).abs() < 0.01);
     // Fades: silent at both ends, full level only after 20 ms.
     assert_eq!(frames[0].0, 0);
-    assert_eq!(frames[23_999].0, 0);
-    assert!(frames[..480].iter().all(|(l, _)| l.unsigned_abs() <= 518));
+    assert_eq!(frames[95_999].0, 0);
+    assert!(frames[..480].iter().all(|(l, _)| l.unsigned_abs() <= 1638));
     // 1 kHz: 48 samples per period at 48 kHz.
     for (i, (l, _)) in frames[960..1008].iter().enumerate() {
-        let expected = (1036.0 * (2.0 * std::f64::consts::PI * i as f64 / 48.0).sin()).round();
+        let expected = (3277.0 * (2.0 * std::f64::consts::PI * i as f64 / 48.0).sin()).round();
         assert!((f64::from(*l) - expected).abs() <= 1.0, "{i}");
     }
     assert_eq!(tone::fill_pcm(&mut [0; 16]), Err(Error::Invalid));
@@ -511,14 +527,15 @@ fn whole_tone_over_the_apr_channel_with_paced_write_done() {
     assert_eq!(
         ops,
         [
-            0x100f3, 0x100ef, 0x100e5, 0x10d92, 0x10db3, 0x10326, 0x10325, 0x10d98, 0x10daa, 0x10dab, 0x10dab, 0x10dab,
-            0x10dab, 0x10dab, 0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3
+            0x100f3, 0x100ef, 0x100e5, 0x10d92, 0x10db3, 0x10326, 0x10325, 0x10d98, 0x10daa,
+            0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 0x10dab, 
+            0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3
         ]
     );
     // The real map handle and COPP went into the later commands.
     assert_eq!(word(&audio.requests[9], 28), MAP_HANDLE);
     assert_eq!(u16::from_le_bytes([audio.requests[6][32], audio.requests[6][33]]), COPP_ID);
-    assert_eq!(u16::from_le_bytes([audio.requests[17][10], audio.requests[17][11]]), COPP_ID);
+    assert_eq!(u16::from_le_bytes([audio.requests[32][10], audio.requests[32][11]]), COPP_ID);
     assert_eq!(t.map_handle(), None);
     assert_eq!(t.copp(), None);
 }
@@ -530,7 +547,7 @@ fn silent_dsp_over_the_apr_channel_still_ends_with_the_amplifier_off() {
     assert_eq!(amp, ["on", "off"]);
     assert_eq!(t.cleanup_failures().0, 1);
     let ops: Vec<u32> = peer.audio.unwrap().requests.iter().map(|r| word(r, 16)).collect();
-    assert_eq!(ops[14..], [0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3]);
+    assert_eq!(ops[29..], [0x10bdb, 0x10bcd, 0x10d94, 0x10327, 0x100e6, 0x100f3]);
 }
 #[test]
 fn tone_2_last_reply_decodes_as_the_clock_off_success() {

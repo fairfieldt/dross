@@ -4,8 +4,8 @@
 The image takes UFS power and installs its Apps SMMU domain (the ADSP's ASM
 bank for stream 0x1821 sits beside it; UFS is never used), then runs the ADSP
 start image's sequence (power, PAS1 InitImage/MemSetup, LOAD, AuthAndReset,
-SMP2P ready, LPASS GLINK, apr_audio_svc, AVCS GET_STATE), then one 0.5 s,
--30 dBFS, 1 kHz test tone through the MAX98927 speaker amplifier at its lowest
+SMP2P ready, LPASS GLINK, apr_audio_svc, AVCS GET_STATE), then one 2.0 s,
+-20 dBFS, 1 kHz test tone through the MAX98927 speaker amplifier at its lowest
 gains, closes everything with the amplifier off and reboots with the ADSP
 running. It never calls the PAS1 shutdown. Inputs are the hash-pinned OEM files
 and the board DTBs, read from results/; outputs go to --out under target/.
@@ -167,7 +167,7 @@ x = {
     'scope': 'UFS power and Apps SMMU domain (UFS unused), ADSP power, PAS1 InitImage/MemSetup, LOAD of 13 segments, '
              'AuthAndReset, bounded SMP2P ready wait, LPASS GLINK, apr_audio_svc, one AVCS GET_STATE, private Apps SMMU '
              'bank for ADSP stream 0x1821, MAX98927 reset and muted R11 setup at the lowest gains, QUAT MI2S pads, '
-             'one 0.5 s -30 dBFS 1 kHz tone (AFE clock/I2S/start, ASM map/open/format/run/5 writes/EOS, ADM open/route), '
+             'one 2.0 s -20 dBFS 1 kHz tone (AFE clock/I2S/start, ASM map/open/format/run/20 writes/EOS, ADM open/route), '
              'amplifier off and reset low, close/unmap/ADM close/AFE stop/clock off, pads restored, reboot with the ADSP '
              'running. No PAS1 shutdown, TX port, codec, microphone or amplifier feedback.',
 }

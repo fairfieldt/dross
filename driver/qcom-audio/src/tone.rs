@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One short, quiet speaker test tone over APR: the packets and the reply
+//! One 2 s, -20 dBFS speaker listening-test tone over APR: the packets and the reply
 //! checks, in the order Linux v6.12 plays PCM on QUATERNARY_MI2S_RX.
 //!
 //! Order (sound/soc/qcom/sdm845.c startup, q6afe-dai prepare, q6asm-dai
@@ -43,15 +43,15 @@ pub const BITS: u16 = 16;
 /// 1.536 MHz = 48 kHz x 2 x 16 (sdm845.c MI2S_BCLK_RATE).
 pub const BIT_CLOCK: u32 = 1_536_000;
 pub const LPASS_CLK_QUAD_MI2S_IBIT: u32 = 0x106;
-/// 100 ms periods; five of them is 0.5 s of sound.
+/// 100 ms periods; twenty of them is 2.0 s of sound.
 pub const PERIOD_FRAMES: usize = 4_800;
 pub const PERIOD_BYTES: usize = PERIOD_FRAMES * 4;
-pub const PERIODS: usize = 5;
+pub const PERIODS: usize = 20;
 pub const PCM_BYTES: usize = PERIOD_BYTES * PERIODS;
 /// q6asm_map_memory_regions: one contiguous region, ALIGN(size, 4096).
 pub const MAPPING_BYTES: usize = PCM_BYTES.next_multiple_of(4096);
-/// -30 dBFS: 32768 x 10^(-30/20) = 1036.
-pub const PEAK: i16 = 1036;
+/// -20 dBFS: 32768 x 10^(-20/20) = 3277.
+pub const PEAK: i16 = 3277;
 /// 20 ms linear fade in and out.
 pub const FADE_FRAMES: usize = 960;
 
@@ -684,11 +684,11 @@ impl Tone {
     }
 }
 
-/// One period of the sine, 1 kHz at 48 kHz, peak PEAK (-30 dBFS).
+/// One period of the sine, 1 kHz at 48 kHz, peak PEAK (-20 dBFS).
 const WAVE: [i16; 48] = [
-    0, 135, 268, 396, 518, 631, 733, 822, 897, 957, 1001, 1027, 1036, 1027, 1001, 957, 897, 822, 733, 631, 518, 396,
-    268, 135, 0, -135, -268, -396, -518, -631, -733, -822, -897, -957, -1001, -1027, -1036, -1027, -1001, -957, -897,
-    -822, -733, -631, -518, -396, -268, -135,
+    0, 428, 848, 1254, 1638, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028, 2838, 2600, 2317, 1995,
+    1638, 1254, 848, 428, 0, -428, -848, -1254, -1638, -1995, -2317, -2600, -2838, -3028, -3165, -3249, -3277, -3249,
+    -3165, -3028, -2838, -2600, -2317, -1995, -1639, -1254, -848, -428,
 ];
 /// The whole tone: identical left/right 16-bit little-endian samples with a
 /// linear fade in and out. `out` is the mapping; bytes past PCM_BYTES are zero.
