@@ -372,6 +372,11 @@ fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap) -> Result<()> {
 /// the service lives, keeping the DCP session and its buffers.
 fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output) -> Result<()> {
     println!("dcp: ready");
+    // Init may hold the window server until scanout is served: its acquire
+    // waits only 2 s, and starting the DCP can take longer.
+    if let Some(ready) = b.handle("ready") {
+        let _ = sys::channel_write(ready, b"ready", &[]);
+    }
     let mut channel = b.handle("scanout");
     loop {
         out.pump(dcp)?;
