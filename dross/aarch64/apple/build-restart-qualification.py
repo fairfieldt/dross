@@ -122,6 +122,7 @@ def main():
         dependencies=depinfo(name,work/'cargo/aarch64-unknown-none/release'/(name+'.d'))
         assert all(key in dependencies['source'] for key in ['dross/user/rt/src/lib.rs','dross/abi/src/lib.rs'])
         if name=='init':assert 'dross/user/init/src/routing.rs' in dependencies['source']
+        if name=='apple-agxd':assert all(path in dependencies['source'] for path in ['dross/user/apple-agxd/src/owner_service.rs','dross/user/apple-agxd/src/terminal_owner.rs','dross/user/apple-agxd/src/broker.rs'])
         raw=(work/'cargo/aarch64-unknown-none/release'/name).read_bytes();raw_check=native_elf(raw)
         data=compact(raw);compact_check=native_elf(data)
         path=inputs/name;path.write_bytes(data);parts[name]=path

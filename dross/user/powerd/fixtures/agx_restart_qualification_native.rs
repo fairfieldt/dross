@@ -248,6 +248,9 @@ fn main(boot: Handle) -> i32 {
             "%qualification-profile=agx-five-elf-v1 %qualification-mode=no-request-control\n",
         );
     }
+    if case == "missing-profile" {
+        conf = conf.replace(" %qualification-profile=agx-five-elf-v1", "");
+    }
     if case == "extra-resource" {
         conf = conf.replace("@state=smc ", "@state=smc @cpu-extra=extra ");
     }
