@@ -108,6 +108,9 @@ def main():
             offsets = {12, 24, 36, 48}
             if args.runtime:
                 offsets.update([args.runtime, args.runtime + 30, args.runtime + 60])
+            if args.runtime > 60:
+                # The whole session's log, before a restart at its end can race the capture.
+                offsets.add(args.runtime - 10)
             for index, offset in enumerate(sorted(offsets), 1):
                 while child.poll() is None and time.monotonic() < armed + offset:
                     time.sleep(.1)

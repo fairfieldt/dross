@@ -31,6 +31,33 @@ struct Smc {
     radio_clock: apple_rtkit::checked::Clock,
     /// Notifications that arrived during any transaction, for the main loop.
     notifications: Vec<u64>,
+    /// The PMIC's SPMI controller, mapped when the owner has its `spmi` grant; zero otherwise.
+    spmi: u64,
+}
+/// PMIC on the nub SPMI bus (t8112.dtsi pmic@e) and its cells used by Linux's macsmc-reboot.
+const PMU_SID: u32 = 0xe;
+const PMU_BOOT_STAGE: u32 = 0xf701;
+const PMU_SHUTDOWN_FLAG: (u32, u8) = (0xf70f, 1 << 3);
+impl Smc {
+    /// One SPMI extended-long command (Linux spmi-apple-controller.c): command word, data words, then a
+    /// status word and replies once the RX FIFO is not empty (STATUS bit 24 clear).
+    fn spmi(&mut self, opcode: u32, address: u32, write: Option<u8>, deadline: u64) -> Option<u8> {
+        if self.spmi == 0 {
+            return None;
+        }
+        io::write32(self.spmi + 4, opcode | PMU_SID << 8 | address << 16 | 1 << 15);
+        if let Some(value) = write {
+            io::write32(self.spmi + 4, value as u32);
+        }
+        while io::read32(self.spmi) & (1 << 24) != 0 {
+            if sys::clock() >= deadline {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+        let _status = io::read32(self.spmi + 8);
+        Some(if write.is_some() { 0 } else { io::read32(self.spmi + 8) as u8 })
+    }
 }
 impl Smc {
     /// Keeps a notification for the main loop; true if `message` was one.
@@ -295,6 +322,28 @@ impl lid::Source for Smc {
     }
 }
 impl restart::Source for Smc {
+    fn pmu(&mut self, power_off: bool, deadline: u64) -> Result<(), restart::Fault> {
+        // Linux's apple_smc_enter_atomic turns notifications off before the final command.
+        io::write8(self.shared, 0);
+        io::device_fence();
+        let quiet = self.command(u32::from_be_bytes(*b"NTAP"), 0x11, 1).is_ok();
+        powerd::restart::receipt(format_args!("SMC restart: notifications off {quiet}"));
+        if self.spmi == 0 {
+            powerd::restart::receipt(format_args!("SMC restart: no PMU route; boot stage and shutdown flag unchanged"));
+            return Ok(());
+        }
+        let (flag, bit) = PMU_SHUTDOWN_FLAG;
+        let stage = self.spmi(0x30, PMU_BOOT_STAGE, Some(0), deadline);
+        let old = self.spmi(0x38, flag, None, deadline).ok_or(restart::Fault::Deadline)?;
+        let new = if power_off { old | bit } else { old & !bit };
+        let written = self.spmi(0x30, flag, Some(new), deadline);
+        let check = self.spmi(0x38, flag, None, deadline);
+        powerd::restart::receipt(format_args!(
+            "SMC restart: PMU boot stage {} flag {old:#04x}->{new:#04x} read back {check:?}",
+            if stage.is_some() { "0" } else { "unwritten" }
+        ));
+        (stage.is_some() && written.is_some() && check == Some(new)).then_some(()).ok_or(restart::Fault::Deadline)
+    }
     fn now(&mut self) -> u64 {
         self.radio_now()
     }
@@ -376,7 +425,11 @@ fn main(boot: Handle) -> i32 {
         lid_metadata_reported: false,
         radio_clock: apple_rtkit::checked::Clock::new(),
         notifications: Vec::new(),
+        spmi: 0,
     };
+    if b.handle("spmi").is_some() {
+        smc.spmi = mapping(&b, "spmi");
+    }
     smc.rt.send(0, (6 << 52) | 0x220);
     let until = sys::after_ms(5000);
     while smc.rt.ap != 0x20 || smc.rt.iop != 0x20 {
@@ -466,6 +519,10 @@ fn main(boot: Handle) -> i32 {
         enabled.is_ok()
     });
     let mut lid_last_turn = false;
+    // Total system power (PSTR, watts, as Linux's macsmc-hwmon lists it): one
+    // read a second, summarized every 30 s.
+    let mut power_at = 0;
+    let mut power_samples: (u32, f32, f32, f32) = (0, 0.0, f32::MAX, 0.0);
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
         sys::channel_write(ready, b"ready", &[]).unwrap();
@@ -542,6 +599,21 @@ fn main(boot: Handle) -> i32 {
             continue;
         }
         lid_last_turn = false;
+        if !mtp_reset && sys::clock() >= power_at {
+            power_at = sys::after_ms(1000);
+            if let Some(watts) = smc.read32(*b"PSTR").map(f32::from_bits).filter(|w| w.is_finite() && *w >= 0.0) {
+                let (n, sum, low, high) = &mut power_samples;
+                *n += 1;
+                *sum += watts;
+                *low = low.min(watts);
+                *high = high.max(watts);
+                if *n == 30 {
+                    println!("SMC: system power {:.2} W mean, {low:.2}-{high:.2} W over 30 s", *sum / 30.0);
+                    power_samples = (0, 0.0, f32::MAX, 0.0);
+                }
+            }
+            continue;
+        }
         if power.is_some() {
             battery::sample(&mut smc, &mut battery_sampler);
         }

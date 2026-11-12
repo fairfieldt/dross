@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""End-of-session power path in AArch64 HVF guests: unmodified init and powerd, a model SMC and a stand-in
+launcher (fixtures/session_power_native.rs). Each case must show the SMC sequence, init's acknowledged
+platform request and then init's kernel exit."""
+import argparse
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'rv64'))
+from module import compact
+from pack import pack
+
+CASES = {'menu-restart': 'Restart', 'menu-off': 'PowerOff', 'button': 'PowerOff'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work', type=Path, default=ROOT / 'target/session-power')
+    parser.add_argument('--log', type=Path, help='directory for guest logs (default: WORK/logs)')
+    args = parser.parse_args()
+    work = args.work.resolve()
+    logs = (args.log or work / 'logs').resolve()
+    logs.mkdir(parents=True, exist_ok=True)
+    target = work / 'cargo'
+    common = ['--locked', '--offline', '--target-dir', str(target), '--release', '--config', 'profile.release.debug=0']
+
+    def run(*command, env=None):
+        subprocess.run(command, cwd=ROOT, check=True, env={**os.environ, **(env or {})})
+
+    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none', '-p', 'init', '-p', 'powerd')
+    crate = work / 'fixture'
+    (crate / 'src').mkdir(parents=True, exist_ok=True)
+    (crate / 'src/main.rs').write_bytes((ROOT / 'user/powerd/fixtures/session_power_native.rs').read_bytes())
+    (crate / 'Cargo.toml').write_text(f'''[package]
+name = "session-power-fixture"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+dross-rt = {{ path = "{ROOT / 'user/rt'}" }}
+dross-abi = {{ path = "{ROOT / 'abi'}" }}
+powerd = {{ path = "{ROOT / 'user/powerd'}", default-features = false }}
+apple-smc = {{ path = "{ROOT / 'user/apple-smc'}", default-features = false }}
+[profile.release]
+panic = "abort"
+''')
+    (crate / 'build.rs').write_text(f'fn main() {{ println!("cargo:rustc-link-arg=-T{ROOT / "user/user.ld"}"); }}\n')
+    if not (crate / 'Cargo.lock').exists():
+        (crate / 'Cargo.lock').write_bytes((ROOT / 'Cargo.lock').read_bytes())
+    run('cargo', 'build', '--offline', '--target-dir', str(target), '--release', '--target', 'aarch64-unknown-none',
+        '--manifest-path', str(crate / 'Cargo.toml'))
+    inputs = work / 'inputs'
+    inputs.mkdir(exist_ok=True)
+    binaries = {}
+    for name in ['init', 'powerd', 'session-power-fixture']:
+        binaries[name] = inputs / name
+        binaries[name].write_bytes(compact((target / 'aarch64-unknown-none/release' / name).read_bytes()))
+    run('cargo', 'build', *common, '--target', 'aarch64-unknown-none-softfloat', '-p', 'dross',
+        env={'DROSS_A64_INIT': str(binaries['session-power-fixture'])})
+    image = inputs / 'kernel.Image'
+    run('python3', 'aarch64/image.py', str(target / 'aarch64-unknown-none-softfloat/release/dross'), str(image))
+    failures = []
+    for case, action in CASES.items():
+        (inputs / 'case').write_text(case)
+        bundle = inputs / f'{case}.bundle'
+        pack(bundle, [('init', binaries['session-power-fixture']), ('production-init', binaries['init']), ('powerd', binaries['powerd']),
+                      ('fixture', binaries['session-power-fixture']), ('case', inputs / 'case')], include_entropy=False)
+        for cpus in [1, 4]:
+            command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', 'hvf', '-cpu', 'host',
+                       '-smp', str(cpus), '-m', '1G', '-kernel', str(image), '-initrd', str(bundle), '-nographic',
+                       '-monitor', 'none', '-no-reboot', '-nic', 'none']
+            output = bytearray()
+            started = time.monotonic()
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT) as child:
+                selector = selectors.DefaultSelector()
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while time.monotonic() - started < 30 and child.poll() is None:
+                    if selector.select(0.1):
+                        output.extend(os.read(child.stdout.fileno(), 65536))
+                if child.poll() is None:
+                    child.kill()
+                output.extend(child.stdout.read() or b'')
+                child.wait()
+            text = output.decode(errors='replace')
+            (logs / f'{case}-{cpus}.log').write_text(text)
+            # init asks for its configured restart; the menu or button chooses what powerd runs.
+            acknowledged = 'power: platform Restart: Ok(CommandAcknowledged)'
+            wanted = [f'session-power CPU: {case} SMC sequence ', f'powerd: {action} status=CommandAcknowledged', acknowledged,
+                      'system: exit requested by production-init']
+            missing = [marker for marker in wanted if marker not in text]
+            sequence = next((line for line in text.splitlines() if 'SMC sequence' in line), '')
+            if not sequence.endswith('PASS'):
+                missing.append('sequence PASS')
+            if not missing and text.find('system: exit requested') < text.find(acknowledged):
+                missing.append('kernel exit after the acknowledgement')
+            print(f'{case} cpus={cpus}: {"PASS" if not missing else "FAIL " + repr(missing)}', flush=True)
+            if missing:
+                failures.append(f'{case}-{cpus}')
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == '__main__':
+    main()
