@@ -44,7 +44,9 @@ service (`wlfw-discovery-1/`). A source-qualified missing prerequisite is the
 host firmware-file service for the modem WLAN protection domain; its bounded
 read-only implementation is still unregistered. See
 `../../driver/wcn3990/WLAN-PREREQUISITES.md`. Wi-Fi association and packet
-traffic remain unverified.
+traffic remain unverified. Failure diagnostics on the second cohort confirmed
+an actual poll deadline, four service advertisements and no WLFW candidate
+(`wlfw-discovery-2/`); increasing the wait is not the proposed next step.
 
 Complete stable read-only namespace pages identify the inherited
 UFS route and unused bank3 while preserving the display's VMID3 state
@@ -55,9 +57,13 @@ private translated UFS context. LUN0 INQUIRY and READ CAPACITY then passed
 (`ufs-scsi-8/`). Bounded READ10 validated both GPT headers and entry arrays,
 their CRCs and matching partition ranges (`ufs-gpt-1/`). The disk has
 30,437,376 blocks of 4096 bytes and 17 partitions. Its usable LBAs are fully
-allocated; reserved GPT margins are not scratch space. The next finite tests
-use a read-only system-partition service and the existing filesystem server.
-No filesystem mount or storage write has been verified.
+allocated; reserved GPT margins are not scratch space. The bounded read-only
+system-partition service passed its block protocol, ext4 metadata inventory,
+WRITE refusal and healthy list stop (`ufs-ro-1/`). Three separate processes
+then ran the native UFS service, existing fsd ext4 server, and file client:
+`system/build.prop` returned 4096 bytes with CRC `d4ed9429` and checker exit0
+(`ufs-files-1/`). Storage writes and long-lived service operation remain
+unverified.
 
 Audio, touchscreen, Wi-Fi traffic, desktop and suspend remain unverified on
 the phone. Audio and touch have source-qualified protocol/pin/rail plans but
