@@ -52,6 +52,7 @@ vector/CPU behavior remain separate; no physical fault tolerance is claimed.
 ## Actual CPU fixtures and discrimination
 
 `check-sync-faults.py` uses the CPU-only audit-test GIC image, no device grants,
+with the destructive boot hook restricted to exact `linux,dummy-virt` metadata,
 and the actual heap allocator lock. It triggers:
 
 - A BRK with the marker set and F open/I masked, matching the guarded interval.
@@ -80,11 +81,11 @@ No test image or mutated control is eligible for a physical packet.
 ## Exact normal code-generation audit
 
 Final normal real-init ELF SHA-256:
-`cbf1f5ac745e8e21398eefff522f31d56f983ec26c84dad3756746e08f9c0b75`.
+`70d445002b078b07431a51dfcee8c61c1b691bb3d09026fa4b62f0a02234219d`.
 No audit-test or cutoff-fixture feature is enabled in this ELF. Every actual
 PT_LOAD byte hash, address, flags and file/memory size equals the metadata
 build. The final source/CPU compiler commands and environment are bound in
-primary `results/apple-m2/20261110-preflight/cutoff-sync-terminal/final/`.
+primary `results/apple-m2/20261110-preflight/cutoff-sync-terminal/final-virt-only/`.
 
 | Deepest admitted Low stack layer | Bytes |
 | --- | ---: |
