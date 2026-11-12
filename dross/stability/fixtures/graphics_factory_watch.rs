@@ -1,6 +1,7 @@
 //! CPU-only observer for the unchanged real supervisor's pre-CONNECT refusal.
 #![no_std]
 #![no_main]
+extern crate alloc;
 use dross_rt::{Handle, Error, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
 fn main(boot: Handle) -> i32 {
