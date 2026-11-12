@@ -16,6 +16,7 @@ def main():
     for path in (a.tools,a.desktop,a.out):
         if not path.resolve().is_relative_to(ROOT/'dross/target'):raise ValueError('owned target paths required')
     if a.out.exists():raise ValueError('new output required')
+    if subprocess.check_output(['git','status','--porcelain'],cwd=ROOT,text=True).strip():raise ValueError('clean frozen source required')
     host=json.loads((a.tools/'host-tools.json').read_text())
     if host.get('dross_ram_guard')!=GUARD:raise ValueError('guarded loader required')
     boot=(a.tools/'vendor/m1n1/build/m1n1.bin').read_bytes();dtb=(a.tools/'t8112-j413.dtb').read_bytes()

@@ -47,9 +47,11 @@ def relocate_adt_in_stream(utils,interface,bootmem,align):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--tools',type=Path,required=True);p.add_argument('--payload',type=Path,required=True);p.add_argument('--port',required=True);p.add_argument('--armed',type=Path,required=True);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--tools',type=Path,required=True);p.add_argument('--payload',type=Path,required=True);p.add_argument('--expected-sha',required=True);p.add_argument('--port',required=True);p.add_argument('--armed',type=Path,required=True);a=p.parse_args()
     source=a.tools/'vendor/m1n1';chain=source/'proxyclient/tools/chainload.py'
     if sha(chain.read_bytes())!=CHAINLOAD_SHA or a.armed.exists():raise ValueError('pin/new arm receipt required')
+    frozen=a.payload.read_bytes()
+    if sha(frozen)!=a.expected_sha:raise ValueError('frozen payload hash mismatch before any device operation')
     os.environ['LLDDIR']=json.loads((a.tools/'host-tools.json').read_text())['proxy_linker_dir']
     os.environ['M1N1DEVICE']=a.port;sys.path.insert(0,str(source/'proxyclient'))
     from m1n1.proxy import UartInterface,M1N1Proxy,ProxyCommandError,IODEV
@@ -72,14 +74,20 @@ def main():
         if not (args[2]==utils.base and args[1]>utils.base and args[3]%16==0 and address>=args[1]+args[3]):raise ValueError('pinned forward-copy layout violated')
         if not (args[1]<=adt_layout['staging'] and adt_layout['staging']+adt_layout['reserve']<=args[1]+args[3]):raise ValueError('live ADT is not protected inside copy stream')
         sample=arm(proxy);started=time.monotonic()
-        a.armed.write_text(json.dumps({'monotonic':started,'timer':sample,'payload_sha256':sha(a.payload.read_bytes()),'operation':'P_VECTOR only; no reload wait/NOP or legacy call fallback','adt_copy_layout':adt_layout},indent=2)+'\n')
+        a.armed.write_text(json.dumps({'monotonic':started,'timer':sample,'payload_sha256':a.expected_sha,'operation':'P_VECTOR only; no reload wait/NOP or legacy call fallback','adt_copy_layout':adt_layout},indent=2)+'\n')
         # Exactly the pinned raw-copy stub and arguments. No wait_boot(): automatic payload
         # execution is not a returning proxy session, and a later reset is not boot success.
         proxy.request(proxy.P_VECTOR,address,*args)
         raise SystemExit(0)
     proxy.reload=vector
     sys.argv=[str(chain),'-r',str(a.payload),'dross-ram-qualification']
+    original_read=Path.read_bytes
+    def frozen_read(path):
+        return frozen if path.resolve()==a.payload.resolve() else original_read(path)
+    Path.read_bytes=frozen_read
     try:runpy.run_path(str(chain),run_name='__main__')
-    finally:iface.dev.close()
+    finally:
+        Path.read_bytes=original_read
+        iface.dev.close()
 
 if __name__=='__main__':main()

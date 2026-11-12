@@ -92,7 +92,7 @@ class DeviceIO:
     def launch(self,case):
         self.current=self.out/case;self.current.mkdir();self.capture()
         name='boot.bin' if case=='boot' else case+'.bin';armed=self.current/'armed.json'
-        command=[sys.executable,str(Path(__file__).with_name('ram_payload_client.py')),'--tools',str(self.a.tools),'--payload',str(self.a.packet/name),'--port',self.primary,'--armed',str(armed)]
+        command=[sys.executable,str(Path(__file__).with_name('ram_payload_client.py')),'--tools',str(self.a.tools),'--payload',str(self.a.packet/name),'--expected-sha',self.packet_manifest['files'][name]['sha256'],'--port',self.primary,'--armed',str(armed)]
         with (self.current/'chainload.log').open('wb') as log:
             try:status=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=240).returncode
             except subprocess.TimeoutExpired:status='host preparation/dispatch timeout'
@@ -113,7 +113,7 @@ def main():
     a=p.parse_args();a.tools=a.tools.resolve();a.packet=a.packet.resolve()
     if a.primary==a.secondary or a.ticket<1 or a.out.exists() or 'results' not in a.out.parts or 'target' in a.out.parts:raise ValueError('distinct verified ports, positive granted ticket and new persistent evidence required')
     manifest,host,guard_sha=admit(a.packet,a.tools)
-    io=DeviceIO(a,host,guard_sha,a.out)
+    io=DeviceIO(a,host,guard_sha,a.out);io.packet_manifest=manifest
     if not io.ports_ready():raise ValueError('both installed v1.6.1 ports required')
     baseline={port:io.snapshot(port) for port in (a.primary,a.secondary)}
     if len({row['base'] for row in baseline.values()})!=1:raise ValueError('ports must belong to the same installed boot instance')
