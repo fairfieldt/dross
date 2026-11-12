@@ -8,9 +8,11 @@
 //!
 //! Everything the device may reach (domain, arena, chunks, interrupt bindings)
 //! is retained until reset on every path: the copy engines may still own it.
+#[path = "qcom_wlan_scan.rs"]
+mod scan;
 use super::{RETAINED, Scoped, Session, convert, live, mss_error};
 use crate::{iommu, ipc::Notification, irq::Interrupt, memory::Memory, process::Process};
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::mem::ManuallyDrop;
 use dross_abi::{Error, dma, io};
 use wcn3990::{
@@ -40,6 +42,7 @@ enum Stage {
     ServiceReady,
     HostMemory,
     WmiReady,
+    Scan,
 }
 
 struct Mmio {
@@ -234,7 +237,10 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     let mut service: Option<wmi::ServiceReady> = None;
     let mut chunks: Vec<wmi::Chunk> = Vec::new();
     let mut chunk_memory = ManuallyDrop::new(Vec::new());
-    let mut wmi_pending: Option<Vec<u8>> = None;
+    // WMI commands in order; each waits for the one HTC credit.
+    let mut wmi_queue: VecDeque<(&'static str, Vec<u8>)> = VecDeque::new();
+    let mut ready_event: Option<wmi::Ready> = None;
+    let mut scan_state: Option<scan::Scan> = None;
     // The step in flight, named on failure; set before each fallible call.
     let mut at: &'static str = "start";
     let result = (|| -> Result<wmi::Ready, Error> {
@@ -336,13 +342,34 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                     iova += pages;
                                 }
                                 let body = wmi::init(&s, &chunks).map_err(convert)?;
-                                wmi_pending = Some(wmi::command(wmi::INIT_CMDID, &body));
+                                wmi_queue.push_back(("init", wmi::command(wmi::INIT_CMDID, &body)));
                                 service = Some(s);
                             }
-                            wmi::READY_EVENTID if service.is_some() && wmi_pending.is_none() => {
-                                return wmi::ready(body).map_err(convert);
+                            wmi::READY_EVENTID if service.is_some() && wmi_queue.is_empty() && ready_event.is_none() => {
+                                let ready = wmi::ready(body).map_err(convert)?;
+                                crate::println!(
+                                    "wlan-wmi: ready mac={} status={} sw={:#x} abi={} t={}ms",
+                                    mac(ready.mac),
+                                    ready.status,
+                                    ready.sw_version,
+                                    ready.abi_version,
+                                    crate::time::now_ns().saturating_sub(started) / 1_000_000
+                                );
+                                at = "scan-setup";
+                                let mut sc = scan::Scan::new(&ready, service.as_ref().ok_or(Error::Busy)?)?;
+                                wmi_queue.extend(sc.commands.drain(..));
+                                scan_state = Some(sc);
+                                ready_event = Some(ready);
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(sc) = scan_state.as_mut() {
+                                    at = "scan-event";
+                                    let t = crate::time::now_ns().saturating_sub(started) / 1_000_000;
+                                    if sc.event(id, body, t)? {
+                                        return ready_event.ok_or(Error::Busy);
+                                    }
+                                }
+                            }
                         }
                     } else if htc.htt.is_some_and(|h| h.eid == frame.eid) {
                         seen.htt += 1;
@@ -353,12 +380,20 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             while let Some(out) = htc.next().map_err(convert)? {
                 engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
             }
-            if let (Some(cmd), Some(w)) = (wmi_pending.as_ref(), htc.wmi) {
+            if let (Some((name, cmd)), Some(w)) = (wmi_queue.front(), htc.wmi) {
                 match htc.send(w.eid, cmd) {
                     Ok(out) => {
                         engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
-                        crate::println!("wlan-wmi: init sent chunks={} bytes={}", chunks.len(), cmd.len());
-                        wmi_pending = None;
+                        if *name == "init" {
+                            crate::println!("wlan-wmi: init sent chunks={} bytes={}", chunks.len(), cmd.len());
+                        } else {
+                            crate::println!(
+                                "wlan-wmi: {name} sent bytes={} t={}ms",
+                                cmd.len(),
+                                crate::time::now_ns().saturating_sub(started) / 1_000_000
+                            );
+                        }
+                        wmi_queue.pop_front();
                     }
                     Err(wcn3990::Error::Busy) => {}
                     Err(e) => return Err(convert(e)),
@@ -368,11 +403,12 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 at = if mmio.stray { "mmio-scope" } else { "arena" };
                 return Err(Error::OutOfRange);
             }
-            let next = match (htc.stage(), service.is_some(), wmi_pending.is_some()) {
+            let next = match (htc.stage(), service.is_some(), ready_event.is_some(), wmi_queue.is_empty()) {
                 (htc::Stage::WaitReady, ..) => Stage::HtcReady,
-                (htc::Stage::Started, false, _) => Stage::ServiceReady,
-                (htc::Stage::Started, true, true) => Stage::HostMemory,
-                (htc::Stage::Started, true, false) => Stage::WmiReady,
+                (htc::Stage::Started, false, ..) => Stage::ServiceReady,
+                (htc::Stage::Started, true, true, _) => Stage::Scan,
+                (htc::Stage::Started, true, false, false) => Stage::HostMemory,
+                (htc::Stage::Started, true, false, true) => Stage::WmiReady,
                 _ => Stage::HtcConnect,
             };
             if next != stage {
@@ -406,13 +442,6 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     match result {
         Ok(ready) => {
             crate::println!(
-                "wlan-wmi: ready mac={} status={} sw={:#x} abi={}",
-                mac(ready.mac),
-                ready.status,
-                ready.sw_version,
-                ready.abi_version
-            );
-            crate::println!(
                 "wlan-start: rx={} tx={}/{} irqs={} htt={} wmi={}",
                 c.received,
                 c.send_done,
@@ -424,12 +453,16 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             ce_lines(&engine);
             guard.complete_after_healthy_operation()?;
             crate::println!(
-                "wlan-start: PASS WMI_READY t={}ms",
+                "wlan-start: PASS SCAN t={}ms",
                 crate::time::now_ns().saturating_sub(started) / 1_000_000
             );
             Ok(u64::from(ready.status))
         }
         Err(e) => {
+            if let Some(sc) = scan_state.as_mut() {
+                // Whatever the scan saw before the failure, then the failure.
+                sc.report(false, 0, crate::time::now_ns().saturating_sub(started) / 1_000_000);
+            }
             crate::println!("wlan-start: failed at {at}");
             ce_lines(&engine);
             if matches!(at, "modem-serve" | "glink-refresh") {
