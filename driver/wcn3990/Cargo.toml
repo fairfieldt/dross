@@ -19,4 +19,5 @@ test = false
 bench = false
 
 [dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
 dross-rt = { path = "../../dross/user/rt", default-features = false, optional = true }

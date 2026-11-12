@@ -6,7 +6,9 @@ use super::super::{
     qcom_mss_smem::Glink,
     qcom_watchdog_runtime::{self, FiniteGuard},
 };
+#[path="qcom_wlan_asset.rs"]mod asset;
 use super::{Owned, RETAINED};
+use crate::memory::Memory;
 use crate::{
     ipc::Notification,
     irq::Interrupt,
@@ -23,7 +25,7 @@ use qcom_platform::publication::{Attempt, Owner as PublicationOwner, Publication
 use spin::Mutex;
 use wcn3990::{
     self as wlan,
-    discovery::{Discovery, Edge},
+    discovery::{firmware::FirmwareDiscovery, Edge},
     qrtr::Server,
     smem_owner::Epoch,
 };
@@ -105,7 +107,7 @@ impl Doorbell {
     }
 }
 struct Runtime {
-    protocol: Discovery,
+    protocol: FirmwareDiscovery<asset::Module>,
     doorbell: Doorbell,
     guard: ManuallyDrop<FiniteGuard>,
     deadline: u64,
@@ -282,7 +284,7 @@ impl Edge for Scoped<'_> {
     }
 }
 /// Same-process120->122->123. No source/port/epoch/range/provider parameter.
-pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisition, Error> {
+pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource,wlan:Arc<Memory>) -> Result<Acquisition, Error> {
     if authority.kind != Kind::WlfwDiscovery {
         return Err(Error::WrongType);
     }
@@ -297,6 +299,7 @@ pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Ac
         preflight(&backend.owned, process)?;
         mss.epoch
     };
+    let firmware=at("exact immutable wlanmdsp",asset::verify(wlan))?;
     if USED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -315,7 +318,7 @@ pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Ac
         epoch,
         publication: Publication::new(),
         runtime: Mutex::new(ManuallyDrop::new(Runtime {
-            protocol: Discovery::new().map_err(convert)?,
+            protocol: FirmwareDiscovery::new(firmware).map_err(convert)?,
             doorbell,
             guard: ManuallyDrop::new(guard),
             deadline,
@@ -330,6 +333,7 @@ pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Ac
         session.publication.quarantine();
         let runtime = session.runtime.lock();
         let observed = runtime.protocol.observed();
+        crate::println!("qcom-wlfw: firmware {:?}",runtime.protocol.firmware_observed());
         crate::println!(
             "qcom-wlfw: discovery failed {error:?} rx={} tx={} cmd={:?} hello={} last={:?}; custody retained",
             observed.rx,
@@ -400,6 +404,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                 server.address.node,
                 server.address.port
             );
+            crate::println!("qcom-wlfw: firmware {:?}",inner.protocol.firmware_observed());
             inner.discovered = Some(server);
             return Ok(());
         }

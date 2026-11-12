@@ -6,12 +6,13 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("WLFW discovery bootstrap");
-    let (Some(power), Some(start), Some(discover), Some(mba), Some(bundle)) = (
+    let (Some(power), Some(start), Some(discover), Some(mba), Some(bundle), Some(wlan)) = (
         boot.handle("resource/qcom-mss-power"),
         boot.handle("resource/qcom-mss-start"),
         boot.handle("resource/qcom-wlfw-discovery"),
         boot.handle("firmware/mba"),
         boot.handle("firmware/modem-bundle"),
+        boot.handle("firmware/wlanmdsp"),
     ) else {
         println!("qcom-wlfw-discovery-check: missing input");
         return 1;
@@ -28,7 +29,7 @@ fn main(handle: Handle) -> i32 {
         println!("qcom-wlfw-discovery-check: MSS {e:?}");
         return 1;
     }
-    let result = sys::wlfw_discover(discover);
+    let result = sys::wlfw_discover(discover,wlan);
     println!(
         "qcom-wlfw-discovery-check: {result:?} elapsed_ns={}",
         sys::clock().saturating_sub(began)

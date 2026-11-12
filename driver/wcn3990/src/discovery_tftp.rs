@@ -1,0 +1,442 @@
+//! Mandatory exact-asset firmware service, child of the real discovery executor.
+//! No filesystem/packet selector is exposed through the kernel ABI.
+use super::*;
+use crate::{
+    tftp::{self, Ack, Block, ReadRequest, Reader},
+    wlan_asset::{ImmutableSource, Verified},
+};
+const LISTENER: u32 = 2;
+const FIRST_TRANSFER: u32 = 3;
+const TRANSFER_LIMIT: usize = 64;
+const ACTIVE_LIMIT: usize = 4;
+#[derive(Clone, Copy)]
+enum Sent {
+    Advertisement,
+    Oack(usize),
+    Data(usize, u16, usize),
+    Reject(usize),
+}
+struct Message {
+    bytes: Vec<u8>,
+    sent: Sent,
+}
+struct Frame {
+    bytes: Vec<u8>,
+    sent: Option<Sent>,
+}
+struct Transfer {
+    peer: Address,
+    local: u32,
+    reader: Option<Reader>,
+    plans: VecDeque<Block>,
+    incoming: VecDeque<Vec<u8>>,
+    done: bool,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FirmwareObserved {
+    pub advertised: bool,
+    pub requests: u32,
+    pub rejected: u32,
+    pub sent_bytes: u64,
+    pub finished: u32,
+    pub raw: Option<Error>,
+}
+pub struct FirmwareDiscovery<S: ImmutableSource> {
+    protocol: Discovery,
+    asset: Verified<S>,
+    peer: Option<u32>,
+    advertisement_queued: bool,
+    messages: VecDeque<Message>,
+    message_bytes: usize,
+    frames: VecDeque<Frame>,
+    transfers: Vec<Transfer>,
+    observed: FirmwareObserved,
+}
+impl<S: ImmutableSource> FirmwareDiscovery<S> {
+    pub fn new(asset: Verified<S>) -> Result<Self> {
+        Ok(Self {
+            protocol: Discovery::new()?,
+            asset,
+            peer: None,
+            advertisement_queued: false,
+            messages: VecDeque::new(),
+            message_bytes: 0,
+            frames: VecDeque::new(),
+            transfers: Vec::new(),
+            observed: FirmwareObserved::default(),
+        })
+    }
+    pub fn begin(&mut self) -> Result<()> {
+        self.protocol.begin()
+    }
+    pub fn state(&self) -> State {
+        self.protocol.state()
+    }
+    pub fn server(&self) -> Option<Server> {
+        self.protocol.server()
+    }
+    pub fn observed(&self) -> Observed {
+        self.protocol.observed()
+    }
+    pub fn firmware_observed(&self) -> FirmwareObserved {
+        self.observed
+    }
+    fn message(&mut self, bytes: Vec<u8>, sent: Sent) -> Result<()> {
+        if bytes.len() > glink::PACKET_LIMIT
+            || self.messages.len() >= QUEUE_MAX
+            || self.message_bytes.checked_add(bytes.len()).is_none_or(|n| n > BYTES_MAX)
+        {
+            return Err(Error::Range);
+        }
+        self.message_bytes += bytes.len();
+        self.messages.push_back(Message { bytes, sent });
+        Ok(())
+    }
+    fn data_message(&mut self, index: usize, body: Vec<u8>, sent: Sent) -> Result<()> {
+        let t = self.transfers.get(index).ok_or(Error::Missing)?;
+        let bytes = Packet {
+            kind: 1,
+            source: Address { node: LOCAL.node, port: t.local },
+            destination: t.peer,
+            confirm_rx: false,
+            body: &body,
+        }
+        .encode()?;
+        self.message(bytes, sent)
+    }
+    fn advertise(&mut self) -> Result<()> {
+        if self.advertisement_queued {
+            return Ok(());
+        }
+        let peer = self.peer.ok_or(Error::Missing)?;
+        let mut body = Vec::with_capacity(20);
+        for w in [4, tftp::SERVICE, tftp::VERSION as u32, LOCAL.node, LISTENER] {
+            body.extend_from_slice(&w.to_le_bytes())
+        }
+        let mut bytes = Packet {
+            kind: 4,
+            source: Address { node: LOCAL.node, port: qrtr::CONTROL_PORT },
+            destination: Address { node: peer, port: qrtr::CONTROL_PORT },
+            confirm_rx: false,
+            body: &body,
+        }
+        .encode()?;
+        for offset in [12, 28] {
+            bytes[offset..offset + 4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes())
+        }
+        self.message(bytes, Sent::Advertisement)?;
+        self.advertisement_queued = true;
+        Ok(())
+    }
+    fn finish(&mut self, sent: Sent) -> Result<()> {
+        match sent {
+            Sent::Advertisement => self.observed.advertised = true,
+            Sent::Oack(i) => {
+                self.transfers.get_mut(i).and_then(|t| t.reader.as_mut()).ok_or(Error::Missing)?.sent(0)?
+            }
+            Sent::Data(i, n, bytes) => {
+                self.transfers.get_mut(i).and_then(|t| t.reader.as_mut()).ok_or(Error::Missing)?.sent(n)?;
+                self.observed.sent_bytes = self.observed.sent_bytes.saturating_add(bytes as u64)
+            }
+            Sent::Reject(i) => self.transfers.get_mut(i).ok_or(Error::Missing)?.done = true,
+        }
+        Ok(())
+    }
+    fn flush(&mut self, edge: &mut impl Edge) -> Result<()> {
+        // Source protocol control replies retain priority. One immutable TFTP
+        // packet at a time owns its endpoint intent and ordered fragments.
+        self.protocol.transmit_packets()?;
+        self.protocol.flush(edge)?;
+        if !self.protocol.frames.is_empty() || !self.protocol.packets.is_empty() {
+            return Ok(());
+        }
+        if self.frames.is_empty() {
+            if let Some(message) = self.messages.front() {
+                match self.protocol.endpoint.send(&message.bytes) {
+                    Ok(frames) => {
+                        if frames.len() > QUEUE_MAX || frames.iter().any(|f| f.is_empty() || f.len() > FRAME_MAX) {
+                            return Err(Error::Range);
+                        }
+                        let message = self.messages.pop_front().unwrap();
+                        self.message_bytes -= message.bytes.len();
+                        let count = frames.len();
+                        for (i, bytes) in frames.into_iter().enumerate() {
+                            self.frames.push_back(Frame { bytes, sent: (i + 1 == count).then_some(message.sent) })
+                        }
+                    }
+                    Err(Error::Busy) => {
+                        match self.protocol.endpoint.request_intent(message.bytes.len()) {
+                            Ok(frame) => self.protocol.frames(alloc::vec![frame])?,
+                            Err(Error::Busy) => {}
+                            Err(e) => return Err(e),
+                        }
+                        self.protocol.flush(edge)?;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        while let Some(frame) = self.frames.front() {
+            match edge.write(&frame.bytes) {
+                Ok(()) => {
+                    let frame = self.frames.pop_front().unwrap();
+                    self.protocol.observed.tx = self.protocol.observed.tx.saturating_add(1);
+                    self.protocol.notified = false;
+                    if let Some(sent) = frame.sent {
+                        self.finish(sent)?
+                    }
+                }
+                Err(Error::Busy) => {
+                    if !self.protocol.notified {
+                        match edge.read_notification() {
+                            Ok(()) => self.protocol.notified = true,
+                            Err(Error::Busy) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    fn reject(&mut self, index: usize, code: u16, message: &[u8]) -> Result<()> {
+        let mut body = alloc::vec![0, 5];
+        body.extend_from_slice(&code.to_be_bytes());
+        body.extend_from_slice(message);
+        body.push(0);
+        self.observed.rejected = self.observed.rejected.saturating_add(1);
+        self.data_message(index, body, Sent::Reject(index))
+    }
+    fn rrq(&mut self, packet: Packet<'_>) -> Result<()> {
+        if !self.observed.advertised || self.transfers.len() >= TRANSFER_LIMIT {
+            return Err(Error::Range);
+        }
+        if self.transfers.iter().any(|t| !t.done && t.peer == packet.source) {
+            return Err(Error::Correlation);
+        }
+        let index = self.transfers.len();
+        let active = self.transfers.iter().filter(|t| !t.done).count();
+        self.transfers.push(Transfer {
+            peer: packet.source,
+            local: FIRST_TRANSFER + index as u32,
+            reader: None,
+            plans: VecDeque::new(),
+            incoming: VecDeque::new(),
+            done: false,
+        });
+        self.observed.requests = self.observed.requests.saturating_add(1);
+        if active >= ACTIVE_LIMIT {
+            return self.reject(index, 0, b"Resources temporarily unavailable");
+        }
+        if packet.body.len() < 2 {
+            return self.reject(index, 4, b"Malformed request");
+        }
+        if packet.body[..2] == [0, 2] {
+            return self.reject(index, 2, b"Read only");
+        }
+        if packet.body[..2] != [0, 1] {
+            return self.reject(index, 4, b"Illegal TFTP operation");
+        }
+        let request = match ReadRequest::parse(packet.body) {
+            Ok(request) => request,
+            Err(Error::Missing) => return self.reject(index, 1, b"File not found"),
+            Err(Error::Unsupported) => return self.reject(index, 4, b"Only octet mode supported"),
+            Err(Error::Length) => return Err(Error::Length),
+            Err(_) => return self.reject(index, 8, b"Option negotiation failed"),
+        };
+        let reader = match Reader::new(request, self.asset.len()) {
+            Ok(reader) => reader,
+            Err(_) => return self.reject(index, 8, b"Option negotiation failed"),
+        };
+        self.transfers[index].reader = Some(reader);
+        self.prepare(index)
+    }
+    fn prepare(&mut self, index: usize) -> Result<()> {
+        let reader = self.transfers[index].reader.as_mut().ok_or(Error::Missing)?;
+        // An option-bearing RRQ first publishes OACK. A no-option RRQ directly
+        // prepares DATA. Neither route publishes or cancels unknown wire effects.
+        match reader.prepare_oack() {
+            Ok(bytes) => {
+                reader.publish()?;
+                self.data_message(index, bytes, Sent::Oack(index))
+            }
+            Err(Error::Correlation) => self.window(index),
+            Err(e) => Err(e),
+        }
+    }
+    fn window(&mut self, index: usize) -> Result<()> {
+        let transfer = &mut self.transfers[index];
+        let reader = transfer.reader.as_mut().ok_or(Error::Missing)?;
+        let plans = reader.prepare_window()?;
+        reader.publish()?;
+        transfer.plans = plans.into();
+        Ok(())
+    }
+    fn service(&mut self) -> Result<()> {
+        // Do not process an ACK while another packet is partially published.
+        // Its old response stays bounded and retained until that receipt exists.
+        if !self.frames.is_empty() || !self.messages.is_empty() {
+            return Ok(());
+        }
+        for i in 0..self.transfers.len() {
+            while let Some(bytes) = self.transfers[i].incoming.pop_front() {
+                let reader = self.transfers[i].reader.as_mut().ok_or(Error::Correlation)?;
+                match reader.accept(&bytes)? {
+                    Ack::Duplicate => {}
+                    Ack::Complete => {
+                        self.transfers[i].done = true;
+                        self.transfers[i].plans.clear();
+                        self.observed.finished = self.observed.finished.saturating_add(1)
+                    }
+                    Ack::Next => {
+                        self.transfers[i].plans.clear();
+                        self.window(i)?
+                    }
+                }
+            }
+        }
+        if !self.messages.is_empty() {
+            return Ok(());
+        }
+        for i in 0..self.transfers.len() {
+            if let Some(block) = self.transfers[i].plans.pop_front() {
+                let mut data = alloc::vec![0;block.bytes];
+                self.asset.read(block.offset, &mut data)?;
+                self.data_message(i, block.encode(&data)?, Sent::Data(i, block.number, block.bytes))?;
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn packet(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let packet = Packet::parse(&bytes)?;
+        if bytes[0] == 3 && bytes[3] != 0 {
+            return Err(Error::Unsupported);
+        }
+        if packet.kind != 1 {
+            if packet.kind == 3 {
+                return Err(Error::Uncertain);
+            }
+            let peer = packet.source.node;
+            let hello = packet.kind == 2;
+            self.protocol.received_packet(bytes)?;
+            if hello {
+                if self.peer.is_some_and(|p| p != peer) {
+                    return Err(Error::Correlation);
+                }
+                self.peer = Some(peer);
+                self.advertise()?
+            }
+            return Ok(());
+        }
+        if Some(packet.source.node) != self.peer
+            || packet.destination.node != LOCAL.node
+            || [0, LEGACY_CONTROL, qrtr::CONTROL_PORT, u32::MAX].contains(&packet.source.port)
+        {
+            return Err(Error::Correlation);
+        }
+        if packet.destination.port == LISTENER {
+            self.rrq(packet)?
+        } else {
+            let index = packet.destination.port.checked_sub(FIRST_TRANSFER).ok_or(Error::Correlation)? as usize;
+            let transfer = self.transfers.get_mut(index).ok_or(Error::Correlation)?;
+            if transfer.local != packet.destination.port
+                || transfer.peer != packet.source
+                || transfer.done
+                || transfer.reader.is_none()
+                || packet.body.len() > 128
+                || transfer.incoming.len() >= 8
+            {
+                return Err(Error::Correlation);
+            }
+            transfer.incoming.push_back(packet.body.to_vec());
+        }
+        if packet.confirm_rx {
+            self.protocol
+                .packet(qrtr::resume(Address { node: LOCAL.node, port: packet.destination.port }, packet.source)?)?
+        }
+        Ok(())
+    }
+    fn poll_inner(&mut self, edge: &mut impl Edge) -> Result<Option<Server>> {
+        if matches!(self.protocol.state, State::Cold | State::Uncertain) {
+            return Err(Error::Uncertain);
+        }
+        self.service()?;
+        self.flush(edge)?;
+        let available = edge.available()?;
+        if available > glink::FIFO_BYTES - 8 || available & 7 != 0 {
+            return Err(Error::Range);
+        }
+        if available == 0 {
+            if self.observed.advertised
+                && self.protocol.hello
+                && self.protocol.endpoint.state() == glink::State::Open
+                && self.protocol.frames.is_empty()
+                && self.protocol.packets.is_empty()
+                && self.messages.is_empty()
+                && self.frames.is_empty()
+                && self.transfers.iter().all(|t| t.done)
+            {
+                if let Some(server) = self.protocol.router.server() {
+                    self.protocol.state = State::Found;
+                    return Ok(Some(server));
+                }
+            }
+            return Ok(None);
+        }
+        if available < 8 {
+            return Ok(None);
+        }
+        let mut prefix = edge.peek(0, 8)?;
+        let header = Header::parse(&prefix)?;
+        self.protocol.observed.command = Some(header.command);
+        if matches!(header.command, 9 | 12) {
+            if available < 16 {
+                return Ok(None);
+            }
+            prefix = edge.peek(0, 16)?
+        }
+        let size = glink::wire_size(&prefix)?;
+        if size > FRAME_MAX {
+            return Err(Error::Length);
+        }
+        if size > available {
+            return Ok(None);
+        }
+        let bytes = edge.peek(0, size)?;
+        let effects = self.protocol.endpoint.receive(&bytes)?;
+        self.protocol.frames(effects.transmit)?;
+        edge.consume(size)?;
+        self.protocol.observed.rx = self.protocol.observed.rx.saturating_add(1);
+        match effects.event {
+            Event::Opened => {
+                self.protocol.state = State::Looking;
+                let hello = self.protocol.router.begin()?;
+                self.protocol.packet(hello)?
+            }
+            Event::Packet(packet) => self.packet(packet)?,
+            Event::ReadNotification => edge.kick()?,
+            Event::Closed => return Err(Error::Uncertain),
+            _ => {}
+        }
+        self.service()?;
+        self.flush(edge)?;
+        Ok(None)
+    }
+    pub fn poll(&mut self, edge: &mut impl Edge) -> Result<Option<Server>> {
+        let result = self.poll_inner(edge);
+        if let Err(e) = result {
+            self.observed.raw = Some(e);
+            self.protocol.quarantine();
+            for transfer in &mut self.transfers {
+                if let Some(reader) = &mut transfer.reader {
+                    reader.quarantine()
+                }
+            }
+        }
+        result
+    }
+}

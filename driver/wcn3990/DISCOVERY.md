@@ -3,11 +3,14 @@
 The fixed MSS startup physically passed on the OnePlus6/OOS11.1.2.2. Its
 status-only122 retains an authenticated modem privately; it creates no GLINK
 handle. The separately reviewed123 integration now compiles in the production
-kernel. No Dross WLFW endpoint or Wi-Fi traffic has yet been observed.
+kernel. The first hardware cohort established the private GLINK/IPCRTR edge, HELLO and
+real modem server advertisements; it selected no WLFW45/v1 endpoint and
+transferred no Wi-Fi traffic.
 
 The same process holds acknowledged power3, starts immutable OEM MBA/MPSS with
-122, then calls `wlfw_discover(exact_authority)`. Its five reserved operands must
-be zero. The kernel repeats fixed Kind/base/size validation, requires the actual
+122, then calls `wlfw_discover(exact_authority, immutable_wlanmdsp)`. Its four
+reserved operands must be zero. The exact public OEM asset and zero page padding
+are verified before any host firmware-service advertisement. The kernel repeats fixed Kind/base/size validation, requires the actual
 same-process retained Running receipt, live power, quiet modem watchdog and
 qualified SMP2P ready, then borrows the independent one-shot6s guard. A whole6s
 window plus1s margin must remain; it cannot pet, extend or replace the watchdog.
@@ -29,7 +32,8 @@ allocate additional bounded intents. Unknown TX effects poison the executor and
 never replay a possibly published frame.
 
 The fixed bridge uses source-defined R11 control port0000ffff and initial HELLO
-destination0. It sends a legacy v1 HELLO, which the actual R11 negotiation body
+destination0. It serves only the exact verified wlanmdsp asset through the fixed private TFTP
+service; incoming paths cannot widen the asset. It sends a legacy v1 HELLO, which the actual R11 negotiation body
 leaves at version1; R11 automatically sends its server list after HELLO. It does
 not send modern NEW_LOOKUP10, absent from this source's control switch. Only an
 actual service45/version1 advertisement after peer HELLO and drained protocol
@@ -68,3 +72,6 @@ Durable commands, logs and source/artifact hashes belong in
 `results/oneplus-6/port-20261111/wifi/`. Parent owns the first finite guarded
 hardware cohort and camera evidence. That result must establish actual480,
 GLINK/IPCRTR negotiation and service45/v1 before any radio initialization follows.
+
+The source-qualified modem WLAN user-PD/file-service prerequisite and its
+current implementation boundary are in [WLAN-PREREQUISITES.md](WLAN-PREREQUISITES.md).

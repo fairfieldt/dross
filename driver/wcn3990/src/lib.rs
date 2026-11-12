@@ -44,3 +44,5 @@ mod smem_owner_tests;
 mod tests;
 pub mod transport;
 pub mod discovery;
+pub mod tftp;
+pub mod wlan_asset;

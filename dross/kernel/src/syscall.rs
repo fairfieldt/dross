@@ -1695,10 +1695,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
         sys::WLFW_DISCOVER => {
-            let authority=wlfw::authority(&p,a)?;
+            let inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]
             {
-                let acquisition=crate::board::qcom_wlfw::acquire(&p,&authority)?;
+                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan)?;
                 let handle=insert(&mut incoming,Object::WlfwSession(acquisition.session()))?;
                 if let Err(error)=acquisition.complete_after_install(){
                     let closed=p.handles.lock().remove(handle as u32);drop(closed);return Err(error);
@@ -1706,7 +1706,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 Ok(handle)
             }
             #[cfg(not(target_arch="aarch64"))]
-            {let _=authority;Err(Error::NotSupported)}
+            {let _=inputs;Err(Error::NotSupported)}
         },
         sys::MSS_START => {
             #[cfg(target_arch="aarch64")]

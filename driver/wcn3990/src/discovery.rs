@@ -2,6 +2,7 @@
 //! R11 sends its server list after HELLO and uses control port0000ffff. The
 //! generic QRTR parser/router use canonical fffffffe; only this fixed bridge
 //! translates control aliases. NEW_LOOKUP10 is not sent to the R11 peer.
+#[path="discovery_tftp.rs"] pub mod firmware;
 use crate::{
     Error, Result,
     glink::{self, Endpoint, Event, Header},

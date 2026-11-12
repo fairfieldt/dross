@@ -36,6 +36,7 @@ for name in modules:
  (out/(name+'.rs')).write_text(s)
 # The registered child is compiled unchanged; only its device boundaries use
 # the same refusal-only host owners as the parent MSS module.
+(out/'qcom_wlan_asset.rs').write_text((platform/'qcom_wlan_asset.rs').read_text())
 (out/'qcom_wlfw.rs').write_text((platform/'qcom_wlfw.rs').read_text()+r'''
 #[cfg(test)]mod wlfw_refusal_tests{
  use super::*;
@@ -44,11 +45,11 @@ for name in modules:
   let bad=fdt::Fdt::new(include_bytes!("bad-glink.dtb")).unwrap();assert!(admit(&bad).is_err());
   let p=Arc::new(Process);
   for (kind,base,size,error) in [(Kind::Other,1,1,Error::WrongType),(Kind::WlfwDiscovery,0,1,Error::AccessDenied),(Kind::WlfwDiscovery,1,2,Error::AccessDenied)]{
-   assert!(matches!(acquire(&p,&Resource{kind,base,size}),Err(e)if e==error));
+   assert!(matches!(acquire(&p,&Resource{kind,base,size},Arc::new(crate::memory::Memory::dma_noncached(4096).unwrap())),Err(e)if e==error));
   }
   let a=Resource{kind:Kind::WlfwDiscovery,base:1,size:1};
-  assert!(matches!(acquire(&p,&a),Err(Error::NotSupported)));
-  register(&tree).unwrap();assert!(matches!(acquire(&p,&a),Err(Error::AccessDenied)));
+  assert!(matches!(acquire(&p,&a,Arc::new(crate::memory::Memory::dma_noncached(4096).unwrap())),Err(Error::NotSupported)));
+  register(&tree).unwrap();assert!(matches!(acquire(&p,&a,Arc::new(crate::memory::Memory::dma_noncached(4096).unwrap())),Err(Error::AccessDenied)));
   assert!(!USED.load(Ordering::Acquire));assert!(LINK.lock().is_none());
  }
 }
@@ -66,6 +67,7 @@ pub mod memory {
   pub fn size(&self)->u64{self.bytes.lock().len()as u64}
   pub fn is_dma_noncached(&self)->bool{true}
   pub fn dma_noncached_physical(&self)->Option<u64>{Some(self.pa)}
+  pub fn is_ram(&self)->bool{true}
   pub fn is_immutable(&self)->bool{true}
   pub fn writable(&self)->bool{false}
   pub fn page_phys(&self,index:usize)->u64{self.pa+index as u64*4096}
@@ -160,4 +162,4 @@ t=fdt.parse(current);parent=t.find('/reserved-memory');mba=next(n for n in paren
 replacement=fdt.Node('test-unreferenced-mba@96600000');replacement.set('reg',(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));replacement.set('no-map',b'');parent.children.append(replacement);(out/'bad-moved.dtb').write_bytes(t.pack())
 subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host')],check=True)
 subprocess.run(['cargo','check','--manifest-path',str(out/'Cargo.toml'),'--target','aarch64-unknown-none','--target-dir',str(out/'aarch64')],check=True)
-print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_wlfw']},'physical_calls':0,'boundary':'Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))
+print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_wlfw','qcom_wlan_asset']},'physical_calls':0,'boundary':'Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))
