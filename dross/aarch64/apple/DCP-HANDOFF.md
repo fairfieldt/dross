@@ -189,6 +189,7 @@ python3 dross/aarch64/apple/dcp_handoff.py --bootargs PRIVATE_BOOTARGS --adt PRI
 ```
 
 Optional `--fdt PRIVATE_FDT` parses a saved FDT; it does not attest its stage.
-No native command is offered here. Root supplies the existing reviewed carrier,
+No native command is offered here. The concrete Root adapter and invocation are in [DCP-NATIVE-ADAPTER.md](DCP-NATIVE-ADAPTER.md).
+Root supplies the existing reviewed carrier,
 RAM envelope, session attestation and transport deadline after reviewing this
 read plan. Ownership remains closed regardless of parser success.
