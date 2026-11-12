@@ -273,12 +273,77 @@ fn run(b: &Bootstrap) -> Result<()> {
         dcp.command(iboot::Op::SetPower, &[1])?;
         println!("dcp: panel on");
     }
+    if let Some(ms) = b
+        .value_u64("scanout-ms")
+        .filter(|&ms| ms > 0 && ms <= 10_000)
+    {
+        let mode = iboot::timing_modes(&timings)
+            .map_err(|_| "timing modes")?
+            .find(|m| m.valid != 0)
+            .ok_or("no valid timing mode")?;
+        scanout(&mut dcp, b, mode.width, mode.height)?;
+        println!("dcp: own surface shown for {ms} ms");
+        dross_rt::thread::sleep(Duration::from_millis(ms));
+    }
     println!("dcp: ready");
     // Keep the session and its buffers; later requests arrive here.
     loop {
         dcp.pump()?;
         dross_rt::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Present a test pattern from a buffer this service owns. The display pipe
+/// reads through its own DART, so the buffer gets the same device address in
+/// both the DCP's and the display's domain, as m1n1 arranges.
+fn scanout(dcp: &mut Dcp, b: &Bootstrap, width: u32, height: u32) -> Result<()> {
+    let stride = width.checked_mul(4).ok_or("stride")?;
+    let bytes = stride as usize * height as usize;
+    let buffer = dcp.rt.allocate(bytes, dma::READ);
+    let domain = Handle(
+        sys::raw(
+            dross_abi::sys::DMA_DOMAIN_CREATE,
+            [
+                b.handle("display-dma").ok_or("display DMA authority")?.0 as u64,
+                b.value_u64("display-device").ok_or("display DMA group")?,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )
+        .map_err(|_| "display DART adoption")? as u32,
+    );
+    sys::dma_map(
+        domain,
+        buffer.mem,
+        0,
+        buffer.len as u64,
+        buffer.iova,
+        dma::READ,
+    )
+    .map_err(|_| "display DART mapping")?;
+    // Eight vertical bars in 10-bit RGB: black, blue, green, cyan, red, magenta, yellow, white.
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let bar = x * 8 / width as usize;
+            let c = |bit: usize| if bar & bit != 0 { 0x3ff } else { 0 };
+            let pixel: u32 = (c(4) << 20) | (c(2) << 10) | c(1);
+            // SAFETY: inside this buffer's live CPU mapping.
+            unsafe {
+                ((buffer.ptr as usize + y * stride as usize + x * 4) as *mut u32)
+                    .write_volatile(pixel)
+            };
+        }
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    io::device_fence();
+    let layer = iboot::Layer::planar(buffer.iova, stride, width, height, iboot::format::W30R);
+    dcp.command(iboot::Op::SetSurface, &iboot::surface(&layer))?;
+    println!("dcp: surface {width}x{height} at {:#x}", buffer.iova);
+    // The DCP may scan this out for as long as it likes: keep it mapped.
+    core::mem::forget(buffer);
+    Ok(())
 }
 
 fn main(boot: Handle) -> i32 {

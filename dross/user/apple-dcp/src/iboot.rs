@@ -171,7 +171,7 @@ pub struct Layer {
     pub transform: u8,
 }
 const PLANE: usize = 44;
-const LAYER: usize = 3 * PLANE + 32;
+pub const LAYER: usize = 3 * PLANE + 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
     pub w: u32,
@@ -230,11 +230,15 @@ fn rect(r: &Rect, out: &mut [u8]) {
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
 }
-/// Replace the scanout surface in one command.
-pub fn set_surface(layer: &Layer, out: &mut [u8]) -> Result<usize, Error> {
+/// The `SetSurface` payload: one packed layer.
+pub fn surface(layer: &Layer) -> [u8; LAYER] {
     let mut p = [0u8; LAYER];
     layer.write(&mut p);
-    encode(Op::SetSurface, &p, out)
+    p
+}
+/// Replace the scanout surface in one command.
+pub fn set_surface(layer: &Layer, out: &mut [u8]) -> Result<usize, Error> {
+    encode(Op::SetSurface, &surface(layer), out)
 }
 /// The swap ID `SwapBegin` returns.
 pub fn swap_id(payload: &[u8]) -> Result<u32, Error> {

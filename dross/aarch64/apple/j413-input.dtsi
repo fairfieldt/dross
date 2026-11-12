@@ -74,7 +74,9 @@
             reg = <0x2 0x31c00000 0x0 0x4000>;
             reg-names = "coproc";
             mboxes = <&dcp_mbox>;
-            iommus = <&dcp_dart 5>;
+            // The coprocessor's stream, then the display pipe's: a framebuffer
+            // has the same device address in both.
+            iommus = <&dcp_dart 5>, <&disp0_dart 0>;
         };
     };
 };

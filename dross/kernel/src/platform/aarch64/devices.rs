@@ -241,18 +241,23 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     let mailbox = dcp.property("mboxes").and_then(|p| p.as_usize()).and_then(|p| fdt.find_phandle(p as u32)).expect("DCP mailbox phandle");
     assert!(mailbox.compatible().is_some_and(|c| c.all().any(|s| s == "apple,asc-mailbox-v4")));
     let asc = dcp.reg().and_then(|mut r| r.next()).expect("DCP ASC");
+    // The coprocessor's stream, then the display pipe's; each is adopted on its own iBoot root.
     let iommu = dcp.property("iommus").expect("DCP DART").value;
-    assert_eq!(iommu.len(), 8);
-    let dart = fdt.find_phandle(u32::from_be_bytes(iommu[..4].try_into().unwrap())).expect("DCP DART phandle");
-    assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
-    let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
-    let sid = u32::from_be_bytes(iommu[4..].try_into().unwrap());
+    assert_eq!(iommu.len(), 16);
     let window = (0x8_1000_0000, 0x8_2000_0000);
-    let group = match crate::iommu::register_adopted_asc(asc.starting_address as u64 + 0x44, (dart_base, sid),
-        interrupt_of(&dart).expect("DCP DART fault IRQ"), window) {
-        Ok(group) => group,
-        Err(error) => { crate::println!("dcp: no DART group: {error:?}"); return; }
-    };
+    let mut groups = [0; 2];
+    for (group, cells) in groups.iter_mut().zip(iommu.chunks_exact(8)) {
+        let dart = fdt.find_phandle(u32::from_be_bytes(cells[..4].try_into().unwrap())).expect("DCP DART phandle");
+        assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
+        let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
+        let sid = u32::from_be_bytes(cells[4..].try_into().unwrap());
+        *group = match crate::iommu::register_adopted_asc(asc.starting_address as u64 + 0x44, (dart_base, sid),
+            interrupt_of(&dart).expect("DCP DART fault IRQ"), window) {
+            Ok(group) => group,
+            Err(error) => { crate::println!("dcp: no DART group: {error:?}"); return; }
+        };
+    }
+    let [group, display] = groups;
     let mut physical = |name: &str, base: u64, size: u64| {
         assert!(base % 4096 == 0 && size % 4096 == 0 && !crate::mem::overlaps_ram(base, size));
         WINDOWS.lock().push((base, size));
@@ -264,6 +269,8 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     physical("mailbox", mailbox.starting_address as u64, mailbox.size.unwrap() as u64);
     text.push_str(&format!("@resource/apple-dcp-dma\napple-dcp-dma {group}\napple-dcp-granule 16384\napple-dcp-iova {}\napple-dcp-iova-end {}\n", window.0, window.1));
     handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: group, size: 1 }))));
+    text.push_str(&format!("@resource/apple-dcp-display-dma\napple-dcp-display-dma {display}\n"));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::SocDma, base: display, size: 1 }))));
 }
 
 /// J413's two DWC3 instances each have separate read/write DART streams. Keep all DART registers privileged.

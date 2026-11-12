@@ -224,16 +224,22 @@ pub fn handle_fault(source: u32) -> bool {
     if sio::handle_fault(source) { return true; }
     if pcie::handle_fault(source) { return true; }
     let registry = GROUPS.lock();
-    let groups = &registry.groups;
-    let Some(group) = groups.iter().find(|g| g.irq == source) else { return false; };
-    group.failed.store(true, Ordering::Release);
-    for &(base, sid) in &group.streams {
-        let base = mem::map_mmio(base, 0x4000);
-        let error = io::read32(base + 0x100);
-        let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
-        Stream { base, sid }.disable();
-        io::write32(base + 0x100, 1 << 31);
-        crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+    let sharing: Vec<_> = registry.groups.iter().filter(|g| g.irq == source).collect();
+    if sharing.is_empty() { return false; }
+    // Groups may share one fault line (the DCP and display DARTs do). Block the
+    // groups whose DART reports the error; if none does, block them all.
+    let flagged = |g: &Group| g.streams.iter().any(|&(base, _)| io::read32(mem::map_mmio(base, 0x4000) + 0x100) & (1 << 31) != 0);
+    let any = sharing.iter().any(|g| flagged(g));
+    for group in sharing.into_iter().filter(|g| !any || flagged(g)) {
+        group.failed.store(true, Ordering::Release);
+        for &(base, sid) in &group.streams {
+            let base = mem::map_mmio(base, 0x4000);
+            let error = io::read32(base + 0x100);
+            let address = io::read32(base + 0x170) as u64 | (io::read32(base + 0x174) as u64) << 32;
+            Stream { base, sid }.disable();
+            io::write32(base + 0x100, 1 << 31);
+            crate::println!("dart: blocked faulting group at {base:#x}, stream {sid}, error {error:#x}, IOVA {address:#x}");
+        }
     }
     true
 }
