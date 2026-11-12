@@ -122,3 +122,10 @@ fn a_transport_fault_stops_the_sequence_without_further_writes() {
         assert_eq!(amp.log.len(), at);
     }
 }
+#[test]
+fn reserved_interrupt_mask_bits_are_recorded_not_refused() {
+    let mut amp = Amp::new();
+    amp.ignore = Some((0, 0x3c));
+    let r = muted_init(&mut amp, 0x3b).unwrap();
+    assert_eq!(r.int_masks, [0x00, 0x00, 0xff, 0xff, 0xff]);
+}

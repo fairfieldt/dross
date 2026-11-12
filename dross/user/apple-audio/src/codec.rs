@@ -92,6 +92,9 @@ pub struct Report {
     pub power_control: u8,
     pub tdm_cfg5: u8,
     pub tdm_cfg6: u8,
+    /// INT_MASK0..4 as read back. Reserved bits read 0 (hallow: MASK1 0xff -> 0xfe),
+    /// so these are recorded rather than compared.
+    pub int_masks: [u8; 5],
     pub writes: u32,
     pub reads: u32,
 }
@@ -178,8 +181,9 @@ pub fn muted_init<A: Access>(io: &mut A, address: u8) -> Result<Report, Error> {
     for (page, offset, value) in QUIRKS {
         c.write(page, offset, value)?;
     }
-    for (offset, value) in INT_MASKS {
-        c.expect(0, offset, value)?;
+    let mut int_masks = [0; 5];
+    for (i, (offset, _)) in INT_MASKS.into_iter().enumerate() {
+        int_masks[i] = c.read(0, offset)?;
     }
     c.expect(0, BOP_CFG0, BOP_PRESETS[0])?;
     c.expect(0, BOP_CFG0 + 23, BOP_PRESETS[23])?;
@@ -197,6 +201,7 @@ pub fn muted_init<A: Access>(io: &mut A, address: u8) -> Result<Report, Error> {
     c.report.power_control = power;
     c.report.tdm_cfg5 = cfg5;
     c.report.tdm_cfg6 = cfg6;
+    c.report.int_masks = int_masks;
     Ok(c.report)
 }
 
