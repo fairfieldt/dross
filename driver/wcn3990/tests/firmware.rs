@@ -349,6 +349,19 @@ fn sent_bodies(p: &mut Pipe) -> Vec<(u32, u32, Vec<u8>)> {
     out
 }
 
+/// The service table this device actually announces, from the modem's own node.
+///
+/// The order is not decoration: a run does not put its own offers on the wire
+/// until it has been given its peer's table, so a fixture that asks for a file
+/// before this point is refused, correctly, for the right reason.
+fn census(f: &mut Firmware, p: &mut Pipe) {
+    for (service, version) in [(1u32, 1u32), (4u32, 1u32), (16u32, 2u32), (18u32, 1u32), (69u32, 1u32)] {
+        inject(p, command(14, 7, 55));
+        data(p, control(4, service, version));
+        step(f, p);
+    }
+}
+
 fn step(f: &mut Firmware, p: &mut Pipe) {
     for _ in 0..64 {
         let _ = f.poll(p).expect("a step of the run is not a fault");
@@ -466,6 +479,16 @@ fn a_run_waits_for_its_peer_to_use_the_services_it_announced() {
 #[ignore = "the scripted peer does not yet subscribe; see the note above"]
 fn probe_transfer() {
     let (mut firmware, mut pipe) = handshake();
+    census(&mut firmware, &mut pipe);
+    // The advertisement has to have actually left before a request for what it
+    // offers is answerable - see the refusal this line used to trip.
+    for _ in 0..24 {
+        let _ = firmware.poll(&mut pipe).expect("no fault");
+        if firmware.firmware_observed().rmtfs_advertised {
+            break;
+        }
+    }
+    assert!(firmware.firmware_observed().rmtfs_advertised, "the advertisement must go out");
     // The modem asks the file service for the image it wants.
     ask(&mut pipe, file_service::RMTFS_PORT, &[0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00]);
     let mut stop = None;
@@ -484,7 +507,9 @@ fn probe_transfer() {
     let mut seen = Vec::new();
     for _ in 0..12 {
         inject(&mut pipe, command(14, 7, 55));
-        let _ = firmware.poll(&mut pipe).expect("no fault");
+        if let Err(e) = firmware.poll(&mut pipe) {
+            panic!("refused {e:?} at {:?}", firmware.firmware_observed().failure_stage);
+        }
         for out in sent_bodies(&mut pipe) {
             seen.push(out);
         }

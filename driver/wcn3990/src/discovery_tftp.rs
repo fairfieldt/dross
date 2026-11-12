@@ -638,8 +638,14 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 self.observed.rfsa_requests = self.observed.rfsa_requests.saturating_add(1)
             }
         } else if packet.destination.port == LISTENER {
+            // Named, because a refused read request is one of the few things on
+            // this path that ends a run outright, and until now it ended one
+            // with whatever stage the last received frame had left behind -
+            // `GLINK/receive`, which says only that a packet arrived.
+            self.observed.failure_stage="tftp/rrq";
             self.rrq(packet)?
         } else if packet.destination.port == handshake::CLIENT_PORT && self.control.is_some() {
+            self.observed.failure_stage="wlfw/receive";
             if packet.source != self.server().ok_or(Error::Correlation)?.address {
                 return Err(Error::Correlation);
             }
@@ -664,6 +670,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             {
                 return Err(Error::Correlation);
             }
+            self.observed.failure_stage="tftp/continuation";
             transfer.incoming.push_back(packet.body.to_vec());
         }
         if packet.confirm_rx {
