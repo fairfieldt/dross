@@ -227,6 +227,19 @@ impl<P: PinCtrl> Native<P> {
         let view = memory.map(0, DMA_BYTES, vm::READ | vm::WRITE)?;
         self.dma.as_mut().ok_or(Error::NotFound)?.map_extra(&memory, DMA_BYTES, DMA_IOVA)?;
         println!("apple-pcie-link: Wi-Fi DMA {DMA_BYTES:#x} bytes at IOVA {DMA_IOVA:#x}");
+        // apple_pcie_add_device: route the Wi-Fi requester (bus 1, 00.0) to
+        // DART stream 0 (iommu-map <0x100 &pcie0_dart 0 1>) in a free slot.
+        let port = self.pages[0].view.address();
+        let slot = (0..apple::RID2SID_ENTRIES as u64)
+            .find(|i| io::read32(port + apple::RID2SID as u64 + 4 * i) & (1 << 31) == 0)
+            .ok_or(Error::NoResources)?;
+        io::write32(port + apple::RID2SID as u64 + 4 * slot, (1 << 31) | 0x100);
+        io::device_fence();
+        let route = io::read32(port + apple::RID2SID as u64 + 4 * slot);
+        println!("apple-pcie-link: Wi-Fi RID2SID[{slot}] = {route:#x}");
+        if route != (1 << 31) | 0x100 {
+            return Err(Error::Busy);
+        }
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();
         // SAFETY: owned root and Wi-Fi ECAM pages; keep MSE, add BME.
