@@ -183,13 +183,13 @@ fn cached_diagnostics_preserve_exact_reads_and_locate_refusal() {
 #[test]
 fn observed_disjoint_footer_declaration_preserves_selected_partition_bounds() {
     use super::super::qcom_adsp_inventory_model::{Diagnostic, Phase};
-    // Hardware inventory2 observed TOC15, index0 footer1ff000+1000,
-    // hostsffff/ffff flags1, and host0/2 geometry1a7000+30000 line32.
+    // Hardware inventory3 verified TOC15, index0 footer1ff000+1000,
+    // hostsffff/ffff flags1, and host0/2 geometry1af000+30000 line32.
     // Item/header contents here remain synthetic; no live payload is retained.
     fn observed() -> Fixture {
         let mut f = Fixture::new(false); let previous = f.partition;
         let low = f.low; let used = f.bytes()[previous..previous + low].to_vec();
-        f.partition = 0x1a7000;
+        f.partition = 0x1af000;
         let new = f.partition; f.bytes()[new..new + used.len()].copy_from_slice(&used);
         for at in &mut f.headers { *at = *at - previous + new; }
         f.word(new + 8, 0x30000); f.word(new + 16, 0x30000);
@@ -200,12 +200,24 @@ fn observed_disjoint_footer_declaration_preserves_selected_partition_bounds() {
         f.partition_entry(0x1ff000 + 32 + 14 * 48, new, 0x30000, 2);
         f
     }
+    // Actual inventory3 also observed an empty selected allocator: low20,
+    // high30000, no headers or items. Old synthetic payload bytes must remain
+    // unread when this actual frontier excludes them.
+    reset(0, false); let mut empty = observed(); let p = empty.partition;
+    empty.word(p + 12, 32); empty.headers.clear(); empty.low = 32;
+    let allowed = empty.allowed(); let map = empty.mapping(); let mut diagnostic = Diagnostic::default();
+    let snapshot = adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic).unwrap();
+    assert_eq!((snapshot.partition_offset, snapshot.partition_bytes, snapshot.low, snapshot.high), (0x1af000,0x30000,32,0x30000));
+    assert_eq!((snapshot.headers,snapshot.captured_bytes), (0,4368));
+    assert!(snapshot.items.iter().all(|item| !item.present));
+    assert!(READS.lock().iter().all(|at| allowed.contains(at)));
+    assert!(diagnostic.released);
     for hosts in [(0xffff,0xffff),(7,8)] {
         reset(0, false); let mut f = observed();
         f.half(0x1ff000 + 32 + 12, hosts.0); f.half(0x1ff000 + 32 + 14, hosts.1);
         let allowed = f.allowed(); let map = f.mapping(); let mut diagnostic = Diagnostic::default();
         let snapshot = adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic).unwrap();
-        assert_eq!((snapshot.partition_offset, snapshot.partition_bytes, snapshot.cacheline), (0x1a7000,0x30000,32));
+        assert_eq!((snapshot.partition_offset, snapshot.partition_bytes, snapshot.cacheline), (0x1af000,0x30000,32));
         assert_eq!(diagnostic.phase, Phase::Complete); assert!(diagnostic.released);
         assert!(READS.lock().iter().all(|at| allowed.contains(at)));
         assert_eq!(snapshot.captured_bytes, 4448);
@@ -216,9 +228,9 @@ fn observed_disjoint_footer_declaration_preserves_selected_partition_bounds() {
             // Nonselected range extending beyond the actual SMEM reservation.
             0 => f.word(0x1ff000 + 32 + 4, 0x1001),
             // In-bounds nonselected declaration overlapping the selected pair.
-            1 => f.word(0x1ff000 + 32, 0x1a7100),
+            1 => f.word(0x1ff000 + 32, 0x1af100),
             // Selected pair itself crossing into the footer is still refused.
-            _ => f.word(0x1ff000 + 32 + 14 * 48 + 4, 0x59000),
+            _ => f.word(0x1ff000 + 32 + 14 * 48 + 4, 0x51000),
         }
         let map = f.mapping(); let mut diagnostic = Diagnostic::default();
         let error = adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic).unwrap_err();
