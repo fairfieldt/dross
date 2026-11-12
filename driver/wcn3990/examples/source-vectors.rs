@@ -106,6 +106,64 @@ fn main() {
         let bytes: Vec<u8> = ours.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes, vectors["wmi-constants"], "wmi-constants");
     }
+    {
+        use wcn3990::{ath_regd, wmi_scan as s};
+        let pair = ath_regd::RegPair { reg_domain: 0x3a, ctl_5ghz: 0x30, ctl_2ghz: 0x10, alpha2: *b"US", world: false };
+        assert_eq!(s::set_regdomain(&pair), vectors["wmi-set-rd"], "wmi-set-rd");
+        let ch = |freq, passive, allow_ibss, ht40plus, radar, antenna_gain, mode| s::Channel {
+            freq,
+            passive,
+            allow_ibss,
+            ht40plus,
+            radar,
+            max_power: 40,
+            max_reg_power: 40,
+            antenna_gain,
+            mode,
+        };
+        let list = [
+            ch(2412, false, true, true, false, 0, s::MODE_11G),
+            ch(2467, true, false, false, false, 0, s::MODE_11G),
+            ch(5260, true, false, true, true, 3, s::MODE_11A),
+        ];
+        assert_eq!(s::channel_list(&list).unwrap(), vectors["wmi-chan-list"], "wmi-chan-list");
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        assert_eq!(s::vdev_create(0, s::VDEV_TYPE_STA, 0, mac), vectors["wmi-vdev-create"], "wmi-vdev-create");
+        assert_eq!(s::start_passive_scan(0, &[2412, 2467, 5260]).unwrap(), vectors["wmi-start-scan"], "wmi-start-scan");
+        let ours: Vec<u32> = vec![
+            s::cmd::PDEV_SET_REGDOMAIN,
+            s::cmd::SCAN_CHAN_LIST,
+            s::cmd::VDEV_CREATE,
+            s::cmd::START_SCAN,
+            s::event::SCAN,
+            s::event::MGMT_RX,
+            0x24,
+            0x2c,
+            0x11,
+            s::scan_event::STARTED,
+            s::scan_event::COMPLETED,
+            s::scan_event::START_FAILED,
+            s::scan_event::FOREIGN_CHANNEL,
+            s::scan_event::DEQUEUED,
+            s::SCAN_EVENT_BYTES as u32,
+            s::MGMT_RX_HDR_BYTES as u32,
+            4,
+            s::NOISE_FLOOR as u32,
+            s::VDEV_TYPE_STA,
+            s::MODE_11A.into(),
+            s::MODE_11G.into(),
+        ];
+        let bytes: Vec<u8> = ours.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["wmi-scan-constants"], "wmi-scan-constants");
+        let pairs: Vec<u8> = ath_regd::REG_DOMAIN_PAIRS
+            .iter()
+            .flat_map(|p| [p.0.to_le_bytes(), p.1.to_le_bytes(), p.2.to_le_bytes()].concat())
+            .collect();
+        assert_eq!(pairs, vectors["ath-regpairs"], "ath-regpairs");
+        let countries: Vec<u8> =
+            ath_regd::COUNTRIES.iter().flat_map(|c| [c.0.to_le_bytes(), c.1.to_le_bytes(), c.2].concat()).collect();
+        assert_eq!(countries, vectors["ath-countries"], "ath-countries");
+    }
     let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
     let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();
     assert_eq!(regions.len(), 2);
