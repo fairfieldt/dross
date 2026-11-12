@@ -16,6 +16,7 @@ struct Model {
     late: Option<(usize, u64)>,
     drift: Option<usize>,
     bad_power: Option<u8>,
+    topology: retained_topology::State,
 }
 impl Model {
     fn identified() -> Engine<Self> {
@@ -30,6 +31,7 @@ impl Model {
             late: None,
             drift: None,
             bad_power: None,
+            topology: retained_topology::State::new(),
         });
         e.bring_up(MAX_RUN_NS).unwrap();
         e.number_root_bus(MAX_RUN_NS).unwrap();
@@ -48,7 +50,7 @@ impl Model {
         if self.fail == Some(self.events.len()) {
             Err(Fault::Transport)
         } else {
-            Ok(())
+            self.topology.mapping_event(event, &mut self.base.core.now)
         }
     }
     fn stores(&self) -> usize {
@@ -63,6 +65,9 @@ impl Model {
                 .count()
     }
 }
+
+#[path = "retained_topology_tests.rs"]
+mod retained_topology;
 impl Hardware for Model {
     fn now(&mut self) -> u64 {
         self.base.now()
@@ -147,7 +152,7 @@ impl MappingHardware for Model {
         };
         let mut selector = self.base.selector;
         let mut chip = self.base.chip_raw;
-        if let Some(at) = self.drift {
+        if let Some(at) = self.topology.group_drift(self.drift) {
             match at {
                 0..16 => group.root.words[at] ^= 1,
                 16..32 => group.wifi.words[at - 16] ^= 1,

@@ -20,6 +20,8 @@ mod command;
 pub(crate) mod dma_call;
 #[path = "native_map.rs"]
 mod retained_map;
+#[path = "native_topology.rs"]
+mod retained_topology;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {

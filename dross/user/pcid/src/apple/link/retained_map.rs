@@ -42,6 +42,30 @@ pub struct Proof {
     pub started_ns: u64,
     pub finished_ns: u64,
 }
+/// Private same-Engine call history. Neither this nor public Proof describes
+/// the current kernel lease/fault state or authorizes device activity.
+pub(super) struct Receipt {
+    session: alloc::sync::Arc<()>,
+    chip: registers::RegisterReceipt,
+    deadline: u64,
+    proof: Proof,
+}
+impl Receipt {
+    pub(super) fn binding(
+        &self,
+        session: &alloc::sync::Arc<()>,
+        chip: registers::RegisterReceipt,
+        deadline: u64,
+    ) -> Option<Proof> {
+        (alloc::sync::Arc::ptr_eq(&self.session, session)
+            && self.deadline == deadline
+            && self.chip.identity == chip.identity
+            && self.chip.selector == chip.selector
+            && self.chip.finished_ns == chip.finished_ns
+            && self.chip.snapshot == chip.snapshot)
+            .then_some(self.proof)
+    }
+}
 pub trait MappingHardware: RegisterHardware {
     fn mapping_power(&mut self, deadline: u64) -> Result<DartPower, Fault>;
     fn mapping_group(
@@ -54,7 +78,11 @@ pub trait MappingHardware: RegisterHardware {
     fn map_owned_memory(&mut self) -> Result<(), Fault>;
 }
 impl<H: MappingHardware> Engine<H> {
-    fn mapping_guard(&mut self, expected: BarSnapshot, deadline: u64) -> Result<(), Fault> {
+    pub(super) fn mapping_guard(
+        &mut self,
+        expected: BarSnapshot,
+        deadline: u64,
+    ) -> Result<BarSnapshot, Fault> {
         let before = self.time(deadline)?;
         let power = self.hardware.mapping_power(deadline);
         let after = self.time(deadline)?;
@@ -71,7 +99,7 @@ impl<H: MappingHardware> Engine<H> {
         if selector != 0x18000000 || chip != 0x10074387 {
             return Err(Fault::Chip);
         }
-        Ok(())
+        Ok(observed)
     }
     /// One attempt on this Engine's actual private chip receipt and original
     /// sticky deadline. No restart, unmap, relinquish or reclamation operation.
@@ -96,6 +124,9 @@ impl<H: MappingHardware> Engine<H> {
             return Err(Fault::Chip);
         }
         let expected = receipt.snapshot;
+        // Allocate before any CREATE/MAP. A unique retained object tag prevents
+        // accidental cross-Engine receipt substitution, even with equal clocks.
+        self.mapping_session = Some(alloc::sync::Arc::new(()));
         self.mapping_guard(expected, deadline)?;
         self.checked(deadline, |hardware| hardware.prepare_owned_memory())?;
         self.mapping_guard(expected, deadline)?;
@@ -107,13 +138,20 @@ impl<H: MappingHardware> Engine<H> {
         self.checked(deadline, |hardware| hardware.map_owned_memory())?;
         self.mapping_guard(expected, deadline)?;
         let finished_ns = self.time(deadline)?;
-        self.phase = Phase::DmaMapped;
-        Ok(Proof {
+        let proof = Proof {
             group: GROUP,
             iova: IOVA,
             bytes: GRANULE,
             started_ns,
             finished_ns,
-        })
+        };
+        self.mapped = Some(Receipt {
+            session: self.mapping_session.as_ref().unwrap().clone(),
+            chip: receipt,
+            deadline,
+            proof,
+        });
+        self.phase = Phase::DmaMapped;
+        Ok(proof)
     }
 }

@@ -50,6 +50,10 @@ mod discovery;
 pub use discovery::{
     DiscoveryHardware, DiscoveryProof, Sample, WindowIo, WindowSelect, execute_window,
 };
+mod retained_topology;
+pub use retained_topology::{
+    CoreInventory, RetainedCores, RetainedTopologyCapture, RetainedTopologyHardware, TopologyRead,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub name: &'static str,
@@ -369,6 +373,9 @@ pub enum Phase {
     DmaCreating,
     DmaMapping,
     DmaMapped,
+    RetainedTopologyReading,
+    RetainedTopologyAudit,
+    RetainedTopologyComplete,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -418,6 +425,10 @@ pub struct Engine<H> {
     identified: Option<registers::RegisterReceipt>,
     discovery: Option<DiscoveryCapture>,
     dart: Option<DartCapture>,
+    // Software object identity only, never a kernel epoch/fault capability.
+    mapping_session: Option<alloc::sync::Arc<()>>,
+    mapped: Option<retained_map::Receipt>,
+    retained_topology: Option<RetainedTopologyCapture>,
 }
 impl<H: Hardware> Engine<H> {
     pub const fn new(hardware: H) -> Self {
@@ -433,6 +444,9 @@ impl<H: Hardware> Engine<H> {
             identified: None,
             discovery: None,
             dart: None,
+            mapping_session: None,
+            mapped: None,
+            retained_topology: None,
         }
     }
     pub fn retained(&self) -> bool {
