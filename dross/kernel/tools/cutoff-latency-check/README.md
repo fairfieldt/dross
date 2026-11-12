@@ -2,7 +2,7 @@
 
 This unapplied guarded successor opens CPU0 Apple FIQ delivery only inside individual RAM byte-copy leaf scopes and ordinary cutoff Gate checkpoints. Native bootstrap still issues only the already-low capability. There is no native high profile, new ABI, runtime option, codec/clock/power action or claim of a physical protection bound.
 
-AArch64 exception entry saves PSTATE and masks I/F. Previously every FIQ entered ordinary scheduler expiry and then kernel preemption. Opening F during a copy that holds an address-space, page-array or other kernel lock would permit recursive scheduler locking. The urgent path applies only to saved EL1h with I masked. It acknowledges the existing virtual-timer/IPI sources, attempts the cutoff Gate without spinning, and records deferred ordinary timer work. It returns before kernel preemption. Existing scheduler safe points and normal FIQs drain that work; IRQ delivery stays masked in each copy scope. RESCHED/barrier acknowledgement is atomic-only. No GIC or architectural NMI routing policy is imported.
+AArch64 exception entry saves PSTATE and masks I/F. Previously every FIQ entered ordinary scheduler expiry and then kernel preemption. Opening F during a copy that holds an address-space, page-array or other kernel lock would permit recursive scheduler locking. The urgent path applies only to saved EL1h with I masked. Urgent wrong-CPU or unsupported-source delivery enters the existing I/F-masked CPU halt loop; it never formats a panic, runs ordinary scheduler callbacks, or resumes the interrupted scope. Ordinary FIQ diagnostics are unchanged. It acknowledges the existing virtual-timer/IPI sources, attempts the cutoff Gate without spinning, and records deferred ordinary timer work. It returns before kernel preemption. Existing scheduler safe points and normal FIQs drain that work; IRQ delivery stays masked in each copy scope. RESCHED/barrier acknowledgement is atomic-only. No GIC or architectural NMI routing policy is imported.
 
 The per-CPU comparator cache and CVAL/CTL programming are locally I/F-masked transactions. This prevents an urgent FIQ from disarming/rearming the comparator between an outer cache update and its later CVAL store. Cutoff rearming continues to preserve an earlier comparator.
 
@@ -50,3 +50,18 @@ Only a separately reviewed full latency budget, GPIO/PMGR raw-page-owner retenti
 - m1n1 [`cf37927d6bf47c502136e7d2c9e61f946b0b8745`](https://github.com/AsahiLinux/m1n1/tree/cf37927d6bf47c502136e7d2c9e61f946b0b8745), `src/exception.c`, `exception_asm.S`, `cpu_regs.h`: existing Apple timer/IPI register references. The proposal preserves dross's current source/ACK rules.
 
 Original frozen evidence belongs in `results/apple-m2/20261110-preflight/audio/cutoff-latency-1/`; separate guarded-successor qualification and emitted-code evidence belongs in `results/apple-m2/20261110-preflight/audio/cutoff-latency-guarded-1/` in the primary checkout.
+
+## Integrated normal-build audit
+
+`codegen_audit_guarded.py` is the frozen standalone receipt extractor. The
+normal real-init integration uses `codegen_audit_integrated.py` because LLVM
+outlines/inlines a different helper graph. That tool derives frames from the
+PT_LOAD-identical metadata build and follows direct helper edges; all manually
+reviewed exclusions and source invariants are recorded in
+[CODEGEN-INTEGRATED-AUDIT.md](CODEGEN-INTEGRATED-AUDIT.md). No standalone frame
+constant or cold-fatal exclusion is accepted without review of the merged ELF.
+The integrated tests add wrong-CPU/unsupported-source terminal-stop coverage
+and a rejected control that restores urgent formatting: 52 host tests and nine
+negative controls. Synchronous hardware/RAM faults still use the independent
+existing panic stack/reporting policy. That is not a proven lock-free urgent
+fault policy; the candidate remains held for parent review of that boundary.
