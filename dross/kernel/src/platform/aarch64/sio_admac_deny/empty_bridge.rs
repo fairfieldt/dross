@@ -21,6 +21,8 @@ impl<A: Io> Controller<A> {
         if self.latch.closed() || p.is_dying() {
             return Err(Fault::Closed);
         }
+        // Existing latch history only: no new AIC/DART observation is made
+        // for RAM custody, and this does not prove hardware fault quietness.
         if self.latch.pending() {
             return Err(Fault::Irq);
         }
@@ -75,6 +77,8 @@ impl<A: Io> Controller<A> {
         root.check(crate::time::now_ns())?;
         if ready {
             root.ready()?;
+            // Retained bookkeeping is also inside the original session bound.
+            root.check(crate::time::now_ns())?;
         }
         if self.latch.closed() || p.is_dying() {
             return Err(Fault::Closed);

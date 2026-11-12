@@ -102,7 +102,10 @@ The same actual deny Controller authenticates its held Arc identities and slot
 before using this registry. Allocation and zero run outside its existing Gate;
 exact admission/closure/death/IRQ/session/clock checks run under that Gate before
 and after them. Final `RootRetainedAwaitingFreshGuard` publication occurs under
-the Gate too. Existing close/death/fault latches remain authoritative even after
+the Gate too, with session liveness/clock checked again afterward. The IRQ check
+uses the existing retained latch only; it performs no fresh AIC/DART observation
+and cannot prove current hardware fault quietness. That remains part of the
+unavailable fresh sampler. Existing close/death/fault latches remain authoritative even after
 the RAM-only call returns; retained status confers no operation permission.
 Zero is a fixed16KiB ordinary RAM operation. A fatal allocator/RAM abort cannot
 be turned into a recoverable Rust error; already recorded registry/account/frame
