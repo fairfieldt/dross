@@ -146,12 +146,61 @@ def boot(desktop, out, name, url, expected, server_log):
     return result
 
 
+E2FSCK = Path('/opt/homebrew/opt/e2fsprogs/sbin/e2fsck')
+
+
+def fsck(image, out, name):
+    """Read-only full check: a clean unmount leaves no journal to recover and no errors."""
+    run = subprocess.run([str(E2FSCK if E2FSCK.exists() else 'e2fsck'), '-fn', str(image)],
+                         capture_output=True, text=True)
+    (out/f'{name}-fsck.log').write_text(run.stdout + run.stderr)
+    return run.returncode == 0 and 'recovery' not in (run.stdout + run.stderr).lower()
+
+
+def timed(desktop, out, name, url, expected, seconds, server_log):
+    """One boot that opens url at start and ends by itself through init's clean shutdown."""
+    sys.path.insert(0, str(REPO/'dross/rv64'))
+    from pack import encode, unpack
+    import hashlib
+    bundle = desktop/'desktop.bundle'
+    modules = unpack(bundle.read_bytes())
+    conf = modules['init.conf'].decode()
+    launcher = [l for l in conf.splitlines() if l.startswith('native oscar-launcher ')]
+    assert len(launcher) == 1 and conf.count('\nsleep 604800000\n') == 1
+    new = re.sub(r' %start=\S+', ' %start=terminal,browser', launcher[0]) + f' %browser-url={url}'
+    conf = conf.replace(launcher[0], new).replace('\nsleep 604800000\n', f'\nsleep {seconds * 1000}\n')
+    # As on the M2 desktop: a browser started at boot needs netd registered with the broker first.
+    session = [l for l in conf.splitlines() if l.startswith('native oscar-session ')]
+    assert len(session) == 1 and 'require netready' not in conf
+    conf = conf.replace(session[0], 'require netready 30000 7265616479\n' + session[0])
+    modules['init.conf'] = conf.encode()
+    bundle.write_bytes(encode(modules.items()))
+    manifest = json.loads((desktop/'manifest.json').read_text())
+    manifest['files']['desktop.bundle']['sha256'] = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    (desktop/'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    started = time.monotonic()
+    run = subprocess.run([sys.executable, str(RUN), str(desktop), '--headless'], capture_output=True, text=True,
+                         timeout=seconds + 180)
+    directory = Path(re.search(r'RUN_DIRECTORY=(\S+)', run.stdout)[1])
+    shutil.copyfile(directory/'serial.log', out/f'{name}-serial.log')
+    text = (out/f'{name}-serial.log').read_text(errors='replace')
+    reports = [json.loads(l)['path'] for l in server_log.read_text().splitlines() if l.strip()]
+    checks = {'reported_title': f'/report?state={expected}' in reports,
+              'profile': 'browser: profile=/profile' in text,
+              'exited_by_itself': run.returncode == 0 and time.monotonic() - started < seconds + 170,
+              'no_panic': 'panicked at' not in text and 'panic on cpu' not in text,
+              'clean_filesystem': fsck(desktop/'data.img', out, name)}
+    return {'name': name, 'url': url, 'expected': expected, 'returncode': run.returncode,
+            'checks': checks, 'passed': all(checks.values())}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--desktop', type=Path, required=True, help='cargo xtask image aarch64 output (its image/ directory)')
     parser.add_argument('--work', type=Path, required=True, help='new directory for a copy of the desktop and its disk')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory')
     parser.add_argument('--port', type=int, default=18090)
+    parser.add_argument('--session', type=int, help='instead of typing, open the page at start and end each boot by init after this many seconds, then fsck the disk')
     a = parser.parse_args()
     desktop, work, out = a.desktop.resolve(), a.work.resolve(), a.out.resolve()
     work.mkdir(parents=True)
@@ -167,8 +216,14 @@ def main():
     base = f'http://10.0.2.2:{a.port}/storage'
     try:
         time.sleep(1)
-        results = [boot(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', server_log),
-                   boot(work, out, 'restore', base, f'Restored-{nonce}', server_log)]
+        if a.session:
+            results = [timed(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', a.session, server_log)]
+            shutil.copyfile(desktop/'desktop.bundle', work/'desktop.bundle')
+            shutil.copyfile(desktop/'manifest.json', work/'manifest.json')
+            results.append(timed(work, out, 'restore', base, f'Restored-{nonce}', a.session, server_log))
+        else:
+            results = [boot(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', server_log),
+                       boot(work, out, 'restore', base, f'Restored-{nonce}', server_log)]
     finally:
         server.terminate()
         server.wait(timeout=10)
