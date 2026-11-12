@@ -6,7 +6,7 @@
 //! re-read before the first write, readback, the bank's own TLBIALL+SYNC after
 //! its CBAR carries the new VMID, the SMR published last, and a final check that
 //! only the chosen rows changed. Writes happen in smmu.rs `install`.
-use super::{Binding, Group, Master, PAGE, Prepared, Table, apps_profile_owner, handoff_error, inventory, model, stream_control};
+use super::{Binding, Group, PAGE, Prepared, Table, apps_profile_owner, handoff_error, inventory, model, stream_control};
 use dross_abi::Error;
 #[cfg(test)]
 use crate::smmu_test_io as io;
@@ -66,7 +66,7 @@ pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) 
     let ufs_bank = peer.active.lock().as_ref().map(|b| b.bank).ok_or(Error::Busy)?;
     let snapshot = observe_twice(base)?;
     let (bank, smr, vmid) = choose_wlan(&snapshot, group.scope.stream, group.scope.mask, ufs_bank).inspect_err(|e| {
-        crate::println!("smmu: Wlan no free bank/SMR/VMID {e:?}");
+        crate::println!("smmu: {:?} no free bank/SMR/VMID {e:?}", group.master);
     })?;
     let irq = model::context_irq(false, bank).ok_or(Error::NotSupported)?;
     let cb = base + geometry.context_offset + bank as u64 * PAGE;
@@ -77,7 +77,7 @@ pub(super) fn prepare_wlan(group: &Group, base: u64, geometry: model::Geometry) 
     }
     *group.snapshot.lock() = Some(snapshot);
     let root = Table::new(1, 0)?;
-    crate::println!("smmu: Wlan SMR{smr} CB{bank} VMID{vmid} chosen; UFS CB{ufs_bank}");
+    crate::println!("smmu: {:?} SMR{smr} CB{bank} VMID{vmid} chosen; UFS CB{ufs_bank}", group.master);
     Ok((Binding { base, cb, bank, smr, asid: bank as u32 + 1, irq, vmid }, geometry, root, None))
 }
 pub(super) fn wlan_namespace_unchanged(group: &Group, base: u64) -> Result<(), Error> {
@@ -97,7 +97,7 @@ pub(super) fn wlan_only_own_rows_changed(group: &Group, b: Binding) -> Result<()
     let ok = (after.control ^ before.control) & !CONTROL_VARIES == 0
         && (0..inventory::STREAMS).all(|i| {
             if i == b.smr {
-                after.streams[i].smr == smr && after.streams[i].s2cr == stream_control(Master::Wlan, b.bank)
+                after.streams[i].smr == smr && after.streams[i].s2cr == stream_control(group.master, b.bank)
             } else {
                 after.streams[i] == before.streams[i]
             }

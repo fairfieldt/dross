@@ -44,6 +44,13 @@ enum Master {
     /// WCN3990 copy engines, Apps stream 0x40/1: a kernel-owned private bank
     /// with its own unused VMID, beside the installed Apps/UFS domain.
     Wlan,
+    /// ADSP ASM shared memory, Apps stream 0x1821/0 (sdm845.dtsi q6asmdai
+    /// iommus): a private bank as for WLAN, for the speaker test tone.
+    AdspAudio,
+}
+/// Kernel-owned private Apps banks beside the installed Apps/UFS domain.
+fn private(master: Master) -> bool {
+    matches!(master, Master::Wlan | Master::AdspAudio)
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformPowerProfile {
@@ -58,7 +65,7 @@ pub fn platform_power_profile(index: u64) -> Result<PlatformPowerProfile, Error>
     Ok(match group.master {
         Master::Ufs => PlatformPowerProfile::Ufs,
         Master::AdrenoGpu | Master::AdrenoGmu => PlatformPowerProfile::Gpu,
-        Master::Wlan => return Err(Error::NotSupported),
+        Master::Wlan | Master::AdspAudio => return Err(Error::NotSupported),
     })
 }
 struct Group {
@@ -129,9 +136,18 @@ pub fn register_wlan() -> Result<u64, Error> {
         UfsScope { controller: 0x18800000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream: 0x40, mask: 1, irq: 0 },
     )
 }
+/// ADSP ASM stream 0x1821/0 on the Apps SMMU (Linux sdm845.dtsi q6asmdai,
+/// R11 msm-audio-ion iommus). Metadata only; requires the Apps/UFS group.
+/// `controller` is the LPASS Q6 base, used for nothing but identity.
+pub fn register_adsp_audio() -> Result<u64, Error> {
+    register(
+        Master::AdspAudio,
+        UfsScope { controller: 0x17300000, gcc: 0x100000, smmu: 0x15000000, smmu_size: 0x80000, stream: 0x1821, mask: 0, irq: 0 },
+    )
+}
 fn register(master: Master, scope: UfsScope) -> Result<u64, Error> {
     let mut groups = GROUPS.lock();
-    let peer = if master == Master::Wlan {
+    let peer = if private(master) {
         Some(
             groups
                 .iter()
@@ -195,7 +211,7 @@ fn branch_on(physical: u64) -> bool {
     v & 1 != 0 && v & (1 << 31) == 0
 }
 fn power_ready(group: &Group) -> Result<(), Error> {
-    if group.master == Master::Wlan {
+    if private(group.master) {
         // The Apps SMMU stays reachable only while the Apps/UFS domain it was
         // proven with stays installed, healthy and powered.
         let peer = group.peer.as_ref().ok_or(Error::NotSupported)?;
@@ -226,7 +242,7 @@ fn power_ready(group: &Group) -> Result<(), Error> {
 }
 fn master_quiescent(group: &Group) -> Result<(), Error> {
     power_ready(group)?;
-    if group.master == Master::Wlan {
+    if private(group.master) {
         // Before binding, no host CE ring exists, so stream 0x40 cannot address
         // host memory. After binding, unmap refuses separately.
         return Ok(());
@@ -391,6 +407,11 @@ impl Domain {
         let index = GROUPS.lock().iter().position(|g| g.master == Master::Wlan).ok_or(Error::NotSupported)?;
         Self::new_platform(index as u64)
     }
+    /// The kernel-owned ADSP ASM shared-memory domain (register_adsp_audio first).
+    pub fn new_adsp_audio() -> Result<Self, Error> {
+        let index = GROUPS.lock().iter().position(|g| g.master == Master::AdspAudio).ok_or(Error::NotSupported)?;
+        Self::new_platform(index as u64)
+    }
     pub fn new_platform(index: u64) -> Result<Self, Error> {
         let group = GROUPS
             .lock()
@@ -457,7 +478,7 @@ impl Domain {
             Ok(())
         });
         if let Err(e) = result {
-            if matches!(group.master, Master::Ufs | Master::Wlan) {
+            if group.master == Master::Ufs || private(group.master) {
                 domain.report_install_failure(e);
             }
             crate::println!(
@@ -486,7 +507,7 @@ impl Domain {
         if root >= 1u64 << self.geometry.physical_bits {
             return Err(Error::OutOfRange);
         }
-        if self.group.master == Master::Wlan {
+        if private(self.group.master) {
             // Re-read the complete namespace immediately before the first write.
             wlan_namespace_unchanged(&self.group, b.base)?;
         }
@@ -496,7 +517,7 @@ impl Domain {
         let cbar = (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid); // stage1, stage2 bypass only
         io::write32(gr1 + 0x800 + b.bank as u64 * 4, 1); // CBA2R.VA64
         io::write32(gr1 + b.bank as u64 * 4, cbar);
-        if self.group.master == Master::Wlan {
+        if private(self.group.master) {
             wlan::configured(b, cbar)?;
         }
         io::write32(
@@ -515,7 +536,7 @@ impl Domain {
         // Apps SMMU banks (UFS, WLAN) opt out of the optional broadcast exclusion
         // hint: this Apps SMMU stores ASIDPNE as 0 (UFS7 wrote 000010e7, read
         // 000000e7; wlan-ce-1 refused CB4 the same way). Adreno keeps ASIDPNE=1.
-        let control = handoff::SCTLR | if matches!(self.group.master, Master::Ufs | Master::Wlan) { 0 } else { 1 << 12 };
+        let control = handoff::SCTLR | if self.group.master == Master::Ufs || private(self.group.master) { 0 } else { 1 << 12 };
         self.trace.lock().stage = InstallStage::SctlrEnable;
         io::write32(b.cb, control);
         let observed = io::read32(b.cb);
@@ -579,7 +600,7 @@ impl Domain {
         }
         self.trace.lock().stage = InstallStage::FinalAsidFlush;
         self.flush_owned()?;
-        if self.group.master == Master::Wlan {
+        if private(self.group.master) {
             wlan_only_own_rows_changed(&self.group, b)?;
         }
         Ok(())
@@ -616,7 +637,7 @@ impl Domain {
         }
     }
     fn owned_namespace_valid(&self) -> bool {
-        if self.group.master == Master::Wlan {
+        if private(self.group.master) {
             let b = self.binding;
             return io::read32(b.base + 0x1000 + b.bank as u64 * 4) == (1 << 16) | (15 << 12) | (3 << 8) | u32::from(b.vmid)
                 && io::read32(b.base + 0x1800 + b.bank as u64 * 4) == 1;
@@ -660,7 +681,7 @@ impl Domain {
     /// the global GFSR, GFAR, GFSYNR0/1 (an unmatched stream lands there).
     /// Nothing is cleared, resumed or written.
     pub fn wlan_fault_registers(&self) -> Result<FaultRegisters, Error> {
-        if self.group.master != Master::Wlan {
+        if !private(self.group.master) {
             return Err(Error::WrongType);
         }
         power_ready(&self.group)?;
@@ -799,8 +820,8 @@ impl Domain {
         Ok(())
     }
     pub fn unmap(&self, iova: u64, len: u64) -> Result<(), Error> {
-        if self.group.master == Master::Wlan {
-            // Copy engines may still own any mapped buffer; nothing is unmapped.
+        if private(self.group.master) {
+            // Copy engines or the ADSP may still own any mapped buffer; nothing is unmapped.
             return Err(Error::Busy);
         }
         self.healthy()?;
@@ -1053,7 +1074,7 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
     if group.master == Master::Ufs {
         return prepare_apps(group, base, geometry);
     }
-    if group.master == Master::Wlan {
+    if private(group.master) {
         return prepare_wlan(group, base, geometry);
     }
     let mut occupied = [false; 64];
@@ -1109,7 +1130,7 @@ fn prepare(group: &Group) -> Result<Prepared, Error> {
         Error::NoResources
     })?;
     let candidates = match group.master {
-        Master::Ufs | Master::Wlan => geometry.stage2..geometry.contexts,
+        Master::Ufs | Master::Wlan | Master::AdspAudio => geometry.stage2..geometry.contexts,
         Master::AdrenoGpu => 0..1,
         Master::AdrenoGmu => 1..2,
     };
