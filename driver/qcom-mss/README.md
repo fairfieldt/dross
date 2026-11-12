@@ -55,12 +55,20 @@ Linux's broader HLOS shared RWX 7 is intentionally not copied.
 
 ## Root integration contract
 
-Keep this private under a fixed MSS session capability, proposed name
-`resource/qcom-mss-control`. No user PAS ID, VMID, physical address, reset bit,
+Keep this private under the fixed proposed `resource/qcom-mss-start` capability.
+No user PAS ID, VMID, physical address, reset bit,
 arbitrary SMC frame or memory range is accepted by the public syscall. Root
 chooses the ABI number. A narrow `start_mss(authority,immutable_mba,
 immutable_modem_bundle)` can validate/stage all immutable inputs and own the
 session; internal phase effects must be checked against this same session.
+The integrated interface is status-only ABI122, exact `MssStart` base1/size1 with
+WRITE, immutable MBA/bundle handles with READ and no WRITE, reserved operands
+zero. The kernel backend repeats the authority check before observing power.
+Successful authentication retains the private session; it returns no public
+epoch or transport handle and does not attach or publish GLINK478/479.
+The exact approved patch has now been applied. `tools/check-start.py` executes
+the actual boundary and builds the registered typed runtime/checker without
+hardware or copied production source.
 
 The kernel/platform adapter needs:
 
@@ -99,6 +107,29 @@ MSS epoch plus fresh GLINK descriptor/FIFO creation or a locked, source-qualifie
 APSS allocation under hardware lock 3. Never interpret allocator initialization
 as permission to reset FIFO indices or to send modem IPC.
 
+## Physically observed QMP/ARC power
+
+The guarded fixed profile3 power-only test passed on the matching phone/OOS.
+`results/oneplus-6/port-20261111/mss-power-1/power-crop.png` shows QMP magic
+0x4d41494c, version1/features0, TX0x128/728B and RX0xc0/104B. Link, channel,
+ready, published request and remote acknowledgement reached On in691us.
+All four ARC commands were acknowledged in one RPMh batch; the checker retained
+the actual profile3 lease after1,654,063ns. Authorized Android ADB returned after
+40.16s without manual actions. This tested QMP/ARC only: no modem reset, secure
+assignment, firmware copy, host SMP2P publication or radio service ran.
+
+## Physically observed MSS startup
+
+The second fixed firmware startup passed on captured build22 after correcting
+the ACPI-only reservation predicate. Kernel output shows the actual MBA ownership
+confirmation roundtrip, MBA/MPSS assignments, PBL/MBA ready, metadata authentication3
+and reclaim, Shared MPSS copying, Q6-only authentication4, fresh same-epoch ready
+and definitive MBA reclaim. The authenticated session remained private; checker
+exit0 and successful shutdown were observed. Android/authorized ADB returned
+after40.60s without manual actions. Evidence:
+`results/oneplus-6/port-20261111/mss-start-2/{console025.jpg,authentication-crop.jpg,observations.json}`.
+No GLINK publication, QRTR/QMI/WLFW endpoint or Wi-Fi traffic has been observed.
+
 ## Verification
 
 ```
@@ -112,11 +143,13 @@ python3 driver/qcom-mss/tools/check-source.py --fetch \
   --out target/phone-wifi/mss-source
 ```
 
-Eleven lifecycle/ownership/reset/SMP2P tests and four platform clock tests pass. The
+Twenty-one lifecycle/ownership/reset/SMP2P/immutable-module/QMP tests and four
+platform clock tests pass. The
 source fixture compiles and executes the actual OnePlus Q6v65 primitive, Linux
 assignment serializers and R11 destination builder, then compares actual OEM
-firmware plans and ownership payloads. These are host checks; no native modem
-boot, remote ready/handover or WLAN service discovery has been observed.
+firmware plans and ownership payloads. These are host checks; the separate MSS2
+hardware evidence establishes modem startup/fresh ready. It does not establish
+WLAN service discovery.
 
 SMP2P uses inbound item 435 and outbound item 428 (R11 legacy item-ID mapping
 and mainline DT agree), with a 340-byte v1 item. The parser bounds all 16 names
@@ -126,4 +159,4 @@ withdrawal, or source SSR transition before treating asserted ready/handover
 bits as current-epoch edges. Subsequent remote restart or malformed data must
 quarantine the MSS session. Feature negotiation/SSR acknowledgement produces
 write plans only; the kernel retains the scoped host-owned item and IPC bit 14.
-No native SMP2P data has been captured yet.
+The kernel decoded fresh native ready during MSS2; no raw SMP2P dump is exported.

@@ -176,3 +176,46 @@ fn stable_report_is_not_duplicated_and_changed_rows_preserve_new_raw_values() {
     );
     assert_eq!(io.reads.len(), read_count);
 }
+
+#[test]
+fn camera_pages_preserve_every_cached_row_and_pause_only_between25row_pages() {
+    for count in [0usize, 1, 24, 25, 26, 50, 123, 246] {
+        let mut observed = vec![];
+        let mut pauses = 0;
+        {
+            let mut camera = inventory::CameraPages::new(|r| observed.push(r), || pauses += 1);
+            for i in 0..count {
+                camera.row(Row::Control(i as u32));
+            }
+        }
+        assert_eq!(observed, (0..count).map(|i| Row::Control(i as u32)).collect::<Vec<_>>());
+        assert_eq!(pauses, count.saturating_sub(1) / 25);
+    }
+}
+#[test]
+fn snapshot_camera_paging_does_not_read_hardware_or_duplicate_stable_snapshot() {
+    let mut io = Io::capture();
+    for i in 1..76 {
+        io.words.insert(0x800 + 4 * i, i as u32);
+        io.words.insert(0xc00 + 4 * i, 0x20000 + i as u32);
+    }
+    for i in 1..45 {
+        io.words.insert(0x1000 + 4 * i, 0x10000 + i as u32);
+    }
+    let first = io.observe();
+    let second = io.observe();
+    assert_eq!(first, second);
+    let reads = io.reads.len();
+    let mut rows = vec![];
+    let mut pauses = 0;
+    {
+        let mut camera = inventory::CameraPages::new(|r| rows.push(r), || pauses += 1);
+        first.report(|row| camera.row(row));
+        if first != second {
+            second.report_changes(&first, |row| camera.row(row));
+        }
+    }
+    assert_eq!(rows.len(), 123);
+    assert_eq!(pauses, 4);
+    assert_eq!(io.reads.len(), reads);
+}

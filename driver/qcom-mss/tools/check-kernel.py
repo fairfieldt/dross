@@ -37,7 +37,7 @@ for name in modules:
 source='''#![no_std]
 #![allow(dead_code)]
 extern crate alloc;
-#[macro_export] macro_rules! println {($($arg:tt)*)=>{core::hint::black_box(format_args!($($arg)*));}}
+#[macro_export] macro_rules! println {($($arg:tt)*)=>{{let _=core::hint::black_box(format_args!($($arg)*));}}}
 use dross_abi::Error;
 pub mod memory {
  use super::*;use alloc::vec::Vec;use spin::Mutex;
@@ -70,7 +70,7 @@ pub mod process{pub struct Process;}
 pub mod resource{#[derive(PartialEq)]pub enum Kind{MssStart,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub static TIME:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);pub fn now_ns()->u64{TIME.load(core::sync::atomic::Ordering::Acquire)}}
 pub mod mem{pub fn map_mmio(_:u64,_:u64)->u64{panic!("Physical MMIO prohibited in harness")}}
-pub mod paging {pub const DEVICE_MAP:u64=0xffff808000000000;pub mod mss{use super::super::Error;pub enum MssRange{Mba,Mpss,Smem}pub unsafe fn map_mss(_:MssRange)->Result<u64,Error>{panic!("Physical map prohibited in harness")}}}
+pub mod paging {pub const DEVICE_MAP:u64=0xffff808000000000;pub mod mss{include!("reservations.rs");pub unsafe fn map_mss(_:MssRange,_:&Reservations)->Result<u64,Error>{panic!("Physical map prohibited in harness")}}}
 static MODE:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 static CALLS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
 fn kick(mask:u32){assert_eq!(mask,1<<12)}
@@ -124,14 +124,20 @@ source+='''#[cfg(test)] mod tests{use super::*;
   irq::HARDWARE.store(1,Release);assert!(watchdog.seen());irq::ACTIVE.store(1,Release);irq::HARDWARE.store(0,Release);assert!(watchdog.seen());irq::MASKED.store(1,Release);irq::ACTIVE.store(0,Release);assert!(watchdog.seen());irq::MASKED.store(0,Release);
   irq::NOTIFICATION.lock().as_ref().unwrap().signal(2);assert!(!watchdog.seen());irq::NOTIFICATION.lock().as_ref().unwrap().signal(1);irq::PENDING_READS.store(0,Release);assert!(watchdog.seen());assert_eq!(irq::PENDING_READS.load(Acquire),0);assert!(watchdog.verify_quiet().is_err());assert!(watchdog.seen());drop(watchdog);assert_eq!(irq::DROPS.load(Acquire),0);
  }
- #[test]fn bad_resources_refuse_before_mmio(){for file in [include_bytes!("bad-mask.dtb").as_slice(),include_bytes!("bad-mba.dtb").as_slice()]{assert!(qcom_mss_io::admit(&fdt::Fdt::new(file).unwrap()).is_err())}}
+ #[test]fn bad_resources_refuse_before_mmio(){for file in [include_bytes!("bad-mask.dtb").as_slice(),include_bytes!("bad-mba.dtb").as_slice(),include_bytes!("bad-moved.dtb").as_slice()]{assert!(qcom_mss_io::admit(&fdt::Fdt::new(file).unwrap()).is_err())}}
  }}
 '''
+proof=(repo/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('/// # Safety',1)[0]
+proof='use crate::Error;\n'+proof[proof.index('#[derive'):].replace('use super::*;','')
+(out/'reservations.rs').write_text(proof)
 (out/'lib.rs').write_text(source)
 sys.path.insert(0,str(repo/'dross/phone'));import fdt
 current=(repo/'dross/target/port-integration/dross-enchilada.dtb').read_bytes();(out/'current.dtb').write_bytes(current);(out/'stock.dtb').write_bytes((repo/'dross/target/phone-bringup/stock-merged.dtb').read_bytes())
 t=fdt.parse(current);t.find('/soc/qcom,qmp-aop@c300000').set('qcom,irq-mask',(2).to_bytes(4,'big'));(out/'bad-mask.dtb').write_bytes(t.pack())
 t=fdt.parse(current);t.find('/soc/qcom,mss@4080000/qcom,mba-mem@0').set('memory-region',(175).to_bytes(4,'big'));(out/'bad-mba.dtb').write_bytes(t.pack())
+
+t=fdt.parse(current);parent=t.find('/reserved-memory');mba=next(n for n in parent.children if n.props.get('reg')==(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));parent.children.remove(mba);t.find('/soc').children.append(mba)
+replacement=fdt.Node('test-unreferenced-mba@96600000');replacement.set('reg',(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));replacement.set('no-map',b'');parent.children.append(replacement);(out/'bad-moved.dtb').write_bytes(t.pack())
 subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host')],check=True)
 subprocess.run(['cargo','check','--manifest-path',str(out/'Cargo.toml'),'--target','aarch64-unknown-none','--target-dir',str(out/'aarch64')],check=True)
 print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules},'physical_calls':0,'boundary':'Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. Production physical activation remains absent; real central owner is compiled separately.'},indent=2))

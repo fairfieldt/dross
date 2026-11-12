@@ -15,16 +15,22 @@ after correcting the CX/clock startup order: four RPMh acknowledgements,
 running access clocks, the 200 MHz root configuration, and asserted CM3 reset
 (`gpu-lease-3/`). GMU firmware 1.7 completed all five HFI startup messages,
 followed by proven slumber/reset (`gmu-hfi-5/`). Both GMU stream 5 and GPU
-stream 0 received scoped 4 KiB translated mappings. The CP test stops before
-command execution: secure firmware returns zero for PAS13 support
-(`gpu-cp-2/`). No shader or raster result is accepted.
+stream 0 received scoped 4 KiB translated mappings. An earlier CP test
+stopped before command execution at the added generic PAS support query (`gpu-cp-2/`).
+The fixed ZAP path now follows the vendor Init/MemSetup/Auth sequence directly.
+With that correction, the GPU CP wrote four owned words and completed a fresh
+cache-flush fence with matching NC CPU readback (`gpu-cp-3/`); GMU slumber/reset
+and checker exit0 passed too. Shader and raster results remain unverified.
 
 MSS power negotiation completed the QMP handshake and one ARC batch for
 mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
-`AccessDenied` before backend progress (`mss-start-1/`); a mismatch between
-ACPI firmware admission and the phone's FDT reservations is being corrected.
-UFS DMA attachment preserves the display's live VMID3 context and refuses
-`Busy`; read-only namespace inventory is recorded in `ufs-scsi-4/`.
+`AccessDenied` before backend progress (`mss-start-1/`). After fixing the
+ACPI/FDT reservation mismatch, the full firmware test completed secure
+ownership transfers, MBA/PBL startup, image authentication4, fresh-ready and
+MBA reclaim, then exited0 (`mss-start-2/`). GLINK/QRTR/Wi-Fi traffic remains
+unverified. UFS DMA attachment still refuses `Busy`; complete stable read-only
+namespace pages identify the inherited UFS route and unused bank3 while
+preserving the display's VMID3 state (`ufs-scsi-5/`).
 Accelerated rendering, storage I/O, Wi-Fi, audio, touch, desktop and suspend
 remain unverified on the phone.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.

@@ -46,6 +46,10 @@ pub mod platform{
   impl GpuHeld{pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}pub fn ensure_gx_retention(&self)->Result<(),Error>{Err(Error::NotSupported)}}
  }
 '''
+proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('/// # Safety',1)[0]
+proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
+(out/'reservations.rs').write_text(proof)
+source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
 for n in ['qcom_power','qcom_mss_io','qcom_mss_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{

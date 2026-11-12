@@ -3,8 +3,10 @@
 QMP/ARC profile3 has passed on the phone. Root reviewed and approved the exact
 status-only activation patch9b2adedcbe0c78cbadc2fd1c6ac6c0ef984a8ccb47e95bbee38a1f6150c506e2.
 ABI122, `MssStart` authority and the checker are now integrated. The actual
-production native kernel/checker build and x86/RV compile checks pass. Firmware
-startup has not yet been tested on the phone. Accepted source, input provenance
+production native kernel/checker build and x86/RV compile checks pass. The second
+physical startup passed authentication4, fresh ready and definitive MBA reclaim;
+the checker exited0 and Android/authorized ADB returned after40.60s without manual
+actions. Evidence is `results/oneplus-6/port-20261111/mss-start-2/`. Accepted source, input provenance
 and build hashes are archived in
 `results/oneplus-6/port-20261111/wifi/mss-start-accepted-manifest.json`.
 
@@ -12,6 +14,19 @@ The first startup returns status0 only after authentication4, fresh same-epoch
 SMP2P ready and MBA reclaim. It retains the authenticated session privately.
 It does not attach GLINK478/479, return an epoch or create a transport handle.
 No Wi-Fi endpoint, association or packet transfer has been observed.
+
+The first physical start attempt held profile3 but returned AccessDenied after
+120152916ns, before backend progress logs; Android/authorized ADB returned
+automatically after41.51s. Source review found a guaranteed mapping blocker:
+the old helper queried the ACPI firmware registry, while FDT reservations are
+recorded as Kernel memory. The fixed helper requires an opaque proof of exact
+live `/reserved-memory` no-map children, actual allocator Kernel coverage with
+no initially/later releasable overlap, and the existing AT no-WB/PTE checks.
+It creates no payload access authority. Source/tests are recorded in
+`results/oneplus-6/port-20261111/wifi/mss-map-fix-manifest.json`. The captured22
+kernel contains the reviewed fix. The next physical attempt passed all startup
+phases. Earlier unlogged gates could also have refused the first attempt; its
+exact first failing gate was not separately observed.
 
 ## Boundary and input custody
 
@@ -100,7 +115,16 @@ The actual production kernel release and typed runtime/checker build for AArch64
 x86 and RV shared-ABI/Kind compile checks also pass. The parent cohort uses a
 25s checker timeout, exceeding the independent18s programmed watchdog bite.
 
-Physical acceptance still requires returned secure assignments, source reset/MBA
-and MPSS status progression, authentication4 plus fresh ready, retained ownership
-and automatic return to authorized Android ADB. A parser pass, power lease, cold
-SMEM metadata or a black screen cannot substitute for those observations.
+`tools/check-reservations.py` executes the actual FDT allocator setup, physical
+init/record/query functions and real frame allocator. It reproduces the ACPI
+mismatch and tests missing/duplicate/short FDT extents, alias/PTE conflicts,
+missing allocator coverage and overlapping free/reclaimable ranges. AT results
+and page-table backing are instrumented. Because the retained pre-ABL tree has
+zero RAM-bank placeholders, this host test supplies an explicitly modeled bank;
+it preserves the real reservation metadata and claims no captured handset bank.
+
+MSS2 physically observed returned secure assignments, source reset/MBA and MPSS
+status progression, authentication4 plus fresh ready, retained private ownership
+and automatic return to authorized Android ADB. This establishes the fixed MSS
+startup path. GLINK publication, QRTR/QMI/WLFW discovery and Wi-Fi traffic remain
+unproven; the status-only startup creates no transport authority.

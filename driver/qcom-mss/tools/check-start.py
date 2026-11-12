@@ -8,6 +8,7 @@ macro=(root/'dross/kernel/src/object.rs').read_text().split('macro_rules! get_ob
 (out/'Cargo.toml').write_text('[package]\nname="mss-start-boundary"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\ndross-abi={path='+json.dumps(str(root/'dross/abi'))+'}\n[lib]\npath="lib.rs"\n')
 source=r'''#![allow(dead_code)]
 extern crate alloc;
+#[macro_export]macro_rules! println{($($a:tt)*)=>{{let _=core::hint::black_box(format_args!($($a)*));}}}
 use alloc::sync::Arc;
 use dross_abi::{Error,rights};
 mod resource{#[derive(Clone,Copy,PartialEq)]pub enum Kind{MssStart,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
