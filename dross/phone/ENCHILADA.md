@@ -24,21 +24,44 @@ and checker exit0 passed too. Native Mesa 26.1.6 Turnip/IR3 then rendered a
 16×16 procedural vertex/fragment image. All 256 RGBA pixels matched after a
 fresh device-written fence and poisoned NC readback (`gpu-raster-2/`). All
 buffer retirements, CP halt, GMU slumber/reset and checker exit0 passed.
-Full-panel rendering/presentation and compositor integration remain unverified.
+The same native driver rendered a 1080×2280 frame: all 2,462,400 BGRA
+pixels matched poisoned readback, then a display-capability CPU copy presented
+the image on the panel (`gpu-panel-present-1/`). This uses GPU rendering with
+CPU presentation, not direct scanout. The finite native path has a qualified
+32 MiB NC pool and a separate fixed 24 MiB renderer aperture.
+The first public WGPU test admitted the real Turnip adapter but refused a
+submission-index wait; resources stayed held until automatic recovery
+(`gpu-wgpu-2/`). WGPU rendering and compositor integration remain unverified.
 
 MSS power negotiation completed the QMP handshake and one ARC batch for
 mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
 `AccessDenied` before backend progress (`mss-start-1/`). After fixing the
 ACPI/FDT reservation mismatch, the full firmware test completed secure
 ownership transfers, MBA/PBL startup, image authentication4, fresh-ready and
-MBA reclaim, then exited0 (`mss-start-2/`). GLINK/QRTR/Wi-Fi traffic remains
-unverified. Complete stable read-only namespace pages identify the inherited
+MBA reclaim, then exited0 (`mss-start-2/`). Native GLINK/IPCRTR established a
+peer HELLO and received modem QRTR service advertisements, but no WLFW
+service (`wlfw-discovery-1/`). A source-qualified missing prerequisite is the
+host firmware-file service for the modem WLAN protection domain; its bounded
+read-only implementation is still unregistered. See
+`../../driver/wcn3990/WLAN-PREREQUISITES.md`. Wi-Fi association and packet
+traffic remain unverified.
+
+Complete stable read-only namespace pages identify the inherited
 UFS route and unused bank3 while preserving the display's VMID3 state
 (`ufs-scsi-5/`). The fixed handoff completed initial VMID0 TLBIALL/SYNC;
-context installation then refused `AccessDenied`, before any DMA or SCSI
-request (`ufs-scsi-6/`).
-Full-screen presentation, storage I/O, Wi-Fi traffic, audio, touch, desktop
-and suspend remain unverified on the phone.
+context installation initially refused `AccessDenied` (`ufs-scsi-6/`). Exact
+SCTLR diagnostics and the source-qualified Apps ASIDPNE setting enabled the
+private translated UFS context. LUN0 INQUIRY and READ CAPACITY then passed
+(`ufs-scsi-8/`). Bounded READ10 validated both GPT headers and entry arrays,
+their CRCs and matching partition ranges (`ufs-gpt-1/`). The disk has
+30,437,376 blocks of 4096 bytes and 17 partitions. Its usable LBAs are fully
+allocated; reserved GPT margins are not scratch space. The next finite tests
+use a read-only system-partition service and the existing filesystem server.
+No filesystem mount or storage write has been verified.
+
+Audio, touchscreen, Wi-Fi traffic, desktop and suspend remain unverified on
+the phone. Audio and touch have source-qualified protocol/pin/rail plans but
+no physical operation yet.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
@@ -67,7 +90,7 @@ Inputs used for the physical boot:
 
 The verified stock boot image SHA256 is
 `b2399e505d3471c259ae7dfef03aa212bce2ccd2b2fc2b8a1bc2f45186ccb7a6`.
-Its official OTA URL and extraction checks are recorded in
+Its OTA verification and extraction checks are recorded in
 `firmware-download.log`, `firmware-verify.log`, and `firmware-extract.log`.
 Generated firmware copies and build output are disposable; do not commit them.
 
