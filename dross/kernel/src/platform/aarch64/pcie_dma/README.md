@@ -143,3 +143,59 @@ into the preallocated state before the next MMIO operation. Partial/in-progress
 evidence is explicit. A native abort or stalled load may still prevent normal
 completion/export, and no persistence across reset is promised. The separate
 pending-error clear bitmap is not read; stream identity comes from legacy ERR.
+
+## Experimental cold deny-only CPU transaction
+
+`ColdDenyOnlyV1::consume(group, process, SCOPE, original_deadline)` is a separate
+internal typed protocol. There is no new syscall, native executor, reset, radio
+operation or route from this view to MAP. The native fault Boundary refuses it;
+only the CPU/no-device Boundary admits it. Existing CREATE/MAP, their ABI and
+hardware50 acceptance remain unchanged. The same Group CAS consumes the whole
+controller once, binding the exact Process allocation and epoch1. Registry and
+whole-controller reservation are unchanged.
+
+Only the exact J413 profile (16 SIDs, one port) is supported. Complete inherited
+configuration, power/routing, geometry, protection, error-mask, inactive TCR1 /
+invalid TTBR0 and disabled-stream guards precede mutation. Foreign roots,
+enables, bypass/remap contexts and other profiles refuse. Metadata and baseline
+custody precede the first attempted store and remain retained on failure/drop.
+There is no root allocation: the source defines blocked-domain isolation by
+TCR0, with translation, bypass and remap bits all clear. An empty translated root
+would implement a different policy and is unnecessary here. TTBRs stay invalid;
+zero table/mapping counts are required, and MAP refuses DenyOnly.
+
+The closed write whitelist consists of TCR0 at 0x1000..0x103c, FLUSH_SID commands
+0x100..0x10f at0x80 and enable-mask0xffff at0xc00. Each SID receives TCR0,
+readback and a bounded flush before any stream is enabled. A complete blocked
+snapshot precedes the all-stream enable/readback, then every SID is flushed
+again and a complete final snapshot verifies all16 TCR0/TTBR0 and enable bits.
+No arbitrary address/value or caller-selected stream exists. Each store repeats
+power/config/protection/error guards. Every read/poll uses the original absolute
+deadline, accepted only if future and within LIMIT_NS at entry; it is never
+rebased. Polling also has a fixed1024-iteration bound if the clock stops.
+
+Closure is deliberately store-free: neither a successful nor an uncertain cold
+operation ever writes a translating/bypass/remap TCR, root or leaf. After
+DenyOnly, software close/fault preserves enabled blocked streams. Before full
+qualification, errors permanently seal without claiming deny was established.
+No stream-disable-only guarantee, reclaim, retry, reset or physical-stop receipt
+is issued. Exact-owner loss, external fault and clock regression/expiry close
+the lease permanently; retained charges are never released. The old SID0 fault
+controller is not reused or widened for this transaction.
+
+Source qualification: Aurora commit fc0a069587a6588426d9d9a87b6ad45389ef629d,
+`drivers/iommu/apple-dart.c`, Git blob c34aa47b9833f9f363922615b2ed89ccf431628c,
+SHA256 7e5a1267c7866c9f064fb83a91189b30f78bf9213c8b329246ad549317b491d6.
+The raw URL and GitHub contents API returned identical bytes. In these fetched
+bytes the relevant symbols are at lines237..248 (TCR/TTBR bits),841..851
+(disable DMA),2352..2384 (reset initialization),3175..3204 (blocked domain),
+5580..5605 (T8110 disabled TCR0). These offsets differ from the handoff's line
+numbers. Evidence/provenance is archived in
+results/apple-m2/20261110-preflight/wifi-cold-deny-only/.
+
+CPU models qualify register semantics and retained software custody only.
+Physical upstream/reset coverage and every possible requester path remain
+unproved. Source code does not authorize hardware execution. A future executor
+needs independent physical topology/coverage qualification and a serialized
+all-stream fault boundary; this patch supplies neither physical approval nor a
+native hardware implementation.
