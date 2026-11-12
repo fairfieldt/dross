@@ -14,6 +14,113 @@ use dross_abi::{Error, dma};
 static SERIAL: Mutex<()> = Mutex::new(());
 static SMMU_MAPS: AtomicUsize = AtomicUsize::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Event {
+    Read(u64),
+    Write(u64, u64),
+    Allocate,
+    GuardBorrow,
+    GuardVerify,
+    GuardComplete,
+}
+#[derive(Default)]
+struct Hooks {
+    events: Vec<Event>,
+    deny_write: Option<u64>,
+    fail_alloc: bool,
+    guard_calls: usize,
+    fail_guard_at: Option<usize>,
+    fail_complete: bool,
+    deny_owner: bool,
+    fault_on_write: Option<u64>,
+}
+static HOOKS: OnceLock<Mutex<Hooks>> = OnceLock::new();
+fn hooks() -> &'static Mutex<Hooks> {
+    HOOKS.get_or_init(|| Mutex::new(Hooks::default()))
+}
+mod process {
+    pub struct Process;
+}
+mod sched {
+    pub fn try_current_process() -> Option<std::sync::Arc<crate::process::Process>> {
+        Some(std::sync::Arc::new(crate::process::Process))
+    }
+}
+// Explicit host boundary models: no claim of actual physical WDT/power proof.
+mod board {
+    pub mod qcom_power {
+        pub fn require_ufs_owner(_: &std::sync::Arc<crate::process::Process>) -> Result<(), dross_abi::Error> {
+            if crate::hooks().lock().unwrap().deny_owner { Err(dross_abi::Error::AccessDenied) } else { Ok(()) }
+        }
+    }
+    pub struct UfsHandoffGuard;
+    pub fn borrow_ufs_handoff() -> Result<UfsHandoffGuard, dross_abi::Error> {
+        crate::hooks().lock().unwrap().events.push(crate::Event::GuardBorrow);
+        Ok(UfsHandoffGuard)
+    }
+    impl UfsHandoffGuard {
+        pub fn deadline(&self) -> u64 {
+            u64::MAX
+        }
+        pub fn verify_deadline(&self, _: u64, _: u64) -> Result<(), dross_abi::Error> {
+            let mut h = crate::hooks().lock().unwrap();
+            h.guard_calls += 1;
+            h.events.push(crate::Event::GuardVerify);
+            if h.fail_guard_at == Some(h.guard_calls) { Err(dross_abi::Error::TimedOut) } else { Ok(()) }
+        }
+        pub fn complete_after_healthy_operation(&mut self) -> Result<(), dross_abi::Error> {
+            let mut h = crate::hooks().lock().unwrap();
+            h.events.push(crate::Event::GuardComplete);
+            if h.fail_complete { Err(dross_abi::Error::TimedOut) } else { Ok(()) }
+        }
+    }
+}
+mod smmu_test_io {
+    fn physical(at: u64) -> u64 {
+        for (&base, r) in crate::bus().lock().unwrap().iter() {
+            if at >= r.at as u64 && at < r.at as u64 + r.len as u64 {
+                return base + at - r.at as u64;
+            }
+        }
+        panic!("unmodeled MMIO pointer {at:x}")
+    }
+    pub fn read32(at: u64) -> u32 {
+        let p = physical(at);
+        crate::hooks().lock().unwrap().events.push(crate::Event::Read(p));
+        unsafe { (at as *const u32).read_volatile() }
+    }
+    pub fn read64(at: u64) -> u64 {
+        let p = physical(at);
+        crate::hooks().lock().unwrap().events.push(crate::Event::Read(p));
+        unsafe { (at as *const u64).read_volatile() }
+    }
+    pub fn write32(at: u64, value: u32) {
+        let p = physical(at);
+        let mut h = crate::hooks().lock().unwrap();
+        h.events.push(crate::Event::Write(p, u64::from(value)));
+        if h.deny_write != Some(p) {
+            unsafe { (at as *mut u32).write_volatile(value) }
+        }
+        let fault = h.fault_on_write == Some(p);
+        if fault {
+            h.fault_on_write = None;
+        }
+        drop(h);
+        if fault {
+            crate::write(0x15043058, 2);
+            assert!(crate::smmu::handle_fault(131));
+        }
+    }
+    pub fn write64(at: u64, value: u64) {
+        let p = physical(at);
+        let mut h = crate::hooks().lock().unwrap();
+        h.events.push(crate::Event::Write(p, value));
+        if h.deny_write != Some(p) {
+            unsafe { (at as *mut u64).write_volatile(value) }
+        }
+    }
+}
+
 struct Region {
     data: Vec<u8>,
     at: usize,
@@ -55,6 +162,9 @@ mod time {
     pub fn tick_hz() -> u64 {
         1_000_000
     }
+    pub fn now_ns() -> u64 {
+        super::TICKS.load(super::Ordering::Relaxed) * 1000
+    }
 }
 mod platform {
     pub fn ticks() -> u64 {
@@ -85,6 +195,13 @@ mod mem {
         at
     }
     pub fn alloc_phys(pages: usize, _: u64, _: u64) -> Option<u64> {
+        {
+            let mut h = super::hooks().lock().unwrap();
+            h.events.push(super::Event::Allocate);
+            if h.fail_alloc {
+                return None;
+            }
+        }
         let r = super::Region::new(pages * 4096);
         let at = r.at as u64;
         super::ram().lock().unwrap().insert(at, r);
@@ -158,13 +275,32 @@ fn read(physical: u64) -> u32 {
 fn setup() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     smmu::test_reset();
+    *hooks().lock().unwrap() = Hooks::default();
     bus().lock().unwrap().clear();
     assert!(ram().lock().unwrap().is_empty());
     mem::map_mmio(0x15000000, 0x80000);
-    // Canonical 4KiB SMMUv2 page geometry, stage1+SMRs, 48-bit output.
-    write(0x15000020, (1 << 30) | (1 << 27) | (15 << 9) | 128);
-    write(0x15000024, (5 << 28) | 64);
-    write(0x15000028, (1 << 12) | (5 << 4) | 5);
+    // Actual UFS5 critical namespace capture, not a generic fresh-SMMU model.
+    for (at, value) in
+        [(0x15000020, 0x4c017e4c), (0x15000024, 0x5000002d), (0x15000028, 0x5555), (0x15000000, 0x2b0406)]
+    {
+        write(at, value);
+    }
+    for (i, (smr, s2cr)) in
+        [(0x80000880, 0), (0x80000c80, 0), (0x800f00a0, 1), (0x800f00c0, 1), (0x800f00e0, 2), (0x800f0100, 2)]
+            .into_iter()
+            .enumerate()
+    {
+        write(0x15000800 + i as u64 * 4, smr);
+        write(0x15000c00 + i as u64 * 4, s2cr);
+    }
+    for i in 8..76 {
+        write(0x15000c00 + i * 4, 0x200ff);
+    }
+    for i in 0..4 {
+        write(0x15001000 + i * 4, if i == 0 { 0x10003 } else { 0x10000 });
+        write(0x15001800 + i * 4, 1);
+        write(0x15040000 + i * 4096, 0xe0);
+    }
     write(0x177008, 1 << 16);
     write(0x177010, 1);
     write(0x17700c, 1);
@@ -224,7 +360,7 @@ fn real_page_tables_scope_permissions_overlap_and_quiescent_unmap() {
     assert!(matches!(d.map(m.clone(), 0, 4096, iova, dma::READ | dma::WRITE), Err(Error::Busy)));
     assert!(matches!(d.map(m.clone(), 0, 4096, iova + 8192, dma::WRITE), Err(Error::InvalidArgs)));
     // Walk the actual root/level2/level3 pages produced by kernel code.
-    let cb = mem::map_mmio(0x15040000, 4096);
+    let cb = mem::map_mmio(0x15043000, 4096);
     let root = unsafe { ((cb + 0x20) as *const u64).read_volatile() } & 0x0000fffffffff000;
     let l2 = unsafe { ((root + ((iova >> 30) & 511) * 8) as *const u64).read_volatile() } & 0x0000fffffffff000;
     let l3 = unsafe { ((l2 + ((iova >> 21) & 511) * 8) as *const u64).read_volatile() } & 0x0000fffffffff000;
@@ -233,7 +369,7 @@ fn real_page_tables_scope_permissions_overlap_and_quiescent_unmap() {
     assert_ne!(leaf & (1 << 7), 0);
     // All DMA leaves use MAIR0 normal-NC (0x44), matching owned NC CPU
     // control-page mappings; no WB transaction attributes may be invented.
-    assert_eq!(read(0x15040038), 0x44);
+    assert_eq!(read(0x15043038), 0x44);
     assert_eq!((leaf >> 2) & 7, 0);
     assert_eq!((leaf >> 8) & 3, 3);
     assert_eq!(std::sync::Arc::strong_count(&m), 2);
@@ -246,16 +382,16 @@ fn real_page_tables_scope_permissions_overlap_and_quiescent_unmap() {
     drop(m);
     drop(d);
     // Empty translation stays enabled: no identity fall-through on retirement.
-    assert_ne!(read(0x15000800) & (1 << 31), 0);
-    assert_ne!(read(0x15040000) & 1, 0);
+    assert_ne!(read(0x15000814) & (1 << 31), 0);
+    assert_ne!(read(0x15043000) & 1, 0);
 }
 #[test]
 fn tlb_timeout_quarantines_tables_and_cannot_reclaim_group() {
     let _guard = setup();
-    write(0x150407f4, 1);
+    write(0x150437f4, 1);
     assert!(matches!(open(), Err(Error::TimedOut)));
-    assert!(!ram().lock().unwrap().is_empty());
-    assert!(matches!(open(), Err(Error::Busy)));
+    assert!(ram().lock().unwrap().is_empty()); // initialClean precedes allocation
+    assert!(matches!(open(), Err(Error::AccessDenied)));
 }
 #[test]
 fn context_fault_pins_dma_and_never_mutates_global_controls() {
@@ -263,12 +399,12 @@ fn context_fault_pins_dma_and_never_mutates_global_controls() {
     let d = open().unwrap();
     let m = std::sync::Arc::new(memory::Memory::new(1));
     d.map(m.clone(), 0, 4096, 0x60010000, dma::READ | dma::WRITE).unwrap();
-    write(0x15040058, 2);
-    assert!(smmu::handle_fault(128));
+    write(0x15043058, 2);
+    assert!(smmu::handle_fault(131));
     assert_eq!(d.unmap(0x60010000, 4096), Err(Error::AccessDenied));
     drop(d);
     assert_eq!(std::sync::Arc::strong_count(&m), 2);
-    assert_eq!(read(0x15000000), 0);
+    assert_eq!(read(0x15000000), 0x2b0406);
     assert_eq!(read(0x15000010), 0);
 }
 
@@ -279,7 +415,7 @@ fn foreign_translation_tags_are_refused_without_touching_context_registers() {
     let firmware = (1 << 31) | 0x880;
     write(0x15000800, firmware);
     write(0x15000c00, 63);
-    assert!(matches!(open(), Err(Error::Busy)));
+    assert!(matches!(open(), Err(Error::NotSupported)));
     assert!(ram().lock().unwrap().is_empty());
     assert_eq!(read(0x15000800), firmware);
     assert_eq!(read(0x15000c00), 63);
@@ -352,15 +488,213 @@ fn ufs_refuses_gpu_instruction_and_privilege_flags() {
 }
 
 #[test]
-fn captured_apps_foreign_display_inventory_keeps_all_smmu_words_and_dma_untouched() {
+fn captured_apps_extra_overlap_keeps_all_smmu_words_and_dma_untouched() {
     let _guard = setup();
-    for (at,value) in [(0x15000020,0x4c017e4c),(0x15000024,0x5000002d),
-        (0x15000028,0x5555),(0x15000000,0x002b0406),(0x15000800,0x80000880),
-        (0x15000c00,0),(0x15001000,0x10003),(0x15001800,1),(0x15040000,1)] {
-        write(at,value);
+    for (at, value) in [
+        (0x15000020, 0x4c017e4c),
+        (0x15000024, 0x5000002d),
+        (0x15000028, 0x5555),
+        (0x15000000, 0x002b0406),
+        (0x15000800, 0x80000880),
+        (0x15000c00, 0),
+        (0x15001000, 0x10003),
+        (0x15001800, 1),
+        (0x15040000, 1),
+    ] {
+        write(at, value);
     }
+    write(0x15000818, 0x800f0100);
     let before = bus().lock().unwrap().get(&0x15000000).unwrap().data.clone();
-    assert!(matches!(open(),Err(Error::Busy)));
-    assert_eq!(bus().lock().unwrap().get(&0x15000000).unwrap().data,before);
+    assert!(matches!(open(), Err(Error::Busy)));
+    assert_eq!(bus().lock().unwrap().get(&0x15000000).unwrap().data, before);
     assert!(ram().lock().unwrap().is_empty());
+}
+
+fn trace() -> Vec<Event> {
+    hooks().lock().unwrap().events.clone()
+}
+fn event_at(events: &[Event], wanted: Event) -> usize {
+    events.iter().position(|e| *e == wanted).unwrap()
+}
+#[test]
+fn actual_ufs5_handoff_orders_clean_before_allocation_and_rebinds_only_owned_s2cr() {
+    let _guard = setup();
+    let before = bus().lock().unwrap().get(&0x15000000).unwrap().data.clone();
+    let d = open().unwrap();
+    let events = trace();
+    let clean = event_at(&events, Event::Write(0x15043618, 0));
+    let sync = event_at(&events, Event::Write(0x150437f0, 0));
+    let alloc = event_at(&events, Event::Allocate);
+    let cba2r = event_at(&events, Event::Write(0x1500180c, 1));
+    let cbar = event_at(&events, Event::Write(0x1500100c, 0x1f300));
+    let retarget = event_at(&events, Event::Write(0x15000c14, 0x02000003));
+    assert!(clean < sync && sync < alloc && alloc < cba2r && cba2r < cbar && cbar < retarget);
+    assert!(retarget < event_at(&events, Event::GuardComplete));
+    let after = bus().lock().unwrap().get(&0x15000000).unwrap().data.clone();
+    // Compare all bytes including invisible alignment padding; only the exact
+    // owned CB3 page, its GR1 words and S2CR5 may change.
+    let region = bus().lock().unwrap();
+    let r = region.get(&0x15000000).unwrap();
+    let start = r.at - r.data.as_ptr() as usize;
+    for i in 0..r.len {
+        if (0x43000..0x44000).contains(&i)
+            || (0x100c..0x1010).contains(&i)
+            || (0x180c..0x1810).contains(&i)
+            || (0xc14..0xc18).contains(&i)
+        {
+            continue;
+        }
+        assert_eq!(before[start + i], after[start + i], "foreign byte {i:x}");
+    }
+    drop(region);
+    for event in &events {
+        if let Event::Write(at, _) = event {
+            assert!(!(0x15000800..0x15000a00).contains(at), "SMR must stay valid, never rewritten");
+            assert!(![0x15000064, 0x15000068, 0x1500006c, 0x15000070].contains(at));
+        }
+        if let Event::Read(at) = event {
+            if (0x15040000..0x15080000).contains(at) && !(0x15043000..0x15044000).contains(at) {
+                assert_eq!(at & 4095, 0, "foreign context payload/TTBR/FSR read");
+            }
+        }
+    }
+    assert_eq!(read(0x15000814), 0x800f0100);
+    assert_eq!(read(0x15000c14), 0x02000003);
+    assert_eq!(read(0x15000c10), 2);
+    assert_eq!(read(0x15042000), 0xe0);
+    drop(d);
+}
+#[test]
+fn post_tlbiall_sync_timeout_keeps_ticket_namespace_and_performs_no_cleanup_or_allocation() {
+    let _guard = setup();
+    write(0x150437f4, 1);
+    assert!(matches!(open(), Err(Error::TimedOut)));
+    let events = trace();
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|e| if let Event::Write(a, v) = e { Some((*a, *v)) } else { None })
+            .collect::<Vec<_>>(),
+        vec![(0x15043618, 0), (0x150437f0, 0)]
+    );
+    assert!(!events.contains(&Event::Allocate));
+    assert!(!events.contains(&Event::GuardComplete));
+    let len = events.len();
+    assert!(matches!(open(), Err(Error::AccessDenied)));
+    assert_eq!(trace().len(), len);
+}
+#[test]
+fn guard_failures_before_first_write_between_tlbi_sync_and_before_rebind_keep_custody() {
+    for fail_at in [2, 3, 4, 5] {
+        let _guard = setup();
+        hooks().lock().unwrap().fail_guard_at = Some(fail_at);
+        assert!(matches!(open(), Err(Error::TimedOut)));
+        let events = trace();
+        let writes = events
+            .iter()
+            .filter_map(|e| if let Event::Write(a, v) = e { Some((*a, *v)) } else { None })
+            .collect::<Vec<_>>();
+        if fail_at == 2 {
+            assert!(writes.is_empty());
+        }
+        if fail_at == 3 {
+            assert_eq!(writes, vec![(0x15043618, 0)]);
+        }
+        if fail_at == 4 {
+            assert!(!writes.iter().any(|(a, _)| *a == 0x15000c14));
+        }
+        let last = events.iter().rposition(|e| *e == Event::GuardVerify).unwrap();
+        assert!(events[last + 1..].is_empty(), "failure cleanup performed additional MMIO");
+        assert!(!events.contains(&Event::GuardComplete));
+        assert!(matches!(open(), Err(Error::AccessDenied)));
+    }
+}
+#[test]
+fn private_attribute_or_owned_s2cr_readback_failure_never_flushes_from_failure_drop() {
+    for at in [0x1500100c, 0x15000c14] {
+        let _guard = setup();
+        hooks().lock().unwrap().deny_write = Some(at);
+        assert!(matches!(open(), Err(Error::AccessDenied)));
+        let events = trace();
+        let last = events.iter().rposition(|e| *e == Event::Read(at)).unwrap();
+        assert!(events[last + 1..].is_empty(), "Drop accessed controller after failed readback");
+        assert!(!events.contains(&Event::GuardComplete));
+        assert_eq!(read(0x15000814), 0x800f0100);
+        assert_eq!(read(0x15000c10), 2);
+        assert!(!ram().lock().unwrap().is_empty()); // tables pinned untilreset
+        assert!(matches!(open(), Err(Error::AccessDenied)));
+    }
+}
+#[test]
+fn allocation_failure_after_initial_clean_keeps_real_custody_and_never_programs_context() {
+    let _guard = setup();
+    hooks().lock().unwrap().fail_alloc = true;
+    assert!(matches!(open(), Err(Error::NoMemory)));
+    let events = trace();
+    assert!(event_at(&events, Event::Write(0x15043618, 0)) < event_at(&events, Event::Allocate));
+    assert!(!events.iter().any(|e| matches!(e,Event::Write(a,_)if *a!=0x15043618 && *a!=0x150437f0)));
+    assert!(!events.contains(&Event::GuardComplete));
+    assert!(matches!(open(), Err(Error::AccessDenied)));
+}
+#[test]
+fn failed_healthy_guard_completion_preserves_issued_empty_binding_without_cleanup_mmio() {
+    let _guard = setup();
+    hooks().lock().unwrap().fail_complete = true;
+    assert!(matches!(open(), Err(Error::TimedOut)));
+    let events = trace();
+    assert_eq!(events.last(), Some(&Event::GuardComplete));
+    assert_eq!(read(0x15000c14), 0x02000003);
+    assert_ne!(read(0x15043000) & 1, 0);
+    assert_eq!(read(0x15000c10), 2);
+    assert!(!ram().lock().unwrap().is_empty());
+    assert!(matches!(open(), Err(Error::AccessDenied)));
+}
+#[test]
+fn missing_power_owner_extra_overlap_and_enabled_unreferenced_vmid0_refuse_before_writes() {
+    for variant in 0..3 {
+        let _guard = setup();
+        match variant {
+            0 => hooks().lock().unwrap().deny_owner = true,
+            1 => write(0x15000818, 0x800f0100),
+            _ => {
+                write(0x150010b0, 0x10000);
+                write(0x150018b0, 1);
+                write(0x1506c000, 1);
+            }
+        }
+        assert!(open().is_err());
+        let events = trace();
+        assert!(!events.iter().any(|e| matches!(e, Event::Write(..) | Event::Allocate | Event::GuardBorrow)));
+        if variant == 0 {
+            assert_eq!(SMMU_MAPS.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn asynchronous_fault_latch_is_never_cleared_to_publish_an_installing_apps_domain() {
+    let _guard = setup();
+    hooks().lock().unwrap().fault_on_write = Some(0x15000c14);
+    assert!(matches!(open(), Err(Error::AccessDenied)));
+    let events = trace();
+    let retarget = event_at(&events, Event::Write(0x15000c14, 0x02000003));
+    assert!(!events[retarget + 1..].iter().any(|e| matches!(e, Event::Write(..) | Event::GuardComplete)));
+    assert!(!ram().lock().unwrap().is_empty());
+    assert!(matches!(open(), Err(Error::AccessDenied)));
+}
+
+#[test]
+fn formerly_forbidden_global_mode_change_faults_before_any_map_or_drop_tlbi() {
+    for bit in [31, 30, 3, 0] {
+        let _guard = setup();
+        let d = open().unwrap();
+        let memory = std::sync::Arc::new(memory::Memory::new(1));
+        write(0x15000000, 0x2b0406 | (1 << bit));
+        let start = trace().len();
+        assert_eq!(d.map(memory.clone(), 0, 4096, 0x60010000, dma::READ | dma::WRITE), Err(Error::AccessDenied));
+        assert!(!trace()[start..].iter().any(|e| matches!(e, Event::Write(..))));
+        let after = trace().len();
+        drop(d);
+        assert_eq!(trace().len(), after);
+    }
 }

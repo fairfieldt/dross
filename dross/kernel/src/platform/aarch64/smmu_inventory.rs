@@ -6,6 +6,9 @@
 //! Exact scope/evidence: results/oneplus-6/port-20261111/storage/
 //! smmu-{namespace-reference,foreign-gr1-scope,v500-model-review}.json.
 
+// VMID16EN, HYPMODE, extended-SID enable and CLIENTPD must remain off
+// throughout fixed Apps namespace custody, including later map/Drop checks.
+pub(super) const FORBIDDEN_CONTROL: u32 = (1 << 31) | (1 << 30) | (1 << 3) | 1;
 pub const BANKS: usize = 45;
 pub const STREAMS: usize = 76;
 pub(super) const CONTEXT_BASE: u64 = 0x40000;
@@ -83,8 +86,7 @@ pub unsafe fn observe(io: &mut impl ReadRegisters) -> Result<Snapshot, Error> {
     let id2 = io.read32(0x28)?;
     // Exact actual Apps geometry: S1-only,4KiB pages,45NS CBs,76SMRs,
     // 512KiB aperture; ID2.VMID16S=0 and sCR0.VMID16EN/HYPMODE=0.
-    if id0 != 0x4c017e4c || id1 != 0x5000002d || id2 != 0x5555 || control & ((1 << 31) | (1 << 30) | (1 << 3) | 1) != 0
-    {
+    if id0 != 0x4c017e4c || id1 != 0x5000002d || id2 != 0x5555 || control & FORBIDDEN_CONTROL != 0 {
         return Err(Error::Unsupported);
     }
     let mut snapshot = Snapshot { control, streams: [Stream::EMPTY; STREAMS], banks: [Bank::EMPTY; BANKS] };
