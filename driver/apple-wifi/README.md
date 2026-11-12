@@ -103,13 +103,14 @@ Next physical dependency and acceptance order:
    inventory reports 16 streams, 16 KiB pages, 36-bit physical/32-bit I/O addresses,
    zero stream enables, TCR 1 and TTBR 0 throughout. It is not a measured stop.
    The kernel now has a fixed PCIe mapping owner and a matching six-window
-   native caller. Physical attempts reach CREATE, return `Busy` and retain
-   resources through reset; no MAP follows. Run 49 identifies the repeated
-   configuration inventory: root dword `0x1c` changes from 0 to `0x20000000`.
-   Its cached diagnostic records zero attempted DART control stores, including
-   containment. Run 48's earlier store/publication state remains unknown.
-   Inventory ordering is the next source change; full raw comparisons remain
-   required. Fault/data IRQs remain masked and endpoint activation
+   native caller. Run 50 successfully creates the kernel domain and maps
+   16 KiB at IOVA `0x4000`, retaining backing until watchdog reset. One initial
+   discovery sweep fixes run 49's changing root status while preserving every
+   later raw comparison and the original deadline. Four wired captures and
+   recovery pass. This is a mapping-only control test: device DMA, fault/data
+   IRQs and endpoint activation remain unqualified. Run 49 refused before any
+   DART control store; run 48's earlier publication state remains unknown.
+   Fault/data IRQs remain masked in the accepted hardware cohort; activation
    is unavailable. Initial boot relies on the loader's trusted no-DMA contract;
    later restart, unmap and reclaim need a proven stop/drain boundary.
    No unisolated fallback or unrelated function authority is allowed.

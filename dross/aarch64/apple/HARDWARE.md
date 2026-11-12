@@ -417,17 +417,18 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   TCRs are 1 and all 16 TTBRs are 0. Private save/readback, four wired captures
   and watchdog recovery pass. This is an observation, not a measured device
   stop or permission to reclaim backing.
-- [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
-  The fixed kernel mapping owner and six-window caller pass their coupled CPU
-  checks. Physical attempts reach CREATE but return `Busy`; the caller retains
-  resources and parks, with no MAP or endpoint activation. Run 49's cached
-  diagnostic identifies the repeated configuration inventory: root dword
-  `0x1c` changes from 0 to `0x20000000`. That attempt performs zero DART control
-  stores; run 48's earlier store/publication state remains unknown. Inventory
-  ordering is under review, with full raw comparisons retained. Run 49 returns
-  to installed m1n1 after 67.046 s; three wired captures complete and one has
-  partial stdout at its original eight-second boundary. All reserved IRQs remain
-  masked; source/CPU checks do not establish device translation or containment.
+- [x] Initial retained PCIe DART mapping with the fixed kernel owner and
+  six-window caller. Run 50 creates the domain and maps 16 KiB at IOVA `0x4000`,
+  retaining backing through watchdog reset. One initial discovery sweep fixes
+  run 49's changing root status while preserving later raw comparisons and the
+  original deadline. Four wired captures pass; installed m1n1 returns after
+  66.997 s. This does not prove a device DMA transfer or DMA cessation.
+- [ ] Fault delivery, containment, data interrupts and device DMA isolation.
+  All reserved IRQs remain masked in the accepted run 50 cohort. The scoped
+  IRQ782/error-mask and shared-controller ownership successors have source/CPU
+  evidence; their physical qualification remains separate. No BME, MSI, RID,
+  firmware, data or RF activation occurred. Run 49 refused before any DART
+  control store; run 48's earlier publication state remains unknown.
 - [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
   acknowledgements.
 - [ ] Scan, join, authentication, credentials and radio control; verify supported
