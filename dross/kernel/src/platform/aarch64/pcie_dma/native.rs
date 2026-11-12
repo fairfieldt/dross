@@ -19,6 +19,7 @@ impl owner::Boundary for Boundary{
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
  fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
  fn cold_closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.close()}}
  fn cold_faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.event(source,now)}}
@@ -35,7 +36,7 @@ pub(super) fn register() {
     let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
     // Views and source observer only. No new read, store, arming, capability
     // or hardware action. The distinct exact factory admits the cold path.
-    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources},&IRQ_SCOPE));}
+    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources,bar0:mem::map_mmio(0x6c1000000,4096)},&IRQ_SCOPE));}
     let group=GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
     CONTROL.call_once(||super::cold_control::Controller::new(group));
     for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
@@ -64,8 +65,18 @@ impl Drop for Table {fn drop(&mut self){mem::free_phys(self.physical,4)}}
 #[derive(Clone,Copy)]
 struct Views{power:u64,port:u64,root:u64,bus:u64,dart:u64}
 struct Native{views:Views,fault:&'static fault::Fault<Views>}
-struct ColdIo{views:Views,sources:crate::irq::PcieFaultSources}
+struct ColdIo{views:Views,sources:crate::irq::PcieFaultSources,bar0:u64}
 impl super::cold_boundary::Io for ColdIo{
+ fn topology_select(&mut self,page:super::cold_boundary::Page)->Result<(),Error>{
+  io::device_fence();io::write32(self.views.bus+0x80,page.address());io::device_fence();Ok(())
+ }
+ fn topology_read(&mut self,read:super::cold_boundary::TopologyRead)->Result<u32,Error>{
+  use super::cold_boundary::Page;
+  let offset=read.offset();
+  let allowed=match read.page(){Page::Chip=>matches!(offset,0|0xfc),Page::Erom=>offset<=4092&&offset%4==0,_=>matches!(offset,0x408|0x800)};
+  if !allowed{return Err(Error::AccessDenied)}
+  Ok(Views::read32(self.bar0+offset as u64))
+ }
  fn now(&mut self)->u64{crate::time::now_ns()}
  fn pending(&mut self)->Option<u32>{self.sources.asserted()}
  fn read(&mut self,r:Register)->Result<u32,Error>{
@@ -107,6 +118,7 @@ impl Backend for Native {
     fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
     fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_topology(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{super::cold_native::topology(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_blocked(&self)->bool{self.fault.closed()||COLD.get().is_none_or(|c|c.blocked())}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
         let charge=account::current().reserve(policy::GRANULE)?;
