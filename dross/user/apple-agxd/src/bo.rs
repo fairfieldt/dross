@@ -39,6 +39,16 @@ pub(crate) trait Backend {
     fn size(&mut self, memory: Handle) -> Result<u64, Error>;
     fn reclaim(&mut self, scope: Handle, memory: Handle) -> Result<(), Error>;
     fn close(&mut self, memory: Handle) -> Result<(), Error>;
+    /// Pin a client's Memory in `scope`; fills one physical address per
+    /// 16 KiB granule and returns the count. Reclaim ends the pin.
+    fn import(
+        &mut self,
+        _scope: Handle,
+        _memory: Handle,
+        _granules: &mut [u64],
+    ) -> Result<usize, Error> {
+        Err(Error::NotSupported)
+    }
 }
 pub(crate) struct Native;
 impl Backend for Native {
@@ -57,6 +67,14 @@ impl Backend for Native {
     fn close(&mut self, memory: Handle) -> Result<(), Error> {
         sys::close(memory)
     }
+    fn import(
+        &mut self,
+        scope: Handle,
+        memory: Handle,
+        granules: &mut [u64],
+    ) -> Result<usize, Error> {
+        sys::dma_private_import(scope, memory, granules)
+    }
 }
 
 #[must_use = "retain BO custody or explicitly release with proof; Drop does not unpin"]
@@ -67,6 +85,8 @@ pub(crate) struct Buffer {
     chunks: Vec<Chunk>,
     phase: Phase,
     ready: bool,
+    /// `memory` is a client's Memory pinned by import; its chunks own no handles.
+    imported: bool,
 }
 #[must_use = "a failed prepare can own private pins; retain or explicitly roll it back"]
 pub(crate) struct PrepareFailure {
@@ -104,6 +124,7 @@ impl Buffer {
             chunks: Vec::new(),
             phase: Phase::Unpublished,
             ready: false,
+            imported: false,
         };
         let result = (|| {
             let count = chunk_count(bytes)?;
@@ -158,6 +179,101 @@ impl Buffer {
             if backend.size(memory)? != bytes {
                 return Err(Error::InvalidArgs);
             }
+            backing.ready = true;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(backing),
+            Err(error) => Err(PrepareFailure { error, backing }),
+        }
+    }
+    /// A BO over `bytes` of a client's Memory from `offset`, both whole
+    /// granules. `memory` becomes this buffer's handle and is pinned until
+    /// release; the GPU then reaches exactly those granules.
+    pub fn import(
+        backend: &mut impl Backend,
+        scope: Handle,
+        memory: Handle,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<Self, PrepareFailure> {
+        let mut backing = Self {
+            scope,
+            bytes,
+            memory: Some(memory),
+            chunks: Vec::new(),
+            phase: Phase::Unpublished,
+            ready: false,
+            imported: true,
+        };
+        let result = (|| {
+            chunk_count(bytes)?;
+            if offset % private::GRANULE != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            let total = backend.size(memory)?;
+            if offset.checked_add(bytes).is_none_or(|end| end > total)
+                || total > private::MAX_IMPORT
+            {
+                return Err(Error::InvalidArgs);
+            }
+            let mut granules = Vec::new();
+            granules
+                .try_reserve_exact((total / private::GRANULE) as usize)
+                .map_err(|_| Error::NoMemory)?;
+            granules.resize((total / private::GRANULE) as usize, 0);
+            let count = backend.import(scope, memory, &mut granules)?;
+            // Pinned from here: every later failure keeps the pin for explicit rollback.
+            backing.chunks.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            backing.chunks.push(Chunk {
+                memory: None,
+                span: Span {
+                    offset: 0,
+                    physical: 0,
+                    bytes: 0,
+                },
+                pinned: true,
+            });
+            if count != granules.len() {
+                return Err(Error::InvalidArgs);
+            }
+            let first = (offset / private::GRANULE) as usize;
+            let last = first + (bytes / private::GRANULE) as usize;
+            let mut spans: Vec<Span> = Vec::new();
+            for (index, &physical) in granules[first..last].iter().enumerate() {
+                if physical < 1 << 32
+                    || physical % private::GRANULE != 0
+                    || physical
+                        .checked_add(private::GRANULE)
+                        .is_none_or(|end| end > PHYSICAL_LIMIT)
+                {
+                    return Err(Error::OutOfRange);
+                }
+                let at = index as u64 * private::GRANULE;
+                match spans.last_mut() {
+                    Some(span) if span.physical + span.bytes == physical => {
+                        span.bytes += private::GRANULE
+                    }
+                    _ => {
+                        spans.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                        spans.push(Span {
+                            offset: at,
+                            physical,
+                            bytes: private::GRANULE,
+                        });
+                    }
+                }
+            }
+            backing
+                .chunks
+                .try_reserve(spans.len())
+                .map_err(|_| Error::NoMemory)?;
+            backing.chunks.clear();
+            backing.chunks.extend(spans.into_iter().map(|span| Chunk {
+                memory: None,
+                span,
+                pinned: true,
+            }));
             backing.ready = true;
             Ok(())
         })();
@@ -225,6 +341,22 @@ impl Buffer {
         self.finish_release(backend)
     }
     fn finish_release(&mut self, backend: &mut impl Backend) -> Result<(), Error> {
+        if self.imported {
+            // One pin covers the whole imported Memory.
+            if self.chunks.iter().any(|chunk| chunk.pinned) {
+                backend.reclaim(self.scope, self.memory.ok_or(Error::BadHandle)?)?;
+                self.chunks
+                    .iter_mut()
+                    .for_each(|chunk| chunk.pinned = false);
+            }
+            if let Some(memory) = self.memory {
+                backend.close(memory)?;
+                self.memory = None;
+            }
+            self.phase = Phase::Released;
+            self.ready = false;
+            return Ok(());
+        }
         for chunk in &mut self.chunks {
             if chunk.pinned {
                 backend.reclaim(self.scope, chunk.memory.ok_or(Error::BadHandle)?)?;
@@ -445,6 +577,21 @@ mod tests {
             assert!(self.pins.remove(&memory), "no double reclaim");
             Ok(())
         }
+        fn import(
+            &mut self,
+            scope: Handle,
+            memory: Handle,
+            granules: &mut [u64],
+        ) -> Result<usize, Error> {
+            assert_eq!(scope, SCOPE);
+            assert!(self.pins.insert(memory), "one pin per import");
+            // Granules 0..4 contiguous, then a gap, then 2 contiguous.
+            for (index, granule) in granules.iter_mut().enumerate() {
+                let base = if index < 4 { 1 << 35 } else { 1 << 36 };
+                *granule = base + index as u64 * private::GRANULE;
+            }
+            Ok(granules.len())
+        }
         fn close(&mut self, memory: Handle) -> Result<(), Error> {
             self.closes.push(memory);
             if self.fail_close_once == Some(memory) {
@@ -632,5 +779,53 @@ mod tests {
         buffer.retry_proven_release(&mut backend).unwrap();
         assert_eq!(backend.reclaims.len(), unpins);
         assert!(backend.sizes.is_empty());
+    }
+
+    #[test]
+    fn imports_map_a_granule_range_as_coalesced_spans_and_release_one_pin() {
+        let mut backend = Mock::default();
+        let memory = backend.handle(6 * private::GRANULE);
+        let mut buffer = Buffer::import(
+            &mut backend,
+            SCOPE,
+            memory,
+            private::GRANULE,
+            5 * private::GRANULE,
+        )
+        .unwrap();
+        let spans: Vec<_> = buffer.spans().unwrap().collect();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            (spans[0].offset, spans[0].physical, spans[0].bytes),
+            (0, (1 << 35) + private::GRANULE, 3 * private::GRANULE)
+        );
+        assert_eq!(
+            (spans[1].offset, spans[1].bytes),
+            (3 * private::GRANULE, 2 * private::GRANULE)
+        );
+        assert_eq!(buffer.memory().unwrap(), memory);
+        buffer.owner_release_after_quiescence(&mut backend).unwrap();
+        assert_eq!(backend.reclaims, [memory]);
+        assert_eq!(backend.closes, [memory]);
+        assert!(backend.pins.is_empty());
+    }
+
+    #[test]
+    fn imports_refuse_partial_granules_and_ranges_past_the_memory() {
+        for (offset, bytes) in [
+            (1, private::GRANULE),
+            (0, private::GRANULE + 1),
+            (private::GRANULE, 6 * private::GRANULE),
+        ] {
+            let mut backend = Mock::default();
+            let memory = backend.handle(6 * private::GRANULE);
+            let mut failed = Buffer::import(&mut backend, SCOPE, memory, offset, bytes)
+                .err()
+                .unwrap();
+            assert_eq!(failed.error, Error::InvalidArgs);
+            assert!(backend.pins.is_empty(), "refused before any pin");
+            failed.backing.rollback_unpublished(&mut backend).unwrap();
+            assert_eq!(backend.closes, [memory]);
+        }
     }
 }
