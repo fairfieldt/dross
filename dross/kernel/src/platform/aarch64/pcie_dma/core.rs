@@ -45,6 +45,16 @@ impl Profile {
     }
 }
 pub struct Lease { pub owner: u64, pub epoch: u64, pub closing: AtomicBool }
+/// Sealed policy-to-native context after the complete inactive snapshot.
+/// The supplied absolute deadline originates with the trusted native owner.
+#[derive(Clone)]
+pub struct ColdContext { owner:u64, epoch:u64, deadline:u64, routes:[u32;64] }
+impl ColdContext {
+    pub fn owner(&self)->u64{self.owner}
+    pub fn epoch(&self)->u64{self.epoch}
+    pub fn deadline(&self)->u64{self.deadline}
+    pub fn routes(&self)->&[u32;64]{&self.routes}
+}
 impl Lease {
     pub const fn new(owner: u64, epoch: u64) -> Self { Self { owner, epoch, closing: AtomicBool::new(false) } }
     pub fn close(&self) { self.closing.store(true, Ordering::Release); }
@@ -58,6 +68,10 @@ pub trait Backend {
     fn read(&mut self, register: Register) -> Result<u32, Error>;
     /// Only the five fixed DART control addresses can be stored by policy.
     fn store(&mut self, register: Register, value: u32) -> Result<(), Error>;
+    fn cold_prepare(&mut self,_context:&ColdContext,_not_before:u64)->Result<(),Error>{Err(Error::NotSupported)}
+    fn cold_store(&mut self,_context:&ColdContext,_register:Register,_value:u32,_not_before:u64)->Result<(),Error>{Err(Error::NotSupported)}
+    fn cold_finish(&mut self,_context:&ColdContext,_not_before:u64)->Result<(),Error>{Err(Error::NotSupported)}
+    fn cold_blocked(&self)->bool{self.externally_blocked()}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;
     fn table_index(table: &Self::Table) -> usize;
@@ -76,7 +90,7 @@ impl<'a, B: Backend> Access<'a, B> {
         Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, cold_only:false, trace })
     }
     fn tick(&mut self) -> Result<(), Error> {
-        if self.cold_only && self.io.externally_blocked() { return Err(Error::AccessDenied); }
+        if self.cold_only && self.io.cold_blocked() { return Err(Error::AccessDenied); }
         if !self.closing_ok && !self.lease.live() { return Err(Error::AccessDenied); }
         let now = self.io.now();
         if now < self.last || now >= self.until { self.trace.fail(Rule::Clock,None,self.until,u64::MAX,now,true);return Err(Error::TimedOut); }

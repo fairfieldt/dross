@@ -7,7 +7,7 @@ use dross_abi::Error;
 use crate::process::Process;
 use super::trace::{Trace,Stage};
 use super::core::{Backend,Engine,Lease,SCOPE};
-pub trait Boundary:Sync{fn experimental_cold_cpu(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;}
+pub trait Boundary:Sync{fn experimental_cold_cpu(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}}
 struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
 impl Boundary for NoBoundary{fn experimental_cold_cpu(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
 struct Owner{process:Weak<Process>,lease:Arc<Lease>}
@@ -28,17 +28,17 @@ impl<B:Backend> Group<B>{
         // No owner means no device reads or attempted containment stores.
         self.faulted.store(true,Ordering::Release);
         if let Some(o)=self.owner.get(){o.lease.close()}
-        if !self.cold.load(Ordering::Acquire){self.boundary.faulted(source);}
+        if self.cold.load(Ordering::Acquire){self.boundary.cold_faulted(source)}else{self.boundary.faulted(source);}
         if let Some(o)=self.owner.get(){self.close(&o.lease)}
     }
     fn close(&self,lease:&Lease){
-        lease.close();if !self.cold.load(Ordering::Acquire){self.boundary.closed();}
+        lease.close();if self.cold.load(Ordering::Acquire){self.boundary.cold_closed()}else{self.boundary.closed();}
         // Reentrant fault/death cannot spin on the interrupted operation.
         if let Some(mut engine)=self.engine.try_lock(){engine.seal(lease)}
     }
     fn run<T>(&self,lease:&Lease,f:impl FnOnce(&mut Engine<B>)->Result<T,Error>)->Result<T,Error>{
         let (result,sealed)={let mut engine=self.engine.lock();let result=f(&mut engine);(result,engine.phase()==super::core::Phase::Sealed)};
-        if sealed{lease.close();if !self.cold.load(Ordering::Acquire){self.boundary.closed();}}
+        if sealed{lease.close();if self.cold.load(Ordering::Acquire){self.boundary.cold_closed()}else{self.boundary.closed();}}
         // A callback before unlock sees a busy Gate; one after this check sees
         // it unlocked. The post-unlock repair closes the exact same epoch.
         if lease.closing.load(Ordering::Acquire){self.engine.lock().seal(lease);return Err(Error::AccessDenied)}
@@ -67,7 +67,7 @@ impl<B:Backend+'static> View<B>{
         if group.faulted.load(Ordering::Acquire)||p.is_dying()||!group.boundary.available(){group.close(&lease);return Err(Error::AccessDenied)}
         group.run(&lease,|e|match cold{Some(deadline)=>e.claim_cold_deny_only_v1(&lease,deadline),None=>e.claim(&lease)})?;
         if cold.is_none(){if let Err(error)=group.boundary.qualified(){group.close(&lease);return Err(error)}}
-        if lease.closing.load(Ordering::Acquire){group.close(&lease);return Err(Error::AccessDenied)}
+        if lease.closing.load(Ordering::Acquire)||(cold.is_some()&&p.is_dying()){group.close(&lease);return Err(Error::AccessDenied)}
         Ok(Self{group,lease})
         })();
         result.map_err(|error|(error,group.report(|trace|if trace.first.is_some(){trace}else{Trace::owner()})))

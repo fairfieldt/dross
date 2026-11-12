@@ -11,12 +11,15 @@ use super::{owner,fault};
 use crate::board::aic_bindings::Scope;
 static IRQ_SCOPE:Scope=Scope::new(policy::SCOPE,1);
 static FAULT:Once<fault::Fault<Views>>=Once::new();
+static COLD:Once<super::cold_boundary::Controller<ColdIo>>=Once::new();
 struct Boundary;static BOUNDARY:Boundary=Boundary;
 impl owner::Boundary for Boundary{
  fn available(&self)->bool{!IRQ_SCOPE.poisoned()}
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn cold_closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.close()}}
+ fn cold_faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.event(source,now)}}
 }
 static GROUP: Once<owner::Group<Native>> = Once::new();
 pub(super) fn register() {
@@ -25,6 +28,9 @@ pub(super) fn register() {
         root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),dart:mem::map_mmio(0x681008000,16384)};
     crate::irq::reserve_pcie(&IRQ_SCOPE).expect("fixed PCIe interrupt reservation");
     let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
+    // Views and source observer only. No new read, store, arming, capability
+    // or opt-in: Boundary still refuses native cold admission before CAS.
+    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources},&IRQ_SCOPE));}
     GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
     for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
 }
@@ -52,6 +58,19 @@ impl Drop for Table {fn drop(&mut self){mem::free_phys(self.physical,4)}}
 #[derive(Clone,Copy)]
 struct Views{power:u64,port:u64,root:u64,bus:u64,dart:u64}
 struct Native{views:Views,fault:&'static fault::Fault<Views>}
+struct ColdIo{views:Views,sources:crate::irq::PcieFaultSources}
+impl super::cold_boundary::Io for ColdIo{
+ fn now(&mut self)->u64{crate::time::now_ns()}
+ fn pending(&mut self)->Option<u32>{self.sources.asserted()}
+ fn read(&mut self,r:Register)->Result<u32,Error>{
+  let mut native=Native{views:self.views,fault:FAULT.get().ok_or(Error::NotFound)?};
+  Backend::read(&mut native,r)
+ }
+ fn store(&mut self,offset:u16,value:u32)->Result<(),Error>{
+  if !((offset>=0x1000&&offset<0x1040&&offset%4==0&&value==0)||(offset==0xc00&&value==0xffff)||(offset==0x80&&(0x100..0x110).contains(&value))){return Err(Error::AccessDenied)}
+  io::device_fence();io::write32(self.views.dart+offset as u64,value);io::device_fence();Ok(())
+ }
+}
 impl Views{fn read32(address:u64)->u32{io::device_fence();let value=io::read32(address);io::device_fence();value}}
 impl fault::Io for Views{
  fn now(&mut self)->u64{crate::time::now_ns()}
@@ -79,6 +98,10 @@ impl Backend for Native {
         self.fault.commit(o,value)
     }
     fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
+    fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(),Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<(),Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
+    fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(),Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_blocked(&self)->bool{self.fault.closed()||COLD.get().is_none_or(|c|c.blocked())}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
         let charge=account::current().reserve(policy::GRANULE)?;
         let physical=mem::alloc_phys(4,policy::GRANULE,ceiling).ok_or(Error::NoMemory)?;

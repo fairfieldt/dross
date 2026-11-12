@@ -46,6 +46,11 @@ pub(crate) fn pcie_available() -> bool {
     let r = GROUPS.lock();
     !r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq))
 }
+/// Reservation is permanent; registration and lookup reject every subsequent
+/// conflicting legacy group under this same registry lock.
+pub(crate) fn pcie_reserved_exclusive()->bool{
+    let r=GROUPS.lock();r.pcie_reserved&&!r.groups.iter().any(|g|conflicts_pcie(&g.streams,g.irq))
+}
 pub(crate) fn reserve_pcie() -> bool {
     let mut r = GROUPS.lock();
     if r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq)) { return false; }
