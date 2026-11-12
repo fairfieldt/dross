@@ -10,6 +10,14 @@ mod qcom_mss_irq;
 mod qcom_mss_power;
 mod qcom_mss_assign;
 mod qcom_mss_smem;
+mod qcom_adsp_inventory_model;
+mod qcom_adsp_inventory;
+pub(crate) fn adsp_inventory_acquire(authority: &crate::resource::Resource) -> Result<qcom_adsp_inventory::Pending, dross_abi::Error> {
+    qcom_adsp_inventory::acquire(authority)
+}
+pub(crate) fn adsp_inventory_mmio_owned(base: u64, bytes: u64) -> bool {
+    qcom_adsp_inventory::kernel_mmio_owned(base, bytes)
+}
 mod qcom_mss_staging;
 mod qcom_mss_session;
 pub(crate) use qcom_mss_session::wlfw as qcom_wlfw;

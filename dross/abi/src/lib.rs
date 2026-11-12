@@ -34,6 +34,9 @@ pub mod sys {
     /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE,0,0,0,0) -> session.
     /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
     pub const WLFW_DISCOVER:u64=123;
+    /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
+    /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
+    pub const ADSP_INVENTORY: u64 = 124;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

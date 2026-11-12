@@ -113,7 +113,8 @@ pub mod ipi {
 pub fn platform_power_mmio_owned(physical:u64,bytes:u64)->bool {
     #[cfg(target_arch = "aarch64")]
     return crate::board::qcom_power::kernel_mmio_owned(physical,bytes)
-        || crate::board::finite_watchdog_mmio_owned(physical,bytes);
+        || crate::board::finite_watchdog_mmio_owned(physical,bytes)
+        || crate::board::adsp_inventory_mmio_owned(physical,bytes);
     #[cfg(not(target_arch = "aarch64"))]
     {let _=(physical,bytes);false}
 }

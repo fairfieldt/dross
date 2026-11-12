@@ -25,6 +25,7 @@ const MSS_BUDGET_NS: u64 = 12_000_000_000;
 const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
 const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
 const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
+const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static BOOT: Mutex<Slot> = Mutex::new(Slot::Empty);
@@ -35,6 +36,7 @@ enum Kind {
     Mss,
     UfsHandoff,
     WlfwDiscovery,
+    AdspInventory,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -533,6 +535,11 @@ pub(super) fn borrow_wlfw_discovery() -> Result<FiniteGuard, Error> {
         ticket,
         completed: false,
     })
+}
+/// Fixed metadata-only operation; not ADSP power/PAS authority. The consumer
+/// retains this actual ticket through shared-lock release and page publication.
+pub(super) fn borrow_adsp_inventory() -> Result<FiniteGuard, Error> {
+    borrow(Kind::AdspInventory, ADSP_INVENTORY_BUDGET_NS)
 }
 
 #[cfg(test)]

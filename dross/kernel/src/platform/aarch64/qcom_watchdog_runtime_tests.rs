@@ -213,3 +213,22 @@ fn wlfw_discovery_is_one_shot_and_requires_the_entire_fixed_window() {
     assert!(c.active.is_none());
     assert_eq!(m.borrow().words[2], 1);
 }
+
+#[test]
+fn readonly_adsp_inventory_has_a_distinct_short_guard_and_no_control_writes() {
+    let (mut c, m) = fixture();
+    let writes = m.borrow().writes.clone();
+    at(&m, 10_000_000);
+    let ticket = c.borrow(Kind::AdspInventory, 10_000_000, ADSP_INVENTORY_BUDGET_NS).unwrap();
+    assert_eq!(ticket.kind, Kind::AdspInventory);
+    assert_eq!(ticket.expires, 1_010_000_000);
+    assert_eq!(c.borrow(Kind::Power(6), 10_000_000, POWER_BUDGET_NS), Err(Error::Busy));
+    at(&m, 20_000_000);
+    c.verify(ticket, 20_000_000, ticket.expires).unwrap();
+    c.complete(ticket, 20_000_000).unwrap();
+    assert_eq!(c.state, State::Armed); assert!(c.active.is_none());
+    assert_eq!(m.borrow().writes, writes); assert_eq!(m.borrow().words[2], 1);
+    let (mut c, m) = fixture(); at(&m, 13_000_000_000);
+    assert_eq!(c.borrow(Kind::AdspInventory, 13_000_000_000, ADSP_INVENTORY_BUDGET_NS), Err(Error::TimedOut));
+    assert!(c.active.is_none());
+}

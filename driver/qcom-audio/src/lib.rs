@@ -5,6 +5,7 @@
 pub mod adsp;
 pub mod afe;
 pub mod apr;
+pub mod inventory;
 pub mod max98927;
 pub mod native;
 pub mod power;

@@ -113,6 +113,23 @@ impl IncomingHandles {
         self.publish(core::iter::once(entry))?;
         Ok(id as u64)
     }
+    /// Complete the actual held guard after install, while the handle table is
+    /// still locked. Another thread cannot observe a guessed output identity
+    /// between publication and rollback if final qualification fails.
+    fn one_guarded(&mut self, entry: Entry, complete: impl FnOnce() -> Result<(), Error>) -> R {
+        let index = self.ids.iter().position(|&id| id != 0).ok_or(Error::NoResources)?;
+        let id = self.ids[index];
+        let mut table = self.process.handles.lock();
+        if !table.reserved(id, self.token) { return Err(Error::PeerClosed); }
+        assert!(table.finish_transfer(id, self.token, Some(entry)).is_none());
+        self.ids[index] = 0;
+        if let Err(error) = complete() {
+            let closed = table.remove(id);
+            drop(table); drop(closed);
+            return Err(error);
+        }
+        Ok(id as u64)
+    }
 }
 impl Drop for IncomingHandles {
     fn drop(&mut self) {
@@ -525,7 +542,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
-        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER => 1,
+        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -1694,6 +1711,20 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::ADSP_INVENTORY => {
+            if a[1..].iter().any(|&n| n != 0) { return Err(Error::InvalidArgs); }
+            let authority = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            if authority.kind != Kind::AdspInventory { return Err(Error::WrongType); }
+            if authority.base != 1 || authority.size != 1 { return Err(Error::AccessDenied); }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let pending = crate::board::adsp_inventory_acquire(&authority)?;
+                let entry = Entry::with_rights(Object::Memory(pending.memory()), rights::READ | rights::MAP);
+                incoming.one_guarded(entry, || pending.complete_after_install())
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            { Err(Error::NotSupported) }
+        },
         sys::WLFW_DISCOVER => {
             let inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]

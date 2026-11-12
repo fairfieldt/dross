@@ -9,7 +9,10 @@ use wcn3990::{
 };
 static LOCAL_LOCK: AtomicBool = AtomicBool::new(false);
 fn barrier() {
+    #[cfg(not(test))]
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
+    #[cfg(test)]
+    core::sync::atomic::fence(Ordering::SeqCst);
 }
 struct Mapping {
     base: u64,
@@ -36,6 +39,7 @@ struct Lock {
     released: Arc<AtomicBool>,
 }
 impl Lock {
+    #[cfg(not(test))]
     fn address() -> u64 {
         crate::mem::map_mmio(0x1f43000, 4096)
     }
@@ -48,13 +52,12 @@ impl Lock {
         }
         let end = crate::time::now_ns().saturating_add(10_000_000);
         for _ in 0..100000 {
-            let address = Self::address();
-            let owner = dross_abi::io::read32(address);
+            let owner = lock_read();
             // Exact R11 trylock: never adopt a pre-existing APPS token as our owner.
             if owner != 1 {
-                dross_abi::io::write32(address, 1);
+                lock_write(1);
                 barrier();
-                if dross_abi::io::read32(address) == 1 {
+                if lock_read() == 1 {
                     return Ok(Self {
                         _mapping: mapping,
                         released: Arc::new(AtomicBool::new(false)),
@@ -72,19 +75,26 @@ impl Lock {
 }
 impl Drop for Lock {
     fn drop(&mut self) {
-        let address = Self::address();
-        if dross_abi::io::read32(address) != 1 {
+        if lock_read() != 1 {
             return;
         }
-        dross_abi::io::write32(address, 0);
+        lock_write(0);
         barrier();
-        if dross_abi::io::read32(address) == 1 {
+        if lock_read() == 1 {
             return;
         }
         self.released.store(true, Ordering::Release);
         LOCAL_LOCK.store(false, Ordering::Release)
     }
 }
+#[cfg(not(test))]
+fn lock_read() -> u32 { dross_abi::io::read32(Lock::address()) }
+#[cfg(not(test))]
+fn lock_write(value: u32) { dross_abi::io::write32(Lock::address(), value) }
+#[cfg(test)]
+fn lock_read() -> u32 { adsp_tests::lock_read() }
+#[cfg(test)]
+fn lock_write(value: u32) { adsp_tests::lock_write(value) }
 struct Access(Arc<Mapping>);
 unsafe impl LockedMemory for Access {
     fn read32(&mut self, o: usize) -> wlan::Result<u32> {
@@ -463,6 +473,47 @@ fn kick_glink() {
     dross_abi::io::write32(address, 0);
     barrier()
 }
+
+/// Separate read-only view for the fixed ADSP inventory. This deliberately does
+/// not implement LockedMemory, widen Access's modem write scope, create an
+/// Epoch, allocate SMEM items or expose payload views.
+struct AdspReadOnly<'a, V: Fn() -> Result<(), dross_abi::Error>> {
+    mapping: Arc<Mapping>,
+    verify: &'a V,
+}
+impl<V: Fn() -> Result<(), dross_abi::Error>> super::qcom_adsp_inventory_model::ReadOnly for AdspReadOnly<'_, V> {
+    fn verify(&self) -> Result<(), dross_abi::Error> {
+        (self.verify)()?;
+        if !LOCAL_LOCK.load(Ordering::Acquire) || lock_read() != 1 { return Err(dross_abi::Error::Busy); }
+        Ok(())
+    }
+    fn read32(&mut self, scope: super::qcom_adsp_inventory_model::ReadScope, offset: usize) -> Result<u32, dross_abi::Error> {
+        if !scope.permits(offset) { return Err(dross_abi::Error::AccessDenied); }
+        #[cfg(test)]
+        adsp_tests::record_read(offset);
+        self.mapping.read(offset).map_err(|_| dross_abi::Error::InvalidArgs)
+    }
+}
+pub(super) fn adsp_inventory(
+    readonly: &crate::paging::smem_readonly::Mapping,
+    verify: impl Fn() -> Result<(), dross_abi::Error>,
+) -> Result<super::qcom_adsp_inventory_model::wire::Snapshot, dross_abi::Error> {
+    verify()?;
+    let mapping = Arc::new(Mapping { base: readonly.base() });
+    // This is the actual existing singleton/hardware owner, not a second
+    // lock token or a read-only parser pretending it owns allocation metadata.
+    let lock = Lock::take(mapping.clone()).map_err(|_| dross_abi::Error::Busy)?;
+    let released = lock.released.clone();
+    let result = super::qcom_adsp_inventory_model::capture(&mut AdspReadOnly { mapping, verify: &verify });
+    drop(lock);
+    if !released.load(Ordering::Acquire) { return Err(dross_abi::Error::Busy); }
+    verify()?;
+    result
+}
+
+#[cfg(test)]
+#[path = "qcom_adsp_inventory_tests.rs"]
+mod adsp_tests;
 
 #[cfg(test)]
 mod tests {

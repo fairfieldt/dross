@@ -45,6 +45,9 @@ pub enum Kind {
     MssStart,
     /// Fixed modem IPCRTR/WLFW discovery; no raw FIFO/packet/epoch authority.
     WlfwDiscovery,
+    /// One fixed copied ADSP metadata inventory. No power, PAS, mapping,
+    /// caller-selected SMEM host/range or transport authority.
+    AdspInventory,
     /// Reset, power off, ending a QEMU run.
     System,
 }

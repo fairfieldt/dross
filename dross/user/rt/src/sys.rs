@@ -397,6 +397,11 @@ pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Han
 pub fn wlfw_discover(authority:Handle,wlan:Handle)->Result<Handle>{
     syscall(n::WLFW_DISCOVER,[authority.0 as u64,wlan.0 as u64,0,0,0,0]).map(|h|Handle(h as u32))
 }
+/// One fixed readonly CMDDB/APPS-ADSP SMEM metadata copy. No hardware mapping,
+/// power/PAS, shared-memory write, payload or caller-selected range returns.
+pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
+    syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
+}
 
 /// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
 pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {

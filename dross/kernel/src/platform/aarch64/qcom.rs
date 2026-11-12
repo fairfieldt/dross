@@ -204,6 +204,17 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 Err(error) => crate::println!("qcom-mss-power: metadata refused {error:?}"),
             }
         }
+        if fdt.find_node("/soc/qcom,lpass@17300000").is_some() {
+            match super::qcom_adsp_inventory::register(fdt,snapshot.clone(),size) {
+                Ok(()) => {
+                    description.push_str("@resource/qcom-adsp-inventory\n");
+                    grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource {
+                        kind:Kind::AdspInventory,base:1,size:1,
+                    })),rights::READ | rights::TRANSFER | rights::DUPLICATE));
+                },
+                Err(error) => crate::println!("qcom-adsp-inventory: metadata refused {error:?}"),
+            }
+        }
         description.push_str(&format!("@hardware/qcom-cmd-db\nqcom-cmd-db-bytes {size}\n"));
         grants.push(Entry::with_rights(Object::Memory(snapshot),
             rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
