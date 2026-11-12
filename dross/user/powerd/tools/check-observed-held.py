@@ -70,9 +70,17 @@ debug=0
     assert sha(a.rootfs)=='90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318'
     with tarfile.open(a.rootfs)as arc:
         kmsg=arc.extractfile('usr/bin/kmsg').read()
-    for name,code in [('exit','mov x0, #0\nmov x8, #93\nsvc #0'),('park','mov x8, #124\nsvc #0\nb _start')]:
-        asm=inputs/(name+'.S');asm.write_text('.global _start\n.text\n_start:\n'+code+'\n')
-        run('linux-'+name,['/opt/homebrew/opt/llvm/bin/clang','--target=aarch64-linux-gnu','-nostdlib','-static','-fuse-ld=lld','-Wl,-z,max-page-size=4096',str(asm),'-o',str(inputs/name)])
+    # Explicit tiny static A64 Linux stubs: exit0 or sched_yield forever.
+    # No hardware response or owner receipt is synthesized by these programs.
+    import struct
+    def stub(words):
+        code=struct.pack('<'+'I'*len(words),*words);hdr=bytearray(120)
+        hdr[:16]=b'\x7fELF\x02\x01\x01'+bytes(9)
+        struct.pack_into('<HHIQQQIHHHHHH',hdr,16,2,183,1,0x400078,64,0,0,64,56,1,0,0,0)
+        struct.pack_into('<IIQQQQQQ',hdr,64,1,5,0,0x400000,0x400000,120+len(code),120+len(code),4096)
+        return bytes(hdr)+code
+    (inputs/'exit').write_bytes(stub([0xd2800000,0xd2800ba8,0xd4000001]))
+    (inputs/'park').write_bytes(stub([0xd2800f88,0xd4000001,0x17fffffe]))
     with tarfile.open(rootfs,'w',format=tarfile.USTAR_FORMAT)as arc:
         for name in ['usr','usr/bin','usr/sbin','etc','tmp','disk']:
             info=tarfile.TarInfo(name);info.type=tarfile.DIRTYPE;info.mode=0o755;arc.addfile(info)
