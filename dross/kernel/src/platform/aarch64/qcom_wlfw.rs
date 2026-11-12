@@ -847,13 +847,32 @@ fn smmu_report() {
 /// it saw. The bitmap covers services up to 127; the count above it is the
 /// announcements that were outside that range.
 fn census(o: &wlan::discovery::Observed) {
-    crate::println!(
-        "qrtr-census: ads={} services={:016x}:{:016x} beyond={}",
-        o.servers,
-        o.services[1],
-        o.services[0],
-        o.higher_services
-    );
+    use core::fmt::Write;
+    crate::println!("qrtr-census: ads={} beyond={}", o.servers, o.higher_services);
+    // What the bitmap says, as service numbers. A 32-digit hex string is the
+    // least legible thing a camera can be asked to transcribe, and the numbers
+    // are what anyone reading the frame is looking for; sixteen to a line stays
+    // inside the console width. Services above 127 are not in the bitmap, which
+    // is what `beyond` counts.
+    let mut line = alloc::string::String::from("qrtr-census: bits");
+    let mut shown = 0usize;
+    for (word, bits) in o.services.iter().enumerate() {
+        for bit in 0..64 {
+            if bits & (1 << bit) == 0 {
+                continue;
+            }
+            let _ = write!(line, " {}", word * 64 + bit);
+            shown += 1;
+            if shown % 16 == 0 {
+                crate::println!("{line}");
+                line.clear();
+                line.push_str("qrtr-census: bits");
+            }
+        }
+    }
+    if shown % 16 != 0 {
+        crate::println!("{line}");
+    }
     for (service, seen) in wlan::discovery::NAMED_SERVICES.iter().zip(o.named) {
         match seen {
             // The word the announcement carries is called `instance` here and
