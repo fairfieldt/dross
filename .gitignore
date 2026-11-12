@@ -8,4 +8,6 @@
 /driver/target/
 /dross/target/
 /dross/linux/posixtest/target/
+# Cargo output inside individual crates (`cargo test` from a crate directory).
+target/
 __pycache__/
