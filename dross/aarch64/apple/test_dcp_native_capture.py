@@ -41,6 +41,10 @@ class Fake:
         if mode=='unknown-revision':
             b=bytearray(self.ba);struct.pack_into('<H',b,0,4);self.ba=bytes(b)
         self.blocks={BASE:self.ba,BASE+0x4000:raw}
+    def transport_nop(self):
+        self.events.append('transport_nop')
+        if self.mode=='feature-exception':raise RuntimeError('PRIVATE_TRANSPORT_FEATURE_EXCEPTION')
+        if self.mode=='feature-slow':self.clock[0]+=4
     def nop(self):
         self.events.append('nop')
         if self.mode=='exception':raise RuntimeError('PRIVATE_EXCEPTION_SERIAL_CALIBRATION')
@@ -74,7 +78,7 @@ class Adapter(unittest.TestCase):
                 tmp=Path(tmp);events=[];fake=Fake(mode,events)
                 result=m.capture(config(),tmp,lambda source,port:fake,verify)
                 self.assertFalse(result['ownership_open']);self.assertFalse(result['fdt_supplied'])
-                self.assertEqual(events[:3],['nop','get_chipid','get_bootargs']);self.assertEqual(events[-1],'close')
+                self.assertEqual(events[:4],['transport_nop','nop','get_chipid','get_bootargs']);self.assertEqual(events[-1],'close')
                 reads=[x for x in events if isinstance(x,tuple)]
                 self.assertEqual(reads[0],('read',BASE,2))
                 self.assertLessEqual(len(reads),m.MAX_READS);self.assertLessEqual(sum(r[2] for r in reads),m.MAX_BYTES)
@@ -91,7 +95,7 @@ class Adapter(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 events=[];fake=Fake(mode,events)
                 with self.assertRaises(m.handoff.Invalid):m.capture(config(),Path(tmp),lambda s,p:fake,verify)
-                self.assertEqual(len([x for x in events if isinstance(x,str) and x!='close']),metadata_count)
+                self.assertEqual(len([x for x in events if isinstance(x,str) and x not in ['close','transport_nop']]),metadata_count)
                 reads=[x for x in events if isinstance(x,tuple)]
                 self.assertLessEqual(len(reads),2 if mode=='bad-boot' else 1 if mode in ['short','unknown-revision'] else 0)
                 if mode=='short':self.assertEqual((Path(tmp)/'revision-header.bin').stat().st_size,1)
@@ -101,6 +105,18 @@ class Adapter(unittest.TestCase):
             with mock.patch.object(m.handoff,'capture_normal_ram',wrong):
                 with self.assertRaises(m.handoff.Invalid):m.capture(config(),Path(tmp),lambda s,p:fake,verify)
             self.assertEqual(len([x for x in events if isinstance(x,tuple)]),1)
+
+    def test_feature_handshake_failure_stops_before_proxy_or_ram(self):
+        for mode in ['feature-exception','feature-slow']:
+            with tempfile.TemporaryDirectory() as tmp:
+                events=[];clock=[0.0];fake=Fake(mode,events,clock)
+                with self.assertRaises((m.handoff.Invalid,RuntimeError)):
+                    m.capture(config(),Path(tmp),lambda s,p:fake,verify,lambda:clock[0])
+                self.assertEqual(events,['transport_nop','close'])
+                self.assertFalse((Path(tmp)/'revision-header.bin').exists())
+                journal=(Path(tmp)/'operations.jsonl').read_text()
+                self.assertIn('feature-nop',journal)
+                self.assertNotIn('metadata_operation',journal)
 
     def test_raw_retained_after_semantic_parse_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -116,7 +132,7 @@ class Adapter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             clock=[0.0];events=[];fake=Fake('call-slow',events,clock)
             with self.assertRaises(m.handoff.Invalid):m.capture(config(),Path(tmp),lambda s,p:fake,verify,lambda:clock[0])
-            self.assertEqual(events,['nop','close'])
+            self.assertEqual(events,['transport_nop','nop','close'])
         with tempfile.TemporaryDirectory() as tmp:
             clock=[0.0];opened=[]
             def slow_verify(c,d):clock[0]=21;return Path('/fake')
