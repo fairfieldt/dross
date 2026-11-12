@@ -103,9 +103,13 @@ Next physical dependency and acceptance order:
    inventory reports 16 streams, 16 KiB pages, 36-bit physical/32-bit I/O addresses,
    zero stream enables, TCR 1 and TTBR 0 throughout. It is not a measured stop.
    The kernel now has a fixed PCIe mapping owner and a matching six-window
-   native caller. The first physical attempt reaches CREATE, returns `Busy`
-   and retains resources through reset; no MAP follows. Exact refusal
-   diagnostics are next. Fault/data IRQs remain masked and endpoint activation
+   native caller. Physical attempts reach CREATE, return `Busy` and retain
+   resources through reset; no MAP follows. Run 49 identifies the repeated
+   configuration inventory: root dword `0x1c` changes from 0 to `0x20000000`.
+   Its cached diagnostic records zero attempted DART control stores, including
+   containment. Run 48's earlier store/publication state remains unknown.
+   Inventory ordering is the next source change; full raw comparisons remain
+   required. Fault/data IRQs remain masked and endpoint activation
    is unavailable. Initial boot relies on the loader's trusted no-DMA contract;
    later restart, unmap and reclaim need a proven stop/drain boundary.
    No unisolated fallback or unrelated function authority is allowed.

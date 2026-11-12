@@ -419,10 +419,14 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   stop or permission to reclaim backing.
 - [ ] Apple PCIe host, interrupt and DMA isolation support for the actual adapter.
   The fixed kernel mapping owner and six-window caller pass their coupled CPU
-  checks. The first physical attempt reaches CREATE but returns `Busy`; the
-  caller retains resources and parks, with no MAP or endpoint activation.
-  Recovery passes. The exact refusing check and any earlier DART publication
-  remain unknown pending bounded kernel diagnostics. All reserved IRQs remain
+  checks. Physical attempts reach CREATE but return `Busy`; the caller retains
+  resources and parks, with no MAP or endpoint activation. Run 49's cached
+  diagnostic identifies the repeated configuration inventory: root dword
+  `0x1c` changes from 0 to `0x20000000`. That attempt performs zero DART control
+  stores; run 48's earlier store/publication state remains unknown. Inventory
+  ordering is under review, with full raw comparisons retained. Run 49 returns
+  to installed m1n1 after 67.046 s; three wired captures complete and one has
+  partial stdout at its original eight-second boundary. All reserved IRQs remain
   masked; source/CPU checks do not establish device translation or containment.
 - [ ] Calibration upload, firmware startup and CLM/Txcap/regulatory
   acknowledgements.
