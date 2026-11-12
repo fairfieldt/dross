@@ -676,6 +676,14 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                     // read-only checks of the CE block and that stream.
                     ce_report(ce_probe());
                     smmu_report();
+                    // Read-only Apps namespace inventory for choosing an own bank and
+                    // VMID for stream 0x40. Page holds never pass the start-up end,
+                    // so the report and completion keep their margin.
+                    let end = inner.deadline.saturating_sub(HANDSHAKE_MARGIN_NS);
+                    let hold = || hold_page(crate::time::now_ns, end);
+                    if let Err(e) = crate::iommu::apps_inventory_report(hold) {
+                        crate::println!("ns: inventory refused {e:?}");
+                    }
                     report(&observed, &inner.protocol.firmware_observed(), None);
                     return Ok(());
                 }
@@ -799,6 +807,18 @@ fn ce_report(ce: [[u32; 5]; regs::CE_COUNT as usize]) {
     crate::println!("wlan-ce: ctrl1 6-11 {}", ctrl1[6..].join(" "));
     crate::println!("wlan-ce: size sr {} dr {}", column(0, false).join(","), column(1, false).join(","));
     crate::println!("wlan-ce: rri sr {} dr {}", column(3, false).join(","), column(4, false).join(","));
+}
+/// Camera hold between console pages: up to PAGE_HOLD_NS, never past `end`.
+/// CPU counter only, with an iteration backstop; no device access.
+const PAGE_HOLD_NS: u64 = 400_000_000;
+fn hold_page(mut now: impl FnMut() -> u64, end: u64) {
+    let stop = now().saturating_add(PAGE_HOLD_NS).min(end);
+    for _ in 0..200_000_000u64 {
+        if now() >= stop {
+            return;
+        }
+        core::hint::spin_loop();
+    }
 }
 /// Whether any Apps SMMU stream match exists for the WLAN CE master (SID 0x40).
 fn smmu_report() {

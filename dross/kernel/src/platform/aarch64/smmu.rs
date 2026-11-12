@@ -1060,6 +1060,89 @@ pub fn apps_stream_matches(stream: u32) -> Result<(u32, Vec<(usize, u32, u32)>),
     }
     Ok((control, matches))
 }
+/// Read-only complete Apps namespace inventory, observed twice: every NS-visible
+/// SMR/S2CR and CBAR/CBA2R plus each bank's SCTLR (smmu_inventory::observe; no
+/// TTBR, CONTEXTIDR, FSR or secure alias, no write). Printed as lossless ranges
+/// in 25-row pages with `pause` between pages, then the VMIDs and the enabled
+/// and stream-referenced banks. Only after the Apps/UFS domain is installed
+/// (power and aperture proven) and under CONFIG. Returns whether both reads agree.
+pub fn apps_inventory_report(mut pause: impl FnMut()) -> Result<bool, Error> {
+    let group = GROUPS
+        .lock()
+        .iter()
+        .find(|g| g.master == Master::Ufs && g.scope.smmu == 0x15000000 && g.scope.smmu_size == 0x80000)
+        .cloned()
+        .ok_or(Error::NotSupported)?;
+    let _configuration = CONFIG.lock();
+    if group.active.lock().is_none() || group.failed.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    power_ready(&group)?;
+    struct ReadOnly(u64);
+    impl inventory::ReadRegisters for ReadOnly {
+        fn read32(&mut self, offset: u64) -> Result<u32, inventory::Error> {
+            if offset & 3 != 0 || offset >= 0x80000 {
+                return Err(inventory::Error::Unsupported);
+            }
+            Ok(io::read32(self.0 + offset))
+        }
+    }
+    let mut reader = ReadOnly(mem::map_mmio(group.scope.smmu, group.scope.smmu_size));
+    // SAFETY: fixed FDT-admitted Apps 15000000+80000 with the installed UFS
+    // domain's power, the caller's finite guard and the sole CONFIG lock held.
+    // observe() rechecks exact IDs/control and reads only public NS words.
+    let (first, second) = unsafe {
+        inventory::observe(&mut reader).and_then(|first| inventory::observe(&mut reader).map(|second| (first, second)))
+    }
+    .map_err(handoff_error)?;
+    crate::println!("ns: inventory stable={}", first == second);
+    crate::println!("ns: page 1; S=SMR/S2CR B=CBAR/CBA2R/SCTLR");
+    let mut page = 1;
+    let mut camera = inventory::CameraPages::new(report_namespace_row, || {
+        pause();
+        page += 1;
+        crate::println!("ns: page {page}");
+    });
+    first.report(|row| camera.row(row));
+    if first != second {
+        crate::println!("ns: changed rows");
+        second.report_changes(&first, |row| camera.row(row));
+    }
+    for line in namespace_summary(&first) {
+        crate::println!("{line}");
+    }
+    Ok(first == second)
+}
+/// Compact use summary of a cached snapshot: banks per CBAR VMID (enabled
+/// count), enabled banks, and banks a valid translating stream references.
+fn namespace_summary(s: &inventory::Snapshot) -> [alloc::string::String; 3] {
+    use core::fmt::Write;
+    let mut vmids = alloc::string::String::from("ns: vmid:banks/enabled");
+    let mut seen = [false; 256];
+    for bank in s.banks {
+        let vmid = bank.vmid() as usize;
+        if seen[vmid] {
+            continue;
+        }
+        seen[vmid] = true;
+        let same = s.banks.iter().filter(|b| b.vmid() as usize == vmid);
+        let (total, enabled) = same.fold((0, 0), |(t, e), b| (t + 1, e + usize::from(b.enabled())));
+        let _ = write!(vmids, " {vmid:02x}:{total}/{enabled}");
+    }
+    let mut enabled = alloc::string::String::from("ns: enabled banks");
+    for (index, bank) in s.banks.iter().enumerate().filter(|(_, b)| b.enabled()) {
+        let _ = write!(enabled, " {index}");
+    }
+    let mut referenced = alloc::string::String::from("ns: referenced banks");
+    let mut marked = [false; inventory::BANKS];
+    for stream in s.streams.iter().filter(|st| st.translating()) {
+        marked[stream.bank()] = true;
+    }
+    for (index, _) in marked.iter().enumerate().filter(|(_, m)| **m) {
+        let _ = write!(referenced, " {index}");
+    }
+    [vmids, enabled, referenced]
+}
 fn flush(binding: Binding, diagnostic: Option<&Mutex<InstallTrace>>) -> Result<(), Error> {
     device_fence();
     io::write32(binding.cb + 0x610, binding.asid);

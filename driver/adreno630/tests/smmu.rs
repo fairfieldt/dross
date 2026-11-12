@@ -746,3 +746,50 @@ fn apps_explicit_zero_hint_is_exact_and_failed_required_bit_readback_never_rebin
     assert!(!trace().contains(&Event::Write(0x15043000, 0x10e7)));
     drop(d);
 }
+#[test]
+fn apps_inventory_is_two_read_only_public_snapshots_with_a_use_summary() {
+    let _guard = setup();
+    assert_eq!(smmu::apps_inventory_report(|| {}), Err(Error::NotSupported));
+    let d = open().unwrap();
+    hooks().lock().unwrap().events.clear();
+    CONSOLE.lock().unwrap().clear();
+    let mut pauses = 0;
+    assert_eq!(smmu::apps_inventory_report(|| pauses += 1), Ok(true));
+    let events = hooks().lock().unwrap().events.clone();
+    let mut reads = 0;
+    for e in &events {
+        match e {
+            Event::Read(p) if *p >= 0x15000000 => {
+                reads += 1;
+                let offset = p - 0x15000000;
+                // Global words, SMR/S2CR, CBAR/CBA2R and SCTLR only: never a
+                // context TTBR, CONTEXTIDR or fault register.
+                assert!(
+                    [0, 0x20, 0x24, 0x28].contains(&offset)
+                        || (0x800..0x800 + 76 * 4).contains(&offset)
+                        || (0xc00..0xc00 + 76 * 4).contains(&offset)
+                        || (0x1000..0x1000 + 45 * 4).contains(&offset)
+                        || (0x1800..0x1800 + 45 * 4).contains(&offset)
+                        || (offset >= 0x40000 && offset % 4096 == 0 && offset < 0x40000 + 45 * 4096),
+                    "read {offset:#x}"
+                );
+            }
+            // The GCC branch power check precedes any SMMU access.
+            Event::Read(_) => {}
+            other => panic!("not read-only: {other:?}"),
+        }
+    }
+    // Two complete snapshots: 4 + 2x76 + 3x45 words each.
+    assert_eq!(reads, 2 * (4 + 2 * 76 + 3 * 45));
+    let console = CONSOLE.lock().unwrap().clone();
+    assert_eq!(console[0], "ns: inventory stable=true");
+    assert!(console.iter().all(|l| l.starts_with("ns: ")), "{console:?}");
+    let tail = &console[console.len() - 3..];
+    assert_eq!(tail[0], "ns: vmid:banks/enabled 03:1/0 00:44/1");
+    assert_eq!(tail[1], "ns: enabled banks 3");
+    assert_eq!(tail[2], "ns: referenced banks 0 1 2 3");
+    assert_eq!(console[1], "ns: page 1; S=SMR/S2CR B=CBAR/CBA2R/SCTLR");
+    assert!(console.contains(&"ns: B03-03 0001f300 00000001 000000e7".to_string()));
+    assert_eq!(pauses, 0, "this small namespace fits one 25-row page");
+    drop(d);
+}
