@@ -84,3 +84,10 @@ path = "src/bin/qcom-touch-report-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "qcom-touch-contact-check"
+path = "src/bin/qcom-touch-contact-check.rs"
+required-features = ["native"]
+test = false
+bench = false
