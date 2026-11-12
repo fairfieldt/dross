@@ -53,15 +53,18 @@ impl Header {
         })
     }
     pub(crate) fn encode_command(opcode: u32, token: u32, bytes: usize, out: &mut [u8]) -> Result<()> {
+        Self::encode_service_command::<AFE>(opcode, token, bytes, out)
+    }
+    pub(crate) fn encode_service_command<const SERVICE: u8>(opcode: u32, token: u32, bytes: usize, out: &mut [u8]) -> Result<()> {
         if bytes < HEADER || bytes > MAX_PACKET || out.len() != bytes || token == 0 {
             return Err(Error::Invalid);
         }
         out[..HEADER].fill(0);
         out[0..2].copy_from_slice(&0x0250u16.to_le_bytes()); // SEQ_CMD, five words, version0
         out[2..4].copy_from_slice(&(bytes as u16).to_le_bytes());
-        out[4] = AFE;
+        out[4] = SERVICE;
         out[5] = APPS;
-        out[8] = AFE;
+        out[8] = SERVICE;
         out[9] = ADSP;
         out[12..16].copy_from_slice(&token.to_le_bytes());
         out[16..20].copy_from_slice(&opcode.to_le_bytes());

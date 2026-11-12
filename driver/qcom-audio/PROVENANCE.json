@@ -55,6 +55,18 @@
         "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/asoc/msm-dai-q6-v2.c",
         "bytes": 276102,
         "sha256": "131f964f8108a3d6dbc41f3bee7e9ca039440b1dd119f8dfa5eb3dcf0c41681d"
+      },
+      {
+        "path": "include/dsp/q6core.h",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/dsp/q6core.h",
+        "bytes": 5565,
+        "sha256": "18168db23ca93b597912b85083ac78a0a7f74a5f69d5a1758b424a7f35a710cc"
+      },
+      {
+        "path": "dsp/q6core.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/dsp/q6core.c",
+        "bytes": 33474,
+        "sha256": "1c7da4fd55b6cef13cf2352e6941a285b5ce5e51ba01dbbb6afacd18573e75d3"
       }
     ]
   },
@@ -85,6 +97,12 @@
         "path": "drivers/base/regmap/regmap-i2c.c",
         "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/base/regmap/regmap-i2c.c",
         "sha256": "6900f436ba20cd39d8413a25e86bb4d925d09aebe6647af9b998883d0a90f4b1"
+      },
+      {
+        "path": "sound/soc/qcom/qdsp6/q6core.c",
+        "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/sound/soc/qcom/qdsp6/q6core.c",
+        "bytes": 8593,
+        "sha256": "b3717216aeedb78e5440b1790c47baf13920e24cbbe9ec6824ba3190d9be0e93"
       }
     ]
   },
@@ -102,6 +120,18 @@
         "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/base/regmap/regmap-i2c.c",
         "bytes": 7474,
         "sha256": "7c55d66f3401471dc138e048ec45e36a53735641f3e6ca9a9f80d15370a6b7f6"
+      },
+      {
+        "path": "drivers/soc/qcom/peripheral-loader.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/peripheral-loader.c",
+        "bytes": 39725,
+        "sha256": "bb76e69c51781969553b08bb615e7b17cecec9bdee9857c06705bbc0a3391f2d"
+      },
+      {
+        "path": "drivers/soc/qcom/subsys-pil-tz.c",
+        "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/subsys-pil-tz.c",
+        "bytes": 31442,
+        "sha256": "b796b665e1093bad1ceb55cb4cff54376a807875689d26260eff5140f2806fa4"
       }
     ]
   }

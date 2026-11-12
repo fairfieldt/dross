@@ -346,6 +346,7 @@ name = "qcom-audio"
 version = "0.1.0"
 dependencies = [
  "qcom-geni",
+ "qcom-mdt",
 ]
 
 [[package]]
@@ -354,6 +355,10 @@ version = "0.1.0"
 dependencies = [
  "oscar-desktop",
 ]
+
+[[package]]
+name = "qcom-mdt"
+version = "0.1.0"
 
 [[package]]
 name = "quote"

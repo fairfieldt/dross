@@ -2,10 +2,12 @@
 //! SDM845 APR/AFE wire protocol and OnePlus6 MAX98927 transport foundations.
 //! No constructor maps hardware, enables a clock/rail, boots ADSP or plays audio.
 #![cfg_attr(not(test), no_std)]
+pub mod adsp;
 pub mod afe;
 pub mod apr;
 pub mod max98927;
 pub mod native;
+pub mod q6core;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

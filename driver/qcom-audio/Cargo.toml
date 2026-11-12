@@ -6,3 +6,4 @@ license = "GPL-2.0-only"
 
 [dependencies]
 qcom-geni = { path = "../qcom-geni" }
+qcom-mdt = { path = "../qcom-mdt" }

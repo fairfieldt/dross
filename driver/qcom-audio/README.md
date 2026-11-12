@@ -6,6 +6,8 @@
 - `afe`: in-band SET_PARAM_V2 I2S payload and acknowledged configuration/stop states. The speaker constructor selects 48 kHz, 16-bit stereo slots, SD1 and internal word-select. `Configured` means the AFE command ACKed, not that clocks, route or speaker playback work. Start returns Unsupported.
 - `max98927`: fixed address 0x3a, BE16 register index/8-bit data; readonly revision and inherited enable state. Serial-format setup requires both global and amp enables already zero, preserves unrelated bits and verifies every write. No reset, power-stage enable, gain, boost, DSM or calibration writes.
 - `native`: actual adapter into the tested `qcom-geni` FIFO controller. It retains register, clock/pin/supply owners before the first GENI write, including admission failures. Unsafe construction requires a real admitted platform owner; flags and raw addresses do not qualify.
+- `adsp`: exact OEM Hexagon image geometry, using the common `qcom-mdt` parser. The non-LOAD hash stays private metadata; only the thirteen PT_LOAD ranges enter the plan, including zero-file BSS. The fixed 96-byte ADSP AOP packet is data for the sole shared mailbox owner, not another mailbox implementation.
+- `q6core`: one read-only GET_STATE packet and a bounded response reducer. It preserves the raw AVCS value; an ACK, ACCEPTED, event or unsupported query never substitutes for a state response. It opens no transport and grants no ADSP lifecycle authority.
 
 Owners are retained until reset. There is no automatic retry, release/off sequence, new RSC writer, QMP link or SMEM backend. ADSP will share the kernel AOP/QMP broker being built for MSS.
 
@@ -34,6 +36,27 @@ cargo build --manifest-path driver/Cargo.toml -p qcom-audio --lib --target aarch
 python3 driver/qcom-audio/tools/fetch-references.py target/phone-audio/reference
 python3 driver/qcom-audio/tools/wire-oracle.py --reference target/phone-audio/reference/r11 --build target/phone-audio/oracle-r11
 python3 driver/qcom-audio/tools/wire-oracle.py --reference target/phone-audio/reference/linux --build target/phone-audio/oracle-linux
+python3 driver/qcom-audio/tools/core-wire-oracle.py --reference target/phone-audio/reference/r11 --out target/phone-audio/core-oracle
 ```
 
 The oracle compiles original pinned C struct definitions, asserts sizes/offsets and compares all 68 emitted packet bytes with the Rust endpoint. Host models cover mismatched ACKs, error status, partial send, clock reversal/stall, active amplifier refusal, readback failures and owner retention. These checks provide no physical audio validation. Delete generated task outputs when their last consumer ends.
+
+For the ADSP image comparison, supply the exact public OTA directory containing
+`adsp.mdt` and `adsp.b00` through `adsp.b13`. Integrity pins are in
+`ADSP-FIRMWARE.json`. Fetch the common MDT references using
+`driver/qcom-mdt/UPSTREAM.json`, then run:
+
+```sh
+python3 driver/qcom-audio/tools/check-adsp-image.py \
+  --reference target/phone-audio/mdt-reference \
+  --r11-loader target/phone-audio/reference/platform/drivers/soc/qcom/peripheral-loader.c \
+  --firmware target/phone-audio/firmware --out target/phone-audio/image-oracle
+```
+
+This executes the original Linux metadata/segment loader against host memory,
+compares all 26 MiB and checks guard canaries, malformed inputs and BSS. It also
+compiles the original R11 AOP message function. Structural parsing does not
+authenticate signed bytes or authorize overwriting a warm ADSP reservation.
+Native writes require separately reviewed actual PAS1 quiescence, power,
+allocator and independent recovery custody. No PAS1 or audio hardware call has
+been added by these helpers.
