@@ -171,6 +171,18 @@ impl Endpoint {
     pub fn state(&self) -> State {
         self.state
     }
+    /// Features after VERSION negotiation (or those still offered).
+    pub fn features(&self) -> u32 {
+        self.features
+    }
+    /// The remote acknowledged our OPEN.
+    pub fn open_acked(&self) -> bool {
+        self.open_acked
+    }
+    /// Remote intents not in use: send admission only, not delivery.
+    pub fn free_remote_intents(&self) -> usize {
+        self.remote_intents.iter().filter(|i| !i.in_use).count()
+    }
     /// All outgoing intents received their actual matching command6/14. This
     /// is GLINK completion, not a QMI/media ACK or permission to reclaim memory.
     pub fn tx_drained(&self)->bool{
