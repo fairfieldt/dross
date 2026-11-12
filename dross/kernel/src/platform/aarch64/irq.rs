@@ -215,10 +215,10 @@ pub(crate) fn audit_cutoff_fault(test: &str) -> ! {
             // The first sync entry tags this unmapped CPU pointer; its marker
             // load causes an actual second data abort. Nested entry must stop
             // before another load or any stack access. No return is possible.
-            unsafe { core::arch::asm!("msr tpidr_el1, {bad}", "brk #0x692", bad=in(reg)0x1000u64, options(noreturn)); }
+            unsafe { core::arch::asm!("mov x9, sp", "mrs x10, daif", "msr tpidr_el1, {bad}", "brk #0x692", bad=in(reg)0x1000u64, options(noreturn)); }
         }
         let _previous = crate::cpu::cutoff_enter();
         if test == "window" { mask_fiq(false); }
-        unsafe { core::arch::asm!("brk #0x693", options(noreturn)); }
+        unsafe { core::arch::asm!("mov x9, sp", "mrs x10, daif", "brk #0x693", options(noreturn)); }
     })
 }
