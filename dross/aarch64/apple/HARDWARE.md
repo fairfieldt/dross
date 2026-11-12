@@ -254,6 +254,13 @@ Remaining baseline acceptance:
   workload again fails its120s bound. A bounded receive-before-poll candidate
   is being tested; selected-request gains alone cannot qualify it. CPU damage
   remains the production path and GPU applications retain hardware rendering.
+  The AGX owner then slept a fixed 1 ms between passes, so every GPU call
+  waited for the next pass. With each endpoint bound to the owner's wakeup
+  (`m2/display` d813c8d3), the same Native85 packet runs the damage candidate
+  at 135.6 ms per frame instead of 409.0 ms (918 instead of 363 frames in
+  120 s); sync calls return in about 50 µs. Each whole-window frame is still
+  87 serialized hardware jobs, so the candidate stays rejected.
+  Evidence: `results/apple-m2/m2-display/agxd-wake/native-wake-1/`.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
