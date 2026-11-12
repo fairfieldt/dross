@@ -20,18 +20,21 @@ use spin::Mutex;
 pub enum Mode {
     Low(Low),
     Protected(Core),
+    /// Native J413 bring-up: one bounded high window, cut at its deadline,
+    /// on REVOKE or on owner loss. RENEW is refused, so it never extends.
+    MutedInit(Core),
 }
 impl<A: LowActuator> EpochControl<A> for Mode {
     fn prepare_epoch(&mut self, owner: u64, io: &mut A) -> Result<Epoch, Error> {
         match self {
             Self::Low(s) => s.prepare_epoch(owner, io),
-            Self::Protected(s) => s.prepare_epoch(owner, io),
+            Self::Protected(s) | Self::MutedInit(s) => s.prepare_epoch(owner, io),
         }
     }
     fn owner_lost(&mut self, owner: u64, e: Epoch, io: &mut A) -> Result<bool, Error> {
         match self {
             Self::Low(s) => s.owner_lost(owner, e, io),
-            Self::Protected(s) => s.owner_lost(owner, e, io),
+            Self::Protected(s) | Self::MutedInit(s) => s.owner_lost(owner, e, io),
         }
     }
 }
@@ -39,7 +42,7 @@ impl Mode {
     fn deadline(&self) -> Option<u64> {
         match self {
             Self::Low(s) => s.deadline(),
-            Self::Protected(s) => s.deadline(),
+            Self::Protected(s) | Self::MutedInit(s) => s.deadline(),
         }
     }
     fn action(
@@ -53,7 +56,7 @@ impl Mode {
         match (self, op) {
             (Self::Low(s), abi::LOW_CHECK) => s.arm(epoch, io),
             (Self::Low(s), abi::REVOKE) => s.revoke(io),
-            (Self::Protected(s), abi::BEGIN_MUTED_INIT) => s
+            (Self::Protected(s) | Self::MutedInit(s), abi::BEGIN_MUTED_INIT) => s
                 .begin_muted_init(owner, epoch, io)
                 .and_then(|r| r.deadline_ns.ok_or(Error::Timer)),
             (Self::Protected(s), abi::RENEW) => {
@@ -76,7 +79,9 @@ impl Mode {
                 )
                 .and_then(|r| r.deadline_ns.ok_or(Error::Timer))
             }
-            (Self::Protected(s), abi::REVOKE) => s.revoke(owner, epoch, io).map(|r| r.observed_ns),
+            (Self::Protected(s) | Self::MutedInit(s), abi::REVOKE) => {
+                s.revoke(owner, epoch, io).map(|r| r.observed_ns)
+            }
             _ => Err(Error::Unqualified),
         }
     }
@@ -85,7 +90,7 @@ impl Mode {
             Self::Low(s) => {
                 let _ = s.timer(io, entry, irq_entry_ns);
             }
-            Self::Protected(s) => {
+            Self::Protected(s) | Self::MutedInit(s) => {
                 let _ = s.timer_irq(io);
             }
         }
@@ -93,7 +98,7 @@ impl Mode {
     fn snapshot(&self, io: &impl LowActuator) -> abi::Snapshot {
         match self {
             Self::Low(s) => s.snapshot(io),
-            Self::Protected(s) => {
+            Self::Protected(s) | Self::MutedInit(s) => {
                 let mut r = abi::Snapshot::default();
                 r.version = abi::VERSION;
                 r.armed_deadline_ns = s.deadline().unwrap_or(0);
@@ -107,6 +112,20 @@ impl Mode {
                 };
                 r.error = s.fault().map_or(0, super::low::error_code);
                 (r.low_writes, r.high_writes) = io.counts();
+                r.armed_ns = s.init_high_ns();
+                if let Some(c) = s.last_cut() {
+                    r.last_deadline_ns = c.deadline_ns.unwrap_or(0);
+                    r.low_started_ns = c.started_ns;
+                    r.low_completed_ns = c.observed_ns;
+                    // reserved[0]: 1 expired, 2 owner lost, 3 revoke, 4 reset, 5 fault.
+                    r.reserved[0] = match c.reason {
+                        core::Reason::Expired => 1,
+                        core::Reason::OwnerLost => 2,
+                        core::Reason::Revoke => 3,
+                        core::Reason::Reset => 4,
+                        core::Reason::Fault => 5,
+                    };
+                }
                 r
             }
         }

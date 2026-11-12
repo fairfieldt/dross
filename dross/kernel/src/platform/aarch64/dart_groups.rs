@@ -11,6 +11,7 @@ use dross_abi::Error;
 pub(super) enum Master {
     Usb { controller: u64, power: u64 },
     Asc { control: u64 },
+    Admac { power: u64 },
     /// A coprocessor iBoot left running on its own tables. The domain keeps
     /// those tables and maps only inside `window`, in second-level slots it adds.
     AdoptedAsc { control: u64, window: (u64, u64) },
@@ -80,6 +81,11 @@ pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, E
 pub fn register_adopted_asc(control: u64, stream: (u64, u32), irq: u32, window: (u64, u64),
     devices: Vec<(u64, u64, u64)>) -> Result<u64, Error> {
     register_group_with(Master::AdoptedAsc { control, window }, alloc::vec![stream], irq, devices)
+}
+/// ADMAC on the SIO DART. `power` is the sio_adma PMGR word: translation is
+/// installed only while ADMAC is unpowered, so no inherited channel is running.
+pub fn register_admac(power: u64, stream: (u64, u32), irq: u32) -> Result<u64, Error> {
+    register_group(Master::Admac { power }, alloc::vec![stream], irq)
 }
 fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
     register_group_with(master, streams, irq, Vec::new())

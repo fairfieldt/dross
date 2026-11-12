@@ -92,3 +92,17 @@ def relocate(modules, configuration, names=APPLE_SERVICES):
 def manifest(modules, names=APPLE_SERVICES):
     return {name: {'root_path': '/' + PREFIX + name, 'elf': inspect(modules[name])}
             for name in names}
+
+
+def has_service(entries, name):
+    """Whether an unpacked bundle starts NAME: as a boot module, or relocated into its root by relocate()."""
+    if name in entries:
+        return True
+    if name not in APPLE_SERVICES or 'rootfs.tar' not in entries or 'init.conf' not in entries:
+        return False
+    with tarfile.open(fileobj=io.BytesIO(entries['rootfs.tar']), mode='r:') as root:
+        member = next((m for m in root.getmembers() if m.name.removeprefix('./') == PREFIX + name), None)
+        if member is None or not member.isfile() or member.size == 0:
+            return False
+    return any(words[:2] in (['native', '/' + PREFIX + name], ['native-check', '/' + PREFIX + name])
+               for words in (line.split() for line in entries['init.conf'].decode(errors='replace').splitlines()))

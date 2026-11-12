@@ -3,6 +3,7 @@ mod board;
 mod devices;
 mod map;
 mod watchdog;
+pub(crate) mod cpufreq;
 #[cfg(feature = "apple-restart-qualification")]
 mod restart_qualification;
 mod gpu;
@@ -12,6 +13,7 @@ mod pcie_inventory;
 mod ans_inventory;
 mod audio;
 mod audio_transport;
+mod audio_playback;
 pub(crate) mod audio_cutoff;
 mod pinctrl;
 mod pcie_link_inventory;
@@ -28,7 +30,7 @@ mod memory;
 pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
-pub use devices::{physical_dma_supported, resources as boot_resources};
+pub use devices::{physical_dma_below_4g, physical_dma_supported, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
 use crate::{

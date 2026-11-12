@@ -358,18 +358,31 @@ budget-only case still hit a VmDestroy drain timeout and was insufficient alone.
   audio/power run timed out without output; the controlled power repeat passed
   all four probes. Its cause remains unknown.
 - [ ] CPU frequency and idle states, P/E-core policy, and GPU clocks/power domains.
+  The kernel now drives both CPU clusters' performance states (Linux's
+  apple-soc-cpufreq layout): lowest state when a cluster's CPUs all halt,
+  otherwise its busiest CPU with headroom, up to 3.504 GHz on P (m1n1 left
+  1.968 GHz). A fixed eight-thread load plus SMC restart takes 30.5 s instead of
+  34.5 s, twice each. Evidence: `power-cpufreq/`. Idle power, sustained clocks,
+  deeper idle states and GPU clocks remain open.
 - [ ] Thermal sensor interpretation and policy, with measured idle and load behavior.
 - [x] Read-only current lid state through the sole SMC owner and common OPWR
   interface. Actual MSLD metadata is one-byte `ui8 ` with flags `0xd0`; two
   independent clients read the open lid and reuse a connection after a consumed
   timeout. All four SSH captures and watchdog recovery pass.
 - [ ] Physical lid transitions/notifications, power-button events, wake sources
-  and user-visible power policy. New SMC/MTP startup and lid-query coexistence
+  and user-visible power policy. SMC notifications (`NTAP=1`) now carry power
+  button and lid events to powerd; a button press ends the session with its
+  configured power action. Waiting for an attended run. New SMC/MTP startup and lid-query coexistence
   pass in the combined desktop; a fresh physical input matrix is still open.
 - [ ] Coordinated suspend/resume across cores, timers, interrupts, memory
   translation, firmware services and all active device owners.
-- [ ] Real shutdown/power-off and normal restart. The current watchdog reset
-  is a development recovery path, not power-off support.
+- [x] Normal restart through the SMC at the end of a session. init finishes the
+  disks, then powerd asks the sole SMC owner for Linux's `MBSE=rest`, `phra`.
+  With a 20 s session, hallow returns to m1n1 after 27.5 s and 27.6 s; the
+  kernel watchdog path on the same Image takes 37.7 s. Evidence:
+  `power-smc-session/` under the run's primary results.
+- [ ] Power-off (`MBSE=offw`, `off1`) is implemented on the same route and
+  waits for an attended run. The watchdog reset remains the fallback.
 - [ ] RTC-backed UTC and time continuity across sleep and independent boot.
   Tethered loading currently supplies UTC from pinkerton.
 
@@ -461,6 +474,28 @@ under the run's primary results.
   pass; the paired normal control has no private marker. This is one observed
   software/register event, not electrical mute or a worst-case timing bound.
   Physical stack, High, paging, SError and remote-Gate behavior remain open.
+- [x] Codec identification inside a bounded kernel muted-init window. Native89
+  raises AP88 through the new `apple-audio-muted-init` capsule (one window per
+  boot, no RENEW) with NCO, MCA and ADMAC unpowered. All four amplifiers
+  (`0x38/0x39/0x3b/0x3c`) answer by +19.2 ms with REV_ID `0x30` and PWR_CTRL
+  `0x1a` (software shutdown). Without a REVOKE, the kernel's deadline cut starts
+  0.5µs after the deadline and reads AP88 back low 4.7µs after it. Four captures
+  and recovery pass. These are register observations, not acoustic or electrical
+  mute timing. Evidence: `audio/muted-init-native-1/acceptance.json`.
+- [x] SN012776 muted initialization inside the AP88 window. Native103 applies
+  the pinned Linux probe sequence (software reset, interrupt masks, J413 I/V
+  sense slots, brown-out source and presets, six Apple quirks) to all four
+  amplifiers by +107 ms; each reads back PWR_CTRL `0x9a` (software shutdown)
+  and its sense slots. The kernel cut follows the deadline by 4.2µs. Evidence:
+  `audio/muted-init-native-4/acceptance.json`.
+- [x] Silent speaker transport with AP88 held low. With the on-request
+  `apple-audio-playback` capsule, Native98 installs SIO DART stream 2
+  translation while ADMAC is unpowered, runs NCO1 at 12.288 MHz, powers MCA1
+  and routes both speaker BE ports to FE cluster 1. ADMAC channel 4 streams a
+  zeroed 4 × 16 KiB ring: 28 periods in 300 ms, no errors, 10.666 ms per period
+  (48.00 kHz); report counters advance 256,000 ticks of 24 MHz per period. The
+  amplifiers stay in hardware shutdown throughout. Audio boots use the bundle's
+  RAM root and wired SSH only. Evidence: `audio/transport-native-3/acceptance.json`.
 - [ ] Apple audio transport/DMA, clocking and codec control, adapted to native
   audio services rather than the existing Intel HDA hardware backend.
 - [ ] Headphone output, jack detection/routing and volume.
@@ -525,11 +560,15 @@ current PrivateDma WRITE authority also permits explicit reclaim. These are
 engineering constraints under the agreed retain-on-uncertainty policy.
 The RAM-only permanent16KiB RootPin and authenticated PMGR enrollment paths now
 pass CPU qualification. Native81 refuses in the preceding deny advance with
-call error `-12`, cached phase12/error5 and zero attempted stores; it captures no
-enrollment generation. Four complete logs and recovery pass. The refusal cause
-remains under investigation; DART publication, translation and DMA activation
-are unavailable. Evidence: `audio/sio-enrollment-native-1/acceptance.json` under
-the run's primary results.
+call error `-12`, cached phase12/error5 (first-scan Admission) and zero attempted
+stores. Its `ceef44af` binary predates the cached-admission decoder, so the
+refused word is unrecoverable. Native86 boots the `1fc915f6` packet, which has the
+decoder: the deny reaches phase11 after169 advances, both enrollment generations
+complete (944 loads, 16KiB root, zero stores) and ADMAC powers with RO sizes
+16,384. The refusal did not recur; treat it as an intermittent first-scan
+admission that the decoder will name if it returns. DART publication, translation
+and DMA activation remain unavailable. Evidence: `audio/sio-enrollment-native-1/`
+and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results.
 
 ## Internal storage
 
