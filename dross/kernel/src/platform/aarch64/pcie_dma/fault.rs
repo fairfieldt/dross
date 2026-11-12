@@ -31,6 +31,7 @@ impl<I:Io>Fault<I>{
  /// last fixed safe-MMIO check precedes AIC arming under its separate Gate.
  pub fn qualify(&self)->Result<(),Error>{
   let mut s=self.state.lock();if s.closed||self.scope.poisoned(){return Err(Error::AccessDenied)}
+  Self::safe(&mut s.io)?;if s.io.dart(0x104)?!=0{return Err(Error::Busy)}
   Self::safe(&mut s.io)?;if s.io.dart(0x100)?&(1<<31)!=0{return Err(Error::Busy)}
   Self::safe(&mut s.io)?;s.qualified=true;Ok(())
  }

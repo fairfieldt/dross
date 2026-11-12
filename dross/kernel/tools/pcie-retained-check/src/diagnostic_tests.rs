@@ -15,9 +15,21 @@ impl old::Backend for Cpu{
  fn barrier(&mut self){new::Backend::barrier(self)}
  fn contiguous(m:&Arc<Memory>,o:u64,l:u64)->Option<u64>{<Self as new::Backend>::contiguous(m,o,l)}
 }
-#[test]fn actual365_control_and_diagnostic_have_identical_admission_reads_stores_and_custody(){
- for case in 0..15{let(cpu,d,a)=diagnostic_setup(case);let mut candidate=new::Engine::new(cpu,new::J413);let result=candidate.claim(&new::Lease::new(7,1));let trace=diagnostic_observed(&d);let used=a.stats()[0];
-  let(cpu,d,a)=diagnostic_setup(case);let mut baseline=old::Engine::new(cpu,old::J413);let control=baseline.claim(&old::Lease::new(7,1));assert_eq!(result,control,"case{case}");assert_eq!(trace,diagnostic_observed(&d),"all MMIO reads/stores and clock calls case{case}");assert_eq!(used,a.stats()[0],"account custody case{case}");
+// The successor intentionally adds one guarded ERROR_MASK read per reached
+// Snapshot. Normalize only that exact 15-anchor/read/15-anchor sequence and
+// its 62 clock calls; immutable365 is still executed without source changes.
+fn without_zero_mask_reads(mut t:(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64))->(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64){
+ let anchors=[new::Register::Power(0x198),new::Register::Power(0x1a8),new::Register::Power(0x348),new::Register::Power(0x400),new::Register::Port(0x800),new::Register::Port(0x804),new::Register::Port(0x814),new::Register::Port(0x208),new::Register::Config(0,0),new::Register::Config(0,4),new::Register::Config(0x100,0),new::Register::Config(0x100,4),new::Register::Config(0x101,0),new::Register::Config(0x101,4),new::Register::Config(0,0x18)];
+ assert_eq!(t.2[0x104/4],0,"the old/new matrix covers unchanged zero-mask states only");
+ while let Some(i)=t.0.iter().position(|r|*r==new::Register::Dart(0x104)){
+  assert!(i>=15&&i+16<=t.0.len());assert_eq!(&t.0[i-15..i],&anchors);assert_eq!(&t.0[i+1..i+16],&anchors);
+  t.0.drain(i-15..i+16);t.3=t.3.checked_sub(62).unwrap();
+ }
+ t
+}
+#[test]fn actual365_control_preserves_prior_trace_besides_new_guarded_zero_mask_read(){
+ for case in 0..15{let(cpu,d,a)=diagnostic_setup(case);let mut candidate=new::Engine::new(cpu,new::J413);let result=candidate.claim(&new::Lease::new(7,1));let trace=without_zero_mask_reads(diagnostic_observed(&d));let used=a.stats()[0];
+  let(cpu,d,a)=diagnostic_setup(case);let mut baseline=old::Engine::new(cpu,old::J413);let control=baseline.claim(&old::Lease::new(7,1));assert_eq!(result,control,"case{case}");let original=diagnostic_observed(&d);assert!(trace==original,"only the exact guarded mask read may differ, case{case}: reads {} vs {}, clocks {} vs {}",trace.0.len(),original.0.len(),trace.3,original.3);assert_eq!(used,a.stats()[0],"account custody case{case}");
  }
 }
 #[test]fn root_status_change_during_absent_scan_remains_busy_with_distinct_cached_manifests(){

@@ -33,3 +33,9 @@ fn stats(h:&Arc<spin::Mutex<Hardware>>)->(usize,usize,usize){let h=h.lock();(h.r
  // CPU unwind checks memory publication only. Native abort may stop the
  // machine with its Gate held; no native recovery/export claim follows.
 }
+
+#[test]fn every_nonzero_error_mask_blocks_final_qualification_without_writes(){
+ for mask in (0..32).map(|bit|1u32<<bit).chain([u32::MAX,0x80000001,0x55555555]){
+  let(_,f,h,_)=setup();h.lock().dart[0x104/4]=mask;assert_eq!(f.qualify(),Err(Error::Busy));assert!(!f.state.lock().qualified);assert_eq!(h.lock().n,0);assert_eq!(h.lock().dart[0x104/4],mask);
+ }
+}
