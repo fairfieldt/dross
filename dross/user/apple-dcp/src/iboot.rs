@@ -50,8 +50,10 @@ pub fn set_power(on: bool, out: &mut [u8]) -> Result<usize, Error> {
 /// The response payload in the receive buffer, `len` bytes as the reply reports.
 pub fn response(rx: &[u8], len: usize) -> Result<&[u8], Error> {
     let rx = rx.get(..len).ok_or(Error::Bounds)?;
+    // SetPower's reply on hallow is shorter than a header: no payload. m1n1
+    // reads only the command's return code, so accept it.
     if rx.len() < RX_HEADER {
-        return Err(Error::Bounds);
+        return Ok(&[]);
     }
     let declared = u32::from_le_bytes(rx[4..8].try_into().unwrap()) as usize;
     // The declared length covers the header; never trust it past the reply.
@@ -298,6 +300,10 @@ mod tests {
             }
         );
         assert!(hpd(response(&rx, 12).unwrap()).is_err());
+        // A reply without a header has no payload (SetPower on hallow).
+        assert_eq!(response(&rx, 0).unwrap(), &[] as &[u8]);
+        assert_eq!(response(&rx, 4).unwrap(), &[] as &[u8]);
+        assert!(response(&rx, 65).is_err());
 
         let mut p = [0u8; 4 + 2 * MODE];
         p[..4].copy_from_slice(&2u32.to_le_bytes());
