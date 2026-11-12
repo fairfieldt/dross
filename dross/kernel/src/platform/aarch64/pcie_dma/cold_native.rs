@@ -50,3 +50,11 @@ pub fn topology<I:Io>(controller:&Controller<I>,c:&ColdContext,not_before:u64)
     if !crate::iommu::pcie_reserved_exclusive(){controller.close();return Err(Error::AccessDenied)}
     controller.topology(c,not_before)
 }
+
+/// Owner-callable candidate; production callers do not invoke this prefix.
+pub fn passive1<I:Io>(controller:&Controller<I>,c:&ColdContext,not_before:u64)
+    ->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{
+    let _p=caller(c)?;
+    if !crate::iommu::pcie_reserved_exclusive(){controller.close();return Err(Error::AccessDenied)}
+    controller.passive1(c,not_before)
+}
