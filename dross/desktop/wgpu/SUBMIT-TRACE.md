@@ -51,3 +51,16 @@ Run summarize-submit-trace.py on Root's later complete lossless log. It reports
 workload/session failure independently of trace completeness and never emits an
 adoption verdict. Missing captures, overflow, missing samples or request phases
 are diagnostic nonpasses. Root reviews the immutable pin with2009 before hardware.
+
+The successor format is version2. Each selected callback binds a monotonically
+numbered context token to its exact owner ThreadId and thread-local token. Scope
+and callback guards are !Send/!Sync. Every scope creation/completion and submission
+ordinal checks that binding. Foreign-thread attempts never enter the owner's
+records or advance its submission count; foreign/stale counters make analysis
+fail. There is no implicit worker-thread attribution or token propagation.
+
+Each selected sample must include native ioctl and existing Submit RPC coverage
+inside every raw Vulkan submission, with all five correlated nested RPC phases.
+Missing all native records, orphan phases, foreign/stale counters and context-token
+mismatch are explicit rejection controls. A concurrent CPU discriminator verifies
+foreign calls preserve their result while recording no owner-attributed event.

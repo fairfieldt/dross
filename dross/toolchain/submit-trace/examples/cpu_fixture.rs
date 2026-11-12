@@ -12,24 +12,24 @@ fn main() {
             {
                 let _vk = scope(Kind::RawVkSubmit, 0, 0);
                 let _ioctl = scope(Kind::Ioctl, 0x4040, 0);
-                let _rpc = scope(Kind::Rpc, 11, request);
+                let _rpc = scope(Kind::Rpc, 15, request);
                 {
-                    let _phase = scope(Kind::RpcPrepare, 11, request);
+                    let _phase = scope(Kind::RpcPrepare, 15, request);
                 }
                 {
-                    let _phase = scope(Kind::ExchangePrepare, 11, request);
+                    let _phase = scope(Kind::ExchangePrepare, 15, request);
                 }
                 let result: Result<(), u32> = {
-                    let _phase = scope(Kind::ExchangeRoundtrip, 11, request);
+                    let _phase = scope(Kind::ExchangeRoundtrip, 15, request);
                     original_calls += 1;
                     Err(7)
                 };
                 assert_eq!(result, Err(7));
                 {
-                    let _phase = scope(Kind::ExchangeReply, 11, request);
+                    let _phase = scope(Kind::ExchangeReply, 15, request);
                 }
                 {
-                    let _phase = scope(Kind::RpcReply, 11, request);
+                    let _phase = scope(Kind::RpcReply, 15, request);
                 }
             }
             {

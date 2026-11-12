@@ -5,6 +5,7 @@ use std::sync::{
     Mutex,
 };
 use std::time::Instant;
+use std::{cell::Cell, marker::PhantomData, rc::Rc, thread::ThreadId};
 
 pub const CAPACITY: usize = 8192;
 #[repr(u16)]
@@ -28,10 +29,18 @@ pub enum Class {
     Cell = 1,
     Whole = 2,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Context {
+    id: u64,
+    sample: usize,
+    owner: ThreadId,
+}
+
 /// Numeric metadata only. No pointer, payload, descriptor, path or error string.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Event {
     pub sample: u16,
+    pub context: u64,
     pub submission: u16,
     pub kind: u16,
     pub op: u32,
@@ -43,6 +52,7 @@ pub struct Event {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
     pub frame: u64,
+    pub context: u64,
     pub class: u16,
     pub complete: bool,
     pub submissions: u16,
@@ -52,10 +62,12 @@ pub struct Store {
     pub events: [Event; CAPACITY],
     pub len: usize,
     pub dropped: u64,
+    pub foreign: u64,
+    pub stale: u64,
     pub samples: [Sample; 2],
     pub count: usize,
     next: u64,
-    active: Option<usize>,
+    active: Option<Context>,
     origin: Option<Instant>,
     submission: u16,
     seen: [u8; 2],
@@ -65,6 +77,7 @@ impl Store {
         Self {
             events: [Event {
                 sample: 0,
+                context: 0,
                 submission: 0,
                 kind: 0,
                 op: 0,
@@ -75,8 +88,11 @@ impl Store {
             }; CAPACITY],
             len: 0,
             dropped: 0,
+            foreign: 0,
+            stale: 0,
             samples: [Sample {
                 frame: 0,
+                context: 0,
                 class: 0,
                 complete: false,
                 submissions: 0,
@@ -109,12 +125,17 @@ impl Store {
         self.count += 1;
         self.samples[at] = Sample {
             frame,
+            context: at as u64 + 1,
             class: class as u16,
             complete: false,
             submissions: 0,
             eligible: self.seen[class_index],
         };
-        self.active = Some(at);
+        self.active = Some(Context {
+            id: at as u64 + 1,
+            sample: at,
+            owner: std::thread::current().id(),
+        });
         self.origin = Some(origin);
         self.submission = 0;
         true
@@ -135,6 +156,11 @@ impl Default for Store {
 }
 static STORE: Mutex<Store> = Mutex::new(Store::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+thread_local! { static THREAD_CONTEXT: Cell<Option<u64>> = const {Cell::new(None)}; }
+fn owns(context: Context) -> bool {
+    THREAD_CONTEXT.with(Cell::get) == Some(context.id)
+        && std::thread::current().id() == context.owner
+}
 fn state() -> std::sync::MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -152,18 +178,26 @@ pub fn begin_callback(frame: u64, rects: &[(u32, u32)]) -> Option<Callback> {
         [(640, 480)] => Class::Whole,
         _ => return None,
     };
-    if !state().select(frame, class, Instant::now()) {
-        return None;
-    }
+    let context = {
+        let mut s = state();
+        if !s.select(frame, class, Instant::now()) {
+            return None;
+        }
+        s.active.unwrap()
+    };
+    THREAD_CONTEXT.with(|slot| slot.set(Some(context.id)));
     ACTIVE.store(true, Ordering::Release);
     Some(Callback {
         scope: Some(scope(Kind::Callback, 0, 0)),
         complete: false,
+        context,
     })
 }
+// The contained Scope is deliberately !Send/!Sync; a callback cannot migrate.
 pub struct Callback {
     scope: Option<Scope>,
     complete: bool,
+    context: Context,
 }
 impl Callback {
     pub fn finish(mut self) {
@@ -173,32 +207,52 @@ impl Callback {
 impl Drop for Callback {
     fn drop(&mut self) {
         drop(self.scope.take());
-        ACTIVE.store(false, Ordering::Release);
         let mut s = state();
-        if let Some(at) = s.active.take() {
-            s.samples[at].complete = self.complete
+        if s.active == Some(self.context) && owns(self.context) {
+            s.samples[self.context.sample].complete = self.complete;
+            s.active = None;
+            ACTIVE.store(false, Ordering::Release);
+            THREAD_CONTEXT.with(|slot| slot.set(None));
+        } else {
+            s.stale = s.stale.saturating_add(1)
         }
     }
 }
 pub struct Scope {
-    event: Option<(Event, Instant)>,
+    event: Option<(Event, Instant, Context)>,
+    // Prevent moving a live observation to another thread. No Rc is allocated.
+    _owner: PhantomData<Rc<()>>,
+}
+impl Scope {
+    fn empty() -> Self {
+        Self {
+            event: None,
+            _owner: PhantomData,
+        }
+    }
 }
 pub fn scope(kind: Kind, op: u32, request: u64) -> Scope {
     if !ACTIVE.load(Ordering::Acquire) {
-        return Scope { event: None };
+        return Scope::empty();
     }
     let now = Instant::now();
     let mut s = state();
-    let Some(at) = s.active else {
-        return Scope { event: None };
+    let Some(context) = s.active else {
+        return Scope::empty();
     };
+    if !owns(context) {
+        // Do not guess attribution for Mesa workers or other calling threads.
+        s.foreign = s.foreign.saturating_add(1);
+        return Scope::empty();
+    }
     let origin = s.origin.unwrap();
     let id = s.next;
     s.next = s.next.saturating_add(1);
     Scope {
         event: Some((
             Event {
-                sample: at as u16,
+                sample: context.sample as u16,
+                context: context.id,
                 submission: s.submission,
                 kind: kind as u16,
                 op,
@@ -208,14 +262,21 @@ pub fn scope(kind: Kind, op: u32, request: u64) -> Scope {
                 end_ns: 0,
             },
             origin,
+            context,
         )),
+        _owner: PhantomData,
     }
 }
 impl Drop for Scope {
     fn drop(&mut self) {
-        if let Some((mut event, origin)) = self.event.take() {
+        if let Some((mut event, origin, context)) = self.event.take() {
             event.end_ns = ns(origin, Instant::now());
-            state().observe(event);
+            let mut s = state();
+            if s.active == Some(context) && owns(context) {
+                s.observe(event)
+            } else {
+                s.stale = s.stale.saturating_add(1)
+            }
         }
     }
 }
@@ -223,9 +284,11 @@ impl Drop for Scope {
 pub fn submission(kind: u32) -> Scope {
     if ACTIVE.load(Ordering::Acquire) {
         let mut s = state();
-        if let Some(at) = s.active {
-            s.submission = s.submission.saturating_add(1);
-            s.samples[at].submissions = s.submission;
+        if let Some(context) = s.active {
+            if owns(context) {
+                s.submission = s.submission.saturating_add(1);
+                s.samples[context.sample].submissions = s.submission;
+            }
         }
     }
     scope(Kind::Submission, kind, 0)
@@ -237,28 +300,29 @@ pub fn emit() {
         !ACTIVE.load(Ordering::Acquire),
         "trace emission during active callback"
     );
-    let (count, len, dropped) = {
+    let (count, len, dropped, foreign, stale) = {
         let s = state();
-        (s.count, s.len, s.dropped)
+        (s.count, s.len, s.dropped, s.foreign, s.stale)
     };
-    eprintln!("submit-trace: version=1 samples={count} records={len} dropped={dropped} capacity={CAPACITY}");
+    eprintln!("submit-trace: version=2 samples={count} records={len} dropped={dropped} capacity={CAPACITY} foreign={foreign} stale={stale}");
     for i in 0..count {
         let s = state().samples[i];
         eprintln!(
-            "submit-trace-sample: {i},{},{},{},{},{}",
+            "submit-trace-sample: {i},{},{},{},{},{},{}",
             s.frame,
             s.class,
             u8::from(s.complete),
             s.submissions,
-            s.eligible
+            s.eligible,
+            s.context
         )
     }
-    eprintln!("submit-trace-csv: sample,submission,kind,op,request,id,begin_ns,end_ns");
+    eprintln!("submit-trace-csv: sample,context,submission,kind,op,request,id,begin_ns,end_ns");
     for i in 0..len {
         let r = state().events[i];
         eprintln!(
-            "submit-trace-csv: {},{},{},{},{},{},{},{}",
-            r.sample, r.submission, r.kind, r.op, r.request, r.id, r.begin_ns, r.end_ns
+            "submit-trace-csv: {},{},{},{},{},{},{},{},{}",
+            r.sample, r.context, r.submission, r.kind, r.op, r.request, r.id, r.begin_ns, r.end_ns
         )
     }
 }
@@ -317,6 +381,23 @@ mod tests {
             Err(7)
         };
         assert_eq!(result, Err(7));
+        let before = state().len;
+        let foreign_result = std::thread::spawn(|| {
+            let _tag = submission(4);
+            let _ioctl = scope(Kind::Ioctl, 999, 0);
+            let _rpc = scope(Kind::Rpc, 15, 999999);
+            Err::<(), u8>(42)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(foreign_result, Err(42));
+        {
+            let s = state();
+            assert_eq!(s.len, before);
+            assert_eq!(s.foreign, 3);
+            assert_eq!(s.samples[0].submissions, 1);
+            assert!(!s.events[..s.len].iter().any(|r| r.request == 999999));
+        }
         sample.finish();
         assert!(!ACTIVE.load(Ordering::Acquire));
         let s = state();
