@@ -45,6 +45,16 @@ impl Profile {
     }
 }
 pub struct Lease { pub owner: u64, pub epoch: u64, pub closing: AtomicBool }
+/// Sealed policy-to-native context after the complete inactive snapshot.
+/// The supplied absolute deadline originates with the trusted native owner.
+#[derive(Clone)]
+pub struct ColdContext { owner:u64, epoch:u64, deadline:u64, routes:[u32;64] }
+impl ColdContext {
+    pub fn owner(&self)->u64{self.owner}
+    pub fn epoch(&self)->u64{self.epoch}
+    pub fn deadline(&self)->u64{self.deadline}
+    pub fn routes(&self)->&[u32;64]{&self.routes}
+}
 impl Lease {
     pub const fn new(owner: u64, epoch: u64) -> Self { Self { owner, epoch, closing: AtomicBool::new(false) } }
     pub fn close(&self) { self.closing.store(true, Ordering::Release); }
@@ -58,6 +68,12 @@ pub trait Backend {
     fn read(&mut self, register: Register) -> Result<u32, Error>;
     /// Only the five fixed DART control addresses can be stored by policy.
     fn store(&mut self, register: Register, value: u32) -> Result<(), Error>;
+    /// Successful cold hooks return their latest checked clock watermark; the
+    /// policy must merge it before any subsequent access or success.
+    fn cold_prepare(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_store(&mut self,_context:&ColdContext,_register:Register,_value:u32,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_finish(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_blocked(&self)->bool{self.externally_blocked()}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;
     fn table_index(table: &Self::Table) -> usize;
@@ -69,13 +85,14 @@ pub trait Backend {
     fn externally_blocked(&self)->bool{false}
     fn contiguous(memory: &Self::Memory, offset: u64, length: u64) -> Option<u64>;
 }
-struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, trace: &'a mut Trace }
+struct Access<'a, B> { io: &'a mut B, lease: &'a Lease, last: u64, until: u64, closing_ok: bool, cold_only: bool, trace: &'a mut Trace }
 impl<'a, B: Backend> Access<'a, B> {
     fn new(io: &'a mut B, lease: &'a Lease, closing_ok: bool, trace: &'a mut Trace) -> Result<Self, Error> {
         let now = io.now();
-        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, trace })
+        Ok(Self { io, lease, last: now, until: now.checked_add(LIMIT_NS).ok_or(Error::TimedOut)?, closing_ok, cold_only:false, trace })
     }
     fn tick(&mut self) -> Result<(), Error> {
+        if self.cold_only && self.io.cold_blocked() { return Err(Error::AccessDenied); }
         if !self.closing_ok && !self.lease.live() { return Err(Error::AccessDenied); }
         let now = self.io.now();
         if now < self.last || now >= self.until { self.trace.fail(Rule::Clock,None,self.until,u64::MAX,now,true);return Err(Error::TimedOut); }
@@ -214,7 +231,7 @@ impl Snapshot {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { Fresh, Preparing, Active, Sealed }
+pub enum Phase { Fresh, Preparing, Active, Sealed, DenyOnly }
 struct Mapping<M> { _memory: M, iova: u64, length: u64 }
 struct State<B: Backend> {
     published: bool,
@@ -237,9 +254,9 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace }
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new() } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new(), cold:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
     pub fn counts(&self) -> (usize, usize, u64) { self.state.as_ref().map_or((0, 0, 0), |s| (s.tables.len(), s.mappings.len(), s.bytes)) }
@@ -356,6 +373,9 @@ impl<B: Backend> Engine<B> {
         if self.owner != lease.owner || self.epoch != lease.epoch { return; }
         if self.phase == Phase::Sealed { return; }
         self.phase = Phase::Sealed;self.trace.stage(Stage::Seal);
+        // Cold operations never publish translation/bypass or a valid root.
+        // Closing preserves enabled blocked streams; SID disable is not deny.
+        if self.cold.is_some() { lease.close(); return; }
         if !self.state.as_ref().is_some_and(|s| s.published) || self.backend.externally_blocked() { return; }
         // No translation flush, endpoint/host command, IRQ ACK or reclamation.
         // If power/clock is uncertain, keep all custody without speculative I/O.
@@ -367,3 +387,6 @@ impl<B: Backend> Engine<B> {
         })();
     }
 }
+
+#[path="cold.rs"]
+mod cold;
