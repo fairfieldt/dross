@@ -162,6 +162,39 @@ fn mss_is_one_shot_clips_to_remaining_bark_and_refuses_late_window() {
 }
 
 #[test]
+fn adsp_lifecycle_is_distinct_one_shot_clipped_and_never_pets_or_renews() {
+    let (mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);
+    let t=c.borrow_adsp_lifecycle(10_000_000).unwrap();
+    assert_eq!(t.kind,Kind::AdspLifecycle);assert_eq!(t.expires,12_010_000_000);
+    assert_eq!(c.borrow_mss(10_000_000),Err(Error::Busy));assert!(!c.mss_used);
+    assert_eq!(c.borrow_rmtfs_snapshot(10_000_000),Err(Error::Busy));assert!(!c.rmtfs_used);
+    assert_eq!(c.borrow_adsp_lifecycle(10_000_000),Err(Error::AccessDenied));
+    at(&m,20_000_000);c.verify(t,20_000_000,t.expires).unwrap();
+    assert_eq!(m.borrow().writes,writes);assert_eq!(m.borrow().words[2],1);
+    // Even a future explicit healthy terminal handoff cannot renew a lifecycle.
+    c.complete(t,20_000_000).unwrap();assert_eq!(c.borrow_adsp_lifecycle(20_000_000),Err(Error::AccessDenied));
+    assert_eq!(m.borrow().writes,writes);
+    let(mut c,m)=fixture();at(&m,11_000_000_000);let t=c.borrow_adsp_lifecycle(11_000_000_000).unwrap();
+    let bark=u64::from(c.profile.bark_ticks())*1_000_000_000/MAX_HZ;
+    assert_eq!(t.expires,bark-MARGIN_NS);assert!(t.expires-11_000_000_000>=ADSP_LIFECYCLE_MIN_NS);
+    let(mut c,m)=fixture();at(&m,11_500_000_000);assert_eq!(c.borrow_adsp_lifecycle(11_500_000_000),Err(Error::TimedOut));
+    assert!(!c.adsp_used);assert!(c.active.is_none());
+}
+
+#[test]
+fn adsp_lifecycle_absent_busy_expired_abandoned_and_foreign_ticket_refuse() {
+    let(mut c,m)=fixture();c.ready=false;assert_eq!(c.borrow_adsp_lifecycle(0),Err(Error::NotSupported));assert!(!c.adsp_used);
+    c.ready=true;at(&m,10_000_000);let power=c.borrow(Kind::Power(6),10_000_000,POWER_BUDGET_NS).unwrap();
+    assert_eq!(c.borrow_adsp_lifecycle(10_000_000),Err(Error::Busy));assert!(!c.adsp_used);c.complete(power,10_000_000).unwrap();
+    let t=c.borrow_adsp_lifecycle(10_000_000).unwrap();let mut foreign=t;foreign.epoch+=1;
+    assert_eq!(c.verify(foreign,10_000_000,t.expires),Err(Error::AccessDenied));assert_eq!(c.state,State::Faulted);
+    let(mut c,m)=fixture();at(&m,10_000_000);let t=c.borrow_adsp_lifecycle(10_000_000).unwrap();
+    at(&m,t.expires);assert!(c.verify(t,t.expires,t.expires).is_err());assert_eq!(c.state,State::Faulted);
+    let(mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);let t=c.borrow_adsp_lifecycle(10_000_000).unwrap();
+    c.abandon(t);assert_eq!(c.state,State::Faulted);assert_eq!(m.borrow().writes,writes);
+}
+
+#[test]
 fn ufs_handoff_has_exclusive_fixed_deadline_and_never_pets_the_watchdog() {
     let (mut c, m) = fixture();
     let writes = m.borrow().writes.clone();

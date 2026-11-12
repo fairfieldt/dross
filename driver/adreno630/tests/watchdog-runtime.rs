@@ -245,6 +245,7 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     assert_eq!(MAPS.load(Ordering::SeqCst), 0);
     assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
     assert!(runtime::borrow_mss().is_err());
+    assert!(runtime::borrow_adsp_lifecycle().is_err());
     assert!(runtime::borrow_ufs_handoff().is_err());
     assert!(runtime::borrow_wlfw_discovery().is_err());
     let b = tree(Some(b""), true, true, true);
@@ -261,6 +262,7 @@ fn actual_registration_is_absent_without_full_admission_and_healthy_completion_k
     if case != "healthy" {
         assert!(armed.is_err(), "{case}: {armed:?}");
         assert!(runtime::borrow_mss().is_err());
+        assert!(runtime::borrow_adsp_lifecycle().is_err());
         assert!(runtime::borrow_ufs_handoff().is_err());
         assert!(runtime::borrow_wlfw_discovery().is_err());
         if ["registration-rejected", "bad-arm-readback", "stopped-counter", "stopped-time"].contains(&case.as_str()) {

@@ -143,13 +143,13 @@ fn adsp_database()->Vec<u8> {
   let modem=if case.contains("coexist") {let pending=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();lease.verify_mss_owner(&process).unwrap();Some(lease)} else {None};
   if case=="adsp-partial-power" {model().lock().unwrap().fail_arc=true;assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
   let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();
-  assert!(lease.verify_mss_owner(&process).is_err());
+  assert!(lease.verify_mss_owner(&process).is_err());assert_eq!(lease.verify_adsp_owner(&process),Err(Error::Busy));assert_eq!(lease.verify_adsp_owner(&other),Err(Error::AccessDenied));
   if case=="adsp-abandon"{drop(pending);let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
   if case=="adsp-guard-fail"{assert!(pending.complete_after_install().is_err());assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);assert!(p::acquire(&process,&authority).is_err());return;}
-  pending.complete_after_install().unwrap();let writes=model().lock().unwrap().writes.len();
+  pending.complete_after_install().unwrap();lease.verify_adsp_owner(&process).unwrap();let writes=model().lock().unwrap().writes.len();
   let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
   assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
-  if let Some(modem)=modem {modem.verify_mss_owner(&process).unwrap();assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),2);
+  if let Some(modem)=modem {modem.verify_mss_owner(&process).unwrap();assert_eq!(modem.verify_adsp_owner(&process),Err(Error::WrongType));assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),2);
    if case=="adsp-coexist-link-fail"{model().lock().unwrap().words.insert(0xc300014,0xffff0000);assert!(p::acquire(&process,&authority).is_err());assert!(modem.verify_mss_owner(&process).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);}
   }
  }

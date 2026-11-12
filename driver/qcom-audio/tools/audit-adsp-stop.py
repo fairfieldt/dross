@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile original fixed PAS1 shutdown command/transport on CPU stubs only.
 
-No Rust/native lifecycle implementation or hardware provider is installed.
+This oracle installs no Rust/native lifecycle implementation or provider.
 Original R11 command ordering, SMC64 frame selection and return propagation run;
 power/locks/SMC are instrumented CPU decisions, not physical ownership proof.
 """
@@ -131,7 +131,7 @@ assert by_name['no-auth-bypass']['wrapper_result'] == 0 and by_name['no-auth-byp
 assert by_name['unknown-positive-A0']['wrapper_result'] == 0
 record = dict(pass_=True,scope=__doc__,original_functions_sha256={n:hashlib.sha256(v.encode()).hexdigest() for n,v in functions.items()},
     source=pins['source'],compiler_command=command,rows=rows,hardware_operations=0,
-    limits='SMC instruction/continuation, resource effects and locks are CPU stubs. No native PAS1 handler, authority, stopped token or proof exists. Source wrapper acceptance is deliberately stricter at the proposed boundary.')
+    limits='SMC instruction/continuation, resource effects and locks are CPU stubs. This CPU oracle does not invoke/register a native PAS1 handler or construct an opaque stopped capability. The fixed native boundary must refuse wrapper-only success.')
 record['pass']=record.pop('pass_')
 (out/'audit.json').write_text(json.dumps(record,indent=2)+'\n')
 print(json.dumps(record,indent=2))

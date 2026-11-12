@@ -254,6 +254,13 @@ pub struct Lease {
     receipt: Receipt,
 }
 impl Lease {
+    /// Actual caller/epoch/coordinator custody and the private acknowledged
+    /// ADSP receipt. A Resource profile number or register read cannot supply it.
+    pub(super) fn verify_adsp_owner(&self,process:&Arc<Process>)->Result<(),Error>{
+        self.bound(process)?;
+        if self.profile!=ADSP{return Err(Error::WrongType);}
+        with_existing_owner(|owner|owner.verify(self))
+    }
     fn bound(&self, process: &Arc<Process>) -> Result<(), Error> {
         if self
             .owner

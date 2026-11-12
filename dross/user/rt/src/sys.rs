@@ -402,6 +402,11 @@ pub fn wlfw_discover(authority:Handle,wlan:Handle)->Result<Handle>{
 pub fn adsp_inventory(authority: Handle) -> Result<Handle> {
     syscall(n::ADSP_INVENTORY, [authority.0 as u64,0,0,0,0,0]).map(|h| Handle(h as u32))
 }
+/// Fixed PAS1 shutdown under this process's actual profile6 power owner.
+/// Returns only an opaque retained stopped session, never a writable mapping.
+pub fn adsp_prepare(authority:Handle,power:Handle)->Result<Handle>{
+    syscall(n::ADSP_PREPARE,[authority.0 as u64,power.0 as u64,0,0,0,0]).map(|h|Handle(h as u32))
+}
 
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{

@@ -560,7 +560,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
         | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER | sys::ADSP_INVENTORY
-        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL => 1,
+        | sys::RMTFS_PUBLISHER_BIND | sys::RMTFS_BACKING_SEAL | sys::ADSP_PREPARE => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -1762,6 +1762,22 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             #[cfg(not(target_arch = "aarch64"))]
             { Err(Error::NotSupported) }
+        },
+        sys::ADSP_PREPARE=>{
+            #[cfg(target_arch="aarch64")]{
+                let (authority_handle,power_handle)=crate::board::qcom_adsp_stop::input_handles(a)?;
+                let (authority,power)={
+                    let table=p.handles.lock();
+                    let authority=get_obj!(table,authority_handle,Resource,rights::WRITE)?;
+                    if authority.kind!=Kind::AdspPrepare{return Err(Error::WrongType);}
+                    if authority.base!=1||authority.size!=1{return Err(Error::AccessDenied);}
+                    let power=get_obj!(table,power_handle,PowerLease,rights::WRITE)?;
+                    (authority,power)
+                };
+                let mut pending=crate::board::qcom_adsp_stop::prepare(&p,&authority,power)?;
+                incoming.one_guarded(Entry::new(Object::AdspStopped(pending.session())),||pending.complete_after_install())
+            }
+            #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::RMTFS_PUBLISHER_BIND=>{
             #[cfg(target_arch="aarch64")]{

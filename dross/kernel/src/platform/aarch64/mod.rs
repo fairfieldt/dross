@@ -11,6 +11,7 @@ mod qcom_mss_irq;
 mod qcom_mss_power;
 mod qcom_aop;
 mod qcom_adsp_power;
+pub(crate) mod qcom_adsp_stop;
 mod qcom_mss_assign;
 mod qcom_mss_smem;
 mod qcom_adsp_inventory_model;

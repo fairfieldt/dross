@@ -106,6 +106,7 @@ fn adreno(fdt:&fdt::Fdt<'_>, description:&mut String, grants:&mut Vec<Entry>) ->
 }
 
 pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>) {
+    super::qcom_rmtfs::metadata_diagnostic(fdt);
     let Some(root) = fdt.find_node("/") else { return };
     if !compatible(&root, &["qcom,sdm845"]) { return; }
     let gcc = fdt.all_nodes().find(|n| compatible(n, &["qcom,gcc-sdm845-v2.1", "qcom,gcc-sdm845", "qcom,sdm845-gcc"]));
@@ -175,10 +176,16 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
     description.push_str("@hardware/qcom-cmd-db-pointer\n");
     grants.push(Entry::with_rights(Object::Memory(Arc::new(Memory::device(0x0c3f0000,4096))),
         rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE));
-    if let Some((snapshot,size)) = command_db(fdt) {
-        if super::qcom_power::register(snapshot.clone(),size,ufs.is_some(),gpu_admitted).is_ok() {
+    let command_db_result=command_db(fdt);
+    crate::println!("qcom-rmtfs: cold db={} ufs={} dma={}",command_db_result.is_some(),ufs.is_some(),ufs_dma_admitted);
+    if let Some((snapshot,size)) = command_db_result {
+        let power_registration=super::qcom_power::register(snapshot.clone(),size,ufs.is_some(),gpu_admitted);
+        crate::println!("qcom-rmtfs: gates db=1 ufs={} dma={} power={power_registration:?}",ufs.is_some(),ufs_dma_admitted);
+        if power_registration.is_ok() {
             if ufs.is_some(){power_authority(&mut description,&mut grants,"qcom-ufs-power",super::qcom_power::UFS);}
-            if ufs_dma_admitted&&super::qcom_rmtfs::register(fdt).is_ok(){
+            let publisher_registration=if ufs_dma_admitted{Some(super::qcom_rmtfs::register(fdt))}else{None};
+            crate::println!("qcom-rmtfs: publisher metadata={publisher_registration:?}");
+            if ufs_dma_admitted&&publisher_registration.is_some_and(|r|r.is_ok()){
                 description.push_str("@resource/qcom-rmtfs-publisher\nqcom-rmtfs-publisher-schema 1\nqcom-rmtfs-snapshot-bytes 6422528\n");
                 grants.push(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::RmtfsPublisher,base:1,size:1})),rights::READ|rights::WRITE|rights::DUPLICATE|rights::TRANSFER));
             }
@@ -210,7 +217,16 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 Err(error) => crate::println!("qcom-mss-power: metadata refused {error:?}"),
             }
             match super::qcom_power::register_optional_adsp(fdt) {
-                Ok(())=>power_authority(&mut description,&mut grants,"qcom-adsp-power",super::qcom_power::ADSP),
+                Ok(())=>{
+                    power_authority(&mut description,&mut grants,"qcom-adsp-power",super::qcom_power::ADSP);
+                    match super::qcom_adsp_stop::register(fdt){
+                        Ok(())=>{
+                            description.push_str("@resource/qcom-adsp-prepare\n");
+                            grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::AdspPrepare,base:1,size:1}))));
+                        },
+                        Err(error)=>crate::println!("qcom-adsp-prepare: metadata refused {error:?}"),
+                    }
+                },
                 Err(error)=>crate::println!("qcom-adsp-power: optional metadata/policy refused {error:?}"),
             }
         }

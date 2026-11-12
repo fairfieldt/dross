@@ -23,6 +23,8 @@ const POWER_BUDGET_NS: u64 = 5_000_000_000;
 const PAS_BUDGET_NS: u64 = 4_000_000_000;
 const MSS_BUDGET_NS: u64 = 12_000_000_000;
 const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
+const ADSP_LIFECYCLE_BUDGET_NS:u64=12_000_000_000;
+const ADSP_LIFECYCLE_MIN_NS:u64=2_000_000_000;
 const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
 const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
@@ -39,6 +41,7 @@ enum Kind {
     Power(u64),
     Pas,
     Mss,
+    AdspLifecycle,
     UfsHandoff,
     WlfwDiscovery,
     AdspInventory,
@@ -69,6 +72,7 @@ struct Core<R> {
     next_id: u64,
     active: Option<Ticket>,
     mss_used: bool,
+    adsp_used:bool,
     wlfw_used: bool,
     rmtfs_used:bool,
     ready: bool,
@@ -102,6 +106,7 @@ impl<R: Registers> Core<R> {
             next_id: 1,
             active: None,
             mss_used: false,
+            adsp_used:false,
             wlfw_used: false,
             rmtfs_used:false,
             ready: false,
@@ -209,6 +214,16 @@ impl<R: Registers> Core<R> {
         let budget=remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(RMTFS_SNAPSHOT_BUDGET_NS);
         if budget<RMTFS_SNAPSHOT_MIN_NS{return Err(Error::TimedOut)}
         let ticket=self.reserve(Kind::RmtfsSnapshot,now,budget,remaining)?;self.rmtfs_used=true;Ok(ticket)
+    }
+    fn borrow_adsp_lifecycle(&mut self,now:u64)->Result<Ticket,Error>{
+        if !self.ready{return Err(Error::NotSupported)}
+        if self.adsp_used{return Err(Error::AccessDenied)}
+        if self.active.is_some(){return Err(Error::Busy)}
+        let remaining=self.health(now)?;
+        let budget=remaining.checked_sub(MARGIN_NS).ok_or(Error::TimedOut)?.min(ADSP_LIFECYCLE_BUDGET_NS);
+        if budget<ADSP_LIFECYCLE_MIN_NS{return Err(Error::TimedOut)}
+        let ticket=self.reserve(Kind::AdspLifecycle,now,budget,remaining)?;
+        self.adsp_used=true;Ok(ticket)
     }
     fn borrow_wlfw_discovery(&mut self, now: u64) -> Result<Ticket, Error> {
         if self.wlfw_used {
@@ -540,6 +555,11 @@ pub(super) fn borrow_mss() -> Result<FiniteGuard, Error> {
         ticket,
         completed: false,
     })
+}
+/// One actual lifecycle ticket, retained across stopped-handle publication and
+/// any future approved stages. No fresh START borrow or user renewal exists.
+pub(super) fn borrow_adsp_lifecycle()->Result<FiniteGuard,Error>{
+    with_core(|core|core.borrow_adsp_lifecycle(crate::time::now_ns())).map(|ticket|FiniteGuard{ticket,completed:false})
 }
 
 /// Fixed kernel-only window for the one-shot Apps/UFS namespace handoff.
