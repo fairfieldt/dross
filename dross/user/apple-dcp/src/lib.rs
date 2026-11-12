@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Offline borrowed data only. No mappings, mailbox reads, capabilities or ownership claims.
+//! Internal T8112 DCP codecs. Pure data: the caller supplies mailbox words and
+//! shared-memory access; nothing here maps memory or touches hardware.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod afk;
 pub mod call;
+pub mod iboot;
 pub mod timing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
