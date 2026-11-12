@@ -22,7 +22,15 @@ fn run(mut b:Bootstrap)->Result<(),Error> {
         let request=server.receive(deadline())?;
         assert_eq!(request.bytes(),b"renderer-only");
         assert_eq!(request.remaining_handles(),0);
-        server.try_send(Message::try_from_bytes(b"cpu-transport")?).unwrap();
+        let (retired_server,retired_client)=Channel::pair()?;
+        let mut response=Message::try_from_bytes(b"cpu-transport")?;
+        response.try_push_handle(retired_client.into_untyped()).unwrap();
+        server.try_send(response).unwrap();
+        // The child holds its process alive waiting for this separate ACK.
+        // Thus an original renderer retained across supervise() cannot pass.
+        assert!(matches!(server.receive(deadline()),Err(Error::PeerClosed)));
+        retired_server.try_send(Message::try_from_bytes(b"renderer-retired")?).unwrap();
+        println!("servo-authority: final renderer peer closure before child exit PASS");
         assert!(matches!(factory.receive(Deadline::IMMEDIATE),Err(Error::ShouldWait)|Err(Error::TimedOut)));
         println!("servo-authority: one CONNECT and restricted renderer transport PASS (CPU only)");
         return Ok(());
@@ -40,7 +48,14 @@ fn run(mut b:Bootstrap)->Result<(),Error> {
     assert!(sys::mem_size(duplicate).is_err());
     sys::close(duplicate)?;
     gpu.try_send(Message::try_from_bytes(b"renderer-only")?).unwrap();
-    assert_eq!(gpu.receive(deadline())?.bytes(),b"cpu-transport");
+    let mut response=gpu.receive(deadline())?;
+    assert_eq!(response.bytes(),b"cpu-transport");
+    assert_eq!(response.remaining_handles(),1);
+    let retired=response.take_handle(0).ok_or(Error::BadHandle)?;
+    sys::channel_progress(retired.as_handle().as_raw())?;
+    let retired=unsafe { Channel::from_raw(retired.into_raw()) };
+    drop(gpu);
+    assert_eq!(retired.receive(deadline())?.bytes(),b"renderer-retired");
     let index=b.handles.iter().position(|(k,_)|k=="asset/tls-roots").unwrap();
     let memory=b.handles.swap_remove(index).1;
     assert!(sys::mem_size(memory)?>0);

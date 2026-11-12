@@ -51,9 +51,10 @@ pub fn supervise(boot: Bootstrap) -> Result<Exit, Error> {
     let factory = checked_channel(seed.take("factory")?)?;
     let raw = gpu::connect(factory.as_handle().as_raw())?;
     // CONNECT transfers a fresh owned slot; a non-Channel answer fails closed.
-    let renderer = checked_channel(unsafe { OwnedHandle::from_raw(raw) })?;
-    let renderer = renderer.as_handle().try_duplicate(
+    let original_renderer = checked_channel(unsafe { OwnedHandle::from_raw(raw) })?;
+    let renderer = original_renderer.as_handle().try_duplicate(
         rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER)?;
+    drop(original_renderer);
     drop(factory);
     let boot = Bootstrap {
         handles: alloc::vec![
