@@ -30,11 +30,12 @@ extern crate alloc;extern crate self as qcom_audio;
 mod fixture{
  use core::sync::atomic::{AtomicBool,AtomicU64,Ordering};
  pub static NOW:AtomicU64=AtomicU64::new(0);pub static GUARD_AVAILABLE:AtomicBool=AtomicBool::new(true);pub static GUARD_HEALTHY:AtomicBool=AtomicBool::new(true);
+ pub static TICK_ON_READ:AtomicBool=AtomicBool::new(false);
  pub static BORROWS:AtomicU64=AtomicU64::new(0);pub static GUARD_DROPS:AtomicU64=AtomicU64::new(0);pub static HEALTHY_COMPLETIONS:AtomicU64=AtomicU64::new(0);
- pub fn set_now(n:u64){NOW.store(n,Ordering::Release);}pub fn reset(){set_now(0);GUARD_AVAILABLE.store(true,Ordering::Release);GUARD_HEALTHY.store(true,Ordering::Release);}
+ pub fn set_now(n:u64){NOW.store(n,Ordering::Release);}pub fn reset(){set_now(0);TICK_ON_READ.store(false,Ordering::Release);GUARD_AVAILABLE.store(true,Ordering::Release);GUARD_HEALTHY.store(true,Ordering::Release);}
 }
-mod time{pub fn now_ns()->u64{crate::fixture::NOW.load(core::sync::atomic::Ordering::Acquire)}}
-mod sched{pub struct Thread;pub fn try_current_process()->Option<alloc::sync::Arc<crate::process::Process>>{None}pub fn preemption_window(){crate::fixture::NOW.fetch_add(1_000_000,core::sync::atomic::Ordering::AcqRel);}}
+mod time{pub fn now_ns()->u64{use core::sync::atomic::Ordering; if crate::fixture::TICK_ON_READ.load(Ordering::Acquire){crate::fixture::NOW.fetch_add(1_000_000,Ordering::AcqRel)}else{crate::fixture::NOW.load(Ordering::Acquire)}}}
+mod sched{pub struct Thread;pub fn try_current_process()->Option<alloc::sync::Arc<crate::process::Process>>{None}pub fn preemption_window(){panic!("preemption window called while stopped-session spinlock held");}}
 mod control{pub struct Execution;}mod timer{pub struct Timer;}mod events{pub struct EventQueue;#[derive(Clone)]pub struct HandleLease;impl HandleLease{pub fn new()->Self{Self}}}
 mod ipc{pub struct ChannelEnd;pub struct Notification;}mod irq{pub struct Interrupt;}mod iommu{pub struct Domain;}
 mod memory{pub struct Memory;impl Memory{pub fn is_normal_noncached(&self)->bool{false}pub fn writable(&self)->bool{false}}}
@@ -89,11 +90,19 @@ source+=r'''pub(crate) fn fixture_publication(p:&Arc<Process>,entry:Entry,comple
 '''
 (out/'src/lib.rs').write_text(source)
 (out/'Cargo.toml').write_text('[package]\nname="adsp-stop-native-source-model"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="0.1.5"\nqcom-mdt={path='+json.dumps(str(root/'driver/qcom-mdt'))+'}\ndross-abi={path='+json.dumps(str(root/'dross/abi'))+'}\n')
-command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','--test-threads=1']
+command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','--test-threads=1','--nocapture']
 cases=['healthy','lane-busy','no-guard','guard-before','guard-after','probe-unavailable','secure-error','transport-error','unknown-positive','interrupted-deadline','busy-exhausted','continuation','publication-drop','publication-deadline','syscall','observer','observer-failure','publication-cancel']
 for case in cases:
     print('CPU scenario:',case,flush=True)
-    subprocess.run(command,env=dict(os.environ,ADSP_STOP_FIXTURES=str(out),ADSP_STOP_CASE=case),check=True,timeout=120)
+    result=subprocess.run(command,env=dict(os.environ,ADSP_STOP_FIXTURES=str(out),ADSP_STOP_CASE=case),check=True,timeout=120,capture_output=True,text=True)
+    print(result.stdout,flush=True)
+    for request in ['Probe64','Shutdown']:
+        issue=re.findall(r'qcom-adsp-prepare: issue '+request+r' ordinal=(\d+)',result.stdout)
+        returned=re.findall(r'qcom-adsp-prepare: return '+request+r' ordinal=(\d+)',result.stdout)
+        assert issue==returned and len(issue)<=4 and all(1<=int(n)<=4 for n in issue),(case,request,issue,returned)
+    if case=='healthy':
+        for label in ['session pinned','phase=Prepared checking','phase=Prepared held','issue Probe64 ordinal=1','return Probe64 ordinal=1','phase=ProbeAccepted checking','phase=ProbeAccepted held','issue Shutdown ordinal=1','return Shutdown ordinal=1','actual PAS1 shutdown issued']:
+            assert label in result.stdout,label
 # Compile the actual non-test A64 instruction boundary with refusal-only native
 # owner/guard/account seams. This is an rlib, never a bootable positive provider.
 native=out/'native';(native/'src').mkdir(parents=True,exist_ok=True)

@@ -81,8 +81,24 @@ impl Backend {
                     .issued
                     .checked_add(1)
                     .ok_or(Error::OutOfRange)?;
+                // Bounded diagnostics use only the tracked request/ordinal.
+                // Print the initial issue and first three continuations, so a
+                // firmware retry cannot turn console work into an unbound loop.
+                let traced = call.issued() <= 4;
+                if traced {
+                    crate::println!(
+                        "qcom-adsp-prepare: issue {:?} ordinal={} state={:?}",
+                        call.request(), call.issued(), call.state()
+                    );
+                }
                 let response = invoke(frame);
                 self.diagnostic.response = Some(response);
+                if traced {
+                    crate::println!(
+                        "qcom-adsp-prepare: return {:?} ordinal={} raw={:?}",
+                        call.request(), call.issued(), response
+                    );
+                }
                 let returned = call.returned(response, crate::time::now_ns());
                 self.diagnostic.state = Some(call.state());
                 returned.map_err(error)?;
@@ -93,7 +109,12 @@ impl Backend {
             if call.definitive() {
                 return Ok(());
             }
-            crate::sched::preemption_window();
+            // The enclosing session owns its inner spin mutex throughout this
+            // finite executor. sched::preemption_window explicitly forbids a
+            // held spin lock: a newly scheduled thread could wait for it on the
+            // same CPU. Keep the original call deadline/poll limit and actual
+            // independent watchdog; no IRQ/pet or fresh timeout is introduced.
+            core::hint::spin_loop();
         }
     }
     pub(super) fn shutdown_return(&self) -> Result<ShutdownReturn, Error> {

@@ -183,7 +183,15 @@ impl StoppedSession {
                 return Err(Error::Busy);
             }
             for _ in 0..2 {
+                crate::println!(
+                    "qcom-adsp-prepare: phase={:?} checking held power/recovery",
+                    i.sequence.phase()
+                );
                 verify(&self.process, &self.power, &i.guard, i.guard.deadline())?;
+                crate::println!(
+                    "qcom-adsp-prepare: phase={:?} held power/recovery verified",
+                    i.sequence.phase()
+                );
                 let call = i.sequence.begin(crate::time::now_ns()).map_err(map_error)?;
                 let Inner { guard, backend, .. } = &mut *i;
                 backend.execute(call, |deadline| {
@@ -326,6 +334,7 @@ pub(crate) fn prepare(
     // Pin before even the first convention-probe instruction. A stopped CPU or
     // stuck SMC cannot unwind or discard the actual owners/continuation lane.
     *RETAINED.lock() = Some(session.clone());
+    crate::println!("qcom-adsp-prepare: session pinned; fixed convention then shutdown");
     session.execute()?;
     Ok(PendingStopped {
         session,

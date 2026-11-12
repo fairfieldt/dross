@@ -36,7 +36,7 @@ for base in [root/'dross',root/'driver']:
    f=pathlib.Path(directory)/name
    if f.suffix in ['.rs','.S','.s','.ld','.toml','.lock','.py','.c','.h','.json','.txt']:
     possible.add(f.resolve())
-for qualified in [root/'dross/target/phone-graphics/audio/stop-native/cargo',root/'dross/target/phone-graphics/audio/stop-checker']:
+for qualified in [root/'dross/target/phone-graphics/audio/stop-native/cargo',root/'dross/target/phone-graphics/audio/stop-checker',root/'dross/target/phone-graphics/audio/stop-capture2/cargo']:
  possible.update(f for f in dependencies(qualified)if source_file(f))
 metadata=set()
 for f in list(possible):

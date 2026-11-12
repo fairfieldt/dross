@@ -19,6 +19,12 @@ fn wire() -> &'static StdMutex<Wire> {
 pub(super) fn invoke(frame: [u64; 8]) -> Response {
     let mut w = wire().lock().unwrap();
     w.frames.push(frame);
+    if w.case == "busy-exhausted" {
+        // The production executor no longer opens an IRQ/preemption window
+        // while its session spinlock is held. Model a progressing hardware
+        // clock independently from scheduler entry on the busy/backoff path.
+        crate::fixture::TICK_ON_READ.store(true, Ordering::Release);
+    }
     if w.case == "guard-after" && frame[0] == 0x42000206 {
         crate::fixture::GUARD_HEALTHY.store(false, Ordering::Release);
     }
