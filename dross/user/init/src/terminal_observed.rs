@@ -374,12 +374,22 @@ pub fn drive(b: &Bootstrap) {
             let request = match sys::channel_read(o.server, &mut bytes, &mut hs, 0) {
                 Err(Error::TimedOut | Error::ShouldWait) => None,
                 Ok((n, h)) => {
-                    for handle in &hs[..h] {
-                        let _ = sys::close(*handle);
+                    match retained::decode(&bytes[..n], h, Route::Supervisor) {
+                        Some(r) => Some(r),
+                        None => {
+                            // Unexpected attachments remain in init's Process
+                            // table. Never discard uncertain custody or retry.
+                            o.blocked = true;
+                            sys::log("observed-held: malformed private supervisor input; custody retained");
+                            super::terminal::retain();
+                        }
                     }
-                    retained::decode(&bytes[..n], h, Route::Supervisor)
                 }
-                Err(_) => None,
+                Err(_) => {
+                    o.blocked = true;
+                    sys::log("observed-held: private supervisor lost; custody retained");
+                    super::terminal::retain();
+                },
             };
             if let Some(r) = request {
                 let status = perform(o, b, r);

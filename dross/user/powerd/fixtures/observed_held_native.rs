@@ -66,6 +66,9 @@ fn actor(b: Bootstrap) -> i32 {
         let case=recv(report,2000);
         send(report,b"S");
         send(b.handle("ready").unwrap(),if case==b"readiness-bad" {b"bad"}else{b"ready"});
+        if matches!(case.as_slice(),b"malformed-supervisor"|b"supervisor-peer-loss") {
+            send(b.handle("power").unwrap(),&case);
+        }
         // State polling is allowed; SRQ1/MBSE is never permitted on this graph.
         loop {
             let mut bytes=[0;128];
@@ -78,6 +81,19 @@ fn actor(b: Bootstrap) -> i32 {
         }
     }
     if let Some(ready)=b.handle("ready") {send(ready,b"ready");}
+    if role=="powerd" {
+        assert!(b.handle("sealed-smc-restart").is_none());
+        let supervisor=b.handle("retained-supervisor").unwrap();
+        let fault=recv(b.handle("smc").unwrap(),2000);
+        match fault.as_slice() {
+            b"malformed-supervisor" => {
+                let attachment=sys::notify_create().unwrap();
+                sys::channel_write(supervisor,b"bad",&[attachment]).unwrap();
+            },
+            b"supervisor-peer-loss" => sys::close(supervisor).unwrap(),
+            _ => unreachable!(),
+        }
+    }
     park()
 }
 fn agx(mut b: Bootstrap) -> i32 {
@@ -184,7 +200,8 @@ fn main(boot: Handle) -> i32 {
         seed=seed.handle(&alloc::format!("module/{name}"),sys::dup(own,rights::ALL).unwrap());
     }
     for name in ["unixd","serviced","powerd","power-terminalcheck","rootfs.tar","tpmtfw-j413.bin"] {
-        seed=seed.handle(&alloc::format!("module/{name}"),sys::dup(b.handle(&alloc::format!("module/{name}")).unwrap(),rights::ALL).unwrap());
+        let image=if name=="powerd" && matches!(case,"malformed-supervisor"|"supervisor-peer-loss") {own}else{b.handle(&alloc::format!("module/{name}")).unwrap()};
+        seed=seed.handle(&alloc::format!("module/{name}"),sys::dup(image,rights::ALL).unwrap());
     }
     if case=="extra-module" {seed=seed.handle("module/forbidden",sys::dup(own,rights::ALL).unwrap());}
     // CPU-only substitutions use ordinary Notify handles, never MMIO authority.
@@ -211,14 +228,14 @@ fn main(boot: Handle) -> i32 {
             }
             sleep(2);
         }
-        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","owner-timeout"|"checked-exit-failure"=>b"A",_=>b"ACR"};
+        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","owner-timeout"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss"=>b"A",_=>b"ACR"};
         assert_eq!(ledger,expected);
         // Exercise the actual /dev/kmsg reader through the actual Unix service.
         let img=sys::unix_image(system,"/usr/bin/kmsg").unwrap();
         let child=sys::spawn_linux(img,&["/usr/bin/kmsg","/tmp/observed.log"],&[],None).unwrap();
         assert_eq!(sys::process_wait(child,sys::after_ms(3000)),Ok(0));
         let log=text(sys::unix_image(system,"/tmp/observed.log").unwrap());
-        let committed=!matches!(case,"owner-death"|"readiness-bad"|"checked-exit-failure");
+        let committed=!matches!(case,"owner-death"|"readiness-bad"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss");
         assert_eq!(log.contains("observed-held: commit epoch=1 records=14 live=12"),committed);
         let success=case=="held";
         assert_eq!(log.contains("observed-held: validated AGX acknowledgement epoch=1 status=CustodySealed"),success);

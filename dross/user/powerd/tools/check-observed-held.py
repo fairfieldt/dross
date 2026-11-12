@@ -2,7 +2,7 @@
 """Exact observed-held init/Unix/AGX integration; CPU hardware and Linux setup substitutions only."""
 import argparse,hashlib,importlib.util,json,os,selectors,subprocess,tarfile,time
 from pathlib import Path
-CASES=['held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure','readiness-bad','checked-exit-failure']
+CASES=['held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure','readiness-bad','checked-exit-failure','malformed-supervisor','supervisor-peer-loss']
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
