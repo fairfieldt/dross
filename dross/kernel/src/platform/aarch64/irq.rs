@@ -108,9 +108,19 @@ pub fn drain_deferred_fiq() {
         crate::sched::timer_interrupt();
     }
 }
-/// Only audited CPU0 copy/Gate-wait scopes use this. I remains masked, no
-/// ordinary scheduler work is allowed in the nested FIQ path.
+/// Only the fixed byte-copy leaf and Gate checkpoint scopes may open F.
+/// No callback, page lookup or other descent may run before this guard drops.
 pub struct CutoffWindow(bool);
+// Exact emitted entry/urgent callgraph: results/apple-m2/20261110-preflight/
+// audio/cutoff-latency-guarded-1/codegen-audit-1/. Requalify all open-F
+// leaf callees after changes to code generation or the urgent path.
+const CUTOFF_URGENT_STACK_BYTES: u64 = 784;
+#[inline(always)]
+fn cutoff_stack_room(sp: u64, limit: u64, top: u64) -> bool {
+    sp <= top
+        && limit.checked_add(CUTOFF_URGENT_STACK_BYTES).is_some_and(|floor| sp >= floor)
+}
+#[inline(always)]
 pub fn cutoff_window() -> CutoffWindow {
     if crate::cpu::index() != 0
         || !APPLE.load(Ordering::Acquire)
@@ -122,22 +132,44 @@ pub fn cutoff_window() -> CutoffWindow {
     if saved & 0xc0 != 0xc0 {
         return CutoffWindow(false);
     }
+    let (sp, limit, top) = read_stack();
+    if !cutoff_stack_room(sp, limit, top) {
+        return CutoffWindow(false);
+    }
     mask_fiq(false);
     CutoffWindow(true)
 }
 impl Drop for CutoffWindow {
+    #[inline(always)]
     fn drop(&mut self) {
         if self.0 {
             mask_fiq(true);
         }
     }
 }
+#[inline(always)]
 pub fn cutoff_checkpoint() {
     let window = cutoff_window();
     fiq_sync();
     drop(window);
 }
 
+#[inline(always)]
+fn read_stack() -> (u64, u64, u64) {
+    let sp: u64;
+    let pc: u64;
+    // I/F are masked here; no context switch can change this CPU's stack
+    // bounds between this read and the nested, scheduler-free urgent return.
+    unsafe {
+        core::arch::asm!("mov {sp}, sp", "mrs {pc}, tpidr_el1", sp=out(reg)sp, pc=out(reg)pc, options(nomem, nostack, preserves_flags));
+    }
+    if pc == 0 {
+        return (0, 0, 0);
+    }
+    let stack = crate::cpu::this().stack;
+    (sp, stack.limit, stack.top)
+}
+#[inline(always)]
 fn read_daif() -> u64 {
     let value;
     unsafe {
@@ -145,6 +177,7 @@ fn read_daif() -> u64 {
     }
     value
 }
+#[inline(always)]
 fn mask_fiq(masked: bool) {
     unsafe {
         if masked {
@@ -155,6 +188,7 @@ fn mask_fiq(masked: bool) {
     }
 }
 
+#[inline(always)]
 fn fiq_sync() {
     unsafe {
         core::arch::asm!("isb", options(nostack, preserves_flags));

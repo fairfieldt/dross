@@ -1427,11 +1427,7 @@ impl AddressSpace {
                 .next_back()
                 .ok_or(Error::InvalidArgs)?;
             let mut covered = false;
-            #[cfg(target_arch="aarch64")]
-            let mut cutoff_ram=true;
             for (&s, m) in inner.mappings.range(first..) {
-                #[cfg(target_arch="aarch64")]
-                {cutoff_ram &= m.mem.as_ref().is_some_and(|mm|mm.is_ram());}
                 if s > at {
                     return Err(Error::InvalidArgs);
                 }
@@ -1468,11 +1464,8 @@ impl AddressSpace {
                 self.unshare(at).map_err(|_| Error::InvalidArgs)?;
                 continue;
             }
-            return Ok(with_sum(|| {
-                #[cfg(target_arch="aarch64")]
-                let _cutoff=if cutoff_ram{Some(crate::irq::cutoff_window())}else{None};
-                f(ptr as *mut u8)
-            }));
+            // The callback may wake an indirect Waiter; its stack is not a closed leaf.
+            return Ok(with_sum(|| f(ptr as *mut u8)));
         }
     }
 

@@ -64,6 +64,11 @@ fn reset() {
     RESCHED.store(0, Ordering::Release);
     APPLE.store(true, Ordering::Release);
     DAIF.store(0xc0, Ordering::Release);
+    STACK_SP.store(8192, Ordering::Release);
+    STACK_LIMIT.store(4096, Ordering::Release);
+    STACK_TOP.store(12288, Ordering::Release);
+    COPY_IRQ_INJECT.store(false, Ordering::Release);
+    COPY_IRQ_DELIVERED.store(false, Ordering::Release);
     while fiq::take_timer() {}
     *SOURCES.lock() = (0, 0);
     *ACTIVE.lock() = None;
@@ -281,6 +286,7 @@ fn actual_ram_byte_loops_keep_bytes_and_deliver_only_cutoff_inside_foreign_lock(
         let due = c.query(&p, 1, e).unwrap().armed_deadline_ns;
         NOW.store(due, Ordering::Release);
         FOREIGN.store(true, Ordering::Release);
+        COPY_IRQ_INJECT.store(true, Ordering::Release);
         let src = byte_copy::Memory::new();
         let dst = byte_copy::Memory::new();
         let original = src.bytes().to_vec();
@@ -289,20 +295,18 @@ fn actual_ram_byte_loops_keep_bytes_and_deliver_only_cutoff_inside_foreign_lock(
                 let mut out = vec![0; 8197];
                 src.read(3, &mut out).unwrap();
                 assert_eq!(out, &original[3..8200]);
-                assert!(src.injected.get());
             }
             1 => {
                 let bytes = vec![0xa5; 8197];
                 dst.write(9, &bytes).unwrap();
                 assert_eq!(&dst.bytes()[9..8206], &bytes);
-                assert!(dst.injected.get());
             }
             _ => {
                 dst.copy_from(17, &src, 31, 8197).unwrap();
                 assert_eq!(&dst.bytes()[17..8214], &original[31..8228]);
-                assert!(src.injected.get() || dst.injected.get());
             }
         }
+        assert!(COPY_IRQ_DELIVERED.load(Ordering::Acquire));
         assert_eq!(low.load(Ordering::Acquire), 1);
         assert_eq!(ORDINARY.load(Ordering::Acquire), 0);
         assert_eq!(DAIF.load(Ordering::Acquire), 0xc0);
@@ -313,7 +317,7 @@ fn actual_ram_byte_loops_keep_bytes_and_deliver_only_cutoff_inside_foreign_lock(
 }
 
 #[test]
-fn actual_usercopy_gate_opens_only_for_valid_ram_and_keeps_mapping_lock() {
+fn actual_usercopy_callbacks_stay_masked_even_for_valid_ram() {
     for ram in [false, true] {
         let (c, p, e, low, _) = setup();
         let due = c.query(&p, 1, e).unwrap().armed_deadline_ns;
@@ -325,11 +329,7 @@ fn actual_usercopy_gate_opens_only_for_valid_ram_and_keeps_mapping_lock() {
         space
             .with_user(ptr, data.len() as u64, true, |raw| {
                 assert!(!space.lock_available());
-                assert_eq!(DAIF.load(Ordering::Acquire), if ram { 0x80 } else { 0xc0 });
-                if ram {
-                    *SOURCES.lock() = (0, 5);
-                    aic::run(fiq::urgent(5 | DAIF.load(Ordering::Acquire)));
-                }
+                assert_eq!(DAIF.load(Ordering::Acquire), 0xc0);
                 unsafe {
                     raw.write(0x81);
                 }
@@ -337,7 +337,7 @@ fn actual_usercopy_gate_opens_only_for_valid_ram_and_keeps_mapping_lock() {
             .unwrap();
         assert!(space.lock_available());
         assert_eq!(data[0], 0x81);
-        assert_eq!(low.load(Ordering::Acquire), u64::from(ram));
+        assert_eq!(low.load(Ordering::Acquire), 0);
         assert_eq!(ORDINARY.load(Ordering::Acquire), 0);
         assert_eq!(DAIF.load(Ordering::Acquire), 0xc0);
         assert_eq!(
@@ -346,5 +346,68 @@ fn actual_usercopy_gate_opens_only_for_valid_ram_and_keeps_mapping_lock() {
         );
         FOREIGN.store(false, Ordering::Release);
         drain_deferred_fiq();
+    }
+}
+
+#[test]
+fn stack_reserve_boundary_and_invalid_bounds_keep_f_masked() {
+    let _ = setup();
+    for (sp, limit, top, admitted) in [
+        (4096 + 783, 4096, 12288, false),
+        (4096 + 784, 4096, 12288, true),
+        (4096 + 785, 4096, 12288, true),
+        (4095, 4096, 12288, false),
+        (12289, 4096, 12288, false),
+        (u64::MAX, u64::MAX - 782, u64::MAX, false),
+        (0, 0, 0, false),
+    ] {
+        STACK_SP.store(sp, Ordering::Release);
+        STACK_LIMIT.store(limit, Ordering::Release);
+        STACK_TOP.store(top, Ordering::Release);
+        for saved in [0xc0, 0x1c0, 0x2c0, 0x3c0] {
+            DAIF.store(saved, Ordering::Release);
+            let w = cutoff_window();
+            assert_eq!(DAIF.load(Ordering::Acquire), if admitted { saved & !0x40 } else { saved });
+            drop(w);
+            assert_eq!(DAIF.load(Ordering::Acquire), saved);
+        }
+    }
+}
+
+#[test]
+fn low_stack_keeps_byte_copies_masked_and_intact() {
+    for operation in 0..3 {
+        let (c, p, e, low, _) = setup();
+        let due = c.query(&p, 1, e).unwrap().armed_deadline_ns;
+        NOW.store(due, Ordering::Release);
+        STACK_SP.store(4096 + 783, Ordering::Release);
+        COPY_IRQ_INJECT.store(true, Ordering::Release);
+        FOREIGN.store(true, Ordering::Release);
+        let src = byte_copy::Memory::new();
+        let dst = byte_copy::Memory::new();
+        let original = src.bytes().to_vec();
+        match operation {
+            0 => {
+                let mut out = vec![0; 8197];
+                src.read(3, &mut out).unwrap();
+                assert_eq!(out, &original[3..8200]);
+            }
+            1 => {
+                let bytes = vec![0xa5; 8197];
+                dst.write(9, &bytes).unwrap();
+                assert_eq!(&dst.bytes()[9..8206], &bytes);
+            }
+            _ => {
+                dst.copy_from(17, &src, 31, 8197).unwrap();
+                assert_eq!(&dst.bytes()[17..8214], &original[31..8228]);
+            }
+        }
+        assert!(!COPY_IRQ_DELIVERED.load(Ordering::Acquire));
+        assert!(COPY_IRQ_INJECT.load(Ordering::Acquire));
+        assert_eq!(low.load(Ordering::Acquire), 0);
+        assert!(c.armed());
+        assert_eq!(ORDINARY.load(Ordering::Acquire), 0);
+        assert_eq!(DAIF.load(Ordering::Acquire), 0xc0);
+        FOREIGN.store(false, Ordering::Release);
     }
 }
