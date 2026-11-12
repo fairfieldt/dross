@@ -58,7 +58,11 @@ static VkResult sync_move(vk_device *, vk_sync *dst, vk_sync *src) {
 }
 static VkResult sync_wait(vk_device *, vk_sync *s, uint64_t value,
                           vk_sync_wait_flags flags, uint64_t deadline) {
-   if (flags & VK_SYNC_WAIT_PENDING) return VK_ERROR_FEATURE_NOT_PRESENT;
+   // This finite owner submits synchronously and publishes value only after
+   // the real device fence. Its pending timeline is conservatively equal to
+   // its completed timeline. An unsignaled zero-deadline poll still times out;
+   // no WAIT_BEFORE_SIGNAL or unconditional ready state is advertised.
+   (void)flags;
    if (!(s->flags & VK_SYNC_IS_TIMELINE)) value = 1;
    while (ns(s)->value.load(std::memory_order_acquire) < value) {
       if (dross_adreno_status()) return VK_ERROR_DEVICE_LOST;
@@ -71,7 +75,8 @@ static const vk_sync_type native_sync_type = {
    .size = sizeof(native_sync),
    .features = vk_sync_features(VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_TIMELINE |
        VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
-       VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL),
+       VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL |
+       VK_SYNC_FEATURE_WAIT_PENDING),
    .init = sync_init, .finish = sync_finish, .signal = sync_signal,
    .get_value = sync_value, .reset = sync_reset, .move = sync_move, .wait = sync_wait,
 };

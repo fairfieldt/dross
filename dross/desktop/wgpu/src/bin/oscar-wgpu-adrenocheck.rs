@@ -42,15 +42,35 @@ fn main() {
                 ..Default::default()
             },
         )?;
+        gpu.device.on_uncaptured_error(std::sync::Arc::new(|error| {
+            dross_rt::println!(
+                "wgpu-adrenocheck: primary WGPU error {error:?}; graph held until finite recovery"
+            );
+            loop {
+                dross_rt::sys::yield_now();
+            }
+        }));
+        let healthy_retirement = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let permit_destroyed = healthy_retirement.clone();
+        gpu.device.set_device_lost_callback(move |reason, message| {
+            if reason == wgpu::DeviceLostReason::Destroyed && permit_destroyed.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            dross_rt::println!("wgpu-adrenocheck: device lost {reason:?}: {message}; graph held until finite recovery");
+            loop { dross_rt::sys::yield_now(); }
+        });
         anyhow::ensure!(!gpu.supports_native_import(), "unexpected host import");
         let mut renderer = core::mem::ManuallyDrop::new(Renderer::with_gpu(gpu)?);
         renderer.render(0.0, None)?;
-        renderer.check(&renderer.readback()?)?;
+        dross_rt::println!("wgpu-adrenocheck: draw submission completed; starting readback copy");
+        let pixels = renderer.readback()?;
+        renderer.check(&pixels)?;
         dross_rt::println!(
             "wgpu-adrenocheck: real WGSL vertex/fragment texture+depth+BGRA references match"
         );
         // Only the successful real readback/fence permits destruction. Any
         // error or panic keeps this entire object graph for finite recovery.
+        healthy_retirement.store(true, std::sync::atomic::Ordering::Release);
         unsafe {
             core::mem::ManuallyDrop::drop(&mut renderer);
         }
