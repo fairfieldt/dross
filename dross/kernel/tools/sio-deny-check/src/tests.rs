@@ -567,3 +567,204 @@ fn published_process_death_inside_guard_stops_io_before_later_loss_hook() {
         Fault::OwnerLost as u64 + 1
     );
 }
+
+// A coupled test uses the actual kernel controller and the actual PMGR deny
+// loop. Its wrong values are injected CPU fixtures, not Native81 measurements.
+#[cfg(test)]
+struct DenyDiagnosticOps {
+    c: &'static Controller<Bus>,
+    p: Arc<Process>,
+    h: u32,
+    bus: Bus,
+    advances: usize,
+    queries: usize,
+    fail_phase: u64,
+    word: usize,
+    value: u32,
+    changed: bool,
+}
+#[cfg(test)]
+impl apple_pmgr::muted_deny::Ops for DenyDiagnosticOps {
+    fn clock(&mut self) -> u64 {
+        100
+    }
+    fn claim(&mut self, h: u32) -> Result<u64, Error> {
+        assert_eq!(h, self.h);
+        self.c.request(&self.p, h, abi::CLAIM, 0)
+    }
+    fn info(&mut self, _: u32) -> Result<[u64; 6], Error> {
+        Ok([
+            8,
+            (rights::READ | rights::WRITE) as u64,
+            1,
+            12,
+            0,
+            abi::SCOPE,
+        ])
+    }
+    fn advance(&mut self, h: u32, e: u64) -> Result<u64, Error> {
+        if !self.changed && self.fail_phase == 1 {
+            self.bus.state.lock().raw[self.word] = self.value;
+            self.changed = true;
+        }
+        self.advances += 1;
+        let result = self.c.request(&self.p, h, abi::ADVANCE, e);
+        if result == Ok(self.fail_phase) && !self.changed {
+            self.bus.state.lock().raw[self.word] = self.value;
+            self.changed = true;
+        }
+        result
+    }
+    fn query(&mut self, h: u32, e: u64) -> Result<abi::Snapshot, Error> {
+        self.queries += 1;
+        self.c.query(&self.p, h, e)
+    }
+}
+#[test]
+fn actual_kernel_first_scan_refusal_is_explained_without_retry_or_enrollment() {
+    use apple_pmgr::{
+        deny_admission::Rule,
+        diagnostic::{Diagnostic, Site},
+    };
+    for (word, value, rule) in [
+        (10, 0, Rule::Parameters),
+        (16, 0x80, Rule::ErrorMaskZero),
+        (24, 0, Rule::Sid2Tcr),
+        (40, 2, Rule::Sid2TtbrZero),
+        (41, 1, Rule::InheritedTtbrInvalid),
+    ] {
+        let (c, p, h, bus) = setup();
+        let mut io = DenyDiagnosticOps {
+            c,
+            p,
+            h,
+            bus,
+            advances: 0,
+            queries: 0,
+            fail_phase: 1,
+            word,
+            value,
+            changed: false,
+        };
+        let mut d = Diagnostic::default();
+        assert!(apple_pmgr::muted_deny::run(h, 100_000_000, &mut d, &mut io).is_err());
+        assert_eq!((io.advances, io.queries), (54, 1));
+        assert_eq!(
+            (d.site, d.advance_phase, d.phase, d.error, d.attempted_store),
+            (Site::DenyAdvance, 1, 12, 5, 0)
+        );
+        assert_eq!(d.call_error, Error::Busy as u64);
+        assert_eq!(d.irq_seen, 0);
+        let m = d.cached_admission().unwrap();
+        assert_eq!((m.rule, m.word, m.raw), (rule, word, value));
+        assert_eq!(
+            Diagnostic::decode(&d.encode()).unwrap().cached_admission(),
+            Some(m)
+        );
+        let snapshot = io.c.query(&io.p, h, 1).unwrap();
+        assert_eq!(snapshot.before, [0; 54]);
+        assert_eq!(snapshot.observed[word], value);
+        let before = io.bus.state.lock().targets.clone();
+        assert!(!before.iter().any(|v| v.starts_with("store:")));
+        assert!(io.c.request(&io.p, h, abi::ADVANCE, 1).is_err());
+        assert_eq!(
+            io.bus.state.lock().targets,
+            before,
+            "retained refusal cannot read/store again"
+        );
+    }
+}
+#[test]
+fn actual_second_and_final_scan_explanations_use_the_right_masked_expected_value() {
+    for phase in [2, 10] {
+        let (c, p, h, bus) = setup();
+        let mut io = DenyDiagnosticOps {
+            c,
+            p,
+            h,
+            bus,
+            advances: 0,
+            queries: 0,
+            fail_phase: phase,
+            word: 16,
+            value: 0x400,
+            changed: false,
+        };
+        let mut d = apple_pmgr::diagnostic::Diagnostic::default();
+        assert!(apple_pmgr::muted_deny::run(h, 100_000_000, &mut d, &mut io).is_err());
+        assert_eq!(io.queries, 1);
+        assert_eq!(d.advance_phase, phase);
+        assert_eq!(d.error, 5);
+        let m = d.cached_admission().unwrap();
+        assert_eq!((m.word, m.expected, m.raw), (16, 0, 0x400));
+    }
+}
+#[test]
+fn cached_admission_decoder_agrees_with_actual_unchanged_validator_for_every_bit() {
+    use apple_pmgr::deny_admission::first;
+    for after in [false, true] {
+        let mut accepted = original();
+        if after {
+            accepted[14] = 0x102;
+            accepted[21] = 4;
+            accepted[24] = 0;
+        }
+        assert_eq!(crate::sio::core::fixture_validate(&accepted, after), Ok(()));
+        assert_eq!(first(&accepted, after), None);
+        for i in 0..54 {
+            for bit in 0..32 {
+                let mut v = accepted;
+                v[i] ^= 1 << bit;
+                let rejection = crate::sio::core::fixture_validate(&v, after).is_err();
+                assert_eq!(
+                    first(&v, after).is_some(),
+                    rejection,
+                    "after={after} word={i} bit={bit}"
+                );
+                if let Some(m) = first(&v, after) {
+                    assert_ne!(v[m.word] & m.mask, m.expected);
+                    assert_eq!(m.raw, v[m.word]);
+                }
+            }
+        }
+        // The dedicated SID2 TTBR predicate precedes the inherited-valid scan.
+        let mut v = accepted;
+        v[38] = 1;
+        v[40] = 2;
+        assert_eq!(first(&v, after).unwrap().word, 40);
+    }
+}
+
+#[test]
+fn actual_partial_guard_refusal_never_claims_a_full_cached_admission_frame() {
+    for (word, value) in [(0, 0), (8, 0x2ff), (9, 0x76a03)] {
+        let (c, p, h, bus) = setup();
+        let mut io = DenyDiagnosticOps {
+            c,
+            p,
+            h,
+            bus,
+            advances: 0,
+            queries: 0,
+            fail_phase: 1,
+            word,
+            value,
+            changed: false,
+        };
+        let mut d = apple_pmgr::diagnostic::Diagnostic::default();
+        assert!(apple_pmgr::muted_deny::run(h, 100_000_000, &mut d, &mut io).is_err());
+        assert_eq!(io.queries, 1);
+        assert_eq!(d.error, 10);
+        assert!(io.advances < 54);
+        assert!(d.cached_admission().is_none());
+        assert_eq!(d.flags & 2, 0);
+        assert!(
+            !io.bus
+                .state
+                .lock()
+                .targets
+                .iter()
+                .any(|v| v.starts_with("store:"))
+        );
+    }
+}

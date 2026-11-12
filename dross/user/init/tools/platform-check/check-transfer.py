@@ -105,6 +105,12 @@ for name in ['old-init', 'alias-init', 'pinned-init']:
                 assert text.count(needle) == 1
                 text = text.replace(needle, '    // rejected control: raw aliases incorrectly retained')
         (directory / 'src' / path.name).write_text(text)
+    if name == 'alias-init':
+        # The current terminal module embeds this source configuration. Keep
+        # that dependency in the current-source control; immutable controls
+        # deliberately retain only their own historical source files.
+        included = ROOT / 'dross/user/init/src/observed-held.conf'
+        (directory / 'src' / included.name).write_bytes(included.read_bytes())
     dependencies = [('dross-rt', 'dross/user/rt'), ('dross-abi', 'dross/abi'),
                     ('acpi-tables', 'dross/acpi'), ('powerd', 'dross/user/powerd')]
     toml = '[package]\nname=' + json.dumps(name) + '\nversion="0.1.0"\nedition="2024"\n[workspace]\n[profile.release]\npanic="abort"\n'

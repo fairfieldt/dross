@@ -57,6 +57,18 @@ fn main(boot: Handle) -> i32 {
         } else {
             println!("admac-muted: cached-deny unavailable");
         }
+        if let Some(m) = d.cached_admission() {
+            println!(
+                "admac-muted: cached-admission origin_phase={} rule={:?} word={} mask={:08x} expected={:08x} raw={:08x} masked={:08x}",
+                d.advance_phase,
+                m.rule,
+                m.word,
+                m.mask,
+                m.expected,
+                m.raw,
+                m.raw & m.mask
+            );
+        }
     }
     match outcome {
         Some((Outcome::PoweredReadOnly { sizes }, capture, _)) => {

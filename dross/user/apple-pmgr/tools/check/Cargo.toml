@@ -21,3 +21,9 @@ bench = false
 [profile.release]
 panic = "abort"
 debug = 0
+
+[[bin]]
+name="pmgr-cache-reply-cpu"
+path="src/cache_reply.rs"
+test=false
+bench=false
