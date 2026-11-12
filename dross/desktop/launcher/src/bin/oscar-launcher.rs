@@ -754,7 +754,7 @@ impl Desktop<'_> {
         if fixture { boot = boot.value("arg", "--window-fixture"); }
         let (ours, theirs) = sys::channel_create()?;
         owners.push(unsafe { OwnedHandle::from_raw(ours) });
-        let server = unsafe { OwnedHandle::from_raw(theirs) };
+        let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
         let mut request = LAUNCHER_CONNECT_APP.to_vec();request.extend_from_slice(b"oscar-browser-window");
         sys::channel_write(self.windowd, &request, &[theirs])?;
         let _ = server.into_raw(); // Successful send MOVEd this slot.
