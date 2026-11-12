@@ -391,6 +391,7 @@ impl Backend for Hardware<'_> {
         let site = match &recipe {
             service::Create::Vm { .. } => "prepare_vm",
             service::Create::Bo { .. } => "prepare_bo",
+            service::Create::BoImport { .. } => "prepare_bo_import",
             service::Create::Queue { .. } => "prepare_queue",
             service::Create::Timestamp { .. } => "prepare_timestamp",
         };
