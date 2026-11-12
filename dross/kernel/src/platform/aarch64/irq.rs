@@ -102,7 +102,7 @@ pub fn urgent_fiq_context(pstate: u64) -> bool {
     fiq::urgent(pstate)
 }
 pub fn dispatch_fiq_urgent() {
-    assert!(APPLE.load(Ordering::Acquire));
+    if !APPLE.load(Ordering::Acquire) { crate::cpu::halt_forever(); }
     aic::dispatch_fiq_urgent();
 }
 pub fn drain_deferred_fiq() {
@@ -112,7 +112,7 @@ pub fn drain_deferred_fiq() {
 }
 /// Only the fixed byte-copy leaf and Gate checkpoint scopes may open F.
 /// No callback, page lookup or other descent may run before this guard drops.
-pub struct CutoffWindow(bool);
+pub struct CutoffWindow(Option<bool>);
 // Exact emitted entry/urgent callgraph: results/apple-m2/20261110-preflight/
 // audio/cutoff-latency-guarded-1/codegen-audit-1/. Requalify all open-F
 // leaf callees after changes to code generation or the urgent path.
@@ -128,24 +128,26 @@ pub fn cutoff_window() -> CutoffWindow {
         || !APPLE.load(Ordering::Acquire)
         || !crate::board::audio_cutoff::armed()
     {
-        return CutoffWindow(false);
+        return CutoffWindow(None);
     }
     let saved = read_daif();
     if saved & 0xc0 != 0xc0 {
-        return CutoffWindow(false);
+        return CutoffWindow(None);
     }
     let (sp, limit, top) = read_stack();
     if !cutoff_stack_room(sp, limit, top) {
-        return CutoffWindow(false);
+        return CutoffWindow(None);
     }
+    let previous = crate::cpu::cutoff_enter();
     mask_fiq(false);
-    CutoffWindow(true)
+    CutoffWindow(Some(previous))
 }
 impl Drop for CutoffWindow {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.0 {
+        if let Some(previous) = self.0 {
             mask_fiq(true);
+            crate::cpu::cutoff_restore(previous);
         }
     }
 }
@@ -197,3 +199,26 @@ fn fiq_sync() {
     }
 }
 
+
+/// Destructive CPU-only fixture: no Apple board, MMIO or hardware capability.
+#[cfg(feature="audit-test")]
+pub(crate) fn audit_cutoff_fault(test: &str) -> ! {
+    assert!(!APPLE.load(Ordering::Acquire), "cutoff fatal fixture is GIC/QEMU only");
+    assert!(matches!(test, "window" | "urgent" | "nested" | "inactive"));
+    crate::println!("cutoff fault audit: {test} trigger; no hardware Low attempt");
+    crate::arch::disable_interrupts();
+    if test == "inactive" {
+        unsafe { core::arch::asm!("brk #0x691", options(noreturn)); }
+    }
+    crate::heap::audit_cutoff_fault_locked(|| {
+        if test == "nested" {
+            // The first sync entry tags this unmapped CPU pointer; its marker
+            // load causes an actual second data abort. Nested entry must stop
+            // before another load or any stack access. No return is possible.
+            unsafe { core::arch::asm!("msr tpidr_el1, {bad}", "brk #0x692", bad=in(reg)0x1000u64, options(noreturn)); }
+        }
+        let _previous = crate::cpu::cutoff_enter();
+        if test == "window" { mask_fiq(false); }
+        unsafe { core::arch::asm!("brk #0x693", options(noreturn)); }
+    })
+}

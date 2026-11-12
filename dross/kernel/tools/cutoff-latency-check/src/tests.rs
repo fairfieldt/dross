@@ -64,6 +64,7 @@ fn reset() {
     RESCHED.store(0, Ordering::Release);
     APPLE.store(true, Ordering::Release);
     DAIF.store(0xc0, Ordering::Release);
+    CUTOFF_ACTIVE.store(false, Ordering::Release);
     STACK_SP.store(8192, Ordering::Release);
     STACK_LIMIT.store(4096, Ordering::Release);
     STACK_TOP.store(12288, Ordering::Release);
@@ -430,4 +431,24 @@ fn unsupported_or_wrong_cpu_urgent_fiq_stops_without_ordinary_work() {
     // Ordinary FIQ diagnostics retain their previous behavior.
     let ordinary = std::panic::catch_unwind(|| aic::run(false)).unwrap_err();
     assert!(!ordinary.is::<cpu::TerminalStop>());
+}
+
+#[test]
+fn marker_covers_open_window_and_nested_urgent_then_restores_prior_state() {
+    let (_, _, _, _, _) = setup();
+    let window = cutoff_window();
+    assert!(CUTOFF_ACTIVE.load(Ordering::Acquire));
+    assert_eq!(DAIF.load(Ordering::Acquire) & 0x40, 0);
+    // Model exception entry masks I/F; urgent return restores the outer marker.
+    DAIF.store(0xc0, Ordering::Release);
+    *SOURCES.lock() = (0, 5);
+    aic::run(true);
+    assert!(CUTOFF_ACTIVE.load(Ordering::Acquire));
+    DAIF.store(0x80, Ordering::Release);
+    drop(window);
+    assert!(!CUTOFF_ACTIVE.load(Ordering::Acquire));
+    assert_eq!(DAIF.load(Ordering::Acquire) & 0xc0, 0xc0);
+    *SOURCES.lock() = (0, 5);
+    aic::run(true);
+    assert!(!CUTOFF_ACTIVE.load(Ordering::Acquire));
 }
