@@ -259,6 +259,17 @@ impl Foreign {
     }
 }
 
+/// Diagnostic: a DART's configuration and each stream's control and table base.
+pub fn log_streams(base: u64) {
+    let regs = mem::map_mmio(base, 0x4000);
+    crate::println!("dart {base:#x}: params {:#x} {:#x} {:#x} enable {:#x} protect {:#x}",
+        io::read32(regs), io::read32(regs + 4), io::read32(regs + 12), io::read32(regs + 0xc00), io::read32(regs + 0x200));
+    for sid in 0..16u64 {
+        let (tcr, ttbr) = (io::read32(regs + 0x1000 + sid * 4), io::read32(regs + 0x1400 + sid * 4));
+        if tcr != 0 || ttbr != 0 { crate::println!("dart {base:#x}: stream {sid} tcr {tcr:#x} ttbr {ttbr:#x}"); }
+    }
+}
+
 /// The device address at which a running stream's own tables map all of
 /// `physical..physical + len` contiguously, as m1n1's dart_search finds
 /// iBoot's framebuffer.
