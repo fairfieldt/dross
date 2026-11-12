@@ -1,8 +1,10 @@
 """Installed boot gate for the pinned m1n1: proxy when a USB host is attached, dross otherwise.
 
 A boot object whose payload starts with MARKER is an installed dross boot. m1n1
-brings up its USB device ports and waits up to GATE_MS for a host to select a
-configuration. A host (the development cable) gets the ordinary proxy, so tethered
+brings up its USB device ports and waits up to GATE_MS for a host: a USB bus reset,
+which a host controller sends within a fraction of a second of attach, or a selected
+configuration. Configuration alone was too slow to rely on after a RAM chainload.
+A host (the development cable) gets the ordinary proxy, so tethered
 work is unchanged. Without one, m1n1 boots the payload; the external 60 s
 watchdog guard that RAM qualification needs is not required for it.
 
@@ -11,7 +13,7 @@ Payloads without the marker keep the RAM guard behaviour exactly.
 MARKER = 'dross.installed=1\n'
 GATE_MS = 5000
 PRODUCT = 'm1n1 uartproxy dross-installed '
-VERSION = 'dross-installed-usb-gate-v1'
+VERSION = 'dross-installed-usb-gate-v2'
 ASAHI_STAGE1 = 'm1n1 uartproxy v1.6.1'
 
 
@@ -32,7 +34,7 @@ int usb_dross_host_gate(int timeout_ms)
             if (!dev)
                 continue;
             iodev_handle_events(IODEV_USB0 + i);
-            if (usb_dwc3_host_configured(dev))
+            if (usb_dwc3_host_present(dev))
                 return waited;
         }
         mdelay(10);
@@ -52,7 +54,7 @@ static int dross_installed_admit(void)
         return 0;
     int waited = usb_dross_host_gate(%d);
     if (waited >= 0) {
-        printf("DROSS-INSTALLED: USB host configured after %%d ms; running proxy\n", waited);
+        printf("DROSS-INSTALLED: USB host after %%d ms; running proxy\n", waited);
         return -1;
     }
     printf("DROSS-INSTALLED: no USB host; booting payload\n");
@@ -73,7 +75,7 @@ def patch_sources(sources):
 
     dwc3 = result['src/usb_dwc3.c']
     dwc3 = _replace_once(dwc3, '        u8 cdc_line_coding[7];\n    } pipe[CDC_ACM_PIPE_MAX];\n',
-                         '        u8 cdc_line_coding[7];\n    } pipe[CDC_ACM_PIPE_MAX];\n\n    bool configured;\n',
+                         '        u8 cdc_line_coding[7];\n    } pipe[CDC_ACM_PIPE_MAX];\n\n    bool configured;\n    bool host_seen;\n',
                          'dwc3 device state')
     dwc3 = _replace_once(dwc3, '                    for (int i = 0; i < CDC_ACM_PIPE_MAX; i++)\n                        dev->pipe[i].ready = false;\n                    break;\n                case 1:\n',
                          '                    for (int i = 0; i < CDC_ACM_PIPE_MAX; i++)\n                        dev->pipe[i].ready = false;\n                    dev->configured = false;\n                    break;\n                case 1:\n                    dev->configured = true;\n',
@@ -88,13 +90,16 @@ def patch_sources(sources):
                          '            *descriptor = dross_installed_stage ? &str_product_installed : &str_product;\n'
                          '            *descriptor_len = ((const struct usb_string_descriptor *)*descriptor)->bLength;\n',
                          'product descriptor')
+    dwc3 = _replace_once(dwc3, '        case DWC3_DEVT_USBRST:\n            usb_dwc3_handle_event_usbrst(dev);\n',
+                         '        case DWC3_DEVT_USBRST:\n            dev->host_seen = true;\n            usb_dwc3_handle_event_usbrst(dev);\n',
+                         'bus reset event')
     dwc3 = _replace_once(dwc3, 'void usb_dwc3_handle_events(dwc3_dev_t *dev)\n',
-                         'bool usb_dwc3_host_configured(dwc3_dev_t *dev)\n{\n    return dev && dev->configured;\n}\n\n'
+                         'bool usb_dwc3_host_present(dwc3_dev_t *dev)\n{\n    return dev && (dev->host_seen || dev->configured);\n}\n\n'
                          'void usb_dwc3_handle_events(dwc3_dev_t *dev)\n', 'dwc3 events')
     result['src/usb_dwc3.c'] = dwc3
     result['src/usb_dwc3.h'] = _replace_once(
         result['src/usb_dwc3.h'], 'void usb_dwc3_handle_events(dwc3_dev_t *dev);\n',
-        'void usb_dwc3_handle_events(dwc3_dev_t *dev);\nbool usb_dwc3_host_configured(dwc3_dev_t *dev);\n'
+        'void usb_dwc3_handle_events(dwc3_dev_t *dev);\nbool usb_dwc3_host_present(dwc3_dev_t *dev);\n'
         'extern bool dross_installed_stage;\n', 'dwc3 header')
 
     usb = result['src/usb.c']

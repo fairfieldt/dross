@@ -46,6 +46,8 @@ class InstalledGateTests(unittest.TestCase):
         self.assertIn('make_usb_string_descriptor("%s" BUILD_TAG)' % PRODUCT, dwc3)
         self.assertIn('dev->configured = true;', dwc3)
         self.assertIn('dev->configured = false;', dwc3)
+        self.assertIn('dev->host_seen = true;', dwc3)
+        self.assertIn('return dev && (dev->host_seen || dev->configured);', dwc3)
 
     def test_gate_waits_for_configuration_and_skips_absent_ports(self):
         usb = (self.source / 'usb.c').read_text()
@@ -62,7 +64,7 @@ static bool dross_installed_stage;static int now,inits,events;static dwc3_dev_t 
 static void usb_init(void){inits++;}static void usb_iodev_init(void){ports[0]=&port0;}
 static void *iodev_get_opaque(int id){return ports[id-IODEV_USB0];}
 static void iodev_handle_events(int id){assert(ports[id-IODEV_USB0]);events++;}
-static bool usb_dwc3_host_configured(dwc3_dev_t *d){return d->configured_at>=0&&now>=d->configured_at;}
+static bool usb_dwc3_host_present(dwc3_dev_t *d){return d->configured_at>=0&&now>=d->configured_at;}
 static void mdelay(int ms){now+=ms;}
 '''
         main = r'''
