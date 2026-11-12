@@ -51,7 +51,7 @@ fn main() {
     let irq = source("platform/aarch64/irq.rs");
     let text = fs::read_to_string(&irq).unwrap();
     let start = text.find("pub struct CutoffWindow").unwrap();
-    let end = text[start..].find("fn read_daif(").unwrap() + start;
+    let end = text[start..].find("#[inline(always)]\nfn read_stack(").unwrap() + start;
     fs::write(out.join("window.rs"), &text[start..end]).unwrap();
     let timer = source("platform/aarch64/generic_timer.rs");
     let text = fs::read_to_string(&timer).unwrap();

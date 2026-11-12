@@ -1782,20 +1782,25 @@ impl Memory {
         }
         // A demand-zero page without a frame reads as zeroes, without being given one.
         self.fault_in_with(offset, buf.len() as u64, false)?;
-        #[cfg(target_arch="aarch64")]
-        let _cutoff=crate::irq::cutoff_window();
         let mut done = 0;
         while done < buf.len() {
             let at = offset + done as u64;
             let in_page = (PAGE - at % PAGE) as usize;
             let n = in_page.min(buf.len() - done);
             let phys = self.page_phys((at / PAGE) as usize);
-            if phys == 0 && self.paged {
-                buf[done..done + n].fill(0);
-            } else {
-                let src = mem::virt(phys + at % PAGE) as *const u8;
-                // SAFETY: inside one page of this object, in the direct map.
-                unsafe { core::ptr::copy_nonoverlapping(src, buf[done..].as_mut_ptr(), n) };
+            let zero = phys == 0 && self.paged;
+            let src = mem::virt(phys + at % PAGE) as *const u8;
+            let dst = &mut buf[done..done + n];
+            {
+                // Only emitted leaf memcpy/memset runs while F is open.
+                #[cfg(target_arch="aarch64")]
+                let _cutoff=crate::irq::cutoff_window();
+                if zero {
+                    dst.fill(0);
+                } else {
+                    // SAFETY: inside one RAM page and the checked output slice.
+                    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
+                }
             }
             done += n;
         }
@@ -1819,16 +1824,19 @@ impl Memory {
         src.fault_in(src_off, len)?;
         self.fault_in(off, len)?;
         self.private_for_write(off, len)?;
-        #[cfg(target_arch="aarch64")]
-        let _cutoff=crate::irq::cutoff_window();
         let mut done = 0;
         while done < len {
             let (d, s) = (off + done, src_off + done);
             let n = (PAGE - d % PAGE).min(PAGE - s % PAGE).min(len - done);
             let from = mem::virt(src.page_phys((s / PAGE) as usize) + s % PAGE) as *const u8;
             let to = mem::virt(self.page_phys((d / PAGE) as usize) + d % PAGE) as *mut u8;
-            // SAFETY: inside one page of each object, in the direct map; distinct objects or ranges.
-            unsafe { core::ptr::copy(from, to, n as usize) };
+            {
+                // Page lookup stays masked; only the emitted leaf memmove runs here.
+                #[cfg(target_arch="aarch64")]
+                let _cutoff=crate::irq::cutoff_window();
+                // SAFETY: inside one RAM page of each object, in the direct map.
+                unsafe { core::ptr::copy(from, to, n as usize) };
+            }
             done += n;
         }
         Ok(())
@@ -1849,15 +1857,18 @@ impl Memory {
         }
         self.fault_in(offset, data.len() as u64)?;
         self.private_for_write(offset, data.len() as u64)?;
-        #[cfg(target_arch="aarch64")]
-        let _cutoff=crate::irq::cutoff_window();
         let mut done = 0;
         while done < data.len() {
             let at = offset + done as u64;
             let n = ((PAGE - at % PAGE) as usize).min(data.len() - done);
             let dst = mem::virt(self.page_phys((at / PAGE) as usize) + at % PAGE) as *mut u8;
-            // SAFETY: as in `read`.
-            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), dst, n) };
+            let src = data[done..].as_ptr();
+            {
+                #[cfg(target_arch="aarch64")]
+                let _cutoff=crate::irq::cutoff_window();
+                // SAFETY: as in `read`; only emitted leaf memcpy runs here.
+                unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+            }
             done += n;
         }
         Ok(())
