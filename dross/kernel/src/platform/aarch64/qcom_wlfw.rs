@@ -239,7 +239,7 @@ impl Acquisition {
     pub(crate) fn complete_after_install(mut self) -> Result<(), Error> {
         let session = self.session();
         let mut runtime = session.runtime.lock();
-        session.check_process(&session.process)?;
+        at("loop: process still alive", session.check_process(&session.process))?;
         if rfsa::transaction_busy(){return Err(Error::Busy)}
         let mut retained = RETAINED.lock();
         if rfsa::transaction_busy(){return Err(Error::Busy)}
@@ -635,12 +635,10 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             .verify_deadline(crate::time::now_ns(), runtime.deadline)?;
         {
             let inner = &mut *backend.owned;
-            inner
-                .glink
-                .as_mut()
-                .ok_or(Error::Busy)?
-                .refresh_rx(&inner.smem)
-                .map_err(convert)?;
+            // An edge that is gone is not a busy edge; say which of the two
+            // happened rather than returning the same word for both.
+            let glink = at("loop: edge still held", inner.glink.as_mut().ok_or(Error::Busy))?;
+            at("loop: refresh rx", glink.refresh_rx(&inner.smem).map_err(convert))?;
         }
         runtime.doorbell.rearm();
         let inner = &mut **runtime;
@@ -682,7 +680,19 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             }
             let now = crate::time::now_ns();
             // A failure is recorded in the handshake and reported by acquire's error path.
-            let action = inner.protocol.handshake_next(now).map_err(|_| Error::Busy)?;
+            // Named, and with its raw value. This line was `.map_err(|_|
+            // Error::Busy)`: every reason the start-up could refuse - a
+            // transport fault, a bad TLV, an expired window, a QMI message the
+            // modem did not like - arrived at the caller as the same bare
+            // `Busy`, printed nothing, set no `raw` on either side, and left
+            // `failure_stage` at whatever the last discovery step had set.
+            // That is the exact shape gates 6 and 7 reported: a clean pair of
+            // GLINK tables, a firmware transfer complete, and a `Busy` with
+            // nothing to explain it.
+            let action = at(
+                "handshake/next",
+                inner.protocol.handshake_next(now).map_err(convert),
+            )?;
             let observed = inner.protocol.handshake().map(|h| h.observed()).unwrap_or_default();
             if observed.stage != stage {
                 for done in Stage::ALL.into_iter().filter(|s| (stage..observed.stage).contains(s)) {
