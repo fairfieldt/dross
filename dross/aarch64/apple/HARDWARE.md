@@ -518,11 +518,15 @@ current PrivateDma WRITE authority also permits explicit reclaim. These are
 engineering constraints under the agreed retain-on-uncertainty policy.
 The RAM-only permanent16KiB RootPin and authenticated PMGR enrollment paths now
 pass CPU qualification. Native81 refuses in the preceding deny advance with
-call error `-12`, cached phase12/error5 and zero attempted stores; it captures no
-enrollment generation. Four complete logs and recovery pass. The refusal cause
-remains under investigation; DART publication, translation and DMA activation
-are unavailable. Evidence: `audio/sio-enrollment-native-1/acceptance.json` under
-the run's primary results.
+call error `-12`, cached phase12/error5 (first-scan Admission) and zero attempted
+stores. Its `ceef44af` binary predates the cached-admission decoder, so the
+refused word is unrecoverable. Native86 boots the `1fc915f6` packet, which has the
+decoder: the deny reaches phase11 after169 advances, both enrollment generations
+complete (944 loads, 16KiB root, zero stores) and ADMAC powers with RO sizes
+16,384. The refusal did not recur; treat it as an intermittent first-scan
+admission that the decoder will name if it returns. DART publication, translation
+and DMA activation remain unavailable. Evidence: `audio/sio-enrollment-native-1/`
+and `audio/sio-refusal-native-1/acceptance.json` under the run's primary results.
 
 ## Internal storage
 
