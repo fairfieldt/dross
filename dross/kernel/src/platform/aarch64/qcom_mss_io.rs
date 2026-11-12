@@ -4,7 +4,12 @@ use dross_abi::{Error, io};
 use qcom_mss::{self as mss, qmp, reset, startup};
 #[derive(Clone, Copy)]
 pub(super) struct Resources {
-    _private: (),
+    reservations: crate::paging::mss::Reservations,
+}
+impl Resources {
+    pub(super) fn reservations(&self) -> &crate::paging::mss::Reservations {
+        &self.reservations
+    }
 }
 fn property(n: &fdt::node::FdtNode<'_, '_>, name: &str, b: &[u8]) -> bool {
     n.property(name).is_some_and(|p| p.value == b)
@@ -37,6 +42,9 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
     if !property(&mba, "compatible", b"qcom,pil-mba-mem\0") {
         return Err(Error::NotSupported);
     }
+    let reserved = tree
+        .find_node("/reserved-memory")
+        .ok_or(Error::NotSupported)?;
     for (node, base, bytes) in [
         (&m, 0x8e000000u64, 0x7800000usize),
         (&mba, 0x96600000, 0x200000),
@@ -45,8 +53,8 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
             .property("memory-region")
             .and_then(|p| p.as_usize())
             .ok_or(Error::NotSupported)?;
-        let mut matches = tree
-            .all_nodes()
+        let mut matches = reserved
+            .children()
             .filter(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(reference));
         let region = matches.next().ok_or(Error::NotSupported)?;
         if matches.next().is_some()
@@ -103,7 +111,9 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
     {
         return Err(Error::NotSupported);
     }
-    Ok(Resources { _private: () })
+    Ok(Resources {
+        reservations: crate::paging::mss::admit(tree)?,
+    })
 }
 fn fence() {
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }

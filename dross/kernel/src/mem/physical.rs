@@ -93,6 +93,10 @@ static RAM: Mutex<alloc::vec::Vec<(u64, u64)>> = Mutex::new(alloc::vec::Vec::new
 /// ACPI RAM is retained and uses the same WB attributes as the direct map.
 /// It is not device MMIO even when delegated through a physical resource.
 static FIRMWARE_RAM: Mutex<alloc::vec::Vec<(u64, u64)>> = Mutex::new(alloc::vec::Vec::new());
+/// Metadata proof for fixed kernel-only reserved mappings. This grants no
+/// physical Memory policy: reservations still need their own exact FDT/AT proof.
+static ALLOCATOR_LAYOUT: Mutex<alloc::vec::Vec<(u64, u64, bool, bool)>> =
+    Mutex::new(alloc::vec::Vec::new());
 
 pub fn record_ram(info: &MemoryMap<'_>) {
     let mut r = RAM.lock();
@@ -111,6 +115,45 @@ pub fn record_ram(info: &MemoryMap<'_>) {
             .map(|r| (r.start, r.end())),
     );
     firmware.sort_unstable();
+    let mut layout = ALLOCATOR_LAYOUT.lock();
+    layout.extend(info.regions().iter().map(|r| {
+        (
+            r.start,
+            r.end(),
+            r.kind == RegionKind::Kernel && r.efi_type != EFI_CONVENTIONAL,
+            r.kind == RegionKind::Usable || r.efi_type == EFI_CONVENTIONAL,
+        )
+    }));
+    layout.sort_unstable();
+}
+
+/// Full actual Kernel reservation coverage, with no overlapping range that the
+/// allocator initially releases or may reclaim later. Never dereferences RAM.
+pub(crate) fn allocator_reserved(phys: u64, size: u64) -> Result<bool, Error> {
+    let end = phys
+        .checked_add(size)
+        .filter(|_| size != 0)
+        .ok_or(Error::OutOfRange)?;
+    let layout = ALLOCATOR_LAYOUT.lock();
+    if layout
+        .iter()
+        .any(|&(s, e, _, released)| released && phys < e && end > s)
+    {
+        return Ok(false);
+    }
+    let mut covered = phys;
+    for &(s, e, reserved, _) in layout.iter().filter(|v| v.2) {
+        if s > covered {
+            break;
+        }
+        if reserved && e > covered {
+            covered = e;
+        }
+        if covered >= end {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reject a mapping that combines firmware RAM and device memory: one Memory

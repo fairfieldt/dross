@@ -251,6 +251,9 @@ fn validate_input_backing(input: &Memory) -> Result<(), Error> {
     }
     Ok(())
 }
+fn stage<T>(name: &str, result: Result<T, Error>) -> Result<T, Error> {
+    result.inspect_err(|error| crate::println!("qcom-mss: refused {name} {error:?}"))
+}
 fn convert(_: mss::Error) -> Error {
     Error::Busy
 }
@@ -290,11 +293,15 @@ pub(super) fn start(
 ) -> Result<(), Error> {
     // The backend repeats authority validation before lease/QMP observation.
     // Rights are checked by the syscall boundary; Resource itself stores none.
-    if authority.kind != crate::resource::Kind::MssStart { return Err(Error::WrongType); }
-    if authority.base != 1 || authority.size != 1 { return Err(Error::AccessDenied); }
-    let power = power::mss_lease_for(process)?;
-    power.verify_mss_owner(process)?;
-    let resources = power::mss_resources(process, &power)?;
+    if authority.kind != crate::resource::Kind::MssStart {
+        return Err(Error::WrongType);
+    }
+    if authority.base != 1 || authority.size != 1 {
+        return Err(Error::AccessDenied);
+    }
+    let power = stage("power owner", power::mss_lease_for(process))?;
+    stage("power recheck", power.verify_mss_owner(process))?;
+    let resources = stage("power resources", power::mss_resources(process, &power))?;
     if USED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -311,12 +318,12 @@ pub(super) fn start(
     {
         return Err(Error::InvalidArgs);
     }
-    validate_input_backing(&mba)?;
-    validate_input_backing(&bundle)?;
+    stage("MBA input backing", validate_input_backing(&mba))?;
+    stage("bundle input backing", validate_input_backing(&bundle))?;
     let mut mba_bytes = vec![0; mba.size() as usize];
-    mba.read(0, &mut mba_bytes)?;
+    stage("MBA read", mba.read(0, &mut mba_bytes))?;
     let mut bundle_bytes = vec![0; bundle.size() as usize];
-    bundle.read(0, &mut bundle_bytes)?;
+    stage("bundle read", bundle.read(0, &mut bundle_bytes))?;
     let mba_image = mss::immutable::mba(&mba_bytes).map_err(convert)?;
     let firmware = mss::immutable::modem(&bundle_bytes)
         .map_err(convert)?
@@ -324,17 +331,29 @@ pub(super) fn start(
         .map_err(convert)?;
     drop(bundle_bytes);
     drop(mba_bytes);
-    let metadata = Arc::new(Memory::dma_noncached(firmware.metadata_allocation_bytes())?);
-    let guard = qcom_watchdog_runtime::borrow_mss()?;
+    let metadata = Arc::new(stage(
+        "private metadata",
+        Memory::dma_noncached(firmware.metadata_allocation_bytes()),
+    )?);
+    let guard = stage("finite guard", qcom_watchdog_runtime::borrow_mss())?;
     let deadline = guard.deadline();
-    guard.verify_deadline(crate::time::now_ns(), deadline)?;
-    let watchdog = unsafe { Watchdog::bind(&resources) }?;
-    watchdog.verify_quiet()?;
+    stage(
+        "finite guard deadline",
+        guard.verify_deadline(crate::time::now_ns(), deadline),
+    )?;
+    let watchdog = stage("watchdog bind", unsafe { Watchdog::bind(&resources) })?;
+    stage("watchdog quiet", watchdog.verify_quiet())?;
     // All range mappings are fixed enums. Full current FDT/exclusion/AT admission
     // must pass before this operation reaches its first reset/SMEM/secure write.
-    let mba_map = unsafe { crate::paging::mss::map_mss(crate::paging::mss::MssRange::Mba) }?;
-    let mpss_map = unsafe { crate::paging::mss::map_mss(crate::paging::mss::MssRange::Mpss) }?;
-    let smem_map = unsafe { crate::paging::mss::map_mss(crate::paging::mss::MssRange::Smem) }?;
+    let mba_map = stage("MBA mapping", unsafe {
+        crate::paging::mss::map_mss(crate::paging::mss::MssRange::Mba, resources.reservations())
+    })?;
+    let mpss_map = stage("MPSS mapping", unsafe {
+        crate::paging::mss::map_mss(crate::paging::mss::MssRange::Mpss, resources.reservations())
+    })?;
+    let smem_map = stage("SMEM mapping", unsafe {
+        crate::paging::mss::map_mss(crate::paging::mss::MssRange::Smem, resources.reservations())
+    })?;
     let epoch = NEXT.fetch_add(1, Ordering::AcqRel);
     if epoch == 0 {
         return Err(Error::Busy);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Fixed kernel-only MSS/SMEM NC windows. Not registered or callable until review.
+//! Fixed kernel-only MSS/SMEM NC windows with exact FDT and allocator proofs.
 //! Include as a child of paging.rs so private table installation stays local.
 use super::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,6 +17,31 @@ impl MssRange {
         }
     }
 }
+/// Exact live FDT reservations only; does not grant data access or ownership.
+#[derive(Clone, Copy)]
+pub(crate) struct Reservations {
+    _private: (),
+}
+pub(crate) fn admit(tree: &fdt::Fdt<'_>) -> Result<Reservations, Error> {
+    let parent = tree
+        .find_node("/reserved-memory")
+        .ok_or(Error::AccessDenied)?;
+    for range in [MssRange::Mba, MssRange::Mpss, MssRange::Smem] {
+        let (base, bytes) = range.extent();
+        let mut matches = parent.children().filter(|n| {
+            n.property("no-map").is_some_and(|p| p.value.is_empty())
+                && n.reg().is_some_and(|mut regs| {
+                    regs.next().is_some_and(|r| {
+                        r.starting_address as u64 == base && r.size == Some(bytes as usize)
+                    }) && regs.next().is_none()
+                })
+        });
+        if matches.next().is_none() || matches.next().is_some() {
+            return Err(Error::AccessDenied);
+        }
+    }
+    Ok(Reservations { _private: () })
+}
 /// # Safety
 /// Caller admitted the complete exact FDT no-map reservation and allocator
 /// exclusion, owns the exclusive MSS lifecycle and accepted finite guard. This
@@ -24,12 +49,12 @@ impl MssRange {
 /// data access/write authority. Actual MBA/MPSS secure ownership receipts and
 /// SMEM lock/epoch custody remain mandatory at their later access methods.
 /// No user Memory, physical allocation or initial HLOS proof is created here.
-pub(crate) unsafe fn map_mss(range: MssRange) -> Result<u64, Error> {
+pub(crate) unsafe fn map_mss(range: MssRange, _reservations: &Reservations) -> Result<u64, Error> {
     let (base, bytes) = range.extent();
     if !ready() {
         return Err(Error::InvalidArgs);
     }
-    if !mem::firmware_ram(base, bytes)? {
+    if !mem::allocator_reserved(base, bytes)? {
         return Err(Error::AccessDenied);
     }
     let _lock = MMIO_LOCK.lock();

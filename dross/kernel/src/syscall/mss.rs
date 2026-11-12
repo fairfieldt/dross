@@ -29,9 +29,10 @@ pub(super) fn start(
         return Err(Error::WrongType);
     }
     if authority.base != 1 || authority.size != 1 {
+        crate::println!("qcom-mss-dispatch: refused authority extent");
         return Err(Error::AccessDenied);
     }
-    let immutable = |handle: u64| -> Result<Arc<Memory>, Error> {
+    let immutable = |name: &str, handle: u64| -> Result<Arc<Memory>, Error> {
         let entry = handles.get(u32::try_from(handle).map_err(|_| Error::BadHandle)?)?;
         let Object::Memory(memory) = &entry.object else {
             return Err(Error::WrongType);
@@ -41,12 +42,20 @@ pub(super) fn start(
             || !memory.is_immutable()
             || memory.writable()
         {
+            crate::println!(
+                "qcom-mss-dispatch: refused {name} rights={:x} immutable={} writable={}",
+                entry.rights,
+                memory.is_immutable(),
+                memory.writable()
+            );
             return Err(Error::AccessDenied);
         }
         Ok(memory.clone())
     };
-    let mba = immutable(args[1])?;
-    let bundle = immutable(args[2])?;
+    let mba = immutable("MBA", args[1])?;
+    let bundle = immutable("bundle", args[2])?;
     drop(handles);
-    run(process, &authority, mba, bundle).map(|_| 0)
+    run(process, &authority, mba, bundle)
+        .inspect_err(|error| crate::println!("qcom-mss-dispatch: backend refused {error:?}"))
+        .map(|_| 0)
 }
