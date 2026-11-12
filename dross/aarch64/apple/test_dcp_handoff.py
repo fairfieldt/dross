@@ -36,6 +36,17 @@ def fixture():
     return adt_node('device-tree', [('model', b'Mac14,2\0'), ('target-type', b'J413\0')], [arm,chosen])
 
 
+def allocation_fixture(structural_size=374804, padding=2028):
+    # Synthetic fixture matching the reported structural/allocation lengths;
+    # no native metadata is used. One counted root blob fills the tree.
+    raw=fixture();size=structural_size-len(raw)-36
+    assert size>=0 and size%4==0
+    prop=b'allocation-fixture'.ljust(32,b'\0')+struct.pack('<I',size)+bytes(size)
+    tree=struct.pack('<I',struct.unpack_from('<I',raw)[0]+1)+raw[4:8]+prop+raw[8:]
+    assert len(tree)==structural_size
+    return tree+bytes(padding)
+
+
 def boot(raw_adt, revision=3):
     raw = bytearray(m.BOOT_SIZES[revision])
     struct.pack_into('<HH', raw, 0, revision, 2)
@@ -89,7 +100,7 @@ class Handoff(unittest.TestCase):
         adt=fixture()
         for i in range(len(adt)):
             with self.assertRaises(m.Invalid): m.parse_adt(adt[:i])
-        for raw in [adt+b'\0',b'\xff'*8,adt_node('x',[('name',b'x\0')])]:
+        for raw in [adt+b'\1',b'\xff'*8,adt_node('x',[('name',b'x\0')])]:
             with self.assertRaises(m.Invalid):m.parse_adt(raw)
         deep=adt_node('end')
         for _ in range(34):deep=adt_node('x',children=[deep])
@@ -100,6 +111,29 @@ class Handoff(unittest.TestCase):
         bad=bytearray(boot(adt));struct.pack_into('<Q',bad,96,0xffffffffffffffff)
         with self.assertRaises(m.Invalid):m.boot_metadata(bad,3,m.ram_ranges(RAM))
         with self.assertRaises(m.Invalid):m.ram_ranges([(BASE,0x100),(BASE,0x100)])
+
+    def test_zero_allocation_suffix_only_after_complete_tree(self):
+        tree=fixture();expected=m.parse_adt(tree)
+        for size in [1,3,2028,m.MAX_TREE-len(tree)]:
+            self.assertEqual(m.parse_adt(tree+bytes(size)),expected)
+        large=allocation_fixture()
+        self.assertEqual(len(large),376832)
+        b=m.boot_metadata(boot(large,2),2,m.ram_ranges(RAM))
+        descriptor=m.describe(b,large)
+        self.assertTrue(descriptor['adt_internal_dcp_present'])
+        self.assertFalse(descriptor['ownership_open'])
+        self.assertEqual(descriptor['boot']['adt'][1],376832)
+        for offset in [0,1,1014,2027]:
+            bad=bytearray(tree+bytes(2028));bad[len(tree)+offset]=1
+            with self.assertRaises(m.Invalid):m.parse_adt(bad)
+        # A complete second tree is not allocation padding. Existing duplicate,
+        # malformed and every-prefix truncation tests also remain in force.
+        for tail in [tree,adt_node('second'),b'\0'*7+b'\xff']:
+            with self.assertRaises(m.Invalid):m.parse_adt(tree+tail)
+        with self.assertRaises(m.Invalid):m.parse_adt(tree+bytes(m.MAX_TREE-len(tree)+1))
+        # Truncate the counted filler payload, before its declared end. Padding
+        # acceptance must not manufacture an otherwise incomplete tree.
+        with self.assertRaises(m.Invalid):m.parse_adt(large[:100])
 
     def test_reserved_extents_are_validated_without_payload_reads(self):
         original=fixture()

@@ -3,10 +3,11 @@
 import argparse
 import hashlib
 import json
+import io
 from pathlib import Path
 import sys
 sys.dont_write_bytecode = True
-from test_dcp_handoff import m, fixture, boot, RAM, fdt
+from test_dcp_handoff import m, fixture, allocation_fixture, boot, RAM, fdt
 
 
 def main():
@@ -39,6 +40,22 @@ def main():
         for child in node.children:walk(child,path,depth+1)
     walk(parsed)
     assert flattened==m.parse_adt(raw)
+    # Match the pinned CLI's rebuilt-prefix + all-zero remainder policy using
+    # only a synthetic allocation with the reported native lengths.
+    padded=allocation_fixture()
+    stream=io.BytesIO(padded)
+    tree=ADTNodeStruct.parse_stream(stream)
+    structural=stream.tell()
+    rebuilt=ADTNodeStruct.build(tree)
+    assert structural==374804 and len(padded)==376832
+    assert rebuilt==padded[:len(rebuilt)]
+    assert padded[len(rebuilt):]==bytes(len(padded)-len(rebuilt))
+    assert m.parse_adt(padded)==m.parse_adt(rebuilt)
+    corrupted=padded[:-1]+b'\x01'
+    try:m.parse_adt(corrupted)
+    except m.Invalid:pass
+    else:raise AssertionError('nonzero ADT suffix accepted')
+
     data=args.base_dtb.read_bytes()
     assert len(data)==manifest['source_fixture']['bytes']
     assert hashlib.sha256(data).hexdigest()==manifest['source_fixture']['sha256']
@@ -49,7 +66,7 @@ def main():
     assert result['next_step']=='offline-typed-descriptor-enrichment'
     assert 'm1n1.setup' not in sys.modules
     assert 'm1n1.proxyutils' not in sys.modules
-    print('Pinned BootArgs r1/r2/r3, ADT wire format and unpersonalized Linux DTB checks passed; ownership closed.')
+    print('Pinned BootArgs r1/r2/r3, ADT wire format/zero allocation suffix and unpersonalized Linux DTB checks passed; ownership closed.')
 
 
 if __name__=='__main__':main()

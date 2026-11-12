@@ -85,7 +85,11 @@ Failure/timeout closes capture admission, not firmware or display state.
 2. Call `capture_normal_ram(readmem, address, revision, normal_ram)` to read
    BootArgs and its ADT. It validates J413/Mac14,2 using exact ADT bytes.
    The ADT cap is 2 MiB; node/property budget 32768; nesting depth 32;
-   duplicate nodes/properties, invalid extents or trailing data fail closed.
+   duplicate nodes/properties, invalid extents, truncated trees and nonzero
+   trailing data fail closed. After a complete tree, a bounded all-zero
+   allocation suffix is accepted, matching the pinned adt.py CLI rebuilt-prefix
+   and zero-remainder checks. BootArgs devtree_size still bounds the entire
+   allocation; no bytes are trimmed before parsing or stability comparison.
 3. If Root's already reviewed boot flow has just **successfully completed its
    existing** prepare call, it may supply `prepared_fdt_address` from that
    run's `FDT prepared at` result. Capture before the existing boot method,
