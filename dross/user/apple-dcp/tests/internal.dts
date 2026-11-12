@@ -1,0 +1,16 @@
+/dts-v1/;
+// Synthetic host parser fixture. Not a usable hardware device tree.
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    dcp@231c00000 {
+        compatible = "apple,t8112-dcp", "apple,dcp";
+        apple,firmware-version = <13 5 0>;
+        apple,firmware-compat = <13 3 0>;
+        reg = <2 0x31c00000 0 0x4000>;
+    };
+    dcpext@271c00000 {
+        compatible = "apple,t8112-dcpext", "apple,dcp";
+        reg = <2 0x71c00000 0 0x4000>;
+    };
+};
