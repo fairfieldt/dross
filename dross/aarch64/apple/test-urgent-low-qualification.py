@@ -62,13 +62,14 @@ def main():
         # Real CLI processes must reject before serial discovery, tools reads,
         # out creation, proxy imports or M1N1DEVICE handling.
         (out/'init.conf').write_bytes(parts['init.conf'])
+        refusal_out=q.REPO/'results'/('refused-loader-'+out.name)
         for script in ['run.py','probe.py','capture-network.py']:
             command=[sys.executable,'-B',str(HERE/script),str(image),'--initrd',str(bundle),'--tools',str(out/'absent-tools')]
-            if script=='capture-network.py':command=[sys.executable,'-B',str(HERE/script),'--inputs',str(out),'--ticket','0','--out',str(out/'results/refused'),'--no-camera']
-            if script=='run.py':command+=['--ticket','0','--port','NOT-A-DEVICE','--out',str(out/'results/refused')]
+            if script=='capture-network.py':command=[sys.executable,'-B',str(HERE/script),'--inputs',str(out),'--ticket','0','--out',str(refusal_out),'--no-camera']
+            if script=='run.py':command+=['--ticket','0','--port','NOT-A-DEVICE','--out',str(refusal_out)]
             env=dict(os.environ);env.pop('M1N1DEVICE',None)
             result=subprocess.run(command,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
             assert result.returncode==2 and 'explicit qualification manifest'in result.stdout,result.stdout
-            assert not(out/'results/refused').exists();checks.append(script+' early refusal')
+            assert not refusal_out.exists();checks.append(script+' early refusal')
     print(json.dumps({'passed':True,'checks':checks,'scope':'Synthetic ELF/assets and actual source pins, plus actual CLI refusal processes. No device or native Apple evidence.'},indent=2))
 if __name__=='__main__':main()
