@@ -152,3 +152,54 @@ power-transition evidence. Build its kernel with the repository-prescribed
 pmgr-cpu-check and init.conf. Root alone reviews and executes the physical packet.
 Hardware qualification remains held pending the narrow source recheck; no drain,
 playback, capture, High or protection-timing proof is claimed.
+
+## Bounded private failure diagnostics
+
+Root's `admac-muted-native-1` logs at packet58b359ad/runtime aaecbdc8 show
+`store=false fault=6` at2736036us, after Low117 passed. The PMGR runtime files
+match2f13733d. That response alone does not identify whether the Guard fault
+came from Native::open/deny setup, cached status validation, a fresh hardware
+guard, or the policy core. It establishes no ADMAC power-store attempt and no
+wake acceptance; it does not establish that the kernel deny made no stores.
+No predicate is relaxed in this successor.
+
+The existing560-byte snapshot is wrapped in a fixed152-byte AMD1 trailer
+(total712 bytes), delivered on the same private endpoint. PMGR and the probe
+must be rebuilt together. The original deadline/source/session/epoch checks
+and snapshot predicates remain; an old or malformed envelope is rejected.
+The trailer contains a typed failure site, policy step, availability bits,
+returned syscall/cache-query errors, cached kernel deny epoch/phase/error,
+irq_seen/irq_at/irq_duplicate/irq_source/attempted_store, attempted ADVANCE count
+and last returned phase, and an optional first mismatched54-word index with
+reference/raw values. `word_index` in the log is zero-based; -1 means absent.
+Raw values are present only when `raw_available` is true. Availability is
+explicit; unavailable kernel fields are not printed as a successful zero state.
+The cached fields are correlation/diagnostics, never fresh hardware attestation.
+
+Sites distinguish capsule/descriptor/metadata/RO admission, CLAIM and exact
+slot info, ADVANCE/query/audit, arm admission, peer/clock/status guards, header
+loads/comparisons, leaf guard, DART load, changed pre/post header, fresh audit,
+store preparation and SRAM load. For a fault returned by the kernel ADVANCE,
+the last returned phase and attempt count identify progress; the kernel's
+cached error and IRQ fields provide its reason where available. Policy steps
+1..13 distinguish admission, first guard, parents, leaf, final guard, store,
+poll pre/read/post, size pre/read/post and completion.
+
+The tracer reuses observations already made by the original path. Only a
+failed deny setup with a successfully claimed exact slot/epoch may attempt
+one additional cached QUERY, and only while the original caller deadline is
+open and no snapshot is already available. Failed QUERY is never retried.
+CLAIM/ADVANCE/guards/stores are never retried. No userspace diagnostic DART/ADMAC read plan, power action, map, High or
+codec/DMA operation is introduced. The optional cached QUERY still runs the
+kernel's existing masked-IRQ observation. Trace updates
+are fixed-size memory writes. At most two diagnostic log lines are emitted by
+the probe after receipt, outside the guarded transaction. Failure still consumes
+the attempt, retains custody, poisons writes, and preserves observer servicing.
+
+CPU checks exercise the production factored deny loop, exact syscall-failure
+sites, cached kernel fault/IRQ preservation, unavailable/failed/expired cached
+queries, no retries, first raw mismatch locations, fixed codec bounds and
+private-envelope rejection. The existing full failure-prefix, closure and
+wake-deadline tests remain. Next physical execution belongs to Root after
+source review; the original physical Guard failure remains unlocalized until
+such a diagnostic capture is available.

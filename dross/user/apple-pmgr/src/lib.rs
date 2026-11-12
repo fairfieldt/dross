@@ -14,3 +14,7 @@ pub mod muted_native;
 pub mod muted_guard;
 
 pub mod muted_service;
+
+pub mod diagnostic;
+
+pub mod muted_deny;
