@@ -9,3 +9,7 @@
 /dross/target/
 /dross/linux/posixtest/target/
 __pycache__/
+
+# A build output is disposable wherever it lands, and cargo puts these under
+# each package directory too, not only at the workspace root.
+**/target/

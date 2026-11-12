@@ -31,10 +31,6 @@ struct Message {
     bytes: Vec<u8>,
     sent: Sent,
 }
-struct Frame {
-    bytes: Vec<u8>,
-    sent: Option<Sent>,
-}
 struct Transfer {
     peer: Address,
     local: u32,
@@ -97,7 +93,10 @@ pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     advertisement_queued: bool,
     messages: VecDeque<Message>,
     message_bytes: usize,
-    frames: VecDeque<Frame>,
+    /// The TFTP state whose last fragment is still owed the wire. One message at
+    /// a time owns the channel, so one marker is enough, and the pump calls it
+    /// back by number when the frame goes.
+    sending: Option<Sent>,
     transfers: Vec<Transfer>,
     observed: FirmwareObserved,
     control: Option<Handshake>,
@@ -114,7 +113,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             advertisement_queued: false,
             messages: VecDeque::new(),
             message_bytes: 0,
-            frames: VecDeque::new(),
+            sending: None,
             transfers: Vec::new(),
             observed: FirmwareObserved::default(),
             control: None,
@@ -350,68 +349,35 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         Ok(())
     }
     fn flush(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<()> {
-        // Source protocol control replies retain priority. One immutable TFTP
-        // packet at a time owns its endpoint intent and ordered fragments.
+        // Source protocol control replies retain priority: the channel is asked
+        // for, and yielded, before any firmware data is put on it.
         self.protocol.transmit_packets()?;
         self.protocol.flush(edge)?;
-        if !self.protocol.frames.is_empty() || !self.protocol.packets.is_empty() {
+        if self.protocol.pending() {
             return Ok(());
         }
-        if self.frames.is_empty() {
+        // One immutable TFTP packet at a time owns its endpoint intent and its
+        // ordered fragments. Queuing it is the pump's; this only remembers what
+        // its last fragment completes.
+        if self.sending.is_none() {
             if let Some(message) = self.messages.front() {
-                self.observed.failure_stage="GLINK/data-prepare";
-                match self.protocol.endpoint.send(&message.bytes) {
-                    Ok(frames) => {
-                        if frames.len() > QUEUE_MAX
-                            || frames.iter().any(|f| f.is_empty() || f.len() > FRAME_MAX)
-                        {
-                            return Err(Error::Range);
-                        }
-                        let message = self.messages.pop_front().unwrap();
-                        self.message_bytes -= message.bytes.len();
-                        let count = frames.len();
-                        for (i, bytes) in frames.into_iter().enumerate() {
-                            self.frames.push_back(Frame {
-                                bytes,
-                                sent: (i + 1 == count).then_some(message.sent),
-                            })
-                        }
-                    }
-                    Err(Error::Busy) => {
-                        match self.protocol.endpoint.request_intent(message.bytes.len()) {
-                            Ok(frame) => self.protocol.frames(alloc::vec![frame])?,
-                            Err(Error::Busy) => {}
-                            Err(e) => return Err(e),
-                        }
-                        self.protocol.flush(edge)?;
-                        return Ok(());
-                    }
-                    Err(e) => return Err(e),
+                self.observed.failure_stage = "GLINK/data-prepare";
+                if self.protocol.pump.frame(&message.bytes, Some(0))? {
+                    let message = self.messages.pop_front().unwrap();
+                    self.message_bytes -= message.bytes.len();
+                    self.sending = Some(message.sent);
+                } else {
+                    // No room: the intent request is queued, and the packet
+                    // stays at the head for the next caller, in order.
+                    self.protocol.flush(edge)?;
+                    return Ok(());
                 }
             }
         }
-        while let Some(frame) = self.frames.front() {
-            self.observed.failure_stage="GLINK/data-publish";
-            match Edge::write(edge, &frame.bytes) {
-                Ok(()) => {
-                    let frame = self.frames.pop_front().unwrap();
-                    self.protocol.observed.tx = self.protocol.observed.tx.saturating_add(1);
-                    self.protocol.notified = false;
-                    if let Some(sent) = frame.sent {
-                        self.finish(sent)?
-                    }
-                }
-                Err(Error::Busy) => {
-                    if !self.protocol.notified {
-                        match edge.read_notification() {
-                            Ok(()) => self.protocol.notified = true,
-                            Err(Error::Busy) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
+        self.observed.failure_stage = "GLINK/data-publish";
+        for _ in self.protocol.pump.flush(edge)? {
+            if let Some(sent) = self.sending.take() {
+                self.finish(sent)?
             }
         }
         Ok(())
@@ -515,7 +481,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     fn service(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<()> {
         // Do not process an ACK while another packet is partially published.
         // Its old response stays bounded and retained until that receipt exists.
-        if !self.frames.is_empty() || !self.messages.is_empty() {
+        if self.sending.is_some() || !self.messages.is_empty() {
             return Ok(());
         }
         for i in 0..self.transfers.len() {
@@ -705,77 +671,51 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         }
         Ok(())
     }
+    /// Everything a run may publish its endpoint only when all of this is true:
+    /// every host service it must answer is advertised and drained, the
+    /// handshake has been joined, the channel has nothing queued and owes the
+    /// peer nothing, and no transfer is mid-flight. Asked once, in one place,
+    /// when the pump reports the link idle.
+    fn idle_publish(&self) -> bool {
+        self.observed.advertised
+            && self.observed.locator_advertised
+            && self.observed.rmtfs_advertised
+            && self.observed.rfsa_advertised
+            && self.files.drained()
+            && self.locator.as_ref().is_some_and(|l| l.drained())
+            && self.protocol.hello
+            && self.protocol.pump.state() == glink::State::Open
+            && self.protocol.pump.tx_drained()
+            && !self.protocol.pump.pending()
+            && self.messages.is_empty()
+            && self.sending.is_none()
+            && self.transfers.iter().all(|t| t.done)
+            && self.protocol.bound.is_some()
+    }
     fn poll_inner(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<Option<Server>> {
         if matches!(self.protocol.state, State::Cold | State::Uncertain) {
             return Err(Error::Uncertain);
         }
         self.service(edge)?;
         self.flush(edge)?;
-        let available = edge.available()?;
-        if available > glink::FIFO_BYTES - 8 || available & 7 != 0 {
-            return Err(Error::Range);
-        }
-        if available == 0 {
-            if self.observed.advertised
-                && self.observed.locator_advertised
-                && self.observed.rmtfs_advertised
-                && self.observed.rfsa_advertised
-                && self.files.drained()
-                && self.locator.as_ref().is_some_and(|l| l.drained())
-                && self.protocol.hello
-                && self.protocol.endpoint.state() == glink::State::Open
-                && self.protocol.endpoint.tx_drained()
-                && self.protocol.frames.is_empty()
-                && self.protocol.packets.is_empty()
-                && self.messages.is_empty()
-                && self.frames.is_empty()
-                && self.transfers.iter().all(|t| t.done)
-            {
-                if let Some(server) = self.protocol.bound {
-                    self.protocol.state = State::Found;
-                    return Ok(Some(server));
+        self.observed.failure_stage = "GLINK/receive";
+        match self.protocol.pump.read(edge)? {
+            crate::pump::Read::Idle => {
+                if self.idle_publish() {
+                    return Ok(Some(self.protocol.bound.unwrap()));
                 }
-            }
-            return Ok(None);
-        }
-        if available < 8 {
-            return Ok(None);
-        }
-        let mut prefix = edge.peek(0, 8)?;
-        let header = Header::parse(&prefix)?;
-        self.protocol.observed.command = Some(header.command);
-        if matches!(header.command, 9 | 12) {
-            if available < 16 {
                 return Ok(None);
             }
-            prefix = edge.peek(0, 16)?
-        }
-        let size = glink::wire_size(&prefix)?;
-        if size > FRAME_MAX {
-            return Err(Error::Length);
-        }
-        if size > available {
-            return Ok(None);
-        }
-        let bytes = edge.peek(0, size)?;
-        self.observed.failure_stage="GLINK/receive";
-        self.observed.last_glink=Some((header.command,header.channel,header.value));
-        let effects = self.protocol.endpoint.receive(&bytes)?;
-        self.protocol.frames(effects.transmit)?;
-        edge.consume(size)?;
-        self.protocol.observed.rx = self.protocol.observed.rx.saturating_add(1);
-        match effects.event {
-            Event::Opened => {
+            crate::pump::Read::Partial => return Ok(None),
+            crate::pump::Read::Opened => {
                 self.protocol.state = State::Looking;
                 for hello in self.protocol.router.begin()? {
                     self.protocol.packet(hello)?
                 }
             }
-            Event::Packet(packet) => self.packet(packet)?,
-            Event::ReadNotification => edge.kick()?,
-            Event::Closed => return Err(Error::Uncertain),
-            _ => {}
+            crate::pump::Read::Packet(packet) => self.packet(packet)?,
         }
+        self.observed.last_glink = self.protocol.pump.last_header;
         self.service(edge)?;
         self.flush(edge)?;
         Ok(None)

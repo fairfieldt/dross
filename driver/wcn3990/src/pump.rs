@@ -17,9 +17,21 @@
 use crate::{
     Error, Result,
     glink::{self, Endpoint, Header},
-    discovery::Edge,
 };
 use alloc::{collections::VecDeque, vec::Vec};
+
+/// The byte-level owner of one channel: FIFO the caller holds, and the notify
+/// and kick the peer expects. Anything that can do these six things can carry a
+/// pump, which is what lets the same framing rules serve the modem edge, the
+/// audio edge and a test's `VecDeque`.
+pub trait Edge {
+    fn write(&mut self, frame: &[u8]) -> Result<()>;
+    fn read_notification(&mut self) -> Result<()>;
+    fn available(&mut self) -> Result<usize>;
+    fn peek(&mut self, offset: usize, bytes: usize) -> Result<Vec<u8>>;
+    fn consume(&mut self, bytes: usize) -> Result<()>;
+    fn kick(&mut self) -> Result<()>;
+}
 
 /// One pass over the inbound side.
 #[derive(Debug)]
@@ -35,10 +47,22 @@ pub enum Read {
     Packet(Vec<u8>),
 }
 
+/// One frame waiting for the peer to accept it, and the caller's work it
+/// finishes when it goes.
+struct Frame {
+    bytes: Vec<u8>,
+    /// An opaque number the pump only carries: it names work the caller is
+    /// waiting on, and `flush` reports it back when the frame has actually been
+    /// written. TFTP needs this - a reader may not advance until its last
+    /// fragment is on the wire - and QRTR never does, so the pump knows only
+    /// that some frame completes something.
+    completes: Option<u64>,
+}
+
 pub struct Pump {
     endpoint: Endpoint,
     /// Whole GLINK frames waiting for the peer to accept one.
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<Frame>,
     frame_bytes: usize,
     /// Protocol packets waiting to be framed. The pump never reads them.
     packets: VecDeque<Vec<u8>>,
@@ -46,6 +70,9 @@ pub struct Pump {
     /// A read notification has been asked for and the tx side has not moved
     /// since, so the peer has been told once and does not need telling again.
     notified: bool,
+    /// The last GLINK header seen, as it arrived: command, channel, value. The
+    /// first thing worth knowing when a frame did not turn up.
+    pub last_header: Option<(u16, u16, u32)>,
     /// How large a command this profile may carry. `IPCRTR` and `apr_audio_svc`
     /// bound the intents in an INTENT command differently, and reading a frame
     /// with the wrong bound reads the wrong length.
@@ -70,6 +97,7 @@ impl Pump {
             packets: VecDeque::new(),
             packet_bytes: 0,
             notified: false,
+            last_header: None,
             sizes,
             rx: 0,
             tx: 0,
@@ -79,6 +107,25 @@ impl Pump {
 
     pub fn state(&self) -> glink::State {
         self.endpoint.state()
+    }
+
+    /// The channel itself, for a caller that has bulk of its own to frame on the
+    /// same edge. Taking the endpoint rather than a copy of its state is what
+    /// keeps one owner of it.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Every frame this pump was given has reached the peer.
+    pub fn tx_drained(&self) -> bool {
+        self.endpoint.tx_drained()
+    }
+
+    /// Whether anything is still owed to the peer. Two producers on one channel
+    /// take turns by asking this, which is how the Wi-Fi path keeps its control
+    /// replies ahead of firmware data.
+    pub fn pending(&self) -> bool {
+        !self.frames.is_empty() || !self.packets.is_empty()
     }
 
     /// Everything the peer has been given and every frame we still owe it,
@@ -99,6 +146,12 @@ impl Pump {
     /// Queue whole frames to write. Bounded, and the bound is checked before any
     /// of them is taken, so a rejected batch leaves the queue exactly as it was.
     pub fn queue(&mut self, frames: Vec<Vec<u8>>) -> Result<()> {
+        self.queue_completing(frames, None)
+    }
+
+    /// The same, with the last frame marked as completing the caller's work
+    /// numbered `completes`. `flush` says so when it is on the wire.
+    pub fn queue_completing(&mut self, frames: Vec<Vec<u8>>, completes: Option<u64>) -> Result<()> {
         use crate::discovery::{BYTES_MAX, FRAME_MAX, QUEUE_MAX};
         let bytes = frames.iter().try_fold(0usize, |a, b| a.checked_add(b.len()).ok_or(Error::Range))?;
         if frames.iter().any(|b| b.is_empty() || b.len() > FRAME_MAX)
@@ -108,8 +161,42 @@ impl Pump {
             return Err(Error::Range);
         }
         self.frame_bytes += bytes;
-        self.frames.extend(frames);
+        let last = frames.len().saturating_sub(1);
+        self.frames.extend(
+            frames.into_iter().enumerate().map(|(i, bytes)| Frame { bytes, completes: completes.filter(|_| i == last) }),
+        );
         Ok(())
+    }
+
+
+
+    /// Ask the peer for room for a packet this large, and queue the request. A
+    /// peer that will not say yet is not an error: the caller will ask again
+    /// after the next notification.
+    pub fn ask_intent(&mut self, bytes: usize) -> Result<()> {
+        match self.endpoint.request_intent(bytes) {
+            Ok(frame) => self.queue(alloc::vec![frame]),
+            Err(Error::Busy) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Frame one protocol packet and queue the result, marking its last frame as
+    /// completing `completes`. `false` means the peer has no room: the intent
+    /// request has been queued, and the packet stays where it is for the next
+    /// caller, in order.
+    pub fn frame(&mut self, packet: &[u8], completes: Option<u64>) -> Result<bool> {
+        match self.endpoint.send(packet) {
+            Ok(frames) => {
+                self.queue_completing(frames, completes)?;
+                Ok(true)
+            }
+            Err(Error::Busy) => {
+                self.ask_intent(packet.len())?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Queue one protocol packet to frame and send. The pump does not look
@@ -129,15 +216,19 @@ impl Pump {
 
     /// Frame and write what is queued, while the peer accepts it. A full tx side
     /// asks for a read notification once and returns; it is not an error to have
-    /// written nothing this time.
-    pub fn flush(&mut self, edge: &mut impl Edge) -> Result<()> {
+    /// written nothing this time. The numbers of the caller's work that reached
+    /// the wire come back in the order they went.
+    pub fn flush(&mut self, edge: &mut impl Edge) -> Result<Vec<u64>> {
+        let mut completed = Vec::new();
         // Bounded queues: every successful iteration removes one whole frame.
         while let Some(frame) = self.frames.front() {
-            match edge.write(frame) {
+            match edge.write(&frame.bytes) {
                 Ok(()) => {
                     self.tx = self.tx.saturating_add(1);
-                    self.frame_bytes -= self.frames.pop_front().unwrap().len();
+                    let frame = self.frames.pop_front().unwrap();
+                    self.frame_bytes -= frame.bytes.len();
                     self.notified = false;
+                    completed.extend(frame.completes);
                 }
                 Err(Error::Busy) => {
                     if !self.notified {
@@ -152,7 +243,7 @@ impl Pump {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(completed)
     }
 
     /// Turn queued packets into frames, as far as the frame queue and the
@@ -206,6 +297,7 @@ impl Pump {
         let mut prefix = edge.peek(0, 8)?;
         let header = Header::parse(&prefix)?;
         self.command = Some(header.command);
+        self.last_header = Some((header.command, header.channel, header.value));
         // A queue-offer or intent command names its payload after the pairs it
         // carries, so the length is not in the first eight bytes.
         if matches!(header.command, 9 | 12) {

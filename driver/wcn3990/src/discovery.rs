@@ -5,11 +5,16 @@
 #[path="discovery_tftp.rs"] pub mod firmware;
 use crate::{
     Error, Result,
-    glink::{self, Endpoint, Event, Header},
+    glink::{self, Endpoint},
     qrtr::{self, Address, Packet, Server},
     router::{self, Router},
+    pump::Pump,
 };
 use alloc::{collections::VecDeque, vec::Vec};
+/// The byte-level channel a run drives. Named here as it has always been named
+/// from outside; it lives with the pump that reads and writes it.
+pub use crate::pump::Edge;
+
 pub(crate) const FRAME_MAX: usize = glink::FIFO_BYTES - 16;
 pub(crate) const QUEUE_MAX: usize = 128;
 pub(crate) const BYTES_MAX: usize = 8 * glink::PACKET_LIMIT;
@@ -18,14 +23,6 @@ const LEGACY_CONTROL: u32 = 0xffff;
 /// Every successful write has published its head and kicked the fixed modem IPC.
 /// Busy means nothing was published. Every other failure poisons this executor;
 /// it must remain retained with its actual SMEM/epoch owner until reset.
-pub trait Edge {
-    fn write(&mut self, frame: &[u8]) -> Result<()>;
-    fn read_notification(&mut self) -> Result<()>;
-    fn available(&mut self) -> Result<usize>;
-    fn peek(&mut self, offset: usize, bytes: usize) -> Result<Vec<u8>>;
-    fn consume(&mut self, bytes: usize) -> Result<()>;
-    fn kick(&mut self) -> Result<()>;
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Cold,
@@ -72,17 +69,15 @@ pub struct Observed {
     pub last_stray: Option<router::Stray>,
 }
 pub struct Discovery {
-    endpoint: Endpoint,
+    /// The GLINK channel, its bounded out-queues and the rules for taking one
+    /// whole frame off the edge. Everything else in this type is QRTR and Wi-Fi
+    /// meaning; the bytes live in `pump`, once, rather than here as well.
+    pump: Pump,
     router: Router,
     /// The WLFW server this run bound. The router keeps whatever the modem says
     /// is true now; this says what our MSA and handshake describe, which is the
     /// difference between a re-announcement and a service we no longer have.
     bound: Option<Server>,
-    frames: VecDeque<Vec<u8>>,
-    frame_bytes: usize,
-    packets: VecDeque<Vec<u8>>,
-    packet_bytes: usize,
-    notified: bool,
     hello: bool,
     state: State,
     observed: Observed,
@@ -90,18 +85,35 @@ pub struct Discovery {
 impl Discovery {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            endpoint: Endpoint::new(1)?,
+            pump: Pump::new(Endpoint::new(1)?, glink::wire_size),
             router: Router::new(LOCAL.node)?,
             bound: None,
-            frames: VecDeque::new(),
-            frame_bytes: 0,
-            packets: VecDeque::new(),
-            packet_bytes: 0,
-            notified: false,
             hello: false,
             state: State::Cold,
             observed: Observed::default(),
         })
+    }
+    /// The channel, for the firmware service that drives the same edge while it
+    /// loads a modem. One owner of the queue, two producers, by agreement.
+    pub fn endpoint(&self) -> &Endpoint {
+        self.pump.endpoint()
+    }
+    pub fn endpoint_mut(&mut self) -> &mut Pump {
+        &mut self.pump
+    }
+    /// Whether the channel still owes the peer anything. A caller with bulk of
+    /// its own yields to this run's control replies by asking first.
+    pub fn pending(&self) -> bool {
+        self.pump.pending()
+    }
+    pub fn tx_drained(&self) -> bool {
+        self.pump.tx_drained()
+    }
+    /// The transport's own counts, read when a run is reported rather than
+    /// copied as it goes, so they cannot disagree with the state printed beside
+    /// them.
+    pub fn transport(&self) -> (u32, u32, Option<u16>) {
+        (self.pump.rx, self.pump.tx, self.pump.command)
     }
     pub fn state(&self) -> State {
         self.state
@@ -109,6 +121,10 @@ impl Discovery {
     /// Cached parsed/publication observations only; no FIFO access.
     pub fn observed(&self) -> Observed {
         let mut observed = self.observed;
+        let (rx, tx, command) = self.transport();
+        observed.rx = rx;
+        observed.tx = tx;
+        observed.command = command;
         observed.stray = self.router.stray();
         observed.refused = self.router.refused();
         observed.mismatched = self.router.mismatched();
@@ -125,18 +141,6 @@ impl Discovery {
     pub fn quarantine(&mut self) {
         self.state = State::Uncertain;
     }
-    fn frames(&mut self, frames: Vec<Vec<u8>>) -> Result<()> {
-        let bytes = frames.iter().try_fold(0usize, |a, b| a.checked_add(b.len()).ok_or(Error::Range))?;
-        if frames.iter().any(|b| b.is_empty() || b.len() > FRAME_MAX)
-            || self.frames.len() + frames.len() > QUEUE_MAX
-            || self.frame_bytes.checked_add(bytes).is_none_or(|n| n > BYTES_MAX)
-        {
-            return Err(Error::Range);
-        }
-        self.frame_bytes += bytes;
-        self.frames.extend(frames);
-        Ok(())
-    }
     fn packet(&mut self, mut bytes: Vec<u8>) -> Result<()> {
         let (kind, source, destination) = {
             let packet = Packet::parse(&bytes)?;
@@ -150,12 +154,6 @@ impl Discovery {
         if !matches!(kind, 2 | 7) {
             return Err(Error::Correlation);
         }
-        if bytes.len() > glink::PACKET_LIMIT
-            || self.packets.len() == QUEUE_MAX
-            || self.packet_bytes.checked_add(bytes.len()).is_none_or(|n| n > BYTES_MAX)
-        {
-            return Err(Error::Range);
-        }
         if source.port == qrtr::CONTROL_PORT {
             bytes[12..16].copy_from_slice(&LEGACY_CONTROL.to_le_bytes());
         }
@@ -168,70 +166,21 @@ impl Discovery {
         if kind == 2 && destination.node == qrtr::BROADCAST_NODE {
             bytes[24..28].copy_from_slice(&0u32.to_le_bytes());
         }
-        self.packet_bytes += bytes.len();
-        self.packets.push_back(bytes);
-        Ok(())
+        self.pump.send(bytes)
     }
     pub fn begin(&mut self) -> Result<()> {
         if self.state != State::Cold {
             return Err(Error::Correlation);
         }
-        let frame = self.endpoint.begin()?;
-        self.frames(alloc::vec![frame])?;
+        self.pump.begin()?;
         self.state = State::Negotiating;
         Ok(())
     }
     fn flush(&mut self, edge: &mut impl Edge) -> Result<()> {
-        // Bounded queues: every successful iteration removes one whole frame.
-        while let Some(frame) = self.frames.front() {
-            match edge.write(frame) {
-                Ok(()) => {
-                    self.observed.tx = self.observed.tx.saturating_add(1);
-                    self.frame_bytes -= self.frames.pop_front().unwrap().len();
-                    self.notified = false;
-                }
-                Err(Error::Busy) => {
-                    if !self.notified {
-                        match edge.read_notification() {
-                            Ok(()) => self.notified = true,
-                            Err(Error::Busy) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        self.pump.flush(edge).map(|_| ())
     }
     fn transmit_packets(&mut self) -> Result<()> {
-        if self.endpoint.state() != glink::State::Open {
-            return Ok(());
-        }
-        // This private producer only queues bounded HELLO/flow-control packets.
-        // Its reserve covers one complete52B QRTR packet plus GLINK headers.
-        while let Some(packet) = self.packets.front() {
-            if self.frames.len() + 2 > QUEUE_MAX || self.frame_bytes + packet.len() + 24 > BYTES_MAX {
-                break;
-            }
-            match self.endpoint.send(packet) {
-                Ok(frames) => {
-                    self.frames(frames)?;
-                    self.packet_bytes -= self.packets.pop_front().unwrap().len();
-                }
-                Err(Error::Busy) => {
-                    match self.endpoint.request_intent(packet.len()) {
-                        Ok(frame) => self.frames(alloc::vec![frame])?,
-                        Err(Error::Busy) => {}
-                        Err(e) => return Err(e),
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        self.pump.transmit()
     }
     fn received_packet(&mut self, mut bytes: Vec<u8>) -> Result<()> {
         // Canonicalize only the two source-defined control-port encodings.
@@ -367,58 +316,25 @@ impl Discovery {
         }
         self.transmit_packets()?;
         self.flush(edge)?;
-        let available = edge.available()?;
-        if available > glink::FIFO_BYTES - 8 || available & 7 != 0 {
-            return Err(Error::Range);
-        }
-        if available == 0 {
-            if self.hello
-                && self.endpoint.state() == glink::State::Open
-                && self.frames.is_empty()
-                && self.packets.is_empty()
-            {
-                if let Some(server) = self.bound {
-                    self.state = State::Found;
-                    return Ok(Some(server));
+        match self.pump.read(edge)? {
+            crate::pump::Read::Idle => {
+                // Nothing was waiting, and nothing is owed: that is the moment a
+                // found service may be published.
+                if self.hello && !self.pump.pending() {
+                    if let Some(server) = self.bound {
+                        self.state = State::Found;
+                        return Ok(Some(server));
+                    }
                 }
             }
-            return Ok(None);
-        }
-        if available < 8 {
-            return Ok(None);
-        }
-        let mut prefix = edge.peek(0, 8)?;
-        let header = Header::parse(&prefix)?;
-        self.observed.command = Some(header.command);
-        if matches!(header.command, 9 | 12) {
-            if available < 16 {
-                return Ok(None);
-            }
-            prefix = edge.peek(0, 16)?;
-        }
-        let size = glink::wire_size(&prefix)?;
-        if size > FRAME_MAX {
-            return Err(Error::Length);
-        }
-        if size > available {
-            return Ok(None);
-        }
-        let bytes = edge.peek(0, size)?;
-        let effects = self.endpoint.receive(&bytes)?;
-        self.frames(effects.transmit)?;
-        edge.consume(size)?;
-        self.observed.rx = self.observed.rx.saturating_add(1);
-        match effects.event {
-            Event::Opened => {
+            crate::pump::Read::Partial => {}
+            crate::pump::Read::Opened => {
                 self.state = State::Looking;
                 for hello in self.router.begin()? {
                     self.packet(hello)?;
                 }
             }
-            Event::Packet(packet) => self.received_packet(packet)?,
-            Event::ReadNotification => edge.kick()?,
-            Event::Closed => return Err(Error::Uncertain),
-            _ => {}
+            crate::pump::Read::Packet(packet) => self.received_packet(packet)?,
         }
         self.transmit_packets()?;
         self.flush(edge)?;
