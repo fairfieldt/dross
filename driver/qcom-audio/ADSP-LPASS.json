@@ -1,0 +1,37 @@
+{
+  "scope": "Source-only LPASS transport/epoch audit, no activation",
+  "platform_commit": "1f584f0fefc7a67853f95b00880847a0d4302d1c",
+  "techpack_commit": "2c2c0f109ba2a45d60f95155bea1c3ab9524188c",
+  "source": [
+    {
+      "path": "r11-smp2p/oneplus/msm_smp2p.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/msm_smp2p.c",
+      "bytes": 57398,
+      "sha256": "47098b78c58dc44e660ad0fa82239f03a2c7f4818de50ae3a38c988a6d3d6173"
+    },
+    {
+      "path": "r11-smem/drivers/soc/qcom/msm_smem.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/msm_smem.c",
+      "bytes": 47487,
+      "sha256": "5f8186f4b6c07b0e997edc6b810043908a34b153f888fea41bdb802b1c33c1a2"
+    },
+    {
+      "path": "r11-smem/include/soc/qcom/smem.h",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/include/soc/qcom/smem.h",
+      "bytes": 7440,
+      "sha256": "a51ae5f6388e7ed604a06473c6dddd3baab5394c01334ba258bc1e25eefd4597"
+    },
+    {
+      "path": "r11-smem/drivers/soc/qcom/glink_smem_native_xprt.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845/1f584f0fefc7a67853f95b00880847a0d4302d1c/drivers/soc/qcom/glink_smem_native_xprt.c",
+      "bytes": 90939,
+      "sha256": "b0717ecb5fdd75228e2309d750744fd98f06f27e7313c02e23e462607073267a"
+    },
+    {
+      "path": "r11-wire/ipc/apr_tal_glink.c",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/ipc/apr_tal_glink.c",
+      "bytes": 11902,
+      "sha256": "d200627a00ed4db21035adb969bd8e8d433afbfed2bb70169909d5d816ba0e46"
+    }
+  ]
+}
