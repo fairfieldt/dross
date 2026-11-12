@@ -85,3 +85,29 @@ close, final FrameDone and clean supervised JS/context/fault-worker destruction.
 This CPU test explicitly selects software rendering; Root alone tests native
 Honeykrisp GL with the same shell. No window hardware acceptance is implied by
 these CPU controls, and no network/TLS/profile/WAL behavior is qualified.
+
+
+The scripted native-window increment uses `servo-window-script` as a trusted
+private acceptance actor. It relays the real OSCR window protocol unchanged,
+retaining bounded owned messages across ShouldWait, and never creates a server
+reply. It checks real FrameDone serials, DOM titles and framebuffer colors;
+resize additionally requires the matching Configure/PresentConfigured/FrameDone.
+It requests close through the real title bar and requires Closed plus browser
+peer retirement with no outstanding frame. Only then does it send its private
+`servo-window-interaction-v1` done token. Init also requires private-carrier exit0.
+
+The actor's five roles are ordinary browser/windowd relay channels, a write-only
+seat endpoint, a write-only done endpoint and a read-only framebuffer view. The
+browser keeps its existing seven roles and receives none of this authority.
+The display view validates stride, offset, current RGB/BGR/10-bit encoding and
+backing bounds before raw volatile reads; it never writes display memory.
+
+The controlled hardware graph adds one seat sender, starting the script before
+the production `oscar-session` consumes the receiver. All physical recovery
+actors and the sole Apple AGX owner remain unchanged. The software gate runs
+this same script and production session/windowd with real software Servo, a
+padded stride/nonzero framebuffer offset and each current pixel encoding.
+The script proof's host tests discriminate stale frames, forged acknowledgements,
+wrong resize generations, missing close/peer retirement and bad backing bounds.
+These host/CPU gates do not establish native hardware interaction; Root owns that
+step. No fake private software GPU path or new browser service is introduced.

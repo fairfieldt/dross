@@ -48,3 +48,9 @@ name = "servo-window-check"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "servo-window-script"
+required-features = ["native"]
+test = false
+bench = false
