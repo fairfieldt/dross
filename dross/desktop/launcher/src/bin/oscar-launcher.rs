@@ -723,6 +723,11 @@ impl Desktop<'_> {
             ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans"),
             ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold"),
         ] {
+            if b.handles.iter().filter(|(n,_)| n==role).count()!=1 ||
+                b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
+                b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
+                return Err(Error::InvalidArgs);
+            }
             let bytes = b.value(length).ok_or(Error::InvalidArgs)?;
             let hash = b.value(digest).ok_or(Error::InvalidArgs)?;
             if bytes.parse::<u64>().ok().is_none_or(|n| n == 0 || n > 1<<20) ||
@@ -733,9 +738,22 @@ impl Desktop<'_> {
             if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
                 return Err(Error::OutOfRange);
             }
-            let raw = sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER)?;
-            owners.push(unsafe { OwnedHandle::from_raw(raw) });
-            boot = boot.handle(role, raw).value(length, bytes).value(digest, hash);
+            // Copy only the declared payload. The child never gets trailing
+            // pages from a larger asset container or any writable alias.
+            let span=bytes.parse::<u64>().unwrap().next_multiple_of(4096);
+            let raw=sys::dup(memory,rights::READ|rights::MAP)?;
+            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error)?;
+            let copy=dross_rt::owned::Memory::create(span,0)?;
+            let from=source.map(0,span,dross_abi::vm::READ)?;
+            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE)?;
+            for offset in 0..bytes.parse::<usize>().unwrap() {
+                unsafe { core::ptr::write((to.address() as *mut u8).add(offset),
+                    core::ptr::read_volatile((from.address() as *const u8).add(offset))); }
+            }
+            drop(from);drop(to);drop(source);
+            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER)?;
+            drop(copy);boot = boot.handle(role, grant.as_handle().as_raw()).value(length, bytes).value(digest, hash);
+            owners.push(grant.into_untyped());
         }
         let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
         owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);

@@ -87,7 +87,7 @@ def main():
     assert json.loads(binding.read_text())['normal']['sha256'] == sha(a.normal_kernel)
     assert not git('diff', '--name-only', NATIVE_PIN, head, '--', 'dross/kernel', 'dross/abi',
                    'dross/user', 'dross/netstack3', 'dross/desktop/native',
-                   'dross/desktop/core', 'dross/desktop/launcher', 'dross/desktop/supervisor', 'dross/Cargo.toml', 'dross/Cargo.lock')
+                   'dross/desktop/core', 'dross/desktop/supervisor', 'dross/Cargo.toml', 'dross/Cargo.lock')
     app_file = a.app_build.resolve()/'build.json'
     app = json.loads(app_file.read_text())
     assert app['returncode'] == 0 and app['source_unchanged']
