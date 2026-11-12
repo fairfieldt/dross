@@ -1,0 +1,6 @@
+back = {{Back}}
+forward = {{Forward}}
+reload = {{Reload}}
+new-tab = {{New tab}}
+address = {{Address}}
+invalid-address = {{Enter a valid address.}}

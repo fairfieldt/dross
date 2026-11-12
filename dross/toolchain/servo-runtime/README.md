@@ -57,3 +57,31 @@ Retain commands, source hashes and logs in primary results; keep rebuildable
 sources, SDK copies, ELFs and guests under the owned target directories and
 remove them after their last consumer. Root owns integration and M2 hardware
 acceptance. No remote publication is part of this handoff.
+
+
+The next local-page window cohort builds with `browser/tools/build-m2.py
+--bin oscar-browser-window --out EVIDENCE`. It reuses the pinned D700 shell,
+navigation, input and sole Servo/GL owner thread from 7913ded33e. Its normal
+homepage stays `about:blank`; `--window-fixture` selects a deterministic page
+with text, an input and a button. This cohort initializes only real ephemeral
+SQLite and receives no files, resolver or network connection.
+
+`oscar-servo-window-cohort` accepts exactly a child image, private control,
+factory connection, ordinary window channel, and bounded readonly snapshots
+named `font/noto-sans`, `font/noto-sans-bold` and `asset/tls-roots`. Lengths
+must be 1..1048576 and digests must be 64 hexadecimal bytes. The consumers
+verify each completed snapshot before font/root registration. The carrier
+closes its original window/factory/renderer slots before launch121. The child
+never receives display, seat, device, system or factory authority.
+
+`test-window-authority.py` uses actual init/syscalls and eleven rejected-launch
+controls. Mock CONNECT/window transport proves grant attenuation and final peer
+closure while the child is still alive; it is not engine or GPU evidence.
+`test-window.py` separately runs the real WebView and production CPU damage
+windowd with an in-memory framebuffer. The trusted controller alone holds the
+display/seat handles. It requires visible page-font pixels, pointer focus and
+DOM keyboard edits, a DOM button click, a real Configure/resize frame, title-bar
+close, final FrameDone and clean supervised JS/context/fault-worker destruction.
+This CPU test explicitly selects software rendering; Root alone tests native
+Honeykrisp GL with the same shell. No window hardware acceptance is implied by
+these CPU controls, and no network/TLS/profile/WAL behavior is qualified.

@@ -9,6 +9,11 @@ name = "oscar-browser-native"
 path = "main.rs"
 test = false
 
+[[bin]]
+name = "oscar-browser-window"
+path = "window_main.rs"
+test = false
+
 [dependencies]
 servo = { workspace = true, default-features = true, features = ["bundled", "js_jit"] }
 dpi = { workspace = true }
@@ -28,3 +33,9 @@ dross-sqlite = { path = "../../../../../../toolchain/sqlite" }
 rustls = { workspace = true, default-features = false }
 rustls-platform-verifier = { workspace = true }
 sha2 = { workspace = true }
+oscar-browser-shell = { path = "../../../../shell" }
+oscar-desktop = { path = "../../../../../core" }
+oscar-desktop-native = { path = "../../../../../native" }
+oscar-native-supervisor = { path = "../../../../../supervisor", default-features = false }
+oscar-text = { path = "../../../../../text" }
+oscar-intl = { path = "../../../../../intl" }

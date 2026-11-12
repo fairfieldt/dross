@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Real Servo WebView through production CPU damage windowd in an ARM64 guest."""
+import argparse, hashlib, json, platform, subprocess, sys
+from pathlib import Path
+REPO=Path(__file__).resolve().parents[3]
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(REPO/'dross/rv64'))
+from module import compact
+from pack import pack
+
+def sha(p):return hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+def main():
+ p=argparse.ArgumentParser(description=__doc__)
+ for key in ['kernel','init','windowd','supervisor','browser','controller','font','font-bold','tls-roots','work','out']:
+  p.add_argument('--'+key,type=Path,required=True)
+ a=p.parse_args();work=a.work.resolve();out=a.out.resolve();work.mkdir(exist_ok=False);out.mkdir(exist_ok=False)
+ modules=[];inputs={}
+ for name,path in [('init',a.init),('oscar-windowd',a.windowd),('oscar-native-supervisor',a.supervisor),('oscar-browser-window',a.browser),('servo-window-check',a.controller)]:
+  path=path.resolve();dst=work/name;dst.write_bytes(compact(path.read_bytes()));modules.append((name,dst));inputs[str(path)]={'sha256':sha(path),'module_sha256':sha(dst)}
+ grants=' @module/oscar-windowd=windowd @module/oscar-native-supervisor=supervisor @module/oscar-browser-window=browser'
+ values=''
+ for module,role,length,digest,path in [
+  ('font','font/noto-sans','font-bytes/noto-sans','font-sha256/noto-sans',a.font),
+  ('font-bold','font/noto-sans-bold','font-bytes/noto-sans-bold','font-sha256/noto-sans-bold',a.font_bold),
+  ('tls-roots','asset/tls-roots','asset-bytes/tls-roots','asset-sha256/tls-roots',a.tls_roots)]:
+  path=path.resolve();assert 0<path.stat().st_size<=1<<20
+  dst=work/module;dst.write_bytes(path.read_bytes());assert sha(dst)==sha(path)
+  modules.append((module,dst));inputs[str(path)]={'sha256':sha(path),'bytes':path.stat().st_size}
+  grants+=f' @module/{module}={role}';values+=f' %{length}={path.stat().st_size} %{digest}={sha(path)}'
+ config=work/'init.conf';config.write_text('check-timeout 90000\nnative-check servo-window-check 0'+grants+values+'\nreboot\n');modules.append(('init.conf',config));bundle=work/'modules.bundle';pack(bundle,modules)
+ kernel=a.kernel.resolve();inputs[str(kernel)]={'sha256':sha(kernel)}
+ command=['qemu-system-aarch64','-name','Servo real window CPU gate','-machine','virt,gic-version=3','-accel','hvf' if platform.system()=='Darwin' else 'kvm','-cpu','host','-smp','4','-m','1G','-kernel',str(kernel),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none']
+ scopes=['dross/kernel','dross/abi','dross/user/rt','dross/user/init','dross/toolchain','dross/desktop/native','dross/desktop/core','dross/desktop/supervisor','dross/desktop/browser','dross/desktop/text','dross/desktop/ui','dross/desktop/intl','dross/desktop/msgc']
+ names=subprocess.check_output(['git','ls-files','--cached','--others','--exclude-standard','--',*scopes],cwd=REPO,text=True).splitlines();sources={n:sha(REPO/n) for n in sorted(set(names)) if (REPO/n).is_file() and 'target' not in Path(n).parts}
+ (out/'source.json').write_text(json.dumps({'head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=REPO,text=True).strip(),'files':sources},indent=2)+'\n')
+ (out/'inputs.json').write_text(json.dumps({'command':command,'inputs':inputs,'configuration':config.read_text(),'bundle_sha256':sha(bundle),'hardware_actions':0,'scope':'Real Servo software context, public fonts and production CPU damage windowd; no GPU or physical display acceptance.'},indent=2)+'\n')
+ timed_out=False
+ with (out/'serial.log').open('w') as log:
+  try:code=subprocess.run(command,cwd=REPO,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,timeout=95).returncode
+  except subprocess.TimeoutExpired:code=-1;timed_out=True
+ text=(out/'serial.log').read_text();required=[
+  'servo-window: real WebView text and completed CPU window composition PASS',
+  'servo-window: trusted pointer focus and actual DOM keyboard input PASS',
+  'servo-window: actual DOM pointer click PASS',
+  'servo-window: Configure, WebView resize and completed replacement frame PASS',
+  'servo-window: close, final FrameDone, supervised engine/context/fault cleanup PASS',
+  'browser: resize=600x500','snapshot_pending=0','browser: stopped frames=',
+  'native-supervisor: child exit=0 faults=0 failure=None',
+  'servo-window-check exited with Ok(0)','all checks passed','aarch64: shutdown (success)']
+ checks={v:v in text for v in required};unchanged=all(sha(REPO/n)==h for n,h in sources.items())
+ passed=code==0 and not timed_out and all(checks.values()) and unchanged and not any(v in text for v in ['panicked at','panic on cpu','checks FAILED'])
+ (out/'result.json').write_text(json.dumps({'passed':passed,'status':code,'timed_out':timed_out,'checks':checks,'source_unchanged':unchanged,'hardware_actions':0},indent=2)+'\n');print('real window CPU gate:',passed);return int(not passed)
+if __name__=='__main__':raise SystemExit(main())

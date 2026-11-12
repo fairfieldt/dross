@@ -46,6 +46,7 @@ def bindgen_flags(arch, ziglib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--bin', choices=['oscar-browser-native', 'oscar-browser-window'], default='oscar-browser-native')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -103,16 +104,22 @@ def main():
         env['DROSS_NATIVE_BUILD_ID'] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
         command = ['cargo', 'build', '--locked', '--offline', '--release',
                    '--message-format=json-render-diagnostics', '--manifest-path',
-                   str(source/'ports/oscar/Cargo.toml'), '--bin', 'oscar-browser-native',
+                   str(source/'ports/oscar/Cargo.toml'), '--bin', args.bin,
                    '--target', str(target), '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                    '-Zbuild-std-features=compiler-builtins-mem']
         paths = ['.cargo', 'dross/abi', 'dross/user/rt', 'dross/user/user.ld',
                  'dross/toolchain', 'dross/protocol', 'dross/desktop/browser/tools',
-                 'dross/desktop/browser/engine', 'dross/desktop/browser/UPSTREAM.json']
+                 'dross/desktop/browser/engine', 'dross/desktop/browser/UPSTREAM.json', 'dross/desktop/browser/shell',
+                 'dross/desktop/core', 'dross/desktop/native', 'dross/desktop/text',
+                 'dross/desktop/intl', 'dross/desktop/ui', 'dross/desktop/msgc',
+                 'dross/desktop/supervisor']
         names = subprocess.check_output(['git', 'ls-files', '--cached', '--others',
                                         '--exclude-standard', '--', *paths], cwd=REPO, text=True).splitlines()
         source_files = {name:sha256(REPO/name) for name in sorted(set(names))
                         if (REPO/name).is_file() and 'target' not in Path(name).parts}
+        configuration['owned_source_sha256'] = hashlib.sha256(json.dumps(source_files, sort_keys=True).encode()).hexdigest()
+        env['DROSS_NATIVE_BUILD_ID'] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
+        env['DROSS_BROWSER_SOURCE'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
         record = {'source_files':source_files, 'head':subprocess.check_output(
                   ['git','rev-parse','HEAD'], cwd=REPO, text=True).strip(),
                   'command':command, 'cwd':str(REPO), 'configuration':configuration,
@@ -151,9 +158,9 @@ def main():
             record['returncode'] = 1
             record['error'] = 'actual Servo artifact omitted pinned default features'
         if record['returncode'] == 0:
-            image = OUT/'m2-build/aarch64-unknown-dross/release/oscar-browser-native'
+            image = OUT/'m2-build/aarch64-unknown-dross/release'/args.bin
             elf = module('m2_elf', SDK/'elf.py')
-            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/'servo-m2.elf', 'aarch64')
+            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'servo-window.elf'), 'aarch64')
         (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
         return record['returncode']
 if __name__ == '__main__':

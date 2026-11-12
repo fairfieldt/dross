@@ -1425,6 +1425,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-browser-shell"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-ui",
+]
+
+[[package]]
 name = "oscar-chat"
 version = "0.1.0"
 dependencies = [
