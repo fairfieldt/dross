@@ -232,3 +232,18 @@ fn readonly_adsp_inventory_has_a_distinct_short_guard_and_no_control_writes() {
     assert_eq!(c.borrow(Kind::AdspInventory, 13_000_000_000, ADSP_INVENTORY_BUDGET_NS), Err(Error::TimedOut));
     assert!(c.active.is_none());
 }
+
+#[test]
+fn readonly_touch_discovery_has_fixed_four_second_guard_and_no_watchdog_writes() {
+    let (mut c, m) = fixture(); let writes=m.borrow().writes.clone();
+    at(&m,10_000_000);
+    let t=c.borrow(Kind::TouchDiscover,10_000_000,TOUCH_DISCOVER_BUDGET_NS).unwrap();
+    assert_eq!(t.expires,4_010_000_000);
+    assert_eq!(c.borrow(Kind::Power(5),10_000_000,POWER_BUDGET_NS),Err(Error::Busy));
+    at(&m,20_000_000);c.verify(t,20_000_000,t.expires).unwrap();c.complete(t,20_000_000).unwrap();
+    assert!(c.active.is_none());assert_eq!(c.state,State::Armed);assert_eq!(m.borrow().writes,writes);
+    let (mut c,m)=fixture();at(&m,10_000_000);let t=c.borrow(Kind::TouchDiscover,10_000_000,TOUCH_DISCOVER_BUDGET_NS).unwrap();
+    at(&m,t.expires);assert!(c.verify(t,t.expires,t.expires).is_err());assert_eq!(c.state,State::Faulted);
+    let (mut c,m)=fixture();at(&m,10_000_000);let t=c.borrow(Kind::TouchDiscover,10_000_000,TOUCH_DISCOVER_BUDGET_NS).unwrap();c.abandon(t);assert_eq!(c.state,State::Faulted);
+    let (mut c,m)=fixture();at(&m,10_000_000_000);assert_eq!(c.borrow(Kind::TouchDiscover,10_000_000_000,TOUCH_DISCOVER_BUDGET_NS),Err(Error::TimedOut));assert!(c.active.is_none());
+}

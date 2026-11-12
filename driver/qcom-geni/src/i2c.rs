@@ -70,12 +70,33 @@ pub fn inventory<R: Registers>(io: &R) -> Result<Inventory> {
     })
 }
 
-pub struct Controller<R: Registers> {
-    io: R,
+/// The actual initialized FIFO protocol state. Only successful attach creates
+/// it; moving it into a guarded session does not repeat any hardware setup.
+pub struct ControllerState {
     depth: u8,
     rx_depth: u8,
     poisoned: bool,
     held: bool,
+}
+pub struct Controller<R: Registers> {
+    io: R,
+    state: ControllerState,
+}
+pub struct Session<'a, R: Registers> {
+    io: R,
+    state: &'a mut ControllerState,
+}
+impl ControllerState {
+    pub fn with_io<R: Registers>(&mut self, io: R) -> Session<'_, R> {
+        Session { io, state: self }
+    }
+    pub fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+}
+struct Engine<'a, R: Registers> {
+    io: &'a mut R,
+    state: &'a mut ControllerState,
 }
 impl<R: Registers> Controller<R> {
     /// Caller owns enabled wrapper/SE clocks, 19.2MHz source, pinmux and device
@@ -129,31 +150,38 @@ impl<R: Registers> Controller<R> {
         // Poll primary IRQ status; the platform keeps the GIC source masked.
         // Leave GSI events disabled and enable only the primary SE IRQ route.
         io.write32(reg::SE_IRQ_ENABLE, 1 << 2)?;
-        Ok(Self { io, depth: state.tx_depth, rx_depth: state.rx_depth, poisoned: false, held: false })
+        Ok(Self {
+            io,
+            state: ControllerState { depth: state.tx_depth, rx_depth: state.rx_depth, poisoned: false, held: false },
+        })
     }
     pub fn poisoned(&self) -> bool {
-        self.poisoned
+        self.state.poisoned
     }
     pub fn into_registers(self) -> R {
         self.io
     }
-
+    pub fn into_parts(self) -> (R, ControllerState) {
+        (self.io, self.state)
+    }
+}
+impl<R: Registers> Engine<'_, R> {
     fn command(&mut self, address: u8, tx: Option<&[u8]>, mut rx: Option<&mut [u8]>, hold: bool) -> Result<()> {
-        if self.poisoned {
+        if self.state.poisoned {
             return Err(Error::Poisoned);
         }
         let length = tx.map(|b| b.len()).unwrap_or_else(|| rx.as_ref().map(|b| b.len()).unwrap_or(0));
         if !(8..=0x77).contains(&address) || length == 0 || length > 4096 {
             return Err(Error::BadRequest);
         }
-        if !self.held && self.io.read32(reg::STATUS)? & 1 != 0 {
+        if !self.state.held && self.io.read32(reg::STATUS)? & 1 != 0 {
             return Err(Error::Busy);
         }
-        self.poisoned = true;
+        self.state.poisoned = true;
         let result = self.transfer(address, tx, rx.as_deref_mut(), hold);
         if result.is_ok() {
-            self.poisoned = false;
-            self.held = hold;
+            self.state.poisoned = false;
+            self.state.held = hold;
             return result;
         }
         // Abort once; never retry a partial write or issue a controller reset.
@@ -188,7 +216,7 @@ impl<R: Registers> Controller<R> {
             if let Some(buffer) = rx.as_deref_mut() {
                 if status & RX_READY != 0 {
                     let words = self.io.read32(reg::RX_STATUS)? & 0x01ff_ffff;
-                    if words > self.rx_depth as u32 {
+                    if words > self.state.rx_depth as u32 {
                         return Err(Error::Malformed);
                     }
                     for _ in 0..words {
@@ -204,10 +232,10 @@ impl<R: Registers> Controller<R> {
             } else if let Some(bytes) = tx {
                 if status & TX_WM != 0 {
                     let occupied = self.io.read32(reg::TX_STATUS)? & 0x0fff_ffff;
-                    if occupied > self.depth as u32 {
+                    if occupied > self.state.depth as u32 {
                         return Err(Error::Malformed);
                     }
-                    for _ in occupied..(self.depth as u32 - 1) {
+                    for _ in occupied..(self.state.depth as u32 - 1) {
                         if done == length {
                             break;
                         }
@@ -253,13 +281,27 @@ impl<R: Registers> Controller<R> {
 }
 impl<R: Registers> I2c for Controller<R> {
     fn write(&mut self, address: u8, bytes: &[u8]) -> Result<()> {
-        self.command(address, Some(bytes), None, false)
+        Engine { io: &mut self.io, state: &mut self.state }.command(address, Some(bytes), None, false)
     }
     fn write_read(&mut self, address: u8, bytes: &[u8], response: &mut [u8]) -> Result<()> {
         if bytes.is_empty() || response.is_empty() || response.len() > 4096 {
             return Err(Error::BadRequest);
         }
-        self.command(address, Some(bytes), None, true)?;
-        self.command(address, None, Some(response), false)
+        let mut engine = Engine { io: &mut self.io, state: &mut self.state };
+        engine.command(address, Some(bytes), None, true)?;
+        engine.command(address, None, Some(response), false)
+    }
+}
+impl<R: Registers> I2c for Session<'_, R> {
+    fn write(&mut self, address: u8, bytes: &[u8]) -> Result<()> {
+        Engine { io: &mut self.io, state: self.state }.command(address, Some(bytes), None, false)
+    }
+    fn write_read(&mut self, address: u8, bytes: &[u8], response: &mut [u8]) -> Result<()> {
+        if bytes.is_empty() || response.is_empty() || response.len() > 4096 {
+            return Err(Error::BadRequest);
+        }
+        let mut engine = Engine { io: &mut self.io, state: self.state };
+        engine.command(address, Some(bytes), None, true)?;
+        engine.command(address, None, Some(response), false)
     }
 }

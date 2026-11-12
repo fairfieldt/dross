@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Fixed cold Synaptics page0 identity probe. No user MMIO/I2C/DMA operands.
+//! Fixed cold Synaptics identity and guarded read-only F12 descriptor discovery.
+//! No user MMIO/I2C/DMA operands.
 //! Pending ownership is pinned before GIC/pad/analog/reset/PIO mutation.
 use super::{qcom_geni_power as platform, qcom_power::OperationGuard};
 use alloc::sync::Arc;
@@ -41,13 +42,15 @@ struct Pending {
     observed: u16,
     identity: Option<Identity>,
     failed: bool,
+    protocol: Option<i2c::ControllerState>,
+    discovery: Option<qcom_geni::rmi4::discovery::Discovery>,
 }
 static PENDING: Mutex<Option<Arc<Mutex<Pending>>>> = Mutex::new(None);
 pub(super) struct SensorHeld(Arc<Mutex<Pending>>);
 impl SensorHeld {
     pub(super) fn verify_held(&self) -> Result<(), Error> {
         let mut p = self.0.lock();
-        if p.failed || p.stage != Stage::Complete || p.identity.is_none() {
+        if p.failed || p.stage != Stage::Complete || p.identity.is_none() || p.protocol.as_ref().is_none_or(|s| s.poisoned()) {
             return Err(Error::Busy);
         }
         let result = p
@@ -315,6 +318,7 @@ struct Pio<'a> {
     rx: Cell<u32>,
     cgc: Cell<Option<u32>>,
     dma: Cell<Option<u32>>,
+    readonly: bool,
 }
 impl Pio<'_> {
     fn check(&self) -> qcom_geni::Result<()> {
@@ -354,14 +358,14 @@ impl qcom_geni::Registers for Pio<'_> {
         Ok(v)
     }
     fn write32(&mut self, o: u32, v: u32) -> qcom_geni::Result<()> {
-        if !pio_write_allowed(
+        if !(if self.readonly { discovery_write_allowed(o, v, self.tx.get(), self.rx.get()) } else { pio_write_allowed(
             o,
             v,
             self.tx.get(),
             self.rx.get(),
             self.cgc.get(),
             self.dma.get(),
-        ) {
+        ) }) {
             return Err(qcom_geni::Error::Mapping);
         }
         self.check()?;
@@ -392,6 +396,7 @@ struct Native<'a, 'g, R> {
     rsc: &'a mut Rsc,
     pages: [u64; 5],
     se: u64,
+    protocol: &'a mut Option<i2c::ControllerState>,
 }
 impl<R: Registers> Native<'_, '_, R> {
     fn check(&self) -> Result<(), Error> {
@@ -417,6 +422,7 @@ impl<R: Registers> ColdIo for Native<'_, '_, R> {
             rx: Cell::new(0),
             cgc: Cell::new(None),
             dma: Cell::new(None),
+            readonly: false,
         };
         let s = i2c::inventory(&pio).map_err(protocol_error)?;
         use qcom_geni::Registers as _;
@@ -513,6 +519,7 @@ impl<R: Registers> ColdIo for Native<'_, '_, R> {
             rx: Cell::new(0),
             cgc: Cell::new(None),
             dma: Cell::new(None),
+            readonly: false,
         };
         let state = i2c::inventory(&pio).map_err(protocol_error)?;
         if state.tx_depth != 16 || state.rx_depth != 16 {
@@ -522,7 +529,8 @@ impl<R: Registers> ColdIo for Native<'_, '_, R> {
             let mut controller =
                 Controller::attach_powered(pio, 19_200_000).map_err(protocol_error)?;
             let result = read_identity(&mut controller).map_err(protocol_error);
-            let pio = controller.into_registers();
+            let (pio, protocol) = controller.into_parts();
+            *self.protocol = Some(protocol);
             if result.is_ok() {
                 use qcom_geni::Registers as _;
                 if pio.read32(0x40).map_err(protocol_error)? & (1 | 1 << 12) != 0
@@ -577,6 +585,8 @@ pub(super) fn acquire<R: Registers>(
         observed: 0,
         identity: None,
         failed: false,
+        protocol: None,
+        discovery: None,
     }));
     {
         let mut slot = PENDING.lock();
@@ -597,6 +607,7 @@ pub(super) fn acquire<R: Registers>(
             stage,
             initial,
             observed,
+            protocol,
             ..
         } = &mut *p;
         let mut native = Native {
@@ -609,6 +620,7 @@ pub(super) fn acquire<R: Registers>(
             rsc,
             pages,
             se,
+            protocol,
         };
         let (initial, identity) = initialize(&mut native)?;
         p.initial = initial;
@@ -649,4 +661,95 @@ pub(super) fn acquire<R: Registers>(
     let held = SensorHeld(pending);
     held.verify_held()?;
     Ok(held)
+}
+
+/// Runtime discovery cannot replay setup or alter packing/clocks/pads. The
+/// only wire writes are page0 select and a one-byte kernel-derived read pointer.
+fn discovery_write_allowed(o: u32, v: u32, tx: u32, rx: u32) -> bool {
+    match o {
+        0x26c => matches!(v, 1 | 2),
+        0x270 => (1..=512).contains(&v),
+        0x80c => v <= 1,
+        0x618 => true,
+        0x604 => v == 2,
+        0x600 => v == 0x08004000 && tx == 2
+            || v == 0x08004004 && tx == 1
+            || v == 0x10004000 && (1..=512).contains(&rx),
+        0x700 => tx == 2 && v == 0xff || tx == 1 && v < 0xff,
+        _ => false,
+    }
+}
+impl SensorHeld {
+    /// The actual initialized protocol state is borrowed without attach or any
+    /// controller setup. Unknown completion remains pinned/poisoned until reset.
+    pub(super) fn discover(&self, guard: &dyn OperationGuard) -> Result<qcom_geni::rmi4::discovery::Discovery, Error> {
+        check(guard)?;
+        self.verify_held()?;
+        let mut p = self.0.lock();
+        if let Some(cached) = &p.discovery { return Ok(cached.clone()); }
+        let identity = p.identity.ok_or(Error::AccessDenied)?;
+        let functions = qcom_geni::rmi4::discovery::retained_functions(
+            &identity.descriptors[..identity.count], &identity.product).map_err(protocol_error)?;
+        let last = Cell::new(LastPio::default());
+        let error = Cell::new(None);
+        let Pending { irq, protocol, .. } = &mut *p;
+        let pio = Pio { base: crate::mem::map_mmio(0xa90000, 0x4000), guard,
+            irq: irq.as_ref().ok_or(Error::AccessDenied)?, last: &last, error: &error,
+            tx: Cell::new(0), rx: Cell::new(0), cgc: Cell::new(None), dma: Cell::new(None), readonly: true };
+        let state = protocol.as_mut().ok_or(Error::AccessDenied)?;
+        let mut bus = qcom_geni::rmi4::Transport::new(state.with_io(pio));
+        let mut trace=qcom_geni::rmi4::discovery::Trace::new();
+        let result = qcom_geni::rmi4::discovery::discover_traced(&mut bus, functions,&mut trace).map_err(protocol_error);
+        // No setup/reattach/second probe, including on any parser or wire error.
+        let result = result.and_then(|value| { check(guard)?; Ok(value) });
+        match result {
+            Ok(value) => { p.discovery = Some(value.clone()); Ok(value) }
+            Err(e) => {
+                p.failed = true;
+                let v = last.get();
+                crate::println!("qcom-touch-discover: stage={:?} status={:02x?} query0={:02x?}",trace.stage,trace.status,trace.query0);
+                for (index,d) in trace.descriptors.iter().enumerate() {
+                    crate::println!("qcom-touch-discover: descriptor{index} presence={} structure={} read={}/{}",d.presence_bytes,d.structure_bytes,trace.presence_read[index],trace.structure_read[index]);
+                    if trace.presence_read[index] {crate::println!("qcom-touch-discover: presence{index} {:02x?}",&d.presence[..usize::from(d.presence_bytes).min(35)]);}
+                    if trace.structure_read[index] {for chunk in d.structure[..usize::from(d.structure_bytes).min(512)].chunks(16) {crate::println!("qcom-touch-discover: structure{index} {:02x?}",chunk);}}
+                }
+                crate::println!("qcom-touch-discover: Ctrl8 {:02x?} Ctrl20 {:02x?}",&trace.control8[..usize::from(trace.control8_bytes)],&trace.control20[..usize::from(trace.control20_bytes)]);
+                crate::println!("qcom-touch-discover: {e:?} last={:03x}/{:08x} IRQ={:08x} STATUS={:08x}; retained",v.offset,v.value,v.irq,v.status);
+                Err(error.get().unwrap_or(e))
+            }
+        }
+    }
+    pub(super) fn poison(&self) { self.0.lock().failed = true; }
+}
+
+pub(super) fn encode_discovery(value: &qcom_geni::rmi4::discovery::Discovery, epoch: u64) -> [u8;4096] {
+    use dross_abi::touch as wire;
+    let mut bytes = [0;4096];
+    bytes[..4].copy_from_slice(wire::MAGIC);
+    bytes[4..8].copy_from_slice(&wire::VERSION.to_le_bytes());
+    bytes[8..16].copy_from_slice(&epoch.to_le_bytes());
+    bytes[16..18].copy_from_slice(&value.max_x.to_le_bytes());
+    bytes[18..20].copy_from_slice(&value.max_y.to_le_bytes());
+    bytes[20..24].copy_from_slice(&[value.objects,value.status,value.query0,value.functions.irq_count]);
+    // retained_functions has verified this exact actual product before IO.
+    bytes[24..32].copy_from_slice(b"S3706B\0\0");
+    for (at,f) in [(32,value.functions.f01),(38,value.functions.f12)] {
+        bytes[at..at+6].copy_from_slice(&[f.query as u8,f.command as u8,f.control as u8,
+            f.data as u8,f.irq_start,f.irq_count]);
+    }
+    for (at,item) in [(44,Some(value.control8)),(48,Some(value.data1)),(52,value.control20),(56,value.data15)] {
+        let (offset,size)=item.map(|i|(i.offset,i.size)).unwrap_or((u16::MAX,0));
+        bytes[at..at+2].copy_from_slice(&offset.to_le_bytes());
+        bytes[at+2..at+4].copy_from_slice(&size.to_le_bytes());
+    }
+    bytes[60..75].copy_from_slice(&value.control8_value);
+    bytes[75..78].copy_from_slice(&value.control20_value);
+    for (index,d) in value.descriptors.iter().enumerate() {
+        let at=wire::DESCRIPTORS+index*wire::DESCRIPTOR_BYTES;
+        bytes[at]=d.presence_bytes;
+        bytes[at+2..at+4].copy_from_slice(&d.structure_bytes.to_le_bytes());
+        bytes[at+4..at+39].copy_from_slice(&d.presence);
+        bytes[at+40..at+552].copy_from_slice(&d.structure);
+    }
+    bytes
 }

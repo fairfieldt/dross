@@ -56,7 +56,22 @@ pub mod platform{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};
   pub struct SensorHeld;
   pub fn acquire<R:Registers>(_:&mut R,_:&mut Rsc,_:&Database,_:&dyn super::qcom_power::OperationGuard)->Result<SensorHeld,Error>{Err(Error::NotSupported)}
-  impl SensorHeld{pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}}
+  impl SensorHeld{
+   pub fn verify_held(&self)->Result<(),Error>{Err(Error::NotSupported)}
+   pub fn discover(&self,_:&dyn super::qcom_power::OperationGuard)->Result<(),Error>{Err(Error::NotSupported)}
+   pub fn poison(&self){panic!("unrelated Touch must never acquire in MSS model")}
+  }
+  pub fn encode_discovery(_: &(),_:u64)->[u8;4096]{panic!("unrelated Touch snapshot cannot be positive")}
+ }
+ pub mod qcom_watchdog_runtime{
+  use crate::Error;pub struct Guard;
+  unsafe impl super::qcom_power::OperationGuard for Guard{
+   fn deadline(&self)->u64{0}
+   fn verify_deadline(&self,_:u64,_:u64)->Result<(),Error>{Err(Error::NotSupported)}
+   fn complete_after_healthy_publication(&mut self)->Result<(),Error>{Err(Error::NotSupported)}
+  }
+  impl Guard{pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}
+  pub fn borrow_touch_discover()->Result<Guard,Error>{Err(Error::NotSupported)}
  }
  pub mod qcom_gpu_power{
   use crate::Error;use qcom_platform::{Registers,rpmh::Rsc,cmd_db::Database};

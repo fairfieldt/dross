@@ -616,3 +616,9 @@ pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &
     let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
     Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
 }
+
+/// Fixed read-only descriptor discovery through the actual retained Cold5 owner.
+pub fn touch_discover(lease: Handle, output: Handle) -> Result<()> {
+    syscall(n::TOUCH_SESSION, [lease.0 as u64, dross_abi::touch::DISCOVER,
+        output.0 as u64, 0, 0, 0]).map(|_| ())
+}

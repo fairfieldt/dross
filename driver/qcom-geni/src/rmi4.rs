@@ -4,6 +4,8 @@
 use crate::{Error, I2c, Result};
 use oscar_desktop::protocol::{Input, TouchPoint};
 
+pub mod discovery;
+
 pub struct Transport<B: I2c> {
     bus: B,
     page: Option<u8>,

@@ -25,6 +25,7 @@ const MSS_BUDGET_NS: u64 = 12_000_000_000;
 const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
 const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
 const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
+const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -37,6 +38,7 @@ enum Kind {
     UfsHandoff,
     WlfwDiscovery,
     AdspInventory,
+    TouchDiscover,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -545,3 +547,8 @@ pub(super) fn borrow_adsp_inventory() -> Result<FiniteGuard, Error> {
 #[cfg(test)]
 #[path = "qcom_watchdog_runtime_tests.rs"]
 mod tests;
+
+/// Fixed readonly F12 descriptor window; no caller-selected budget or renewal.
+pub(super) fn borrow_touch_discover() -> Result<FiniteGuard, Error> {
+    borrow(Kind::TouchDiscover, TOUCH_DISCOVER_BUDGET_NS)
+}

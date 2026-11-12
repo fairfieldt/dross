@@ -8,6 +8,7 @@ pub mod personality;
 pub mod pm;
 pub mod task;
 pub mod io;
+pub mod touch;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -37,6 +38,10 @@ pub mod sys {
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.
     /// Fixed CMDDB/host0-2 SMEM headers only; no power, PAS or payload authority.
     pub const ADSP_INVENTORY: u64 = 124;
+    /// (actual current-process Cold5 PowerLease WRITE, DISCOVER=0,
+    /// exact4096B ordinary private output Memory WRITE,0,0,0). Status only.
+    /// Fixed read-only F12 discovery; no I2C/MMIO/configuration operands.
+    pub const TOUCH_SESSION: u64 = 125;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

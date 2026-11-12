@@ -314,3 +314,81 @@ fn flash_programming_status_is_refused_before_touch_configuration_writes() {
     // One page-select may precede the status read; no device-control write.
     assert!(p.borrow().writes[n..].iter().all(|&(address, _)| address & 255 == 255));
 }
+
+#[test]
+fn moving_actual_controller_state_never_repeats_setup_and_preserves_poison() {
+    let hardware = Rc::new(RefCell::new(Hardware::ready()));
+    let controller = Controller::attach_powered(Io(hardware.clone()), 19_200_000).unwrap();
+    let (io, mut state) = controller.into_parts();
+    let setup = hardware.borrow().writes.clone();
+    {
+        let _session = state.with_io(io);
+    }
+    assert_eq!(hardware.borrow().writes, setup);
+    let baseline_hw = Rc::new(RefCell::new(Hardware::ready()));
+    let mut baseline = Controller::attach_powered(Io(baseline_hw.clone()), 19_200_000).unwrap();
+    let mut response = [0; 8];
+    baseline.write_read(0x20, &[0x4a], &mut response).unwrap();
+    let before = hardware.borrow().writes.len();
+    state.with_io(Io(hardware.clone())).write_read(0x20, &[0x4a], &mut response).unwrap();
+    assert_eq!(&hardware.borrow().writes[before..], &baseline_hw.borrow().writes[setup.len()..]);
+    hardware.borrow_mut().failure = Some(Error::Nack);
+    assert!(state.with_io(Io(hardware.clone())).write(0x20, &[0x4a]).is_err());
+    assert!(state.poisoned());
+    let writes = hardware.borrow().writes.len();
+    assert_eq!(state.with_io(Io(hardware.clone())).write(0x20, &[0x4a]), Err(Error::Poisoned));
+    assert_eq!(hardware.borrow().writes.len(), writes);
+}
+
+#[test]
+fn bounded_packet_reads_drain_multiple_fifo_windows_without_setup_or_retry() {
+    struct StreamingIo(Io);
+    impl Registers for StreamingIo {
+        fn read32(&self, o: u32) -> Result<u32> {
+            let h = self.0.0.borrow();
+            if h.registers.get(&reg::COMMAND).is_some_and(|v| v >> 27 == 2) && h.failure.is_none() && !h.rx.is_empty() {
+                let depth = (h.registers[&reg::RX_PARAMETERS] >> 16 & 63) as usize;
+                if o == reg::RX_STATUS {
+                    return Ok(h.rx.len().min(depth) as u32);
+                }
+                if o == reg::IRQ_STATUS {
+                    return Ok(1 << 26 | u32::from(h.rx.len() <= depth));
+                }
+            }
+            drop(h);
+            self.0.read32(o)
+        }
+        fn write32(&mut self, o: u32, v: u32) -> Result<()> {
+            self.0.write32(o, v)
+        }
+        fn now_us(&self) -> u64 {
+            self.0.now_us()
+        }
+        fn pause(&mut self) {
+            self.0.pause()
+        }
+    }
+    let hardware = Rc::new(RefCell::new(Hardware::ready()));
+    let controller = Controller::attach_powered(StreamingIo(Io(hardware.clone())), 19_200_000).unwrap();
+    let (io, mut state) = controller.into_parts();
+    let initial = hardware.borrow().writes.len();
+    let mut data = [0; 512];
+    state.with_io(io).write_read(0x20, &[0x53], &mut data).unwrap();
+    for (i, b) in data.iter().enumerate() {
+        assert_eq!(*b, i as u8)
+    }
+    assert_eq!(hardware.borrow().writes[initial..].iter().filter(|(o, _)| *o == reg::COMMAND).count(), 2);
+    assert!(!state.poisoned());
+    assert!(
+        hardware.borrow().writes[initial..].iter().all(|(o, _)| ![
+            0x20,
+            0x24,
+            0x28,
+            reg::CLOCK,
+            reg::CLK_SELECT,
+            reg::TX_PACK0,
+            reg::RX_PACK0
+        ]
+        .contains(o))
+    );
+}

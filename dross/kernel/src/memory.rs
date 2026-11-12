@@ -1659,6 +1659,12 @@ impl Memory {
         self.size
     }
 
+    /// Ordinary permanently owned private output backing, never a device,
+    /// firmware/NC pool, shared/COW/pager array, slice or composed view.
+    pub fn is_private_output(&self, bytes: u64) -> bool {
+        self.writable && self.size == bytes && matches!(self.kind, Kind::Pages(_) | Kind::Contiguous(_))
+    }
+
     pub fn writable(&self) -> bool {
         self.writable
     }

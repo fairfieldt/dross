@@ -70,3 +70,10 @@ path = "src/bin/qcom-touch-cold-check.rs"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "qcom-touch-discovery-check"
+path = "src/bin/qcom-touch-discovery-check.rs"
+required-features = ["native"]
+test = false
+bench = false

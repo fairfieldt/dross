@@ -363,7 +363,7 @@ impl Owner {
             _ => Err(Error::NotSupported),
         }
     }
-    fn verify(&self, lease: &Lease) -> Result<(), Error> {
+    fn verify_metadata(&self, lease: &Lease) -> Result<(), Error> {
         let index = Self::index(lease.profile)?;
         if !lease.ready.ready()
             || QUARANTINED.load(Ordering::Acquire)
@@ -376,6 +376,10 @@ impl Owner {
         {
             return Err(Error::Busy);
         }
+        Ok(())
+    }
+    fn verify(&self, lease: &Lease) -> Result<(), Error> {
+        self.verify_metadata(lease)?;
         match (&lease.receipt,lease.profile) {
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::TouchCold(held),TOUCH_COLD)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
@@ -908,4 +912,39 @@ pub(super) unsafe fn mss_transfer_proxy(
     lease.with_mss(process, |held, _| unsafe {
         held.transfer_proxy_after_handover()
     })
+}
+
+impl Lease {
+    /// No device access: preflight grade, current process and actual registered
+    /// epoch/readiness/receipt before borrowing the finite discovery guard.
+    pub(crate) fn touch_preflight(&self, process: &Arc<Process>) -> Result<(), Error> {
+        self.bound(process)?;
+        if self.profile != TOUCH_COLD { return Err(Error::WrongType); }
+        with_existing_owner(|owner| {
+            owner.verify_metadata(self)?;
+            if !matches!(&self.receipt, Receipt::TouchCold(_)) { return Err(Error::WrongType); }
+            Ok(())
+        })
+    }
+    pub(crate) fn touch_discover(&self, process: &Arc<Process>) -> Result<[u8;4096], Error> {
+        self.touch_preflight(process)?;
+        // Contention is a pre-device scheduling result, not a poisoned sensor.
+        let mut guard = super::qcom_watchdog_runtime::borrow_touch_discover()
+            .map_err(|e| if e == Error::Busy { Error::ShouldWait } else { e })?;
+        let result = with_existing_owner(|owner| {
+            owner.verify_metadata(self)?;
+            let Receipt::TouchCold(held) = &self.receipt else { return Err(Error::WrongType); };
+            let sensor = held.receipt();
+            let discovery = sensor.discover(&guard)?;
+            let bytes = super::qcom_touch::encode_discovery(&discovery, self.epoch);
+            guard.complete_after_healthy_operation()?;
+            Ok(bytes)
+        });
+        if result.is_err() {
+            if let Receipt::TouchCold(held) = &self.receipt { held.receipt().poison(); }
+            self.ready.quarantine();
+            QUARANTINED.store(true, Ordering::Release);
+        }
+        result
+    }
 }
