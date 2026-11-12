@@ -1,10 +1,11 @@
 # OnePlus6 audio foundations
 
-`qcom-audio` is a `no_std` library for the observed A6003/enchilada SDM845 board. It implements real GENI/MAX98927 register transactions, APR framing and bounded AFE configuration/ACK tracking. The fixed native owner remains kernel-private. This library does not boot ADSP or play audio.
+`qcom-audio` is a `no_std` library for the observed A6003/enchilada SDM845 board. It implements real GENI/MAX98927 register transactions, APR framing, bounded AFE configuration/ACK tracking and the packets and amplifier table of one short speaker test tone. The native owners (ADSP start, APR channel, speaker amplifier, SMMU bank) are kernel-private; this library touches no hardware.
 
 - `apr`: 20-byte APR v0 header on send; replies may be version 0 or 1 with a 5..15-word header whose extra words are skipped, as Linux apr.c and R11 apr.c accept; complete-packet AFE channel; one in-flight request; monotonic 100 ms command deadline plus independent poll bound; token/opcode/domain/length matching. ACCEPTED/events cannot complete a command. Partial sends, timeout, reset or malformed replies permanently poison the endpoint.
 - `afe`: in-band SET_PARAM_V2 I2S payload and acknowledged configuration/stop states. The speaker constructor selects 48 kHz, 16-bit stereo slots, SD1 and internal word-select. `Configured` means the AFE command ACKed, not that clocks, route or speaker playback work. Start returns Unsupported.
-- `max98927`: fixed address 0x3a, BE16 register index/8-bit data; readonly revision and inherited enable state. Serial-format setup requires both global and amp enables already zero, preserves unrelated bits and verifies every write. No reset, power-stage enable, gain, boost, DSM or calibration writes.
+- `max98927`: fixed address 0x3a, BE16 register index/8-bit data; readonly revision and inherited enable state. Serial-format setup requires both global and amp enables already zero, preserves unrelated bits and verifies every write. For the tone: `TONE_SETUP` is R11 `reg_channel_map[0]` + `reg_common_map` with the amplifier's V/I feedback transmit and measurement left off and the lowest gain codes (speaker +3 dB instead of +15 dB, digital -16 dB instead of -2 dB); `prepare_tone`, `enable` and `disable` read back the enables and gains; `tone_write_allowed`/`tone_read_allowed` are the kernel bus fence. No DSM or calibration.
+- `tone`: one 0.5 s, 1 kHz, -30 dBFS stereo tone (identical channels, 20 ms fades) on QUATERNARY_MI2S_RX, in Linux v6.12 order: LPASS clock (QUAD_MI2S_IBIT 1.536 MHz, COUPLE_NO), AFE I2S config (SD1, stereo, internal WS) and start, ASM map (one 96 KiB region at IOVA 0x10000000, SID nibble 1 in the upper word as q6asm-dai.c does), open write (legacy, NULL POPP, PCM v2), ADM open (legacy, NULL COPP) and matrix route, media format, run, amplifier on, five 100 ms writes each after the previous WRITE_DONE, EOS until RENDERED_EOS, amplifier off, close, unmap, ADM close, AFE stop, clock off (R11 shutdown; Linux leaves the clock on). Any failure turns the amplifier off first and closes only what was opened, each step bounded. `tools/check-tone.py` compiles the R11 `apr_audio-v2.h` structs with the Linux values and compares all 20 packets, the opcode constants, the PCM and the MAX98927 table; `tests/tone.rs` runs it over the APR probe against the simulated ADSP.
 - `native`: actual adapter into the tested `qcom-geni` FIFO controller. It retains register, clock/pin/supply owners before the first GENI write, including admission failures. Unsafe construction requires a real admitted platform owner; flags and raw addresses do not qualify.
 - `adsp`: exact OEM Hexagon image geometry, using the common `qcom-mdt` parser. The non-LOAD hash stays private metadata; only the thirteen PT_LOAD ranges enter the plan, including zero-file BSS. The fixed 96-byte ADSP AOP packet is data for the sole shared mailbox owner, not another mailbox implementation.
 - `pas_prepare`: fixed cold Probe64→InitImage→MemSetup sequencing with original absolute lifecycle and strict raw transport/result checks. This pure state is not an initialized capability; the native kernel retains actual process/power/private NC ownership. Initial shutdown is absent from the matching R11 cold loader.
@@ -21,11 +22,12 @@ Observed stock FDT plus live read-only Android XML capture:
 - ADSP PAS 1: 0x17300000+0x100, firmware `adsp`, SMEM 423, proxy CX/XO, `adsp-pil` AOP mailbox. ADSP reserved memory 0x8c500000+0x1a00000. Public OTA adsp.mdt is 7,452 bytes, SHA256 cbb454a45ba52683b6b6e6d05276a244e561069c9d6044ea4ccc8c8c1106db0b. Static ELF parsing is not authentication or boot.
 - APR travels via the LPASS GLINK SMEM transport: 0x86000000+0x200000, IPC 0x1799000c mask 0x100, raw GIC SPI 156. Shared SMEM/no-map validation and GLINK handshake remain prerequisites.
 - Tavil/WCD934x uses audio SLIM-NGD 0x171c0000+0x2c000 and BAM 0x17184000+0x2a000, 9.6 MHz MCLK, PGD elemental address 00:01:50:02:17:02 and IFD 00:00:50:02:17:02. Codec reset GPIO 64. Five codec supplies reference the stock 1.8 V pm8998_s4 stub node; this is not an implemented regulator owner.
-- Speaker uses one mono MAX98927L, GENI 4 I2C 0x890000+0x4000, address 0x3a, reset GPIO 69. I2C GPIO 89/90 use qup4. GCC SE vote 0x5200c bit 14, halt 0x174f0, RCG 0x174f4; wrapper clocks and actual 19.2 MHz source must be held. Stock resets low 10 ms/high 5 ms, but this library never toggles reset.
+- Speaker uses one mono MAX98927L, GENI 4 I2C 0x890000+0x4000, address 0x3a, reset GPIO 69. I2C GPIO 89/90 use qup4. GCC SE vote 0x5200c bit 14, halt 0x174f0, RCG 0x174f4; wrapper clocks and actual 19.2 MHz source must be held. Stock resets low 10 ms/high 5 ms (the kernel's `qcom_speaker_amp` does the same; this library never toggles reset).
+- The ADSP reads ASM shared memory through Apps SMMU stream 0x1821 (Linux `q6asmdai` iommus). This SMMU faults unmatched streams (sCR0 0x002f0406 in `smmu-inventory-1`), so the kernel gives 0x1821 a private bank beside the Apps/UFS domain, as for WLAN.
 - R11 `sdm845.c` selects the MAX98927 codec for QUAT_MI2S_RX/TX, AFE 0x1006/0x1007. Actual quat RX line mask 2 selects SD1 (GPIO 61); TX mask 1 selects SD0 (GPIO 60). Clock/WS use GPIO 58/59, qua_mi2s function. CPU master uses QUAD_MI2S_IBIT 0x106, 1.536 MHz for 48 kHz x 2 x 16.
 - Captured `mixer_paths_tavil.xml` has `deep-buffer-playback quat_i2s`/MultiMedia1 and `low-latency-playback quat_i2s`/MultiMedia5 routing to QUAT_MI2S_RX. Its base `speaker` and `speaker-mono` controls are commented out. These names alone do not establish the active HAL route or a speaker protection/calibration profile.
 
-Before playback: fixed kernel ADSP power/PAS owner and finite recovery; shared AOP load-state ACK; SMP2P/GLINK/APR handshakes; LPASS clock and GPIO ownership; admitted amp supplies/reset; ASM PCM/shared-memory handling and ADM route; validated board DSM/protection profile. Missing dependencies fail closed. No profile is guessed from factory calibration or copied from a different board.
+Speaker protection: the board's DSM profile (R11 AFE DSM modules with OEM calibration) is not applied. The tone instead uses the lowest gains the R11 controls allow, -30 dBFS samples and 0.5 s, so the speaker sees well under 1/1000 of full power. Normal-volume playback still needs that profile.
 
 Exact source URLs/digests: `PROVENANCE.json` (official OnePlus R11 techpack commit 2c2c0f109ba2a45d60f95155bea1c3ab9524188c; Linux v6.12 commit adc218676eef25575469234709c2d87185ca223a). Primary hardware/XML/source/test evidence is `results/oneplus-6/port-20261111/audio/` and `inventory/audio-config/` in the primary checkout. Android XML manifest pins fingerprint build 2111252325 and digests. Live firmware directory listing was permission denied; public OTA assets were used for static metadata instead.
 
@@ -114,3 +116,43 @@ APR stage, after the start lines:
   Stage is RxFifo (no FIFO 480), Version, Channel, Intent or Reply; cause is `timed out`,
   `ADSP watchdog IRQ`, `ADSP fatal or item lost`, `ADSP restarted`, `GLINK items`,
   `ADSP FIFO 480` or `GLINK/APR`.
+
+## Speaker tone image
+
+`phone-adsp-tonecheck` takes UFS power and installs its Apps SMMU domain (UFS
+itself is stopped and never used; the ADSP's bank for stream 0x1821 sits beside
+that domain as the WLAN bank does), then runs the ADSP start sequence above,
+then `ADSP_SPEAKER_TONE`: a private SMMU bank with the whole PCM mapped
+read-only, the MAX98927 reset and set up muted at the lowest gains (speaker +3
+dB, digital -16 dB, no V/I feedback), the QUAT MI2S pads, the `tone` sequence
+(0.5 s, 1 kHz, -30 dBFS), the amplifier off with its reset held low, everything
+closed, pads restored. The stage takes at most 6 s and ends 3 s before the ADSP
+lifecycle guard. After the tone the checker exits (0 or 1) and init reboots with
+the ADSP running; before the ADSP runs, a failure parks for the watchdog. Build
+(no phone commands):
+
+```sh
+python3 driver/qcom-audio/tools/capture-tone-image.py \
+  --firmware RESULTS/oneplus-6/port-20261111/audio/adsp-start-inputs-takeover-1 \
+  --stock RESULTS/oneplus-6/port-20261111/wifi/rfsa-inputs/stock-input.dtb \
+  --mainline RESULTS/oneplus-6/port-20261111/wifi/rfsa-inputs/mainline-input.dtb \
+  --out target/phone-audio/tone-image --record target/phone-audio/tone-image.json
+python3 driver/qcom-audio/tools/check-tone.py --reference target/phone-audio/reference --out target/phone-audio/check-tone
+```
+
+Console lines after the APR stage, last on screen:
+
+- `speaker-power: N RPMh votes acknowledged`, `speaker-amp: pads before 89/90/69=... io69=... 58/59/61=...`
+- `qcom-tone: SMMU stream 0x1821 CBn FSR=...; PCM 98304 bytes at 0x1_10000000; lifecycle left N ms`
+- `qcom-tone: amp rev 0xNN set up muted, speaker +3 dB, digital -16 dB, no feedback`
+- `qcom-tone: clock, QUAT I2S port, map 0x..., stream, COPP n, route, format, run after N ms; amp on`
+- `qcom-tone: 5 writes done and EOS rendered N ms after amp on; ignored packets N`
+- pass: `qcom-tone: PASS 500 ms 1 kHz at -30 dBFS; amp off (GLOBAL_EN=0 SPK_EN=0 read back, reset low); stream, map, COPP, port and clock closed; N ms`,
+  then `phone-adsp-tonecheck: PASS tone played; amplifier off; ADSP left running for the reboot`
+- fail: optional `qcom-tone: last reply at N ms, N bytes: <hex>` and `qcom-tone: smmu CBn FSR=... FAR=...`, then
+  `qcom-tone: FAIL [<cause> <error>, ]tone <error> at <stage>[ (write n)], played=0|1; amp off ...|AMP OFF NOT CONFIRMED over I2C (reset driven low); teardown failures K[ (first ...)]; pads Ok(()); N ms`
+  and `phone-adsp-tonecheck: FAIL tone: <error>; see the qcom-tone lines; rebooting`. Earlier failures print
+  `qcom-tone: FAIL SMMU ...`, `qcom-tone: FAIL PCM map ...`, `qcom-tone: FAIL amplifier set-up <error>; amp off <result>; nothing played`
+  (after `speaker-amp: bus <error>, refused write ...` when the bus failed) or `qcom-tone: FAIL QUAT MI2S pads ...`.
+  Causes: `timed out`, `ADSP watchdog IRQ`, `ADSP restarted`, `ADSP fatal or item lost`, `custody`, `APR send`,
+  `APR receive`, `APR reply`, `SMEM`, `SMP2P acknowledge`, `LPASS IRQ state`.

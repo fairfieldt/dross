@@ -6,7 +6,9 @@ v6.12 q6afe.c/q6asm.c/q6adm.c also define) and fills them with the values Linux
 uses for PCM playback on QUATERNARY_MI2S_RX; every packet the Rust sequence
 emits must equal the C bytes. Opcode and ID constants in tone.rs must equal the
 Linux #defines. The MAX98927 table must equal R11 reg_channel_map[0] and
-reg_common_map except the documented feedback/gain rows. Host only; no hardware.
+reg_common_map except the documented feedback/gain rows. The kernel's speaker
+pad pages and functions must match R11 pinctrl-sdm845-v2.c and the Linux
+quat_mi2s pin states. Host only; no hardware.
 
 Usage: check-tone.py --reference target/phone-audio/reference --out DIR
 (fetch the references with tools/fetch-references.py first).
@@ -89,6 +91,28 @@ deviations = {regs['PCM_Tx_Channel_Sources_A']: None, regs['PCM_Tx_Enables_A']: 
 expected = [(r, deviations.get(r, v)) for r, v in r11 if deviations.get(r, v) is not None]
 assert table == expected, f'MAX table differs from R11 maps:\n{table}\n{expected}'
 
+# Speaker pads against R11 pinctrl-sdm845-v2.c (the FDT's qcom,sdm845-pinctrl-v2).
+v2 = pinned('platform', 'drivers/pinctrl/qcom/pinctrl-sdm845-v2.c')
+amp_rs = (root / 'dross/kernel/src/platform/aarch64/qcom_speaker_amp.rs').read_text()
+tiles = {m[1]: int(m[2], 16) for m in re.finditer(r'#define\s+(NORTH|SOUTH|EAST)\s+(0x[0-9a-fA-F]+)', v2)}
+assert re.search(r'#define\s+REG_SIZE\s+0x1000', v2) and re.search(r'\.mux_bit = 2,.*?\.drv_bit = 6,.*?\.oe_bit = 9,', v2, re.S)
+pads = {}
+for gpio, function in [(58, 'qua_mi2s'), (59, 'qua_mi2s'), (61, 'qua_mi2s'), (69, None), (89, 'qup4'), (90, 'qup4')]:
+    m = re.search(r'\[%d\]\s*=\s*PINGROUP\(%d,\s*(NORTH|SOUTH|EAST),([^)]*)\)' % (gpio, gpio), v2)
+    funcs = [f.strip() for f in m[2].split(',')]
+    page = int(re.search(r'const GPIO%d: u64 = (0x[0-9a-f]+);' % gpio, amp_rs)[1], 16)
+    assert page == 0x3400000 + tiles[m[1]] + 0x1000 * gpio, (gpio, hex(page))
+    pads[gpio] = {'tile': m[1], 'page': hex(page), 'function': funcs.index(function) + 1 if function else 0}
+const = lambda name: re.search(r'const %s: u32 = ([^;]+);' % name, amp_rs)[1]
+assert pads[89]['function'] == 2 and const('CTL_QUP4_89') == '2 << 2'
+assert pads[90]['function'] == 3 and const('CTL_QUP4_90') == '3 << 2'
+assert all(pads[g]['function'] == 1 for g in (58, 59, 61))
+assert const('CTL_I2S_CLOCK') == '1 << 9 | 3 << 6 | 1 << 2' and const('CTL_I2S_DATA') == '3 << 6 | 1 << 2'
+assert 'const GPIO60' not in amp_rs and '0x393c000' not in amp_rs  # SD0, the amplifier's feedback line, is never touched
+odts = pinned('linux', 'arch/arm64/boot/dts/qcom/sdm845.dtsi')
+assert re.search(r'quat_mi2s_active: quat-mi2s-active-state \{\s*pins = "gpio58", "gpio59";\s*function = "qua_mi2s";\s*drive-strength = <8>;\s*bias-disable;\s*output-high;', odts)
+assert re.search(r'quat_mi2s_sd1_active: quat-mi2s-sd1-active-state \{\s*pins = "gpio61";\s*function = "qua_mi2s";\s*drive-strength = <8>;\s*bias-disable;', odts)
+
 src = '#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <math.h>\ntypedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;\n#define __packed __attribute__((packed))\n'
 
 
@@ -165,11 +189,12 @@ assert cb == rb and len(cb) == 98304
 samples = [int.from_bytes(cb[i:i + 2], 'little', signed=True) for i in range(0, 96000, 2)]
 peak = max(abs(s) for s in samples)
 assert peak == 1036 and abs(20 * math.log10(peak / 32768) + 30) < 0.01
-report = {'scope': __doc__.split('\n')[0], 'result': 'PASS', 'packets': len(cvec), 'constants_compared': compared,
+report = {'scope': __doc__.split('\n')[0], 'result': 'PASS', 'packets': len(cvec), 'constants_compared': compared, 'pads': pads,
           'amp_rows': len(table), 'pcm_bytes': len(cb), 'pcm_sha256': hashlib.sha256(cb).hexdigest(),
           'peak_dbfs': round(20 * math.log10(peak / 32768), 2), 'duration_ms': 500,
           'source_sha256': {str(q.relative_to(root)): hashlib.sha256(q.read_bytes()).hexdigest()
-                            for q in [crate / 'src/tone.rs', crate / 'src/max98927.rs', crate / 'examples/tone_wire.rs', Path(__file__).resolve()]},
+                            for q in [crate / 'src/tone.rs', crate / 'src/max98927.rs', crate / 'examples/tone_wire.rs', Path(__file__).resolve(),
+                                      root / 'dross/kernel/src/platform/aarch64/qcom_speaker_amp.rs']},
           'hardware_operations': 0}
 (out / 'report.json').write_text(json.dumps(report, indent=1) + '\n')
 print(json.dumps(report, indent=1))

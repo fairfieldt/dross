@@ -56,6 +56,9 @@ pub(crate) fn kernel_mmio_owned(base:u64,bytes:u64)->bool{
 }
 pub(crate) fn input_handles(args:[u64;6])->Result<(u32,u32,u32),Error>{super::qcom_adsp_prepare::input_handles(args)}
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]enum Phase{Pinned,Mapped,Loaded,HostPublished,Authenticated,Ready,Published,Apr,Queried,Tone,Played,Quarantined}
+// The tone needs the real SMMU, amplifier and NC memory owners; the CPU
+// models of this file (tools/check-adsp-start.py, cfg(test)) leave it out.
+#[cfg(not(test))]
 #[path="qcom_adsp_tone.rs"]
 mod tone;
 struct Inner{
