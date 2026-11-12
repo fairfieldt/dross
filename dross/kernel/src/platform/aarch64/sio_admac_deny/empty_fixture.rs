@@ -448,16 +448,37 @@ fn enrollment_cases() {
     let Object::Memory(memory) = &entry.object else {
         panic!("PMGR Memory")
     };
-    ledger.permit_mapping(&c.p, memory).unwrap();
+    ledger.permit_mapping(&c.p, memory, entry.rights).unwrap();
     let outsider = Process::new_in("pmgr-outsider", Account::new(1 << 20)).unwrap();
     assert_eq!(
-        ledger.permit_mapping(&outsider, memory),
+        ledger.permit_mapping(&outsider, memory, entry.rights),
         Err(dross_abi::Error::AccessDenied)
+    );
+    ledger
+        .permit_mapping(&outsider, memory, rights::READ | rights::MAP)
+        .unwrap();
+    let ro = outsider
+        .handles
+        .lock()
+        .insert(Entry::with_rights(
+            Object::Resource(Arc::new(Resource {
+                kind: Kind::Physical,
+                base: BASE,
+                size: PAGE_BYTES,
+            })),
+            rights::READ,
+        ))
+        .unwrap();
+    assert!(
+        ledger
+            .map(&outsider, ro, BASE, PAGE_BYTES)
+            .unwrap()
+            .is_none()
     );
     assert!(crate::memory::Memory::sliced(memory.clone(), 0, PAGE_BYTES).is_err());
     // QEMU only admits its UART Device extent. Build page-table metadata but
     // never load/store that device; prepare_copy rejects every !is_ram mapping.
-    let copy_device=Arc::new(crate::memory::Memory::device(0x09000000,4096));
+    let copy_device = Arc::new(crate::memory::Memory::device(0x09000000, 4096));
     c.p.aspace
         .map_restricted(
             copy_device,

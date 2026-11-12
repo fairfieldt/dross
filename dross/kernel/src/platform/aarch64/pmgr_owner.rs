@@ -77,14 +77,19 @@ impl Ledger {
         }
         // Any overlap is checked, including a broad/root Physical alias. There
         // was no writable derivation before issue: bootstrap records it first.
-        if phys != BASE || size != PAGE_BYTES {
-            return Err(Error::AccessDenied);
-        }
         let mut handles = p.handles.lock();
         let e = handles.get_mut(h)?;
         let Object::Resource(r) = &e.object else {
             return Err(Error::WrongType);
         };
+        // Existing read-only physical grants remain observation authority.
+        // MEM_PHYSICAL preserves this rights ceiling in its derived Memory.
+        if e.rights & rights::WRITE == 0 {
+            return Ok(None);
+        }
+        if phys != BASE || size != PAGE_BYTES {
+            return Err(Error::AccessDenied);
+        }
         if !Arc::ptr_eq(r, self.issued.get().unwrap())
             || e.rights & (rights::READ | rights::WRITE) != (rights::READ | rights::WRITE)
             || p.is_dying()
@@ -135,7 +140,17 @@ impl Ledger {
     /// A PROCESS_MAP does not transfer a handle. Check the actual target too.
     /// Device windows preserve their physical extent; RAM slices/compositions
     /// cannot contain a device. Address-space copying already rejects !is_ram.
-    pub(crate) fn permit_mapping(&self, p: &Arc<Process>, memory: &Memory) -> Result<(), Error> {
+    pub(crate) fn permit_mapping(
+        &self,
+        p: &Arc<Process>,
+        memory: &Memory,
+        held_rights: u32,
+    ) -> Result<(), Error> {
+        // Map/protect/VM_MEMORY preserve held_rights, so a read-only alias can
+        // neither gain WRITE now nor derive it through an address-space lookup.
+        if held_rights & rights::WRITE == 0 {
+            return Ok(());
+        }
         if !memory.uncached() {
             return Ok(());
         }
@@ -171,6 +186,10 @@ pub(crate) fn closed(p: &Process, h: u32, e: &Entry) {
     LEDGER.closed(p, h, e)
 }
 
-pub(crate) fn permit_mapping(p: &Arc<Process>, memory: &Memory) -> Result<(), Error> {
-    LEDGER.permit_mapping(p, memory)
+pub(crate) fn permit_mapping(
+    p: &Arc<Process>,
+    memory: &Memory,
+    held_rights: u32,
+) -> Result<(), Error> {
+    LEDGER.permit_mapping(p, memory, held_rights)
 }

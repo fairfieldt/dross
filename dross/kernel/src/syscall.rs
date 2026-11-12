@@ -1416,7 +1416,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             drop(t);
             #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&child,&memory)?;
+            crate::board::pmgr_owner::permit_mapping(&child,&memory,r)?;
             let _construction = child.construction()?;
             child
                 .aspace
@@ -1475,7 +1475,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             #[cfg(target_arch="aarch64")]
-            crate::board::pmgr_owner::permit_mapping(&p,&m)?;
+            crate::board::pmgr_owner::permit_mapping(&p,&m,r)?;
             p.aspace
                 .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }

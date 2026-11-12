@@ -46,7 +46,8 @@ publication. The first exact page derivation retains the actual Process Arc,
 source Resource Arc/slot and Device Memory forever. It consumes the one mapping
 attempt and removes source transfer/duplicate rights. The resulting Memory has
 READ/WRITE/MAP only. Broad/root Physical resources and repeated derivations cannot
-alias this page. VM_MAP and PROCESS_MAP check the real target Process against
+create writable aliases. Existing read-only Memory/Physical observations keep
+their rights ceiling. VM_MAP and PROCESS_MAP check writable targets against
 the held owner; VM_MEMORY/PROCESS_LOOKUP preserve mapping rights. Device slicing
 and address-space copying already reject device memory. This does not replace
 the trusted native owner with an adversarial-code attestation mechanism. The
