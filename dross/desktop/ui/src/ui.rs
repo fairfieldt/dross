@@ -864,6 +864,13 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    /// Cancel a failed or stale clipboard read without inserting empty text.
+    /// The backend still drains any outstanding reply before another request.
+    pub fn cancel_pending_paste(&mut self) {
+        self.shared.paste_for = None;
+        self.shared.paste_asked = false;
+    }
+
     /// Reads what the window server sent, up to the first thing the application must see: it
     /// answers each event before later input is applied, so text typed after Enter can't land
     /// in the field that Enter just submitted.

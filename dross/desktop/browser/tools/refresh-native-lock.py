@@ -2,8 +2,8 @@
 """Record native workspace path-package additions without changing upstream pins.
 
 This explicit source-authoring step is separate from --locked native builds.
-The existing qualified native external pins stay fixed; this step adds only
-local path packages and may prune unused external packages.
+The existing qualified native external pins stay fixed. New shell packages
+may use exact desktop-locked identities; no existing external name is retargeted.
 """
 import argparse
 import json
@@ -46,10 +46,16 @@ def main():
                 subprocess.run(command, env=env, cwd=source, stdout=metadata, stderr=log,
                                timeout=300, check=True)
             (evidence / 'resolved.Cargo.lock').write_bytes(lock.read_bytes())
-            # Preserve the already qualified native/ICU graph. Path-only M2
-            # additions must not select any new or changed external identity.
-            if external_identities(lock.read_text()) - external_identities(original.decode()):
-                raise ValueError('path-only native refresh changed external package pins')
+            # Preserve qualified native/ICU pins. The shared shell brings a
+            # few additional packages from the independently locked desktop.
+            before_ids = external_identities(original.decode())
+            additions = external_identities(lock.read_text()) - before_ids
+            desktop_lock = HERE.parent / 'Cargo.lock'
+            desktop_ids = external_identities(desktop_lock.read_text())
+            existing_names = {identity[0] for identity in before_ids}
+            if any(identity not in desktop_ids or identity[0] in existing_names
+                   for identity in additions):
+                raise ValueError('native refresh changed pins outside new desktop-locked names')
             validate_lock(lock)
             validation = [*command, '--locked']
             with (evidence / 'locked-metadata.json').open('w') as metadata, (evidence / 'locked.log').open('w') as log:
@@ -63,7 +69,9 @@ def main():
             expected = dict(before, **{'Cargo.lock': after['Cargo.lock']})
             if after != expected:
                 raise ValueError('native resolution changed a source file besides Cargo.lock')
-            receipt = {'command': command, 'locked_validation': validation,
+            receipt = {'desktop_lock_sha256': sha256(desktop_lock),
+                       'desktop_external_additions': sorted(additions),
+                       'command': command, 'locked_validation': validation,
                        'target_sha256': sha256(target),
                        'resolved_nodes': len(metadata['resolve']['nodes']),
                        'sources': records, 'before_sha256':
