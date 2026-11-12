@@ -37,6 +37,7 @@ def native_elf(data):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source-commit',required=True)
+    p.add_argument('--cohort-family', choices=['ram','agx'], default='ram')
     p.add_argument('--work',type=Path,required=True)
     p.add_argument('--evidence',type=Path,required=True)
     a=p.parse_args();work=a.work.resolve();evidence=a.evidence.resolve()
@@ -58,10 +59,14 @@ def main():
     q=module('restart_identity',source/'dross/aarch64/apple/restart_qualification.py')
     compact=module('restart_compact',source/'dross/rv64/module.py').compact
     pack=module('restart_pack',source/'dross/rv64/pack.py').pack
-    receipt={'cohort':'fixed-request','purpose':q.PURPOSE,'source_commit':commit,'source_projection_verified':True,'sources':identities,
+    first_cohort='agx-retained' if a.cohort_family=='agx' else 'fixed-request'
+    executable_names=['init','apple-smc','powerd','apple-agxd','power-terminalcheck'] if a.cohort_family=='agx' else ['init','apple-smc','powerd','power-restartcheck']
+    requester='power-terminalcheck' if a.cohort_family=='agx' else 'power-restartcheck'
+    receipt={'cohort':first_cohort,'purpose':q.PURPOSE,'source_commit':commit,'source_projection_verified':True,'sources':identities,
              'features':['apple-restart-qualification'],'cpu_fixture':False,'hardware_actions':0,
              'root_physical_admission_required':True,'external_watchdog_seconds':60,'runtime_seconds':0,
              'loader_sources':{name:sha(source/'dross/aarch64/apple'/name) for name in q.LOADERS},'commands':[]}
+    receipt.update(q.cohort_contract(first_cohort))
     def save():
         for path in [work/'qualification.json',evidence/'build.json']:path.write_text(json.dumps(receipt,indent=2)+'\n')
     def run(name,command,env=None):
@@ -108,12 +113,12 @@ def main():
         receipt['compiler_depinfo'][label]=result
         return result
     common=['--offline','--locked','--target-dir',str(work/'cargo'),'--release','--target','aarch64-unknown-none']
-    run('native',['cargo','build',*common,'-p','init','-p','powerd','-p','apple-smc'])
-    run('requester',['cargo','build',*common,'--manifest-path',str(source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),'--features','native','--bin','power-restartcheck'])
+    run('native',['cargo','build',*common,'-p','init','-p','powerd','-p','apple-smc']+(['-p','apple-agxd'] if a.cohort_family=='agx' else []))
+    run('requester',['cargo','build',*common,'--manifest-path',str(source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),'--features','native','--bin',requester])
     inputs=work/'inputs';inputs.mkdir()
     parts={}
     receipt['native_elf_checks']={}
-    for name in ['init','apple-smc','powerd','power-restartcheck']:
+    for name in executable_names:
         dependencies=depinfo(name,work/'cargo/aarch64-unknown-none/release'/(name+'.d'))
         assert all(key in dependencies['source'] for key in ['dross/user/rt/src/lib.rs','dross/abi/src/lib.rs'])
         if name=='init':assert 'dross/user/init/src/routing.rs' in dependencies['source']
@@ -121,7 +126,7 @@ def main():
         data=compact(raw);compact_check=native_elf(data)
         path=inputs/name;path.write_bytes(data);parts[name]=path
         receipt['native_elf_checks'][name]={'raw':raw_check,'compact':compact_check,'all_load_bytes_preserved_by_compactor':True}
-    conf=inputs/'init.conf';conf.write_text(q.CONF);parts['init.conf']=conf
+    conf=inputs/'init.conf';conf.write_text(q.COHORTS[first_cohort]);parts['init.conf']=conf
     bundle=work/'restart-qualification.bundle';pack(bundle,list(parts.items()),include_entropy=False)
     receipt['kernels']={}
     for mode,features,marker,other in [('normal',[],q.NORMAL_MARKER,q.MARKER),('restart-qualification',['apple-restart-qualification'],q.MARKER,q.NORMAL_MARKER)]:
@@ -143,27 +148,34 @@ def main():
         receipt['kernel_feature_fingerprints'].append({'features':features,'sha256':sha(path)})
     assert {tuple(v['features']) for v in receipt['kernel_feature_fingerprints']}=={(),('apple-restart-qualification',)}
     image=work/'restart-qualification.Image'
-    positive=q.modules(bundle.read_bytes(), 'fixed-request')
-    # Repack the same module bytes and packaging epoch; only init.conf differs.
-    control_parts={**positive,'init.conf':q.CONTROL_CONF.encode()}
-    header=bytearray(4096);header[:8]=b'DROSSRV1';struct.pack_into('<Q',header,8,len(control_parts));payload=bytearray()
-    for index,(name,data) in enumerate(control_parts.items()):
-        at=16+index*80;header[at:at+len(name)]=name.encode();struct.pack_into('<QQ',header,at+64,4096+len(payload),len(data))
-        payload.extend(data);payload.extend(bytes(-len(payload)%4096))
-    control_bundle=work/'restart-no-request-control.bundle';control_bundle.write_bytes(header+payload)
-    control=q.modules(control_bundle.read_bytes(),'no-request-control')
-    assert [name for name in positive if positive[name]!=control[name]]==['init.conf']
-    receipt.update(image_sha256=sha(image),bundle_sha256=sha(bundle),configuration_sha256=hashlib.sha256(positive['init.conf']).hexdigest(),modules={name:hashlib.sha256(data).hexdigest() for name,data in positive.items()})
-    receipt['paired_cohorts']={'same_image_sha256':sha(image),'identical_executables':{name:receipt['modules'][name] for name in ['init','apple-smc','powerd','power-restartcheck']},'identical_boot_epoch_sha256':receipt['modules']['boot-epoch'],'only_module_difference':'init.conf'}
-    control_receipt=copy.deepcopy(receipt)
-    control_receipt.update(cohort='no-request-control',bundle_sha256=sha(control_bundle),configuration_sha256=hashlib.sha256(control['init.conf']).hexdigest(),modules={name:hashlib.sha256(data).hexdigest() for name,data in control.items()})
-    def save_control():
-        for path in [work/'no-request-control.json',evidence/'control-build.json']:path.write_text(json.dumps(control_receipt,indent=2)+'\n')
+    positive=q.modules(bundle.read_bytes(), first_cohort)
+    cohorts=list(q.AGX_COHORTS) if a.cohort_family=='agx' else ['fixed-request','no-request-control']
+    all_receipts={}
+    for cohort in cohorts:
+        parts={**positive,'init.conf':q.COHORTS[cohort].encode()}
+        header=bytearray(4096);header[:8]=b'DROSSRV1';struct.pack_into('<Q',header,8,len(parts));payload=bytearray()
+        for index,(name,data) in enumerate(parts.items()):
+            at=16+index*80;header[at:at+len(name)]=name.encode();struct.pack_into('<QQ',header,at+64,4096+len(payload),len(data))
+            payload.extend(data);payload.extend(bytes(-len(payload)%4096))
+        stem=cohort if a.cohort_family=='agx' else ('restart-qualification' if cohort=='fixed-request' else 'restart-no-request-control')
+        cohort_bundle=work/(stem+'.bundle');cohort_bundle.write_bytes(header+payload)
+        checked=q.modules(cohort_bundle.read_bytes(),cohort)
+        assert all(positive[name]==checked[name] for name in executable_names+['boot-epoch'])
+        item=copy.deepcopy(receipt)
+        item.update(cohort=cohort,image_sha256=sha(image),bundle_sha256=sha(cohort_bundle),configuration_sha256=hashlib.sha256(checked['init.conf']).hexdigest(),modules={name:hashlib.sha256(data).hexdigest() for name,data in checked.items()},**q.cohort_contract(cohort))
+        item['paired_cohorts']={'same_image_sha256':sha(image),'identical_executables':{name:item['modules'][name] for name in executable_names},'identical_boot_epoch_sha256':item['modules']['boot-epoch'],'only_module_difference':'init.conf'}
+        receipt_name=(cohort+'.json') if a.cohort_family=='agx' else ('qualification.json' if cohort=='fixed-request' else 'no-request-control.json')
+        path=work/receipt_name;path.write_text(json.dumps(item,indent=2)+'\n')
+        q.admit(image,cohort_bundle,path,0)
+        all_receipts[cohort]=(path,item)
     assert all(sha(source/name)==digest for name,digest in identities.items())
-    save();save_control()
-    q.admit(image,bundle,work/'qualification.json',0)
-    q.admit(image,control_bundle,work/'no-request-control.json',0)
-    receipt['passed']=True;control_receipt['passed']=True;save();save_control()
-    print(work/'qualification.json');print(work/'no-request-control.json')
+    for cohort,(path,item) in all_receipts.items():
+        item['passed']=True;path.write_text(json.dumps(item,indent=2)+'\n')
+        label=(cohort+'.json') if a.cohort_family=='agx' else ('build.json' if cohort=='fixed-request' else 'control-build.json')
+        (evidence/label).write_text(json.dumps(item,indent=2)+'\n');print(path)
+    if a.cohort_family=='agx':
+        # No stale provisional four-ELF-labelled inputs for a five-ELF cohort.
+        (work/'qualification.json').unlink();(work/'restart-qualification.bundle').unlink()
+        (evidence/'build.json').write_text(json.dumps({'source_commit':commit,'cohort_family':'agx','cohorts':list(all_receipts),'passed':True,'hardware_actions':0},indent=2)+'\n')
 
 if __name__=='__main__':main()
