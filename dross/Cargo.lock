@@ -334,6 +334,7 @@ dependencies = [
  "pmm",
  "rand_chacha",
  "rand_core",
+ "sha2",
  "spin",
  "x86_64",
 ]
@@ -511,6 +512,7 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "fdt",
+ "sha2",
 ]
 
 [[package]]
