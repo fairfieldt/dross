@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Executable review model, NOT a native PMGR adapter or a hardware capability.
-//! No production caller, wire selector, init route or MMIO mapping exists.
+//! Bounded post-deny policy shared by model tests and the sole PMGR owner.
+//! This core contains no mapping, native entry point or public hardware API.
 #![no_std]
 use apple_sio_admac_deny_probe::{audit, preimage};
 
 pub const LIMIT_NS: u64 = 100_000_000;
 pub const WAKE_NS: u64 = 10_000_000;
 pub const MAX_POLLS: usize = 4096;
-/// Legacy validated ADMAC closure in parent-first order. These are symbolic
-/// plan operands; only the existing shared PMGR owner may implement stores.
+/// Legacy validated ADMAC closure in parent-first order. These are fixed
+/// policy operands; only the existing shared PMGR owner may implement stores.
 pub const CLOSURE: [u16; 5] = [0x1b0, 0x1b8, 0x208, 0x218, 0x2a8];
 const UNSAFE: u32 = (1 << 31) | (1 << 28) | (1 << 11) | (1 << 10);
 
@@ -49,8 +49,8 @@ pub enum Phase {
     RetainedFailure,
 }
 /// Fresh raw observation from trusted owners, not a public readiness boolean.
-/// The future kernel owner must reread DART registers (query's cached Snapshot
-/// is insufficient) and retain sole SID2 custody. All times share one clock.
+/// The trusted PMGR adapter rereads RO DART registers; the kernel retains sole
+/// SID2 custody. Cached QUERY checks owner status only. Times share one clock.
 pub struct Guard {
     pub binding: Binding,
     pub sequence: u64,
@@ -60,19 +60,15 @@ pub struct Guard {
     pub deny_error: u64,
     pub image: [u32; 54],
 }
-/// MODEL ONLY. The future shared-owner adapter must serialize this transaction,
+/// The shared-owner adapter must serialize this transaction,
 /// authenticate a private native endpoint, recheck closure at the actual store
 /// boundary, retain mappings on any failure and never expose this to apps.
-pub trait ModelIo {
+pub trait OwnerIo {
     fn now(&mut self) -> Result<u64, Fault>;
     fn fresh_guard(&mut self) -> Result<Guard, Fault>;
     fn power(&mut self, offset: u16) -> Result<u32, Fault>;
     fn store_power(&mut self, offset: u16, raw: u32) -> Result<(), Fault>;
     fn read_admac(&mut self, offset: u16) -> Result<u32, Fault>;
-}
-/// No native activation switch is supplied by this proposal.
-pub fn native_activation() -> Result<(), Fault> {
-    Err(Fault::Closed)
 }
 
 pub struct Plan {
@@ -99,7 +95,7 @@ impl Plan {
             deadline: 0,
         }
     }
-    fn tick(&mut self, io: &mut impl ModelIo) -> Result<u64, Fault> {
+    fn tick(&mut self, io: &mut impl OwnerIo) -> Result<u64, Fault> {
         let n = io.now()?;
         if n == 0 || n < self.last {
             return Err(Fault::Clock);
@@ -110,7 +106,7 @@ impl Plan {
         }
         Ok(n)
     }
-    fn guard(&mut self, io: &mut impl ModelIo) -> Result<(), Fault> {
+    fn guard(&mut self, io: &mut impl OwnerIo) -> Result<(), Fault> {
         let start = self.tick(io)?;
         let g = io.fresh_guard()?;
         let end = self.tick(io)?;
@@ -145,24 +141,34 @@ impl Plan {
         self.sequence = g.sequence;
         Ok(())
     }
-    pub fn run(&mut self, io: &mut impl ModelIo) -> Result<[u32; 2], Fault> {
+    pub fn run(&mut self, io: &mut impl OwnerIo) -> Result<[u32; 2], Fault> {
+        self.run_until(io, 0)
+    }
+    pub fn run_until(&mut self, io: &mut impl OwnerIo, deadline: u64) -> Result<[u32; 2], Fault> {
         if self.used {
             return Err(Fault::Reused);
         }
         self.used = true;
+        self.deadline = deadline;
         let result = self.run_inner(io);
         if result.is_err() {
             self.phase = Phase::RetainedFailure;
         }
         result
     }
-    fn run_inner(&mut self, io: &mut impl ModelIo) -> Result<[u32; 2], Fault> {
+    fn run_inner(&mut self, io: &mut impl OwnerIo) -> Result<[u32; 2], Fault> {
         if !self.binding.valid() {
             return Err(Fault::Binding);
         }
         preimage(&self.before).map_err(|_| Fault::Guard)?;
         let start = self.tick(io)?;
-        self.deadline = start.checked_add(LIMIT_NS).ok_or(Fault::Clock)?;
+        let limit = start.checked_add(LIMIT_NS).ok_or(Fault::Clock)?;
+        if self.deadline == 0 {
+            self.deadline = limit;
+        }
+        if self.deadline > limit {
+            return Err(Fault::Deadline);
+        }
         self.guard(io)?;
         // Deny acceptance already requires these parents active. Refuse a
         // changed parent; do not expand this stage into a parent recovery path.
@@ -184,7 +190,7 @@ impl Plan {
             .checked_add(WAKE_NS)
             .ok_or(Fault::Clock)?
             .min(self.deadline);
-        // Last checked operation before the symbolic store. No error path has
+        // Last checked operation before the store. No error path has
         // another store, retry, rollback, off, reset or release operation.
         self.guard(io)?;
         if self.last >= until {

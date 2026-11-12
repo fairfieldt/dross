@@ -3,12 +3,28 @@
 version = 4
 
 [[package]]
+name = "admac-muted-plan"
+version = "0.1.0"
+dependencies = [
+ "apple-sio-admac-deny-probe",
+]
+
+[[package]]
 name = "apple-pmgr"
 version = "0.1.0"
 dependencies = [
+ "admac-muted-plan",
+ "apple-sio-admac-deny-probe",
  "bootinfo",
  "dross-abi",
  "dross-rt",
+]
+
+[[package]]
+name = "apple-sio-admac-deny-probe"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
 ]
 
 [[package]]

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Fixed T8112 PMGR inventory for the first I2C/PCIe owners. This describes
+//! Fixed T8112 PMGR inventory for the I2C/PCIe and muted ADMAC owner. This describes
 //! addresses and dependencies, not a grant to reset or power off any device.
 //! Source: Linux 067c5c24cef23d913b67eaaf71ae67e7169a6620,
 //! arch/arm64/boot/dts/apple/t8112-pmgr.dtsi (MIT alternative).
 
 pub const BASE: u64 = 0x23b700000;
 pub const PAGE_BYTES: u64 = 4096;
-pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-v1";
+pub const TOPOLOGY: &str = "t8112-i2c13-apciegp-gpio-observe-admac-muted-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -17,7 +17,7 @@ pub struct Node {
     pub always_on: bool,
 }
 
-pub const NODES: [Node; 9] = [
+pub const NODES: [Node; 12] = [
     Node {
         label: "sio_busif",
         offset: 0x1b0,
@@ -70,6 +70,24 @@ pub const NODES: [Node; 9] = [
         label: "gpio",
         offset: 0x120,
         parents: &[],
+        always_on: false,
+    },
+    Node {
+        label: "spi_p",
+        offset: 0x208,
+        parents: &[1],
+        always_on: false,
+    },
+    Node {
+        label: "audio_p",
+        offset: 0x218,
+        parents: &[1],
+        always_on: false,
+    },
+    Node {
+        label: "sio_adma",
+        offset: 0x2a8,
+        parents: &[9, 10],
         always_on: false,
     },
 ];

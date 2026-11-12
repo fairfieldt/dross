@@ -6,7 +6,7 @@ license = "GPL-2.0-or-later"
 
 [features]
 default = ["native"]
-native = ["dross-rt/runtime"]
+native = ["dross-rt/runtime", "dep:apple-audio-transport-ro", "apple-sio-admac-deny-probe/native"]
 
 [[bin]]
 name = "apple-pmgr"
@@ -20,5 +20,17 @@ bootinfo = { path = "../../bootinfo" }
 dross-abi = { path = "../../abi" }
 dross-rt = { path = "../rt", default-features = false }
 
+admac-muted-plan = { path = "tools/admac-muted-plan" }
+apple-sio-admac-deny-probe = { path = "../apple-audio/tools/sio-deny-probe" }
+apple-audio-transport-ro = { path = "../apple-audio/tools/transport-ro", features = ["native"], optional = true }
+
 [dev-dependencies]
+apple-sio-admac-deny-probe = { path = "../apple-audio/tools/sio-deny-probe", features = ["cpu-model"] }
 fdt = "=0.1.5"
+
+[[bin]]
+name = "apple-admac-muted-probe"
+path = "src/muted_probe.rs"
+test = false
+bench = false
+required-features = ["native"]

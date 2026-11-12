@@ -17,7 +17,7 @@ dross_rt::main!(main);
 static STOP: AtomicBool = AtomicBool::new(false);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static STORE_COUNT: AtomicU64 = AtomicU64::new(0);
-struct Synthetic([u32; 9]);
+struct Synthetic([u32; 12]);
 impl Registers for Synthetic {
     fn now(&mut self) -> u64 {
         sys::clock()
@@ -52,7 +52,7 @@ fn main(_boot: Handle) -> i32 {
     let (observe, o) = sys::channel_create().unwrap();
     let (malicious, m) = sys::channel_create().unwrap();
     let worker = thread::spawn_joinable(thread::ANY_CPU, move || {
-        let mut owner = Engine::new(Synthetic([0; 9]));
+        let mut owner = Engine::new(Synthetic([0; 12]));
         let mut sessions = [
             Session::new(a, Authority::Audio).unwrap(),
             Session::new(w, Authority::Wifi).unwrap(),
