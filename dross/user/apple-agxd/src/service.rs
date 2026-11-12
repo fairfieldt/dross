@@ -9,7 +9,7 @@ use apple_agx_service::{
     sync::{self, Engine, OutputTicket, OwnerFence, Snapshot},
     wire::{self, Bind, Hello, Op, Reply, ReplyPacket, Request, RequestPacket},
 };
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use dross_rt::Handle;
 
 pub(crate) type Errno = i32;
@@ -260,15 +260,23 @@ pub(crate) trait Backend {
 /// One broker-owned admission authority per physical owner. Disconnected/unknown
 /// realms retain their permit until explicit verified release, even if dropped.
 pub(crate) struct Admission {
+    terminal: AtomicBool,
     clients: AtomicUsize,
     bytes: AtomicUsize,
 }
 impl Admission {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            terminal: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
         })
+    }
+    pub fn seal_terminal(&self) {
+        self.terminal.store(true, Ordering::Release);
+    }
+    pub fn terminal(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
     }
     pub fn clients(&self) -> usize {
         self.clients.load(Ordering::Acquire)
@@ -546,6 +554,9 @@ pub(crate) struct Connection<B: Backend> {
 }
 impl<B: Backend> Connection<B> {
     pub fn new(backend: &mut B, admission: Arc<Admission>) -> Result<Self, Errno> {
+        if admission.terminal() {
+            return Err(-16);
+        }
         let contract = backend.contract().map_err(valid_errno)?;
         contract.hello.require_mesa_contract().map_err(|_| -95)?;
         let client = Client::new(contract.limits).map_err(life_error)?;
@@ -631,6 +642,9 @@ impl<B: Backend> Connection<B> {
         self.pending.len()
     }
     pub fn take_answer(&mut self) -> Option<Answer<B::BoMemory>> {
+        if self.admission.terminal() {
+            return None;
+        }
         self.ready.pop_front()
     }
     fn resources(&self) -> Resources<'_, B::Resource> {
@@ -651,6 +665,9 @@ impl<B: Backend> Connection<B> {
     }
     pub fn enqueue(&mut self, call: Call, now: u64) -> Result<ReplyToken, RejectedCall> {
         let check = (|| {
+            if self.admission.terminal() {
+                return Err(-16);
+            }
             if self.lost || !self.leased {
                 return Err(LOST);
             }
@@ -707,6 +724,9 @@ impl<B: Backend> Connection<B> {
         }
     }
     pub fn finish_reply(&mut self, token: ReplyToken, delivered: bool) -> Result<(), Errno> {
+        if self.admission.terminal() {
+            return Err(-16);
+        }
         if token.realm != self.realm {
             return Err(INVALID);
         }
@@ -722,6 +742,9 @@ impl<B: Backend> Connection<B> {
         Ok(())
     }
     pub fn disconnect(&mut self, cause: Errno) {
+        if self.admission.terminal() {
+            return;
+        }
         self.lost = true;
         self.cause.get_or_insert(valid_errno(cause));
         self.client.disconnect();
@@ -1940,6 +1963,9 @@ impl<B: Backend> Connection<B> {
     /// Bounded nonblocking progress. The caller keeps receiving and dispatching
     /// signals while waits, VM drains or dependency fences remain pending.
     pub fn poll(&mut self, backend: &mut B, now: u64) {
+        if self.admission.terminal() {
+            return;
+        }
         self.cleanup_callbacks_left = CLEANUP_CALLBACKS;
         self.drive_jobs(backend, now);
         self.drive_mutations(backend, now);
@@ -1962,6 +1988,9 @@ impl<B: Backend> Connection<B> {
     /// Real supervisor-only recovery path. No packet supplies this proof and
     /// no normal connection/reply close calls it. Failure retains retry state.
     pub fn owner_release_after_quiescence(&mut self, backend: &mut B) -> Result<(), Errno> {
+        if self.admission.terminal() {
+            return Err(-16);
+        }
         if !self.leased {
             return Ok(());
         }

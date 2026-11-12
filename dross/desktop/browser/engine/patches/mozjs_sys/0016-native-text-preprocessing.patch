@@ -1,0 +1,13 @@
+--- a/mozjs/js/src/builtin/embedjs.py
++++ b/mozjs/js/src/builtin/embedjs.py
+@@ -188,6 +188,10 @@
+     cppflags = buildconfig.substs["OS_CPPFLAGS"]
+     cppflags += shlex.split(buildconfig.substs["WARNINGS_AS_ERRORS"])
+     env = get_config_defines(buildconfig)
++    if env.get("XP_DROSS"):
++        # This is JavaScript text preprocessing, not C++ compilation. Native
++        # ABI headers would otherwise become part of the embedded program.
++        cxx += ["--dross-text-preprocess"]
+     js_path = re.sub(r"\.out\.h$", "", c_out.name) + ".js"
+     msgs = messages(msg_file)
+     with open(js_path, "w") as js_out:

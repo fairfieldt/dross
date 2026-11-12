@@ -1,0 +1,11 @@
+{
+  "archive_sha256": "35e42e149b82ac9e2ebf38742343c87cc4490c0083156ef061e520394cb097f4",
+  "source_sha256": {
+    "rendering_context.rs": "cae6f1c974eb41f5b56002eddd729c6277ebe1b2e5d74e7eba3e25508b1f2f0c",
+    "embedder/lib.rs": "eaabe55de91f038c332534a14ba422b54d293946906977d9fd5a955c5a80b07b"
+  },
+  "extract_sha256": {
+    "rendering-trait.rs": "bea18836e302c3bb51aaa090c14300894c63b0641b5416f81997ba2792f3e838",
+    "refresh-trait.rs": "834adca55179e83f5da7da9672870248f8c6490fba8ee91dd5c8e941739e4af5"
+  }
+}

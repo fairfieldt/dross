@@ -10,6 +10,7 @@ pub mod task;
 pub mod io;
 pub mod audio_cutoff;
 pub mod sio_admac_deny;
+pub mod pcie_cold_deny;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -17,6 +18,8 @@ pub const PAGER_CLUSTER: u64 = 1 << 20;
 pub mod sys {
     /// Fixed typed initial-boot SIO SID2 deny transaction; see sio_admac_deny.
     pub const SIO_ADMAC_DENY:u64=118;
+    /// Exact trusted all-stream PCIe deny-only factory; no Domain/MAP.
+    pub const PCIE_COLD_DENY:u64=122;
     /// Fixed typed AP88 cutoff/low-check operations; see audio_cutoff.
     pub const AUDIO_CUTOFF:u64=117;
     /// (exact DeviceTimestamp resource READ), other operands zero.
@@ -217,6 +220,18 @@ pub mod sys {
     /// (channel): how many messages the other end has read, ever, in the high 32 bits, wrapping, and how many of
     /// this end's wait for it, in the low 32. A writer can then hold back what would only go stale in the queue.
     pub const CHANNEL_PROGRESS: u64 = 112;
+    /// (operation, address, length, flags): current-address-space VM controls.
+    /// RESERVE creates sparse private anonymous VA without replacement; DECOMMIT
+    /// accepts only ranges derived from these reservations. SYNC_ICACHE validates
+    /// current executable bytes; SYNC_EXECUTION waits for the bounded CPU barrier.
+    /// No process authority is returned.
+    pub const VM_CONTROL: u64 = 119;
+    /// (&mut [low, high]): exact current native main/THREAD_START stack bounds, high exclusive.
+    /// Caller-supplied stacks without registered bounds return NotSupported.
+    pub const THREAD_STACK_BOUNDS: u64 = 120;
+    /// (&task::NativeSpawn,80): native ELF launch with supervisor installed before its first thread runs.
+    /// Bootstrap moves only on success; image/account/endpoint are borrowed.
+    pub const SPAWN_NATIVE_SUPERVISED: u64 = 121;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
     /// Controllers without per-CPU routing accept CPU 0 for the controller's default routing.
     pub const IRQ_BIND: u64 = 102;

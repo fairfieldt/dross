@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn dross_host_file_open(path: *const u8, len: usize, flags: u32, out: *mut usize) -> i32;
     fn dross_host_file_close(file: usize);
     fn dross_host_file_read(file: usize, bytes: *mut u8, len: usize) -> isize;
+    fn dross_host_file_read_at(file: usize, bytes: *mut u8, len: usize, offset: u64) -> isize;
     fn dross_host_file_write(file: usize, bytes: *const u8, len: usize) -> isize;
     fn dross_host_file_seek(file: usize, kind: u32, offset: i64, out: *mut u64) -> i32;
     fn dross_host_file_op(file: usize, op: u32, arg: u64, out: *mut u64) -> i32;
@@ -48,6 +49,10 @@ fn error(code: i32) -> io::Error {
         8 => InvalidInput,
         9 => OutOfMemory,
         11 => Unsupported,
+        13 => WouldBlock,
+        14 => TimedOut,
+        // Distinguish an invalid read/write mode from filesystem permissions.
+        12 => return io::Error::from_raw_os_error(9), // EBADF
         _ => Other,
     }
     .into()
@@ -242,6 +247,9 @@ impl File {
     }
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         count(unsafe { dross_host_file_read(self.0.0, buf.as_mut_ptr(), buf.len()) })
+    }
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        count(unsafe { dross_host_file_read_at(self.0.0, buf.as_mut_ptr(), buf.len(), offset) })
     }
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
         count(unsafe { dross_host_file_write(self.0.0, buf.as_ptr(), buf.len()) })
@@ -471,6 +479,6 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     target.set_permissions(source_info.perm())?;
     Ok(copied)
 }
-pub fn remove_dir_all(_: &Path) -> io::Result<()> {
-    unsupported()
+pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+    path_op(4, path, Path::new("")).map(|_| ())
 }

@@ -1,0 +1,29 @@
+[package]
+name = "oscar-native-supervisor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dross-rt/runtime"]
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false }
+
+[[bin]]
+name = "oscar-native-supervisor"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-servo-cohort"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "servo-cohort-authority"
+required-features = ["native"]
+test = false
+bench = false

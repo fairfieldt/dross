@@ -27,7 +27,8 @@ fn property(bytes:&[u8],path:&str,key:&str,value:&[u8])->Vec<u8>{
   crate::dart_groups::GROUPS.lock().groups.clear();
  }
  let ordinary=crate::dart_groups::register_asc(0,(0x300000000,0),111).unwrap();
- let(s,h)=collect(&dtb());assert_eq!(s,"@hardware/apple-pcie-dma\n");assert_eq!(h.len(),1);
+ let(s,h)=collect(&dtb());assert_eq!(s,"@hardware/apple-pcie-dma\n@hardware/apple-pcie-cold-deny\n");assert_eq!(h.len(),2);
+ let Object::Resource(cold)=&h[1].object else{panic!("exact cold resource")};assert!(matches!(cold.kind,crate::resource::Kind::PcieColdDeny));assert_eq!((cold.base,cold.size,h[1].rights),(dross_abi::pcie_cold_deny::SCOPE,1,0x13));assert_eq!(cold.sub(cold.base,1).err(),Some(dross_abi::Error::AccessDenied));
  let Object::Channel(c)=&h[0].object else{panic!("channel")};let m=c.take();assert_eq!(m.data,crate::board::pcie_dma::capsule::DESCRIPTION.as_bytes());assert_eq!(m.handles.len(),1);
  for (base,sid,irq) in conflicts {
   assert!(crate::dart_groups::register_asc(0,(base,sid),irq).is_err(),"later legacy PCIe conflict");
@@ -57,7 +58,7 @@ fn property(bytes:&[u8],path:&str,key:&str,value:&[u8])->Vec<u8>{
  assert!(collect(&property(&b,ref_path,"phandle",gp_id)).1.is_empty(),"duplicate id");
  assert_eq!(crate::REGISTERED.load(::core::sync::atomic::Ordering::SeqCst),before);
  // A source-correct optional alias is allowed; this is not a blanket denial.
- assert_eq!(collect(&property(&b,gp,"linux,phandle",gp_id)).1.len(),1);
+ assert_eq!(collect(&property(&b,gp,"linux,phandle",gp_id)).1.len(),2);
 }
 #[test]fn every_kernel_or_exported_window_rejects_ram_overlap(){
  for(base,size)in[(0x681008000,16384),(0x23b700000,4096),(0x690100000,1<<20),(0x681000000,4096),(0x680084000,4096),(0x690000000,4096),(0x6c1000000,4096)]{

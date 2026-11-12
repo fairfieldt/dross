@@ -12,6 +12,8 @@ use crate::board::{aic_bindings::{Table,Token,Scope,Guard},irqsave::IrqMutex};
 #[path = "aic_sio.rs"]
 mod sio_source;
 pub(crate) use sio_source::SioFaultSource;
+#[path="aic_pcie.rs"]mod pcie_source;
+pub(crate) use pcie_source::PcieFaultSources;
 
 const IRQ_CFG: u64 = 0x2000;
 struct Controller {
@@ -22,6 +24,7 @@ struct Controller {
     mask_set: u64,
     mask_clear: u64,
     sio_fault: Option<SioFaultSource>,
+    pcie_fault:Option<PcieFaultSources>,
 }
 static CONTROLLER: Once<Controller> = Once::new();
 static BINDINGS:IrqMutex<Table<Arc<Notification>>>=IrqMutex::new(Table::new());
@@ -47,7 +50,7 @@ pub fn init(node: fdt::node::FdtNode<'_, '_>) {
     let sw_set = IRQ_CFG + 4 * maximum as u64;
     let ic = Controller { base, event, sources, sw_clear: sw_set + bitmap_bytes,
         mask_set: sw_set + bitmap_bytes * 2, mask_clear: sw_set + bitmap_bytes * 3,
-        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources) };
+        sio_fault: SioFaultSource::new(base, core_bytes, maximum, sources),pcie_fault:PcieFaultSources::new(base,core_bytes,maximum,sources) };
     assert!(ic.mask_clear + bitmap_bytes <= core_bytes, "AIC register range");
     BINDINGS.lock().resize(sources as usize);
     for word in 0..sources.div_ceil(32) as u64 {
@@ -136,25 +139,64 @@ pub fn dispatch() {
     }
 }
 
+fn fiq_sources() -> (u64, u64) {
+    let ipi;
+    let timer;
+    unsafe {
+        asm!("mrs {ipi},s3_5_c15_c1_1","mrs {timer},cntv_ctl_el0",ipi=out(reg)ipi,timer=out(reg)timer)
+    }
+    (ipi, timer)
+}
+fn clear_fiq_ipi() {
+    unsafe { asm!("msr s3_5_c15_c1_1,{pending}","isb",pending=in(reg)1u64) }
+}
 pub fn dispatch_fiq() {
-    let ipi: u64;
-    let timer: u64;
-    unsafe { asm!("mrs {ipi}, s3_5_c15_c1_1", "mrs {timer}, cntv_ctl_el0", ipi = out(reg) ipi, timer = out(reg) timer); }
+    dispatch_fiq_inner(false)
+}
+pub fn dispatch_fiq_urgent() {
+    dispatch_fiq_inner(true)
+}
+fn dispatch_fiq_inner(urgent: bool) {
+    // Preserve an enclosing guarded window across the complete urgent body.
+    let previous = urgent.then(crate::cpu::cutoff_enter);
+    // Deep-window delivery is CPU0 only. Terminal failures cannot format a
+    // panic or acquire ordinary locks held by the interrupted kernel work.
+    if urgent && crate::cpu::index() != 0 {
+        crate::cpu::halt_forever();
+    }
+    let (ipi, timer) = fiq_sources();
     let mut handled = false;
     if timer & 7 == 5 {
-        let entry_ns=crate::time::now_ns();
+        let entry_ns = crate::time::now_ns();
+        #[cfg(feature="apple-urgent-low-qualification")]
+        crate::board::audio_cutoff::urgent::timer_begin(urgent, previous == Some(true), entry_ns);
         crate::generic_timer::fired();
         crate::board::audio_cutoff::timer_irq(entry_ns);
-        handled=true;
+        #[cfg(feature="apple-urgent-low-qualification")]
+        crate::board::audio_cutoff::urgent::timer_end();
+        handled = true;
     }
     if ipi & 1 != 0 {
-        unsafe { asm!("msr s3_5_c15_c1_1, {pending}", "isb", pending = in(reg) 1u64); }
+        clear_fiq_ipi();
         crate::barrier::acknowledge();
+        crate::board::audio_cutoff::service_pending();
         crate::sched::request_resched();
         handled = true;
     }
-    if timer & 7 == 5 { crate::sched::timer_interrupt(); }
-    assert!(handled, "unhandled Apple FIQ: IPI {ipi:#x}, virtual timer {timer:#x}");
+    if timer & 7 == 5 {
+        super::fiq::defer_timer();
+    }
+    if !urgent {
+        super::drain_deferred_fiq();
+    }
+    if urgent && !handled {
+        crate::cpu::halt_forever();
+    }
+    assert!(
+        handled,
+        "unhandled Apple FIQ: IPI {ipi:#x}, virtual timer {timer:#x}"
+    );
+    if let Some(previous) = previous { crate::cpu::cutoff_restore(previous); }
 }
 
 pub fn send_ipi(affinity: u32, sgi: u64) {
@@ -174,3 +216,4 @@ pub fn send_ipi(affinity: u32, sgi: u64) {
 }
 
 pub(crate) fn sio_fault_source() -> Option<SioFaultSource> { controller().sio_fault }
+pub(crate) fn pcie_fault_sources()->Option<PcieFaultSources>{controller().pcie_fault}

@@ -1,0 +1,214 @@
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1364,6 +1364,12 @@
+                     TargetSnapshotParams::default(),
+                 );
+             },
++            EmbedderToConstellationMessage::LoadUrlTracked(webview_id, request, token) => {
++                let result = self.admit_tracked_navigation(webview_id, request);
++                self.constellation_to_embedder_proxy.send(
++                    ConstellationToEmbedderMsg::NavigationAdmission(webview_id, token, result),
++                );
++            },
+             // Create a new top level browsing context. Will use response_chan to return
+             // the browsing context id.
+             EmbedderToConstellationMessage::NewWebView(url, new_webview_details) => {
+@@ -4297,6 +4303,44 @@
+                 )
+             },
+         }
++    }
++
++    /// Preserve the untracked load path while exposing its actual admission result.
++    fn admit_tracked_navigation(
++        &mut self,
++        webview_id: WebViewId,
++        request: embedder_traits::UrlRequest,
++    ) -> Result<PipelineId, embedder_traits::NavigationRejection> {
++        use embedder_traits::NavigationRejection;
++        let webview = self
++            .webviews
++            .get(&webview_id)
++            .ok_or(NavigationRejection::Closed)?;
++        let context = BrowsingContextId::from(webview_id);
++        // NewWebView also starts with a pending change, before its browsing
++        // context exists. Do not silently discard a fast subsequent request.
++        if webview
++            .pending_changes
++            .iter()
++            .any(|change| change.browsing_context_id == context)
++        {
++            return Err(NavigationRejection::Busy);
++        }
++        let source = self
++            .browsing_contexts
++            .get(&context)
++            .ok_or(NavigationRejection::Rejected)?
++            .pipeline_id;
++        let mut data = LoadData::new_for_new_unrelated_webview(request.url);
++        data.headers.extend(request.headers);
++        self.load_url(
++            webview_id,
++            source,
++            data,
++            NavigationHistoryBehavior::Push,
++            TargetSnapshotParams::default(),
++        )
++        .ok_or(NavigationRejection::Rejected)
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+diff --git a/components/constellation/embedder.rs b/components/constellation/embedder.rs
+--- a/components/constellation/embedder.rs
++++ b/components/constellation/embedder.rs
+@@ -4,7 +4,7 @@
+ 
+ use embedder_traits::{
+     InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId,
+-    MediaSessionEvent, NewWebViewDetails, TraversalId,
++    MediaSessionEvent, NavigationRejection, NavigationRequestId, NewWebViewDetails, TraversalId,
+ };
+ use servo_base::generic_channel::GenericSender;
+ use servo_base::id::{PipelineId, WebViewId};
+@@ -18,6 +18,12 @@
+     ShutdownComplete,
+     /// A history traversal operation completed.
+     HistoryTraversalComplete(WebViewId, TraversalId),
++    /// The actual result of admitting one tracked embedder navigation.
++    NavigationAdmission(
++        WebViewId,
++        NavigationRequestId,
++        Result<PipelineId, NavigationRejection>,
++    ),
+     /// Notifies the embedder about media session events
+     /// (i.e. when there is metadata for the active media session, playback state changes...).
+     MediaSessionEvent(WebViewId, MediaSessionEvent),
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -52,6 +52,7 @@
+                 Self::Exit => target!("Exit"),
+                 Self::AllowNavigationResponse(..) => target!("AllowNavigationResponse"),
+                 Self::LoadUrl(..) => target!("LoadUrl"),
++                Self::LoadUrlTracked(..) => target!("LoadUrlTracked"),
+                 Self::TraverseHistory(..) => target!("TraverseHistory"),
+                 Self::ChangeViewportDetails(..) => target!("ChangeViewportDetails"),
+                 Self::ThemeChange(..) => target!("ThemeChange"),
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -928,6 +928,15 @@
+                         .notify_traversal_complete(webview.clone(), traversal_id);
+                 }
+             },
++            ConstellationToEmbedderMsg::NavigationAdmission(webview_id, request, result) => {
++                if let Some(webview) = self.get_webview_handle(webview_id) {
++                    webview.delegate().notify_navigation_admission(
++                        webview.clone(),
++                        request,
++                        result.map(crate::WebViewDocumentId),
++                    );
++                }
++            },
+             ConstellationToEmbedderMsg::HistoryChanged(
+                 webview_id,
+                 new_back_forward_list,
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -91,7 +91,7 @@
+ /// changes keep this identity; cached history traversal restores the selected
+ /// document's identity. It does not describe a URL, origin, or pending load.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct WebViewDocumentId(PipelineId);
++pub struct WebViewDocumentId(pub(crate) PipelineId);
+ 
+ impl PartialEq for WebView {
+     fn eq(&self, other: &Self) -> bool {
+@@ -557,6 +557,19 @@
+             .send(EmbedderToConstellationMessage::LoadUrl(
+                 self.id(),
+                 UrlRequest::new(url),
++            ))
++    }
++
++    /// Submit a navigation whose admission is reported to this WebView's delegate.
++    /// Acceptance identifies the actual document pipeline; it does not mean the
++    /// document has committed or completed loading. Tokens are scoped to this WebView.
++    pub fn load_tracked(&self, url: Url, token: embedder_traits::NavigationRequestId) {
++        self.servo()
++            .constellation_proxy()
++            .send(EmbedderToConstellationMessage::LoadUrlTracked(
++                self.id(),
++                UrlRequest::new(url),
++                token,
+             ))
+     }
+ 
+diff --git a/components/servo/webview_delegate.rs b/components/servo/webview_delegate.rs
+--- a/components/servo/webview_delegate.rs
++++ b/components/servo/webview_delegate.rs
+@@ -916,6 +916,14 @@
+ /// instance. A [`WebView`]'s delegate needs to be set at the time of creation using
+ /// [`WebViewBuilder::delegate`].
+ pub trait WebViewDelegate {
++    /// Actual admission of a tracked request, not document or load completion.
++    fn notify_navigation_admission(
++        &self,
++        _webview: WebView,
++        _request: embedder_traits::NavigationRequestId,
++        _result: Result<crate::WebViewDocumentId, embedder_traits::NavigationRejection>,
++    ) {}
++
+     /// Get the [`ScreenGeometry`] for this [`WebView`]. If this is unimplemented or returns `None`
+     /// the screen will have the size of the [`WebView`]'s `RenderingContext` and `WebView` will be
+     /// considered to be positioned at the screen's origin.
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -20,8 +20,8 @@
+ };
+ use embedder_traits::{
+     EmbedderControlId, EmbedderControlResponse, InputEventAndId, JavaScriptEvaluationId,
+-    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, UrlRequest,
+-    ViewportDetails, WebDriverCommandMsg,
++    MediaSessionActionType, NavigationRequestId, NewWebViewDetails, PaintHitTestResult, Theme,
++    TraversalId, UrlRequest, ViewportDetails, WebDriverCommandMsg,
+ };
+ pub use from_script_message::*;
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -52,6 +52,8 @@
+     AllowNavigationResponse(PipelineId, bool),
+     /// Request to load a page, with optionally additional data in [`URLRequest`].
+     LoadUrl(WebViewId, UrlRequest),
++    /// Report actual admission, including the document identity if accepted.
++    LoadUrlTracked(WebViewId, UrlRequest, NavigationRequestId),
+     /// Request to traverse the joint session history of the provided browsing context.
+     TraverseHistory(SessionHistoryTraversalRequest),
+     /// Inform the Constellation that a `WebView`'s [`ViewportDetails`] have changed.
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -1174,6 +1174,21 @@
+     pub user_content_manager_id: Option<UserContentManagerId>,
+ }
+ 
++/// Correlates one embedder navigation request within a WebView.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct NavigationRequestId(pub u64);
++
++/// An admission outcome, not a document-load or DOM completion.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum NavigationRejection {
++    /// A previous document for this browsing context is still pending.
++    Busy,
++    /// This WebView no longer exists.
++    Closed,
++    /// The engine could not admit this request from the current context.
++    Rejected,
++}
++
+ #[derive(Serialize, Deserialize, Debug)]
+ /// A request to load a URL. This can be used to trigger a configurable load in a `WebView`.
+ ///

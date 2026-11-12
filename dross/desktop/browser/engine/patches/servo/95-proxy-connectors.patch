@@ -1,0 +1,202 @@
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -18,7 +18,7 @@
+ use hyper::rt::Executor;
+ use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
+ use hyper_util::client::legacy::Client;
+-use hyper_util::client::legacy::connect::proxy::Tunnel;
++use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
+ use hyper_util::client::legacy::connect::{
+     Connected, Connection, HttpConnector as HyperHttpConnector,
+ };
+@@ -608,8 +608,39 @@
+     matcher: std::sync::Arc<hyper_util::client::proxy::matcher::Matcher>,
+ }
+
++/// Normalize connection selection without changing the caller's TLS/server identity.
++fn proxy_destination(req: Destination) -> Result<Destination, ConnectionError> {
++    let (scheme, port) = match req.scheme_str() {
++        Some("http" | "ws") => ("http", 80),
++        Some("https" | "wss") => ("https", 443),
++        _ => {
++            return Err(ConnectionError::ProxyError(BoxError::from(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "unsupported connection scheme",
++            ))));
++        },
++    };
++    let mut parts = req.into_parts();
++    parts.scheme = Some(scheme.parse().unwrap());
++    let authority = parts.authority.take().ok_or_else(|| {
++        ConnectionError::ProxyError(BoxError::from(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "connection has no authority",
++        )))
++    })?;
++    parts.authority = Some(if authority.port().is_some() {
++        authority
++    } else {
++        format!("{}:{port}", authority.host())
++            .parse()
++            .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)))?
++    });
++    Destination::from_parts(parts)
++        .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)))
++}
++
+ impl ProxyConnector {
+-    fn new() -> Self {
++    pub(crate) fn new() -> Self {
+         let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
+             .http(servo_config::pref!(network_http_proxy_uri))
+             .https(servo_config::pref!(network_https_proxy_uri))
+@@ -621,7 +652,7 @@
+     }
+ }
+
+-// Just forward everything to the inner type except that we modify the errors returned.
++// HTTP and WebSocket callers share proxy selection and the same underlying stream.
+ impl Service<Destination> for ProxyConnector {
+     type Response = TokioIo<TcpStream>;
+     type Error = ConnectionError;
+@@ -635,24 +666,61 @@
+     }
+
+     fn call(&mut self, req: Destination) -> Self::Future {
+-        match self.matcher.intercept(&req) {
+-            Some(intercept) => {
+-                let mut tunnel = Tunnel::new(intercept.uri().clone(), self.client.clone());
+-                let final_tunnel = if let Some(auth) = intercept.basic_auth() {
+-                    tunnel.with_auth(auth.clone())
+-                } else {
+-                    tunnel
+-                }
+-                .call(req)
+-                .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)));
+-                Box::pin(final_tunnel)
+-            },
+-            None => Box::pin(
++        let req = match proxy_destination(req) {
++            Ok(req) => req,
++            Err(error) => return Box::pin(async { Err(error) }),
++        };
++        let Some(intercept) = self.matcher.intercept(&req) else {
++            return Box::pin(
+                 self.client
+                     .call(req)
+                     .map_err(|error| ConnectionError::ProxyError(BoxError::from(error))),
+-            ),
+-        }
++            );
++        };
++        let connection: Self::Future = match intercept.uri().scheme_str() {
++            Some("socks5" | "socks5h") => {
++                let mut socks = SocksV5::new(intercept.uri().clone(), self.client.clone())
++                    .local_dns(intercept.uri().scheme_str() == Some("socks5"));
++                if let Some((user, password)) = intercept.raw_auth() {
++                    socks = socks.with_auth(user.to_owned(), password.to_owned());
++                }
++                Box::pin(
++                    socks
++                        .call(req)
++                        .map_err(|error| ConnectionError::ProxyError(BoxError::from(error))),
++                )
++            },
++            Some("http" | "https") => {
++                let mut tunnel = Tunnel::new(intercept.uri().clone(), self.client.clone());
++                if let Some(auth) = intercept.basic_auth() {
++                    tunnel = tunnel.with_auth(auth.clone());
++                }
++                Box::pin(
++                    tunnel
++                        .call(req)
++                        .map_err(|error| ConnectionError::ProxyError(BoxError::from(error))),
++                )
++            },
++            _ => {
++                return Box::pin(async {
++                    Err(ConnectionError::ProxyError(BoxError::from(io::Error::new(
++                        io::ErrorKind::InvalidInput,
++                        "unsupported proxy scheme",
++                    ))))
++                });
++            },
++        };
++        let timeout = Duration::from_secs(servo_config::pref!(network_connection_timeout));
++        Box::pin(async move {
++            tokio::time::timeout(timeout, connection)
++                .await
++                .map_err(|_| {
++                    ConnectionError::ProxyError(BoxError::from(io::Error::new(
++                        io::ErrorKind::TimedOut,
++                        "proxy connection timed out",
++                    )))
++                })?
++        })
+     }
+ }
+
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -32,15 +32,15 @@
+ use tokio::select;
+ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+ use tokio_rustls::TlsConnector;
++use tower::Service;
+ use tungstenite::error::{Error, ProtocolError, UrlError};
+ use tungstenite::handshake::client::Response;
+ use tungstenite::protocol::CloseFrame;
+ use tungstenite::{ClientRequestBuilder, Message};
+
+ use crate::async_runtime::spawn_task;
+-use crate::connector::TlsConfig;
++use crate::connector::{ProxyConnector, TlsConfig};
+ use crate::cookie::ServoCookie;
+-use crate::hosts::replace_host;
+ use crate::http_loader::HttpState;
+
+ /// Create a Request object for the initial HTTP request.
+@@ -299,6 +299,20 @@
+     }
+ }
+
++/// Use the same proxy policy for HTTP fetches and WebSocket handshakes.
++async fn connect_websocket_socket(url: &str) -> Result<TcpStream, Error> {
++    let destination = url
++        .parse()
++        .map_err(|error: http::uri::InvalidUri| {
++            Error::Url(UrlError::UnableToConnect(error.to_string()))
++        })?;
++    Ok(ProxyConnector::new()
++        .call(destination)
++        .await
++        .map_err(|error| Error::Io(std::io::Error::other(error)))?
++        .into_inner())
++}
++
+ /// Initiate a new async WS connection. Returns an error if the connection fails
+ /// for any reason, or if the response isn't valid. Otherwise, the endless WS
+ /// listening loop will be started.
+@@ -316,21 +330,7 @@
+     let dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
+
+     let url = client.url();
+-    let host = replace_host(url.host_str().expect("URL has no host"));
+-    let mut net_url = client.url().into_url();
+-    net_url
+-        .set_host(Some(&host))
+-        .map_err(|e| Error::Url(UrlError::UnableToConnect(e.to_string())))?;
+-
+-    let domain = net_url
+-        .host()
+-        .ok_or_else(|| Error::Url(UrlError::NoHostName))?;
+-    let port = net_url
+-        .port_or_known_default()
+-        .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
+-
+-    let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
+-    let socket = try_socket.map_err(Error::Io)?;
++    let socket = connect_websocket_socket(url.as_str()).await?;
+     let connector = TlsConnector::from(Arc::new(tls_config));
+
+     // TODO(pylbrecht): move request conversion to a separate function

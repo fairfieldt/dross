@@ -11,21 +11,35 @@ use super::{owner,fault};
 use crate::board::aic_bindings::Scope;
 static IRQ_SCOPE:Scope=Scope::new(policy::SCOPE,1);
 static FAULT:Once<fault::Fault<Views>>=Once::new();
+static COLD:Once<super::cold_boundary::Controller<ColdIo>>=Once::new();
 struct Boundary;static BOUNDARY:Boundary=Boundary;
 impl owner::Boundary for Boundary{
+ fn cold_supported(&self)->bool{COLD.get().is_some()&&crate::iommu::pcie_reserved_exclusive()}
  fn available(&self)->bool{!IRQ_SCOPE.poisoned()}
  fn closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.owner_lost()}}
  fn faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(f)=FAULT.get(){f.event(source,now)}}
  fn qualified(&self)->Result<(),Error>{FAULT.get().ok_or(Error::NotFound)?.qualify()?;crate::irq::arm_pcie_fault(&IRQ_SCOPE)}
+ fn cold_passive_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.passive_word(index)}
+ fn cold_topology_word(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.topology_word(index)}
+ fn cold_evidence(&self,index:u64)->Result<u64,Error>{COLD.get().ok_or(Error::NotFound)?.cached_fault_word(index)}
+ fn cold_closed(&self){crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.close()}}
+ fn cold_faulted(&self,source:u32){let now=crate::time::now_ns();crate::irq::poison_pcie(&IRQ_SCOPE);if let Some(c)=COLD.get(){c.event(source,now)}}
 }
 static GROUP: Once<owner::Group<Native>> = Once::new();
+static CONTROL:Once<super::cold_control::Controller<Native>>=Once::new();
+pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}result}
+pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
 pub(super) fn register() {
     // Device mapping allocation only. No device read or DART access here.
     let views=Views{power:mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),
         root:mem::map_mmio(0x690000000,4096),bus:mem::map_mmio(0x690100000,1<<20),dart:mem::map_mmio(0x681008000,16384)};
     crate::irq::reserve_pcie(&IRQ_SCOPE).expect("fixed PCIe interrupt reservation");
     let fault=FAULT.call_once(||fault::Fault::new(views,&IRQ_SCOPE));
-    GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
+    // Views and source observer only. No new read, store, arming, capability
+    // or hardware action. The distinct exact factory admits the cold path.
+    if let Some(sources)=crate::irq::pcie_fault_sources(){COLD.call_once(||super::cold_boundary::Controller::new(ColdIo{views,sources,bar0:mem::map_mmio(0x6c1000000,4096)},&IRQ_SCOPE));}
+    let group=GROUP.call_once(||owner::Group::with_boundary(Engine::new(Native{views,fault},policy::J413),&BOUNDARY));
+    CONTROL.call_once(||super::cold_control::Controller::new(group));
     for source in [781,782].into_iter().chain(793..825){crate::irq::mask_reserved_dart_irq(source)}
 }
 pub fn present()->bool{FAULT.get().is_some()}
@@ -52,6 +66,35 @@ impl Drop for Table {fn drop(&mut self){mem::free_phys(self.physical,4)}}
 #[derive(Clone,Copy)]
 struct Views{power:u64,port:u64,root:u64,bus:u64,dart:u64}
 struct Native{views:Views,fault:&'static fault::Fault<Views>}
+struct ColdIo{views:Views,sources:crate::irq::PcieFaultSources,bar0:u64}
+impl super::cold_boundary::Io for ColdIo{
+ fn passive_store(&mut self,store:super::cold_boundary::PassiveStore)->Result<(),Error>{
+  if !store.valid(){return Err(Error::AccessDenied)}
+  // The controller checked selector, power/link and deny state under its
+  // closure gate immediately before this source-selected wrapper store.
+  io::device_fence();io::write32(self.bar0+store.offset()as u64,store.value());io::device_fence();Ok(())
+ }
+ fn topology_select(&mut self,page:super::cold_boundary::Page)->Result<(),Error>{
+  io::device_fence();io::write32(self.views.bus+0x80,page.address());io::device_fence();Ok(())
+ }
+ fn topology_read(&mut self,read:super::cold_boundary::TopologyRead)->Result<u32,Error>{
+  use super::cold_boundary::Page;
+  let offset=read.offset();
+  let allowed=match read.page(){Page::Chip=>matches!(offset,0|0xfc),Page::Erom=>offset<=4092&&offset%4==0,_=>matches!(offset,0x408|0x800)};
+  if !allowed{return Err(Error::AccessDenied)}
+  Ok(Views::read32(self.bar0+offset as u64))
+ }
+ fn now(&mut self)->u64{crate::time::now_ns()}
+ fn pending(&mut self)->Option<u32>{self.sources.asserted()}
+ fn read(&mut self,r:Register)->Result<u32,Error>{
+  let mut native=Native{views:self.views,fault:FAULT.get().ok_or(Error::NotFound)?};
+  Backend::read(&mut native,r)
+ }
+ fn store(&mut self,offset:u16,value:u32)->Result<(),Error>{
+  if !((offset>=0x1000&&offset<0x1040&&offset%4==0&&value==0)||(offset==0xc00&&value==0xffff)||(offset==0x80&&(0x100..0x110).contains(&value))){return Err(Error::AccessDenied)}
+  io::device_fence();io::write32(self.views.dart+offset as u64,value);io::device_fence();Ok(())
+ }
+}
 impl Views{fn read32(address:u64)->u32{io::device_fence();let value=io::read32(address);io::device_fence();value}}
 impl fault::Io for Views{
  fn now(&mut self)->u64{crate::time::now_ns()}
@@ -79,6 +122,12 @@ impl Backend for Native {
         self.fault.commit(o,value)
     }
     fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
+    fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
+    fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_passive1(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{super::cold_native::passive1(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_topology(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{super::cold_native::topology(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_blocked(&self)->bool{self.fault.closed()||COLD.get().is_none_or(|c|c.blocked())}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
         let charge=account::current().reserve(policy::GRANULE)?;
         let physical=mem::alloc_phys(4,policy::GRANULE,ceiling).ok_or(Error::NoMemory)?;

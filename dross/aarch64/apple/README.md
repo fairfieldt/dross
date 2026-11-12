@@ -385,7 +385,8 @@ The official v0.9.2 installer and production metadata were downloaded and hashed
 for the first run. Its administrator prompt is handled locally on hallow.
 Recovery authorization and the power-button sequence also require the owner.
 The initial tethered-only choice avoids a separate backdoor-proxy configuration.
-An autonomous U-Boot path can be added after native kernel entry is accepted.
+A source-tested [native m1n1 payload candidate](independent-boot.md) now avoids
+a UEFI dependency; installed cold-boot qualification remains open.
 
 At initial inspection, APFS reported that no shrink was possible despite about
 189 GB free. Local snapshot `com.apple.TimeMachine.2026-11-07-105316.local` pinned

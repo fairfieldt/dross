@@ -20,10 +20,12 @@ pub fn info(h: Handle) -> Result<[u64; 6], Error> {
 /// Reject malformed lines, missing/extra tags and unconsumed attachments rather
 /// than relying on the legacy parser's intentionally permissive behavior.
 pub fn receive(channel: Handle) -> Result<Bootstrap, Error> {
+    receive_until(channel, sys::after_ms(5000))
+}
+pub fn receive_until(channel: Handle, deadline: u64) -> Result<Bootstrap, Error> {
     let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES];
     let mut handles = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
-    let (length, count) =
-        sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(5000))?;
+    let (length, count) = sys::channel_read(channel, &mut bytes, &mut handles, deadline)?;
     let text = core::str::from_utf8(&bytes[..length]).map_err(|_| Error::InvalidArgs)?;
     if !text.ends_with('\n')
         || text.lines().filter(|line| line.starts_with('@')).count() != count
