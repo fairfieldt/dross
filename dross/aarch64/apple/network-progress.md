@@ -65,6 +65,9 @@ python3 -B dross/aarch64/apple/test-network-progress.py -v
 its length and SHA-256, and streams `/bin/busybox gzip -c "$file"` over SSH with
 PTY allocation disabled. This replaces the plain stream without changing the
 snapshot, diagnostics, native packet, four capture times, or eight-second bound.
+The gzip wrapper retains its read-only RAM snapshot and private directory until
+the authorized guest reset. It deletes no guest log on shell exit or disconnect.
+Each run schedules at most seven snapshots, each at most 1 MiB + 16 KiB.
 A nonce header, one CRC-checked gzip member, exact decoded length/hash and an
 exact end marker are required. Extra members, trailing bytes, corruption,
 truncation, nonzero exit, timeout or unverified cleanup fail capture. A stream

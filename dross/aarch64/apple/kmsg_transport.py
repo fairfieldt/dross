@@ -25,7 +25,6 @@ dir=/tmp/dross-kmsg-{nonce}
 b=/bin/busybox
 $b mkdir "$dir" || exit 71
 file="$dir/payload"
-trap '$b rm -f "$file"; $b rmdir "$dir"' EXIT
 printf '{prefix} EXEC\n'
 /usr/bin/kmsg "$file" || exit 72
 printf '{prefix} KMSG_DONE\n'

@@ -129,7 +129,9 @@ class DecoderTests(unittest.TestCase):
         self.assertIn('$b gzip -c "$file"', script)
         self.assertIn('$b chmod 400 "$file"', script)
         self.assertIn(f'[ "$size" -le {transport.MAX_PLAIN_BYTES} ]', script)
-        self.assertIn("trap '$b rm", script)
+        self.assertNotIn("trap ", script)
+        self.assertNotIn("rm -", script)
+        self.assertNotIn("rmdir", script)
         self.assertNotIn('cat "$file"', script)
         with self.assertRaises(ValueError):
             transport.remote_script("'; arbitrary-command")
