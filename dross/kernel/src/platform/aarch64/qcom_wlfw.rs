@@ -898,6 +898,15 @@ fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved
         f.requests,
         f.rejected
     );
+    // The router no longer stops a run on a frame it does not recognise, so the
+    // run has to say what it walked past. All three of these are zero on a
+    // clean boot; a non-zero one is read as "the modem sent something here".
+    crate::println!(
+        "wlfw-qmi: qrtr left alone stray={} refused={} mismatch={}",
+        f.stray,
+        f.refused,
+        f.mismatched
+    );
     let prefix = if o.stage >= Stage::PowerUp { "wlan-mode" } else { "wlfw-qmi" };
     match (error, o.failure) {
         (None, _) => crate::println!("wlan-mode: PASS MISSION t={ms}ms"),

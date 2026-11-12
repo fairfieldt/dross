@@ -261,6 +261,27 @@ fn wrong_service_or_version_does_not_complete_and_removal_revokes_found() {
     assert_eq!(d.server(), None);
 }
 #[test]
+fn a_reannouncement_is_silence_and_a_changed_server_is_service_loss() {
+    let (mut d, mut p, s) = ready();
+    // The same server announced again says nothing new. The single-service
+    // router noticed it already had this one and returned quietly; a run that
+    // treated its own repetition as a new service would republish on every
+    // announcement the modem makes for its own reasons.
+    data(&mut p, packet(4, 0x45, 1));
+    assert_eq!(pump(&mut d, &mut p), Ok(Some(s)));
+    assert_eq!(d.server(), Some(s));
+    // The same service at another port is the modem restarting it. The router
+    // follows that, because a session that holds a port to a service wants the
+    // new address; this run may not, because its MSA ranges, its handshake
+    // stage and any firmware it has already loaded describe the server it
+    // bound. So the run ends, as it did with the single-service router.
+    // The port is the last word of the record; the helper always says 42.
+    let mut moved = packet(4, 0x45, 1);
+    moved[48..52].copy_from_slice(&43u32.to_le_bytes());
+    data(&mut p, moved);
+    assert_eq!(pump(&mut d, &mut p), Err(Error::Duplicate));
+}
+#[test]
 fn uncertain_published_write_is_never_replayed() {
     let mut d = Discovery::new().unwrap();
     d.begin().unwrap();

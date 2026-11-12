@@ -6,7 +6,8 @@
 use crate::{
     Error, Result,
     glink::{self, Endpoint, Event, Header},
-    qrtr::{self, Address, Packet, RouteEvent, Router, Server},
+    qrtr::{self, Address, Packet, Server},
+    router::{self, Router},
 };
 use alloc::{collections::VecDeque, vec::Vec};
 const FRAME_MAX: usize = glink::FIFO_BYTES - 16;
@@ -54,10 +55,23 @@ pub struct Observed {
     /// later announcement after a modem restart is a different session and is
     /// not recorded here; the counts above still move.
     pub named: [Option<Server>; NAMED_SERVICES.len()],
+    /// What the router did not deliver, and which of the two reasons it was.
+    /// A run that carried on past a frame it did not understand is still a
+    /// healthy run, and still has to show what it walked past.
+    /// `stray` is a well-formed frame aimed at something else, `refused` a
+    /// datagram for a port this run does not hold, `mismatched` a datagram for
+    /// a port it does hold but not from the peer bound to it.
+    pub stray: u64,
+    pub refused: u64,
+    pub mismatched: u64,
 }
 pub struct Discovery {
     endpoint: Endpoint,
     router: Router,
+    /// The WLFW server this run bound. The router keeps whatever the modem says
+    /// is true now; this says what our MSA and handshake describe, which is the
+    /// difference between a re-announcement and a service we no longer have.
+    bound: Option<Server>,
     frames: VecDeque<Vec<u8>>,
     frame_bytes: usize,
     packets: VecDeque<Vec<u8>>,
@@ -71,7 +85,8 @@ impl Discovery {
     pub fn new() -> Result<Self> {
         Ok(Self {
             endpoint: Endpoint::new(1)?,
-            router: Router::new(LOCAL)?,
+            router: Router::new(LOCAL.node)?,
+            bound: None,
             frames: VecDeque::new(),
             frame_bytes: 0,
             packets: VecDeque::new(),
@@ -87,13 +102,17 @@ impl Discovery {
     }
     /// Cached parsed/publication observations only; no FIFO access.
     pub fn observed(&self) -> Observed {
-        self.observed
+        let mut observed = self.observed;
+        observed.stray = self.router.stray();
+        observed.refused = self.router.refused();
+        observed.mismatched = self.router.mismatched();
+        observed
     }
     pub fn local(&self) -> Address {
         LOCAL
     }
     pub fn server(&self) -> Option<Server> {
-        if self.state == State::Found { self.router.server() } else { None }
+        if self.state == State::Found { self.bound } else { None }
     }
     pub fn quarantine(&mut self) {
         self.state = State::Uncertain;
@@ -248,7 +267,7 @@ impl Discovery {
         if header.kind == 4 && !self.hello {
             return Err(Error::Correlation);
         }
-        let routed = self.router.receive(&bytes)?;
+        let routed = self.router.route(&bytes)?;
         if header.kind == 2 {
             self.hello = true;
             self.observed.hello = true;
@@ -274,22 +293,57 @@ impl Discovery {
             }
         }
         let event = match routed.event {
-            RouteEvent::Found(server) => {
-                if server.address.node == LOCAL.node
-                    || server.address.node == qrtr::BROADCAST_NODE
-                    || server.address.port == LEGACY_CONTROL
-                    || server.address.port == u32::MAX
-                {
-                    return Err(Error::Correlation);
+            router::Event::Announcement(announced) => {
+                let server = announced.as_server();
+                if !server.is_wlfw() {
+                    // Another service on the link, or the Wi-Fi service at a
+                    // version this handshake does not speak, is not this run's
+                    // business. The router keeps it for a caller holding a port
+                    // to it; announcing it changed nothing about ours.
+                    None
+                } else {
+                    match self.bound {
+                        // The same server announced again says nothing new.
+                        Some(bound) if bound == server => None,
+                        // A different WLFW server while we hold one means the
+                        // modem restarted the service. Our MSA ranges, the
+                        // handshake state and any firmware already loaded
+                        // describe the old one, so this run is over - the same
+                        // conclusion the single-service router reached.
+                        Some(_) => return Err(Error::Duplicate),
+                        None => {
+                            if server.address.node == LOCAL.node
+                                || server.address.node == qrtr::BROADCAST_NODE
+                                || server.address.port == LEGACY_CONTROL
+                                || server.address.port == u32::MAX
+                            {
+                                return Err(Error::Correlation);
+                            }
+                            self.bound = Some(server);
+                            Some(server)
+                        }
+                    }
                 }
-                Some(server)
             }
-            RouteEvent::Removed => {
-                self.state = State::Looking;
+            router::Event::Withdrawal(gone) => {
+                // A server record names exactly one server; the router marks a
+                // node record with no service, because it names none and takes
+                // every service on that node with it. Either way the run loses
+                // the service only when the record reaches the server it bound:
+                // the same conclusion the single-service router drew, and not a
+                // moment before it.
+                let node_record = gone.service == 0;
+                let reaches = self.bound.is_some_and(|bound| {
+                    (node_record && gone.node == bound.address.node) || bound == gone.as_server()
+                });
+                if reaches {
+                    self.bound = None;
+                    self.state = State::Looking;
+                }
                 None
             }
-            RouteEvent::Data(_) => return Err(Error::Correlation), // No QMI request exists in this milestone.
-            RouteEvent::None => None,
+            router::Event::Data { .. } => return Err(Error::Correlation), // No QMI request exists in this milestone.
+            _ => None,
         };
         for packet in routed.transmit {
             self.packet(packet)?;
@@ -315,7 +369,7 @@ impl Discovery {
                 && self.frames.is_empty()
                 && self.packets.is_empty()
             {
-                if let Some(server) = self.router.server() {
+                if let Some(server) = self.bound {
                     self.state = State::Found;
                     return Ok(Some(server));
                 }
@@ -349,8 +403,9 @@ impl Discovery {
         match effects.event {
             Event::Opened => {
                 self.state = State::Looking;
-                let hello = self.router.begin()?;
-                self.packet(hello)?;
+                for hello in self.router.begin()? {
+                    self.packet(hello)?;
+                }
             }
             Event::Packet(packet) => self.received_packet(packet)?,
             Event::ReadNotification => edge.kick()?,

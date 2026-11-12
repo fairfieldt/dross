@@ -9,7 +9,7 @@
 //! every call, and this module only ever does a bounded amount of work per packet.
 use crate::{
     Error, Result, qmi,
-    qrtr::{self, Address, BROADCAST_NODE, CONTROL_PORT, Packet},
+    qrtr::{self, Address, BROADCAST_NODE, CONTROL_PORT, Packet, Server},
 };
 use alloc::{collections::VecDeque, vec, vec::Vec};
 
@@ -52,6 +52,12 @@ impl Announcement {
     pub fn address(self) -> Address {
         Address { node: self.node, port: self.port }
     }
+    /// The same server in the form the rest of this crate names a peer by.
+    /// A service is identified by service and instance, and reached at an
+    /// address; an announcement is exactly that, already parsed.
+    pub fn as_server(self) -> Server {
+        Server { service: self.service, instance: self.instance, address: self.address() }
+    }
     /// The identity a service is known by: service and instance, not the port,
     /// which changes when the remote process restarts.
     pub fn same_service(self, other: Self) -> bool {
@@ -68,6 +74,9 @@ pub enum Event<'a> {
         node: u32,
     },
     Announcement(Announcement),
+    /// A server stopped being reachable. The announcement names it; a node
+    /// record - which names no server and takes every service on that node with
+    /// it - is marked by a service of zero, which no real announcement has.
     Withdrawal(Announcement),
     /// A datagram was placed on a client port's queue.
     Data {
@@ -161,6 +170,8 @@ pub struct Router {
     /// announcing itself. A session this long will see all of them, and none of
     /// them is a reason to stop - but a run has to say how many it saw.
     stray: u64,
+    /// Datagrams aimed at a port we do not hold, which the caller routes itself.
+    refused: u64,
     /// A partial or unknown publication: the session is over until reset.
     faulted: bool,
 }
@@ -179,6 +190,7 @@ impl Router {
             next_port: FIRST_CLIENT_PORT,
             hello: false,
             stray: 0,
+            refused: 0,
             faulted: false,
         })
     }
@@ -190,6 +202,18 @@ impl Router {
     /// before a session is called healthy.
     pub fn stray(&self) -> u64 {
         self.stray
+    }
+    /// Datagrams that arrived for a port we hold, from a peer it is not bound
+    /// to or as a response to a request it never made. A run that is being
+    /// answered by two sessions looks like this.
+    pub fn mismatched(&self) -> u64 {
+        self.ports.iter().map(|port| port.mismatched).sum()
+    }
+    /// Datagrams for a port this router does not hold, which it left alone.
+    /// A single-purpose run used to stop on one of these; a session carries on,
+    /// so the count is the only trace that a frame was aimed somewhere else.
+    pub fn refused(&self) -> u64 {
+        self.refused
     }
     pub fn node(&self) -> Option<u32> {
         self.node
@@ -498,6 +522,7 @@ impl Router {
         let Some(port) = self.ports.iter_mut().find(|p| p.number == packet.destination.port) else {
             // Port 2, 3.., 67, 68, 69 and 70 belong to the host services and the
             // Wi-Fi handshake; the caller routes those itself.
+            self.refused += 1;
             return Ok(Event::None);
         };
         if self.node != Some(packet.source.node) || port.peer != Some(packet.source) {
@@ -533,6 +558,7 @@ impl Router {
         self.ports.clear();
         self.hello = false;
         self.stray = 0;
+        self.refused = 0;
         self.faulted = false;
     }
     /// A partial or unknown publication. Nothing may be sent until a reset.

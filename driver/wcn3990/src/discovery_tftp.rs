@@ -73,6 +73,15 @@ pub struct FirmwareObserved {
     /// TFTP requests naming a bdwlan.* board file (refused; board data goes over WLFW).
     pub board_requests: u32,
     pub control_sent: u32,
+    /// What the QRTR router left alone, and why. A run that carried on past a
+    /// frame it did not understand is still a healthy run, and still has to
+    /// show what it walked past: `stray` a well-formed frame aimed at something
+    /// else, `refused` a datagram for a port this run does not hold,
+    /// `mismatched` a datagram for a port it does hold but not from the peer
+    /// bound to it.
+    pub stray: u64,
+    pub refused: u64,
+    pub mismatched: u64,
 }
 pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     protocol: Discovery,
@@ -150,7 +159,15 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         self.protocol.observed()
     }
     pub fn firmware_observed(&self) -> FirmwareObserved {
-        self.observed
+        // The router's own counts are read when asked, not copied at the time:
+        // they are what a run is judged on, and they must not lag the state it
+        // is printed beside.
+        let mut observed = self.observed;
+        let qrtr = self.protocol.observed();
+        observed.stray = qrtr.stray;
+        observed.refused = qrtr.refused;
+        observed.mismatched = qrtr.mismatched;
+        observed
     }
     fn message(&mut self, bytes: Vec<u8>, sent: Sent) -> Result<()> {
         if bytes.len() > glink::PACKET_LIMIT
@@ -707,7 +724,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 && self.frames.is_empty()
                 && self.transfers.iter().all(|t| t.done)
             {
-                if let Some(server) = self.protocol.router.server() {
+                if let Some(server) = self.protocol.bound {
                     self.protocol.state = State::Found;
                     return Ok(Some(server));
                 }
@@ -743,8 +760,9 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         match effects.event {
             Event::Opened => {
                 self.protocol.state = State::Looking;
-                let hello = self.protocol.router.begin()?;
-                self.protocol.packet(hello)?
+                for hello in self.protocol.router.begin()? {
+                    self.protocol.packet(hello)?
+                }
             }
             Event::Packet(packet) => self.packet(packet)?,
             Event::ReadNotification => edge.kick()?,
