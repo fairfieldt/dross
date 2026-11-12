@@ -266,6 +266,7 @@ impl<B: Backend> Engine<B> {
         self.state = Some(state);
         let state = self.state.as_mut().unwrap();
         let mut a = Access::new(&mut self.backend, lease, false,&mut self.trace)?;
+        a.trace.stage(Stage::Discovery);config::discover(&mut a)?;
         let baseline = Snapshot::read(&mut a, self.profile, geometry)?;
         a.trace.stage(Stage::Inactive);
         if !baseline.inactive(){baseline.inactive_refusal(a.trace);return Err(Error::Busy)}

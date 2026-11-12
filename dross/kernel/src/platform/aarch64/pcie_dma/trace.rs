@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fixed cached refusal evidence. No reads, allocation or admission policy.
 use super::{core::Register,config::Manifest};
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Stage{None,Owner,Claim,Map,ConfigFirst,Parameters,Protection,Routes,Streams,ConfigRepeat,Inactive,Install,Owned,Seal}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Stage{None,Owner,Claim,Map,Discovery,ConfigFirst,Parameters,Protection,Routes,Streams,ConfigRepeat,Inactive,Install,Owned,Seal}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Rule{Equal,Masked,NotAllOnes,Manifest,Length,Clock,Read,Write,Returned,Unavailable,Phase}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Refusal{pub stage:Stage,pub snapshot:u16,pub rule:Rule,pub register:Option<Register>,pub expected:u64,pub mask:u64,pub observed:u64,pub values:bool,pub stores:u32}
 #[derive(Clone,Copy,Debug)]pub struct Trace{pub stage:Stage,pub snapshots:u16,pub attempts:u32,pub first:Option<Refusal>,last:Option<(Register,u32)>}

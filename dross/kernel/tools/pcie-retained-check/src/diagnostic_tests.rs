@@ -15,16 +15,40 @@ impl old::Backend for Cpu{
  fn barrier(&mut self){new::Backend::barrier(self)}
  fn contiguous(m:&Arc<Memory>,o:u64,l:u64)->Option<u64>{<Self as new::Backend>::contiguous(m,o,l)}
 }
-#[test]fn actual365_control_and_diagnostic_have_identical_admission_reads_stores_and_custody(){
+#[test]fn actual365_matrix_changes_only_self_generated_status_admission(){
  for case in 0..15{let(cpu,d,a)=diagnostic_setup(case);let mut candidate=new::Engine::new(cpu,new::J413);let result=candidate.claim(&new::Lease::new(7,1));let trace=diagnostic_observed(&d);let used=a.stats()[0];
-  let(cpu,d,a)=diagnostic_setup(case);let mut baseline=old::Engine::new(cpu,old::J413);let control=baseline.claim(&old::Lease::new(7,1));assert_eq!(result,control,"case{case}");assert_eq!(trace,diagnostic_observed(&d),"all MMIO reads/stores and clock calls case{case}");assert_eq!(used,a.stats()[0],"account custody case{case}");
+  let(cpu,d,a)=diagnostic_setup(case);let mut baseline=old::Engine::new(cpu,old::J413);let control=baseline.claim(&old::Lease::new(7,1));
+  if matches!(case,1|2){assert_eq!(control,Err(Error::Busy));assert_eq!(result,Ok(()));assert!(candidate.diagnostic().first.is_none());assert_eq!(trace.1.len(),7);assert_eq!(diagnostic_observed(&d).1.len(),0);}
+  else{assert_eq!(result,control,"admission case{case}");assert_eq!(trace.1,diagnostic_observed(&d).1,"control stores case{case}");assert_eq!(used,a.stats()[0],"account custody case{case}");}
  }
 }
-#[test]fn root_status_change_during_absent_scan_remains_busy_with_distinct_cached_manifests(){
+#[test]fn actual49_self_set_status_old_busy_new_claim_preserves_both_full_raw_manifests(){
  for(case,offset,old)in[(1,4,0x00100002),(2,0x1c,0)]{
-  let(cpu,_,_)=diagnostic_setup(case);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::Busy));let t=e.diagnostic();let r=t.first.unwrap();
-  assert_eq!((r.stage,r.snapshot,r.rule),(Stage::ConfigRepeat,1,Rule::Manifest));assert_eq!(r.register,Some(new::Register::Config(0,offset)));assert!(r.values);assert_eq!(r.expected,old);assert_eq!(r.observed,old|(1<<29));assert_eq!(r.mask,u32::MAX as u64);assert_eq!((r.stores,t.attempts),(0,0));
+  let(cpu,d,_)=diagnostic_setup(case);let mut previous=old::Engine::new(cpu,old::J413);assert_eq!(previous.claim(&old::Lease::new(7,1)),Err(Error::Busy));assert!(diagnostic_observed(&d).1.is_empty());
+  let(cpu,d,_)=diagnostic_setup(case);let mut e=new::Engine::new(cpu,new::J413);e.claim(&new::Lease::new(7,1)).unwrap();assert!(e.diagnostic().first.is_none());assert_eq!(diagnostic_observed(&d).1.len(),7);
+  if offset==0x1c{assert_eq!(crate::tests::secondary_status(&d),old|(1<<29));}
  }
+}
+#[test]fn later_status_clear_and_toggle_remain_exact_busy_even_when_probes_reassert(){
+ for(case,observed)in[(0,0),(1,0x60000000)]{let(cpu,d,_)=crate::tests::late_setup(case);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::Busy));let t=e.diagnostic();let r=t.first.unwrap();
+  assert_eq!((r.stage,r.snapshot,r.rule),(Stage::ConfigRepeat,1,Rule::Manifest));assert_eq!(r.register,Some(new::Register::Config(0,0x1c)));assert!(r.values);assert_eq!((r.expected,r.mask,r.observed),(0x20000000,u32::MAX as u64,observed));assert_eq!((r.stores,t.attempts),(0,0));assert!(diagnostic_observed(&d).1.is_empty());
+  if case==0{assert_eq!(crate::tests::secondary_status(&d),0x20000000,"later probes reasserted, but cached second manifest still records0");}
+ }
+}
+#[test]fn later_command_window_route_known_function_new_responder_and_ari_still_refuse(){
+ for case in 2..8{let(cpu,d,_)=crate::tests::late_setup(case);let mut e=new::Engine::new(cpu,new::J413);assert!(e.claim(&new::Lease::new(7,1)).is_err(),"case{case}");assert!(diagnostic_observed(&d).1.is_empty(),"case{case}");}
+}
+#[test]fn discovery_unknown_id_has_cached_exact_stage_register_without_store(){let(cpu,d,_)=diagnostic_setup(14);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::NotSupported));let t=e.diagnostic();let r=t.first.unwrap();assert_eq!((r.stage,r.snapshot,r.rule),(Stage::Discovery,0,Rule::Equal));assert_eq!(r.register,Some(new::Register::Config(0x1ff,0)));assert_eq!((r.expected,r.mask,r.observed),(u32::MAX as u64,u32::MAX as u64,0));assert!(r.values);assert_eq!((r.stores,t.attempts),(0,0));assert!(diagnostic_observed(&d).1.is_empty());}
+#[test]fn initial_presweep_cost_is_bounded_and_uses_original_deadline(){
+ use std::time::Instant;
+ let(cpu,d,_)=diagnostic_setup(0);let mut previous=old::Engine::new(cpu,old::J413);let start=Instant::now();previous.claim(&old::Lease::new(7,1)).unwrap();let old_ns=start.elapsed().as_nanos();let before=diagnostic_observed(&d);
+ let(cpu,d,_)=diagnostic_setup(0);let mut e=new::Engine::new(cpu,new::J413);let start=Instant::now();e.claim(&new::Lease::new(7,1)).unwrap();let new_ns=start.elapsed().as_nanos();let after=diagnostic_observed(&d);
+ assert_eq!(after.0.len()-before.0.len(),256*31);assert_eq!(after.3-before.3,256*62);assert_eq!(after.1,before.1);
+ println!("PRESWEEP_CPU_COST old_ns={old_ns} new_ns={new_ns} added_mmio_model_reads={} added_clock_calls={}",after.0.len()-before.0.len(),after.3-before.3);
+ // Choose a deterministic clock cost where old work fits but old+discovery
+ // exceeds the same2s. Renewing Access after discovery would incorrectly pass.
+ let step=new::LIMIT_NS/(before.3+256*31);let(cpu,d,_)=diagnostic_setup(0);crate::tests::set_clock_step(&d,step);let mut previous=old::Engine::new(cpu,old::J413);previous.claim(&old::Lease::new(7,1)).unwrap();
+ let(cpu,d,_)=diagnostic_setup(0);crate::tests::set_clock_step(&d,step);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::TimedOut));assert_eq!(e.diagnostic().first.unwrap().rule,Rule::Clock);
 }
 #[test]fn status_already_present_in_both_manifests_passes_without_synthetic_difference(){let(cpu,_,_)=diagnostic_setup(3);let mut e=new::Engine::new(cpu,new::J413);e.claim(&new::Lease::new(7,1)).unwrap();assert!(e.diagnostic().first.is_none());}
 #[test]fn post_publication_refusal_counts_initial_and_containment_stores_separately(){let(cpu,_,_)=diagnostic_setup(11);let mut e=new::Engine::new(cpu,new::J413);assert_eq!(e.claim(&new::Lease::new(7,1)),Err(Error::Busy));let t=e.diagnostic();let r=t.first.unwrap();assert_eq!((r.stage,r.snapshot),(Stage::Owned,2));assert_eq!(r.register,Some(new::Register::Dart(0x103c)));assert_eq!((r.expected,r.observed),(1,2));assert_eq!((r.stores,t.attempts),(7,9));}
