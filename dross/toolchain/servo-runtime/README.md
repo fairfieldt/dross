@@ -158,6 +158,25 @@ bundle that appends it to the public one. `build-network-packet.py` makes the
 same change to a tested Hallow boot-start Browser packet: broker view, resolver
 grant, URL, script title/flow and optional roots bundle.
 
+## Desktop Browser and profile
+
+`aarch64/build-desktop.py --browser ELF --browser-roots PEM` (through `cargo
+xtask image aarch64 --out DIR -- ...`) adds Browser to the full desktop's
+launcher. In the VM it renders on the CPU (`%gpu-software=1`); `apple/desktop.py`
+drops that for the M2, whose hardware desktop adds the AGX grant. The launcher
+lists Browser only with a gpu grant or configured CPU rendering.
+
+With a writable files service, each start gets a fresh endpoint for
+`.apps/oscar-browser-window` in the user's files, never the files themselves;
+the browser keeps Servo's profile in `/profile` there through the native SQLite
+VFS, which needs fsd's file locks. Without one it logs why and keeps data in
+memory. `test-launcher.py --disk IMG --fsd ELF` checks a profile across two
+boots with `serve-test-page.py`'s `/storage` page. `test-desktop-browser.py
+--desktop DIR/image --work NEW --out NEW` boots the full VM desktop twice: it
+opens Browser from the launcher with Super-Space, types the page into the
+address bar after Ctrl-L, and requires the second boot to read back the first
+boot's stored value.
+
 netd must accept the `CONFIGURE` stream right that the runtime requests on every
 connect; a netd without it denies every browser connection with
 PermissionDenied.
