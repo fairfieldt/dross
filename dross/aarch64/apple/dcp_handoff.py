@@ -128,6 +128,18 @@ def parse_fdt(raw):
         raise Invalid('invalid-fdt') from None
 
 
+def firmware_cstring_exact(value, expected):
+    # firmware.c::firmware_init selects /chosen/firmware-version for OS FW;
+    # detect_firmware uses strcmp. Accept its first-NUL text in the bounded
+    # property, with stricter rejection of nonzero bytes after the terminator.
+    if value is None:
+        return False
+    require(isinstance(value, bytes) and 0 < len(value) <= 256, 'firmware-string-size')
+    end = value.find(b'\0')
+    require(end >= 0 and not any(value[end+1:]), 'firmware-string-padding')
+    return value[:end] == expected
+
+
 def describe(boot, adt_raw, fdt_raw=None):
     nodes = parse_adt(adt_raw)
     require(len(adt_raw) == boot['adt'][1], 'adt-size-mismatch')
@@ -165,7 +177,7 @@ def describe(boot, adt_raw, fdt_raw=None):
         require(inside(address, size, ranges), 'carveout-outside-ram')
         descriptor['carveouts'].append({'region_id': region, 'physical': address, 'bytes': size})
     # Never echo arbitrary ADT firmware strings, identifiers or calibration.
-    descriptor['adt_os_13_5_exact'] = nodes.get('/chosen', {}).get('firmware-version') == b'iBoot-8422.141.2\0'
+    descriptor['adt_os_13_5_exact'] = firmware_cstring_exact(nodes.get('/chosen', {}).get('firmware-version'), b'iBoot-8422.141.2')
     if fdt_raw is not None:
         fdt = parse_fdt(fdt_raw)
         matches = []

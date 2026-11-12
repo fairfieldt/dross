@@ -27,12 +27,14 @@ def adt_node(name, props=(), children=()):
     return bytes(out) + b''.join(children)
 
 
-def fixture():
+def fixture(firmware=b'iBoot-8422.141.2\0', system_firmware=None):
     nub = adt_node('iop-dcp-nub', [('segment-ranges', struct.pack('<QQQII', BASE+0x100000, 0x8000000000, 0, 0x4000, 0))])
     dcp = adt_node('dcp', [('reg', struct.pack('<QQ', 0x231c00000, 0x4000)), ('calibration', b'PRIVATE_CALIBRATION')], [nub])
     arm = adt_node('arm-io', children=[dcp, adt_node('dcpext')])
     maps = adt_node('carveout-memory-map', [('region-id-49', struct.pack('<QQ', BASE+0x100000, 0x4000))])
-    chosen = adt_node('chosen', [('firmware-version', b'iBoot-8422.141.2\0'), ('serial-number', b'PRIVATE_SERIAL'), ('mac-address', b'PRIVATE_MAC')], [maps])
+    chosen_props=[('firmware-version', firmware), ('serial-number', b'PRIVATE_SERIAL'), ('mac-address', b'PRIVATE_MAC')]
+    if system_firmware is not None:chosen_props.append(('system-firmware-version',system_firmware))
+    chosen = adt_node('chosen',chosen_props,[maps])
     return adt_node('device-tree', [('model', b'Mac14,2\0'), ('target-type', b'J413\0')], [arm,chosen])
 
 
@@ -134,6 +136,23 @@ class Handoff(unittest.TestCase):
         # Truncate the counted filler payload, before its declared end. Padding
         # acceptance must not manufacture an otherwise incomplete tree.
         with self.assertRaises(m.Invalid):m.parse_adt(large[:100])
+
+    def test_os_firmware_cstring_padding_unknown_and_malformed(self):
+        known=b'iBoot-8422.141.2\0';expected=known[:-1]
+        for value in [known,known.ljust(256,b'\0')]:
+            self.assertTrue(m.firmware_cstring_exact(value,expected))
+            raw=fixture(value,b'unknown-system\0')
+            d=m.describe(m.boot_metadata(boot(raw),3,m.ram_ranges(RAM)),raw)
+            self.assertTrue(d['adt_os_13_5_exact'])
+            self.assertIn(value,raw)  # No normalization/replacement of retained raw data.
+        for value in [None,b'unknown\0',b'unknown\0'.ljust(256,b'\0'),b'iBoot-8422.141.20\0',b'\0'*256]:
+            self.assertFalse(m.firmware_cstring_exact(value,expected))
+        raw=fixture(b'unknown-os\0',known.ljust(256,b'\0'))
+        self.assertFalse(m.describe(m.boot_metadata(boot(raw),3,m.ram_ranges(RAM)),raw)['adt_os_13_5_exact'])
+        for value in [b'',expected,known+b'X',known+b'X\0',known.ljust(257,b'\0')]:
+            with self.assertRaises(m.Invalid):m.firmware_cstring_exact(value,expected)
+            raw=fixture(value)
+            with self.assertRaises(m.Invalid):m.describe(m.boot_metadata(boot(raw),3,m.ram_ranges(RAM)),raw)
 
     def test_reserved_extents_are_validated_without_payload_reads(self):
         original=fixture()
