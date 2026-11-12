@@ -30,7 +30,8 @@ def main():
     a.out.mkdir(parents=True)
     a.frames.mkdir(parents=True)
     events = {'image_sha256': hashlib.sha256(a.image.read_bytes()).hexdigest(),
-              'serial': a.serial, 'usb_drop_observed': False, 'return': None}
+              'serial': a.serial, 'usb_drop_observed': False,
+              'first_return': None, 'return': None}
     with (a.out / 'camera.log').open('w') as camera_log, (a.out / 'boot.log').open('w') as boot_log:
         camera = subprocess.Popen([
             'ffmpeg', '-hide_banner', '-loglevel', 'warning', '-f', 'avfoundation',
@@ -72,11 +73,19 @@ def main():
                 adb = subprocess.check_output(['adb', 'devices'], text=True, timeout=5)
                 fastboot = subprocess.check_output(['fastboot', 'devices'], text=True, timeout=5)
                 if events['usb_drop_observed'] and (a.serial in adb or a.serial in fastboot):
-                    events['return'] = {'elapsed_s': round(time.monotonic() - start, 2),
-                                        'adb': adb, 'fastboot': fastboot}
-                    print(json.dumps(events['return']), flush=True)
-                    time.sleep(3)
-                    break
+                    sample = {'elapsed_s': round(time.monotonic() - start, 2),
+                              'adb': adb, 'fastboot': fastboot}
+                    if events['first_return'] is None:
+                        events['first_return'] = sample
+                        print('USB returned; waiting for authorized ADB', flush=True)
+                    # Android can briefly enumerate as authorizing/offline
+                    # before completing the existing RSA handshake. Preserve
+                    # that observation while waiting within the same bound.
+                    if f'{a.serial}\tdevice' in adb or a.serial in fastboot:
+                        events['return'] = sample
+                        print(json.dumps(sample), flush=True)
+                        time.sleep(3)
+                        break
                 time.sleep(.5)
         finally:
             if camera.poll() is None:
