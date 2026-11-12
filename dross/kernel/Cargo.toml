@@ -38,6 +38,7 @@ x86_64 = { version = "0.15", default-features = false, features = ["instructions
 fdt = "0.1.5"
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
+qcom-geni = { path = "../../driver/qcom-geni" }
 qcom-mss = { path = "../../driver/qcom-mss" }
 wcn3990 = { path = "../../driver/wcn3990" }
 qcom-mdt = { path = "../../driver/qcom-mdt" }

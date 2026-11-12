@@ -178,7 +178,10 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
             if ufs.is_some(){power_authority(&mut description,&mut grants,"qcom-ufs-power",super::qcom_power::UFS);}
             if gpu_admitted{power_authority(&mut description,&mut grants,"qcom-gpu-power",super::qcom_power::GPU);}
             match super::qcom_power::register_optional_touch(fdt) {
-                Ok(())=>power_authority(&mut description,&mut grants,"qcom-touch-power",super::qcom_power::TOUCH),
+                Ok(())=>{
+                    power_authority(&mut description,&mut grants,"qcom-touch-power",super::qcom_power::TOUCH);
+                    if super::qcom_power::touch_cold_available(){power_authority(&mut description,&mut grants,"qcom-touch-cold-power",super::qcom_power::TOUCH_COLD);}
+                },
                 Err(error)=>crate::println!("qcom-geni: optional controller metadata/policy refused {error:?}"),
             }
             match super::qcom_power::register_optional_mss(fdt) {

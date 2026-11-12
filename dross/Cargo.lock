@@ -302,6 +302,7 @@ dependencies = [
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "pmm",
+ "qcom-geni",
  "qcom-mdt",
  "qcom-mss",
  "qcom-platform",
@@ -587,6 +588,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "qcom-geni"
+version = "0.1.0"
+dependencies = [
+ "oscar-desktop",
 ]
 
 [[package]]

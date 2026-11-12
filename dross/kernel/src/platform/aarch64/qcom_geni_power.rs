@@ -13,7 +13,7 @@ use spin::Mutex;
 const SCOPES: [(u64, u64); 3] = [(0x100000, 0x1f0000), (0xa90000, 0x4000), (0xac0000, 0x6000)];
 // R11 pinctrl-sdm845 PINGROUP: tile + 0x1000*gpio, CTL+0 and IO+4.
 // See driver/qcom-geni/RO-TELEMETRY.md and the pinned C/source oracle.
-const GPIO_PAGES: [u64; 5] = [0x3931000, 0x3932000, 0x3d58000, 0x3963000, 0x397d000];
+pub(super) const GPIO_PAGES: [u64; 5] = [0x3931000, 0x3932000, 0x3d58000, 0x3963000, 0x397d000];
 const INVENTORY: [u32; 7] = [0x40, 0x64, 0x68, 0x258, 0xe18, 0xe24, 0xe28];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NodeStatus {
@@ -25,6 +25,14 @@ pub(super) struct Resources {
     status: NodeStatus,
     children: usize,
     telemetry: bool,
+    cold: Option<ColdMetadata>,
+}
+#[derive(Clone, Copy)]
+struct ColdMetadata(());
+impl Resources {
+    pub(super) fn cold_supported(&self) -> bool {
+        self.cold.is_some()
+    }
 }
 static RESOURCES: Mutex<Option<Resources>> = Mutex::new(None);
 fn property(n: &fdt::node::FdtNode<'_, '_>, name: &str, b: &[u8]) -> bool {
@@ -239,10 +247,72 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
             }
         }
     }
+    // This fixed cold path owns exactly AVDD LDO28 and GPIO88 VIO enable.
+    // Added supplies/pins require another source-qualified plan, not omission.
+    let cold = if telemetry {
+        let child = se.children().next().ok_or(Error::NotSupported)?;
+        let status = child.property("status").and_then(|p| p.as_str());
+        let providers_unique = [
+            gcc_id,
+            wrap_id,
+            tree.find_node("/soc/pinctrl@03400000")
+                .and_then(|n| n.property("phandle"))
+                .and_then(|p| p.as_usize())
+                .unwrap_or(0) as u32,
+        ]
+        .into_iter()
+        .all(|id| {
+            id != 0
+                && tree
+                    .all_nodes()
+                    .filter(|n| cells(n, "phandle", &[id]))
+                    .count()
+                    == 1
+        });
+        let fields_known = child.properties().all(|p| {
+            matches!(
+                p.name,
+                "pinctrl-0"
+                    | "pinctrl-1"
+                    | "pinctrl-names"
+                    | "oem,support_hw_poweroff"
+                    | "oem,support_1080x2160_tp"
+                    | "synaptics,1v8-gpio"
+                    | "synaptics,irq-gpio"
+                    | "synaptics,reset-gpio"
+                    | "synaptics,panel-coords"
+                    | "synaptics,display-coords"
+                    | "synaptics,avdd-current"
+                    | "synaptics,avdd-voltage"
+                    | "synaptics,tx-rx-num"
+                    | "vdd_2v8-supply"
+                    | "interrupts"
+                    | "interrupt-parent"
+                    | "reg"
+                    | "compatible"
+                    | "status"
+                    | "phandle"
+                    | "linux,phandle"
+            )
+        });
+        if matches!(status, None | Some("ok" | "okay"))
+            && providers_unique
+            && fields_known
+            && property(&se, "pinctrl-names", b"default\0sleep\0")
+            && property(&child, "pinctrl-names", b"pmx_ts_active\0pmx_ts_suspend\0")
+        {
+            Some(ColdMetadata(()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Ok(Resources {
         status,
         children: se.children().count(),
         telemetry,
+        cold,
     })
 }
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
@@ -253,6 +323,12 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     }
     *slot = Some(r);
     Ok(())
+}
+pub(super) fn cold_admitted() -> bool {
+    RESOURCES
+        .lock()
+        .as_ref()
+        .is_some_and(Resources::cold_supported)
 }
 pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
     let Some(resources) = *RESOURCES.lock() else {
@@ -274,9 +350,9 @@ pub(super) fn read_inventory(mut read: impl FnMut(u32) -> u32) -> [u32; 7] {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Telemetry {
-    selector: u32,
-    serial_clock: u32,
-    banks: [common::geni::PerformanceBank; 2],
+    pub(super) selector: u32,
+    pub(super) serial_clock: u32,
+    pub(super) banks: [common::geni::PerformanceBank; 2],
 }
 /// Exact bounded source scope. Only the selected bank and target bank0, with
 /// duplicate bank0 reads elided. No writes and no inference from static CFG.
@@ -364,6 +440,29 @@ pub(super) struct ControllerHeld {
     _telemetry: Option<(Telemetry, [[u32; 2]; 5])>,
 }
 impl ControllerHeld {
+    pub(super) fn cold_metadata(&self) -> Result<(), Error> {
+        if self._resources.cold.is_some() {
+            Ok(())
+        } else {
+            Err(Error::NotSupported)
+        }
+    }
+    pub(super) fn hold_analog(
+        &mut self,
+        io: &mut impl Registers,
+        rsc: &mut Rsc,
+    ) -> Result<(), Error> {
+        self.cold_metadata()?;
+        self.power.hold_analog_supply(io, rsc).map_err(common_error)
+    }
+    pub(super) fn verify_analog(&self) -> Result<(), Error> {
+        self.cold_metadata()?;
+        if self.power.state() == State::AnalogHeld && self.clock.controller_running() {
+            Ok(())
+        } else {
+            Err(Error::Busy)
+        }
+    }
     pub(super) fn verify_held(&self) -> Result<(), Error> {
         if self.power.state() == State::ControllerHeld
             && self.clock.controller_running()

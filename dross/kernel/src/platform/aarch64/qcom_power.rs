@@ -68,6 +68,7 @@ struct Registration {
     gpu: bool,
     mss: bool,
     touch: bool,
+    touch_cold: bool,
 }
 struct Registry {
     registration: Option<Registration>,
@@ -95,6 +96,7 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         gpu,
         mss: false,
         touch: false,
+        touch_cold: false,
     });
     ADMITTED.store(true, Ordering::Release);
     Ok(())
@@ -133,9 +135,13 @@ pub(super) fn register_optional_touch(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     super::qcom_geni_power::report_command_db(&db);
     common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-geni-db: plan refused {e:?}");common_error(e)})?;
     let (_,_,_,_,touch)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true)?;if !touch{return Err(Error::NotSupported)}
-    super::qcom_geni_power::register(tree)?;r.touch=true;Ok(())
+    super::qcom_geni_power::register(tree)?;r.touch=true;r.touch_cold=super::qcom_geni_power::cold_admitted();Ok(())
 }
 
+/// Actual full child/supply/pin metadata only; not a power or sensor-ready proof.
+pub(super) fn touch_cold_available()->bool {
+    REGISTRY.lock().registration.as_ref().is_some_and(|r|r.touch&&r.touch_cold)
+}
 pub struct KernelRegisters;
 impl KernelRegisters {
     fn address(block: Block, offset: u32, write: bool) -> common::Result<u64> {
@@ -207,6 +213,7 @@ struct Owner {
     gpu: bool,
     mss: bool,
     touch: bool,
+    touch_cold: bool,
     host: UfsController,
     stopper: Stopper,
     leases: [Option<LeaseArc>; 4],
@@ -216,6 +223,7 @@ enum Receipt {
     Gpu(Held<super::qcom_gpu_power::GpuHeld>),
     Mss(Held<Mutex<super::qcom_mss_power::MssHeld>>),
     Touch(Held<super::qcom_geni_power::ControllerHeld>),
+    TouchCold(Held<super::qcom_touch::SensorHeld>),
 }
 pub struct Lease {
     ready: common::publication::Publication,
@@ -331,6 +339,7 @@ impl Owner {
             gpu,
             mss,
             touch,
+            touch_cold:touch&&r.touch_cold,
             host: UfsController,
             stopper: Stopper::new(),
             leases: [None, None, None, None],
@@ -341,7 +350,7 @@ impl Owner {
             UFS => Ok(0),
             GPU => Ok(1),
             MSS => Ok(2),
-            TOUCH => Ok(3),
+            TOUCH|TOUCH_COLD => Ok(3),
             _ => Err(Error::NotSupported),
         }
     }
@@ -350,7 +359,7 @@ impl Owner {
             UFS => Ok(Profile::Ufs),
             GPU => Ok(Profile::Adreno),
             MSS => Ok(Profile::Wcn3990),
-            TOUCH => Ok(Profile::Touch),
+            TOUCH|TOUCH_COLD => Ok(Profile::Touch),
             _ => Err(Error::NotSupported),
         }
     }
@@ -367,12 +376,18 @@ impl Owner {
         {
             return Err(Error::Busy);
         }
-        if let Receipt::Touch(held)=&lease.receipt {held.receipt().verify_held()?;}
+        match (&lease.receipt,lease.profile) {
+            (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
+            (Receipt::TouchCold(held),TOUCH_COLD)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
+            (Receipt::Touch(_)|Receipt::TouchCold(_),_)=>return Err(Error::WrongType),
+            _=>{},
+        }
         Ok(())
     }
-    fn acquire(&mut self, profile: u64, process: &Arc<Process>) -> Result<LeaseArc, Error> {
+    fn acquire(&mut self, profile: u64, process: &Arc<Process>, guard:&dyn OperationGuard) -> Result<LeaseArc, Error> {
         let index = Self::index(profile)?;
         if let Some(lease) = &self.leases[index] {
+            if lease.profile!=profile{return Err(Error::WrongType)}
             if lease.bound(process).is_err() {
                 return Err(Error::Busy);
             }
@@ -453,6 +468,16 @@ impl Owner {
                     super::qcom_geni_power::acquire(io,rsc,&db).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};
                 Receipt::Touch(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            TOUCH_COLD=> {
+                if !self.touch_cold {return Err(Error::NotSupported)}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // Same Touch coordinator slot; the borrowed actual profile5
+                // guard covers fixed cold pads/rails/reset/PIO, never RO4.
+                let held=unsafe{self.coordinator.acquire(Profile::Touch,|io,rsc|{
+                    super::qcom_touch::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::TouchCold(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
             _ => return Err(Error::NotSupported),
         };
@@ -558,6 +583,7 @@ fn existing(process: &Arc<Process>, profile: u64) -> Result<Option<LeaseArc>, Er
     let Some(lease) = owner.leases[Owner::index(profile)?].as_ref() else {
         return Ok(None);
     };
+    if lease.profile!=profile{return Err(Error::WrongType)}
     if lease.bound(process).is_err() {
         return Err(Error::Busy);
     }
@@ -571,13 +597,13 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     Owner::index(authority.base)?;
     // Optional unsupported metadata is refused before a guard/gate is consumed.
     // No source admission or numeric profile can publish an MSS authority.
-    if authority.base == MSS || authority.base == TOUCH {
+    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD {
         let registry = REGISTRY.lock();
         let available = registry
             .owner
             .as_ref()
-            .map(|owner| if authority.base==MSS{owner.mss}else{owner.touch})
-            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r| if authority.base==MSS{r.mss}else{r.touch}));
+            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,_=>owner.touch_cold})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,_=>r.touch_cold}));
         if !available {
             return Err(Error::NotSupported);
         }
@@ -624,7 +650,7 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
         }
     };
     let retained = core::mem::ManuallyDrop::new(guard);
-    let lease = match with_owner(|owner| owner.acquire(authority.base, process)) {
+    let lease = match with_owner(|owner| owner.acquire(authority.base, process, &**retained)) {
         Ok(lease) => lease,
         Err(e) => {
             QUARANTINED.store(true, Ordering::Release);
@@ -654,6 +680,7 @@ fn require(process: &Arc<Process>, profile: u64) -> Result<LeaseArc, Error> {
         let lease = owner.leases[Owner::index(profile)?]
             .as_ref()
             .ok_or(Error::AccessDenied)?;
+        if lease.profile!=profile{return Err(Error::WrongType)}
         lease.bound(process)?;
         owner.verify(lease)?;
         Ok(lease.clone())

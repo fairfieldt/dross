@@ -20,6 +20,7 @@ pub(crate) fn mss_start(process:&alloc::sync::Arc<crate::process::Process>,
 }
 mod qcom_gpu_power;
 mod qcom_geni_power;
+mod qcom_touch;
 mod qcom_watchdog;
 mod qcom_watchdog_runtime;
 mod qcom_ufs_guard;

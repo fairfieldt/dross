@@ -31,6 +31,7 @@ struct Binding {
     notification: Arc<Notification>,
     bits: u64,
     masked: bool,
+    poll_only: bool,
 }
 static SOURCES: Mutex<[Option<Binding>; SOURCES_MAX]> = Mutex::new([const { None }; SOURCES_MAX]);
 fn dist() -> u64 {
@@ -39,13 +40,19 @@ fn dist() -> u64 {
 fn wait_dist() {
     let until = crate::platform::ticks().saturating_add(crate::time::tick_hz());
     while io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
-        assert!(crate::platform::ticks() < until, "GIC distributor write pending");
+        assert!(
+            crate::platform::ticks() < until,
+            "GIC distributor write pending"
+        );
         core::hint::spin_loop();
     }
 }
 fn enable(source: u32, on: bool) {
     let register = if on { GICD_ISENABLER } else { GICD_ICENABLER };
-    io::write32(dist() + register + (source / 32) as u64 * 4, 1 << (source % 32));
+    io::write32(
+        dist() + register + (source / 32) as u64 * 4,
+        1 << (source % 32),
+    );
     if !on {
         wait_dist();
     }
@@ -60,8 +67,14 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
     let mut regs = gic.reg().unwrap();
     let d = regs.next().unwrap();
     let r = regs.next().unwrap();
-    DIST.store(crate::mem::map_mmio(d.starting_address as u64, d.size.unwrap() as u64), Ordering::Relaxed);
-    REDIST.store(crate::mem::map_mmio(r.starting_address as u64, r.size.unwrap() as u64), Ordering::Relaxed);
+    DIST.store(
+        crate::mem::map_mmio(d.starting_address as u64, d.size.unwrap() as u64),
+        Ordering::Relaxed,
+    );
+    REDIST.store(
+        crate::mem::map_mmio(r.starting_address as u64, r.size.unwrap() as u64),
+        Ordering::Relaxed,
+    );
     REDIST_BYTES.store(r.size.unwrap() as u64, Ordering::Relaxed);
     // The architected timer's interrupts are secure, non-secure, virtual, hypervisor; each is 3 cells.
     if let Some(cells) = fdt
@@ -69,7 +82,10 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
         .and_then(|t| t.property("interrupts"))
         .and_then(|p| p.value.get(28..32))
     {
-        TIMER.store(16 + u32::from_be_bytes(cells.try_into().unwrap()) as u64, Ordering::Relaxed);
+        TIMER.store(
+            16 + u32::from_be_bytes(cells.try_into().unwrap()) as u64,
+            Ordering::Relaxed,
+        );
     }
     io::write32(dist() + GICD_CTLR, 0);
     wait_dist();
@@ -82,7 +98,10 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
         io::write32(dist() + GICD_ICENABLER + at, u32::MAX);
         io::write32(dist() + GICD_ICACTIVER + at, u32::MAX);
         for quarter in 0..8 {
-            io::write32(dist() + GICD_IPRIORITYR + word as u64 * 32 + quarter * 4, PRIORITY);
+            io::write32(
+                dist() + GICD_IPRIORITYR + word as u64 * 32 + quarter * 4,
+                PRIORITY,
+            );
         }
         io::write32(dist() + GICD_ICFGR + at * 2, 0);
         io::write32(dist() + GICD_ICFGR + at * 2 + 4, 0);
@@ -124,7 +143,10 @@ pub fn init_cpu() {
         io::write32(sgi + GICD_IPRIORITYR + quarter * 4, PRIORITY);
     }
     let timer = TIMER.load(Ordering::Relaxed) as u32;
-    io::write32(sgi + GICD_ISENABLER, 1 << crate::interrupts::RESCHED | 1 << timer);
+    io::write32(
+        sgi + GICD_ISENABLER,
+        1 << crate::interrupts::RESCHED | 1 << timer,
+    );
     unsafe {
         asm!(
             // ICC_SRE_EL1: the system register interface.
@@ -173,7 +195,14 @@ pub fn configure(source: u32, edge: bool) {
     let register = dist() + GICD_ICFGR + (source / 16) as u64 * 4;
     let shift = source % 16 * 2 + 1;
     let old = io::read32(register);
-    io::write32(register, if edge { old | 1 << shift } else { old & !(1 << shift) });
+    io::write32(
+        register,
+        if edge {
+            old | 1 << shift
+        } else {
+            old & !(1 << shift)
+        },
+    );
     wait_dist();
 }
 
@@ -181,17 +210,109 @@ pub fn enable_kernel_irq(source: u32) -> Result<(), Error> {
     if source < FIRST_SPI || source as usize >= SOURCES_MAX || dist() == 0 {
         return Err(Error::InvalidArgs);
     }
-    if !crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
+    if !crate::iommu::owns_irq(source) {
+        return Err(Error::AccessDenied);
+    }
     let sources = SOURCES.lock();
-    if sources[source as usize].is_some() { return Err(Error::Busy); }
+    if sources[source as usize].is_some() {
+        return Err(Error::Busy);
+    }
     let target = crate::cpu::get(0).ok_or(Error::NotFound)?;
     let affinity = target.hw_id as u64;
     let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
     configure(source, false);
-    io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, route);
+    io::write64(
+        dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8,
+        route,
+    );
     enable(source, true);
     Ok(())
 }
+/// Actual continuously masked source custody for a kernel polling driver.
+/// Unlike Interrupt, this type has no ACK/unmask/Drop-unbind operation.
+/// A failed post-reservation transition deliberately keeps SOURCES occupied.
+pub(super) struct MaskedInterrupt {
+    source: u32,
+    notification: Arc<Notification>,
+}
+impl MaskedInterrupt {
+    pub(super) fn claim(
+        source: u32,
+        verify: impl Fn() -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        if source < FIRST_SPI || source as usize >= SOURCES_MAX || dist() == 0 {
+            return Err(Error::InvalidArgs);
+        }
+        if crate::iommu::owns_irq(source) {
+            return Err(Error::AccessDenied);
+        }
+        verify()?;
+        let notification = Arc::new(Notification::new()?);
+        let mut sources = SOURCES.lock();
+        if sources[source as usize].is_some() {
+            return Err(Error::Busy);
+        }
+        let word = (source / 32) as u64 * 4;
+        let bit = 1 << (source % 32);
+        // Do not clear or adopt an active source. Pending alone is permitted:
+        // polling a masked peripheral may leave a pending GIC latch untouched.
+        if io::read32(dist() + GICD_ISACTIVER + word) & bit != 0
+            || io::read32(dist() + GICD_ISENABLER + word) & bit != 0
+        {
+            return Err(Error::Busy);
+        }
+        sources[source as usize] = Some(Binding {
+            notification: notification.clone(),
+            bits: 1,
+            masked: true,
+            poll_only: true,
+        });
+        drop(sources);
+        // First hardware mutation follows retained source reservation. Never
+        // call ordinary bind/enable, change routing/trigger or clear pending.
+        verify()?;
+        io::write32(dist() + GICD_ICENABLER + word, bit);
+        let deadline = crate::time::now_ns()
+            .checked_add(100_000_000)
+            .ok_or(Error::OutOfRange)?;
+        while io::read32(dist() + GICD_CTLR) & GICD_RWP != 0 {
+            verify()?;
+            if crate::time::now_ns() >= deadline {
+                return Err(Error::TimedOut);
+            }
+            core::hint::spin_loop();
+        }
+        let owner = Self {
+            source,
+            notification,
+        };
+        owner.verify_disabled()?;
+        verify()?;
+        Ok(owner)
+    }
+    pub(super) fn verify_disabled(&self) -> Result<(), Error> {
+        let sources = SOURCES.lock();
+        let binding = sources[self.source as usize]
+            .as_ref()
+            .ok_or(Error::AccessDenied)?;
+        if !binding.poll_only
+            || !binding.masked
+            || !Arc::ptr_eq(&binding.notification, &self.notification)
+            || self.notification.pending_bits() != 0
+        {
+            return Err(Error::Busy);
+        }
+        let word = (self.source / 32) as u64 * 4;
+        let bit = 1 << (self.source % 32);
+        if io::read32(dist() + GICD_ISENABLER + word) & bit != 0
+            || io::read32(dist() + GICD_ISACTIVER + word) & bit != 0
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+}
+
 pub struct Interrupt {
     source: u32,
 }
@@ -205,7 +326,9 @@ impl Interrupt {
         if source < FIRST_SPI || source as usize >= SOURCES_MAX || bits == 0 {
             return Err(Error::InvalidArgs);
         }
-        if crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
+        if crate::iommu::owns_irq(source) {
+            return Err(Error::AccessDenied);
+        }
         let Some(target) = crate::cpu::get(cpu as usize) else {
             return Err(Error::InvalidArgs);
         };
@@ -217,14 +340,16 @@ impl Interrupt {
             notification,
             bits,
             masked: false,
+            poll_only: false,
         });
         let affinity = target.hw_id as u64;
         let route = (affinity & 0xff_ffff) | (affinity >> 24) << 32;
-        io::write64(dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8, route);
+        io::write64(
+            dist() + GICD_IROUTER + (source - FIRST_SPI) as u64 * 8,
+            route,
+        );
         enable(source, true);
-        Ok(Self {
-            source,
-        })
+        Ok(Self { source })
     }
     /// Kernel-owned source observation, with no ACK/clear. The sticky masked
     /// state is set under this same lock before EOI/Notification delivery.
@@ -232,7 +357,9 @@ impl Interrupt {
     /// lock; masked covers EOI before Notification delivery on another CPU.
     pub(super) fn pending(&self) -> Result<bool, Error> {
         let sources = SOURCES.lock();
-        let binding = sources[self.source as usize].as_ref().ok_or(Error::AccessDenied)?;
+        let binding = sources[self.source as usize]
+            .as_ref()
+            .ok_or(Error::AccessDenied)?;
         let word = (self.source / 32) as u64 * 4;
         let mask = 1 << (self.source % 32);
         Ok(binding.masked
@@ -244,6 +371,9 @@ impl Interrupt {
         let binding = sources[self.source as usize]
             .as_mut()
             .expect("live interrupt binding");
+        if binding.poll_only {
+            return;
+        }
         if binding.masked {
             binding.masked = false;
             enable(self.source, true);
