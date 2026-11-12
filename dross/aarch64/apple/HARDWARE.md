@@ -218,8 +218,12 @@ Remaining baseline acceptance:
   Its warm median callback is472.226ms, including408.212ms accumulated host
   queue-submit time and47.956ms explicit waits. These are host intervals, not
   shader durations. The damage candidate is also rejected for adoption. A
-  replacement-only diagnostic measures submission stages; CPU damage remains
-  the production path and GPU applications retain their hardware renderer.
+  Native73's replacement-only diagnostic captures two complete bounded samples.
+  The whole-window callback makes87 Submit RPCs; their exchange round trips
+  consume326.863ms of its469.053ms host interval. Owner work, poll/scheduling
+  gaps and dependency waiting still need separation. The unchanged workload
+  again fails its120s bound. CPU damage remains the production path and GPU
+  applications retain their hardware renderer.
 - [ ] Own the internal display through DCP: brightness, blanking, mode/scale
   changes and display recovery. Inherited scanout remains the working baseline.
   Native57 captured matching BootArgs/ADT pairs; offline decoding now accepts
