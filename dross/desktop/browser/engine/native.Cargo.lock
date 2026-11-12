@@ -397,6 +397,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-agx-service"
+version = "0.1.0"
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2253,20 +2257,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-native-agx"
+version = "0.1.0"
+dependencies = [
+ "apple-agx-service",
+ "dross-abi",
+ "dross-c-runtime",
+ "dross-rt",
+]
+
+[[package]]
 name = "dross-native-gl"
 version = "0.1.0"
 dependencies = [
  "dross-c-runtime",
- "dross-host",
- "dross-native-gpu",
+ "dross-native-honeykrisp",
 ]
 
 [[package]]
-name = "dross-native-gpu"
+name = "dross-native-honeykrisp"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "dross-abi",
- "dross-c-runtime",
+ "dross-host",
+ "dross-native-agx",
  "dross-rt",
 ]
 
@@ -2276,16 +2291,6 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "linked_list_allocator",
-]
-
-[[package]]
-name = "dross-sqlite"
-version = "0.1.0"
-dependencies = [
- "dross-c-runtime",
- "dross-host",
- "dross-rt",
- "libsqlite3-sys",
 ]
 
 [[package]]
@@ -2914,19 +2919,6 @@ dependencies = [
  "memmap2",
  "slotmap",
  "tinyvec",
-]
-
-[[package]]
-name = "fontique"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbf1df16263783918b7da396077521f92b729ef7c429444dfcf03581f1448b77"
-dependencies = [
- "hashbrown 0.17.1",
- "linebender_resource_handle",
- "parlance",
- "read-fonts 0.41.0",
- "smallvec",
 ]
 
 [[package]]
@@ -3805,7 +3797,6 @@ checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "core_maths",
  "read-fonts 0.41.0",
  "smallvec",
 ]
@@ -5824,12 +5815,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
 
 [[package]]
-name = "noto-sans-mono-bitmap"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09b7b72dee69e4110d1b91fb8d497c1b74a54082da5738dff84136142c4f767b"
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6575,104 +6560,15 @@ dependencies = [
  "dpi",
  "dross-c-runtime",
  "dross-host",
- "dross-native-gpu",
+ "dross-native-honeykrisp",
  "dross-rt",
- "dross-sqlite",
  "euclid",
- "freetype-sys",
- "getrandom 0.4.1",
  "gleam",
  "glow",
  "image",
- "oscar-browser-shell",
- "oscar-desktop",
- "oscar-desktop-native",
- "oscar-intl",
- "oscar-native-supervisor",
- "oscar-text",
- "read-fonts 0.46.0",
- "rustls",
- "rustls-platform-verifier",
  "servo",
- "sha2 0.11.1",
  "surfman",
  "url",
-]
-
-[[package]]
-name = "oscar-browser-shell"
-version = "0.1.0"
-dependencies = [
- "dross-rt",
- "oscar-desktop",
- "oscar-desktop-native",
- "oscar-intl",
- "oscar-msgc",
- "oscar-text",
- "oscar-ui",
-]
-
-[[package]]
-name = "oscar-desktop"
-version = "0.1.0"
-dependencies = [
- "noto-sans-mono-bitmap",
-]
-
-[[package]]
-name = "oscar-desktop-native"
-version = "0.1.0"
-dependencies = [
- "dross-abi",
- "dross-rt",
- "oscar-desktop",
-]
-
-[[package]]
-name = "oscar-intl"
-version = "0.1.0"
-dependencies = [
- "fixed_decimal",
- "icu_calendar",
- "icu_casemap",
- "icu_collator",
- "icu_datetime",
- "icu_decimal",
- "icu_locale_core",
- "icu_plurals",
- "oscar-msgc",
- "writeable",
-]
-
-[[package]]
-name = "oscar-msgc"
-version = "0.1.0"
-
-[[package]]
-name = "oscar-native-supervisor"
-version = "0.1.0"
-dependencies = [
- "dross-rt",
-]
-
-[[package]]
-name = "oscar-text"
-version = "0.1.0"
-dependencies = [
- "icu_segmenter",
- "parley",
- "skrifa 0.44.0",
- "zeno",
-]
-
-[[package]]
-name = "oscar-ui"
-version = "0.1.0"
-dependencies = [
- "oscar-desktop",
- "oscar-intl",
- "oscar-msgc",
- "oscar-text",
 ]
 
 [[package]]
@@ -6762,63 +6658,6 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "parlance"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
-
-[[package]]
-name = "parley"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61bd0c0c1737f0b3d3726dc06b225083af213b61913e4fbae1670613a106c6ce"
-dependencies = [
- "core_maths",
- "fontique",
- "hashbrown 0.17.1",
- "linebender_resource_handle",
- "parlance",
- "parley_engine",
- "smallvec",
-]
-
-[[package]]
-name = "parley_data"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c43b63f808f6cc8f4a3b07de0d62a977bddd2e0bb5c232bd9e93ba8ef92e5e4b"
-dependencies = [
- "icu_collections",
- "icu_properties",
-]
-
-[[package]]
-name = "parley_emoji"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c4482d912d7671a7cd2089794f90ef3bb5f5f8c738230fb0fcd50fa020f0ed3"
-
-[[package]]
-name = "parley_engine"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74c0d373e462e504ad4436710a39f099e18e848e1ee711f70cd2dcd5a69b290"
-dependencies = [
- "fontique",
- "harfrust",
- "hashbrown 0.17.1",
- "icu_locale_core",
- "icu_normalizer",
- "icu_properties",
- "icu_segmenter",
- "linebender_resource_handle",
- "parlance",
- "parley_data",
- "parley_emoji",
- "skrifa 0.44.0",
 ]
 
 [[package]]
@@ -7672,7 +7511,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
 dependencies = [
  "bytemuck",
- "core_maths",
  "font-types 0.12.7",
  "once_cell",
 ]
@@ -10424,7 +10262,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
 dependencies = [
  "bytemuck",
- "core_maths",
  "read-fonts 0.41.0",
 ]
 
@@ -10828,7 +10665,7 @@ dependencies = [
  "cfg_aliases",
  "cgl",
  "dross-native-gl",
- "dross-native-gpu",
+ "dross-native-honeykrisp",
  "euclid",
  "fnv",
  "gl_generator",
@@ -13354,15 +13191,6 @@ dependencies = [
  "libc",
  "once_cell",
  "winapi",
-]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
-dependencies = [
- "libm",
 ]
 
 [[package]]
