@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Legacy registration and permanent SIO exclusion share one lock. No MMIO,
+//! Legacy registration and permanent SIO/PCIe exclusion share one lock. No MMIO,
 //! callbacks, or device construction occurs under this registry lock.
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
@@ -17,9 +17,10 @@ pub(super) struct Group {
 pub(super) struct Registry {
     pub(super) groups: Vec<Arc<Group>>,
     sio_reserved: bool,
+    pcie_reserved: bool,
 }
 pub(super) static GROUPS: Mutex<Registry> = Mutex::new(Registry {
-    groups: Vec::new(), sio_reserved: false,
+    groups: Vec::new(), sio_reserved: false, pcie_reserved: false,
 });
 fn conflicts(streams: &[(u64, u32)], irq: u32) -> bool {
     matches!(irq, 769 | 760) || streams.iter().any(|&(base, _)|
@@ -35,6 +36,20 @@ pub(crate) fn reserve_sio() -> bool {
     r.sio_reserved = true;
     true
 }
+fn conflicts_pcie(streams: &[(u64, u32)], irq: u32) -> bool {
+    matches!(irq, 781 | 782) || (793..825).contains(&irq) || streams.iter().any(|&(base, _)|
+        base < 0x68100c000 && base.saturating_add(0x4000) > 0x681008000)
+}
+pub(crate) fn pcie_available() -> bool {
+    let r = GROUPS.lock();
+    !r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq))
+}
+pub(crate) fn reserve_pcie() -> bool {
+    let mut r = GROUPS.lock();
+    if r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq)) { return false; }
+    r.pcie_reserved = true;
+    true
+}
 pub fn register(controller: u64, power: u64, streams: [(u64, u32); 2], irq: u32) -> Result<u64, Error> {
     register_group(Master::Usb { controller, power }, streams.to_vec(), irq)
 }
@@ -44,6 +59,7 @@ pub fn register_asc(control: u64, stream: (u64, u32), irq: u32) -> Result<u64, E
 fn register_group(master: Master, streams: Vec<(u64, u32)>, irq: u32) -> Result<u64, Error> {
     let mut r = GROUPS.lock();
     if r.sio_reserved && conflicts(&streams, irq) { return Err(Error::AccessDenied); }
+    if r.pcie_reserved && conflicts_pcie(&streams, irq) { return Err(Error::AccessDenied); }
     if let Some(i) = r.groups.iter().position(|g| g.streams == streams && g.irq == irq) { return Ok(i as u64); }
     if streams.iter().any(|s| r.groups.iter().any(|g| g.streams.contains(s))) { return Err(Error::Busy); }
     let index = r.groups.len() as u64;
@@ -54,5 +70,6 @@ pub(super) fn lookup(device: u64) -> Result<Arc<Group>, Error> {
     let r = GROUPS.lock();
     let group = r.groups.get(device as usize).ok_or(Error::NotFound)?;
     if r.sio_reserved && conflicts(&group.streams, group.irq) { return Err(Error::AccessDenied); }
+    if r.pcie_reserved && conflicts_pcie(&group.streams, group.irq) { return Err(Error::AccessDenied); }
     Ok(group.clone())
 }

@@ -19,8 +19,26 @@ fn property(bytes:&[u8],path:&str,key:&str,value:&[u8])->Vec<u8>{
  let total=out.len();put(&mut out,4,total);put(&mut out,12,strings_at);put(&mut out,32,ns+key.len()+1);put(&mut out,36,n+extra.len());out
 }
 #[test]fn actual_bootstrap_emits_exact_capsule_and_single_restricted_resource(){
+ let conflicts=[(0x681008000,0,111),(0x681008000,15,111),(0x681007000,2,111),(0x68100b000,2,111),(0x300000000,0,781),(0x300000000,0,782),(0x300000000,0,793),(0x300000000,0,824)];
+ for (base,sid,irq) in conflicts {
+  crate::dart_groups::register_asc(0,(base,sid),irq).unwrap();
+  assert!(collect(&dtb()).1.is_empty(),"preexisting legacy PCIe conflict");
+  assert!(!crate::dart_groups::reserve_pcie());
+  crate::dart_groups::GROUPS.lock().groups.clear();
+ }
+ let ordinary=crate::dart_groups::register_asc(0,(0x300000000,0),111).unwrap();
  let(s,h)=collect(&dtb());assert_eq!(s,"@hardware/apple-pcie-dma\n");assert_eq!(h.len(),1);
  let Object::Channel(c)=&h[0].object else{panic!("channel")};let m=c.take();assert_eq!(m.data,crate::board::pcie_dma::capsule::DESCRIPTION.as_bytes());assert_eq!(m.handles.len(),1);
+ for (base,sid,irq) in conflicts {
+  assert!(crate::dart_groups::register_asc(0,(base,sid),irq).is_err(),"later legacy PCIe conflict");
+  assert!(crate::dart_groups::register(0,0,[(base,sid),(0x400000000,0)],irq).is_err());
+ }
+ assert!(crate::dart_groups::lookup(ordinary).is_ok());
+ assert!(crate::dart_groups::register_asc(0,(0x68100c000,0),792).is_ok());
+ assert!(crate::dart_groups::register_asc(0,(0x681004000,0),825).is_ok());
+ // SIO and PCIe reservations coexist without acquiring either native owner.
+ assert!(crate::dart_groups::reserve_sio());
+ assert!(crate::dart_groups::pcie_available());
  assert_eq!(m.handles[0].rights,0x13);let Object::Resource(r)=&m.handles[0].object else{panic!("resource")};assert!(matches!(r.kind,crate::resource::Kind::SocDma));assert_eq!((r.base,r.size),(0x81120001,1));
  let text=std::str::from_utf8(&m.data).unwrap();assert_eq!(text.lines().filter(|l|!l.starts_with('@')).count(),13);
 }
