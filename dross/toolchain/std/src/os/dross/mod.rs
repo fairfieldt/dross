@@ -2,3 +2,5 @@
 #![stable(feature = "dross_os", since = "1.99.1")]
 #[stable(feature = "dross_os", since = "1.99.1")]
 pub mod fs;
+#[stable(feature = "dross_os", since = "1.99.1")]
+pub mod net;

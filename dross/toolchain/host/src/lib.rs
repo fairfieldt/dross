@@ -23,6 +23,10 @@ pub fn has_wall_clock() -> bool {
 pub fn has_network() -> bool {
     network::available()
 }
+/// Whether a TCP factory was explicitly delegated to the standard runtime.
+pub fn has_tcp() -> bool { network::tcp::available() }
+/// Whether a DNS resolver was explicitly delegated to the standard runtime.
+pub fn has_resolver() -> bool { network::resolver::available() }
 pub fn has_console() -> bool {
     CONSOLE.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -62,6 +66,12 @@ extern "C" fn _start(bootstrap: u64) -> ! {
     }
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "network") {
         network::initialize(boot.handles.swap_remove(index).1);
+    }
+    if let Some(index) = boot.handles.iter().position(|(name, _)| name == "network-tcp") {
+        network::tcp::initialize(boot.handles.swap_remove(index).1);
+    }
+    if let Some(index) = boot.handles.iter().position(|(name, _)| name == "resolver") {
+        network::resolver::initialize(boot.handles.swap_remove(index).1);
     }
     if let Some(index) = boot.handles.iter().position(|(name, _)| name == "console") {
         CONSOLE.store(

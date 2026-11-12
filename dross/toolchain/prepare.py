@@ -155,6 +155,21 @@ def patch_library(source, library):
     shutil.copytree(HERE / 'std', library / 'std', dirs_exist_ok=True)
 
 
+def overlay_rustflags():
+    """Salt Cargo's immutable build-std cache with the actual private overlay.
+
+    Cargo can consider sysroot packages fresh despite changed overlay depfiles.
+    The unused cfg changes only build identity, forcing an exact-source std.
+    """
+    import hashlib
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    for path in sorted((HERE / 'std').rglob('*')):
+        if path.is_file():
+            digest.update(str(path.relative_to(HERE)).encode()+b'\0')
+            digest.update(path.read_bytes())
+    return '--cfg=dross_std_overlay_' + digest.hexdigest()
+
+
 def prepare():
     version = subprocess.check_output(['rustc', '-Vv'], text=True)
     if f'commit-hash: {COMMIT}' not in version or f'release: {VERSION}\n' not in version:

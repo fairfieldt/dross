@@ -77,7 +77,7 @@ def main():
         env.update({key:value['path'] for key,value in elf_tools.items()})
         env.update(RUSTC_BOOTSTRAP='1', __CARGO_TESTS_ONLY_SRC_ROOT=str(library),
                    CARGO_TARGET_DIR=str(OUT/'m2-build'), UV_PROJECT_ENVIRONMENT=str(OUT/'native-python'),
-                   RUSTFLAGS='-C link-arg=-T'+str(REPO/'dross/user/user.ld'),
+                   RUSTFLAGS='-C link-arg=-T'+str(REPO/'dross/user/user.ld')+' '+sdk.overlay_rustflags(),
                    MOZJS_FROM_SOURCE='1', LIBCLANG_PATH=clang['directory'],
                    DROSS_NATIVE_CXX_ARCHIVE=str(archive), DROSS_NATIVE_BINDGEN_FLAGS=str(response),
                    HOST_CC='clang', HOST_CXX='clang++', HOST_AR='ar',

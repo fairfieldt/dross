@@ -122,7 +122,7 @@ def main():
     env.update({key: tool['path'] for key, tool in elf_tools.items()})
     env.update(RUSTC_BOOTSTRAP='1', CARGO_NET_OFFLINE='true', __CARGO_TESTS_ONLY_SRC_ROOT=str(library),
                CARGO_TARGET_DIR=str(OUT / ('native-build-assertions' if args.debug_checks else 'native-build')),
-               RUSTFLAGS=f'-C link-arg=-T{REPO / "dross/user/user.ld"}',
+               RUSTFLAGS=f'-C link-arg=-T{REPO / "dross/user/user.ld"} ' + sdk.overlay_rustflags(),
                MOZJS_FROM_SOURCE='1', LIBCLANG_PATH=libclang['directory'],
                DROSS_MOZJS_PROBE='1',
                HOST_CC='clang', HOST_CXX='clang++', HOST_AR='ar',

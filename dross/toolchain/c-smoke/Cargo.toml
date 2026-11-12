@@ -26,3 +26,7 @@ path = "src/native_vm.rs"
 [[bin]]
 name = "dross-c-fault-lifecycle"
 path = "src/fault_lifecycle.rs"
+
+[[bin]]
+name = "dross-c-network-authority"
+path = "src/network_authority.rs"
