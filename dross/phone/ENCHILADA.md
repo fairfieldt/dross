@@ -89,6 +89,14 @@ analog votes, GPIO/RCG/DFS/reset writes or user MMIO grants occurred.
 Touch reports, audio, Wi-Fi traffic, the multi-process desktop and suspend remain
 unverified on the phone. Audio has source-qualified protocol/pin/rail plans but
 no physical operation yet.
+
+Read-only follow-up verified the actual enabled Synaptics metadata and both
+bank0/current-selected DFS snapshots as 19.2 MHz (`touch-telemetry-2/`). All five
+pin CTL/IO pairs were captured. The bus pins, enable line and reset line are
+inactive, so peripheral operation needs the source-qualified cold pin/power/reset
+sequence. The deferred AVDD request was corrected to the actual DT value of
+3,008,000 µV; neither test applied analog votes. No sensor or input claim follows
+from these clock/metadata checks.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
