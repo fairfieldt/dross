@@ -71,6 +71,7 @@ def main():
                         except subprocess.TimeoutExpired:child.kill();status=child.wait()
                         selector.close()
                 text=output.decode(errors='replace');checks={'expected_lifetime':exited_without_host and status==0 if mode=='normal' else held and not exited_without_host and status in [0,-15],'panic_path':('panic on cpu' in text)==(case in ['panic','early-identity-failure'])}
+                checks['normal_identity']=('DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1' in text)==(mode=='normal')
                 if mode=='qualification':checks.update(identity='DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED' in text,no_watchdog_fallback='platform watchdog reset fallback' not in text)
                 if case=='early-identity-failure':checks['early_before_init']='kernel reset CPU fixture: caller ready' not in text and 'loader/platform identity' in text
                 if case in ['reset','exit0','exit1']:checks['real_native_caller']='kernel reset CPU fixture: caller ready' in text and f'aarch64: {cpus} CPUs' in text

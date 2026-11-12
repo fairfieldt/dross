@@ -142,6 +142,7 @@ debug=0
                         if inhibited_at is not None and time.monotonic()-inhibited_at>=.5:
                             retained=True;break
                 finally:
+                    exited_without_host = child.poll() is not None
                     if child.poll() is None: child.terminate()
                     try: status=child.wait(timeout=3)
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
@@ -150,8 +151,9 @@ debug=0
             expected=(f'init CPU: {case} PASS;' if case!='ordinary-exit' else 'system: exit requested by production-init with code 0')
             if args.kernel_mode=='restart-qualification' and case=='ordinary-exit':
                 expected='restart qualification: power.off inhibited; retained'
-            checks={'verdict':expected in text,'exit0':status==0 if args.kernel_mode=='normal' else retained and status in [-15,0],'no_kernel_panic':'panic on cpu' not in text,
+            checks={'verdict':expected in text,'exit0':exited_without_host and status==0 if args.kernel_mode=='normal' else retained and not exited_without_host and status in [-15,0],'no_kernel_panic':'panic on cpu' not in text,
                     'no_early_child_system_exit':case=='ordinary-exit' or 'system: exit requested by production-init' not in text}
+            checks['normal_identity'] = ('DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1' in text) == (args.kernel_mode=='normal')
             if args.kernel_mode=='restart-qualification':
                 checks['qualification_identity']='DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED' in text
                 checks['kernel_exit_inhibited']='restart qualification: power.off inhibited; retained' in text
@@ -173,7 +175,7 @@ debug=0
             if case=='positive':
                 checks['command_ack']='status: CommandAcknowledged' in text
                 checks['model_retained']='fixed MODEL SMC retained after 3 commands' in text
-            manifest['guests'].append({'case':case,'cpus':cpus,'host_terminated_retained_guest':retained,'command':command,'bundle_sha256':sha(bundle),'checks':checks,'status':status,'seconds':time.monotonic()-started,'log_sha256':sha(log)})
+            manifest['guests'].append({'case':case,'cpus':cpus,'host_terminated_retained_guest':retained,'exited_without_host_termination':exited_without_host,'command':command,'bundle_sha256':sha(bundle),'checks':checks,'status':status,'seconds':time.monotonic()-started,'log_sha256':sha(log)})
             save();print(case,cpus,checks,flush=True)
             if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)
     manifest['production_source_changes']=[name for name,digest in identities.items() if sha(source/name)!=digest]

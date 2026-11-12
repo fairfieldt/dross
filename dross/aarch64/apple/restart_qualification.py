@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import struct
 
+NORMAL_MARKER = b'DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1'
 MARKER = b'DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED'
 PURPOSE = 'apple-j413-restart-qualification-v1'
 CONF = '''channel state

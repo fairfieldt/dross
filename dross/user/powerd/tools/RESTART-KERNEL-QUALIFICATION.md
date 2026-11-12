@@ -23,7 +23,8 @@ a finite polling budget, but an inaccessible bus access cannot be given a
 software wall-clock bound. On J413 the unsupported Apple UART is not accessed.
 Other CPUs are not claimed stopped and retained processes/backing are not freed.
 
-Normal AArch64 builds keep their existing PSCI/Apple watchdog behavior. RV64 and
+Normal AArch64 builds keep their existing PSCI/Apple watchdog behavior and carry
+the distinct `DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1` diagnostic marker. RV64 and
 x86 builds are unchanged; enabling this qualification feature for them is an
 error. Production restart inventory, SMC engine, raw owner and requester sources
 are unchanged. This is not production-kernel reset coverage.
@@ -38,9 +39,12 @@ python3 dross/aarch64/apple/build-restart-qualification.py \
   --evidence /absolute/primary/results/unique-build
 ```
 
-It exports and verifies every source Git blob, builds unmodified production
-init/powerd/apple-smc/requester, and compiles a kernel with exactly the one
-qualification feature. The Image includes
+It exports and verifies every source Git blob and binds the resolved runtime,
+ABI and service SDK dependencies to that export. It checks the raw and compact
+static A64 ELFs for all four actual production executables. It builds normal
+and qualification kernels with the same true init bytes embedded exactly once,
+records their distinct markers and feature fingerprints, and gives only the
+qualification kernel the one qualification feature. The Image includes
 `DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED`. The distinct Image,
 bundle and `qualification.json` names record their source, feature, module and
 loader hashes. The builder performs no hardware action and does not grant

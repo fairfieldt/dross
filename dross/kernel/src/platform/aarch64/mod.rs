@@ -536,6 +536,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     if let Some(framebuffer) = &board.framebuffer {
         start_framebuffer(framebuffer);
     }
+    #[cfg(not(feature = "apple-restart-qualification"))]
+    crate::println!("DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1");
     #[cfg(feature = "apple-restart-qualification")]
     restart_qualification::admit(&fdt);
     crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());

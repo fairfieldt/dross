@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import tarfile
 
 REPO = Path(__file__).resolve().parents[3]
@@ -14,6 +15,22 @@ REPO = Path(__file__).resolve().parents[3]
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def module(name, path):
     spec=importlib.util.spec_from_file_location(name,path); result=importlib.util.module_from_spec(spec);spec.loader.exec_module(result);return result
+
+def native_elf(data):
+    if len(data)<64 or data[:7]!=b'\x7fELF\x02\x01\x01' or struct.unpack_from('<HH',data,16)!=(2,183):
+        raise ValueError('Expected static AArch64 executable')
+    entry,phoff=struct.unpack_from('<QQ',data,24)
+    width,count=struct.unpack_from('<HH',data,54)
+    if width!=56 or not count or phoff+width*count>len(data):raise ValueError('Invalid ELF program headers')
+    loads=[]
+    for i in range(count):
+        kind,flags,offset,va,pa,size,memory,align=struct.unpack_from('<IIQQQQQQ',data,phoff+i*width)
+        if kind in [2,3]:raise ValueError('Native executable has dynamic loader state')
+        if kind==1:
+            if size>memory or offset+size>len(data) or va+memory>=1<<64 or flags&3==3:raise ValueError('Invalid native segment')
+            loads.append({'offset':offset,'address':va,'file_bytes':size,'memory_bytes':memory,'flags':flags})
+    if not any(v['flags']&1 and v['address']<=entry<v['address']+v['memory_bytes'] for v in loads):raise ValueError('ELF entry is not executable')
+    return {'entry':entry,'loads':loads,'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data)}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -50,20 +67,51 @@ def main():
             status=subprocess.run(command,cwd=source/'dross',env={**os.environ,**(env or {})},stdout=out,stderr=subprocess.STDOUT).returncode
         receipt['commands'].append({'name':name,'command':command,'env':env or {},'status':status});save()
         if status:raise RuntimeError(name+' failed; see evidence')
+    receipt['toolchain']={name:subprocess.check_output([name,'--version'],text=True).strip() for name in ['cargo','rustc']}
+    receipt['sdk_dependencies']={}
+    for label,manifest in [('workspace',source/'dross/Cargo.toml'),('requester',source/'dross/user/powerd/tools/restartcheck/Cargo.toml')]:
+        command=['cargo','metadata','--offline','--locked','--format-version','1','--manifest-path',str(manifest)]
+        result=subprocess.run(command,cwd=source/'dross',stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        if result.returncode:raise RuntimeError(result.stderr)
+        metadata=json.loads(result.stdout)
+        packages={item['name']:item for item in metadata['packages'] if item['source'] is None}
+        expected={'dross-rt':source/'dross/user/rt/Cargo.toml','dross-abi':source/'dross/abi/Cargo.toml','powerd':source/'dross/user/powerd/Cargo.toml','apple-smc':source/'dross/user/apple-smc/Cargo.toml','apple-rtkit':source/'dross/user/apple-rtkit/Cargo.toml'}
+        selected={}
+        for name,path in expected.items():
+            assert Path(packages[name]['manifest_path']).resolve()==path.resolve(),name
+            selected[name]={'package_id':packages[name]['id'],'manifest_path':str(path),'manifest_sha256':sha(path)}
+        receipt['sdk_dependencies'][label]=selected
+        receipt['commands'].append({'name':'metadata-'+label,'command':command,'status':0,'stdout_sha256':hashlib.sha256(result.stdout.encode()).hexdigest()})
     common=['--offline','--locked','--target-dir',str(work/'cargo'),'--release','--target','aarch64-unknown-none']
     run('native',['cargo','build',*common,'-p','init','-p','powerd','-p','apple-smc'])
     run('requester',['cargo','build',*common,'--manifest-path',str(source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),'--features','native','--bin','power-restartcheck'])
     inputs=work/'inputs';inputs.mkdir()
     parts={}
+    receipt['native_elf_checks']={}
     for name in ['init','apple-smc','powerd','power-restartcheck']:
-        path=inputs/name;path.write_bytes(compact((work/'cargo/aarch64-unknown-none/release'/name).read_bytes()));parts[name]=path
+        raw=(work/'cargo/aarch64-unknown-none/release'/name).read_bytes();raw_check=native_elf(raw)
+        data=compact(raw);compact_check=native_elf(data)
+        path=inputs/name;path.write_bytes(data);parts[name]=path
+        receipt['native_elf_checks'][name]={'raw':raw_check,'compact':compact_check,'all_load_bytes_preserved_by_compactor':True}
     conf=inputs/'init.conf';conf.write_text(q.CONF);parts['init.conf']=conf
     bundle=work/'restart-qualification.bundle';pack(bundle,list(parts.items()),include_entropy=False)
-    run('kernel',['cargo','build','--offline','--locked','--target-dir',str(work/'cargo'),'--release','--config','profile.release.debug=0',
-        '--target','aarch64-unknown-none-softfloat','-p','dross','--features','apple-restart-qualification'],{'DROSS_A64_INIT':str(parts['init'])})
+    receipt['kernels']={}
+    for mode,features,marker,other in [('normal',[],q.NORMAL_MARKER,q.MARKER),('restart-qualification',['apple-restart-qualification'],q.MARKER,q.NORMAL_MARKER)]:
+        command=['cargo','build','--offline','--locked','--target-dir',str(work/'cargo'),'--release','--config','profile.release.debug=0',
+            '--target','aarch64-unknown-none-softfloat','-p','dross']+(['--features',','.join(features)] if features else [])
+        run('kernel-'+mode,command,{'DROSS_A64_INIT':str(parts['init'])})
+        image=work/(mode+'.Image')
+        run('image-'+mode,['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
+        data=image.read_bytes()
+        assert marker in data and other not in data and data.count(parts['init'].read_bytes())==1
+        receipt['kernels'][mode]={'features':features,'marker':marker.decode(),'sha256':sha(image),'bytes':len(data),'embedded_true_init_sha256':sha(parts['init']),'embedded_init_occurrences':1}
+    receipt['kernel_feature_fingerprints']=[]
+    for path in (work/'cargo/aarch64-unknown-none-softfloat/release/.fingerprint').glob('dross-*/bin-dross.json'):
+        item=json.loads(path.read_text());features=json.loads(item['features'])
+        assert features in [[],['apple-restart-qualification']]
+        receipt['kernel_feature_fingerprints'].append({'features':features,'sha256':sha(path)})
+    assert {tuple(v['features']) for v in receipt['kernel_feature_fingerprints']}=={(),('apple-restart-qualification',)}
     image=work/'restart-qualification.Image'
-    run('image',['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
-    assert q.MARKER in image.read_bytes()
     receipt.update(image_sha256=sha(image),bundle_sha256=sha(bundle),modules={name:hashlib.sha256(data).hexdigest() for name,data in q.modules(bundle.read_bytes()).items()})
     assert all(sha(source/name)==digest for name,digest in identities.items())
     save();q.admit(image,bundle,work/'qualification.json',0)
