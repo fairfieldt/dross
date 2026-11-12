@@ -41,10 +41,12 @@ def relocate(modules, configuration, names=APPLE_SERVICES):
     if len(original) % 512 or end + 1024 > len(original) or any(original[end:]):
         raise ValueError('missing root archive terminator or trailing data')
     with tarfile.open(fileobj=io.BytesIO(original), mode='r:') as old:
-        # Appended USTAR services must not inherit global path/size state.
+        members = old.getmembers()
+        # Appended USTAR services must not inherit global path/size state,
+        # including global records appearing after the first ordinary member.
         if old.pax_headers:
             raise ValueError('global PAX state cannot precede root modules')
-        for member in old.getmembers():
+        for member in members:
             name = member.name.removeprefix('./').rstrip('/')
             if name in ('', '.') and member.isdir():
                 continue

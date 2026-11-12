@@ -126,8 +126,9 @@ class Packaging(unittest.TestCase):
         bad = io.BytesIO()
         with tarfile.open(fileobj=bad,mode='w',format=tarfile.PAX_FORMAT,pax_headers={'path':'alias'}) as tar:
             info=tarfile.TarInfo('asset');info.size=1;tar.addfile(info,io.BytesIO(b'x'))
-        with self.assertRaisesRegex(ValueError,'global PAX'):
-            relocate(dict(modules, **{'rootfs.tar':bad.getvalue()}), 'native apple-smc\n')
+        for original in [bad.getvalue(), archive()[:1024] + bad.getvalue()]:
+            with self.assertRaisesRegex(ValueError,'global PAX'):
+                relocate(dict(modules, **{'rootfs.tar':original}), 'native apple-smc\n')
         moved['rootfs.tar'] = archive()
         with self.assertRaisesRegex(ValueError,'missing relocated'):
             standalone.module_inventory(moved)
