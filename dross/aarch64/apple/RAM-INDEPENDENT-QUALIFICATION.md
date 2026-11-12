@@ -21,8 +21,11 @@ must be observed over the wired proxy with the original timer still counting,
 then recover installed m1n1. A guard-loader proxy is never installed recovery.
 
 The RAM client executes the pinned `chainload.py` raw-copy path. It supplies a
-minimal setup module rather than importing stock `m1n1.setup` (which resets the
-PMIC panic counter). It relocates the live ADT into an owned tail in the same
+minimal setup module rather than importing stock `m1n1.setup`, but like stock
+setup it clears the primary PMU's panic counter on the installed proxy before
+every dispatch, and reads it back as zero. iBoot counts watchdog resets there:
+four RAM boots in a row without the clear sent hallow to Recovery Assistant on
+2026-11-12. It relocates the live ADT into an owned tail in the same
 copy stream: the large destination could otherwise overwrite the old ADT. The
 pinned copy stub, preserved firmware blobs and BootArgs revisions remain in use.
 It forces display-enabled boot arguments to avoid the early-debug proxy branch.

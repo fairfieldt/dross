@@ -129,4 +129,103 @@ static void reset(void){calls=prepared=booted=phase=prep_result=0;kernel=fdt=NUL
 int main(void){reset();ready=false;assert(payload_run()==-1&&!calls&&!prepared&&!booted);reset();fault="before";assert(payload_run()==-1&&phase==1&&!prepared&&!booted);reset();fault="after";assert(payload_run()==-1&&phase==2&&prepared==1&&!booted);reset();fault="prepare-fail";assert(payload_run()==-1&&phase==3&&prepared==1&&!booted);reset();prep_result=-1;assert(payload_run()==-1&&phase==3&&!booted);reset();assert(payload_run()==0&&phase==4&&prepared==1&&booted==1);return 0;}
 ''')
 
+class PanicCounterTests(unittest.TestCase):
+    """iBoot sends the Mac to Recovery Assistant after enough uncleared watchdog resets; every chainload clears it."""
+
+    class Pmu:
+        def __init__(self,events,count=3,stuck=False):
+            from types import SimpleNamespace
+            self.events=events;self.primary=True;self.bus_type='spmi';self.reg=0xe;self.count=count;self.stuck=stuck
+            self.node=SimpleNamespace(info_leg__scrpad=[0x40])
+            self.spmi=SimpleNamespace(read8=lambda reg,at:(self.events.append(('read',reg,at)),self.count)[1])
+        def reset_panic_counter(self):
+            self.events.append('reset')
+            if not self.stuck:self.count=0
+
+    def test_reset_reads_back_zero(self):
+        from ram_guard import reset_panic_counter
+        events=[]
+        self.assertEqual(reset_panic_counter(self.Pmu(events)),{'before':3,'after':0})
+        self.assertEqual(events,[('read',0xe,0x42),'reset',('read',0xe,0x42)])
+        with self.assertRaises(ValueError):reset_panic_counter(self.Pmu([],stuck=True))
+
+    def test_ram_client_resets_before_arming_and_dispatch(self):
+        import hashlib,sys,types
+        import ram_payload_client as client
+        events=[];pmu_events=[]
+        test=self
+        class Proxy:
+            P_VECTOR=0x123
+            def __init__(self,iface,debug=False):self.reg={BASE+0x1c:0,BASE+0x14:0,BASE+0x10:0}
+            def iodev_whoami(self):return 'usb'
+            def get_chipid(self):return 0x8112
+            def read32(self,a):return self.reg[a]
+            def write32(self,a,v):
+                if a==BASE+0x1c and v==4:events.append('arm')
+                self.reg[a]=v
+            def request(self,op,*args):events.append('vector')
+        class Iface:
+            def __init__(self,port):self.dev=types.SimpleNamespace(timeout=0,close=lambda:None)
+            def nop(self):pass
+            def writemem(self,address,data):pass
+        class Adt(dict):
+            def build(self):return b'adt'
+        def utils_factory(proxy):
+            u=types.SimpleNamespace(base=0x800000000,adt=Adt({'/arm-io/wdt':types.SimpleNamespace(get_reg=lambda i:(BASE,0x4000))}))
+            u.ba=types.SimpleNamespace(revision=1,devtree=0xffff000010000000,virt_base=0xffff000000000000,phys_base=0x800000000,devtree_size=1000)
+            return u
+        def pmu_factory(u):
+            events.append('reset');return test.Pmu(pmu_events,count=2)
+        bootmem=types.SimpleNamespace(find_boot_blobs=lambda props,names,base:([],base),copy_boot_blobs=lambda proxy,blobs:None)
+        fakes={'m1n1':types.ModuleType('m1n1'),'m1n1.proxy':types.SimpleNamespace(UartInterface=Iface,M1N1Proxy=Proxy,ProxyCommandError=Exception,IODEV=types.SimpleNamespace(UART='uart')),
+               'm1n1.proxyutils':types.SimpleNamespace(ProxyUtils=utils_factory),'m1n1.utils':types.SimpleNamespace(align=lambda n:(n+16383)&~16383),
+               'm1n1.hw':types.ModuleType('m1n1.hw'),'m1n1.hw.pmu':types.SimpleNamespace(PMU=pmu_factory)}
+        fakes['m1n1'].bootmem=bootmem
+        script=(b"from m1n1.setup import *\nfrom m1n1 import bootmem\nblobs,end=bootmem.find_boot_blobs({},(),0x100000)\n"
+                b"bootmem.copy_boot_blobs(p,[(n,s,z,0x900000000+o) for n,s,z,o in blobs])\nu.push_adt()\n"
+                b"p.reload(0x910000000,0,0x900000000,0x800000000,0x10000000)\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            tools=Path(temporary);chain=tools/'vendor/m1n1/proxyclient/tools/chainload.py';chain.parent.mkdir(parents=True);chain.write_bytes(script)
+            (tools/'host-tools.json').write_text(json.dumps({'proxy_linker_dir':'/tmp/'}))
+            payload=tools/'boot.bin';payload.write_bytes(b'payload');armed=tools/'armed.json'
+            saved=(dict(sys.modules),sys.argv,client.CHAINLOAD_SHA,list(sys.path))
+            sys.modules.update(fakes);client.CHAINLOAD_SHA=hashlib.sha256(script).hexdigest()
+            sys.argv=['client','--tools',str(tools),'--payload',str(payload),'--expected-sha',hashlib.sha256(b'payload').hexdigest(),'--port','/dev/null','--armed',str(armed)]
+            try:
+                with self.assertRaises(SystemExit):client.main()
+            finally:
+                sys.modules.clear();sys.modules.update(saved[0]);sys.argv=saved[1];client.CHAINLOAD_SHA=saved[2];sys.path[:]=saved[3]
+            receipt=json.loads(armed.read_text())
+        self.assertEqual(events,['reset','arm','vector'])
+        self.assertEqual(receipt['panic_counter'],{'before':2,'after':0})
+
+    def test_every_chainload_path_clears_the_counter(self):
+        here=Path(__file__).parent
+        users=sorted(p.name for p in here.glob('*.py') if 'chainload.py' in p.read_text() and not p.name.startswith('test'))
+        # run.py runs the stock tool, which imports stock m1n1.setup and so clears the counter itself;
+        # ram_payload_client.py replaces that setup and must clear it (tested above); ram_guard.py only pins its hash.
+        self.assertEqual(users,['ram_guard.py','ram_payload_client.py','run.py'])
+        run=(here/'run.py').read_text()
+        self.assertNotIn('m1n1.setup',run)
+        self.assertIn("proxyclient/tools/chainload.py'",run)
+        self.assertIn('reset_panic_counter(PMU(utils))',(here/'ram_payload_client.py').read_text())
+
+class IndependentRunTests(unittest.TestCase):
+    def test_a_boot_that_does_not_return_stops_the_run(self):
+        spec=importlib.util.spec_from_file_location('independent_ram',Path(__file__).with_name('run-independent-ram.py'))
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        calls=[]
+        def boot(case,payload,out):
+            calls.append(case)
+            return {'case':case,'recovered_seconds':None if case=='first' else 300}
+        plan=[('first','a','1'),('repeat','a','2'),('installed-gate','b','3')]
+        summary,completed=module.run_boots(plan,boot)
+        self.assertFalse(completed);self.assertEqual(calls,['first']);self.assertIn('stopped',summary[-1])
+        def failing(case,payload,out):
+            calls.append(case);raise RuntimeError('installed proxy did not return')
+        calls.clear();summary,completed=module.run_boots(plan,failing)
+        self.assertFalse(completed);self.assertEqual(calls,['first'])
+        calls.clear();summary,completed=module.run_boots(plan,lambda c,p,o:(calls.append(c),{'recovered_seconds':1})[1])
+        self.assertTrue(completed);self.assertEqual(calls,['first','repeat','installed-gate'])
+
 if __name__=='__main__':unittest.main()

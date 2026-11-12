@@ -50,6 +50,10 @@ def ssh(out, strict, command, timeout=20):
 
 def boot(args, case, payload, out):
     out.mkdir()
+    # One known_hosts for the whole run: later boots must present the key the first recorded.
+    shared = args.out / 'known_hosts'
+    if shared.exists():
+        (out / 'known_hosts').write_bytes(shared.read_bytes())
     record = {'case': case, 'payload': str(payload), 'payload_sha256': hashlib.sha256(payload.read_bytes()).hexdigest(),
               'host_monotonic_start': time.monotonic(), 'host_utc_start': time.time()}
     if not wait_ports(args.primary, args.secondary, INSTALLED_PROXY, time.monotonic() + 5):
@@ -63,7 +67,9 @@ def boot(args, case, payload, out):
     if not (out / 'armed.json').exists():
         (out / 'boot.json').write_text(json.dumps(record, indent=2) + '\n')
         raise RuntimeError('payload was not dispatched; see chainload.log')
-    armed = json.loads((out / 'armed.json').read_text())['monotonic']
+    receipt = json.loads((out / 'armed.json').read_text())
+    record['panic_counter'] = receipt.get('panic_counter')
+    armed = receipt['monotonic']
     if case == 'installed-gate':
         # Record every change of the m1n1 ports, and whether dross answers instead.
         seen, last, found = [], None, None
@@ -89,6 +95,7 @@ def boot(args, case, payload, out):
             result = ssh(out, args.strict or case != 'first', REMOTE, timeout=40)
             if result.returncode == 0:
                 record['ssh_seconds'] = time.monotonic() - armed
+                shared.write_bytes((out / 'known_hosts').read_bytes())
                 record['host_utc_at_ssh'] = time.time()
                 (out / 'ssh.txt').write_bytes(result.stdout)
                 (out / 'ssh-stderr.txt').write_bytes(result.stderr)
@@ -107,6 +114,23 @@ def boot(args, case, payload, out):
     return record
 
 
+def run_boots(plan, boot_one):
+    """Boots in order, stopping at the first that does not return to the installed proxy: another dispatch
+    could not recover a machine that is not back at m1n1, and every uncleared reset counts toward Recovery."""
+    summary = []
+    for case, payload, out in plan:
+        try:
+            record = boot_one(case, payload, out)
+        except Exception as error:
+            summary.append({'case': case, 'stopped': f'{type(error).__name__}: {error}'})
+            return summary, False
+        summary.append(record)
+        if not record.get('recovered_seconds'):
+            summary[-1]['stopped'] = 'installed proxy did not return'
+            return summary, False
+    return summary, True
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--tools', type=Path, required=True)
@@ -114,27 +138,32 @@ def main():
     p.add_argument('--session-seconds', type=int, default=300)
     p.add_argument('--boots', type=int, default=2)
     p.add_argument('--installed', type=Path, help='installed-format boot.bin')
-    p.add_argument('--strict', action='store_true', help='require the host key already in OUT/known_hosts')
+    p.add_argument('--strict', action='store_true', help='require the host key recorded in --known-hosts')
+    p.add_argument('--known-hosts', type=Path, help='host key an earlier run recorded')
     p.add_argument('--primary', default='/dev/cu.usbmodemRP40JV9R5W1')
     p.add_argument('--secondary', default='/dev/cu.usbmodemRP40JV9R5W3')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     args.tools = args.tools.resolve()
-    if 'results' not in args.out.parts:
-        p.error('--out must be under results/')
+    if 'results' not in args.out.parts or args.out.exists():
+        p.error('--out must be a new directory under results/')
     os.umask(0o077)
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True)
+    if args.strict != bool(args.known_hosts):
+        p.error('--strict needs --known-hosts')
+    if args.known_hosts:
+        (args.out / 'known_hosts').write_bytes(args.known_hosts.read_bytes())
     sys.path.insert(0, str(args.tools / 'vendor/m1n1/proxyclient'))
-    summary = []
-    try:
-        if args.session:
-            for index in range(args.boots):
-                summary.append(boot(args, 'first' if index == 0 and not args.strict else 'repeat', args.session.resolve(),
-                                    args.out / f'session-{index + 1}'))
-        if args.installed:
-            summary.append(boot(args, 'installed-gate', args.installed.resolve(), args.out / 'installed-gate'))
-    finally:
-        (args.out / 'summary.json').write_text(json.dumps(summary, indent=2, default=str) + '\n')
+    plan = []
+    if args.session:
+        plan += [('first' if index == 0 and not args.strict else 'repeat', args.session.resolve(), args.out / f'session-{index + 1}')
+                 for index in range(args.boots)]
+    if args.installed:
+        plan.append(('installed-gate', args.installed.resolve(), args.out / 'installed-gate'))
+    summary, completed = run_boots(plan, lambda case, payload, out: boot(args, case, payload, out))
+    (args.out / 'summary.json').write_text(json.dumps(summary, indent=2, default=str) + '\n')
+    if not completed:
+        sys.exit('Stopped: ' + summary[-1]['stopped'] + '. Recover hallow to m1n1 before any further run.')
 
 
 if __name__ == '__main__':
