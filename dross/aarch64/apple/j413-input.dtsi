@@ -46,5 +46,45 @@
                 apple,helper-cpu = <&mtp>;
             };
         };
+        // Internal display coprocessor subset from the same Aurora pin (t8112.dtsi).
+        // iBoot leaves this DCP running with its own DART tables; nothing here starts it.
+        dcp_mbox: mbox@231c08000 {
+            compatible = "apple,t8112-asc-mailbox", "apple,asc-mailbox-v4";
+            reg = <0x2 0x31c08000 0x0 0x4000>;
+            interrupt-parent = <&aic>;
+            interrupts = <0 535 4>, <0 536 4>, <0 537 4>, <0 538 4>;
+            #mbox-cells = <0>;
+        };
+        dcp_dart: iommu@23130c000 {
+            compatible = "apple,t8112-dart", "apple,t8110-dart";
+            reg = <0x2 0x3130c000 0x0 0x4000>;
+            interrupt-parent = <&aic>;
+            interrupts = <0 553 4>;
+            #iommu-cells = <1>;
+        };
+        disp0_dart: iommu@231304000 {
+            compatible = "apple,t8112-dart", "apple,t8110-dart";
+            reg = <0x2 0x31304000 0x0 0x4000>;
+            interrupt-parent = <&aic>;
+            interrupts = <0 553 4>;
+            #iommu-cells = <1>;
+        };
+        dcp: dcp@231c00000 {
+            compatible = "apple,t8112-dcp", "apple,dcp";
+            // The display registers the DCP's IOMFB endpoint asks for by
+            // index, from Asahi Linux 6ba0637d t8112.dtsi.
+            reg = <0x2 0x31c00000 0x0 0x4000>,
+                  <0x2 0x30000000 0x0 0x61c000>,
+                  <0x2 0x31320000 0x0 0x4000>,
+                  <0x2 0x31344000 0x0 0x4000>,
+                  <0x2 0x31800000 0x0 0x800000>,
+                  // PMGR's bandwidth scratch page, display register 4 by apple,bw-scratch.
+                  <0x2 0x3b3d0000 0x0 0x4000>;
+            reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3", "disp-4";
+            mboxes = <&dcp_mbox>;
+            // The coprocessor's stream, then the display pipe's: a framebuffer
+            // has the same device address in both.
+            iommus = <&dcp_dart 5>, <&disp0_dart 0>;
+        };
     };
 };
