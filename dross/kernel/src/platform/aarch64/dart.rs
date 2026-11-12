@@ -77,7 +77,8 @@ impl Table {
 }
 impl Drop for Table { fn drop(&mut self) { if self.charge.is_some() { mem::free_phys(self.physical, 4); } } }
 struct Mapping { memory: Arc<Memory>, iova: u64, len: u64 }
-struct State { tables: Vec<Table>, mappings: Vec<Mapping> }
+/// `devices` are register windows the kernel itself maps for the coprocessor: never user-mappable or unmappable.
+struct State { tables: Vec<Table>, mappings: Vec<Mapping>, devices: Vec<(u64, u64)> }
 // A dead driver cannot prove its bus master quiescent. Keep backing and table frames until reboot, after blocking its streams.
 static QUARANTINE: Mutex<Vec<State>> = Mutex::new(Vec::new());
 /// `window` bounds device addresses. An adopted domain shares a running
@@ -145,12 +146,18 @@ impl LegacyDomain {
         };
         let mut tables = Vec::new();
         tables.push(root);
-        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new() }), window, adopted };
+        let domain = Self { group, streams, state: Mutex::new(State { tables, mappings: Vec::new(), devices: Vec::new() }), window, adopted };
         let root = domain.state.lock().tables[0].physical;
         if adopted {
             for stream in &domain.streams { stream.flush()?; }
             crate::irq::enable_dart_irq(domain.group.irq);
             crate::println!("dart: device group {device} adopted at root {root:#x}, IOVA {:#x}..{:#x}", window.0, window.1);
+            for &(physical, len, iova) in &domain.group.devices {
+                match domain.map_device(physical, len, iova) {
+                    Ok(()) => crate::println!("dart: device group {device} maps registers {physical:#x}+{len:#x} at {iova:#x}"),
+                    Err(error) => crate::println!("dart: device group {device} registers {physical:#x} not mapped: {error:?}"),
+                }
+            }
             return Ok(domain);
         }
         for stream in &domain.streams {
@@ -183,8 +190,49 @@ impl LegacyDomain {
             }
         }
         let mut state = self.state.lock();
-        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova) { return Err(Error::Busy); }
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova)
+            || state.devices.iter().any(|&(at, n)| iova < at + n && iova + len > at) { return Err(Error::Busy); }
         state.mappings.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        Self::second_level(&mut state, iova, len)?;
+        for position in (0..len).step_by(PAGE as usize) {
+            let address = iova + position;
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            let physical = memory.page_phys(((offset + position) / 4096) as usize);
+            let value = (physical >> 4) | LEAF_END | 1 | if flags & dma::READ == 0 { 8 } else { 0 }
+                | if flags & dma::WRITE == 0 { 4 } else { 0 };
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(value); }
+        }
+        state.mappings.push(Mapping { memory, iova, len });
+        for stream in &self.streams {
+            if let Err(error) = stream.flush() { self.group.failed.store(true, Ordering::Release); return Err(error); }
+        }
+        Ok(())
+    }
+
+    /// Map one of the group's register windows, uncached as Linux's dma_map_resource does
+    /// (DART2 bit 1, no cache). Only the kernel calls this, at adoption.
+    fn map_device(&self, physical: u64, len: u64, iova: u64) -> Result<(), Error> {
+        if len == 0 || (physical | len | iova) % PAGE != 0 || mem::overlaps_ram(physical, len)
+            || iova < self.window.0 || iova.checked_add(len).is_none_or(|end| end > self.window.1) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut state = self.state.lock();
+        if state.mappings.iter().any(|m| iova < m.iova + m.len && iova + len > m.iova)
+            || state.devices.iter().any(|&(at, n)| iova < at + n && iova + len > at) { return Err(Error::Busy); }
+        state.devices.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        Self::second_level(&mut state, iova, len)?;
+        for position in (0..len).step_by(PAGE as usize) {
+            let address = iova + position;
+            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
+            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(((physical + position) >> 4) | LEAF_END | 1 | 2); }
+        }
+        state.devices.push((iova, len));
+        for stream in &self.streams { stream.flush()?; }
+        Ok(())
+    }
+
+    /// Second-level tables for `iova..iova + len`, added only under empty root slots.
+    fn second_level(state: &mut State, iova: u64, len: u64) -> Result<(), Error> {
         let first = (iova >> 25) as usize;
         let last = ((iova + len - 1) >> 25) as usize;
         let mut added = Vec::new();
@@ -198,18 +246,6 @@ impl LegacyDomain {
         for table in added {
             unsafe { asm!("dsb oshst"); state.tables[0].entry(table.index).write_volatile((table.physical >> 4) | 1); }
             state.tables.push(table);
-        }
-        for position in (0..len).step_by(PAGE as usize) {
-            let address = iova + position;
-            let table = state.tables.iter().find(|t| t.index == (address >> 25) as usize).unwrap();
-            let physical = memory.page_phys(((offset + position) / 4096) as usize);
-            let value = (physical >> 4) | LEAF_END | 1 | if flags & dma::READ == 0 { 8 } else { 0 }
-                | if flags & dma::WRITE == 0 { 4 } else { 0 };
-            unsafe { table.entry((address >> 14 & 2047) as usize).write_volatile(value); }
-        }
-        state.mappings.push(Mapping { memory, iova, len });
-        for stream in &self.streams {
-            if let Err(error) = stream.flush() { self.group.failed.store(true, Ordering::Release); return Err(error); }
         }
         Ok(())
     }
@@ -233,7 +269,7 @@ impl Drop for LegacyDomain {
     fn drop(&mut self) {
         // An adopted stream still serves its coprocessor: keep it translating and keep our pages mapped.
         if !self.adopted { for stream in &self.streams { stream.disable(); let _ = stream.flush(); } }
-        let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new() });
+        let state = core::mem::replace(self.state.get_mut(), State { tables: Vec::new(), mappings: Vec::new(), devices: Vec::new() });
         QUARANTINE.lock().push(state);
         // Keep the group reserved: reboot is the current quiescent teardown/restart boundary.
     }
@@ -277,17 +313,6 @@ impl Foreign {
             }
         }
         None
-    }
-}
-
-/// Diagnostic: a DART's configuration and each stream's control and table base.
-pub fn log_streams(base: u64) {
-    let regs = mem::map_mmio(base, 0x4000);
-    crate::println!("dart {base:#x}: params {:#x} {:#x} {:#x} enable {:#x} protect {:#x}",
-        io::read32(regs), io::read32(regs + 4), io::read32(regs + 12), io::read32(regs + 0xc00), io::read32(regs + 0x200));
-    for sid in 0..16u64 {
-        let (tcr, ttbr) = (io::read32(regs + 0x1000 + sid * 4), io::read32(regs + 0x1400 + sid * 4));
-        if tcr != 0 || ttbr != 0 { crate::println!("dart {base:#x}: stream {sid} tcr {tcr:#x} ttbr {ttbr:#x}"); }
     }
 }
 
