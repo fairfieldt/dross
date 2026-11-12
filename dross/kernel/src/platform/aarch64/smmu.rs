@@ -349,6 +349,18 @@ struct InstallTrace {
     smr: u32,
     sync: u32,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct FaultRegisters {
+    pub bank: usize,
+    pub fsr: u32,
+    pub far: u64,
+    pub fsynr0: u32,
+    pub fsynr1: u32,
+    pub gfsr: u32,
+    pub gfar: u64,
+    pub gfsynr0: u32,
+    pub gfsynr1: u32,
+}
 pub struct Domain {
     group: Arc<Group>,
     binding: Binding,
@@ -643,6 +655,27 @@ impl Domain {
             t.reads |= 4;
         }
         cba2r == clean.cba2r()
+    }
+    /// Read-only fault state of a WLAN domain: its bank's FSR, FAR, FSYNR0/1 and
+    /// the global GFSR, GFAR, GFSYNR0/1 (an unmatched stream lands there).
+    /// Nothing is cleared, resumed or written.
+    pub fn wlan_fault_registers(&self) -> Result<FaultRegisters, Error> {
+        if self.group.master != Master::Wlan {
+            return Err(Error::WrongType);
+        }
+        power_ready(&self.group)?;
+        let (g, cb) = (self.binding.base, self.binding.cb);
+        Ok(FaultRegisters {
+            bank: self.binding.bank,
+            fsr: io::read32(cb + 0x58),
+            far: io::read64(cb + 0x60),
+            fsynr0: io::read32(cb + 0x68),
+            fsynr1: io::read32(cb + 0x6c),
+            gfsr: io::read32(g + 0x48),
+            gfar: io::read64(g + 0x40),
+            gfsynr0: io::read32(g + 0x50),
+            gfsynr1: io::read32(g + 0x54),
+        })
     }
     fn flush_owned(&self) -> Result<(), Error> {
         if self.group.master == Master::Ufs && self.group.failed.load(Ordering::Acquire) {

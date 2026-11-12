@@ -190,6 +190,53 @@ fn ce_lines(engine: &Engine) {
         );
     }
 }
+/// After a failure that follows the HTT set-up: could the device not read the
+/// host RX index (SMMU fault, bank or global), or did it read and reject it?
+/// Read-only: fault registers, the bytes at each address the RX ring config
+/// named, and the config message as sent.
+fn htt_fault_lines(domain: &iommu::SmmuDomain, arena: &mut HttArena, alloc: u64, cfg: &[u8]) {
+    match domain.wlan_fault_registers() {
+        Ok(f) => crate::println!(
+            "wlan-smmu: CB{} FSR={:#x} FAR={:#x} FSYNR0={:#x} FSYNR1={:#x} GFSR={:#x} GFAR={:#x} GFSYNR0={:#x} GFSYNR1={:#x}",
+            f.bank,
+            f.fsr,
+            f.far,
+            f.fsynr0,
+            f.fsynr1,
+            f.gfsr,
+            f.gfar,
+            f.gfsynr0,
+            f.gfsynr1
+        ),
+        Err(e) => crate::println!("wlan-smmu: fault registers unreadable {e:?}"),
+    }
+    let mut peek = |address: u64| -> String {
+        if address < HTT_IOVA || address + 8 > HTT_IOVA + HTT_BYTES {
+            return String::from("unmapped");
+        }
+        let mut b = [0u8; 8];
+        arena.read((address - HTT_IOVA) as usize, &mut b);
+        hex(&b)
+    };
+    let word = |at: usize| cfg.get(at..at + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    let (index_ptr, ring_base) = (word(4), word(12));
+    crate::println!(
+        "wlan-htt: alloc-idx {alloc:#x}={} index-ptr {index_ptr:#x}={} ring {ring_base:#x}={}",
+        peek(alloc),
+        peek(index_ptr),
+        peek(ring_base)
+    );
+    for (n, chunk) in cfg.chunks(24).enumerate() {
+        crate::println!("wlan-htt: rx-ring-cfg[{}] {}", n * 24, hex(chunk));
+    }
+}
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
 /// The HTT RX arena: same NC memory access, its own device address.
 struct HttArena(NcArena);
 impl Arena for HttArena {
@@ -277,6 +324,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     let mut scan_state: Option<scan::Scan> = None;
     let mut htt_wait_until = 0u64;
     let mut htt_setup_sent = false;
+    let mut ring_cfg_sent: Vec<u8> = Vec::new();
     // ath10k_htt_rx_alloc/ring_refill: the host RX ring, before HTT set-up.
     let htt_memory = Arc::new(Memory::dma_noncached(HTT_BYTES).map_err(|e| report_fail(stage, e, started, &seen, Some(&engine)))?);
     let _htt_pinned = ManuallyDrop::new(htt_memory.clone());
@@ -497,9 +545,10 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 let h = htc.htt.ok_or(Error::Busy)?;
                 let ring = rx_ring.ring_address(&htt_arena.0);
                 let index = rx_ring.alloc_index_address(&htt_arena.0);
+                ring_cfg_sent = wcn3990::htt_rx::rx_ring_cfg(index, ring, fw_index);
                 for msg in [
                     wcn3990::htt_rx::frag_desc_bank(HTT_IOVA + HTT_FRAG_BANK),
-                    wcn3990::htt_rx::rx_ring_cfg(index, ring, fw_index),
+                    ring_cfg_sent.clone(),
                     wcn3990::htt_rx::aggr_cfg(),
                 ] {
                     let out = htc.send(h.eid, &msg).map_err(convert)?;
@@ -620,6 +669,10 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 sc.report(false, 0, crate::time::now_ns().saturating_sub(started) / 1_000_000);
             }
             crate::println!("wlan-start: failed at {at}");
+            if htt_setup_sent {
+                let alloc = rx_ring.alloc_index_address(&htt_arena.0);
+                htt_fault_lines(&domain, &mut htt_arena, alloc, &ring_cfg_sent);
+            }
             ce_lines(&engine);
             if matches!(at, "modem-serve" | "glink-refresh") {
                 modem_lines(&runtime.protocol.firmware_observed());
