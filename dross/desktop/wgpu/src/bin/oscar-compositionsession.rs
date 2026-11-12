@@ -1,6 +1,13 @@
 //! Private native cohort supervisor; Root supplies inherited display and images.
-//! No broker wire protocol is introduced: gpu must already be one fresh renderer connection.
+//! The trusted factory stays here; one fresh restricted renderer moves to windowd.
+extern crate alloc;
+#[path = "../composition_session.rs"]
+mod admission;
+#[path = "../../../native/src/session_spawn_native.rs"]
+mod owned_spawn;
+use admission::Admission;
 use anyhow::{Result, anyhow, ensure};
+use dross_rt::owned::OwnedHandle;
 use dross_rt::{
     Handle,
     bootstrap::{self, Builder},
@@ -18,17 +25,10 @@ fn main() -> Result<()> {
     #[cfg(not(all(target_os = "dross", target_arch = "aarch64")))]
     let b = dross_rt::bootstrap::Bootstrap::read(Handle(1)).map_err(err)?;
     let handle = |name| b.handle(name).ok_or_else(|| anyhow!("missing {name}"));
-    ensure!(
-        b.handles.iter().filter(|(n, _)| n == "gpu").count() <= 1,
-        "one fresh renderer GPU connection at most"
-    );
+    let admission = Admission::read(&b).map_err(err)?;
     let (server, client) = sys::channel_create().map_err(err)?;
     let (control, lifetime) = sys::channel_create().map_err(err)?;
-    let mut wb = Builder::default()
-        .handle("display", handle("display")?)
-        .handle("input", handle("input")?)
-        .handle("client/workload", server)
-        .handle("control", lifetime);
+    let mut wb = Builder::default();
     for key in [
         "width",
         "height",
@@ -41,20 +41,35 @@ fn main() -> Result<()> {
             wb = wb.value(key, v);
         }
     }
-    if let Some(gpu) = b.handle("gpu") {
-        wb = wb.handle("gpu", gpu);
+    wb = wb.value("composition-mode", admission.mode.name());
+    // Wrap fresh owned handles before any fallible CONNECT/send/spawn operation.
+    // The shared native adapter commits MOVE owners before slots can be reused.
+    let mut attachments = vec![unsafe { OwnedHandle::from_raw(server) }, unsafe {
+        OwnedHandle::from_raw(lifetime)
+    }];
+    let renderer = admission
+        .renderer(dross_rt::protocol::gpu::connect)
+        .map_err(err)?;
+    let renderer_raw = renderer;
+    if let Some(renderer) = renderer {
+        let owner = unsafe { OwnedHandle::from_raw(renderer) };
+        attachments.push(owner);
     }
-    // The supervisor never admits/uses this GPU connection itself or reuses it
-    // for the client. Bootstrap's kernel transfer retains the delegated rights.
-    let windowd = bootstrap::spawn(
+    for (name, h) in admission
+        .windowd_handles(server, lifetime, renderer_raw)
+        .map_err(err)?
+    {
+        wb = wb.handle(name, h);
+    }
+    // Explicit allowlist above: never factory, owner capsule, or unrelated
+    // bootstrap capabilities. The app below receives only its window channel.
+    let windowd = owned_spawn::native(
         handle("module/windowd")?,
         "composition-windowd",
         wb,
-        u64::MAX,
+        attachments,
     )
     .map_err(err)?;
-    // Builder::send moves attachments. Never close their old handle numbers:
-    // native spawn may already have reused those slots.
     let app = bootstrap::spawn(
         handle("module/client")?,
         "composition-load",
@@ -89,7 +104,9 @@ fn main() -> Result<()> {
         "cohort failed app={app_result:?} windowd={server_result:?}"
     );
     eprintln!(
-        "composition session: PASS client and compositor exited after publication and GPU quiescence"
+        "composition session: PASS mode={} source={} client and compositor exited after publication and GPU quiescence",
+        admission.mode.name(),
+        option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
     );
     Ok(())
 }

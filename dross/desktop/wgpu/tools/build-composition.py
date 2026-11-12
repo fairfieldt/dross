@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import struct
+import shutil
+import shlex
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -49,7 +51,7 @@ def main():
     (evidence/'sdk-sha256.json').write_text(json.dumps(sdk_files, indent=2)+'\n')
     source = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     if subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True):
-        source += '-dirty'
+        raise AssertionError('immutable clean source commit required')
     env = os.environ.copy()
     env.update(DROSS_AGX_MESA_ROOT=str(cache/'mesa-integration'),
                DROSS_HONEYKRISP_ROOT=str(cache/'native-zink'),
@@ -58,14 +60,52 @@ def main():
                RUSTFLAGS=f'--check-cfg=cfg(target_os,values("dross")) -C link-arg=-T{ROOT}/dross/user/user.ld',
                DROSS_SOURCE_SHA=source, PYTHONDONTWRITEBYTECODE='1')
     command = ['cargo', 'build', '--release', '--manifest-path', str(ROOT/'dross/desktop/Cargo.toml'),
-               '-p', 'oscar-wgpu', '--target', str(sdk/'aarch64-unknown-dross.json'),
+               '-p', 'oscar-wgpu', '--message-format=json-render-diagnostics', '--target', str(sdk/'aarch64-unknown-dross.json'),
                '--target-dir', str(out), '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                '-Zbuild-std-features=compiler-builtins-mem', '-j', '4']
     for name in BINS:
         command += ['--bin', name]
-    with (evidence/'build.log').open('w') as log:
+    with (evidence/'build.log').open('w') as log, (evidence/'cargo-messages.jsonl').open('w') as messages:
         log.write('$ '+' '.join(command)+'\n'); log.flush()
-        subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(command, cwd=ROOT, env=env, stdout=messages, stderr=log, check=True)
+    assert subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip()==source
+    assert not subprocess.check_output(['git','-C',str(ROOT),'status','--porcelain'],text=True)
+    # Preserve actual Cargo dependency evidence before disposable build outputs
+    # disappear. Input hashes include generated source without archiving it.
+    depdir=evidence/'depinfo'; depdir.mkdir(exist_ok=True)
+    dependencies={}
+    for dep in sorted(out.rglob('*.d')):
+        relative=dep.relative_to(out)
+        dst=depdir/relative;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(dep,dst)
+        text=dep.read_text().replace('\\\n',' ')
+        first=text.splitlines()[0] if text else ''
+        if ': ' not in first: continue
+        for name in shlex.split(first.split(': ',1)[1]):
+            path=Path(name)
+            if not path.is_absolute(): path=ROOT/path
+            path=path.resolve()
+            # No build input may fall through a stale copied symlink to Root.
+            if '/target/' in str(path):
+                assert path.is_relative_to(ROOT/'target'), f'external target dependency: {path}'
+            if path.is_file() and str(path) not in dependencies:
+                row={'sha256':sha(path),'bytes':path.stat().st_size}
+                if path.is_relative_to(ROOT) and not path.is_relative_to(ROOT/'target'):
+                    rel=path.relative_to(ROOT)
+                    blob=subprocess.run(['git','-C',str(ROOT),'rev-parse',f'{source}:{rel}'],capture_output=True,text=True)
+                    if blob.returncode==0: row['git_blob']=blob.stdout.strip()
+                dependencies[str(path)]=row
+    # Fingerprint JSON and rustc binary dep-info are evidence, never runtime inputs.
+    for fp in sorted(out.rglob('.fingerprint/*/*')):
+        if fp.is_file() and (fp.suffix=='.json' or fp.name.startswith('dep-')):
+            dst=depdir/fp.relative_to(out);dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(fp,dst)
+    plans=[]
+    for plan in out.rglob('honeykrisp-link-plan.json'):
+        dst=depdir/plan.relative_to(out);dst.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(plan,dst)
+        plans.append(str(dst.relative_to(evidence)))
+    assert dependencies and plans,'actual Cargo depinfo and qualified native link plan required'
+    (evidence/'dependency-inputs.json').write_text(json.dumps(dependencies,indent=2)+'\n')
+    (evidence/'tool-versions.json').write_text(json.dumps({tool:subprocess.check_output(command,text=True) for tool,command in {
+        'rustc':['rustc','-vV'],'cargo':['cargo','-vV'],'zig':['zig','version']}.items()},indent=2)+'\n')
     objcopy = '/opt/homebrew/opt/llvm@20/bin/llvm-objcopy'
     handoff = out/'bin'; handoff.mkdir(exist_ok=True)
     artifacts = {}
@@ -80,13 +120,18 @@ def main():
         size, count = struct.unpack_from('<HH', data, 54)
         kinds = [struct.unpack_from('<I', data, offset+i*size)[0] for i in range(count)]
         assert 2 not in kinds and 3 not in kinds, 'no dynamic/interpreter segment allowed'
-        artifacts[name] = {'path': str(dst), 'sha256': sha(dst), 'bytes': len(data),
+        assert source.encode() in data, f'missing source stamp: {name}'
+        artifacts[name] = {'source_stamp_present':True, 'path': str(dst), 'sha256': sha(dst), 'bytes': len(data),
                            'entry': struct.unpack_from('<Q', data, 24)[0], 'program_header_types': kinds}
     (evidence/'link-manifest.json').write_text(json.dumps({
         'source': source, 'branch': branch, 'hardware_operations': 0,
         'coherent_original_sha256': sha(original), 'coherent_relocated_sha256': sha(relocated),
         'original_roots': original_roots, 'relocated_roots': {key: record[key] for key in original_roots},
         'sdk_manifest_sha256': sha(evidence/'sdk-sha256.json'), 'command': command,
+        'dependency_inputs_sha256':sha(evidence/'dependency-inputs.json'),
+        'cargo_messages_sha256':sha(evidence/'cargo-messages.jsonl'),
+        'depinfo_files':{str(p.relative_to(depdir)):sha(p) for p in sorted(depdir.rglob('*')) if p.is_file()},
+        'native_link_plans':plans,
         'environment': {k: env[k] for k in ('DROSS_AGX_MESA_ROOT', 'DROSS_HONEYKRISP_ROOT',
             'DROSS_HONEYKRISP_RECORD', '__CARGO_TESTS_ONLY_SRC_ROOT', 'RUSTFLAGS', 'DROSS_SOURCE_SHA')},
         'artifacts': artifacts}, indent=2)+'\n')

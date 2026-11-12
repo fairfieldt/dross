@@ -46,6 +46,9 @@ fn main() -> Result<()> {
                 .position(|(a, b)| a != b)
         );
     }
-    println!("composition exact pixels: PASS (16 frames)");
+    println!(
+        "composition exact pixels: PASS (16 frames) source={}",
+        option_env!("DROSS_SOURCE_SHA").unwrap_or("unrecorded")
+    );
     Ok(())
 }
