@@ -10,6 +10,8 @@
 //! is retained until reset on every path: the copy engines may still own it.
 #[path = "qcom_wlan_scan.rs"]
 mod scan;
+#[path = "qcom_wlan_assoc.rs"]
+mod assoc;
 use super::{RETAINED, Scoped, Session, convert, live, mss_error};
 use crate::{iommu, ipc::Notification, irq::Interrupt, memory::Memory, process::Process};
 use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
@@ -32,6 +34,11 @@ const CHUNK_LIMIT: u64 = 8 << 20;
 /// ath10k posts rx_ring_fill_level = size - 1 buffers for wcn3990; with 64 the
 /// firmware asserted in htt_tgt_rx_host_idx_read (results/oneplus-6/port-20261111/wlan-scan-3/).
 const HTT_IOVA: u64 = 0x1200_0000;
+/// Management frames for WMI management TX, which the firmware reads by DMA:
+/// 1 KiB slots by descriptor ID, device read-only.
+const MGMT_IOVA: u64 = 0x1300_0000;
+const MGMT_BYTES: u64 = 64 << 10;
+const MGMT_SLOT: usize = 1024;
 const HTT_RING: usize = 0x1000;
 const HTT_FRAG_BANK: u64 = 0x5000;
 const HTT_BUFFERS: usize = 0x18000;
@@ -331,6 +338,14 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
         "wlan-htt: rx ring {HTT_IOVA:#x}+{HTT_BYTES:#x} len={} posted={HTT_RX_POSTED} alloc-idx={fw_index}",
         wcn3990::htt_rx::RING_SIZE
     );
+    let mgmt_memory = Arc::new(Memory::dma_noncached(MGMT_BYTES).map_err(|e| report_fail(stage, e, started, &seen, Some(&engine)))?);
+    let _mgmt_pinned = ManuallyDrop::new(mgmt_memory.clone());
+    domain
+        .map(mgmt_memory.clone(), 0, MGMT_BYTES, MGMT_IOVA, dma::READ)
+        .map_err(|e| report_fail(stage, e, started, &seen, Some(&engine)))?;
+    let mut mgmt_arena = NcArena { memory: mgmt_memory, iova: MGMT_IOVA, fault: false };
+    let mut assoc_state: Option<assoc::Assoc> = None;
+    let mut assoc_aid: Option<u16> = None;
     let mut params_sent = 0u32;
     // The step in flight, named on failure; set before each fallible call.
     let mut at: &'static str = "start";
@@ -465,7 +480,10 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                 ready_event = Some(ready);
                             }
                             _ => {
-                                if let Some(sc) = scan_state.as_mut() {
+                                if let Some(a) = assoc_state.as_mut() {
+                                    at = "assoc-event";
+                                    a.wmi_event(id, body, crate::time::now_ns().saturating_sub(started));
+                                } else if let Some(sc) = scan_state.as_mut() {
                                     at = "scan-event";
                                     let t = crate::time::now_ns().saturating_sub(started) / 1_000_000;
                                     if sc.event(id, body, t)? {
@@ -474,7 +492,15 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                             at = "scan-empty";
                                             return Err(Error::NotFound);
                                         }
-                                        return ready_event.ok_or(Error::Busy);
+                                        if assoc::TARGET_SSID.is_none() {
+                                            return ready_event.ok_or(Error::Busy);
+                                        }
+                                        at = "assoc-target";
+                                        let Some(target) = sc.target.take() else {
+                                            crate::println!("wlan-assoc: target network not seen ({} BSS)", sc.found());
+                                            return Err(Error::NotFound);
+                                        };
+                                        assoc_state = Some(assoc::Assoc::new(sc.mac, target, crate::time::now_ns().saturating_sub(started))?);
                                     }
                                 }
                             }
@@ -486,6 +512,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                             e.1 += 1;
                         } else if seen.t2h.len() < 16 {
                             seen.t2h.push((kind, 1));
+                        }
+                        if let Ok(Some(pm)) = wcn3990::wmi_sta::parse_peer_map(&frame.payload)
+                            && let Some(a) = assoc_state.as_mut()
+                        {
+                            a.peer_map(pm, crate::time::now_ns().saturating_sub(started));
                         }
                         if kind == wcn3990::htt_rx::T2H_RX_IN_ORD_PADDR_IND {
                             at = "htt-rx";
@@ -549,6 +580,40 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                     "wlan-htt: frag bank, rx ring, aggr sent t={}ms",
                     crate::time::now_ns().saturating_sub(started) / 1_000_000
                 );
+            }
+            // Association: timeouts, then the commands and frames it asks for.
+            if let Some(a) = assoc_state.as_mut() {
+                a.poll(crate::time::now_ns().saturating_sub(started));
+                while let Some(action) = a.next_action() {
+                    match action {
+                        assoc::Action::Wmi(name, cmd) => wmi_queue.push_back((name, cmd)),
+                        assoc::Action::Mgmt(name, desc, frame) => {
+                            at = "assoc-mgmt";
+                            if frame.len() > MGMT_SLOT {
+                                return Err(Error::InvalidArgs);
+                            }
+                            let slot = desc as usize % (MGMT_BYTES as usize / MGMT_SLOT) * MGMT_SLOT;
+                            mgmt_arena.write(slot, &frame);
+                            let cmd = wcn3990::wmi_sta::mgmt_tx(0, desc, MGMT_IOVA + slot as u64, &frame).map_err(convert)?;
+                            wmi_queue.push_back((name, wmi::command(wcn3990::wmi_sta::cmd::MGMT_TX_SEND, &cmd)));
+                        }
+                    }
+                }
+                match a.outcome() {
+                    Some(Ok(aid)) => {
+                        assoc_aid = Some(aid);
+                        return ready_event.ok_or(Error::Busy);
+                    }
+                    Some(Err(e)) => {
+                        at = "assoc";
+                        return Err(e);
+                    }
+                    None => {}
+                }
+                if mgmt_arena.fault {
+                    at = "mgmt-arena";
+                    return Err(Error::OutOfRange);
+                }
             }
             let htt_gate = ready_event.is_none() || htt_setup_sent || crate::time::now_ns() >= htt_wait_until;
             if let (true, Some((name, cmd)), Some(w)) = (htt_gate, wmi_queue.front(), htc.wmi) {
@@ -649,10 +714,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             super::stray_counts("wlan-start", &runtime.protocol.firmware_observed());
             ce_lines(&engine);
             guard.complete_after_healthy_operation()?;
-            crate::println!(
-                "wlan-start: PASS SCAN t={}ms",
-                crate::time::now_ns().saturating_sub(started) / 1_000_000
-            );
+            let t = crate::time::now_ns().saturating_sub(started) / 1_000_000;
+            match assoc_aid {
+                Some(aid) => crate::println!("wlan-start: PASS ASSOC aid={aid} t={t}ms"),
+                None => crate::println!("wlan-start: PASS SCAN t={t}ms"),
+            }
             Ok(u64::from(ready.status))
         }
         Err(e) => {

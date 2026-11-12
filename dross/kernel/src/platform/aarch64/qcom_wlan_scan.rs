@@ -22,6 +22,10 @@ struct Seen {
 }
 pub(super) struct Scan {
     pub(super) commands: VecDeque<(&'static str, Vec<u8>)>,
+    /// Our address (vdev create) and the network to join, if the build names one.
+    pub(super) mac: [u8; 6],
+    target_ssid: Option<&'static [u8]>,
+    pub(super) target: Option<super::assoc::Target>,
     bss: Vec<Seen>,
     frames: u32,
     dropped: u32,
@@ -111,6 +115,9 @@ impl Scan {
         );
         Ok(Self {
             commands,
+            mac,
+            target_ssid: super::assoc::TARGET_SSID.map(str::as_bytes),
+            target: None,
             bss: Vec::new(),
             frames: 0,
             dropped: 0,
@@ -189,6 +196,12 @@ impl Scan {
         match s::parse_bss(frame) {
             Ok(Some(b)) => {
                 let channel = b.ds_channel.map_or(channel, u32::from);
+                if self.target_ssid.is_some_and(|t| t == b.ssid.as_slice())
+                    && self.target.as_ref().is_none_or(|x| rssi > x.rssi)
+                    && let Ok(Some(beacon)) = wcn3990::ieee80211::parse_beacon(frame)
+                {
+                    self.target = Some(super::assoc::Target { channel, rssi, beacon });
+                }
                 if let Some(old) = self.bss.iter_mut().find(|x| x.bssid == b.bssid) {
                     if rssi > old.rssi {
                         old.rssi = rssi;
