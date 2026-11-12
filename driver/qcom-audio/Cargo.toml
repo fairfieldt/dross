@@ -7,3 +7,4 @@ license = "GPL-2.0-only"
 [dependencies]
 qcom-geni = { path = "../qcom-geni" }
 qcom-mdt = { path = "../qcom-mdt" }
+qcom-platform = { path = "../../dross/user/qcom-platform", default-features = false }

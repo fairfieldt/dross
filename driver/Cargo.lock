@@ -347,6 +347,7 @@ version = "0.1.0"
 dependencies = [
  "qcom-geni",
  "qcom-mdt",
+ "qcom-platform",
 ]
 
 [[package]]
@@ -358,6 +359,10 @@ dependencies = [
 
 [[package]]
 name = "qcom-mdt"
+version = "0.1.0"
+
+[[package]]
+name = "qcom-platform"
 version = "0.1.0"
 
 [[package]]

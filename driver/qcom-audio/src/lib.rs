@@ -7,6 +7,7 @@ pub mod afe;
 pub mod apr;
 pub mod max98927;
 pub mod native;
+pub mod power;
 pub mod q6core;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
