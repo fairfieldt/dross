@@ -36,7 +36,12 @@ contract. After correcting it for the synchronous owner, actual WGPU rendered
 its WGSL texture/depth scene and matched BGRA reference samples; all twelve BOs
 retired and CP/GMU stopped cleanly (`gpu-wgpu-3/`). The actual Mesa validator,
 negative control and CPU queue tests accompany that physical result.
-Compositor integration remains unverified.
+The actual OSCR codec/Server and GPU compositor then passed a finite one-process
+fixture with four window states (`gpu-compositor-1/`). Each state compared all
+2,462,400 RGB pixels against the CPU reference with at most one UNORM rounding
+step; alpha was not compared. The final frame appeared on the panel, and buffer
+retirement plus CP/GMU shutdown passed. Separate compositor/client processes and
+physical touchscreen input remain unverified.
 
 MSS power negotiation completed the QMP handshake and one ARC batch for
 mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
@@ -46,12 +51,16 @@ ownership transfers, MBA/PBL startup, image authentication4, fresh-ready and
 MBA reclaim, then exited0 (`mss-start-2/`). Native GLINK/IPCRTR established a
 peer HELLO and received modem QRTR service advertisements, but no WLFW
 service (`wlfw-discovery-1/`). A source-qualified missing prerequisite is the
-host firmware-file service for the modem WLAN protection domain; its bounded
-read-only implementation is still unregistered. See
+host firmware-file service for the modem WLAN protection domain. See
 `../../driver/wcn3990/WLAN-PREREQUISITES.md`. Wi-Fi association and packet
 traffic remain unverified. Failure diagnostics on the second cohort confirmed
 an actual poll deadline, four service advertisements and no WLFW candidate
 (`wlfw-discovery-2/`); increasing the wait is not the proposed next step.
+The bounded read-only firmware service was then integrated with an exact
+immutable OEM wlanmdsp input. Its first physical cohort successfully published
+the service advertisement but saw no firmware request or WLFW before the fixed
+deadline (`wlfw-tftp-1/`). This does not prove QRTR service selection or firmware
+transfer. Remaining startup prerequisites and router behavior need source review.
 
 Complete stable read-only namespace pages identify the inherited
 UFS route and unused bank3 while preserving the display's VMID3 state
