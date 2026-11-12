@@ -1,12 +1,20 @@
+use std::os::dross::fs::FileExt;
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
     fs::{File, OpenOptions},
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
 };
+
+#[repr(C)]
+pub struct NativeFileInfo {
+    pub size: u64,
+    pub flags: u32,
+    pub reserved: u32,
+}
 
 enum Data {
     File(File),
@@ -85,12 +93,104 @@ impl Seek for Data {
 }
 struct Stream {
     data: Mutex<Data>,
+    unread: AtomicI32,
     eof: AtomicBool,
     error: AtomicBool,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_file_get_info(p: *mut c_void, output: *mut NativeFileInfo) -> c_int {
+    if p.is_null() || output.is_null() {
+        *crate::__errno_location() = crate::EINVAL;
+        return -1;
+    }
+    if p as usize <= 3 {
+        *crate::__errno_location() = 29; // ESPIPE: a console is not a file range.
+        return -1;
+    }
+    let data = (&*p.cast::<Stream>()).data.lock().unwrap();
+    let info = match &*data {
+        Data::File(file) => match file.metadata() {
+            Ok(metadata) => NativeFileInfo {
+                size: metadata.len(),
+                flags: if metadata.is_file() {
+                    1 | 2
+                } else if metadata.is_dir() {
+                    4
+                } else {
+                    0
+                },
+                reserved: 0,
+            },
+            Err(error) => {
+                crate::error(error);
+                return -1;
+            }
+        },
+        Data::Memory { bytes, .. } => NativeFileInfo {
+            size: bytes.get_ref().len() as u64,
+            flags: 2,
+            reserved: 0,
+        },
+    };
+    output.write(info);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_file_read_exact_at(
+    p: *mut c_void,
+    output: *mut c_void,
+    length: usize,
+    offset: u64,
+) -> c_int {
+    if length > isize::MAX as usize || (length != 0 && output.is_null()) {
+        *crate::__errno_location() = crate::EINVAL;
+        return -1;
+    }
+    // C output memory may be uninitialized, so operate on its raw pointer until
+    // every byte is initialized. Zeroing also gives failure a precise contract.
+    if length != 0 {
+        std::ptr::write_bytes(output.cast::<u8>(), 0, length);
+    }
+    if p.is_null() {
+        *crate::__errno_location() = crate::EINVAL;
+        return -1;
+    }
+    if p as usize <= 3 {
+        *crate::__errno_location() = 29;
+        return -1;
+    }
+    if offset.checked_add(length as u64).is_none() {
+        *crate::__errno_location() = crate::EINVAL;
+        return -1;
+    }
+    if length == 0 {
+        return 0;
+    }
+    let bytes = std::slice::from_raw_parts_mut(output.cast::<u8>(), length);
+    let data = (&*p.cast::<Stream>()).data.lock().unwrap();
+    let result = match &*data {
+        Data::File(file) => file.read_exact_at(bytes, offset),
+        Data::Memory { bytes: memory, .. } => usize::try_from(offset)
+            .ok()
+            .and_then(|start| start.checked_add(length).map(|end| (start, end)))
+            .and_then(|(start, end)| memory.get_ref().get(start..end))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            .map(|input| bytes.copy_from_slice(input)),
+    };
+    if let Err(error) = result {
+        for byte in bytes {
+            std::ptr::write_volatile(byte, 0);
+        }
+        crate::error(error);
+        return -1;
+    }
+    0
 }
 fn stream(data: Data) -> *mut c_void {
     Box::into_raw(Box::new(Stream {
         data: Mutex::new(data),
+        unread: AtomicI32::new(-1),
         eof: AtomicBool::new(false),
         error: AtomicBool::new(false),
     }))
@@ -132,6 +232,43 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
     }
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
+    let path = std::ffi::OsStr::from_encoded_bytes_unchecked(CStr::from_ptr(path).to_bytes());
+    let path = std::path::Path::new(path);
+    let result = match std::fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::IsADirectory => std::fs::remove_dir(path),
+        result => result,
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            crate::error(error);
+            -1
+        }
+    }
+}
+
+// File and memory Data perform direct I/O. Console output is explicitly flushed
+// after each write below, so only unbuffered mode is accepted. stdin currently
+// uses Rust's buffered reader; never report that its buffering was disabled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setvbuf(
+    p: *mut c_void,
+    _buffer: *mut c_char,
+    mode: c_int,
+    _size: usize,
+) -> c_int {
+    if p.is_null() || !(0..=2).contains(&mode) {
+        *crate::__errno_location() = crate::EINVAL;
+        return -1;
+    }
+    if mode != 2 || p as usize == 1 {
+        *crate::__errno_location() = 95; // ENOTSUP: never fake buffered modes.
+        return -1;
+    }
+    fflush(p)
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn open_memstream(
     pointer: *mut *mut c_char,
     length: *mut usize,
@@ -171,17 +308,80 @@ pub unsafe extern "C" fn fclose(p: *mut c_void) -> c_int {
     drop(Box::from_raw(p.cast::<Stream>()));
     result
 }
-fn read_items(reader: &mut dyn Read, bytes: &mut [u8]) -> (usize, Option<io::Error>) {
+unsafe fn read_items(
+    reader: &mut dyn Read,
+    output: *mut u8,
+    length: usize,
+) -> (usize, Option<io::Error>) {
+    // A C fread output may be uninitialized. Read into initialized Rust storage,
+    // then copy only actual bytes; EOF must leave the remaining output alone.
+    let mut scratch = [0u8; 4096];
     let mut at = 0;
-    while at < bytes.len() {
-        match reader.read(&mut bytes[at..]) {
+    while at < length {
+        let requested = (length - at).min(scratch.len());
+        match reader.read(&mut scratch[..requested]) {
             Ok(0) => return (at, None),
-            Ok(n) => at += n,
+            Ok(n) if n <= requested => {
+                std::ptr::copy_nonoverlapping(scratch.as_ptr(), output.add(at), n);
+                at += n;
+            }
+            Ok(_) => return (at, Some(io::ErrorKind::InvalidData.into())),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return (at, Some(e)),
         }
     }
     (at, None)
+}
+static STDIN_UNREAD: AtomicI32 = AtomicI32::new(-1);
+unsafe fn read_pushed(
+    reader: &mut dyn Read,
+    unread: &AtomicI32,
+    output: *mut u8,
+    length: usize,
+) -> (usize, Option<io::Error>) {
+    let byte = unread.swap(-1, Ordering::Relaxed);
+    let pushed = usize::from(byte >= 0);
+    if pushed != 0 {
+        output.write(byte as u8);
+    }
+    let (count, error) = read_items(reader, output.add(pushed), length - pushed);
+    (count + pushed, error)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ungetc(byte: c_int, p: *mut c_void) -> c_int {
+    if byte == -1 {
+        return -1;
+    }
+    let byte = byte as u8 as c_int;
+    let result = match p as usize {
+        1 => {
+            let _reader = io::stdin().lock();
+            STDIN_UNREAD.compare_exchange(-1, byte, Ordering::Relaxed, Ordering::Relaxed)
+        }
+        value if value > 3 => {
+            let stream = &*p.cast::<Stream>();
+            let _data = stream.data.lock().unwrap();
+            let result =
+                stream
+                    .unread
+                    .compare_exchange(-1, byte, Ordering::Relaxed, Ordering::Relaxed);
+            if result.is_ok() {
+                stream.eof.store(false, Ordering::Relaxed);
+            }
+            result
+        }
+        _ => {
+            *crate::__errno_location() = 9;
+            return -1;
+        }
+    };
+    result.map_or(-1, |_| byte)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dross_file_set_error(p: *mut c_void) {
+    if p as usize > 3 {
+        (&*p.cast::<Stream>()).error.store(true, Ordering::Relaxed);
+    }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fread(
@@ -197,10 +397,18 @@ pub unsafe extern "C" fn fread(
     if n == 0 {
         return 0;
     }
-    let bytes = std::slice::from_raw_parts_mut(out.cast::<u8>(), n);
+    if out.is_null() || n > isize::MAX as usize {
+        *crate::__errno_location() = crate::EINVAL;
+        return 0;
+    }
     let (at, error) = match p as usize {
-        1 => read_items(&mut io::stdin().lock(), bytes),
-        n if n > 3 => read_items(&mut *(&*p.cast::<Stream>()).data.lock().unwrap(), bytes),
+        1 => read_pushed(&mut io::stdin().lock(), &STDIN_UNREAD, out.cast(), n),
+        value if value > 3 => read_pushed(
+            &mut *(&*p.cast::<Stream>()).data.lock().unwrap(),
+            &(&*p.cast::<Stream>()).unread,
+            out.cast(),
+            n,
+        ),
         _ => (0, Some(io::ErrorKind::PermissionDenied.into())),
     };
     if let Some(e) = error {
@@ -225,6 +433,16 @@ fn write_items(writer: &mut dyn Write, bytes: &[u8]) -> (usize, Option<io::Error
     }
     (at, None)
 }
+fn write_console(writer: &mut dyn Write, bytes: &[u8]) -> (usize, Option<io::Error>) {
+    let (count, error) = write_items(writer, bytes);
+    if error.is_some() {
+        return (count, error);
+    }
+    match writer.flush() {
+        Ok(()) => (count, None),
+        Err(error) => (0, Some(error)),
+    }
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fwrite(
     input: *const c_void,
@@ -241,8 +459,8 @@ pub unsafe extern "C" fn fwrite(
     }
     let bytes = std::slice::from_raw_parts(input.cast::<u8>(), n);
     let (at, error) = match p as usize {
-        2 => write_items(&mut io::stdout().lock(), bytes),
-        3 => write_items(&mut io::stderr().lock(), bytes),
+        2 => write_console(&mut io::stdout().lock(), bytes),
+        3 => write_console(&mut io::stderr().lock(), bytes),
         n if n > 3 => write_items(&mut *(&*p.cast::<Stream>()).data.lock().unwrap(), bytes),
         _ => (0, Some(io::ErrorKind::PermissionDenied.into())),
     };
@@ -276,18 +494,27 @@ pub unsafe extern "C" fn fseek(p: *mut c_void, offset: i64, kind: c_int) -> c_in
         *crate::__errno_location() = 29;
         return -1;
     }
+    let s = &*p.cast::<Stream>();
+    let mut data = s.data.lock().unwrap();
     let to = match kind {
         0 if offset >= 0 => SeekFrom::Start(offset as u64),
-        1 => SeekFrom::Current(offset),
+        1 => {
+            let Some(offset) = offset.checked_sub(i64::from(s.unread.load(Ordering::Relaxed) >= 0))
+            else {
+                *crate::__errno_location() = crate::EINVAL;
+                return -1;
+            };
+            SeekFrom::Current(offset)
+        }
         2 => SeekFrom::End(offset),
         _ => {
             *crate::__errno_location() = crate::EINVAL;
             return -1;
         }
     };
-    let s = &*p.cast::<Stream>();
-    match s.data.lock().unwrap().seek(to) {
+    match data.seek(to) {
         Ok(_) => {
+            s.unread.store(-1, Ordering::Relaxed);
             s.eof.store(false, Ordering::Relaxed);
             0
         }
@@ -303,13 +530,14 @@ pub unsafe extern "C" fn ftell(p: *mut c_void) -> i64 {
         *crate::__errno_location() = 29;
         return -1;
     }
-    match (&*p.cast::<Stream>())
-        .data
-        .lock()
-        .unwrap()
-        .stream_position()
-    {
-        Ok(n) => n as i64,
+    let stream = &*p.cast::<Stream>();
+    let mut data = stream.data.lock().unwrap();
+    match data.stream_position().and_then(|n| {
+        n.checked_sub(u64::from(stream.unread.load(Ordering::Relaxed) >= 0))
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }) {
+        Ok(n) => n,
         Err(e) => {
             crate::error(e);
             -1

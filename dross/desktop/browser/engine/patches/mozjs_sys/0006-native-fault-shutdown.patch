@@ -1,0 +1,59 @@
+--- a/mozjs/js/src/wasm/WasmSignalHandlers.h
++++ b/mozjs/js/src/wasm/WasmSignalHandlers.h
+@@ -37,6 +37,11 @@
+ // the first call.
+ void EnsureEagerProcessSignalHandlers();
+ 
++#ifdef XP_DROSS
++// Drain native callbacks before process-wide Wasm metadata is destroyed.
++void ShutdownNativeFaultHandler();
++#endif
++
+ // Assuming EnsureEagerProcessSignalHandlers() has already been called,
+ // this function performs the full installation of signal handlers which must
+ // be performed per-thread/JSContext. This operation may incur some overhead and
+--- a/mozjs/js/src/wasm/WasmSignalHandlers.cpp
++++ b/mozjs/js/src/wasm/WasmSignalHandlers.cpp
+@@ -939,6 +939,20 @@
+ #endif
+ }
+ 
++#ifdef XP_DROSS
++void wasm::ShutdownNativeFaultHandler() {
++#  ifndef JS_CODEGEN_NONE
++  auto state = sEagerInstallState.lock();
++  if (state->success) {
++    MOZ_RELEASE_ASSERT(
++        dross_native_fault_unregister(NativeWasmTrapHandler, nullptr) == 0,
++        "native Wasm fault callback failed to drain");
++    state->success = false;
++  }
++#  endif
++}
++#endif
++
+ #ifndef JS_CODEGEN_NONE
+ MOZ_RUNINIT static ExclusiveData<InstallState> sLazyInstallState(
+     mutexid::WasmSignalInstallState);
+--- a/mozjs/js/src/vm/Initialization.cpp
++++ b/mozjs/js/src/vm/Initialization.cpp
+@@ -33,6 +33,9 @@
+ #  include "vtune/VTuneWrapper.h"
+ #endif
+ #include "wasm/WasmProcess.h"
++#ifdef XP_DROSS
++#  include "wasm/WasmSignalHandlers.h"
++#endif
+ 
+ using js::FutexThread;
+ using JS::detail::InitState;
+@@ -267,6 +270,9 @@
+ #endif
+   }
+ 
++#ifdef XP_DROSS
++  js::wasm::ShutdownNativeFaultHandler();
++#endif
+   js::wasm::ShutDown();
+ 
+ #if JS_HAS_INTL_API

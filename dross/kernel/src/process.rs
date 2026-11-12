@@ -381,9 +381,26 @@ pub fn spawn_in(
     bootstrap: Option<Entry>,
     account: Option<Arc<crate::account::Account>>,
 ) -> Result<Arc<Process>, Error> {
-    let (p, entry, arg) = prepare(name, image, bootstrap, account)?;
+    start_native(prepare(name, image, bootstrap, account)?, cpu)
+}
+
+/// The same native ELF loader with supervision installed before publication.
+pub fn spawn_supervised_in(
+    name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>, endpoint: Arc<crate::ipc::ChannelEnd>,
+    service_budget: Arc<crate::account::Account>,
+) -> Result<Arc<Process>, Error> {
+    let prepared = prepare(name, image, bootstrap, account)?;
+    *prepared.0.service_budget.lock() = Some(service_budget);
+    drop(prepared.0.set_supervisor(Some(endpoint)));
+    start_native(prepared, cpu)
+}
+
+fn start_native(prepared: (Arc<Process>, u64, u64), cpu: u32) -> Result<Arc<Process>, Error> {
+    let (p, entry, arg) = prepared;
     // As if called: the return address slot keeps rsp 8 mod 16 at entry.
-    sched::spawn_user(p.clone(), cpu, entry, crate::arch::entry_stack(STACK_TOP), arg)?;
+    sched::spawn_user_with_bounds(p.clone(), cpu, entry, crate::arch::entry_stack(STACK_TOP), arg,
+        crate::arch::StackBounds { limit: STACK_TOP - STACK_SIZE, top: STACK_TOP })?;
     Ok(p)
 }
 

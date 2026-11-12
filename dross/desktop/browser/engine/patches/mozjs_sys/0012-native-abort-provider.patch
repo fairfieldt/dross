@@ -1,0 +1,13 @@
+--- a/mozjs/memory/mozalloc/mozalloc_abort.cpp
++++ b/mozjs/memory/mozalloc/mozalloc_abort.cpp
+@@ -62,7 +62,9 @@
+ }
+ #endif
+ 
+-#if defined(XP_UNIX) && !defined(MOZ_ASAN) && !defined(MOZ_TSAN) &&    \
++// The native Dross C runtime owns abort() and terminates the process. Keep
++// mozalloc_abort's diagnostic crash path without defining a second C provider.
++#if defined(XP_UNIX) && !defined(XP_DROSS) && !defined(MOZ_ASAN) && !defined(MOZ_TSAN) && \
+     !defined(MOZ_UBSAN) && !defined(LIBFUZZER) && !defined(AFLFUZZ) && \
+     !defined(FUZZING_JS_FUZZILLI)
+ // Define abort() here, so that it is used instead of the system abort(). This

@@ -1,0 +1,51 @@
+--- a/mozjs/js/src/threading/posix/PosixThread.cpp
++++ b/mozjs/js/src/threading/posix/PosixThread.cpp
+@@ -12,6 +12,12 @@
+ #include "threading/Thread.h"
+ 
+ namespace js {
++
++#ifdef XP_DROSS
++// Dross currently labels processes, not kernel threads. These diagnostic names
++// belong to SpiderMonkey and are retained in native per-thread TLS metadata.
++static thread_local char nativeThreadName[64] = {};
++#endif
+ 
+ inline ThreadId::PlatformData* ThreadId::platformData() {
+   static_assert(sizeof platformData_ >= sizeof(PlatformData),
+@@ -88,6 +94,10 @@
+ void ThisThread::SetName(const char* name) {
+   MOZ_RELEASE_ASSERT(name);
+ 
++#ifdef XP_DROSS
++  strncpy(nativeThreadName, name, sizeof(nativeThreadName) - 1);
++  nativeThreadName[sizeof(nativeThreadName) - 1] = '\0';
++#else
+ #if (defined(__APPLE__) && defined(__MACH__)) || defined(__linux__)
+ #  if defined(XP_DARWIN)
+   // Mac OS X has a length limit of 63 characters, but there is no API
+@@ -117,11 +127,16 @@
+   rv = pthread_setname_np(pthread_self(), name);
+ #endif
+   MOZ_RELEASE_ASSERT(!rv);
++#endif  // XP_DROSS
+ }
+ 
+ void ThisThread::GetName(char* nameBuffer, size_t len) {
+   MOZ_RELEASE_ASSERT(len >= 16);
+ 
++#ifdef XP_DROSS
++  strncpy(nameBuffer, nativeThreadName, len - 1);
++  nameBuffer[len - 1] = '\0';
++#else
+   int rv = -1;
+ #ifdef HAVE_PTHREAD_GETNAME_NP
+   rv = pthread_getname_np(pthread_self(), nameBuffer, len);
+@@ -135,6 +150,7 @@
+   if (rv) {
+     nameBuffer[0] = '\0';
+   }
++#endif  // XP_DROSS
+ }
+ 
+ void ThisThread::SleepMilliseconds(size_t ms) {

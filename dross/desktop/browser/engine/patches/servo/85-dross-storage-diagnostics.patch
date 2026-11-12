@@ -1,0 +1,29 @@
+--- a/components/storage/client_storage.rs
++++ b/components/storage/client_storage.rs
+@@ -9,4 +9,16 @@
+-use log::warn;
++#[cfg(target_os = "dross")]
++macro_rules! log_persistence_failure {
++    ($($argument:tt)*) => {
++        if log::log_enabled!(log::Level::Error) {
++            log::error!($($argument)*);
++        } else {
++            eprintln!($($argument)*);
++        }
++    };
++}
++
++#[cfg(not(target_os = "dross"))]
++use log::warn as log_persistence_failure;
+ use rusqlite::{Connection, OptionalExtension, Transaction};
+ use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
+ use servo_base::id::{BrowsingContextId, WebViewId};
+@@ -696,7 +708,7 @@
+                 // Keep temp_dir alive while the thread runs.
+                 let _ = temp_dir;
+                 let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
+-                    warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
++                    log_persistence_failure!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
+                     SqliteEngine::memory().unwrap()
+                 });
+                 ClientStorageThread::new(sender_clone, generic_receiver, engine).start();

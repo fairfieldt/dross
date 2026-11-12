@@ -1,0 +1,132 @@
+--- a/src/internal_types.rs
++++ b/src/internal_types.rs
+@@ -4,7 +4,7 @@
+ 
+ use api::{ColorF, DocumentId, ExternalImageId, PrimitiveFlags, Parameter, RenderReasons};
+ use api::{ImageFormat, NotificationRequest, Shadow, FilterOp, ImageBufferKind};
+-use api::{FramePublishId, TextureCacheCategory};
++use api::{Epoch, FramePublishId, PipelineId, TextureCacheCategory};
+ use api::units::*;
+ use crate::render_api::DebugCommand;
+ use crate::composite::NativeSurfaceOperation;
+@@ -783,6 +783,8 @@
+ 
+ /// Wraps a frame_builder::Frame, but conceptually could hold more information
+ pub struct RenderedDocument {
++    /// Identity from the same built scene used to build `frame`, never live scene state.
++    pub root_pipeline: Option<(PipelineId, Epoch)>,
+     pub frame: Frame,
+     pub profile: TransactionProfile,
+     pub render_reasons: RenderReasons,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -185,7 +185,7 @@
+ pub use crate::profiler::{ProfilerHooks, set_profiler_hooks};
+ pub use crate::renderer::{
+     CpuProfile, DebugFlags, GpuProfile, GraphicsApi,
+-    GraphicsApiInfo, PendingShadersToPrecache, PipelineInfo, Renderer, RendererError, RenderResults,
++    GraphicsApiInfo, PendingShadersToPrecache, PipelineInfo, Renderer, RendererError, RenderedRoot, RenderResults,
+     RendererStats, Shaders, SharedShaders, ShaderPrecacheFlags,
+     MAX_VERTEX_TEXTURE_WIDTH,
+ };
+--- a/src/render_backend.rs
++++ b/src/render_backend.rs
+@@ -551,6 +551,7 @@
+         });
+ 
+         RenderedDocument {
++            root_pipeline: self.scene.root_pipeline,
+             frame,
+             profile: self.profile.take_and_reset(),
+             frame_stats: frame_stats,
+@@ -611,6 +612,8 @@
+         );
+ 
+         RenderedDocument {
++            // Offscreen scene processing does not acknowledge the presented document.
++            root_pipeline: None,
+             frame,
+             profile,
+             render_reasons: RenderReasons::SNAPSHOT,
+@@ -2062,6 +2065,8 @@
+                         self.frame_publish_id,
+                         id,
+                         RenderedDocument {
++                            // Old captures have no frame-bound root identity.
++                            root_pipeline: None,
+                             frame,
+                             profile: TransactionProfile::new(),
+                             render_reasons: RenderReasons::empty(),
+--- a/src/renderer/mod.rs
++++ b/src/renderer/mod.rs
+@@ -1889,6 +1889,14 @@
+         self.check_gl_errors();
+ 
+         if self.renderer_errors.is_empty() {
++            // `device_size` was cleared above for offscreen/non-presenting work.
++            // Use the selected frame's captured root, not PublishPipelineInfo, which
++            // may already describe a later scene that has not been rendered.
++            results.rendered_root = device_size.and_then(|_| {
++                active_doc.root_pipeline.map(|(pipeline_id, epoch)| {
++                    RenderedRoot { document_id: doc_id, pipeline_id, epoch }
++                })
++            });
+             Ok(results)
+         } else {
+             Err(mem::replace(&mut self.renderer_errors, Vec::new()))
+@@ -4681,10 +4689,25 @@
+     }
+ }
+ 
++/// The root display list in the actual frame successfully rendered to the presentation target.
++/// This is captured during scene/frame construction and is not a query of pending scene state.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RenderedRoot {
++    pub document_id: DocumentId,
++    pub pipeline_id: PipelineId,
++    pub epoch: Epoch,
++}
++
+ /// Return type from render(), which contains some repr(C) statistics as well as
+ /// some non-repr(C) data.
+ #[derive(Debug, Default)]
+ pub struct RenderResults {
++    /// Identity of the selected, successfully presented frame's root display list.
++    /// None when no active document was rendered, for offscreen work, or when
++    /// replaying an older captured frame without this metadata. Render failures
++    /// return Err and never acknowledge a frame.
++    pub rendered_root: Option<RenderedRoot>,
++
+     /// Statistics about the frame that was rendered.
+     pub stats: RendererStats,
+ 
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -261,6 +261,8 @@
+ 
+ /// WebRender's internal representation of the scene.
+ pub struct BuiltScene {
++    /// Root display list identity captured by this exact scene build.
++    pub root_pipeline: Option<(PipelineId, Epoch)>,
+     pub has_root_pipeline: bool,
+     pub pipeline_epochs: FastHashMap<PipelineId, Epoch>,
+     pub output_rect: DeviceIntRect,
+@@ -287,6 +289,7 @@
+ impl BuiltScene {
+     pub fn empty() -> Self {
+         BuiltScene {
++            root_pipeline: None,
+             has_root_pipeline: false,
+             pipeline_epochs: FastHashMap::default(),
+             output_rect: DeviceIntRect::zero(),
+--- a/src/scene_building.rs
++++ b/src/scene_building.rs
+@@ -661,6 +661,8 @@
+         recycler.iframe_size = builder.iframe_size;
+ 
+         BuiltScene {
++            root_pipeline: scene.pipeline_epochs.get(&root_pipeline_id)
++                .map(|epoch| (root_pipeline_id, *epoch)),
+             has_root_pipeline: scene.has_root_pipeline(),
+             pipeline_epochs: scene.pipeline_epochs.clone(),
+             output_rect: view.device_rect.size().into(),

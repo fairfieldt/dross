@@ -1,0 +1,36 @@
+--- a/build.rs
++++ b/build.rs
+@@ -25,9 +25,10 @@
+ 
+     // From libpng/png.h:
+     // "If pnglibconf.h is missing, you can copy scripts/pnglibconf.h.prebuilt to pnglibconf.h"
++    let out_dir = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
+     std::fs::copy(
+         "libpng/scripts/pnglibconf.h.prebuilt",
+-        "libpng/pnglibconf.h",
++        out_dir.join("pnglibconf.h"),
+     )
+     .unwrap();
+ 
+@@ -35,6 +36,7 @@
+ 
+     build
+         .warnings(false)
++        .include(&out_dir)
+         .include(".")
+         .include("freetype2/include")
+         .include("libpng")
+@@ -95,7 +97,12 @@
+     println!("cargo:rustc-link-lib=z");
+ 
+     let mut build = cc::Build::new();
+-    build.include("libpng").include("libz-sys/src/zlib");
++    build.include(&out_dir).include("libpng");
++    // libz-sys publishes its generated headers through Cargo's links metadata.
++    // The registry archive does not contain a nested libz-sys source tree.
++    if let Some(include) = env::var_os("DEP_Z_INCLUDE") {
++        build.include(include);
++    }
+     build
+         .file("libpng/png.c")
+         .file("libpng/pngerror.c")

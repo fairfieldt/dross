@@ -1,0 +1,30 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -264,6 +264,27 @@
+     }
+ }
+ 
++/// Native startup is unavailable until an explicit shutdown/lifetime input is
++/// added. Do not bind a socket or spawn threads that depend on absent OS signals.
++#[cfg(target_os = "dross")]
++pub fn start<T, U>(
++    _address: SocketAddr,
++    _allow_hosts: Vec<Host>,
++    _allow_origins: Vec<Url>,
++    _handler: T,
++    _extension_routes: Vec<(Method, &'static str, U)>,
++) -> ::std::io::Result<Listener>
++where
++    T: 'static + WebDriverHandler<U>,
++    U: 'static + WebDriverExtensionRoute + Send + Sync,
++{
++    Err(::std::io::Error::new(
++        ::std::io::ErrorKind::Unsupported,
++        "WebDriver has no native shutdown control",
++    ))
++}
++
++#[cfg(not(target_os = "dross"))]
+ pub fn start<T, U>(
+     mut address: SocketAddr,
+     allow_hosts: Vec<Host>,

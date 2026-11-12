@@ -1,0 +1,179 @@
+--- a/src/net/tcp/socket.rs
++++ b/src/net/tcp/socket.rs
+@@ -4,7 +4,7 @@
+ use std::io;
+ use std::net::SocketAddr;
+ 
+-#[cfg(not(windows))]
++#[cfg(all(not(windows), not(target_os = "dross")))]
+ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd};
+ use std::time::Duration;
+ 
+@@ -94,6 +94,10 @@
+ }
+ 
+ impl TcpSocket {
++    /// Adopt a native Socket2 configuration without inventing an unconnected std stream.
++    #[cfg(target_os = "dross")]
++    pub fn from_socket2(inner: socket2::Socket) -> Self { Self { inner } }
++
+     /// Creates a new socket configured for IPv4.
+     ///
+     /// Calls `socket(2)` with `AF_INET` and `SOCK_STREAM`.
+@@ -840,7 +844,10 @@
+     /// ```
+     pub async fn connect(self, addr: SocketAddr) -> io::Result<TcpStream> {
+         if let Err(err) = self.inner.connect(&addr.into()) {
+-            #[cfg(not(windows))]
++            #[cfg(target_os = "dross")]
++            if err.kind() != io::ErrorKind::WouldBlock { return Err(err); }
++
++            #[cfg(all(not(windows), not(target_os = "dross")))]
+             if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                 return Err(err);
+             }
+@@ -849,7 +856,7 @@
+                 return Err(err);
+             }
+         }
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "dross")))]
+         let mio = {
+             use std::os::fd::{FromRawFd, IntoRawFd};
+ 
+@@ -865,6 +872,8 @@
+             unsafe { mio::net::TcpStream::from_raw_socket(raw_socket) }
+         };
+ 
++        #[cfg(target_os = "dross")]
++        let mio = mio::net::TcpStream::from_std(self.inner.into_tcp_stream()?);
+         TcpStream::connect_mio(mio).await
+     }
+ 
+@@ -906,7 +915,7 @@
+     pub fn listen(self, backlog: u32) -> io::Result<TcpListener> {
+         self.inner
+             .listen(i32::try_from(backlog).unwrap_or(i32::MAX))?;
+-        #[cfg(not(windows))]
++        #[cfg(all(not(windows), not(target_os = "dross")))]
+         let mio = {
+             use std::os::fd::{FromRawFd, IntoRawFd};
+ 
+@@ -922,6 +931,8 @@
+             unsafe { mio::net::TcpListener::from_raw_socket(raw_socket) }
+         };
+ 
++        #[cfg(target_os = "dross")]
++        let mio = mio::net::TcpListener::from_std(self.inner.into_tcp_listener()?);
+         TcpListener::new(mio)
+     }
+ 
+@@ -959,7 +970,10 @@
+     /// }
+     /// ```
+     pub fn from_std_stream(std_stream: std::net::TcpStream) -> TcpSocket {
+-        #[cfg(not(windows))]
++        #[cfg(target_os = "dross")]
++        { Self { inner: socket2::Socket::from(std_stream) } }
++
++        #[cfg(all(not(windows), not(target_os = "dross")))]
+         {
+             use std::os::fd::{FromRawFd, IntoRawFd};
+ 
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -269,6 +269,9 @@
+     /// [`std::net::TcpStream`]: std::net::TcpStream
+     /// [`set_nonblocking`]: fn@std::net::TcpStream::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
++        #[cfg(target_os = "dross")]
++        { self.io.into_inner().map(Into::into) }
++
+         #[cfg(unix)]
+         {
+             use std::os::unix::io::{FromRawFd, IntoRawFd};
+@@ -1595,3 +1598,8 @@
+         }
+     }
+ }
++
++#[cfg(target_os = "dross")]
++impl<'a> From<&'a TcpStream> for socket2::SockRef<'a> {
++    fn from(socket: &'a TcpStream) -> Self { Self::from(socket.io.as_std()) }
++}
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -271,6 +271,9 @@
+     /// [`std::net::TcpListener`]: std::net::TcpListener
+     /// [`set_nonblocking`]: fn@std::net::TcpListener::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::TcpListener> {
++        #[cfg(target_os = "dross")]
++        { self.io.into_inner().map(Into::into) }
++
+         #[cfg(unix)]
+         {
+             use std::os::unix::io::{FromRawFd, IntoRawFd};
+@@ -457,3 +460,8 @@
+         }
+     }
+ }
++
++#[cfg(target_os = "dross")]
++impl<'a> From<&'a TcpListener> for socket2::SockRef<'a> {
++    fn from(socket: &'a TcpListener) -> Self { Self::from(socket.io.as_std()) }
++}
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -254,7 +254,10 @@
+     /// [`std::net::UdpSocket`]: std::net::UdpSocket
+     /// [`set_nonblocking`]: fn@std::net::UdpSocket::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::UdpSocket> {
+-        #[cfg(not(windows))]
++        #[cfg(target_os = "dross")]
++        { self.io.into_inner().map(Into::into) }
++
++        #[cfg(all(not(windows), not(target_os = "dross")))]
+         {
+             use std::os::fd::{FromRawFd, IntoRawFd};
+             self.io
+@@ -2322,7 +2325,7 @@
+     }
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(all(not(windows), not(target_os = "dross")))]
+ mod sys {
+     use super::UdpSocket;
+     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+@@ -2356,3 +2359,8 @@
+         }
+     }
+ }
++
++#[cfg(target_os = "dross")]
++impl<'a> From<&'a UdpSocket> for socket2::SockRef<'a> {
++    fn from(socket: &'a UdpSocket) -> Self { Self::from(socket.io.as_std()) }
++}
+--- a/src/util/blocking_check.rs
++++ b/src/util/blocking_check.rs
+@@ -20,10 +20,19 @@
+     Ok(())
+ }
+ 
+-#[cfg(not(unix))]
++#[cfg(all(not(unix), not(target_os = "dross")))]
+ #[allow(unused_variables)]
+ pub(crate) fn check_socket_for_blocking<S>(s: &S) -> crate::io::Result<()> {
+     // we cannot retrieve the nonblocking status on windows
+     // and i don't know how to support wasi yet
+     Ok(())
+ }
++
++#[cfg(target_os = "dross")]
++#[track_caller]
++pub(crate) fn check_socket_for_blocking<S: std::os::dross::net::SocketExt>(socket: &S) -> crate::io::Result<()> {
++    if !socket.is_nonblocking() {
++        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket must be nonblocking"));
++    }
++    Ok(())
++}
