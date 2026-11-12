@@ -36,3 +36,19 @@ pub(super) fn verify(memory: Arc<Memory>) -> Result<Asset, Error> {
 // SAFETY: derived Module::clone clones only the identical Arc<Memory>; no byte
 // source, immutable property or logical size is selected during cloning.
 unsafe impl wlan_asset::ImmutableClone for Module {}
+
+/// Verified vendor board data bundle (wcn3990 BOARD-DATA.json), same module rules.
+pub(super) type Board = wcn3990::board_data::BoardData<Module>;
+pub(super) fn verify_board(memory: Arc<Memory>) -> Result<Board, Error> {
+    use wcn3990::board_data::{BoardData, LOGICAL_BYTES, MODULE_BYTES};
+    if !memory.is_immutable() || memory.writable() || !memory.is_ram() {
+        return Err(Error::AccessDenied);
+    }
+    if memory.size() != LOGICAL_BYTES && memory.size() != MODULE_BYTES {
+        return Err(Error::InvalidArgs);
+    }
+    BoardData::verify(Module { memory }).map_err(|e| match e {
+        wcn3990::Error::Length | wcn3990::Error::Range => Error::InvalidArgs,
+        _ => Error::AccessDenied,
+    })
+}

@@ -8,6 +8,8 @@ pub enum Path {
     FirmwareMnt,
     VendorFirmware,
     ServerCheck,
+    /// Any bdwlan.* board file; the name itself is not cached.
+    BoardData,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Observed {
@@ -63,6 +65,7 @@ pub fn inspect(bytes: &[u8]) -> Observed {
         b"/readonly/vendor/firmware_mnt/image/wlanmdsp.mbn" => Path::FirmwareMnt,
         b"/readonly/vendor/firmware/wlanmdsp.mbn" => Path::VendorFirmware,
         b"/readwrite/server_check.txt" => Path::ServerCheck,
+        p if p.windows(7).any(|w| w == b"bdwlan.") => Path::BoardData,
         _ => Path::Unknown,
     };
     let Some(mode) = word(&mut rest) else {

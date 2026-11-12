@@ -25,13 +25,18 @@ use core::{
 use dross_abi::Error;
 use qcom_platform::publication::{Attempt, Owner as PublicationOwner, Publication};
 use spin::Mutex;
+use qcom_mss::assign::{Assignment, Owners as AssignOwners, Range as AssignRange, WLAN_MSA_BASE, WLAN_MSA_BYTES};
 use wcn3990::{
     self as wlan,
     discovery::{Edge, firmware::FirmwareDiscovery},
+    handshake::{Action, Observed as HandshakeObserved, Stage},
     qrtr::Server,
     smem_owner::Epoch,
+    wlfw::MsaRange,
 };
 const SOURCE: u32 = 481;
+/// Time kept after the WLFW start-up deadline for its report and completion checks.
+const HANDSHAKE_MARGIN_NS: u64 = 300_000_000;
 static USED: AtomicBool = AtomicBool::new(false);
 static METADATA: Mutex<Option<Metadata>> = Mutex::new(None);
 static LINK: Mutex<Option<Arc<Session>>> = Mutex::new(None);
@@ -75,6 +80,20 @@ fn admit(tree: &fdt::Fdt<'_>) -> Result<Metadata, Error> {
     {
         return Err(Error::NotSupported);
     }
+    // MSA_INFO offers the one no-map wlan_msa_mem reservation (stock
+    // wlan_fw_region@0x8df00000, mainline wlan-msa@8df00000), as ath10k does.
+    let reserved = tree.find_node("/reserved-memory").ok_or(Error::NotSupported)?;
+    let mut msa = reserved.children().filter(|n| {
+        n.property("no-map").is_some()
+            && n.reg().is_some_and(|mut r| {
+                r.next().is_some_and(|r| {
+                    r.starting_address as u64 == WLAN_MSA_BASE && r.size == Some(WLAN_MSA_BYTES as usize)
+                }) && r.next().is_none()
+            })
+    });
+    if msa.next().is_none() || msa.next().is_some() {
+        return Err(Error::NotSupported);
+    }
     Ok(Metadata {
         rfsa: rfsa::Metadata::admit(tree)?,
     })
@@ -114,6 +133,7 @@ impl Doorbell {
 }
 struct Runtime {
     protocol: FirmwareDiscovery<asset::Module, native_files::Files>,
+    board: asset::Board,
     rfsa: Arc<rfsa::Buffer>,
     claim: Arc<Claim>,
     doorbell: Doorbell,
@@ -361,6 +381,7 @@ pub(crate) fn acquire(
     process: &Arc<Process>,
     authority: &Resource,
     wlan: Arc<Memory>,
+    board: Arc<Memory>,
     backing: Arc<Backing>,
 ) -> Result<Acquisition, Error> {
     if authority.kind != Kind::WlfwDiscovery {
@@ -380,6 +401,7 @@ pub(crate) fn acquire(
         mss.epoch
     };
     let firmware = at("exact immutable wlanmdsp", asset::verify(wlan))?;
+    let board = at("exact immutable board data", asset::verify_board(board))?;
     if USED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -407,6 +429,7 @@ pub(crate) fn acquire(
             publication: Publication::new(),
             runtime: Mutex::new(ManuallyDrop::new(Runtime {
                 protocol: FirmwareDiscovery::new(firmware, files).map_err(convert)?,
+                board,
                 rfsa,
                 claim: claim.clone(),
                 doorbell,
@@ -431,6 +454,11 @@ pub(crate) fn acquire(
         session.publication.quarantine();
         let runtime = session.runtime.lock();
         runtime.claim.poison();
+        if let Some(handshake) = runtime.protocol.handshake() {
+            // Discovery passed; keep the start-up report as the last lines on screen.
+            report(&handshake.observed(), &runtime.protocol.firmware_observed(), Some(error));
+            return Err(error);
+        }
         let observed = runtime.protocol.observed();
         let firmware=runtime.protocol.firmware_observed();
         crate::println!("qcom-wlfw: firmware {:?}",firmware);
@@ -492,6 +520,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
     crate::println!("qcom-wlfw: scoped GLINK478/479 attached; IRQ481 bound");
     runtime.protocol.begin().map_err(convert)?;
     let mut phase = runtime.protocol.state();
+    let mut stage = Stage::Register;
     for _ in 0..1_000_000 {
         session.check_process(&session.process)?;
         at(
@@ -520,20 +549,76 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             rfsa: &inner.rfsa,
             file_deadline: None,
         };
-        if let Some(server) = inner.protocol.poll(&mut edge).map_err(convert)? {
-            crate::println!(
-                "qcom-wlfw: service={:x} instance={:x} node={} port={}",
-                server.service,
-                server.instance,
-                server.address.node,
-                server.address.port
-            );
-            crate::println!(
-                "qcom-wlfw: firmware {:?}",
-                inner.protocol.firmware_observed()
-            );
-            inner.discovered = Some(server);
-            return Ok(());
+        let found = inner.protocol.poll(&mut edge).map_err(convert)?;
+        drop(edge);
+        if inner.discovered.is_none() {
+            if let Some(server) = found {
+                crate::println!(
+                    "qcom-wlfw: service={:x} instance={:x} node={} port={}",
+                    server.service,
+                    server.instance,
+                    server.address.node,
+                    server.address.port
+                );
+                crate::println!(
+                    "qcom-wlfw: firmware {:?}",
+                    inner.protocol.firmware_observed()
+                );
+                inner.discovered = Some(server);
+                let now = crate::time::now_ns();
+                let grant = MsaRange::new(WLAN_MSA_BASE, WLAN_MSA_BYTES as u32).map_err(convert)?;
+                let end = inner.deadline.saturating_sub(HANDSHAKE_MARGIN_NS);
+                inner.protocol.begin_handshake(grant, now, end).map_err(convert)?;
+                crate::println!("wlfw-qmi: start window={}ms", (end.saturating_sub(now)) / 1_000_000);
+                stage = Stage::Register;
+            }
+        } else {
+            if inner.protocol.server() != inner.discovered {
+                crate::println!("wlfw-qmi: WLFW service left during start-up");
+                return Err(Error::PeerClosed);
+            }
+            let now = crate::time::now_ns();
+            // A failure is recorded in the handshake and reported by acquire's error path.
+            let action = inner.protocol.handshake_next(now).map_err(|_| Error::Busy)?;
+            let observed = inner.protocol.handshake().map(|h| h.observed()).unwrap_or_default();
+            if observed.stage != stage {
+                for done in Stage::ALL.into_iter().filter(|s| (stage..observed.stage).contains(s)) {
+                    progress(done, &observed);
+                }
+                stage = observed.stage;
+            }
+            match action {
+                Action::Wait | Action::Send(_) => {}
+                Action::Ready => {
+                    report(&observed, &inner.protocol.firmware_observed(), None);
+                    return Ok(());
+                }
+                Action::Assign(region) => {
+                    let to = if region.secure { AssignOwners::Wlan } else { AssignOwners::WlanCe };
+                    let plan = AssignRange::wlan_msa(region.base, u64::from(region.size))
+                        .and_then(|range| Assignment::new(range, AssignOwners::Hlos, to))
+                        .map_err(mss_error)?;
+                    // SAFETY-relevant order: live MSS, power, watchdog and guard were
+                    // verified this iteration; MSA_READY waits for this receipt.
+                    at(
+                        "MSA assignment",
+                        backend.owned.assign.apply_wlan_msa(&plan, inner.deadline).map_err(mss_error),
+                    )?;
+                    inner.protocol.handshake_mut().ok_or(Error::Busy)?.assigned(region).map_err(convert)?;
+                    continue;
+                }
+                Action::Board(id) => {
+                    let Ok(data) = inner.board.select(id) else {
+                        crate::println!("wlfw-qmi: no exact board data for board_id {id:#x}");
+                        return Err(Error::NotFound);
+                    };
+                    if let Some(name) = wlan::board_data::name(id) {
+                        crate::println!("wlfw-qmi: board data {}", core::str::from_utf8(&name).unwrap_or("?"));
+                    }
+                    inner.protocol.handshake_mut().ok_or(Error::Busy)?.board(data).map_err(convert)?;
+                    continue;
+                }
+            }
         }
         if inner.protocol.state() != phase {
             phase = inner.protocol.state();
@@ -550,6 +635,65 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
         )?;
     }
     Err(Error::TimedOut)
+}
+
+/// One line per completed WLFW start-up step, with the values it produced.
+fn progress(from: Stage, o: &HandshakeObserved) {
+    let ms = crate::time::now_ns().saturating_sub(o.started) / 1_000_000;
+    match from {
+        Stage::Register => crate::println!("wlfw-qmi: ind ok fw_status={:?} t={ms}ms", o.fw_status),
+        Stage::HostCap => crate::println!("wlfw-qmi: host-cap supported={:?}", o.host_cap_supported),
+        Stage::MsaInfo => {
+            for r in o.regions.iter().flatten() {
+                crate::println!("wlfw-qmi: msa {:#x}+{:#x} secure={}", r.base, r.size, r.secure);
+            }
+        }
+        Stage::MsaAssign => crate::println!("wlfw-qmi: msa assigned {}", o.assigned),
+        Stage::MsaReady => crate::println!("wlfw-qmi: msa-ready error={:?}", o.msa_ready_error),
+        Stage::Capabilities => {
+            if let Some(i) = o.identity {
+                crate::println!(
+                    "wlfw-qmi: cap chip={:#x}/{:#x} board={:#x} soc={:x?} fw={:x?}",
+                    i.chip_id,
+                    i.chip_family,
+                    i.board_id,
+                    i.soc_id,
+                    i.fw_version
+                );
+            }
+        }
+        Stage::MsaReadyInd => crate::println!("wlfw-qmi: msa-ready-ind t={ms}ms"),
+        Stage::BoardData => crate::println!(
+            "wlfw-qmi: bdf sent {}/{} tolerated={:?}",
+            o.board_sent,
+            o.board_segments,
+            o.board_tolerated
+        ),
+        Stage::CalReport => crate::println!("wlfw-qmi: cal-report error={:?}", o.cal_error),
+        Stage::FwReadyInd | Stage::Ready => {}
+    }
+}
+/// Final compact result: the last console lines the camera must read.
+fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved, error: Option<Error>) {
+    let ms = crate::time::now_ns().saturating_sub(o.started) / 1_000_000;
+    crate::println!(
+        "wlfw-qmi: sent={} ind msa={} fw={} other={}/{:x?} tftp-bdwlan={} files R{} F{} tftp{}/{}",
+        o.sent,
+        o.msa_ready_ind,
+        o.fw_ready_ind,
+        o.other_indications,
+        o.last_indication,
+        f.board_requests,
+        f.rmtfs_requests,
+        f.rfsa_requests,
+        f.requests,
+        f.rejected
+    );
+    match (error, o.failure) {
+        (None, _) => crate::println!("wlfw-qmi: PASS FW_READY t={ms}ms"),
+        (Some(e), Some((stage, raw))) => crate::println!("wlfw-qmi: FAIL stage={stage:?} raw={raw:?} t={ms}ms ({e:?})"),
+        (Some(e), None) => crate::println!("wlfw-qmi: FAIL stage={:?} {e:?} t={ms}ms", o.stage),
+    }
 }
 
 #[path = "qcom_rmtfs_services.rs"]

@@ -108,6 +108,40 @@ fn assignment_layout_and_fixed_seven_argument_frame() {
     assert_eq!(&s.plan.bytes[208..216], &48u64.to_le_bytes());
 }
 #[test]
+fn wlan_msa_assignment_matches_ath10k_map_msa_permission() {
+    // Linux v6.12 ath10k qmi.c: HLOS -> MSS_MSA RW, WLAN RW, and WLAN_CE RW when nonsecure.
+    let range = Range::wlan_msa(WLAN_MSA_BASE + 0x1000, 0x80000).unwrap();
+    let s = unsafe { Assignment::new(range, Owners::Hlos, Owners::WlanCe).unwrap().seal(0x88000000) }.unwrap();
+    assert_eq!(s.frame, [0x42000c16, 0x1117, 0x88000040, 16, 0x88000000, 0x88000100, 0, 0]);
+    assert_eq!(&s.plan.bytes[..8], &[3, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&s.plan.bytes[64..72], &(WLAN_MSA_BASE + 0x1000).to_le_bytes());
+    assert_eq!(&s.plan.bytes[72..80], &0x80000u64.to_le_bytes());
+    assert_eq!(&s.plan.bytes[128..136], &[15, 0, 0, 0, 6, 0, 0, 0]);
+    assert_eq!(&s.plan.bytes[152..160], &[0x18, 0, 0, 0, 6, 0, 0, 0]);
+    assert_eq!(&s.plan.bytes[176..184], &[0x19, 0, 0, 0, 6, 0, 0, 0]);
+    assert!(s.plan.bytes[184..256].iter().all(|b| *b == 0));
+    assert_eq!(&s.plan.bytes[256..264], &4u64.to_le_bytes());
+    assert_eq!(&s.plan.bytes[264..272], &0x88000080u64.to_le_bytes());
+    assert_eq!(&s.plan.bytes[272..280], &72u64.to_le_bytes());
+    let s = unsafe { Assignment::new(range, Owners::Hlos, Owners::Wlan).unwrap().seal(0x88000000) }.unwrap();
+    assert_eq!(s.frame[5], 0x880000c0);
+    assert_eq!(&s.plan.bytes[152..160], &[0x18, 0, 0, 0, 6, 0, 0, 0]);
+    assert!(s.plan.bytes[176..192].iter().all(|b| *b == 0));
+    assert_eq!(&s.plan.bytes[208..216], &48u64.to_le_bytes());
+    for (base, bytes) in [(WLAN_MSA_BASE - 4096, 8192), (WLAN_MSA_BASE + 0xff000, 8192), (WLAN_MSA_BASE + 1, 4096), (WLAN_MSA_BASE, 0)] {
+        assert_eq!(Range::wlan_msa(base, bytes), Err(Error::Range));
+    }
+    for (r, from, to) in [
+        (range, Owners::Hlos, Owners::Q6),
+        (range, Owners::Wlan, Owners::Hlos),
+        (range, Owners::Hlos, Owners::Shared),
+        (Range::MPSS, Owners::Hlos, Owners::Wlan),
+        (Range::MBA, Owners::Hlos, Owners::WlanCe),
+    ] {
+        assert_eq!(Assignment::new(r, from, to), Err(Error::State));
+    }
+}
+#[test]
 fn assignment_uncertainty_forbids_retry_and_widening() {
     let mut p = unsafe { Protected::fresh_hlos(Range::MBA) };
     p.begin(Owners::Q6).unwrap();

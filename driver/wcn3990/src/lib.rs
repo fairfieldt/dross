@@ -5,6 +5,8 @@ pub mod qmi;
 pub mod qrtr;
 pub mod session;
 pub mod wlfw;
+pub mod handshake;
+pub mod board_data;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -42,6 +44,8 @@ pub mod smem_owner;
 mod smem_owner_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod handshake_tests;
 pub mod transport;
 pub mod discovery;
 pub mod tftp;

@@ -2,11 +2,21 @@
 use crate::{Error, MBA_BASE, MBA_BYTES, MPSS_BASE, MPSS_BYTES, Result};
 pub const HLOS: u32 = 3;
 pub const MSS_MSA: u32 = 15;
+/// QCOM_SCM_VMID_WLAN/WLAN_CE, Linux v6.12 include/linux/firmware/qcom/qcom_scm.h.
+pub const WLAN: u32 = 0x18;
+pub const WLAN_CE: u32 = 0x19;
+/// SDM845 wlan_msa_mem (mainline sdm845.dtsi; stock wlan_fw_region): the only MSA grant.
+pub const WLAN_MSA_BASE: u64 = 0x8df0_0000;
+pub const WLAN_MSA_BYTES: u64 = 0x10_0000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Owners {
     Hlos,
     Q6,
     Shared,
+    /// MSS_MSA+WLAN RW: a secure MSA subregion (ath10k_qmi_map_msa_permission).
+    Wlan,
+    /// MSS_MSA+WLAN+WLAN_CE RW: a nonsecure MSA subregion.
+    WlanCe,
     Quarantined,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,6 +24,7 @@ pub enum Kind {
     Mba,
     Mpss,
     Metadata,
+    WlanMsa,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Range {
@@ -43,6 +54,19 @@ impl Range {
         }
         Ok(Self { kind: Kind::Metadata, base, bytes })
     }
+    /// A WLFW-returned MSA subregion, inside the fixed grant and page aligned.
+    pub fn wlan_msa(base: u64, bytes: u64) -> Result<Self> {
+        let end = base.checked_add(bytes).ok_or(Error::Overflow)?;
+        if bytes == 0
+            || base & 4095 != 0
+            || bytes & 4095 != 0
+            || base < WLAN_MSA_BASE
+            || end > WLAN_MSA_BASE + WLAN_MSA_BYTES
+        {
+            return Err(Error::Range);
+        }
+        Ok(Self { kind: Kind::WlanMsa, base, bytes })
+    }
     pub fn base(self) -> u64 {
         self.base
     }
@@ -53,11 +77,13 @@ impl Range {
 fn overlap(a: u64, b: u64, c: u64, d: u64) -> bool {
     a < d && c < b
 }
-///192 bytes of source/range/destination structures plus32 extended argument
-/// bytes, padded to256. The kernel copies this to private contiguous NC memory.
+/// Source list at 0, range at 64, destinations at 128 and the 32 extended
+/// argument bytes at the next 64-byte boundary (192, or 256 for three WLAN
+/// destinations). The kernel copies this to private contiguous NC memory.
+pub const PLAN_BYTES: usize = 320;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Assignment {
-    pub bytes: [u8; 256],
+    pub bytes: [u8; PLAN_BYTES],
     pub range: Range,
     pub from: Owners,
     pub to: Owners,
@@ -72,9 +98,14 @@ impl Assignment {
         if range.kind != Kind::Mpss && (from == Owners::Shared || to == Owners::Shared) {
             return Err(Error::State);
         }
-        let mut bytes = [0; 256];
+        // MSA is only ever given away from HLOS, as ath10k does before MSA_READY.
+        let wlan = |o| matches!(o, Owners::Wlan | Owners::WlanCe);
+        if (range.kind == Kind::WlanMsa) != (from == Owners::Hlos && wlan(to)) || wlan(from) {
+            return Err(Error::State);
+        }
+        let mut bytes = [0; PLAN_BYTES];
         let mut src_bytes = 0;
-        for vmid in [HLOS, MSS_MSA] {
+        for vmid in VMIDS {
             if contains(from, vmid) {
                 put32(&mut bytes, src_bytes as usize, vmid);
                 src_bytes += 4;
@@ -83,7 +114,7 @@ impl Assignment {
         put64(&mut bytes, 64, range.base);
         put64(&mut bytes, 72, range.bytes);
         let mut dest_bytes = 0;
-        for vmid in [HLOS, MSS_MSA] {
+        for vmid in VMIDS {
             if contains(to, vmid) {
                 let at = 128 + dest_bytes as usize;
                 put32(&mut bytes, at, vmid);
@@ -99,15 +130,22 @@ impl Assignment {
     /// # Safety
     /// `backing` names that actual backing and remains pinned through completion.
     pub unsafe fn seal(mut self, backing: u64) -> Result<Sealed> {
-        if backing == 0 || backing & 63 != 0 || backing.checked_add(256).is_none_or(|v| v > 1u64 << 32) {
+        if backing == 0
+            || backing & 63 != 0
+            || backing.checked_add(PLAN_BYTES as u64).is_none_or(|v| v > 1u64 << 32)
+        {
             return Err(Error::Range);
         }
         // Linux qcom_scm-smc uses the first three args in A2–A4 and args3..6 in A5.
-        put64(&mut self.bytes, 192, self.src_bytes);
-        put64(&mut self.bytes, 200, backing + 128);
-        put64(&mut self.bytes, 208, self.dest_bytes);
-        put64(&mut self.bytes, 216, 0);
-        Ok(Sealed { frame: [0x42000c16, 0x1117, backing + 64, 16, backing, backing + 192, 0, 0], plan: self })
+        let ext = self.extended();
+        put64(&mut self.bytes, ext, self.src_bytes);
+        put64(&mut self.bytes, ext + 8, backing + 128);
+        put64(&mut self.bytes, ext + 16, self.dest_bytes);
+        put64(&mut self.bytes, ext + 24, 0);
+        Ok(Sealed { frame: [0x42000c16, 0x1117, backing + 64, 16, backing, backing + ext as u64, 0, 0], plan: self })
+    }
+    fn extended(&self) -> usize {
+        128 + (self.dest_bytes as usize).div_ceil(64) * 64
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,10 +153,17 @@ pub struct Sealed {
     pub frame: [u64; 8],
     pub plan: Assignment,
 }
+/// Destination order matches ath10k_qmi_map_msa_permission: MSS_MSA, WLAN, WLAN_CE.
+const VMIDS: [u32; 4] = [HLOS, MSS_MSA, WLAN, WLAN_CE];
 fn contains(owners: Owners, vmid: u32) -> bool {
     matches!(
         (owners, vmid),
-        (Owners::Hlos, HLOS) | (Owners::Q6, MSS_MSA) | (Owners::Shared, HLOS) | (Owners::Shared, MSS_MSA)
+        (Owners::Hlos, HLOS)
+            | (Owners::Q6, MSS_MSA)
+            | (Owners::Shared, HLOS)
+            | (Owners::Shared, MSS_MSA)
+            | (Owners::Wlan | Owners::WlanCe, MSS_MSA | WLAN)
+            | (Owners::WlanCe, WLAN_CE)
     )
 }
 fn put32(b: &mut [u8], at: usize, v: u32) {

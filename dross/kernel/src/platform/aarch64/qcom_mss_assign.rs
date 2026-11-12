@@ -19,6 +19,8 @@ pub(super) struct Assignments {
     confirmation_started: bool,
     confirmation_at_q6: bool,
     mba_receipt: Option<MbaWriteReceipt>,
+    /// WLFW MSA subregions given to MSS_MSA/WLAN; never returned to HLOS here.
+    wlan_msa: [Option<Range>; 2],
 }
 /// Private non-forgeable-by-wire receipt from the two definitive fixed MBA
 /// transfers. Expected Owners::Hlos is deliberately not this write authority.
@@ -26,11 +28,12 @@ pub(super) struct MbaWriteReceipt {
     _descriptor: u64,
 }
 
-fn index(kind: Kind) -> usize {
+fn index(kind: Kind) -> Option<usize> {
     match kind {
-        Kind::Mba => 0,
-        Kind::Mpss => 1,
-        Kind::Metadata => 2,
+        Kind::Mba => Some(0),
+        Kind::Mpss => Some(1),
+        Kind::Metadata => Some(2),
+        Kind::WlanMsa => None,
     }
 }
 impl Assignments {
@@ -61,6 +64,7 @@ impl Assignments {
             confirmation_started: false,
             confirmation_at_q6: false,
             mba_receipt: None,
+            wlan_msa: [None; 2],
         })
     }
     /// # Safety
@@ -128,23 +132,60 @@ impl Assignments {
         if self.uncertain {
             return Err(mss::Error::Uncertain);
         }
-        let i = index(request.range.kind);
+        let i = index(request.range.kind).ok_or(mss::Error::State)?;
         let allowed = match request.range.kind {
             Kind::Mba => Range::MBA,
             Kind::Mpss => Range::MPSS,
             Kind::Metadata => self.metadata_range()?,
+            Kind::WlanMsa => return Err(mss::Error::State),
         };
         if request.range != allowed || request.from != self.owners[i] {
             return Err(mss::Error::State);
         }
+        // Rebuild rather than trusting caller-editable serialized bytes/pointers.
+        let exact = Assignment::new(allowed, self.owners[i], request.to)?;
+        self.issue(&exact, deadline_ns)?;
+        self.owners[i] = request.to;
+        Ok(())
+    }
+    /// One WLFW-returned MSA subregion, HLOS -> MSS_MSA+WLAN(+WLAN_CE), as
+    /// ath10k_qmi_map_msa_permission. Each nonoverlapping region is given once;
+    /// the same quarantine applies to any uncertain or failed call.
+    /// Caller verifies the live MSS epoch, power and finite guard first.
+    pub(super) fn apply_wlan_msa(&mut self, request: &Assignment, deadline_ns: u64) -> mss::Result<()> {
+        if self.uncertain {
+            return Err(mss::Error::Uncertain);
+        }
+        let range = request.range;
+        if range.kind != Kind::WlanMsa
+            || request.from != Owners::Hlos
+            || !matches!(request.to, Owners::Wlan | Owners::WlanCe)
+            || self.wlan_msa.iter().flatten().any(|r| {
+                range.base() < r.base() + r.bytes() && r.base() < range.base() + range.bytes()
+            })
+        {
+            return Err(mss::Error::State);
+        }
+        let slot = self
+            .wlan_msa
+            .iter()
+            .position(Option::is_none)
+            .ok_or(mss::Error::State)?;
+        let exact = Assignment::new(Range::wlan_msa(range.base(), range.bytes())?, Owners::Hlos, request.to)?;
+        self.issue(&exact, deadline_ns)?;
+        self.wlan_msa[slot] = Some(range);
+        Ok(())
+    }
+    /// The fixed MP/ASSIGN SMC for an already validated plan. Only a definitive
+    /// zero transport and secure result clears the uncertainty set here.
+    fn issue(&mut self, exact: &Assignment, deadline_ns: u64) -> mss::Result<()> {
         let now = crate::time::now_ns();
         if now >= deadline_ns {
             return Err(mss::Error::Deadline);
         }
-        // Rebuild rather than trusting caller-editable serialized bytes/pointers.
-        let exact = Assignment::new(allowed, self.owners[i], request.to)?;
+        let request = exact;
         let sealed = unsafe {
-            exact.seal(
+            exact.clone().seal(
                 self.descriptor
                     .dma_noncached_physical()
                     .ok_or(mss::Error::Range)?,
@@ -193,7 +234,6 @@ impl Assignments {
                 if frame[1] != 0 {
                     return Err(mss::Error::Remote(frame[1] as i32));
                 }
-                self.owners[i] = request.to;
                 self.uncertain = false;
                 return Ok(());
             }
@@ -209,10 +249,9 @@ impl Assignments {
         self.uncertain = true;
     }
     pub(super) fn owners(&self, kind: Kind) -> Owners {
-        if self.uncertain {
-            Owners::Quarantined
-        } else {
-            self.owners[index(kind)]
+        match index(kind) {
+            Some(i) if !self.uncertain => self.owners[i],
+            _ => Owners::Quarantined,
         }
     }
 }

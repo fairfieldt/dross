@@ -1,0 +1,139 @@
+{
+ "source": "OxygenOS 11.1.2.2 enchilada OTA, modem partition FAT image/ (results/oneplus-6/port-20261111/wifi/modem-extract.json, modem-fat-assets.json)",
+ "selection": "board_id 0xff -> bdwlan.bin, board_id < 0xff -> bdwlan.b%02x (Qualcomm cnss2 cnss_get_bdf_file_name: OnePlusOSS android_kernel_oneplus_sm8150 oneplus/SM8150_Q_10.0 drivers/net/wireless/cnss2/qmi.c BIN_BDF_FILE_NAME/BIN_BDF_FILE_NAME_PREFIX). Other bdwlan.* names in the modem image (102..109, cxo, qor, t0a..t1b) are not reachable by that rule and are not packed.",
+ "bundle": "Concatenation of the files below in this order, each exactly bytes long. Vendor data: kept out of the repository and packed by tools/pack-board-data.py.",
+ "files": [
+  {
+   "board_id": 4,
+   "file": "bdwlan.b04",
+   "bytes": 19152,
+   "sha256": "135247e584335544711359304c83dd0bd750d1d26bf0584eac9ab3bfd2fd2213"
+  },
+  {
+   "board_id": 7,
+   "file": "bdwlan.b07",
+   "bytes": 19152,
+   "sha256": "dac9f223e0cabb36d39ee77ea2c2d213c741f948a1eee3d9cfbb39e28f30a463"
+  },
+  {
+   "board_id": 9,
+   "file": "bdwlan.b09",
+   "bytes": 19152,
+   "sha256": "1e342ef53a7819df624e921f715455c30ea35cb7402b3cad5f7d60e213d2cd38"
+  },
+  {
+   "board_id": 10,
+   "file": "bdwlan.b0a",
+   "bytes": 19152,
+   "sha256": "f65f63a900d2355a382e81f25d6d2e7bd5f07e9279ebf0bb81900c92941d618e"
+  },
+  {
+   "board_id": 11,
+   "file": "bdwlan.b0b",
+   "bytes": 19152,
+   "sha256": "d7889f56cbbe042d94fd8e2ad1b0a34c443b145fcd575438c70e4b4f84ca2d7a"
+  },
+  {
+   "board_id": 13,
+   "file": "bdwlan.b0d",
+   "bytes": 19152,
+   "sha256": "84e65184b8ec6891e3ea3adec5825624958a85a90012bc605b313da35c705c54"
+  },
+  {
+   "board_id": 14,
+   "file": "bdwlan.b0e",
+   "bytes": 19152,
+   "sha256": "ce193f4ece40fd240f30d1c30769cda2858709a98245539c72d6b47e900ebac3"
+  },
+  {
+   "board_id": 15,
+   "file": "bdwlan.b0f",
+   "bytes": 19152,
+   "sha256": "c2d24f37737fa4aa052508c6ea2d690401d12f02b74b593b55e5f8ef8ca1a1bc"
+  },
+  {
+   "board_id": 20,
+   "file": "bdwlan.b14",
+   "bytes": 19152,
+   "sha256": "ae22dc067f4c43cc3b1553cb4c36e64ea3bd18fff7a818fa83e72d9075658745"
+  },
+  {
+   "board_id": 21,
+   "file": "bdwlan.b15",
+   "bytes": 19152,
+   "sha256": "2ff2a928cad0d9a5b826b93208eefee2ddd257b73a1b177c0f441ae2d88d81ab"
+  },
+  {
+   "board_id": 48,
+   "file": "bdwlan.b30",
+   "bytes": 19152,
+   "sha256": "dac9f223e0cabb36d39ee77ea2c2d213c741f948a1eee3d9cfbb39e28f30a463"
+  },
+  {
+   "board_id": 49,
+   "file": "bdwlan.b31",
+   "bytes": 19152,
+   "sha256": "84e65184b8ec6891e3ea3adec5825624958a85a90012bc605b313da35c705c54"
+  },
+  {
+   "board_id": 50,
+   "file": "bdwlan.b32",
+   "bytes": 19152,
+   "sha256": "ce193f4ece40fd240f30d1c30769cda2858709a98245539c72d6b47e900ebac3"
+  },
+  {
+   "board_id": 51,
+   "file": "bdwlan.b33",
+   "bytes": 19152,
+   "sha256": "1e342ef53a7819df624e921f715455c30ea35cb7402b3cad5f7d60e213d2cd38"
+  },
+  {
+   "board_id": 52,
+   "file": "bdwlan.b34",
+   "bytes": 19152,
+   "sha256": "05d9e85445b4acdb64fdcd4d503f3e879d7aae139acdb13ed8bcac82e6bd5a67"
+  },
+  {
+   "board_id": 53,
+   "file": "bdwlan.b35",
+   "bytes": 19152,
+   "sha256": "476f9102deae70304ba1d69649e9acb1b4eea986796e5988170748754a9b9739"
+  },
+  {
+   "board_id": 54,
+   "file": "bdwlan.b36",
+   "bytes": 19152,
+   "sha256": "5a776922cc0f4c5d6804264b3bcbe6ceff5169fadfb9854007ad709be9468207"
+  },
+  {
+   "board_id": 55,
+   "file": "bdwlan.b37",
+   "bytes": 19152,
+   "sha256": "476f9102deae70304ba1d69649e9acb1b4eea986796e5988170748754a9b9739"
+  },
+  {
+   "board_id": 56,
+   "file": "bdwlan.b38",
+   "bytes": 19152,
+   "sha256": "997f4f215d0cca619df3eb1d210fc1cfc1e1a9089e2aee553deefaee3655a515"
+  },
+  {
+   "board_id": 61,
+   "file": "bdwlan.b3d",
+   "bytes": 19152,
+   "sha256": "fb9c92564fe0fcf12c53b9a771a94604793aa185c91ed1aadf6262d166486d3a"
+  },
+  {
+   "board_id": 63,
+   "file": "bdwlan.b3f",
+   "bytes": 19152,
+   "sha256": "591b992facbd4f9338381daf8c3bc52dd490d5ed611f73ab11e0b891cb765bc7"
+  },
+  {
+   "board_id": 255,
+   "file": "bdwlan.bin",
+   "bytes": 19152,
+   "sha256": "a46790bc201026e8f38a19f3acd749640b54b73d14e09287659a647b9cc3ee8e"
+  }
+ ]
+}
