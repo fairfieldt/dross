@@ -7,12 +7,18 @@ pub const CHECK: u64 = 1;
 pub const INFO: u64 = 2;
 pub const WORD: u64 = 3;
 pub const FAULT: u64 = 4;
-/// Dormant fixed DenyOnly continuation; no address/value or deadline operand.
+/// Fixed DenyOnly continuation; no address/value or deadline operand.
+/// Callable by the bound factory owner. Production callers do not invoke it;
+/// this is caller dormancy, not a native NotSupported enforcement gate.
 pub const TOPOLOGY: u64 = 5;
 /// Cached topology words only; never live validity. argument/floor0.
 /// index0 chip,1 EROM pointer,2 raw count,3 reread count,4 wrapper-valid bits,
 /// 5 transport-complete (not policy validity),6..13 CR4/D11[0..3] IOCTL/reset,
 /// 14.. raw EROM then reread EROM. Partial words survive failed attempts.
+/// 0x10000..0x10005 last BAR sample: page,offset,raw-present,raw,validation,
+/// error status. Validation:0pending,1valid,2failed. Failed raw is diagnostic
+/// only and never feeds parsing/qualification. Error status is a signed ABI
+/// Error represented as u64; zero when no validation error was recorded.
 pub const TOPOLOGY_WORD: u64 = 6;
 pub const EPOCH: u64 = 1;
 pub const MAX_RUN_NS: u64 = 2_000_000_000;

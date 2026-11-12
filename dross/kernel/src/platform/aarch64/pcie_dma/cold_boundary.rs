@@ -58,17 +58,43 @@ pub struct Evidence {
     pub raw: [u32; 40],
     pub attempted: usize,
 }
+/// A loaded BAR word is diagnostic before its post-access guards succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleValidation { Pending, Valid, Failed(Error) }
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub read: TopologyRead,
+    pub raw: Option<u32>,
+    pub validation: SampleValidation,
+}
+impl Sample {
+    fn word(&self,index:u64)->Result<u64,Error>{
+        Ok(match index {
+            0x10000=>self.read.page.address() as u64,
+            0x10001=>self.read.offset as u64,
+            0x10002=>u64::from(self.raw.is_some()),
+            0x10003=>self.raw.unwrap_or(0) as u64,
+            0x10004=>match self.validation{SampleValidation::Pending=>0,SampleValidation::Valid=>1,SampleValidation::Failed(_)=>2},
+            0x10005=>match self.validation{SampleValidation::Failed(e)=>e as u64,_=>0},
+            _=>return Err(Error::OutOfRange),
+        })
+    }
+}
 /// Cached observations, including a failed prefix. No passive-state inference.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TopologyEvidence {
     pub chip:u32, pub pointer:u32,
     pub raw:alloc::vec::Vec<u32>, pub audit:alloc::vec::Vec<u32>,
     pub qualified:Option<super::cold_topology::Qualified>,
     pub wrappers:[(u32,u32);4], pub wrapper_valid:u8, pub complete:bool,
+    pub sample:Option<Sample>,
 }
 impl TopologyEvidence {
-    fn new()->Self{Self{chip:0,pointer:0,raw:alloc::vec::Vec::new(),audit:alloc::vec::Vec::new(),qualified:None,wrappers:[(0,0);4],wrapper_valid:0,complete:false}}
+    fn new()->Self{Self{chip:0,pointer:0,raw:alloc::vec::Vec::new(),audit:alloc::vec::Vec::new(),qualified:None,wrappers:[(0,0);4],wrapper_valid:0,complete:false,sample:None}}
     pub fn word(&self,index:u64)->Result<u64,Error>{
+        if (0x10000..=0x10005).contains(&index) {
+            return self.sample.ok_or(Error::NotFound)?.word(index);
+        }
         match index {
             0=>Ok(self.chip as u64),1=>Ok(self.pointer as u64),2=>Ok(self.raw.len()as u64),
             3=>Ok(self.audit.len()as u64),4=>Ok(self.wrapper_valid as u64),5=>Ok(self.complete as u64),
@@ -97,6 +123,7 @@ struct State<I> {
     finished: bool,
     topology_started: bool,
     topology_capture: Option<TopologyEvidence>,
+    topology_sample: Option<Sample>,
 }
 pub struct Controller<I> {
     state: IrqMutex<State<I>>,
@@ -118,6 +145,7 @@ impl<I: Io> Controller<I> {
                 finished: false,
                 topology_started: false,
                 topology_capture: None,
+                topology_sample: None,
             }),
             scope,
         }
@@ -144,7 +172,13 @@ impl<I: Io> Controller<I> {
         false
     }
     pub fn topology_word(&self,index:u64)->Result<u64,Error>{
-        self.state.lock().topology_capture.as_ref().ok_or(Error::NotFound)?.word(index)
+        let s=self.state.lock();
+        if (0x10000..=0x10005).contains(&index){
+            // The last load is cached before post-validation, independently
+            // of normal capture completion. Pending is diagnostic only.
+            return s.topology_sample.ok_or(Error::NotFound)?.word(index);
+        }
+        s.topology_capture.as_ref().ok_or(Error::NotFound)?.word(index)
     }
     pub fn evidence(&self) -> Option<Evidence> {
         self.state.lock().event
@@ -424,24 +458,40 @@ impl<I: Io> Controller<I> {
     fn topology_access(&self,c:&ColdContext,read:TopologyRead)->Result<u32,Error>{
         let mut s=self.state.lock();
         if !Self::matches(&s,c)||!s.topology_started {return Err(Error::AccessDenied)}
-        Self::tick(&mut s,self.scope)?;
-        let selected=Self::read(&mut s,self.scope,Register::Config(0x100,0x80))?;
-        if selected!=read.page.address() {s.closed=true;return Err(Error::Busy)}
-        Self::tick(&mut s,self.scope)?;
-        let raw=match s.io.topology_read(read){Ok(v)=>v,Err(e)=>{s.closed=true;return Err(e)}};
-        Self::tick(&mut s,self.scope)?;
-        if Self::read(&mut s,self.scope,Register::Config(0x100,0x80))?!=read.page.address(){s.closed=true;return Err(Error::Busy)}
-        Ok(raw)
+        s.topology_sample=Some(Sample{read,raw:None,validation:SampleValidation::Pending});
+        let result=(||{
+            // Time/closure alone cannot make ECAM/BAR loads safe. Recheck the
+            // fixed power/link/BAR and all-stream deny policy for every access.
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),read.page.address(),u32::MAX)?;
+            Self::tick(&mut s,self.scope)?;
+            let raw=s.io.topology_read(read)?;
+            // Publish the returned raw value BEFORE any fallible post-check.
+            // Only Ok below may feed the parser or qualified observations.
+            s.topology_sample.as_mut().unwrap().raw=Some(raw);
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),read.page.address(),u32::MAX)?;
+            Ok(raw)
+        })();
+        s.topology_sample.as_mut().unwrap().validation=match result{
+            Ok(_)=>SampleValidation::Valid,
+            Err(e)=>{s.closed=true;SampleValidation::Failed(e)},
+        };
+        result
     }
     fn topology_select(&self,c:&ColdContext,page:Page)->Result<(),Error>{
         let mut s=self.state.lock();
         if !Self::matches(&s,c)||!s.topology_started{return Err(Error::AccessDenied)}
-        Self::guard(&mut s,self.scope,true)?;
-        Self::tick(&mut s,self.scope)?;
-        // Only selector configuration stores; no BAR/core store exists here.
-        if let Err(e)=s.io.topology_select(page){s.closed=true;return Err(e)}
-        Self::tick(&mut s,self.scope)?;
-        Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),page.address(),u32::MAX)
+        let result=(||{
+            Self::guard(&mut s,self.scope,true)?;
+            Self::tick(&mut s,self.scope)?;
+            // Only selector configuration stores; no BAR/core store exists here.
+            s.io.topology_select(page)?;
+            Self::guard(&mut s,self.scope,true)?;
+            Self::expect(&mut s,self.scope,Register::Config(0x100,0x80),page.address(),u32::MAX)
+        })();
+        if result.is_err(){s.closed=true;}
+        result
     }
     /// Single fixed continuation. Every individual access reacquires the close
     /// gate; parsing and allocation run with IRQ/FIQ restored. Scope poison is
@@ -449,8 +499,13 @@ impl<I: Io> Controller<I> {
     pub fn topology(&self,c:&ColdContext,not_before:u64)->Result<(TopologyEvidence,u64),Error>{
         use super::cold_topology as topology;
         let mut capture=TopologyEvidence::new();
-        capture.raw.try_reserve_exact(topology::MAX_WORDS).map_err(|_|Error::NoMemory)?;
-        capture.audit.try_reserve_exact(topology::MAX_WORDS).map_err(|_|Error::NoMemory)?;
+        let mut retained=TopologyEvidence::new();
+        // Reserve BOTH copies fallibly before collecting unique observations.
+        // No allocation or cloning is permitted on the evidence-publication tail.
+        for copy in [&mut capture,&mut retained]{
+            copy.raw.try_reserve_exact(topology::MAX_WORDS).map_err(|_|Error::NoMemory)?;
+            copy.audit.try_reserve_exact(topology::MAX_WORDS).map_err(|_|Error::NoMemory)?;
+        }
         {
             let mut s=self.state.lock();
             if !Self::matches(&s,c)||s.step!=49||!s.finished||s.topology_started{return Err(Error::AccessDenied)}
@@ -496,9 +551,19 @@ impl<I: Io> Controller<I> {
             capture.complete=true;
             Ok(s.last.unwrap())
         })();
-        // Allocate the bounded evidence copy with IRQ/FIQ restored.
-        let retained=capture.clone();
+        // All source vectors are bounded by MAX_WORDS and both destinations
+        // were reserved before the first observation. Extend cannot allocate.
+        retained.chip=capture.chip;
+        retained.pointer=capture.pointer;
+        retained.qualified=capture.qualified;
+        retained.wrappers=capture.wrappers;
+        retained.wrapper_valid=capture.wrapper_valid;
+        retained.complete=capture.complete;
+        retained.raw.extend_from_slice(&capture.raw);
+        retained.audit.extend_from_slice(&capture.audit);
         let mut s=self.state.lock();
+        capture.sample=s.topology_sample;
+        retained.sample=s.topology_sample;
         if result.is_err(){s.closed=true;}
         s.topology_capture=Some(retained);
         result.map(|watermark|(capture,watermark))
