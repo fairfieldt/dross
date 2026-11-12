@@ -12,14 +12,16 @@ Payloads without the marker keep the RAM guard behaviour exactly.
 """
 MARKER = 'dross.installed=1\n'
 GATE_MS = 5000
-PRODUCT = 'm1n1 uartproxy dross-installed '
-VERSION = 'dross-installed-usb-gate-v2'
+# m1n1 sends at most 62 bytes of a descriptor (DWC3_EP0_MAX_DESC_LEN): 30 UTF-16 characters. A longer name is cut
+# off and macOS drops it, as the first hardware test of this gate showed.
+PRODUCT = 'm1n1 uartproxy dross-gate'
+VERSION = 'dross-installed-usb-gate-v3'
 ASAHI_STAGE1 = 'm1n1 uartproxy v1.6.1'
 
 
 def installed_proxy(description):
     """The installed proxy: Asahi's v1.6.1 stage 1, or this gate with a development host attached."""
-    return description == ASAHI_STAGE1 or (description or '').startswith(PRODUCT)
+    return description in (ASAHI_STAGE1, PRODUCT)
 
 USB_C = r'''
 /* DROSS-INSTALLED-V1: wait for a USB host to configure a device port. */
@@ -83,7 +85,7 @@ def patch_sources(sources):
     dwc3 = _replace_once(dwc3, 'static const struct usb_string_descriptor str_product =\n',
                          'bool dross_installed_stage = false;\n'
                          'static const struct usb_string_descriptor str_product_installed =\n'
-                         '    make_usb_string_descriptor("%s" BUILD_TAG);\n'
+                         '    make_usb_string_descriptor("%s");\n'
                          'static const struct usb_string_descriptor str_product =\n' % PRODUCT,
                          'product string')
     dwc3 = _replace_once(dwc3, '            *descriptor = &str_product;\n            *descriptor_len = str_product.bLength;\n',
