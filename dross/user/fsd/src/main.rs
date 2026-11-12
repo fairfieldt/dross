@@ -427,6 +427,20 @@ unsafe extern "C" fn fsd_integrity(file: *const core::ffi::c_char, line: u32) {
         .unwrap_or("unknown");
     println!("metadata checksum failed at {}:{}", file, line);
 }
+/// A filesystem UUID in its text form, as the superblock stores it.
+fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let digits: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
+    if digits.len() != 32 {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    for (i, pair) in digits.as_chunks::<2>().0.iter().enumerate() {
+        let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        uuid[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(uuid)
+}
+
 fn check(code: i32) -> Result<(), i64> {
     let code = if code == 0 {
         unsafe { lwext4::oscar_error() }
@@ -1416,26 +1430,40 @@ fn main(boot: Handle) -> i32 {
     if disk.start % disk.block_size as u64 != 0 || disk.len % disk.block_size as u64 != 0 {
         return 1;
     }
-    if let Some(expected) = b.value("uuid") {
-        let expected: Vec<_> = expected.bytes().filter(|b| *b != b'-').collect();
-        let mut uuid = [0u8; 16];
-        if expected.len() != 32 {
+    // `%format=1` makes a new filesystem on a writable device that has none, with the expected `%uuid`; a device
+    // with any filesystem on it is refused by oscar_format itself.
+    if b.value("format") == Some("1") {
+        let mut superblock = [0u8; 1024];
+        if disk.start.checked_add(1024).is_none_or(|at| disk.read_disk(at, &mut superblock).is_err()) {
             return 1;
         }
-        for (i, pair) in expected.as_chunks::<2>().0.iter().enumerate() {
-            let digit = |b: u8| -> Option<u8> {
-                match b {
-                    b'0'..=b'9' => Some(b - b'0'),
-                    b'a'..=b'f' => Some(b - b'a' + 10),
-                    b'A'..=b'F' => Some(b - b'A' + 10),
-                    _ => None,
-                }
-            };
-            let (Some(a), Some(b)) = (digit(pair[0]), digit(pair[1])) else {
+        if superblock[56..58] != [0x53, 0xef] {
+            let Some(uuid) = b.value("uuid").and_then(parse_uuid) else {
+                println!("format: needs %uuid");
                 return 1;
             };
-            uuid[i] = a << 4 | b;
+            if b.value("writable") != Some("1") {
+                println!("format: needs %writable=1");
+                return 1;
+            }
+            let label = b"dross-data\0";
+            let (block_size, blocks) = (disk.block_size, disk.len / disk.block_size as u64);
+            DISK.store(&mut disk as *mut Disk, Ordering::Relaxed);
+            let result = check(unsafe { lwext4::oscar_format(block_size as u32, blocks, label.as_ptr().cast(), uuid.as_ptr()) });
+            DISK.store(core::ptr::null_mut(), Ordering::Relaxed);
+            match result {
+                Ok(()) => println!("format: new ext4 filesystem 'dross-data' on {} blocks", blocks),
+                Err(e) => {
+                    println!("format: {e}");
+                    return 1;
+                }
+            }
         }
+    }
+    if let Some(expected) = b.value("uuid") {
+        let Some(uuid) = parse_uuid(expected) else {
+            return 1;
+        };
         let mut superblock = [0u8; 1024];
         if disk
             .start
