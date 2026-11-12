@@ -163,6 +163,20 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+fn batch_end(draws: &[[u32; 12]], first: usize) -> usize {
+    let mut end = first;
+    let mut work = 0;
+    while end < draws.len() && end - first < 64 {
+        let d = draws[end];
+        if work + d[2] * d[3] > 1024 * 1024 {
+            break;
+        }
+        work += d[2] * d[3];
+        end += 1;
+    }
+    end
+}
+
 pub struct Renderer {
     gpu: Gpu,
     pipeline: wgpu::ComputePipeline,
@@ -171,6 +185,7 @@ pub struct Renderer {
     readback: wgpu::Buffer,
     width: u32,
     height: u32,
+    pub max_submission_ns: u128,
 }
 impl Renderer {
     pub fn new(gpu: Gpu, width: u32, height: u32) -> Result<Self> {
@@ -260,9 +275,11 @@ impl Renderer {
             readback,
             width,
             height,
+            max_submission_ns: 0,
         })
     }
     pub fn render(&mut self, frame: &Frame) -> Result<Vec<u32>> {
+        self.max_submission_ns = 0;
         frame.check()?;
         ensure!(
             (frame.width, frame.height) == (self.width, self.height),
@@ -318,16 +335,7 @@ impl Renderer {
         });
         let mut first = 0;
         while first < frame.draws.len() {
-            let mut end = first;
-            let mut work = 0;
-            while end < frame.draws.len() && end - first < 64 {
-                let d = frame.draws[end];
-                if work + d[2] * d[3] > 1024 * 1024 {
-                    break;
-                }
-                work += d[2] * d[3];
-                end += 1;
-            }
+            let end = batch_end(&frame.draws, first);
             let mut encoder = device.create_command_encoder(&Default::default());
             for i in first..end {
                 // Separate passes give overlapping draws a storage dependency.
@@ -337,12 +345,15 @@ impl Renderer {
                 let d = frame.draws[i];
                 pass.dispatch_workgroups(d[2].div_ceil(8), d[3].div_ceil(8), 1);
             }
+            let started = std::time::Instant::now();
             self.gpu.wait(self.gpu.queue.submit([encoder.finish()]));
+            self.max_submission_ns = self.max_submission_ns.max(started.elapsed().as_nanos());
             first = end;
         }
         let size = u64::from(self.width) * u64::from(self.height) * 4;
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&self.output, 0, &self.readback, 0, size);
+        let started = std::time::Instant::now();
         let submission = self.gpu.queue.submit([encoder.finish()]);
         let (send, recv) = std::sync::mpsc::channel();
         self.readback
@@ -351,6 +362,7 @@ impl Renderer {
                 let _ = send.send(r);
             });
         self.gpu.wait(submission);
+        self.max_submission_ns = self.max_submission_ns.max(started.elapsed().as_nanos());
         recv.recv_timeout(std::time::Duration::from_millis(500))??;
         let data = self.readback.slice(..).get_mapped_range()?;
         let result = data
@@ -474,6 +486,36 @@ mod tests {
         f.fill(f.bounds(), 2);
         assert_eq!(replay(&f), [2]);
     }
+    #[test]
+    fn full_size_scenes_partition_into_bounded_ordered_submissions() {
+        for (w, h) in [(1, 1), (4096, 4096), (513, 337), (4095, 4095)] {
+            let mut frame = Frame::new(w, h).unwrap();
+            for _ in 0..3 {
+                frame.desktop(0x123456);
+            }
+            let mut first = 0;
+            let mut visited = Vec::new();
+            while first < frame.draws.len() {
+                let end = batch_end(&frame.draws, first);
+                assert!(end > first && end - first <= 64);
+                assert!(
+                    frame.draws[first..end]
+                        .iter()
+                        .map(|d| u64::from(d[2]) * u64::from(d[3]))
+                        .sum::<u64>()
+                        <= 1024 * 1024
+                );
+                for i in first..end {
+                    let d = frame.draws[i];
+                    assert!(d[2] <= 4096 && d[3] <= 64);
+                    visited.push(i);
+                }
+                first = end;
+            }
+            assert_eq!(visited, (0..frame.draws.len()).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn shader_parses_and_validates_without_a_gpu() {
         let module = naga::front::wgsl::parse_str(SHADER).unwrap();

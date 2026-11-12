@@ -1428,6 +1428,42 @@ mod seat_tests {
         assert_eq!(pixels, [0x3ff00000, 0x000ffc00, 0x000003ff, 0xdead_beef]);
     }
 
+    #[test]
+    fn completed_rgb_frames_publish_exact_ten_bit_words_and_preserve_padding() {
+        // Independent golden conversion, through the actual adapter used by
+        // both cohort compositors. This is ordinary host RAM, never scanout.
+        let (width, height, stride) = (257usize, 3usize, 263usize);
+        let mut canvas = Canvas::new(width as u32, height as u32).unwrap();
+        for (i,p) in canvas.pixels_mut().iter_mut().enumerate() {
+            *p = 0xa500_0000 | ((i as u32 * 7919) & 0xff_ffff);
+        }
+        let mut storage = vec![0xdead_beef; stride * height];
+        let mut display = Display {
+            notify: Handle(0), frames: HeldFrames::default(), present: None,
+            offset: 0, bytes: (storage.len()*4) as u64, at: storage.as_mut_ptr(),
+            stride, format: bootinfo::PixelFormat::Bgr10,
+            width: width as u32, height: height as u32, scale: 1,
+        };
+        for _ in 0..2 {
+            display.present_pixels(canvas.pixels(),width as u32);
+            for y in 0..height { for x in 0..stride {
+                let expected = if x < width {
+                    let p = canvas.pixels()[y*width+x];
+                    let expand = |v: u32| ((v&255)*4) + ((v&255)/64);
+                    (expand(p>>16)<<20) | (expand(p>>8)<<10) | expand(p)
+                } else { 0xdead_beef };
+                assert_eq!(storage[y*stride+x],expected);
+            }}
+            canvas.fill(Rect::new(-2,1,20,4),0x1f7fdf);
+        }
+        let expected = storage.clone();
+        storage.fill(0xdead_beef);
+        display.present_damage(&canvas,&[canvas.bounds()]);
+        // present_damage and present_pixels must use the same conversion.
+        // Recompute after the second fill, which is idempotent.
+        assert_eq!(storage,expected);
+    }
+
     use super::*;
     #[test]
     fn frame_done_waits_for_the_scene_on_a_render_thread_only() {
