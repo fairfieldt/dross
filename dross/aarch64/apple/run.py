@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from held_observation import admit as admit_observed
+from observed_reset_qualification import admit as admit_observed_reset
 from restart_qualification import admit as admit_restart
 from urgent_low_qualification import admit as admit_urgent, MARKER as URGENT_MARKER
 
@@ -34,6 +35,7 @@ def main():
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control build manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='exact ELF bound to the LOW/control Image')
     parser.add_argument('--agx-held-observation', type=Path, help='exact held-only wired observation manifest')
+    parser.add_argument('--agx-observed-reset',type=Path,help='exact inhibited observed reset/control manifest')
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
@@ -50,10 +52,11 @@ def main():
         if not path.is_file():
             parser.error(f'Missing input: {path}')
     try:
-        if sum(bool(v) for v in [args.urgent_low_qualification,args.restart_qualification,args.agx_held_observation])>1:
+        if sum(bool(v) for v in [args.urgent_low_qualification,args.restart_qualification,args.agx_held_observation,args.agx_observed_reset])>1:
             raise ValueError('Qualification profiles cannot be combined')
         urgent = admit_urgent(args.image, args.initrd, args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
-        qualification = admit_restart(args.image, args.initrd, args.restart_qualification, args.runtime)
+        observed_reset=admit_observed_reset(args.image,args.initrd,args.agx_observed_reset,args.runtime)
+        qualification = admit_restart(args.image, args.initrd, args.restart_qualification, args.runtime) if not observed_reset else None
         observation = admit_observed(args.image,args.initrd,args.agx_held_observation,args.runtime)
     except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
@@ -78,6 +81,7 @@ def main():
         'requested_runtime_seconds': args.runtime,
         'restart_qualification': qualification,
         'agx_held_observation': observation,
+        'agx_observed_reset': observed_reset,
         'urgent_low_qualification': urgent,
         'camera_capture_enabled': not args.no_camera,
         'observation_grace_seconds': RECOVERY_GRACE_SECONDS,
@@ -98,6 +102,7 @@ def main():
         command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
         if args.runtime: command += ['--runtime', str(args.runtime)]
         if args.restart_qualification: command += ['--restart-qualification', args.restart_qualification.resolve()]
+        if args.agx_observed_reset: command += ['--agx-observed-reset',args.agx_observed_reset.resolve()]
         if args.agx_held_observation: command += ['--agx-held-observation',args.agx_held_observation.resolve()]
         if args.urgent_low_qualification: command += ['--urgent-low-qualification', args.urgent_low_qualification.resolve(), '--urgent-low-elf', args.urgent_low_elf.resolve()]
         if args.initrd: command += ['--initrd', args.initrd.resolve()]

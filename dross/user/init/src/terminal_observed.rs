@@ -7,6 +7,8 @@ use core::mem::ManuallyDrop;
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, owned::Process, sys};
 use powerd::retained::{self, Reply, Request, Route, Status};
 pub const CONF: &str = include_str!("observed-held.conf");
+const RESET_CONF: &str = include_str!("observed-reset.conf");
+const CONTROL_CONF: &str = include_str!("observed-reset-control.conf");
 const NAMES: [&str; 14] = [
     "apple-smc",
     "powerd",
@@ -42,6 +44,7 @@ struct Owner {
     agx: Handle,
     child: Option<Handle>,
     blocked: bool,
+    reset: bool,
     launched: u16,
     ready: bool,
     epoch: Option<u64>,
@@ -60,11 +63,12 @@ pub fn active() -> bool {
 pub fn initialize(b: &Bootstrap, conf: &str) {
     if !conf
         .split_whitespace()
-        .any(|v| v == "%qualification-profile=agx-observed-held-v1")
+        .any(|v| matches!(v,"%qualification-profile=agx-observed-held-v1"|"%qualification-profile=agx-observed-reset-after-seal-v1"))
     {
         return;
     }
-    let mut blocked = conf != CONF
+    let reset=conf==RESET_CONF || conf==CONTROL_CONF;
+    let mut blocked = (conf != CONF && !reset)
         || b.value_u64("apple-smc-chip") != Some(0x8112)
         || b.value("apple-smc-board") != Some("apple,j413")
         || b.handle("module/unixd").is_none()
@@ -110,6 +114,7 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
             agx,
             child: Some(child),
             blocked,
+            reset,
             launched: 0,
             ready: false,
             epoch: None,
@@ -206,6 +211,7 @@ pub fn before_launch(args: &Args, pci: Option<Handle>) -> bool {
         // These independent checks forbid actuator/delegated launcher authority
         // even if a modified config still contains the reserved profile token.
         if args.handles.iter().any(|(n, _)| {
+            if o.reset && ((program=="apple-smc" && n=="restart") || (program=="powerd" && n=="sealed-smc-restart")) {return false;}
             matches!(
                 n.as_str(),
                 "restart"

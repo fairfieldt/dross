@@ -7,6 +7,7 @@
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use dross_abi::{rights, vm};
+use apple_smc::restart::{Action,Command,Completion,Fault,Source};
 use dross_rt::{
     Error, Handle,
     bootstrap::{self, Bootstrap, Builder},
@@ -57,9 +58,49 @@ fn text(h: Handle) -> String {
     let b = unsafe { core::slice::from_raw_parts(at as *const u8, n as usize) };
     String::from_utf8(b[..b.iter().position(|v| *v == 0).unwrap_or(b.len())].into()).unwrap()
 }
+struct Model<'a> {
+    report: Handle,
+    case: &'a str,
+    count: usize,
+    deadline: Option<u64>,
+}
+impl Source for Model<'_> {
+    fn now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn transaction(&mut self, command: Command, deadline: u64) -> Result<Completion, Fault> {
+        assert!(sys::clock() < deadline);
+        if let Some(old) = self.deadline {
+            assert_eq!(old, deadline)
+        }
+        self.deadline = Some(deadline);
+        let (action, marker, payload) = match self.count {
+            0 => (Action::Metadata, b'M', None),
+            1 => (Action::Warning, b'W', Some(*b"tser")),
+            2 => (Action::Restart, b'R', Some(*b"arhp")),
+            _ => panic!("SMC model replay"),
+        };
+        assert_eq!(command.action(), action);
+        assert_eq!(command.payload(), payload);
+        self.count += 1;
+        send(self.report, &[marker]);
+        if self.case == "smc-failure" {
+            return Err(Fault::Firmware(1));
+        }
+        if self.case == "smc-late" {
+            sleep(2200);
+            return Err(Fault::Deadline);
+        }
+        Ok(if action == Action::Metadata {
+            Completion::Metadata([4, b'c', b'h', b'8', b'*', 0x40])
+        } else {
+            Completion::Written
+        })
+    }
+}
 fn actor(b: Bootstrap) -> i32 {
     let role=b.value("program").unwrap();
-    assert!(b.handle("restart").is_none() && b.handle("sealed-smc-restart").is_none());
+    assert!(b.handle("sealed-smc-restart").is_none());
     if role=="apple-watchdog" {assert_eq!(b.value("seconds"),Some("0"));}
     if role=="apple-smc" {
         let report=b.handle("mailbox").unwrap();
@@ -69,8 +110,15 @@ fn actor(b: Bootstrap) -> i32 {
         if matches!(case.as_slice(),b"malformed-supervisor"|b"supervisor-peer-loss") {
             send(b.handle("power").unwrap(),&case);
         }
+        let case_name=core::str::from_utf8(&case).unwrap();
+        let mut service=b.handle("restart").map(|h|apple_smc::restart::Service::new(h).unwrap());
+        let mut model=Model{report,case:case_name,count:0,deadline:None};
         // State polling is allowed; SRQ1/MBSE is never permitted on this graph.
         loop {
+            if let Some(service)=&mut service {
+                service.step(&mut model);
+                if service.consumed(){park();}
+            }
             let mut bytes=[0;128];
             match sys::channel_read(b.handle("power").unwrap(),&mut bytes,&mut [],0) {
                 Ok((n,0))=>assert_ne!(&bytes[..n.min(4)],b"SRQ1"),
@@ -179,13 +227,17 @@ fn main(boot: Handle) -> i32 {
         Some(_)=>return actor(b),
         None=>{},
     }
-    let case=text(b.handle("module/case").unwrap());let case=case.trim();
+    let full=text(b.handle("module/case").unwrap());let full=full.trim();
+    let reset=full=="reset" || full.starts_with("reset-");
+    let case=if full=="reset"{"positive"}else if full=="reset-control"{"control"}else{full.strip_prefix("reset-").unwrap_or(full)};
     let system=b.handle("resource/system").unwrap();
     let own=b.handle("module/model").unwrap();
     let (smc_report,mail)=sys::channel_create().unwrap();
     let (agx_report,hardware)=sys::channel_create().unwrap();
     send(smc_report,case.as_bytes());send(agx_report,case.as_bytes());
-    let mut conf=String::from(include_str!("../../init/src/observed-held.conf"));
+    let mut conf=String::from(if reset {
+        if case=="control"{include_str!("../../init/src/observed-reset-control.conf")}else{include_str!("../../init/src/observed-reset.conf")}
+    }else{include_str!("../../init/src/observed-held.conf")});
     if case=="config-extra" {conf.push_str("native forbidden-owner\n");}
     if case=="actuator" {conf=conf.replace("@ctl=terminal-control","@ctl=terminal-control @state=sealed-smc-restart");}
     let mut seed=Builder::default()
@@ -203,7 +255,7 @@ fn main(boot: Handle) -> i32 {
         let image=if name=="powerd" && matches!(case,"malformed-supervisor"|"supervisor-peer-loss") {own}else{b.handle(&alloc::format!("module/{name}")).unwrap()};
         seed=seed.handle(&alloc::format!("module/{name}"),sys::dup(image,rights::ALL).unwrap());
     }
-    let sio_peer=if case=="native-root-custody" {
+    let sio_peer=if case=="native-root-custody" || reset {
         let (sender,receiver)=sys::channel_create().unwrap();
         let root=sys::dup(receiver,rights::READ|rights::WAIT|rights::TRANSFER).unwrap();
         sys::close(receiver).unwrap();
@@ -235,7 +287,7 @@ fn main(boot: Handle) -> i32 {
         assert!(matches!(sys::channel_read(smc_report,&mut [0;32],&mut [],0),Err(Error::TimedOut|Error::ShouldWait|Error::PeerClosed)));
     }else{
         assert_eq!(recv(smc_report,3000),b"S");
-        let until=sys::after_ms(9000);let mut ledger=Vec::new();
+        let until=sys::after_ms(9000);let mut ledger=Vec::new();let mut smc=Vec::new();
         while sys::clock()<until {
             let mut bytes=[0;8];
             match sys::channel_read(agx_report,&mut bytes,&mut [],0) {
@@ -243,21 +295,29 @@ fn main(boot: Handle) -> i32 {
                 Err(Error::TimedOut|Error::ShouldWait|Error::PeerClosed)=>{},
                 other=>panic!("ledger {other:?}"),
             }
+            match sys::channel_read(smc_report,&mut bytes,&mut [],0) {
+                Ok((n,0))=>smc.extend_from_slice(&bytes[..n]),
+                Err(Error::TimedOut|Error::ShouldWait)=>{},
+                other=>panic!("SMC ledger {other:?}"),
+            }
             sleep(2);
         }
-        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","owner-timeout"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss"=>b"A",_=>b"ACR"};
+        assert_eq!(smc.as_slice(),match case {"positive" if reset=>b"MWR"as&[u8],"smc-failure"|"smc-late"=>b"M",_=>b""});
+        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","control"|"owner-timeout"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss"=>b"A",_=>b"ACR"};
         assert_eq!(ledger,expected);
         // Exercise the actual /dev/kmsg reader through the actual Unix service.
         let img=sys::unix_image(system,"/usr/bin/kmsg").unwrap();
         let child=sys::spawn_linux(img,&["/usr/bin/kmsg","/tmp/observed.log"],&[],None).unwrap();
         assert_eq!(sys::process_wait(child,sys::after_ms(3000)),Ok(0));
         let log=text(sys::unix_image(system,"/tmp/observed.log").unwrap());
-        let committed=!matches!(case,"owner-death"|"readiness-bad"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss");
+        let committed=!matches!(case,"control"|"owner-death"|"readiness-bad"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss");
         assert_eq!(log.contains("observed-held: commit epoch=1 records=14 live=12"),committed);
         let success=matches!(case,"held"|"native-root-custody");
         assert_eq!(log.contains("observed-held: validated AGX acknowledgement epoch=1 status=CustodySealed"),success);
         assert_eq!(log.contains("status: ResetHeld"),success);
-        assert!(!log.contains("fixed SMC request eligible"));
+        assert_eq!(log.contains("status: CommandAcknowledged"),reset && case=="positive");
+        assert_eq!(log.contains("fixed SMC request eligible"),reset && matches!(case,"positive"|"smc-failure"|"smc-late"));
+        if case=="control"{assert!(log.contains("zero terminal IPC"));}
         if case=="native-root-custody" {
             assert!(log.contains("nonduplicable=2; descriptors unopened, rights unchanged"));
             assert!(log.contains("status: ResetHeld"));
@@ -271,6 +331,6 @@ fn main(boot: Handle) -> i32 {
         assert_eq!(sys::channel_write(peer,b"custody remains live",&[]),Ok(()));
     }
     assert_eq!(sys::process_wait(init,0),Err(Error::TimedOut));
-    dross_rt::println!("observed CPU: {case} PASS; actual init/Unix/broker/powerd/requester/AGX endpoint; hardware substituted; no reset or global census proof");
+    dross_rt::println!("observed CPU: {full} PASS; actual init/Unix/broker/powerd/requester/AGX endpoint; hardware substituted; no reset or global census proof");
     sys::log_written();park()
 }
