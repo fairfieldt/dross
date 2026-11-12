@@ -207,9 +207,17 @@ Remaining baseline acceptance:
   pending snapshots and clean child/supervisor shutdown are recorded. Seven
   wired captures and recovery pass. This was a bounded-lifetime startup test:
   input and text packet counts are zero; panel visibility was not captured.
-- [ ] Native browser keyboard, click, resize and title-bar close, followed by
-  longer mixed application/file/network sessions. The software guest already
-  exercises those interactions; the native scripted-controller cohort is next.
+- [x] Native77 exercises the real hardware-rendered browser through the private
+  carrier and production CPU session/window server. The bounded controller
+  verifies public-font surface ink, exactly one DOM `a`, an Apply click,
+  Configure600×500 with replacement PresentConfigured/FrameDone, and title-bar
+  close. All14 frame acknowledgments complete, snapshots reach zero, child and
+  supervisor exit zero with no faults, and init receives the required done
+  token. Seven wired captures and recovery pass. Input is scripted and pixels
+  are checked in inherited framebuffer memory; this is no physical HID or
+  optical panel-timing proof.
+- [ ] Ordinary browser launcher integration and longer mixed application/file/
+  network sessions. External browsing, TLS and persistent profiles remain open.
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process
@@ -271,9 +279,10 @@ by a real software WebView exercising HTML/DOM/JavaScript/layout and exact
 128×96 green pixels with clean shutdown. A configured-profile denial fails
 startup. Native64 separately qualifies the simple offscreen page on M2 hardware.
 The software window guest additionally checks DOM keyboard input, a click,
-resize,15 completed frames and clean close. Native72 separately establishes
-hardware window startup/publication, with no interaction packets. Native
-interaction, network/TLS and persistent SQLite remain separate gates.
+resize,15 completed frames and clean close. Native72 establishes hardware
+window startup/publication; Native77 adds the bounded scripted interaction
+flow with14 completed frames and clean close. Ordinary launcher integration,
+network/TLS and persistent SQLite remain separate gates.
 Evidence is in `results/apple-m2/20261110-preflight/servo-m2/native-page-1/`;
 the joint runtime/topology CPU checks are in `joint-servo-topology-0f9/`.
 
