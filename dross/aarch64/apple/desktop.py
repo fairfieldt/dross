@@ -68,6 +68,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if writable_root:
                 line += ' %writable=1'
         if line.startswith('native unix-netd '):
+            # The VM's resolver address gives way to the wired network's.
+            line = re.sub(r' %dns-server=\S+', '', line)
             line += f' %ip={address.ip} %prefix={address.network.prefixlen} %gateway={gateway} %dns-server={dns}'
         if line.startswith('native oscar-session '):
             result += ['require netready 30000 7265616479',
@@ -78,6 +80,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if line.startswith('native oscar-launcher '):
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
             line = line.replace(' %proxy=127.0.0.1:1055', '')
+            # The VM renders the browser on the CPU; here it needs the GPU grant the hardware desktop adds.
+            line = line.replace(' %gpu-software=1', '')
         result.append(line)
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1

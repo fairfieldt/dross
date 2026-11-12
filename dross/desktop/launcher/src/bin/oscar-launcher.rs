@@ -513,7 +513,9 @@ impl Desktop<'_> {
         self.available = ENTRIES
             .iter()
             .filter(|e| b.handle(e.module).is_some())
-            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some())
+            // The browser renders through a gpu grant, or on the CPU where that is configured.
+            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some()
+                && (b.handle("gpu").is_some() || b.value("gpu-software") == Some("1")))
             .filter(|e| {
                 e.command != "quake-wgpu"
                     || b.value("gpu-hardware") == Some("1")
@@ -714,9 +716,8 @@ impl Desktop<'_> {
         if url.is_some_and(|url| fixture || !browser_url(url)) {
             return Err(Error::InvalidArgs);
         }
+        // CPU rendering only where the desktop configures it; a missing renderer is never a fallback.
         let software = b.value("gpu-software") == Some("1");
-        // Explicit CPU test pages are useful tests, never an automatic fallback.
-        if software && !fixture && url.is_none() { return Err(Error::InvalidArgs); }
         let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
         let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
         let mut owners: Vec<OwnedHandle> = Vec::new();
