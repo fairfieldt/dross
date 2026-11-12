@@ -3,8 +3,9 @@
 UFS storage driver for the OnePlus 6T port: UFSHCI, UTP transfer requests, the SCSI commands a block device needs, and the
 block protocol of [fsd](../fsd/README.md), from one named GPT partition and nothing else.
 The OnePlus6 SDM845 port has physically qualified power/safe-stop ownership, private Apps-SMMU DMA,
-LUN0 identification and READ10 of both GPT copies. Native writes and filesystem mounting remain unqualified.
-Evidence: results/oneplus-6/port-20261111/storage/ufs-gpt1-independent-review.json.
+LUN0 identification, READ10 of both GPT copies and read-only ext4 mounting through fsd.
+The three-process service read 4096 bytes of system/build.prop (CRC d4ed9429); native writes remain unqualified.
+Evidence: results/oneplus-6/port-20261111/storage/ufs-{gpt1-independent-review,files1-physical-status}.json.
 The PCI reset path is tested against QEMU's independent UFS model. Build:
 
 ```
@@ -166,8 +167,8 @@ qualified lifetime/recovery owner; this smoke test does not establish one.
 
 `ufsd-sdm845-ro-check` takes the same resources and `%partition=system_a`; it
 checks the existing block protocol's INFO/READ/EROFS behavior and inventories the
-ext4 superblock. That inventory is not an fsd mount. After it succeeds, a separate
-cohort can connect the service to fsd's default read-only mount:
+ext4 superblock. That inventory is not an fsd mount. The physical three-process
+cohort also qualified this service with fsd's default read-only mount:
 
 ```
 channel disk
