@@ -488,6 +488,49 @@ mod tests {
     }
 }
 
+/// Attach the QRTR edge to a modem that is still the one we started, once.
+///
+/// Four facts have to hold before an edge may be reached: the actual process
+/// owns the modem power, the modem's own watchdog is quiet, the SMP2P receiver
+/// still reports the qualified ready modem of this epoch, and the caller's
+/// finite watchdog window is still open. The Wi-Fi discovery loop was checking
+/// them inline at the point it attached. They live here instead, so that the
+/// next caller - a modem session that never ran Wi-Fi discovery - reaches the
+/// edge on the same evidence Wi-Fi needed, and cannot pass a version of the
+/// checks that has quietly lost one of them.
+fn attach(owned: &mut Owned, process: &Arc<Process>, guard: &FiniteGuard) -> Result<(), Error> {
+    stage(
+        "attach: actual process owns modem power, modem watchdog quiet, receiver ready",
+        wlfw::preflight(owned, process),
+    )?;
+    stage(
+        "attach: no edge attached yet",
+        if owned.glink.is_some() {
+            Err(Error::Busy)
+        } else {
+            Ok(())
+        },
+    )?;
+    stage(
+        "attach: the bounded window this runs inside is still open",
+        guard.verify_deadline(crate::time::now_ns(), guard.deadline()),
+    )?;
+    // SAFETY: four facts, all checked above. `preflight` establishes that the
+    // actual process owns the modem power, that the modem's own watchdog is
+    // quiet, and that the SMP2P receiver reports the qualified, ready modem this
+    // epoch started. `verify_deadline` establishes the fourth: the finite
+    // watchdog window this call runs inside has not passed. Nothing here renews
+    // that window - it belongs to the caller's borrow, and this is where its
+    // bound is checked before the edge is reached through it.
+    let epoch = unsafe { wcn3990::smem_owner::Epoch::authenticated_glink(owned.epoch) }
+        .map_err(wlfw::convert)?;
+    owned.glink = Some(stage(
+        "attach: edge on the authenticated SMEM partition",
+        Glink::attach(&owned.smem, epoch).map_err(wlfw::convert),
+    )?);
+    Ok(())
+}
+
 fn with_glink<T>(
     process: &Arc<Process>,
     epoch: u64,

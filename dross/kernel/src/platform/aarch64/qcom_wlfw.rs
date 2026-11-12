@@ -31,7 +31,6 @@ use wcn3990::{
     discovery::{Edge, firmware::FirmwareDiscovery},
     handshake::{Action, Observed as HandshakeObserved, Stage},
     qrtr::Server,
-    smem_owner::Epoch,
     snoc::regs,
     wlfw::MsaRange,
 };
@@ -306,12 +305,12 @@ impl Session {
         preflight(&backend.owned, p)
     }
 }
-fn at<T>(stage: &str, result: Result<T, Error>) -> Result<T, Error> {
+pub(super) fn at<T>(stage: &str, result: Result<T, Error>) -> Result<T, Error> {
     result.inspect_err(|e| {
         crate::println!("qcom-wlfw: refused {stage} {e:?}");
     })
 }
-fn convert(e: wlan::Error) -> Error {
+pub(super) fn convert(e: wlan::Error) -> Error {
     crate::println!("qcom-wlfw: transport/protocol raw={e:?}");
     match e {
         wlan::Error::Busy => Error::Busy,
@@ -323,7 +322,7 @@ fn mss_error(e: qcom_mss::Error) -> Error {
     crate::println!("qcom-wlfw: MSS/poll raw={e:?}");
     Error::Busy
 }
-fn preflight(owned: &Owned, process: &Arc<Process>) -> Result<(), Error> {
+pub(super) fn preflight(owned: &Owned, process: &Arc<Process>) -> Result<(), Error> {
     if !Arc::ptr_eq(process, &owned.process) {
         return Err(Error::AccessDenied);
     }
@@ -579,13 +578,11 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
     if backend.owned.glink.is_some() {
         return Err(Error::Busy);
     }
-    // SAFETY: real retained auth4/fresh-ready receipt and live actual epoch,
-    // power, quiet watchdog and independent finite guard checked above.
-    let epoch = unsafe { Epoch::authenticated_glink(session.epoch) }.map_err(convert)?;
-    backend.owned.glink = Some(at(
-        "scoped478/479 allocation",
-        Glink::attach(&backend.owned.smem, epoch).map_err(convert),
-    )?);
+    // The four facts the attachment rests on - modem power, a quiet modem
+    // watchdog, the ready receiver of this epoch, and this run's own bounded
+    // window - are checked inside `attach`, which is now the only place that
+    // attaches an edge. It names the one that failed.
+    super::attach(&mut backend.owned, &session.process, &runtime.guard)?;
     crate::println!("qcom-wlfw: scoped GLINK478/479 attached; IRQ481 bound");
     runtime.protocol.begin().map_err(convert)?;
     let mut phase = runtime.protocol.state();
