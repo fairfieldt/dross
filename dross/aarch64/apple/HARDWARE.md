@@ -63,7 +63,16 @@ Remaining baseline acceptance:
 
 - [ ] Complete the key/layout, modifier, repeat, two-finger scroll, click/drag
   and external USB HID matrix. Haptics and keyboard backlight are separate below.
-- [ ] Exercise save/open and restart persistence from real applications.
+- [x] Native74/75 exercise the real Notepad UI Save/Open path through narrowed
+  Files grants and production fsd. The seed saves87 exact UTF-8 bytes and a
+  fresh app reopens them. A fresh native boot mounts the same USB filesystem
+  read-only and verifies those bytes before any app write. Read-only and
+  missing-authority saves refuse; frame acknowledgments, app/windowd exits and
+  checked filesystem unmount pass in both boots. Eight wired captures and both
+  recoveries pass. Input is scripted; physical HID, shipping-launcher behavior
+  and power-loss durability remain separate. Only one new test directory is
+  retained; prior user and Deck files are preserved. Evidence:
+  `results/apple-m2/20261110-preflight/stability-next/native-persistence-1/`.
 - [ ] Test repeated cold/warm boots and longer mixed application, file and
   network sessions; measure resource growth, latency, idle power and temperatures.
 - [ ] Measure wired connection/transfer latency and localize bounded SSH capture
@@ -568,7 +577,13 @@ engineering constraints under the agreed retain-on-uncertainty policy.
   logs end Wi-Fi reporting before the unobserved PMGR/group-guard/BEGIN boundary;
   other services continue. Recovery is verified, but the cause and reached
   phase remain unknown. Cached progress instrumentation precedes another trial.
-  Core mutation, reset and RAM discovery still need their own native gates.
+  Native76's separate BEGIN/CHECK-only progress control completes49 stores
+  and retains the deny-only state, with447-word before/after snapshots and
+  1.390s left in the original2s budget. Progress observes kernel entry and
+  successful terminal return; four wired captures and recovery pass. It runs
+  no topology or Passive1 and does not diagnose Native69. A topology-only
+  progress prefix is next. Core mutation, reset and RAM discovery still need
+  their own native gates.
 - [ ] Measure installed RAM after a qualified same-session passive sequence.
   EROM apertures are address windows, not capacity. The reference chip reset
   sequence must be reconciled with retained DMA ownership before core stores;
