@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import struct
+import shlex
 import tarfile
 
 REPO = Path(__file__).resolve().parents[3]
@@ -69,11 +70,13 @@ def main():
         if status:raise RuntimeError(name+' failed; see evidence')
     receipt['toolchain']={name:subprocess.check_output([name,'--version'],text=True).strip() for name in ['cargo','rustc']}
     receipt['sdk_dependencies']={}
+    registry_roots=set()
     for label,manifest in [('workspace',source/'dross/Cargo.toml'),('requester',source/'dross/user/powerd/tools/restartcheck/Cargo.toml')]:
         command=['cargo','metadata','--offline','--locked','--format-version','1','--manifest-path',str(manifest)]
         result=subprocess.run(command,cwd=source/'dross',stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         if result.returncode:raise RuntimeError(result.stderr)
         metadata=json.loads(result.stdout)
+        registry_roots.update(Path(item['manifest_path']).resolve().parent for item in metadata['packages'] if item['source'] is not None)
         packages={item['name']:item for item in metadata['packages'] if item['source'] is None}
         expected={'dross-rt':source/'dross/user/rt/Cargo.toml','dross-abi':source/'dross/abi/Cargo.toml','powerd':source/'dross/user/powerd/Cargo.toml','apple-smc':source/'dross/user/apple-smc/Cargo.toml','apple-rtkit':source/'dross/user/apple-rtkit/Cargo.toml'}
         selected={}
@@ -82,6 +85,27 @@ def main():
             selected[name]={'package_id':packages[name]['id'],'manifest_path':str(path),'manifest_sha256':sha(path)}
         receipt['sdk_dependencies'][label]=selected
         receipt['commands'].append({'name':'metadata-'+label,'command':command,'status':0,'stdout_sha256':hashlib.sha256(result.stdout.encode()).hexdigest()})
+    receipt['compiler_depinfo']={}
+    def depinfo(label,path):
+        first=path.read_text().split('\n\n',1)[0].replace('\\\n',' ')
+        assert ': ' in first,path
+        result={'depfile_sha256':sha(path),'source':{},'generated':{},'external':{}}
+        for token in shlex.split(first.split(': ',1)[1]):
+            dependency=Path(token)
+            if not dependency.is_absolute():dependency=source/'dross'/dependency
+            dependency=dependency.resolve();assert dependency.is_file(),str(dependency)
+            digest=sha(dependency)
+            if dependency.is_relative_to(source):
+                name=str(dependency.relative_to(source));assert identities.get(name)==digest,name
+                result['source'][name]=digest
+            elif dependency.is_relative_to(work):
+                result['generated'][str(dependency.relative_to(work))]=digest
+            else:
+                assert any(dependency.is_relative_to(parent) for parent in registry_roots),str(dependency)
+                result['external'][str(dependency)]=digest
+        assert result['source']
+        receipt['compiler_depinfo'][label]=result
+        return result
     common=['--offline','--locked','--target-dir',str(work/'cargo'),'--release','--target','aarch64-unknown-none']
     run('native',['cargo','build',*common,'-p','init','-p','powerd','-p','apple-smc'])
     run('requester',['cargo','build',*common,'--manifest-path',str(source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),'--features','native','--bin','power-restartcheck'])
@@ -89,6 +113,9 @@ def main():
     parts={}
     receipt['native_elf_checks']={}
     for name in ['init','apple-smc','powerd','power-restartcheck']:
+        dependencies=depinfo(name,work/'cargo/aarch64-unknown-none/release'/(name+'.d'))
+        assert all(key in dependencies['source'] for key in ['dross/user/rt/src/lib.rs','dross/abi/src/lib.rs'])
+        if name=='init':assert 'dross/user/init/src/routing.rs' in dependencies['source']
         raw=(work/'cargo/aarch64-unknown-none/release'/name).read_bytes();raw_check=native_elf(raw)
         data=compact(raw);compact_check=native_elf(data)
         path=inputs/name;path.write_bytes(data);parts[name]=path
@@ -102,6 +129,9 @@ def main():
         run('kernel-'+mode,command,{'DROSS_A64_INIT':str(parts['init'])})
         image=work/(mode+'.Image')
         run('image-'+mode,['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
+        dependencies=depinfo('kernel-'+mode,work/'cargo/aarch64-unknown-none-softfloat/release/dross.d')
+        assert dependencies['generated'].get('inputs/init')==sha(parts['init'])
+        assert all(key in dependencies['source'] for key in ['dross/kernel/src/syscall.rs','dross/kernel/src/platform/aarch64/watchdog.rs'])
         data=image.read_bytes()
         assert marker in data and other not in data and data.count(parts['init'].read_bytes())==1
         receipt['kernels'][mode]={'features':features,'marker':marker.decode(),'sha256':sha(image),'bytes':len(data),'embedded_true_init_sha256':sha(parts['init']),'embedded_init_occurrences':1}

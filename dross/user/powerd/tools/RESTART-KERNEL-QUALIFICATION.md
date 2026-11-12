@@ -40,7 +40,10 @@ python3 dross/aarch64/apple/build-restart-qualification.py \
 ```
 
 It exports and verifies every source Git blob and binds the resolved runtime,
-ABI and service SDK dependencies to that export. It checks the raw and compact
+ABI and service SDK dependencies to that export. Compiler dep-info is captured
+for all four executables and both kernels, checked against immutable Git bytes,
+and records the exact embedded-init dependency; foreign checkout paths refuse.
+It checks the raw and compact
 static A64 ELFs for all four actual production executables. It builds normal
 and qualification kernels with the same true init bytes embedded exactly once,
 records their distinct markers and feature fingerprints, and gives only the
