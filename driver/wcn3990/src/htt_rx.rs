@@ -1,0 +1,247 @@
+//! ath10k HTT set-up and receive ring for a 64-bit (WCN3990) target, Linux
+//! v6.12 (adc218676eef) htt.c/htt_tx.c/htt_rx.c: the frag-desc bank, RX ring
+//! and v2 aggregation messages ath10k_htt_setup sends after the version
+//! exchange, the host RX ring (64-bit buffer addresses, firmware alloc index),
+//! and the in-order paddr indication (full reorder offload) that hands filled
+//! buffers back. `tools/check-source.py` compiles the real generators and the
+//! wcn3990 descriptor; `examples/source-vectors.rs` compares.
+use crate::{Error, Result, copy_engine::Arena, le16, le32, le64};
+use alloc::{vec, vec::Vec};
+
+/// htt.h enum htt_h2t_msg_type.
+pub const H2T_RX_RING_CFG: u8 = 2;
+pub const H2T_AGGR_CFG: u8 = 5;
+pub const H2T_FRAG_DESC_BANK_CFG: u8 = 6;
+/// enum htt_tlv_t2h_msg_type.
+pub const T2H_VERSION_CONF: u8 = 0x0;
+pub const T2H_RX_IND: u8 = 0x1;
+pub const T2H_RX_IN_ORD_PADDR_IND: u8 = 0x12;
+/// sizeof(struct htt_msdu_ext_desc_64), HTT_FRAG_DESC_BANK_MAX, TARGET_TLV_NUM_MSDU_DESC.
+pub const MSDU_EXT_DESC_BYTES: usize = 72;
+const BANK_MAX: usize = 4;
+pub const MAX_PENDING_TX: u32 = 1024 + 32;
+/// HTT_RX_RING_SIZE (= _MAX), HTT_RX_BUF_SIZE, HTT_RX_DESC_ALIGN.
+pub const RING_SIZE: u32 = 2048;
+pub const BUF_SIZE: usize = 2048;
+pub const DESC_ALIGN: usize = 8;
+/// sizeof(struct htt_rx_desc_v2) and its attention word (wcn3990_rx_desc_ops).
+pub const RX_DESC_BYTES: usize = 0x168;
+const ATTENTION: usize = 4;
+pub const ATTENTION_MSDU_DONE: u32 = 1 << 31;
+pub const ATTENTION_MGMT_TYPE: u32 = 1 << 8;
+/// ath10k_rx_desc_wcn3990_get_offsets, in 4-byte units: mac80211 header,
+/// msdu payload, ppdu start/end, mpdu start/end, msdu start/end, attention, frag info.
+pub const DESC_OFFSETS: [u16; 10] = [0x4a, 0x5a, 0x1b, 0x25, 0x04, 0x1a, 0x07, 0x0c, 0x01, 0x02];
+/// rx_ppdu_start.rssi_comb (after rssi_chains[4][4]).
+const RSSI_COMB: usize = DESC_OFFSETS[2] as usize * 4 + 16;
+/// All HTT_RX_RING_FLAGS_*, as ath10k_htt_send_rx_ring_cfg_64 sets them (MGMT_RX is 1 << 13).
+pub const RING_FLAGS: u16 = 0xffff;
+pub const IN_ORD_OFFLOAD: u8 = 0x20;
+const IN_ORD_DESC_BYTES: usize = 12;
+
+/// ath10k_htt_send_frag_desc_bank_cfg_64: one bank of max_num_pending_tx
+/// descriptors, no queue state (no peer flow control).
+pub fn frag_desc_bank(bank: u64) -> Vec<u8> {
+    let mut b = vec![H2T_FRAG_DESC_BANK_CFG, 0, 1, MSDU_EXT_DESC_BYTES as u8];
+    for i in 0..BANK_MAX {
+        b.extend_from_slice(&(if i == 0 { bank } else { 0 }).to_le_bytes());
+    }
+    for i in 0..BANK_MAX {
+        let max = if i == 0 { (MAX_PENDING_TX - 1) as u16 } else { 0 };
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&max.to_le_bytes());
+    }
+    // q_state: paddr 0, peers 0, tids 0, record size 1, multiplier 0, pad.
+    b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    b
+}
+/// ath10k_htt_send_rx_ring_cfg_64 with one ring.
+pub fn rx_ring_cfg(alloc_index: u64, ring: u64, fw_index: u16) -> Vec<u8> {
+    let mut b = vec![H2T_RX_RING_CFG, 1, 0, 0];
+    b.extend_from_slice(&alloc_index.to_le_bytes());
+    b.extend_from_slice(&ring.to_le_bytes());
+    for v in [RING_SIZE as u16, BUF_SIZE as u16, RING_FLAGS, fw_index] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in DESC_OFFSETS {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+/// ath10k_htt_h2t_aggr_cfg_msg_v2 with ath10k's defaults (64 A-MPDU, 3 A-MSDU).
+pub fn aggr_cfg() -> Vec<u8> {
+    vec![H2T_AGGR_CFG, 64, 3, 0]
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InOrdMsdu {
+    pub paddr: u64,
+    pub len: u16,
+    pub fw_desc: u8,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InOrd {
+    pub info: u8,
+    pub peer: u16,
+    pub vdev: u8,
+    pub msdus: Vec<InOrdMsdu>,
+}
+/// HTT_T2H_MSG_TYPE_RX_IN_ORD_PADDR_IND (htt_resp_hdr + htt_rx_in_ord_ind + descs64).
+pub fn parse_in_ord(payload: &[u8]) -> Result<InOrd> {
+    if payload.len() < 8 || payload[0] != T2H_RX_IN_ORD_PADDR_IND {
+        return Err(Error::Length);
+    }
+    let count = le16(&payload[6..8])? as usize;
+    let descs = payload.get(8..8 + count * IN_ORD_DESC_BYTES).ok_or(Error::Length)?;
+    let mut msdus = Vec::with_capacity(count);
+    for d in descs.chunks_exact(IN_ORD_DESC_BYTES) {
+        msdus.push(InOrdMsdu { paddr: le64(&d[..8])?, len: le16(&d[8..10])?, fw_desc: d[10] });
+    }
+    Ok(InOrd { info: payload[1], peer: le16(&payload[2..4])?, vdev: payload[4], msdus })
+}
+
+/// The host RX ring in one arena: alloc index word, 2048 64-bit buffer
+/// addresses, and a pool of posted buffers (__ath10k_htt_rx_ring_fill_n).
+pub struct RxRing {
+    index_offset: usize,
+    ring_offset: usize,
+    /// Arena offset of each pool buffer, and whether the firmware owns it.
+    pool: Vec<(usize, bool)>,
+}
+impl RxRing {
+    pub fn new(index_offset: usize, ring_offset: usize, buffers_offset: usize, count: usize, arena_len: usize) -> Result<Self> {
+        if index_offset % 4 != 0
+            || ring_offset % 8 != 0
+            || buffers_offset % DESC_ALIGN != 0
+            || ring_offset + RING_SIZE as usize * 8 > buffers_offset
+            || buffers_offset + count * BUF_SIZE > arena_len
+            || count == 0
+            || count >= RING_SIZE as usize / 2
+        {
+            return Err(Error::Range);
+        }
+        Ok(Self { index_offset, ring_offset, pool: (0..count).map(|i| (buffers_offset + i * BUF_SIZE, false)).collect() })
+    }
+    pub fn alloc_index_address(&self, arena: &impl Arena) -> u64 {
+        arena.iova() + self.index_offset as u64
+    }
+    pub fn ring_address(&self, arena: &impl Arena) -> u64 {
+        arena.iova() + self.ring_offset as u64
+    }
+    fn index(&self, arena: &mut impl Arena) -> Result<u32> {
+        let mut b = [0; 4];
+        arena.read(self.index_offset, &mut b);
+        let i = u32::from_le_bytes(b);
+        if i >= RING_SIZE {
+            return Err(Error::Range);
+        }
+        Ok(i)
+    }
+    fn post(&mut self, arena: &mut impl Arena, slot: usize) -> Result<()> {
+        let at = self.index(arena)?;
+        let (offset, owned) = &mut self.pool[slot];
+        if *owned {
+            return Err(Error::Duplicate);
+        }
+        // Clear the attention word, publish the address, then the index.
+        arena.write(*offset + ATTENTION, &[0; 4]);
+        let address = arena.iova() + *offset as u64;
+        arena.write(self.ring_offset + at as usize * 8, &address.to_le_bytes());
+        arena.write(self.index_offset, &((at + 1) % RING_SIZE).to_le_bytes());
+        *owned = true;
+        Ok(())
+    }
+    /// Initial fill of every pool buffer (ath10k_htt_rx_ring_refill). Returns
+    /// the alloc index afterwards, which ath10k_htt_send_rx_ring_cfg_64 sends
+    /// as fw_idx_init_val (it reads *alloc_idx.vaddr after the refill).
+    pub fn fill(&mut self, arena: &mut impl Arena) -> Result<u16> {
+        arena.write(self.index_offset, &0u32.to_le_bytes());
+        for slot in 0..self.pool.len() {
+            self.post(arena, slot)?;
+        }
+        Ok(self.index(arena)? as u16)
+    }
+    /// ath10k_htt_rx_pop_paddr64_list for one MSDU: the frame after the rx
+    /// descriptor, its attention flags and combined RSSI; the buffer is re-posted.
+    pub fn pop(&mut self, arena: &mut impl Arena, msdu: InOrdMsdu) -> Result<(Vec<u8>, u32, u8)> {
+        let base = arena.iova();
+        let slot = self
+            .pool
+            .iter()
+            .position(|(o, owned)| *owned && base + *o as u64 == msdu.paddr)
+            .ok_or(Error::Correlation)?;
+        let offset = self.pool[slot].0;
+        if RX_DESC_BYTES + msdu.len as usize > BUF_SIZE {
+            return Err(Error::Length);
+        }
+        let mut word = [0; 4];
+        arena.read(offset + ATTENTION, &mut word);
+        let attention = le32(&word)?;
+        let mut rssi = [0; 1];
+        arena.read(offset + RSSI_COMB, &mut rssi);
+        let mut frame = vec![0; msdu.len as usize];
+        arena.read(offset + RX_DESC_BYTES, &mut frame);
+        self.pool[slot].1 = false;
+        self.post(arena, slot)?;
+        if attention & ATTENTION_MSDU_DONE == 0 {
+            return Err(Error::Uncertain);
+        }
+        Ok((frame, attention, rssi[0]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Mem(Vec<u8>);
+    impl Arena for Mem {
+        fn iova(&self) -> u64 {
+            0x1200_0000
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&mut self, o: usize, out: &mut [u8]) {
+            out.copy_from_slice(&self.0[o..o + out.len()]);
+        }
+        fn write(&mut self, o: usize, b: &[u8]) {
+            self.0[o..o + b.len()].copy_from_slice(b);
+        }
+    }
+    #[test]
+    fn ring_fill_pop_and_repost() {
+        let mut m = Mem(vec![0xa5; 256 << 10]);
+        let mut r = RxRing::new(0, 0x1000, 0x18000, 4, m.len()).unwrap();
+        assert_eq!(r.fill(&mut m).unwrap(), 4, "fw_idx_init_val is the index after the fill");
+        assert_eq!(u32::from_le_bytes(m.0[..4].try_into().unwrap()), 4);
+        let first = u64::from_le_bytes(m.0[0x1000..0x1008].try_into().unwrap());
+        assert_eq!(first, 0x1201_8000);
+        assert_eq!(&m.0[0x18000 + 4..0x18000 + 8], &[0; 4], "attention cleared");
+        // The firmware fills buffer 1: attention done + mgmt, RSSI 40, a frame.
+        let b1 = 0x18000 + BUF_SIZE;
+        m.0[b1 + 4..b1 + 8].copy_from_slice(&(ATTENTION_MSDU_DONE | ATTENTION_MGMT_TYPE).to_le_bytes());
+        m.0[b1 + RSSI_COMB] = 40;
+        m.0[b1 + RX_DESC_BYTES..b1 + RX_DESC_BYTES + 3].copy_from_slice(b"abc");
+        let (frame, attention, rssi) = r.pop(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b1 as u64, len: 3, fw_desc: 0 }).unwrap();
+        assert_eq!((frame.as_slice(), attention & ATTENTION_MGMT_TYPE != 0, rssi), (&b"abc"[..], true, 40));
+        // Re-posted at the next ring index.
+        assert_eq!(u32::from_le_bytes(m.0[..4].try_into().unwrap()), 5);
+        assert_eq!(u64::from_le_bytes(m.0[0x1000 + 32..0x1000 + 40].try_into().unwrap()), 0x1200_0000 + b1 as u64);
+        // An address the host never posted, or one not yet done, is refused.
+        assert_eq!(r.pop(&mut m, InOrdMsdu { paddr: 0x1234, len: 3, fw_desc: 0 }), Err(Error::Correlation));
+        assert_eq!(r.pop(&mut m, InOrdMsdu { paddr: 0x1201_8000, len: 3, fw_desc: 0 }), Err(Error::Uncertain));
+        assert!(RxRing::new(0, 0x1000, 0x1000, 4, 1 << 20).is_err());
+    }
+    #[test]
+    fn in_order_indication_parses_64_bit_descriptors() {
+        let mut p = vec![T2H_RX_IN_ORD_PADDR_IND, IN_ORD_OFFLOAD, 7, 0, 1, 0, 2, 0];
+        for (a, l) in [(0x1201_8000u64, 100u16), (0x1201_8800, 60)] {
+            p.extend_from_slice(&a.to_le_bytes());
+            p.extend_from_slice(&l.to_le_bytes());
+            p.extend_from_slice(&[0, 0]);
+        }
+        let i = parse_in_ord(&p).unwrap();
+        assert_eq!((i.info, i.peer, i.vdev, i.msdus.len(), i.msdus[1].len), (0x20, 7, 1, 2, 60));
+        assert_eq!(parse_in_ord(&p[..p.len() - 1]), Err(Error::Length));
+    }
+}

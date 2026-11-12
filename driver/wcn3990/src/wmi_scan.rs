@@ -397,7 +397,9 @@ pub fn parse_bss(frame: &[u8]) -> Result<Option<Bss>> {
     let mut ies = &frame[36..];
     while ies.len() >= 2 {
         let (id, n) = (ies[0], ies[1] as usize);
-        let value = ies.get(2..2 + n).ok_or(Error::Length)?;
+        // A frame from the HTT ring keeps its 4-byte FCS (raw decap); a
+        // truncated last element ends the element list.
+        let Some(value) = ies.get(2..2 + n) else { break };
         match id {
             0 if ssid.is_none() => {
                 if n > 32 {
@@ -477,7 +479,12 @@ mod tests {
         assert_eq!((bss.bssid, bss.ssid.as_slice(), bss.ds_channel, bss.probe_response), ([1, 2, 3, 4, 5, 6], &b"wupf"[..], Some(6), false));
         assert!(parse_bss(&frame(5, [0; 6], &[0, 0])).unwrap().unwrap().ssid.is_empty());
         assert_eq!(parse_bss(&frame(4, [0; 6], &[])).unwrap(), None, "probe request");
-        assert_eq!(parse_bss(&frame(8, [0; 6], &[0, 33])), Err(Error::Length));
+        let mut long = alloc::vec![0, 33];
+        long.extend_from_slice(&[b'x'; 33]);
+        assert_eq!(parse_bss(&frame(8, [0; 6], &long)), Err(Error::Length));
+        // A trailing FCS after the last element is ignored.
+        let fcs = frame(8, [9; 6], &[0, 1, b'a', 0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(parse_bss(&fcs).unwrap().unwrap().ssid, b"a");
         assert_eq!(parse_bss(&frame(8, [0; 6], &[1, 1, 2])), Err(Error::Missing), "no SSID element");
         // Management rx event: header then the frame, cut to buf_len.
         let mut hdr = words(&[6, 40, 1000, 0, b.len() as u32, 0, 0, 0, 0, 0]);

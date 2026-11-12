@@ -1,0 +1,43 @@
+/* The actual ath10k HTT set-up generators for a 64-bit target with the WCN3990
+ * rx descriptor ops: frag-desc bank (continuous_frag_desc, no peer flow
+ * control), RX ring (all ring flags, wcn3990 descriptor offsets) and the v2
+ * aggregation config with the ath10k defaults; plus the descriptor layout. */
+#include <stdio.h>
+#include "htt-source.h"
+static void hex(const char *name, const void *p, size_t n) {
+    printf("%s ", name);
+    for (size_t i = 0; i < n; i++) printf("%02x", ((const unsigned char *)p)[i]);
+    puts("");
+}
+void htt_vectors(void) {
+    static const struct ath10k_htt_rx_desc_ops ops = {
+        .rx_desc_size = sizeof(struct htt_rx_desc_v2),
+        .rx_desc_get_offsets = ath10k_rx_desc_wcn3990_get_offsets,
+    };
+    static struct {struct {unsigned long fw_features[1];} fw_file;} fw;
+    static struct ath10k ar = {.hw_params = {.continuous_frag_desc = true, .rx_desc_ops = &ops}};
+    static struct ath10k_htt htt;
+    static u32 alloc_idx = 64; /* after a 64-buffer refill */
+    ar.running_fw = (void *)&fw;
+    htt.ar = &ar;
+    htt.eid = 1;
+    htt.max_num_pending_tx = 1024 + 32;
+    htt.frag_desc.paddr = 0x12010000;
+    htt.rx_ring.alloc_idx.vaddr = &alloc_idx;
+    htt.rx_ring.alloc_idx.paddr = 0x12000000;
+    htt.rx_ring.base_paddr = 0x12001000;
+    htt.rx_ring.size = 2048;
+    ath10k_htt_send_frag_desc_bank_cfg_64(&htt);
+    hex("htt-frag-desc-bank", htt_last->data, htt_last->len);
+    ath10k_htt_send_rx_ring_cfg_64(&htt);
+    hex("htt-rx-ring-cfg", htt_last->data, htt_last->len);
+    ath10k_htt_h2t_aggr_cfg_msg_v2(&htt, 64, 3);
+    hex("htt-aggr-cfg", htt_last->data, htt_last->len);
+    unsigned layout[] = {
+        sizeof(struct htt_rx_desc_v2), offsetof(struct htt_rx_desc_v2, attention),
+        offsetof(struct htt_rx_desc_v2, msdu_payload), sizeof(struct htt_msdu_ext_desc_64),
+        RX_ATTENTION_FLAGS_MSDU_DONE, RX_ATTENTION_FLAGS_MGMT_TYPE, HTT_RX_DESC_ALIGN,
+        sizeof(struct htt_rx_in_ord_msdu_desc_ext), HTT_RX_IN_ORD_IND_INFO_OFFLOAD_MASK,
+    };
+    hex("htt-layout", layout, sizeof(layout));
+}

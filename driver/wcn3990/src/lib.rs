@@ -41,6 +41,7 @@ pub mod snoc;
 pub mod htc;
 pub mod wmi;
 pub mod wmi_scan;
+pub mod htt_rx;
 pub mod ath_regd;
 pub mod fifo;
 pub mod glink;

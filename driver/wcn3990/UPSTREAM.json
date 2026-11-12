@@ -184,5 +184,23 @@
     "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath.h",
     "bytes": 9498,
     "sha256": "9d33ccc09e7ffdf980ccc93acafd6af304960d4e36bba491058e94e9994dd511"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htt.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htt.c",
+    "bytes": 15548,
+    "sha256": "aaeaa40bd765bbe94b8371bcd91720317fd0955d73fa32d06f3af1e0c17f29c0"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htt_tx.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htt_tx.c",
+    "bytes": 50039,
+    "sha256": "7831a798744536b02ebb5125a97d60bf33bbfe619c0bb9883aed154c5700d2fd"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/rx_desc.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/rx_desc.h",
+    "bytes": 42688,
+    "sha256": "fa3d9957d11ea1b48c54e40646c0b003228fad72009871b2f7e3f32d497a418e"
   }
 ]

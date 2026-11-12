@@ -184,6 +184,23 @@ fn main() {
         ];
         let bytes: Vec<u8> = start.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes, vectors["wmi-start-constants"], "wmi-start-constants");
+        use wcn3990::htt_rx as h;
+        assert_eq!(h::frag_desc_bank(0x1201_0000), vectors["htt-frag-desc-bank"], "htt-frag-desc-bank");
+        assert_eq!(h::rx_ring_cfg(0x1200_0000, 0x1200_1000, 64), vectors["htt-rx-ring-cfg"], "htt-rx-ring-cfg");
+        assert_eq!(h::aggr_cfg(), vectors["htt-aggr-cfg"], "htt-aggr-cfg");
+        let layout: Vec<u32> = vec![
+            h::RX_DESC_BYTES as u32,
+            4,
+            h::RX_DESC_BYTES as u32,
+            h::MSDU_EXT_DESC_BYTES as u32,
+            h::ATTENTION_MSDU_DONE,
+            h::ATTENTION_MGMT_TYPE,
+            h::DESC_ALIGN as u32,
+            12,
+            h::IN_ORD_OFFLOAD.into(),
+        ];
+        let bytes: Vec<u8> = layout.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["htt-layout"], "htt-layout");
     }
     let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
     let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();
