@@ -16,5 +16,6 @@ impl Services for Files{
  fn poll(&mut self,m:&mut impl Memory)->Result<Option<f::Reply>>{let r=self.service.poll(m);if r.is_err(){self.claim.poison()}r}
  fn sent(&mut self,t:f::Ticket)->Result<()>{let r=self.service.sent(t);if r.is_err(){self.claim.poison()}r}
  fn drained(&self)->bool{self.service.drained()}
+ fn diagnostic(&self)->f::Diagnostic{self.service.diagnostic()}
  fn quarantine(&mut self){self.service.quarantine();self.claim.poison()}
 }

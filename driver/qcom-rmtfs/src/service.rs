@@ -48,6 +48,7 @@ pub struct Service {
     bounce: Vec<u8>,
     scratch: Vec<u8>,
     poisoned: bool,
+    diagnostic: file::Diagnostic,
 }
 fn bytes(b: &[u8]) -> Result<Vec<u8>> {
     let mut v = Vec::new();
@@ -108,16 +109,26 @@ impl Service {
             bounce: zero(BUFFER_BYTES)?,
             scratch: zero(CHUNK)?,
             poisoned: false,
+            diagnostic: file::Diagnostic::default(),
         })
     }
     fn valid(&self) -> Result<()> {
         if self.poisoned { Err(Error::Uncertain) } else { Ok(()) }
     }
     fn receive_inner(&mut self, local: u32, peer: Address, request: &[u8]) -> Result<()> {
+        self.diagnostic = file::Diagnostic {
+            stage: "receive/valid",
+            failed: false,
+            request: Some(file::RequestMeta::capture(local, peer, request)),
+            expected_rmtfs: self.peer,
+            expected_rfsa: self.rfsa_peer,
+        };
         self.valid()?;
+        self.diagnostic.stage = "receive/node-port";
         if Some(peer.node) != self.node || [0, 0xffff, 0xffff_fffe, u32::MAX].contains(&peer.port) {
             return Err(Error::Correlation);
         }
+        self.diagnostic.stage = "receive/queue";
         if self.queue.len() == QUEUE
             || self.queued.checked_add(request.len()).is_none_or(|n| n > QUEUE * wire::MAX_MESSAGE)
         {
@@ -125,22 +136,32 @@ impl Service {
         }
         match local {
             file::RMTFS_PORT => {
+                self.diagnostic.stage = "receive/rmtfs-parse";
                 let parsed = wire::parse(request)?;
+                self.diagnostic.stage = "receive/rmtfs-peer";
                 if let Some(p) = self.peer {
                     if p != peer {
                         return Err(Error::Correlation);
                     }
                 } else {
+                    self.diagnostic.stage = "receive/rmtfs-first-operation";
                     if !matches!(parsed.operation, Operation::Open(_)) {
                         return Err(Error::Correlation);
                     }
-                    self.model = Some(Model::new(peer, self.geometry.ok_or(Error::Uncertain)?, self.images.take().ok_or(Error::Uncertain)?)?);
+                    self.model = Some(Model::new(
+                        peer,
+                        self.geometry.ok_or(Error::Uncertain)?,
+                        self.images.take().ok_or(Error::Uncertain)?,
+                    )?);
                     self.peer = Some(peer);
                 }
             }
             file::RFSA_PORT => {
+                self.diagnostic.stage = "receive/rfsa-parse";
                 let q = wire::parse_rfsa(request)?;
+                self.diagnostic.stage = "receive/rfsa-geometry";
                 self.geometry.ok_or(Error::Uncertain)?.rfsa(q)?;
+                self.diagnostic.stage = "receive/rfsa-peer";
                 if self.rfsa_peer.is_some_and(|p| p != peer) {
                     return Err(Error::Correlation);
                 }
@@ -160,11 +181,19 @@ impl Service {
         }
         let Some(p) = self.queue.pop_front() else { return Ok(None) };
         self.queued -= p.bytes.len();
+        self.diagnostic = file::Diagnostic {
+            stage: "poll/context",
+            failed: false,
+            request: Some(file::RequestMeta::capture(p.local, p.peer, &p.bytes)),
+            expected_rmtfs: self.peer,
+            expected_rfsa: self.rfsa_peer,
+        };
         memory.begin()?;
         let (model, reply) = if p.local == file::RMTFS_PORT {
             let model = self.model.as_mut().ok_or(transport::Error::Missing)?;
             // Reject foreign/stale callers, wrong transaction and bad absolute ranges
             // before any shared payload read. Prepare validates again before mutation.
+            self.diagnostic.stage = "poll/model-validation";
             let io = model.io_plan(p.peer, &p.bytes).map_err(mapped)?;
             if let Some((plan, Direction::Write)) = &io {
                 for r in plan.ranges() {
@@ -174,7 +203,9 @@ impl Service {
                     }
                 }
             }
+            self.diagnostic.stage = "poll/model-prepare";
             let prepared = model.prepare(p.peer, &p.bytes, &self.bounce).map_err(mapped)?;
+            self.diagnostic.stage = "poll/model-commit";
             let committed = model.commit(prepared, &mut self.bounce).map_err(mapped)?;
             if let Some((plan, Direction::Read)) = &io {
                 for r in plan.ranges() {
@@ -193,7 +224,9 @@ impl Service {
             let (ticket, body) = committed.into_parts();
             (Some(ticket), body)
         } else {
+            self.diagnostic.stage = "poll/rfsa-parse";
             let request = wire::parse_rfsa(&p.bytes).map_err(mapped)?;
+            self.diagnostic.stage = "poll/rfsa-replay";
             if let Some(old) = self.seen.iter_mut().find(|s| s.transaction == request.transaction) {
                 if old.bytes != p.bytes || old.replies >= 4 {
                     return Err(transport::Error::Correlation);
@@ -211,6 +244,7 @@ impl Service {
             }
             (None, self.geometry.ok_or(transport::Error::Missing)?.rfsa(request).map_err(mapped)?)
         };
+        self.diagnostic.stage = "poll/context-after-commit";
         memory.end()?;
         self.serial = self.serial.checked_add(1).ok_or(transport::Error::Range)?;
         let ticket = file::Ticket { owner: self.owner, serial: self.serial };
@@ -230,6 +264,7 @@ impl Services for Service {
     fn receive(&mut self, local: u32, peer: Address, b: &[u8]) -> transport::Result<()> {
         let r = self.receive_inner(local, peer, b).map_err(mapped);
         if r.is_err() {
+            self.diagnostic.failed = true;
             self.quarantine()
         }
         r
@@ -237,11 +272,14 @@ impl Services for Service {
     fn poll(&mut self, m: &mut impl Memory) -> transport::Result<Option<file::Reply>> {
         let r = self.poll_inner(m);
         if r.is_err() {
+            self.diagnostic.failed = true;
             self.quarantine()
         }
         r
     }
     fn sent(&mut self, ticket: file::Ticket) -> transport::Result<()> {
+        self.diagnostic.stage = "sent/receipt";
+        self.diagnostic.failed = false;
         let r = (|| {
             self.valid().map_err(mapped)?;
             let active = self.active.as_ref().ok_or(transport::Error::Correlation)?;
@@ -255,12 +293,16 @@ impl Services for Service {
             Ok(())
         })();
         if r.is_err() {
+            self.diagnostic.failed = true;
             self.quarantine()
         }
         r
     }
     fn drained(&self) -> bool {
         !self.poisoned && self.node.is_some() && self.queue.is_empty() && self.active.is_none()
+    }
+    fn diagnostic(&self) -> file::Diagnostic {
+        self.diagnostic
     }
     fn quarantine(&mut self) {
         self.poisoned = true;

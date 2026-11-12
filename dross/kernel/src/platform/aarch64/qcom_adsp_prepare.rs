@@ -15,7 +15,8 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
+    marker::PhantomData,
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
@@ -46,6 +47,8 @@ enum Publication {
     Preparing,
     Initialized,
     Published,
+    Starting,
+    Running,
     Quarantined,
 }
 struct Inner {
@@ -233,6 +236,24 @@ impl InitializedSession {
         }
         result
     }
+    /// Transfers this SAME retained guard/metadata/power session into a single
+    /// Start transaction. No new ticket, reset, allocation or SMC occurs here.
+    pub(super) fn claim_start(self: &Arc<Self>, process: &Arc<Process>) -> Result<StartCustody, Error> {
+        if !Arc::ptr_eq(process,&self.process) {return Err(Error::AccessDenied)}
+        let mut inner=self.transaction()?;
+        if inner.publication!=Publication::Published || inner.receipt.is_none()
+            || inner.sequence.phase()!=Phase::Initialized {return Err(Error::Busy)}
+        if let Err(error)=self.check(&inner.guard,inner.guard.deadline()) {
+            self.quarantined.store(true,Ordering::Release);
+            inner.publication=Publication::Quarantined;
+            return Err(error);
+        }
+        inner.publication=Publication::Starting;
+        // Transfer exclusive CAS custody; it remains held until actual reset.
+        // Safe borrowing of StartCustody serializes mutable secure-call access.
+        core::mem::forget(inner);
+        Ok(StartCustody {session:self.clone(),_not_sync:PhantomData})
+    }
     fn execute(&self) -> Result<(), Error> {
         let mut i = self.transaction()?;
         let result = (|| {
@@ -295,6 +316,96 @@ impl InitializedSession {
             diagnostic.response
         );
         Ok(())
+    }
+}
+/// Not Sync: no shared caller may read the guard while auth mutably accesses
+/// another Inner field. Native StartSession adds its own non-spinning CAS.
+pub(super) struct StartCustody {
+    session: Arc<InitializedSession>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+pub(super) struct Authenticated {
+    session: Arc<InitializedSession>,
+    _reply: backend::AuthReturn,
+}
+impl StartCustody {
+    fn inner(&self)->Result<&Inner,Error> {
+        if !self.session.executing.load(Ordering::Acquire) || self.session.quarantined.load(Ordering::Acquire) {return Err(Error::Busy)}
+        // SAFETY: construction retained the exclusive CAS, this owner is not
+        // Sync, and mutable access requires &mut self (auth/publish only).
+        let inner=unsafe{&*self.session.inner.get()};
+        if !matches!(inner.publication,Publication::Starting|Publication::Running)
+            || inner.receipt.is_none() || inner.sequence.phase()!=Phase::Initialized {return Err(Error::Busy)}
+        Ok(inner)
+    }
+    pub(super) fn deadline(&self)->Result<u64,Error>{Ok(self.inner()?.guard.deadline())}
+    pub(super) fn verify(&self)->Result<(),Error>{let i=self.inner()?;self.session.check(&i.guard,i.guard.deadline())}
+    /// Guard + software custody only. Safe inside paging MMIO_LOCK: unlike the
+    /// full AOP/power verifier it cannot call map_mmio or allocate a new mapping.
+    pub(super) fn verify_mapping_window(&self)->Result<(),Error>{
+        let i=self.inner()?;
+        i.guard.verify_deadline(crate::time::now_ns(),i.guard.deadline())
+    }
+    pub(super) fn verify_process(&self,process:&Arc<Process>)->Result<(),Error>{
+        if !Arc::ptr_eq(process,&self.session.process){return Err(Error::AccessDenied)}
+        self.verify()
+    }
+    pub(super) fn image(&self)->Arc<Memory>{self.session._image.clone()}
+    /// # Safety
+    /// This exclusively held native Start has completed the exact sealed LOAD,
+    /// published a genuinely new host429, captured peer443 baseline, and owns
+    /// all three masked/quiet LPASS sources. No lock is held at this call.
+    pub(super) unsafe fn auth(&mut self)->Result<Authenticated,Error>{
+        self.verify()?;
+        let address=self.session.metadata.dma_noncached_physical().ok_or(Error::AccessDenied)?;
+        // SAFETY: &mut self is the only mutable view of exclusive Inner. The
+        // verify closure receives a disjoint guard borrow and never re-enters
+        // inner(), a spin lock or another SCM lane acquisition.
+        let inner=unsafe{&mut*self.session.inner.get()};
+        let result=(||{
+            inner.backend.claim_auth_lane(address)?;
+            let now=crate::time::now_ns();
+            let deadline=now.saturating_add(qcom_audio::pas_prepare::CALL_BUDGET_NS).min(inner.guard.deadline());
+            let call=qcom_audio::pas_prepare::Call::new(qcom_audio::pas_prepare::Request::AuthAndReset,now,deadline).map_err(map_error)?;
+            let Inner{guard,backend,..}=inner;
+            backend.execute(call,|deadline|self.session.check(guard,deadline))?;
+            self.session.check(guard,deadline)?;
+            let reply=backend.auth_return()?;
+            backend.release_definitive()?;
+            Ok(reply)
+        })();
+        match result {
+            Ok(reply)=>Ok(Authenticated{session:self.session.clone(),_reply:reply}),
+            Err(error)=>{
+                let diagnostic=inner.backend.diagnostic();
+                let _=inner.backend.release_definitive();
+                self.session.quarantined.store(true,Ordering::Release);
+                inner.publication=Publication::Quarantined;
+                crate::println!("qcom-adsp-start: auth refused {error:?} request={:?} issued={} state={:?} raw={:?}",diagnostic.request,diagnostic.issued,diagnostic.state,diagnostic.response);
+                Err(error)
+            }
+        }
+    }
+    /// # Safety
+    /// Actual native caller owns Authenticated for this same session, freshly
+    /// qualified host2 peer443 ready/fatal0, and all three masked IRQ bindings.
+    /// This internal marker never publishes a userspace handle by itself.
+    pub(super) unsafe fn mark_running(&mut self,auth:&Authenticated)->Result<(),Error>{
+        self.verify()?;
+        if !Arc::ptr_eq(&auth.session,&self.session){return Err(Error::AccessDenied)}
+        // SAFETY: exclusive non-Sync owner, as in auth().
+        let inner=unsafe{&mut*self.session.inner.get()};
+        if inner.publication!=Publication::Starting{return Err(Error::Busy)}
+        inner.publication=Publication::Running;
+        Ok(())
+    }
+    pub(super) fn quarantine(&self){self.session.quarantined.store(true,Ordering::Release);}
+}
+impl Drop for StartCustody{
+    fn drop(&mut self){
+        // Never release the original ticket, metadata, power or exclusive CAS
+        // on an uncertain native teardown. Static Initialized Arc pins them.
+        self.quarantine();
     }
 }
 pub(crate) struct PendingInitialized {

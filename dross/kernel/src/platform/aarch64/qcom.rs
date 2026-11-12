@@ -223,6 +223,14 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                         Ok(())=>{
                             description.push_str("@resource/qcom-adsp-prepare\n");
                             grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::AdspPrepare,base:1,size:1}))));
+                            match super::qcom_adsp_start::register(fdt){
+                                Ok(())=>{
+                                    description.push_str("@resource/qcom-adsp-start\n");
+                                    grants.push(Entry::new(Object::Resource(Arc::new(Resource{kind:Kind::AdspStart,base:1,size:1}))));
+                                },
+                                Err(error)=>crate::println!("qcom-adsp-start: metadata refused {error:?}"),
+                            }
+
                         },
                         Err(error)=>crate::println!("qcom-adsp-prepare: metadata refused {error:?}"),
                     }

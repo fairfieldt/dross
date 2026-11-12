@@ -1,4 +1,4 @@
-//! Intent-based GLINK v1 for the modem's IPCRTR channel. Linux v6.12 native.c.
+//! Intent-based GLINK v1 for fixed IPCRTR and APR audio channels.
 //! Output frames must be published in order and retained across FIFO backpressure.
 use crate::{Error, Result, le16, le32};
 use alloc::vec::Vec;
@@ -65,10 +65,26 @@ pub fn wire_size(prefix: &[u8]) -> Result<usize> {
 fn control(command: u16, channel: u16, value: u32) -> Vec<u8> {
     Header { command, channel, value }.encode()
 }
-fn open(channel: u16) -> Vec<u8> {
-    let mut b = control(2, channel, 7);
-    b.extend_from_slice(b"IPCRTR\0");
-    b.resize(16, 0);
+#[derive(Clone, Copy)]
+enum Profile { Ipcrtr, AprAudio }
+impl Profile {
+    fn name(self) -> &'static [u8] {
+        match self { Self::Ipcrtr => b"IPCRTR\0", Self::AprAudio => b"apr_audio_svc\0" }
+    }
+    fn intents(self) -> (usize, usize) {
+        // APR R11 apr_tal.h/apr_tal_glink.c: 20 x APR_MAX_BUF(512).
+        // Source qualification: results/oneplus-6/port-20261111/audio/.
+        match self { Self::Ipcrtr => (5, 1024), Self::AprAudio => (20, 512) }
+    }
+    fn packet_limit(self) -> usize {
+        match self { Self::Ipcrtr => PACKET_LIMIT, Self::AprAudio => 512 }
+    }
+}
+fn open(channel: u16, profile: Profile) -> Vec<u8> {
+    let name = profile.name();
+    let mut b = control(2, channel, name.len() as u32);
+    b.extend_from_slice(name);
+    b.resize((b.len() + 7) & !7, 0);
     b
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +128,7 @@ struct LocalIntent {
 }
 
 pub struct Endpoint {
+    profile: Profile,
     state: State,
     features: u32,
     version_acked: bool,
@@ -126,10 +143,19 @@ pub struct Endpoint {
 impl Endpoint {
     /// Only construct after the platform proves ownership of a fresh SMEM edge epoch.
     pub fn new(local_channel: u16) -> Result<Self> {
+        Self::with_profile(local_channel, Profile::Ipcrtr)
+    }
+    /// Pure fixed APR audio protocol only. This does not acquire a host2 edge,
+    /// authenticate ADSP, grant a service or prove any platform ownership.
+    pub fn apr_audio(local_channel: u16) -> Result<Self> {
+        Self::with_profile(local_channel, Profile::AprAudio)
+    }
+    fn with_profile(local_channel: u16, profile: Profile) -> Result<Self> {
         if local_channel == 0 {
             return Err(Error::Range);
         }
         Ok(Self {
+            profile,
             state: State::New,
             features: 1,
             version_acked: false,
@@ -165,7 +191,7 @@ impl Endpoint {
         Ok(())
     }
     fn intent(&mut self, size: usize, reusable: bool) -> Result<Vec<u8>> {
-        if size == 0 || size > PACKET_LIMIT || self.local_intents.len() >= INTENT_LIMIT || self.next_intent == u32::MAX
+        if size == 0 || size > self.profile.packet_limit() || self.local_intents.len() >= INTENT_LIMIT || self.next_intent == u32::MAX
         {
             return Err(Error::Range);
         }
@@ -185,9 +211,9 @@ impl Endpoint {
         if self.state == State::Opening && self.open_acked && self.remote.is_some() {
             self.state = State::Open;
             effects.event = Event::Opened;
-            // The Linux default receive-intent group is 5 x 1024 bytes.
-            for _ in 0..5 {
-                let frame = self.intent(1024, self.features & 1 != 0)?;
+            let (count, bytes) = self.profile.intents();
+            for _ in 0..count {
+                let frame = self.intent(bytes, self.features & 1 != 0)?;
                 effects.transmit.push(frame);
             }
         }
@@ -222,7 +248,7 @@ impl Endpoint {
                 } else if !self.version_acked {
                     self.version_acked = true;
                     self.state = State::Opening;
-                    out.transmit.push(open(self.local));
+                    out.transmit.push(open(self.local, self.profile));
                     if let Some(remote) = self.remote {
                         out.transmit.push(control(4, remote, 0));
                     }
@@ -233,7 +259,7 @@ impl Endpoint {
                 if *name.last().ok_or(Error::Length)? != 0 || name[..name.len() - 1].contains(&0) {
                     return Err(Error::Malformed);
                 }
-                if name != b"IPCRTR\0" {
+                if name != self.profile.name() {
                     out.event = Event::OtherChannel;
                     return Ok(out);
                 }
@@ -366,7 +392,7 @@ impl Endpoint {
         if self.state != State::Open {
             return Err(Error::Correlation);
         }
-        if packet.is_empty() || packet.len() > PACKET_LIMIT {
+        if packet.is_empty() || packet.len() > self.profile.packet_limit() {
             return Err(Error::Length);
         }
         let index = self
@@ -392,7 +418,7 @@ impl Endpoint {
         Ok(frames)
     }
     pub fn request_intent(&mut self, size: usize) -> Result<Vec<u8>> {
-        if self.state != State::Open || size == 0 || size > PACKET_LIMIT {
+        if self.state != State::Open || size == 0 || size > self.profile.packet_limit() {
             return Err(Error::Range);
         }
         if self.intent_requested {

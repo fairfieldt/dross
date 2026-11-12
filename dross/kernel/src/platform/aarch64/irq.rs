@@ -140,6 +140,12 @@ impl MaskedInterrupt {
         }
         gic::MaskedInterrupt::claim(source, verify).map(Self)
     }
+    pub(crate) fn claim_quiet(source:u32,verify:impl Fn()->Result<(),Error>)->Result<Self,Error>{
+        if APPLE.load(Ordering::Acquire){return Err(Error::NotSupported)}
+        gic::MaskedInterrupt::claim_quiet(source,verify).map(Self)
+    }
+    pub(crate) fn configure_owned_edge(&self)->Result<(),Error>{self.0.configure_owned_edge()}
+    pub(crate) fn pending(&self)->Result<bool,Error>{self.0.pending()}
     pub(crate) fn verify_disabled(&self) -> Result<(), Error> {
         self.0.verify_disabled()
     }

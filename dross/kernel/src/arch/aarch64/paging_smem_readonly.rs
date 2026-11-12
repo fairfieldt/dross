@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 pub(crate) const PHYSICAL: u64 = 0x86000000;
 pub(crate) const BYTES: u64 = 0x200000;
 const WINDOW: u64 = 0xffff_8100_0000_0000;
+pub(super) fn fixed_alias(page:u64)->u64{WINDOW+page}
 pub(crate) struct Admission { _private: () }
 pub(crate) struct Mapping {
     _private: (),

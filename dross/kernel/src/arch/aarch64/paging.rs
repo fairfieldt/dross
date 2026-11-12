@@ -1,4 +1,6 @@
 //! VMSAv8-64 4 KiB translation: TTBR0 for user space, TTBR1 for the kernel, 48-bit addresses in both.
+#[path = "paging_adsp.rs"]
+pub(crate) mod adsp;
 #[path = "paging_mss.rs"]
 pub(crate) mod mss;
 #[path = "paging_smem_readonly.rs"]

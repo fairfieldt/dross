@@ -50,6 +50,7 @@ pub enum Kind {
     AdspInventory,
     /// Fixed PAS1 shutdown only. No generic PAS, DSP/SMEM or START authority.
     AdspPrepare,
+    AdspStart,
     /// One platform-issued trusted NV publisher bootstrap. Transferable once to
     /// its native producer; sub-resources cannot create another grant.
     RmtfsPublisher,
@@ -73,7 +74,7 @@ impl Resource {
     }
 
     pub fn sub(&self, base: u64, size: u64) -> Result<Resource, Error> {
-        if matches!(self.kind,Kind::RmtfsPublisher|Kind::AdspPrepare){return Err(Error::AccessDenied)}
+        if matches!(self.kind,Kind::RmtfsPublisher|Kind::AdspPrepare|Kind::AdspStart){return Err(Error::AccessDenied)}
         if size == 0 || !self.covers(base, size) {
             return Err(Error::OutOfRange);
         }

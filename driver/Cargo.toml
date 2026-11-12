@@ -2,7 +2,7 @@
 # import keeps its own license (driver/README.md).
 [workspace]
 members = ["qcom-audio", "qcom-geni", "cedar", "platform", "gpud", "vkcompute", "tbd", "tbd-client", "ethd"]
-exclude = ["qcom-mdt"]
+exclude = ["qcom-mdt", "wcn3990"]
 resolver = "2"
 
 [profile.release]

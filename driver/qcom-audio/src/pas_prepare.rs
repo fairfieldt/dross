@@ -24,6 +24,7 @@ pub enum Request {
     Probe64,
     InitImage { metadata_address: u64 },
     MemSetup,
+    AuthAndReset,
 }
 impl Request {
     pub fn registers(self) -> Result<[u64; 8]> {
@@ -39,6 +40,7 @@ impl Request {
                 Ok([0x42000201, 0x82, 1, metadata_address, 0, 0, 0, 0])
             }
             Self::MemSetup => Ok([0x42000202, 3, 1, 0x8c500000, 0x1a00000, 0, 0, 0]),
+            Self::AuthAndReset => Ok([0x42000205, 1, 1, 0, 0, 0, 0, 0]),
         }
     }
 }
@@ -200,7 +202,7 @@ impl Call {
                             Err(Error::Unsupported)
                         }
                     }
-                    Request::InitImage { .. } | Request::MemSetup => {
+                    Request::InitImage { .. } | Request::MemSetup | Request::AuthAndReset => {
                         if r.a1 == 0 {
                             Ok(())
                         } else {
@@ -285,6 +287,9 @@ impl Sequence {
             Request::Probe64 => Phase::ProbeAccepted,
             Request::InitImage { .. } => Phase::InitAccepted,
             Request::MemSetup => Phase::Initialized,
+            // Cold PREPARE never issues authentication. The separately scoped
+            // Start owner must retain its real Initialized/LOAD/SMEM receipts.
+            Request::AuthAndReset => return Err(Error::State),
         };
         Ok(())
     }

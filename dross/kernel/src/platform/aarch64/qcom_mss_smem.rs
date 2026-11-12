@@ -634,3 +634,6 @@ mod tests {
         assert_eq!(words[d + 1], 16);
     }
 }
+
+#[path="qcom_adsp_smem.rs"]
+pub(super) mod adsp;

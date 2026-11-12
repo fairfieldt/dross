@@ -394,6 +394,39 @@ fn actual_initialized_session_backend_custody_and_publication() {
         );
         drop(pending);
     }
+    if case.starts_with("start-") {
+        assert!(session.claim_start(&other).is_err());
+        let mut custody=session.claim_start(&process).unwrap();
+        assert!(matches!(session.claim_start(&process),Err(Error::Busy)));
+        assert_eq!(session.verify_owner(&process),Err(Error::Busy));
+        assert_eq!(crate::fixture::BORROWS.load(Ordering::Acquire),1);
+        let extra_lane=if case=="start-lane-busy"{Some(Serialization::acquire().unwrap())}else{None};
+        if case=="start-expired"{crate::fixture::set_now(12_000_000_000);}
+        if case=="start-drop"{
+            drop(custody);
+            assert!(session.quarantined.load(Ordering::Acquire));
+        }else{
+            wire().lock().unwrap().responses.push_back(match case.as_str(){"start-refused"=>r(0,7,0),"start-unknown"=>r(2,0,0),_=>r(0,0,0)});
+            // CPU-only modeled prerequisites: no real LOAD/IRQ/SMEM effects.
+            let result=unsafe{custody.auth()};
+            assert_eq!(result.is_ok(),case=="start-auth");
+            let frames=&wire().lock().unwrap().frames;
+            if matches!(case.as_str(),"start-expired"|"start-lane-busy"){assert_eq!(frames.len(),3)}else{assert_eq!(frames[3],Request::AuthAndReset.registers().unwrap());}
+            if let Ok(auth)=result{
+                unsafe{custody.mark_running(&auth)}.unwrap();
+                custody.verify().unwrap();
+                assert!(matches!(session.claim_start(&process),Err(Error::Busy)));
+            }
+            drop(custody);
+        }
+        assert_eq!(crate::fixture::BORROWS.load(Ordering::Acquire),1);
+        assert_eq!(crate::fixture::GUARD_DROPS.load(Ordering::Acquire),0);
+        if let Some(lane)=extra_lane{unsafe{lane.release_definitive()};}
+        if case=="start-unknown"{assert!(Serialization::acquire().is_err());}
+        else{let lane=Serialization::acquire().unwrap();unsafe{lane.release_definitive()};}
+        assert!(session.executing.load(Ordering::Acquire),"Start custody never releases/replays Initialized CAS");
+        return;
+    }
     let frames = &wire().lock().unwrap().frames;
     assert_eq!(frames[0], Request::Probe64.registers().unwrap());
     assert_eq!(

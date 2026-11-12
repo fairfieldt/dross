@@ -214,3 +214,12 @@ fn capture_inner(io: &mut impl ReadOnly, c: &mut Capture) -> Result<wire::Snapsh
     c.diagnostic.captured = result.captured_bytes; c.diagnostic.phase = Phase::Complete;
     Ok(result)
 }
+
+/// Same bounded sparse metadata parser/read set as readonly inventory. Returned
+/// bytes remain kernel-private and carry no payload/lock/allocation authority.
+pub(super) fn partition_snapshot(io:&mut impl ReadOnly)->Result<(Vec<u8>,Vec<Range<usize>>,wcn3990::smem::Partition),Error>{
+    let mut capture=Capture::new()?;
+    capture_inner(io,&mut capture)?;
+    let part=capture.view()?.partition(2).map_err(|_|Error::InvalidArgs)?.ok_or(Error::NotSupported)?;
+    Ok((capture.data,capture.valid,part))
+}
