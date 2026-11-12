@@ -3,7 +3,6 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use admac_muted_plan::Plan;
 use apple_pmgr::{
     NODES,
     engine::{Engine, Fault, Registers},
@@ -65,15 +64,20 @@ fn main(boot: Handle) -> i32 {
     let at = sys::vm_map(memory, 0, PAGE_BYTES, 0, vm::READ | vm::WRITE).expect("PMGR mapping");
     let mut engine = Engine::new(Mmio { at });
     let muted = b.handle("muted");
-    let mut muted_used = false;
-    let mut muted_owner: Option<apple_pmgr::muted_native::Native> = None;
     let boot_epoch = b.value_u64("boot-epoch").unwrap_or(0);
-    if muted.is_some() {
-        assert!(
-            boot_epoch != 0 && b.handle("deny").is_some() && b.handle("transport").is_some(),
-            "muted private bootstrap"
-        );
-    }
+    let mut muted_session = muted.map(|channel| {
+        apple_pmgr::muted_service::Session::new(
+            channel,
+            boot_epoch,
+            apple_pmgr::muted_service::NativeBackend {
+                channel,
+                boot: boot_epoch,
+                deny: b.handle("deny"),
+                transport: b.handle("transport"),
+            },
+        )
+        .expect("private muted channel")
+    });
     let mut sessions = alloc::vec::Vec::new();
     let mut channels = alloc::vec::Vec::new();
     for (name, authority) in [
@@ -100,78 +104,12 @@ fn main(boot: Handle) -> i32 {
         sys::channel_write(ready, b"ready", &[]).expect("PMGR ready");
     }
     loop {
-        if !muted_used {
-            if let Some(channel) = muted {
-                let mut bytes = [0; 32];
-                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
-                    Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
-                    received => {
-                        muted_used = true;
-                        if let Ok((length, count)) = received {
-                            // Unexpected attachments stay in this process's
-                            // table; rejection never closes uncertain resources.
-                            if let Some(request) = apple_pmgr::muted::Request::decode(
-                                &bytes[..length],
-                                count,
-                                boot_epoch,
-                                sys::clock(),
-                            ) {
-                                // Normal PMGR readiness precedes the request, so pinctrl
-                                // can establish Low first using the existing observer path.
-                                match apple_pmgr::muted_native::Native::open(
-                                    b.handle("deny").unwrap(),
-                                    b.handle("transport").unwrap(),
-                                    boot_epoch,
-                                    apple_pmgr::muted::SOURCE,
-                                    request.deadline,
-                                ) {
-                                    Ok(owner) => {
-                                        muted_owner = Some(owner);
-                                    }
-                                    Err(_) => {
-                                        println!(
-                                            "admac-muted: initialization failed; custody retained"
-                                        );
-                                        loop {
-                                            dross_rt::thread::sleep(
-                                                dross_rt::deadline::Duration::from_millis(1000),
-                                            );
-                                        }
-                                    }
-                                }
-                                let owner = muted_owner.as_mut().unwrap();
-                                let armed =
-                                    owner.arm_channel(channel, request.session, request.deadline);
-                                let mut plan = Plan::new(owner.binding, owner.before);
-                                let result = armed.and_then(|_| {
-                                    engine.muted_probe(&mut plan, owner, request.deadline)
-                                });
-                                if result.is_err() {
-                                    engine.retain_muted_failure();
-                                }
-                                let reply = apple_pmgr::muted::snapshot_reply(
-                                    request,
-                                    owner.binding.deny_epoch,
-                                    result,
-                                    plan.attempted_store,
-                                    sys::clock(),
-                                    owner.capture(),
-                                );
-                                if sys::channel_write(channel, &reply, &[]).is_err() {
-                                    engine.retain_muted_failure();
-                                }
-                            }
-                        }
-                        // Keep endpoint, deny slot, RO maps and PMGR page through reboot.
-                    }
-                }
-            }
+        if let Some(session) = muted_session.as_mut() {
+            session.poll(&mut engine);
         }
         for session in &mut sessions {
             session.poll(&mut engine);
         }
-        let _retained_muted_owner = &muted_owner;
         // Even after every peer disconnects, keep the page and hardware state.
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(1));
     }

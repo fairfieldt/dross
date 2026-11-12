@@ -365,3 +365,50 @@ fn production_shared_engine_and_live_guard_complete_one_wake_and_snapshot() {
         }
     }
 }
+
+#[test]
+fn final_audit_crossing_only_wake_deadline_cannot_reach_actual_writer() {
+    struct R {
+        stores: usize,
+    }
+    impl crate::engine::Registers for R {
+        fn now(&mut self) -> u64 {
+            1000
+        }
+        fn read(&mut self, i: usize) -> Result<u32, crate::engine::Fault> {
+            Ok(if i == 11 { 0x200 } else { 255 })
+        }
+        fn write(&mut self, _: usize, _: u32) -> Result<(), crate::engine::Fault> {
+            self.stores += 1;
+            Ok(())
+        }
+        fn wait(&mut self) {}
+    }
+    struct Delayed(LiveGuard<Fake>);
+    impl Guards for Delayed {
+        fn now(&mut self) -> Result<u64, Fault> {
+            self.0.now()
+        }
+        fn fresh(&mut self) -> Result<Guard, Fault> {
+            self.0.fresh()
+        }
+        fn sizes(&mut self, o: u16) -> Result<u32, Fault> {
+            self.0.sizes(o)
+        }
+        fn prepare_store(&mut self) -> Result<(), Fault> {
+            self.0.prepare_store()?;
+            self.0.io.time += admac_muted_plan::WAKE_NS;
+            Ok(())
+        }
+    }
+    let mut g = Delayed(guard());
+    let mut p = admac_muted_plan::Plan::new(g.0.binding, g.0.before);
+    let mut e = crate::engine::Engine::new(R { stores: 0 });
+    assert_eq!(
+        e.muted_probe(&mut p, &mut g, 100_000_000),
+        Err(Fault::Deadline)
+    );
+    assert!(g.0.io.time < 100_000_000);
+    assert_eq!(e.registers().stores, 0);
+    assert!(e.poisoned());
+}

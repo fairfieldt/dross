@@ -59,7 +59,8 @@ deny preimage already requires those parents active, a changed parent fails;
 this stage does not introduce parent-recovery writes. The only new power store
 is SIO_ADMA force-on state15, with auto-gating disabled, W1C history flags not
 acknowledged and other controls preserved. The actual writer repeats the fresh
-guard before writing. Transition polling has both10ms and4096-iteration bounds.
+guard before writing, then checks the effective10ms wake deadline again after
+that audit immediately before MMIO. Transition polling has both10ms and4096-iteration bounds.
 
 Fresh guard code is shared by native execution and host fault fixtures. Before
 and after every DART word it freshly rereads the eight parent/power words,
@@ -84,8 +85,10 @@ not an adversarial-owner attestation scheme.
 All errors are terminal for this private request. A potentially effective store
 sets the attempted latch before entry, even if the final guard or write fails.
 The shared engine then poisons further writes. No retry, rollback, off/reset,
-unmap, close or reclaim follows. On setup failure the process parks with its
-handle table and mappings; native handle wrapper drops do not close sys handles.
+unmap, close or reclaim follows. On setup failure the private attempt is consumed, all PMGR mutations are
+poisoned, and a failure reply is attempted. The same bounded event loop continues
+servicing Audio/Wifi/Observe read/error replies. Private endpoints, handle table
+and mappings remain retained; native handle wrapper drops do not close sys handles.
 The kernel still observes later process death/slot loss and retains denial.
 
 ## Snapshot and source binding
@@ -130,11 +133,22 @@ store failure, peer closure at the final guard, exact kernel metadata, each
 raw word, every guard-operation failure/late/reversed clock, finite polling and
 packet bindings. The kernel validator's synthetic negative DTBs exercise the
 new12-node inventory. The transport fixture-dependent lib/grant tests also require AUDIO_TRANSPORT_DTB.
-Real legacy-DTB validation must be rerun with Root's
-retained DTB via DROSS_PMGR_TEST_DTB; no other checkout's target was consumed.
-The local Linux repository lacked the pinned067c objects, so no substitute DTB
-was presented as the retained one. A64 binaries are linked; no CPU guest or M2
-native execution is claimed. Root alone composes, reviews and executes the new
-packet with existing Low readiness, watchdog and recovery capture. Hardware
-qualification must separately record actual wake/RO observations and recovery;
-there is still no drain, playback, capture, High or protection-timing proof.
+The retained J413 DTB was manually copied from Root's canonical cache into the
+task's cache and checked against SHA256
+`b1ad35f2a9b8b012112429e0c789261dc37d88bec2c24d3d1df291f1530d2577`.
+DROSS_PMGR_TEST_DTB and AUDIO_TRANSPORT_DTB qualification pass, including the
+actual kernel grant bridge/negative mutations. No script reads Root's target.
+
+The actual4CPU A64 HVF guest runs the same shared writer and private session
+code. Its final-audit fixture crosses only the10ms wake deadline and observes
+zero stores. It also runs actual NativeBackend missing-transport and bounded
+empty-descriptor timeout initialization failures, verifies retained channel
+capabilities, receives failure replies, and repeatedly exercises live
+Audio/Wifi/Observe read/error replies with zero additional stores. Host mutation
+controls reject removal of the final deadline check and failure poisoning.
+The guest uses only synthetic registers and ordinary RAM; it supplies no M2
+power-transition evidence. Build its kernel with the repository-prescribed
+`aarch64-unknown-none-softfloat` target and `audit-test`, and pack only init,
+pmgr-cpu-check and init.conf. Root alone reviews and executes the physical packet.
+Hardware qualification remains held pending the narrow source recheck; no drain,
+playback, capture, High or protection-timing proof is claimed.

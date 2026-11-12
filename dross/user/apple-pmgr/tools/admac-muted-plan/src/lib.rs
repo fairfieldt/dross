@@ -67,7 +67,7 @@ pub trait OwnerIo {
     fn now(&mut self) -> Result<u64, Fault>;
     fn fresh_guard(&mut self) -> Result<Guard, Fault>;
     fn power(&mut self, offset: u16) -> Result<u32, Fault>;
-    fn store_power(&mut self, offset: u16, raw: u32) -> Result<(), Fault>;
+    fn store_power(&mut self, offset: u16, raw: u32, wake_deadline: u64) -> Result<(), Fault>;
     fn read_admac(&mut self, offset: u16) -> Result<u32, Fault>;
 }
 
@@ -198,7 +198,7 @@ impl Plan {
         }
         self.attempted_store = true;
         self.phase = Phase::Waking;
-        io.store_power(0x2a8, (raw & !((1 << 28) | (3 << 8) | 15)) | 15)?;
+        io.store_power(0x2a8, (raw & !((1 << 28) | (3 << 8) | 15)) | 15, until)?;
         let mut awake = false;
         for _ in 0..MAX_POLLS {
             self.guard(io)?;

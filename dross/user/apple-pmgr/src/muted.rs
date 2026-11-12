@@ -65,7 +65,7 @@ impl<R: Registers, G: Guards> OwnerIo for Adapter<'_, R, G> {
             .ok_or(Fault::State)?;
         self.registers.read(i).map_err(|_| Fault::Io)
     }
-    fn store_power(&mut self, o: u16, raw: u32) -> Result<(), Fault> {
+    fn store_power(&mut self, o: u16, raw: u32, wake_deadline: u64) -> Result<(), Fault> {
         if o != 0x2a8 {
             return Err(Fault::Closed);
         }
@@ -82,6 +82,10 @@ impl<R: Registers, G: Guards> OwnerIo for Adapter<'_, R, G> {
             return Err(Fault::State);
         }
         self.guards.prepare_store()?;
+        // The final full audit may itself cross the shorter wake bound.
+        if self.guards.now()? >= wake_deadline {
+            return Err(Fault::Deadline);
+        }
         self.registers.write(i, raw).map_err(|_| Fault::Io)
     }
     fn read_admac(&mut self, o: u16) -> Result<u32, Fault> {
