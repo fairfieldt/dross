@@ -130,5 +130,29 @@
     "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/qmi.h",
     "bytes": 2759,
     "sha256": "05b17d8878b5ceecce44a725d089f8e58e2336767e43951801328f669d326674"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi-tlv.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi-tlv.c",
+    "bytes": 137517,
+    "sha256": "a20ff9d1aeb80de4ac51b377d92fb82c4b79d9332132e68c24bbfc4b1a7701de"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi-tlv.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi-tlv.h",
+    "bytes": 90234,
+    "sha256": "16c6b984177dd8c0f80dbc4df52597a6def435d8892fb55381091bdb88a258c9"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/wmi.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/wmi.h",
+    "bytes": 220288,
+    "sha256": "aec89c498957311433a714169454eeb06daf0629177dd690b2db6e89056b9a68"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/htc.c",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htc.c",
+    "bytes": 34500,
+    "sha256": "d7462b3082007f9a59c804d4b9449e3be9506bdd5b89cadf5b188882496dd98a"
   }
 ]

@@ -53,6 +53,59 @@ fn main() {
         }
         assert!(Message::parse(&bytes).is_ok());
     }
+    {
+        use wcn3990::wmi::{self, Chunk, ServiceReady};
+        let plain = ServiceReady::default();
+        assert_eq!(wmi::init(&plain, &[]).unwrap(), vectors["wmi-init-plain"], "wmi-init-plain");
+        let mut services = vec![0u32; 32];
+        services[16] = 1 << 1;
+        services[1] = (1 << 14) | (1 << 19);
+        let all = ServiceReady { services, ..ServiceReady::default() };
+        assert!(all.rx_full_reorder() && all.tx_ack_rssi() && all.extend_address());
+        let chunks = [
+            Chunk { req_id: 3, address: 0x1_2345_6000, bytes: 0x8000 },
+            Chunk { req_id: 7, address: 0x4000_0000, bytes: 0x100 },
+        ];
+        assert_eq!(wmi::init(&all, &chunks).unwrap(), vectors["wmi-init-chunks"], "wmi-init-chunks");
+        let ours: Vec<u32> = vec![
+            wmi::tag::SERVICE_READY_EVENT.into(),
+            wmi::tag::HAL_REG_CAPABILITIES.into(),
+            wmi::tag::WLAN_HOST_MEM_REQ.into(),
+            wmi::tag::READY_EVENT.into(),
+            wmi::tag::INIT_CMD.into(),
+            wmi::tag::RESOURCE_CONFIG.into(),
+            wmi::tag::WLAN_HOST_MEMORY_CHUNK.into(),
+            wmi::tag::ARRAY_UINT32.into(),
+            wmi::tag::ARRAY_STRUCT.into(),
+            wmi::INIT_CMDID,
+            wmi::SERVICE_READY_EVENTID,
+            wmi::READY_EVENTID,
+            wmi::SERVICE_RX_FULL_REORDER,
+            wmi::SERVICE_TX_DATA_MGMT_ACK_RSSI,
+            wmi::SERVICE_SUPPORT_EXTEND_ADDRESS,
+            wmi::MAX_SERVICE,
+            wmi::ABI[0],
+            wmi::ABI[1],
+            wmi::ABI[2],
+            wmi::ABI[3],
+            wmi::ABI[4],
+            wmi::ABI[5],
+            wmi::SVC_RDY_EV_BYTES as u32,
+            wmi::HAL_REG_BYTES as u32,
+            wmi::MEM_REQ_BYTES as u32,
+            wmi::RDY_EV_BYTES as u32,
+            wmi::CMD_ID_MASK,
+            wmi::NUM_UNITS_IS_NUM_VDEVS,
+            wmi::NUM_UNITS_IS_NUM_PEERS,
+            wmi::NUM_UNITS_IS_NUM_ACTIVE_PEERS,
+            wmi::MAX_MEM_REQS as u32,
+            wmi::NUM_VDEVS,
+            wmi::NUM_PEERS,
+            wmi::MAX_EXT_SERVICE,
+        ];
+        let bytes: Vec<u8> = ours.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["wmi-constants"], "wmi-constants");
+    }
     let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
     let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();
     assert_eq!(regions.len(), 2);

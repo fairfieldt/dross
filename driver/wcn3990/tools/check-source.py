@@ -177,8 +177,64 @@ for line in snoc_c.splitlines():
 for name in ['ath10k_shadow_reg_cfg target_shadow_reg_cfg_map','ce_pipe_config target_ce_config_wlan','ce_service_to_pipe target_service_to_ce_map_wlan']:
     snoc_source+=re.search(r'static struct '+name+r'\[\] = \{.*?\n\};',snoc_c,re.S).group(0)+'\n'
 write('snoc-source.h',snoc_source)
+
+# WMI-TLV init command: the real ath10k_wmi_tlv_op_gen_init and its host
+# memory chunk writer, with the WCN3990 hw_params/firmware-feature values.
+wmi_h=(ref/'drivers/net/wireless/ath/ath10k/wmi.h').read_text()
+wtlv_h=(ref/'drivers/net/wireless/ath/ath10k/wmi-tlv.h').read_text()
+wtlv_c=(ref/'drivers/net/wireless/ath/ath10k/wmi-tlv.c').read_text()
+hw_h=(ref/'drivers/net/wireless/ath/ath10k/hw.h').read_text()
+def enum_source(text,name):
+    return re.search(r'enum '+name+r' \{.*?\n\};',text,re.S).group(0)
+def defines(text,pattern):
+    out=''
+    lines=iter(text.splitlines())
+    for line in lines:
+        if re.match(r'#define ('+pattern+r')\b',line):
+            out+=line+'\n'
+            while line.rstrip().endswith(chr(92)):
+                line=next(lines);out+=line+'\n'
+    return out
+wmi_source='''#include <linux/compat.h>
+#include <stdbool.h>
+typedef uint64_t dma_addr_t;
+#define BIT(n) (1u<<(n))
+#define __cpu_to_le32(x) (x)
+#define __cpu_to_le16(x) (x)
+#define upper_32_bits(x) ((uint32_t)((uint64_t)(x)>>32))
+#define test_bit(n,p) ((((const unsigned long *)(p))[(n)/(8*sizeof(unsigned long))]>>((n)%(8*sizeof(unsigned long))))&1)
+#define ath10k_dbg(...) do{}while(0)
+#define ERR_PTR(n) ((void *)(intptr_t)(n))
+'''
+wmi_source+=defines(wmi_h,r'WMI_CMD_HDR_CMD_ID_MASK|NUM_UNITS_IS_NUM_\w+|WMI_MAX_MEM_REQS')
+wmi_source+=defines(wtlv_h,r'WMI_TLV_CMD|WMI_TLV_EV|WMI_RSRC_CFG_FLAG_TX_ACK_RSSI|WMI_TLV_FLAG_MGMT_BUNDLE_TX_COMPL')
+wmi_source+=defines(wtlv_c,r'WMI_TLV_ABI_VER\w*')
+wmi_source+=defines(hw_h,r'TARGET_TLV_\w+|TARGET_HL_TLV_\w+')
+wmi_source+=enum_source(hw_h,'ath10k_hw_txrx_mode')+'\n'
+wmi_source+=enum_source(wmi_h,'wmi_service')+'\n'
+for name in ['wmi_tlv_grp_id','wmi_tlv_cmd_id','wmi_tlv_event_id','wmi_tlv_tag','wmi_tlv_service']:
+    wmi_source+=enum_source(wtlv_h,name)+'\n'
+for name in ['wmi_mac_addr','wlan_host_mem_req','hal_reg_capabilities']:wmi_source+=struct_source(wmi_h,name)+'\n'
+for name in ['wmi_tlv','wmi_tlv_abi_version','wmi_tlv_hw_bd_info','wmi_tlv_svc_rdy_ev','wmi_tlv_rdy_ev','wmi_tlv_init_cmd','wmi_tlv_resource_config','host_memory_chunk_tlv']:
+    wmi_source+=struct_source(wtlv_h,name)+'\n'
+wmi_source+='''
+struct sk_buff {unsigned char *data;unsigned len;};
+struct ath10k_mem_chunk {void *vaddr;dma_addr_t paddr;u32 len;u32 req_id;};
+struct ath10k {
+    struct {u32 num_mem_chunks;struct ath10k_mem_chunk mem_chunks[WMI_MAX_MEM_REQS];unsigned long svc_map[8];int rx_decap_mode;} wmi;
+    struct {u32 num_peers,ast_skid_limit,num_wds_entries;} hw_params;
+    struct {u32 max_num_pending_tx;} htt;
+    struct {u32 max_num_patterns;} wow;
+};
+static struct sk_buff *ath10k_wmi_alloc_skb(struct ath10k *ar,u32 len){
+    (void)ar;u32 round_len=(len+3)&~3u;struct sk_buff *skb=calloc(1,sizeof(*skb));
+    skb->data=calloc(1,round_len);skb->len=round_len;return skb;}
+'''
+wmi_source+=function_source(wtlv_c,'ath10k_wmi_tlv_put_host_mem_chunks')+'\n'
+wmi_source+=function_source(wtlv_c,'ath10k_wmi_tlv_op_gen_init')+'\n'
+write('wmi-source.h',wmi_source)
 ath=ref/'drivers/net/wireless/ath/ath10k'
-command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),'-o',str(out/'source-fixture')]
+command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),'-o',str(out/'source-fixture')]
 subprocess.run(command,check=True)
 with (out/'vectors.txt').open('w') as f:subprocess.run([str(out/'source-fixture')],stdout=f,check=True)
 print(out/'vectors.txt')

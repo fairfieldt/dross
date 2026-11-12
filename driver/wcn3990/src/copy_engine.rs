@@ -1,0 +1,533 @@
+//! WCN3990 copy engines as ath10k drives them on SNOC (Linux v6.12 ce.c, snoc.c,
+//! adc218676eef): 64-bit descriptors, read indices reflected to DDR
+//! (rri_on_ddr), source write indices published through shadow registers
+//! (shadow_reg_support), host_ce_config_wlan ring sizes.
+//!
+//! Pure protocol and register sequencing. The executor supplies the WLAN
+//! membase registers and one DMA arena that the device reaches at `iova`
+//! through its own SMMU context; nothing here maps memory or touches hardware.
+use crate::{
+    Error, Result, ce,
+    snoc::{CE_ATTR_DIS_INTR, regs},
+};
+use alloc::{vec, vec::Vec};
+
+/// WLAN membase register window, offsets as in `snoc::regs`.
+pub trait Registers {
+    fn read(&mut self, offset: u32) -> u32;
+    fn write(&mut self, offset: u32, value: u32);
+}
+/// Device-visible memory: byte offsets into one arena the device sees at `iova()`.
+pub trait Arena {
+    fn iova(&self) -> u64;
+    fn len(&self) -> usize;
+    fn read(&mut self, offset: usize, out: &mut [u8]);
+    fn write(&mut self, offset: usize, bytes: &[u8]);
+}
+
+/// snoc.c host_ce_config_wlan: (flags, src_nentries, src_sz_max, dest_nentries,
+/// has send callback, has receive callback).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostPipe {
+    pub flags: u32,
+    pub src_entries: u32,
+    pub src_max: u32,
+    pub dest_entries: u32,
+    pub send: bool,
+    pub recv: bool,
+}
+const fn host(flags: u32, src_entries: u32, src_max: u32, dest_entries: u32, send: bool, recv: bool) -> HostPipe {
+    HostPipe { flags, src_entries, src_max, dest_entries, send, recv }
+}
+pub const HOST_CE_CONFIG: [HostPipe; 12] = [
+    host(0, 16, 2048, 0, true, false),
+    host(0, 0, 2048, 512, false, true),
+    host(0, 0, 2048, 64, false, true),
+    host(0, 32, 2048, 0, true, false),
+    host(CE_ATTR_DIS_INTR, 2048, 256, 0, true, false),
+    host(0, 0, 512, 512, false, true),
+    host(0, 0, 0, 0, false, false),
+    host(0, 2, 2048, 2, false, false),
+    host(0, 0, 2048, 128, false, false),
+    host(0, 0, 2048, 512, false, true),
+    host(0, 0, 2048, 512, false, true),
+    host(0, 0, 2048, 512, false, true),
+];
+/// Receive buffers posted per destination ring. Linux posts nentries - 1 skbs;
+/// a bounded bring-up keeps the Linux ring sizes but posts at most this many.
+pub const RX_POST: u32 = 16;
+/// Pipes the host sends on (HTC control CE0, WMI CE3), one buffer per slot.
+pub const TX_PIPES: [usize; 2] = [0, 3];
+const DESC: usize = ce::DESCRIPTOR_BYTES;
+const ALIGN: usize = 64;
+/// ce.h CE_DDR_RRI_MASK and CE_DDR_DRRI_SHIFT.
+const RRI_MASK: u32 = 0xffff;
+const DRRI_SHIFT: u32 = 16;
+/// hw.c wcn3990_wm_reg: cc_mask | wm_mask, cleared by per_engine_service.
+pub const HOST_IS_CLEAR: u32 = 0x1 | 0x1e;
+const HOST_IE_CC: u32 = 0x1;
+const HOST_IE_WM: u32 = 0x1e;
+
+#[derive(Clone, Debug, Default)]
+struct Ring {
+    entries: u32,
+    offset: usize,
+    sw_index: u32,
+    write_index: u32,
+    hw_index: u32,
+    /// Arena offset of each slot's buffer, while the device may own it.
+    buffers: Vec<Option<usize>>,
+}
+impl Ring {
+    fn mask(&self) -> u32 {
+        self.entries - 1
+    }
+    /// ce.h CE_RING_DELTA(mask, from, to) = (to - from) & mask.
+    fn delta(&self, from: u32, to: u32) -> u32 {
+        to.wrapping_sub(from) & self.mask()
+    }
+}
+#[derive(Clone, Debug, Default)]
+struct Pipe {
+    src: Option<Ring>,
+    dest: Option<Ring>,
+    buffer: usize,
+    /// Free receive buffers not yet posted (arena offsets).
+    spare: Vec<usize>,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Counters {
+    pub sent: u32,
+    pub send_done: u32,
+    pub received: u32,
+    pub posted: u32,
+}
+pub struct Engine {
+    pipes: Vec<Pipe>,
+    rri: usize,
+    bytes: usize,
+    started: bool,
+    pub counters: Counters,
+}
+fn align(at: usize) -> usize {
+    at.div_ceil(ALIGN) * ALIGN
+}
+impl Engine {
+    /// Lays out the RRI words, every ring and the TX/RX buffers in one arena.
+    pub fn new(arena_bytes: usize) -> Result<Self> {
+        let mut at = align(regs::CE_COUNT as usize * 4);
+        let mut pipes = vec![Pipe::default(); HOST_CE_CONFIG.len()];
+        for (pipe, h) in pipes.iter_mut().zip(HOST_CE_CONFIG) {
+            for (entries, slot) in [(h.src_entries, &mut pipe.src), (h.dest_entries, &mut pipe.dest)] {
+                if entries == 0 {
+                    continue;
+                }
+                let entries = entries.next_power_of_two();
+                *slot = Some(Ring { entries, offset: at, buffers: vec![None; entries as usize], ..Ring::default() });
+                at = align(at + entries as usize * DESC);
+            }
+        }
+        for (index, (pipe, h)) in pipes.iter_mut().zip(HOST_CE_CONFIG).enumerate() {
+            pipe.buffer = h.src_max as usize;
+            if TX_PIPES.contains(&index) {
+                let ring = pipe.src.as_mut().ok_or(Error::Range)?;
+                for slot in ring.buffers.iter_mut() {
+                    *slot = Some(at);
+                    at = align(at + h.src_max as usize);
+                }
+            }
+            if let Some(ring) = &pipe.dest
+                && h.src_max != 0
+            {
+                for _ in 0..(ring.entries - 1).min(RX_POST) {
+                    pipe.spare.push(at);
+                    at = align(at + h.src_max as usize);
+                }
+            }
+        }
+        if at > arena_bytes {
+            return Err(Error::Length);
+        }
+        Ok(Self { pipes, rri: 0, bytes: at, started: false, counters: Counters::default() })
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    fn ring_iova<A: Arena>(arena: &A, offset: usize) -> Result<u64> {
+        let address = arena.iova().checked_add(offset as u64).ok_or(Error::Range)?;
+        if address >= ce::ADDRESS_LIMIT {
+            return Err(Error::Range);
+        }
+        Ok(address)
+    }
+    fn rri_word<A: Arena>(&self, arena: &mut A, id: usize) -> u32 {
+        let mut b = [0; 4];
+        arena.read(self.rri + id * 4, &mut b);
+        u32::from_le_bytes(b)
+    }
+    /// ath10k_ce_src_ring_read_index_get / dest: DDR copy only for DIS_INTR pipes.
+    fn read_index<R: Registers, A: Arena>(&self, regs_: &mut R, arena: &mut A, id: usize, dest: bool) -> u32 {
+        if HOST_CE_CONFIG[id].flags & CE_ATTR_DIS_INTR != 0 {
+            let word = self.rri_word(arena, id);
+            if dest { (word >> DRRI_SHIFT) & RRI_MASK } else { word & RRI_MASK }
+        } else {
+            let base = regs::ce(id as u32);
+            regs_.read(base + if dest { regs::CURRENT_DRRI } else { regs::CURRENT_SRRI })
+        }
+    }
+    fn update<R: Registers>(r: &mut R, offset: u32, mask: u32, value: u32) {
+        let old = r.read(offset);
+        r.write(offset, (old & !mask) | (value & mask));
+    }
+    /// ath10k_ce_alloc_rri, ath10k_snoc_init_pipes and ath10k_ce_enable_interrupts,
+    /// in ath10k_snoc_hif_power_up order. Rings are zeroed first, as Linux does.
+    pub fn power_up<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A) -> Result<()> {
+        if self.started || arena.len() < self.bytes {
+            return Err(Error::Busy);
+        }
+        Self::ring_iova(arena, self.bytes)?;
+        arena.write(self.rri, &[0; regs::CE_COUNT as usize * 4]);
+        let rri = Self::ring_iova(arena, self.rri)?;
+        r.write(regs::CE_RRI_LOW, rri as u32);
+        r.write(regs::CE_RRI_HIGH, (rri >> 32) as u32 & 0x1f);
+        for id in 0..regs::CE_COUNT {
+            Self::update(r, regs::ce(id) + regs::CTRL1, regs::CTRL1_UPD_RRI, regs::CTRL1_UPD_RRI);
+        }
+        for id in 0..HOST_CE_CONFIG.len() {
+            self.init_pipe(r, arena, id)?;
+        }
+        for (id, h) in HOST_CE_CONFIG.iter().enumerate() {
+            let ie = regs::ce(id as u32) + regs::HOST_IE;
+            let on = h.flags & CE_ATTR_DIS_INTR == 0 && (h.send || h.recv);
+            Self::update(r, ie, HOST_IE_CC, if on { HOST_IE_CC } else { 0 });
+            Self::update(r, ie, HOST_IE_WM, 0);
+        }
+        self.started = true;
+        Ok(())
+    }
+    fn init_pipe<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize) -> Result<()> {
+        let h = HOST_CE_CONFIG[id];
+        let base = regs::ce(id as u32);
+        if let Some(entries) = self.pipes[id].src.as_ref().map(|s| s.entries) {
+            let offset = self.pipes[id].src.as_ref().map(|s| s.offset).unwrap_or(0);
+            arena.write(offset, &vec![0; entries as usize * DESC]);
+            let sw = self.read_index(r, arena, id, false) & (entries - 1);
+            let write = r.read(base + regs::SR_WR_INDEX) & (entries - 1);
+            let ring = self.pipes[id].src.as_mut().ok_or(Error::Missing)?;
+            ring.sw_index = sw;
+            ring.hw_index = sw;
+            ring.write_index = write;
+            let address = Self::ring_iova(arena, offset)?;
+            r.write(base + regs::SR_BASE_LO, address as u32);
+            r.write(base + regs::SR_BASE_HI, (address >> 32) as u32 & 0x1f);
+            r.write(base + regs::SR_SIZE, entries);
+            Self::update(r, base + regs::CTRL1, regs::CTRL1_DMAX_MASK, h.src_max);
+            Self::update(r, base + regs::CTRL1, regs::CTRL1_SRC_SWAP, 0);
+            Self::update(r, base + regs::SRC_WATERMARK, 0xffff_0000, 0);
+            Self::update(r, base + regs::SRC_WATERMARK, 0xffff, entries);
+        }
+        if let Some(entries) = self.pipes[id].dest.as_ref().map(|d| d.entries) {
+            let offset = self.pipes[id].dest.as_ref().map(|d| d.offset).unwrap_or(0);
+            arena.write(offset, &vec![0; entries as usize * DESC]);
+            let sw = self.read_index(r, arena, id, true) & (entries - 1);
+            let write = r.read(base + regs::DST_WR_INDEX) & (entries - 1);
+            let ring = self.pipes[id].dest.as_mut().ok_or(Error::Missing)?;
+            ring.sw_index = sw;
+            ring.write_index = write;
+            let address = Self::ring_iova(arena, offset)?;
+            r.write(base + regs::DR_BASE_LO, address as u32);
+            Self::update(r, base + regs::DR_BASE_HI, 0x1f, (address >> 32) as u32);
+            r.write(base + regs::DR_SIZE, entries);
+            Self::update(r, base + regs::CTRL1, regs::CTRL1_DST_SWAP, 0);
+            Self::update(r, base + regs::DST_WATERMARK, 0xffff_0000, 0);
+            Self::update(r, base + regs::DST_WATERMARK, 0xffff, entries);
+        }
+        Ok(())
+    }
+    /// ath10k_snoc_rx_post: every pipe with a destination ring and a buffer size.
+    pub fn post_receive<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A) -> Result<u32> {
+        if !self.started {
+            return Err(Error::Busy);
+        }
+        let mut posted = 0;
+        for id in 0..self.pipes.len() {
+            while let Some(&buffer) = self.pipes[id].spare.last() {
+                if !self.post_one(r, arena, id, buffer)? {
+                    break;
+                }
+                self.pipes[id].spare.pop();
+                posted += 1;
+            }
+        }
+        self.counters.posted += posted;
+        Ok(posted)
+    }
+    /// __ath10k_ce_rx_post_buf_64. Returns false when the ring is full.
+    fn post_one<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize, buffer: usize) -> Result<bool> {
+        let address = Self::ring_iova(arena, buffer)?;
+        let ring = self.pipes[id].dest.as_mut().ok_or(Error::Missing)?;
+        if ring.delta(ring.write_index, ring.sw_index.wrapping_sub(1)) == 0 {
+            return Ok(false);
+        }
+        let slot = ring.write_index as usize;
+        if ring.buffers[slot].is_some() {
+            return Err(Error::Uncertain);
+        }
+        arena.write(ring.offset + slot * DESC, &ce::receive(address)?);
+        ring.buffers[slot] = Some(buffer);
+        ring.write_index = (ring.write_index + 1) & ring.mask();
+        r.write(regs::ce(id as u32) + regs::DST_WR_INDEX, ring.write_index);
+        Ok(true)
+    }
+    /// _ath10k_ce_send_nolock_64 for one simple (non-gather) buffer. The free
+    /// check uses the DDR read index; the new write index goes to the shadow.
+    pub fn send<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize, transfer: u8, data: &[u8]) -> Result<()> {
+        if !self.started || !TX_PIPES.contains(&id) {
+            return Err(Error::Busy);
+        }
+        let h = HOST_CE_CONFIG[id];
+        if data.is_empty() || data.len() > h.src_max as usize {
+            return Err(Error::Length);
+        }
+        let shadow = regs::shadow_source_write_index(id as u32).ok_or(Error::Unsupported)?;
+        let sw = self.rri_word(arena, id) & RRI_MASK;
+        let ring = self.pipes[id].src.as_mut().ok_or(Error::Missing)?;
+        if ring.delta(ring.write_index, sw.wrapping_sub(1)) == 0 {
+            return Err(Error::Busy);
+        }
+        let slot = ring.write_index as usize;
+        let buffer = ring.buffers[slot].ok_or(Error::Missing)?;
+        arena.write(buffer, data);
+        let address = Self::ring_iova(arena, buffer)?;
+        arena.write(ring.offset + slot * DESC, &ce::transmit(address, data.len() as u16, u16::from(transfer))?);
+        ring.write_index = (ring.write_index + 1) & ring.mask();
+        r.write(shadow, ring.write_index);
+        self.counters.sent += 1;
+        Ok(())
+    }
+    /// _ath10k_ce_completed_send_next_nolock_64, repeated: retired send count.
+    pub fn completed_sends<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize) -> Result<u32> {
+        let mut done = 0;
+        loop {
+            let (mask, sw, hw) = {
+                let ring = self.pipes[id].src.as_ref().ok_or(Error::Missing)?;
+                (ring.mask(), ring.sw_index, ring.hw_index)
+            };
+            let mut hw = hw;
+            if hw == sw {
+                let read = self.read_index(r, arena, id, false);
+                if read == 0xffff_ffff {
+                    return Err(Error::Uncertain);
+                }
+                hw = read & mask;
+            }
+            let read = self.read_index(r, arena, id, false) & mask;
+            let ring = self.pipes[id].src.as_mut().ok_or(Error::Missing)?;
+            ring.hw_index = hw;
+            if read == ring.sw_index {
+                break;
+            }
+            let slot = ring.sw_index as usize;
+            arena.write(ring.offset + slot * DESC + 8, &[0, 0]);
+            ring.sw_index = (ring.sw_index + 1) & mask;
+            done += 1;
+            if done > ring.entries {
+                return Err(Error::Uncertain);
+            }
+        }
+        self.counters.send_done += done;
+        Ok(done)
+    }
+    /// _ath10k_ce_completed_recv_next_nolock_64 then ath10k_snoc_rx_post_pipe:
+    /// one completed buffer (nonzero nbytes), copied out, and the buffer re-posted.
+    pub fn receive<R: Registers, A: Arena>(&mut self, r: &mut R, arena: &mut A, id: usize) -> Result<Option<Vec<u8>>> {
+        let capacity = self.pipes[id].buffer;
+        let ring = self.pipes[id].dest.as_mut().ok_or(Error::Missing)?;
+        let slot = ring.sw_index as usize;
+        let Some(buffer) = ring.buffers[slot] else {
+            return Ok(None);
+        };
+        let mut desc = [0; DESC];
+        arena.read(ring.offset + slot * DESC, &mut desc);
+        let address = arena.iova() + buffer as u64;
+        let Some(done) = ce::completed_receive(&desc, address, capacity as u16)? else {
+            return Ok(None);
+        };
+        arena.write(ring.offset + slot * DESC + 8, &[0, 0]);
+        ring.buffers[slot] = None;
+        ring.sw_index = (ring.sw_index + 1) & ring.mask();
+        let mut data = vec![0; done.length as usize];
+        arena.read(buffer, &mut data);
+        self.counters.received += 1;
+        if self.post_one(r, arena, id, buffer)? {
+            self.counters.posted += 1;
+        } else {
+            self.pipes[id].spare.push(buffer);
+        }
+        Ok(Some(data))
+    }
+    /// ath10k_ce_per_engine_service: clear copy-complete and watermark status.
+    pub fn clear_interrupt<R: Registers>(&self, r: &mut R, id: usize) {
+        r.write(regs::ce(id as u32) + regs::HOST_IS, HOST_IS_CLEAR);
+    }
+    /// Pipes with receive callbacks, in the order an interrupt service checks them.
+    pub fn receive_pipes() -> impl Iterator<Item = usize> {
+        HOST_CE_CONFIG.iter().enumerate().filter(|(_, h)| h.recv).map(|(i, _)| i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    #[derive(Default)]
+    struct Regs {
+        values: BTreeMap<u32, u32>,
+        writes: Vec<(u32, u32)>,
+        reads: Vec<u32>,
+    }
+    impl Registers for Regs {
+        fn read(&mut self, offset: u32) -> u32 {
+            self.reads.push(offset);
+            *self.values.get(&offset).unwrap_or(&0)
+        }
+        fn write(&mut self, offset: u32, value: u32) {
+            self.writes.push((offset, value));
+            self.values.insert(offset, value);
+        }
+    }
+    struct Mem {
+        iova: u64,
+        bytes: Vec<u8>,
+    }
+    impl Arena for Mem {
+        fn iova(&self) -> u64 {
+            self.iova
+        }
+        fn len(&self) -> usize {
+            self.bytes.len()
+        }
+        fn read(&mut self, offset: usize, out: &mut [u8]) {
+            out.copy_from_slice(&self.bytes[offset..offset + out.len()]);
+        }
+        fn write(&mut self, offset: usize, bytes: &[u8]) {
+            self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    const IOVA: u64 = 0x2000_0000;
+    fn started() -> (Engine, Regs, Mem) {
+        let mut e = Engine::new(1 << 20).unwrap();
+        let mut r = Regs::default();
+        // Firmware-programmed target-side bits survive the host's RMW updates.
+        r.values.insert(regs::ce(1) + regs::CTRL1, 0x0002_0000);
+        let mut m = Mem { iova: IOVA, bytes: vec![0xa5; 1 << 20] };
+        e.power_up(&mut r, &mut m).unwrap();
+        (e, r, m)
+    }
+    #[test]
+    fn layout_fits_half_a_megabyte_with_linux_ring_sizes() {
+        let e = Engine::new(1 << 20).unwrap();
+        assert!(e.bytes() <= 512 << 10, "{}", e.bytes());
+        assert_eq!(e.pipes[4].src.as_ref().unwrap().entries, 2048);
+        assert_eq!(e.pipes[1].dest.as_ref().unwrap().entries, 512);
+        assert!(e.pipes[6].src.is_none() && e.pipes[6].dest.is_none());
+        assert_eq!(e.pipes[7].spare.len(), 1, "CE7 posts nentries - 1 = 1");
+        assert_eq!(e.pipes[1].spare.len(), RX_POST as usize);
+        assert!(matches!(Engine::new(64 << 10), Err(Error::Length)));
+    }
+    #[test]
+    fn power_up_writes_rri_then_rings_then_interrupt_enables() {
+        let (e, r, m) = started();
+        assert_eq!(&r.writes[..2], &[(regs::CE_RRI_LOW, IOVA as u32), (regs::CE_RRI_HIGH, 0)]);
+        for id in 0..12 {
+            assert_ne!(r.values[&(regs::ce(id) + regs::CTRL1)] & regs::CTRL1_UPD_RRI, 0);
+        }
+        // CE0: base, size 16, dmax 2048, watermarks 0/16.
+        let src = e.pipes[0].src.as_ref().unwrap();
+        assert_eq!(r.values[&(regs::ce(0) + regs::SR_BASE_LO)], IOVA as u32 + src.offset as u32);
+        assert_eq!(r.values[&(regs::ce(0) + regs::SR_SIZE)], 16);
+        assert_eq!(r.values[&(regs::ce(0) + regs::CTRL1)] & 0xffff, 2048);
+        assert_eq!(r.values[&(regs::ce(0) + regs::SRC_WATERMARK)], 16);
+        // CE1 has no source ring, so its inherited source-swap bit 17 stays;
+        // only the RRI update and destination-swap fields change.
+        assert_eq!(r.values[&(regs::ce(1) + regs::DR_SIZE)], 512);
+        assert_eq!(r.values[&(regs::ce(1) + regs::CTRL1)], 0x2_0000 | regs::CTRL1_UPD_RRI);
+        // Copy-complete enabled on CE0/1/2/3/5/9/10/11 only; watermarks off.
+        for id in 0..12u32 {
+            let ie = r.values.get(&(regs::ce(id) + regs::HOST_IE)).copied().unwrap_or(0);
+            assert_eq!(ie, u32::from([0, 1, 2, 3, 5, 9, 10, 11].contains(&id)), "CE{id}");
+        }
+        // Rings were zeroed; RRI words are zero.
+        assert!(m.bytes[src.offset..src.offset + 16 * DESC].iter().all(|b| *b == 0));
+        assert!(m.bytes[..48].iter().all(|b| *b == 0));
+        // No write outside the CE register block; no destination shadow writes.
+        assert!(r.writes.iter().all(|(o, _)| (regs::CE0..regs::CE_RRI_HIGH + 4).contains(o)));
+    }
+    #[test]
+    fn receive_post_fills_destination_rings_and_publishes_write_indices() {
+        let (mut e, mut r, mut m) = started();
+        r.writes.clear();
+        let posted = e.post_receive(&mut r, &mut m).unwrap();
+        assert_eq!(posted, 16 * 6 + 1 + 16);
+        assert_eq!(r.values[&(regs::ce(1) + regs::DST_WR_INDEX)], 16);
+        assert_eq!(r.values[&(regs::ce(7) + regs::DST_WR_INDEX)], 1);
+        let ring = e.pipes[2].dest.as_ref().unwrap();
+        let mut d = [0; 16];
+        m.read(ring.offset, &mut d);
+        assert_eq!(u64::from_le_bytes(d[..8].try_into().unwrap()), IOVA + ring.buffers[0].unwrap() as u64);
+        assert_eq!(&d[8..], &[0; 8]);
+        assert!(r.writes.iter().all(|(o, _)| (o - regs::CE0) % 0x1000 == regs::DST_WR_INDEX));
+    }
+    #[test]
+    fn completed_receive_copies_out_and_reposts_the_same_buffer() {
+        let (mut e, mut r, mut m) = started();
+        e.post_receive(&mut r, &mut m).unwrap();
+        assert_eq!(e.receive(&mut r, &mut m, 2).unwrap(), None, "nbytes 0 is not done");
+        let ring = e.pipes[2].dest.as_ref().unwrap().clone();
+        let buffer = ring.buffers[0].unwrap();
+        m.write(buffer, b"hello");
+        m.write(ring.offset + 8, &5u16.to_le_bytes());
+        assert_eq!(e.receive(&mut r, &mut m, 2).unwrap().as_deref(), Some(&b"hello"[..]));
+        let after = e.pipes[2].dest.as_ref().unwrap();
+        assert_eq!((after.sw_index, after.write_index), (1, 17));
+        assert_eq!(after.buffers[16], Some(buffer));
+        assert_eq!(r.values[&(regs::ce(2) + regs::DST_WR_INDEX)], 17);
+        // A descriptor naming another address is refused, not consumed.
+        let slot = after.offset + DESC;
+        m.write(slot, &0x1234u64.to_le_bytes());
+        m.write(slot + 8, &4u16.to_le_bytes());
+        assert_eq!(e.receive(&mut r, &mut m, 2), Err(Error::Correlation));
+    }
+    #[test]
+    fn send_uses_ddr_read_index_and_the_shadow_write_index() {
+        let (mut e, mut r, mut m) = started();
+        r.writes.clear();
+        e.send(&mut r, &mut m, 3, 2, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(r.writes, [(0x3200c, 1)]);
+        let ring = e.pipes[3].src.as_ref().unwrap().clone();
+        let mut d = [0; 16];
+        m.read(ring.offset, &mut d);
+        assert_eq!(u64::from_le_bytes(d[..8].try_into().unwrap()), IOVA + ring.buffers[0].unwrap() as u64);
+        assert_eq!(&d[8..12], &[4, 0, 0x20, 0], "nbytes 4, transfer id 2 << 4");
+        // Ring full by the DDR read index: 31 of 32 slots usable.
+        for _ in 1..31 {
+            e.send(&mut r, &mut m, 3, 2, &[0; 8]).unwrap();
+        }
+        assert_eq!(e.send(&mut r, &mut m, 3, 2, &[0; 8]), Err(Error::Busy));
+        // The device reflects read index 5 in DDR and in CURRENT_SRRI.
+        m.write(3 * 4, &5u32.to_le_bytes());
+        r.values.insert(regs::ce(3) + regs::CURRENT_SRRI, 5);
+        assert_eq!(e.completed_sends(&mut r, &mut m, 3).unwrap(), 5);
+        e.send(&mut r, &mut m, 3, 2, &[0; 8]).unwrap();
+        assert!(matches!(e.send(&mut r, &mut m, 1, 0, &[1]), Err(Error::Busy)));
+        assert!(matches!(e.send(&mut r, &mut m, 0, 0, &[0; 2049]), Err(Error::Length)));
+    }
+    #[test]
+    fn interrupt_clear_writes_only_host_is() {
+        let (e, mut r, _) = started();
+        r.writes.clear();
+        e.clear_interrupt(&mut r, 2);
+        assert_eq!(r.writes, [(regs::ce(2) + regs::HOST_IS, 0x1f)]);
+        assert_eq!(Engine::receive_pipes().collect::<Vec<_>>(), [1, 2, 5, 9, 10, 11]);
+    }
+}
