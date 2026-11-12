@@ -168,8 +168,12 @@ fn dispatch_fiq_inner(urgent: bool) {
     let mut handled = false;
     if timer & 7 == 5 {
         let entry_ns = crate::time::now_ns();
+        #[cfg(feature="apple-urgent-low-qualification")]
+        crate::board::audio_cutoff::urgent::timer_begin(urgent, previous == Some(true), entry_ns);
         crate::generic_timer::fired();
         crate::board::audio_cutoff::timer_irq(entry_ns);
+        #[cfg(feature="apple-urgent-low-qualification")]
+        crate::board::audio_cutoff::urgent::timer_end();
         handled = true;
     }
     if ipi & 1 != 0 {
