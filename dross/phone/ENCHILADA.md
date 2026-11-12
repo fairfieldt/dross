@@ -41,7 +41,12 @@ fixture with four window states (`gpu-compositor-1/`). Each state compared all
 2,462,400 RGB pixels against the CPU reference with at most one UNORM rounding
 step; alpha was not compared. The final frame appeared on the panel, and buffer
 retirement plus CP/GMU shutdown passed. Separate compositor/client processes and
-physical touchscreen input remain unverified.
+physical touchscreen input remained separate tests. The actual native windowd
+then ran in a separate process with two shared OSCR window channels, synthetic
+seat events and FrameDone credits (`gpu-windowipc-1/`). Eight actual completed
+GPU presentations, visible updates to both windows, clean CP/GMU shutdown and
+child/parent exit0 passed. This establishes the process/IPC compositor path;
+physical touchscreen input and a persistent phone session remain unverified.
 
 MSS power negotiation completed the QMP handshake and one ARC batch for
 mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
@@ -61,6 +66,10 @@ immutable OEM wlanmdsp input. Its first physical cohort successfully published
 the service advertisement but saw no firmware request or WLFW before the fixed
 deadline (`wlfw-tftp-1/`). This does not prove QRTR service selection or firmware
 transfer. Remaining startup prerequisites and router behavior need source review.
+The fixed domain locator subsequently received and answered one real QMI query,
+but TFTP requests and WLFW remained absent (`wlfw-locator-1/`). That cohort did
+not capture the requested service, so it does not prove the WLAN loader gate
+was satisfied. Cached query diagnostics are the next test.
 
 Complete stable read-only namespace pages identify the inherited
 UFS route and unused bank3 while preserving the display's VMID3 state
@@ -86,7 +95,7 @@ and DMA/GSI are inactive. The actual handed FDT contains an enabled child even
 though the pre-ABL input tree does not. DFS is active, so the static clock
 configuration does not prove the source frequency. No peripheral transactions,
 analog votes, GPIO/RCG/DFS/reset writes or user MMIO grants occurred.
-Touch reports, audio, Wi-Fi traffic, the multi-process desktop and suspend remain
+Touch reports, audio, Wi-Fi traffic, a persistent interactive desktop and suspend remain
 unverified on the phone. Audio has source-qualified protocol/pin/rail plans but
 no physical operation yet.
 
