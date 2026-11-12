@@ -222,8 +222,20 @@ Remaining baseline acceptance:
   children and exits zero. Six complete captures contain the flow; the final
   capture times out before remote execution. Recovery passes. Launcher-palette
   interaction and physical HID remain separate from this boot-start test.
-- [ ] Longer mixed application/file/network sessions. External browsing, TLS
-  and persistent profiles remain open.
+- [x] The hardware-rendered browser loads network pages over wired Ethernet.
+  An HTTPS page from pinkerton, signed by a test CA in the browser's roots,
+  passes the scripted typing, click, resize and close flow. `https://example.com/`
+  loads through DNS and the public CA bundle. In the VM, a certificate from an
+  ungranted CA is refused. Browser starts waited 10 s for the USB Ethernet link:
+  without that, pages loaded before link-up failed as unreachable.
+- [x] Browser in the full desktop with the AGX owner keeps its profile on the
+  USB disk: a page's localStorage written in one boot is read back in the next.
+  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. These AGX
+  desktops did not unmount cleanly (init refused the graphics drain with the AGX
+  owner), leaving the journal dirty; a non-AGX writable boot replayed it. End
+  writable AGX desktops with powerd's restart.
+- [ ] Longer mixed application/file/network sessions, and launcher-palette
+  Browser use on hardware (passes in the VM).
 - [x] Retire device VMs on each final private file close, including partial
   initialization failures. Actual 80 device lifetimes and four pixel checks
   pass on one connection. Dynamic state reaches zero while that same process

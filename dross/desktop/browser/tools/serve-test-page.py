@@ -43,13 +43,27 @@ def main():
                b'document.getElementById("state").textContent = document.title;'
                b'fetch("/report?state=" + encodeURIComponent(document.title));'
                b'</script>')
+    # /long: a text field and a tall page. It reports typed-TEXT once five characters are in
+    # the field and scrolled-Y after scrolling stops. /second reports second-loaded.
+    report = b'const report = s => fetch("/report?state=" + encodeURIComponent(s));'
+    long = (b'<!doctype html><meta charset="utf-8"><title>Long page</title>'
+            b'<body style="margin:0;font:24px sans-serif"><input id="text" style="font-size:24px;margin:16px">'
+            b'<div style="height:6000px;background:linear-gradient(#fff,#36c)"></div><script>' + report +
+            b'const text = document.getElementById("text"); text.focus();'
+            b'text.addEventListener("input", () => { if (text.value.length >= 5) report("typed-" + text.value); });'
+            b'let timer; addEventListener("scroll", () => { clearTimeout(timer);'
+            b' timer = setTimeout(() => report("scrolled-" + Math.round(scrollY)), 400); });'
+            b'report("long-loaded");</script>')
+    second = (b'<!doctype html><meta charset="utf-8"><title>Second page</title><h1>Second page</h1><script>'
+              + report + b'report("second-loaded");</script>')
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
         def do_GET(self):
             path = self.path.split('?')[0]
-            data = {'/page': body, '/storage': storage, '/report': b'ok\n'}.get(path)
+            data = {'/page': body, '/storage': storage, '/long': long, '/second': second,
+                    '/report': b'ok\n'}.get(path)
             status = 200 if data else 404
             data = data or b'not found\n'
             self.send_response(status)

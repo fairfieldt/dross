@@ -146,6 +146,101 @@ def boot(desktop, out, name, url, expected, server_log):
     return result
 
 
+def reports(server_log):
+    return [json.loads(l)['path'].removeprefix('/report?state=') for l in server_log.read_text().splitlines()
+            if l.strip() and json.loads(l)['path'].startswith('/report')]
+
+
+def wait_report(server_log, pattern, seconds, what, after=0):
+    """The first page report after the first `after` reports that matches pattern."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        for state in reports(server_log)[after:]:
+            if re.fullmatch(pattern, state):
+                return state
+        time.sleep(.25)
+    raise RuntimeError(f'{what}: no report matching {pattern} within {seconds}s; saw {reports(server_log)}')
+
+
+def interactive(desktop, out, base, server_log):
+    """One boot: type into a page, scroll it with the wheel, open and close a second tab."""
+    process = subprocess.Popen([sys.executable, str(RUN), str(desktop), '--headless'],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               start_new_session=True)
+    steps, run = {}, None
+    try:
+        for line in process.stdout:
+            if line.startswith('RUN_DIRECTORY='):
+                run = Path(line.split('=', 1)[1].strip())
+                break
+        command = json.loads((run/'run.json').read_text())['command']
+        serial = run/'serial.log'
+        wait_for(serial, r'launcher: \d+ programs', 120, 'launcher ready')
+        time.sleep(3)
+        qmp = Qmp(Path(command[command.index('-qmp') + 1].removeprefix('unix:').split(',')[0]))
+        width, height = 1280, 800
+        def point(x, y):
+            qmp.command('input-send-event', {'events': [
+                {'type': 'abs', 'data': {'axis': 'x', 'value': x * 32767 // width}},
+                {'type': 'abs', 'data': {'axis': 'y', 'value': y * 32767 // height}}]})
+            time.sleep(.1)
+        def click(x, y):
+            point(x, y)
+            for down in [True, False]:
+                qmp.command('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': 'left'}}]})
+                time.sleep(.1)
+        def wheel(count):
+            for _ in range(count):
+                for down in [True, False]:
+                    qmp.command('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': 'wheel-down'}}]})
+                time.sleep(.15)
+        def shot(name):
+            qmp.command('screendump', {'filename': str(out/f'{name}.ppm')})
+        qmp.key('meta_l', True); qmp.tap('spc'); qmp.key('meta_l', False)
+        time.sleep(1.5)
+        qmp.type('browser'); qmp.tap('ret')
+        wait_for(serial, r'browser: load=Complete', 90, 'Browser started from the launcher')
+        time.sleep(2)
+        qmp.tap('l', 'ctrl'); time.sleep(.5); qmp.type(f'{base}/long'); qmp.tap('ret')
+        steps['load'] = wait_report(server_log, 'long-loaded', 60, 'page load')
+        time.sleep(1.5)
+        # The text field sits at the page's top left, below the browser's controls.
+        click(200, 215)
+        qmp.type('hello')
+        steps['typing'] = wait_report(server_log, 'typed-hello', 20, 'typing into the page')
+        shot('typed')
+        point(500, 450)
+        wheel(12)
+        first = wait_report(server_log, r'scrolled-[1-9]\d*', 20, 'wheel scrolling')
+        steps['scroll'] = first
+        shot('scrolled')
+        qmp.tap('t', 'ctrl'); time.sleep(1); qmp.type(f'{base}/second'); qmp.tap('ret')
+        steps['new_tab'] = wait_report(server_log, 'second-loaded', 30, 'page in a new tab')
+        time.sleep(1)
+        shot('two-tabs')
+        seen = len(reports(server_log))
+        qmp.tap('w', 'ctrl'); time.sleep(1.5)
+        point(500, 450)
+        wheel(12)
+        later = wait_report(server_log, r'scrolled-[1-9]\d*', 20, 'first tab after closing the second', after=seen)
+        steps['first_tab_again'] = later
+        steps['scrolled_further'] = int(later.split('-')[1]) > int(first.split('-')[1])
+        shot('after-close')
+        qmp.command('quit')
+    finally:
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=30)
+        if run and (run/'serial.log').exists():
+            shutil.copyfile(run/'serial.log', out/'interactive-serial.log')
+    text = (out/'interactive-serial.log').read_text(errors='replace')
+    steps['no_panic'] = 'panicked at' not in text and 'panic on cpu' not in text
+    return {'name': 'interactive', 'checks': steps,
+            'passed': all(steps.get(k) for k in ['load', 'typing', 'scroll', 'new_tab', 'first_tab_again', 'scrolled_further', 'no_panic'])}
+
+
 E2FSCK = Path('/opt/homebrew/opt/e2fsprogs/sbin/e2fsck')
 
 
@@ -200,6 +295,7 @@ def main():
     parser.add_argument('--work', type=Path, required=True, help='new directory for a copy of the desktop and its disk')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory')
     parser.add_argument('--port', type=int, default=18090)
+    parser.add_argument('--interactive', action='store_true', help='one boot: type into a page, scroll with the wheel, open and close a tab')
     parser.add_argument('--session', type=int, help='instead of typing, open the page at start and end each boot by init after this many seconds, then fsck the disk')
     a = parser.parse_args()
     desktop, work, out = a.desktop.resolve(), a.work.resolve(), a.out.resolve()
@@ -216,7 +312,9 @@ def main():
     base = f'http://10.0.2.2:{a.port}/storage'
     try:
         time.sleep(1)
-        if a.session:
+        if a.interactive:
+            results = [interactive(work, out, f'http://10.0.2.2:{a.port}', server_log)]
+        elif a.session:
             results = [timed(work, out, 'store', f'{base}?nonce={nonce}', f'Stored-{nonce}', a.session, server_log)]
             shutil.copyfile(desktop/'desktop.bundle', work/'desktop.bundle')
             shutil.copyfile(desktop/'manifest.json', work/'manifest.json')
