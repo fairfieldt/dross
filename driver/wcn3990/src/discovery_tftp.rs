@@ -351,6 +351,12 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     fn flush(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<()> {
         // Source protocol control replies retain priority: the channel is asked
         // for, and yielded, before any firmware data is put on it.
+        // Named before the step that can fail, so a failed run's stage is the
+        // step that failed and not the last one that succeeded. `Endpoint::send`
+        // answers Correlation when its channel is not open, and that is a
+        // different fault from a refused TX_DATA on the read side; with a stale
+        // stage the two print the same line.
+        self.observed.failure_stage = "GLINK/frame";
         self.protocol.transmit_packets()?;
         self.protocol.flush(edge)?;
         if self.protocol.pending() {
@@ -691,6 +697,11 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             && self.sending.is_none()
             && self.transfers.iter().all(|t| t.done)
             && self.protocol.bound.is_some()
+    }
+    /// The transport's own view, for the one place that prints a failed run.
+    /// A refusal says nothing about which intent was open without it.
+    pub fn view(&self) -> (glink::State, u16, Option<u16>, bool, Vec<(u32, usize, Option<usize>)>) {
+        self.protocol.pump.endpoint().view()
     }
     fn poll_inner(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<Option<Server>> {
         if matches!(self.protocol.state, State::Cold | State::Uncertain) {

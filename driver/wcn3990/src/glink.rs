@@ -225,6 +225,24 @@ impl Endpoint {
         self.state==State::Open&&!self.intent_requested&&self.remote_intents.iter().all(|i|!i.in_use)
     }
 
+    /// What this endpoint believes it is, and the messages it is holding
+    /// half-received: (state, local channel, remote channel, an intent request
+    /// outstanding), and for each incomplete message its intent id, the bytes
+    /// taken so far and the bytes still expected.
+    ///
+    /// This exists to be printed. A refused TX_DATA is otherwise invisible from
+    /// outside: the answer to `Correlation` is which intent is open and how far
+    /// its message got, and a phone boot is the only place that sees it.
+    pub fn view(&self) -> (State, u16, Option<u16>, bool, Vec<(u32, usize, Option<usize>)>) {
+        let open = self
+            .local_intents
+            .iter()
+            .filter(|i| i.remaining.is_some() || !i.data.is_empty())
+            .map(|i| (i.id, i.data.len(), i.remaining))
+            .collect();
+        (self.state, self.local, self.remote, self.intent_requested, open)
+    }
+
     pub fn begin(&mut self) -> Result<Vec<u8>> {
         if self.state != State::New {
             return Err(Error::Correlation);

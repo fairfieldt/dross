@@ -441,6 +441,17 @@ impl Edge for Scoped<'_> {
         self.glink()?.kick()
     }
 }
+/// The transport's own view of a failed run, printed beside the counts.
+/// A refused TX_DATA says only `Correlation`; what decides what to do next is
+/// which receive intent the peer reused and how far that message had got, and
+/// that is visible only here, only on a phone.
+fn glink_view(protocol: &FirmwareDiscovery<asset::Module, native_files::Files>) {
+    let (state, lcid, rcid, intent_rq, open) = protocol.view();
+    crate::println!(
+        "qcom-wlfw: glink state={state:?} lcid={lcid} rcid={rcid:?} intent_rq={intent_rq} partial={open:?}"
+    );
+}
+
 /// Same-process120->122->123. No source/port/epoch/range/provider parameter.
 pub(crate) fn acquire(
     process: &Arc<Process>,
@@ -523,6 +534,7 @@ pub(crate) fn acquire(
             // Discovery passed; keep the start-up report as the last lines on screen.
             let announced = runtime.protocol.observed();
             census(&announced);
+            glink_view(&runtime.protocol);
             report(&handshake.observed(), &runtime.protocol.firmware_observed(), Some(error));
             return Err(error);
         }
@@ -538,6 +550,7 @@ pub(crate) fn acquire(
             observed.hello,
             observed.last_server
         );
+        glink_view(&runtime.protocol);
         crate::println!(
             "qcom-wlfw: now={} deadline={} ads={} services={:016x}:{:016x} higher={} wlfw={:?}",
             crate::time::now_ns(),
