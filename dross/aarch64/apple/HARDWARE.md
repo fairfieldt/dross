@@ -271,6 +271,18 @@ Remaining baseline acceptance:
   The schema2 offline qualifier also checks saved RAM field witnesses and five
   raw carveout bounds. Historical reference and layout checks pass; live AIC,
   DART mappings, callback/session custody and backing aliases remain unqualified.
+  apple-dcpd now drives the running DCP on hallow through iBoot's display
+  service (`m2/dcp` 1fc39c46): the kernel adopts the DCP and display DART
+  streams on iBoot's tables, which sit in a carveout above the RAM it hands
+  over; the panel reports one 2560×1664 60 Hz mode; it blanks for 3 s and comes
+  back; a 2560×1600 BGRA surface we own is shown with SetSurface (1.0 ms), 300
+  presents take 5.001 s, and iBoot's framebuffer is restored, with no DART
+  faults. The window server's `scanout` channel uses that path, so a
+  GPU-rendered frame can be scanned out without a CPU copy. Colours were not
+  observed (no camera). Evidence: `results/apple-m2/m2-dcp/probe-2c/run-1`.
+  IOMFB, needed for brightness and swap completion, starts (hot plug, a
+  400-nit backlight report) but the firmware crashed when display-register
+  mappings were refused (`probe-3b/run-1`); the kernel now maps those itself.
 - [ ] Test rejected work, client death, GPU faults and recovery without releasing
   memory that hardware may still reference.
 - [ ] Integrate the AGX owner's own quiesce/stop proof with init's checked
