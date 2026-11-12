@@ -4,16 +4,16 @@
 
 extern crate alloc;
 mod graphics;
-mod platform;
-mod routing;
-mod terminal;
-mod terminal_observed;
-mod terminal_retained;
 mod vfct;
+mod platform;
+mod terminal;
+mod terminal_retained;
+mod terminal_observed;
+mod routing;
 
 use dross_abi::rights;
 use dross_rt::bootstrap::{self, Bootstrap, Builder};
-use dross_rt::{Handle,println, sys};
+use dross_rt::{println, sys, Handle};
 
 dross_rt::main!(main);
 // Private controls are held by init, never delegated to applications.
@@ -49,12 +49,11 @@ fn main(boot: Handle) -> i32 {
         terminal::retain();
     }
     if !terminal_observed::active() {
-    terminal::initialize(&b,&conf);
-    terminal_retained::initialize(&b,&conf);
+        terminal::initialize(&b,&conf);
+        terminal_retained::initialize(&b,&conf);
     }
-    let native_graphics = lines.iter().any(|line| { line.first() == Some(&"native") &&
-        (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve")))
-    })
+    let native_graphics = lines.iter().any(|line| line.first() == Some(&"native") &&
+        (line.get(1) == Some(&"oscar-session") || (line.get(1) == Some(&"gpud") && line.iter().any(|arg| *arg == "serve" || *arg == "%arg=serve"))))
         || lines.iter().any(|line| graphics::configured_agx_serve(line, |key| b.value(key)));
     NATIVE_GRAPHICS.store(native_graphics, core::sync::atomic::Ordering::Relaxed);
     let shutdown = native_graphics.then(|| sys::channel_create().expect("native shutdown control"));
@@ -63,22 +62,22 @@ fn main(boot: Handle) -> i32 {
         let image = b.handle("module/unixd").expect("personality: missing unixd");
         let (client, server) = sys::channel_create().expect("personality channel");
         terminal_observed::before_special("unixd");
-        let system_grant = sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE,).expect("system");
+        let system_grant = sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system");
         terminal_observed::note_special_grant("unixd", "service", server);
         terminal_observed::note_special_grant("unixd", "resource/system", system_grant);
-        let mut seed = Builder::default()
-            .handle("service", server)
-            .handle("resource/system", system_grant).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+        let mut seed = Builder::default().handle("service", server).handle("resource/system", system_grant).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
         if let Some((_, client)) = shutdown {
-            terminal_observed::note_special_grant("unixd", "native-shutdown", client); seed = seed.handle("native-shutdown", client); }
+            terminal_observed::note_special_grant("unixd", "native-shutdown", client);
+            seed = seed.handle("native-shutdown", client);
+        }
         if let Some(rootfs) = b.handle("module/rootfs.tar") {
             let grant = sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs");
             terminal_observed::note_special_grant("unixd", "rootfs", grant);
-            seed = seed.handle("rootfs", grant); }
-        let process =
-        bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
+            seed = seed.handle("rootfs", grant);
+        }
+        let process = bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
         terminal_observed::record("unixd", process);
-        sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0],).expect("register unixd");
+        sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0]).expect("register unixd");
         b.handles.push(("personality".into(), client));
     }
     // Named channel ends wire independently started services and clients.
@@ -96,16 +95,13 @@ fn main(boot: Handle) -> i32 {
     // Delegate only the explicitly configured physical range to a fixed-MMIO
     // driver (for example, the EFCH watchdog), rather than all physical memory.
     for w in all.iter().filter(|w| matches!(w[0], "physical" | "ioport") && w.len() == 4) {
-        let number = |s: &str| { s.strip_prefix("0x").map_or_else(|| s.parse::<u64>(), |s| u64::from_str_radix(s, 16))
-        };
+        let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>(), |s| u64::from_str_radix(s, 16));
         let range = number(w[2]).ok().zip(number(w[3]).ok());
         let physical = w[0] == "physical";
-        let cap = range.filter(|(base, size)| { *size != 0 && if physical {
+        let cap = range.filter(|(base, size)| *size != 0 && if physical {
                 base % 4096 == 0 && size % 4096 == 0
-            } else { base.checked_add(*size).is_some_and(|end| end <= 65536) }
-            })
-            .and_then(|(base, size)| { sys::resource_sub(b.handle(if physical { "resource/physical" } else { "resource/ioport" })?, base, size,).ok()
-            });
+            } else { base.checked_add(*size).is_some_and(|end| end <= 65536) })
+            .and_then(|(base, size)| sys::resource_sub(b.handle(if physical { "resource/physical" } else { "resource/ioport" })?, base, size).ok());
         match cap {
             Some(cap) => channels.push((w[1], alloc::vec![cap])),
             None => { println!("init.conf: invalid {} resource {}", w[0], w[1]); ok = false; }
@@ -155,10 +151,10 @@ fn main(boot: Handle) -> i32 {
     let last: u64 = buses.split(' ').nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
     let physical = b.handle("resource/physical").unwrap();
     let mut pb = Builder::default()
-        .handle("resource/ecam", sys::resource_sub(physical, ecam, (last + 1) << 20).unwrap(),)
-        .handle("resource/physical", sys::dup(physical, rights::ALL).unwrap(),)
-        .handle("resource/irq", sys::dup(b.handle("resource/irq").unwrap(), rights::ALL).unwrap(),)
-        .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap(),)
+        .handle("resource/ecam", sys::resource_sub(physical, ecam, (last + 1) << 20).unwrap())
+        .handle("resource/physical", sys::dup(physical, rights::ALL).unwrap())
+        .handle("resource/irq", sys::dup(b.handle("resource/irq").unwrap(), rights::ALL).unwrap())
+        .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap())
         .value("ecam", &alloc::format!("{ecam:#x}"))
         .value("ecam-buses", buses);
     // This endpoint is private to the platform coordinator, never a PCI client.
@@ -200,9 +196,9 @@ fn main(boot: Handle) -> i32 {
         let com1 = sys::resource_sub(ioport.expect("selftest requires I/O ports"), 0x3f8, 8).unwrap();
         let mut bb = Builder::default().handle("module/selftest", sys::dup(img, rights::ALL).unwrap()).handle("resource/com1", com1)
             // The test only maps this x86 MMIO page; it never accesses registers.
-            .handle("resource/test-mmio", sys::resource_sub(physical, 0xfec00000, 4096).unwrap(),)
-            .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap(),)
-            .handle("resource/irq", sys::dup(b.handle("resource/irq").unwrap(), rights::ALL).unwrap(),)
+            .handle("resource/test-mmio", sys::resource_sub(physical, 0xfec00000, 4096).unwrap())
+            .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap())
+            .handle("resource/irq", sys::dup(b.handle("resource/irq").unwrap(), rights::ALL).unwrap())
             .handle("account/test", sys::account_create(system, 8192).unwrap())
             .handle("resource/system", sys::dup(system, rights::ALL).unwrap());
         if let Some(image) = b.handle("module/posixtest") { bb = bb.handle("module/posixtest", sys::dup(image, rights::ALL).unwrap()); }
@@ -211,7 +207,7 @@ fn main(boot: Handle) -> i32 {
         for module in ["serviced", "c-api-test"] {
             let name = alloc::format!("module/{module}");
             if let Some(image) = b.handle(&name) {
-                bb = bb.handle(&name, sys::dup(image, rights::READ | rights::DUPLICATE | rights::TRANSFER).unwrap(),);
+                bb = bb.handle(&name, sys::dup(image, rights::READ | rights::DUPLICATE | rights::TRANSFER).unwrap());
             }
         }
         let p = bootstrap::spawn(img, "selftest", bb, 0).expect("spawn selftest");
@@ -229,7 +225,7 @@ fn main(boot: Handle) -> i32 {
     tests.sort();
     for (m, img) in tests {
         let t0 = sys::clock();
-        let code = sys::spawn_linux(img, &[m.as_str(), "--test-threads=4"], &["RUST_BACKTRACE=0"], None,).and_then(|p| sys::process_wait(p, sys::after_ms(60_000)));
+        let code = sys::spawn_linux(img, &[m.as_str(), "--test-threads=4"], &["RUST_BACKTRACE=0"], None).and_then(|p| sys::process_wait(p, sys::after_ms(60_000)));
         println!("{m} exited with {code:?} after {} ms", (sys::clock() - t0) / 1_000_000);
         ok &= code == Ok(0);
     }
@@ -291,10 +287,9 @@ fn main(boot: Handle) -> i32 {
                 println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
                 let accepted=if words[0]=="require" {
                     let expected=words.get(3).filter(|s|!s.is_empty() && s.len()%2==0).and_then(|s| {
-                        s.as_bytes().chunks_exact(2).map(|b| {core::str::from_utf8(b).ok().and_then(|s|u8::from_str_radix(s,16).ok())
-                                }).collect::<Option<alloc::vec::Vec<_>>>()
+                        s.as_bytes().chunks_exact(2).map(|b|core::str::from_utf8(b).ok().and_then(|s|u8::from_str_radix(s,16).ok())).collect::<Option<alloc::vec::Vec<_>>>()
                     });
-                    match (got,expected) { (Ok((n,0)),Some(bytes))=>buf[..n]==bytes, _=>false, }
+                    match (got,expected) { (Ok((n,0)),Some(bytes))=>buf[..n]==bytes, _=>false }
                 }else{got.is_ok()};
                 ok &= accepted;
                 if words[0]=="require" && !accepted {
@@ -311,7 +306,7 @@ fn main(boot: Handle) -> i32 {
                 };
                 let mut buf = [0u8; 64];
                 let kernel_end = roots.iter().find(|(n, _)| *n == words[1]).map(|(_, h)| *h);
-                match (sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms)), kernel_end,) {
+                match (sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms)), kernel_end) {
                     (Ok(_), Some(h)) => match sys::unix_mount(system, h, "/") {
                         Ok(()) => println!("root is on disk"),
                         Err(e) => { println!("root: {e:?}"); ok = false; }
@@ -381,15 +376,14 @@ fn main(boot: Handle) -> i32 {
                     terminal_retained::drive(&b);
                     terminal_observed::drive(&b);
                     let mut request = [0u8; 4];
-                    let deadline=if terminal_retained::active() || terminal_observed::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
+                    let deadline=if terminal_retained::active()||terminal_observed::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
                     let result = sys::channel_read(listener, &mut request, &mut [], deadline);
                     if result != Ok((4, 0)) || &request != b"stop" { continue; }
                     let status = if drain_graphics() { 0i64 } else { -16i64 };
                     let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
                 }
             } else {
-                if terminal_retained::active() || terminal_observed::active(){loop {terminal_retained::drive(&b);
-                        terminal_observed::drive(&b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
+                if terminal_retained::active()||terminal_observed::active(){loop {terminal_retained::drive(&b);terminal_observed::drive(&b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
                 let n = sys::notify_create().unwrap();
                 let _ = sys::notify_wait(n, dross_rt::FOREVER);
             }
@@ -567,15 +561,14 @@ fn include(b: &mut Bootstrap, channels: &mut Channels, path: &str) -> bool {
 /// Copy the live platform's VFCT table from the already scoped ACPI maps.
 /// The driver receives only the table bytes, with no writable or physical grant.
 fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
-    let number = |s: &str| { s.strip_prefix("0x").map_or_else(|| s.parse::<u64>().ok(), |s| u64::from_str_radix(s, 16).ok(),)
-    };
+    let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>().ok(), |s| u64::from_str_radix(s, 16).ok());
     let mut table = b.value("vfct")?.split_whitespace();
     let physical = number(table.next()?)?;
     let length = number(table.next()?)?;
     let (length, backing) = vfct::layout(length)?;
     if table.next().is_some() { return None; }
     for (name, value) in &b.values {
-        let Some(index) = name.strip_prefix("acpi-map/") else { continue; };
+        let Some(index) = name.strip_prefix("acpi-map/") else { continue };
         let mut map = value.split_whitespace();
         let base = number(map.next()?)?;
         let size = number(map.next()?)?;
@@ -585,7 +578,7 @@ fn acpi_vfct(b: &Bootstrap) -> Option<(Handle, u64)> {
         let bytes = unsafe { core::slice::from_raw_parts((at + physical - base) as *const u8, length as usize) };
         let memory = sys::mem_create(backing, 0).ok();
         let result = memory.and_then(|memory| {
-            let result = sys::vm_map(memory, 0, backing, 0, dross_abi::vm::READ | dross_abi::vm::WRITE,).ok().and_then(|dest| {
+            let result = sys::vm_map(memory, 0, backing, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok().and_then(|dest| {
                 unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len()); }
                 sys::vm_unmap(dest, backing).ok()?;
                 sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).ok()
@@ -619,7 +612,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
                 },
                 None => v,
             };
-            args.values.push((alloc::string::String::from(k), alloc::string::String::from(v),));
+            args.values.push((alloc::string::String::from(k), alloc::string::String::from(v)));
         } else if let Some((source, name)) = a.strip_prefix("@!").and_then(|r| r.split_once('=')) {
             let name = alloc::string::String::from(name);
             args.handles.reserve(1);
@@ -629,7 +622,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
                     let handle = owner.as_handle().as_raw();
                     args.moves.get_mut().push(owner);
                     args.handles.push((name, handle));
-                }
+                },
                 None => println!("init.conf: no unambiguous bootstrap handle {source} to transfer"),
             }
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
@@ -638,7 +631,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
                     Some((memory, length)) => {
                         args.handles.push(("vfct".into(), memory));
                         args.values.push(("vfct-size".into(), alloc::format!("{length}")));
-                    }
+                    },
                     None => println!("init.conf: exact VFCT capability unavailable"),
                 }
                 continue;
@@ -647,8 +640,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
                 for (name,h) in b.handles.iter().filter(|(n,_)|n.starts_with("acpi/")) {
                     if let Ok(h)=sys::dup(*h,rights::ALL) {args.handles.push((name.clone(),h));}
                 }
-                for (name,value) in b.values.iter().filter(|(n,_)| {n.starts_with("acpi-range/") || n.starts_with("acpi-map/") || n.starts_with("acpi-region/") || n=="rsdp"
-                }) {
+                for (name,value) in b.values.iter().filter(|(n,_)|n.starts_with("acpi-range/") || n.starts_with("acpi-map/") || n.starts_with("acpi-region/") || n=="rsdp") {
                     args.values.push((name.clone(),value.clone()));
                 }
                 continue;
@@ -666,8 +658,7 @@ fn take_ends(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> Args
             };
             match end {
                 Some(h) => args.handles.push((alloc::string::String::from(name), h)),
-                None => { println!("init.conf: no free end of channel {chan} and no handle of that name")
-                }
+                None => println!("init.conf: no free end of channel {chan} and no handle of that name"),
             }
         } else {
             args.argv.push(alloc::string::String::from(*a));
@@ -684,9 +675,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
         return false;
     };
     let args = take_ends(b, channels, words);
-    if !terminal_observed::before_special("serviced") {
-        return false;
-    }
+    if !terminal_observed::before_special("serviced") { return false; }
     for (name, handle) in &args.handles {
         terminal_observed::note_special_grant("serviced", name, *handle);
     }
@@ -711,7 +700,7 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
                 println!("init.conf: broker: bad rule {rule}");
                 return false;
             };
-            rules.push(directory::Rule { name: service.into(), protocol, rights: directory::ENDPOINT_RIGHTS, });
+            rules.push(directory::Rule { name: service.into(), protocol, rights: directory::ENDPOINT_RIGHTS });
         }
         let encoded = directory::encode_rules(&rules);
         if !encoded.is_ok_and(|encoded| seed.try_value(name, &encoded).is_ok()) {
@@ -733,8 +722,9 @@ fn start_broker(b: &mut Bootstrap, channels: &mut Channels, words: &[&str]) -> b
     }
     // The process stays for the machine's life.
     started.map(|process| {
-            terminal_observed::record("serviced", process.as_handle().as_raw());core::mem::forget(process)
-        }).is_some()
+        terminal_observed::record("serviced", process.as_handle().as_raw());
+        core::mem::forget(process)
+    }).is_some()
 }
 
 /// A text module (init.conf) as a string.
@@ -758,11 +748,10 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
     let img = image(b, argv[0])?;
     let managed = args.values.iter().find(|(name, _)| name == "graphics-owner");
-    if managed.is_some_and(|(_, name)| { name != "trashcan"
+    if managed.is_some_and(|(_, name)| name != "trashcan"
         || !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed)
         || !argv.contains(&"/data/trashcan/trashcan") || !argv.contains(&"serve")
-        || args.handles.iter().any(|(name, _)| name == "control")
-    }) {
+        || args.handles.iter().any(|(name, _)| name == "control")) {
         println!("managed hosted graphics owner requires the SDK server and private native control");
         return None;
     }
@@ -777,7 +766,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
             return None;
         }
     };
-    let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm",];
+    let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
     let process = if let Some(endpoint) = b.handle("personality") {
         sys::spawn_linux_served(endpoint, img, &argv, &env, Some(boot), None)
     } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
@@ -789,7 +778,7 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
                 return sys::dup(p, rights::ALL).ok();
             }
             Some(p)
-        }
+        },
         Err(e) => {
             if moved { let _ = sys::close(boot); }
             if let Some((control, _)) = private { let _ = sys::close(control); }
@@ -827,16 +816,10 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         if args.handles.iter().any(|(name,_)|name=="supervisor") {return None;}
         boot=boot.handle("supervisor",terminal::power_endpoint("powerd")?);
     }
-    if terminal_observed::active() && matches!(args.argv[0].as_str(), "powerd" | "apple-agxd") {
-        let name = if args.argv[0] == "powerd" {
-            "retained-supervisor"
-        } else {
-            "terminal-retained"
-        };
-        if args.handles.iter().any(|(n, _)| n == name) {
-            return None;
-        }
-        boot = boot.handle(name, terminal_observed::endpoint(&args.argv[0])?);
+    if terminal_observed::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
+        let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};
+        if args.handles.iter().any(|(n,_)|n==name) { return None; }
+        boot=boot.handle(name,terminal_observed::endpoint(&args.argv[0])?);
     }
     if terminal_retained::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
         let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};
@@ -854,12 +837,10 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     }
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
     let retained_agx = graphics::resolved_agx_serve(&args.argv[0],
-        args.values.iter().map(|(key, value)| (key.as_str(), value.as_str())),);
+        args.values.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     let owner = if !NATIVE_GRAPHICS.load(core::sync::atomic::Ordering::Relaxed) { None } else { match name {
-        "gpud" if gpu_serve && !args.handles.iter().any(|(name, _)| name == "supervisor") => { Some(("gpud", "supervisor"))
-            }
-        "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => { Some(("oscar-launcher", "control"))
-            }
+        "gpud" if gpu_serve && !args.handles.iter().any(|(name, _)| name == "supervisor") => Some(("gpud", "supervisor")),
+        "oscar-launcher" if !args.handles.iter().any(|(name, _)| name == "control") => Some(("oscar-launcher", "control")),
         "oscar-session" => Some(("oscar-session", "shutdown")),
         _ => None,
     }};
@@ -873,7 +854,7 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
             let process = sys::spawn(img, name, Some(channel), cpu);
             if process.is_err() { let _ = sys::close(channel); }
             process
-        }
+        },
         Err(error) => Err(error),
     };
     match spawned {
@@ -902,7 +883,7 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
                 return sys::dup(process, rights::ALL).ok();
             }
             Some(process)
-        }
+        },
         Err(e) => {
             if let Some(control) = private { let _ = sys::close(control); }
             println!("{}: {e:?}", args.argv.join(" "));

@@ -92,16 +92,19 @@ debug=0
         casefile=inputs/'case';casefile.write_text(case);bundle=inputs/(case+'.bundle')
         pack(bundle,[('init',binaries['terminal-retained-cpu']),('model',binaries['terminal-retained-cpu']),('production-init',binaries['init']),('powerd',binaries['powerd']),('power-terminalcheck',binaries['power-terminalcheck']),('unixd',binaries['unixd']),('serviced',binaries['serviced']),('rootfs.tar',rootfs),('tpmtfw-j413.bin',firmware),('case',casefile)],include_entropy=False)
         for cpus in a.cpus:
-            cmd=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','1G','-kernel',str(image),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none'];log=evidence/f'{case}-{cpus}.log';start=time.monotonic();output=bytearray()
+            cmd=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','1G','-kernel',str(image),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none'];log=evidence/f'{case}-{cpus}.log';start=time.monotonic();output=bytearray();passed_at=None
             with subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)as child,log.open('wb')as out:
                 selector=selectors.DefaultSelector();selector.register(child.stdout,selectors.EVENT_READ)
                 try:
                     while time.monotonic()-start<17:
                         if selector.select(.1):
                             data=os.read(child.stdout.fileno(),65536)
-                            if data:output.extend(data);out.write(data);out.flush()
+                            if data:
+                                output.extend(data);out.write(data);out.flush()
+                                if f'observed CPU: {case} PASS;'.encode()in output and passed_at is None:passed_at=time.monotonic()
                             elif child.poll() is not None:break
                         if child.poll() is not None:break
+                        if passed_at is not None and time.monotonic()-passed_at>.5:break
                 finally:
                     exited=child.poll()is not None
                     if not exited:child.terminate()
@@ -109,7 +112,7 @@ debug=0
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
                     selector.close()
             text=output.decode(errors='replace')
-            checks={'verdict':f'observed CPU: {case} PASS;'in text,'exit0':exited and status==0,'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'no_actuator':'fixed SMC request eligible'not in text}
+            checks={'verdict':f'observed CPU: {case} PASS;'in text,'retained':not exited and passed_at is not None and status==-15,'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'no_actuator':'fixed SMC request eligible'not in text}
             manifest['guests'].append({'case':case,'cpus':cpus,'command':cmd,'checks':checks,'status':status,'seconds':time.monotonic()-start,'log_sha256':sha(log),'bundle_sha256':sha(bundle)});save();print(case,cpus,checks,flush=True)
             if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)
     manifest['source_changes']=[name for name,digest in identities.items()if sha(source/name)!=digest];assert not manifest['source_changes'];manifest['passed']=True;save()

@@ -229,5 +229,5 @@ fn main(boot: Handle) -> i32 {
     }
     assert_eq!(sys::process_wait(init,0),Err(Error::TimedOut));
     dross_rt::println!("observed CPU: {case} PASS; actual init/Unix/broker/powerd/requester/AGX endpoint; hardware substituted; no reset or global census proof");
-    sys::log_written();sys::system_exit(system,0)
+    sys::log_written();park()
 }
