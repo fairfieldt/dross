@@ -149,7 +149,10 @@ impl FakeModem {
     /// The modem's reply to one packet from the client.
     pub fn handle(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let p = Packet::parse(bytes).unwrap();
+        // The client never asks for confirmation, so the fake owes it no RESUME_TX in return.
+        assert!(!p.confirm_rx, "client set confirm_rx");
         match p.kind {
+            // RESUME_TX is the router's to send; the session must never send one.
             7 => {
                 self.resumes += 1;
                 return Vec::new();

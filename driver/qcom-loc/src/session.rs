@@ -1,6 +1,7 @@
 //! The LOC session flow of plan 4.2, sans I/O: callers feed QRTR packets and the time, and send what
 //! comes back. One request in flight, transactions never reused within a session (as in
-//! `wcn3990::session`). Requests from 0x0032 up finish only when their answer indication arrives,
+//! `wcn3990::session`). Flow control is the router's: this client counts `confirm_rx` but never
+//! sends RESUME_TX. Requests from 0x0032 up finish only when their answer indication arrives,
 //! within `ANSWER_TIMEOUT_MS` of the response. The lock and start steps are retried once.
 use crate::ids::{self, event, lock, msg, nmea_mask, session_status, status};
 use crate::messages::{self, Decoded, Event, InjectPosition, Undecoded, Value};
@@ -8,7 +9,7 @@ use crate::orbit::Parts;
 use crate::{Error, Result};
 use alloc::vec::Vec;
 use wcn3990::qmi::Kind;
-use wcn3990::qrtr::{Address, BROADCAST_NODE, CONTROL_PORT, Packet, Server, resume};
+use wcn3990::qrtr::{Address, BROADCAST_NODE, CONTROL_PORT, Packet, Server};
 
 pub const RESPONSE_TIMEOUT_MS: u64 = 10_000;
 pub const ANSWER_TIMEOUT_MS: u64 = 10_000;
@@ -148,7 +149,8 @@ struct Orbit {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counters {
     pub requests: u32,
-    pub resume_tx: u32,
+    /// Data packets that asked for flow-control confirmation. The router answers them, not this client.
+    pub confirm_rx_seen: u32,
     pub indications: u32,
     pub undecoded: u32,
     pub stale: u32,
@@ -282,6 +284,18 @@ impl Client {
         Ok(out)
     }
 
+    /// The router saw our server withdrawn (DEL_SERVER or BYE): the same as receiving that record here.
+    pub fn note_server_gone<'a>(&mut self, _now: u64) -> Result<Output<'a>> {
+        let mut out = Output::default();
+        match self.step {
+            Step::Restarted => return Err(Error::State),
+            // Already closed: nothing in flight to abandon.
+            Step::Closed | Step::Failed => {}
+            _ => self.server_gone(&mut out),
+        }
+        Ok(out)
+    }
+
     pub fn receive<'a>(&mut self, bytes: &'a [u8], now: u64) -> Result<Output<'a>> {
         let packet = Packet::parse(bytes)?;
         let mut out = Output::default();
@@ -302,8 +316,7 @@ impl Client {
             return Err(Error::Correlation);
         }
         if packet.confirm_rx {
-            out.transmit.push(resume(self.local, packet.source)?);
-            self.counters.resume_tx += 1;
+            self.counters.confirm_rx_seen += 1;
         }
         let decoded = match messages::decode(packet.body) {
             Ok(d) => d,
@@ -388,12 +401,16 @@ impl Client {
             _ => false,
         };
         if restarted {
-            self.pending = None;
-            self.orbit = None;
-            self.step = Step::Restarted;
-            out.reports.push(Report::Restarted);
+            self.server_gone(out);
         }
         Ok(())
+    }
+
+    fn server_gone(&mut self, out: &mut Output<'_>) {
+        self.pending = None;
+        self.orbit = None;
+        self.step = Step::Restarted;
+        out.reports.push(Report::Restarted);
     }
 
     fn ready_for_assist(&self) -> Result<()> {

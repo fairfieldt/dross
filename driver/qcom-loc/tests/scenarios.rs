@@ -188,7 +188,7 @@ fn searching_then_tracking_then_fix() {
 }
 
 #[test]
-fn confirm_rx_on_every_packet_is_answered() {
+fn confirm_rx_is_counted_but_left_to_the_router() {
     let mut m = FakeModem::default();
     m.confirm_rx = true;
     let mut b = running(m);
@@ -198,11 +198,26 @@ fn confirm_rx_on_every_packet_is_answered() {
     b.push(n);
     b.stop();
     assert!(b.modem.data_sent > 10);
-    // Every packet up to DEL_CLIENT is resumed; the two the modem sends after it reach a closed port.
-    let open = b.modem.data_sent - b.client.counters().after_close;
+    // Every packet up to DEL_CLIENT is seen; the two the modem sends after it reach a closed port.
     assert_eq!(b.client.counters().after_close, 2);
-    assert_eq!(b.modem.resumes, open);
-    assert_eq!(b.client.counters().resume_tx, open);
+    assert_eq!(b.client.counters().confirm_rx_seen, b.modem.data_sent - 2);
+    assert_eq!(b.modem.resumes, 0, "the session sent RESUME_TX");
+    assert!(b.modem.ids().len() > SETUP.len(), "flow went on without the session acknowledging");
+}
+
+#[test]
+fn router_reports_the_server_gone() {
+    let mut m = FakeModem::default();
+    m.silent = vec![msg::GET_NMEA_TYPES];
+    let mut b = Bench::new(m);
+    b.begin();
+    assert!(b.client.busy());
+    let out = b.client.note_server_gone(b.now).unwrap();
+    assert!(out.transmit.is_empty());
+    assert_eq!(out.reports, [qcom_loc::session::Report::Restarted]);
+    assert_eq!(b.client.step(), Step::Restarted);
+    assert!(!b.client.busy());
+    assert!(b.client.note_server_gone(b.now).is_err());
 }
 
 #[test]
