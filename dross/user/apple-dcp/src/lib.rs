@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 pub mod afk;
 pub mod call;
+pub mod dict;
 pub mod iboot;
+pub mod iomfb;
 pub mod scanout;
 pub mod timing;
 
