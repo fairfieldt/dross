@@ -233,8 +233,144 @@ static struct sk_buff *ath10k_wmi_alloc_skb(struct ath10k *ar,u32 len){
 wmi_source+=function_source(wtlv_c,'ath10k_wmi_tlv_put_host_mem_chunks')+'\n'
 wmi_source+=function_source(wtlv_c,'ath10k_wmi_tlv_op_gen_init')+'\n'
 write('wmi-source.h',wmi_source)
+
+# Scan start-up commands: the real TLV generators for regdomain, channel list,
+# vdev create and start scan, with ath10k_wmi_start_scan_init/put helpers.
+wmi_c=(ref/'drivers/net/wireless/ath/ath10k/wmi.c').read_text()
+core_h=(ref/'drivers/net/wireless/ath/ath10k/core.h').read_text()
+scan_source='''#include <linux/compat.h>
+#include <stdbool.h>
+typedef uint64_t dma_addr_t;
+#define BIT(n) (1u<<(n))
+#define __cpu_to_le32(x) (x)
+#define __cpu_to_le16(x) (x)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define roundup(x,y) ((((x)+((y)-1))/(y))*(y))
+#define ath10k_dbg(...) do{}while(0)
+#define ERR_PTR(n) ((void *)(intptr_t)(n))
+#define ETH_ALEN 6
+#define IEEE80211_CHAN_RADAR (1<<3)
+static void ether_addr_copy(u8 *d,const u8 *s){memcpy(d,s,6);}
+'''
+scan_source+=defines(wmi_h,r'WMI_HOST_SCAN_\w+|WLAN_SCAN_PARAMS_\w+|WMI_SCAN_FLAG_PASSIVE|WMI_SCAN_CHAN_STAT_EVENT|WMI_SCAN_FILTER_PROBE_REQ|WMI_CHAN_FLAG_\w+')
+scan_source+=defines(wtlv_h,r'WMI_TLV_CMD|WMI_TLV_EV|WMI_TLV_MGMT_RX_NUM_RSSI')
+scan_source+=defines(core_h,r'ATH10K_SCAN_ID|ATH10K_DEFAULT_NOISE_FLOOR')
+for name in ['wmi_phy_mode','wmi_scan_event_type','wmi_scan_priority','wmi_vdev_type','wmi_vdev_subtype']:
+    scan_source+=enum_source(wmi_h,name)+'\n'
+scan_source+=defines(wmi_h,r'WMI_MAX_SPATIAL_STREAM')
+htt_h=(ref/'drivers/net/wireless/ath/ath10k/htt.h').read_text()
+for name in ['htt_h2t_msg_type','htt_tlv_t2h_msg_type']:
+    scan_source+=enum_source(htt_h,name)+'\n'
+for name in ['wmi_tlv_pdev_param','wmi_tlv_service']:
+    scan_source+=enum_source(wtlv_h,name)+'\n'
+for name in ['wmi_tlv_grp_id','wmi_tlv_cmd_id','wmi_tlv_event_id','wmi_tlv_tag']:
+    scan_source+=enum_source(wtlv_h,name)+'\n'
+for name in ['wmi_mac_addr','wmi_ssid_arg','wmi_bssid_arg','wmi_start_scan_arg','wmi_start_scan_common','wmi_ssid','wmi_channel','wmi_channel_arg','wmi_scan_chan_list_arg','wmi_vdev_create_cmd','wmi_scan_event']:
+    scan_source+=struct_source(wmi_h,name)+'\n'
+for name in ['wmi_tlv','wmi_tlv_start_scan_cmd','wmi_tlv_scan_chan_list_cmd','wmi_tlv_pdev_set_rd_cmd','wmi_tlv_mgmt_rx_ev','wmi_tlv_pdev_set_param_cmd','wmi_tlv_chan_info_event']:
+    scan_source+=struct_source(wtlv_h,name)+'\n'
+scan_source+='''
+struct sk_buff {unsigned char *data;unsigned len;};
+struct ieee80211_channel {u32 flags;};
+struct wiphy {int unused;};
+struct ieee80211_hw {struct wiphy *wiphy;};
+struct ath10k {struct ieee80211_hw *hw;};
+static struct ieee80211_channel *ieee80211_get_channel(struct wiphy *w,int f){(void)w;(void)f;return NULL;}
+enum wmi_dfs_region {WMI_UNINIT_DFS_DOMAIN=0};
+static struct sk_buff *ath10k_wmi_alloc_skb(struct ath10k *ar,u32 len){
+    (void)ar;u32 round_len=(len+3)&~3u;struct sk_buff *skb=calloc(1,sizeof(*skb));
+    skb->data=calloc(1,round_len);skb->len=round_len;return skb;}
+'''
+def definition(text,name):
+    # The definition (not a prototype or call): optional return-type line, then
+    # name(...) and an opening brace; braces matched to the end.
+    m=re.search(r'^(?:[A-Za-z_][^\n;{}()]*\n)?[A-Za-z_][^\n;{}]*?\b'+name+r'\([^;{}]*?\)\s*\{',text,re.M)
+    depth=1;end=m.end()
+    while depth:
+        depth+=(text[end]=='{')-(text[end]=='}');end+=1
+    body=text[m.start():end]
+    return body if body.startswith('static') else 'static '+body
+for name in ['ath10k_wmi_start_scan_verify','ath10k_wmi_put_start_scan_common','ath10k_wmi_start_scan_init','ath10k_wmi_put_wmi_channel']:
+    scan_source+=definition(wmi_c,name)+'\n'
+for name in ['ath10k_wmi_tlv_op_gen_pdev_set_rd','ath10k_wmi_tlv_op_gen_pdev_set_param','ath10k_wmi_tlv_op_gen_scan_chan_list','ath10k_wmi_tlv_op_gen_vdev_create','ath10k_wmi_tlv_op_gen_start_scan']:
+    scan_source+=function_source(wtlv_c,name)+'\n'
+write('scan-source.h',scan_source)
+# ath regulatory tables (regd_common.h), as ath_regd_init reads them.
+athdir=ref/'drivers/net/wireless/ath'
+regd_h=(athdir/'regd.h').read_text()
+regd_common=(athdir/'regd_common.h').read_text()
+ath_h=(athdir/'ath.h').read_text()
+regd_source='#include <linux/compat.h>\n'
+regd_source+=defines(regd_h,r'NO_CTL|SD_NO_CTL|CTRY_DEFAULT|CTRY_DEBUG|COUNTRY_ERD_FLAG|WORLDWIDE_ROAMING_FLAG|WORLD_SKU_MASK|WORLD_SKU_PREFIX')
+regd_source+=enum_source(regd_h,'ctl_group')+'\n'+struct_source(regd_h,'country_code_to_enum_rd')+'\n'
+regd_source+=enum_source(regd_h,'CountryCode')+'\n'
+regd_source+=struct_source(ath_h,'reg_dmn_pair_mapping')+'\n'
+regd_source+=regd_common[regd_common.index('enum EnumRd {'):regd_common.rindex('#endif')]
+write('regd-source.h',regd_source)
+# HTT set-up after the version exchange (ath10k_htt_setup on 64-bit targets):
+# the real frag-desc bank, RX ring and aggregation generators, the WCN3990
+# rx descriptor (htt_rx_desc_v2 over rx_desc.h) and its offsets function.
+htt_c=(ref/'drivers/net/wireless/ath/ath10k/htt.c').read_text()
+htt_tx_c=(ref/'drivers/net/wireless/ath/ath10k/htt_tx.c').read_text()
+rx_desc_h=(ref/'drivers/net/wireless/ath/ath10k/rx_desc.h').read_text()
+htt_source='''#include <linux/compat.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef uint64_t dma_addr_t;
+#define BIT(n) (1u<<(n))
+#define GENMASK(h,l) (((~0u)<<(l))&((~0u)>>(31-(h))))
+#define __cpu_to_le64(x) (x)
+#define __cpu_to_le32(x) (x)
+#define __cpu_to_le16(x) (x)
+#define cpu_to_le32(x) (x)
+#define cpu_to_le16(x) (x)
+#define __le32_to_cpu(x) (x)
+#define BUILD_BUG_ON(x)
+#define IS_ALIGNED(x,a) (((x)&((a)-1))==0)
+#define SM(v,f) (((v) << f##_LSB)&f##_MASK)
+#define ath10k_dbg(...) do{}while(0)
+#define ath10k_warn(...) do{}while(0)
+#define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+#define DECLARE_FLEX_ARRAY(t,n) struct { struct {} __empty_##n; t n[]; }
+'''
+htt_source+=rx_desc_h[rx_desc_h.index('enum rx_attention_flags'):rx_desc_h.rindex('#endif')]
+htt_source+=defines(htt_h,r'RX_HTT_HDR_STATUS_LEN|HTT_FRAG_DESC_BANK_MAX|HTT_FRAG_DESC_BANK_CFG_INFO_\w+|HTT_TX_Q_STATE_\w+|HTT_RX_BUF_SIZE|HTT_RX_RING_SIZE\w*|HTT_RX_RING_FILL_LEVEL\w*|HTT_LOG2_MAX_CACHE_LINE_SIZE|HTT_MAX_CACHE_LINE_SIZE_MASK|HTT_RX_DESC_ALIGN|HTT_RX_IN_ORD_IND_INFO_\w+')
+for name in ['htt_h2t_msg_type','htt_q_depth_type','htt_rx_ring_flags']:
+    htt_source+=enum_source(htt_h,name)+'\n'
+for name in ['htt_cmd_hdr','htt_data_tx_desc_frag','htt_msdu_ext_desc_64','htt_rx_ring_setup_hdr','htt_rx_ring_rx_desc_offsets','htt_rx_ring_setup_ring64','htt_rx_ring_setup_64','htt_frag_desc_bank_id','htt_q_state_conf','htt_frag_desc_bank_cfg64','htt_aggr_conf_v2','htt_rx_desc','htt_rx_desc_v2','htt_rx_in_ord_msdu_desc_ext']:
+    htt_source+=struct_source(htt_h,name)+'\n'
+htt_source+='''
+struct htt_cmd {struct htt_cmd_hdr hdr; union {struct htt_rx_ring_setup_64 rx_setup_64; struct htt_frag_desc_bank_cfg64 frag_desc_bank_cfg64; struct htt_aggr_conf_v2 aggr_conf_v2;} __packed;} __packed;
+struct sk_buff {unsigned char *data;unsigned len;};
+struct htt_rx_ring_rx_desc_offsets;
+struct ath10k_htt_rx_desc_ops {size_t rx_desc_size; void (*rx_desc_get_offsets)(struct htt_rx_ring_rx_desc_offsets *);};
+struct ath10k_hw_params {bool continuous_frag_desc; const struct ath10k_htt_rx_desc_ops *rx_desc_ops;};
+struct ath10k {int htc; struct ath10k_hw_params hw_params; struct {struct {unsigned long fw_features[1];} fw_file;} *running_fw; struct ath10k_htt *htt;};
+struct ath10k_htt {struct ath10k *ar; int eid; u32 max_num_pending_tx;
+    struct {dma_addr_t paddr;} frag_desc;
+    struct {int type; dma_addr_t paddr; u16 num_peers, num_tids;} tx_q_state;
+    struct {struct {u32 *vaddr; dma_addr_t paddr;} alloc_idx; dma_addr_t base_paddr; int size;} rx_ring;};
+#define test_bit(n,p) 0
+#define ATH10K_FW_FEATURE_PEER_FLOW_CONTROL 0
+static struct sk_buff *htt_last;
+static struct sk_buff *ath10k_htc_alloc_skb(struct ath10k *ar,int size){(void)ar;struct sk_buff *s=calloc(1,sizeof(*s));s->data=calloc(1,size+64);return s;}
+static void skb_put(struct sk_buff *s,int n){s->len+=n;}
+static int ath10k_htc_send(void *htc,int eid,struct sk_buff *s){(void)htc;(void)eid;htt_last=s;return 0;}
+static void dev_kfree_skb_any(struct sk_buff *s){(void)s;}
+static void ath10k_htt_rx_desc_get_offsets(struct ath10k_hw_params *hw, struct htt_rx_ring_rx_desc_offsets *off){hw->rx_desc_ops->rx_desc_get_offsets(off);}
+'''
+htt_source+=definition(htt_c,'ath10k_rx_desc_wcn3990_get_offsets')+'\n'
+for name in ['ath10k_htt_send_frag_desc_bank_cfg_64','ath10k_htt_fill_rx_desc_offset_64','ath10k_htt_send_rx_ring_cfg_64','ath10k_htt_h2t_aggr_cfg_msg_v2']:
+    htt_source+=definition(htt_tx_c,name)+'\n'
+# wcn3990 hw_params: rx ring fill level HTT_RX_RING_FILL_LEVEL_DUAL_MAC (size - 1),
+# which htt_fixture.c uses as the alloc index after the refill.
+core_c=(ref/'drivers/net/wireless/ath/ath10k/core.c').read_text()
+wcn=core_c[core_c.index('.id = WCN3990_HW_1_0_DEV_VERSION'):]
+wcn=wcn[:wcn.index('\n\t},')]
+if '.rx_ring_fill_level = HTT_RX_RING_FILL_LEVEL_DUAL_MAC,' not in wcn:raise ValueError('wcn3990 rx_ring_fill_level')
+write('htt-source.h',htt_source)
 ath=ref/'drivers/net/wireless/ath/ath10k'
-command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),'-o',str(out/'source-fixture')]
+command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),str(HERE/'scan_fixture.c'),str(HERE/'regd_fixture.c'),str(HERE/'htt_fixture.c'),'-o',str(out/'source-fixture')]
 subprocess.run(command,check=True)
 with (out/'vectors.txt').open('w') as f:subprocess.run([str(out/'source-fixture')],stdout=f,check=True)
 print(out/'vectors.txt')

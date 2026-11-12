@@ -56,8 +56,11 @@ pub const HOST_CE_CONFIG: [HostPipe; 12] = [
 /// Receive buffers posted per destination ring. Linux posts nentries - 1 skbs;
 /// a bounded bring-up keeps the Linux ring sizes but posts at most this many.
 pub const RX_POST: u32 = 16;
-/// Pipes the host sends on (HTC control CE0, WMI CE3), one buffer per slot.
-pub const TX_PIPES: [usize; 2] = [0, 3];
+/// Pipes the host sends on (HTC control CE0, WMI CE3, HTT CE4). Each has a
+/// pool of at most TX_POOL buffers, used by slot modulo the pool size; a send
+/// waits while that many are outstanding.
+pub const TX_PIPES: [usize; 3] = [0, 3, 4];
+pub const TX_POOL: usize = 32;
 const DESC: usize = ce::DESCRIPTOR_BYTES;
 const ALIGN: usize = 64;
 /// ce.h CE_DDR_RRI_MASK and CE_DDR_DRRI_SHIFT.
@@ -137,7 +140,7 @@ impl Engine {
             pipe.buffer = h.src_max as usize;
             if TX_PIPES.contains(&index) {
                 let ring = pipe.src.as_mut().ok_or(Error::Range)?;
-                for slot in ring.buffers.iter_mut() {
+                for slot in ring.buffers.iter_mut().take(TX_POOL) {
                     *slot = Some(at);
                     at = align(at + h.src_max as usize);
                 }
@@ -298,11 +301,12 @@ impl Engine {
         let shadow = regs::shadow_source_write_index(id as u32).ok_or(Error::Unsupported)?;
         let sw = self.rri_word(arena, id) & RRI_MASK;
         let ring = self.pipes[id].src.as_mut().ok_or(Error::Missing)?;
-        if ring.delta(ring.write_index, sw.wrapping_sub(1)) == 0 {
+        let pool = TX_POOL.min(ring.entries as usize);
+        if ring.delta(ring.write_index, sw.wrapping_sub(1)) == 0 || ring.delta(ring.sw_index, ring.write_index) as usize >= pool {
             return Err(Error::Busy);
         }
         let slot = ring.write_index as usize;
-        let buffer = ring.buffers[slot].ok_or(Error::Missing)?;
+        let buffer = ring.buffers[slot % pool].ok_or(Error::Missing)?;
         arena.write(buffer, data);
         let address = Self::ring_iova(arena, buffer)?;
         arena.write(ring.offset + slot * DESC, &ce::transmit(address, data.len() as u16, u16::from(transfer))?);
@@ -559,6 +563,19 @@ mod tests {
         assert_eq!(e.completed_sends(&mut r, &mut m, 3).unwrap(), 5);
         e.send(&mut r, &mut m, 3, 2, &[0; 8]).unwrap();
         assert!(matches!(e.send(&mut r, &mut m, 1, 0, &[1]), Err(Error::Busy)));
+        // CE4 (HTT, 2048 entries, interrupts off): 32 pooled 256-byte buffers;
+        // completions come from the DDR read index only.
+        r.writes.clear();
+        e.send(&mut r, &mut m, 4, 1, &[0; 4]).unwrap();
+        assert_eq!(r.writes, [(0x32010, 1)]);
+        for _ in 1..TX_POOL {
+            e.send(&mut r, &mut m, 4, 1, &[0; 4]).unwrap();
+        }
+        assert_eq!(e.send(&mut r, &mut m, 4, 1, &[0; 4]), Err(Error::Busy), "pool exhausted");
+        m.write(4 * 4, &2u32.to_le_bytes());
+        assert_eq!(e.completed_sends(&mut r, &mut m, 4).unwrap(), 2);
+        e.send(&mut r, &mut m, 4, 1, &[0; 4]).unwrap();
+        assert!(matches!(e.send(&mut r, &mut m, 4, 1, &[0; 257]), Err(Error::Length)));
         assert!(matches!(e.send(&mut r, &mut m, 0, 0, &[0; 2049]), Err(Error::Length)));
     }
     #[test]
