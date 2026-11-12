@@ -522,11 +522,14 @@ pub(crate) fn acquire(
         runtime.claim.poison();
         if let Some(handshake) = runtime.protocol.handshake() {
             // Discovery passed; keep the start-up report as the last lines on screen.
+            let announced = runtime.protocol.observed();
+            census(&announced);
             report(&handshake.observed(), &runtime.protocol.firmware_observed(), Some(error));
             return Err(error);
         }
         let observed = runtime.protocol.observed();
         let firmware=runtime.protocol.firmware_observed();
+        census(&observed);
         crate::println!("qcom-wlfw: firmware {:?}",firmware);
         crate::println!(
             "qcom-wlfw: discovery failed {error:?} rx={} tx={} cmd={:?} hello={} last={:?}; custody retained",
@@ -684,6 +687,8 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
                     if let Err(e) = crate::iommu::apps_inventory_report(hold) {
                         crate::println!("ns: inventory refused {e:?}");
                     }
+                    let announced = inner.protocol.observed();
+                    census(&announced);
                     report(&observed, &inner.protocol.firmware_observed(), None);
                     return Ok(());
                 }
@@ -836,6 +841,32 @@ fn smmu_report() {
     }
 }
 /// Final compact result: the last console lines the camera must read.
+/// What the modem announced, printed on every path. The service census is a
+/// question of its own (a later stage needs to know whether the location
+/// service is there at all), and a run that ends early still has to say what
+/// it saw. The bitmap covers services up to 127; the count above it is the
+/// announcements that were outside that range.
+fn census(o: &wlan::discovery::Observed) {
+    crate::println!(
+        "qrtr-census: ads={} services={:016x}:{:016x} beyond={}",
+        o.servers,
+        o.services[1],
+        o.services[0],
+        o.higher_services
+    );
+    for (service, seen) in wlan::discovery::NAMED_SERVICES.iter().zip(o.named) {
+        match seen {
+            // The word the announcement carries is called `instance` here and
+            // holds the version, as `Server::is_wlfw` reads it.
+            Some(server) => crate::println!(
+                "qrtr-census: service {service} version {} at {}.{}",
+                server.instance, server.address.node, server.address.port
+            ),
+            None => crate::println!("qrtr-census: service {service} not announced"),
+        }
+    }
+}
+
 fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved, error: Option<Error>) {
     let ms = crate::time::now_ns().saturating_sub(o.started) / 1_000_000;
     crate::println!(

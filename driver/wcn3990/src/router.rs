@@ -13,8 +13,8 @@ use crate::{
 };
 use alloc::{collections::VecDeque, vec, vec::Vec};
 
-/// The location service (QMI service 16) the plan opens first.
-pub const LOC_SERVICE: u32 = 16;
+/// The location service, named with the transport constants in [`crate::qrtr`].
+pub const LOC_SERVICE: u32 = crate::qrtr::LOC_SERVICE;
 /// Local ports a user process may hold. Below this the fixed host listeners live
 /// (2 file transfer, 3.. transfers, 67 locator, 68 remote files, 69 RFSA, 70 Wi-Fi).
 pub const FIRST_CLIENT_PORT: u32 = 0x1000;

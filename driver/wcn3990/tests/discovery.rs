@@ -317,4 +317,11 @@ fn diagnostic_service_cache_is_bounded_and_never_changes_ready_selection(){
     for service in 0..=129 {data(&mut p,packet(4,service,2));assert_eq!(pump(&mut d,&mut p).unwrap(),None);}
     let o=d.observed();assert_eq!(o.servers,130);assert_eq!(o.services,[u64::MAX,u64::MAX]);assert_eq!(o.higher_services,2);
     assert_eq!(o.wlfw.unwrap().service,0x45);assert_eq!(o.wlfw.unwrap().instance,2);assert_eq!(d.server(),None);
+    // The census names the four services a run is judged on, in order, and
+    // leaves the rest to the bitmap.
+    assert_eq!(
+        o.named.map(|server| server.map(|server| server.service)),
+        [Some(2), Some(3), Some(16), Some(0x45)]
+    );
+    assert!(o.named.iter().all(|server| server.unwrap().instance == 2));
 }
