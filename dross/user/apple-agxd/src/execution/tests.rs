@@ -96,6 +96,7 @@ fn serialized_compute_then_render_cannot_mask_the_predecessor_event() {
                 .next(),
             wptr: 1,
             seen: false,
+            mark: 0,
             last_index: 0,
         }
     }
@@ -170,6 +171,7 @@ fn image(pipes: &[usize]) -> CommandImage {
                 target: event::StampValue::from_raw(0),
                 wptr: 0,
                 seen: false,
+                mark: 0,
                 last_index: 0,
             })
             .collect(),
@@ -182,4 +184,24 @@ fn only_jobs_of_several_compute_commands_are_exposed_together() {
     assert!(!encode::batchable(&[image(&[2]), image(&[0, 1])]));
     assert!(!encode::batchable(&[image(&[0, 1]), image(&[0, 1])]));
     assert!(!encode::batchable(&[]));
+}
+
+fn flight(queue: usize, compute: bool) -> InFlight {
+    InFlight {
+        ticket: queue as u64,
+        queue,
+        compute,
+        deadline: u64::MAX,
+    }
+}
+#[test]
+fn jobs_overlap_across_queues_and_only_compute_overlaps_on_one_queue() {
+    assert!(admits(&[], 1, false));
+    assert!(admits(&[flight(1, false)], 2, false));
+    assert!(admits(&[flight(1, true)], 1, true));
+    assert!(!admits(&[flight(1, true)], 1, false));
+    assert!(!admits(&[flight(1, false)], 1, true));
+    assert!(!admits(&[flight(1, false)], 1, false));
+    let full: Vec<_> = (0..MAX_IN_FLIGHT).map(|q| flight(q + 10, true)).collect();
+    assert!(!admits(&full, 1, true));
 }

@@ -220,6 +220,8 @@ struct Pipe {
     info: OwnerBuffer,
     scratch: OwnerBuffer,
     wptr: u32,
+    /// Ring entries written for jobs that have not been detached yet.
+    pending: u32,
     stamp: event::StampValue,
     sequence: u64,
     new: bool,
@@ -294,6 +296,8 @@ struct StageTarget {
     target: event::StampValue,
     wptr: u32,
     seen: bool,
+    /// The slot's event count when this target was exposed.
+    mark: u64,
     last_index: u32,
 }
 struct CommandImage {
@@ -335,7 +339,6 @@ impl Retirement {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OperationKey {
-    Job(u64),
     Queue(usize),
     Unmap(UnmapId),
     Materialize(usize),
@@ -345,18 +348,49 @@ struct Active {
     deadline: u64,
     external: Retirement,
 }
+/// A published job. Jobs on different queues overlap; on one queue only
+/// compute-only jobs do, since the compute ring runs them in order.
+struct InFlight {
+    ticket: u64,
+    queue: usize,
+    compute: bool,
+    deadline: u64,
+}
+/// Whether a job on `queue` may join `jobs`: below the limit, and on its own
+/// queue only alongside compute-only jobs when it is compute-only itself.
+fn admits(jobs: &[InFlight], queue: usize, compute: bool) -> bool {
+    jobs.len() < MAX_IN_FLIGHT
+        && !jobs
+            .iter()
+            .any(|job| job.queue == queue && !(job.compute && compute))
+}
+/// Most jobs in flight at once, and most unconsumed TVB growth requests.
+const MAX_IN_FLIGHT: usize = 32;
+const MAX_GROWS: usize = 128;
+/// How long a waiting exclusive operation holds back new jobs.
+const DRAIN_NS: u64 = 50_000_000;
 
 pub(crate) struct Engine<'a> {
     preflight: &'a Preflight,
     graph: &'a mut Graph,
     kit: &'a mut apple_rtkit::Rtkit,
     space: Rc<RefCell<Uat>>,
+    /// An exclusive operation (queue setup or retirement, unmap); never
+    /// alongside jobs.
     active: Option<Active>,
+    jobs: Vec<InFlight>,
+    /// Until this time no job is admitted, so a waiting exclusive operation
+    /// sees the jobs in flight finish.
+    drain_until: u64,
     failed: Option<Error>,
     next: u64,
     event_slots: [bool; 128],
     buffer_slots: [bool; 127],
-    pending_events: VecDeque<event::Event>,
+    /// Events seen per event slot; a target is seen once its slot's count
+    /// passes the count when it was exposed.
+    fired: [u64; 128],
+    /// TVB growth requests (context, buffer slot, counter) awaiting their job.
+    grows: VecDeque<(apple_agx::uat::ContextId, u32, u32)>,
 }
 impl<'a> Engine<'a> {
     pub fn new(
@@ -371,15 +405,34 @@ impl<'a> Engine<'a> {
             kit,
             space,
             active: None,
+            jobs: Vec::new(),
+            drain_until: 0,
             failed: None,
             next: 1,
             event_slots: [false; 128],
             buffer_slots: [false; 127],
-            pending_events: VecDeque::new(),
+            fired: [0; 128],
+            grows: VecDeque::new(),
         }
     }
+    /// Whether an exclusive operation must wait: jobs or another operation run.
     pub fn busy(&self) -> bool {
-        self.failed.is_some() || self.active.is_some()
+        self.failed.is_some() || self.active.is_some() || !self.jobs.is_empty()
+    }
+    /// Whether a job may be published now; `publish` applies the per-queue rule.
+    pub fn can_publish(&self) -> bool {
+        self.failed.is_none()
+            && self.active.is_none()
+            && self.jobs.len() < MAX_IN_FLIGHT
+            && dross_rt::sys::clock() >= self.drain_until
+    }
+    /// As `busy`, for a caller that wants to start an exclusive operation:
+    /// while jobs run, hold back new ones for a bounded time.
+    pub fn exclusive_busy(&mut self) -> bool {
+        if self.failed.is_none() && self.active.is_none() && !self.jobs.is_empty() {
+            self.drain_until = dross_rt::sys::clock().saturating_add(DRAIN_NS);
+        }
+        self.busy()
     }
     pub fn owner_step(&mut self, now: u64) -> Result<(), Failure> {
         progress::owner_step(self, now)
@@ -403,12 +456,13 @@ impl<'a> Engine<'a> {
         if let Some(error) = self.failed {
             return Err(Failure::Unknown(error));
         }
-        if self.active.is_some() {
+        if self.active.is_some() || !self.jobs.is_empty() {
             return Err(Failure::Rejected(Error::Busy));
         }
         let deadline = dross_rt::sys::clock()
             .checked_add(OPERATION_NS)
             .ok_or(Failure::Rejected(Error::OutOfRange))?;
+        self.drain_until = 0;
         self.active = Some(Active {
             key,
             deadline,
@@ -423,6 +477,65 @@ impl<'a> Engine<'a> {
         let kick = apple_agx::mailbox::kick_firmware();
         self.kit.send(kick.endpoint(), kick.word());
         Ok(())
+    }
+    /// Admit a job. The power vote is taken by the first job in flight and
+    /// held until the last one finishes.
+    fn begin_job(&mut self, ticket: u64, queue: usize, compute: bool) -> Result<(), Failure> {
+        if let Some(error) = self.failed {
+            return Err(Failure::Unknown(error));
+        }
+        if self.active.is_some() || !admits(&self.jobs, queue, compute) {
+            return Err(Failure::Rejected(Error::Busy));
+        }
+        let deadline = dross_rt::sys::clock()
+            .checked_add(OPERATION_NS)
+            .ok_or(Failure::Rejected(Error::OutOfRange))?;
+        self.jobs
+            .try_reserve(1)
+            .map_err(|_| Failure::Rejected(Error::NoMemory))?;
+        if self.jobs.is_empty() {
+            let result = self
+                .graph
+                .begin_device_operation(&mut self.space.borrow_mut());
+            if let Err(error) = result {
+                return Err(self.unknown(error));
+            }
+        }
+        self.jobs.push(InFlight {
+            ticket,
+            queue,
+            compute,
+            deadline,
+        });
+        let kick = apple_agx::mailbox::kick_firmware();
+        self.kit.send(kick.endpoint(), kick.word());
+        Ok(())
+    }
+    fn finish_job(&mut self, ticket: u64) -> Result<(), Failure> {
+        let index = self
+            .jobs
+            .iter()
+            .position(|job| job.ticket == ticket)
+            .ok_or(Failure::Rejected(Error::AccessDenied))?;
+        if self.jobs.len() == 1 {
+            let result = self
+                .graph
+                .owner_finish_device_operation(&mut self.space.borrow_mut());
+            if let Err(error) = result {
+                return Err(self.unknown(error));
+            }
+        }
+        self.jobs.swap_remove(index);
+        Ok(())
+    }
+    fn job_deadline(&mut self, ticket: u64) -> Result<(), Failure> {
+        if let Some(error) = self.failed {
+            return Err(Failure::Unknown(error));
+        }
+        match self.jobs.iter().find(|job| job.ticket == ticket) {
+            Some(job) if dross_rt::sys::clock() < job.deadline => Ok(()),
+            _ => Err(self.unknown(Error::TimedOut)),
+        }
     }
     fn finish(&mut self) -> Result<(), Failure> {
         let result = self

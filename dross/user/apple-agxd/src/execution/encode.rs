@@ -200,6 +200,7 @@ fn pipe(
         wptr: 0,
         stamp: slot.initial_stamp(),
         sequence: 0,
+        pending: 0,
         new: true,
     })
 }
@@ -403,7 +404,7 @@ pub(super) fn materialize(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Progr
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
     }
-    if engine.active.is_some() {
+    if engine.active.is_some() || !engine.jobs.is_empty() {
         return Ok(Progress::Pending);
     }
     {
@@ -561,6 +562,7 @@ fn add_image(
         target: p.stamp,
         wptr: end,
         seen: false,
+        mark: 0,
         last_index: last,
     });
     image.rings.push(RingEntries {
@@ -569,6 +571,10 @@ fn add_image(
         pointers,
     });
     p.wptr = end;
+    p.pending = p
+        .pending
+        .checked_add(image.rings.last().unwrap().pointers.len() as u32)
+        .ok_or(Error::OutOfRange)?;
     Ok((p.stamp, sequence))
 }
 fn stage<'a>(
@@ -975,6 +981,7 @@ pub(super) fn start_image(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), 
             .filter(|target| target.pipe == pipe)
         {
             target.seen = false;
+            target.mark = engine.fired[data.pipes[target.pipe].slot.number() as usize];
             let p = &mut data.pipes[target.pipe];
             memory.write_owner32(p.state, 0x40, target.wptr)?;
             memory.publish_owner(p.state, 0x40, 4)?;
@@ -1044,6 +1051,7 @@ pub(super) fn start_batch(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), 
     run.batched = true;
     let last = &mut run.images[run.next].targets[0];
     last.seen = false;
+    last.mark = engine.fired[data.pipes[2].slot.number() as usize];
     let p = &mut data.pipes[2];
     memory.write_owner32(p.state, 0x40, last.wptr)?;
     memory.publish_owner(p.state, 0x40, 4)?;
@@ -1072,16 +1080,36 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
     }
-    if engine.active.is_some() {
+    if !engine.can_publish() {
         return Ok(Publish::Busy);
     }
     if job.phase != JobPhase::Prepared {
         return Err(Failure::Rejected(Error::Busy));
     }
+    let compute = job
+        .plan
+        .commands()
+        .iter()
+        .all(|cmd| matches!(cmd.operation(), Operation::Compute { .. }));
+    let queue = Rc::as_ptr(&job.queue) as usize;
     {
         let q = job.queue.borrow();
-        if q.closing || q.retired || q.memory.is_none() {
+        let Some(data) = q.memory.as_ref() else {
             return Err(Failure::Rejected(Error::Busy));
+        };
+        if q.closing || q.retired {
+            return Err(Failure::Rejected(Error::Busy));
+        }
+        // Each command takes at most two entries per pipe. Wait rather than
+        // let jobs in flight wrap a ring onto entries the firmware has not read.
+        let needed = 2 * job.plan.commands().len() as u32 + 2;
+        if data
+            .pipes
+            .iter()
+            .any(|p| p.pending + needed >= RING_ENTRIES - 16)
+            || !admits(&engine.jobs, queue, compute)
+        {
+            return Ok(Publish::Busy);
         }
     }
     let ticket = engine.next;
@@ -1104,7 +1132,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     job.ticket = ticket;
     job.phase = JobPhase::Running;
     job.running = Some(run);
-    if let Err(error) = engine.begin(OperationKey::Job(ticket)) {
+    if let Err(error) = engine.begin_job(ticket, queue, compute) {
         if matches!(error, Failure::Rejected(_)) {
             job.phase = JobPhase::Prepared;
             job.ticket = 0;
