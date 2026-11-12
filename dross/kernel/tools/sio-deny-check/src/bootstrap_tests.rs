@@ -124,6 +124,29 @@ fn emit(bytes: &[u8]) -> (String, Vec<crate::object::Entry>) {
 fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource() {
     let original = std::fs::read(std::env::var("SIO_DENY_DTB").unwrap()).unwrap();
     let t = fdt::Fdt::new(&original).unwrap();
+    // Actual mtp_resources -> register_asc path, with the exact reviewed DT mutation.
+    let sio=t.find_node("/soc/iommu@235004000").unwrap();
+    let phandle=u32::from_be_bytes(sio.property("phandle").unwrap().value.try_into().unwrap());
+    let mtp=t.find_compatible(&["apple,t8112-mtp"]).unwrap();
+    let mtp_path=format!("/soc/{}",mtp.name);
+    let mutated=altered(&original,&mtp_path,"iommus",Some(&cells(&[phandle,2])));
+    let changed=fdt::Fdt::new(&mutated).unwrap();
+    assert!(!crate::legacy_devices::mtp(&changed).1.is_empty());
+    assert_eq!(crate::dart_groups::GROUPS.lock().groups[0].streams,[(0x235004000,2)]);
+    assert!(!crate::sio::admitted(&changed),"MTP -> SIO SID2 must exclude deny admission");
+    assert!(emit(&mutated).1.is_empty());
+    assert!(!crate::dart_groups::reserve_sio());
+    crate::dart_groups::GROUPS.lock().groups.clear();
+    // A different SID or overlapping aperture is still a conflicting writer.
+    for (base,sid,irq) in [(0x235004000,15,111),(0x235003000,0,111),(0x235007000,0,111),(0x200000000,0,769),(0x200000000,0,760)] {
+        crate::dart_groups::register_asc(0,(base,sid),irq).unwrap();
+        assert!(!crate::sio::admitted(&t));
+        assert!(!crate::dart_groups::reserve_sio());
+        crate::dart_groups::GROUPS.lock().groups.clear();
+    }
+    // Ordinary MTP registration remains admitted.
+    assert!(!crate::legacy_devices::mtp(&t).1.is_empty());
+    assert!(crate::sio::admitted(&t));
     let mut bad = Vec::new();
     for path in [
         "/",
@@ -273,6 +296,17 @@ fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource
         1
     );
     assert!(emit(&original).1.is_empty(), "one descriptor per boot");
+    let count=crate::dart_groups::GROUPS.lock().groups.len();
+    assert!(crate::legacy_devices::mtp(&changed).1.is_empty(),"later MTP registration must not escape reservation");
+    for (base,sid,irq) in [(0x235004000,2,769),(0x235004000,15,111),(0x235003000,0,111),(0x235007000,0,111),(0x200000000,0,769),(0x200000000,0,760)] {
+        assert_eq!(crate::dart_groups::register_asc(0,(base,sid),irq),Err(crate::Error::AccessDenied));
+        assert!(crate::dart_groups::register(0,0,[(base,sid),(0x300000000,0)],irq).is_err());
+    }
+    assert_eq!(crate::dart_groups::GROUPS.lock().groups.len(),count);
+    assert!(!crate::legacy_devices::mtp(&t).1.is_empty());
+    let id=crate::dart_groups::register_asc(0,(0x300000000,0),111).unwrap();
+    assert!(crate::dart_groups::lookup(id).is_ok());
+
     assert!(
         std::str::from_utf8(&message.data)
             .unwrap()

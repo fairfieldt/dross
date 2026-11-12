@@ -79,3 +79,8 @@ impl Interrupt {
         match &self.binding { Binding::Gic(irq) => irq.ack(), Binding::Aic(irq) => irq.ack() }
     }
 }
+
+pub(crate) use aic::SioFaultSource;
+pub(crate) fn sio_fault_source() -> Option<SioFaultSource> {
+    if APPLE.load(Ordering::Acquire) { aic::sio_fault_source() } else { None }
+}

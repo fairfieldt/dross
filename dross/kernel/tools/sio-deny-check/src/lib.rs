@@ -8,6 +8,18 @@ pub mod object;
 #[path = "../../../src/resource.rs"]
 pub mod resource;
 pub mod irq {
+    pub fn configure(_:u32,_:bool) {}
+    pub(crate) use crate::aic_source::SioFaultSource;
+    pub(crate) fn sio_fault_source()->Option<SioFaultSource> {
+        let aic=EARLY_AIC.call_once(||vec![0u32;0x8000/4].into_boxed_slice());
+        SioFaultSource::new(aic.as_ptr() as u64,0x8000,1024,896)
+    }
+    static EARLY_AIC: spin::Once<Box<[u32]>> = spin::Once::new();
+    pub fn raise_before_owner() {
+        assert!(crate::native_test::owns(769));
+        let aic=EARLY_AIC.get().unwrap();
+        dross_abi::io::write32(aic.as_ptr() as u64+0x3260,2);
+    }
     pub struct Interrupt;
     pub fn mask_reserved_dart_irq(source: u32) {
         assert!(crate::native_test::owns(source));
@@ -23,6 +35,7 @@ pub mod memory {
     }
 }
 pub mod iommu {
+    pub(crate) use crate::dart_groups::{sio_available,reserve_sio,register_asc};
     pub struct Domain;
     impl Domain {
         pub fn close_for(&self, _: &crate::process::Process) {}
@@ -137,7 +150,7 @@ pub mod mem {
         );
         crate::MAPS.lock().push((pa, len));
         if pa == 0x23b700000 {
-            assert!(crate::native_test::event(769));
+            crate::irq::raise_before_owner();
         }
         Box::leak(vec![0u32; len as usize / 4].into_boxed_slice()).as_mut_ptr() as u64
     }
@@ -232,3 +245,24 @@ pub mod tests;
 
 #[cfg(test)]
 mod bootstrap_tests;
+
+pub mod legacy_devices {
+    use alloc::{sync::Arc, string::String, vec::Vec};
+    use crate::{object::{Entry,Object},resource::{Resource,Kind}};
+    static WINDOWS: spin::Mutex<Vec<(u64,u64)>> = spin::Mutex::new(Vec::new());
+    include!(concat!(env!("OUT_DIR"),"/mtp.rs"));
+    pub fn mtp(t:&fdt::Fdt<'_>)->(String,Vec<Entry>) {
+        let (mut text,mut handles)=(String::new(),Vec::new());
+        mtp_resources(t,&mut text,&mut handles); (text,handles)
+    }
+}
+pub mod native_bus {
+    std::thread_local! {pub static HOOK: std::cell::RefCell<Option<Box<dyn FnMut(bool,u64)>>> = const {std::cell::RefCell::new(None)};}
+    fn point(write:bool,at:u64) { HOOK.with(|h| { if let Some(f)=h.borrow_mut().as_mut() {f(write,at)} }); }
+    pub mod io {
+        pub use dross_abi::io::device_fence;
+        pub fn read32(at:u64)->u32 {let v=dross_abi::io::read32(at);super::point(false,at);v}
+        pub fn write32(at:u64,v:u32) {dross_abi::io::write32(at,v);super::point(true,at)}
+    }
+}
+#[cfg(test)] mod native_fault_tests;

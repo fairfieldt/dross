@@ -24,6 +24,8 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| a64.join("sio_admac_deny"));
     println!("cargo:rerun-if-env-changed=SIO_DENY_CONTROL_SOURCE");
+    println!("cargo:rerun-if-env-changed=SIO_DENY_BOOTSTRAP_SOURCE");
+    println!("cargo:rerun-if-env-changed=SIO_DENY_GROUP_SOURCE");
     let p = src.join("process.rs");
     let text = fs::read_to_string(&p).unwrap();
     let methods = [
@@ -53,15 +55,26 @@ fn main() {
         .join("\n"),
     )
     .unwrap();
+    let devices = fs::read_to_string(a64.join("devices.rs")).unwrap();
+    fs::write(out.join("mtp.rs"), [function(&devices,"fn mtp_resources("), function(&devices,"pub fn interrupt_of(")].join("\n")).unwrap();
+    for name in ["native.rs", "aic_sio.rs"] {
+        let source = if name == "native.rs" { module.join(name) } else { a64.join(name) };
+        println!("cargo:rerun-if-changed={}",source.display());
+        fs::write(out.join(name), fs::read_to_string(source).unwrap().replace("use dross_abi::io;", "use crate::native_bus::io;")).unwrap();
+    }
+    println!("cargo:rerun-if-changed={}",a64.join("devices.rs").display());
     let modules = format!(
         r#"
+ #[path={groups:?}]pub mod dart_groups;
+ #[path={aic_source:?}]pub(crate) mod aic_source;
  pub mod pmgr{{#[path={pmgr:?}]mod inventory;pub(super) fn validate_inventory(t:&fdt::Fdt<'_>)->Result<(),&'static str>{{inventory::validate(t)}}}}
  pub mod sio{{
   #[path={core:?}]pub mod core;
   #[path={admission:?}]pub mod admission;
   #[path={control:?}]pub mod control;
-  pub mod native{{pub fn register(){{crate::REGISTERED.fetch_add(1,::core::sync::atomic::Ordering::SeqCst);}}}}
+  pub mod native{{pub fn register()->bool{{crate::REGISTERED.fetch_add(1,::core::sync::atomic::Ordering::SeqCst);true}}}}
   #[path={bootstrap:?}]pub mod bootstrap;
+  pub fn admitted(t:&fdt::Fdt<'_>)->bool{{bootstrap::admitted(t)}}
  }}
  pub mod native_test{{
   pub use crate::sio::{{core,control}};
@@ -69,15 +82,21 @@ fn main() {
   pub fn owns(s:u32)->bool{{actual::owns_irq(s)}}
   pub fn event(s:u32)->bool{{actual::handle_fault(s)}}
   pub fn registered_claim(p:&alloc::sync::Arc<crate::process::Process>,h:u32)->Result<u64,dross_abi::Error>{{actual::register();actual::controller().unwrap().request(p,h,0,0)}}
-  pub fn views(p:u64,g:u64,d:u64)->impl crate::sio::core::Io{{unsafe{{actual::Native::from_admitted_views(p,g,d)}}}}
+  pub fn views(p:u64,g:u64,d:u64)->impl crate::sio::core::Io{{
+   let aic=Box::leak(vec![0u32;0x8000/4].into_boxed_slice());
+   coupled(p,g,d,crate::aic_source::SioFaultSource::new(aic.as_ptr() as u64,0x8000,1024,896).unwrap(),Box::leak(Box::new(crate::sio::core::FaultLatch::new())))
+  }}
+  pub(crate) fn coupled(p:u64,g:u64,d:u64,a:crate::aic_source::SioFaultSource,l:&'static crate::sio::core::FaultLatch)->impl crate::sio::core::Io{{unsafe{{actual::Native::from_admitted_views(p,g,d,a,l)}}}}
  }}
  "#,
-        native = module.join("native.rs"),
+        groups = std::env::var_os("SIO_DENY_GROUP_SOURCE").map(PathBuf::from).unwrap_or_else(|| a64.join("dart_groups.rs")),
+        aic_source = out.join("aic_sio.rs"),
+        native = out.join("native.rs"),
         pmgr = a64.join("pmgr_inventory.rs"),
         core = module.join("core.rs"),
         admission = module.join("admission.rs"),
         control = module.join("control.rs"),
-        bootstrap = a64.join("sio_admac_deny/bootstrap.rs")
+        bootstrap = std::env::var_os("SIO_DENY_BOOTSTRAP_SOURCE").map(PathBuf::from).unwrap_or_else(|| a64.join("sio_admac_deny/bootstrap.rs"))
     );
     fs::write(out.join("modules.rs"), modules).unwrap();
     for p in [p, p2] {

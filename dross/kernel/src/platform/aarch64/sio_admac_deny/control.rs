@@ -31,6 +31,7 @@ impl<A: Io> LiveIo<'_, A> {
     }
 }
 impl<A: Io> Io for LiveIo<'_, A> {
+    fn observe_fault(&mut self) { self.inner.observe_fault(); }
     fn now(&mut self) -> u64 {
         let _ = self.live();
         self.inner.now()
@@ -130,8 +131,9 @@ impl<A: Io> Controller<A> {
         #[cfg(test)]
         crate::fixture::point(2, p, h);
         let result = {
-            let mut gate = self.gate.lock();
+            let mut gate = self.gate.try_lock().ok_or(Error::Busy)?;
             let (state, io) = &mut *gate;
+            io.observe_fault();
             if self.latch.pending() || self.latch.closed() {
                 self.admission.mark_lost(key);
                 Err(Fault::Irq)
@@ -184,9 +186,9 @@ impl<A: Io> Controller<A> {
         #[cfg(test)]
         crate::fixture::point(3, p, h);
         let result = {
-            let mut gate = self.gate.lock();
+            let mut gate = self.gate.try_lock().ok_or(Error::Busy)?;
             let (state, io) = &mut *gate;
-            self.admission.run_live(
+            let result = self.admission.run_live(
                 lease,
                 state,
                 io,
@@ -209,7 +211,9 @@ impl<A: Io> Controller<A> {
                         )
                         .map(|phase| phase as u64)
                 },
-            )
+            );
+            io.observe_fault();
+            result
         };
         #[cfg(test)]
         crate::fixture::point(4, p, h);
@@ -228,7 +232,7 @@ impl<A: Io> Controller<A> {
         if epoch == 0 || self.admission.published_epoch(b.key) != Some(epoch) {
             return Err(Error::AccessDenied);
         }
-        let gate = self.gate.lock();
+        let mut gate = self.gate.try_lock().ok_or(Error::Busy)?;
         let state = &gate.0;
         let mut s = abi::Snapshot::default();
         s.version = abi::VERSION;
@@ -236,6 +240,11 @@ impl<A: Io> Controller<A> {
         s.epoch = epoch;
         s.phase = state.phase() as u64;
         s.error = state.fault().map_or(0, |f| f as u64 + 1);
+        (s.started_ns, s.last_ns, s.deadline_ns) = state.times();
+        s.attempted_store = state.attempted_store() as u64;
+        s.before = *state.before();
+        s.observed = *state.observed();
+        gate.1.observe_fault();
         if self.latch.closed() || p.is_dying() {
             s.phase = super::core::Phase::FaultRetained as u64;
             if s.error == 0 {
@@ -248,10 +257,6 @@ impl<A: Io> Controller<A> {
                 s.error = Fault::Irq as u64 + 1;
             }
         }
-        (s.started_ns, s.last_ns, s.deadline_ns) = state.times();
-        s.attempted_store = state.attempted_store() as u64;
-        s.before = *state.before();
-        s.observed = *state.observed();
         if let Some((record, duplicate)) = self.latch.receipt() {
             s.irq_source = record.source as u64;
             s.irq_at_ns = record.at_ns;

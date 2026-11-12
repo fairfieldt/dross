@@ -32,8 +32,9 @@
     769,
     760
   ],
-  "irq_action": "first source/time atomic latch only; no DART read or ERROR ack",
+  "irq_action": "permanently masked 769/760; fixed AIC HW_STATE769 before/after native actions and receipt tail; first source/time latch; no DART ack or IRQ window",
   "fresh_guards": "ten words before and after every fixed DART read/store/explicit barrier, including separate ADVANCE calls",
   "retention": "permanent one-boot Process/resource/slot tombstone, MMIO views and reservations; no reset or reclaim",
-  "native_prerequisites": "README.md and primary source handoff; source/CPU pass grants no wake or audio activation"
+  "native_prerequisites": "README.md and primary source handoff; source/CPU pass grants no wake or audio activation",
+  "ownership": "boot-time whole SIO aperture and IRQ reservation in the actual legacy registry; conflicts before grant and later registration refused"
 }

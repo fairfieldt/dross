@@ -59,6 +59,8 @@ pub enum Barrier {
 /// Kernel backend must use the fixed mapped device pages, fences around reads
 /// and stores, and these actual architecture barriers. This trait is not IPC.
 pub trait Io {
+    /// Native masked-source observation; CPU backends may inject their latch directly.
+    fn observe_fault(&mut self) {}
     fn now(&mut self) -> u64;
     fn read(&mut self, register: Read) -> Result<u32, ()>;
     fn store(&mut self, store: Store) -> Result<(), ()>;
