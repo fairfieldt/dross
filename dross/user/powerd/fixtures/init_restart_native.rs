@@ -258,5 +258,7 @@ fn main(boot: Handle) -> i32 {
     );
     // QEMU-only cleanup after the observation verdict. A prematurely exiting
     // production init would terminate the guest before the PASS marker.
+    // Qualification kernels inhibit cleanup before the ordinary log flush.
+    sys::log_written();
     sys::system_exit(system, 0)
 }
