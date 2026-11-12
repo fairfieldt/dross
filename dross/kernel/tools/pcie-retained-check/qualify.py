@@ -10,21 +10,24 @@ def freeze():
  for group in GROUPS:
   files.update(p for p in (ROOT/group).rglob('*') if p.is_file() and not {'target','__pycache__'}.intersection(p.relative_to(ROOT/group).parts))
  return {str(p.relative_to(ROOT)):sha(p) for p in sorted(files)}
-def coverage(work,sources):
- owned={};generated={};external={};missing=[]
+def coverage(work,sources,inputs):
+ owned={};generated={};external={};bound_inputs={};missing=[]
  for dep in work.rglob('*.d'):
   text=dep.read_text(errors='replace').split('\n\n',1)[0].replace('\\\n',' ')
   if ': 'not in text:continue
   for raw in shlex.split(text.split(': ',1)[1]):
    p=Path(raw);p=(ROOT/'dross'/p if not p.is_absolute()else p).resolve()
    if not p.is_file():continue
-   if p.is_relative_to(work):generated[str(p.relative_to(work))]=sha(p)
+   if str(p) in inputs:
+    bound_inputs[str(p)]=sha(p)
+    if inputs[str(p)]!=bound_inputs[str(p)]:missing.append(str(p))
+   elif p.is_relative_to(work):generated[str(p.relative_to(work))]=sha(p)
    elif p.is_relative_to(ROOT):
     rel=str(p.relative_to(ROOT));owned[rel]=sha(p)
     if sources.get(rel)!=owned[rel]:missing.append(rel)
    else:external[str(p)]=sha(p)
  if missing:raise RuntimeError(f'unbound compiler inputs: {sorted(set(missing))}')
- return {'workspace':owned,'generated':generated,'external':external,'missing':missing}
+ return {'workspace':owned,'generated':generated,'external':external,'bound_inputs':bound_inputs,'missing':missing}
 def main():
  ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--work',type=Path,required=True);ap.add_argument('--results',type=Path,required=True);ap.add_argument('--dtb',type=Path,required=True);ap.add_argument('--a64-init',type=Path,required=True);a=ap.parse_args()
  work=a.work.resolve();namespace=(ROOT/'target/apple-m2/pcie-retained-check').resolve()
@@ -115,7 +118,7 @@ def main():
  run('rv-init',['cargo','build','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','init','--target',rvtarget,'--release','--target-dir',str(rvcargo)],env)
  rvinit=rvcargo/rvtarget/'release/init';rv=rvinit.read_bytes();assert rv[:4]==b'\x7fELF' and int.from_bytes(rv[18:20],'little')==243
  env['DROSS_RV_INIT']=str(rvinit);run('rv',cargo+['--target',rvtarget],env)
- depinfo=coverage(work,before)
+ depinfo=coverage(work,before,inputs)
  (a.results/'depinfo.json').write_text(json.dumps(depinfo,indent=2)+'\n')
  after=freeze();changes=[p for p in before.keys()|after.keys() if before.get(p)!=after.get(p)]
  assert not changes and all(sha(Path(p))==v for p,v in inputs.items())
