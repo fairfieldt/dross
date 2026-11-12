@@ -84,7 +84,7 @@ def main():
         receipt['commands'].append({'name':name,'command':command,'env':env or {},'status':status});save()
         if status:raise RuntimeError(name+' failed; see evidence')
     run('netstack-prepare',['python3','prepare.py','--offline'],cwd=source/'dross/netstack3')
-    receipt['toolchain']={name:subprocess.check_output([name,'--version'],text=True).strip() for name in ['cargo','rustc']}
+    receipt['toolchain']={name:subprocess.check_output([name,'--version'],text=True).strip() for name in ['cargo','rustc','zig']}
     receipt['sdk_dependencies']={}
     registry_roots=set()
     for label,manifest in [('workspace',source/'dross/Cargo.toml'),('requester',source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),('netstack',source/'dross/netstack3/Cargo.toml')]:
@@ -110,7 +110,17 @@ def main():
         for token in shlex.split(first.split(': ',1)[1]):
             dependency=Path(token)
             if not dependency.is_absolute():dependency=source/'dross'/dependency
-            dependency=dependency.resolve();assert dependency.is_file(),str(dependency)
+            dependency=dependency.resolve()
+            if dependency.is_dir():
+                assert dependency.is_relative_to(source),str(dependency)
+                for item in dependency.rglob('*'):
+                    assert not item.is_symlink()
+                    if item.is_file():
+                        name=str(item.relative_to(source));digest=sha(item)
+                        assert identities.get(name)==digest,name
+                        result['source'][name]=digest
+                continue
+            assert dependency.is_file(),str(dependency)
             digest=sha(dependency)
             if dependency.is_relative_to(source):
                 name=str(dependency.relative_to(source))

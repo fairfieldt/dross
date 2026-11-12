@@ -11,7 +11,7 @@ ELFS=('init','unixd','serviced','apple-watchdog','apple-usbd','apple-smc','apple
 DATA={'rootfs.tar':'90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318','tpmtfw-j413.bin':'f06776c81796d4da6cd80efbbb4f773f545c97a6c9ac58a3ea69938e830f6c5d'}
 MODULES=set(ELFS)|set(DATA)|{'init.conf','boot-epoch'}
 KNOWN=('apple-smc','powerd','apple-agxd','power-terminalcheck','apple-watchdog','apple-usbd','apple-mtp','fsd','unix-netd','unixd','serviced','/usr/sbin/dropbear','/usr/sbin/dropbearconvert','/usr/bin/kmsg')
-LOADERS=('aarch64/apple/probe.py','aarch64/apple/run.py','aarch64/apple/capture-network.py','aarch64/apple/held_observation.py','user/init/src/observed-held.conf')
+LOADERS=('aarch64/apple/probe.py','aarch64/apple/run.py','aarch64/apple/capture-network.py','aarch64/apple/held_observation.py','user/init/src/observed-held.conf','aarch64/apple/network-progress.py','aarch64/apple/kmsg_transport.py')
 def sha(path):
     with Path(path).open('rb')as f:return hashlib.file_digest(f,'sha256').hexdigest()
 def unpack(data):
@@ -77,3 +77,24 @@ def admit(image,bundle,receipt=None,runtime=0):
     if v.get('configuration_sha256')!=hashlib.sha256(CONF.encode()).hexdigest():raise ValueError('Observation configuration hash mismatch')
     if {n:sha(ROOT/n)for n in LOADERS}!=v['loader_sources']:raise ValueError('Observation loader source mismatch')
     return v
+
+
+def receipts(plain,capture):
+    """Captured logical custody evidence only; missing/deferred logs fail closed.
+
+    Complete gzip transport proves the selected file's bytes, not lossless kernel
+    logging, physical firmware stop, a global census or an authenticated reset cause.
+    """
+    patterns=[
+        rb'production-init: observed-held: commit epoch=([0-9]+) records=14 live=12; custody retained before AGX IPC',
+        rb'production-init: observed-held: validated AGX acknowledgement epoch=([0-9]+) status=CustodySealed; no stop proof',
+        rb'power-terminalcheck: terminal client: Ok\(Reply \{ epoch: ([0-9]+), status: ResetHeld \}\); all custody retained',
+    ]
+    matches=[list(re.finditer(p,plain))for p in patterns]
+    counts=[len(v)for v in matches]
+    complete=capture.get('passed')is True and capture.get('decoded',{}).get('integrity_passed')is True
+    matching=counts==[1,1,1] and all(v[0][1]==b'1'for v in matches)
+    ordered=matching and matches[0][0].start()<matches[1][0].start()<matches[2][0].start()
+    return {'passed':bool(complete and ordered),'complete_selected_file_transport':complete,
+            'receipt_counts':counts,'matching_fixed_epoch':bool(matching),'ordered':bool(ordered),
+            'actuator':'absent','scope':'Captured source-backed admission/custody receipts only; no firmware stop, DMA cessation, global census or reset proof.'}

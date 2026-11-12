@@ -144,9 +144,15 @@ fn grant(o: &mut Owner, role: usize, name: &str, handle: Handle) {
         o.blocked = true;
         return;
     }
+    let mut label=String::new();
+    if label.try_reserve_exact(name.len()).is_err() {
+        o.blocked=true;
+        return;
+    }
+    label.push_str(name);
     o.grants.push(Grant {
         role,
-        name: name.into(),
+        name: label,
         kind: info[0],
         rights: info[1],
     });

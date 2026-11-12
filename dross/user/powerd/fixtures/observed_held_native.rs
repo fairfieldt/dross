@@ -61,14 +61,11 @@ fn actor(b: Bootstrap) -> i32 {
     let role=b.value("program").unwrap();
     assert!(b.handle("restart").is_none() && b.handle("sealed-smc-restart").is_none());
     if role=="apple-watchdog" {assert_eq!(b.value("seconds"),Some("0"));}
-    if let Some(ready)=b.handle("ready") {
-        let bad=b.value("chip")==Some("1");
-        send(ready,if bad {b"bad"}else{b"ready"});
-    }
     if role=="apple-smc" {
         let report=b.handle("mailbox").unwrap();
         let case=recv(report,2000);
         send(report,b"S");
+        send(b.handle("ready").unwrap(),if case==b"readiness-bad" {b"bad"}else{b"ready"});
         // State polling is allowed; SRQ1/MBSE is never permitted on this graph.
         loop {
             let mut bytes=[0;128];
@@ -80,6 +77,7 @@ fn actor(b: Bootstrap) -> i32 {
             assert_ne!(case.as_slice(),b"unexpected");sleep(1);
         }
     }
+    if let Some(ready)=b.handle("ready") {send(ready,b"ready");}
     park()
 }
 fn agx(mut b: Bootstrap) -> i32 {
@@ -177,6 +175,7 @@ fn main(boot: Handle) -> i32 {
     let mut seed=Builder::default()
         .value("apple-smc-chip",if case=="readiness-failure" {"1"}else{"33042"})
         .value("apple-smc-board","apple,j413")
+        .value("boot-epoch","1794470000")
         .handle("resource/system",sys::dup(system,rights::ALL).unwrap())
         .handle("module/init.conf",memory(&conf))
         .handle("hardware/apple-agx",hardware)
@@ -212,14 +211,14 @@ fn main(boot: Handle) -> i32 {
             }
             sleep(2);
         }
-        let expected:&[u8]=match case {"owner-death"=>b"D","owner-timeout"=>b"A",_=>b"ACR"};
+        let expected:&[u8]=match case {"readiness-bad"=>b"","owner-death"=>b"D","owner-timeout"|"checked-exit-failure"=>b"A",_=>b"ACR"};
         assert_eq!(ledger,expected);
         // Exercise the actual /dev/kmsg reader through the actual Unix service.
         let img=sys::unix_image(system,"/usr/bin/kmsg").unwrap();
         let child=sys::spawn_linux(img,&["/usr/bin/kmsg","/tmp/observed.log"],&[],None).unwrap();
         assert_eq!(sys::process_wait(child,sys::after_ms(3000)),Ok(0));
         let log=text(sys::unix_image(system,"/tmp/observed.log").unwrap());
-        let committed=!matches!(case,"owner-death");
+        let committed=!matches!(case,"owner-death"|"readiness-bad"|"checked-exit-failure");
         assert_eq!(log.contains("observed-held: commit epoch=1 records=14 live=12"),committed);
         let success=case=="held";
         assert_eq!(log.contains("observed-held: validated AGX acknowledgement epoch=1 status=CustodySealed"),success);

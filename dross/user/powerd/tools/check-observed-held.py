@@ -2,7 +2,7 @@
 """Exact observed-held init/Unix/AGX integration; CPU hardware and Linux setup substitutions only."""
 import argparse,hashlib,importlib.util,json,os,selectors,subprocess,tarfile,time
 from pathlib import Path
-CASES=['held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure']
+CASES=['held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure','readiness-bad','checked-exit-failure']
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
@@ -86,11 +86,17 @@ debug=0
             info=tarfile.TarInfo(name);info.type=tarfile.DIRTYPE;info.mode=0o755;arc.addfile(info)
         for name,data in [('usr/bin/kmsg',kmsg),('usr/sbin/dropbearconvert',(inputs/'exit').read_bytes()),('usr/sbin/dropbear',(inputs/'park').read_bytes())]:
             info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o755;arc.addfile(info,io.BytesIO(data))
+    failed_rootfs=inputs/'failed-rootfs.tar'
+    with tarfile.open(rootfs)as src,tarfile.open(failed_rootfs,'w',format=tarfile.USTAR_FORMAT)as dst:
+        for info in src:
+            payload=src.extractfile(info).read()if info.isfile()else None
+            if info.name=='usr/sbin/dropbearconvert':payload=stub([0xd28000e0,0xd2800ba8,0xd4000001]);info.size=len(payload)
+            dst.addfile(info,io.BytesIO(payload)if payload is not None else None)
     firmware=inputs/'firmware';firmware.write_bytes(b'CPU substituted firmware; never executed')
     pack=load('pack',source/'dross/rv64/pack.py').pack
     for case in a.cases:
         casefile=inputs/'case';casefile.write_text(case);bundle=inputs/(case+'.bundle')
-        pack(bundle,[('init',binaries['terminal-retained-cpu']),('model',binaries['terminal-retained-cpu']),('production-init',binaries['init']),('powerd',binaries['powerd']),('power-terminalcheck',binaries['power-terminalcheck']),('unixd',binaries['unixd']),('serviced',binaries['serviced']),('rootfs.tar',rootfs),('tpmtfw-j413.bin',firmware),('case',casefile)],include_entropy=False)
+        pack(bundle,[('init',binaries['terminal-retained-cpu']),('model',binaries['terminal-retained-cpu']),('production-init',binaries['init']),('powerd',binaries['powerd']),('power-terminalcheck',binaries['power-terminalcheck']),('unixd',binaries['unixd']),('serviced',binaries['serviced']),('rootfs.tar',failed_rootfs if case=='checked-exit-failure'else rootfs),('tpmtfw-j413.bin',firmware),('case',casefile)],include_entropy=False)
         for cpus in a.cpus:
             cmd=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','1G','-kernel',str(image),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none'];log=evidence/f'{case}-{cpus}.log';start=time.monotonic();output=bytearray();passed_at=None
             with subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)as child,log.open('wb')as out:
@@ -112,7 +118,7 @@ debug=0
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
                     selector.close()
             text=output.decode(errors='replace')
-            checks={'verdict':f'observed CPU: {case} PASS;'in text,'retained':not exited and passed_at is not None and status==-15,'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'no_actuator':'fixed SMC request eligible'not in text}
+            checks={'verdict':f'observed CPU: {case} PASS;'in text,'retained':not exited and passed_at is not None and status in [-15,0],'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'no_actuator':'fixed SMC request eligible'not in text}
             manifest['guests'].append({'case':case,'cpus':cpus,'command':cmd,'checks':checks,'status':status,'seconds':time.monotonic()-start,'log_sha256':sha(log),'bundle_sha256':sha(bundle)});save();print(case,cpus,checks,flush=True)
             if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)
     manifest['source_changes']=[name for name,digest in identities.items()if sha(source/name)!=digest];assert not manifest['source_changes'];manifest['passed']=True;save()

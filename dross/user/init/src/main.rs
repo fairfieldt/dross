@@ -819,7 +819,9 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
     if terminal_observed::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
         let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};
         if args.handles.iter().any(|(n,_)|n==name) { return None; }
-        boot=boot.handle(name,terminal_observed::endpoint(&args.argv[0])?);
+        let endpoint=terminal_observed::endpoint(&args.argv[0])?;
+        terminal_observed::note_special_grant(&args.argv[0], name, endpoint);
+        boot=boot.handle(name,endpoint);
     }
     if terminal_retained::active() && matches!(args.argv[0].as_str(),"powerd"|"apple-agxd") {
         let name=if args.argv[0]=="powerd"{"retained-supervisor"}else{"terminal-retained"};
