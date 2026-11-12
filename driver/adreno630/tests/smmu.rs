@@ -831,6 +831,24 @@ fn wlan_bank_gets_a_free_bank_unused_vmid_and_its_smr_last() {
     drop(ufs);
 }
 #[test]
+fn wlan_bank_uses_the_apps_sctlr_that_reads_back_without_asidpne() {
+    // wlan-ce-1 on the phone: "smmu: Wlan install context 4 refused AccessDenied".
+    // The Apps SMMU keeps SCTLR bit 12 (ASIDPNE) clear: UFS7 wrote 000010e7 and
+    // read 000000e7 (storage/ufs7-asidpne-policy-proposal.json). Model that.
+    let _guard = setup();
+    smmu::register_ufs(scope()).unwrap();
+    smmu::register_wlan().unwrap();
+    let ufs = open().unwrap();
+    hooks().lock().unwrap().force_write = Some((0x15044000, 0xe7));
+    hooks().lock().unwrap().events.clear();
+    let wlan = smmu::Domain::new_wlan().unwrap();
+    assert!(trace().contains(&Event::Write(0x15044000, 0xe7)), "Apps SCTLR policy, no bit 12");
+    assert!(!trace().iter().any(|e| matches!(e, Event::Write(0x15044000, v) if v & (1 << 12) != 0)));
+    assert_eq!(read(0x15000818), 0x80010040, "SMR published");
+    drop(wlan);
+    drop(ufs);
+}
+#[test]
 fn wlan_bank_refuses_overlap_or_no_free_bank_without_writing() {
     let _guard = setup();
     smmu::register_ufs(scope()).unwrap();

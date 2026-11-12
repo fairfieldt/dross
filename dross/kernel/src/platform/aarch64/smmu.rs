@@ -445,7 +445,7 @@ impl Domain {
             Ok(())
         });
         if let Err(e) = result {
-            if group.master == Master::Ufs {
+            if matches!(group.master, Master::Ufs | Master::Wlan) {
                 domain.report_install_failure(e);
             }
             crate::println!(
@@ -500,9 +500,10 @@ impl Domain {
         // Domain/table construction. This is only its private ASID maintenance.
         self.trace.lock().stage = InstallStage::FirstAsidFlush;
         self.flush_owned()?;
-        // Only the fixed Apps/UFS cohort opts out of the optional broadcast
-        // exclusion hint. Adreno keeps its physically qualified ASIDPNE=1.
-        let control = handoff::SCTLR | if self.group.master == Master::Ufs { 0 } else { 1 << 12 };
+        // Apps SMMU banks (UFS, WLAN) opt out of the optional broadcast exclusion
+        // hint: this Apps SMMU stores ASIDPNE as 0 (UFS7 wrote 000010e7, read
+        // 000000e7; wlan-ce-1 refused CB4 the same way). Adreno keeps ASIDPNE=1.
+        let control = handoff::SCTLR | if matches!(self.group.master, Master::Ufs | Master::Wlan) { 0 } else { 1 << 12 };
         self.trace.lock().stage = InstallStage::SctlrEnable;
         io::write32(b.cb, control);
         let observed = io::read32(b.cb);
