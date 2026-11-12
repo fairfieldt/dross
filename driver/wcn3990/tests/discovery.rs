@@ -260,6 +260,66 @@ fn wrong_service_or_version_does_not_complete_and_removal_revokes_found() {
     assert!(pump(&mut d, &mut p).unwrap().is_none());
     assert_eq!(d.server(), None);
 }
+/// A name-service record from a named node. The helper above always says
+/// node 2, which is what a second node on a link would look like. The modem on
+/// this device *is* node 0: the census in
+/// results/oneplus-6/port-20261111/gps-gate-1 reads service 69 v1 at node 0
+/// port 82 and 16 v2 at node 0 port 70. A router that will not accept an
+/// announcement from node 0 has no peer at all.
+fn record(p: &mut Pipe, node: u32, kind: u32, service: u32, version: u32) {
+    let mut body = Vec::new();
+    for w in [kind, service, version, node, 42] {
+        body.extend_from_slice(&w.to_le_bytes())
+    }
+    let mut b = qrtr::Packet {
+        kind,
+        source: qrtr::Address { node, port: qrtr::CONTROL_PORT },
+        destination: qrtr::Address { node: 1, port: qrtr::CONTROL_PORT },
+        confirm_rx: false,
+        body: &body,
+    }
+    .encode()
+    .unwrap();
+    b[12..16].copy_from_slice(&0xffffu32.to_le_bytes());
+    b[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
+    if kind == 2 {
+        b[24..28].copy_from_slice(&0u32.to_le_bytes());
+    }
+    data(p, b)
+}
+#[test]
+fn the_census_this_device_gives_is_found_on_the_modems_own_node() {
+    // b18d0dcd failed the Wi-Fi gate exactly this way: the census said service
+    // 69 was there, `observed.wlfw` said it had been parsed, and the run still
+    // waited until its deadline, because the router kept refusing a server that
+    // lives on node 0. Reproduced with the service numbers the device actually
+    // announces, WLFW among them and three after it, so a router that stops at
+    // the first surprise cannot pass.
+    let (mut d, mut p) = open();
+    intent(&mut p);
+    pump(&mut d, &mut p).unwrap();
+    inject(&mut p, command(14, 7, 55));
+    pump(&mut d, &mut p).unwrap();
+    record(&mut p, 0, 2, 0, 0);
+    pump(&mut d, &mut p).unwrap();
+    inject(&mut p, command(14, 7, 55));
+    pump(&mut d, &mut p).unwrap();
+    for service in [
+        1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 21, 22, 23, 24, 26, 29, 33, 34, 36, 41, 42, 43, 47,
+        48, 49, 50, 51, 54, 55, 66, 68, 69, 71, 74, 77,
+    ] {
+        record(&mut p, 0, 4, service, 1);
+    }
+    let s = pump(&mut d, &mut p)
+        .unwrap()
+        .expect("the WLFW announcement on the modem's own node is the service this run waits for");
+    assert_eq!(s.service, 0x45);
+    assert_eq!(s.address.node, 0);
+    // Nothing here is traffic the router should have walked past: every record
+    // is one it is meant to read. A non-zero count on this run is a bug.
+    assert_eq!(d.observed().stray, 0);
+    assert_eq!(d.observed().wlfw, Some(s));
+}
 #[test]
 fn a_reannouncement_is_silence_and_a_changed_server_is_service_loss() {
     let (mut d, mut p, s) = ready();

@@ -82,6 +82,8 @@ pub struct FirmwareObserved {
     pub stray: u64,
     pub refused: u64,
     pub mismatched: u64,
+    /// The last frame the router left alone. Read with `stray`, never instead of it.
+    pub last_stray: Option<router::Stray>,
 }
 pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     protocol: Discovery,
@@ -167,6 +169,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         observed.stray = qrtr.stray;
         observed.refused = qrtr.refused;
         observed.mismatched = qrtr.mismatched;
+        observed.last_stray = qrtr.last_stray;
         observed
     }
     fn message(&mut self, bytes: Vec<u8>, sent: Sent) -> Result<()> {

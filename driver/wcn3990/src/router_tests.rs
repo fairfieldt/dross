@@ -66,6 +66,28 @@ fn response(transaction: u16, id: u16) -> Vec<u8> {
     message(Kind::Response, transaction, id)
 }
 
+/// The modem on the device this router exists for *is* node 0: the census in
+/// results/oneplus-6/port-20261111/gps-gate-1 reads service 69 v1 at node 0
+/// port 82 and 16 v2 at node 0 port 70. Every test here uses a peer on node 5,
+/// which is why a router that refused node 0 reached a phone: a test peer on a
+/// comfortable node cannot catch a router that turned away the real one.
+#[test]
+fn a_server_on_the_modems_own_node_zero_is_kept() {
+    let mut router = Router::new(HOST).unwrap();
+    router.begin().unwrap();
+    for service in [16u32, 18, WIFI_SERVICE] {
+        let bytes = announce(service, 1, 0, 40 + service);
+        let routed = router.route(&bytes).unwrap();
+        if service == WIFI_SERVICE {
+            assert!(matches!(routed.event, Event::Announcement(_)));
+        }
+    }
+    let kept = router.find(WIFI_SERVICE).expect("a service announced from node 0 is the modem's own");
+    assert_eq!(kept.node, 0);
+    assert_eq!(kept.port, 40 + WIFI_SERVICE);
+    assert_eq!(router.stray(), 0, "nothing above is traffic to be walked past");
+}
+
 /// HELLO answered, and the modem's services announced. Returns a router with the
 /// location service and the Wi-Fi service known, and nothing else done.
 fn joined() -> Router {

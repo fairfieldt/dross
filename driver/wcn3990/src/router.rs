@@ -97,6 +97,15 @@ impl<'a> Default for Routed<'a> {
     }
 }
 
+/// A frame the router left alone, kept as it arrived.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Stray {
+    pub kind: u32,
+    pub body: usize,
+    pub source: Address,
+    pub destination: Address,
+}
+
 /// What a datagram is, for the drop rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Class {
@@ -170,6 +179,11 @@ pub struct Router {
     /// announcing itself. A session this long will see all of them, and none of
     /// them is a reason to stop - but a run has to say how many it saw.
     stray: u64,
+    /// The last frame the router left alone, as it arrived. A count on its own
+    /// cannot be acted on: a boot that says "23" has learned only that some-
+    /// thing is out there. This says what it looked like, which is what turns
+    /// the number into a next step.
+    last_stray: Option<Stray>,
     /// Datagrams aimed at a port we do not hold, which the caller routes itself.
     refused: u64,
     /// A partial or unknown publication: the session is over until reset.
@@ -190,6 +204,7 @@ impl Router {
             next_port: FIRST_CLIENT_PORT,
             hello: false,
             stray: 0,
+            last_stray: None,
             refused: 0,
             faulted: false,
         })
@@ -202,6 +217,11 @@ impl Router {
     /// before a session is called healthy.
     pub fn stray(&self) -> u64 {
         self.stray
+    }
+    /// What the most recent frame the router left alone was, for the same
+    /// reason `stray` is counted. Only frames that parsed have a shape to show.
+    pub fn last_stray(&self) -> Option<Stray> {
+        self.last_stray
     }
     /// Datagrams that arrived for a port we hold, from a peer it is not bound
     /// to or as a response to a request it never made. A run that is being
@@ -388,7 +408,7 @@ impl Router {
         if packet.destination.node != self.local && packet.destination.node != BROADCAST_NODE {
             // Not addressed to us. A modem with more than one node on the link
             // sends this routinely; af_qrtr drops it the same way.
-            self.stray += 1;
+            self.left_alone(packet);
             return Ok(out);
         }
         if packet.kind == 1 {
@@ -411,7 +431,7 @@ impl Router {
             // A well-formed frame carrying a control record we cannot read is a
             // record about something else, not a broken link: only a header that
             // will not parse can end a session.
-            self.stray += 1;
+            self.left_alone(packet);
             return Ok(out);
         }
         match packet.kind {
@@ -419,7 +439,7 @@ impl Router {
                 if self.node.is_some_and(|n| n != packet.source.node) {
                     // One link, one modem. A second peer is not a second chance
                     // at a node: the ports we hold belong to the first one.
-                    self.stray += 1;
+                    self.left_alone(packet);
                 } else if self.node.is_none() {
                     self.node = Some(packet.source.node);
                     self.link = Link::Live;
@@ -437,12 +457,20 @@ impl Router {
                     node: crate::le32(&packet.body[12..16])?,
                     port: crate::le32(&packet.body[16..20])?,
                 };
-                if server.node == 0
-                    || server.port == 0
+                // A server is only worth keeping if it can be reached: it needs
+                // a port to be reached at and a service to be asked for. The
+                // node it lives on is not part of that. The modem on this device
+                // *is* node 0 - the census in
+                // results/oneplus-6/port-20261111/gps-gate-1 reads service 69 v1
+                // at node 0 port 82 and 16 v2 at node 0 port 70 - so refusing
+                // node 0 here refuses the only peer the link has, and does it
+                // silently, which is the worst way to lose a service.
+                if server.port == 0
                     || server.port == CONTROL_PORT
                     || server.port == u32::MAX
                     || server.service == 0
                 {
+                    self.left_alone(packet);
                     return Ok(out);
                 }
                 if let Some(old) = self.servers.iter().find(|a| a.service == server.service) {
@@ -499,7 +527,7 @@ impl Router {
                 }
             }
             _ => {
-                self.stray += 1;
+                self.left_alone(packet);
             }
         }
         if packet.confirm_rx {
@@ -540,6 +568,17 @@ impl Router {
         Ok(Event::Data { port: port.number, from: packet.source, bytes: packet.body })
     }
 
+    /// One frame left alone, counted and remembered.
+    fn left_alone(&mut self, packet: Packet<'_>) {
+        self.stray += 1;
+        self.last_stray = Some(Stray {
+            kind: packet.kind,
+            body: packet.body.len(),
+            source: packet.source,
+            destination: packet.destination,
+        });
+    }
+
     /// The peer restarted or the link went stale: keep the ports, lose the world.
     pub fn invalidate(&mut self) {
         self.link = Link::Stale;
@@ -558,6 +597,7 @@ impl Router {
         self.ports.clear();
         self.hello = false;
         self.stray = 0;
+        self.last_stray = None;
         self.refused = 0;
         self.faulted = false;
     }

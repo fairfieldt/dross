@@ -130,12 +130,7 @@ fn report_fail(stage: Stage, e: Error, started: u64, seen: &Seen, engine: Option
 /// refusal during WLAN start.
 fn modem_lines(f: &wcn3990::discovery::firmware::FirmwareObserved) {
     crate::println!("qcom-wlfw: fail-stage={} glink={:?}", f.failure_stage, f.last_glink);
-    crate::println!(
-        "qcom-wlfw: qrtr left alone stray={} refused={} mismatch={}",
-        f.stray,
-        f.refused,
-        f.mismatched
-    );
+    super::stray_counts("qcom-wlfw", f);
     if let Some(p) = f.last_parsed_packet {
         crate::println!(
             "qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",
@@ -429,14 +424,8 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             );
             // The router carries on past frames it does not recognise now, so the
             // summary of a successful start says what it carried past. A clean
-            // start says 0 0 0.
-            let qrtr = runtime.protocol.firmware_observed();
-            crate::println!(
-                "wlan-start: qrtr left alone stray={} refused={} mismatch={}",
-                qrtr.stray,
-                qrtr.refused,
-                qrtr.mismatched
-            );
+            // start says 0 0 0 and prints no second line.
+            super::stray_counts("wlan-start", &runtime.protocol.firmware_observed());
             ce_lines(&engine);
             guard.complete_after_healthy_operation()?;
             crate::println!(

@@ -883,6 +883,29 @@ fn census(o: &wlan::discovery::Observed) {
     }
 }
 
+/// The router's counts of what it left alone, and the shape of the last one.
+/// A count on its own is a worry with no next step; one line about what the
+/// frame was is a thing to look at on the next boot.
+pub(super) fn stray_counts(at: &str, f: &wlan::discovery::firmware::FirmwareObserved) {
+    crate::println!(
+        "{at}: qrtr left alone stray={} refused={} mismatch={}",
+        f.stray,
+        f.refused,
+        f.mismatched
+    );
+    if let Some(s) = f.last_stray {
+        crate::println!(
+            "{at}: stray-last kind={} n={} {}:{}->{}:{}",
+            s.kind,
+            s.body,
+            s.source.node,
+            s.source.port,
+            s.destination.node,
+            s.destination.port
+        );
+    }
+}
+
 fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved, error: Option<Error>) {
     let ms = crate::time::now_ns().saturating_sub(o.started) / 1_000_000;
     crate::println!(
@@ -899,14 +922,8 @@ fn report(o: &HandshakeObserved, f: &wlan::discovery::firmware::FirmwareObserved
         f.rejected
     );
     // The router no longer stops a run on a frame it does not recognise, so the
-    // run has to say what it walked past. All three of these are zero on a
-    // clean boot; a non-zero one is read as "the modem sent something here".
-    crate::println!(
-        "wlfw-qmi: qrtr left alone stray={} refused={} mismatch={}",
-        f.stray,
-        f.refused,
-        f.mismatched
-    );
+    // run has to say what it walked past.
+    stray_counts("wlfw-qmi", f);
     let prefix = if o.stage >= Stage::PowerUp { "wlan-mode" } else { "wlfw-qmi" };
     match (error, o.failure) {
         (None, _) => crate::println!("wlan-mode: PASS MISSION t={ms}ms"),

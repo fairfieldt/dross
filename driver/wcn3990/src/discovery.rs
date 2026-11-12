@@ -64,6 +64,9 @@ pub struct Observed {
     pub stray: u64,
     pub refused: u64,
     pub mismatched: u64,
+    /// The last frame the router left alone, so that a non-zero `stray` on a
+    /// boot can be read as something rather than as a worry.
+    pub last_stray: Option<router::Stray>,
 }
 pub struct Discovery {
     endpoint: Endpoint,
@@ -106,6 +109,7 @@ impl Discovery {
         observed.stray = self.router.stray();
         observed.refused = self.router.refused();
         observed.mismatched = self.router.mismatched();
+        observed.last_stray = self.router.last_stray();
         observed
     }
     pub fn local(&self) -> Address {
