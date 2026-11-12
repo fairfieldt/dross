@@ -9,6 +9,7 @@ native = ["dep:dross-abi", "dep:dross-rt", "dross-rt/runtime"]
 
 [dependencies]
 dma-memory = { path = "../dma-memory" }
+qcom-rmtfs = { path = "../../../driver/qcom-rmtfs" }
 dross-abi = { path = "../../abi", optional = true }
 dross-rt = { path = "../rt", default-features = false, optional = true }
 
@@ -71,6 +72,13 @@ bench = false
 [[bin]]
 name = "ufsd-sdm845-nv-inventory"
 path = "src/bin/ufsd-sdm845-nv-inventory.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "ufsd-sdm845-nv-snapshot-check"
+path = "src/bin/ufsd-sdm845-nv-snapshot-check.rs"
 required-features = ["native"]
 test = false
 bench = false

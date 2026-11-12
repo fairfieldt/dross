@@ -302,6 +302,7 @@ dependencies = [
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "pmm",
+ "qcom-audio",
  "qcom-geni",
  "qcom-mdt",
  "qcom-mss",
@@ -591,6 +592,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qcom-audio"
+version = "0.1.0"
+dependencies = [
+ "qcom-geni",
+ "qcom-mdt",
+ "qcom-platform",
+]
+
+[[package]]
 name = "qcom-geni"
 version = "0.1.0"
 dependencies = [
@@ -614,6 +624,13 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+]
+
+[[package]]
+name = "qcom-rmtfs"
+version = "0.1.0"
+dependencies = [
+ "wcn3990",
 ]
 
 [[package]]
@@ -943,6 +960,7 @@ dependencies = [
  "dma-memory",
  "dross-abi",
  "dross-rt",
+ "qcom-rmtfs",
 ]
 
 [[package]]

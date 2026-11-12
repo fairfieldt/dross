@@ -12,6 +12,9 @@ use dma_memory::DmaMemory;
 use alloc::vec::Vec;
 use crate::gpt::{self, Header, Partition};
 pub const CONTROL_BYTES: usize = 8192;
+#[path = "nv_snapshot.rs"]
+mod nv_snapshot;
+pub use nv_snapshot::{NvSnapshot, NvStaging, PAYLOAD_BLOCKS};
 const UCD: usize = 2048;
 const RESPONSE: usize = 2560;
 const RESPONSE_BYTES: usize = 512;
@@ -58,8 +61,9 @@ impl<H: Hardware, C: DmaMemory> NvInventory<H, C> {
         Probe::attach_metadata(hci, control, MetadataLun::Modem).map(Self)
     }
     pub fn identify(&mut self) -> Result<Identification> { self.0.identify_metadata() }
-    pub fn read_gpt(&mut self) -> Result<NvReport> {
-        let (table, entries) = self.0.read_metadata_gpt_entries()?;
+    pub fn read_gpt(&mut self) -> Result<NvReport> { self.read_gpt_checked(false) }
+    fn read_gpt_checked(&mut self, snapshot: bool) -> Result<NvReport> {
+        let (table, entries) = self.0.read_metadata_gpt_entries_checked(snapshot)?;
         let identities = entries[..table.header.entry_count as usize * gpt::ENTRY_BYTES as usize]
             .chunks_exact(gpt::ENTRY_BYTES as usize)
             .filter(|entry| entry[..16].iter().any(|&b| b != 0))
@@ -82,6 +86,8 @@ pub struct Probe<H: Hardware, C: DmaMemory> {
     identified: Option<Identification>,
     pending_read: Option<(Cdb, usize)>,
     read_fence: Option<(u64, u64)>,
+    // Only the consuming fixed NvSnapshot can install/advance this cursor.
+    nv_next: Option<u64>,
     lun: MetadataLun,
 }
 impl<H: Hardware, C: DmaMemory> Probe<H, C> {
@@ -124,6 +130,7 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
             identified: None,
             pending_read: None,
             read_fence: None,
+            nv_next: None,
             lun,
         };
         p.control.write(0, &[0; CONTROL_BYTES]);
@@ -394,6 +401,9 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
     // then cleared even on error. Count1 keeps DMA within its own4KiB cache unit.
     pub(crate) fn read_one(&mut self, lba: u64) -> Result<Vec<u8>> {
         let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
+        if self.nv_next.is_some_and(|next| lba != next || next >= 1600) {
+            return Err(Error::Refused(Refusal::Gate));
+        }
         if lba >= id.blocks || self.pending_read.is_some()
             || self.read_fence.is_some_and(|(first,end)| lba < first || lba >= end) {
             return Err(Error::OutOfRange);
@@ -443,11 +453,17 @@ impl<H: Hardware, C: DmaMemory> Probe<H, C> {
         self.read_metadata_gpt_entries().map(|(report, _)| report)
     }
     fn read_metadata_gpt_entries(&mut self) -> Result<(GptReport, Vec<u8>)> {
+        self.read_metadata_gpt_entries_checked(false)
+    }
+    fn read_metadata_gpt_entries_checked(&mut self, snapshot: bool) -> Result<(GptReport, Vec<u8>)> {
+        if snapshot && self.lun != MetadataLun::Modem { return Err(Error::Refused(Refusal::Gate)); }
         let id = self.identified.ok_or(Error::Refused(Refusal::Gate))?;
         let bad = |e| Error::Refused(Refusal::BadGpt(e));
         let primary = gpt::parse_header(&self.read_one(1)?, 1, id.blocks, id.block_bytes).map_err(bad)?;
+        if snapshot { nv_snapshot::check_header(&primary)?; }
         let last = id.blocks.checked_sub(1).ok_or(Error::OutOfRange)?;
         let backup = gpt::parse_header(&self.read_one(last)?, last, id.blocks, id.block_bytes).map_err(bad)?;
+        if snapshot { nv_snapshot::check_header(&backup)?; }
         gpt::check_copies(&primary, &backup, id.blocks).map_err(bad)?;
         let entries = self.read_entries(&primary, id.block_bytes)?;
         let partitions = gpt::parse_entries(&entries, &primary).map_err(bad)?;
