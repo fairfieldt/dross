@@ -28,6 +28,11 @@ Implemented:
 - WLFW indication registration, enchilada's 8-bit host-capability quirk,
   MSA-info/ready, capability decoding, bounded board-data segmentation, mission
   WLAN configuration and off requests. Returned MSA subregions cannot widen or overlap the grant.
+- WLFW start-up from service arrival to FW_READY in ath10k's order (`handshake.rs`):
+  indication registration, host capability, MSA info, 20 ms, per-region SCM
+  assignment, MSA ready, capability, then on the MSA_READY indication board data
+  (`board_data.rs`, exact board ID only, see `BOARD-DATA.json`) and the empty
+  calibration report. The kernel runs it right after discovery in the same window.
 
 This has not discovered a WLFW endpoint on Dross hardware, started WLAN,
 associated, or transferred packets. Tests establish source-qualified protocol
