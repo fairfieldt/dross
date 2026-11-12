@@ -21,6 +21,8 @@ const USAGE: &str = "usage: cargo xtask image PLATFORM --out DIR [OPTIONS] [-- A
   five     HiFive Unmatched desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak), --test for the
            bundle with a seat on the serial console; ARGS go to rv64/build-desktop.py (--six-tools DIR)
   aarch64  AArch64 QEMU virt or OnePlus 6T desktop: aarch64/build-desktop.py with ARGS
+  hallow   M2 MacBook Air desktop: kernel.Image and desktop.bundle. --quake-data DIR (pak0.pak); ARGS go to
+           aarch64/apple/desktop.py (--address IP/PREFIX --gateway IP, and its storage options)
 
   --source SHA  the tree's commit (default: git rev-parse HEAD; required where the tree has no .git)";
 
@@ -171,6 +173,7 @@ fn run(args: &[String]) -> Result<()> {
         "deck" => deck(&mut b)?,
         "five" => five(&mut b)?,
         "aarch64" => aarch64(&mut b)?,
+        "hallow" => hallow(&mut b)?,
         other => return Err(format!("unknown platform {other}\n\n{USAGE}")),
     };
     let mut files = BTreeMap::new();
@@ -277,6 +280,46 @@ fn aarch64(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
     b.run("python3", &args, &[("DROSS_SOURCE_SHA", &source), ("DROSS_BUILD_SHA", &source)])?;
     let image = b.o.out.join("image");
     Ok((json!("phone-boot"), ["kernel.Image", "desktop.bundle", "data.img", "manifest.json"].iter().map(|n| image.join(n)).collect()))
+}
+
+/// The AArch64 software desktop, then J413's drivers, powerd and network settings (aarch64/apple/desktop.py),
+/// with the trackpad firmware fetched once per tree (aarch64/apple/firmware.py).
+fn hallow(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {
+    let data = b.o.quake_data.clone().ok_or("hallow needs --quake-data DIR, holding the player's pak0.pak")?;
+    let mesa = b.root.join("target/mesa-aarch64");
+    if !mesa.join("usr/lib/libgallium-25.1.9.so").exists() {
+        let dest = mesa.display().to_string();
+        b.run("sh", &["desktop/gpu/build-mesa-rv64.sh", &dest], &[("DROSS_LINUX_ARCH", "aarch64")])?;
+    }
+    if !b.root.join("target/apple-m2-firmware/tpmtfw-j413.bin").exists() {
+        b.run("python3", &["aarch64/apple/firmware.py"], &[])?;
+    }
+    // The wired SSH test keys hallow's runners trust (capture-network.py), not a new pair per tree: unix/build.py
+    // keeps keys already in its output.
+    let keys = PathBuf::from(std::env::var("HOME").map_err(|e| e.to_string())?).join(".config/dross/apple-m2-20261110/aarch64");
+    if keys.join("test-hostkey").exists() {
+        let unix = b.root.join("unix/target/aarch64");
+        fs::create_dir_all(&unix).map_err(|e| e.to_string())?;
+        for name in ["test-hostkey", "test-hostkey.pub", "test-client", "test-client.pub", "test-stranger", "test-stranger.pub"] {
+            fs::copy(keys.join(name), unix.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        }
+        b.steps.push(format!("test keys from {}", keys.display()));
+    }
+    // desktop.py takes its inputs and output under target/; both are rebuilt each time.
+    let work = b.root.join("target/hallow-image");
+    let _ = fs::remove_dir_all(&work);
+    let (base, desktop) = (work.join("base").display().to_string(), work.join("desktop").display().to_string());
+    let (mesa, data, source) = (mesa.display().to_string(), data.display().to_string(), b.o.source.clone());
+    let env = [("MESA", mesa.as_str()), ("QUAKE_DATA", data.as_str()), ("DROSS_SOURCE_SHA", source.as_str()), ("DROSS_BUILD_SHA", source.as_str())];
+    b.run("python3", &["aarch64/build-desktop.py", "--out", &base, "--source-sha", &source], &env)?;
+    let mut args = vec!["aarch64/apple/desktop.py".to_string(), "--inputs".into(), base, "--out".into(), desktop,
+                        "--firmware".into(), "target/apple-m2-firmware/tpmtfw-j413.bin".into()];
+    args.extend(b.o.rest.iter().cloned());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    b.run("python3", &args, &[])?;
+    let image = b.copy("target/hallow-image/desktop/kernel.Image", "kernel.Image")?;
+    let bundle = b.copy("target/hallow-image/desktop/desktop.bundle", "desktop.bundle")?;
+    Ok((json!("hallow-boot"), vec![image, bundle]))
 }
 
 fn native_gpu(b: &mut Build) -> Result<(Value, Vec<PathBuf>)> {

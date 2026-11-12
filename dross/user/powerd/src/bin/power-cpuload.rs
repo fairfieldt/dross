@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fixed CPU work for frequency measurements: one thread per CPU (%cpus,
 //! default 8) takes %chunks chunks (default 1600) of integer work from a shared
-//! counter, then logs the time and each CPU's share and exits 0.
+//! counter, then logs the time and each CPU's share and exits 0. Every 10 s it
+//! logs the chunks done so far, so throughput over a long run shows throttling.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -40,6 +41,16 @@ fn main(boot: Handle) -> i32 {
             .expect("cpuload thread")
         })
         .collect();
+    let mut reported = (started, 0);
+    while NEXT.load(Ordering::Relaxed) < chunks {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(500));
+        let now = sys::clock();
+        if now - reported.0 >= 10_000_000_000 {
+            let done: u64 = DONE.iter().map(|d| d.load(Ordering::Relaxed)).sum();
+            println!("cpuload: {} s, {done} chunks, {} per 10 s", (now - started) / 1_000_000_000, done - reported.1);
+            reported = (now, done);
+        }
+    }
     for thread in threads {
         thread.join().expect("cpuload join");
     }

@@ -55,6 +55,10 @@ struct Model {
     deadline: Option<u64>,
 }
 impl Source for Model {
+    // These fixtures model the SMC alone; the PMU step has nothing to record.
+    fn pmu(&mut self, _: bool, _: u64) -> Result<(), apple_smc::restart::Fault> {
+        Ok(())
+    }
     fn now(&mut self) -> u64 {
         sys::clock()
     }
