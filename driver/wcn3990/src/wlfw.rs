@@ -11,11 +11,17 @@ pub const WLAN_MODE: u16 = 0x22;
 pub const WLAN_CONFIG: u16 = 0x23;
 pub const CAPABILITIES: u16 = 0x24;
 pub const BOARD_DOWNLOAD: u16 = 0x25;
+pub const CAL_REPORT: u16 = 0x26;
 pub const MSA_READY_IND: u16 = 0x2b;
 pub const MSA_INFO: u16 = 0x2d;
 pub const MSA_READY: u16 = 0x2e;
 pub const HOST_CAPABILITIES: u16 = 0x34;
 pub const BOARD_CHUNK: usize = 6144;
+/// IND_REGISTER fw_status bit QMI_WLFW_FW_READY_V01 (qmi_wlfw_v01.h).
+pub const FW_STATUS_READY: u64 = 0x02;
+/// Linux v6.12 include/linux/soc/qcom/qmi.h.
+pub const QMI_RESULT_FAILURE: u16 = 1;
+pub const QMI_ERR_NOT_SUPPORTED: u16 = 94;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsaRange {
@@ -54,6 +60,8 @@ pub enum Request<'a> {
     Mission,
     Configuration(crate::config::Configuration<'a>),
     Off,
+    /// ath10k_qmi_send_cal_report_req without cal data or XO calibration: meta_data_len 0.
+    CalReport,
 }
 impl Request<'_> {
     pub fn id(self) -> u16 {
@@ -66,6 +74,7 @@ impl Request<'_> {
             Self::BoardChunk { .. } => BOARD_DOWNLOAD,
             Self::Mission | Self::Off => WLAN_MODE,
             Self::Configuration(_) => WLAN_CONFIG,
+            Self::CalReport => CAL_REPORT,
         }
     }
     pub fn encode(self, transaction: u16) -> Result<Vec<u8>> {
@@ -104,6 +113,8 @@ impl Request<'_> {
                 b.field(0x10, &[0])?; // hw_debug=0, as ath10k_qmi_wlan_mode_send.
             }
             Self::Configuration(config) => config.encode(&mut b)?,
+            // qmi_encdec writes a zero QMI_DATA_LEN and skips the empty array.
+            Self::CalReport => b.field(1, &[0])?,
             Self::MsaReady | Self::Capabilities => {}
         }
         Ok(b.finish())
@@ -132,7 +143,8 @@ pub fn msa_regions(response: Message<'_>, grant: MsaRange) -> Result<Vec<MsaRegi
     response.status()?;
     let b = response.required(3)?;
     let count = *b.first().ok_or(Error::Length)? as usize;
-    if count == 0 || count > 2 || b.len() != 1 + count * 13 {
+    // QMI_WLFW_MAX_MEM_REG_V01 is 2; ath10k accepts an empty list.
+    if count > 2 || b.len() != 1 + count * 13 {
         return Err(Error::Length);
     }
     let mut regions: Vec<MsaRegion> = Vec::with_capacity(count);
@@ -179,4 +191,41 @@ pub fn capabilities(response: Message<'_>) -> Result<Capabilities<'_>> {
         return Err(Error::Length);
     }
     Ok(Capabilities { chip, board, soc, build_id })
+}
+
+/// ath10k_qmi_host_cap_send_sync: older firmware's NOT_SUPPORTED is not fatal.
+/// Returns false when the firmware does not support the request.
+pub fn host_capabilities_status(response: Message<'_>) -> Result<bool> {
+    if response.id != HOST_CAPABILITIES {
+        return Err(Error::Correlation);
+    }
+    match response.status() {
+        Ok(()) => Ok(true),
+        Err(Error::Remote { error: QMI_ERR_NOT_SUPPORTED, .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// ath10k_qmi_bdf_dnld_send_sync: on the last segment a failed result is
+/// tolerated (the firmware reports a BDF CRC mismatch but still uses it). Linux
+/// compares the result with QMI_ERR_MALFORMED_MSG_V01 (1), which equals
+/// QMI_RESULT_FAILURE_V01, so any failure result on `end` is accepted.
+/// Returns the tolerated error code.
+pub fn board_status(response: Message<'_>, end: bool) -> Result<Option<u16>> {
+    if response.id != BOARD_DOWNLOAD {
+        return Err(Error::Correlation);
+    }
+    match response.status() {
+        Ok(()) => Ok(None),
+        Err(Error::Remote { result: QMI_RESULT_FAILURE, error }) if end => Ok(Some(error)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Number of BDF_DOWNLOAD segments for `len` bytes.
+pub fn board_segments(len: usize) -> Result<u32> {
+    if len == 0 || len > u32::MAX as usize {
+        return Err(Error::Length);
+    }
+    u32::try_from(len.div_ceil(BOARD_CHUNK)).map_err(|_| Error::Range)
 }

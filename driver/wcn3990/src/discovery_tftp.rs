@@ -3,9 +3,11 @@
 use super::*;
 use crate::{
     file_service::{self as files, Memory as FileMemory, Services},
+    handshake::{self, Action, Handshake},
     rfs_request, servreg,
     tftp::{self, Ack, Block, ReadRequest, Reader, Writer},
     wlan_asset::{ImmutableSource, Verified},
+    wlfw::MsaRange,
 };
 const LISTENER: u32 = 2;
 const FIRST_TRANSFER: u32 = 3;
@@ -23,6 +25,7 @@ enum Sent {
     Data(usize, u16, usize),
     Reject(usize),
     WriteAck(usize),
+    Control,
 }
 struct Message {
     bytes: Vec<u8>,
@@ -67,6 +70,9 @@ pub struct FirmwareObserved {
     pub last_parsed_packet:Option<PacketMeta>,
     pub files_diagnostic:files::Diagnostic,
     pub last_glink:Option<(u16,u16,u32)>,
+    /// TFTP requests naming a bdwlan.* board file (refused; board data goes over WLFW).
+    pub board_requests: u32,
+    pub control_sent: u32,
 }
 pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     protocol: Discovery,
@@ -80,6 +86,8 @@ pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     frames: VecDeque<Frame>,
     transfers: Vec<Transfer>,
     observed: FirmwareObserved,
+    control: Option<Handshake>,
+    clock: u64,
 }
 impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     pub fn new(asset: Verified<S>, files: F) -> Result<Self> {
@@ -95,7 +103,39 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             frames: VecDeque::new(),
             transfers: Vec::new(),
             observed: FirmwareObserved::default(),
+            control: None,
+            clock: 0,
         })
+    }
+    /// Start the WLFW client on the discovered server. File services keep running.
+    pub fn begin_handshake(&mut self, grant: MsaRange, now: u64, deadline: u64) -> Result<()> {
+        let server = self.server().ok_or(Error::Correlation)?;
+        if self.control.is_some() {
+            return Err(Error::Busy);
+        }
+        let local = Address { node: LOCAL.node, port: handshake::CLIENT_PORT };
+        self.control = Some(Handshake::new(local, server, grant, now, deadline)?);
+        self.clock = now;
+        Ok(())
+    }
+    pub fn handshake(&self) -> Option<&Handshake> {
+        self.control.as_ref()
+    }
+    pub fn handshake_mut(&mut self) -> Option<&mut Handshake> {
+        self.control.as_mut()
+    }
+    /// Advance the WLFW client. Requests are queued behind file traffic and leave
+    /// through the same ordered GLINK publication; SCM and board data go to the caller.
+    pub fn handshake_next(&mut self, now: u64) -> Result<Action> {
+        self.clock = now;
+        let control = self.control.as_mut().ok_or(Error::Missing)?;
+        match control.next(now)? {
+            Action::Send(bytes) => {
+                self.message(bytes, Sent::Control)?;
+                Ok(Action::Wait)
+            }
+            action => Ok(action),
+        }
     }
     pub fn begin(&mut self) -> Result<()> {
         self.protocol.begin()
@@ -281,6 +321,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
             Sent::Reject(i) => self.transfers.get_mut(i).ok_or(Error::Missing)?.done = true,
             Sent::WriteAck(_) => {}
+            Sent::Control => self.observed.control_sent = self.observed.control_sent.saturating_add(1),
         }
         Ok(())
     }
@@ -360,7 +401,11 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         self.data_message(index, body, Sent::Reject(index))
     }
     fn rrq(&mut self, packet: Packet<'_>) -> Result<()> {
-        self.observed.last_request = Some(rfs_request::inspect(packet.body));
+        let request = rfs_request::inspect(packet.body);
+        if request.path == rfs_request::Path::BoardData {
+            self.observed.board_requests = self.observed.board_requests.saturating_add(1);
+        }
+        self.observed.last_request = Some(request);
         if !self.observed.advertised || self.transfers.len() >= TRANSFER_LIMIT {
             return Err(Error::Range);
         }
@@ -598,6 +643,12 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
         } else if packet.destination.port == LISTENER {
             self.rrq(packet)?
+        } else if packet.destination.port == handshake::CLIENT_PORT && self.control.is_some() {
+            if packet.source != self.server().ok_or(Error::Correlation)?.address {
+                return Err(Error::Correlation);
+            }
+            let now = self.clock;
+            self.control.as_mut().ok_or(Error::Missing)?.receive(&bytes, now);
         } else {
             let index = packet
                 .destination
