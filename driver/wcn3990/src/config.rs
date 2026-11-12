@@ -53,9 +53,19 @@ impl Configuration<'_> {
             }
         }
         for (n, s) in self.services.iter().enumerate() {
+            // snoc.c's map ends with an all-zero entry that Linux sends too, and
+            // maps TEST_RAW_STREAMS OUT twice (pipes 0 and 5); only an identical
+            // repeated entry is refused.
+            let terminator = *s == Service { id: 0, direction: Direction::None, pipe: 0 };
+            if terminator {
+                if n + 1 != self.services.len() {
+                    return Err(Error::Range);
+                }
+                continue;
+            }
             if !matches!(s.direction, Direction::In | Direction::Out)
                 || !self.pipes.iter().any(|p| p.number == s.pipe)
-                || self.services[..n].iter().any(|old| old.id == s.id && old.direction == s.direction)
+                || self.services[..n].contains(s)
             {
                 return Err(Error::Range);
             }

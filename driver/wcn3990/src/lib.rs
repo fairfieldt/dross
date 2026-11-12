@@ -35,6 +35,7 @@ fn le64(b: &[u8]) -> Result<u64> {
 
 pub mod ce;
 pub mod config;
+pub mod snoc;
 pub mod fifo;
 pub mod glink;
 pub mod glink_edge;

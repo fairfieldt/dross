@@ -124,5 +124,11 @@
     "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/htc.h",
     "bytes": 10983,
     "sha256": "e2dc499ce2865b16456d436dc55db38da93282778d8cc86d03ed07a3c37c1963"
+  },
+  {
+    "path": "drivers/net/wireless/ath/ath10k/qmi.h",
+    "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/net/wireless/ath/ath10k/qmi.h",
+    "bytes": 2759,
+    "sha256": "05b17d8878b5ceecce44a725d089f8e58e2336767e43951801328f669d326674"
   }
 ]

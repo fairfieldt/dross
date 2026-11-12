@@ -161,8 +161,24 @@ static struct ath10k_ce *ath10k_ce_priv(struct ath10k *ar) {(void)ar;return NULL
 '''
 for name in ['_ath10k_ce_send_nolock_64','__ath10k_ce_rx_post_buf_64']:ce_source+=function_source(ce_c,name)+'\n'
 write('ce-source.h',ce_source)
+
+# snoc.c WLAN configuration tables, copied as ath10k_snoc_wlan_enable passes them.
+snoc_c=(ref/'drivers/net/wireless/ath/ath10k/snoc.c').read_text()
+htc_h=(ref/'drivers/net/wireless/ath/ath10k/htc.h').read_text()
+qmi_h=(ref/'drivers/net/wireless/ath/ath10k/qmi.h').read_text()
+snoc_source='#include <linux/compat.h>\n#define BIT(n) (1u<<(n))\n#define __cpu_to_le32(x) (x)\n#define __cpu_to_le16(x) (x)\n'
+snoc_source+=htc_h[htc_h.index('enum ath10k_htc_svc_gid {'):htc_h.index('#undef SVC')]+'#undef SVC\n'
+for line in ce_h.splitlines():
+    if re.match(r'#define (CE_ATTR_FLAGS|CE_ATTR_DIS_INTR|PIPEDIR_\w+)\b',line):snoc_source+=line+'\n'
+for name in ['ce_pipe_config','ce_service_to_pipe']:snoc_source+=struct_source(ce_h,name)+'\n'
+for name in ['ath10k_tgt_pipe_cfg','ath10k_svc_pipe_cfg','ath10k_shadow_reg_cfg']:snoc_source+=struct_source(qmi_h,name)+'\n'
+for line in snoc_c.splitlines():
+    if re.match(r'#define WCN3990_(SRC|DST)_WR_IDX_OFFSET\b',line):snoc_source+=line+'\n'
+for name in ['ath10k_shadow_reg_cfg target_shadow_reg_cfg_map','ce_pipe_config target_ce_config_wlan','ce_service_to_pipe target_service_to_ce_map_wlan']:
+    snoc_source+=re.search(r'static struct '+name+r'\[\] = \{.*?\n\};',snoc_c,re.S).group(0)+'\n'
+write('snoc-source.h',snoc_source)
 ath=ref/'drivers/net/wireless/ath/ath10k'
-command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),'-o',str(out/'source-fixture')]
+command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),'-o',str(out/'source-fixture')]
 subprocess.run(command,check=True)
 with (out/'vectors.txt').open('w') as f:subprocess.run([str(out/'source-fixture')],stdout=f,check=True)
 print(out/'vectors.txt')

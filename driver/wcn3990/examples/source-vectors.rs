@@ -40,6 +40,7 @@ fn main() {
         ("msa-ready", Request::MsaReady),
         ("capabilities", Request::Capabilities),
         ("wlan-config", Request::Configuration(config)),
+        ("wlan-config-snoc", Request::Configuration(wcn3990::snoc::configuration())),
         ("mission", Request::Mission),
         ("off", Request::Off),
         ("board-first", Request::BoardChunk { board: &board, segment: 0 }),
