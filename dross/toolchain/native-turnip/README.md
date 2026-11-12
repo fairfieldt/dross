@@ -45,8 +45,9 @@ CP halt and GMU slumber/reset. Uncertainty parks the process and resource graph
 until the independent whole boot 15/18 second guard resets the board.
 
 This provider currently requires the trusted finite-image watchdog admission;
-it does not supply long-lived runtime recovery or full-panel presentation.
-The client budget is 1 MiB within the unchanged shared 2 MiB kernel NC pool.
+it does not yet supply long-lived runtime recovery. The fixed client aperture
+is 24 MiB, backed by the shared 32 MiB kernel NC pool. The capacity follows
+the actual panel requirements query, rather than a user-tunable setting.
 
 Hardware Raster 2 passed: all 256 poisoned-readback pixels matched, all eight
 BOs retired with the owner still Ready, CP halted, GMU slumber/reset completed,
@@ -54,6 +55,32 @@ and the checker exited0. Android's authorized ADB returned automatically in
 40.68 seconds. Raster 1 had an ambiguous cleanup failure caused by the missing
 TU final-reference gate; Raster 2 fixes that ownership bug. CPU builds and QEMU
 startup/refusal tests remain separate from this physical rendering evidence.
+
+`adreno-panel-requirements` queries the actual 1080×2280 image and linear
+readback requirements without allocating the large surfaces or submitting a
+full-panel draw. Both RGBA/BGRA images required 10,031,104 bytes; the private
+linear allocation rounded to 9,850,880 bytes. Image plus linear therefore
+requires 19,881,984 bytes, before command/control BOs. The fixed 24 MiB client
+aperture covers that pair plus the measured 172,032-byte device/empty-command
+demand and 5,111,808 bytes of drawing headroom. Admission tests reject wrapping,
+misalignment, low addresses, zero extents and overflow past the aperture.
+
+`adreno-panel-present` renders a real 1080×2280 BGRA target with 64-pixel
+checker cells. It poisons every linear destination word, waits for actual GPU
+completion and checks all 2,462,400 pixels. Only after that does it copy the
+completed pixels through the kernel's existing display Memory capability. The
+checked copy preserves offset and row padding; the mapping retains the normal
+console claim for a fixed two-second visible hold, then explicitly returns it.
+Firmware DPU scanout remains in place and its memory is never mapped for GPU
+DMA. This is accelerated rendering with CPU presentation, not a new DPU driver.
+
+Hardware full-panel present 1 passed: the checker pattern was visible, every
+BGRA pixel matched, all eleven BOs retired with owner Ready, CP halt and GMU
+slumber/reset passed, and the program exited0. Authorized Android ADB returned
+automatically in 41.08 seconds. Evidence is in
+`results/oneplus-6/port-20261111/gpu-panel-present-1/`. The printed `copy_ns` in
+this first cohort spans verify-to-visible handoff, including logging and mapping;
+it is not an isolated copy-throughput measurement.
 
 Primary source, compile, C-body ownership/synchronization, wire-oracle and
 hardware evidence is under `results/oneplus-6/port-20261111/graphics/` and the

@@ -38,11 +38,11 @@ fn main() {
     println!("cargo:rerun-if-changed=plan.py");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let glslang = PathBuf::from(env::var_os("DROSS_TURNIP_ROOT").unwrap()).join("bin/glslang");
-    for stage in ["vert", "frag"] {
-        let source = here.join(format!("shaders/checker.{stage}"));
+    for (name, stage) in [("checker", "vert"), ("checker", "frag"), ("panel", "frag")] {
+        let source = here.join(format!("shaders/{name}.{stage}"));
         let output = Command::new(&glslang)
             .args(["-V", "--target-env", "vulkan1.0", "-S", stage, "-o"])
-            .arg(out.join(format!("checker.{stage}.spv")))
+            .arg(out.join(format!("{name}.{stage}.spv")))
             .arg(&source)
             .output()
             .unwrap();

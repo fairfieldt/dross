@@ -123,8 +123,8 @@ pub struct ClientBo {
     pub cpu: u64,
     pub iova: u64,
 }
-pub const CLIENT_IOVA_START: u64 = 0x2000000;
-pub const CLIENT_IOVA_BYTES: u64 = 1 << 20;
+pub const CLIENT_IOVA_START: u64 = adreno630::client_memory::IOVA_START;
+pub const CLIENT_IOVA_BYTES: u64 = adreno630::client_memory::BYTES;
 impl Buffer {
     fn allocate(domain: Handle, mapping: Mapping, flags: u64) -> Result<Self, gmu::Error> {
         // The allocation syscall, not a bootstrap flag, guarantees private
@@ -298,10 +298,7 @@ impl Native {
             i
         } else {
             let domain = self.gpu_domain.ok_or(Error::MissingGpuDma)?;
-            let iova = self.next_client_iova;
-            let end = iova
-                .checked_add(u64::from(bytes))
-                .filter(|end| *end <= CLIENT_IOVA_START + CLIENT_IOVA_BYTES)
+            let (iova, end) = adreno630::client_memory::reserve(self.next_client_iova, u64::from(bytes))
                 .ok_or(Error::Configuration)?;
             self.client_buffers
                 .try_reserve(1)

@@ -11,3 +11,5 @@ pub mod pm4;
 pub mod power;
 mod regs;
 pub mod ring;
+
+pub mod client_memory;
