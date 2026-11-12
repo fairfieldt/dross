@@ -51,7 +51,8 @@ def normalize_nvram(text):
             continue
         if '=' not in line:
             raise ValueError('NVRAM line without =: ' + line)
-        lines.append(line)
+        key, value = line.split('=', 1)
+        lines.append(key.strip() + '=' + value.strip())
     return ('\n'.join(lines) + '\n').encode()
 
 

@@ -66,9 +66,18 @@ fn run(boot: Handle) -> Result<(), alloc::string::String> {
     let view = seed.take("view").ok_or("no view")?;
     let mut resolver = Resolver::new(seed.take("resolver").ok_or("no resolver")?).map_err(|e| format!("resolver {e:?}"))?;
     let mut directory = directory::Client::new(view);
-    let connection = directory
-        .connect("net/connect", PROTOCOL_NETWORK, directory::ENDPOINT_RIGHTS, Deadline::from_now(Duration::from_secs(60)))
-        .map_err(|e| format!("broker {e:?}"))?;
+    // The Wi-Fi netd registers with the broker only once its driver says hello.
+    let until = sys::clock() + 60_000_000_000;
+    let connection = loop {
+        match directory.connect("net/connect", PROTOCOL_NETWORK, directory::ENDPOINT_RIGHTS,
+                                Deadline::from_now(Duration::from_secs(10))) {
+            Ok(c) => break c,
+            Err(directory::ClientError::Status(_)) if sys::clock() < until => {
+                dross_rt::thread::sleep(Duration::from_millis(1000));
+            }
+            Err(e) => return Err(format!("broker {e:?}")),
+        }
+    };
     let mut network = Network::new(connection.endpoint).map_err(|e| format!("network {e:?}"))?;
     let until = sys::clock() + 120_000_000_000;
     let mut tries = 0;
