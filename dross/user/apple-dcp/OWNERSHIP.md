@@ -57,8 +57,11 @@ The preflight DTB manifest in primary results names Linux
 `067c5c24cef23d913b67eaaf71ae67e7169a6620`, SHA-256
 `122feb2281876b8b977c1a035194be4830ce36ba2f2782ec2ab6ae45d7c20ee5`,
 49927 bytes, **unpersonalized**. It cannot establish the firmware properties
-of a live m1n1 handoff. That revision's raw DCP sources were unavailable at
-both tested GitHub repository paths (404); no source equivalence is asserted.
+of a live m1n1 handoff. The initial lookup tried the wrong source repositories. Follow-up inspection
+of host-setup.py and the installed source files confirms this is the
+torvalds/linux mainline pin, whose T8112 DTS has no internal DCP node. See
+[DCP-HANDOFF.md](../../aarch64/apple/DCP-HANDOFF.md) for the separate ADT/prepared-FDT capture plan;
+no equivalence with Aurora's DCP-enabled DTS is asserted.
 The requested `results/apple-m2/20261110-preflight/dcp-display` directory did
 not exist when this task started; this task's host evidence establishes no
 native capture or display ownership.
