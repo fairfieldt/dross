@@ -576,12 +576,21 @@ pub(crate) fn acquire(
             observed.higher_services,
             observed.wlfw
         );
-        // Last, compact and failure-only, so the causal metadata stays on camera.
-        crate::println!("qcom-wlfw: fail-stage={} glink={:?}",firmware.failure_stage,firmware.last_glink);
         if let Some(packet)=firmware.last_parsed_packet{crate::println!("qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",packet.kind,packet.source.node,packet.source.port,packet.destination.node,packet.destination.port,packet.bytes,packet.qmi);}
         let files=firmware.files_diagnostic;
         crate::println!("qcom-wlfw: files={} failed={} expectedR={:?} RF={:?} refused-alloc={:?} iovec={:x?}",files.stage,files.failed,files.expected_rmtfs,files.expected_rfsa,files.refused_alloc,files.iovec);
         if let Some(request)=files.request{crate::println!("qcom-wlfw: attempt{} {}:{} n={} qmi={:?}",request.local,request.peer.node,request.peer.port,request.bytes,request.header);}
+        // The last thing a failing boot writes, and short enough to still be on
+        // camera when the photo is taken: the error, the call that returned it,
+        // and what the protocol saw. Gates 5 through 7 each had to be reasoned
+        // backwards from a screen where the line that named the failure had
+        // already scrolled away behind the census.
+        crate::println!(
+            "qcom-wlfw: FAIL {error:?} stage={:?} raw={:?} glink={:?}",
+            firmware.failure_stage,
+            firmware.raw,
+            firmware.last_glink
+        );
         return Err(error);
     }
     Ok(Acquisition { attempt })

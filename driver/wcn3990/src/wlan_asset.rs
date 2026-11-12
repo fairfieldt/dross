@@ -57,6 +57,26 @@ impl<S: ImmutableSource> Verified<S> {
         }
         Ok(Self { source })
     }
+    /// A verified asset whose bytes were checked by someone other than this
+    /// function.
+    ///
+    /// `verify` is a statement about one real firmware image: its length and
+    /// SHA-256 are the ones the modem will accept. That is the right thing to
+    /// insist on before bytes are handed to a modem, and the wrong thing to
+    /// require of a test of the protocol above it - which is why, as long as
+    /// this was the only way to build one, nothing on a host had ever run the
+    /// file service, a TFTP transfer or the publish condition, and six faults in
+    /// that path had only ever appeared on a phone.
+    ///
+    /// Test builds only, and only reachable through the `#[path]` module
+    /// inclusion the existing suites use. A production caller that wants a
+    /// `Verified` has to produce the digest, which is the whole point of the
+    /// type.
+    #[cfg(test)]
+    pub(crate) fn assume_verified(source: S) -> Self {
+        Self { source }
+    }
+
     pub fn len(&self) -> u64 {
         LOGICAL_BYTES
     }
