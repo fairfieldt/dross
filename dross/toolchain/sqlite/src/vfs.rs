@@ -25,6 +25,7 @@ static NAMESPACE: OnceLock<Namespace> = OnceLock::new();
 
 unsafe extern "C" {
     fn dross_host_walltime(seconds: *mut u64, nanos: *mut u32) -> bool;
+    fn dross_random_bytes(output: *mut c_void, length: usize) -> c_int;
 }
 
 fn deadline() -> Deadline {
@@ -1015,8 +1016,9 @@ unsafe extern "C" fn vfs_random(
     if count <= 0 || output.is_null() {
         return 0;
     }
-    let bytes = unsafe { std::slice::from_raw_parts_mut(output as *mut u8, count as usize) };
-    if sys::random(bytes).is_err() {
+    // SQLite may supply fresh C storage. The shared, CPU-tested raw-output
+    // routine initializes it before forming any Rust slice.
+    if unsafe { dross_random_bytes(output.cast(), count as usize) } != 0 {
         // SQLite's randomness callback cannot propagate an error. Never let it
         // continue using a PRNG initialized with fabricated/zero entropy.
         std::process::abort();

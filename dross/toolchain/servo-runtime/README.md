@@ -1,0 +1,51 @@
+# Servo native runtime acceptance
+
+The M2 cohort is a real Servo WebView embedding at
+`dross/desktop/browser/engine/m2`, built with all pinned default features.
+Its local data page runs JavaScript, changes the title and background, then
+requires a complete 128 by 96 green RGBA readback before clean shutdown.
+`--software` explicitly selects Mesa software rendering for a CPU guest.
+`--hardware` requires the shared native Honeykrisp provider and has no fallback.
+A CPU guest pass does not establish M2 GPU rendering or window integration.
+
+`dross/desktop/browser/tools/build-m2.py --out EVIDENCE_DIRECTORY` builds and
+verifies the real AArch64 ELF. Run from an owned checkout with the pinned Rust
+and Zig toolchains. Check free space first. Set `DROSS_AGX_MESA_ROOT`,
+`DROSS_HONEYKRISP_ROOT` and `DROSS_HONEYKRISP_RECORD` to checked, task-owned
+provider copies under that checkout. The shared provider verifier remains
+mandatory. Keep source/destination hashes when copying SDK inputs. Build scripts
+must not read another checkout's target directory.
+
+The builder authenticates the pinned upstream source, applies recorded patches,
+uses the exact native external lock identities, builds offline after dependency
+preparation, and records actual Servo features, owned input hashes and ELF hash.
+Use the prepared directory-source Cargo home for offline lock authoring:
+`tools/refresh-native-lock.py` permits local path packages, but rejects added or
+changed external identities. Its CARGO_HOME must point to that owned prepared
+home; a bare archive cache is insufficient without its Cargo registry index.
+
+`test-vm.py --help` lists the primitive executables and paths needed for a
+four-CPU AArch64 guest. Add `--servo SERVO_ELF --supervisor SUPERVISOR_ELF` to
+run the real page as a supervised child with the explicit `--software` argument.
+No files, network or GPU capabilities are delegated in that mode. The real
+SQLite VFS must reject initialization without an explicitly configured namespace.
+Persistent SQLite storage requires a qualified Files service and is not covered
+by this cohort. Font-free local content is the initial acceptance target.
+
+The engine-only gate uses `tools/build-native.py --arch aarch64 --debug-checks
+--out EVIDENCE_DIRECTORY` for optimized SpiderMonkey with DEBUG and protected
+data assertions. Pass its ELF as `--engine` instead of `--servo`. The gate
+executes actual Ion, GC, Wasm out-of-bounds and illegal-instruction traps on both
+main and child-runtime owner threads. A dedicated fault worker may access the
+owner context only while its kernel fault is stopped; callback state must not
+require a lock held by that owner. Handler TLS is not faulting-thread TLS.
+
+VM_CONTROL's new protection API rejects simultaneous write and execute. This
+is not a global physical W^X guarantee: inherited map/loader/writable-alias
+paths require a trusted broker. Registered stack bounds are allocation metadata,
+not proof of current SP or present mappings. See API.md and MEMORY.md.
+
+Retain commands, source hashes and logs in primary results; keep rebuildable
+sources, SDK copies, ELFs and guests under the owned target directories and
+remove them after their last consumer. Root owns integration and M2 hardware
+acceptance. No remote publication is part of this handoff.
