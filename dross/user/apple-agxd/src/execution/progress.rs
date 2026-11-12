@@ -186,6 +186,7 @@ fn image_completed(engine: &mut Engine<'_>, job: &Job) -> Result<bool, Error> {
             target.seen,
             stamp,
             target.target.raw(),
+            p.stamp.raw(),
             read,
             done,
             write,

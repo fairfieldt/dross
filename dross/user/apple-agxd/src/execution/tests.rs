@@ -24,18 +24,76 @@ fn compute_plan() -> Plan {
 }
 #[test]
 fn completion_requires_actual_event_exact_stamp_and_consumed_entries() {
-    assert_eq!(stage_complete(false, 0x100, 0x100, 1, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0, 0x100, 1, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0x1ff, 0x100, 1, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0x100, 0x100, 0, 1, 1, 1), Ok(false));
-    assert_eq!(stage_complete(true, 0x100, 0x100, 1, 0, 1, 1), Ok(true));
     assert_eq!(
-        stage_complete(true, 0x100, 0x100, 1, RING_ENTRIES, 1, 1),
+        stage_complete(false, 0x100, 0x100, 0x100, 1, 1, 1, 1),
+        Ok(false)
+    );
+    assert_eq!(stage_complete(true, 0, 0x100, 0x100, 1, 1, 1, 1), Ok(false));
+    assert_eq!(
+        stage_complete(true, 0x1ff, 0x100, 0x100, 1, 1, 1, 1),
+        Ok(false)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x100, 0, 1, 1, 1),
+        Ok(false)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x100, 1, 0, 1, 1),
+        Ok(true)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x100, 1, RING_ENTRIES, 1, 1),
         Err(Error::InvalidArgs)
     );
     assert_eq!(
-        stage_complete(true, 0x100, 0x100, 1, 1, 2, 1),
+        stage_complete(true, 0x100, 0x100, 0x100, 1, 1, RING_ENTRIES, 1),
         Err(Error::InvalidArgs)
+    );
+    // A target past the latest stamp the pipe issued is malformed.
+    assert_eq!(
+        stage_complete(true, 0x200, 0x200, 0x100, 1, 1, 1, 1),
+        Err(Error::InvalidArgs)
+    );
+}
+#[test]
+fn later_jobs_on_the_pipe_do_not_hide_an_earlier_completion() {
+    // A later job is published (write 5) and may already have finished.
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x300, 1, 1, 5, 1),
+        Ok(true)
+    );
+    assert_eq!(
+        stage_complete(true, 0x300, 0x100, 0x300, 5, 1, 5, 1),
+        Ok(true)
+    );
+    // Not yet: the read pointer has not reached this target's tail, or its stamp.
+    assert_eq!(
+        stage_complete(true, 0x300, 0x100, 0x300, 0, 1, 5, 1),
+        Ok(false)
+    );
+    assert_eq!(
+        stage_complete(true, 0x000, 0x100, 0x300, 5, 1, 5, 1),
+        Ok(false)
+    );
+    // A stamp beyond anything issued is not completion.
+    assert_eq!(
+        stage_complete(true, 0x400, 0x100, 0x300, 5, 1, 5, 1),
+        Ok(false)
+    );
+    // Across the ring's end: tail 2 after a wrap, write 4, read 3.
+    let last = RING_ENTRIES - 1;
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x200, 3, 1, 4, 2),
+        Ok(true)
+    );
+    assert_eq!(
+        stage_complete(true, 0x100, 0x100, 0x200, last, 1, 4, 2),
+        Ok(false)
+    );
+    // Stamps wrap too.
+    assert_eq!(
+        stage_complete(true, 0x0000_0100, 0xffff_ff00, 0x0000_0200, 3, 1, 4, 2),
+        Ok(true)
     );
 }
 #[test]
@@ -46,7 +104,7 @@ fn source_soft_fault_auxiliary_is_not_a_completion_or_fault() {
         auxiliary: 1,
     };
     assert_eq!(event_error(auxiliary), None);
-    assert_eq!(stage_complete(true, 0, 0x100, 1, 1, 1, 1), Ok(false));
+    assert_eq!(stage_complete(true, 0, 0x100, 0x100, 1, 1, 1, 1), Ok(false));
     assert_eq!(
         event_error(event::Event::Fault { payload: [0; 0x34] }),
         Some(Error::InvalidArgs)

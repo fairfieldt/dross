@@ -574,19 +574,38 @@ fn priority(drm: u8) -> Result<queue::Priority, Error> {
     }
     protocol(queue::Priority::new(3 - drm))
 }
+/// Whether a stage is complete. Later jobs on the same pipe may already be
+/// published (`write` past `tail`) and even finished (`stamp` past `target`),
+/// so both are "reached or passed": the stamp lies between the target and the
+/// latest stamp issued on the pipe, and the read pointer has consumed through
+/// `tail`, counting back from the current write pointer.
 fn stage_complete(
     seen: bool,
     stamp: u32,
     target: u32,
+    latest: u32,
     read: u32,
     done: u32,
     write: u32,
     tail: u32,
 ) -> Result<bool, Error> {
-    if read >= RING_ENTRIES || done >= RING_ENTRIES || write != tail {
+    if read >= RING_ENTRIES || done >= RING_ENTRIES || write >= RING_ENTRIES || tail >= RING_ENTRIES
+    {
         return Err(Error::InvalidArgs);
     }
-    Ok(seen && stamp == target && read == tail)
+    let (stamp, target, latest) = (
+        event::StampValue::from_raw(stamp),
+        event::StampValue::from_raw(target),
+        event::StampValue::from_raw(latest),
+    );
+    if latest.delta(target) < 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let reached = (stamp.raw() ^ target.raw()) & 0xff == 0
+        && stamp.delta(target) >= 0
+        && stamp.delta(latest) <= 0;
+    let behind = |position: u32| (write + RING_ENTRIES - position) % RING_ENTRIES;
+    Ok(seen && reached && behind(read) <= behind(tail))
 }
 fn event_error(event: event::Event) -> Option<Error> {
     match event {
