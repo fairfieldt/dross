@@ -34,6 +34,8 @@ pub const STATUS_NO_ACK: u8 = 2;
 /// The TX_FRM message for one native-wifi frame, as ath10k_htt_tx_64 builds
 /// it with ath10k_mac_tx_frm_has_freq (HTT >= 3.4: peer ID invalid, no
 /// off-channel frequency). `frags_paddr` is the frame's ext descriptor.
+/// With `no_encrypt` false the firmware encrypts with the installed keys
+/// (ath10k leaves CCMP to the hardware: no IV space, no MIC from the host).
 pub fn tx_frm(vdev: u8, msdu_id: u16, no_encrypt: bool, frags_paddr: u64, frame: &[u8]) -> Result<Vec<u8>> {
     if frame.len() < 24 || frame.len() > u16::MAX as usize || vdev > 0x3f {
         return Err(Error::Length);
@@ -85,22 +87,35 @@ pub fn parse_tx_compl(payload: &[u8]) -> Result<Option<TxCompl>> {
 /// TX, non-QoS): data to the DS, addr1 BSSID, addr2 us, addr3 the AP, then
 /// LLC/SNAP and EtherType 0x888E.
 pub fn eapol_frame(bssid: [u8; 6], sa: [u8; 6], eapol: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(32 + eapol.len());
+    llc_frame(bssid, sa, bssid, 0x888e, eapol)
+}
+/// A non-QoS native-wifi data frame to the DS: addr1 BSSID, addr2 us,
+/// addr3 the final destination, then LLC/SNAP with `ethertype`.
+pub fn llc_frame(bssid: [u8; 6], sa: [u8; 6], da: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(32 + payload.len());
     f.extend_from_slice(&[0x08, 0x01, 0, 0]);
     f.extend_from_slice(&bssid);
     f.extend_from_slice(&sa);
-    f.extend_from_slice(&bssid);
+    f.extend_from_slice(&da);
     f.extend_from_slice(&[0, 0]);
-    f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e]);
-    f.extend_from_slice(eapol);
+    f.extend_from_slice(&[0xaa, 0xaa, 0x03, 0, 0, 0]);
+    f.extend_from_slice(&ethertype.to_be_bytes());
+    f.extend_from_slice(payload);
     f
 }
-/// One received data frame's EAPOL payload: native-wifi or raw 802.11 with
-/// LLC/SNAP and EtherType 0x888E (QoS control skipped), or an Ethernet II frame.
-pub fn eapol_payload(frame: &[u8]) -> Option<&[u8]> {
-    const SNAP: [u8; 8] = [0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e];
+/// A received data frame's addresses, EtherType and payload: native-wifi or
+/// 802.11 from the DS (addr1 DA, addr3 SA) with LLC/SNAP, or Ethernet II.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Llc<'a> {
+    pub dst: [u8; 6],
+    pub src: [u8; 6],
+    pub ethertype: u16,
+    pub payload: &'a [u8],
+}
+pub fn llc_payload(frame: &[u8]) -> Option<Llc<'_>> {
+    let mac = |b: &[u8]| -> [u8; 6] { [b[0], b[1], b[2], b[3], b[4], b[5]] };
     let fc = le16(frame.get(..2)?).ok()?;
-    if (fc >> 2) & 3 == 2 {
+    if (fc >> 2) & 3 == 2 && frame.len() >= 24 {
         let mut at = 24;
         if fc & 0x0300 == 0x0300 {
             at += 6;
@@ -108,12 +123,25 @@ pub fn eapol_payload(frame: &[u8]) -> Option<&[u8]> {
         if fc & 0x0080 != 0 {
             at += 2;
         }
-        if frame.get(at..at + 8) == Some(&SNAP[..]) {
-            return Some(&frame[at + 8..]);
+        if frame.get(at..at + 6) == Some(&[0xaa, 0xaa, 0x03, 0, 0, 0][..]) {
+            let t = frame.get(at + 6..at + 8)?;
+            // From the DS: addr1 DA, addr3 SA; to the DS: addr3 DA, addr2 SA.
+            let (dst, src) = match fc & 0x0300 {
+                0x0200 => (mac(&frame[4..10]), mac(&frame[16..22])),
+                0x0100 => (mac(&frame[16..22]), mac(&frame[10..16])),
+                _ => (mac(&frame[4..10]), mac(&frame[10..16])),
+            };
+            return Some(Llc { dst, src, ethertype: u16::from_be_bytes([t[0], t[1]]), payload: &frame[at + 8..] });
         }
     }
     // Ethernet II (destination, source, type), as offloaded frames may be.
-    (frame.get(12..14) == Some(&[0x88, 0x8e][..])).then(|| &frame[14..])
+    let t = frame.get(12..14)?;
+    Some(Llc { dst: mac(&frame[0..6]), src: mac(&frame[6..12]), ethertype: u16::from_be_bytes([t[0], t[1]]), payload: &frame[14..] })
+}
+/// One received data frame's EAPOL payload: native-wifi or raw 802.11 with
+/// LLC/SNAP and EtherType 0x888E (QoS control skipped), or an Ethernet II frame.
+pub fn eapol_payload(frame: &[u8]) -> Option<&[u8]> {
+    llc_payload(frame).filter(|l| l.ethertype == 0x888e).map(|l| l.payload)
 }
 
 #[cfg(test)]
@@ -155,6 +183,15 @@ mod tests {
         let tx = eapol_frame([1; 6], [2; 6], &[2, 3, 0, 5]);
         assert_eq!((&tx[..2], &tx[4..10], &tx[10..16], &tx[16..22]), (&[0x08, 0x01][..], &[1; 6][..], &[2; 6][..], &[1; 6][..]));
         assert_eq!(eapol_payload(&tx), Some(&[2, 3, 0, 5][..]));
+        let mut from_ds = vec![0x08, 0x02, 0, 0];
+        from_ds.extend_from_slice(&[0xff; 6]);
+        from_ds.extend_from_slice(&[1; 6]);
+        from_ds.extend_from_slice(&[9; 6]);
+        from_ds.extend_from_slice(&[0, 0, 0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x06, 7]);
+        let l = llc_payload(&from_ds).unwrap();
+        assert_eq!((l.dst, l.src, l.ethertype, l.payload), ([0xff; 6], [9; 6], 0x0806, &[7][..]));
+        let out = llc_frame([1; 6], [2; 6], [0xff; 6], 0x0800, &[4, 5]);
+        assert_eq!((&out[16..22], &out[30..32], &out[32..]), (&[0xff; 6][..], &[0x08, 0x00][..], &[4, 5][..]));
         let mut ip = f.clone();
         ip[31] = 0x00;
         assert_eq!(eapol_payload(&ip), None);
