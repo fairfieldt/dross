@@ -12,6 +12,7 @@ pub mod nco;
 pub mod pins;
 pub mod periods;
 pub mod probe;
+pub mod speaker;
 #[cfg(test)]
 extern crate std;
 #[cfg(test)]
