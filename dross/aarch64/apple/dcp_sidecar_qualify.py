@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 
 from dcp_capsule import capsule,canonical
-from dcp_handoff import require,extent
+from dcp_handoff import require,extent,BOOT_SIZES
 from dcp_resources import unique_object,PIN
 
 
@@ -50,7 +50,7 @@ def first_child(record,parent):
 
 def qualify(source,derived,sidecar,input_sha256):
     base=capsule(source,derived,input_sha256)
-    require(type(sidecar) is dict and sidecar.get('schema')==1 and type(sidecar['schema']) is int and
+    require(type(sidecar) is dict and sidecar.get('schema') in [1,2] and type(sidecar['schema']) is int and
             sidecar.get('kind')=='dcp-offline-technical-sidecar' and sidecar.get('m1n1_revision')==PIN and
             sidecar.get('claimed_historical_snapshot_sha256')==source['claimed_source_snapshot_sha256'], 'sidecar-identity')
     require(sidecar.get('authority')==[],'sidecar-authority')
@@ -127,17 +127,85 @@ def qualify(source,derived,sidecar,input_sha256):
         ids.add(c['region_id']);extent(c['physical'],c['bytes'])
     locations=backing['carveout_property_locations'];require(len(locations)==len(ids) and {x['region_id'] for x in locations}==ids,'carveout-location-set')
     for x in locations:require(x['node']=='/chosen/carveout-memory-map' and x['property']=='region-id-'+str(x['region_id']) and x['byte_offset']==0,'carveout-provenance')
+    bounds=qualify_bounds(sidecar['schema'],backing)
+    blockers=['AIC-capacity-and-interrupt-index-roles','effective-DART-mappings-and-table-custody',
+              'current-callback-actor-and-session-handoff','inherited-backing-aliases-and-custody']
+    if sidecar['schema']==1:blockers.insert(0,'missing-backing-RAM-envelope-and-raw-carveout-binding')
     return {'schema':1,'kind':'dcp-historical-inventory-qualification','base_capsule':base,
         'source_manifest_sha256':hashlib.sha256(Path(__file__).with_name('dcp-sidecar-sources.json').read_bytes()).hexdigest(),
         'authority':[],'ownership_open':False,'runtime_usable':False,'live_fdt_enriched':False,
         'current_live_state':False,'missing_global_reference_nodes':sorted({r['node'] for r in base['interrupt_dependencies']}-seen_references),'controllers':list(controllers.values()),'interrupt_references':irq,
         'mapper_records':mappers,'pmgr':power,'backing':{'retained_sidecar_facts':backing,'segment_raw_binding_checked':bool(segments),
-            'all_five_carveout_roles_present':ids=={49,50,57,94,95},'ram_envelope_present':False,
-            'independent_ram_bounds_qualified':False,'carveout_raw_property_bytes_present':False,'live_custody_qualified':False},
+            'all_five_carveout_roles_present':ids=={49,50,57,94,95},**bounds,'live_custody_qualified':False},
         'session_reference':sidecar['session_reference'],'session_reference_opened_or_attested':False,
-        'blockers':['missing-backing-RAM-envelope-and-raw-carveout-binding','AIC-capacity-and-interrupt-index-roles',
-                    'effective-DART-mappings-and-table-custody','current-callback-actor-and-session-handoff'],
+        'sidecar_schema':sidecar['schema'],'blockers':blockers,
         'release_policy':'retain-uncertain-backing-no-implicit-reclaim'}
+
+
+# This verifies the producer profile; it is never substituted for reported RAM.
+V2_COLLECTOR_ALLOWLIST = [[0x800000000,0xe00000000]]
+V2_RAM_DERIVATION = 'base=physical_base&~0xffffffff; bytes=actual_memory_size or memory_size+physical_base-base'
+
+
+def qualify_bounds(schema,backing):
+    closed={'ram_envelope_present':False,'independent_ram_bounds_qualified':False,
+            'carveout_raw_property_bytes_present':False}
+    if schema==1:return closed
+    witness=backing.get('bootargs_ram_source')
+    require(type(witness) is dict and set(witness)=={'revision','file_bytes','file_sha256','fields','derivation','collector_allowlist'},'v2-bootargs-provenance')
+    rev=witness['revision'];require(type(rev) is int and rev in BOOT_SIZES,'v2-bootargs-revision')
+    size=witness['file_bytes'];require(type(size) is int and size==BOOT_SIZES[rev],'v2-bootargs-file-size')
+    digest=witness['file_sha256'];require(type(digest) is str and len(digest)==64 and all(c in '0123456789abcdef' for c in digest),'v2-bootargs-file-hash')
+    require(witness['derivation']==V2_RAM_DERIVATION,'v2-ram-derivation')
+    require(canonical(witness['collector_allowlist'])==canonical(V2_COLLECTOR_ALLOWLIST),'v2-collector-profile')
+    fields=witness['fields'];offsets={'physical_base':16,'memory_size':24,'actual_memory_size':size-8}
+    require(type(fields) is dict and set(fields)==set(offsets),'v2-bootargs-fields')
+    values={}
+    for name,offset in offsets.items():
+        field=fields[name]
+        require(type(field) is dict and set(field)=={'byte_offset','hex'} and type(field['byte_offset']) is int and field['byte_offset']==offset,'v2-field-location')
+        text=field['hex'];require(type(text) is str and len(text)==16,'v2-field-layout')
+        raw=bytes.fromhex(text);require(raw.hex()==text and len(raw)==8,'v2-field-layout')
+        values[name]=int.from_bytes(raw,'little')
+    physical,memory,actual=(values[k] for k in offsets)
+    base=physical&~0xffffffff;length=actual or memory+physical-base
+    lo,hi=extent(base,length)
+    require(any(start<=lo and hi<=end for start,end in witness['collector_allowlist']),'v2-ram-outside-collector')
+    mapped_lo,mapped_hi=extent(physical,memory)
+    require(lo<=mapped_lo and mapped_hi<=hi,'v2-boot-mapping-outside-ram')
+    require(canonical(backing.get('bootargs_ram_envelope'))==canonical([base,length]),'v2-ram-envelope-mismatch')
+    def bounded(address,n):
+        start,end=extent(address,n);require(lo<=start and end<=hi,'v2-backing-outside-ram')
+    carveouts={c['region_id']:c for c in backing['carveouts']}
+    require(set(carveouts)=={49,50,57,94,95} and len(backing['carveouts'])==5,'v2-carveout-roles')
+    records=backing.get('raw_carveout_properties');require(type(records) is list and len(records)==5,'v2-raw-carveout-provenance')
+    seen=set()
+    for record in records:
+        require(type(record) is dict and set(record)=={'region_id','node','property','byte_offset','raw16_hex'},'v2-carveout-record')
+        ident=record['region_id'];require(type(ident) is int and ident in carveouts and ident not in seen,'v2-carveout-identity');seen.add(ident)
+        require(record['node']=='/chosen/carveout-memory-map' and record['property']=='region-id-'+str(ident) and type(record['byte_offset']) is int and record['byte_offset']==0,'v2-carveout-location')
+        text=record['raw16_hex'];require(type(text) is str and len(text)==32,'v2-carveout-layout')
+        raw=bytes.fromhex(text);require(raw.hex()==text and len(raw)==16,'v2-carveout-layout')
+        address,n=struct.unpack('<QQ',raw);c=carveouts[ident]
+        require(canonical([address,n])==canonical([c['physical'],c['bytes']]),'v2-carveout-raw-binding')
+        bounded(address,n)
+    for segment in backing['segments']:bounded(segment['physical'],segment['bytes'])
+    # Ignore the producer's bounded flag as proof; recompute its reported span.
+    fb=backing['bootargs_framebuffer'];require(type(fb) is dict,'v2-framebuffer-record')
+    fb_base=uint(fb['base']);stride=uint(fb['stride']);height=uint(fb['height'])
+    fb_bounded=False
+    if stride and height:
+        require(stride*height<(1<<64),'v2-framebuffer-overflow');bounded(fb_base,stride*height);fb_bounded=True
+    vram=raw_property(backing['vram_reg']);vram_bounded=False
+    if vram is not None:
+        require(len(vram)==16,'v2-vram-layout');address,n=struct.unpack('<QQ',vram);bounded(address,n);vram_bounded=True
+    return {'ram_envelope_present':True,'independent_ram_bounds_qualified':True,
+        'carveout_raw_property_bytes_present':True,'derived_ram_envelope':[base,length],
+        'bootargs_field_provenance':witness,'bootargs_file_identity_independently_rehashed':False,
+        'qualification_scope':'historical-field-witness-and-span-membership-only',
+        'checked_carveout_count':len(carveouts),'checked_segment_count':len(backing['segments']),
+        'reported_framebuffer_span_bounded':fb_bounded,'reported_vram_span_bounded':vram_bounded,
+        'exclusive_allocation_or_custody_qualified':False}
 
 
 def qualify_pmgr(p,base,regs):

@@ -1,7 +1,7 @@
 {
   "revision": "cf37927d6bf47c502136e7d2c9e61f946b0b8745",
-  "filter_commit": "dbdd9f1918060ad7aa0481e5d9ee984d78946850",
-  "filter_sha256": "4237d5a25109065f0bb5514a386afdde581a8f25490a99e0d65682be828bbe5d",
+  "filter_commit": "915695414f1ac55e8528dfb0de790aa0d10448cd",
+  "filter_sha256": "b08c110d7e42fe86b40d07d37caa6426fb3f673a70b8a44408a385a3068d592e",
   "sources": {
     "src/aic.c": {
       "sha256": "9f55456f1d2fb0adae555a3a6ef4af7794b07c1b9af3106a430223025f57cbcf",
@@ -46,6 +46,18 @@
     "requirements.txt": {
       "sha256": "e77e020a47078663875beb3a8232f5d72c6f12cd5a1a6233ba97f2fc9e5db664",
       "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/requirements.txt"
+    },
+    "src/memory.c": {
+      "sha256": "a3a07cf06c0b16c0964c0e894a11914fd62900a1494b4e3cfaa184e2642b6609",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/src/memory.c"
+    },
+    "proxyclient/m1n1/tgtypes.py": {
+      "sha256": "4faaf21d5d5d093d246cc988cf0693ff0b3945d832b5ff61386317572300055e",
+      "url": "https://github.com/AsahiLinux/m1n1/blob/cf37927d6bf47c502136e7d2c9e61f946b0b8745/proxyclient/m1n1/tgtypes.py"
     }
+  },
+  "reviewed_schema1_filter": {
+    "commit": "dbdd9f1918060ad7aa0481e5d9ee984d78946850",
+    "sha256": "4237d5a25109065f0bb5514a386afdde581a8f25490a99e0d65682be828bbe5d"
   }
 }
