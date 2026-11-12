@@ -154,6 +154,8 @@ fn reused_slot() {
 }
 fn production_init(init: Handle, self_image: Handle, broker_image: Handle, duplicate_only: bool) {
     let (report, child_report) = sys::channel_create().unwrap();
+    // Broker spawn does not promise readiness before subsequent native checks.
+    let (broker_report, child_broker_report) = sys::channel_create().unwrap();
     let (once_peer, once) = sys::channel_create().unwrap();
     let (failed_peer, failed) = sys::channel_create().unwrap();
     let (sendfailed_peer, sendfailed) = sys::channel_create().unwrap();
@@ -164,7 +166,7 @@ fn production_init(init: Handle, self_image: Handle, broker_image: Handle, dupli
     let mut conf = String::from(concat!(
         "channel service\n",
         "channel ordering\nwait ordering 0\n",
-        "broker @!module/serviced=image @report=report\n",
+        "broker @!module/serviced=image @broker-report=report\n",
     ));
     if !duplicate_only {
         conf.push_str("native-check transfer-witness 0 %role=pinned @!resource/system=reserved-system @!resource/ioport=reserved-ioport @resource/system=system @resource/ioport=ioport @report=report @module/canary=canary\n");
@@ -202,10 +204,11 @@ fn production_init(init: Handle, self_image: Handle, broker_image: Handle, dupli
         .handle("hardware/spawnfailure", restrict(spawnfailed, RO))
         .handle("hardware/linuxfailure", restrict(linuxfailed, RO))
         .handle("report", child_report)
+        .handle("broker-report", child_broker_report)
         .handle("ack", child_ack)
         .value("hypervisor", "1");
     let child = bootstrap::spawn(init, "transfer-production-init", seed, u64::MAX).unwrap();
-    read(report, b"broker-image");
+    read(broker_report, b"broker-image");
     if !duplicate_only { read(report, b"pinned"); }
     read(report, b"first");
     closed(once_peer);
@@ -221,7 +224,7 @@ fn production_init(init: Handle, self_image: Handle, broker_image: Handle, dupli
     sys::channel_write(ack, b"continue", &[]).unwrap();
     read(report, b"ordinary");
     assert_eq!(sys::process_wait(child, sys::after_ms(3000)), Ok(1)); // deliberate missing module
-    for h in [child, report, once_peer, failed_peer, sendfailed_peer, spawnfailed_peer, linuxfailed_peer, ack, system_peer, ioport_peer] { sys::close(h).unwrap(); }
+    for h in [child, report, broker_report, once_peer, failed_peer, sendfailed_peer, spawnfailed_peer, linuxfailed_peer, ack, system_peer, ioport_peer] { sys::close(h).unwrap(); }
     sys::log("transfer CPU: exact production init moves nonduplicable RO descriptor once; second handoff refused; preparation/send/spawn failures close owned move while init lives; ordinary duplicates/services unchanged PASS");
 }
 fn main(boot: Handle) -> i32 {
