@@ -149,6 +149,10 @@ def main():
     module, firmware = firmware_module(a.firmware, a.private.resolve(), a.credentials)
     (modules / 'wifi-4387.bin').write_bytes(module)
     base = recipe._configuration('wifi-deny', recipe.LOW_SOURCE.read_text())
+    # The Wi-Fi run needs no external disk: drop fsd so a changed or absent
+    # USB disk cannot stop the boot at `require fsready`.
+    base = '\n'.join(l for l in base.splitlines()
+                     if not l.startswith(('native fsd ', 'require fsready ', 'mount root '))) + '\n'
     owner = WIFI + (' @wifiethernet=ethernet' if a.credentials else '')
     lines = [owner if line.startswith('native apple-pcie-link ') else line for line in base.splitlines()]
     if lines.count(owner) != 1:
