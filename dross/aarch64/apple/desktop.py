@@ -33,14 +33,20 @@ def startup(value):
 
 def configuration(base, address, gateway, dns, start, writable_root=None, filesystem_uuid=None):
     lines = base.replace('channel seat\n', 'channel seat 2\nchannel smc\nchannel smcready\n').splitlines()
-    result = ['channel sessiondone']
+    # powerd ends the session from the watchdog, the power button or the launcher's Restart and Shut Down,
+    # then restarts or powers off through the SMC.
+    result = ['channel sessiondone 2', 'channel smcpower', 'channel smcsystem', 'channel smcevents',
+              'channel powersystem', 'channel powermenu', 'channel powerready']
+    power = ('native powerd @smcpower=smc @smcsystem=smc-system @powersystem=system @smcevents=events '
+             '@sessiondone=session @powermenu=power-menu @powerready=ready')
     usb = ('native apple-usbd @resource/apple-usb-1-mmio=resource/mmio @resource/apple-usb-1-irq=resource/irq '
            '@resource/apple-usb-1-dma=resource/dma @disk=block @ethernet=ethernet @seat=seat '
            '%base=$apple-usb-1-base %irq=$apple-usb-1-irq %device=$apple-usb-1-dma %granule=$apple-usb-1-granule '
            '%width=$display-width %height=$display-height')
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
-           '%sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready')
+           '%sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart '
+           '@smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board')
     mtp = ['native apple-mtp']
     for name in ['asc', 'mailbox', 'dockirq', 'fifo']:
         mtp += [f'@resource/apple-mtp-{name}={name}', f'%{name}-base=$apple-mtp-{name}-base',
@@ -55,11 +61,14 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
         if line.startswith('native virtiod '):
             result += ['native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
                        '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
-                       usb, smc, 'require smcready 5000 7265616479', ' '.join(mtp)]
+                       usb, smc, 'require smcready 5000 7265616479', power, 'require powerready 5000 7265616479',
+                       ' '.join(mtp)]
             continue
         if line.startswith('sleep '):
             result.append('require sessiondone 90000000 646f6e65')
             continue
+        if line == 'reboot':
+            line = 'reboot powersystem'
         if line.startswith('native fsd '):
             line = line.replace('%writable=1 ', '').replace('%files-root=/home %source-root=/home',
                                                           f'%partition=2 %files-root={writable_root or "/"} %source-root={writable_root or "/"}')
@@ -77,10 +86,12 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             line += ' %offset=$display-offset %scale=2'
         if line.startswith('native oscar-launcher '):
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
-            line = line.replace(' %proxy=127.0.0.1:1055', '')
+            line = line.replace(' %proxy=127.0.0.1:1055', '') + ' @powermenu=power-menu'
         result.append(line)
     text = '\n'.join(result) + '\n'
     if (text.count('native apple-usbd ') != 1 or text.count('native apple-mtp ') != 1
+            or text.count('native powerd ') != 1 or text.count('\nreboot powersystem\n') != 1
+            or text.count('@powermenu=power-menu') != 2
             or text.count('%writable=1') != int(bool(writable_root))):
         raise ValueError('Unexpected base desktop service graph')
     return text
@@ -135,7 +146,7 @@ def main():
         target.write_bytes(payload)
         modules[name] = target
     native = ROOT / 'target/aarch64-unknown-none/release'
-    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog']:
+    for name in ['init', 'apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog', 'powerd']:
         target = directory / name
         target.write_bytes(compact((native / name).read_bytes()))
         modules[name] = target
