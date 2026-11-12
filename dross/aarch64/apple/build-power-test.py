@@ -55,10 +55,10 @@ HEADLESS = ('channel ', 'netservice ', 'broker ', 'native apple-watchdog ', 'nat
             'require sessiondone ', 'reboot ')
 
 
-def headless(desktop, out):
+def headless(desktop, out, replace=()):
     """The hallow desktop build without its disk or session, for log captures over SSH (capture-network.py)."""
     conf = '\n'.join(line for line in (desktop / 'init.conf').read_text().splitlines()
-                     if line.startswith(HEADLESS)) + '\n'
+                     if line.replace('/usr/lib/dross/modules/', '').startswith(HEADLESS)) + '\n'
     modules = unpack((desktop / 'desktop.bundle').read_bytes())
     (out / 'modules').mkdir(parents=True)
     parts = []
@@ -66,7 +66,8 @@ def headless(desktop, out):
         if name == 'boot-epoch':
             continue
         path = out / 'modules' / name
-        path.write_bytes(conf.encode() if name == 'init.conf' else data)
+        swap = dict(replace).get(name)
+        path.write_bytes(conf.encode() if name == 'init.conf' else compact(Path(swap).read_bytes()) if swap else data)
         parts.append((name, path))
     (out / 'init.conf').write_text(conf)
     pack(out / 'desktop.bundle', sorted(parts), include_entropy=False)
@@ -77,6 +78,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--headless', type=Path, metavar='DESKTOP',
                         help='derive a disk-less, session-less graph from a hallow desktop build (target/hallow-image/desktop)')
+    parser.add_argument('--replace', action='append', default=[], metavar='NAME=ELF',
+                        help='with --headless, swap one module for an A/B comparison')
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'],
                         help='kernel: the existing watchdog path, as a control')
     parser.add_argument('--load', action='store_true',
@@ -88,7 +91,7 @@ def main():
     if not out.is_relative_to(ROOT / 'target') or out.exists():
         parser.error('--out must be a new directory under target/')
     if args.headless:
-        headless(args.headless.resolve(), out)
+        headless(args.headless.resolve(), out, [item.split('=', 1) for item in args.replace])
         print((out / 'init.conf').read_text())
         return
     if not args.action:
