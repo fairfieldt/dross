@@ -17,6 +17,12 @@ struct Returned {
     reads: usize,
     stores: usize,
 }
+#[derive(Clone, Copy, Debug)]
+enum TopologyDrift { Power, Link, Bar, Dart, Selector, Expiry, Closure }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InjectionMoment { Guard, Loaded, Selected }
+#[derive(Clone, Copy, Debug)]
+struct TopologyInjection { at:usize, moment:InjectionMoment, drift:TopologyDrift, skip:usize }
 struct Signals {
     pending: AtomicU32,
     reads: AtomicUsize,
@@ -28,6 +34,15 @@ struct Signals {
     context: Mutex<Option<ColdContext>>,
     return_regress: AtomicUsize,
     returned: Mutex<Option<Returned>>,
+    topology_ops: AtomicUsize,
+    topology_fail: AtomicUsize,
+    topology_expire: AtomicUsize,
+    topology_words: Mutex<Vec<u32>>,
+    topology_drift: AtomicUsize,
+    topology_bad_watermark: AtomicUsize,
+    topology_injection: Mutex<Option<TopologyInjection>>,
+    topology_loads: AtomicUsize,
+    topology_panic_guard: AtomicUsize,
 }
 impl Signals {
     fn new() -> Self {
@@ -42,6 +57,15 @@ impl Signals {
             context: Mutex::new(None),
             return_regress: AtomicUsize::new(0),
             returned: Mutex::new(None),
+            topology_ops: AtomicUsize::new(0),
+            topology_fail: AtomicUsize::new(usize::MAX),
+            topology_expire: AtomicUsize::new(usize::MAX),
+            topology_words: Mutex::new(Vec::new()),
+            topology_drift: AtomicUsize::new(usize::MAX),
+            topology_bad_watermark: AtomicUsize::new(0),
+            topology_injection: Mutex::new(None),
+            topology_loads: AtomicUsize::new(0),
+            topology_panic_guard: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -51,7 +75,60 @@ struct CpuIo {
     ram: Vec<u32>,
     source: crate::aic_pcie::PcieFaultSources,
 }
+impl CpuIo {
+    fn topology_inject(&mut self,at:usize,moment:InjectionMoment){
+        let plan={let mut plan=self.signals.topology_injection.lock().unwrap();
+            if plan.is_some_and(|p|p.at==at && p.moment==moment){
+                if plan.as_ref().unwrap().skip!=0{plan.as_mut().unwrap().skip-=1;None}else{plan.take()}
+            }else{None}};
+        let Some(plan)=plan else{return};
+        let mut device=self.cpu.device.lock().unwrap();
+        match plan.drift{
+            TopologyDrift::Power=>device.power=false,
+            TopologyDrift::Link=>device.port[0x208/4]=0,
+            TopologyDrift::Bar=>device.config.get_mut(&0x100).unwrap()[0x10/4]^=0x1000,
+            TopologyDrift::Dart=>device.dart[0x1000/4+7]=1,
+            TopologyDrift::Selector=>device.config.get_mut(&0x100).unwrap()[0x80/4]^=0x1000,
+            TopologyDrift::Expiry=>device.now=DEADLINE,
+            TopologyDrift::Closure=>self.signals.pending.store(782,Ordering::Release),
+        }
+    }
+
+    fn topology_step(&mut self)->Result<usize,Error>{
+        assert_eq!(test_flags() & 0xc0,0xc0);
+        let n=self.signals.topology_ops.fetch_add(1,Ordering::AcqRel);
+        if n==self.signals.topology_expire.load(Ordering::Acquire){self.cpu.device.lock().unwrap().now=DEADLINE;}
+        if n==self.signals.topology_fail.load(Ordering::Acquire){return Err(Error::TimedOut)}
+        Ok(n)
+    }
+}
 impl Io for CpuIo {
+    fn topology_select(&mut self,page:crate::cold_boundary::Page)->Result<(),Error>{
+        let at=self.topology_step()?;
+        self.cpu.device.lock().unwrap().config.get_mut(&0x100).unwrap()[0x80/4]=page.address();
+        self.topology_inject(at,InjectionMoment::Selected);
+        Ok(())
+    }
+    fn topology_read(&mut self,read:crate::cold_boundary::TopologyRead)->Result<u32,Error>{
+        use crate::cold_boundary::Page;
+        let n=self.topology_step()?;
+        let value=match (read.page(),read.offset()){
+            (Page::Chip,0)=>0x10074387,
+            (Page::Chip,0xfc)=>Page::Erom.address(),
+            (Page::Erom,offset)=>{
+                let raw=self.signals.topology_words.lock().unwrap().get(offset as usize/4).copied().ok_or(Error::OutOfRange)?;
+                if n==self.signals.topology_drift.load(Ordering::Acquire){raw^1}else{raw}
+            },
+            (Page::Cr4,0x408)=>0x21,
+            (Page::D11_0|Page::D11_1|Page::D11_2,0x408)=>7,
+            (Page::Cr4|Page::D11_0|Page::D11_1|Page::D11_2,0x800)=>1,
+            _=>panic!("unexpected typed topology read {read:?}"),
+        };
+        self.signals.topology_loads.fetch_add(1,Ordering::AcqRel);
+        self.topology_inject(n,InjectionMoment::Loaded);
+        Ok(value)
+    }
+
     fn now(&mut self) -> u64 {
         Backend::now(&mut self.cpu)
     }
@@ -68,6 +145,10 @@ impl Io for CpuIo {
     }
     fn read(&mut self, r: Register) -> Result<u32, Error> {
         assert_eq!(test_flags() & 0xc0, 0xc0);
+        if r==Register::Power(0x198){
+            assert_ne!(self.signals.topology_ops.load(Ordering::Acquire),self.signals.topology_panic_guard.load(Ordering::Acquire),"injected post-load guard unwind");
+            self.topology_inject(self.signals.topology_ops.load(Ordering::Acquire),InjectionMoment::Guard);
+        }
         let n = self.signals.reads.fetch_add(1, Ordering::AcqRel);
         if n == self.signals.fail_read.load(Ordering::Acquire) {
             return Err(Error::TimedOut);
@@ -113,6 +194,9 @@ impl Boundary for Bridge {
     }
     fn cold_evidence(&self, index: u64) -> Result<u64, Error> {
         self.controller.cached_fault_word(index)
+    }
+    fn cold_topology_word(&self,index:u64)->Result<u64,Error>{
+        self.controller.topology_word(index)
     }
     fn cold_closed(&self) {
         self.controller.close()
@@ -212,6 +296,16 @@ impl Backend for Controlled {
     fn cold_finish(&mut self, c: &ColdContext, not_before: u64) -> Result<u64, Error> {
         let result = cold_native::finish(&self.bridge.controller, c, not_before);
         self.returning(3, not_before, result)
+    }
+    fn cold_topology(&mut self,c:&ColdContext,not_before:u64)->Result<(crate::cold_boundary::TopologyEvidence,u64),Error>{
+        if self.bridge.signals.regress.load(Ordering::Acquire)==4{
+            self.cpu.device.lock().unwrap().now=not_before-2;
+        }
+        let (evidence,watermark)=cold_native::topology(&self.bridge.controller,c,not_before)?;
+        let watermark=self.returning(4,not_before,Ok(watermark))?;
+        let bad=self.bridge.signals.topology_bad_watermark.load(Ordering::Acquire);
+        let watermark=match bad {1=>not_before-1,2=>DEADLINE,_=>watermark};
+        Ok((evidence,watermark))
     }
     fn cold_blocked(&self) -> bool {
         self.bridge.controller.blocked()

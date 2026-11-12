@@ -136,6 +136,16 @@ impl<C: Calls> Caller<C> {
     pub fn check(&mut self) -> Result<u64, Error> {
         self.request(abi::CHECK, self.epoch.ok_or(Error::AccessDenied)?, 0, 0, 0)
     }
+    /// Dormant typed continuation. The caller must merge the returned watermark
+    /// before any clock read, hardware access or publication.
+    pub fn topology(&mut self, floor:u64, deadline:u64)->Result<u64,Error>{
+        let watermark=self.request(abi::TOPOLOGY,self.epoch.ok_or(Error::AccessDenied)?,0,0,floor)?;
+        if watermark<floor || watermark>=deadline { return Err(Error::AccessDenied); }
+        Ok(watermark)
+    }
+    pub fn topology_word(&mut self,index:u64)->Result<u64,Error>{
+        self.request(abi::TOPOLOGY_WORD,self.epoch.ok_or(Error::AccessDenied)?,0,index,0)
+    }
     pub fn info(&mut self, index: u64) -> Result<u64, Error> {
         self.request(
             abi::INFO,
