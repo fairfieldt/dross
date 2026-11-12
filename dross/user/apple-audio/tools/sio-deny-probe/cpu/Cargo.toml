@@ -1,0 +1,15 @@
+[package]
+name="sio-deny-probe-cpu-only"
+version="0.1.0"
+edition="2024"
+license="GPL-2.0-only"
+publish=false
+[workspace]
+[dependencies]
+apple-sio-admac-deny-probe={path="..",features=["native","cpu-model"]}
+dross-rt={path="../../../../rt"}
+[[bin]]
+name="sio-deny-probe-cpu-only"
+path="src/main.rs"
+test=false
+bench=false
