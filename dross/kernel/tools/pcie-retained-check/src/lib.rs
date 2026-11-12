@@ -1,7 +1,7 @@
 //! Actual kernel policy, owner, bootstrap and Account with CPU-only adapters.
 extern crate alloc;
 #[path="../../../src/platform/aarch64/dart_groups.rs"] pub mod dart_groups;
-pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie}; }
+pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie,pcie_reserved_exclusive}; }
 
 #[path="../../../src/platform/aarch64/pcie_dma/config.rs"]pub mod config;
 #[path="../../../src/platform/aarch64/pcie_dma/core.rs"]pub mod policy;
@@ -9,6 +9,8 @@ pub use policy as core;
 #[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
 #[path="../../../src/platform/aarch64/pcie_dma/trace.rs"]pub mod trace;
 #[path="../../../src/platform/aarch64/pcie_dma/fault.rs"]pub mod fault;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_boundary.rs"]pub mod cold_boundary;
+#[path="../../../src/platform/aarch64/pcie_dma/cold_native.rs"]pub mod cold_native;
 #[path="../../../src/account.rs"]pub mod account;
 pub mod process{
  use alloc::sync::Arc;
@@ -22,7 +24,12 @@ pub mod process{
  include!(concat!(env!("OUT_DIR"),"/publication.rs"));
 }
 pub use process::Process;
-pub mod sched{pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{None}}
+#[cfg(test)]std::thread_local!{pub(crate) static CURRENT: ::core::cell::RefCell<Option<alloc::sync::Arc<Process>>>=const{::core::cell::RefCell::new(None)};}
+pub mod sched{pub fn try_current_process()->Option<alloc::sync::Arc<crate::Process>>{
+ #[cfg(test)]{return crate::CURRENT.with(|p|p.borrow().clone())}
+ #[cfg(not(test))]{None}
+}}
+#[path="../../../src/platform/aarch64/aic_pcie.rs"]pub(crate) mod aic_pcie;
 pub static REGISTERED: ::core::sync::atomic::AtomicUsize=::core::sync::atomic::AtomicUsize::new(0);
 pub static OVERLAP:spin::Mutex<Option<(u64,u64)>>=spin::Mutex::new(None);
 pub mod mem{pub fn overlaps_ram(pa:u64,len:u64)->bool{crate::OVERLAP.lock().is_some_and(|(base,size)|pa<base+size&&pa+len>base)}}
@@ -46,6 +53,8 @@ include!(concat!(env!("OUT_DIR"),"/modules.rs"));
 
 include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
 #[cfg(test)]mod diagnostic_tests;
+#[cfg(test)]mod native_bridge_refusal;
+#[cfg(test)]pub(crate) use native_bridge_refusal::{irq,time};
 #[cfg(test)]mod allocation_probe{
  use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell};
  std::thread_local!{static ACTIVE:Cell<bool>=const{Cell::new(false)};static COUNT:Cell<usize>=const{Cell::new(0)};}

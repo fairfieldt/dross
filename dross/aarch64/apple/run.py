@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from serial.tools import list_ports
+from restart_qualification import admit as admit_restart
 
 ROOT = Path(__file__).resolve().parents[2]
 # apple-watchdog feeds for 45 seconds after the session deadline while init
@@ -28,6 +28,7 @@ def main():
     parser.add_argument('--ticket', type=int, required=True)
     parser.add_argument('--port', required=True, help='verified hallow primary m1n1 serial port')
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory under the primary results/')
+    parser.add_argument('--restart-qualification', type=Path, help='exact compile-time qualification build manifest')
     args = parser.parse_args()
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
@@ -43,11 +44,16 @@ def main():
     for path in [args.image, *([args.initrd] if args.initrd else [])]:
         if not path.is_file():
             parser.error(f'Missing input: {path}')
+    try:
+        qualification = admit_restart(args.image, args.initrd, args.restart_qualification, args.runtime)
+    except (ValueError, KeyError, OSError) as error:
+        parser.error(str(error))
     out = args.out.resolve()
     if 'results' not in out.parts or 'target' in out.parts or out.exists():
         parser.error('--out must be a new directory under results/, outside target/.')
     tools = args.tools.resolve()
     manifest = json.loads((tools / 'host-tools.json').read_text())
+    from serial.tools import list_ports
     port = next((p for p in list_ports.comports() if p.device == args.port), None)
     if port is None or port.vid != 0x1209 or port.pid != 0x316d or port.description != 'm1n1 uartproxy v1.6.1':
         parser.error('Start from the fresh installed v1.6.1 proxy on the verified port.')
@@ -61,6 +67,7 @@ def main():
         'native_result': 'Screen review required; handoff and recovery alone are not kernel/app acceptance.',
         'recovered': False,
         'requested_runtime_seconds': args.runtime,
+        'restart_qualification': qualification,
         'camera_capture_enabled': not args.no_camera,
         'observation_grace_seconds': RECOVERY_GRACE_SECONDS,
     }
@@ -79,6 +86,7 @@ def main():
         time.sleep(2)
         command = [python, '-u', ROOT / 'aarch64/apple/probe.py', '--tools', tools, args.image.resolve()]
         if args.runtime: command += ['--runtime', str(args.runtime)]
+        if args.restart_qualification: command += ['--restart-qualification', args.restart_qualification.resolve()]
         if args.initrd: command += ['--initrd', args.initrd.resolve()]
         with (out / 'native.log').open('w') as log:
             target(command, stdout=log, stderr=subprocess.STDOUT, timeout=180)

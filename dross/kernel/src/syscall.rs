@@ -579,8 +579,13 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         resource.check(Kind::System, 0, 1)?;
         if n == sys::SYSTEM_RESET {
             drop(t);
-            crate::log_ring::flush();
+            #[cfg(feature = "apple-restart-qualification")]
             crate::power::reset();
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::flush();
+                crate::power::reset();
+            }
         }
         let endpoint = get_obj!(
             t,
@@ -1896,10 +1901,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
-            crate::log_ring::flush();
-            println!("system: exit requested by {} with code {}", p.name, a[1]);
-            crate::supervisor::unmount();
-            crate::power::off(a[1] == 0)
+            #[cfg(feature = "apple-restart-qualification")]
+            crate::power::off(a[1] == 0);
+            #[cfg(not(feature = "apple-restart-qualification"))]
+            {
+                crate::log_ring::flush();
+                println!("system: exit requested by {} with code {}", p.name, a[1]);
+                crate::supervisor::unmount();
+                crate::power::off(a[1] == 0)
+            }
         }
         _ => Err(Error::BadSyscall),
     }

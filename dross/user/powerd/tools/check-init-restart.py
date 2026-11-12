@@ -30,6 +30,7 @@ def main():
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--cases', nargs='+', choices=CASES, default=CASES)
     parser.add_argument('--cpus', nargs='+', type=int, choices=[1, 4], default=[1, 4])
+    parser.add_argument('--kernel-mode', choices=['normal', 'restart-qualification'], default='normal')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[4]
     production_commit = subprocess.check_output(
@@ -77,7 +78,7 @@ debug=0
     (crate/'build.rs').write_text(f'''fn main() {{ println!("cargo:rustc-link-arg=-T{source/'dross/user/user.ld'}"); }}\n''')
     manifest = {'production_commit': production_commit, 'production_sources': identities,
                 'fixture_sha256':sha(fixture), 'runner_sha256':sha(Path(__file__)),
-                'production_source_changes': [], 'physical_eligible':False, 'hardware_actions':0,
+                'kernel_mode':args.kernel_mode, 'production_source_changes': [], 'physical_eligible':False, 'hardware_actions':0,
                 'synthetic_inputs': {
                     'bootstrap':'Child init receives apple-smc-chip=33042 and apple-smc-board=apple,j413 from this CPU fixture, not the kernel.',
                     'smc':'module/apple-smc replaced by labelled fixed command Source plus production restart::Service; mailbox is a reporting Channel, sram/gpio are inert Notify objects.',
@@ -110,7 +111,7 @@ debug=0
     for name in ['init','powerd','power-restartcheck','init-restart-cpu-only']:
         raw=work/'cargo/aarch64-unknown-none/release'/name
         path=inputs/name;path.write_bytes(compact(raw.read_bytes()));binaries[name]=path
-    run('kernel',['cargo','build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross'],{'DROSS_A64_INIT':str(binaries['init-restart-cpu-only'])})
+    run('kernel',['cargo','build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross', *(['--features','apple-restart-qualification'] if args.kernel_mode=='restart-qualification' else [])],{'DROSS_A64_INIT':str(binaries['init-restart-cpu-only'])})
     image=inputs/'kernel.Image'
     run('image',['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
     manifest['artifacts']={name:{'sha256':sha(path),'physical_eligible':False} for name,path in {**binaries,'kernel.Image':image}.items()}
@@ -125,25 +126,38 @@ debug=0
         for cpus in args.cpus:
             command=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','1G',
                      '-kernel',str(image),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none']
-            output=bytearray();started=time.monotonic();log=evidence/f'{case}-{cpus}.log'
+            output=bytearray();started=time.monotonic();log=evidence/f'{case}-{cpus}.log'; inhibited_at=None; retained=False
             with subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as child, log.open('wb') as out:
                 selector=selectors.DefaultSelector();selector.register(child.stdout,selectors.EVENT_READ)
                 try:
                     while time.monotonic()-started<12:
                         if selector.select(.1):
                             data=os.read(child.stdout.fileno(),65536)
-                            if data: output.extend(data);out.write(data);out.flush()
+                            if data:
+                                output.extend(data);out.write(data);out.flush()
+                                if args.kernel_mode=='restart-qualification' and b'restart qualification: power.off inhibited; retained' in output and inhibited_at is None:
+                                    inhibited_at=time.monotonic()
                             elif child.poll() is not None: break
                         if child.poll() is not None: break
+                        if inhibited_at is not None and time.monotonic()-inhibited_at>=.5:
+                            retained=True;break
                 finally:
+                    exited_without_host = child.poll() is not None
                     if child.poll() is None: child.terminate()
                     try: status=child.wait(timeout=3)
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
                     selector.close()
             text=output.decode(errors='replace')
             expected=(f'init CPU: {case} PASS;' if case!='ordinary-exit' else 'system: exit requested by production-init with code 0')
-            checks={'verdict':expected in text,'exit0':status==0,'no_kernel_panic':'panic on cpu' not in text,
+            if args.kernel_mode=='restart-qualification' and case=='ordinary-exit':
+                expected='restart qualification: power.off inhibited; retained'
+            checks={'verdict':expected in text,'exit0':exited_without_host and status==0 if args.kernel_mode=='normal' else retained and not exited_without_host and status in [-15,0],'no_kernel_panic':'panic on cpu' not in text,
                     'no_early_child_system_exit':case=='ordinary-exit' or 'system: exit requested by production-init' not in text}
+            checks['normal_identity'] = ('DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1' in text) == (args.kernel_mode=='normal')
+            if args.kernel_mode=='restart-qualification':
+                checks['qualification_identity']='DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED' in text
+                checks['kernel_exit_inhibited']='restart qualification: power.off inhibited; retained' in text
+                checks['host_terminated_retained_guest']=retained
             checks['no_unexpected_userspace_panic'] = case == 'extra-authority' or 'panic:' not in text
             if case in ['readiness-eof', 'readiness-timeout', 'unsupported-agx', 'unsupported-usb', 'unsupported-fsd']:
                 checks['inventory_refusal'] = 'restart client: Ok(Reply { status: Unsupported, epoch: 1 })' in text
@@ -161,7 +175,7 @@ debug=0
             if case=='positive':
                 checks['command_ack']='status: CommandAcknowledged' in text
                 checks['model_retained']='fixed MODEL SMC retained after 3 commands' in text
-            manifest['guests'].append({'case':case,'cpus':cpus,'command':command,'bundle_sha256':sha(bundle),'checks':checks,'status':status,'seconds':time.monotonic()-started,'log_sha256':sha(log)})
+            manifest['guests'].append({'case':case,'cpus':cpus,'host_terminated_retained_guest':retained,'exited_without_host_termination':exited_without_host,'command':command,'bundle_sha256':sha(bundle),'checks':checks,'status':status,'seconds':time.monotonic()-started,'log_sha256':sha(log)})
             save();print(case,cpus,checks,flush=True)
             if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)
     manifest['production_source_changes']=[name for name,digest in identities.items() if sha(source/name)!=digest]
