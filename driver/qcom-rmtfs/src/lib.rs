@@ -3,6 +3,7 @@
 #![no_std]
 extern crate alloc;
 pub mod image;
+pub mod metadata;
 pub mod model;
 pub mod plan;
 pub mod wire;

@@ -76,3 +76,20 @@ through spawn and consumed into a process-bound nontransferable issuer. The
 current userspace disk layer provides no kernel-authenticated per-CDB receipt.
 No such grant, sealing call, NV snapshot or protected-buffer factory is supplied
 by this crate.
+
+`metadata` additionally checks the exact native LUN5 typed inventory from
+`ufs-nv-lun5-2/observations.json`: 4096-byte blocks, 8192 blocks, both validated
+GPTs' entry count/CRC and usable bounds, raw disk GUID, and all five ordered
+partition names/ranges/type GUIDs/unique GUIDs/attributes. Its four aliases
+produce fixed spans only after the complete policy matches. Even the alignment
+partition must match; OEM backup names are refused.
+
+The committed JSON fixture is a typed transcription with its evidence hash.
+It is not a raw GPT entry-array fixture: unprinted UTF-16 tails, reserved and
+unused bytes are unknown. `check-metadata.py` checks the actual evidence hash,
+all eleven independently printed GUID CRCs, all four Android by-name links,
+the exact Android LUN5 device links and the pinned daemon's path map. It then
+feeds that actual transcript into the Rust policy. `Validated` means a pure
+policy match, not a media-read/provenance or kernel ownership receipt. A future
+trusted source must still validate both raw GPT copies through the actual UFS
+reader before presenting this typed metadata.
