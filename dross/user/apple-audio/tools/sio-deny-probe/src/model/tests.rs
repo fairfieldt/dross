@@ -209,3 +209,18 @@ fn bounded_wait_progress_never_becomes_an_unbounded_retry() {
     assert_eq!(p.run(7, 8, &mut model), Err(Fault::Reused));
     assert_eq!(model.calls.len(), calls);
 }
+
+#[test]
+fn every_inherited_error_mask_bit_is_refused_by_independent_probe() {
+    for mask in (0..32).map(|bit| 1u32 << bit).chain([u32::MAX]) {
+        let mut before=image();before[16]=mask;
+        assert_eq!(crate::preimage(&before),Err(Fault::Image));
+        let mut after=before;after[14]=0x102;after[21]=4;after[24]=0;
+        assert_eq!(audit(&before,&after),Err(Fault::Image));
+        let mut m=Model::new();
+        m.extra=Some(|s| {if s.phase>=2 {s.before[16]=1;s.observed[16]=1;}});
+        let mut p=Probe::new();
+        assert_eq!(p.run(7,8,&mut m),Err(Fault::Image));
+        assert!(!p.ready_attempted);assert!(!m.calls.contains(&"ready"));
+    }
+}

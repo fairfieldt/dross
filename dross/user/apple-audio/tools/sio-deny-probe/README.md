@@ -64,7 +64,7 @@ check.py requires fresh --work under this projection's target/, persistent
 --evidence, the immutable --wrapper-handoff, root's --normal-handoff build9 and
 --repo naming the shared worktree. It binds all29 wrapper hashes before/after,
 new client/ABI/RT sources, bootstrap literal and the readonly normal image.
-It runs nine host tests, three source controls that must fail assertions, builds
+It runs ten host tests, four source controls that must fail assertions, builds
 and inspects the static A64 physical ELF, then runs a separate CPU-only binary
 on4 QEMU/HVF CPUs with the existing normal365/build9 kernel and init.
 
@@ -80,3 +80,7 @@ handler, device writes, timing, retained power or native audio admission.
 Preserve primary logs and source in Git. Delete consumed Cargo/CPU bundle/ELF
 outputs. Retain at most the physical compact for root's later reviewed
 composition; it must be rebuilt if the integrated ABI/RT/source changes.
+
+The independent preimage validator requires word16 (DART ERROR_MASK/ERROR_DISABLE)
+to equal zero. It refuses inherited reporting masks without attempting to repair
+them. A quiet AIC level cannot substitute for this prerequisite.

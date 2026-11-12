@@ -97,6 +97,10 @@ HW_STATE starts at `0x2000 + 4*MAX_IRQ + 4*(MAX_IRQ/8)`, with word
 `769/32`, bit `769%32`. The pinned J413 DT declares IRQ769 level-high (4).
 The pinned `apple-dart.c` T8110 handler tests ERROR_FLAG and explicitly writes
 ERROR and ERROR_STREAMS to acknowledge; the deny owner never does either.
+Both kernel validation and the independent probe require audit word16
+(DART+0x104 ERROR_MASK/ERROR_DISABLE) to be exactly zero. A quiet AIC level
+cannot establish fault absence if inherited reporting is disabled. Nonzero
+masks are refused before any attempted store; the register is never repaired.
 These are source evidence for a retained level, not physical proof of its
 persistence or masked visibility on this chip. HW_STATE observes a level, not a
 history of pulses. Short pulses between samples, signal propagation, physical
@@ -110,9 +114,10 @@ ASC registration conflicts return AccessDenied, including a different SID or
 partially overlapping aperture. LegacyDomain lookup uses the same exclusion
 before any device construction. Nonconflicting groups retain their behavior.
 This is initial boot resource registration, before user IRQ bindings exist;
-there is no claim of atomic runtime AIC binding versus reservation. The registry
-never calls AIC or a native owner while holding its lock; fault fast paths reach
-SIO/PCIe before the legacy GROUPS lock.
+there is no claim of atomic runtime AIC binding versus reservation. The new registry
+operations never perform MMIO or call AIC/native owners under their lock. The
+inherited legacy fault handler still holds GROUPS across MMIO/logging; no global
+absence is claimed. Fault fast paths reach SIO/PCIe before that legacy lock.
 
 Exact strong Process/resource identities and permanent admission/closing bits
 survive handle reuse and owner death. The original Process dying flag has Release

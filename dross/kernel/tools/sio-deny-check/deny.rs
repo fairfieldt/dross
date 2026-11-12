@@ -593,3 +593,17 @@ fn every_target_action_postchecks_power_pin_and_off_state_before_next_action() {
         }
     }
 }
+
+#[test]
+fn every_inherited_error_mask_bit_refuses_before_any_store() {
+    for mask in (0..32).map(|bit| 1u32 << bit).chain([u32::MAX]) {
+        let latch = FaultLatch::new();
+        let mut b = Bus::new(&latch);
+        b.raw[16] = mask;
+        let (mut e, epoch) = claimed();
+        assert!(finish(&mut e, epoch, &mut b, &latch).is_err());
+        assert!(b.stores.is_empty());
+        assert!(!e.attempted_store());
+        assert_eq!(b.raw[16], mask);
+    }
+}

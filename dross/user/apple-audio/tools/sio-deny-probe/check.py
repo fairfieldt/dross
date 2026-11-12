@@ -51,9 +51,10 @@ def main():
   kernel=(ROOT/'dross/kernel/src/platform/aarch64/sio_admac_deny/bootstrap.rs').read_text();client=(HERE/'src/lib.rs').read_text()
   def literal(text):return json.loads(re.search(r'b("chip 33042\\n.*?@deny\\n")',text).group(1))
   assert literal(kernel)==literal(client)
-  run('host',['cargo','test','--offline','--locked','--manifest-path',HERE/'Cargo.toml','--target-dir',work/'host','--','--test-threads=1'],marker='9 passed; 0 failed')
+  run('host',['cargo','test','--offline','--locked','--manifest-path',HERE/'Cargo.toml','--target-dir',work/'host','--','--test-threads=1'],marker='10 passed; 0 failed')
   original=(HERE/'src/lib.rs').read_text()
   for name,old,new,test in [
+   ('omit-error-mask','        || v[16] != 0\n','','model::tests::every_inherited_error_mask_bit_is_refused_by_independent_probe'),
    ('omit-audit','audit(&s.before, &s.observed)?;','let _ = audit(&s.before, &s.observed);','model::tests::every_other_word_and_all_three_expected_changes_are_audited_independently'),
    ('omit-deadline','if self.deadline_ns != 0 && now >= self.deadline_ns {','if false && self.deadline_ns != 0 && now >= self.deadline_ns {','model::tests::each_late_118_reply_keeps_claim_and_raw_reply_but_never_readies'),
    ('omit-reuse','if self.used {','if false && self.used {','model::tests::failed_operations_preserve_custody_and_never_retry_or_close')]:

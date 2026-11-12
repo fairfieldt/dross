@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Legacy registration and permanent SIO/PCIe exclusion share one lock. No MMIO,
-//! callbacks, or device construction occurs under this registry lock.
+//! Legacy registration and permanent SIO/PCIe exclusion share one lock. The
+//! operations in this module perform no MMIO, callbacks, or device construction.
+//! The inherited legacy fault handler in dart.rs still holds GROUPS across
+//! MMIO/logging; this module does not change that path.
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicBool;
 use spin::Mutex;
