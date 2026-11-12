@@ -556,6 +556,7 @@ fn completed_owner_loss_and_duplicate_pin_do_not_release_original() {
 
 #[test]
 fn flush_deadline_covers_both_barriers_and_final_audit_without_extension() {
+    let mut completed_successes = 0;
     for stage in [
         Stage::FlushBefore,
         Stage::WaitBefore,
@@ -563,26 +564,62 @@ fn flush_deadline_covers_both_barriers_and_final_audit_without_extension() {
         Stage::FlushAfter,
         Stage::WaitAfter,
         Stage::BarrierAfter2,
+        Stage::FinalAudit,
     ] {
         for post in [false, true] {
-            let mut f = Fixture::new();
-            f.reach(stage);
-            if post {
+            for late_by in [0, 1, 1000] {
+                let mut f = Fixture::new();
+                let first_flush = matches!(
+                    stage,
+                    Stage::FlushBefore | Stage::WaitBefore | Stage::BarrierAfter1
+                );
+                f.reach(if first_flush {
+                    Stage::BarrierBefore1
+                } else {
+                    Stage::BarrierBefore2
+                });
                 let i = f.prepare();
-                f.effect(i);
+                let flush_deadline = f.a.now + FLUSH_NS;
+                f.complete(i);
+                f.reach(stage);
+                if post {
+                    let i = f.prepare();
+                    f.effect(i);
+                }
+                f.a.now = flush_deadline + late_by - 1;
+                let a = f.fresh();
+                let r = if post {
+                    f.m.complete(a, Completion::Done)
+                } else {
+                    f.m.prepare(a).map(|_| ())
+                };
+                completed_successes += usize::from(f.m.stage() == Stage::EmptyRetained);
+                assert_eq!(
+                    r,
+                    Err(Fault::Deadline),
+                    "{stage:?} post={post} late_by={late_by}"
+                );
+                assert!(f.a.now < 1000 + LIMIT_NS);
+                assert_eq!(f.m.pin(), Some(PIN));
+                f.stays_failed(Fault::Deadline);
             }
-            f.a.now += FLUSH_NS;
-            let a = f.fresh();
-            let r = if post {
-                f.m.complete(a, Completion::Done)
-            } else {
-                f.m.prepare(a).map(|_| ())
-            };
-            assert_eq!(r, Err(Fault::Deadline));
-            assert!(f.a.now < 1000 + LIMIT_NS);
-            f.stays_failed(Fault::Deadline);
         }
     }
+    assert_eq!(completed_successes, 0);
+
+    // Both final audit boundaries still succeed strictly before the same bound.
+    let mut f = Fixture::new();
+    f.reach(Stage::BarrierBefore2);
+    let i = f.prepare();
+    let flush_deadline = f.a.now + FLUSH_NS;
+    f.complete(i);
+    f.reach(Stage::FinalAudit);
+    f.a.now = flush_deadline - 3;
+    assert_eq!(f.prepare(), Intent::FinalAudit);
+    f.complete(Intent::FinalAudit);
+    assert_eq!(f.a.now, flush_deadline - 1);
+    assert_eq!(f.m.stage(), Stage::EmptyRetained);
+    assert_eq!(f.m.pin(), Some(PIN));
 }
 
 #[test]
