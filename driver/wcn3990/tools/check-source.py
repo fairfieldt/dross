@@ -295,6 +295,49 @@ for name in ['ath10k_wmi_start_scan_verify','ath10k_wmi_put_start_scan_common','
 for name in ['ath10k_wmi_tlv_op_gen_pdev_set_rd','ath10k_wmi_tlv_op_gen_pdev_set_param','ath10k_wmi_tlv_op_gen_scan_chan_list','ath10k_wmi_tlv_op_gen_vdev_create','ath10k_wmi_tlv_op_gen_start_scan']:
     scan_source+=function_source(wtlv_c,name)+'\n'
 write('scan-source.h',scan_source)
+# Station bring-up to association (ath10k_add_interface vdev params,
+# ath10k_vdev_start_restart, ath10k_sta_state peer create, WMI management TX):
+# the real wmi-tlv.c generators over scan-source.h.
+sta_source='#include "scan-source.h"\n#define __cpu_to_le64(x) (x)\n#define WARN_ON(x) (x)\n#define WARN_ON_ONCE(x) (x)\n'
+sta_source+=defines(wmi_h,r'WMI_VDEV_START_HIDDEN_SSID|WMI_VDEV_START_PMF_ENABLED')
+sta_source+=defines(wtlv_h,r'WMI_TLV_MGMT_TX_FRAME_MAX_LEN')
+sta_source+=enum_source(wtlv_h,'wmi_tlv_vdev_param')+'\n'
+sta_source+=enum_source(wmi_h,'wmi_peer_type')+'\n'
+for name in ['wmi_vdev_start_request_arg','wmi_vdev_set_param_cmd','wmi_vdev_start_response_event']:
+    sta_source+=struct_source(wmi_h,name)+'\n'
+for name in ['wmi_tlv_vdev_start_cmd','wmi_tlv_peer_create_cmd','wmi_tlv_mgmt_tx_cmd','wmi_tlv_mgmt_tx_compl_ev']:
+    sta_source+=struct_source(wtlv_h,name)+'\n'
+sta_source+=struct_source(htt_h,'htt_rx_peer_map')+'\n'
+sta_source+='''
+#define IEEE80211_CCMP_MIC_LEN 8
+#define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
+#define round_up(x,y) ((((x)+((y)-1))/(y))*(y))
+struct ieee80211_vif {char drv_priv[16];};
+struct ath10k_vif {u32 vdev_id;};
+struct ath10k_skb_cb {struct ieee80211_vif *vif; int msdu_id;};
+struct ieee80211_hdr {u16 frame_control;};
+#define ATH10K_SKB_CB(skb) ((struct ath10k_skb_cb *)(skb)->cb)
+static bool ieee80211_is_mgmt(u16 fc){return (fc&0xc)==0;}
+static bool ieee80211_is_nullfunc(u16 fc){return (fc&0xfc)==0x48;}
+static bool ieee80211_is_qos_nullfunc(u16 fc){return (fc&0xfc)==0xc8;}
+static bool ieee80211_is_action(u16 fc){return (fc&0xfc)==0xd0;}
+static bool ieee80211_is_deauth(u16 fc){return (fc&0xfc)==0xc0;}
+static bool ieee80211_is_disassoc(u16 fc){return (fc&0xfc)==0xa0;}
+static bool ieee80211_has_protected(u16 fc){return fc&0x4000;}
+struct sta_skb {unsigned char *data;unsigned len;char cb[64];};
+static void *skb_put_sta(struct sta_skb *s,unsigned n){void *p=s->data+s->len;s->len+=n;return p;}
+static int sta_next_desc;
+static int ath10k_wmi_mgmt_tx_alloc_msdu_id(struct ath10k *ar,void *msdu,dma_addr_t paddr){(void)ar;(void)msdu;(void)paddr;return sta_next_desc;}
+static void dev_kfree_skb(struct sk_buff *s){(void)s;}
+'''
+for name in ['ath10k_wmi_tlv_op_gen_vdev_start','ath10k_wmi_tlv_op_gen_vdev_set_param','ath10k_wmi_tlv_op_gen_peer_create']:
+    sta_source+=function_source(wtlv_c,name)+'\n'
+# The management TX generator takes the frame skb; it only uses data, len,
+# the control block and skb_put, so a frame buffer type stands in for it.
+mgmt=function_source(wtlv_c,'ath10k_wmi_tlv_op_gen_mgmt_tx_send')
+mgmt=mgmt.replace('struct sk_buff *msdu','struct sta_skb *msdu',1).replace('skb_put(msdu,','skb_put_sta(msdu,')
+sta_source+=mgmt+'\n'
+write('sta-source.h',sta_source)
 # ath regulatory tables (regd_common.h), as ath_regd_init reads them.
 athdir=ref/'drivers/net/wireless/ath'
 regd_h=(athdir/'regd.h').read_text()
@@ -370,7 +413,7 @@ wcn=wcn[:wcn.index('\n\t},')]
 if '.rx_ring_fill_level = HTT_RX_RING_FILL_LEVEL_DUAL_MAC,' not in wcn:raise ValueError('wcn3990 rx_ring_fill_level')
 write('htt-source.h',htt_source)
 ath=ref/'drivers/net/wireless/ath/ath10k'
-command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),str(HERE/'scan_fixture.c'),str(HERE/'regd_fixture.c'),str(HERE/'htt_fixture.c'),'-o',str(out/'source-fixture')]
+command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),str(HERE/'scan_fixture.c'),str(HERE/'regd_fixture.c'),str(HERE/'htt_fixture.c'),str(HERE/'sta_fixture.c'),'-o',str(out/'source-fixture')]
 subprocess.run(command,check=True)
 with (out/'vectors.txt').open('w') as f:subprocess.run([str(out/'source-fixture')],stdout=f,check=True)
 print(out/'vectors.txt')

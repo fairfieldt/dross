@@ -201,6 +201,41 @@ fn main() {
         ];
         let bytes: Vec<u8> = layout.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes, vectors["htt-layout"], "htt-layout");
+        use wcn3990::{ieee80211 as f, wmi_sta as t};
+        assert_eq!(t::vdev_set_param(0, t::vdev_param::DEF_KEYID, 0), vectors["sta-def-keyid"], "sta-def-keyid");
+        assert_eq!(t::vdev_set_param(0, t::vdev_param::TX_ENCAP_TYPE, t::TXRX_NATIVE_WIFI), vectors["sta-tx-encap"], "sta-tx-encap");
+        let ch = t::VdevChannel { freq: 5240, mode: s::MODE_11A, max_power: 40, max_reg_power: 40, antenna_gain: 0 };
+        assert_eq!(t::vdev_start(0, 100, 0, &ch), vectors["sta-vdev-start"], "sta-vdev-start");
+        let ap = [0x7e, 0x11, 0x22, 0x33, 0x44, 0x55];
+        assert_eq!(t::peer_create(0, ap, t::PEER_TYPE_DEFAULT), vectors["sta-peer-create"], "sta-peer-create");
+        let auth = f::auth_open(ap, [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        assert_eq!(t::mgmt_tx(0, 7, 0x1300_0000, &auth).unwrap(), vectors["sta-mgmt-tx"], "sta-mgmt-tx");
+        let ids: Vec<u32> = vec![
+            t::cmd::VDEV_START_REQUEST,
+            t::cmd::VDEV_SET_PARAM,
+            t::cmd::PEER_CREATE,
+            t::cmd::MGMT_TX_SEND,
+            t::event::VDEV_START_RESP,
+            t::event::VDEV_STOPPED,
+            t::event::PEER_STA_KICKOUT,
+            t::event::MGMT_TX_COMPLETION,
+            0x28,
+            0x1a7,
+            t::vdev_param::BEACON_INTERVAL,
+            t::vdev_param::DEF_KEYID,
+            t::vdev_param::TX_ENCAP_TYPE,
+            t::HTT_T2H_PEER_MAP.into(),
+            1,
+            3,
+            20,
+            t::MGMT_TX_COPY_MAX as u32,
+        ];
+        let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["sta-ids"], "sta-ids");
+        // The event parsers read the layouts the fixture reports.
+        let mut ev = vec![20, 0, 0xa7, 0x01];
+        ev.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(t::parse_mgmt_tx_compl(&ev).unwrap(), t::MgmtTxCompl { desc_id: 7, status: 0 });
     }
     let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
     let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();

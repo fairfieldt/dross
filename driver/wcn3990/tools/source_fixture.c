@@ -19,6 +19,7 @@ void wmi_vectors(void);
 void scan_vectors(void);
 void regd_vectors(void);
 void htt_vectors(void);
+void sta_vectors(void);
 void snoc_vectors(void (*)(const char *,int,unsigned,const struct qmi_elem_info *,const void *));
 int main(void) {
     transport_vectors();
@@ -28,6 +29,7 @@ int main(void) {
     scan_vectors();
     regd_vectors();
     htt_vectors();
+    sta_vectors();
     struct wlfw_ind_register_req_msg_v01 ind = {0};
     ind.fw_ready_enable_valid=ind.fw_ready_enable=1;
     ind.msa_ready_enable_valid=ind.msa_ready_enable=1;
