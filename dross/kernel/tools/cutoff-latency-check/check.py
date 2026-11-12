@@ -14,9 +14,11 @@ def sources():
 def main():
  ap=argparse.ArgumentParser(description=__doc__)
  for n in ['work','evidence','baseline','repo']:ap.add_argument('--'+n,type=Path,required=True)
+ ap.add_argument('--baseline-commit',default='31da6692ecf3b5a0bcf680882583edef93aa03fd')
+ ap.add_argument('--cpus',nargs='+',type=int,choices=[1,4],default=[1,4])
  a=ap.parse_args();work=a.work.resolve();ev=a.evidence.resolve();repo=a.repo.resolve();here=Path(__file__).resolve().parent
  assert not work.exists()and work.is_relative_to(ROOT/'target');assert not ev.exists()and'results'in ev.parts and'target'not in ev.parts
- base=json.loads(a.baseline.read_text());assert base['base_commit']=='31da6692ecf3b5a0bcf680882583edef93aa03fd';assert all(sha(ROOT/p)==v for p,v in base['frozen43'].items())
+ base=json.loads(a.baseline.read_text());assert base['base_commit']==a.baseline_commit;assert all(sha(ROOT/p)==v for p,v in base['frozen43'].items())
  before=sources();tools={n:repo/'dross'/n for n in ['aarch64/image.py','aarch64/run.py','rv64/module.py']};external={str(p):sha(p)for p in list(tools.values())+[a.baseline]};work.mkdir(parents=True);ev.mkdir(parents=True);records=[];controls=[];passed=False;begin=time.monotonic()
  def run(name,cmd,env=None,expect=0,marker=None,timeout=180):
   t=time.monotonic();path=ev/(name+'.log');actual=dict(os.environ,**(env or{}));argv=list(map(str,cmd))
@@ -61,8 +63,14 @@ def main():
   smoke=work/'rv-smoke';run('compact-smoke',[sys.executable,'-B',tools['rv64/module.py'],work/'cargo'/target/'release/rv-smoke',smoke])
   run('a64-kernel',['cargo','build','--offline','--locked','--release','--manifest-path',ROOT/'dross/Cargo.toml','-p','dross','--features','audit-test','--target',kernel_target,'--target-dir',work/'cargo'],env={'RUSTFLAGS':flags,'DROSS_A64_INIT':str(smoke)})
   image=work/'cpu-only.Image';run('image',[sys.executable,'-B',tools['aarch64/image.py'],work/'cargo'/kernel_target/'release/dross',image])
-  run('cpu4',[sys.executable,'-B',tools['aarch64/run.py'],'--no-build','--image',image,'--cpus','4','--timeout','45','--log',ev/'cpu4-serial.log'],timeout=55)
-  log=(ev/'cpu4.log').read_text();assert 'shutdown (success)'in log and not any(s in log for s in ['panicked at','panic on cpu','shutdown (failure)'])
+  for cpus in a.cpus:
+   run(f'cpu{cpus}',[sys.executable,'-B',tools['aarch64/run.py'],'--no-build','--image',image,'--cpus',str(cpus),'--timeout','45','--log',ev/f'cpu{cpus}-serial.log'],timeout=55)
+   log=(ev/f'cpu{cpus}.log').read_text();assert 'shutdown (success)'in log and not any(s in log for s in ['panicked at','panic on cpu','shutdown (failure)'])
+  run('normal-init',['cargo','build','--offline','--locked','--release','--manifest-path',ROOT/'dross/Cargo.toml','-p','init','--target',target,'--target-dir',work/'normal-cargo'],env={'RUSTFLAGS':flags})
+  normal_init=work/'normal-init';run('compact-normal-init',[sys.executable,'-B',tools['rv64/module.py'],work/'normal-cargo'/target/'release/init',normal_init])
+  run('normal-kernel',['cargo','build','--offline','--locked','--release','--manifest-path',ROOT/'dross/Cargo.toml','-p','dross','--target',kernel_target,'--target-dir',work/'normal-cargo'],env={'RUSTFLAGS':flags,'DROSS_A64_INIT':str(normal_init)})
+  run('normal-image',[sys.executable,'-B',tools['aarch64/image.py'],work/'normal-cargo'/kernel_target/'release/dross',work/'normal.Image'])
+  (ev/'artifacts.json').write_text(json.dumps({str(p.relative_to(work)):{'sha256':sha(p),'bytes':p.stat().st_size,'physical_eligible':False}for p in[smoke,image,normal_init,work/'normal.Image',work/'normal-cargo'/kernel_target/'release/dross']},indent=2)+'\n')
   common=['cargo','check','--offline','--locked','--manifest-path',ROOT/'dross/Cargo.toml','-p','dross','--features','audit-test','--target-dir',work/'cargo']
   run('x86',common+['--target','x86_64-unknown-none'])
   rv='riscv64gc-unknown-none-elf';run('rv-init',['cargo','build','--offline','--locked','--release','--manifest-path',ROOT/'dross/Cargo.toml','-p','init','--target',rv,'--target-dir',work/'rv-cargo']);run('rv',common+['--target',rv],env={'DROSS_RV_INIT':str(work/'rv-cargo'/rv/'release/init')})

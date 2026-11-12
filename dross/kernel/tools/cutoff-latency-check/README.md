@@ -26,7 +26,16 @@ python3 -B dross/kernel/tools/cutoff-latency-check/check.py \
 
 The work directory belongs to this source tree. `--repo` supplies only repo-owned image/run/module tool source; it does not read another tree's build output. `baseline.json` binds the preceding 43 frozen deny-wrapper/probe payloads and the proposal base commit. The source extractor imports actual cutoff Core/Low/Admission/Gate/Controller modules and exact Rust dispatcher, guard/window, comparator, RAM-loop and masked user-copy bodies. Process/handle, mapping/preflight, SP/bounds reads, DAIF, timer sysregs, IRQ delivery and fixed actuator effects are RAM adapters. Serial tests exercise due/early expiry, pending/remote-unlock order, nonblocking IRQ contention, preserved byte copies and mapping lock, RAM/device admission, stack-reserve boundaries/overflow/low-stack copies, masked arbitrary callbacks and comparator interruption. Rejected source controls must fail those assertions. The existing 42 cutoff model tests also run.
 
-The A64-softfloat kernel embeds a freshly built `rv-smoke` as init in a CPU-only image. The existing runner supplies its UART exchange and checks four-CPU ordinary GIC timer/deadline, migration, FP/TLS, IRQ, process and reclamation behavior. x86/RV kernel checks detect shared-source breakage. This image is never a physical module/image and does not run Apple FIQ or GPIO.
+The A64-softfloat kernel embeds a freshly built `rv-smoke` as init in a CPU-only image. The existing runner supplies its UART exchange and checks one/four-CPU ordinary GIC timer/deadline, migration, FP/TLS, IRQ, process and reclamation behavior. x86/RV kernel checks detect shared-source breakage. A separate normal A64-softfloat build embeds the freshly built production init,
+with no audit-test feature. Both ELF/image identities are recorded. These
+artifacts are CPU/build qualification only and never physical packets; neither
+smoke guest runs Apple FIQ or GPIO.
+
+For an integration baseline, snapshot those same 43 path identities from its
+immutable Git commit, set `base_commit` in that receipt, and pass the matching
+`--baseline-commit FULL_SHA`. This retains newer deny/probe fixes rather than
+requiring their obsolete proposal versions. The receipt must state its origin;
+no original baseline receipt is overwritten. `--cpus 1 4` is the default.
 
 ## Required native evidence before any high admission
 
