@@ -33,13 +33,34 @@ const WLFW_DISCOVERY_MIN_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
-// A person needs far more than the 18 s bite to answer an on-screen prompt.
-// A completed touch poll is the only guarded operation in flight, so it may
-// pet, as WATCHDOG.md intends ("only the guarded operation owner may pet after
-// known progress"), but only after 2 s of the window are used and within 60 s
-// of arming, so the boot still ends under the watchdog.
-const TOUCH_PET_AFTER_NS: u64 = 2_000_000_000;
+// A person needs far more than the 18 s bite to answer an on-screen prompt, and
+// a modem location session runs for minutes. WATCHDOG.md allows only the owner
+// of a guarded operation to pet, after known progress, so a pet belongs to the
+// kind in flight and is never a general keep-alive. One rule covers every kind
+// that may pet, in three parts:
+//
+// - not before the part of its own window the kind was reserved with - two
+//   seconds for a touch poll, so anything that pets has spent most of its budget
+//   on the real work first, and no wait for a WLFW start-up, whose progress is
+//   an event rather than a duration;
+// - only inside the pet window the operation was reserved with, which is its own
+//   span from its own origin: a touch poll may pet for 60 s from arming, a
+//   WLFW start-up once for the same 60 s before the WLAN window opens, a modem
+//   session for its configured length from the first serve step, and every other
+//   kind for none at all. When the span ends the pets stop and the boot ends
+//   under the watchdog as it does today;
+// - and only once a low counter proves the previous pet reset the timer, which
+//   is what `rearm` holds.
+const PET_AFTER_NS: u64 = 2_000_000_000;
 const TOUCH_PET_SPAN_NS: u64 = 60_000_000_000;
+/// One bounded step of the modem serve loop: refresh, host services, routing,
+/// liveness. It is a few milliseconds at most, and the caller sleeps between
+/// steps, so this is the same shape as a touch poll.
+const MODEM_SERVE_BUDGET_NS: u64 = 1_000_000_000;
+/// A modem session may be asked for at most this long. The device tree value is
+/// refused above it, so a mistaken build cannot run the phone's modem for an
+/// hour with the watchdog fed.
+pub(super) const MODEM_SESSION_MAX_NS: u64 = 1_800_000_000_000;
 // Counter ticks a fresh reset may show beyond the time since the pet.
 const PET_SLACK_TICKS: u64 = 64;
 // WLAN start-up after FW_READY (copy engines, HTC, WMI) needs more than what is
@@ -68,6 +89,7 @@ enum Kind {
     TouchConfigure,
     TouchPoll,
     WlanStart,
+    ModemServe,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket {
@@ -90,6 +112,16 @@ struct Core<R> {
     /// A pet whose counter reset is not yet visible. The deadline moves only
     /// once a sample proves it; until then the old countdown stands.
     rearm: Option<u64>,
+    /// The pet window of the operation in flight, as the rule above describes.
+    /// A zero span means the kind in flight may not pet, which is every kind
+    /// except a touch poll, a WLFW start-up and a modem serve step.
+    pet_after: u64,
+    pet_origin: u64,
+    pet_span: u64,
+    /// The session length the modem service was allowed for, and when its first
+    /// serve step ran. Zero and `None` mean no session was ever allowed.
+    modem_span: u64,
+    modem_origin: Option<u64>,
     last_now: u64,
     last_counter: u32,
     epoch: u64,
@@ -127,6 +159,11 @@ impl<R: Registers> Core<R> {
             armed_at,
             origin: armed_at,
             rearm: None,
+            pet_after: 0,
+            pet_origin: armed_at,
+            pet_span: 0,
+            modem_span: 0,
+            modem_origin: None,
             last_now: now,
             last_counter: snapshot.counter(),
             epoch,
@@ -212,7 +249,72 @@ impl<R: Registers> Core<R> {
         };
         self.next_id = self.next_id.checked_add(1).ok_or(Error::OutOfRange)?;
         self.active = Some(ticket);
+        // The pet window travels with the kind, so the rule in `pet_now` stays
+        // one rule and the difference between kinds is data: a touch poll for
+        // 60 s from arming after two seconds of its own window, a WLFW start-up
+        // for the same 60 s with no wait because FW_READY and mission mode are
+        // themselves the progress - and only while the WLAN start window, which
+        // must never pet, has not begun - a modem serve step for the session
+        // length from its own first step, and nothing else at all.
+        let (after, span) = match kind {
+            Kind::TouchPoll => (PET_AFTER_NS, TOUCH_PET_SPAN_NS),
+            Kind::WlfwDiscovery => {
+                (0, if self.wlan_start_used { 0 } else { TOUCH_PET_SPAN_NS })
+            }
+            Kind::ModemServe => (PET_AFTER_NS, self.modem_span),
+            _ => (0, 0),
+        };
+        self.pet_after = after;
+        self.pet_span = span;
+        self.pet_origin = match kind {
+            Kind::ModemServe => *self.modem_origin.get_or_insert(now),
+            _ => self.origin,
+        };
         Ok(ticket)
+    }
+    /// The one pet rule, shared by every kind that may feed the watchdog. The
+    /// caller has already checked that this ticket is the operation in flight,
+    /// which is what makes a pet the owner's word and nobody else's.
+    fn pet_now(&mut self, now: u64) -> Result<(), Error> {
+        if self.pet_span == 0 || self.rearm.is_some() {
+            return Ok(());
+        }
+        if now - self.armed_at < self.pet_after || now - self.pet_origin >= self.pet_span {
+            return Ok(());
+        }
+        match self.owner.pet() {
+            Ok(readback) if readback.reset_observed() => {
+                self.armed_at = now;
+                self.last_now = now;
+                self.last_counter = readback.after.counter();
+            }
+            Ok(_) => self.rearm = Some(now),
+            Err(_) => return self.fail(Error::AccessDenied),
+        }
+        Ok(())
+    }
+    /// The session length the modem service may pet for, asked for once at
+    /// admission. Nothing may ask twice or change it while a session runs.
+    fn allow_modem_service(&mut self, span_ns: u64) -> Result<(), Error> {
+        if span_ns == 0
+            || span_ns > MODEM_SESSION_MAX_NS
+            || self.modem_span != 0
+            || self.modem_origin.is_some()
+        {
+            return Err(Error::InvalidArgs);
+        }
+        self.modem_span = span_ns;
+        Ok(())
+    }
+    fn borrow_modem_service(&mut self, now: u64) -> Result<Ticket, Error> {
+        if self.modem_span == 0 || !self.ready {
+            return Err(Error::NotSupported);
+        }
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let remaining = self.health(now)?;
+        self.reserve(Kind::ModemServe, now, MODEM_SERVE_BUDGET_NS, remaining)
     }
     fn borrow(&mut self, kind: Kind, now: u64, budget: u64) -> Result<Ticket, Error> {
         if !self.ready {
@@ -333,21 +435,11 @@ impl<R: Registers> Core<R> {
             return self.fail(Error::TimedOut);
         }
         // Return custody to the global guard. The actual WDT stays armed;
-        // no ENABLE write or disarm. Only a completed touch poll may pet.
+        // no ENABLE write or disarm. Only the kind in flight may pet, and only
+        // under the one rule in `pet_now`; a kind with no pet window returns
+        // without touching the hardware.
+        self.pet_now(now)?;
         self.active = None;
-        let touch = ticket.kind == Kind::TouchPoll && now - self.armed_at >= TOUCH_PET_AFTER_NS;
-        let wlfw = ticket.kind == Kind::WlfwDiscovery && !self.wlan_start_used;
-        if (touch || wlfw) && self.rearm.is_none() && now - self.origin < TOUCH_PET_SPAN_NS {
-            match self.owner.pet() {
-                Ok(readback) if readback.reset_observed() => {
-                    self.armed_at = now;
-                    self.last_now = now;
-                    self.last_counter = readback.after.counter();
-                }
-                Ok(_) => self.rearm = Some(now),
-                Err(_) => return self.fail(Error::AccessDenied),
-            }
-        }
         Ok(())
     }
     fn abandon(&mut self, ticket: Ticket) {
@@ -686,6 +778,25 @@ pub(super) fn borrow_rmtfs_snapshot()->Result<FiniteGuard,Error>{
 }
 pub(super) fn borrow_adsp_inventory() -> Result<FiniteGuard, Error> {
     borrow(Kind::AdspInventory, ADSP_INVENTORY_BUDGET_NS)
+}
+
+/// Allow a modem location session of `span_ns` for this boot, asked for once at
+/// admission from the value the image carries. The cap in
+/// [`MODEM_SESSION_MAX_NS`] is checked again here so a wrong device tree cannot
+/// feed the watchdog for longer than the phone has been agreed to run.
+pub(super) fn allow_modem_service(span_ns: u64) -> Result<(), Error> {
+    with_core(|core| core.allow_modem_service(span_ns))
+}
+
+/// One bounded step of the modem serve loop. Each step is its own borrow: the
+/// session is not one long ticket, because the hardware countdown is seconds and
+/// the session is minutes. What makes it a session is the pet rule - the steps
+/// feed the watchdog for `span_ns` from the first of them, and stop after it.
+/// If the loop stalls, the modem crashes or the holder dies, the steps stop and
+/// the phone resets within about 24 s, which is the measured stall-to-blank time.
+pub(super) fn borrow_modem_service() -> Result<FiniteGuard, Error> {
+    with_core(|core| core.borrow_modem_service(crate::time::now_ns()))
+        .map(|ticket| FiniteGuard { ticket, completed: false })
 }
 
 #[cfg(test)]
