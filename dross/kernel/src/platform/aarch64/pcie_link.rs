@@ -69,7 +69,7 @@ pub(super) fn resources(tree: &fdt::Fdt<'_>, text: &mut String, handles: &mut Ve
     // memory at the fixed measured placement (bus c0000000 -> CPU 6c0000000).
     // Device DMA stays behind the kernel-owned DART domain.
     for (name, base, size) in [("bar0rw", 0x6c1000000u64, 0x10000u64), ("tcm", 0x6c0000000, 0x1000000)] {
-        super::devices::delegate_mmio_window(base, size);
+        super::devices::delegate_posted_window(base, size);
         description.push_str(&format!("@{name}\n{name}-base {base}\n{name}-size {size}\n"));
         grants.push(Entry::with_rights(
             Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size })),

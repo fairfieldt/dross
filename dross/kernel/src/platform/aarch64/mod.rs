@@ -28,7 +28,7 @@ mod memory;
 pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
-pub use devices::{physical_dma_supported, resources as boot_resources};
+pub use devices::{physical_dma_supported, posted_mmio, resources as boot_resources};
 pub use gpu::{invalidate_translation as device_translation_invalidate, private_dma_budget};
 pub use gpu::timestamp as device_timestamp;
 use crate::{

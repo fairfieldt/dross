@@ -11,7 +11,7 @@ const DMA_BYTES: u64 = 1 << 20;
 /// attach first and a stall still leaves a trail.
 const START_NS: u64 = 12_000_000_000;
 /// Pause after announcing each early step (see `Bus::step`).
-const STEP_PAUSE_MS: u64 = 2000;
+const STEP_PAUSE_MS: u64 = 1000;
 
 pub(super) struct Window {
     view: Mapping,

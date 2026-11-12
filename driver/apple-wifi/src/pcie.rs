@@ -268,7 +268,7 @@ impl<B: Bus> Chip<'_, B> {
     }
     fn write(&mut self, addr: u32, value: u32) {
         if self.trace {
-            self.bus.step(&format!("write {addr:#x} = {value:#x}"));
+            log!(self.bus, "wifi:   write {addr:#x} = {value:#x}");
         }
         let off = self.window(addr);
         self.bus.reg_write32(off, value)
