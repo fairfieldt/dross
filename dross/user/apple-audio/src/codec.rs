@@ -264,13 +264,27 @@ pub fn tdm_config<A: Access>(io: &mut A, address: u8) -> Result<[u8; 5], Error> 
     }
     Ok(cfg)
 }
-/// Software shutdown -> mute (mode 1): powered with the DAC muted. There is
-/// deliberately no active-mode setter until the protection loop admits output.
+/// Software shutdown -> mute (mode 1): powered with the DAC muted.
 pub fn mute<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
     let mut c = Paged { io, address, page: 0, report: Report::default() };
     let p = c.update(PWR_CTRL, PWR_CTRL_MODE, PWR_CTRL_MUTE)?;
     let read = c.read(0, PWR_CTRL)?;
     if read != p || read & PWR_CTRL_MODE != PWR_CTRL_MUTE {
+        return Err(Error::Readback(0, PWR_CTRL, p, read));
+    }
+    Ok(read)
+}
+/// DVC 0xc9: digital volume at mute (0 dB is 0x00, 0.5 dB steps).
+pub const DVC_MUTE: u8 = 0xc9;
+/// Active mode with the digital volume at mute, so I/V sense runs while no
+/// sample can reach the speaker. Only the protected lease owner calls this.
+pub fn activate_digitally_muted<A: Access>(io: &mut A, address: u8) -> Result<u8, Error> {
+    let mut c = Paged { io, address, page: 0, report: Report::default() };
+    c.write(0, DVC, DVC_MUTE)?;
+    c.expect(0, DVC, DVC_MUTE)?;
+    let p = c.update(PWR_CTRL, PWR_CTRL_MODE, 0)?;
+    let read = c.read(0, PWR_CTRL)?;
+    if read != p || read & PWR_CTRL_MODE != 0 {
         return Err(Error::Readback(0, PWR_CTRL, p, read));
     }
     Ok(read)

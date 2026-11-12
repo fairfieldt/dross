@@ -12,7 +12,26 @@ use crate::{
 };
 use dross_abi::audio_cutoff as op;
 
-const RENEWALS: u64 = 4;
+/// Two renewals with the amplifiers muted, then three in active mode with
+/// the digital volume at mute, then a planned stop.
+const RENEWALS: u64 = 5;
+const MUTED_PERIODS: u64 = 2;
+/// RX fill: distinguishes "DMA never wrote" from "the line carried zeros".
+const FILL: i16 = 0x7f7f;
+/// Clean and invalidate the CPU cache over a DMA range (EL0 DC CIVAC, UCI set).
+fn civac(ptr: u64, len: u64) {
+    let mut at = ptr & !63;
+    while at < ptr + len {
+        unsafe { core::arch::asm!("dc civac, {0}", in(reg) at, options(nostack, preserves_flags)) };
+        at += 64;
+    }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+/// Active-mode sense must be live: every I/V channel neither untouched fill,
+/// nor saturated, nor flat zero across the whole capture.
+fn live(stats: &sense::Stats) -> bool {
+    (0..sense::CHANNELS).all(|c| stats.peak[c] < 32000 && stats.mean[c] != FILL as i32 && stats.peak[c] != 0)
+}
 /// 4096 frames at 48 kHz on the 24 MHz report counter.
 const PERIOD_TICKS: u64 = 4096 * 500;
 
@@ -137,8 +156,10 @@ impl Owner {
         };
         unsafe {
             core::ptr::write_bytes(tx.ptr as *mut u8, 0, tx_bytes);
-            core::ptr::write_bytes(rx.ptr as *mut u8, 0, rx_bytes);
+            core::slice::from_raw_parts_mut(rx.ptr as *mut i16, rx_bytes / 2).fill(FILL);
         }
+        civac(tx.ptr, tx_bytes as u64);
+        civac(rx.ptr, rx_bytes as u64);
         // Power, clocks and controllers while AP88 is low.
         if let Err(e) = self.power.ensure_on(apple_pmgr::Domain::AudioDma, sys::after_ms(500)) {
             return dross_rt::println!("audio-lease: AudioDma {e:?}");
@@ -315,6 +336,7 @@ impl Owner {
                     let continuous = k == 0 || counter.abs_diff(last_counter).abs_diff(PERIOD_TICKS) < 4_000;
                     last_counter = counter;
                     let slot = (k % sense::PERIODS as u64) * sense::PERIOD_BYTES;
+                    civac(rx.ptr + slot, sense::PERIOD_BYTES);
                     let samples = unsafe {
                         core::slice::from_raw_parts(
                             (rx.ptr + slot) as *const i16,
@@ -322,6 +344,10 @@ impl Owner {
                         )
                     };
                     let stats = sense::stats(samples);
+                    let untouched = samples.iter().filter(|&&v| v == FILL).count();
+                    // Refill so a later stale period is recognised, then clean it out.
+                    unsafe { core::slice::from_raw_parts_mut((rx.ptr + slot) as *mut i16, samples.len()).fill(FILL) };
+                    civac(rx.ptr + slot, sense::PERIOD_BYTES);
                     let mut gain_mask = 0u64;
                     let mut gain_values = [(0u8, 0u8); 4];
                     for (i, &(bus, address)) in AMPS.iter().enumerate() {
@@ -337,11 +363,18 @@ impl Owner {
                     let (started, completed) = sense::capture(anchor, k);
                     k += 1;
                     inp.submit(1);
-                    let ok = renewing && continuous && stats.is_some() && gain_mask == 15 && k <= RENEWALS;
+                    let active = k > MUTED_PERIODS;
+                    let sensed = stats.as_ref().is_some_and(|s| !active || live(s));
+                    let volume_muted = gain_values.iter().all(|&(dvc, _)| !active || dvc == codec::DVC_MUTE);
+                    let ok = renewing && continuous && sensed && volume_muted && gain_mask == 15 && k <= RENEWALS;
                     dross_rt::println!(
-                        "audio-lease: period {k} continuous={continuous} gains={gain_values:x?} mask={gain_mask:#x} sense={stats:?} margin={}ns",
+                        "audio-lease: period {k} active={active} continuous={continuous} untouched={untouched} gains={gain_values:x?} mask={gain_mask:#x} sense={stats:?} margin={}ns",
                         last_deadline as i64 - observed as i64
                     );
+                    if renewing && k <= RENEWALS && !(sensed && volume_muted) {
+                        say("sense not live or volume not at mute: no renewal, kernel cut follows");
+                        renewing = false;
+                    }
                     if ok {
                         let f = op::Feedback {
                             sequence: k,
@@ -355,6 +388,18 @@ impl Owner {
                             Ok(d) => {
                                 dross_rt::println!("audio-lease: renewed {k} deadline=+{}ns", d - observed);
                                 last_deadline = d;
+                                if k == MUTED_PERIODS {
+                                    for &(bus, address) in &AMPS {
+                                        let mut delay = |ms: u64| sleep(ms);
+                                        let mut a: (&mut i2c::Controller<DeviceRegisters>, &mut dyn FnMut(u64)) =
+                                            (&mut self.controllers[bus], &mut delay);
+                                        let mode = codec::activate_digitally_muted(&mut a, address);
+                                        dross_rt::println!("audio-lease: amp {address:#04x} active, volume at mute: {mode:x?}");
+                                        if mode.is_err() {
+                                            renewing = false;
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 dross_rt::println!("audio-lease: RENEW {k} refused {e:?}");

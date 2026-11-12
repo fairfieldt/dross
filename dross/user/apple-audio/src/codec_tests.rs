@@ -148,3 +148,16 @@ fn speaker_slots_follow_macaudio_masks() {
     assert_eq!([0x38, 0x39, 0x3b, 0x3c].map(|a| playback_slot(a).unwrap().0), [0, 2, 1, 3]);
     assert_eq!(idle_mask(0x39), None);
 }
+#[test]
+fn active_mode_is_only_entered_with_the_digital_volume_at_mute() {
+    let mut amp = Amp::new();
+    muted_init(&mut amp, 0x3b).unwrap();
+    amp.log.clear();
+    assert_eq!(activate_digitally_muted(&mut amp, 0x3b).unwrap(), 0x98);
+    assert_eq!(amp.log, [(0, DVC, DVC_MUTE), (0, PWR_CTRL, 0x98)]);
+    let mut stuck = Amp::new();
+    muted_init(&mut stuck, 0x3b).unwrap();
+    stuck.ignore = Some((0, DVC));
+    assert_eq!(activate_digitally_muted(&mut stuck, 0x3b), Err(Error::Readback(0, DVC, DVC_MUTE, 0)));
+    assert!(stuck.log.iter().all(|&(p, o, v)| (p, o) != (0, PWR_CTRL) || v & 7 != 0));
+}
