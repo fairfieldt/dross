@@ -3,6 +3,8 @@
 extern crate alloc;
 use dross_abi::Error;
 use std::sync::Arc;
+#[macro_export]
+macro_rules! println {($($t:tt)*)=>{std::println!($($t)*)};}
 #[path = "../../../dross/kernel/src/platform/aarch64/qcom_pas.rs"]
 mod qcom_pas;
 #[path = "../../../dross/kernel/src/platform/aarch64/qcom_scm_lock.rs"]
@@ -86,6 +88,12 @@ mod qcom_scm {
             panic!("SMC before qualification")
         }
         pub fn outcome(&self) -> Option<qcom_mdt::scm::Outcome> {
+            panic!("SMC before qualification")
+        }
+        pub fn state(&self) -> qcom_mdt::scm::State {
+            panic!("SMC before qualification")
+        }
+        pub fn last_response(&self) -> Option<qcom_mdt::scm::Response> {
             panic!("SMC before qualification")
         }
     }

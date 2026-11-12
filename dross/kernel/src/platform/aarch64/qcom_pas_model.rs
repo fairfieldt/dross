@@ -89,9 +89,12 @@ pub fn execute(ops: &mut impl Operations, plan: &Plan, metadata_address: u64) ->
     if returned(ops.call(Request::Probe64)?)?[0] != 1 {
         return Err(Error::NotSupported);
     }
-    if returned(ops.call(Request::Supported)?)?[0] != 1 {
-        return Err(Error::NotSupported);
-    }
+    // Fixed ZAP13 follows the actual Adreno path: R11 trusted PIL and Linux
+    // adreno_gpu -> qcom_mdt_load issue InitImage directly after convention
+    // admission. Neither uses the generic PAS_IS_SUPPORTED command7, which
+    // this board definitively returned0 for before any InitImage. Preserve
+    // actual Init/MemSetup/Auth result checks; never synthesize support/auth.
+    // Source C comparison: results/oneplus-6/port-20261111/graphics/pas-zap-r11-oracle-after.log.
     if returned(ops.call(Request::InitImage {
         metadata_address,
         metadata_bytes: plan.metadata.len() as u64,

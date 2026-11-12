@@ -59,8 +59,8 @@ impl pas::Operations for Ops {
         Ok(Outcome::Returned { results: [result, 0, 0] })
     }
     fn stage(&mut self, plan: &Plan) -> Result<(), Error> {
-        assert_eq!(self.calls.len(), 4);
-        assert!(matches!(self.calls[3], Request::MemSetup { image_bytes: 4096 }));
+        assert_eq!(self.calls.len(), 3);
+        assert!(matches!(self.calls[2], Request::MemSetup { image_bytes: 4096 }));
         assert_eq!(plan.segments[0].destination, 0x8c415000);
         self.stage = true;
         Ok(())
@@ -105,7 +105,6 @@ fn fixed_order_uses_parsed_footprint_and_authenticates_after_staging() {
         o.calls,
         [
             Request::Probe64,
-            Request::Supported,
             Request::InitImage { metadata_address: 0x91000000, metadata_bytes: 6684 },
             Request::MemSetup { image_bytes: 4096 },
             Request::AuthAndReset
@@ -119,7 +118,7 @@ fn unavailable_convention_and_memsetup_rejection_never_stage() {
     assert_eq!(pas::execute(&mut o, &p, 0x91000000), Err(Error::NotSupported));
     assert_eq!(o.calls.len(), 1);
     assert!(!o.stage);
-    for fail in 2..=4 {
+    for fail in 2..=3 {
         let mut o = Ops { fail: Some(fail), ..Default::default() };
         assert_eq!(pas::execute(&mut o, &p, 0x91000000), Err(Error::AccessDenied));
         assert_eq!(o.calls.len(), fail);
@@ -129,7 +128,7 @@ fn unavailable_convention_and_memsetup_rejection_never_stage() {
 #[test]
 fn signature_rejection_is_not_reported_as_authenticated() {
     let p = pas::validate_elf(&image()).unwrap();
-    let mut o = Ops { fail: Some(5), ..Default::default() };
+    let mut o = Ops { fail: Some(4), ..Default::default() };
     assert_eq!(pas::execute(&mut o, &p, 0x91000000), Err(Error::AccessDenied));
     assert!(o.stage);
     assert!(!o.completed);
@@ -141,5 +140,5 @@ fn watchdog_handoff_failure_cannot_be_reported_as_auth_success() {
     let mut o = Ops { hook_fail: true, ..Default::default() };
     assert_eq!(pas::execute(&mut o, &p, 0x91000000), Err(Error::AccessDenied));
     assert!(o.stage && o.completed);
-    assert_eq!(o.calls.len(), 5);
+    assert_eq!(o.calls.len(), 4);
 }
