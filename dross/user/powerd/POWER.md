@@ -206,6 +206,32 @@ Snapshot64, Watch88 and private SPQ1 bytes stay unchanged. The query adds no lid
 event, wake/sleep policy, automatic close action or public UI. See
 `tools/lidcheck/README.md` for CPU gates and the separate physical gate.
 
+## Restart, power-off and the power button
+
+`reboot CHANNEL` or `poweroff CHANNEL` in init.conf names the channel whose other
+end powerd holds as `system`. When the session ends, init drains graphics (an
+AGX owner stays running; the machine resets it), finishes the disks with
+`sys::system_prepare_exit` (SYSTEM_EXIT with prepare 1: log flush and Unix
+unmount, then return), and sends one 32-byte `PSRQ` (restart) or `PSOQ`
+(power-off) request. powerd sends `SRQ1` or `SOQ1` on its `smc-system` route to
+the SMC owner's `restart` endpoint, which runs Linux macsmc-reboot's sequence:
+MBSE metadata, then `rest`, `phra` or `offw`, `off1`. powerd takes one request
+per boot and then stops sending SMC commands. If the machine is still running
+2 s after an acknowledgement, or the request fails, init's ordinary
+`SYSTEM_EXIT` follows. Linux also writes PMU boot-stage and shutdown-flag cells;
+those are not written here.
+
+With `events` on both the SMC owner and powerd, the owner enables notifications
+(`NTAP=1`), keeps every notification that arrives during a command, and sends
+power button (0x7201, data1 0x01 or 0x06) and lid (0x7203) events as four bytes.
+powerd logs them, and a button press sends `done` once on its `session` route;
+init's `require` on that channel then runs the configured power action. powerd
+also logs the battery percentage, charger and charging state when they change.
+
+`aarch64/apple/build-power-test.py` builds the four-process J413 graph used on
+hallow (`--action reboot|poweroff|kernel`, `--button`); run it with `run.py
+--runtime N`, adding `--power-off` for a power-off.
+
 ## Coordination boundary
 
 `coordinator::Plan` holds up to16 distinct owners with separate quiesce/resume

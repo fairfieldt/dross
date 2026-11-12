@@ -236,7 +236,7 @@ fn unknown_or_busy_inherited_state_gets_no_write() {
     }
 }
 #[test]
-fn passive_mode_and_fifo_inventory_does_not_relax_the_observed_status_refusal() {
+fn measured_idle_status_initializes_and_is_written_back_unchanged() {
     let fake = Fake::new();
     {
         let mut h = fake.0.borrow_mut();
@@ -250,11 +250,23 @@ fn passive_mode_and_fifo_inventory_does_not_relax_the_observed_status_refusal() 
     assert_eq!(snapshot.fifo_counts, 0x01020304);
     assert_eq!(snapshot.slave_address_control, 0x60000038);
     assert!(fake.0.borrow().writes.is_empty());
-    let fault = controller
+    controller
         .initialize(pins_ready().validate(Bus::I2c1).unwrap())
-        .unwrap_err();
-    assert_eq!(fault.kind, Kind::UnknownState);
-    assert!(fake.0.borrow().writes.is_empty());
+        .unwrap();
+    assert!(fake.0.borrow().writes.contains(&(i2c::STATUS, 0x10106)));
+}
+#[test]
+fn unnamed_status_bits_beside_the_idle_line_state_still_refuse() {
+    for extra in [1 << 0, 1 << 3, 1 << 31] {
+        let fake = Fake::new();
+        fake.0.borrow_mut().status = 0x10106 | extra;
+        let mut controller = Controller::new(Bus::I2c1, fake.clone());
+        let fault = controller
+            .initialize(pins_ready().validate(Bus::I2c1).unwrap())
+            .unwrap_err();
+        assert_eq!(fault.kind, Kind::UnknownState);
+        assert!(fake.0.borrow().writes.is_empty());
+    }
 }
 #[test]
 fn failed_passive_mode_or_fifo_read_stops_before_any_controller_or_codec_write() {

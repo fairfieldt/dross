@@ -2002,11 +2002,26 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
             r.check(Kind::System, 0, 1)?;
+            if a[2] > 1 {
+                return Err(Error::InvalidArgs);
+            }
             #[cfg(feature = "apple-restart-qualification")]
-            crate::power::off(a[1] == 0);
+            {
+                if a[2] == 1 {
+                    return Err(Error::NotSupported);
+                }
+                crate::power::off(a[1] == 0);
+            }
             #[cfg(not(feature = "apple-restart-qualification"))]
             {
                 crate::log_ring::flush();
+                // Prepare only: the disks finish, and the caller asks a platform service to restart or power off.
+                if a[2] == 1 {
+                    println!("system: {} finished the disks before a platform power action", p.name);
+                    crate::supervisor::unmount();
+                    crate::log_ring::flush();
+                    return Ok(0);
+                }
                 println!("system: exit requested by {} with code {}", p.name, a[1]);
                 crate::supervisor::unmount();
                 crate::power::off(a[1] == 0)
