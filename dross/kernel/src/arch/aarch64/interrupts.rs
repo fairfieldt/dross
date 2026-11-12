@@ -46,6 +46,9 @@ extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
     match kind {
         IRQ => crate::irq::dispatch(),
         FIQ if crate::irq::urgent_fiq_context(f.pstate)=>{
+            #[cfg(feature="apple-urgent-low-qualification")]
+            crate::board::audio_cutoff::urgent::capture(f.pc, f.pstate,
+                crate::cpu::this().cutoff_active.load(core::sync::atomic::Ordering::Relaxed));
             crate::irq::dispatch_fiq_urgent();
             return; // No scheduler/preemption while an interrupted EL1 lock is held.
         }

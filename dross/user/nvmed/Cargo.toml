@@ -8,6 +8,7 @@ license = "MIT"
 native = ["dross-rt/runtime"]
 
 [dependencies]
+sha2 = { version = "0.10.9", default-features = false }
 fdt = "0.1.5"
 dross-abi = { path = "../../abi" }
 dross-rt = { path = "../rt", default-features = false }
