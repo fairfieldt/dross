@@ -110,3 +110,9 @@ requester profile and original two-second deadline are unchanged. Wrong epoch/
 route cases deliberately substitute only the private proof after actual Broker
 seal. These checks qualify code ordering, refusal and retention, not native AGX
 startup, firmware timing, mailbox writes or platform reset.
+
+Independent requester spy guests run the exact fixed client with a peer that
+never replies: positive must publish exactly one correlated request after5s,
+control must publish zero messages, and both retain their channel and Process
+beyond the full response window. This checks IPC silence independently of init
+inventory refusal or an unavailable owner.

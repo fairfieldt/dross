@@ -2,7 +2,7 @@
 """Five-ELF AGX qualification CPU substitutions; never a physical packet."""
 import argparse,hashlib,importlib.util,json,os,selectors,subprocess,tarfile,time
 from pathlib import Path
-CASES=['held','held-control','reset','reset-control','readiness-timeout','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','extra-resource','extra-owner','missing-profile','smc-failure','smc-late']
+CASES=['requester-spy-control','requester-spy-positive','held','held-control','reset','reset-control','readiness-timeout','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','extra-resource','extra-owner','missing-profile','smc-failure','smc-late']
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
@@ -98,13 +98,14 @@ debug=0
                     try:status=child.wait(timeout=3)
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
                     selector.close()
-            text=output.decode(errors='replace');precommit=case in ['held-control','reset-control','readiness-timeout','owner-death','extra-resource','extra-owner','missing-profile']
+            text=output.decode(errors='replace');precommit=case.startswith('requester-spy-') or case in ['held-control','reset-control','readiness-timeout','owner-death','extra-resource','extra-owner','missing-profile']
             expected={'held':'ResetHeld','reset':'CommandAcknowledged','readiness-timeout':'Unsupported','owner-death':'Busy','extra-resource':'Unsupported','extra-owner':'Unsupported','missing-profile':'Unsupported'}.get(case)
             checks={'verdict':f'AGX qualification CPU: {case} PASS;'in text,'exit0':(exited and status==0) if a.kernel_mode=='normal' else (retained and not exited and status in [-15,0]),'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'commit_scope':('init: irreversible terminal epoch committed'in text)==(not precommit),'actuator_eligibility':('fixed SMC request eligible'in text)==(case in ['reset','smc-failure','smc-late'])}
             if expected:checks['private_status']=f'status: {expected}'in text
             if case not in ['reset']:checks['no_successful_command_claim']='status: CommandAcknowledged'not in text
             if case not in ['held']:checks['no_held_claim']='status: ResetHeld'not in text
             if case.endswith('control'):checks['actual_client_no_ipc']='terminal client: no-request control; sole channel retained; zero terminal IPC'in text
+            if case.startswith('requester-spy-'):checks['direct_control_ipc_count']=f'control IPC={int(case=="requester-spy-positive")}; peer open; no reply synthesized'in text
             checks['kernel_identity']=(('DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1'in text)==(a.kernel_mode=='normal')) and (('DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED'in text)==(a.kernel_mode=='restart-qualification'))
             manifest['guests'].append({'case':case,'cpus':cpus,'command':cmd,'checks':checks,'status':status,'seconds':time.monotonic()-start,'log_sha256':sha(log),'bundle_sha256':sha(bundle)});save();print(case,cpus,checks,flush=True)
             if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)

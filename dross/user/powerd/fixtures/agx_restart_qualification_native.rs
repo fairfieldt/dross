@@ -211,6 +211,54 @@ fn agx(mut b: Bootstrap) -> i32 {
     core::mem::forget((broker, endpoint, b));
     park();
 }
+fn requester_spy(b: &Bootstrap, system: Handle, case: &str) -> ! {
+    let control = case == "requester-spy-control";
+    let (peer, client) = sys::channel_create().unwrap();
+    let mut seed = Builder::default()
+        .handle("control", client)
+        .value("qualification-profile", "agx-five-elf-v1");
+    if control {
+        seed = seed.value("qualification-mode", "no-request-control");
+    }
+    let started = sys::clock();
+    let child = bootstrap::spawn(
+        b.handle("module/requester").unwrap(),
+        "actual-terminal-client",
+        seed,
+        u64::MAX,
+    )
+    .unwrap();
+    let until = sys::after_ms(8100);
+    let mut messages = 0;
+    while sys::clock() < until {
+        let mut bytes = [0; 32];
+        match sys::channel_read(peer, &mut bytes, &mut [], sys::after_ms(20).min(until)) {
+            Ok((n, 0)) => {
+                assert!(!control, "no-request control sent IPC");
+                assert_eq!(messages, 0, "request replay");
+                let now = sys::clock();
+                let r = retained::decode(&bytes[..n], 0, Route::Control).unwrap();
+                assert_eq!(r.epoch, 1);
+                assert!(retained::current(r, now));
+                assert!(now >= started + 5_000_000_000);
+                messages += 1;
+            }
+            Err(Error::TimedOut | Error::ShouldWait) => {}
+            other => panic!("spy peer must remain retained {other:?}"),
+        }
+        assert_eq!(sys::process_wait(child, 0), Err(Error::TimedOut));
+    }
+    assert_eq!(messages, usize::from(!control));
+    assert!(matches!(
+        sys::channel_read(peer, &mut [0; 32], &mut [], 0),
+        Err(Error::TimedOut | Error::ShouldWait)
+    ));
+    dross_rt::println!(
+        "AGX qualification CPU: {case} PASS; actual client retained; control IPC={messages}; peer open; no reply synthesized"
+    );
+    sys::log_written();
+    sys::system_exit(system, 0)
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     match b.value("program") {
@@ -222,6 +270,9 @@ fn main(boot: Handle) -> i32 {
     let case = text(b.handle("module/case").unwrap());
     let case = case.trim();
     let system = b.handle("resource/system").unwrap();
+    if case.starts_with("requester-spy-") {
+        requester_spy(&b, system, case);
+    }
     let own = b.handle("module/model").unwrap();
     let reset = !case.starts_with("held");
     let control = case.ends_with("control");
