@@ -233,8 +233,76 @@ static struct sk_buff *ath10k_wmi_alloc_skb(struct ath10k *ar,u32 len){
 wmi_source+=function_source(wtlv_c,'ath10k_wmi_tlv_put_host_mem_chunks')+'\n'
 wmi_source+=function_source(wtlv_c,'ath10k_wmi_tlv_op_gen_init')+'\n'
 write('wmi-source.h',wmi_source)
+
+# Scan start-up commands: the real TLV generators for regdomain, channel list,
+# vdev create and start scan, with ath10k_wmi_start_scan_init/put helpers.
+wmi_c=(ref/'drivers/net/wireless/ath/ath10k/wmi.c').read_text()
+core_h=(ref/'drivers/net/wireless/ath/ath10k/core.h').read_text()
+scan_source='''#include <linux/compat.h>
+#include <stdbool.h>
+typedef uint64_t dma_addr_t;
+#define BIT(n) (1u<<(n))
+#define __cpu_to_le32(x) (x)
+#define __cpu_to_le16(x) (x)
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define roundup(x,y) ((((x)+((y)-1))/(y))*(y))
+#define ath10k_dbg(...) do{}while(0)
+#define ERR_PTR(n) ((void *)(intptr_t)(n))
+#define ETH_ALEN 6
+#define IEEE80211_CHAN_RADAR (1<<3)
+static void ether_addr_copy(u8 *d,const u8 *s){memcpy(d,s,6);}
+'''
+scan_source+=defines(wmi_h,r'WMI_HOST_SCAN_\w+|WLAN_SCAN_PARAMS_\w+|WMI_SCAN_FLAG_PASSIVE|WMI_SCAN_CHAN_STAT_EVENT|WMI_SCAN_FILTER_PROBE_REQ|WMI_CHAN_FLAG_\w+')
+scan_source+=defines(wtlv_h,r'WMI_TLV_CMD|WMI_TLV_EV|WMI_TLV_MGMT_RX_NUM_RSSI')
+scan_source+=defines(core_h,r'ATH10K_SCAN_ID|ATH10K_DEFAULT_NOISE_FLOOR')
+for name in ['wmi_phy_mode','wmi_scan_event_type','wmi_scan_priority','wmi_vdev_type','wmi_vdev_subtype']:
+    scan_source+=enum_source(wmi_h,name)+'\n'
+for name in ['wmi_tlv_grp_id','wmi_tlv_cmd_id','wmi_tlv_event_id','wmi_tlv_tag']:
+    scan_source+=enum_source(wtlv_h,name)+'\n'
+for name in ['wmi_mac_addr','wmi_ssid_arg','wmi_bssid_arg','wmi_start_scan_arg','wmi_start_scan_common','wmi_ssid','wmi_channel','wmi_channel_arg','wmi_scan_chan_list_arg','wmi_vdev_create_cmd','wmi_scan_event']:
+    scan_source+=struct_source(wmi_h,name)+'\n'
+for name in ['wmi_tlv','wmi_tlv_start_scan_cmd','wmi_tlv_scan_chan_list_cmd','wmi_tlv_pdev_set_rd_cmd','wmi_tlv_mgmt_rx_ev']:
+    scan_source+=struct_source(wtlv_h,name)+'\n'
+scan_source+='''
+struct sk_buff {unsigned char *data;unsigned len;};
+struct ieee80211_channel {u32 flags;};
+struct wiphy {int unused;};
+struct ieee80211_hw {struct wiphy *wiphy;};
+struct ath10k {struct ieee80211_hw *hw;};
+static struct ieee80211_channel *ieee80211_get_channel(struct wiphy *w,int f){(void)w;(void)f;return NULL;}
+enum wmi_dfs_region {WMI_UNINIT_DFS_DOMAIN=0};
+static struct sk_buff *ath10k_wmi_alloc_skb(struct ath10k *ar,u32 len){
+    (void)ar;u32 round_len=(len+3)&~3u;struct sk_buff *skb=calloc(1,sizeof(*skb));
+    skb->data=calloc(1,round_len);skb->len=round_len;return skb;}
+'''
+def definition(text,name):
+    # The definition (not a prototype or call): optional return-type line, then
+    # name(...) and an opening brace; braces matched to the end.
+    m=re.search(r'^(?:[A-Za-z_][^\n;{}()]*\n)?[A-Za-z_][^\n;{}]*?\b'+name+r'\([^;{}]*?\)\s*\{',text,re.M)
+    depth=1;end=m.end()
+    while depth:
+        depth+=(text[end]=='{')-(text[end]=='}');end+=1
+    body=text[m.start():end]
+    return body if body.startswith('static') else 'static '+body
+for name in ['ath10k_wmi_start_scan_verify','ath10k_wmi_put_start_scan_common','ath10k_wmi_start_scan_init','ath10k_wmi_put_wmi_channel']:
+    scan_source+=definition(wmi_c,name)+'\n'
+for name in ['ath10k_wmi_tlv_op_gen_pdev_set_rd','ath10k_wmi_tlv_op_gen_scan_chan_list','ath10k_wmi_tlv_op_gen_vdev_create','ath10k_wmi_tlv_op_gen_start_scan']:
+    scan_source+=function_source(wtlv_c,name)+'\n'
+write('scan-source.h',scan_source)
+# ath regulatory tables (regd_common.h), as ath_regd_init reads them.
+athdir=ref/'drivers/net/wireless/ath'
+regd_h=(athdir/'regd.h').read_text()
+regd_common=(athdir/'regd_common.h').read_text()
+ath_h=(athdir/'ath.h').read_text()
+regd_source='#include <linux/compat.h>\n'
+regd_source+=defines(regd_h,r'NO_CTL|SD_NO_CTL|CTRY_DEFAULT|CTRY_DEBUG|COUNTRY_ERD_FLAG|WORLDWIDE_ROAMING_FLAG|WORLD_SKU_MASK|WORLD_SKU_PREFIX')
+regd_source+=enum_source(regd_h,'ctl_group')+'\n'+struct_source(regd_h,'country_code_to_enum_rd')+'\n'
+regd_source+=enum_source(regd_h,'CountryCode')+'\n'
+regd_source+=struct_source(ath_h,'reg_dmn_pair_mapping')+'\n'
+regd_source+=regd_common[regd_common.index('enum EnumRd {'):regd_common.rindex('#endif')]
+write('regd-source.h',regd_source)
 ath=ref/'drivers/net/wireless/ath/ath10k'
-command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),'-o',str(out/'source-fixture')]
+command=['cc','-std=gnu11','-O2','-I',str(shim),'-I',str(ath),str(ref/'drivers/soc/qcom/qmi_encdec.c'),str(ath/'qmi_wlfw_v01.c'),str(HERE/'source_fixture.c'),str(HERE/'transport_fixture.c'),str(HERE/'ce_fixture.c'),str(HERE/'snoc_fixture.c'),str(HERE/'wmi_fixture.c'),str(HERE/'scan_fixture.c'),str(HERE/'regd_fixture.c'),'-o',str(out/'source-fixture')]
 subprocess.run(command,check=True)
 with (out/'vectors.txt').open('w') as f:subprocess.run([str(out/'source-fixture')],stdout=f,check=True)
 print(out/'vectors.txt')

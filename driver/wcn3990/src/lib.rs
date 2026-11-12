@@ -40,6 +40,8 @@ pub mod config;
 pub mod snoc;
 pub mod htc;
 pub mod wmi;
+pub mod wmi_scan;
+pub mod ath_regd;
 pub mod fifo;
 pub mod glink;
 pub mod glink_edge;
