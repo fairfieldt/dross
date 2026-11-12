@@ -173,12 +173,13 @@ impl KernelRegisters {
             }
             Block::Gcc => {
                 let page = offset & !4095;
+                // 0x17000: GENI SE4 (speaker amplifier) branches and RCG, read only.
                 if ![
-                    0, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000, 0x8a000,
-                    0x8c000,
+                    0, 0x17000, 0x18000, 0x34000, 0x38000, 0x44000, 0x52000, 0x71000, 0x77000, 0x82000,
+                    0x8a000, 0x8c000,
                 ]
                 .contains(&page)
-                    || write && (page == 0 || page == 0x18000)
+                    || write && (page == 0 || page == 0x17000 || page == 0x18000)
                 {
                     return Err(common::Error::Mapping);
                 }

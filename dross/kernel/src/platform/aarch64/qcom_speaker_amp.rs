@@ -129,7 +129,8 @@ pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
         return false;
     }
     let end = base.checked_add(bytes).unwrap_or(u64::MAX);
-    PADS.iter().map(|&p| (p, 4096)).chain([(SE, 0x4000)]).any(|(p, n)| base < p + n && end > p)
+    // GCC 0x117000 holds the SE4 branches and RCG the kernel reads.
+    PADS.iter().map(|&p| (p, 4096)).chain([(SE, 0x4000), (0x117000, 4096)]).any(|(p, n)| base < p + n && end > p)
 }
 
 /// GENI4 register access with a fixed allowlist: the controller set-up the
