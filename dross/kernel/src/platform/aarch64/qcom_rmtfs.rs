@@ -473,3 +473,5 @@ pub(crate) fn seal(
     pending.attempt.owners(copy_deadline)?;
     Ok(pending)
 }
+
+#[path="qcom_rmtfs_attachment.rs"]pub(crate) mod attachment;

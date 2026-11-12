@@ -145,6 +145,12 @@ impl Endpoint {
     pub fn state(&self) -> State {
         self.state
     }
+    /// All outgoing intents received their actual matching command6/14. This
+    /// is GLINK completion, not a QMI/media ACK or permission to reclaim memory.
+    pub fn tx_drained(&self)->bool{
+        self.state==State::Open&&!self.intent_requested&&self.remote_intents.iter().all(|i|!i.in_use)
+    }
+
     pub fn begin(&mut self) -> Result<Vec<u8>> {
         if self.state != State::New {
             return Err(Error::Correlation);

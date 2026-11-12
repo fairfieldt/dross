@@ -1,9 +1,11 @@
 # Fixed trusted publisher126/127
 
-The kernel source integrates two fixed calls. Native hardware qualification of
-this bind/seal path is pending. Earlier NV feasibility measured1568 fixed reads,
-safe stop and Vec cleanup in256794792ns on handset3563e30d; it did not measure
-these Memory owners, kernel allocation/copy, publication or cleanup costs.
+Native bind/seal passed on handset3563e30d:1568 fixed reads, actual Memory
+staging, kernel private copies, publication and backing/source cleanup completed
+in282535729ns. See `results/oneplus-6/port-20261111/rmtfs-seal-2/`.
+This is trusted user-publisher content attestation, not kernel per-CDB proof.
+The genuine RMTFS/RFSA attachment is integrated for software qualification;
+physical shared-buffer/service readiness remains unqualified.
 
 126 `rmtfs_publisher_bind(grant, ufs_lease, ufs_domain,0,0,0) -> issuer`
 

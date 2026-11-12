@@ -37,13 +37,6 @@ test = false
 bench = false
 
 [[bin]]
-name = "qcom-wlfw-discovery-check"
-path = "src/wlfw_discovery_check.rs"
-required-features = ["native"]
-test = false
-bench = false
-
-[[bin]]
 name = "qcom-mss-start-check"
 path = "src/mss_start_check.rs"
 required-features = ["native"]

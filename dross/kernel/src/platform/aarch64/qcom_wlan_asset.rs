@@ -3,6 +3,7 @@ use crate::memory::Memory;
 use alloc::sync::Arc;
 use dross_abi::Error;
 use wcn3990::wlan_asset::{self, ImmutableSource, Verified};
+#[derive(Clone)]
 pub(super) struct Module {
     memory: Arc<Memory>,
 }
@@ -31,3 +32,7 @@ pub(super) fn verify(memory: Arc<Memory>) -> Result<Asset, Error> {
         _ => Error::AccessDenied,
     })
 }
+
+// SAFETY: derived Module::clone clones only the identical Arc<Memory>; no byte
+// source, immutable property or logical size is selected during cloning.
+unsafe impl wlan_asset::ImmutableClone for Module {}

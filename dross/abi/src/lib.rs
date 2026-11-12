@@ -32,7 +32,7 @@ pub mod sys {
     /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
     /// Status only; the authenticated session remains kernel-owned until reset.
     pub const MSS_START: u64 = 122;
-    /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE,0,0,0,0) -> session.
+    /// (exact WlfwDiscovery WRITE, immutable exact OEM wlanmdsp READ/noWRITE, sealedBacking READ|WRITE,0,0,0) -> session.
     /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
     pub const WLFW_DISCOVER:u64=123;
     /// (exact AdspInventory resource READ,0,0,0,0,0) -> one readonly copied page.

@@ -25,3 +25,5 @@ impl From<wcn3990::Error> for Error {
         Self::Wire(e)
     }
 }
+
+pub mod service;

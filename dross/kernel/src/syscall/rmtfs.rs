@@ -16,7 +16,7 @@ pub(super) struct ReservedInputs {
     finished: bool,
 }
 impl ReservedInputs {
-    fn reserve(
+    pub(super) fn reserve(
         process: &Arc<Process>,
         table: &mut HandleTable,
         ids: &[u32],

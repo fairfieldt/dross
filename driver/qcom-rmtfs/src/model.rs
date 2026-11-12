@@ -31,6 +31,15 @@ struct Segment {
     offset: usize,
     bytes: Vec<u8>,
 }
+impl Drop for Segment {
+    fn drop(&mut self) {
+        for b in &mut self.bytes {
+            unsafe { core::ptr::write_volatile(b, 0) }
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
 enum Change {
     Open(Token),
     Close(Token),
@@ -81,6 +90,9 @@ impl Committed {
     }
     pub fn bytes(&self) -> &[u8] {
         &self.response
+    }
+    pub fn into_parts(self) -> (Ticket, Vec<u8>) {
+        (self.ticket, self.response)
     }
 }
 pub struct Model {
@@ -153,6 +165,36 @@ impl Model {
             Phase::Idle => Ok(()),
             Phase::Uncertain => Err(Error::Uncertain),
             _ => Err(Error::Busy),
+        }
+    }
+    /// Validate caller/transaction/ranges BEFORE a hardware adapter reads an
+    /// IOVEC's shared payload. This returns geometry, never memory authority.
+    pub fn io_plan(&self, peer: Address, bytes: &[u8]) -> Result<Option<(Plan, Direction)>> {
+        self.ready()?;
+        if peer != self.peer {
+            return Err(Error::Correlation);
+        }
+        let request = wire::parse(bytes)?;
+        if let Some(last) = &self.last {
+            if request.transaction == last.transaction {
+                if bytes != last.request || last.replies >= REPLIES {
+                    return Err(Error::Correlation);
+                }
+                if let Some(t) = last.dependency {
+                    self.live(t)?;
+                }
+            } else if self.seen[request.transaction as usize / 8] & (1 << (request.transaction % 8)) != 0 {
+                return Err(Error::Correlation);
+            }
+        } else if self.seen[request.transaction as usize / 8] & (1 << (request.transaction % 8)) != 0 {
+            return Err(Error::Correlation);
+        }
+        match request.operation {
+            Operation::Io { caller, direction, entries, .. } => {
+                self.token(caller)?;
+                Ok(Some((Plan::new(self.geometry, &entries, direction == Direction::Write)?, direction)))
+            }
+            _ => Ok(None),
         }
     }
     pub fn prepare(&mut self, peer: Address, bytes: &[u8], shared: &[u8]) -> Result<Prepared> {

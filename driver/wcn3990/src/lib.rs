@@ -52,3 +52,5 @@ pub mod rfs_request;
 
 // Temporary bounded dependency-evidence provider; no backing/storage access.
 pub mod rmtfs_negative;
+
+pub mod file_service;

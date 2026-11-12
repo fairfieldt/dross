@@ -292,6 +292,7 @@ pub(super) fn start(
     mba: Arc<Memory>,
     bundle: Arc<Memory>,
 ) -> Result<(), Error> {
+    if wlfw::rfsa::transaction_busy(){return Err(Error::Busy)}
     // The backend repeats authority validation before lease/QMP observation.
     // Rights are checked by the syscall boundary; Resource itself stores none.
     if authority.kind != crate::resource::Kind::MssStart {
@@ -492,8 +493,10 @@ fn with_glink<T>(
     epoch: u64,
     operation: impl FnOnce(&mut Glink) -> wcn3990::Result<T>,
 ) -> Result<T, Error> {
-    let mut retained = RETAINED.lock();
-    let session = retained.as_mut().ok_or(Error::NotSupported)?;
+    if wlfw::rfsa::transaction_busy(){return Err(Error::Busy)}
+    let mut retained=RETAINED.lock();
+    if wlfw::rfsa::transaction_busy(){return Err(Error::Busy)}
+    let session=retained.as_mut().ok_or_else(||if wlfw::rfsa::transaction_busy(){Error::Busy}else{Error::NotSupported})?;
     if session.epoch != epoch {
         return Err(Error::AccessDenied);
     }

@@ -69,7 +69,7 @@ fn entry_rights(p: &Arc<Process>, id: u32, rights: u32) {
 #[test]
 fn model() {
     let case = std::env::var("RMTFS_CASE").unwrap();
-    let (p, ids) = setup(if case == "allocation" { 1 << 20 } else { 64 << 20 });
+    let (p, ids) = setup(if case == "allocation" { 1 << 20 } else if case.starts_with("claim-") && case!="claim-no-budget" {256<<20} else {64<<20});
     let data = Resource { kind: Kind::RmtfsPublisher, base: 1, size: 1 };
     assert!(matches!(data.sub(1, 1), Err(Error::AccessDenied)));
     if case == "guard-admission-fail" {
@@ -340,6 +340,7 @@ fn model() {
         return;
     }
     let out = sealed(&p, args).unwrap() as u32;
+    if case.starts_with("claim-")||case=="wlfw-boundary"{claim_case(&p,out,&case);return;}
     assert_eq!(crate::memory::READS.load(Acquire), 98);
     for h in &args[..5] {
         assert!(p.handles.lock().get(*h as u32).is_err());
@@ -359,4 +360,43 @@ fn model() {
     drop(closed);
     assert_eq!(crate::memory::DIRTY_FREES.load(Acquire), 0);
     assert_eq!(wdt::FAULTS.load(Acquire), 0);
+}
+
+fn discovery_arguments(p:&Arc<Process>,backing:u32)->[u64;6]{
+ let mut t=p.handles.lock();let a=t.insert(Entry::with_rights(Object::Resource(Arc::new(Resource{kind:Kind::WlfwDiscovery,base:1,size:1})),rights::WRITE)).unwrap();let w=t.insert(Entry::with_rights(Object::Memory(Memory::fixture_module(3039232)),rights::READ)).unwrap();[a as u64,w as u64,backing as u64,0,0,0]
+}
+fn claim_case(p:&Arc<Process>,out:u32,case:&str){
+ use crate::board::{qcom_mss_session as mss,qcom_rmtfs::attachment::{self,Claim},qcom_wlfw::Acquisition};
+ let backing={let t=p.handles.lock();let Object::RmtfsBacking(b)=&t.get(out).unwrap().object else{panic!()};b.clone()};
+ let args=discovery_arguments(p,out);
+ if case=="wlfw-boundary"{
+  for i in 3..6{let mut bad=args;bad[i]=1;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::InvalidArgs)));}
+  for i in 0..3{let mut bad=args;bad[i]=1u64<<40;assert!(matches!(super::wlfw::inputs(p,bad),Err(Error::BadHandle)));}
+  let mut same=args;same[2]=same[1];assert!(matches!(super::wlfw::inputs(p,same),Err(Error::InvalidArgs)));
+  entry_rights(p,args[0]as u32,rights::READ);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,args[0]as u32,rights::WRITE);
+  entry_rights(p,args[1]as u32,rights::READ|rights::WRITE);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,args[1]as u32,rights::READ);
+  entry_rights(p,out,rights::READ);assert!(super::wlfw::inputs(p,args).is_err());entry_rights(p,out,rights::READ|rights::WRITE|rights::DUPLICATE);
+  let input=super::wlfw::inputs(p,args).unwrap();assert!(p.handles.lock().get(out).is_err());drop(input);assert!(p.handles.lock().get(out).is_ok());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;
+ }
+ if case=="claim-unready"{driver::fixture_ready(&backing,false)}if case=="claim-unsealed"{driver::fixture_unsealed(&backing)}
+ let foreign=Process::fixture(256<<20);let process=if case=="claim-foreign"{&foreign}else{p};
+ if ["claim-unready","claim-unsealed","claim-foreign","claim-no-budget"].contains(&case){assert!(Claim::prepare(process,backing).is_err());assert_eq!(crate::memory::BACK_READS.load(Acquire),0);return;}
+ // Actual private copies remain valid after controller health changes. Bind/seal
+ // already completed all original quiescence checks before this flag is set.
+ crate::iommu::HEALTH_FAIL.store(true,Release);
+ let claim=Claim::prepare(p,backing.clone()).unwrap();assert_eq!(crate::memory::BACK_READS.load(Acquire),98);assert!(Claim::prepare(p,backing.clone()).is_err());assert!(claim.take().is_err());
+ if case=="claim-once"{claim.poison();assert!(attachment::fixture_poisoned(&claim));assert!(claim.take().is_err());return;}
+ mss::fixture_mss(p);let mut guard=wdt::fixture_discovery();let buffer=mss::wlfw::fixture_buffer(p,&guard);claim.bind(p,buffer.clone(),&guard).unwrap();let _service=claim.take().unwrap();assert!(claim.take().is_err());assert!(claim.bind(p,buffer.clone(),&guard).is_err());
+ let mut incoming=IncomingHandles::new(p.clone(),1).unwrap();let guessed=incoming.ids[0];let mut input=super::wlfw::inputs(p,args).unwrap();let acquisition=Acquisition::fixture(claim.clone());let session=acquisition.session();
+ if case=="claim-cancel"{
+  let entries=p.handles.lock().clear();drop(entries);let called=AtomicBool::new(false);
+  assert_eq!(incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(session.clone())),&mut input.reserved,||{called.store(true,Release);acquisition.finish(&buffer,p,&mut guard)}),Err(Error::PeerClosed));
+  assert!(!called.load(Acquire));assert!(attachment::fixture_poisoned(&claim));assert!(session.fixture_quarantined());return;
+ }
+ if case=="claim-publish-fail"{wdt::COMPLETE_FAIL.store(true,Release)}
+ let observed=Arc::new(AtomicBool::new(false));let start=Arc::new(AtomicBool::new(false));let thread=if case=="claim-observer"{Some({let p=p.clone();let start=start.clone();let observed=observed.clone();std::thread::spawn(move||{while !start.load(Acquire){std::thread::yield_now()}let t=p.handles.lock();observed.store(true,Release);t.get(guessed).is_ok()})})}else{None};
+ let result=incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(session.clone())),&mut input.reserved,||{start.store(true,Release);if case=="claim-observer"{std::thread::sleep(std::time::Duration::from_millis(30));assert!(!observed.load(Acquire))}acquisition.finish(&buffer,p,&mut guard)});
+ if let Some(t)=thread{assert!(t.join().unwrap())}
+ if case=="claim-publish-fail"{assert!(result.is_err());assert!(p.handles.lock().get(out).is_ok());assert!(attachment::fixture_poisoned(&claim));assert!(session.fixture_quarantined());}else{assert!(result.is_ok());assert!(p.handles.lock().get(out).is_err());assert!(!attachment::fixture_poisoned(&claim));assert!(!session.fixture_quarantined());}
+ assert!(claim.take().is_err());assert!(Claim::prepare(p,backing).is_err());
 }

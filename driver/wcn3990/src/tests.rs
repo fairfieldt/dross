@@ -243,12 +243,17 @@ fn glink_intents_are_reusable_only_after_matching_completion() {
     intent.extend_from_slice(&8192u32.to_le_bytes());
     intent.extend_from_slice(&99u32.to_le_bytes());
     ep.receive(&intent).unwrap();
+    assert!(ep.tx_drained());
     let frames = ep.send(b"packet").unwrap();
+    assert!(!ep.tx_drained());
     assert_eq!(Header::parse(&frames[0]).unwrap().value, 99);
     assert_eq!(ep.send(b"packet"), Err(Error::Busy));
     assert!(ep.receive(&glink_control(14, 8, 99)).is_err());
     assert!(ep.receive(&glink_control(14, 7, 98)).is_err());
+    assert!(!ep.tx_drained());
     ep.receive(&glink_control(14, 7, 99)).unwrap();
+    assert!(ep.tx_drained());
+    assert!(ep.receive(&glink_control(14, 7, 99)).is_err());
     assert!(ep.send(b"packet").is_ok());
     let done = ep.receive(&glink_data(9, 1, b"first", 4)).unwrap();
     assert_eq!(done.event, Event::None);

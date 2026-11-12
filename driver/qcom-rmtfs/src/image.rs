@@ -1,4 +1,4 @@
-//! Bounded synthetic volatile images. No NV I/O, physical address or capability.
+//! Bounded volatile images. No media I/O, physical address or capability.
 use crate::{
     Error, Result,
     plan::{IMAGE_LIMIT, SECTOR},
@@ -13,24 +13,31 @@ struct Image {
 pub struct Images {
     images: [Image; 4],
 }
-impl Image {
-    fn new(baseline: Vec<u8>) -> Result<Self> {
-        if baseline.is_empty() || baseline.len() > IMAGE_LIMIT {
-            return Err(Error::Bounds);
+impl Drop for Image {
+    fn drop(&mut self) {
+        for bytes in [&mut self.baseline, &mut self.overlay, &mut self.valid] {
+            for b in bytes.iter_mut() {
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
         }
-        let mut overlay = Vec::new();
-        overlay.try_reserve_exact(IMAGE_LIMIT).map_err(|_| Error::NoMemory)?;
-        overlay.resize(IMAGE_LIMIT, 0);
-        let mut valid = Vec::new();
-        valid.try_reserve_exact(IMAGE_LIMIT / SECTOR).map_err(|_| Error::NoMemory)?;
-        valid.resize(IMAGE_LIMIT / SECTOR, 0);
-        Ok(Self { baseline, overlay, valid })
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 impl Images {
     pub fn new(baselines: [Vec<u8>; 4]) -> Result<Self> {
-        let [a, b, c, d] = baselines;
-        Ok(Self { images: [Image::new(a)?, Image::new(b)?, Image::new(c)?, Image::new(d)?] })
+        // Every incoming baseline immediately belongs to a scrubbing owner,
+        // including a later allocation failure while constructing this array.
+        let mut images = baselines.map(|baseline| Image { baseline, overlay: Vec::new(), valid: Vec::new() });
+        for image in &mut images {
+            if image.baseline.is_empty() || image.baseline.len() > IMAGE_LIMIT {
+                return Err(Error::Bounds);
+            }
+            image.overlay.try_reserve_exact(IMAGE_LIMIT).map_err(|_| Error::NoMemory)?;
+            image.overlay.resize(IMAGE_LIMIT, 0);
+            image.valid.try_reserve_exact(IMAGE_LIMIT / SECTOR).map_err(|_| Error::NoMemory)?;
+            image.valid.resize(IMAGE_LIMIT / SECTOR, 0);
+        }
+        Ok(Self { images })
     }
     pub fn read(&self, path: Path, offset: usize, out: &mut [u8]) -> Result<()> {
         let end = offset.checked_add(out.len()).ok_or(Error::Bounds)?;

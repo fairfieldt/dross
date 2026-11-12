@@ -1797,15 +1797,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             #[cfg(not(target_arch="aarch64"))]{Err(Error::NotSupported)}
         },
         sys::WLFW_DISCOVER => {
-            let inputs=wlfw::inputs(&p,a)?;
+            let mut inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]
             {
-                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan)?;
-                let handle=insert(&mut incoming,Object::WlfwSession(acquisition.session()))?;
-                if let Err(error)=acquisition.complete_after_install(){
-                    let closed=p.handles.lock().remove(handle as u32);drop(closed);return Err(error);
-                }
-                Ok(handle)
+                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan,inputs.backing)?;
+                incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(acquisition.session())),&mut inputs.reserved,||acquisition.complete_after_install())
             }
             #[cfg(not(target_arch="aarch64"))]
             {let _=inputs;Err(Error::NotSupported)}

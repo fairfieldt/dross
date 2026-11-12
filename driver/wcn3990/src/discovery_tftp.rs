@@ -2,7 +2,8 @@
 //! No filesystem/packet selector is exposed through the kernel ABI.
 use super::*;
 use crate::{
-    servreg, rfs_request, rmtfs_negative,
+    file_service::{self as files, Memory as FileMemory, Services},
+    rfs_request, servreg,
     tftp::{self, Ack, Block, ReadRequest, Reader},
     wlan_asset::{ImmutableSource, Verified},
 };
@@ -15,7 +16,8 @@ enum Sent {
     Advertisement,
     LocatorAdvertisement,
     RmtfsAdvertisement,
-    RmtfsReply(rmtfs_negative::Ticket),
+    RfsaAdvertisement,
+    FilesReply(files::Ticket, u32),
     LocatorReply(servreg::Ticket),
     Oack(usize),
     Data(usize, u16, usize),
@@ -47,7 +49,9 @@ pub struct FirmwareObserved {
     pub rmtfs_advertised: bool,
     pub rmtfs_requests: u32,
     pub rmtfs_sent: u32,
-    pub rmtfs_query: Option<rmtfs_negative::Observed>,
+    pub rfsa_advertised: bool,
+    pub rfsa_requests: u32,
+    pub rfsa_sent: u32,
     pub last_request: Option<rfs_request::Observed>,
     pub requests: u32,
     pub rejected: u32,
@@ -55,12 +59,12 @@ pub struct FirmwareObserved {
     pub finished: u32,
     pub raw: Option<Error>,
 }
-pub struct FirmwareDiscovery<S: ImmutableSource> {
+pub struct FirmwareDiscovery<S: ImmutableSource, F: Services> {
     protocol: Discovery,
     asset: Verified<S>,
     peer: Option<u32>,
     locator: Option<servreg::Ledger>,
-    rmtfs: Option<rmtfs_negative::Ledger>,
+    files: F,
     advertisement_queued: bool,
     messages: VecDeque<Message>,
     message_bytes: usize,
@@ -68,14 +72,14 @@ pub struct FirmwareDiscovery<S: ImmutableSource> {
     transfers: Vec<Transfer>,
     observed: FirmwareObserved,
 }
-impl<S: ImmutableSource> FirmwareDiscovery<S> {
-    pub fn new(asset: Verified<S>) -> Result<Self> {
+impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
+    pub fn new(asset: Verified<S>, files: F) -> Result<Self> {
         Ok(Self {
             protocol: Discovery::new()?,
             asset,
             peer: None,
             locator: None,
-            rmtfs: None,
+            files,
             advertisement_queued: false,
             messages: VecDeque::new(),
             message_bytes: 0,
@@ -102,7 +106,10 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
     fn message(&mut self, bytes: Vec<u8>, sent: Sent) -> Result<()> {
         if bytes.len() > glink::PACKET_LIMIT
             || self.messages.len() >= QUEUE_MAX
-            || self.message_bytes.checked_add(bytes.len()).is_none_or(|n| n > BYTES_MAX)
+            || self
+                .message_bytes
+                .checked_add(bytes.len())
+                .is_none_or(|n| n > BYTES_MAX)
         {
             return Err(Error::Range);
         }
@@ -114,7 +121,10 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         let t = self.transfers.get(index).ok_or(Error::Missing)?;
         let bytes = Packet {
             kind: 1,
-            source: Address { node: LOCAL.node, port: t.local },
+            source: Address {
+                node: LOCAL.node,
+                port: t.local,
+            },
             destination: t.peer,
             confirm_rx: false,
             body: &body,
@@ -133,8 +143,14 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         }
         let mut bytes = Packet {
             kind: 4,
-            source: Address { node: LOCAL.node, port: qrtr::CONTROL_PORT },
-            destination: Address { node: peer, port: qrtr::CONTROL_PORT },
+            source: Address {
+                node: LOCAL.node,
+                port: qrtr::CONTROL_PORT,
+            },
+            destination: Address {
+                node: peer,
+                port: qrtr::CONTROL_PORT,
+            },
             confirm_rx: false,
             body: &body,
         }
@@ -144,30 +160,78 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         }
         self.message(bytes, Sent::Advertisement)?;
         let mut body = Vec::with_capacity(20);
-        for w in [4, servreg::SERVICE, servreg::RAW_INSTANCE, LOCAL.node, servreg::LISTENER] {
+        for w in [
+            4,
+            servreg::SERVICE,
+            servreg::RAW_INSTANCE,
+            LOCAL.node,
+            servreg::LISTENER,
+        ] {
             body.extend_from_slice(&w.to_le_bytes())
         }
         let mut bytes = Packet {
             kind: 4,
-            source: Address { node: LOCAL.node, port: qrtr::CONTROL_PORT },
-            destination: Address { node: peer, port: qrtr::CONTROL_PORT },
+            source: Address {
+                node: LOCAL.node,
+                port: qrtr::CONTROL_PORT,
+            },
+            destination: Address {
+                node: peer,
+                port: qrtr::CONTROL_PORT,
+            },
             confirm_rx: false,
             body: &body,
-        }.encode()?;
+        }
+        .encode()?;
         for offset in [12, 28] {
             bytes[offset..offset + 4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes())
         }
         self.message(bytes, Sent::LocatorAdvertisement)?;
         let mut body = Vec::with_capacity(20);
-        for w in [4, rmtfs_negative::SERVICE, rmtfs_negative::RAW_INSTANCE, LOCAL.node, rmtfs_negative::LISTENER] {
+        for w in [4, 14, 1, LOCAL.node, files::RMTFS_PORT] {
             body.extend_from_slice(&w.to_le_bytes())
         }
-        let mut bytes = Packet { kind: 4,
-            source: Address { node: LOCAL.node, port: qrtr::CONTROL_PORT },
-            destination: Address { node: peer, port: qrtr::CONTROL_PORT },
-            confirm_rx: false, body: &body }.encode()?;
-        for offset in [12, 28] { bytes[offset..offset+4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes()); }
+        let mut bytes = Packet {
+            kind: 4,
+            source: Address {
+                node: LOCAL.node,
+                port: qrtr::CONTROL_PORT,
+            },
+            destination: Address {
+                node: peer,
+                port: qrtr::CONTROL_PORT,
+            },
+            confirm_rx: false,
+            body: &body,
+        }
+        .encode()?;
+        for offset in [12, 28] {
+            bytes[offset..offset + 4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes());
+        }
         self.message(bytes, Sent::RmtfsAdvertisement)?;
+        let mut body = Vec::with_capacity(20);
+        for w in [4, 28, 257, LOCAL.node, files::RFSA_PORT] {
+            body.extend_from_slice(&w.to_le_bytes())
+        }
+        let mut bytes = Packet {
+            kind: 4,
+            source: Address {
+                node: LOCAL.node,
+                port: qrtr::CONTROL_PORT,
+            },
+            destination: Address {
+                node: peer,
+                port: qrtr::CONTROL_PORT,
+            },
+            confirm_rx: false,
+            body: &body,
+        }
+        .encode()?;
+        for offset in [12, 28] {
+            bytes[offset..offset + 4].copy_from_slice(&LEGACY_CONTROL.to_le_bytes());
+        }
+        self.message(bytes, Sent::RfsaAdvertisement)?;
+
         self.advertisement_queued = true;
         Ok(())
     }
@@ -176,28 +240,39 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             Sent::Advertisement => self.observed.advertised = true,
             Sent::LocatorAdvertisement => self.observed.locator_advertised = true,
             Sent::RmtfsAdvertisement => self.observed.rmtfs_advertised = true,
-            Sent::RmtfsReply(ticket) => {
-                self.rmtfs.as_mut().ok_or(Error::Missing)?.sent(ticket)?;
-                self.observed.rmtfs_query = self.rmtfs.as_ref().and_then(|l| l.last());
-                self.observed.rmtfs_sent = self.observed.rmtfs_sent.saturating_add(1);
+            Sent::RfsaAdvertisement => self.observed.rfsa_advertised = true,
+            Sent::FilesReply(ticket, local) => {
+                self.files.sent(ticket)?;
+                if local == files::RMTFS_PORT {
+                    self.observed.rmtfs_sent = self.observed.rmtfs_sent.saturating_add(1)
+                } else {
+                    self.observed.rfsa_sent = self.observed.rfsa_sent.saturating_add(1)
+                }
             }
             Sent::LocatorReply(ticket) => {
                 self.locator.as_mut().ok_or(Error::Missing)?.sent(ticket)?;
                 self.observed.locator_query = self.locator.as_ref().and_then(|l| l.last_query());
                 self.observed.locator_sent = self.observed.locator_sent.saturating_add(1);
             }
-            Sent::Oack(i) => {
-                self.transfers.get_mut(i).and_then(|t| t.reader.as_mut()).ok_or(Error::Missing)?.sent(0)?
-            }
+            Sent::Oack(i) => self
+                .transfers
+                .get_mut(i)
+                .and_then(|t| t.reader.as_mut())
+                .ok_or(Error::Missing)?
+                .sent(0)?,
             Sent::Data(i, n, bytes) => {
-                self.transfers.get_mut(i).and_then(|t| t.reader.as_mut()).ok_or(Error::Missing)?.sent(n)?;
+                self.transfers
+                    .get_mut(i)
+                    .and_then(|t| t.reader.as_mut())
+                    .ok_or(Error::Missing)?
+                    .sent(n)?;
                 self.observed.sent_bytes = self.observed.sent_bytes.saturating_add(bytes as u64)
             }
             Sent::Reject(i) => self.transfers.get_mut(i).ok_or(Error::Missing)?.done = true,
         }
         Ok(())
     }
-    fn flush(&mut self, edge: &mut impl Edge) -> Result<()> {
+    fn flush(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<()> {
         // Source protocol control replies retain priority. One immutable TFTP
         // packet at a time owns its endpoint intent and ordered fragments.
         self.protocol.transmit_packets()?;
@@ -209,14 +284,19 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             if let Some(message) = self.messages.front() {
                 match self.protocol.endpoint.send(&message.bytes) {
                     Ok(frames) => {
-                        if frames.len() > QUEUE_MAX || frames.iter().any(|f| f.is_empty() || f.len() > FRAME_MAX) {
+                        if frames.len() > QUEUE_MAX
+                            || frames.iter().any(|f| f.is_empty() || f.len() > FRAME_MAX)
+                        {
                             return Err(Error::Range);
                         }
                         let message = self.messages.pop_front().unwrap();
                         self.message_bytes -= message.bytes.len();
                         let count = frames.len();
                         for (i, bytes) in frames.into_iter().enumerate() {
-                            self.frames.push_back(Frame { bytes, sent: (i + 1 == count).then_some(message.sent) })
+                            self.frames.push_back(Frame {
+                                bytes,
+                                sent: (i + 1 == count).then_some(message.sent),
+                            })
                         }
                     }
                     Err(Error::Busy) => {
@@ -233,7 +313,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             }
         }
         while let Some(frame) = self.frames.front() {
-            match edge.write(&frame.bytes) {
+            match Edge::write(edge, &frame.bytes) {
                 Ok(()) => {
                     let frame = self.frames.pop_front().unwrap();
                     self.protocol.observed.tx = self.protocol.observed.tx.saturating_add(1);
@@ -270,7 +350,11 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         if !self.observed.advertised || self.transfers.len() >= TRANSFER_LIMIT {
             return Err(Error::Range);
         }
-        if self.transfers.iter().any(|t| !t.done && t.peer == packet.source) {
+        if self
+            .transfers
+            .iter()
+            .any(|t| !t.done && t.peer == packet.source)
+        {
             return Err(Error::Correlation);
         }
         let index = self.transfers.len();
@@ -311,7 +395,10 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         self.prepare(index)
     }
     fn prepare(&mut self, index: usize) -> Result<()> {
-        let reader = self.transfers[index].reader.as_mut().ok_or(Error::Missing)?;
+        let reader = self.transfers[index]
+            .reader
+            .as_mut()
+            .ok_or(Error::Missing)?;
         // An option-bearing RRQ first publishes OACK. A no-option RRQ directly
         // prepares DATA. Neither route publishes or cancels unknown wire effects.
         match reader.prepare_oack() {
@@ -331,7 +418,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         transfer.plans = plans.into();
         Ok(())
     }
-    fn service(&mut self) -> Result<()> {
+    fn service(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<()> {
         // Do not process an ACK while another packet is partially published.
         // Its old response stays bounded and retained until that receipt exists.
         if !self.frames.is_empty() || !self.messages.is_empty() {
@@ -339,7 +426,10 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         }
         for i in 0..self.transfers.len() {
             while let Some(bytes) = self.transfers[i].incoming.pop_front() {
-                let reader = self.transfers[i].reader.as_mut().ok_or(Error::Correlation)?;
+                let reader = self.transfers[i]
+                    .reader
+                    .as_mut()
+                    .ok_or(Error::Correlation)?;
                 match reader.accept(&bytes)? {
                     Ack::Duplicate => {}
                     Ack::Complete => {
@@ -357,11 +447,30 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
         if !self.messages.is_empty() {
             return Ok(());
         }
+        if let Some(reply) = self.files.poll(edge)? {
+            let bytes = Packet {
+                kind: 1,
+                source: Address {
+                    node: LOCAL.node,
+                    port: reply.local,
+                },
+                destination: reply.peer,
+                confirm_rx: false,
+                body: &reply.bytes,
+            }
+            .encode()?;
+            self.message(bytes, Sent::FilesReply(reply.ticket, reply.local))?;
+            return Ok(());
+        }
         for i in 0..self.transfers.len() {
             if let Some(block) = self.transfers[i].plans.pop_front() {
                 let mut data = alloc::vec![0;block.bytes];
                 self.asset.read(block.offset, &mut data)?;
-                self.data_message(i, block.encode(&data)?, Sent::Data(i, block.number, block.bytes))?;
+                self.data_message(
+                    i,
+                    block.encode(&data)?,
+                    Sent::Data(i, block.number, block.bytes),
+                )?;
                 break;
             }
         }
@@ -385,7 +494,7 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
                 }
                 if self.peer.is_none() {
                     self.locator = Some(servreg::Ledger::new(peer));
-                    self.rmtfs = Some(rmtfs_negative::Ledger::new(peer));
+                    self.files.bind(peer)?;
                 }
                 self.peer = Some(peer);
                 self.advertise()?
@@ -399,7 +508,9 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             return Err(Error::Correlation);
         }
         if packet.destination.port == servreg::LISTENER {
-            if !self.observed.locator_advertised { return Err(Error::Correlation); }
+            if !self.observed.locator_advertised {
+                return Err(Error::Correlation);
+            }
             let locator = self.locator.as_mut().ok_or(Error::Missing)?;
             let ticket = locator.receive(packet.source, packet.body)?;
             self.observed.locator_query = locator.last_query();
@@ -410,30 +521,38 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
                 let (peer, body) = locator.begin(ticket)?;
                 let bytes = Packet {
                     kind: 1,
-                    source: Address { node: LOCAL.node, port: servreg::LISTENER },
+                    source: Address {
+                        node: LOCAL.node,
+                        port: servreg::LISTENER,
+                    },
                     destination: peer,
                     confirm_rx: false,
                     body,
-                }.encode()?;
+                }
+                .encode()?;
                 self.message(bytes, Sent::LocatorReply(ticket))?;
             }
-        } else if packet.destination.port == rmtfs_negative::LISTENER {
-            if !self.observed.rmtfs_advertised { return Err(Error::Correlation); }
-            let ledger = self.rmtfs.as_mut().ok_or(Error::Missing)?;
-            let ticket = ledger.receive(packet.source, packet.body)?;
-            self.observed.rmtfs_query = ledger.last();
-            self.observed.rmtfs_requests = self.observed.rmtfs_requests.saturating_add(1);
-            if let Some(ticket) = ticket {
-                let (peer, body) = ledger.begin(ticket)?;
-                let bytes = Packet { kind: 1,
-                    source: Address { node: LOCAL.node, port: rmtfs_negative::LISTENER },
-                    destination: peer, confirm_rx: false, body }.encode()?;
-                self.message(bytes, Sent::RmtfsReply(ticket))?;
+        } else if [files::RMTFS_PORT, files::RFSA_PORT].contains(&packet.destination.port) {
+            if (packet.destination.port == files::RMTFS_PORT && !self.observed.rmtfs_advertised)
+                || (packet.destination.port == files::RFSA_PORT && !self.observed.rfsa_advertised)
+            {
+                return Err(Error::Correlation);
+            }
+            self.files
+                .receive(packet.destination.port, packet.source, packet.body)?;
+            if packet.destination.port == files::RMTFS_PORT {
+                self.observed.rmtfs_requests = self.observed.rmtfs_requests.saturating_add(1)
+            } else {
+                self.observed.rfsa_requests = self.observed.rfsa_requests.saturating_add(1)
             }
         } else if packet.destination.port == LISTENER {
             self.rrq(packet)?
         } else {
-            let index = packet.destination.port.checked_sub(FIRST_TRANSFER).ok_or(Error::Correlation)? as usize;
+            let index = packet
+                .destination
+                .port
+                .checked_sub(FIRST_TRANSFER)
+                .ok_or(Error::Correlation)? as usize;
             let transfer = self.transfers.get_mut(index).ok_or(Error::Correlation)?;
             if transfer.local != packet.destination.port
                 || transfer.peer != packet.source
@@ -447,16 +566,21 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             transfer.incoming.push_back(packet.body.to_vec());
         }
         if packet.confirm_rx {
-            self.protocol
-                .packet(qrtr::resume(Address { node: LOCAL.node, port: packet.destination.port }, packet.source)?)?
+            self.protocol.packet(qrtr::resume(
+                Address {
+                    node: LOCAL.node,
+                    port: packet.destination.port,
+                },
+                packet.source,
+            )?)?
         }
         Ok(())
     }
-    fn poll_inner(&mut self, edge: &mut impl Edge) -> Result<Option<Server>> {
+    fn poll_inner(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<Option<Server>> {
         if matches!(self.protocol.state, State::Cold | State::Uncertain) {
             return Err(Error::Uncertain);
         }
-        self.service()?;
+        self.service(edge)?;
         self.flush(edge)?;
         let available = edge.available()?;
         if available > glink::FIFO_BYTES - 8 || available & 7 != 0 {
@@ -466,10 +590,12 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             if self.observed.advertised
                 && self.observed.locator_advertised
                 && self.observed.rmtfs_advertised
-                && self.rmtfs.as_ref().is_some_and(|l| l.drained())
+                && self.observed.rfsa_advertised
+                && self.files.drained()
                 && self.locator.as_ref().is_some_and(|l| l.drained())
                 && self.protocol.hello
                 && self.protocol.endpoint.state() == glink::State::Open
+                && self.protocol.endpoint.tx_drained()
                 && self.protocol.frames.is_empty()
                 && self.protocol.packets.is_empty()
                 && self.messages.is_empty()
@@ -518,17 +644,19 @@ impl<S: ImmutableSource> FirmwareDiscovery<S> {
             Event::Closed => return Err(Error::Uncertain),
             _ => {}
         }
-        self.service()?;
+        self.service(edge)?;
         self.flush(edge)?;
         Ok(None)
     }
-    pub fn poll(&mut self, edge: &mut impl Edge) -> Result<Option<Server>> {
+    pub fn poll(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<Option<Server>> {
         let result = self.poll_inner(edge);
         if let Err(e) = result {
             self.observed.raw = Some(e);
             self.protocol.quarantine();
-            if let Some(locator) = &mut self.locator { locator.quarantine(); }
-            if let Some(ledger) = &mut self.rmtfs { ledger.quarantine(); }
+            if let Some(locator) = &mut self.locator {
+                locator.quarantine();
+            }
+            self.files.quarantine();
             for transfer in &mut self.transfers {
                 if let Some(reader) = &mut transfer.reader {
                     reader.quarantine()

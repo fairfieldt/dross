@@ -22,6 +22,14 @@ pub unsafe trait ImmutableSource {
 pub struct Verified<S: ImmutableSource> {
     source: S,
 }
+/// # Safety
+/// Cloning must retain the identical already-verified byte owner and immutable
+/// contents, not merely produce some other immutable source of the same type.
+pub unsafe trait ImmutableClone: ImmutableSource + Clone {}
+impl<S: ImmutableClone> Clone for Verified<S> {
+    fn clone(&self)->Self{Self{source:self.source.clone()}}
+}
+
 impl<S: ImmutableSource> Verified<S> {
     /// CPU-only, bounded hashing before the actual finite service window is
     /// borrowed. No remote registration/publication is performed here.
