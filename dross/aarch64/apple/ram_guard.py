@@ -35,6 +35,7 @@ def admit(packet,tools):
     packet,tools=Path(packet),Path(tools)
     manifest=json.loads((packet/'ram-qualification.json').read_text())
     host=json.loads((tools/'host-tools.json').read_text())
+    if sha((tools/'host-tools.json').read_bytes())!=manifest['host_tools_sha256']:raise ValueError('exact guarded host-tools receipt required')
     if manifest['guard']!=GUARD or host.get('dross_ram_guard')!=GUARD:
         raise ValueError('guarded native package/tools required; b775 is not admitted')
     if host['m1n1_revision']!='cf37927d6bf47c502136e7d2c9e61f946b0b8745':raise ValueError('loader pin mismatch')

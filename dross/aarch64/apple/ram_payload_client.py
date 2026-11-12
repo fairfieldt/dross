@@ -61,6 +61,7 @@ def main():
     if proxy.iodev_whoami()==IODEV.UART:raise ValueError('USB proxy required; no UART baud/clock adjustment')
     iface.dev.timeout=3
     utils=ProxyUtils(proxy)
+    if utils.ba.revision not in (1,2,3):raise ValueError('unsupported pinned BootArgs revision')
     from m1n1 import bootmem
     adt_layout=relocate_adt_in_stream(utils,iface,bootmem,align)
     base,_=utils.adt['/arm-io/wdt'].get_reg(0)
