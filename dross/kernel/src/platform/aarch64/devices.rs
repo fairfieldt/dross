@@ -256,6 +256,7 @@ fn dcp_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         assert!(dart.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8110-dart")));
         let dart_base = dart.reg().unwrap().next().unwrap().starting_address as u64;
         let sid = u32::from_be_bytes(cells[4..].try_into().unwrap());
+        crate::iommu::log_streams(dart_base);
         // Where the display pipe reads iBoot's framebuffer: the surface to put back when a compositor lets go.
         if index == 1 {
             boot_surface = super::board::framebuffer(fdt)
