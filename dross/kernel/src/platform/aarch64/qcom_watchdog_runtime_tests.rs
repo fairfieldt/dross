@@ -7,6 +7,7 @@ struct Model {
     words: [u32; 6],
     writes: Vec<(usize, u32)>,
     unstable: bool,
+    delay_reset: bool,
 }
 impl Registers for Rc<RefCell<Model>> {
     fn read32(&mut self, o: usize) -> u32 {
@@ -20,7 +21,7 @@ impl Registers for Rc<RefCell<Model>> {
         let mut m = self.borrow_mut();
         m.writes.push((o, v));
         m.words[o / 4] = v;
-        if o == wdt::RESET {
+        if o == wdt::RESET && !m.delay_reset {
             m.words[3] = 0;
         }
     }
@@ -316,4 +317,82 @@ fn rmtfs_snapshot_is_distinct_one_shot_clipped_and_never_renews_or_pets(){
     let(mut c,m)=fixture();at(&m,11_000_000_000);let t=c.borrow_rmtfs_snapshot(11_000_000_000).unwrap();let bark=u64::from(c.profile.bark_ticks())*1_000_000_000/MAX_HZ;
     assert_eq!(t.expires,bark-MARGIN_NS);assert!(t.expires-11_000_000_000>=RMTFS_SNAPSHOT_MIN_NS);assert_eq!(c.borrow_rmtfs_snapshot(11_000_000_000),Err(Error::AccessDenied));
     let(mut c,m)=fixture();at(&m,11_500_000_000);assert_eq!(c.borrow_rmtfs_snapshot(11_500_000_000),Err(Error::TimedOut));assert!(!c.rmtfs_used);assert!(c.active.is_none());
+}
+
+fn ticks(m: &Rc<RefCell<Model>>, ns: u64) {
+    m.borrow_mut().words[3] = ((ns * 32765 / 1_000_000_000) as u32) << 1;
+}
+fn poll(c: &mut Core<Rc<RefCell<Model>>>, now: u64) -> Result<(), Error> {
+    let t = c.borrow(Kind::TouchPoll, now, TOUCH_POLL_BUDGET_NS)?;
+    c.complete(t, now + 1_000_000)
+}
+fn resets(m: &Rc<RefCell<Model>>) -> usize {
+    m.borrow().writes.iter().filter(|w| w.0 == wdt::RESET).count()
+}
+#[test]
+fn completed_touch_polls_pet_after_two_seconds_and_extend_the_window() {
+    let (mut c, m) = fixture();
+    let armed = resets(&m);
+    at(&m, 1_000_000_000);
+    poll(&mut c, 1_000_000_000).unwrap();
+    assert_eq!(resets(&m), armed, "no pet in the first two seconds");
+    at(&m, 3_000_000_000);
+    poll(&mut c, 3_000_000_000).unwrap();
+    assert_eq!(resets(&m), armed + 1);
+    assert_eq!(c.armed_at, 3_001_000_000);
+    // Without the pet, a poll at 14 s has under budget+margin before bark.
+    ticks(&m, 11_000_000_000);
+    poll(&mut c, 14_001_000_000).unwrap();
+    assert_eq!(c.state, State::Armed);
+    // Other guarded operations never pet.
+    let (mut c, m) = fixture();
+    let armed = resets(&m);
+    at(&m, 3_000_000_000);
+    let t = c.borrow(Kind::TouchConfigure, 3_000_000_000, TOUCH_CONFIGURE_BUDGET_NS).unwrap();
+    c.complete(t, 3_001_000_000).unwrap();
+    assert_eq!(resets(&m), armed);
+}
+#[test]
+fn a_pet_moves_the_deadline_only_after_its_reset_is_seen() {
+    let (mut c, m) = fixture();
+    m.borrow_mut().delay_reset = true;
+    at(&m, 3_000_000_000);
+    poll(&mut c, 3_000_000_000).unwrap();
+    assert_eq!(c.rearm, Some(3_001_000_000));
+    assert_eq!(c.armed_at, 0);
+    // Still the old countdown: no second pet, and a late poll is refused.
+    at(&m, 5_000_000_000);
+    poll(&mut c, 5_000_000_000).unwrap();
+    assert_eq!(c.rearm, Some(3_001_000_000));
+    at(&m, 14_000_000_000);
+    assert_eq!(c.borrow(Kind::TouchPoll, 14_000_000_000, TOUCH_POLL_BUDGET_NS), Err(Error::TimedOut));
+    // Once a low counter proves the reset, the window restarts at the pet.
+    let (mut c, m) = fixture();
+    m.borrow_mut().delay_reset = true;
+    at(&m, 3_000_000_000);
+    poll(&mut c, 3_000_000_000).unwrap();
+    ticks(&m, 1_000_000_000);
+    poll(&mut c, 4_001_000_000).unwrap();
+    assert_eq!((c.rearm, c.armed_at), (None, 3_001_000_000));
+    // A counter higher than the time since the pet allows is not proof.
+    let (mut c, m) = fixture();
+    m.borrow_mut().delay_reset = true;
+    at(&m, 3_000_000_000);
+    poll(&mut c, 3_000_000_000).unwrap();
+    ticks(&m, 2_500_000_000);
+    assert!(poll(&mut c, 4_001_000_000).is_err());
+}
+#[test]
+fn touch_pets_stop_sixty_seconds_after_arming() {
+    let (mut c, m) = fixture();
+    let mut now = 3_000_000_000;
+    while now < 70_000_000_000 {
+        ticks(&m, now - c.armed_at);
+        if poll(&mut c, now).is_err() {
+            break;
+        }
+        now += 2_500_000_000;
+    }
+    assert!(c.armed_at < TOUCH_PET_SPAN_NS);
+    assert!(now < TOUCH_PET_SPAN_NS + 16_000_000_000, "the window still ends");
 }

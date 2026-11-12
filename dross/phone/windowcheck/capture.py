@@ -48,7 +48,9 @@ for dep in out.rglob('*.d'):
         for n in shlex.split(line.split(': ',1)[1]):
             f=Path(n);f=f if f.is_absolute() else dross/f
             if f.is_file() and not f.resolve().is_relative_to(out):linked.add(f.resolve())
-unknown=[info(f) for f in sorted(linked) if f not in before]
+# crates.io sources are pinned by the Cargo.lock checksums recorded under metadata.
+registry=Path(os.environ.get('CARGO_HOME',Path.home()/'.cargo')).resolve()/'registry'
+unknown=[info(f) for f in sorted(linked) if f not in before and not f.is_relative_to(registry)]
 changed=[info(f) for f in sorted(linked) if f in before and info(f)!=before[f]]
 for name,binary in [('touchd',out/'worker/aarch64-unknown-none/release/qcom-touchd'),('controller',out/'controller/aarch64-unknown-dross/release/phone-windowcheck'),('windowd',out/'gpu/aarch64-unknown-dross/release/oscar-windowd-gpu')]:
     subprocess.run([sys.executable,str(dross/'rv64/module.py'),str(binary),str(out/(name+'.elf'))],check=True)

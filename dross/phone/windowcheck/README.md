@@ -10,8 +10,10 @@ completed GPU presentation and display copy. The supervisor validates the
 receipt and channel closure before giving a separate `qcom-touchd` process the
 Cold5 authority. FrameDone alone cannot start the touch sensor.
 
-The worker publishes a complete seed, then complete contact snapshots for four
-seconds. NoFrame sends nothing; an empty snapshot means lift. Records carry a
+The worker publishes a complete seed, then complete contact snapshots for up
+to thirty seconds, ending half a second after a lift that follows contact.
+Completed touch polls pet the probe watchdog for up to 60 s after arming
+(`kernel/src/platform/aarch64/qcom_watchdog_runtime.rs`). NoFrame sends nothing; an empty snapshot means lift. Records carry a
 fixed version, epoch, sequence and timestamp. The supervisor alone writes the
 trusted OSCR seat. Windowd converts primary touch to pointer down/move/up and
 uses cancellation without activation when the worker ends or fails.

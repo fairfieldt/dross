@@ -30,6 +30,15 @@ const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
+// A person needs far more than the 18 s bite to answer an on-screen prompt.
+// A completed touch poll is the only guarded operation in flight, so it may
+// pet, as WATCHDOG.md intends ("only the guarded operation owner may pet after
+// known progress"), but only after 2 s of the window are used and within 60 s
+// of arming, so the boot still ends under the watchdog.
+const TOUCH_PET_AFTER_NS: u64 = 2_000_000_000;
+const TOUCH_PET_SPAN_NS: u64 = 60_000_000_000;
+// Counter ticks a fresh reset may show beyond the time since the pet.
+const PET_SLACK_TICKS: u64 = 64;
 const RMTFS_SNAPSHOT_BUDGET_NS:u64=4_000_000_000;
 const RMTFS_SNAPSHOT_MIN_NS:u64=2_000_000_000;
 const ADSP_INVENTORY_BUDGET_NS: u64 = 1_000_000_000;
@@ -65,7 +74,12 @@ enum State {
 struct Core<R> {
     owner: Owner<R>,
     profile: Profile,
+    /// When the current countdown began: arming, or a pet proven by a reset counter.
     armed_at: u64,
+    origin: u64,
+    /// A pet whose counter reset is not yet visible. The deadline moves only
+    /// once a sample proves it; until then the old countdown stands.
+    rearm: Option<u64>,
     last_now: u64,
     last_counter: u32,
     epoch: u64,
@@ -100,6 +114,8 @@ impl<R: Registers> Core<R> {
             owner,
             profile,
             armed_at,
+            origin: armed_at,
+            rearm: None,
             last_now: now,
             last_counter: snapshot.counter(),
             epoch,
@@ -129,8 +145,20 @@ impl<R: Registers> Core<R> {
             || sample.bark != self.profile.bark_ticks()
             || sample.bite != self.profile.bite_ticks()
             || now < self.last_now
-            || sample.counter() < self.last_counter
         {
+            return self.fail(Error::AccessDenied);
+        }
+        let reset_seen = self.rearm.is_some_and(|t| {
+            now >= t
+                && u64::from(sample.counter())
+                    <= (now - t) * MAX_HZ / 1_000_000_000 + PET_SLACK_TICKS
+        });
+        if reset_seen {
+            self.armed_at = self.rearm.take().unwrap();
+            self.last_now = now;
+            self.last_counter = sample.counter();
+        }
+        if sample.counter() < self.last_counter {
             return self.fail(Error::AccessDenied);
         }
         let elapsed = now - self.last_now;
@@ -256,8 +284,23 @@ impl<R: Registers> Core<R> {
             return self.fail(Error::TimedOut);
         }
         // Return custody to the global guard. The actual WDT stays armed;
-        // no RESET/ENABLE write, pet, disarm or hidden lifetime extension.
+        // no ENABLE write or disarm. Only a completed touch poll may pet.
         self.active = None;
+        if ticket.kind == Kind::TouchPoll
+            && self.rearm.is_none()
+            && now - self.armed_at >= TOUCH_PET_AFTER_NS
+            && now - self.origin < TOUCH_PET_SPAN_NS
+        {
+            match self.owner.pet() {
+                Ok(readback) if readback.reset_observed() => {
+                    self.armed_at = now;
+                    self.last_now = now;
+                    self.last_counter = readback.after.counter();
+                }
+                Ok(_) => self.rearm = Some(now),
+                Err(_) => return self.fail(Error::AccessDenied),
+            }
+        }
         Ok(())
     }
     fn abandon(&mut self, ticket: Ticket) {
@@ -449,7 +492,7 @@ pub(super) fn arm_if_requested(fdt: &fdt::Fdt<'_>) -> Result<bool, &'static str>
         Ok(())
     })
     .map_err(|_| "finite guard activation")?;
-    crate::println!("qcom-probe-guard: armed fixed15/18; no pets or user controls");
+    crate::println!("qcom-probe-guard: armed fixed15/18; only completed touch polls pet, for 60 s");
     Ok(true)
 }
 fn with_core<T>(f: impl FnOnce(&mut Core<Mmio>) -> Result<T, Error>) -> Result<T, Error> {

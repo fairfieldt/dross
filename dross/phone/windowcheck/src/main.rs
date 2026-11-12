@@ -193,7 +193,8 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     };
     let mut frame = 0;
     let outcome = (|| -> anyhow::Result<()> {
-        while std::time::Instant::now() < until {
+        // The worker's terminal record ends the test early, after a lift.
+        while std::time::Instant::now() < until && !(touch_worker.is_some() && bridge.cancelled()) {
             for (index, window, width, height, color) in [
                 (0, &mut *a, TOUCH_WIDTH, TOUCH_HEIGHT, 0x2468ac),
                 (1, &mut *b, 160, 96, 0xb86b32),
@@ -308,7 +309,7 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                         )
                         .map_err(native)?;
                         touch_worker = Some(worker);
-                        until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        until = std::time::Instant::now() + std::time::Duration::from_secs(32);
                     }
                     Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {}
                     Err(e) => return Err(native(e)),

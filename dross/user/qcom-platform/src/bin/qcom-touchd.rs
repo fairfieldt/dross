@@ -36,10 +36,13 @@ fn run(boot: Bootstrap) -> Result<(), Error> {
     send(frames, record)?;
     let mut sequence = 1u64;
     let mut time = seed.time_ns;
-    let until = sys::clock()
-        .checked_add(4_000_000_000)
+    // Thirty seconds for a person to reach the screen; the stream ends half a
+    // second after a lift that follows contact. Each poll is 12.5 ms apart.
+    let mut until = sys::clock()
+        .checked_add(30_000_000_000)
         .ok_or(Error::InvalidArgs)?;
-    for _ in 0..320 {
+    let mut touched = false;
+    for _ in 0..2_400 {
         if sys::clock() >= until {
             break;
         }
@@ -56,6 +59,14 @@ fn run(boot: Bootstrap) -> Result<(), Error> {
         if let Some(record) =
             Record::from_report(r, sequence.checked_add(1).ok_or(Error::OutOfRange)?)?
         {
+            match record.frame.map(|f| f.count) {
+                Some(0) if touched => {
+                    until = until.min(sys::clock().saturating_add(500_000_000));
+                    touched = false;
+                }
+                Some(n) if n > 0 => touched = true,
+                _ => {}
+            }
             send(frames, record)?;
             sequence = record.sequence;
         }
