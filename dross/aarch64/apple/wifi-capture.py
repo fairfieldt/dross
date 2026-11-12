@@ -20,14 +20,14 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECKOUT = ROOT.parent
 REMOTE = r'''b=/bin/busybox
 i=0
-while [ $i -lt 200 ]; do
+while [ $i -lt 400 ]; do
   /usr/bin/kmsg /tmp/wifi-stream.log >/dev/null 2>&1
   echo "=== SNAPSHOT $i"
   $b cat /proc/uptime
   $b cat /tmp/wifi-stream.log
   echo "=== END $i"
   i=$((i+1))
-  $b sleep 2
+  $b sleep 1
 done
 '''
 

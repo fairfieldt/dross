@@ -243,17 +243,33 @@ pub struct Device<B: Bus> {
 
 struct Chip<'a, B: Bus> {
     bus: &'a mut B,
+    /// Announce (and let the owner pace) every backplane access.
+    trace: bool,
 }
 impl<B: Bus> Chip<'_, B> {
     fn window(&mut self, addr: u32) -> u32 {
-        self.bus.cfg_write32(BAR0_WINDOW, addr & !0xfff);
+        let base = addr & !0xfff;
+        self.bus.cfg_write32(BAR0_WINDOW, base);
+        // Config writes are non-posted but a later posted BAR0 write may pass
+        // one; read the window back so the access below reaches this core.
+        let actual = self.bus.cfg_read32(BAR0_WINDOW);
+        if actual != base {
+            log!(self.bus, "wifi: BAR0 window {actual:#x} != {base:#x}");
+        }
         addr & 0xfff
     }
     fn read(&mut self, addr: u32) -> u32 {
         let off = self.window(addr);
-        self.bus.reg_read32(off)
+        let v = self.bus.reg_read32(off);
+        if self.trace {
+            log!(self.bus, "wifi:   read {addr:#x} = {v:#x}");
+        }
+        v
     }
     fn write(&mut self, addr: u32, value: u32) {
+        if self.trace {
+            self.bus.step(&format!("write {addr:#x} = {value:#x}"));
+        }
         let off = self.window(addr);
         self.bus.reg_write32(off, value)
     }
@@ -373,7 +389,7 @@ fn tcm_copy<B: Bus>(bus: &mut B, at: u32, data: &[u8]) {
 /// Bring the chip from cold to running firmware with common rings ready.
 pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Device<B>> {
     bus.step("read chip ID");
-    let mut chip = Chip { bus: &mut bus };
+    let mut chip = Chip { bus: &mut bus, trace: false };
     let id = chip.read(CC);
     log!(chip.bus, "wifi: chipid {id:#010x}");
     if id & 0xffff != 0x4387 {
@@ -387,7 +403,9 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
         log!(chip.bus, "wifi: D11 wrapper {wrap:#x} ioctl {ioctl:#x} reset {reset:#x}");
     }
     chip.bus.step("halt CR4 and disable D11 cores");
+    chip.trace = true;
     chip.set_passive()?;
+    chip.trace = false;
     let ioctl = chip.read(CR4_WRAP + IOCTL);
     log!(chip.bus, "wifi: passive 1 done; CR4 ioctl {ioctl:#x}");
     chip.bus.step("chip watchdog reset");
@@ -461,7 +479,7 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     // brcmf_chip_cr4_set_active
     bus.step("start CR4");
     bus.tcm_write32(0, resetintr);
-    Chip { bus: &mut bus }.core_reset(CR4_WRAP, CPUHALT, 0, 0)?;
+    Chip { bus: &mut bus, trace: false }.core_reset(CR4_WRAP, CPUHALT, 0, 0)?;
     log!(bus, "wifi: CR4 released");
     let start = bus.now_ns();
     let shared = loop {
