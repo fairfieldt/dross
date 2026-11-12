@@ -18,7 +18,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
-from pack import pack
+from pack import pack, unpack
+from root_modules import relocate
 from firmware import FIRMWARE_SHA256
 
 
@@ -116,22 +117,14 @@ def main():
     data = source.read_bytes()
     if data[:8] != b'DROSSRV1':
         parser.error('Invalid base module bundle.')
-    count = struct.unpack_from('<Q', data, 8)[0]
-    if not 0 < count <= 48:
-        parser.error('Invalid base module count.')
+    entries = unpack(data)
     modules = {}
     out.mkdir(parents=True, exist_ok=True)
     directory = out / 'modules'
     directory.mkdir(exist_ok=True)
-    for index in range(count):
-        at = 16 + index * 80
-        name = data[at:at + 64].split(b'\0', 1)[0].decode('ascii')
-        offset, size = struct.unpack_from('<QQ', data, at + 64)
-        if not re.fullmatch(r'[A-Za-z0-9._-]{1,63}', name) or offset < 4096 or size == 0 or offset + size > len(data):
-            parser.error('Invalid base module entry.')
+    for name, payload in entries.items():
         if name in ['init.conf', 'entropy.seed', 'boot-epoch', 'virtiod']:
             continue
-        payload = data[offset:offset + size]
         if payload[:4] == b'\x7fELF':
             if payload[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', payload, 18)[0] != 183:
                 parser.error(f'{name}: expected AArch64 ELF')
@@ -160,6 +153,13 @@ def main():
     conf.write_text(configuration((inputs / 'init.conf').read_text(), args.address, args.gateway,
                                   args.dns or args.gateway, args.start, args.writable_files_root, args.filesystem_uuid))
     modules.update({'init.conf': conf, 'tpmtfw-j413.bin': args.firmware.resolve()})
+    # Keep the loader ABI fixed: late services load through the existing immutable Unix root.
+    relocated, text = relocate({name: path.read_bytes() for name, path in modules.items()}, conf.read_text())
+    conf.write_text(text)
+    for name in list(modules):
+        if name not in relocated:
+            del modules[name]
+    modules['rootfs.tar'].write_bytes(relocated['rootfs.tar'])
     pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     provenance = {
@@ -169,6 +169,7 @@ def main():
         'usb_writable': bool(args.writable_files_root), 'usb_files_root': args.writable_files_root or '/',
         'usb_filesystem_uuid': str(args.filesystem_uuid) if args.filesystem_uuid else None,
         'network': str(args.address), 'start': args.start,
+        'root_services': ['apple-usbd', 'apple-smc', 'apple-mtp', 'apple-watchdog'],
         'modules': {name: {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                     for name, path in modules.items()},
         'files': {name: {'bytes': (out / name).stat().st_size, 'sha256': hashlib.sha256((out / name).read_bytes()).hexdigest()}

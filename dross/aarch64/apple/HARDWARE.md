@@ -14,6 +14,16 @@ and recovery checks continue.
 Inherited panel scanout remains the initial presentation path;
 full DCP control follows separately.
 
+## Independent boot packaging
+
+- [x] Source-tested native m1n1 payload builder and required initrd alignment
+  increment; bounded DROSSRV1 compatibility/corruption and root-service
+  packaging tests. See [candidate and remaining gates](independent-boot.md).
+- [ ] Installed cold boot without pinkerton or a development cable, with actual
+  GPU/MTP/SMC metadata, fresh entropy, external data identity, persistent keys
+  and settings, target UTC, and update/rollback acceptance. No media, bootstrap
+  installation, NVRAM or physical boot operation was performed for this candidate.
+
 ## Working baseline
 
 - [x] Tethered iBoot → m1n1 → native dross at EL1, preserving macOS. Native CPU

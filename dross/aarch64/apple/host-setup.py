@@ -53,6 +53,15 @@ def build_dtb(out):
             'dtb_inputs': sorted(map(str, seen)), 'input_nodes_sha256': hashlib.sha256(input_nodes.read_bytes()).hexdigest(), 'personalized': False}
 
 
+def align_initrd_source(original):
+    """The native payload reader leaves opaque initrds unaligned; Dross maps their frames."""
+    old = '    kboot_set_initrd(p, size);'
+    new = '    if ((u64)p & (SZ_16K - 1)) {\n        void *aligned = heapblock_alloc_aligned(size, SZ_16K);\n        memcpy(aligned, p, size);\n        kboot_set_initrd(aligned, size);\n    } else {\n        kboot_set_initrd(p, size);\n    }'
+    if original.count(old) != 1:
+        raise ValueError('Pinned native initrd loader changed')
+    return original.replace(old, new)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2')
@@ -74,7 +83,13 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
-    run('git', '-C', source, 'diff', '--quiet', 'HEAD')
+    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', ':(exclude)src/payload.c')
+    payload_source = source / 'src/payload.c'
+    original = subprocess.check_output(['git', '-C', source, 'show', 'HEAD:src/payload.c'], text=True)
+    patched = align_initrd_source(original)
+    if payload_source.read_text() not in (original, patched):
+        parser.error('Native initrd loader has unrelated modifications.')
+    payload_source.write_text(patched)
     venv = out / 'venv'
     if not (venv / 'bin/python').exists():
         run(sys.executable, '-m', 'venv', venv)
@@ -94,6 +109,8 @@ def main():
     image = source / 'build/m1n1.bin'
     manifest = {
         'm1n1_revision': revision,
+        'dross_initrd_alignment': 16384,
+        'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
         'requirements_sha256': hashlib.sha256((source / 'requirements.txt').read_bytes()).hexdigest(),
         'python': str(python),
