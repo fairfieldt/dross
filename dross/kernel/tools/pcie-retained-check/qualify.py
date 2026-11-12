@@ -43,7 +43,7 @@ def main():
   if not ok:raise RuntimeError(f'{label}: qualification failed; see {path}')
  env=os.environ.copy();env['DROSS_PCIE_TEST_DTB']=str(a.dtb.resolve());env['DROSS_A64_INIT']=str(init)
  host=['cargo','test','--offline','--locked','--manifest-path',str(ROOT/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'host-cargo')]
- run('host',host+['--','--test-threads=1'],env,marker='64 passed; 0 failed; 0 ignored')
+ run('host',host+['--','--test-threads=1'],env,marker='67 passed; 0 failed; 0 ignored')
  # Actual source negative controls, never production changes or runtime knobs.
  control=work/'control';shutil.copytree(ROOT/'dross/kernel',control/'dross/kernel',ignore=shutil.ignore_patterns('target','__pycache__'))
  shutil.copytree(ROOT/'dross/abi',control/'dross/abi')
@@ -97,6 +97,17 @@ def main():
  fault.write_text(fault_text[:start]+body+fault_text[end:])
  run('control-first-prefix',controlcmd+['preallocated_prefix_survives_cpu_unwind_before_capture_completion','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
  controls[str(fault.relative_to(control))+'-delayed-prefix']=sha(fault);fault.write_text(fault_text)
+ # Independent zero-mask guards: inherited suppression must refuse before
+ # any control store; a suppression introduced at qualification must not arm782.
+ clean_core=(ROOT/'dross/kernel/src/platform/aarch64/pcie_dma/core.rs').read_text()
+ needle='        a.expect(Register::Dart(0x104),0,u32::MAX,Error::Busy)?;\n';assert clean_core.count(needle)==1
+ core.write_text(clean_core.replace(needle,''))
+ run('control-inherited-mask',controlcmd+['coupled_every_inherited_error_mask_refuses_create_before_store_and_arm','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(core.relative_to(control))+'-no-initial-mask']=sha(core);core.write_text(clean_core)
+ needle='  Self::safe(&mut s.io)?;if s.io.dart(0x104)?!=0{return Err(Error::Busy)}\n';assert fault_text.count(needle)==1
+ fault.write_text(fault_text.replace(needle,''))
+ run('control-final-mask',controlcmd+['coupled_mask_appearing_before_qualify_never_arms_fault','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(fault.relative_to(control))+'-no-final-mask']=sha(fault);fault.write_text(fault_text)
  cargo=['cargo','check','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','dross','--features','audit-test','--target-dir',str(work/'kernel-cargo')]
  run('a64',cargo+['--target','aarch64-unknown-none'],env)
  run('x86',cargo+['--target','x86_64-unknown-none'],env)
@@ -109,6 +120,6 @@ def main():
  after=freeze();changes=[p for p in before.keys()|after.keys() if before.get(p)!=after.get(p)]
  assert not changes and all(sha(Path(p))==v for p,v in inputs.items())
  (a.results/'sources.json').write_text(json.dumps(before,indent=2)+'\n')
- result={'passed':True,'root':str(ROOT),'work':str(work),'tool_sha256':sha(Path(__file__)),'sources_sha256':sha(a.results/'sources.json'),'source_count':len(before),'actual_depinfo_workspace_count':len(depinfo['workspace']),'depinfo_sha256':sha(a.results/'depinfo.json'),'source_changes':changes,'inputs':inputs,'commands':records,'control_sources':controls,'rv_init_sha256':sha(rvinit),'scope':'actual-source CPU policy/owner/Account/bootstrap plus preallocated fault/poison/AIC guard and host DAIF model;3arch checks only. No native fault delivery, endpoint DMA, timing/DAIF execution, cache coherency or runtime stop proof'}
+ result={'passed':True,'root':str(ROOT),'work':str(work),'tool_sha256':sha(Path(__file__)),'sources_sha256':sha(a.results/'sources.json'),'source_count':len(before),'actual_depinfo_workspace_count':len(depinfo['workspace']),'depinfo_sha256':sha(a.results/'depinfo.json'),'source_changes':changes,'inputs':inputs,'commands':records,'control_sources':controls,'rv_init_sha256':sha(rvinit),'scope':'actual-source CPU policy/owner/Account/bootstrap plus preallocated fault/poison/AIC guard, inherited/final zero ERROR_MASK admission and host DAIF model;3arch checks only. No native fault delivery, endpoint DMA, timing/DAIF execution, cache coherency or runtime stop proof'}
  (a.results/'acceptance.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'passed':True,'acceptance':str(a.results/'acceptance.json')}))
 if __name__=='__main__':main()

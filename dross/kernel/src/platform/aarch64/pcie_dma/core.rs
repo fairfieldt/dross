@@ -166,6 +166,7 @@ impl Snapshot {
         }
         a.trace.stage(Stage::Protection);
         a.expect(Register::Dart(0x200),0,u32::MAX,Error::Busy)?;a.expect(Register::Dart(0x208),0,u32::MAX,Error::Busy)?;
+        a.expect(Register::Dart(0x104),0,u32::MAX,Error::Busy)?;
         a.expect(Register::Dart(0x80),0,1<<31,Error::Busy)?;a.expect(Register::Dart(0x100),0,1<<31,Error::Busy)?;
         // Stale invalid error/FAR and completed TLB opcode residues are not
         // normalized to zero, acknowledged, or promoted into a drain receipt.
