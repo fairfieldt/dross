@@ -21,6 +21,7 @@ native unix-netd @ethernet=ethernet @netadmin=services @netready=ready @resolver
 native oscar-session @display=display
 native oscar-launcher @services=services %start=terminal %proxy=127.0.0.1:1055 %source-path=/disk/home @module/oscar-browser-window=module/oscar-browser-window @resolver=grant/oscar-browser-window/resolver %gpu-software=1
 sleep 604800000
+reboot
 '''
 
 
@@ -47,6 +48,8 @@ class Browser(unittest.TestCase):
         self.assertEqual(text.count('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve'), 1)
         self.assertLess(text.index('native apple-agxd '), text.index('native oscar-session '))
         self.assertIn('channel agx\n', text)
+        self.assertLess(text.index('check /bin/busybox 0 sleep 10'), text.index('native oscar-session '))
+        self.assertIn('\nreboot powersystem\n', text)
 
     def test_wired_resolver_replaces_the_vm_one(self):
         netd = line(configure(), 'native unix-netd ')
@@ -56,6 +59,7 @@ class Browser(unittest.TestCase):
 
     def test_without_agx_the_launcher_has_no_gpu(self):
         text = configure()
+        self.assertNotIn('sleep 10', text)
         self.assertNotIn('apple-agxd', text)
         self.assertNotIn('@+agx=gpu', text)
         self.assertNotIn('gpu-software', text)

@@ -236,10 +236,12 @@ Remaining baseline acceptance:
   without that, pages loaded before link-up failed as unreachable.
 - [x] Browser in the full desktop with the AGX owner keeps its profile on the
   USB disk: a page's localStorage written in one boot is read back in the next.
-  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. These AGX
-  desktops did not unmount cleanly (init refused the graphics drain with the AGX
-  owner), leaving the journal dirty; a non-AGX writable boot replayed it. End
-  writable AGX desktops with powerd's restart.
+  Its profile is `.apps/oscar-browser-window` in `/dross-m2/home`. The first
+  AGX desktops did not unmount cleanly (init refused the graphics drain with the
+  AGX owner), leaving the journal dirty; a non-AGX writable boot replayed it.
+  Built with `cargo xtask image hallow --browser ... -- --agx`, the desktop ends
+  through powerd's SMC restart: init drains with the AGX owner retained, the
+  next boot mounts a clean journal, and hallow is back at m1n1 in about 99 s.
 - [ ] Longer mixed application/file/network sessions, and launcher-palette
   Browser use on hardware (passes in the VM).
 - [x] Retire device VMs on each final private file close, including partial

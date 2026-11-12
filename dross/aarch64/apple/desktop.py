@@ -90,6 +90,10 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
             if agx:
                 # The sole AGX owner; native GPU programs get renderer connections through the launcher.
                 result.append('native apple-agxd @hardware/apple-agx=hardware @agx=factory %mode=serve')
+            if browser_url and 'browser' in start.split(','):
+                # netd is ready before the USB Ethernet link comes up (about 4 s later on hallow); a page
+                # the browser opens at boot would fail as unreachable (results/apple-m2/servo-network/hw-tls-lan-1).
+                result.append('check /bin/busybox 0 sleep 10')
         if line.startswith('native oscar-launcher '):
             line = line.replace('%start=terminal', f'%start={start}').replace('%source-path=/disk/home', f'%source-path=/disk{writable_root or ""}')
             line = line.replace(' %proxy=127.0.0.1:1055', '') + ' @powermenu=power-menu'
