@@ -32,7 +32,9 @@ def damage(path,mode):
     sources=re.findall(r'(?:damage cohort: .*|composition workload: .*?)source=([0-9a-f]{40})',text)
     assert len(sources)==2 and len(set(sources))==1,'source mismatch'
     columns={key:[int(row[i]) for row in rows] for i,key in enumerate(HEADER) if key!='mode'}
-    assert max(columns['all_max_submission_ns'])<2_000_000_000,'over-budget host-inclusive submission interval'
+    maximum=max(columns['all_max_submission_ns'])
+    assert maximum<2_000_000_000,'over-budget host-inclusive submission interval'
+    if mode in ('gpu','verify'): assert maximum>0,'missing positive GPU submission interval'
     return {'log':str(path),'source':sources[0],'mode':mode,'samples':len(rows),
         'costs':{key:old.distribution(values) for key,values in columns.items() if key.endswith('_ns')},
         'bytes':{key:{'min':min(columns[key]),'max':max(columns[key]),'total':sum(columns[key])} for key in ['upload_bytes','readback_bytes']},

@@ -147,10 +147,14 @@ native-check oscar-compositionsession 0 @display=display @seat=input @module/osc
 native-check oscar-compositionsession 0 @+agx=factory @display=display @seat=input @module/oscar-windowd-damage=module/windowd @module/oscar-compositionload=module/client %mode=gpu %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
 ```
 
-Choose one per epoch, never all concurrently. Root supplies accepted normal Image,
-true init, owner/firmware/assets, display/seat grants, capsule custody, watchdog,
-console capture, recovery and retirement observers. No complete physical bundle is
-built by this task. Preserve any real nonzero offset. Do NOT add boot-epoch: native
+Choose one per epoch, never all concurrently. tools/build-damage-cohort.py builds
+fresh native actors, true init, a normal Image and a PT_LOAD-identical metadata
+build for the actual-ELF Low audit. It assembles six complete bundles from the
+hash-pinned corrected routing receipt: two headless pixel probes, 36-update
+damage verification, matched 1440-update CPU/damage, and a full-frame diagnostic
+control. Only the experiment command changes from the corresponding accepted
+graph. Root owns display/seat resource provisioning, capsule custody, watchdog,
+console capture, physical recovery and retirement observers. Preserve any real nonzero offset. Do NOT add boot-epoch: native
 init already injects it and duplicate rejection intentionally remains strict.
 Factory stays in the trusted supervisor; exactly one existing CONNECT yields the
 compositor's restricted renderer. Only window reaches the app. Mode/image checks
@@ -194,3 +198,35 @@ Latest task scope forbids primary writes, so this packet's new evidence stays at
 ~/.local/state/webb3/worktrees/webb3-3c1abf6f62/evidence/damage-next/. Existing primary
 logs/receipts are read-only inputs. Root can copy the new evidence under its own
 protocol. No hardware, leases, ports, remote mutation or production merge was done.
+
+## Complete packet preparation
+
+Use the owned tree and branch. Manually hash-copy the qualified SDK/Mesa receipt,
+pinned public network source subset, rootfs.tar and touch firmware into this
+tree's regenerable caches. No script reads another checkout target. Pin source
+before linking; the native composition link helper requires a clean commit.
+
+```sh
+python3 -B dross/desktop/wgpu/tools/build-composition.py --branch "$BRANCH" --cache "$OWN/target/composition-cache" --out "$OWN/target/damage-cohort/composition" --evidence "$EVIDENCE/composition"
+# Reuse these exact arguments for each separate action, preserving failure logs.
+python3 -B dross/desktop/wgpu/tools/build-damage-cohort.py actors --branch "$BRANCH" --work "$OWN/target/damage-cohort" --evidence "$EVIDENCE" --composition "$OWN/target/damage-cohort/composition" --routing "$PRIMARY/composition-next/epoch-routing-fix/consumed-manifest.json"
+# Then: kernel, audit, entry, assemble.
+```
+
+Only packets/kernel.Image, the six packet bundles and their manifest are retained
+for Root's immediate consumer. The same Image embeds the exact compact production
+init once; a 1/4 CPU guest verifies normal entry and single epoch injection with a
+device-free child. Packet audit validates every native ELF, module inventory and
+full bundle readback. This does not qualify Apple hardware or graphics execution.
+Retain primary logs, commands, provider/dependency/source hashes and Low receipts;
+remove temporary copies, Cargo outputs, raw ELFs and inactive worktree after their
+last consumer. The packet manifest names that consumer and cleanup responsibility.
+
+Correctness must precede timing. Run pixels-full/pixels-damage and verify-damage
+in separate owner epochs. For timing run cpu/damage in A B B A A B B A order with
+fresh epochs and lossless logs; invoke compare-damage.py with four logs per variant
+and the successful damage correctness logs. GPU/verify logs require a strictly
+positive maximum host-inclusive submission interval below two seconds. CPU timing
+uses its existing parser. diagnostic-full is a separate stage-cost control, never
+mixed with successful damage throughput. Preserve all failed controls. No clocks,
+panel fences, performance gain or production adoption are inferred by packaging.

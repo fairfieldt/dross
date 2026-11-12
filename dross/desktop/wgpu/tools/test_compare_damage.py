@@ -23,6 +23,14 @@ class Damage(unittest.TestCase):
     def test_complete_short_verification_is_distinct_from_benchmark(self):
         r=self.read(fixture('verify'),'verify');self.assertEqual(r['client_roundtrip']['cell']['count'],12)
         with self.assertRaises(AssertionError): self.read(fixture('verify'),'gpu')
+    def test_zero_gpu_and_verify_submission_timing_is_rejected(self):
+        for mode in ('gpu','verify'):
+            text=fixture(mode).splitlines()
+            at=m.HEADER.index('all_max_submission_ns')
+            row=text[4].split('damage-csv: ',1)[1].split(',');row[at]='0'
+            text[4]='damage-csv: '+','.join(row)
+            with self.subTest(mode=mode),self.assertRaisesRegex(AssertionError,'positive GPU'):
+                self.read('\n'.join(text),mode)
     def test_incomplete_duplicate_and_wrong_source_are_rejected(self):
         for text in [fixture().replace('composition session: PASS',''),fixture()+'\ncomposition-client-csv: 0,0,cell,1,5',fixture().replace('source='+40*'a','source='+40*'b',1)]:
             with self.subTest(),self.assertRaises(AssertionError):self.read(text)
