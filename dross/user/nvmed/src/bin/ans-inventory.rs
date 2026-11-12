@@ -12,6 +12,7 @@ use dross_rt::{
     println, sys,
 };
 use nvmed::ans::{
+    capsule, guard,
     inherited::{self, ProbeAdmission, ReadHost, Register},
     layout,
 };
@@ -28,17 +29,51 @@ struct Page {
     map: Mapping,
     _memory: Memory,
 }
-struct Host(Vec<Page>);
+struct Host {
+    pages: Vec<Page>,
+    guard: OwnedHandle,
+}
+impl guard::Source for Host {
+    fn snapshot(
+        &mut self,
+        binding: guard::Binding,
+        sequence: u64,
+        deadline_ms: u64,
+    ) -> Result<guard::Snapshot, guard::Error> {
+        let until = deadline_ms
+            .checked_mul(1_000_000)
+            .ok_or(guard::Error::Deadline)?;
+        let step = sys::clock()
+            .checked_add(2_000_000)
+            .ok_or(guard::Error::Deadline)?
+            .min(until);
+        let request = guard::request(binding, sequence, deadline_ms);
+        sys::channel_write(self.guard.as_handle().as_raw(), &request, &[])
+            .map_err(|_| guard::Error::Transport)?;
+        let mut response = [0; guard::REPLY_BYTES];
+        let (nb, nh) = sys::channel_read(
+            self.guard.as_handle().as_raw(),
+            &mut response,
+            &mut [],
+            step,
+        )
+        .map_err(|_| guard::Error::Transport)?;
+        if nb != response.len() || nh != 0 {
+            return Err(guard::Error::Transport);
+        }
+        guard::Snapshot::decode(&response)
+    }
+}
 impl ReadHost for Host {
     fn now(&mut self) -> u64 {
         sys::clock() / 1_000_000
     }
     fn read32(&mut self, r: Register) -> Result<u32, inherited::Error> {
-        if r.page >= 5 || r.offset & 3 != 0 || r.offset as u64 + 4 > layout::PAGE {
+        if !inherited::allowed(r) {
             return Err(inherited::Error::Read);
         }
         io::device_fence();
-        let value = io::read32(self.0[r.page].map.address() + r.offset as u64);
+        let value = io::read32(self.pages[r.page].map.address() + r.offset as u64);
         io::device_fence();
         Ok(value)
     }
@@ -51,15 +86,31 @@ fn run(boot: Handle) -> Result<i32, Error> {
         return Err(Error::InvalidArgs);
     }
     let meta = Bootstrap::parse(seed.bytes(), &[Handle(0); 5]);
-    if meta.handles.len() != 5
-        || meta.values.len() != 2
-        || meta.value_u64("profile") != Some(layout::PROFILE)
-        || meta.value_u64("version") != Some(1)
-    {
+    let binding = capsule::decode(&meta).map_err(|_| Error::InvalidArgs)?;
+    let mut gs = meta
+        .handles
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.0 == "guard");
+    let (gi, _) = gs.next().ok_or(Error::InvalidArgs)?;
+    if gs.next().is_some() {
         return Err(Error::InvalidArgs);
     }
+    let guard = seed.take_handle(gi).ok_or(Error::BadHandle)?;
+    let ginfo = info(guard.as_handle().as_raw())?;
+    if ginfo[0] != 2 || ginfo[1] != 0x93 {
+        return Err(Error::AccessDenied);
+    }
+    let mut host = Host {
+        pages: Vec::new(),
+        guard,
+    };
+    let mut pre = guard::Gate::new(binding, host.now(), 100).map_err(|_| Error::AccessDenied)?;
+    let observed = pre.fetch(&mut host).map_err(|_| Error::AccessDenied)?;
+    pre.check(observed, host.now())
+        .map_err(|_| Error::AccessDenied)?;
     let mut handles = Vec::new();
-    let mut infos = [[0u64; 6]; 5];
+    let mut infos = [[0u64; 6]; 4];
     for (i, w) in layout::WINDOWS.into_iter().enumerate() {
         let mut matches = meta
             .handles
@@ -77,8 +128,11 @@ fn run(boot: Handle) -> Result<i32, Error> {
     // Qualify ALL resource capabilities before the first map/read.
     let admission =
         ProbeAdmission::new(layout::PROFILE, &infos).map_err(|_| Error::AccessDenied)?;
-    let mut pages = Vec::new();
+
     for (h, w) in handles.into_iter().zip(layout::WINDOWS) {
+        let observed = pre.fetch(&mut host).map_err(|_| Error::AccessDenied)?;
+        pre.check(observed, host.now())
+            .map_err(|_| Error::AccessDenied)?;
         let raw = sys::mem_physical(h.as_handle().as_raw(), w.base, layout::PAGE)?;
         // SAFETY: successful syscall created a unique Memory slot.
         let memory = unsafe { Memory::from_raw(raw) };
@@ -93,12 +147,12 @@ fn run(boot: Handle) -> Result<i32, Error> {
                 return Err(Error::AccessDenied);
             }
         }
-        pages.push(Page {
+        host.pages.push(Page {
             map: memory.map(0, layout::PAGE, vm::READ)?,
             _memory: memory,
         });
     }
-    let observation = match inherited::observe(&mut Host(pages), admission, 100) {
+    let observation = match inherited::observe(&mut host, admission, pre, 100) {
         Ok(v) => v,
         Err(e) => {
             println!("ans-inventory: unavailable {e:?}; inherited memory retained");

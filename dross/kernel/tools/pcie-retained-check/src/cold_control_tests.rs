@@ -20,6 +20,9 @@ pub(crate) fn pcie_cold_deny_request(
 ) -> Result<u64, Error> {
     ACTIVE.with(|c| c.get().unwrap().request(p, h, o, e, a, i, floor))
 }
+pub(crate) fn pcie_cold_deny_progress(p:&Arc<crate::Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){
+    ACTIVE.with(|c|c.get().unwrap().progress_boundary(p,h,op,epoch,index,stage,outcome))
+}
 pub(crate) fn pcie_cold_deny_handle_closed(p: &crate::Process, h: u32, e: &Entry) {
     ACTIVE.with(|c| c.get().unwrap().handle_closed(p, h, e))
 }
@@ -407,6 +410,8 @@ mod begin_clock {
         regress_topology_entry:bool,
         regress_topology_clock:bool,
         diagnostics:usize,
+        passive_args:Option<[u64;6]>,passive_watermark:u64,
+        regress_passive_entry:bool,regress_passive_clock:bool,foreign_passive:bool,
     }
     struct Transport {
         process: Arc<crate::Process>,
@@ -434,8 +439,12 @@ mod begin_clock {
             floor: u64,
         ) -> Result<u64, Error> {
             let args = abi::arguments(*h as u64, op, epoch, arg, index, floor);
-            if op==abi::INFO || op==abi::WORD || op==abi::FAULT || op==abi::TOPOLOGY_WORD{
+            if op==abi::INFO || op==abi::WORD || op==abi::FAULT || op==abi::TOPOLOGY_WORD || op==abi::PASSIVE_WORD{
                 self.history.borrow_mut().diagnostics+=1;
+            }
+            if op==abi::PASSIVE1{
+                self.history.borrow_mut().passive_args=Some(args);
+                if self.history.borrow().regress_passive_entry{self.device.lock().unwrap().now=floor-2;}
             }
             if op==abi::TOPOLOGY{
                 self.history.borrow_mut().topology_args=Some(args);
@@ -450,7 +459,11 @@ mod begin_clock {
                 self.history.borrow_mut().checks += 1;
                 self.device.lock().unwrap().now = self.history.borrow().watermark + 1;
             }
-            let result = current(&self.process, || syscall::call(&self.process, args));
+            let result = if op==abi::PASSIVE1 && self.history.borrow().foreign_passive{
+                let other=crate::Process::new(self.process.account.clone());
+                current(&other,||syscall::call(&self.process,args))
+            }else{current(&self.process, || syscall::call(&self.process, args))};
+            if op==abi::PASSIVE1{if let Ok(watermark)=result{self.history.borrow_mut().passive_watermark=watermark;}}
             if op==abi::TOPOLOGY{if let Ok(watermark)=result{self.history.borrow_mut().topology_watermark=watermark;}}
             if op == abi::BEGIN && result.is_ok() {
                 let cached = current(&self.process, || {
@@ -479,6 +492,9 @@ mod begin_clock {
             if n == 0 {
                 return history.floor;
             }
+            if history.regress_passive_clock && history.passive_watermark!=0{
+                let floor=history.passive_args.unwrap()[5];history.rewind=floor+(history.passive_watermark-floor)/2;return history.rewind;
+            }
             if history.regress_topology_clock && history.topology_watermark!=0{
                 let floor=history.topology_args.unwrap()[5];
                 history.rewind=floor+(history.topology_watermark-floor)/2;
@@ -499,6 +515,7 @@ mod begin_clock {
         fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
             self.caller.topology(floor,deadline)
         }
+        fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{self.caller.passive1(floor,deadline)}
     }
     fn engine(
         regress_entry: bool,
@@ -633,6 +650,45 @@ mod begin_clock {
             assert_eq!(io_counts(&d).1,49);
             drop(hist);
             let after=io_counts(&d);assert!(e.qualify_cold_topology(DEADLINE).is_err());assert_eq!(io_counts(&d),after);
+        }
+    }
+
+    #[test]
+    fn coupled_engine_passive1_clocks_binding_and_failures_precede_diagnostics_or_success(){
+        for mode in 0..8{
+            let (_,bridge,p,d,_,h)=fixture();
+            *bridge.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();
+            let history=Rc::new(RefCell::new(History{floor:1,..History::default()}));
+            let caller=client::Caller::new(h,Transport{process:p.clone(),device:d.clone(),history:history.clone()}).unwrap();
+            let mut e=user::Engine::new(Hardware{caller,device:d.clone(),history:history.clone(),regress_return:false});
+            e.begin_cold_deny(DEADLINE).unwrap();
+            assert!(e.qualify_cold_passive1(DEADLINE).is_err());
+            if mode==4{bridge.signals.topology_fail.store(8,Ordering::Release);}
+            let topology=e.qualify_cold_topology(DEADLINE);
+            history.borrow_mut().diagnostics=0;
+            if mode==1{history.borrow_mut().regress_passive_entry=true;}
+            if mode==2{bridge.signals.return_regress.store(5,Ordering::Release);}
+            if mode==3{history.borrow_mut().regress_passive_clock=true;}
+            if mode==5{syscall::close_handle(&p,h).unwrap();}
+            if mode==6{history.borrow_mut().foreign_passive=true;}
+            if mode==7{bridge.signals.passive_fail.store(0,Ordering::Release);}
+            let before=io_counts(&d);let result=e.qualify_cold_passive1(DEADLINE);
+            let hist=history.borrow();
+            assert_eq!(hist.checks,1);assert_eq!(hist.diagnostics,0);assert_eq!(io_counts(&d).1,49);
+            if mode==4{
+                assert!(topology.is_err());assert!(hist.passive_args.is_none());assert_eq!(io_counts(&d),before);
+            }else{
+                topology.unwrap();let args=hist.passive_args.unwrap();assert_eq!(&args[..5],&[h as u64,abi::PASSIVE1,1,0,0]);
+                assert!(args[5]>0 && args[5]<DEADLINE);
+                if mode==0{assert_eq!(result,Ok(1));assert_eq!(e.phase(),user::Phase::ColdPassive1);}
+                else{assert!(result.is_err());assert_eq!(e.phase(),user::Phase::ColdPassive1Observing);}
+                if [1,5,6].contains(&mode){assert_eq!(io_counts(&d),before);assert!(passive_stores(bridge).is_empty());}
+                if mode==2{let r=bridge.signals.returned.lock().unwrap().unwrap();assert_eq!(io_counts(&d),(r.reads,r.stores));}
+                if mode==3{assert!(args[5]<hist.rewind && hist.rewind<hist.passive_watermark);assert_eq!(result.unwrap_err().fault,user::Fault::Clock);}
+            }
+            drop(hist);let after=io_counts(&d);let events=bridge.signals.passive_events.lock().unwrap().len();
+            assert!(e.qualify_cold_passive1(DEADLINE).is_err());assert!(e.begin_cold_deny(DEADLINE+1).is_err());
+            assert_eq!(io_counts(&d),after);assert_eq!(bridge.signals.passive_events.lock().unwrap().len(),events);
         }
     }
 
@@ -1146,4 +1202,152 @@ fn passive1_power_link_bar_selector_and_dart_drift_after_wrapper_load_and_store_
             assert_eq!(passive_word(&p,h,0),Ok(0));
         }
     }
+}
+
+
+fn progress(p:&Arc<crate::Process>,h:u32,epoch:u64)->Result<u64,Error>{call(p,h,abi::PROGRESS,epoch,0,0)}
+fn progress_fields(word:u64)->(u8,u8,u16,u32){(word as u8,(word>>8)as u8,(word>>16)as u16,(word>>32)as u32)}
+
+#[test]
+fn cold_progress_pristine_exact_auth_reserved_fields_and_handle_contention_are_bounded(){
+    let (_,_,p,d,c,h)=fixture();
+    assert_eq!(progress(&p,h,0),Ok(0));assert_eq!(progress(&p,h,1),Ok(0));
+    assert_eq!(call(&p,h,abi::PROGRESS_LOG,1,u64::MAX,0),Ok(0));
+    assert_eq!(call(&p,h,abi::PROGRESS_LOG,0,0,0),Err(Error::AccessDenied));
+    for (kind,base,size,access,error) in [
+        (Kind::SocDma,abi::SCOPE,1,rights::READ,Error::WrongType),
+        (Kind::PcieColdDeny,abi::SCOPE+1,1,rights::READ,Error::AccessDenied),
+        (Kind::PcieColdDeny,abi::SCOPE,2,rights::READ,Error::AccessDenied),
+        (Kind::PcieColdDeny,abi::SCOPE,1,rights::WRITE,Error::AccessDenied),
+    ]{let bad=grant(&p,kind,base,size,access);assert_eq!(progress(&p,bad,0),Err(error));}
+    let other=crate::Process::new(p.account.clone());
+    assert_eq!(current(&other,||c.request(&p,h,abi::PROGRESS,0,0,0,0)),Err(Error::AccessDenied));
+    for (epoch,arg,index,floor,error) in [(2,0,0,0,Error::AccessDenied),(0,1,0,0,Error::InvalidArgs),(0,0,1,0,Error::InvalidArgs),(0,0,0,1,Error::InvalidArgs)]{
+        assert_eq!(current(&p,||syscall::call(&p,abi::arguments(h as u64,abi::PROGRESS,epoch,arg,index,floor))),Err(error));
+    }
+    let handles=p.handles.lock();let start=std::time::Instant::now();
+    assert_eq!(progress(&p,h,0),Err(Error::Busy));
+    assert!(start.elapsed()<std::time::Duration::from_millis(500));drop(handles);
+    assert_eq!(progress(&p,h,0),Ok(0));assert_eq!(io_counts(&d),(0,0));
+}
+
+#[test]
+fn cold_progress_actual_controller_stalls_keep_one_coherent_word_without_io_or_clock_advance(){
+    // BEGIN holds the engine and native boundary; TOPOLOGY additionally holds
+    // the actual admission controller's view lock. Io::read sees masked IRQs.
+    for topology in [false,true]{
+        let (g,b,p,d,c,h)=fixture();
+        let floor=if topology{call(&p,h,abi::BEGIN,0,DEADLINE,0).unwrap()}else{0};
+        if topology{*b.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();}
+        b.signals.progress_pause_read.store(true,Ordering::Release);
+        let owner=p.clone();let worker=std::thread::spawn(move||{
+            activate(c);
+            current(&owner,||syscall::call(&owner,abi::arguments(h as u64,if topology{abi::TOPOLOGY}else{abi::BEGIN},if topology{1}else{0},if topology{0}else{DEADLINE},0,floor)))
+        });
+        let start=std::time::Instant::now();
+        while !b.signals.progress_read_seen.load(Ordering::Acquire) && start.elapsed()<std::time::Duration::from_secs(2){std::thread::yield_now();}
+        assert!(b.signals.progress_read_seen.load(Ordering::Acquire));
+        assert_eq!(g.cached_info(&p,4),Err(Error::Busy));
+        let before=io_counts(&d);let now=d.lock().unwrap().now;
+        let sample=progress(&p,h,1).unwrap();
+        let expected_stage=if topology{abi::PROGRESS_CONTROLLER_ENTRY}else{abi::PROGRESS_CLAIM_ENTRY};
+        let expected_op=if topology{abi::TOPOLOGY}else{abi::BEGIN};
+        let fields=progress_fields(sample);assert_eq!((fields.0,fields.1,fields.2),(expected_stage,expected_op as u8,abi::PROGRESS_PENDING));
+        let start=std::time::Instant::now();let mut count=0;
+        let allocations=crate::allocation_count(||{for _ in 0..1000{assert_eq!(progress(&p,h,1),Ok(sample));count+=1;}});
+        assert_eq!(count,1000);assert_eq!(allocations,0);
+        assert!(start.elapsed()<std::time::Duration::from_millis(500));
+        assert_eq!(io_counts(&d),before);assert_eq!(d.lock().unwrap().now,now);
+        let foreign=crate::Process::new(p.account.clone());let foreign_h=grant(&foreign,Kind::PcieColdDeny,abi::SCOPE,1,0x13);
+        assert_eq!(progress(&foreign,foreign_h,1),Err(Error::AccessDenied));
+        assert_eq!(call(&foreign,foreign_h,abi::BEGIN,0,DEADLINE,0),Err(Error::Busy));
+        assert_eq!(current(&foreign,||c.request(&p,h,abi::PROGRESS,1,0,0,0)),Err(Error::AccessDenied));
+        let alias={let mut t=p.handles.lock();let e=t.get(h).unwrap().clone();t.insert(e).unwrap()};
+        assert_eq!(progress(&p,alias,1),Err(Error::AccessDenied));
+        let other_resource=grant(&p,Kind::PcieColdDeny,abi::SCOPE,1,0x13);
+        assert_eq!(progress(&p,other_resource,1),Err(Error::AccessDenied));
+        assert_eq!(progress(&p,h,0),Err(Error::AccessDenied));
+        assert_eq!(progress(&p,h,1),Ok(sample));
+        b.signals.progress_read_release.store(true,Ordering::Release);
+        assert!(worker.join().unwrap().is_ok());
+        let result=progress_fields(progress(&p,h,1).unwrap());
+        assert_eq!((result.0,result.1,result.2),(abi::PROGRESS_SYSCALL_RETURN,expected_op as u8,abi::PROGRESS_SUCCESS));
+        assert!(result.3>fields.3);
+    }
+}
+
+#[test]
+fn cold_progress_diagnostics_do_not_publish_and_return_boundaries_keep_error_outcomes(){
+    let (_,_,p,d,c,h)=fixture();
+    current(&p,||c.request(&p,h,abi::BEGIN,0,DEADLINE,0,0)).unwrap();
+    let sample=progress(&p,h,1).unwrap();
+    let fields=progress_fields(sample);
+    assert_eq!((fields.0,fields.1,fields.2),(abi::PROGRESS_CONTROLLER_RETURN,abi::BEGIN as u8,abi::PROGRESS_SUCCESS));
+    let before=io_counts(&d);let now=d.lock().unwrap().now;
+    for op in [abi::INFO,abi::WORD,abi::FAULT,abi::TOPOLOGY_WORD,abi::PASSIVE_WORD,abi::PROGRESS_LOG]{let _=call(&p,h,op,1,0,0);assert_eq!(progress(&p,h,1),Ok(sample));}
+    assert_eq!(io_counts(&d),before);assert_eq!(d.lock().unwrap().now,now);
+    assert_eq!(call(&p,h,abi::TOPOLOGY,1,1,0),Err(Error::InvalidArgs));
+    let fields=progress_fields(progress(&p,h,1).unwrap());
+    assert_eq!((fields.0,fields.1,fields.2),(abi::PROGRESS_SYSCALL_RETURN,abi::TOPOLOGY as u8,Error::InvalidArgs as i64 as u16));
+}
+
+#[test]
+fn cold_progress_concurrent_publication_never_tears_stage_opcode_outcome_revision(){
+    let (_,_,p,_,c,h)=fixture();call(&p,h,abi::BEGIN,0,DEADLINE,0).unwrap();
+    let owner=p.clone();let worker=std::thread::spawn(move||{
+        current(&owner,||{for _ in 0..20_000{
+            c.progress_boundary(&owner,h,abi::TOPOLOGY,1,0,abi::PROGRESS_CONTROLLER_ENTRY,abi::PROGRESS_PENDING);
+            c.progress_boundary(&owner,h,abi::PASSIVE1,1,0,abi::PROGRESS_SYSCALL_RETURN,Error::TimedOut as i64 as u16);
+        }});
+    });
+    for _ in 0..20_000{
+        let word=match progress(&p,h,1){Ok(word)=>word,Err(Error::Busy)=>continue,other=>panic!("unexpected progress {other:?}")};
+        let (stage,op,outcome,revision)=progress_fields(word);assert!(revision>0);
+        assert!([(abi::PROGRESS_SYSCALL_RETURN,abi::BEGIN as u8,abi::PROGRESS_SUCCESS),
+            (abi::PROGRESS_CONTROLLER_ENTRY,abi::TOPOLOGY as u8,abi::PROGRESS_PENDING),
+            (abi::PROGRESS_SYSCALL_RETURN,abi::PASSIVE1 as u8,Error::TimedOut as i64 as u16)].contains(&(stage,op,outcome)));
+    }
+    worker.join().unwrap();
+}
+
+
+#[test]
+fn cold_progress_prebinding_entry_is_private_to_exact_process_resource_and_slot(){
+    let (_,_,p,d,c,h)=fixture();
+    current(&p,||c.progress_boundary(&p,h,abi::BEGIN,1,0,abi::PROGRESS_SYSCALL_ENTRY,abi::PROGRESS_PENDING));
+    current(&p,||c.progress_boundary(&p,h,abi::BEGIN,0,1,abi::PROGRESS_SYSCALL_ENTRY,abi::PROGRESS_PENDING));
+    assert_eq!(progress(&p,h,0),Ok(0));
+    let readonly=grant(&p,Kind::PcieColdDeny,abi::SCOPE,1,rights::READ);
+    current(&p,||c.progress_boundary(&p,readonly,abi::BEGIN,0,0,abi::PROGRESS_SYSCALL_ENTRY,abi::PROGRESS_PENDING));
+    assert_eq!(progress(&p,h,0),Ok(0));
+    current(&p,||c.progress_boundary(&p,h,abi::BEGIN,0,0,abi::PROGRESS_SYSCALL_ENTRY,abi::PROGRESS_PENDING));
+    let sample=progress(&p,h,0).unwrap();let fields=progress_fields(sample);
+    assert_eq!((fields.0,fields.1,fields.2),(abi::PROGRESS_SYSCALL_ENTRY,abi::BEGIN as u8,abi::PROGRESS_PENDING));
+    let alias={let mut t=p.handles.lock();let e=t.get(h).unwrap().clone();t.insert(e).unwrap()};
+    let resource=grant(&p,Kind::PcieColdDeny,abi::SCOPE,1,0x13);
+    let other=crate::Process::new(p.account.clone());
+    let foreign=grant(&other,Kind::PcieColdDeny,abi::SCOPE,1,0x13);
+    for bad in [alias,resource,readonly]{
+        assert_eq!(progress(&p,bad,0),Err(Error::AccessDenied));
+        current(&p,||c.progress_boundary(&p,bad,abi::BEGIN,0,0,abi::PROGRESS_CONTROLLER_RETURN,abi::PROGRESS_SUCCESS));
+    }
+    assert_eq!(progress(&other,foreign,0),Err(Error::AccessDenied));
+    current(&other,||c.progress_boundary(&other,foreign,abi::BEGIN,0,0,abi::PROGRESS_CONTROLLER_RETURN,abi::PROGRESS_SUCCESS));
+    assert_eq!(progress(&p,h,0),Ok(sample));assert_eq!(io_counts(&d),(0,0));
+}
+
+
+#[test]
+fn cold_progress_refused_begin_return_is_visible_to_exact_diagnostic_owner_without_primary_binding(){
+    let (_,_,p,d,c,h)=fixture();p.dying.store(true,Ordering::Release);
+    assert_eq!(current(&p,||c.request(&p,h,abi::BEGIN,0,DEADLINE,0,0)),Err(Error::PeerClosed));
+    let fields=progress_fields(progress(&p,h,0).unwrap());
+    assert_eq!((fields.0,fields.1,fields.2),(abi::PROGRESS_CONTROLLER_RETURN,abi::BEGIN as u8,Error::PeerClosed as i64 as u16));
+    assert_eq!(call(&p,h,abi::BEGIN,0,DEADLINE,0),Err(Error::PeerClosed));
+    let sample=progress(&p,h,1).unwrap();let fields=progress_fields(sample);
+    assert_eq!((fields.0,fields.1,fields.2),(abi::PROGRESS_SYSCALL_RETURN,abi::BEGIN as u8,Error::PeerClosed as i64 as u16));
+    let other=grant(&p,Kind::PcieColdDeny,abi::SCOPE,1,0x13);
+    assert_eq!(progress(&p,other,0),Err(Error::AccessDenied));
+    assert_eq!(call(&p,h,abi::PROGRESS_LOG,1,123,0),Ok(sample));
+    assert_eq!(progress(&p,h,0),Ok(sample));assert_eq!(io_counts(&d),(0,0));
 }

@@ -1,6 +1,6 @@
 # Cold Passive1 candidate
 
-This source/CPU increment adds only `TopologyQualified -> Passive1` on the existing private cold controller. Production userspace callers still stop at DenyOnly or TopologyQualified. The new fixed opcode is callable by the bound owner; lack of a caller is not a kernel enforcement gate. No physical Passive1 packet is built here.
+The fixed `TopologyQualified -> Passive1` prefix uses the existing private cold controller. The explicit private `cold-passive1` qualification mode runs BEGIN/CHECK, TOPOLOGY and PASSIVE1 before cached diagnostics. The separate `cold-deny` and `cold-topology` control modes stop at their existing prefixes. The opcode is callable by the bound owner; mode selection is not a native NotSupported enforcement gate. The restricted normal qualification packet is prepared for Root's consumer after independent caller review, not as physical acceptance.
 
 A future reviewed cohort must invoke this prefix immediately before cached diagnostics, on the same Process/Resource/slot, epoch1 and original absolute two-second deadline. The incoming clock floor crosses the syscall and every native hook. The final watermark is merged before further policy access or success. No factory, deadline, mapping or authority is renewed.
 

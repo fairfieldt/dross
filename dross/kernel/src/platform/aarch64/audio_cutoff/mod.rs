@@ -9,6 +9,8 @@ mod fixture;
 mod gate;
 mod low;
 mod native;
+#[cfg(feature="apple-urgent-low-qualification")]
+pub(crate) mod urgent;
 // Reuse the actual J413 audio/PMGR closure validation, never a looser new DT path.
 use super::pmgr;
 #[path = "../audio_inventory.rs"]
@@ -142,10 +144,18 @@ pub(crate) fn request(
     if s != abi::NATIVE_LOW_SCOPE {
         return Err(Error::AccessDenied);
     }
-    NATIVE
-        .get()
-        .ok_or(Error::NotSupported)?
-        .request(p, h, op, epoch, feedback)
+    let controller = NATIVE.get().ok_or(Error::NotSupported)?;
+    #[cfg(feature="apple-urgent-low-qualification")]
+    let trial = if op == abi::LOW_CHECK && epoch == 1 { Some(urgent::prepare()?) } else { None };
+    let result = controller.request(p, h, op, epoch, feedback);
+    #[cfg(feature="apple-urgent-low-qualification")]
+    if let Some(trial) = trial {
+        match result {
+            Ok(due) => urgent::run(trial, epoch, due),
+            Err(_) => urgent::failed(trial),
+        }
+    }
+    result
 }
 pub(crate) fn query(p: &Arc<Process>, h: u32, epoch: u64) -> Result<abi::Snapshot, Error> {
     home()?;

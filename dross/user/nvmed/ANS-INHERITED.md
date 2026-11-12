@@ -1,5 +1,7 @@
 # ANS2 inherited-state observation increment
 
+Superseded probe/capsule contract: [guarded four-page admission](ANS-ADMISSION.md). The collector fix below remains applicable.
+
 This follow-up to d10e9fba is additive. Cherry-pick this follow-up commit only
 onto the adopted passive foundation; it does not change the standard Identify
 codec or PCI controller behavior. No hardware was contacted for this patch.

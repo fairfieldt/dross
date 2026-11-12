@@ -9,6 +9,7 @@ pub enum Error {
     Clock,
     Deadline,
     Gone,
+    Guard(super::guard::Error),
 }
 /// Linux apple_nvme_t8103_hw via apple,nvme-ans2; m1n1's 0x29120 is not a generation override.
 /// Deliberately excluded from passive reads: read side effects/ack semantics not qualified.
@@ -19,82 +20,31 @@ pub struct Register {
     pub offset: u16,
 }
 // Ordinary control/address observations only: no mailbox, SQ/CQ doorbell, TCB_INVAL or TCB_STAT.
-pub const CONTROL: [Register; 17] = [
-    Register {
-        page: 0,
-        offset: 0x00,
-    },
-    Register {
-        page: 0,
-        offset: 0x04,
-    },
-    Register {
-        page: 0,
-        offset: 0x08,
-    },
-    Register {
-        page: 0,
-        offset: 0x14,
-    },
+pub const CONTROL: [Register; 5] = [
+    Register { page: 0, offset: 0 },
+    Register { page: 0, offset: 4 }, // Linux apple.c readq CAP
     Register {
         page: 0,
         offset: 0x1c,
-    },
-    Register {
-        page: 0,
-        offset: 0x24,
-    },
-    Register {
-        page: 0,
-        offset: 0x28,
-    },
-    Register {
-        page: 0,
-        offset: 0x2c,
-    },
-    Register {
-        page: 0,
-        offset: 0x30,
-    },
-    Register {
-        page: 0,
-        offset: 0x34,
-    },
+    }, // Linux/m1n1 CSTS
     Register {
         page: 1,
         offset: 0x300,
-    },
+    }, // Linux APPLE_ANS_BOOT_STATUS
     Register {
         page: 2,
-        offset: 0x100,
-    },
-    Register {
-        page: 2,
-        offset: 0x108,
-    },
-    Register {
-        page: 2,
-        offset: 0x10c,
-    },
-    Register {
-        page: 2,
-        offset: 0x110,
-    },
-    Register {
-        page: 2,
-        offset: 0x114,
-    },
-    Register {
-        page: 3,
         offset: 0x44,
-    },
+    }, // Linux/m1n1 ASC CPU_CONTROL read
 ];
+pub fn allowed(r: Register) -> bool {
+    CONTROL.contains(&r) || r.page == 3 && r.offset < 0xc0 && r.offset & 3 == 0
+}
 /// A checked read-only capability set. Non-Copy; grants no firmware owner/release token.
 pub struct ProbeAdmission {
     _private: (),
 }
 impl ProbeAdmission {
-    pub fn new(profile: u64, infos: &[[u64; 6]; 5]) -> Result<Self, Error> {
+    pub fn new(profile: u64, infos: &[[u64; 6]; 4]) -> Result<Self, Error> {
         if profile != PROFILE {
             return Err(Error::Authority);
         }
@@ -114,7 +64,7 @@ impl ProbeAdmission {
 pub fn readonly_memory(info: &[u64; 6]) -> bool {
     info[0] == 1 && info[2] == PAGE && info[1] & 9 == 9 && info[1] & 6 == 0
 }
-pub trait ReadHost {
+pub trait ReadHost: super::guard::Source {
     fn now(&mut self) -> u64;
     fn read32(&mut self, register: Register) -> Result<u32, Error>;
 }
@@ -134,7 +84,7 @@ impl SartEntry {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    pub control: [u32; 17],
+    pub control: [u32; 5],
     pub sart: [SartEntry; 16],
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -151,6 +101,7 @@ pub struct Observation {
 pub fn observe(
     host: &mut impl ReadHost,
     _admission: ProbeAdmission,
+    mut gate: super::guard::Gate,
     budget: u64,
 ) -> Result<Observation, Error> {
     if budget == 0 || budget > 100 {
@@ -160,13 +111,16 @@ pub fn observe(
     let deadline = started
         .checked_add(budget)
         .filter(|d| *d != u64::MAX)
-        .ok_or(Error::Deadline)?;
+        .ok_or(Error::Deadline)?
+        .min(gate.deadline());
+
     let mut last = started;
     fn read(
         h: &mut impl ReadHost,
         r: Register,
         last: &mut u64,
         deadline: u64,
+        gate: &mut super::guard::Gate,
     ) -> Result<u32, Error> {
         let now = h.now();
         if now < *last {
@@ -176,6 +130,8 @@ pub fn observe(
         if now >= deadline {
             return Err(Error::Deadline);
         }
+        let snapshot = gate.fetch(h).map_err(Error::Guard)?;
+        gate.check(snapshot, h.now()).map_err(Error::Guard)?;
         let value = h.read32(r)?;
         if value == u32::MAX {
             return Err(Error::Gone);
@@ -183,7 +139,7 @@ pub fn observe(
         Ok(value)
     }
     let mut passes = [Snapshot {
-        control: [0; 17],
+        control: [0; 5],
         sart: [SartEntry {
             flags: 0,
             page: 0,
@@ -192,35 +148,38 @@ pub fn observe(
     }; 2];
     for pass in &mut passes {
         for (slot, r) in pass.control.iter_mut().zip(CONTROL) {
-            *slot = read(host, r, &mut last, deadline)?;
+            *slot = read(host, r, &mut last, deadline, &mut gate)?;
         }
         for (i, entry) in pass.sart.iter_mut().enumerate() {
             entry.flags = read(
                 host,
                 Register {
-                    page: 4,
+                    page: 3,
                     offset: (i * 4) as u16,
                 },
                 &mut last,
                 deadline,
+                &mut gate,
             )?;
             entry.page = read(
                 host,
                 Register {
-                    page: 4,
+                    page: 3,
                     offset: (0x40 + i * 4) as u16,
                 },
                 &mut last,
                 deadline,
+                &mut gate,
             )?;
             entry.pages = read(
                 host,
                 Register {
-                    page: 4,
+                    page: 3,
                     offset: (0x80 + i * 4) as u16,
                 },
                 &mut last,
                 deadline,
+                &mut gate,
             )?;
         }
     }
@@ -231,6 +190,8 @@ pub fn observe(
     if now >= deadline {
         return Err(Error::Deadline);
     }
+    let snapshot = gate.fetch(host).map_err(Error::Guard)?;
+    gate.check(snapshot, host.now()).map_err(Error::Guard)?;
     if passes[0] != passes[1] {
         return Err(Error::Changed);
     }
