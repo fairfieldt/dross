@@ -183,6 +183,70 @@ fn fifo_mode_selection_refuses_wrong_protocol_gpi_only_or_busy_engine_without_wr
     }
 }
 #[test]
+fn recover_after_a_nack_lifts_the_poison_so_the_next_transfer_works() {
+    let (mut c, h) = controller();
+    h.borrow_mut().failure = Some(Error::Nack);
+    assert_eq!(c.write(0x3a, &[0, 0xff, 0]), Err(Error::Nack));
+    assert_eq!(c.write(0x3a, &[0, 0xff, 0]), Err(Error::Poisoned));
+    h.borrow_mut().failure = None;
+    h.borrow_mut().registers.insert(reg::STATUS, 0);
+    h.borrow_mut().rx.extend([7, 8]);
+    h.borrow_mut().registers.insert(reg::RX_STATUS, 2);
+    // Leftover RX words are drained by the recovery, not handed to a caller.
+    {
+        // RX_STATUS follows the model's FIFO.
+        struct Draining(Io);
+        impl Registers for Draining {
+            fn read32(&self, o: u32) -> Result<u32> {
+                if o == reg::RX_STATUS {
+                    return Ok(self.0.0.borrow().rx.len() as u32);
+                }
+                self.0.read32(o)
+            }
+            fn write32(&mut self, o: u32, v: u32) -> Result<()> {
+                self.0.write32(o, v)
+            }
+            fn now_us(&self) -> u64 {
+                self.0.now_us()
+            }
+            fn pause(&mut self) {
+                self.0.pause()
+            }
+        }
+        let (_, mut state) = c.into_parts();
+        let mut session = state.with_io(Draining(Io(h.clone())));
+        session.recover().unwrap();
+        assert!(h.borrow().rx.is_empty());
+        assert!(!state.poisoned());
+        let mut session = state.with_io(Io(h.clone()));
+        session.write(0x3a, &[0, 0xff, 0]).unwrap();
+    }
+    let h = h.borrow();
+    let ctrl: Vec<_> = h.writes.iter().filter(|&&(o, _)| o == reg::COMMAND_CTRL).collect();
+    assert_eq!(ctrl.len(), 1, "only the failed transfer's own abort; the idle recovery issues none");
+}
+#[test]
+fn recover_aborts_a_command_still_active_and_refuses_while_fifos_are_busy() {
+    let (mut c, h) = controller();
+    h.borrow_mut().stall = true;
+    assert_eq!(c.write(0x20, &[1]), Err(Error::Timeout));
+    h.borrow_mut().registers.insert(reg::STATUS, 1);
+    h.borrow_mut().registers.insert(reg::TX_STATUS, 0);
+    let before = h.borrow().writes.iter().filter(|&&(o, _)| o == reg::COMMAND_CTRL).count();
+    c.recover().unwrap();
+    let after = h.borrow().writes.iter().filter(|&&(o, _)| o == reg::COMMAND_CTRL).count();
+    assert_eq!(after, before + 1, "an active command is aborted");
+    assert!(!c.poisoned());
+    // A TX FIFO that does not drain keeps the poison.
+    let (mut c, h) = controller();
+    h.borrow_mut().failure = Some(Error::Nack);
+    let _ = c.write(0x20, &[1]);
+    h.borrow_mut().registers.insert(reg::STATUS, 0);
+    h.borrow_mut().registers.insert(reg::TX_STATUS, 3);
+    assert_eq!(c.recover(), Err(Error::Busy));
+    assert!(c.poisoned());
+}
+#[test]
 fn nack_and_arbitration_are_not_retried_or_masked_as_success() {
     for error in [Error::Nack, Error::Arbitration] {
         let (mut c, h) = controller();

@@ -292,6 +292,36 @@ impl<R: Registers> Engine<'_, R> {
             self.io.pause();
         }
     }
+    /// Linux v6.12 i2c-qcom-geni.c: a NACKed command still ends with
+    /// M_CMD_DONE and the next transfer simply starts; only a command that
+    /// did not finish is aborted (geni_i2c_abort_xfer, M_GENI_CMD_ABORT).
+    /// This lifts the poison after a failed transfer once the engine is
+    /// provably idle again: abort a command still active, clear the IRQ
+    /// status and TX watermark, drain RX words left behind, then require
+    /// command-inactive and both FIFOs empty. Nothing is retried here.
+    fn recover(&mut self) -> Result<()> {
+        if self.io.read32(reg::STATUS)? & 1 != 0 {
+            self.abort()?;
+        }
+        self.io.write32(reg::IRQ_CLEAR, u32::MAX)?;
+        self.io.write32(reg::TX_WATERMARK, 0)?;
+        let words = self.io.read32(reg::RX_STATUS)? & 0x01ff_ffff;
+        if words > self.state.rx_depth as u32 {
+            return Err(Error::Malformed);
+        }
+        for _ in 0..words {
+            self.io.read32(reg::RX_FIFO)?;
+        }
+        if self.io.read32(reg::STATUS)? & 1 != 0
+            || self.io.read32(reg::TX_STATUS)? & 0x0fff_ffff != 0
+            || self.io.read32(reg::RX_STATUS)? & 0x01ff_ffff != 0
+        {
+            return Err(Error::Busy);
+        }
+        self.state.held = false;
+        self.state.poisoned = false;
+        Ok(())
+    }
     fn abort(&mut self) -> Result<()> {
         self.io.write32(reg::TX_WATERMARK, 0)?;
         self.io.write32(reg::COMMAND_CTRL, 1 << 1)?;
@@ -320,6 +350,18 @@ impl<R: Registers> I2c for Controller<R> {
         let mut engine = Engine { io: &mut self.io, state: &mut self.state };
         engine.command(address, Some(bytes), None, true)?;
         engine.command(address, None, Some(response), false)
+    }
+}
+impl<R: Registers> Session<'_, R> {
+    /// See `Engine::recover`: lift a failed transfer's poison once the engine
+    /// is idle with empty FIFOs. The caller decides whether to retry.
+    pub fn recover(&mut self) -> Result<()> {
+        Engine { io: &mut self.io, state: self.state }.recover()
+    }
+}
+impl<R: Registers> Controller<R> {
+    pub fn recover(&mut self) -> Result<()> {
+        Engine { io: &mut self.io, state: &mut self.state }.recover()
     }
 }
 impl<R: Registers> I2c for Session<'_, R> {
