@@ -23,7 +23,7 @@ INSTALLED_PROXY = 'm1n1 uartproxy v1.6.1'
 ADDRESS = '192.168.0.206'
 KEY = Path.home() / '.config/dross/apple-m2-20261110/aarch64/test-client'
 REMOTE = ('uname -a; echo UTC $(date -u +%s); ls -la /etc/dropbear /disk/dross-m2/keys; '
-          'ls -la /disk/dross-m2/home/.dross-boot; od -A d -t x1 -N 48 /disk/dross-m2/home/.dross-boot/bootstrap.state; '
+          'ls -la /disk/dross-m2/home/.dross-boot; od -x /disk/dross-m2/home/.dross-boot/bootstrap.state; '
           '/usr/bin/kmsg /tmp/kmsg.log; tail -c 60000 /tmp/kmsg.log')
 
 

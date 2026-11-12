@@ -55,8 +55,14 @@ def configuration(base,fonts,apps):
         # external disk outside the Files root, so it persists across boots and updates.
         'wait netready 30000',
         f'check /bin/busybox 0 mkdir -p {KEYS}',
-        f'check /bin/busybox 0 ln -sfn {KEYS} /etc/dropbear',
+        # Something leaves an empty /etc/dropbear in the RAM root; ln would link inside it.
+        'check /bin/busybox 0 rm -rf /etc/dropbear',
+        f'check /bin/busybox 0 ln -s {KEYS} /etc/dropbear',
         'start /usr/sbin/dropbear -F -s -R -p 22',
+        # Read-only internal SSD check: boots ANS, reads the GPT blocks, logs their hashes and stops ANS again.
+        'native-check apple-ans 0 ' + ' '.join(f'@resource/apple-ans-{n}={n} %{n}-base=$apple-ans-{n}-base %{n}-size=$apple-ans-{n}-size'
+                                               for n in ('coprocessor', 'nvme', 'sart'))
+        + ' @resource/apple-ans-dma=dma %mailbox-offset=$apple-ans-mailbox-offset %check=1',
         'sleep 604800000','reboot'])
     return '\n'.join(lines)+'\n'
 
@@ -72,7 +78,7 @@ def main():
     native=ROOT/'target/independent-cargo/aarch64-unknown-none/release'
     desktop=ROOT/'target/independent-desktop/aarch64-unknown-none/release'
     hosted=ROOT/'target/independent-hosted/aarch64-unknown-linux-musl/release'
-    paths={name:native/name for name in ('init','unixd','fsd','serviced','apple-watchdog','apple-usbd','apple-smc','apple-mtp','apple-boot-state')}
+    paths={name:native/name for name in ('init','unixd','fsd','serviced','apple-watchdog','apple-usbd','apple-smc','apple-mtp','apple-boot-state','apple-ans')}
     paths.update({name:desktop/name for name in ('oscar-session','oscar-windowd','oscar-launcher','oscar-notepad','oscar-scrawl','oscar-six','oscar-controls','oscar-webb3','oscar-lichess','oscar-chat-gui','oscar-terminal')})
     paths.update({name:hosted/name for name in ('oscar-term','six-run','oscar-doom')})
     paths.update({'oscar-python':ROOT/'dross/target/micropython/cargo/aarch64-unknown-none/release/oscar-python',
