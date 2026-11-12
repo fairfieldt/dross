@@ -20,12 +20,15 @@ native powerd @state=smc @reset=smc-restart @ctl=transition @power-ready=ready
 wait power-ready 5000
 native power-restartcheck @ctl=control
 '''
+CONTROL_CONF = CONF.replace('native power-restartcheck @ctl=control\n', 'native power-restartcheck @ctl=control %qualification-mode=no-request-control\n')
+COHORTS = {'fixed-request': CONF, 'no-request-control': CONTROL_CONF}
 MODULES = {'init', 'apple-smc', 'powerd', 'power-restartcheck', 'init.conf', 'boot-epoch'}
 LOADERS = ('probe.py', 'run.py', 'restart_qualification.py')
 
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
-def modules(data):
+def modules(data, cohort='fixed-request'):
+    if cohort not in COHORTS: raise ValueError('Unknown restart qualification cohort')
     if data[:8] != b'DROSSRV1' or len(data) < 4096:
         raise ValueError('Invalid qualification bundle')
     count = struct.unpack_from('<Q', data, 8)[0]
@@ -40,7 +43,7 @@ def modules(data):
             raise ValueError('Invalid qualification module layout')
         result[name] = data[offset:offset+size]
         end = (offset+size+4095)//4096*4096
-    if set(result) != MODULES or end != len(data) or result['init.conf'] != CONF.encode():
+    if set(result) != MODULES or end != len(data) or result['init.conf'] != COHORTS[cohort].encode():
         raise ValueError('Qualification bundle/configuration differs from the exact minimal graph')
     if not re.fullmatch(rb'[0-9]{1,16}', result['boot-epoch']):
         raise ValueError('Invalid bundle epoch')
@@ -70,7 +73,11 @@ def admit(image, bundle, receipt=None, runtime=0):
         raise ValueError('Not a physical restart qualification build manifest')
     if sha(image) != value['image_sha256'] or sha(bundle) != value['bundle_sha256']:
         raise ValueError('Qualification Image/bundle hash mismatch')
-    parts = modules(Path(bundle).read_bytes())
+    cohort = value.get('cohort')
+    if cohort not in COHORTS: raise ValueError('Manifest requires an exact qualification cohort')
+    parts = modules(Path(bundle).read_bytes(), cohort)
+    if value.get('configuration_sha256') != hashlib.sha256(parts['init.conf']).hexdigest():
+        raise ValueError('Qualification configuration hash mismatch')
     if {n:hashlib.sha256(b).hexdigest() for n,b in parts.items()} != value['modules']:
         raise ValueError('Qualification module hash mismatch')
     here = Path(__file__).resolve().parent

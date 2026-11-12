@@ -116,6 +116,36 @@ fn model(b: Bootstrap) -> i32 {
         sleep(1);
     }
 }
+// Actual requester executable with a channel peer that never replies. This
+// checks IPC silence independently of init's conservative inventory refusal.
+fn requester_spy(b: &Bootstrap, system: Handle, control: bool, case: &str) -> ! {
+    let (peer, client) = sys::channel_create().unwrap();
+    let mut seed = Builder::default().handle("control", client);
+    if control { seed = seed.value("qualification-mode", "no-request-control"); }
+    let child = bootstrap::spawn(b.handle("module/requester").unwrap(), "actual-requester", seed, u64::MAX).unwrap();
+    let until = sys::after_ms(2700);
+    let mut messages = 0;
+    while sys::clock() < until {
+        let mut bytes = [0; powerd::restart::REQUEST_BYTES];
+        match sys::channel_read(peer, &mut bytes, &mut [], sys::after_ms(20).min(until)) {
+            Ok((n, 0)) => {
+                assert!(!control, "no-request control published restart IPC");
+                assert_eq!(messages, 0, "requester replayed");
+                let request = powerd::restart::Request::decode(&bytes[..n], 0, powerd::restart::Route::Control, sys::clock()).unwrap();
+                assert_eq!(request.epoch, 1);
+                messages += 1;
+            },
+            Err(Error::TimedOut | Error::ShouldWait) => {},
+            other => panic!("requester control peer lost or unexpected IPC: {other:?}"),
+        }
+        assert_eq!(sys::process_wait(child, 0), Err(Error::TimedOut), "requester must remain alive");
+    }
+    assert_eq!(messages, usize::from(!control));
+    assert!(matches!(sys::channel_read(peer, &mut [0; 32], &mut [], 0), Err(Error::TimedOut | Error::ShouldWait)), "control connection must remain open and empty");
+    dross_rt::println!("init CPU: {case} PASS; actual requester retained; control IPC messages={messages}; peer open; no synthesized reply");
+    sys::log_written();
+    sys::system_exit(system, 0)
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     match b.value("program") {
@@ -138,6 +168,9 @@ fn main(boot: Handle) -> i32 {
     let case = case.trim();
     dross_rt::println!("init CPU: begin {case}; synthetic metadata/model only");
     let system = b.handle("resource/system").unwrap();
+    if case == "requester-positive-spy" || case == "requester-no-request-spy" {
+        requester_spy(&b, system, case == "requester-no-request-spy", case);
+    }
     let init = b.handle("module/production-init").unwrap();
     if case == "ordinary-exit" {
         let seed = Builder::default()
@@ -162,6 +195,7 @@ fn main(boot: Handle) -> i32 {
         native power-restartcheck @ctl=control\n",
     );
     match case {
+        "no-request-control" => conf = conf.replace("native power-restartcheck @ctl=control\n", "native power-restartcheck @ctl=control %qualification-mode=no-request-control\n"),
         "checked-exit" => conf.push_str("reboot\n"),
         "failed-require" => {
             conf = conf.replace("wait smc-ready 80", "require smc-ready 80 626164");

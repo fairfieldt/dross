@@ -32,7 +32,7 @@ def main():
         elf=bytearray(64);elf[:6]=b'\x7fELF\x02\x01';struct.pack_into('<H',elf,18,183)
         parts={n:bytes(elf) for n in ['init','apple-smc','powerd','power-restartcheck']};parts.update({'init.conf':q.CONF.encode(),'boot-epoch':b'123456'})
         bundle.write_bytes(pack(parts))
-        value={'purpose':q.PURPOSE,'features':['apple-restart-qualification'],'cpu_fixture':False,'external_watchdog_seconds':60,'runtime_seconds':0,'source_commit':'a'*40,'source_projection_verified':True,'image_sha256':q.sha(image),'bundle_sha256':q.sha(bundle),'modules':{n:hashlib.sha256(b).hexdigest() for n,b in parts.items()},'loader_sources':{n:q.sha(Path(q.__file__).parent/n) for n in q.LOADERS}}
+        value={'cohort':'fixed-request','configuration_sha256':hashlib.sha256(q.CONF.encode()).hexdigest(),'purpose':q.PURPOSE,'features':['apple-restart-qualification'],'cpu_fixture':False,'external_watchdog_seconds':60,'runtime_seconds':0,'source_commit':'a'*40,'source_projection_verified':True,'image_sha256':q.sha(image),'bundle_sha256':q.sha(bundle),'modules':{n:hashlib.sha256(b).hexdigest() for n,b in parts.items()},'loader_sources':{n:q.sha(Path(q.__file__).parent/n) for n in q.LOADERS}}
         def check(v=value):receipt.write_text(json.dumps(v));q.admit(image,bundle,receipt,0)
         good('unchanged ordinary loader',lambda:q.admit(ordinary,None))
         bad('ordinary image plus qualification opt-in',lambda:q.admit(ordinary,bundle,receipt))
@@ -40,9 +40,20 @@ def main():
         good('explicit exact minimal qualification input',check)
         bad('runtime feeding refused',lambda:q.admit(image,bundle,receipt,1))
         bad('missing bundle refused',lambda:q.admit(image,None,receipt,0))
-        for key,v in [('purpose','other'),('features',['audit-test','apple-restart-qualification']),('cpu_fixture',True),('external_watchdog_seconds',30),('runtime_seconds',60),('source_projection_verified',False),('source_commit','bad'),('image_sha256','0'*64),('bundle_sha256','0'*64),('loader_sources',{})]:
+        for key,v in [('cohort','unknown'),('configuration_sha256','0'*64),('purpose','other'),('features',['audit-test','apple-restart-qualification']),('cpu_fixture',True),('external_watchdog_seconds',30),('runtime_seconds',60),('source_projection_verified',False),('source_commit','bad'),('image_sha256','0'*64),('bundle_sha256','0'*64),('loader_sources',{})]:
             changed=copy.deepcopy(value);changed[key]=v;bad('reject '+key,lambda changed=changed:check(changed))
         for name,mutate in [('extra watchdog module',lambda p:p.update({'apple-watchdog':bytes(elf)})),('extra USB module',lambda p:p.update({'apple-usbd':bytes(elf)})),('changed graph',lambda p:p.update({'init.conf':q.CONF.encode()+b'reboot\n'})),('missing module',lambda p:p.pop('powerd')),('non-A64 module',lambda p:p.update({'powerd':b'bad'}))]:
             changed=copy.deepcopy(parts);mutate(changed);bundle.write_bytes(pack(changed));v=copy.deepcopy(value);v['bundle_sha256']=q.sha(bundle);v['modules']={n:hashlib.sha256(b).hexdigest() for n,b in changed.items()};bad(name,lambda v=v:check(v))
+        bundle.write_bytes(pack(parts))
+        mislabeled=copy.deepcopy(value);mislabeled['cohort']='no-request-control'
+        bad('positive bundle mislabeled control',lambda:check(mislabeled))
+        control_parts=copy.deepcopy(parts);control_parts['init.conf']=q.CONTROL_CONF.encode();bundle.write_bytes(pack(control_parts))
+        control=copy.deepcopy(value);control.update(cohort='no-request-control',configuration_sha256=hashlib.sha256(q.CONTROL_CONF.encode()).hexdigest(),bundle_sha256=q.sha(bundle),modules={n:hashlib.sha256(b).hexdigest() for n,b in control_parts.items()})
+        good('exact no-request control cohort',lambda:check(control))
+        mislabeled=copy.deepcopy(control);mislabeled['cohort']='fixed-request'
+        bad('control bundle mislabeled positive',lambda:check(mislabeled))
+        bad('control bundle with positive manifest',lambda:check(value))
+        bundle.write_bytes(pack(parts))
+        bad('positive bundle with control manifest',lambda:check(control))
     print(json.dumps({'cpu_only':True,'hardware_actions':0,'checks':checks,'passed':True},indent=2))
 if __name__=='__main__':main()

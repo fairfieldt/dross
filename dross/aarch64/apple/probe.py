@@ -92,7 +92,7 @@ def main():
         if qualification:
             chosen('dross,recovery-watchdog-seconds', 60)
             subprocess.run(['fdtput', '-ts', str(boot_dtb), '/chosen', 'dross,restart-qualification', MARKER.decode()], check=True)
-            print(f'Restart qualification: kernel reset inhibited; source={qualification["source_commit"]}; Image={qualification["image_sha256"]}', flush=True)
+            print(f'Restart qualification: cohort={qualification["cohort"]}; kernel reset inhibited; source={qualification["source_commit"]}; Image={qualification["image_sha256"]}', flush=True)
         prepared_size = boot_dtb.stat().st_size
         original_prepare = M1N1Proxy.kboot_prepare_dt
 

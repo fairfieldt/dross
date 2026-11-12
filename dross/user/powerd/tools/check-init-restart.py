@@ -12,7 +12,7 @@ import tarfile
 import time
 
 PIN = 'ed45229b92585cfcc6634ee1b7a44a930bdffe38'
-CASES = ['positive', 'readiness-eof', 'readiness-timeout', 'dead-smc', 'dead-power',
+CASES = ['no-request-control', 'requester-positive-spy', 'requester-no-request-spy', 'positive', 'readiness-eof', 'readiness-timeout', 'dead-smc', 'dead-power',
          'dead-control', 'missing-power', 'checked-exit', 'failed-require',
          'unsupported-agx', 'unsupported-usb', 'unsupported-fsd', 'extra-authority', 'ordinary-exit']
 
@@ -172,6 +172,13 @@ debug=0
                 checks['control_peer_exited'] = 'substituted control peer early exit' in text
             if case in ['checked-exit','failed-require']:
                 checks['checked_exit_park']='init: terminal authority active; unchecked exit refused; custody retained' in text
+            if case=='no-request-control':
+                checks['actual_requester_control_mode']='restart client: no-request control; channel retained' in text
+                checks['zero_model_commands']='model ledger=[]' in text and 'fixed MODEL SMC retained' not in text
+                checks['no_inventory_or_coordinator_transition']='terminal inventory status=' not in text and 'powerd: terminal status=' not in text
+            if case in ['requester-positive-spy','requester-no-request-spy']:
+                checks['actual_requester_retained']='actual requester retained;' in text
+                checks['control_ipc_count']=f'control IPC messages={int(case=="requester-positive-spy")}; peer open; no synthesized reply' in text
             if case=='positive':
                 checks['command_ack']='status: CommandAcknowledged' in text
                 checks['model_retained']='fixed MODEL SMC retained after 3 commands' in text

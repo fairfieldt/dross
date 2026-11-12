@@ -3,7 +3,9 @@
 `apple-restart-qualification` is a separate AArch64 kernel build for one physical
 qualification cohort. It removes the known kernel watchdog-reset confound while
 retaining the loader's 60-second recovery timer. It does not change production
-init, powerd, raw SMC commands, restart admission, or the two-second deadline.
+init, powerd, raw SMC commands, restart admission, or the positive request's
+two-second deadline. The fixed qualification requester also has the explicit
+no-request control mode described below.
 
 In this build, System.reset and System.exit stop before queued-log flushing,
 unmounting or platform reset. Platform `power::reset`, `power::off`, and the
@@ -26,8 +28,9 @@ Other CPUs are not claimed stopped and retained processes/backing are not freed.
 Normal AArch64 builds keep their existing PSCI/Apple watchdog behavior and carry
 the distinct `DROSS_AARCH64_NORMAL_KERNEL_RESET_FALLBACK_V1` diagnostic marker. RV64 and
 x86 builds are unchanged; enabling this qualification feature for them is an
-error. Production restart inventory, SMC engine, raw owner and requester sources
-are unchanged. This is not production-kernel reset coverage.
+error. Production restart inventory, SMC engine and raw owner sources are
+unchanged; the requester's ordinary positive flow is unchanged. This is not
+production-kernel reset coverage.
 
 ## Build and loader identity
 
@@ -50,14 +53,18 @@ records their distinct markers and feature fingerprints, and gives only the
 qualification kernel the one qualification feature. The Image includes
 `DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED`. The distinct Image,
 bundle and `qualification.json` names record their source, feature, module and
-loader hashes. The builder performs no hardware action and does not grant
-physical admission.
+loader hashes. The builder also produces `restart-no-request-control.bundle`
+and `no-request-control.json` from the same executable bytes, Image and packaging
+epoch. It checks that only init.conf differs between the paired bundles. The
+builder performs no hardware action and does not grant physical admission.
 
 Both project Apple loaders (`run.py` and `probe.py`) reject a marked Image before
 port/proxy/queue/chainload access unless passed
 `--restart-qualification /absolute/path/qualification.json`. Admission verifies
-the exact Image/bundle/module/loader hashes, runtime zero and the exact static
-configuration. The bundle contains only init, apple-smc, powerd, the fixed
+the exact Image/bundle/module/loader hashes, runtime zero, an explicit
+`fixed-request` or `no-request-control` cohort, and that cohort's exact static
+configuration and configuration hash. Swapped or mislabeled configurations
+refuse before any device access. The bundle contains only init, apple-smc, powerd, the fixed
 requester, init.conf and a packaging epoch; it has no entropy module, watchdog
 feeder, Unix, filesystem, USB, graphics, tests or extra owner. CPU fixture Images
 and broader-feature manifests are refused. An ordinary Image with a
@@ -69,6 +76,34 @@ period properties, with runtime zero. These properties validate the cohort;
 they do not enable inhibition. Generic third-party tools and old source versions
 are outside this loader check, so use the source-matched project loader. The
 physical root task must review and admit the candidate and observe recovery.
+
+## No-request control
+
+The default positive `CONF` is unchanged. The alternate static configuration adds
+only `%qualification-mode=no-request-control` to the fixed requester launch.
+The requester validates its sole control channel and parks before creating a
+restart deadline or sending any restart IPC. It holds that same channel slot;
+it does not use System.reset, System.exit, close its peer, synthesize a reply,
+write/feed a watchdog, or change kernel recovery. An unknown qualification mode
+also retains without issuing a request.
+
+This is a trusted test-tool bootstrap value, bound by the exact loader manifest.
+It adds no public power operation or production restart admission waiver. The
+control does not ask init to seal inventory. Production inventory still rejects
+requester values if a restart were attempted, and its existing host authority
+check explicitly covers this value. A direct peer-spy fixture separately proves
+actual requester IPC silence and liveness so an inventory refusal cannot hide
+an unintended request. Its default-requester comparison must observe exactly one
+real PRQ1 request, and neither peer fixture sends a reply. The actual-init control
+case additionally requires no inventory/coordinator transition and zero SMC
+model commands over the existing 2.7-second window. These are finite CPU checks,
+not physical publication or 60-second recovery observations.
+
+The native control runs the same init/SMC/powerd/requester executable graph and
+same inhibited Image as its fresh positive comparison. Ordinary read-only SMC
+state polling may continue because no terminal request is consumed. Root must
+separately observe the loader-armed 60-second recovery; a control reset alone
+does not establish every possible reset cause or DMA-domain coverage.
 
 ## What an early reset can establish
 

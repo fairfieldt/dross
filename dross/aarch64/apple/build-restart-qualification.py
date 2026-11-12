@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build an immutable-source, exact-minimal J413 restart qualification candidate. No hardware action."""
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -57,7 +58,7 @@ def main():
     q=module('restart_identity',source/'dross/aarch64/apple/restart_qualification.py')
     compact=module('restart_compact',source/'dross/rv64/module.py').compact
     pack=module('restart_pack',source/'dross/rv64/pack.py').pack
-    receipt={'purpose':q.PURPOSE,'source_commit':commit,'source_projection_verified':True,'sources':identities,
+    receipt={'cohort':'fixed-request','purpose':q.PURPOSE,'source_commit':commit,'source_projection_verified':True,'sources':identities,
              'features':['apple-restart-qualification'],'cpu_fixture':False,'hardware_actions':0,
              'root_physical_admission_required':True,'external_watchdog_seconds':60,'runtime_seconds':0,
              'loader_sources':{name:sha(source/'dross/aarch64/apple'/name) for name in q.LOADERS},'commands':[]}
@@ -142,9 +143,27 @@ def main():
         receipt['kernel_feature_fingerprints'].append({'features':features,'sha256':sha(path)})
     assert {tuple(v['features']) for v in receipt['kernel_feature_fingerprints']}=={(),('apple-restart-qualification',)}
     image=work/'restart-qualification.Image'
-    receipt.update(image_sha256=sha(image),bundle_sha256=sha(bundle),modules={name:hashlib.sha256(data).hexdigest() for name,data in q.modules(bundle.read_bytes()).items()})
+    positive=q.modules(bundle.read_bytes(), 'fixed-request')
+    # Repack the same module bytes and packaging epoch; only init.conf differs.
+    control_parts={**positive,'init.conf':q.CONTROL_CONF.encode()}
+    header=bytearray(4096);header[:8]=b'DROSSRV1';struct.pack_into('<Q',header,8,len(control_parts));payload=bytearray()
+    for index,(name,data) in enumerate(control_parts.items()):
+        at=16+index*80;header[at:at+len(name)]=name.encode();struct.pack_into('<QQ',header,at+64,4096+len(payload),len(data))
+        payload.extend(data);payload.extend(bytes(-len(payload)%4096))
+    control_bundle=work/'restart-no-request-control.bundle';control_bundle.write_bytes(header+payload)
+    control=q.modules(control_bundle.read_bytes(),'no-request-control')
+    assert [name for name in positive if positive[name]!=control[name]]==['init.conf']
+    receipt.update(image_sha256=sha(image),bundle_sha256=sha(bundle),configuration_sha256=hashlib.sha256(positive['init.conf']).hexdigest(),modules={name:hashlib.sha256(data).hexdigest() for name,data in positive.items()})
+    receipt['paired_cohorts']={'same_image_sha256':sha(image),'identical_executables':{name:receipt['modules'][name] for name in ['init','apple-smc','powerd','power-restartcheck']},'identical_boot_epoch_sha256':receipt['modules']['boot-epoch'],'only_module_difference':'init.conf'}
+    control_receipt=copy.deepcopy(receipt)
+    control_receipt.update(cohort='no-request-control',bundle_sha256=sha(control_bundle),configuration_sha256=hashlib.sha256(control['init.conf']).hexdigest(),modules={name:hashlib.sha256(data).hexdigest() for name,data in control.items()})
+    def save_control():
+        for path in [work/'no-request-control.json',evidence/'control-build.json']:path.write_text(json.dumps(control_receipt,indent=2)+'\n')
     assert all(sha(source/name)==digest for name,digest in identities.items())
-    save();q.admit(image,bundle,work/'qualification.json',0)
-    receipt['passed']=True;save();print(work/'qualification.json')
+    save();save_control()
+    q.admit(image,bundle,work/'qualification.json',0)
+    q.admit(image,control_bundle,work/'no-request-control.json',0)
+    receipt['passed']=True;control_receipt['passed']=True;save();save_control()
+    print(work/'qualification.json');print(work/'no-request-control.json')
 
 if __name__=='__main__':main()

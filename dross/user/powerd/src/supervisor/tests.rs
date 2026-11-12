@@ -125,6 +125,12 @@ fn startup_missing_owner_duplicate_or_extra_authority_cannot_seal() {
             false,
         ),
         (
+            "power-restartcheck",
+            std::vec!["control"],
+            std::vec![("qualification-mode", "no-request-control")],
+            false,
+        ),
+        (
             "powerd",
             std::vec!["smc", "transition", "smc-restart"],
             std::vec![],
