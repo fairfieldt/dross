@@ -27,6 +27,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--runtime', type=int, default=0)
     parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
+    parser.add_argument('--smc-session', action='store_true',
+                        help='The session ends at --runtime with an SMC restart: capture only before then.')
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='ELF bound to this LOW/control Image')
     parser.add_argument('--agx-held-observation',type=Path,help='exact held-only observation manifest')
@@ -41,6 +43,8 @@ def main():
         parser.error('--out must be a new persistent results directory')
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
+    if args.smc_session and args.runtime < 14:
+        parser.error('--smc-session needs --runtime of at least 14 seconds')
     try:
         if sum(bool(v)for v in [args.urgent_low_qualification,args.agx_held_observation,args.agx_observed_reset])>1:raise ValueError('Observation and Low qualification cannot combine')
         urgent = admit_urgent(inputs / 'kernel.Image', inputs / 'desktop.bundle', args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
@@ -106,7 +110,10 @@ def main():
             # Finish each eight-second observation before the 60s watchdog can
             # reset a runtime0 guest; a late reset cannot masquerade as a hang.
             offsets = {12, 24, 36, 48}
-            if args.runtime:
+            if args.smc_session:
+                # The guest restarts through the SMC at --runtime; m1n1 is back about 13 s later.
+                offsets = {o for o in offsets if o + 2 <= args.runtime}
+            elif args.runtime:
                 offsets.update([args.runtime, args.runtime + 30, args.runtime + 60])
             for index, offset in enumerate(sorted(offsets), 1):
                 while child.poll() is None and time.monotonic() < armed + offset:
