@@ -51,7 +51,7 @@ pub fn topology<I:Io>(controller:&Controller<I>,c:&ColdContext,not_before:u64)
     controller.topology(c,not_before)
 }
 
-/// Owner-callable candidate; production callers do not invoke this prefix.
+/// Owner-callable prefix used only by the explicit private qualification mode.
 pub fn passive1<I:Io>(controller:&Controller<I>,c:&ColdContext,not_before:u64)
     ->Result<(super::cold_boundary::PassiveEvidence,u64),Error>{
     let _p=caller(c)?;

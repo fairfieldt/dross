@@ -407,6 +407,8 @@ mod begin_clock {
         regress_topology_entry:bool,
         regress_topology_clock:bool,
         diagnostics:usize,
+        passive_args:Option<[u64;6]>,passive_watermark:u64,
+        regress_passive_entry:bool,regress_passive_clock:bool,foreign_passive:bool,
     }
     struct Transport {
         process: Arc<crate::Process>,
@@ -434,8 +436,12 @@ mod begin_clock {
             floor: u64,
         ) -> Result<u64, Error> {
             let args = abi::arguments(*h as u64, op, epoch, arg, index, floor);
-            if op==abi::INFO || op==abi::WORD || op==abi::FAULT || op==abi::TOPOLOGY_WORD{
+            if op==abi::INFO || op==abi::WORD || op==abi::FAULT || op==abi::TOPOLOGY_WORD || op==abi::PASSIVE_WORD{
                 self.history.borrow_mut().diagnostics+=1;
+            }
+            if op==abi::PASSIVE1{
+                self.history.borrow_mut().passive_args=Some(args);
+                if self.history.borrow().regress_passive_entry{self.device.lock().unwrap().now=floor-2;}
             }
             if op==abi::TOPOLOGY{
                 self.history.borrow_mut().topology_args=Some(args);
@@ -450,7 +456,11 @@ mod begin_clock {
                 self.history.borrow_mut().checks += 1;
                 self.device.lock().unwrap().now = self.history.borrow().watermark + 1;
             }
-            let result = current(&self.process, || syscall::call(&self.process, args));
+            let result = if op==abi::PASSIVE1 && self.history.borrow().foreign_passive{
+                let other=crate::Process::new(self.process.account.clone());
+                current(&other,||syscall::call(&self.process,args))
+            }else{current(&self.process, || syscall::call(&self.process, args))};
+            if op==abi::PASSIVE1{if let Ok(watermark)=result{self.history.borrow_mut().passive_watermark=watermark;}}
             if op==abi::TOPOLOGY{if let Ok(watermark)=result{self.history.borrow_mut().topology_watermark=watermark;}}
             if op == abi::BEGIN && result.is_ok() {
                 let cached = current(&self.process, || {
@@ -479,6 +489,9 @@ mod begin_clock {
             if n == 0 {
                 return history.floor;
             }
+            if history.regress_passive_clock && history.passive_watermark!=0{
+                let floor=history.passive_args.unwrap()[5];history.rewind=floor+(history.passive_watermark-floor)/2;return history.rewind;
+            }
             if history.regress_topology_clock && history.topology_watermark!=0{
                 let floor=history.topology_args.unwrap()[5];
                 history.rewind=floor+(history.topology_watermark-floor)/2;
@@ -499,6 +512,7 @@ mod begin_clock {
         fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
             self.caller.topology(floor,deadline)
         }
+        fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{self.caller.passive1(floor,deadline)}
     }
     fn engine(
         regress_entry: bool,
@@ -633,6 +647,45 @@ mod begin_clock {
             assert_eq!(io_counts(&d).1,49);
             drop(hist);
             let after=io_counts(&d);assert!(e.qualify_cold_topology(DEADLINE).is_err());assert_eq!(io_counts(&d),after);
+        }
+    }
+
+    #[test]
+    fn coupled_engine_passive1_clocks_binding_and_failures_precede_diagnostics_or_success(){
+        for mode in 0..8{
+            let (_,bridge,p,d,_,h)=fixture();
+            *bridge.signals.topology_words.lock().unwrap()=crate::cold_topology::fixture();
+            let history=Rc::new(RefCell::new(History{floor:1,..History::default()}));
+            let caller=client::Caller::new(h,Transport{process:p.clone(),device:d.clone(),history:history.clone()}).unwrap();
+            let mut e=user::Engine::new(Hardware{caller,device:d.clone(),history:history.clone(),regress_return:false});
+            e.begin_cold_deny(DEADLINE).unwrap();
+            assert!(e.qualify_cold_passive1(DEADLINE).is_err());
+            if mode==4{bridge.signals.topology_fail.store(8,Ordering::Release);}
+            let topology=e.qualify_cold_topology(DEADLINE);
+            history.borrow_mut().diagnostics=0;
+            if mode==1{history.borrow_mut().regress_passive_entry=true;}
+            if mode==2{bridge.signals.return_regress.store(5,Ordering::Release);}
+            if mode==3{history.borrow_mut().regress_passive_clock=true;}
+            if mode==5{syscall::close_handle(&p,h).unwrap();}
+            if mode==6{history.borrow_mut().foreign_passive=true;}
+            if mode==7{bridge.signals.passive_fail.store(0,Ordering::Release);}
+            let before=io_counts(&d);let result=e.qualify_cold_passive1(DEADLINE);
+            let hist=history.borrow();
+            assert_eq!(hist.checks,1);assert_eq!(hist.diagnostics,0);assert_eq!(io_counts(&d).1,49);
+            if mode==4{
+                assert!(topology.is_err());assert!(hist.passive_args.is_none());assert_eq!(io_counts(&d),before);
+            }else{
+                topology.unwrap();let args=hist.passive_args.unwrap();assert_eq!(&args[..5],&[h as u64,abi::PASSIVE1,1,0,0]);
+                assert!(args[5]>0 && args[5]<DEADLINE);
+                if mode==0{assert_eq!(result,Ok(1));assert_eq!(e.phase(),user::Phase::ColdPassive1);}
+                else{assert!(result.is_err());assert_eq!(e.phase(),user::Phase::ColdPassive1Observing);}
+                if [1,5,6].contains(&mode){assert_eq!(io_counts(&d),before);assert!(passive_stores(bridge).is_empty());}
+                if mode==2{let r=bridge.signals.returned.lock().unwrap().unwrap();assert_eq!(io_counts(&d),(r.reads,r.stores));}
+                if mode==3{assert!(args[5]<hist.rewind && hist.rewind<hist.passive_watermark);assert_eq!(result.unwrap_err().fault,user::Fault::Clock);}
+            }
+            drop(hist);let after=io_counts(&d);let events=bridge.signals.passive_events.lock().unwrap().len();
+            assert!(e.qualify_cold_passive1(DEADLINE).is_err());assert!(e.begin_cold_deny(DEADLINE+1).is_err());
+            assert_eq!(io_counts(&d),after);assert_eq!(bridge.signals.passive_events.lock().unwrap().len(),events);
         }
     }
 

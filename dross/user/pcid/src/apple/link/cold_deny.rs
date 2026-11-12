@@ -7,12 +7,14 @@ pub enum Mode {
     RetainedMap,
     ColdDeny,
     ColdTopology,
+    ColdPassive1,
 }
 pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
     match (value, dma, deny) {
         (None, 1, 0) => Some(Mode::RetainedMap),
         (Some("cold-deny"), 0, 1) => Some(Mode::ColdDeny),
         (Some("cold-topology"), 0, 1) => Some(Mode::ColdTopology),
+        (Some("cold-passive1"), 0, 1) => Some(Mode::ColdPassive1),
         _ => None,
     }
 }
@@ -101,6 +103,8 @@ pub struct Caller<C: Calls> {
     epoch: Option<u64>,
     deadline: Option<u64>,
     topology_attempted: bool,
+    topology_succeeded: bool,
+    passive1_attempted: bool,
 }
 impl<C: Calls> Caller<C> {
     pub fn new(factory: C::Factory, mut calls: C) -> Result<Self, Error> {
@@ -114,6 +118,8 @@ impl<C: Calls> Caller<C> {
             epoch: None,
             deadline: None,
             topology_attempted: false,
+            topology_succeeded: false,
+            passive1_attempted: false,
         })
     }
     fn request(
@@ -152,7 +158,21 @@ impl<C: Calls> Caller<C> {
         self.topology_attempted=true;
         let watermark=self.request(abi::TOPOLOGY,epoch,0,0,floor)?;
         if watermark<floor || watermark>=deadline { return Err(Error::AccessDenied); }
+        self.topology_succeeded=true;
         Ok(watermark)
+    }
+    /// One-way wrapper prefix on the same factory, epoch and original budget.
+    pub fn passive1(&mut self,floor:u64,deadline:u64)->Result<u64,Error>{
+        let epoch=self.epoch.ok_or(Error::AccessDenied)?;
+        if !self.topology_succeeded || self.deadline!=Some(deadline) || floor>=deadline{return Err(Error::AccessDenied)}
+        if self.passive1_attempted{return Err(Error::Busy)}
+        self.passive1_attempted=true;
+        let watermark=self.request(abi::PASSIVE1,epoch,0,0,floor)?;
+        if watermark<floor || watermark>=deadline{return Err(Error::AccessDenied)}
+        Ok(watermark)
+    }
+    pub fn passive_word(&mut self,index:u64)->Result<u64,Error>{
+        self.request(abi::PASSIVE_WORD,self.epoch.ok_or(Error::AccessDenied)?,0,index,0)
     }
     pub fn topology_word(&mut self,index:u64)->Result<u64,Error>{
         self.request(abi::TOPOLOGY_WORD,self.epoch.ok_or(Error::AccessDenied)?,0,index,0)
@@ -190,6 +210,7 @@ pub trait Hardware {
     fn begin(&mut self, deadline: u64, floor: u64) -> Result<u64, Error>;
     fn check(&mut self) -> Result<u64, Error>;
     fn topology(&mut self, _deadline:u64, _floor:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn passive1(&mut self,_deadline:u64,_floor:u64)->Result<u64,Error>{Err(Error::NotSupported)}
 }
 impl<C: Calls> Hardware for Caller<C> {
     fn cold_now(&mut self) -> u64 {
@@ -204,6 +225,7 @@ impl<C: Calls> Hardware for Caller<C> {
     fn topology(&mut self, deadline:u64, floor:u64)->Result<u64,Error>{
         self.topology(floor,deadline)
     }
+    fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{self.passive1(floor,deadline)}
 }
 impl<H: Hardware> Engine<H> {
     fn cold_begin_checked(&mut self, deadline: u64, floor: u64) -> Result<(), Fault> {
@@ -260,6 +282,22 @@ impl<H: Hardware> Engine<H> {
             self.clock.observe(watermark,original_deadline)?;
             self.clock.observe(self.hardware.cold_now(),original_deadline)?;
             self.phase=Phase::ColdTopologyQualified;
+            Ok(abi::EPOCH)
+        })();
+        result.map_err(|fault|Failure{phase:self.phase,fault,retained:self.retained,last_port:self.last_port})
+    }
+    /// Immediate fixed prefix. Endpoint-local wrapper operations are assumed
+    /// to preserve upstream isolation; this is not all-requester/reset proof.
+    pub fn qualify_cold_passive1(&mut self,original_deadline:u64)->Result<u64,Failure>{
+        let result=(||{
+            if self.phase!=Phase::ColdTopologyQualified{return Err(Fault::Reused)}
+            self.phase=Phase::ColdPassive1Observing;
+            if self.deadline!=Some(original_deadline){return Err(Fault::Deadline)}
+            let floor=self.clock.observe(self.hardware.cold_now(),original_deadline)?;
+            let watermark=self.hardware.passive1(original_deadline,floor).map_err(|_|Fault::Transport)?;
+            self.clock.observe(watermark,original_deadline)?;
+            self.clock.observe(self.hardware.cold_now(),original_deadline)?;
+            self.phase=Phase::ColdPassive1;
             Ok(abi::EPOCH)
         })();
         result.map_err(|fault|Failure{phase:self.phase,fault,retained:self.retained,last_port:self.last_port})

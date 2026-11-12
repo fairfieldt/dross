@@ -105,9 +105,16 @@ mod target {
             let topology = if result.is_ok() && engine.custody().cold_topology_mode(){
                 Some(engine.qualify_cold_topology(deadline))
             }else{None};
+            let passive = if topology.as_ref().is_some_and(|r|r.is_ok()) && engine.custody().cold_passive1_mode(){
+                Some(engine.qualify_cold_passive1(deadline))
+            }else{None};
             println!(
                 "apple-pcie-link: cold deny result={result:?} original_deadline={deadline}; retained, no Domain/MAP conversion"
             );
+            if let Some(result)=passive{
+                println!("apple-pcie-link: cold passive1 result={result:?} phase={:?} original_deadline={deadline}",engine.phase());
+                engine.cold_custody().print_cold_passive_evidence();
+            }
             if let Some(result)=topology{
                 println!("apple-pcie-link: cold topology result={result:?} phase={:?} original_deadline={deadline}",engine.phase());
                 engine.cold_custody().print_cold_topology_evidence();

@@ -20,9 +20,10 @@ pub const TOPOLOGY: u64 = 5;
 /// only and never feeds parsing/qualification. Error status is a signed ABI
 /// Error represented as u64; zero when no validation error was recorded.
 pub const TOPOLOGY_WORD: u64 = 6;
-/// Candidate endpoint-local Passive1 only; fixed operands, never address/value.
-/// Callable by the bound owner after TopologyQualified. Production callers
-/// do not invoke it; source/CPU qualification is not native wiring/acceptance.
+/// Endpoint-local Passive1 only; fixed operands, never address/value.
+/// Callable by the bound owner after TopologyQualified. The explicit private
+/// cold-passive1 qualification mode invokes it; deny/topology controls do not.
+/// A prepared qualification packet is not physical acceptance.
 /// Same epoch1, argument/index0 and latest floor; returns final watermark.
 pub const PASSIVE1:u64=7;
 /// Cached passive observations/attempts only; argument/floor0. No live reads.
