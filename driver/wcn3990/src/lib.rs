@@ -43,3 +43,4 @@ mod smem_owner_tests;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+pub mod discovery;

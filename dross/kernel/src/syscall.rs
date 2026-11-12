@@ -17,6 +17,7 @@ use crate::{mem, println, time};
 
 mod task;
 mod mss;
+mod wlfw;
 
 type R = Result<u64, Error>;
 
@@ -524,7 +525,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE
         | sys::DMA_MEMORY_NC_CREATE
-        | sys::PLATFORM_POWER_ACQUIRE => 1,
+        | sys::PLATFORM_POWER_ACQUIRE | sys::WLFW_DISCOVER => 1,
         sys::DMA_BUFFER if matches!(a[1], dma::physical::ALLOCATE | dma::private::ALLOCATE_16K) => 1,
         _ => 0,
     };
@@ -1693,6 +1694,20 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             insert(&mut incoming, Object::Interrupt(irq))
         }
         sys::DMA_BUFFER => dma_buffer(&p, &mut incoming, a),
+        sys::WLFW_DISCOVER => {
+            let authority=wlfw::authority(&p,a)?;
+            #[cfg(target_arch="aarch64")]
+            {
+                let acquisition=crate::board::qcom_wlfw::acquire(&p,&authority)?;
+                let handle=insert(&mut incoming,Object::WlfwSession(acquisition.session()))?;
+                if let Err(error)=acquisition.complete_after_install(){
+                    let closed=p.handles.lock().remove(handle as u32);drop(closed);return Err(error);
+                }
+                Ok(handle)
+            }
+            #[cfg(not(target_arch="aarch64"))]
+            {let _=authority;Err(Error::NotSupported)}
+        },
         sys::MSS_START => {
             #[cfg(target_arch="aarch64")]
             { mss::start(&p,a,crate::board::mss_start) }

@@ -392,6 +392,12 @@ pub fn mss_start(authority: Handle, immutable_mba: Handle, immutable_bundle: Han
     syscall(n::MSS_START,[authority.0 as u64,immutable_mba.0 as u64,immutable_bundle.0 as u64,0,0,0]).map(|_|())
 }
 
+/// Discover WLFW through this process's actual retained modem session.
+/// No caller packet, node, epoch, address or deadline is accepted.
+pub fn wlfw_discover(authority:Handle)->Result<Handle>{
+    syscall(n::WLFW_DISCOVER,[authority.0 as u64,0,0,0,0,0]).map(|h|Handle(h as u32))
+}
+
 /// Kernel-owned Normal-NC backing for shared device control structures. No cacheable fallback.
 pub fn dma_memory_nc_create(domain: Handle, bytes: u64) -> Result<Handle> {
     syscall(n::DMA_MEMORY_NC_CREATE, [domain.0 as u64, bytes, 0, 0, 0, 0]).map(|h| Handle(h as u32))

@@ -368,11 +368,21 @@ impl Glink {
         self.rx = remote;
         Ok(remote.is_some())
     }
-    pub(super) fn write(&mut self, bytes: &[u8]) -> wlan::Result<()> {
+    pub(super) fn rx_available(&mut self)->wlan::Result<usize>{
+        let indices=self.indices()?;
+        if self.rx.is_none(){return Ok(0)}
+        Ok(((indices.rx_head+16384-self.tail)%16384)as usize)
+    }
+    pub(super) fn kick(&mut self)->wlan::Result<()>{self.indices()?;kick_glink();Ok(())}
+    pub(super) fn read_notification(&mut self)->wlan::Result<()>{
+        self.write_reserved(&[13,0,0,0,0,0,0,0],8)
+    }
+    pub(super) fn write(&mut self,bytes:&[u8])->wlan::Result<()>{self.write_reserved(bytes,16)}
+    fn write_reserved(&mut self, bytes: &[u8], reserve:usize) -> wlan::Result<()> {
         let indices = self.indices()?;
         let used = (self.head + 16384 - indices.tx_tail) % 16384;
         let padded = bytes.len().checked_add(7).ok_or(wlan::Error::Range)? & !7;
-        if bytes.is_empty() || padded > 16384usize.saturating_sub(used as usize + 16) {
+        if bytes.is_empty() || padded > 16384usize.saturating_sub(used as usize + reserve) {
             return Err(wlan::Error::Busy);
         }
         self.uncertain = true;

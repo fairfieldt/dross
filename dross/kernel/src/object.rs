@@ -32,6 +32,8 @@ pub enum Object {
     Domain(Arc<Domain>),
     #[cfg(target_arch = "aarch64")]
     PowerLease(Arc<crate::board::qcom_power::Lease>),
+    #[cfg(target_arch = "aarch64")]
+    WlfwSession(Arc<crate::board::qcom_wlfw::Session>),
 }
 
 #[derive(Clone)]
@@ -51,6 +53,8 @@ impl Entry {
         let r = match &object {
             #[cfg(target_arch = "aarch64")]
             Object::PowerLease(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
+            #[cfg(target_arch = "aarch64")]
+            Object::WlfwSession(_) => rights::READ | rights::WRITE | rights::DUPLICATE,
             Object::Memory(m) if m.is_normal_noncached() => rights::ALL & !rights::EXECUTE
                 & if m.writable() { rights::ALL } else { !rights::WRITE },
             Object::Memory(m) if !m.writable() => rights::ALL & !rights::WRITE,

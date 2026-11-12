@@ -43,6 +43,8 @@ pub enum Kind {
     GpuZapAuth,
     /// One fixed SDM845 MSS startup. No root grant, raw SMC, target range or transport authority.
     MssStart,
+    /// Fixed modem IPCRTR/WLFW discovery; no raw FIFO/packet/epoch authority.
+    WlfwDiscovery,
     /// Reset, power off, ending a QEMU run.
     System,
 }

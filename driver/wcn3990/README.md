@@ -153,3 +153,7 @@ The comparison executes actual `alloc_item_secure`, FIFO read/write and host-ind
 initialization statements. IDs 428/478/479 produce final free offset 0x41c8;
 allocator metadata, payload records and descriptor words match byte-for-byte.
 This does not establish physical allocation, a live modem epoch or a WLFW service.
+
+The registered fixed123 discovery owner and its source/test boundaries are
+documented in [DISCOVERY.md](DISCOVERY.md). It requires the actual retained MSS
+session; host tests and kernel builds do not establish a hardware endpoint.

@@ -31,6 +31,9 @@ pub mod sys {
     /// (fixed MssStart authority WRITE, immutable MBA READ, immutable modem bundle READ,0,0,0).
     /// Status only; the authenticated session remains kernel-owned until reset.
     pub const MSS_START: u64 = 122;
+    /// (exact WlfwDiscovery authority WRITE,0,0,0,0,0) -> opaque same-process session.
+    /// Only actual0x45/v1 advertisement after retained MSS startup; no raw protocol/ranges.
+    pub const WLFW_DISCOVER:u64=123;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

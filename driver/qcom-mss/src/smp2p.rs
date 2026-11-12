@@ -130,6 +130,9 @@ impl Receiver {
             poisoned: false,
         })
     }
+    /// Current decoded peer state, qualified by this receiver's real reset epoch.
+    /// This alone grants no authentication/power/transport authority.
+    pub fn qualified_ready(&self)->bool{self.qualified && !self.poisoned && self.last&3==2}
     pub fn observe(&mut self, epoch: u64, snapshot: Option<Snapshot>, out_flags: u32) -> Result<Effects> {
         if epoch != self.epoch {
             return Err(Error::Epoch);

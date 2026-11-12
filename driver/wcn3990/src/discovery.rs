@@ -1,0 +1,342 @@
+//! Fixed IPCRTR/WLFW discovery over a scoped kernel FIFO owner. No radio setup.
+//! R11 sends its server list after HELLO and uses control port0000ffff. The
+//! generic QRTR parser/router use canonical fffffffe; only this fixed bridge
+//! translates control aliases. NEW_LOOKUP10 is not sent to the R11 peer.
+use crate::{
+    Error, Result,
+    glink::{self, Endpoint, Event, Header},
+    qrtr::{self, Address, Packet, RouteEvent, Router, Server},
+};
+use alloc::{collections::VecDeque, vec::Vec};
+const FRAME_MAX: usize = glink::FIFO_BYTES - 16;
+const QUEUE_MAX: usize = 128;
+const BYTES_MAX: usize = 8 * glink::PACKET_LIMIT;
+const LOCAL: Address = Address { node: 1, port: 1 };
+const LEGACY_CONTROL: u32 = 0xffff;
+/// Every successful write has published its head and kicked the fixed modem IPC.
+/// Busy means nothing was published. Every other failure poisons this executor;
+/// it must remain retained with its actual SMEM/epoch owner until reset.
+pub trait Edge {
+    fn write(&mut self, frame: &[u8]) -> Result<()>;
+    fn read_notification(&mut self) -> Result<()>;
+    fn available(&mut self) -> Result<usize>;
+    fn peek(&mut self, offset: usize, bytes: usize) -> Result<Vec<u8>>;
+    fn consume(&mut self, bytes: usize) -> Result<()>;
+    fn kick(&mut self) -> Result<()>;
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Cold,
+    Negotiating,
+    Looking,
+    Found,
+    Uncertain,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Observed {
+    pub rx: u32,
+    pub tx: u32,
+    pub command: Option<u16>,
+    pub hello: bool,
+    pub last_server: Option<Server>,
+}
+pub struct Discovery {
+    endpoint: Endpoint,
+    router: Router,
+    frames: VecDeque<Vec<u8>>,
+    frame_bytes: usize,
+    packets: VecDeque<Vec<u8>>,
+    packet_bytes: usize,
+    notified: bool,
+    hello: bool,
+    state: State,
+    observed: Observed,
+}
+impl Discovery {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            endpoint: Endpoint::new(1)?,
+            router: Router::new(LOCAL)?,
+            frames: VecDeque::new(),
+            frame_bytes: 0,
+            packets: VecDeque::new(),
+            packet_bytes: 0,
+            notified: false,
+            hello: false,
+            state: State::Cold,
+            observed: Observed::default(),
+        })
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    /// Cached parsed/publication observations only; no FIFO access.
+    pub fn observed(&self) -> Observed {
+        self.observed
+    }
+    pub fn local(&self) -> Address {
+        LOCAL
+    }
+    pub fn server(&self) -> Option<Server> {
+        if self.state == State::Found { self.router.server() } else { None }
+    }
+    pub fn quarantine(&mut self) {
+        self.state = State::Uncertain;
+    }
+    fn frames(&mut self, frames: Vec<Vec<u8>>) -> Result<()> {
+        let bytes = frames.iter().try_fold(0usize, |a, b| a.checked_add(b.len()).ok_or(Error::Range))?;
+        if frames.iter().any(|b| b.is_empty() || b.len() > FRAME_MAX)
+            || self.frames.len() + frames.len() > QUEUE_MAX
+            || self.frame_bytes.checked_add(bytes).is_none_or(|n| n > BYTES_MAX)
+        {
+            return Err(Error::Range);
+        }
+        self.frame_bytes += bytes;
+        self.frames.extend(frames);
+        Ok(())
+    }
+    fn packet(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        let (kind, source, destination) = {
+            let packet = Packet::parse(&bytes)?;
+            (packet.kind, packet.source, packet.destination)
+        };
+        // This older peer's source has no NEW_LOOKUP control case. HELLO alone
+        // triggers its real complete server list; do not probe command variants.
+        if kind == 10 {
+            return Ok(());
+        }
+        if !matches!(kind, 2 | 7) {
+            return Err(Error::Correlation);
+        }
+        if bytes.len() > glink::PACKET_LIMIT
+            || self.packets.len() == QUEUE_MAX
+            || self.packet_bytes.checked_add(bytes.len()).is_none_or(|n| n > BYTES_MAX)
+        {
+            return Err(Error::Range);
+        }
+        if source.port == qrtr::CONTROL_PORT {
+            bytes[12..16].copy_from_slice(&LEGACY_CONTROL.to_le_bytes());
+        }
+        if destination.port == qrtr::CONTROL_PORT {
+            bytes[28..32].copy_from_slice(&LEGACY_CONTROL.to_le_bytes());
+        }
+        // R11's first HELLO uses the zero-initialized remote_node_id, not its
+        // send_hello_msg() dummy destination argument. Control handling learns
+        // the peer from HELLO's source and does not route it as DATA.
+        if kind == 2 && destination.node == qrtr::BROADCAST_NODE {
+            bytes[24..28].copy_from_slice(&0u32.to_le_bytes());
+        }
+        self.packet_bytes += bytes.len();
+        self.packets.push_back(bytes);
+        Ok(())
+    }
+    pub fn begin(&mut self) -> Result<()> {
+        if self.state != State::Cold {
+            return Err(Error::Correlation);
+        }
+        let frame = self.endpoint.begin()?;
+        self.frames(alloc::vec![frame])?;
+        self.state = State::Negotiating;
+        Ok(())
+    }
+    fn flush(&mut self, edge: &mut impl Edge) -> Result<()> {
+        // Bounded queues: every successful iteration removes one whole frame.
+        while let Some(frame) = self.frames.front() {
+            match edge.write(frame) {
+                Ok(()) => {
+                    self.observed.tx = self.observed.tx.saturating_add(1);
+                    self.frame_bytes -= self.frames.pop_front().unwrap().len();
+                    self.notified = false;
+                }
+                Err(Error::Busy) => {
+                    if !self.notified {
+                        match edge.read_notification() {
+                            Ok(()) => self.notified = true,
+                            Err(Error::Busy) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    fn transmit_packets(&mut self) -> Result<()> {
+        if self.endpoint.state() != glink::State::Open {
+            return Ok(());
+        }
+        // This private producer only queues bounded HELLO/flow-control packets.
+        // Its reserve covers one complete52B QRTR packet plus GLINK headers.
+        while let Some(packet) = self.packets.front() {
+            if self.frames.len() + 2 > QUEUE_MAX || self.frame_bytes + packet.len() + 24 > BYTES_MAX {
+                break;
+            }
+            match self.endpoint.send(packet) {
+                Ok(frames) => {
+                    self.frames(frames)?;
+                    self.packet_bytes -= self.packets.pop_front().unwrap().len();
+                }
+                Err(Error::Busy) => {
+                    match self.endpoint.request_intent(packet.len()) {
+                        Ok(frame) => self.frames(alloc::vec![frame])?,
+                        Err(Error::Busy) => {}
+                        Err(e) => return Err(e),
+                    }
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    fn received_packet(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        // Canonicalize only the two source-defined control-port encodings.
+        if bytes.first() == Some(&1) && bytes.len() >= 32 {
+            for offset in [12, 28] {
+                if u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) == LEGACY_CONTROL {
+                    bytes[offset..offset + 4].copy_from_slice(&qrtr::CONTROL_PORT.to_le_bytes());
+                }
+            }
+        } else if bytes.first() == Some(&3) && bytes.len() >= 16 {
+            // R11 counts optional-header length in words; the generic modern
+            // decoder has a different convention. This fixed v1 profile never
+            // negotiates such options, so refuse them rather than misparse.
+            if bytes[3] != 0 {
+                return Err(Error::Unsupported);
+            }
+            for offset in [10, 14] {
+                if u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) == 0xffff {
+                    bytes[offset..offset + 2].copy_from_slice(&0xfffeu16.to_le_bytes());
+                }
+            }
+        }
+        let (kind, source, destination) = {
+            let header = Packet::parse(&bytes)?;
+            (header.kind, header.source, header.destination)
+        };
+        if kind == 2
+            && source.port == qrtr::CONTROL_PORT
+            && destination.port == qrtr::CONTROL_PORT
+            && destination.node == 0
+        {
+            // The same source-defined initial HELLO convention, receive side.
+            // No DATA/server address or other control command is redirected.
+            if bytes[0] == 1 {
+                bytes[24..28].copy_from_slice(&LOCAL.node.to_le_bytes());
+            } else {
+                bytes[12..14].copy_from_slice(&(LOCAL.node as u16).to_le_bytes());
+            }
+        }
+        let header = Packet::parse(&bytes)?;
+        if header.kind == 4 && !self.hello {
+            return Err(Error::Correlation);
+        }
+        let routed = self.router.receive(&bytes)?;
+        if header.kind == 2 {
+            self.hello = true;
+            self.observed.hello = true;
+        }
+        if header.kind == 4 {
+            self.observed.last_server = Some(Server::announcement(header)?);
+        }
+        let event = match routed.event {
+            RouteEvent::Found(server) => {
+                if server.address.node == LOCAL.node
+                    || server.address.node == qrtr::BROADCAST_NODE
+                    || server.address.port == LEGACY_CONTROL
+                    || server.address.port == u32::MAX
+                {
+                    return Err(Error::Correlation);
+                }
+                Some(server)
+            }
+            RouteEvent::Removed => {
+                self.state = State::Looking;
+                None
+            }
+            RouteEvent::Data(_) => return Err(Error::Correlation), // No QMI request exists in this milestone.
+            RouteEvent::None => None,
+        };
+        for packet in routed.transmit {
+            self.packet(packet)?;
+        }
+        if event.is_some() {
+            self.state = State::Looking;
+        } // Found is published only after queues/RX drain.
+        Ok(())
+    }
+    fn poll_inner(&mut self, edge: &mut impl Edge) -> Result<Option<Server>> {
+        if matches!(self.state, State::Cold | State::Uncertain) {
+            return Err(Error::Uncertain);
+        }
+        self.transmit_packets()?;
+        self.flush(edge)?;
+        let available = edge.available()?;
+        if available > glink::FIFO_BYTES - 8 || available & 7 != 0 {
+            return Err(Error::Range);
+        }
+        if available == 0 {
+            if self.hello
+                && self.endpoint.state() == glink::State::Open
+                && self.frames.is_empty()
+                && self.packets.is_empty()
+            {
+                if let Some(server) = self.router.server() {
+                    self.state = State::Found;
+                    return Ok(Some(server));
+                }
+            }
+            return Ok(None);
+        }
+        if available < 8 {
+            return Ok(None);
+        }
+        let mut prefix = edge.peek(0, 8)?;
+        let header = Header::parse(&prefix)?;
+        self.observed.command = Some(header.command);
+        if matches!(header.command, 9 | 12) {
+            if available < 16 {
+                return Ok(None);
+            }
+            prefix = edge.peek(0, 16)?;
+        }
+        let size = glink::wire_size(&prefix)?;
+        if size > FRAME_MAX {
+            return Err(Error::Length);
+        }
+        if size > available {
+            return Ok(None);
+        }
+        let bytes = edge.peek(0, size)?;
+        let effects = self.endpoint.receive(&bytes)?;
+        self.frames(effects.transmit)?;
+        edge.consume(size)?;
+        self.observed.rx = self.observed.rx.saturating_add(1);
+        match effects.event {
+            Event::Opened => {
+                self.state = State::Looking;
+                let hello = self.router.begin()?;
+                self.packet(hello)?;
+            }
+            Event::Packet(packet) => self.received_packet(packet)?,
+            Event::ReadNotification => edge.kick()?,
+            Event::Closed => return Err(Error::Uncertain),
+            _ => {}
+        }
+        self.transmit_packets()?;
+        self.flush(edge)?;
+        Ok(None)
+    }
+    /// At most one inbound command, bounded queued writes. The actual kernel
+    /// owner verifies its process, live MSS epoch/power/IRQ and finite deadline
+    /// before every edge effect. A deadline never permits reconstruction/replay.
+    pub fn poll(&mut self, edge: &mut impl Edge) -> Result<Option<Server>> {
+        let result = self.poll_inner(edge);
+        if result.is_err() {
+            self.quarantine();
+        }
+        result
+    }
+}

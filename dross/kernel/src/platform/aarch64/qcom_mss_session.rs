@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed status-only ABI122 backend. No transport/public epoch is returned.
+#[path="qcom_wlfw.rs"]pub(crate) mod wlfw;
 use super::{
     qcom_mss_assign::Assignments,
     qcom_mss_io::Mmio,

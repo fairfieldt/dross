@@ -34,6 +34,25 @@ for name in modules:
 }
 '''
  (out/(name+'.rs')).write_text(s)
+# The registered child is compiled unchanged; only its device boundaries use
+# the same refusal-only host owners as the parent MSS module.
+(out/'qcom_wlfw.rs').write_text((platform/'qcom_wlfw.rs').read_text()+r'''
+#[cfg(test)]mod wlfw_refusal_tests{
+ use super::*;
+ #[test]fn actual_fdt_metadata_and_no_mss_receipt_never_create_a_session(){
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();assert!(admit(&tree).is_ok());
+  let bad=fdt::Fdt::new(include_bytes!("bad-glink.dtb")).unwrap();assert!(admit(&bad).is_err());
+  let p=Arc::new(Process);
+  for (kind,base,size,error) in [(Kind::Other,1,1,Error::WrongType),(Kind::WlfwDiscovery,0,1,Error::AccessDenied),(Kind::WlfwDiscovery,1,2,Error::AccessDenied)]{
+   assert!(matches!(acquire(&p,&Resource{kind,base,size}),Err(e)if e==error));
+  }
+  let a=Resource{kind:Kind::WlfwDiscovery,base:1,size:1};
+  assert!(matches!(acquire(&p,&a),Err(Error::NotSupported)));
+  register(&tree).unwrap();assert!(matches!(acquire(&p,&a),Err(Error::AccessDenied)));
+  assert!(!USED.load(Ordering::Acquire));assert!(LINK.lock().is_none());
+ }
+}
+''')
 source='''#![no_std]
 #![allow(dead_code)]
 extern crate alloc;
@@ -56,18 +75,18 @@ pub mod memory {
 }
 pub mod ipc{
  pub struct Notification{bits:core::sync::atomic::AtomicU64}
- impl Notification{pub fn new()->Result<Self,dross_abi::Error>{Ok(Self{bits:core::sync::atomic::AtomicU64::new(0)})}pub fn pending_bits(&self)->u64{self.bits.load(core::sync::atomic::Ordering::Acquire)}pub fn signal(&self,b:u64){self.bits.fetch_or(b,core::sync::atomic::Ordering::AcqRel);}}
+ impl Notification{pub fn new()->Result<Self,dross_abi::Error>{Ok(Self{bits:core::sync::atomic::AtomicU64::new(0)})}pub fn pending_bits(&self)->u64{self.bits.load(core::sync::atomic::Ordering::Acquire)}pub fn take_pending_bits(&self)->u64{self.bits.swap(0,core::sync::atomic::Ordering::AcqRel)}pub fn signal(&self,b:u64){self.bits.fetch_or(b,core::sync::atomic::Ordering::AcqRel);}}
 }
 pub mod irq{
  use super::*;use alloc::sync::Arc;use core::sync::atomic::{AtomicU64,Ordering::*};
  pub static FAIL:AtomicU64=AtomicU64::new(0);pub static HARDWARE:AtomicU64=AtomicU64::new(0);pub static ACTIVE:AtomicU64=AtomicU64::new(0);pub static PENDING_READS:AtomicU64=AtomicU64::new(0);pub static MASKED:AtomicU64=AtomicU64::new(0);pub static CONFIGURED:AtomicU64=AtomicU64::new(0);pub static DROPS:AtomicU64=AtomicU64::new(0);pub static NOTIFICATION:spin::Mutex<Option<Arc<crate::ipc::Notification>>>=spin::Mutex::new(None);
  pub struct Interrupt;
- impl Interrupt{pub(crate) fn pending(&self)->Result<bool,Error>{PENDING_READS.fetch_add(1,AcqRel);Ok(HARDWARE.load(Acquire)!=0||ACTIVE.load(Acquire)!=0||MASKED.load(Acquire)!=0)}pub fn bind(source:u32,cpu:u32,n:Arc<crate::ipc::Notification>,bits:u64)->Result<Self,Error>{assert_eq!((source,cpu,bits),(298,0,1));if FAIL.load(Acquire)!=0{return Err(Error::Busy)}*NOTIFICATION.lock()=Some(n);Ok(Self)}}
+ impl Interrupt{pub fn ack(&self){}pub(crate) fn pending(&self)->Result<bool,Error>{PENDING_READS.fetch_add(1,AcqRel);Ok(HARDWARE.load(Acquire)!=0||ACTIVE.load(Acquire)!=0||MASKED.load(Acquire)!=0)}pub fn bind(source:u32,cpu:u32,n:Arc<crate::ipc::Notification>,bits:u64)->Result<Self,Error>{assert!([298,481].contains(&source));assert_eq!((cpu,bits),(0,1));if FAIL.load(Acquire)!=0{return Err(Error::Busy)}*NOTIFICATION.lock()=Some(n);Ok(Self)}}
  impl Drop for Interrupt{fn drop(&mut self){DROPS.fetch_add(1,AcqRel);}}
  pub fn configure(source:u32,edge:bool){assert_eq!((source,edge),(298,true));CONFIGURED.fetch_add(1,AcqRel);}
 }
 pub mod process{pub struct Process;}
-pub mod resource{#[derive(PartialEq)]pub enum Kind{MssStart,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
+pub mod resource{#[derive(PartialEq)]pub enum Kind{MssStart,WlfwDiscovery,Other}pub struct Resource{pub kind:Kind,pub base:u64,pub size:u64}}
 pub mod time{pub static TIME:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);pub fn now_ns()->u64{TIME.load(core::sync::atomic::Ordering::Acquire)}}
 pub mod mem{pub fn map_mmio(_:u64,_:u64)->u64{panic!("Physical MMIO prohibited in harness")}}
 pub mod paging {pub const DEVICE_MAP:u64=0xffff808000000000;pub mod mss{include!("reservations.rs");pub unsafe fn map_mss(_:MssRange,_:&Reservations)->Result<u64,Error>{panic!("Physical map prohibited in harness")}}}
@@ -90,7 +109,7 @@ pub mod platform{
   pub fn mss_active_clocks(_:&Arc<Process>,_:&LeaseArc)->Result<(),Error>{Err(Error::NotSupported)}
   pub unsafe fn mss_transfer_proxy(_:&Arc<Process>,_:&LeaseArc)->Result<(),Error>{Err(Error::NotSupported)}
  }
- pub mod qcom_watchdog_runtime{use super::super::*;pub struct FiniteGuard;pub fn borrow_mss()->Result<FiniteGuard,Error>{Err(Error::NotSupported)}impl FiniteGuard{pub fn deadline(&self)->u64{0}pub fn verify_deadline(&self,_:u64,_:u64)->Result<(),Error>{Err(Error::NotSupported)}pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}}
+ pub mod qcom_watchdog_runtime{use super::super::*;pub struct FiniteGuard;pub fn borrow_mss()->Result<FiniteGuard,Error>{Err(Error::NotSupported)}pub fn borrow_wlfw_discovery()->Result<FiniteGuard,Error>{Err(Error::NotSupported)}impl FiniteGuard{pub fn deadline(&self)->u64{0}pub fn verify_deadline(&self,_:u64,_:u64)->Result<(),Error>{Err(Error::NotSupported)}pub fn complete_after_healthy_operation(&mut self)->Result<(),Error>{Err(Error::NotSupported)}}}
 '''
 source+='#[path='+json.dumps(str(platform/'qcom_scm_lock.rs'))+'] pub mod qcom_scm;\n'
 for name in modules:source+='#[path='+json.dumps(str(out/(name+'.rs')))+'] mod '+name+';\n'
@@ -134,10 +153,11 @@ proof='use crate::Error;\n'+proof[proof.index('#[derive'):].replace('use super::
 sys.path.insert(0,str(repo/'dross/phone'));import fdt
 current=(repo/'dross/target/port-integration/dross-enchilada.dtb').read_bytes();(out/'current.dtb').write_bytes(current);(out/'stock.dtb').write_bytes((repo/'dross/target/phone-bringup/stock-merged.dtb').read_bytes())
 t=fdt.parse(current);t.find('/soc/qcom,qmp-aop@c300000').set('qcom,irq-mask',(2).to_bytes(4,'big'));(out/'bad-mask.dtb').write_bytes(t.pack())
+t=fdt.parse(current);t.find('/soc/qcom,glink-smem-native-xprt-modem@86000000').set('interrupts',b'\0'*12);(out/'bad-glink.dtb').write_bytes(t.pack())
 t=fdt.parse(current);t.find('/soc/qcom,mss@4080000/qcom,mba-mem@0').set('memory-region',(175).to_bytes(4,'big'));(out/'bad-mba.dtb').write_bytes(t.pack())
 
 t=fdt.parse(current);parent=t.find('/reserved-memory');mba=next(n for n in parent.children if n.props.get('reg')==(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));parent.children.remove(mba);t.find('/soc').children.append(mba)
 replacement=fdt.Node('test-unreferenced-mba@96600000');replacement.set('reg',(0x96600000).to_bytes(8,'big')+(0x200000).to_bytes(8,'big'));replacement.set('no-map',b'');parent.children.append(replacement);(out/'bad-moved.dtb').write_bytes(t.pack())
 subprocess.run(['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'host')],check=True)
 subprocess.run(['cargo','check','--manifest-path',str(out/'Cargo.toml'),'--target','aarch64-unknown-none','--target-dir',str(out/'aarch64')],check=True)
-print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules},'physical_calls':0,'boundary':'Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. Production physical activation remains absent; real central owner is compiled separately.'},indent=2))
+print(json.dumps({'source_sha256':{n:hashlib.sha256((a.session_source if n=='qcom_mss_session' and a.session_source else platform/(n+'.rs')).read_bytes()).hexdigest()for n in modules+['qcom_wlfw']},'physical_calls':0,'boundary':'Actual new kernel modules compiled on host and AArch64; shared owner/guard APIs are refusal-only harness stubs, not production implementations. Actual FDT admission cases execute. The host never admits physical effects; actual registered production owner is compiled separately.'},indent=2))

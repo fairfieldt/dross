@@ -33,6 +33,11 @@ impl Notification {
         })
     }
 
+    /// Kernel-only nonblocking drain for an owner's private IRQ notification.
+    /// The caller separately ACKs only its actual bound source after draining.
+    pub(crate) fn take_pending_bits(&self)->u64{
+        self.bits.with(|bits|{self.signals.set(dross_abi::event::PENDING,0);core::mem::take(bits)})
+    }
     pub fn pending_bits(&self) -> u64 {
         self.bits.with(|bits| *bits)
     }

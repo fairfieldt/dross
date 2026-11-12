@@ -184,6 +184,15 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                     grants.push(Entry::new(Object::Resource(Arc::new(Resource{
                         kind:Kind::MssStart,base:1,size:1,
                     }))));
+                    match super::qcom_wlfw::register(fdt){
+                        Ok(())=>{
+                            description.push_str("@resource/qcom-wlfw-discovery\n");
+                            grants.push(Entry::new(Object::Resource(Arc::new(Resource{
+                                kind:Kind::WlfwDiscovery,base:1,size:1,
+                            }))));
+                        },
+                        Err(error)=>crate::println!("qcom-wlfw: metadata refused {error:?}"),
+                    }
                 },
                 Err(error) => crate::println!("qcom-mss-power: metadata refused {error:?}"),
             }

@@ -268,7 +268,7 @@ impl Endpoint {
             6 | 14 => {
                 self.remote_channel(h)?;
                 let i = self.remote_intents.iter().position(|i| i.id == h.value).ok_or(Error::Missing)?;
-                if !self.remote_intents[i].in_use || h.command == 14 && self.features & 1 == 0 {
+                if !self.remote_intents[i].in_use {
                     return Err(Error::Correlation);
                 }
                 if h.command == 14 {
