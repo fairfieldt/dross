@@ -197,7 +197,7 @@ fn rebind_proof_requires_private_bank_configured_and_every_foreign_word_unchange
     assert!(matches!(unsafe { clean.verify_before_rebind(&mut io) }, Err(Error::Busy)));
     io.words.insert(0x100c, clean.cbar());
     io.words.insert(0x180c, clean.cba2r());
-    io.words.insert(0x43000, 0x10e7);
+    io.words.insert(0x43000, handoff::SCTLR);
     unsafe {
         clean.verify_before_rebind(&mut io).unwrap();
     }
@@ -239,4 +239,20 @@ fn locked_entries_remain_explicit_external_model_contract_not_proved_by_sync() {
         handoff::initial_invalidate(r, &mut io, 1_000_000).unwrap();
     }
     assert_eq!(io.entries, vec![locked]);
+}
+
+#[test]
+fn explicit_apps_sctlr_zero_hint_requires_every_control_bit_and_refuses_unexpected_hint() {
+    assert_eq!(handoff::SCTLR, 0xe7);
+    let mut io = Io::capture();
+    let r = io.reserve(&mut owner());
+    let clean = unsafe { handoff::initial_invalidate(r, &mut io, 1_000_000).unwrap() };
+    io.words.insert(0x100c, clean.cbar());
+    io.words.insert(0x180c, clean.cba2r());
+    for invalid in [0xe6, 0xe5, 0xe3, 0xc7, 0xa7, 0x67, 0x10e7] {
+        io.words.insert(0x43000, invalid);
+        assert!(matches!(unsafe { clean.verify_before_rebind(&mut io) }, Err(Error::Busy)));
+    }
+    io.words.insert(0x43000, handoff::SCTLR);
+    unsafe { clean.verify_before_rebind(&mut io).unwrap() };
 }

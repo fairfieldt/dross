@@ -427,7 +427,9 @@ impl Domain {
         // Domain/table construction. This is only its private ASID maintenance.
         self.trace.lock().stage = InstallStage::FirstAsidFlush;
         self.flush_owned()?;
-        let control = (1 << 12) | (1 << 7) | (1 << 6) | (1 << 5) | (1 << 2) | (1 << 1) | 1;
+        // Only the fixed Apps/UFS cohort opts out of the optional broadcast
+        // exclusion hint. Adreno keeps its physically qualified ASIDPNE=1.
+        let control = handoff::SCTLR | if self.group.master == Master::Ufs { 0 } else { 1 << 12 };
         self.trace.lock().stage = InstallStage::SctlrEnable;
         io::write32(b.cb, control);
         let observed = io::read32(b.cb);
@@ -514,7 +516,8 @@ impl Domain {
                 clean.cba2r()
             );
             crate::println!(
-                "smmu: expect SCTLR=000010e7 S2CR={:08x}",
+                "smmu: expect SCTLR={:08x} S2CR={:08x}",
+                handoff::SCTLR,
                 stream_control(self.group.master, self.binding.bank)
             );
         }

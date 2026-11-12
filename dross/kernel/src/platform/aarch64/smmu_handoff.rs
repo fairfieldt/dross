@@ -20,6 +20,13 @@ use inventory::{BANKS, CONTEXT_BASE, PAGE};
 pub use inventory::{Error, ReadRegisters, Snapshot, observe};
 const OUR_CBAR: u32 = (1 << 16) | (15 << 12) | (3 << 8); // source-supported VMID0
 const OUR_CBA2R: u32 = 1;
+/// Fixed Apps/UFS policy intentionally leaves ASIDPNE=0. Arm IHI0062D.c
+/// §§1.6.5,16.5.29 limits it to broadcast-invalidation exclusion; local TLBI,
+/// VMID/ASID lookup and nG remain unchanged. UFS7 observed bit12 clear; do not
+/// mask its readback or infer architectural RAZ permission. R11/Linux set the
+/// hint without reading it back. Evidence: results/oneplus-6/port-20261111/
+/// storage/ufs7-asidpne-policy-proposal.json (pinned ARM/R11 source digests).
+pub const SCTLR: u32 = (1 << 7) | (1 << 6) | (1 << 5) | (1 << 2) | (1 << 1) | 1;
 const FAULTS: u32 = 0xc00001fe;
 const POLLS: usize = 1_000_000;
 
@@ -87,7 +94,7 @@ impl Clean {
             }
         }
         let own = now.banks[self.bank];
-        if own.cbar != OUR_CBAR || own.cba2r != OUR_CBA2R || own.sctlr != 0x10e7 {
+        if own.cbar != OUR_CBAR || own.cba2r != OUR_CBA2R || own.sctlr != SCTLR {
             return Err(Error::Busy);
         }
         Ok(())

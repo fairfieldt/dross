@@ -28,6 +28,7 @@ enum Event {
 struct Hooks {
     events: Vec<Event>,
     deny_write: Option<u64>,
+    force_write: Option<(u64, u32)>,
     fail_alloc: bool,
     guard_calls: usize,
     fail_guard_at: Option<usize>,
@@ -100,7 +101,7 @@ mod smmu_test_io {
         let mut h = crate::hooks().lock().unwrap();
         h.events.push(crate::Event::Write(p, u64::from(value)));
         if h.deny_write != Some(p) {
-            unsafe { (at as *mut u32).write_volatile(value) }
+            unsafe { (at as *mut u32).write_volatile(h.force_write.filter(|(target, _)| *target == p).map_or(value, |(_, value)| value)) }
         }
         let fault = h.fault_on_write == Some(p);
         if fault {
@@ -453,9 +454,11 @@ fn gpu_instruction_privilege_leaves_are_scoped_and_gmu_remains_data_only() {
     let gpu_id = smmu::register_adreno(0, 396).unwrap();
     assert_eq!(smmu::platform_power_profile(gpu_id & !(1 << 63)), Ok(smmu::PlatformPowerProfile::Gpu));
     let gpu = smmu::Domain::new_platform(gpu_id & !(1 << 63)).unwrap();
+    assert_eq!(read(0x5048000), 0x10e7);
     assert_eq!(read(0x5040c00), 0); // GPU preserves incoming transaction privilege.
     let gmu_id = smmu::register_adreno(5, 397).unwrap();
     let gmu = smmu::Domain::new_platform(gmu_id & !(1 << 63)).unwrap();
+    assert_eq!(read(0x5049000), 0x10e7);
     assert_eq!(read(0x5040c04), (2 << 24) | 1); // GMU stays forced-unprivileged.
     let code = std::sync::Arc::new(memory::Memory::new_nc(1));
     let flags = dma::READ | dma::EXECUTE | dma::PRIVILEGED;
@@ -706,7 +709,7 @@ fn cached_install_diagnostics_preserve_failed_read_short_circuit_and_report_exac
     for (at, phase, mask, raw) in [
         (0x1500100c, "FirstAsidFlush", "03", "CBAR=00010000 CBA2R=00000000"),
         (0x15043000, "SctlrEnable", "4f", "SCTLR=000000e0 S2CR=00000000 SMR=00000000"),
-        (0x15000c14, "S2crRebind", "5f", "SCTLR=000010e7 S2CR=00000002 SMR=00000000"),
+        (0x15000c14, "S2crRebind", "5f", "SCTLR=000000e7 S2CR=00000002 SMR=00000000"),
     ] {
         let _guard = setup();
         hooks().lock().unwrap().deny_write = Some(at);
@@ -717,11 +720,29 @@ fn cached_install_diagnostics_preserve_failed_read_short_circuit_and_report_exac
         assert!(text.contains(&format!("stage {phase} AccessDenied cached={mask}")), "{text}");
         assert!(text.contains(raw), "{text}");
         assert!(text.contains("expect CBAR=0001f300 CBA2R=00000001"));
-        assert!(text.contains("expect SCTLR=000010e7 S2CR=02000003"));
+        assert!(text.contains("expect SCTLR=000000e7 S2CR=02000003"));
         if at == 0x1500100c {
             assert!(!text.contains("last SYNC="));
         } else {
             assert!(text.contains("last SYNC=00000000"));
         }
     }
+}
+
+#[test]
+fn apps_explicit_zero_hint_is_exact_and_failed_required_bit_readback_never_rebinds() {
+    for invalid in [0xe6, 0xe5, 0xe3, 0xc7, 0xa7, 0x67, 0x10e7] {
+        let _guard = setup();
+        hooks().lock().unwrap().force_write = Some((0x15043000, invalid));
+        assert!(matches!(open(), Err(Error::AccessDenied)));
+        let events = trace();
+        assert!(events.contains(&Event::Write(0x15043000, 0xe7)));
+        assert_eq!(events.last(), Some(&Event::Read(0x15043000)));
+        assert!(!events.iter().any(|e| matches!(e, Event::Write(0x15000c14, _))));
+    }
+    let _guard = setup();
+    let d = open().unwrap();
+    assert!(trace().contains(&Event::Write(0x15043000, 0xe7)));
+    assert!(!trace().contains(&Event::Write(0x15043000, 0x10e7)));
+    drop(d);
 }
