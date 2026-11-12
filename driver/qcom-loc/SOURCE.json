@@ -1,0 +1,34 @@
+[
+  {
+    "path": "qualcomm/location_service_v02.h",
+    "url": "https://android.googlesource.com/device/google/marlin/+/2c6bcddf4e837b61a0111b5aaf175787c90fec16/location/loc_api/loc_api_v02/location_service_v02.h?format=TEXT",
+    "commit": "2c6bcddf4e837b61a0111b5aaf175787c90fec16",
+    "license": "BSD-3-Clause (The Linux Foundation)",
+    "bytes": 738841,
+    "sha256": "a4a787c89e009f2fde3f912c4c47e2f545644adfe8515539b39ff2124a37cc7b"
+  },
+  {
+    "path": "qualcomm/location_service_v02.c",
+    "url": "https://android.googlesource.com/device/google/marlin/+/2c6bcddf4e837b61a0111b5aaf175787c90fec16/location/loc_api/loc_api_v02/location_service_v02.c?format=TEXT",
+    "commit": "2c6bcddf4e837b61a0111b5aaf175787c90fec16",
+    "license": "BSD-3-Clause (The Linux Foundation)",
+    "bytes": 297449,
+    "sha256": "1ea774189990ddb5f94d9f1259968183a8e81312202147e666b03d1c07500b91"
+  },
+  {
+    "path": "libqmi/data/qmi-service-loc.json",
+    "url": "https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/raw/3454c2c619d516fd46a08fe16c6eebdee061857d/data/qmi-service-loc.json",
+    "commit": "3454c2c619d516fd46a08fe16c6eebdee061857d",
+    "license": "LGPL-2.1-or-later (libqmi-glib; the data file carries no header)",
+    "bytes": 53550,
+    "sha256": "e63d1abd9a0a266325ba1a026dd4425972b533081b03e76fa5d4d41d106746b4"
+  },
+  {
+    "path": "libqmi/src/libqmi-glib/qmi-enums-loc.h",
+    "url": "https://gitlab.freedesktop.org/mobile-broadband/libqmi/-/raw/3454c2c619d516fd46a08fe16c6eebdee061857d/src/libqmi-glib/qmi-enums-loc.h",
+    "commit": "3454c2c619d516fd46a08fe16c6eebdee061857d",
+    "license": "LGPL-2.0-or-later (file header)",
+    "bytes": 29632,
+    "sha256": "8ddf920670e11930871ead67c17656c42cc5512cb625e3bbb26c4d7109c092f2"
+  }
+]
