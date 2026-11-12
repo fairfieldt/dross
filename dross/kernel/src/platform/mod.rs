@@ -122,6 +122,10 @@ pub(crate) fn pcie_cold_deny_request(p:&alloc::sync::Arc<crate::process::Process
     #[cfg(target_arch="aarch64")] return crate::board::pcie_dma::cold_request(p,h,op,epoch,arg,index,floor);
     #[cfg(not(target_arch="aarch64"))] {let _=(p,h,op,epoch,arg,index,floor);Err(dross_abi::Error::NotSupported)}
 }
+pub(crate) fn pcie_cold_deny_progress(p:&alloc::sync::Arc<crate::process::Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){
+    #[cfg(target_arch="aarch64")] crate::board::pcie_dma::cold_progress(p,h,op,epoch,index,stage,outcome);
+    #[cfg(not(target_arch="aarch64"))] let _=(p,h,op,epoch,index,stage,outcome);
+}
 pub(crate) fn pcie_cold_deny_handle_closed(p:&crate::process::Process,h:u32,e:&crate::object::Entry){
     #[cfg(target_arch="aarch64")] crate::board::pcie_dma::cold_handle_closed(p,h,e);
     #[cfg(not(target_arch="aarch64"))] let _=(p,h,e);

@@ -83,6 +83,8 @@ impl<H: MappingHardware> Engine<H> {
         expected: BarSnapshot,
         deadline: u64,
     ) -> Result<BarSnapshot, Fault> {
+        cold_progress::note(cold_progress::Stage::MappingGuardEntry, 0, 0);
+        let result = (|| {
         let before = self.time(deadline)?;
         let power = self.hardware.mapping_power(deadline);
         let after = self.time(deadline)?;
@@ -100,6 +102,10 @@ impl<H: MappingHardware> Engine<H> {
             return Err(Fault::Chip);
         }
         Ok(observed)
+        })();
+        cold_progress::note(cold_progress::Stage::MappingGuardReturn, 0,
+            if result.is_ok() { 1 } else { 2 });
+        result
     }
     /// One attempt on this Engine's actual private chip receipt and original
     /// sticky deadline. No restart, unmap, relinquish or reclamation operation.

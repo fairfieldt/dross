@@ -17,6 +17,7 @@ pub const ROOT_BUS_NUMBERS: u32 = 0x00010100;
 mod bus;
 pub mod retained_map;
 pub mod cold_deny;
+pub mod cold_progress;
 pub use bus::BusProof;
 mod bars;
 pub use bars::{
@@ -381,6 +382,8 @@ pub enum Phase {
     ColdDenyRetained,
     ColdTopologyObserving,
     ColdTopologyQualified,
+    ColdPassive1Observing,
+    ColdPassive1,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
