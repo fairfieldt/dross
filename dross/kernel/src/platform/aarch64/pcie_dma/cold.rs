@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! COLD_DENY_ONLY_V1 policy. Native cold hooks exist, but admission remains
-//! closed and there is no syscall/capability entry or device-control grant.
+//! COLD_DENY_ONLY_V1 policy. Distinct native factory; no Domain or BAR control.
 use super::*;
 
 impl<B: Backend> Access<'_, B> {
@@ -121,6 +120,7 @@ impl<B: Backend> Engine<B> {
             let after = Snapshot::read(&mut a,self.profile,geometry)?;
             a.trace.stage(Stage::Owned);
             if !after.denied(old) { return Err(Error::Busy); }
+            self.cold_after = Some(after);
             let watermark = a.io.cold_finish(&context,a.last)?;
             a.cold_merge_watermark(watermark)?;
             a.cold_live()?;
@@ -136,6 +136,37 @@ impl<B: Backend> Engine<B> {
         }
         self.phase = Phase::DenyOnly;
         Ok(())
+    }
+    /// Cached evidence only: no clock, MMIO, arming or validity promotion.
+    pub fn cold_info(&self,index:u64)->Result<u64,Error>{
+        use dross_abi::pcie_cold_deny as abi;
+        match index {
+            0=>Ok(abi::VERSION),1=>Ok(abi::SCOPE),2=>Ok(self.epoch),
+            3=>Ok(self.cold.map_or(0,|v|v.1)),
+            4=>Ok(match self.phase{Phase::Fresh=>abi::PHASE_FRESH,Phase::Preparing=>abi::PHASE_PREPARING,Phase::DenyOnly=>abi::PHASE_DENY_ONLY,_=>abi::PHASE_CLOSED}),
+            5=>Ok(self.trace.attempts as u64),
+            8=>Ok(self.cold.map_or(0,|v|v.0)),
+            6|7=>Ok(self.cold_snapshot(index-6).map_or(0,|s|s.config.words.len()+12+64+s.enables.len()+s.tcr.len()+s.ttbr.len())as u64),
+            _=>Err(Error::InvalidArgs),
+        }
+    }
+    fn cold_snapshot(&self,which:u64)->Option<&Snapshot>{match which{0=>self.state.as_ref()?.baseline.as_ref(),1=>self.cold_after.as_ref(),_=>None}}
+    pub fn cold_word(&self,which:u64,index:u64)->Result<u64,Error>{
+        let s=self.cold_snapshot(which).ok_or(Error::NotFound)?;
+        let mut i=usize::try_from(index).map_err(|_|Error::OutOfRange)?;
+        let (key,value)=if let Some(w)=s.config.words.get(i){(0x10000000|((w.rid as u32)<<12)|w.offset as u32,w.value)}else{
+            i=i.checked_sub(s.config.words.len()).ok_or(Error::OutOfRange)?;
+            if i<12 { (if i<9{0x20000000|SNAPSHOT_DART[i]as u32}else{0x30000000|[0x124,0x128,0x168][i-9]},s.fixed[i]) }else if i<76 {(0x30000000|0x828+(i-12)as u32*4,s.routes[i-12])}else{
+                i-=76;
+                let mut found=None;
+                for (base,values) in [(0xc00,&s.enables),(0x1000,&s.tcr),(0x1400,&s.ttbr)]{
+                    if let Some(v)=values.get(i){found=Some((0x20000000|base+i as u32*4,*v));break}
+                    i=i.checked_sub(values.len()).ok_or(Error::OutOfRange)?;
+                }
+                found.ok_or(Error::OutOfRange)?
+            }
+        };
+        Ok(((key as u64)<<32)|value as u64)
     }
     /// A software validity check, never a reset/drain or physical-stop receipt.
     pub fn check_cold_deny_only_v1(&mut self, lease: &Lease) -> Result<(), Error> {

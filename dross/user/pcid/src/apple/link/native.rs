@@ -94,18 +94,28 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
+        "mode" => value == "cold-deny",
         _ => false,
     })
 }
+fn seed_mode(meta: &Bootstrap) -> Option<link::cold_deny::Mode> {
+    link::cold_deny::mode(
+        meta.value("mode"),
+        meta.handles.iter().filter(|v| v.0 == "dma").count(),
+        meta.handles.iter().filter(|v| v.0 == "deny").count(),
+    )
+}
 fn seed_roles(meta: &Bootstrap) -> bool {
-    meta.handles.iter().all(|v| {
-        matches!(
-            v.0.as_str(),
-            "hardware" | "dma" | "pmgr" | "pinctrl" | "radio" | "ready"
-        )
-    }) && ["hardware", "dma", "pmgr", "pinctrl", "radio"]
-        .iter()
-        .all(|name| meta.handles.iter().any(|v| v.0 == *name))
+    seed_mode(meta).is_some()
+        && meta.handles.iter().all(|v| {
+            matches!(
+                v.0.as_str(),
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready"
+            )
+        })
+        && ["hardware", "pmgr", "pinctrl", "radio"]
+            .iter()
+            .all(|name| meta.handles.iter().any(|v| v.0 == *name))
 }
 
 fn link_descriptor(meta: &Bootstrap) -> bool {
@@ -269,7 +279,9 @@ pub struct Seed {
     pub pinctrl: Option<OwnedHandle>,
     pub radio: OwnedHandle,
     pub ready: Option<OwnedHandle>,
-    pub dma: OwnedHandle,
+    pub dma: Option<OwnedHandle>,
+    pub deny: Option<OwnedHandle>,
+    pub mode: link::cold_deny::Mode,
 }
 
 /// The fixed sizing path revalidates link, identity, the fixed bus tuple and
@@ -479,7 +491,17 @@ impl Seed {
             } else {
                 None
             },
-            dma: take(&mut seed, &meta, "dma")?,
+            dma: if meta.handle("dma").is_some() {
+                Some(take(&mut seed, &meta, "dma")?)
+            } else {
+                None
+            },
+            deny: if meta.handle("deny").is_some() {
+                Some(take(&mut seed, &meta, "deny")?)
+            } else {
+                None
+            },
+            mode: seed_mode(&meta).unwrap(),
         };
         for c in [
             &out.capsule,
@@ -492,8 +514,15 @@ impl Seed {
         if let Some(c) = &out.ready {
             channel(c, rights::WRITE)?;
         }
-        if info(out.dma.as_handle().as_raw())?[..2] != [2, rights::ALL as u64] {
-            return Err(Error::AccessDenied);
+        if let Some(dma) = &out.dma {
+            if info(dma.as_handle().as_raw())?[..2] != [2, rights::ALL as u64] {
+                return Err(Error::AccessDenied);
+            }
+        }
+        if let Some(deny) = &out.deny {
+            if !link::cold_deny::authority(&info(deny.as_handle().as_raw())?) {
+                return Err(Error::AccessDenied);
+            }
         }
         Ok(out)
     }
@@ -506,8 +535,10 @@ pub struct Native<P> {
     radio: apple_smc::radio::Client,
     pins: P,
     ready: Option<OwnedHandle>,
-    dma: dma_call::Caller<dma_call::Syscalls>,
-    _dma_capsule: OwnedHandle,
+    dma: Option<dma_call::Caller<dma_call::Syscalls>>,
+    _dma_capsule: Option<OwnedHandle>,
+    deny: Option<link::cold_deny::Caller<link::cold_deny::Syscalls>>,
+    mode: link::cold_deny::Mode,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
 }
@@ -520,6 +551,8 @@ impl<P: PinCtrl> Native<P> {
             radio,
             ready,
             dma,
+            deny,
+            mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
         // pinctrl Client before supplying P; no duplicate raw owner or alias.
@@ -537,9 +570,28 @@ impl<P: PinCtrl> Native<P> {
         if !link_descriptor(&meta) {
             return Err(Error::InvalidArgs);
         }
-        let dma_capsule = dma;
-        let dma_authority = retained_map::receive_dma(&dma_capsule)?;
-        let dma = dma_call::Caller::new(dma_authority, dma_call::Syscalls::default())?;
+        let (dma_capsule, dma, deny) = match (mode, dma, deny) {
+            (link::cold_deny::Mode::RetainedMap, Some(capsule), None) => {
+                let authority = retained_map::receive_dma(&capsule)?;
+                (
+                    Some(capsule),
+                    Some(dma_call::Caller::new(
+                        authority,
+                        dma_call::Syscalls::default(),
+                    )?),
+                    None,
+                )
+            }
+            (link::cold_deny::Mode::ColdDeny, None, Some(factory)) => (
+                None,
+                None,
+                Some(link::cold_deny::Caller::new(
+                    factory,
+                    link::cold_deny::Syscalls,
+                )?),
+            ),
+            _ => return Err(Error::AccessDenied),
+        };
         let mut pages = Vec::new();
         for w in link::WINDOWS {
             if meta.value_u64(&format!("{}-base", w.name)) != Some(w.base)
@@ -567,6 +619,8 @@ impl<P: PinCtrl> Native<P> {
             ready,
             dma,
             _dma_capsule: dma_capsule,
+            deny,
+            mode,
             trace: {
                 let mut trace = Vec::new();
                 trace.try_reserve_exact(1024).map_err(|_| Error::NoMemory)?;
@@ -574,6 +628,33 @@ impl<P: PinCtrl> Native<P> {
             },
             seen_registers: 0,
         })
+    }
+    pub fn cold_mode(&self) -> bool {
+        self.mode == link::cold_deny::Mode::ColdDeny
+    }
+    pub fn print_cold_evidence(&mut self) {
+        let Some(owner) = &mut self.deny else { return };
+        for index in 0..9 {
+            println!(
+                "apple-pcie-link: cold cached info {index}={:?}",
+                owner.info(index)
+            );
+        }
+        for which in 0..2 {
+            let count = owner.info(6 + which).unwrap_or(0).min(4300);
+            for index in 0..count {
+                println!(
+                    "apple-pcie-link: cold cached snapshot={which} index={index} word={:?}",
+                    owner.word(which, index)
+                );
+            }
+        }
+        for index in 0..45 {
+            println!(
+                "apple-pcie-link: cold cached fault {index}={:?}",
+                owner.fault(index)
+            );
+        }
     }
     fn page(&self, register: Register) -> &MmioPage {
         &self.pages[match register.location().0 {
@@ -929,6 +1010,26 @@ mod tests {
         );
     }
     #[test]
+    fn explicit_cold_mode_requires_factory_and_refuses_dma_or_duplicate_authority() {
+        let text = "@hardware\n@deny\n@pmgr\n@pinctrl\n@radio\nmode cold-deny\nprogram apple-pcie-link\nboot-epoch 1\n";
+        let m = metadata(text.as_bytes(), 5).unwrap();
+        assert!(seed_values(&m));
+        assert!(seed_roles(&m));
+        assert_eq!(seed_mode(&m), Some(link::cold_deny::Mode::ColdDeny));
+        for bad in [
+            text.replace("mode cold-deny\n", ""),
+            text.replace("@deny\n", "@dma\n"),
+            text.replace("cold-deny", "force"),
+        ] {
+            let m = metadata(bad.as_bytes(), 5).unwrap();
+            assert!(!seed_values(&m) || !seed_roles(&m));
+        }
+        assert!(!seed_roles(
+            &metadata(format!("{text}@dma\n").as_bytes(), 6).unwrap()
+        ));
+        assert!(metadata(format!("{text}@deny\n").as_bytes(), 6).is_err());
+    }
+    #[test]
     fn fixed_dma_role_never_substitutes_mechanism_owners_or_accepts_old_collectors() {
         let owners = "@hardware\n@dma\n@pmgr\n@pinctrl\n@radio\n";
         for extra in ["", "@ready\n"] {
@@ -950,5 +1051,20 @@ mod tests {
             let text = format!("{owners}{extra}");
             assert!(!seed_roles(&metadata(text.as_bytes(), 6).unwrap()));
         }
+    }
+}
+
+impl<P: PinCtrl> link::cold_deny::Hardware for Native<P> {
+    fn cold_now(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn begin(&mut self, deadline: u64) -> Result<u64, Error> {
+        self.deny
+            .as_mut()
+            .ok_or(Error::AccessDenied)?
+            .begin(deadline)
+    }
+    fn check(&mut self) -> Result<u64, Error> {
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.check()
     }
 }

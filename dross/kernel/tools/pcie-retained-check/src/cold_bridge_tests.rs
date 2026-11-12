@@ -96,9 +96,9 @@ struct Bridge {
     signals: Arc<Signals>,
 }
 impl Boundary for Bridge {
-    fn experimental_cold_cpu(&self) -> bool {
+    fn cold_supported(&self) -> bool {
         true
-    } // Fixture only; native remains false.
+    } // Source-coupled fixture; physical requester/AIC coverage is unproven.
     fn available(&self) -> bool {
         !self.controller.closed()
     }
@@ -111,6 +111,7 @@ impl Boundary for Bridge {
     fn qualified(&self) -> Result<(), Error> {
         panic!("no AIC arm in cold bridge")
     }
+    fn cold_evidence(&self,index:u64)->Result<u64,Error>{self.controller.cached_fault_word(index)}
     fn cold_closed(&self) {
         self.controller.close()
     }
@@ -526,3 +527,5 @@ fn cold_validity_uses_controller_closure_when_legacy_controller_is_open() {
     assert!(view.check(&process).is_err());
     assert_eq!(io_counts(&device), before);
 }
+
+#[path="cold_control_tests.rs"]pub(crate) mod control_tests;

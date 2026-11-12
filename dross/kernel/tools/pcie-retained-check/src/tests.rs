@@ -167,4 +167,4 @@ pub(crate) fn set_error_mask(device:&Arc<Mutex<Device>>,mask:u32){device.lock().
 pub(crate) fn error_mask(device:&Arc<Mutex<Device>>)->u32{device.lock().unwrap().dart[0x104/4]}
 
 #[path="cold_tests.rs"] mod cold_tests;
-#[path="cold_bridge_tests.rs"]mod cold_bridge_tests;
+#[path="cold_bridge_tests.rs"]pub(crate) mod cold_bridge_tests;

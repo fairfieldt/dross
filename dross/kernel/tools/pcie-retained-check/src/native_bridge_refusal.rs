@@ -10,6 +10,7 @@ static CLOSES: AtomicUsize = AtomicUsize::new(0);
 static QUALIFIES: AtomicUsize = AtomicUsize::new(0);
 static REPORTS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) mod irq {
+    pub struct Interrupt;
     use super::*;
     pub fn poison_pcie(_: &crate::board::aic_bindings::Scope) {
         CLOSES.fetch_add(1, Ordering::SeqCst);
@@ -45,6 +46,7 @@ mod carrier {
     static FAULT: Once<LegacyFaultStub> = Once::new();
     struct ColdStub;
     impl ColdStub {
+        fn cached_fault_word(&self,_:u64)->Result<u64,Error>{Err(Error::NotFound)}
         fn close(&self) {
             panic!("closed native cold opt-in")
         }

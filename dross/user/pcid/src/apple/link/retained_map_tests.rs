@@ -8,6 +8,8 @@ enum E {
     Prepare,
     Create,
     Map,
+    ColdBegin,
+    ColdCheck,
 }
 struct Model {
     base: BarsModel,
@@ -17,6 +19,8 @@ struct Model {
     drift: Option<usize>,
     bad_power: Option<u8>,
     topology: retained_topology::State,
+    cold_deadline: Option<u64>,
+    cold_watermark: Option<u64>,
 }
 impl Model {
     fn identified() -> Engine<Self> {
@@ -32,6 +36,8 @@ impl Model {
             drift: None,
             bad_power: None,
             topology: retained_topology::State::new(),
+            cold_deadline: None,
+            cold_watermark: None,
         });
         e.bring_up(MAX_RUN_NS).unwrap();
         e.number_root_bus(MAX_RUN_NS).unwrap();
@@ -304,4 +310,113 @@ fn exact_descriptor_rejects_missing_extra_or_rewritten_contract_fields() {
     assert_eq!(WINDOWS.len(), 6);
     assert_eq!(PROFILE, "j413-pcie-cold-link-v6");
     assert_eq!(VERSION, 6);
+}
+
+impl crate::apple::link::cold_deny::Hardware for Model {
+    fn cold_now(&mut self) -> u64 {
+        Hardware::now(self)
+    }
+    fn begin(&mut self, deadline: u64) -> Result<u64, dross_abi::Error> {
+        self.cold_deadline = Some(deadline);
+        self.step(E::ColdBegin)
+            .map_err(|_| dross_abi::Error::TimedOut)?;
+        Ok(1)
+    }
+    fn check(&mut self) -> Result<u64, dross_abi::Error> {
+        self.step(E::ColdCheck)
+            .map_err(|_| dross_abi::Error::TimedOut)?;
+        Ok(self.cold_watermark.unwrap_or(self.base.core.now))
+    }
+}
+#[test]
+fn prepared_cold_deny_uses_same_identified_engine_deadline_without_create_map_or_new_mmio() {
+    let mut e = Model::identified();
+    let stores = e.hardware.stores();
+    let deadline = e.deadline;
+    assert_eq!(e.establish_cold_deny(MAX_RUN_NS), Ok(1));
+    assert_eq!(e.deadline, deadline);
+    assert_eq!(e.hardware.cold_deadline, deadline);
+    assert_eq!(
+        e.hardware.events,
+        [E::Power, E::Group, E::ColdBegin, E::ColdCheck]
+    );
+    assert_eq!(e.hardware.stores(), stores);
+    assert_eq!(e.phase(), Phase::ColdDenyRetained);
+    assert!(e.mapped.is_none());
+    assert!(e.mapping_session.is_none());
+    let calls = e.hardware.events.clone();
+    assert!(e.establish_cold_deny(MAX_RUN_NS).is_err());
+    assert!(e.map_retained_probe(MAX_RUN_NS).is_err());
+    assert_eq!(e.hardware.events, calls);
+}
+#[test]
+fn prepared_cold_deny_refuses_wrong_phase_deadline_or_chip_receipt_before_any_hook() {
+    for mode in 0..6 {
+        let mut e = Model::identified();
+        let deadline = if mode == 0 {
+            MAX_RUN_NS + 1
+        } else {
+            MAX_RUN_NS
+        };
+        match mode {
+            1 => e.phase = Phase::Preflight,
+            2 => e.identified = None,
+            3 => e.identified.as_mut().unwrap().selector ^= 4096,
+            4 => e.identified.as_mut().unwrap().identity.raw ^= 1,
+            5 => {
+                e.map_retained_probe(MAX_RUN_NS).unwrap();
+                e.hardware.events.clear();
+            }
+            _ => {}
+        }
+        let stores = e.hardware.stores();
+        assert!(e.establish_cold_deny(deadline).is_err());
+        assert!(e.hardware.events.is_empty());
+        assert_eq!(e.hardware.stores(), stores);
+    }
+}
+#[test]
+fn prepared_cold_deny_revalidates_every_header_route_msi_selector_chip_and_power_anchor() {
+    for drift in 0..115 {
+        let mut e = Model::identified();
+        e.hardware.drift = Some(drift);
+        let stores = e.hardware.stores();
+        assert!(e.establish_cold_deny(MAX_RUN_NS).is_err(), "drift{drift}");
+        assert_eq!(e.hardware.events, [E::Power, E::Group]);
+        assert_eq!(e.hardware.stores(), stores);
+    }
+    for power in 0..3 {
+        let mut e = Model::identified();
+        e.hardware.bad_power = Some(power);
+        assert!(e.establish_cold_deny(MAX_RUN_NS).is_err());
+        assert_eq!(e.hardware.events, [E::Power]);
+    }
+}
+#[test]
+fn prepared_cold_deny_every_failure_late_regressed_return_stops_without_legacy_fallback() {
+    for at in 1..=4 {
+        for mode in 0..3 {
+            let mut e = Model::identified();
+            let stores = e.hardware.stores();
+            if mode == 0 {
+                e.hardware.fail = Some(at)
+            } else {
+                e.hardware.late = Some((at, if mode == 1 { MAX_RUN_NS } else { 0 }))
+            };
+            assert!(e.establish_cold_deny(MAX_RUN_NS).is_err());
+            let events = e.hardware.events.clone();
+            assert_eq!(events.len(), at);
+            assert!(e.map_retained_probe(MAX_RUN_NS).is_err());
+            assert!(e.establish_cold_deny(MAX_RUN_NS).is_err());
+            assert_eq!(e.hardware.events, events);
+            assert_eq!(e.hardware.stores(), stores);
+        }
+    }
+    let mut e = Model::identified();
+    e.hardware.cold_watermark = Some(MAX_RUN_NS - 1);
+    assert!(e.establish_cold_deny(MAX_RUN_NS).is_err());
+    assert_eq!(
+        e.hardware.events,
+        [E::Power, E::Group, E::ColdBegin, E::ColdCheck]
+    );
 }

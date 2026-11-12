@@ -100,6 +100,14 @@ mod target {
         }
     }
     fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
+        if engine.custody().cold_mode() {
+            let result = engine.establish_cold_deny(deadline);
+            println!(
+                "apple-pcie-link: cold deny result={result:?} original_deadline={deadline}; retained, no Domain/MAP conversion"
+            );
+            engine.cold_custody().print_cold_evidence();
+            return;
+        }
         match engine.map_retained_probe(deadline) {
             Ok(proof) => println!(
                 "apple-pcie-link: retained mapping only group={:#x} IOVA={:#x} bytes={} sampled={}..{}; no BME/MSI/RID/firmware/data activation",

@@ -1,15 +1,15 @@
-# Closed native cold bridge
+# Native cold deny-only admission
 
-This is a source-tested increment toward a native DenyOnly owner, not an
-enabled native begin operation. `Boundary` still inherits the false cold
-opt-in; native cold requests reject before the shared owner CAS. No syscall,
-bootstrap factory capability, control window or application hardware grant is
-added. The trusted Wi-Fi driver remains the place for Broadcom CR4/D11/reset,
-RAM discovery and firmware programming; none of those operations is added.
+The distinct exact `PcieColdDeny` Resource and syscall122 admit a trusted
+native owner through the same one-use Group as legacy CREATE/MAP. This API
+returns no Domain, MAP, MMIO, IRQ, endpoint or vendor-core control. Broadcom
+CR4/D11/reset, RAM discovery and firmware remain trusted userspace work for a
+later patch. Applications receive no factory or hardware grant.
 
-The prerequisite is `c8ad8c4c3ec0adbc6c3147e864b0d3606af1753f`. Evidence for
-this bridge is `results/apple-m2/20261110-preflight/wifi-cold-native-bridge/`.
-The current CREATE/MAP and retained-topology native caller is unchanged.
+The prerequisite boundary and clock-return work is recorded in
+`results/apple-m2/20261110-preflight/wifi-cold-native-bridge/`; this admission
+patch's evidence is `results/apple-m2/20261110-preflight/wifi-cold-native-admission/`.
+The legacy CREATE/MAP and retained-topology caller remains unchanged.
 
 ## Existing interfaces
 
@@ -116,25 +116,83 @@ instant a fault arises with a store instruction. CPU models
 exercise this boundary; they do not prove physical interrupt/requester coverage.
 Synchronous native aborts or stalled MMIO may prevent a normal return.
 
-## Next admission patch
+## Native factory and lifetime
 
-Keep native activation closed until root review of this boundary and its CPU
-evidence. A subsequent begin-only API should use a distinct exact deny-control
-resource/factory, not the MAP-capable SocDma operation or a public topology
-record. Bind the real Process/resource incarnation and claimed handle slot,
-strip transfer at claim, and close on the exact slot's removal or Process
-death using the existing SIO actuator lifecycle pattern. Init must move this
-restricted capability only to the trusted Wi-Fi owner. A guessed epoch or
-stale alias must neither enter nor poison another attempt.
+Bootstrap emits one direct `hardware/apple-pcie-cold-deny` Resource with exact
+scope0x81120002, subtype13, size1 and READ|WRITE|TRANSFER. It has no DUPLICATE or
+MAP rights; RESOURCE_SUB refuses it. Static init consumes it with `@!`; its
+existing routing function removes every raw alias before transfer and never
+restores aliases after a failed spawn. No capsule channel or ambient discovery
+is needed. Only the trusted native probe is assigned this factory.
 
-That API can pass the trusted native Engine's existing deadline after chip
-identification; a constructor-attestation protocol is unnecessary. It must
-use this same shared Group, propagate failure without retry, return no Domain
-or MAP rights, and never select the CPU fixture opt-in as its admission rule.
-The old software/time-only `check` is not a hardware eligibility receipt.
+`BEGIN` strips TRANSFER on the actual slot before publishing the exact
+Process Arc, Resource Arc, slot and original deadline. The factory attempts
+once; a failed or consumed admission cannot retry or turn into a map-capable
+view. The kernel checks the actual current syscall Process. Epoch1, Process,
+Resource and slot must all match for subsequent operations. Handle removal
+permanently cancels admission, including a removal before Group owner
+publication; the Group checks cancellation after publication before any I/O.
+Later removal closes the exact cold lease/controller. Process death uses the
+existing Group hook and per-action dying checks. No closure releases deny
+configuration or retained metadata. An unconsumed factory owns no hardware;
+dropping that unique grant does not disturb an independent legacy owner.
 
-Leave any private RW BAR0 control grant to a separate change. Page rights are
-coarse: closing a factory handle does not revoke a previously mapped page.
-The trusted control owner must enforce phase/closure ordering. Applications
-must receive no factory, physical resource, mapping or control endpoint.
-The kernel should continue to own DART/lifecycle, not grow a vendor chip driver.
+`CHECK` enforces the unchanged deadline and cold closure and returns the latest
+checked clock watermark. The private user Engine merges it before its return
+clock check or success publication. This is a software observation, not a
+physical requester, DMA-stop, reset or drain receipt.
+
+`INFO`, indexed `WORD` and `FAULT` return cached diagnostics without hardware
+access, including after timeout/closure/failure. WORD enumerates the complete
+successful policy before/after config manifests, raw geometry/protection/error/
+TLB/MSI samples, all64 RID words and all16 TCR/TTBR plus enable words.
+The raw fields reuse already checked reads; masked invalid residues are kept
+as observed, with no extra MMIO read or invented zero. FAULT exposes the first observed source/time and
+the controller's last sampled valid raw prefix. A completed cached snapshot
+is not current hardware authority. Partial failure may have no complete
+snapshot, and no fault-time register read is invented.
+
+## Explicit qualification command
+
+Build `pcid --bin apple-pcie-deny` for A64 and include it in the trusted minimal
+bundle. Static init selection is explicit:
+
+```
+native apple-pcie-deny @!hardware/apple-pcie-cold-deny=deny
+```
+
+The hardware-ready prepared-link mode reuses the established link/AP166,
+PHY, BAR sizing/placement and chip-identification sequence with an explicit
+mode and disjoint factory role:
+
+```
+native apple-pcie-link %mode=cold-deny @hardware/apple-pcie-link=hardware @!hardware/apple-pcie-cold-deny=deny @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio
+```
+
+Do not pass `hardware/apple-pcie-dma`. Supplying both authorities, an unknown
+mode, missing cold mode, or a cold mode with only legacy DMA is refused.
+Immediately after this same Engine's chip identification, `establish_cold_deny`
+requires its original deadline, private chip receipt and untouched mapping
+state, repeats the existing full config/RID/MSI/selector/chip/power guards,
+and invokes BEGIN instead of CREATE. The cold phase blocks later MAP or
+reentry. Native also stores no legacy DMA caller in this mode, so its legacy
+prepare/CREATE/MAP methods refuse even an accidental call. No new Broadcom
+watchdog, CR4/D11, passive/reset, RAM, firmware or RF operation is added.
+Its current source-qualified link setup authority stays in this trusted
+Process; no application gets the factory or prepared-link pages/endpoints.
+It prints cached evidence and parks, retaining its original owner/resources.
+
+The factory-only `apple-pcie-deny` probe receives only that factory. It constructs the existing pcid link
+Engine, establishes one original <=2s deadline, calls native BEGIN and CHECK,
+prints cached full snapshots/fault evidence, then parks. It performs no link,
+endpoint, reset, power, clock, BAR, selector, firmware or radio operation.
+Kernel admission requires the existing exact link-UP, bus/BAR placement,
+MSE-only config, power, inactive DART and error-policy preconditions; the probe
+safely refuses an unprepared native environment. Cached output may continue
+after the deadline; hardware actions and validity do not receive a new budget.
+A hardware run requires Root's source review and existing watchdog procedure.
+No hardware run is part of this patch's CPU validation.
+
+A later private RW BAR0 grant needs its own phase/closure design. Page rights
+are coarse: closing a factory handle does not revoke a mapped page. The
+kernel continues to own DART/lifecycle and does not grow a vendor chip driver.
