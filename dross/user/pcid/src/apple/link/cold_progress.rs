@@ -22,6 +22,7 @@ pub enum Stage {
     SyscallReturn,
     WatermarkMerged,
     UserPhaseReturn,
+    DiagnosticTerminal,
 }
 
 /// One writer (the hardware runner), one observer. Zero keeps ordinary modes

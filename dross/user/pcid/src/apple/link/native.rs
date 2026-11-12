@@ -96,7 +96,7 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        "mode" => matches!(value.as_str(), "cold-deny" | "cold-topology" | "cold-passive1" | "cold-passive1-progress"),
+        "mode" => link::cold_deny::mode(Some(value.as_str()), 0, 1).is_some(),
         _ => false,
     })
 }
@@ -584,7 +584,7 @@ impl<P: PinCtrl> Native<P> {
                     None,
                 )
             }
-            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
+            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdDenyProgress | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
                 None,
                 None,
                 Some(link::cold_deny::Caller::new(
@@ -631,13 +631,10 @@ impl<P: PinCtrl> Native<P> {
             seen_registers: 0,
         })
     }
-    pub fn cold_mode(&self) -> bool {
-        matches!(self.mode,link::cold_deny::Mode::ColdDeny|link::cold_deny::Mode::ColdTopology|link::cold_deny::Mode::ColdPassive1|link::cold_deny::Mode::ColdPassive1Progress)
-    }
-    pub fn cold_topology_mode(&self)->bool{
-        matches!(self.mode,link::cold_deny::Mode::ColdTopology|link::cold_deny::Mode::ColdPassive1|link::cold_deny::Mode::ColdPassive1Progress)
-    }
-    pub fn cold_passive1_mode(&self)->bool{matches!(self.mode, link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress)}
+    pub fn mode(&self) -> link::cold_deny::Mode { self.mode }
+    pub fn cold_mode(&self) -> bool { self.mode.cold() }
+    pub fn cold_topology_mode(&self)->bool { self.mode.topology() }
+    pub fn cold_passive1_mode(&self)->bool { self.mode.passive1() }
     /// Header, sequence trace, fresh audit and failed sample are cached only.
     pub fn print_cold_passive_evidence(&mut self){
         let Some(owner)=&mut self.deny else{return};
@@ -1061,6 +1058,13 @@ mod tests {
         assert!(!seed_roles(&metadata(diagnostic.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
         assert!(!seed_roles(&metadata(format!("{diagnostic}@dma\n").as_bytes(),6).unwrap()));
         assert!(metadata(format!("{diagnostic}@deny\n").as_bytes(),6).is_err());
+        let deny_progress=text.replace("cold-deny","cold-deny-progress");
+        let dm=metadata(deny_progress.as_bytes(),5).unwrap();
+        assert!(seed_values(&dm));assert!(seed_roles(&dm));
+        assert_eq!(seed_mode(&dm),Some(link::cold_deny::Mode::ColdDenyProgress));
+        assert!(!seed_roles(&metadata(deny_progress.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{deny_progress}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{deny_progress}@deny\n").as_bytes(),6).is_err());
         let m = metadata(text.as_bytes(), 5).unwrap();
         assert!(seed_values(&m));
         assert!(seed_roles(&m));
