@@ -189,3 +189,16 @@ fn phone_intents_alone_keep_64_and_ignore_the_rest() {
     assert_eq!(probe.ignored_intents(), 4);
     assert_eq!(probe.free_remote_intents(), 64);
 }
+/// adsp-apr-2: the intents fix held and the ADSP answered with a version 1,
+/// 8-word-header, message type 0 state response that the old parser refused
+/// (`FAIL InvalidArgs Malformed, GLINK/APR at Reply`).
+#[test]
+fn phone_sequence_with_the_phone_reply_bytes_returns_state_1() {
+    let s = Script { others: 5, rcid: 5, features: 7, intents: false, single_intents: 8, late_intents: 60, reply: Reply::Phone, ..Script::default() };
+    let (probe, _, _, _, result) = run(s, 6_000_000);
+    assert_eq!(result, Ok(1));
+    let o = probe.observed();
+    assert_eq!(o.reply.unwrap().bytes(), &PHONE_REPLY);
+    assert_eq!(o.data.unwrap().bytes(), &PHONE_REPLY);
+    assert_eq!(o.state, Some(1));
+}

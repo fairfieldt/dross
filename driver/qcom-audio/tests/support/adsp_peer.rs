@@ -13,6 +13,8 @@ pub const STEP_US: u64 = 200;
 pub enum Reply {
     State(u32, usize),
     Unsupported,
+    /// PHONE_REPLY verbatim.
+    Phone,
     Never,
     Late(u64),
 }
@@ -87,6 +89,12 @@ pub fn open(ch: u16, name: &[u8]) -> Vec<u8> {
     b.resize((b.len() + 7) & !7, 0);
     b
 }
+/// The ADSP's GET_STATE reply in adsp-apr-2 as read from the console: APR
+/// version 1, 8-word header, message type 0, token 1, state 1.
+pub const PHONE_REPLY: [u8; 36] = [
+    0x81, 0x00, 0x24, 0x00, 0x03, 0x04, 0x00, 0x00, 0x03, 0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0d, 0x29, 0x01,
+    0x00, 0x02, 0x01, 0x00, 0x04, 0x0b, 0x9c, 0x9f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+];
 /// Channels the ADSP opened besides apr_audio_svc on the phone (adsp-apr-1).
 pub const PHONE_CHANNELS: [&[u8]; 5] =
     [b"fastrpcglink-apps-dsp\0", b"glink_ssr\0", b"IPCRTR\0", b"LOOPBACK_CTL_LPASS\0", b"apr_apps2\0"];
@@ -284,6 +292,7 @@ impl Peer {
                     payload.resize(4 + extra, 0xee);
                     Some(self.reply(&request, q6core::STATE_RESPONSE, &payload))
                 }
+                Reply::Phone => Some(PHONE_REPLY.to_vec()),
                 Reply::Unsupported => {
                     let mut payload = q6core::GET_STATE.to_le_bytes().to_vec();
                     payload.extend_from_slice(&3u32.to_le_bytes());

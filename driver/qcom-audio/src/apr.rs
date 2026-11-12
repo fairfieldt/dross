@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! APR v0, as used by stock R11 apr.h/apr.c and Linux v6.12 q6afe.
+//! APR, as used by stock R11 apr.h/apr.c and Linux v6.12 apr.c/q6afe.
+//! Sent packets are version 0 with the 5-word header; received ones may be
+//! version 0 or 1 with a 5..15-word header, whose extra words are skipped.
 //! One exclusive AFE endpoint, one in-flight command, no token reuse or retry.
 use crate::{Error, Result};
 use core::mem::ManuallyDrop;
@@ -11,6 +13,9 @@ const ADSP: u8 = 4;
 const APPS: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+    pub version: u8,
+    /// Header length in bytes (hdr_len words x 4); the payload starts here.
+    pub header_bytes: usize,
     pub message_type: u8,
     pub bytes: u16,
     pub source_service: u8,
@@ -34,13 +39,27 @@ impl Header {
             return Err(Error::Malformed);
         }
         let field = u16_at(packet, 0);
-        // Exact v0/5-word header; reserved bits must be zero. Extended headers
-        // require a separately implemented protocol, never a guessed offset.
-        if field & !0x0300 != 0x0050 || usize::from(u16_at(packet, 2)) != packet.len() {
+        // Linux apr_do_rx_callback and R11 apr_cb_func: version at most
+        // APR_PKT_VER + 1, header APR_HDR_FIELD_SIZE_BYTES >= 20 bytes, and
+        // the payload at that offset ("remote can include optional headers in
+        // to apr_hdr which should be ignored"). The ADSP's GET_STATE reply has
+        // version 1 and an 8-word header (results/oneplus-6/port-20261111/
+        // adsp-apr-2). pkt_size must equal the packet length (Linux) and hold
+        // the header (R11). Bits above the message type stay reserved here.
+        let version = (field & 0xf) as u8;
+        let header_bytes = usize::from((field >> 4) & 0xf) * 4;
+        if field & 0xfc00 != 0
+            || version > 1
+            || header_bytes < HEADER
+            || header_bytes > packet.len()
+            || usize::from(u16_at(packet, 2)) != packet.len()
+        {
             return Err(Error::Malformed);
         }
         Ok(Self {
-            message_type: (field >> 8) as u8,
+            version,
+            header_bytes,
+            message_type: ((field >> 8) & 3) as u8,
             bytes: u16_at(packet, 2),
             source_service: packet[4],
             source_domain: packet[5],
@@ -51,6 +70,10 @@ impl Header {
             token: u32_at(packet, 12),
             opcode: u32_at(packet, 16),
         })
+    }
+    /// The bytes after this header, in the packet it was parsed from.
+    pub fn payload<'a>(&self, packet: &'a [u8]) -> &'a [u8] {
+        &packet[self.header_bytes..]
     }
     pub(crate) fn encode_command(opcode: u32, token: u32, bytes: usize, out: &mut [u8]) -> Result<()> {
         Self::encode_service_command::<AFE>(opcode, token, bytes, out)
@@ -213,11 +236,12 @@ impl<T: Transport, P> Endpoint<T, P> {
         if header.opcode == 0x0001_00be {
             return Ok(None);
         } // APR_RSP_ACCEPTED
-        if header.opcode != BASIC_RESULT || bytes != HEADER + 8 || u32_at(&packet, HEADER) != pending.opcode {
+        let payload = header.payload(&packet[..bytes]);
+        if header.opcode != BASIC_RESULT || payload.len() != 8 || u32_at(payload, 0) != pending.opcode {
             return self.fail(Error::Malformed);
         }
         self.pending = None;
-        let status = u32_at(&packet, HEADER + 4);
+        let status = u32_at(payload, 4);
         if status != 0 {
             return Err(Error::Dsp(status));
         }
