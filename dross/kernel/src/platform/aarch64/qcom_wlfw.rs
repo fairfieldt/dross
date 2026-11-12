@@ -274,6 +274,15 @@ fn live(owned: &mut Owned, process: &Arc<Process>) -> Result<(), Error> {
             effects.rising,
             effects.qualified
         );
+        if effects.rising & 1 != 0 {
+            match owned.smem.crash_reason(160) {
+                Ok(Some(text)) => crate::println!(
+                    "qcom-wlfw: modem fatal: {}",
+                    text.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect::<alloc::string::String>()
+                ),
+                other => crate::println!("qcom-wlfw: modem fatal, no reason {:?}", other.map(|t| t.map(|t| t.len()))),
+            }
+        }
         return Err(Error::Busy);
     }
     if effects.rising & 4 != 0 && !owned.proxy_transferred {

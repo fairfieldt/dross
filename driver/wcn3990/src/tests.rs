@@ -425,3 +425,49 @@ fn ce_receive_does_not_trust_early_index_or_foreign_address() {
     assert!(ce::transmit(1 << 35, 1024, 0).is_err());
     assert!(ce::transmit(0x1000, 1024, 0x1000).is_err());
 }
+
+/// Item 421, the modem's crash text, is in the partition all hosts share.
+#[test]
+fn global_partition_holds_host_any_items_beside_pair_partition() {
+    use crate::smem::{Item, Partition, Smem};
+    let mut b = vec![0u8; 0x10000];
+    let w32 = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let w16 = |b: &mut Vec<u8>, at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    w32(&mut b, 192, 1);
+    w32(&mut b, 64 + 7 * 4, 12 << 16);
+    let toc = b.len() - 4096;
+    b[toc..toc + 4].copy_from_slice(b"$TOC");
+    w32(&mut b, toc + 4, 1);
+    w32(&mut b, toc + 8, 2);
+    for (n, (offset, size, h0, h1)) in [(0x1000, 0x1000, 0, 1), (0x4000, 0x2000, 0xfffe, 0xfffe)].into_iter().enumerate() {
+        let e = toc + 32 + n * 48;
+        w32(&mut b, e, offset);
+        w32(&mut b, e + 4, size);
+        w16(&mut b, e + 12, h0);
+        w16(&mut b, e + 14, h1);
+        w32(&mut b, e + 16, 64);
+    }
+    let p = 0x4000;
+    b[p..p + 4].copy_from_slice(b"$PRT");
+    w16(&mut b, p + 4, 0xfffe);
+    w16(&mut b, p + 6, 0xfffe);
+    w32(&mut b, p + 8, 0x2000);
+    w32(&mut b, p + 12, 0x40);
+    w32(&mut b, p + 16, 0x2000);
+    w16(&mut b, p + 32, 0xa5a5);
+    w16(&mut b, p + 34, 421);
+    w32(&mut b, p + 36, 16);
+    w16(&mut b, p + 40, 5);
+    b[p + 48..p + 59].copy_from_slice(b"mss: fatal\0");
+    let header = [0..208, toc..b.len()];
+    let smem = Smem::parse_sparse(&b, &header).unwrap();
+    let global = Partition { offset: 0x4000, size: 0x2000, host0: 0xfffe, host1: 0xfffe, cacheline: 64 };
+    assert_eq!(smem.global_geometry().unwrap(), Some(global));
+    assert_eq!(smem.partition_geometry(1).unwrap().unwrap().offset, 0x1000);
+    assert_eq!(smem.partition_geometry(5).unwrap(), Some(global));
+    let valid = [0..208, 0x4000..0x6000, toc..b.len()];
+    let item = global.item_sparse(&b, &valid, 421).unwrap().unwrap();
+    assert_eq!(item, Item { offset: p + 48, size: 11, cached: false });
+    assert_eq!(&b[item.offset..item.offset + item.size], b"mss: fatal\0");
+    assert_eq!(global.item_sparse(&b, &header, 421), Err(Error::Missing));
+}

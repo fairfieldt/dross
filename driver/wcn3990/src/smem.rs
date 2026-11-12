@@ -76,9 +76,18 @@ impl<'a> Smem<'a> {
         if remote == 0 || remote >= 20 {
             return Err(Error::Range);
         }
+        let (selected, global) = self.geometries(remote)?;
+        Ok(selected.or(global))
+    }
+    /// The partition every host shares (both hosts 0xfffe), where items asked
+    /// for with QCOM_SMEM_HOST_ANY live, such as the modem's crash reason 421.
+    pub fn global_geometry(&self) -> Result<Option<Partition>> {
+        Ok(self.geometries(0xfffe)?.1)
+    }
+    fn geometries(&self, remote: u16) -> Result<(Option<Partition>, Option<Partition>)> {
         let at = self.view.data.len() - 4096;
         if bytes(self.view, at, 4)? != b"$TOC" {
-            return if self.version == 11 { Ok(None) } else { Err(Error::Missing) };
+            return if self.version == 11 { Ok((None, None)) } else { Err(Error::Missing) };
         }
         if u32at(self.view, at + 4)? != 1 {
             return Err(Error::Unsupported);
@@ -97,8 +106,8 @@ impl<'a> Smem<'a> {
             }
             let h0 = u16at(self.view, p + 12)?;
             let h1 = u16at(self.view, p + 14)?;
-            let pair = (h0 == 0 && h1 == remote) || (h1 == 0 && h0 == remote);
             let shared = h0 == 0xfffe && h1 == 0xfffe;
+            let pair = !shared && ((h0 == 0 && h1 == remote) || (h1 == 0 && h0 == remote));
             if !pair && !shared {
                 continue;
             }
@@ -121,7 +130,7 @@ impl<'a> Smem<'a> {
         if selected.is_none() && global.is_none() && self.version == 12 {
             return Err(Error::Missing);
         }
-        Ok(selected.or(global))
+        Ok((selected, global))
     }
     pub fn partition(&self, remote: u16) -> Result<Option<Partition>> {
         let part = self.partition_geometry(remote)?;

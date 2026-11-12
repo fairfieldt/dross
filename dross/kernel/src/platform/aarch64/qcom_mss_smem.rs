@@ -153,6 +153,36 @@ impl Session {
         }?;
         view.snapshot()
     }
+    /// The modem's crash text: SMEM item 421 in the global partition, which
+    /// Linux qcom_q6v5 prints after the fatal SMP2P bit. Reads the header, the
+    /// table and that partition only, without the remote lock (as qcom_smem_get
+    /// does), and writes nothing. At most `limit` bytes, up to the first NUL.
+    pub(super) fn crash_reason(&self, limit: usize) -> wlan::Result<Option<Vec<u8>>> {
+        let mut data = vec![0; 0x200000];
+        let header = [0..208, 0x1ff000..0x200000];
+        for r in header.clone() {
+            for o in r.step_by(4) {
+                data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
+            }
+        }
+        let global = Smem::parse_sparse(&data, &header)?
+            .global_geometry()?
+            .ok_or(wlan::Error::Missing)?;
+        let part = global.offset..global.offset + global.size;
+        if part.start & 3 != 0 || part.end > 0x1ff000 {
+            return Err(wlan::Error::Range);
+        }
+        for o in part.clone().step_by(4) {
+            data[o..o + 4].copy_from_slice(&self.mapping.read(o)?.to_le_bytes())
+        }
+        let valid = [header[0].clone(), part, header[1].clone()];
+        let Some(item) = global.item_sparse(&data, &valid, 421)? else {
+            return Ok(None);
+        };
+        let text = &data[item.offset..item.offset + item.size];
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(limit);
+        Ok(Some(text[..end].to_vec()))
+    }
     fn lookup_remote(&self, id: u16) -> wlan::Result<Allocated> {
         let lock = Lock::take(self.mapping.clone())?;
         let released = lock.released.clone();
