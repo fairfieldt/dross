@@ -358,9 +358,18 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
                 }
             }
             job.phase = JobPhase::Retiring;
+            // Completion is proven and every use has ended: idle metadata
+            // returns to the queue's pool without a firmware TLB flush.
+            let mut q = job.queue.borrow_mut();
+            let data = q.memory.as_mut().ok_or(Error::Busy)?;
+            job.running
+                .as_mut()
+                .unwrap()
+                .metadata
+                .recycle(&mut data.spare);
         }
         let run = job.running.as_mut().unwrap();
-        match retire_buffers(engine, &mut run.retirement, &run.metadata)? {
+        match retire_buffers(engine, &mut run.retirement, &run.metadata.buffers)? {
             Progress::Pending => Ok(None),
             Progress::Complete => Ok(Some(())),
         }
@@ -457,6 +466,11 @@ pub(super) fn retire_queue(engine: &mut Engine<'_>, q: &QueueRef) -> Result<Prog
                 memory.owner_complete_metadata_use(lease)?;
             }
         }
+        // The pool joins the queue's buffers for the same ordered unmap.
+        data.buffers
+            .try_reserve(data.spare.len())
+            .map_err(|_| Error::NoMemory)?;
+        data.buffers.extend(data.spare.drain(..).map(|s| s.buffer));
         retire_buffers(engine, &mut state.retirement, &data.buffers)
     })();
     match result {

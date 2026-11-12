@@ -5,7 +5,10 @@ use crate::{
     bootstrap::Graph,
     owner::Preflight,
     submission::{self, Operation, Plan},
-    uat::{FlushRequest, MappingId, OwnerBuffer, OwnerUseLease, Uat, UnmapId, UseLease, VmId},
+    uat::{
+        FlushRequest, MappingId, OwnerBuffer, OwnerRole, OwnerUseLease, Uat, UnmapId, UseLease,
+        VmId,
+    },
 };
 use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
 use apple_agx::{bootstrap::Region, event, mailbox::QueueKind, queue, render};
@@ -26,6 +29,9 @@ const OPERATION_NS: u64 = 5_000_000_000;
 const LOWER_ALIGN: u64 = 0x8000;
 const UPPER_ALIGN: u64 = 0x4000;
 const RING_ENTRIES: u32 = 0x500;
+/// Bounds on a queue's idle metadata pool; beyond them buffers are unmapped as before.
+const SPARE_COUNT: usize = 512;
+const SPARE_BYTES: u64 = 64 << 20;
 const PIPE_KINDS: [QueueKind; 3] = [QueueKind::Tiler, QueueKind::Render, QueueKind::Compute];
 
 pub(crate) type QueueRef = Rc<RefCell<Queue>>;
@@ -231,6 +237,42 @@ struct Tvb {
     blocks: Vec<OwnerBuffer>,
     initialized: bool,
 }
+/// An idle, still-mapped metadata buffer and the request it was made for.
+struct Spare {
+    role: OwnerRole,
+    bytes: u64,
+    buffer: OwnerBuffer,
+}
+/// One job's per-command metadata, with the role and size each was requested at.
+#[derive(Default)]
+struct Metadata {
+    buffers: Vec<OwnerBuffer>,
+    keys: Vec<(OwnerRole, u64)>,
+}
+impl Metadata {
+    /// After the job's completion proof and the end of its uses, keep what fits
+    /// in the queue's pool; what remains must be unmapped.
+    fn recycle(&mut self, spare: &mut Vec<Spare>) {
+        let mut held: u64 = spare.iter().map(|s| s.buffer.len()).sum();
+        let mut rest = Vec::new();
+        for (buffer, (role, bytes)) in self.buffers.drain(..).zip(self.keys.drain(..)) {
+            if spare.len() < SPARE_COUNT
+                && held + buffer.len() <= SPARE_BYTES
+                && spare.try_reserve(1).is_ok()
+            {
+                held += buffer.len();
+                spare.push(Spare {
+                    role,
+                    bytes,
+                    buffer,
+                });
+            } else {
+                rest.push(buffer);
+            }
+        }
+        self.buffers = rest;
+    }
+}
 struct QueueMemory {
     pipes: [Pipe; 3],
     context: OwnerBuffer,
@@ -241,6 +283,8 @@ struct QueueMemory {
     firmware_stamps: OwnerBuffer,
     tvb: Tvb,
     buffers: Vec<OwnerBuffer>,
+    /// Idle metadata from completed jobs; unmapped with `buffers` at queue retirement.
+    spare: Vec<Spare>,
     leases: Vec<OwnerUseLease>,
     threshold_value: u64,
     counter: u64,
@@ -264,7 +308,7 @@ struct RingEntries {
 struct Running {
     images: Vec<CommandImage>,
     next: usize,
-    metadata: Vec<OwnerBuffer>,
+    metadata: Metadata,
     vm_use: Option<UseLease>,
     owner_use: Option<OwnerUseLease>,
     retirement: Retirement,

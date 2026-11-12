@@ -129,3 +129,33 @@ fn serialized_compute_then_render_cannot_mask_the_predecessor_event() {
         Err(Error::InvalidArgs)
     );
 }
+
+#[test]
+fn completed_metadata_is_pooled_within_bounds_and_the_rest_is_unmapped() {
+    let mut spare = Vec::new();
+    let mut job = Metadata::default();
+    for id in 0..SPARE_COUNT as u64 + 3 {
+        job.buffers.push(OwnerBuffer::detached(id, 0x4000));
+        job.keys.push((OwnerRole::FirmwarePrivate, 0x100));
+    }
+    job.recycle(&mut spare);
+    assert_eq!(spare.len(), SPARE_COUNT);
+    assert_eq!(job.buffers.len(), 3);
+    assert!(job.keys.is_empty());
+    assert!(
+        spare
+            .iter()
+            .all(|s| s.role == OwnerRole::FirmwarePrivate && s.bytes == 0x100)
+    );
+    let mut spare = Vec::new();
+    let mut large = Metadata::default();
+    for id in 0..3 {
+        large
+            .buffers
+            .push(OwnerBuffer::detached(id, SPARE_BYTES / 2));
+        large.keys.push((OwnerRole::GpuShared, SPARE_BYTES / 2));
+    }
+    large.recycle(&mut spare);
+    assert_eq!(spare.len(), 2);
+    assert_eq!(large.buffers, [OwnerBuffer::detached(2, SPARE_BYTES / 2)]);
+}

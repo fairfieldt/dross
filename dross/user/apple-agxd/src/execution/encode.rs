@@ -72,6 +72,54 @@ fn owner(
     memory.publish_owner(buffer, 0, buffer.len())?;
     Ok(buffer)
 }
+/// Per-command metadata. A completed job's buffers stay mapped in their queue's
+/// spare pool (see `Metadata::recycle`); a request of the same role and size takes
+/// one back, zeroed, instead of mapping fresh backing.
+fn meta(
+    memory: &mut Uat,
+    spare: &mut Vec<Spare>,
+    all: &mut Metadata,
+    vm: VmId,
+    bytes: u64,
+    role: OwnerRole,
+) -> Result<OwnerBuffer, Error> {
+    all.buffers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    all.keys.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    let buffer = match spare
+        .iter()
+        .position(|s| s.role == role && s.bytes == bytes)
+    {
+        Some(index) => {
+            let buffer = spare.swap_remove(index).buffer;
+            let zero = [0u8; 4096];
+            let mut offset = 0;
+            while offset < buffer.len() {
+                let n = (buffer.len() - offset).min(zero.len() as u64);
+                if let Err(error) = memory.write_owner(buffer, offset, &zero[..n as usize]) {
+                    // Still mapped and idle: leave it for queue retirement to unmap.
+                    spare.push(Spare {
+                        role,
+                        bytes,
+                        buffer,
+                    });
+                    return Err(error);
+                }
+                offset += n;
+            }
+            buffer
+        }
+        None => match role {
+            OwnerRole::GpuShared | OwnerRole::GpuFirmwareCached => {
+                memory.allocate_owner(vm, bytes, LOWER_ALIGN, role)?
+            }
+            _ => memory.allocate_firmware_owner(bytes, UPPER_ALIGN, role)?,
+        },
+    };
+    all.buffers.push(buffer);
+    all.keys.push((role, bytes));
+    memory.publish_owner(buffer, 0, buffer.len())?;
+    Ok(buffer)
+}
 fn upload(memory: &mut Uat, buffer: OwnerBuffer, bytes: &[u8]) -> Result<(), Error> {
     memory.write_owner(buffer, 0, bytes)?;
     memory.publish_owner(buffer, 0, bytes.len() as u64)
@@ -345,6 +393,7 @@ fn make_queue(
             initialized: false,
         },
         buffers,
+        spare: Vec::new(),
         leases: alloc::vec![lease],
         threshold_value: 0,
         counter: 0,
@@ -552,7 +601,7 @@ fn one_command(
     q: &mut Queue,
     command: &submission::Command,
     times: ResolvedCommandTimes,
-    metadata: &mut Vec<OwnerBuffer>,
+    metadata: &mut Metadata,
 ) -> Result<CommandImage, Error> {
     use OwnerRole::*;
     let vm = q.vm;
@@ -587,29 +636,33 @@ fn one_command(
             // Source queue/compute.rs allocates a fresh zeroed preemption
             // image per command; completed GPU state is never reused as a
             // later command's initial image.
-            let preempt = owner(
+            let preempt = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::PREEMPT_BYTES as u64,
                 GpuShared,
             )?;
-            let cmd = owner(
+            let cmd = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::COMMAND_BYTES as u64,
                 FirmwareGpuReadOnly,
             )?;
-            let micro = owner(
+            let micro = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::MICROSEQUENCE_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let timestamp = owner(
+            let timestamp = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 compute::TIMESTAMP_BYTES as u64,
@@ -665,80 +718,105 @@ fn one_command(
             },
         ) => {
             let plan = render::TilePlan::new(&parameters).map_err(|_| Error::InvalidArgs)?;
-            let v = owner(
+            let v = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::VERTEX_COMMAND_BYTES as u64,
                 FirmwareGpuReadOnly,
             )?;
-            let f = owner(
+            let f = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::FRAGMENT_COMMAND_BYTES as u64,
                 FirmwareGpuReadOnly,
             )?;
-            let vmicro = owner(
+            let vmicro = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::VERTEX_MICROSEQUENCE_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let fmicro = owner(
+            let fmicro = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::FRAGMENT_MICROSEQUENCE_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let barrier = owner(
+            let barrier = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::RENDER_BARRIER_BYTES as u64,
                 FirmwarePrivate,
             )?;
-            let timestamp = owner(&mut memory, metadata, vm, 32, FirmwareShared)?;
-            let scene = owner(
+            let timestamp = meta(
                 &mut memory,
+                &mut data.spare,
+                metadata,
+                vm,
+                32,
+                FirmwareShared,
+            )?;
+            let scene = meta(
+                &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::SCENE_RECORD_BYTES as u64,
                 FirmwareShared,
             )?;
-            let user = owner(
+            let user = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::SCENE_USER_BYTES as u64,
                 GpuShared,
             )?;
-            let tilemap = owner(&mut memory, metadata, vm, plan.tilemap_bytes, GpuShared)?;
-            let heap = owner(
+            let tilemap = meta(
                 &mut memory,
+                &mut data.spare,
+                metadata,
+                vm,
+                plan.tilemap_bytes,
+                GpuShared,
+            )?;
+            let heap = meta(
+                &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 plan.heapmeta_bytes as u64,
                 GpuShared,
             )?;
-            let tpc = owner(
+            let tpc = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 plan.tpc_allocation_bytes,
                 GpuFirmwareCached,
             )?;
-            let preempt = owner(
+            let preempt = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::RENDER_PREEMPT_BYTES as u64,
                 GpuShared,
             )?;
-            let aux = owner(
+            let aux = meta(
                 &mut memory,
+                &mut data.spare,
                 metadata,
                 vm,
                 render::AUX_FB_BYTES as u64,
@@ -751,8 +829,9 @@ fn one_command(
                     .map_err(|_| Error::InvalidArgs)?,
             )?;
             let init = if !data.tvb.initialized {
-                Some(owner(
+                Some(meta(
                     &mut memory,
+                    &mut data.spare,
                     metadata,
                     vm,
                     render::INIT_BUFFER_BYTES as u64,
@@ -949,7 +1028,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     let mut run = Running {
         images: Vec::new(),
         next: 0,
-        metadata: Vec::new(),
+        metadata: Metadata::default(),
         vm_use: None,
         owner_use: None,
         retirement: Retirement::new(),
@@ -993,9 +1072,9 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         }
         let run = job.running.as_mut().unwrap();
         let mut ids: Vec<MappingId> = Vec::new();
-        ids.try_reserve_exact(run.metadata.len() + job.times.len() * 4)
+        ids.try_reserve_exact(run.metadata.buffers.len() + job.times.len() * 4)
             .map_err(|_| Error::NoMemory)?;
-        ids.extend(run.metadata.iter().map(|buffer| buffer.mapping()));
+        ids.extend(run.metadata.buffers.iter().map(|buffer| buffer.mapping()));
         for times in &job.times {
             let arrays = match times {
                 ResolvedCommandTimes::Compute(times) => [*times, [None; 2]],
