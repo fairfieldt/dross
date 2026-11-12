@@ -168,11 +168,16 @@ fn agx(mut b: Bootstrap) -> i32 {
     send(report, b"C");
     assert_eq!(
         broker.terminal_epoch(),
-        Some(if matches!(case, "private-eof" | "private-malformed") {
-            None
-        } else {
-            Some(1)
-        })
+        Some(
+            if matches!(
+                case,
+                "private-eof" | "private-malformed" | "private-attachment"
+            ) {
+                None
+            } else {
+                Some(1)
+            }
+        )
     );
     broker.backend_mut().quiescent = true;
     for realm in realms {
@@ -203,7 +208,7 @@ fn agx(mut b: Bootstrap) -> i32 {
 }
 fn private_faults(b: &Bootstrap, system: Handle) -> ! {
     let own = b.handle("module/model").unwrap();
-    for case in ["private-eof", "private-malformed"] {
+    for case in ["private-eof", "private-malformed", "private-attachment"] {
         let (report, hardware) = sys::channel_create().unwrap();
         let (private, owner) = sys::channel_create().unwrap();
         let (_factory, factory) = sys::channel_create().unwrap();
@@ -220,7 +225,10 @@ fn private_faults(b: &Bootstrap, system: Handle) -> ! {
         )
         .unwrap();
         assert_eq!(recv(report, 1000), b"A");
-        if case == "private-eof" {
+        let (attachment_peer, attachment) = sys::channel_create().unwrap();
+        if case == "private-attachment" {
+            sys::channel_write(private, b"bad", &[attachment]).unwrap();
+        } else if case == "private-eof" {
             sys::close(private).unwrap();
         } else {
             send(private, b"bad");
@@ -228,6 +236,15 @@ fn private_faults(b: &Bootstrap, system: Handle) -> ! {
         assert_eq!(recv(report, 1000), b"C");
         assert_eq!(recv(report, 3000), b"R");
         assert_eq!(sys::process_wait(child, 0), Err(Error::TimedOut));
+        if case == "private-attachment" {
+            assert!(
+                matches!(
+                    sys::channel_read(attachment_peer, &mut [0; 1], &mut [], 0),
+                    Err(Error::TimedOut | Error::ShouldWait)
+                ),
+                "unexpected authority must remain retained"
+            );
+        }
         if case == "private-malformed" {
             assert!(matches!(
                 sys::channel_read(private, &mut [0; 32], &mut [], 0),

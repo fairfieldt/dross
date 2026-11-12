@@ -63,9 +63,8 @@ impl Endpoint {
         ) {
             Err(Error::TimedOut | Error::ShouldWait) => return false,
             Ok((n, h)) => {
-                for handle in &handles[..h] {
-                    let _ = sys::close(*handle);
-                }
+                // Malformed private input seals conservatively. Unexpected
+                // attachments stay in the retained Process table as custody.
                 retained::decode(&bytes[..n], h, Route::Agx)
             }
             Err(_) => None,

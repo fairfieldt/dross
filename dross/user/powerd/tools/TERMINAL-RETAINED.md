@@ -51,7 +51,9 @@ that custody receipt and powerd reports `ResetHeld`. Failure, wrong/stale/late
 receipt, timeout or peer loss after init commit cannot reopen, resume, retry,
 reclaim or claim ordinary shutdown success. Private owner EOF/malformed input
 conservatively seals an unknown epoch without inventing an epoch or receipt.
-A deadline stops waiting; it cannot cancel publication. A precommit refusal has
+Unexpected private attachments after publication remain in the retained Process
+table rather than being reclaimed by an error path. A deadline stops waiting;
+it cannot cancel publication. A precommit refusal has
 not sealed AGX and does not claim a global terminal epoch.
 
 ## Evidence and remaining gates

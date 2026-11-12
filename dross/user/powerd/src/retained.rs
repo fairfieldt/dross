@@ -119,9 +119,8 @@ pub fn call(channel: Handle, route: Route, r: Request) -> Result<Reply, Error> {
     let mut bytes = [0; BYTES];
     let mut handles = [Handle(0); dross_rt::abi::MSG_HANDLES];
     let (n, h) = sys::channel_read(channel, &mut bytes, &mut handles, r.deadline)?;
-    for handle in &handles[..h] {
-        let _ = sys::close(*handle);
-    }
+    // Publication already happened: retain even unexpected received authority
+    // in this Process table. A malformed proof cannot authorize reclamation.
     let now = sys::clock();
     if now < sent {
         return Err(Error::TimedOut);
