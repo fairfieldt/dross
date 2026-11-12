@@ -2,7 +2,7 @@
 """Immutable-source actual init/powerd/AGX-boundary CPU tests; never physical."""
 import argparse,hashlib,importlib.util,json,os,selectors,subprocess,tarfile,time
 from pathlib import Path
-CASES=['sealed','readiness-timeout','owner-death-before','unsupported-usb','unsupported-fs','owner-timeout','late-proof','peer-loss-after','wrong-epoch','wrong-route']
+CASES=['owner-private-faults','sealed','readiness-timeout','owner-death-before','unsupported-usb','unsupported-fs','owner-timeout','late-proof','peer-loss-after','wrong-epoch','wrong-route']
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
@@ -85,7 +85,7 @@ debug=0
                     try:status=child.wait(timeout=3)
                     except subprocess.TimeoutExpired:child.kill();status=child.wait()
                     selector.close()
-            text=output.decode(errors='replace');precommit=case in ['readiness-timeout','owner-death-before','unsupported-usb','unsupported-fs']
+            text=output.decode(errors='replace');precommit=case in ['owner-private-faults','readiness-timeout','owner-death-before','unsupported-usb','unsupported-fs']
             expected={'sealed':'ResetHeld','readiness-timeout':'Unsupported','owner-death-before':'Busy','unsupported-usb':'Unsupported','unsupported-fs':'Unsupported'}.get(case)
             checks={'verdict':f'terminal CPU: {case} PASS;'in text,'exit0':exited and status==0,'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'commit_scope':('init: irreversible terminal epoch committed'in text)==(not precommit)}
             if expected:checks['private_status']=f'status: {expected}'in text

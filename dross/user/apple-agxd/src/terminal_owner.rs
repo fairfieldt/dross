@@ -52,6 +52,7 @@ impl Endpoint {
         if self.committed {
             return true;
         }
+        let before = sys::clock();
         let mut bytes = [0; retained::BYTES];
         let mut handles = [Handle(0); dross_rt::abi::MSG_HANDLES];
         let request = match sys::channel_read(
@@ -77,7 +78,10 @@ impl Endpoint {
         if let Some(request) = request {
             let status = if !sealed {
                 Status::Busy
-            } else if retained::current(request, sys::clock()) {
+            } else if {
+                let now = sys::clock();
+                now >= before && retained::current(request, now)
+            } {
                 Status::CustodySealed
             } else {
                 Status::TimedOut

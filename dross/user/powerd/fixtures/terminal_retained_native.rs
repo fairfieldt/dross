@@ -166,7 +166,14 @@ fn agx(mut b: Bootstrap) -> i32 {
         }
     }
     send(report, b"C");
-    assert_eq!(broker.terminal_epoch(), Some(Some(1)));
+    assert_eq!(
+        broker.terminal_epoch(),
+        Some(if matches!(case, "private-eof" | "private-malformed") {
+            None
+        } else {
+            Some(1)
+        })
+    );
     broker.backend_mut().quiescent = true;
     for realm in realms {
         assert_eq!(broker.owner_release_after_quiescence(realm), Err(-16));
@@ -194,6 +201,46 @@ fn agx(mut b: Bootstrap) -> i32 {
     send(report, b"R");
     park();
 }
+fn private_faults(b: &Bootstrap, system: Handle) -> ! {
+    let own = b.handle("module/model").unwrap();
+    for case in ["private-eof", "private-malformed"] {
+        let (report, hardware) = sys::channel_create().unwrap();
+        let (private, owner) = sys::channel_create().unwrap();
+        let (_factory, factory) = sys::channel_create().unwrap();
+        send(report, case.as_bytes());
+        let child = bootstrap::spawn(
+            own,
+            "private-owner-cpu",
+            Builder::default()
+                .value("program", "apple-agxd")
+                .handle("hardware", hardware)
+                .handle("factory", factory)
+                .handle("terminal-retained", owner),
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(recv(report, 1000), b"A");
+        if case == "private-eof" {
+            sys::close(private).unwrap();
+        } else {
+            send(private, b"bad");
+        }
+        assert_eq!(recv(report, 1000), b"C");
+        assert_eq!(recv(report, 3000), b"R");
+        assert_eq!(sys::process_wait(child, 0), Err(Error::TimedOut));
+        if case == "private-malformed" {
+            assert!(matches!(
+                sys::channel_read(private, &mut [0; 32], &mut [], 0),
+                Err(Error::TimedOut | Error::ShouldWait)
+            ));
+        }
+    }
+    dross_rt::println!(
+        "terminal CPU: owner-private-faults PASS; unknown epoch retained; no false receipt; no DMA/firmware proof"
+    );
+    sys::log_written();
+    sys::system_exit(system, 0)
+}
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     match b.value("program") {
@@ -206,6 +253,9 @@ fn main(boot: Handle) -> i32 {
     let case = case.trim();
     let system = b.handle("resource/system").unwrap();
     let own = b.handle("module/model").unwrap();
+    if case == "owner-private-faults" {
+        private_faults(&b, system);
+    }
     let (smc_report, mail) = sys::channel_create().unwrap();
     let (agx_report, hardware) = sys::channel_create().unwrap();
     let (_factory, factory) = sys::channel_create().unwrap();
