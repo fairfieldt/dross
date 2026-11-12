@@ -2,7 +2,9 @@
 """Compile/test actual kernel lease/power source with instrumented MMIO only.
 
 The finite recovery provider and process/memory objects are model boundaries;
-actual qcom_power, qcom_mss_power, qcom_mss_io, RSC, ledger and QMP state execute.
+actual qcom_power, qcom_mss_power, qcom_adsp_power, qcom_aop, qcom_mss_io,
+RSC, ledger and QMP state execute. The native AOP mapping boundary is
+redirected to this instrumented address map; no host physical mapping exists.
 No hardware power authority is published and no physical operation occurs.
 """
 import argparse,pathlib,json,re,subprocess
@@ -11,11 +13,15 @@ root=pathlib.Path(__file__).resolve().parents[4];out=a.out.resolve();out.mkdir(p
 shim=out.parent/(out.name+'-platform');(shim/'src').mkdir(parents=True,exist_ok=True)
 (shim/'Cargo.toml').write_text('[package]\nname="power-platform-shim"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nreal-platform={package="qcom-platform",path='+json.dumps(str(root/'dross/user/qcom-platform'))+'}\n')
 (shim/'src/lib.rs').write_text('#![no_std]\npub use real_platform::*;\n#[path='+json.dumps(str(root/'dross/user/qcom-platform/src/mss.rs'))+'] pub mod mss;\n')
-(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
-for name in ['qcom_power','qcom_mss_power','qcom_mss_io']:
+(out/'Cargo.toml').write_text('[package]\nname="kernel-power-check"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="=0.1.5"\nreal-abi={package="dross-abi",path='+json.dumps(str(root/'dross/abi'))+'}\nqcom-mss={path='+json.dumps(str(root/'driver/qcom-mss'))+'}\nqcom-audio={path='+json.dumps(str(root/'driver/qcom-audio'))+'}\nqcom-platform={package="power-platform-shim",path='+json.dumps(str(shim))+'}\n[lib]\npath="lib.rs"\n')
+for name in ['qcom_power','qcom_mss_power','qcom_mss_io','qcom_aop','qcom_adsp_power']:
  path=a.power_source if name=='qcom_power' else platform/(name+'.rs')
  s=path.read_text()
- if name=='qcom_mss_io':s=re.sub(r'unsafe\s*\{\s*core::arch::asm!\("dsb sy",\s*options\(nostack,\s*preserves_flags\)\)\s*\}',r'#[cfg(target_arch="aarch64")]\g<0>',s)
+ if name=='qcom_aop':
+  # Use the actual native address adapter against modeled map_mmio/io, not
+  # the broker's separate cfg(test) adapter fixture and test-only singleton.
+  s=s.split('#[cfg(test)]\ntype OwnerIo',1)[0].replace('#[cfg(not(test))]\n','')
+ if name in ['qcom_mss_io','qcom_aop']:s=re.sub(r'unsafe\s*\{\s*core::arch::asm!\("dsb sy",\s*options\(nostack,\s*preserves_flags\)\)\s*\}',r'#[cfg(target_arch="aarch64")]\g<0>',s)
  (out/(name+'.rs')).write_text(s)
 (out/'current.dtb').write_bytes(a.dtb.read_bytes())
 source=r'''#![allow(dead_code)]
@@ -87,7 +93,7 @@ proof=(root/'dross/kernel/src/arch/aarch64/paging_mss.rs').read_text().split('//
 proof='use crate::Error;\n'+proof[proof.index('#[derive'):]
 (out/'reservations.rs').write_text(proof)
 source=source.replace('pub mod platform{','pub mod paging{pub mod mss{include!("reservations.rs");}}\npub mod platform{')
-for n in ['qcom_power','qcom_mss_io','qcom_mss_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
+for n in ['qcom_power','qcom_mss_io','qcom_aop','qcom_adsp_power','qcom_mss_power']:source+='#[path='+json.dumps(str(out/(n+'.rs')))+'] pub mod '+n+';\n'
 source+=r'''
 #[cfg(test)]mod tests{
  use crate::*;use alloc::sync::Arc;use super::qcom_power as p;use resource::{Kind,Resource};
@@ -102,15 +108,58 @@ source+=r'''
  unsafe impl p::OperationGuard for Guard{
   fn deadline(&self)->u64{self.deadline}
   fn verify_deadline(&self,now:u64,deadline:u64)->Result<(),Error>{let actual=crate::time::now_ns();if now>actual||deadline>self.deadline{return Err(Error::InvalidArgs)}if actual>=self.deadline{return Err(Error::TimedOut)}Ok(())}
-  fn complete_after_healthy_publication(&mut self)->Result<(),Error>{self.verify_deadline(crate::time::now_ns(),self.deadline)?;if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}
+  fn complete_after_healthy_publication(&mut self)->Result<(),Error>{self.verify_deadline(crate::time::now_ns(),self.deadline)?;if std::env::var("MSS_CASE").as_deref()==Ok("guard-fail")||std::env::var("MSS_CASE").unwrap_or_default().ends_with("guard-fail"){Err(Error::TimedOut)}else{Ok(())}}
  }
- fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
+ fn provider(profile:u64)->Result<Box<dyn p::OperationGuard>,Error>{if profile!=p::MSS&&profile!=p::ADSP{return Err(Error::NotSupported)}let deadline=crate::time::now_ns().checked_add(5_000_000_000).ok_or(Error::OutOfRange)?;Ok(Box::new(Guard{deadline}))}
+fn adsp_database()->Vec<u8> {
+    let cx:&[u8]=&[0,0,16,0,48,0,64,0,128,0,192,0,0,1,128,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    let xo:&[u8]=&[0,0,32,0,80,0,128,0];
+    let groups:[(u16,&[(&str,&[u8])]);2]=[
+        (3,&[("cx.lvl",cx),("xo.lvl",xo),("mx.lvl",cx),("mss.lvl",cx)]),
+        (5,&[("CE0",&[0x92,0x10,0,0,8,0,6,0]),("SN11",&[0xc0,0x27,9,0,16,0,3,0]),
+            ("SN0",&[1,0,0,0,16,0,3,0]),("SH0",&[1,0,0,0,64,0,1,0]),
+            ("MC0",&[1,0,0,0,16,0,0,0]),("ACV",&[0x40,0x42,0x0f,0,0,0,11,0])])];
+    let mut bytes=vec![0;1024];bytes[..4].copy_from_slice(&1u32.to_le_bytes());bytes[4..8].copy_from_slice(&[0xdb,0x30,3,12]);let mut at=144;
+    for (group,(kind,entries)) in groups.into_iter().enumerate() {
+        let h=8+group*16;let auxiliary=at+entries.len()*24;
+        bytes[h..h+2].copy_from_slice(&kind.to_le_bytes());bytes[h+2..h+4].copy_from_slice(&((at-144)as u16).to_le_bytes());
+        bytes[h+4..h+6].copy_from_slice(&((auxiliary-144)as u16).to_le_bytes());bytes[h+6..h+8].copy_from_slice(&(entries.len()as u16).to_le_bytes());let mut next=auxiliary;
+        for (i,(name,data)) in entries.iter().enumerate() {
+            let p=at+i*24;bytes[p..p+name.len()].copy_from_slice(name.as_bytes());
+            let address=(u32::from(kind)<<16)+(i as u32+1)*16;bytes[p+16..p+20].copy_from_slice(&address.to_le_bytes());
+            bytes[p+20..p+22].copy_from_slice(&(data.len()as u16).to_le_bytes());bytes[p+22..p+24].copy_from_slice(&((next-auxiliary)as u16).to_le_bytes());
+            bytes[next..next+data.len()].copy_from_slice(data);next+=data.len();
+        }at=next;
+    }bytes
+}
+ fn adsp_case(){
+  let process=Arc::new(process::Process);let other=Arc::new(process::Process);
+  let authority=Resource{kind:Kind::PlatformPower,base:p::ADSP,size:1};
+  assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
+  let bytes=adsp_database();p::register(Arc::new(memory::Memory(bytes.clone())),bytes.len()as u64,false,false).unwrap();
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();p::register_optional_mss(&tree).unwrap();p::register_optional_adsp(&tree).unwrap();
+  assert!(model().lock().unwrap().writes.is_empty());hardware();unsafe{p::install_operation_guard_provider(provider)}.unwrap();
+  let case=std::env::var("MSS_CASE").unwrap();
+  let modem=if case.contains("coexist") {let pending=p::acquire(&process,&Resource{kind:Kind::PlatformPower,base:p::MSS,size:1}).unwrap();let lease=pending.lease();pending.complete_after_install().unwrap();lease.verify_mss_owner(&process).unwrap();Some(lease)} else {None};
+  if case=="adsp-partial-power" {model().lock().unwrap().fail_arc=true;assert!(p::acquire(&process,&authority).is_err());let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
+  let pending=p::acquire(&process,&authority).unwrap();let lease=pending.lease();
+  assert!(lease.verify_mss_owner(&process).is_err());
+  if case=="adsp-abandon"{drop(pending);let writes=model().lock().unwrap().writes.len();assert!(p::acquire(&process,&authority).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);return;}
+  if case=="adsp-guard-fail"{assert!(pending.complete_after_install().is_err());assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),0);assert!(p::acquire(&process,&authority).is_err());return;}
+  pending.complete_after_install().unwrap();let writes=model().lock().unwrap().writes.len();
+  let duplicate=p::acquire(&process,&authority).unwrap();duplicate.complete_after_install().unwrap();assert_eq!(model().lock().unwrap().writes.len(),writes);
+  assert!(matches!(p::acquire(&other,&authority),Err(Error::Busy)));assert_eq!(model().lock().unwrap().writes.len(),writes);
+  if let Some(modem)=modem {modem.verify_mss_owner(&process).unwrap();assert_eq!(DROPS.load(core::sync::atomic::Ordering::Acquire),2);
+   if case=="adsp-coexist-link-fail"{model().lock().unwrap().words.insert(0xc300014,0xffff0000);assert!(p::acquire(&process,&authority).is_err());assert!(modem.verify_mss_owner(&process).is_err());assert_eq!(model().lock().unwrap().writes.len(),writes);}
+  }
+ }
  #[test]fn actual_typed_mss_lease_owner_publication_and_stage_boundaries(){
+  if std::env::var("MSS_CASE").unwrap_or_default().starts_with("adsp"){adsp_case();return;}
   let process=Arc::new(process::Process);let other=Arc::new(process::Process);let authority=Resource{kind:Kind::PlatformPower,base:p::MSS,size:1};
   // Optional absence cannot consume the provider or mutate any MMIO.
   assert!(matches!(p::acquire(&process,&authority),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
   let missing=database(false);p::register(Arc::new(memory::Memory(missing.clone())),missing.len()as u64,false,false).unwrap();
-  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();assert!(matches!(p::register_optional_mss(&tree),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
+  let tree=fdt::Fdt::new(include_bytes!("current.dtb")).unwrap();assert!(matches!(p::register_optional_mss(&tree),Err(Error::NotSupported)));assert!(matches!(p::register_optional_adsp(&tree),Err(Error::NotSupported)));assert!(model().lock().unwrap().writes.is_empty());
   // Continue with the actual complete immutable snapshot, before any owner exists.
   p::test_replace_registration(database(true));assert!(!p::kernel_mmio_owned(0xc300000,0x100000));p::register_optional_mss(&tree).unwrap();
   for(base,bytes)in[(0xc300000,0x100000),(0x1799000c,4),(0x4080000,0x1000),(0x86000000,0x200000),(0x96600000,0x200000)]{assert!(p::kernel_mmio_owned(base,bytes));}
@@ -142,7 +191,7 @@ with (out/'qcom_power.rs').open('a')as f:f.write('''\n#[cfg(test)] pub(crate) fn
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'target')]
 subprocess.run(command,check=True)
 import os
-for case in ['partial-power','abandon','guard-fail']:
+for case in ['partial-power','abandon','guard-fail','adsp','adsp-partial-power','adsp-abandon','adsp-guard-fail','adsp-coexist','adsp-coexist-link-fail']:
  print('Scenario:',case,flush=True)
  subprocess.run(command,check=True,env=dict(os.environ,MSS_CASE=case))
-print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))
+print(json.dumps(dict(actual_source=str(a.power_source),physical_operations=0,boundaries=['modeled MMIO read/write/peer acknowledgements','modeled finite guard','modeled process identity and readonly snapshot'],actual_modules=['qcom_power','qcom_mss_power','qcom_adsp_power','qcom_aop','qcom_mss_io','QMP','RSC','ledger','publication']),indent=2))

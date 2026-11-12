@@ -262,3 +262,15 @@ fn touch_configure_and_poll_have_distinct_fixed_nonrenewing_windows(){
       let(mut c,m)=fixture();at(&m,14_000_000_000);assert_eq!(c.borrow(kind,14_000_000_000,budget),Err(Error::TimedOut));assert!(c.active.is_none());
     }
 }
+
+#[test]
+fn adsp_power_is_exclusive_five_seconds_without_pet_or_disarm() {
+    let(mut c,m)=fixture();let writes=m.borrow().writes.clone();at(&m,10_000_000);
+    let ticket=c.borrow(Kind::Power(6),10_000_000,POWER_BUDGET_NS).unwrap();
+    assert_eq!(ticket.expires,5_010_000_000);
+    assert_eq!(c.borrow(Kind::Power(3),10_000_000,POWER_BUDGET_NS),Err(Error::Busy));
+    at(&m,20_000_000);c.verify(ticket,20_000_000,ticket.expires).unwrap();c.complete(ticket,20_000_000).unwrap();
+    assert_eq!(c.state,State::Armed);assert_eq!(m.borrow().writes,writes);assert_eq!(m.borrow().words[2],1);
+    let(mut c,m)=fixture();at(&m,10_000_000_000);
+    assert_eq!(c.borrow(Kind::Power(6),10_000_000_000,POWER_BUDGET_NS),Err(Error::TimedOut));assert!(c.active.is_none());
+}

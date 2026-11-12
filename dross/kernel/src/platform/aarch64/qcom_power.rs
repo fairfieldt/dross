@@ -32,6 +32,8 @@ pub const MSS: u64 = 3;
 pub const TOUCH: u64 = 4;
 /// Separate fixed cold Synaptics probe; shares Touch custody, never the RO grade.
 pub const TOUCH_COLD: u64 = 5;
+/// Fixed ADSP load-state/proxy/bandwidth hold only, never PAS or DSP startup.
+pub const ADSP: u64 = 6;
 pub type LeaseArc = Arc<Lease>;
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACQUISITION_GATE: common::publication::AdmissionGate =
@@ -69,6 +71,7 @@ struct Registration {
     mss: bool,
     touch: bool,
     touch_cold: bool,
+    adsp: bool,
 }
 struct Registry {
     registration: Option<Registration>,
@@ -97,6 +100,7 @@ pub fn register(snapshot: Arc<Memory>, bytes: u64, ufs: bool, gpu: bool) -> Resu
         mss: false,
         touch: false,
         touch_cold: false,
+        adsp: false,
     });
     ADMITTED.store(true, Ordering::Release);
     Ok(())
@@ -117,7 +121,7 @@ pub(super) fn register_optional_mss(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let mut database = vec![0; registration.bytes as usize];
     registration.snapshot.read(0, &mut database)?;
     let db = Database::parse(&database).map_err(common_error)?;
-    let (_, _, _, mss, _) = prepare_policy(&db, registration.ufs, registration.gpu, true, registration.touch)?;
+    let (_, _, _, mss, _, _) = prepare_policy(&db, registration.ufs, registration.gpu, true, registration.touch, registration.adsp)?;
     if !mss {
         return Err(Error::NotSupported);
     }
@@ -134,8 +138,23 @@ pub(super) fn register_optional_touch(tree:&fdt::Fdt<'_>)->Result<(),Error> {
     let mut bytes=vec![0;r.bytes as usize];r.snapshot.read(0,&mut bytes)?;let db=Database::parse(&bytes).map_err(common_error)?;
     super::qcom_geni_power::report_command_db(&db);
     common::geni::TouchPower::prepare(&db).map_err(|e|{crate::println!("qcom-geni-db: plan refused {e:?}");common_error(e)})?;
-    let (_,_,_,_,touch)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true)?;if !touch{return Err(Error::NotSupported)}
+    let (_,_,_,_,touch,_)=prepare_policy(&db,r.ufs,r.gpu,r.mss,true,r.adsp)?;if !touch{return Err(Error::NotSupported)}
     super::qcom_geni_power::register(tree)?;r.touch=true;r.touch_cold=super::qcom_geni_power::cold_admitted();Ok(())
+}
+
+/// Optional fixed ADSP policy/admission, with no mailbox/RSC effect. The
+/// complete policy merge is atomic and cannot disable existing profiles.
+pub(super) fn register_optional_adsp(tree:&fdt::Fdt<'_>)->Result<(),Error> {
+    let mut registry=REGISTRY.lock();
+    if registry.owner.is_some(){return Err(Error::Busy);}
+    let registration=registry.registration.as_mut().ok_or(Error::NotSupported)?;
+    if registration.adsp{return Err(Error::Busy);}
+    let mut bytes=vec![0;registration.bytes as usize];registration.snapshot.read(0,&mut bytes)?;
+    let db=Database::parse(&bytes).map_err(common_error)?;
+    let (_,_,_,_,_,adsp)=prepare_policy(&db,registration.ufs,registration.gpu,registration.mss,registration.touch,true)?;
+    if !adsp{return Err(Error::NotSupported);}
+    super::qcom_adsp_power::register(tree)?;
+    registration.adsp=true;Ok(())
 }
 
 /// Actual full child/supply/pin metadata only; not a power or sensor-ready proof.
@@ -214,9 +233,10 @@ struct Owner {
     mss: bool,
     touch: bool,
     touch_cold: bool,
+    adsp: bool,
     host: UfsController,
     stopper: Stopper,
-    leases: [Option<LeaseArc>; 4],
+    leases: [Option<LeaseArc>; 5],
 }
 enum Receipt {
     Ufs(Held<Stopped>),
@@ -224,6 +244,7 @@ enum Receipt {
     Mss(Held<Mutex<super::qcom_mss_power::MssHeld>>),
     Touch(Held<super::qcom_geni_power::ControllerHeld>),
     TouchCold(Held<super::qcom_touch::SensorHeld>),
+    Adsp(Held<super::qcom_adsp_power::AdspHeld>),
 }
 pub struct Lease {
     ready: common::publication::Publication,
@@ -273,7 +294,8 @@ fn prepare_policy(
     gpu_requested: bool,
     mss_requested: bool,
     touch_requested: bool,
-) -> Result<(Ledger, Option<UfsPower>, bool, bool, bool), Error> {
+    adsp_requested: bool,
+) -> Result<(Ledger, Option<UfsPower>, bool, bool, bool, bool), Error> {
     let ufs = if ufs_requested {
         Some(UfsPower::prepare(db).map_err(common_error)?)
     } else {
@@ -304,7 +326,9 @@ fn prepare_policy(
             .is_ok();
     let touch=touch_requested && common::geni::TouchPower::prepare(db)
         .and_then(|plan|ledger.register_profile(|candidate|plan.register_boot_policy(db,candidate))).is_ok();
-    Ok((ledger, ufs, gpu, mss, touch))
+    let adsp=adsp_requested && qcom_audio::power::Plan::prepare(db)
+        .and_then(|plan|plan.register_boot_policy(db,&mut ledger)).is_ok();
+    Ok((ledger, ufs, gpu, mss, touch, adsp))
 }
 
 impl Owner {
@@ -312,9 +336,9 @@ impl Owner {
         let mut database = vec![0; r.bytes as usize];
         r.snapshot.read(0, &mut database)?;
         let db = Database::parse(&database).map_err(common_error)?;
-        let (ufs, gpu, mss, touch, ledger) = {
-            let (ledger, ufs, gpu, mss, touch) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch)?;
-            (ufs, gpu, mss, touch, ledger)
+        let (ufs, gpu, mss, touch, adsp, ledger) = {
+            let (ledger, ufs, gpu, mss, touch, adsp) = prepare_policy(&db, r.ufs, r.gpu, r.mss, r.touch, r.adsp)?;
+            (ufs, gpu, mss, touch, adsp, ledger)
         };
         let epoch = NEXT_EPOCH
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
@@ -340,9 +364,10 @@ impl Owner {
             mss,
             touch,
             touch_cold:touch&&r.touch_cold,
+            adsp,
             host: UfsController,
             stopper: Stopper::new(),
-            leases: [None, None, None, None],
+            leases: [None, None, None, None, None],
         })
     }
     fn index(profile: u64) -> Result<usize, Error> {
@@ -351,6 +376,7 @@ impl Owner {
             GPU => Ok(1),
             MSS => Ok(2),
             TOUCH|TOUCH_COLD => Ok(3),
+            ADSP => Ok(4),
             _ => Err(Error::NotSupported),
         }
     }
@@ -360,6 +386,7 @@ impl Owner {
             GPU => Ok(Profile::Adreno),
             MSS => Ok(Profile::Wcn3990),
             TOUCH|TOUCH_COLD => Ok(Profile::Touch),
+            ADSP => Ok(Profile::Adsp),
             _ => Err(Error::NotSupported),
         }
     }
@@ -381,9 +408,11 @@ impl Owner {
     fn verify(&self, lease: &Lease) -> Result<(), Error> {
         self.verify_metadata(lease)?;
         match (&lease.receipt,lease.profile) {
+            (Receipt::Mss(held),MSS)=>if let Err(e)=held.receipt().lock().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
+            (Receipt::Adsp(held),ADSP)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
             (Receipt::Touch(held),TOUCH)=>held.receipt().verify_held()?,
             (Receipt::TouchCold(held),TOUCH_COLD)=>if let Err(e)=held.receipt().verify_held(){lease.ready.quarantine();QUARANTINED.store(true,Ordering::Release);return Err(e)},
-            (Receipt::Touch(_)|Receipt::TouchCold(_),_)=>return Err(Error::WrongType),
+            (Receipt::Touch(_)|Receipt::TouchCold(_)|Receipt::Mss(_)|Receipt::Adsp(_),_)=>return Err(Error::WrongType),
             _=>{},
         }
         Ok(())
@@ -453,7 +482,7 @@ impl Owner {
                 // SAFETY: actual fixed MSS/QMP/ARC adapter under the same exclusive RSC.
                 let held = unsafe {
                     self.coordinator.acquire(Profile::Wcn3990, |io, rsc| {
-                        super::qcom_mss_power::acquire(io, rsc, &db)
+                        super::qcom_mss_power::acquire(io, rsc, &db, guard)
                             .map(Mutex::new)
                             .map_err(|e| {
                                 exact_error = Some(e);
@@ -482,6 +511,17 @@ impl Owner {
                     super::qcom_touch::acquire(io,rsc,&db,guard).map_err(|e|{exact_error=Some(e);common::Error::Mapping})
                 })};
                 Receipt::TouchCold(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
+            }
+            ADSP => {
+                if !self.adsp{return Err(Error::NotSupported);}
+                let db=Database::parse(&self.database).map_err(common_error)?;let mut exact_error=None;
+                // SAFETY: fixed power-only adapter under the sole RSC/ledger,
+                // actual operation guard and independent ADSP AOP ACK custody.
+                let held=unsafe{self.coordinator.acquire(Profile::Adsp,|io,rsc|{
+                    super::qcom_adsp_power::acquire(io,rsc,&db,guard)
+                        .map_err(|e|{exact_error=Some(e);common::Error::Mapping})
+                })};
+                Receipt::Adsp(held.map_err(|e|exact_error.unwrap_or_else(||common_error(e)))?)
             }
             _ => return Err(Error::NotSupported),
         };
@@ -601,13 +641,13 @@ pub fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Acquisiti
     Owner::index(authority.base)?;
     // Optional unsupported metadata is refused before a guard/gate is consumed.
     // No source admission or numeric profile can publish an MSS authority.
-    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD {
+    if authority.base == MSS || authority.base == TOUCH || authority.base == TOUCH_COLD || authority.base == ADSP {
         let registry = REGISTRY.lock();
         let available = registry
             .owner
             .as_ref()
-            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,_=>owner.touch_cold})
-            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,_=>r.touch_cold}));
+            .map(|owner|match authority.base{MSS=>owner.mss,TOUCH=>owner.touch,ADSP=>owner.adsp,_=>owner.touch_cold})
+            .unwrap_or_else(|| registry.registration.as_ref().is_some_and(|r|match authority.base{MSS=>r.mss,TOUCH=>r.touch,ADSP=>r.adsp,_=>r.touch_cold}));
         if !available {
             return Err(Error::NotSupported);
         }
@@ -738,7 +778,7 @@ pub fn ensure_gx_retention(lease: &LeaseArc, process: &Arc<Process>) -> Result<(
 /// Shared controls are never obtainable through a broader physical capability. Read-only Memory grants
 /// are constructed separately by the kernel and retain their permission ceiling.
 pub fn kernel_mmio_owned(physical: u64, bytes: u64) -> bool {
-    if super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) {
+    if super::qcom_aop::kernel_mmio_owned(physical,bytes) || super::qcom_mss_power::kernel_mmio_owned(physical, bytes) || super::qcom_geni_power::kernel_mmio_owned(physical,bytes) {
         return true;
     }
     if !ADMITTED.load(Ordering::Acquire) {
@@ -771,20 +811,13 @@ pub fn audit_test() {
     }
     let process =
         Process::new_in("power-refusal-audit", crate::account::Account::new(1 << 20)).unwrap();
-    let authority = Resource {
-        kind: Kind::PlatformPower,
-        base: UFS,
-        size: 1,
-    };
-    for _ in 0..2 {
-        assert!(matches!(
-            acquire(&process, &authority),
-            Err(Error::NotSupported)
-        ));
-        assert!(!QUARANTINED.load(Ordering::Acquire));
-        let ticket = ACQUISITION_GATE.claim().unwrap();
-        unsafe {
-            ticket.cancel_before_guard_arm();
+    for profile in [UFS,ADSP] {
+        let authority=Resource{kind:Kind::PlatformPower,base:profile,size:1};
+        for _ in 0..2 {
+            assert!(matches!(acquire(&process,&authority),Err(Error::NotSupported)));
+            assert!(!QUARANTINED.load(Ordering::Acquire));
+            let ticket=ACQUISITION_GATE.claim().unwrap();
+            unsafe{ticket.cancel_before_guard_arm();}
         }
     }
     assert_eq!(require_ufs_owner(&process), Err(Error::AccessDenied));

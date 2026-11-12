@@ -2,10 +2,10 @@
 """Execute matching R11 descriptor/init/send/notify C and compare Rust wire data."""
 import argparse,hashlib,json,re,subprocess
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('--reference',type=Path,required=True);p.add_argument('--out',type=Path,required=True);a=p.parse_args();here=Path(__file__).resolve().parent;root=here.parents[2];ref=a.reference.resolve();out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
+p=argparse.ArgumentParser();p.add_argument('--reference',type=Path,required=True);p.add_argument('--pil-source',type=Path,required=True);p.add_argument('--out',type=Path,required=True);a=p.parse_args();here=Path(__file__).resolve().parent;root=here.parents[2];ref=a.reference.resolve();out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
 for x in json.loads((here.parent/'QMP-UPSTREAM.json').read_text()):
  b=(ref/x['owner']/x['path']).read_bytes();assert len(b)==x['bytes']and hashlib.sha256(b).hexdigest()==x['sha256']
-s=(ref/'oneplus/drivers/mailbox/msm_qmp.c').read_text();lock=(ref/'oneplus/drivers/hwspinlock/msm_remote_spinlock.c').read_text();pil=(root/'target/phone-wifi/mss-reference/oneplus/peripheral-loader.c').read_text()
+s=(ref/'oneplus/drivers/mailbox/msm_qmp.c').read_text();lock=(ref/'oneplus/drivers/hwspinlock/msm_remote_spinlock.c').read_text();pilraw=a.pil_source.read_bytes();pin=next(x for x in json.loads((here.parent/'UPSTREAM.json').read_text()) if x['path']=='oneplus/peripheral-loader.c');assert len(pilraw)==pin['bytes']and hashlib.sha256(pilraw).hexdigest()==pin['sha256'];pil=pilraw.decode()
 def fun(text,name):
  m=re.search(r'^static\s+(?:void|int)\s+'+name+r'\([^;]*?\n\{',text,re.M|re.S);assert m,name
  i=m.end();depth=1
@@ -64,9 +64,13 @@ init_mcore_state(&box);char path[4096];snprintf(path,sizeof(path),"%s/source-ini
 struct pil_desc pil={.signal_aop=true,.name="modem"};if(pil_notify_aop(&pil,"on")||capture_size!=96)return 3;
 char packet[96]={0};snprintf(packet,sizeof(packet),"%s",capture_prefix);struct qmp_pkt pkt={96,packet};if(qmp_send_data(&ch,&pkt)||!box.tx_sent||irq!=1||dev.tx_irq_count!=1)return 4;
 snprintf(path,sizeof(path),"%s/source-packet.bin",argv[1]);f=fopen(path,"wb");fwrite(ram+256,1,100,f);fclose(f);
+/* Model the source transport's completed first ACK, then send another fixed client without init/reset. */
+box.tx_sent=false;*(u32 *)(ram+256)=0;pil.name="adsp";if(pil_notify_aop(&pil,"on")||capture_size!=96)return 5;
+memset(packet,0,sizeof(packet));snprintf(packet,sizeof(packet),"%s",capture_prefix);if(qmp_send_data(&ch,&pkt))return 6;
+snprintf(path,sizeof(path),"%s/source-adsp-packet.bin",argv[1]);f=fopen(path,"wb");fwrite(ram+256,1,100,f);fclose(f);
 printf("R11 descriptor size=%zu, mcore=%zu, init24B; actual PIL modem-on size%u and QMP send96B, IPCmask1 matched\\n",sizeof(struct mbox_desc),offsetof(struct mbox_desc,mcore),capture_size);return 0;}
 '''
 (out/'source.c').write_text(c);subprocess.run(['cc','-std=gnu11','-O2',str(out/'source.c'),'-o',str(out/'source')],check=True);subprocess.run([str(out/'source'),str(out)],check=True)
 subprocess.run(['cargo','run','--locked','--manifest-path',str(here.parent/'Cargo.toml'),'--example','qmp-vectors','--target-dir',str(out/'cargo'),'--',str(out)],check=True)
-for n in ['init','packet']:assert(out/f'source-{n}.bin').read_bytes()==(out/f'rust-{n}.bin').read_bytes(),n
-print('Actual R11 descriptor/init and fixed modem notify/send match Rust byte-for-byte; source stack tail is deliberately zero-initialized by fixture, not a firmware observation.')
+for n in ['init','packet','adsp-packet']:assert(out/f'source-{n}.bin').read_bytes()==(out/f'rust-{n}.bin').read_bytes(),n
+print('Actual R11 descriptor/init and fixed modem and ADSP notify/send match Rust byte-for-byte; source stack tail is deliberately zero-initialized by fixture, not a firmware observation.')

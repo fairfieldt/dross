@@ -14,6 +14,7 @@ pub enum Profile {
     Adreno = 1,
     Wcn3990 = 2,
     Touch = 3,
+    Adsp = 4,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -44,7 +45,7 @@ pub struct Coordinator<R: Registers> {
     io: ManuallyDrop<R>,
     rsc: Rsc,
     epoch: u64,
-    states: [State; 4],
+    states: [State; 5],
     poisoned: bool,
     attempted: bool,
 }
@@ -60,7 +61,7 @@ impl<R: Registers> Coordinator<R> {
             io: ManuallyDrop::new(io),
             rsc,
             epoch,
-            states: [State::Prepared; 4],
+            states: [State::Prepared; 5],
             poisoned: false,
             attempted: false,
         })

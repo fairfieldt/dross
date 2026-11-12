@@ -8,6 +8,8 @@ pub(crate) mod qcom_power;
 mod qcom_mss_io;
 mod qcom_mss_irq;
 mod qcom_mss_power;
+mod qcom_aop;
+mod qcom_adsp_power;
 mod qcom_mss_assign;
 mod qcom_mss_smem;
 mod qcom_adsp_inventory_model;

@@ -203,6 +203,10 @@ pub(super) fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec
                 },
                 Err(error) => crate::println!("qcom-mss-power: metadata refused {error:?}"),
             }
+            match super::qcom_power::register_optional_adsp(fdt) {
+                Ok(())=>power_authority(&mut description,&mut grants,"qcom-adsp-power",super::qcom_power::ADSP),
+                Err(error)=>crate::println!("qcom-adsp-power: optional metadata/policy refused {error:?}"),
+            }
         }
         if fdt.find_node("/soc/qcom,lpass@17300000").is_some() {
             match super::qcom_adsp_inventory::register(fdt,snapshot.clone(),size) {

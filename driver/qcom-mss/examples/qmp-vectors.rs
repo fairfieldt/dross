@@ -30,4 +30,11 @@ fn main() {
     m.step(3).unwrap();
     let bytes: Vec<_> = b.borrow()[0x100 / 4..0x164 / 4].iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(out.join("rust-packet.bin"), bytes).unwrap();
+    // Complete the real first transaction before the second typed client.
+    b.borrow_mut()[0x100 / 4] = 0;
+    m.step(4).unwrap();
+    m.begin_checked(Load::AdspLoadOn,5,||Ok(())).unwrap();
+    m.step(6).unwrap();
+    let bytes: Vec<_> = b.borrow()[0x100 / 4..0x164 / 4].iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(out.join("rust-adsp-packet.bin"),bytes).unwrap();
 }

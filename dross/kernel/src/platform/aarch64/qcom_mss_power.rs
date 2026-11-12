@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! MSS receipt for the kernel's sole APSS RSC/ledger owner. Unwired.
-use super::qcom_mss_io::{self, Mmio, Resources};
+use super::{qcom_mss_io::{self, Resources}, qcom_aop, qcom_power::OperationGuard};
 use dross_abi::Error;
-use qcom_mss::qmp::{Mailbox, Phase};
+use qcom_mss::qmp::Load;
 use qcom_platform::{
     Registers,
     cmd_db::Database,
@@ -11,9 +11,6 @@ use qcom_platform::{
 };
 use spin::Mutex;
 static RESOURCES: Mutex<Option<Resources>> = Mutex::new(None);
-// Sole AOP mailbox owner. Future fixed ADSP clients must use this same broker;
-// they may not create another QMP mapping/reset the link independently.
-static AOP: Mutex<Option<Mailbox<Mmio>>> = Mutex::new(None);
 fn common(e: qcom_platform::Error) -> Error {
     match e {
         qcom_platform::Error::Timeout(..) | qcom_platform::Error::ControllerTimeout(..) => {
@@ -23,64 +20,6 @@ fn common(e: qcom_platform::Error) -> Error {
         _ => Error::NotSupported,
     }
 }
-fn modem_on<R: Registers>(resources: Resources, io: &mut R) -> Result<(), Error> {
-    let mut owner = AOP.lock();
-    let start = io.now_us();
-    let deadline = start.checked_add(2_000_000).ok_or(Error::TimedOut)?;
-    if owner.is_none() {
-        let mut aop = unsafe { Mmio::new(resources) };
-        let mut words = [0u32; 16];
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = qcom_mss::qmp::Registers::read32(&mut aop, index as u32 * 4)
-                .map_err(|_| Error::NotSupported)?;
-        }
-        crate::println!(
-            "qcom-mss-qmp: magic={:08x} v={} features={:08x}",
-            words[0],
-            words[1],
-            words[2]
-        );
-        crate::println!(
-            "qcom-mss-qmp: tx offset={:x} bytes={} rx offset={:x} bytes={}",
-            words[14],
-            words[13],
-            words[8],
-            words[7]
-        );
-        *owner = Some(unsafe { Mailbox::new(aop) })
-    }
-    let mailbox = owner.as_mut().ok_or(Error::NotSupported)?;
-    // Qualification is stricter than the source phase limits: the complete
-    // QMP transaction must fit 2s inside the real 5s power operation guard. No
-    // timeout erases/replays a published message, resets AOP or sends an off-vote.
-    let mut previous = mailbox.phase();
-    for _ in 0..1_000_000 {
-        if io.now_us() >= deadline {
-            break;
-        }
-        if mailbox.phase() == Phase::On {
-            return Ok(());
-        }
-        if let Err(error) = mailbox.step(io.now_us()) {
-            crate::println!(
-                "qcom-mss-qmp: failed {:?} {error:?} elapsed_us={}",
-                previous,
-                io.now_us().saturating_sub(start)
-            );
-            return Err(Error::Busy);
-        }
-        if mailbox.phase() != previous {
-            previous = mailbox.phase();
-            crate::println!(
-                "qcom-mss-qmp: {previous:?} elapsed_us={}",
-                io.now_us().saturating_sub(start)
-            );
-        }
-        io.pause();
-    }
-    crate::println!("qcom-mss-qmp: bounded timeout {:?}", mailbox.phase());
-    Err(Error::TimedOut)
-}
 /// Pure source/FDT admission, no MMIO. Called before any profile can write.
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     let resources = qcom_mss_io::admit(tree)?;
@@ -88,11 +27,13 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     if slot.is_some() {
         return Err(Error::Busy);
     }
+    qcom_aop::register(tree,Load::ModemLoadOn)?;
     *slot = Some(resources);
     Ok(())
 }
 /// Actual acknowledged QMP/ARC state retained by the opaque kernel lease.
 pub(super) struct MssHeld {
+    aop: qcom_aop::Receipt,
     power: MssPower,
     resources: Resources,
     reset_completed: bool,
@@ -102,18 +43,24 @@ pub(super) fn acquire<R: Registers>(
     io: &mut R,
     rsc: &mut Rsc,
     db: &Database<'_>,
+    guard: &dyn OperationGuard,
 ) -> Result<MssHeld, Error> {
+    guard.verify_deadline(crate::time::now_ns(),guard.deadline())?;
     let resources = (*RESOURCES.lock()).ok_or(Error::NotSupported)?;
     let mut power = MssPower::prepare(db).map_err(common)?;
     // Source prepare notifies AOP before proxy resource/clock/reset bring-up.
-    modem_on(resources, io)?;
+    let aop=qcom_aop::load_on(io,Load::ModemLoadOn,guard)?;
     crate::println!("qcom-mss-power: ARC begin mx/cx/mss/xo");
-    if let Err(error) = power.hold_domains(io, rsc) {
+    let mut checked=qcom_aop::GuardedRegisters::new(io,guard);
+    if let Err(error) = power.hold_domains(&mut checked, rsc) {
+        qcom_aop::poison();
         crate::println!("qcom-mss-power: ARC failed {error:?}");
-        return Err(common(error));
+        return Err(checked.guard_error().unwrap_or_else(||common(error)));
     }
+    if let Err(error)=qcom_aop::verify_guarded(&aop,guard){qcom_aop::poison();return Err(error);}
     crate::println!("qcom-mss-power: ARC acknowledged");
     Ok(MssHeld {
+        aop,
         power,
         resources,
         reset_completed: false,
@@ -123,7 +70,7 @@ pub(super) fn acquire<R: Registers>(
 impl MssHeld {
     pub(super) fn verify_held(&self) -> Result<(), Error> {
         if matches!(self.power.state(), State::Uncertain | State::Prepared)
-            || AOP.lock().as_mut().is_none_or(|m| m.verify_on().is_err())
+            || self.aop.client()!=Load::ModemLoadOn || qcom_aop::verify(&self.aop).is_err()
         {
             Err(Error::Busy)
         } else {
