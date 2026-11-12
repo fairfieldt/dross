@@ -52,6 +52,8 @@ pub(crate) trait Transport<M: MemoryLease> {
     fn pair(&mut self) -> Result<(Self::Endpoint, Self::Endpoint), Errno>;
     /// Immediate receive. At most one bounded control snapshot is copied.
     fn receive(&mut self, endpoint: &Self::Endpoint) -> Result<Option<Incoming>, Errno>;
+    /// Ask to be woken when a message reaches `endpoint` or its peer closes.
+    fn watch(&mut self, _endpoint: &Self::Endpoint) {}
     fn prepare_reply(&mut self, answer: Answer<M>) -> Result<(ReplyToken, Self::Reply), Errno>;
     fn send_reply(&mut self, reply: Self::Reply) -> Result<(), SendFailure<Self::Reply>>;
     fn prepare_open(
@@ -67,7 +69,11 @@ pub(crate) trait Transport<M: MemoryLease> {
 }
 
 /// Uses actual Channel/Memory kernel checks and rpc's immutable snapshot parser.
-pub(crate) struct Native;
+/// Every endpoint is bound to `event`, so the owner wakes when a call arrives
+/// instead of finding it on its next timed pass.
+pub(crate) struct Native {
+    pub event: dross_rt::Handle,
+}
 fn check_channel(handle: dross_rt::Handle) -> Result<(), Errno> {
     let mut info = [0u64; 6];
     sys::raw(
@@ -124,6 +130,10 @@ impl<M: MemoryLease> Transport<M> for Native {
         let (server, client) = Channel::pair().map_err(native_errno)?;
         let restricted = client.try_duplicate(CLIENT_RIGHTS).map_err(native_errno)?;
         Ok((server, restricted))
+    }
+    fn watch(&mut self, endpoint: &Channel) {
+        // Best effort: an unbound endpoint is still found by the timed pass.
+        let _ = sys::channel_bind(endpoint.as_handle().as_raw(), self.event, 1);
     }
     fn receive(&mut self, endpoint: &Channel) -> Result<Option<Incoming>, Errno> {
         let message = match endpoint.receive(Deadline::IMMEDIATE) {
@@ -297,6 +307,16 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             cause: peer.connection.loss_cause(),
         })
     }
+    /// Whether a later pass has work that no endpoint message will announce:
+    /// queued or deferred calls, GPU jobs in flight, unsent replies or opens.
+    pub fn has_pending_work(&self) -> bool {
+        self.peers.iter().any(|peer| {
+            peer.connection.pending_calls() != 0
+                || peer.connection.active_jobs() != 0
+                || !peer.replies.is_empty()
+                || peer.open.is_some()
+        })
+    }
     pub fn admitted(&self) -> usize {
         self.admission.clients()
     }
@@ -337,6 +357,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
             Err(errno) => Err(AddFailure { errno, endpoint }),
             Ok((connection, replies)) => {
                 let realm = connection.realm();
+                self.io.watch(&endpoint);
                 self.peers.push(Peer {
                     endpoint: Some(endpoint),
                     connection,
@@ -361,6 +382,7 @@ impl<B: Backend, T: Transport<B::BoMemory>> Broker<B, T> {
         self.io.check_endpoint(&endpoint)?;
         let connection = Connection::new(&mut *self.backend, Arc::clone(&self.admission))?;
         let realm = connection.realm();
+        self.io.watch(&endpoint);
         self.peers.push(Peer {
             endpoint: Some(endpoint),
             connection,

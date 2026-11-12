@@ -7,7 +7,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use apple_rtkit::Rtkit;
-use apple_smc::{lid, radio, restart};
+use apple_smc::{lid, notify, radio, restart};
 use dross_abi::{io, vm};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 dross_rt::main!(main);
@@ -29,15 +29,27 @@ struct Smc {
     radio_metadata_reported: bool,
     lid_metadata_reported: bool,
     radio_clock: apple_rtkit::checked::Clock,
+    /// Notifications that arrived during any transaction, for the main loop.
+    notifications: Vec<u64>,
 }
 impl Smc {
+    /// Keeps a notification for the main loop; true if `message` was one.
+    fn note(&mut self, message: u64) -> bool {
+        if !notify::is_notification(message) {
+            return false;
+        }
+        if self.notifications.len() < 64 {
+            self.notifications.push(message);
+        }
+        true
+    }
     fn receive(&mut self) -> u64 {
         let until = sys::after_ms(1000);
         loop {
             self.rt.work();
             if let Some((ep, msg)) = self.rt.receive() {
                 assert_eq!(ep, 0x20, "SMC endpoint");
-                if msg & 255 != 0x18 {
+                if !self.note(msg) {
                     return msg;
                 }
             }
@@ -106,7 +118,7 @@ impl Smc {
                         "SMC: radio unexpected endpoint; raw owner retained until reset",
                     );
                 }
-                if message & 255 != 0x18 {
+                if !self.note(message) {
                     return message;
                 }
             }
@@ -253,14 +265,9 @@ impl lid::Source for Smc {
                         "SMC: lid unexpected endpoint; owner retained until reset",
                     );
                 }
-                if message & 255 == 0x18 {
-                    if !lid::known_notification(message) {
-                        self.retain_radio_fault(
-                            "SMC: lid unknown notification shape; owner retained until reset",
-                        );
-                    }
-                    // Known lid event is separate from a fixed-key reply. The
-                    // query state comes only from READ_KEY; until is unchanged.
+                // A notification is separate from a fixed-key reply. The query
+                // state comes only from READ_KEY; until is unchanged.
+                if self.note(message) {
                     continue;
                 }
                 break message;
@@ -325,12 +332,7 @@ impl restart::Source for Smc {
                 if ep != 0x20 {
                     self.retain_radio_fault("SMC: restart unexpected endpoint; raw owner retained");
                 }
-                if message & 255 == 0x18 {
-                    if !lid::known_notification(message) {
-                        self.retain_radio_fault(
-                            "SMC: restart unknown notification; raw owner retained",
-                        );
-                    }
+                if self.note(message) {
                     continue;
                 }
                 break message;
@@ -373,6 +375,7 @@ fn main(boot: Handle) -> i32 {
         radio_metadata_reported: false,
         lid_metadata_reported: false,
         radio_clock: apple_rtkit::checked::Clock::new(),
+        notifications: Vec::new(),
     };
     smc.rt.send(0, (6 << 52) | 0x220);
     let until = sys::after_ms(5000);
@@ -453,6 +456,15 @@ fn main(boot: Handle) -> i32 {
             }
         }
     });
+    // Power button and lid events for powerd. Linux's macsmc.c enables
+    // notifications with NTAP=1 at probe; without this route they stay off.
+    let events = b.handle("events").filter(|_| {
+        io::write8(smc.shared, 1);
+        io::device_fence();
+        let enabled = smc.command(u32::from_be_bytes(*b"NTAP"), 0x11, 1);
+        println!("SMC: notifications {}", if enabled.is_ok() { "enabled" } else { "refused" });
+        enabled.is_ok()
+    });
     let mut lid_last_turn = false;
     println!("SMC: {count} keys available for read-only temperature discovery");
     if let Some(ready) = b.handle("ready") {
@@ -461,6 +473,22 @@ fn main(boot: Handle) -> i32 {
     let mut gpio = Some(b.handle("gpio").expect("scoped MTP reset channel"));
     loop {
         smc.rt.work();
+        while let Some((ep, message)) = smc.rt.receive() {
+            if ep != 0x20 || !smc.note(message) {
+                println!("SMC: unexpected message {message:#018x} on endpoint {ep:#x} outside a command");
+            }
+        }
+        for message in core::mem::take(&mut smc.notifications) {
+            match notify::decode(message) {
+                Some(event) => {
+                    println!("SMC: {event:?}");
+                    if let Some(channel) = events {
+                        let _ = sys::channel_write(channel, &event.encode(), &[]);
+                    }
+                }
+                None => println!("SMC: notification {:#010x}", message >> 32),
+            }
+        }
         if let Some(restart)=&mut restart {
             restart.step(&mut smc);
             if restart.consumed() {smc.retain_radio_fault("SMC: terminal restart consumed; raw owner retained, no further SMC commands");}

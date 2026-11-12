@@ -414,3 +414,54 @@ fn kernel_remote_owner_loss_is_bounded_once_per_epoch_while_public_wrong_cpu_rev
     assert_eq!(io.events.len(), after);
     assert!(!io.high);
 }
+#[test]
+fn j413_muted_init_window_is_bounded_and_expiry_records_its_cut() {
+    let mut c = Core::new(QualifiedLimits::j413_muted_init());
+    let mut io = Io::new();
+    let e = c.prepare_epoch(1, &mut io).unwrap();
+    let start = io.now;
+    c.begin_muted_init(1, e, &mut io).unwrap();
+    let d = c.deadline().unwrap();
+    // 200 ms window minus the 4.001 ms IRQ/critical/SDZ/tick reserve.
+    assert_eq!(d - start, 200_000_000 - 4_001_000);
+    assert!(io.high);
+    assert_eq!(c.init_high_ns(), start);
+    io.now = d + 5_750;
+    c.timer_irq(&mut io).unwrap();
+    assert!(!io.high);
+    assert_eq!(c.phase(), Phase::Closed(Reason::Expired));
+    assert_eq!(c.fault(), None);
+    assert_eq!(
+        c.last_cut(),
+        Some(Cut {
+            reason: Reason::Expired,
+            deadline_ns: Some(d),
+            started_ns: d + 5_750,
+            observed_ns: d + 5_750,
+        })
+    );
+}
+#[test]
+fn j413_muted_init_cut_later_than_its_slack_is_a_fault() {
+    let mut c = Core::new(QualifiedLimits::j413_muted_init());
+    let mut io = Io::new();
+    let e = c.prepare_epoch(1, &mut io).unwrap();
+    c.begin_muted_init(1, e, &mut io).unwrap();
+    let d = c.deadline().unwrap();
+    // IRQ 1 ms + critical 1 ms + tick 1 µs of slack after the deadline.
+    io.now = d + 2_001_001;
+    let _ = c.timer_irq(&mut io);
+    assert!(!io.high);
+    assert_eq!(c.fault(), Some(Error::LateCutoff));
+    assert_eq!(c.last_cut().unwrap().reason, Reason::Expired);
+}
+#[test]
+fn revoke_records_its_cut_without_a_deadline_overrun() {
+    let (mut c, mut io, e) = begun();
+    let d = c.deadline().unwrap();
+    io.now += 10;
+    c.revoke(1, e, &mut io).unwrap();
+    assert!(!io.high);
+    let cut = c.last_cut().unwrap();
+    assert_eq!((cut.reason, cut.deadline_ns), (Reason::Revoke, Some(d)));
+}

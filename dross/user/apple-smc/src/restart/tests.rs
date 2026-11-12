@@ -159,3 +159,32 @@ fn expiry_between_valid_frame_and_engine_entry_still_consumes_terminal_custody()
     assert_ne!(e.state(), State::Ready);
     assert_eq!(e.run(&mut s, request()), Status::Busy);
 }
+#[test]
+fn power_off_warns_then_turns_off_with_linux_fourccs() {
+    let mut source = model();
+    let mut e = Engine::new();
+    assert_eq!(e.run_kind(&mut source, request(), Kind::PowerOff), Status::CommandAcknowledged);
+    assert_eq!(source.ledger, vec![Action::Metadata, Action::OffWarning, Action::Off]);
+    assert_eq!(Action::OffWarning.command().payload(), Some(*b"wffo"));
+    assert_eq!(Action::Off.command().payload(), Some(*b"1ffo"));
+    assert_eq!(Action::Off.command().message(3).unwrap() & 0xffff_ffff, (4 << 16) | (3 << 12) | 0x11);
+    // One sequence per boot, whichever was asked for first.
+    assert_eq!(e.run_kind(&mut source, request(), Kind::Restart), Status::Busy);
+    assert_eq!(source.ledger.len(), 3);
+}
+#[test]
+fn failed_off_warning_never_sends_off() {
+    let mut source = model();
+    source.fail = Some(Action::OffWarning);
+    assert_eq!(Engine::new().run_kind(&mut source, request(), Kind::PowerOff), Status::Hardware);
+    assert_eq!(source.ledger, vec![Action::Metadata, Action::OffWarning]);
+}
+#[test]
+fn routes_name_the_sequence() {
+    let r = request();
+    for (kind, route) in [(Kind::Restart, Route::Smc), (Kind::PowerOff, Route::SmcOff)] {
+        assert_eq!(kind.route(), route);
+        assert_eq!(Request::decode(&r.encode(route), 0, route, 10), Some(r));
+    }
+    assert_eq!(Request::decode(&r.encode(Route::SmcOff), 0, Route::Smc, 10), None);
+}

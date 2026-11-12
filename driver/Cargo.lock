@@ -68,6 +68,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootinfo"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+]
+
+[[package]]
 name = "cc"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -319,6 +326,7 @@ dependencies = [
 name = "oscar-desktop-native"
 version = "0.1.0"
 dependencies = [
+ "bootinfo",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
