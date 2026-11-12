@@ -103,13 +103,16 @@ impl Service {
             Err(_) => None,
         };
         let Some(request) = request else {
+            sys::log("init: terminal inventory invalid request or peer closed");
             let _ = self.inventory.seal();
             return;
         };
-        let mut status = if self.inventory.seal().is_ok() {
-            Status::CommandAcknowledged
-        } else {
-            Status::Unsupported
+        let mut status = match self.inventory.seal() {
+            Ok(()) => Status::CommandAcknowledged,
+            Err(blocker) => {
+                restart::receipt(format_args!("init: terminal inventory refused {blocker:?}"));
+                Status::Unsupported
+            }
         };
         let mut seen = 0u8;
         let mut last = received_at;
@@ -122,7 +125,9 @@ impl Service {
                 }
                 last = now;
                 seen |= role.bit();
-                if sys::process_wait(process.as_handle().as_raw(), 0) != Err(Error::TimedOut) {
+                let alive = sys::process_wait(process.as_handle().as_raw(), 0);
+                if alive != Err(Error::TimedOut) {
+                    restart::receipt(format_args!("init: terminal child {role:?} unavailable {alive:?}"));
                     status = Status::Busy;
                     break;
                 }
@@ -135,6 +140,7 @@ impl Service {
                 status = Status::TimedOut;
             }
         }
+        restart::receipt(format_args!("init: terminal inventory status={status:?} epoch={}", request.epoch));
         let _ = sys::channel_write(
             self.server,
             &Reply {
