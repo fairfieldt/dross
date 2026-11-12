@@ -13,6 +13,7 @@ mod pcie_inventory;
 mod ans_inventory;
 mod audio;
 mod audio_transport;
+mod audio_playback;
 pub(crate) mod audio_cutoff;
 mod pinctrl;
 mod pcie_link_inventory;
