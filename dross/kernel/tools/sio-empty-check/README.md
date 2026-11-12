@@ -77,7 +77,9 @@ same controller Gate, original deadline/floor, sticky fault/closure history and
 masked AIC769 observation. Its `ReadIo` has no store/barrier/publication method.
 Each frame performs944 fixed loads: a ten-word PMGR/AP88 header; each of44 DART
 words bracketed by full headers; and a final header. Every load has live owner,
-channel, fault and clock checks on both sides. Each DART word must match the
+channel, fault and clock checks on both sides. Clock checks follow the final
+liveness check; the actual native adapter rechecks floor/deadline after masked
+AIC observation and the Device fence, immediately before the selected load. Each DART word must match the
 immutable deny image. The separate ADMAC-on predicate permits only the reviewed
 power transition and preserves AP88 Low, SID2 denial and all inherited state.
 Generations1/2 and previous-end/start/end watermarks are bidirectional, monotonic

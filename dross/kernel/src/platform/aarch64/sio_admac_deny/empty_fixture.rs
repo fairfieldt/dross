@@ -410,7 +410,7 @@ impl super::fresh::ReadIo for Bus {
     fn now(&mut self) -> u64 {
         self.guard_clock.unwrap_or_else(crate::time::now_ns)
     }
-    fn read(&mut self, r: super::fresh::Register) -> Result<u32, ()> {
+    fn read(&mut self, r: super::fresh::Register, _floor:u64, _deadline:u64) -> Result<u32, Fault> {
         let r = match r {
             super::fresh::Register::Power(o) => Read::Power(o),
             super::fresh::Register::Shutdown => Read::Shutdown,

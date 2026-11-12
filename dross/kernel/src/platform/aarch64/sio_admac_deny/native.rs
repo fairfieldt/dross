@@ -11,7 +11,9 @@ static RESERVED: AtomicBool = AtomicBool::new(false);
 static FAULT: FaultLatch = FaultLatch::new();
 static OWNER: Once<Controller<Native>> = Once::new();
 pub(super) fn register() -> bool {
-    let Some(source) = crate::irq::sio_fault_source() else { return false; };
+    let Some(source) = crate::irq::sio_fault_source() else {
+        return false;
+    };
     // Preallocated once, before any DART access or CLAIM. Mappings, the owner
     // and both reservations persist until reboot. No DMA/page-table allocation.
     RESERVED.store(true, Ordering::Release);
@@ -34,7 +36,9 @@ pub(super) fn register() -> bool {
     }
     // Never unmask either source. Observe the hardware level even during SVC,
     // when exception masks prevent normal AIC delivery. No arm can reopen it.
-    if source.asserted() { handle_fault(769); }
+    if source.asserted() {
+        handle_fault(769);
+    }
     true
 }
 pub(super) fn controller() -> Option<&'static Controller<Native>> {
@@ -75,18 +79,40 @@ pub(super) struct Native {
     latch: &'static FaultLatch,
 }
 impl Native {
-    pub(super) unsafe fn from_admitted_views(power: u64, gpio: u64, dart: u64, source: crate::irq::SioFaultSource, latch: &'static FaultLatch) -> Self {
-        Self { power, gpio, dart, source, latch }
+    pub(super) unsafe fn from_admitted_views(
+        power: u64,
+        gpio: u64,
+        dart: u64,
+        source: crate::irq::SioFaultSource,
+        latch: &'static FaultLatch,
+    ) -> Self {
+        Self {
+            power,
+            gpio,
+            dart,
+            source,
+            latch,
+        }
     }
     fn observe(&self) -> Result<(), ()> {
         if !self.latch.pending() && self.source.asserted() {
-            self.latch.record(IrqRecord { source: 769, at_ns: crate::time::now_ns(), ..IrqRecord::default() });
+            self.latch.record(IrqRecord {
+                source: 769,
+                at_ns: crate::time::now_ns(),
+                ..IrqRecord::default()
+            });
         }
-        if self.latch.pending() { Err(()) } else { Ok(()) }
+        if self.latch.pending() {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
 }
 impl Io for Native {
-    fn observe_fault(&mut self) { let _ = self.observe(); }
+    fn observe_fault(&mut self) {
+        let _ = self.observe();
+    }
     fn now(&mut self) -> u64 {
         self.observe_fault();
         crate::time::now_ns()
@@ -157,10 +183,58 @@ impl Io for Native {
 }
 
 impl super::fresh::ReadIo for Native {
-    fn now(&mut self)->u64 { crate::time::now_ns() }
-    fn read(&mut self,r:super::fresh::Register)->Result<u32,()> {
-        let r=match r {super::fresh::Register::Power(o)=>Read::Power(o),
-            super::fresh::Register::Shutdown=>Read::Shutdown,super::fresh::Register::Dart(o)=>Read::Dart(o)};
-        <Self as Io>::read(self,r)
+    fn now(&mut self) -> u64 {
+        crate::time::now_ns()
+    }
+    fn read(
+        &mut self,
+        r: super::fresh::Register,
+        floor: u64,
+        deadline: u64,
+    ) -> Result<u32, super::empty_guard::Fault> {
+        use super::empty_guard::Fault;
+        let r = match r {
+            super::fresh::Register::Power(o) => Read::Power(o),
+            super::fresh::Register::Shutdown => Read::Shutdown,
+            super::fresh::Register::Dart(o) => Read::Dart(o),
+        };
+        self.observe().map_err(|_| Fault::Guard)?;
+        let address = (|| -> Result<u64, ()> {
+            Ok(match r {
+                Read::Power(o)
+                    if [
+                        0x120, 0x1b0, 0x1b8, 0x208, 0x210, 0x218, 0x2b0, 0x1c0, 0x2a8,
+                    ]
+                    .contains(&o) =>
+                {
+                    self.power + o as u64
+                }
+                Read::Shutdown => self.gpio + 88 * 4,
+                Read::Dart(o)
+                    if [
+                        0, 4, 8, 12, 0x80, 0x100, 0x104, 0x170, 0x174, 0x200, 0x208, 0xc00,
+                    ]
+                    .contains(&o)
+                        || ((0x1000..0x1040).contains(&o) && o % 4 == 0)
+                        || ((0x1400..0x1440).contains(&o) && o % 4 == 0) =>
+                {
+                    self.dart + o as u64
+                }
+                _ => return Err(()),
+            })
+        })()
+        .map_err(|_| Fault::Guard)?;
+        io::device_fence();
+        let now = crate::time::now_ns();
+        if now < floor {
+            return Err(Fault::Clock);
+        }
+        if now >= deadline {
+            return Err(Fault::Deadline);
+        }
+        let value = io::read32(address);
+        io::device_fence();
+        self.observe().map_err(|_| Fault::Guard)?;
+        Ok(value)
     }
 }

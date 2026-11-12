@@ -147,3 +147,19 @@ fn actual_native_postwake_sampler_reads944_words_without_stores_and_catches_mask
         if inject {assert!(result.is_err());assert!(latch.pending());}else{assert_eq!(result.unwrap().loads,944);}
     }
 }
+
+#[test]
+fn native_read_rechecks_deadline_and_floor_after_aic_before_selected_load(){
+    use crate::native_test::{fresh,empty_guard::Fault};
+    for late in [false,true] {
+        let r=Rig::new();let l=Box::leak(Box::new(FaultLatch::new()));
+        let mut io=crate::native_test::coupled(r.power.as_ptr() as u64,r.gpio.as_ptr() as u64,r.dart.as_ptr() as u64,
+            SioFaultSource::new(r.aic.as_ptr() as u64,0x8000,1024,896).unwrap(),l);
+        let reads=std::rc::Rc::new(std::cell::Cell::new(0));let count=reads.clone();let level=r.level();
+        HOOK.with(|h|*h.borrow_mut()=Some(Box::new(move |write,at|{assert!(!write);if at==level {crate::time::CLOCK.with(|c|c.set(if late{1000}else{99}));}else{count.set(count.get()+1);}})));
+        crate::time::CLOCK.with(|c|c.set(100));
+        let result=fresh::ReadIo::read(&mut io,fresh::Register::Dart(0x1408),100,1000);
+        HOOK.with(|h|*h.borrow_mut()=None);crate::time::CLOCK.with(|c|c.set(100));
+        assert_eq!(result,Err(if late{Fault::Deadline}else{Fault::Clock}));assert_eq!(reads.get(),0);
+    }
+}

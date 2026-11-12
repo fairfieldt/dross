@@ -28,7 +28,9 @@ pub fn register(i: usize) -> Register {
 }
 pub trait ReadIo {
     fn now(&mut self) -> u64;
-    fn read(&mut self, r: Register) -> Result<u32, ()>;
+    /// Recheck the clock after any source/IRQ preparation, immediately before
+    /// the selected volatile load. Floors/deadlines come from this held session.
+    fn read(&mut self, r: Register, floor: u64, deadline: u64) -> Result<u32, Fault>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capture {
@@ -88,9 +90,12 @@ impl Watermark {
         ) -> Result<u64, Fault> {
             live()?;
             let now = io.now();
-            live()?;
             b.tick(now)?;
-            Ok(now)
+            live()?;
+            // A lock-backed liveness check may itself consume the bound.
+            let final_now = io.now();
+            b.tick(final_now)?;
+            Ok(final_now)
         }
         fn load(
             io: &mut impl ReadIo,
@@ -100,11 +105,11 @@ impl Watermark {
             loads: &mut u64,
         ) -> Result<u32, Fault> {
             tick(io, b, live)?;
-            let v = match io.read(r) {
+            let v = match io.read(r, b.last(), b.deadline()) {
                 Ok(v) => v,
-                Err(_) => {
+                Err(f) => {
                     live()?;
-                    return Err(Fault::Guard);
+                    return Err(f);
                 }
             };
             *loads += 1;

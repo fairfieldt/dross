@@ -765,6 +765,7 @@ struct FreshBus {
     fail: Option<usize>,
     late: Option<usize>,
     back: Option<usize>,
+    external:Option<std::rc::Rc<std::cell::Cell<u64>>>,
 }
 impl FreshBus {
     fn new() -> Self {
@@ -776,12 +777,14 @@ impl FreshBus {
             fail: None,
             late: None,
             back: None,
+            external:None,
         }
     }
 }
 impl crate::fresh::ReadIo for FreshBus {
     fn now(&mut self) -> u64 {
         self.clocks += 1;
+        if let Some(clock)=&self.external{return clock.get();}
         self.now += 1;
         if self.late == Some(self.clocks) {
             self.now += 100_000_000;
@@ -791,11 +794,11 @@ impl crate::fresh::ReadIo for FreshBus {
         }
         self.now
     }
-    fn read(&mut self, r: crate::fresh::Register) -> Result<u32, ()> {
+    fn read(&mut self, r: crate::fresh::Register, _floor:u64, _deadline:u64) -> Result<u32, crate::empty_guard::Fault> {
         let i = (0..54).find(|&i| crate::fresh::register(i) == r).unwrap();
         self.reads += 1;
         if self.fail == Some(self.reads) {
-            return Err(());
+            return Err(crate::empty_guard::Fault::Guard);
         }
         Ok(self.words[i])
     }
@@ -839,7 +842,7 @@ fn fresh_capture_every_load_and_clock_failure_is_sticky_without_retry() {
         assert!(s.capture(&mut b, &denied(), || Ok(())).is_err());
         assert_eq!(b.reads, reads);
     }
-    for at in 1..=1890 {
+    for at in 1..=3780 {
         for reverse in [false, true] {
             let mut b = FreshBus::new();
             if reverse {
@@ -899,4 +902,11 @@ fn fresh_capture_every_word_change_and_observed_closure_stops_reads() {
         assert!(s.capture(&mut b, &denied(), || Ok(())).is_err());
         assert_eq!(b.reads, reads);
     }
+}
+
+#[test]
+fn fresh_deadline_crossing_only_inside_final_liveness_check_has_zero_loads(){
+    let clock=std::rc::Rc::new(std::cell::Cell::new(1000));let mut b=FreshBus::new();b.external=Some(clock.clone());
+    let mut live=0;let result=fresh_state().capture(&mut b,&denied(),||{live+=1;if live==4 {clock.set(100_000_100);}Ok(())});
+    assert_eq!(result,Err(crate::empty_guard::Fault::Deadline));assert_eq!(b.reads,0);
 }
