@@ -14,8 +14,9 @@ const CALLERS: usize = 10;
 /// QRTR client ports of the admitted node with their own QMI transaction space.
 /// linux-msm/rmtfs b30a3eb3 keys open handles by node only (storage_open and
 /// storage_get) and replies to each sender's (node, port); the modem opens its
-/// partitions from more than one port (results/oneplus-6/port-20261111/rfsa-files-2).
-const CLIENTS: usize = 4;
+/// partitions from more than one port (results/oneplus-6/port-20261111/rfsa-files-2),
+/// a new one per OPEN in rfsa-files-3, so ports get the same bound as handles.
+const CLIENTS: usize = CALLERS;
 const SEEN_BYTES: usize = 8192;
 const REPLIES: u8 = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -293,8 +294,14 @@ impl Model {
             Operation::Close(id) => (Change::Close(self.token(id)?), None, (0, 0)),
             Operation::Alloc { caller, bytes } => {
                 let t = self.token(caller)?;
-                let address = self.geometry.allocation(bytes)?;
-                (Change::Unchanged(t), Some(copy(&address.to_le_bytes())?), (0, 0))
+                match self.geometry.allocation(bytes) {
+                    Ok(address) => (Change::Unchanged(t), Some(copy(&address.to_le_bytes())?), (0, 0)),
+                    // linux-msm/rmtfs answers a size the region cannot hold with
+                    // QMI_RMTFS_ERR_INTERNAL and keeps serving; the phone's modem
+                    // sends one (results/oneplus-6/port-20261111/rfsa-files-4).
+                    Err(Error::Bounds) => (Change::Unchanged(t), None, (1, 1)),
+                    Err(e) => return Err(e),
+                }
             }
             Operation::Io { caller, direction, force: _, entries } => {
                 let t = self.token(caller)?;

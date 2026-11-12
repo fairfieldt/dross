@@ -341,10 +341,29 @@ fn second_port_shares_node_handles_with_its_own_transactions() {
 fn client_ports_are_bounded_and_foreign_nodes_refused() {
     let mut m = model();
     let mut shared = vec![0; BUFFER_BYTES];
-    for port in 9..13 {
+    for port in 9..19 {
         execute_from(&mut m, Address { node: 0, port }, &open(1, Path::Fs1), &mut shared);
     }
-    assert!(matches!(m.prepare(Address { node: 0, port: 13 }, &open(1, Path::Fs1), &shared), Err(Error::Busy)));
+    assert!(matches!(m.prepare(Address { node: 0, port: 19 }, &open(1, Path::Fs1), &shared), Err(Error::Busy)));
     assert!(matches!(m.prepare(Address { node: 5, port: 9 }, &open(2, Path::Fs1), &shared), Err(Error::Correlation)));
-    execute_from(&mut m, Address { node: 0, port: 12 }, &open(2, Path::Fs2), &mut shared);
+    execute_from(&mut m, Address { node: 0, port: 18 }, &open(2, Path::Fs2), &mut shared);
+}
+
+/// An ALLOC_BUFF the 2 MiB region cannot hold gets a QMI error, as from
+/// linux-msm/rmtfs, and the session keeps serving.
+#[test]
+fn oversized_allocation_is_answered_with_an_error_and_service_continues() {
+    let mut m = model();
+    let mut shared = vec![0; BUFFER_BYTES];
+    let id = caller_id(&execute(&mut m, &open(1, Path::Fs1), &mut shared));
+    let alloc = |tx: u16, bytes: u32| request(tx, 4, &[(1, &id.to_le_bytes()), (2, &bytes.to_le_bytes())]);
+    for (tx, bytes) in [(2, BUFFER_BYTES as u32 + 1), (3, 0)] {
+        let out = execute(&mut m, &alloc(tx, bytes), &mut shared);
+        let reply = Message::parse(&out).unwrap();
+        assert_eq!(reply.status(), Err(wcn3990::Error::Remote { result: 1, error: 1 }));
+        assert!(reply.required(16).is_err());
+    }
+    let out = execute(&mut m, &alloc(4, BUFFER_BYTES as u32), &mut shared);
+    assert_eq!(Message::parse(&out).unwrap().required(16).unwrap(), &0x90001000u64.to_le_bytes());
+    assert!(matches!(m.prepare(peer(), &alloc(5, 4096), &shared), Ok(_)));
 }
