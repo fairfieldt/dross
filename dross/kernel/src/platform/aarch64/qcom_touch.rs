@@ -811,7 +811,7 @@ impl SensorHeld {
             let v=last.get();
             crate::println!("qcom-touch-report: op{operation} stage={:?} {e:?} last={:03x}/{:08x} IRQ={:08x}; retained",trace.stage,v.offset,v.value,v.irq);
             crate::println!("qcom-touch-report: C23={:02x?} C28={:02x?} C20={:02x?} C8={:02x?}",trace.control23,trace.control28,trace.control20,trace.control8);
-            crate::println!("qcom-touch-report: status={:02x?} C0={:02x?} expected={:02x?} readback={:02x?} IRQ={:02x?} mask={:02x?}",trace.status,trace.control0,trace.expected0,trace.readback0,trace.irq,trace.mask_readback);
+            crate::println!("qcom-touch-report: status={:02x?} C0={:02x?} write={:02x?} expectedRead={:02x?} readback={:02x?} IRQ={:02x?} mask={:02x?}",trace.status,trace.control0,trace.expected0,trace.expected_readback,trace.readback0,trace.irq,trace.mask_readback);
             if let Some(packet)=trace.packet{for chunk in packet.chunks(16){crate::println!("qcom-touch-report: cached packet {:02x?}",chunk);}}
             return Err(error.get().unwrap_or(e))
         }

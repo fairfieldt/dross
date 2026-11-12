@@ -18,7 +18,7 @@ def dependencies(directory):
  return result
 
 def source_file(f):
- return 'target'not in f.parts
+ return not any(f.is_relative_to(root/directory) for directory in ['dross/target','driver/target'])
 
 def described(f):
  try:name=str(f.relative_to(root))
@@ -45,7 +45,8 @@ for f in list(possible):
   if cargo.is_file():metadata.add(cargo.resolve());break
 for f in [root/'dross/Cargo.lock',root/'driver/Cargo.lock',root/'dross/.cargo/config.toml',root/'.cargo/config.toml',pathlib.Path.home()/'.cargo/config.toml']:
  if f.is_file():metadata.add(f.resolve())
-possible.update(metadata);possible.add(pathlib.Path(__file__).resolve())
+build_helpers={root/p for p in ['dross/phone/build_enchilada.py','dross/phone/enchilada_dtb.py','dross/phone/fdt.py','dross/phone/mkboot.py','dross/phone/abl_sim.py','dross/aarch64/image.py','dross/rv64/module.py','dross/rv64/pack.py']}
+metadata.update(build_helpers);metadata.add(pathlib.Path(__file__).resolve());possible.update(metadata)
 before={f:described(f)for f in possible}
 inputs={'stock':root/'dross/target/phone-bringup/stock-boot/appended-02.dtb','mainline':root/'dross/target/phone-bringup/enchilada.dtb','module':root/'dross/target/phone-storage/qcom-touch-report-check.elf','config':root/'dross/target/phone-storage/qcom-touch-report-check.conf'}
 input_before={k:described(f)for k,f in inputs.items()};out.mkdir(parents=True)
@@ -69,7 +70,7 @@ for f in sorted(metadata):
 for key,f in inputs.items():
  if described(f)!=input_before[key]:changed.append(described(f))
 artifacts={n:described(out/n)for n in ['kernel.elf','dross.Image','init.elf','dross-enchilada.dtb','init.conf','qcom-touch-report-check.elf','native.bundle','dross-enchilada.img','stock-input.dtb','mainline-input.dtb','report-input.conf','build.log']}
-data={'pass_all_linked_inputs_unchanged':not(unknown or changed),'started_ns':started,'finished_ns':time.time_ns(),'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),'command':command,'cwd':'dross','tool_sha256':sha(pathlib.Path(__file__)),'toolchain':subprocess.check_output(['rustc','-vV'],text=True),'cargo':subprocess.check_output(['cargo','-V'],text=True).strip(),'graphs':graphs,'metadata':[before[f]for f in sorted(metadata)],'input_artifacts':input_before,'unknown_source_inputs':unknown,'changed_source_inputs':changed,'artifacts':artifacts,'embedded_init':'Exact own init.elf above is the DROSS_A64_INIT dependency in the kernel graph; generated target inputs are artifacts, not claimed source.','scope':'Fresh kernel/init/rawImage/DTB/module/config/bundle; build script includes ABL simulator check; no phone commands. Registry source is checksum-pinned by Cargo.lock and hashed here; standard library identity is pinned by rustc version.'}
+data={'pass_all_linked_inputs_unchanged':not(unknown or changed),'started_ns':started,'finished_ns':time.time_ns(),'source_state':'ADSP6/AOP source may be uncommitted and is included but uninvoked; exact linked hashes are authoritative, not the base commit.','base_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),'command':command,'cwd':'dross','tool_sha256':sha(pathlib.Path(__file__)),'toolchain':subprocess.check_output(['rustc','-vV'],text=True),'cargo':subprocess.check_output(['cargo','-V'],text=True).strip(),'graphs':graphs,'metadata':[before[f]for f in sorted(metadata)],'input_artifacts':input_before,'unknown_source_inputs':unknown,'changed_source_inputs':changed,'artifacts':artifacts,'embedded_init':'Exact own init.elf above is the DROSS_A64_INIT dependency in the kernel graph; generated target inputs are artifacts, not claimed source.','scope':'Fresh kernel/init/rawImage/DTB/module/config/bundle; build script includes ABL simulator check; no phone commands. Registry source is checksum-pinned by Cargo.lock and hashed here; standard library identity is pinned by rustc version.'}
 record.parent.mkdir(parents=True,exist_ok=True);record.write_text(json.dumps(data,indent=2)+'\n')
 print(json.dumps({'record':str(record),'pass':data['pass_all_linked_inputs_unchanged'],'graph_counts':{k:len(v)for k,v in graphs.items()},'unknown':len(unknown),'changed':len(changed),'kernel':artifacts['kernel.elf'],'rawImage':artifacts['dross.Image']},indent=2))
 if unknown or changed:raise SystemExit('Source proof refused: preserve diagnostic receipt/artifacts; do not pack')

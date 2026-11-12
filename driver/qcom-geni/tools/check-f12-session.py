@@ -17,7 +17,7 @@ pre=r'''
 extern crate alloc;
 use alloc::sync::{Arc,Weak};use spin::Mutex;use core::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};use dross_abi::Error;
 use qcom_platform::coordinator::{Profile,State};
-const UFS:u64=1;const GPU:u64=2;const MSS:u64=3;const TOUCH:u64=4;const TOUCH_COLD:u64=5;
+const UFS:u64=1;const GPU:u64=2;const MSS:u64=3;const TOUCH:u64=4;const TOUCH_COLD:u64=5;const ADSP:u64=6;
 static QUARANTINED:AtomicBool=AtomicBool::new(false);static CLOCK:AtomicU64=AtomicU64::new(0);static FACTORY:AtomicUsize=AtomicUsize::new(0);static IO:AtomicUsize=AtomicUsize::new(0);static FAULT:AtomicUsize=AtomicUsize::new(0);static MODE:AtomicUsize=AtomicUsize::new(0);static PHASE:AtomicUsize=AtomicUsize::new(0);static START:AtomicBool=AtomicBool::new(false);static GO:AtomicBool=AtomicBool::new(false);
 struct Process;struct Ready(AtomicBool);impl Ready{fn ready(&self)->bool{self.0.load(Ordering::SeqCst)}fn quarantine(&self){self.0.store(false,Ordering::SeqCst)}}
 struct Coordinator{epoch:u64,bad:bool}impl Coordinator{fn epoch(&self)->u64{self.epoch}fn poisoned(&self)->bool{self.bad}fn state(&self,_:Profile)->State{State::Held}}
@@ -27,7 +27,7 @@ struct Sensor;impl Sensor{
 struct Held(Sensor);impl Held{fn receipt(&self)->&Sensor{&self.0}}
 enum Receipt{TouchCold(Held),Other}
 struct Lease{owner:Weak<Process>,ready:Ready,epoch:u64,profile:u64,receipt:Receipt}
-struct Owner{coordinator:Coordinator,leases:[Option<Arc<Lease>>;4]}
+struct Owner{coordinator:Coordinator,leases:[Option<Arc<Lease>>;5]}
 static OWNER:Mutex<Option<Owner>>=Mutex::new(None);
 fn with_existing_owner<T>(f:impl FnOnce(&mut Owner)->Result<T,Error>)->Result<T,Error>{let mut o=OWNER.lock();f(o.as_mut().ok_or(Error::AccessDenied)?)}
 struct Guard{deadline:u64,done:bool}impl Guard{fn verify(&self)->Result<(),Error>{if CLOCK.load(Ordering::SeqCst)>=self.deadline{Err(Error::TimedOut)}else{Ok(())}}fn complete_after_healthy_operation(&mut self)->Result<(),Error>{self.verify()?;if MODE.load(Ordering::SeqCst)==4{return Err(Error::TimedOut)}self.done=true;Ok(())}}
@@ -47,7 +47,7 @@ tests=r'''
 #[test]fn actual_preflight_guard_failure_and_poison_publication_order(){
  let p=Arc::new(Process);let other=Arc::new(Process);
  let make=|profile|Arc::new(Lease{owner:Arc::downgrade(&p),ready:Ready(AtomicBool::new(true)),epoch:7,profile,receipt:Receipt::TouchCold(Held(Sensor))});
- let install=|lease:Arc<Lease>|{QUARANTINED.store(false,Ordering::SeqCst);PHASE.store(0,Ordering::SeqCst);FACTORY.store(0,Ordering::SeqCst);IO.store(0,Ordering::SeqCst);FAULT.store(0,Ordering::SeqCst);CLOCK.store(0,Ordering::SeqCst);let mut leases=[None,None,None,None];leases[3]=Some(lease);*OWNER.lock()=Some(Owner{coordinator:Coordinator{epoch:7,bad:false},leases});};
+ let install=|lease:Arc<Lease>|{QUARANTINED.store(false,Ordering::SeqCst);PHASE.store(0,Ordering::SeqCst);FACTORY.store(0,Ordering::SeqCst);IO.store(0,Ordering::SeqCst);FAULT.store(0,Ordering::SeqCst);CLOCK.store(0,Ordering::SeqCst);let mut leases=[None,None,None,None,None];leases[3]=Some(lease);*OWNER.lock()=Some(Owner{coordinator:Coordinator{epoch:7,bad:false},leases});};
  for mode in 0..8{let lease=make(if mode==1{TOUCH}else{TOUCH_COLD});install(lease.clone());MODE.store(0,Ordering::SeqCst);if mode==2{lease.ready.quarantine()}if mode==3{OWNER.lock().as_mut().unwrap().coordinator.epoch=8}if mode==4{OWNER.lock().as_mut().unwrap().coordinator.bad=true}if mode==5{QUARANTINED.store(true,Ordering::SeqCst)}if mode==6{OWNER.lock().as_mut().unwrap().leases[3]=None}if mode==7{*OWNER.lock()=None}let caller=if mode==0{&other}else{&p};assert!(lease.touch_discover(caller).is_err());assert_eq!(FACTORY.load(Ordering::SeqCst),0);assert_eq!(IO.load(Ordering::SeqCst),0);}
  for mode in [1,2]{let lease=make(TOUCH_COLD);install(lease.clone());MODE.store(mode,Ordering::SeqCst);let error=lease.touch_discover(&p).unwrap_err();assert_eq!(error,if mode==1{Error::ShouldWait}else{Error::TimedOut});assert_eq!(IO.load(Ordering::SeqCst),0);assert!(lease.ready.ready());assert!(!QUARANTINED.load(Ordering::SeqCst));}
  for mode in [3,4]{let lease=make(TOUCH_COLD);install(lease.clone());MODE.store(mode,Ordering::SeqCst);assert!(lease.touch_discover(&p).is_err());assert_eq!(IO.load(Ordering::SeqCst),1);assert!(!lease.ready.ready());assert!(QUARANTINED.load(Ordering::SeqCst));assert!(FAULT.load(Ordering::SeqCst)>=2);let factory=FACTORY.load(Ordering::SeqCst);assert!(lease.touch_discover(&p).is_err());assert_eq!(FACTORY.load(Ordering::SeqCst),factory);}

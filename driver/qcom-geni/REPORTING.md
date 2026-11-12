@@ -14,7 +14,9 @@ and unchanged geometry/normal mode are mandatory; unexpected bytes are cached
 and refused. No F12 control is written. There is no default-mask substitution.
 
 Configuration writes only F01Ctrl0 at0d as(old&~3)|84 and F01IRQmask06 at0e,
-with exact readbacks. It waits at most100ms for Unconfigured to clear, reads old
+with exact documented readbacks. Configured bit7 is a write event and reads0
+(RMI4 Rev.E3.2.1/page31); the expected whole read byte is the written value
+with only that bit cleared. The actual byte is never masked. It waits at most100ms for Unconfigured to clear, reads old
 attention at07, verifies current status/prerequisites, and reads one complete
 80-byte seed regardless of IRQ. There is one attempt; failure retains/poisons,
 without retry, reset or rollback. The actual short guard is fixed2s under the

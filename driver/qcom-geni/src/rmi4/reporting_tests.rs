@@ -1,7 +1,4 @@
-use super::super::{
-    Functions,
-    discovery::{Descriptor, retained_functions},
-};
+use super::super::discovery::{Descriptor, retained_functions};
 use super::*;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, vec::Vec};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +12,8 @@ struct Wire {
     fault: usize,
     after: bool,
     clear: bool,
+    drop_event: bool,
+    readback0: Option<u8>,
     reset_after_frame: bool,
 }
 #[derive(Clone)]
@@ -29,10 +28,11 @@ impl I2c for Bus {
             match b {
                 [0xff, 0] => {}
                 [0x0d, v] => {
-                    w.packets.insert((0x0d, 1), vec![*v]);
-                    if w.clear {
-                        w.packets.insert((6, 1), vec![1]);
-                        w.packets.insert((6, 2), vec![1, 0]);
+                    let readback = w.readback0.unwrap_or(*v & 0x7f);
+                    w.packets.insert((0x0d, 1), vec![readback]);
+                    if w.clear && !w.drop_event && v & 0x80 != 0 {
+                        w.packets.insert((6, 1), vec![0]);
+                        w.packets.insert((6, 2), vec![0, 0]);
                     }
                 }
                 [0x0e, v] => {
@@ -105,6 +105,8 @@ fn fixture() -> (Reporting, Transport<FixedBus<Bus>>, Rc<RefCell<Wire>>) {
         fault: usize::MAX,
         after: false,
         clear: true,
+        drop_event: false,
+        readback0: None,
         reset_after_frame: false,
     }));
     (Reporting::prepare(&d).unwrap(), Transport::new(FixedBus::configuration(Bus(w.clone()))), w)
@@ -130,7 +132,7 @@ fn actual_layout_prerequisites_and_two_control_writes_seed_even_without_irq() {
     let (mut s, mut b, w) = fixture();
     let r = s.configure(&mut b, clock()).unwrap();
     assert!(r.seed);
-    assert_eq!(r.status, 1);
+    assert_eq!(r.status, 0);
     assert_eq!(r.frame.unwrap().count, 0);
     assert_eq!(s.phase(), Phase::Configured);
     assert_eq!(controls(&w.borrow()), [vec![0x0d, 0xe4], vec![0x0e, 6]]);
@@ -180,6 +182,7 @@ fn every_wire_failure_has_no_retry_rollback_or_fresh_session() {
 fn status_one_is_an_event_but_new_unconfigured_or_unknown_faults() {
     let (mut s, mut b, w) = fixture();
     s.configure(&mut b, clock()).unwrap();
+    w.borrow_mut().packets.insert((6, 2), vec![1, 0]);
     let mut p = Transport::new(FixedBus::polling(Bus(w.clone())));
     assert_eq!(s.poll(&mut p).unwrap(), Report { frame: None, status: 1, seed: false });
     for status in [0x81, 0x40, 2, 6, 15] {
@@ -252,4 +255,30 @@ fn stale_inactive_coordinates_are_ignored_but_forwarded_geometry_is_bounded() {
     assert_eq!(decode_s3706(&b, 1079, 2279), Err(Error::Malformed));
     b[0] = 5;
     assert_eq!(decode_s3706(&b, 1079, 2279), Err(Error::Malformed));
+}
+
+#[test]
+fn configured_ra_zero_readback_and_status_are_independent_mandatory_proofs() {
+    let (mut s, mut b, w) = fixture();
+    w.borrow_mut().packets.insert((0x0d, 1), vec![0]);
+    s.configure(&mut b, clock()).unwrap();
+    assert_eq!(controls(&w.borrow()), [vec![0x0d, 0x84], vec![0x0e, 6]]);
+    assert_eq!(s.trace.expected0, Some(0x84));
+    assert_eq!(s.trace.expected_readback, Some(4));
+    assert_eq!(s.trace.readback0, Some(4));
+    for bit in 0..8 {
+        let (mut s, mut b, w) = fixture();
+        w.borrow_mut().readback0 = Some(0x64 ^ (1 << bit));
+        assert!(s.configure(&mut b, clock()).is_err());
+        assert_eq!(s.trace.stage, Stage::ControlReadback);
+        assert_eq!(controls(&w.borrow()), [vec![0x0d, 0xe4]]);
+        assert!(!w.borrow().events.contains(&Event::Read(7, 1)));
+        assert_eq!(s.phase(), Phase::Faulted);
+    }
+    let (mut s, mut b, w) = fixture();
+    w.borrow_mut().drop_event = true;
+    assert_eq!(s.configure(&mut b, clock()), Err(Error::Timeout));
+    assert_eq!(s.trace.readback0, Some(0x64));
+    assert_eq!(controls(&w.borrow()), [vec![0x0d, 0xe4]]);
+    assert!(!w.borrow().events.contains(&Event::Read(7, 1)));
 }

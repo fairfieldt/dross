@@ -16,15 +16,21 @@ macros='\n'.join(line for line in dsx.splitlines()if re.match(r'#define RPT_(TYP
 fmacros='\n'.join(line for line in f01.splitlines()if re.match(r'#define RMI_F01_CTRL0_(SLEEP_MODE_MASK|NOSLEEP_BIT|CONFIGURED_BIT)\b',line))
 c='#include <stdint.h>\n#include <string.h>\n#define BIT(n) (1u<<(n))\n'+macros+'\n'+fmacros+'\n'+struct+'\n'
 c+='uint32_t xy(const unsigned char*buf){int i=0;struct{unsigned short x,y;}points;'+x+y+'return points.x|((uint32_t)points.y<<16);}\n'
-c+='unsigned ctrl(unsigned old){return(old&~RMI_F01_CTRL0_SLEEP_MODE_MASK)|RMI_F01_CTRL0_NOSLEEP_BIT|RMI_F01_CTRL0_CONFIGURED_BIT;}\nunsigned report_mask(void){return RPT_DEFAULT|RPT_Z|RPT_WX|RPT_WY;}\nunsigned objects(const unsigned char*b){struct synaptics_rmi4_f12_ctrl_23 c={0};memcpy(c.data,b,3);return c.finger_enable&&c.max_reported_objects==10;}\n'
+c += """
+unsigned ctrl(unsigned old){return(old&~RMI_F01_CTRL0_SLEEP_MODE_MASK)|RMI_F01_CTRL0_NOSLEEP_BIT|RMI_F01_CTRL0_CONFIGURED_BIT;}
+unsigned readback(unsigned old){return ctrl(old)&~RMI_F01_CTRL0_CONFIGURED_BIT;}
+unsigned report_mask(void){return RPT_DEFAULT|RPT_Z|RPT_WX|RPT_WY;}
+unsigned objects(const unsigned char*b){struct synaptics_rmi4_f12_ctrl_23 c={0};memcpy(c.data,b,3);return c.finger_enable&&c.max_reported_objects==10;}
+"""
+
 (out/'oracle.c').write_text(c);subprocess.run(['cc','-shared','-fPIC','-O2',str(out/'oracle.c'),'-o',str(out/'oracle.dylib')],check=True);lib=ctypes.CDLL(str(out/'oracle.dylib'));lib.xy.argtypes=[ctypes.c_void_p];lib.xy.restype=ctypes.c_uint32;lib.objects.argtypes=[ctypes.c_void_p];assert lib.report_mask()==255
-rng=random.Random(3706);body='use qcom_geni::rmi4::reporting::{decode_s3706,configured_control0,object_policy};\n#[test]fn actual_s3706_nibble_coordinate_and_f01_control_corpus(){\n'
+rng=random.Random(3706);body='use qcom_geni::rmi4::reporting::{decode_s3706,configured_control0,configured_readback,object_policy};\n#[test]fn actual_s3706_nibble_coordinate_and_f01_control_corpus(){\n'
 for i in range(1024):
  px=rng.randrange(4096);py=rng.randrange(4096);b=bytes([rng.choice([1,6]),px&255,(px>>8)|rng.randrange(16)<<4,py&255,(py>>8)|rng.randrange(16)<<4,rng.randrange(256),255,255]);value=lib.xy(ctypes.create_string_buffer(b));cx=value&65535;cy=value>>16;assert(cx,cy)==(px,py)
  body+='let mut packet=[255;80];for s in packet.chunks_exact_mut(8){s[0]=3;}packet[..8].copy_from_slice(&'+str(list(b))+');'
  if cx<=1079 and cy<=2279:body+=f'let f=decode_s3706(&packet,1079,2279).unwrap();assert_eq!(f.count,1);assert_eq!((f.contacts[0].x,f.contacts[0].y),({cx},{cy}));\n'
  else:body+='assert!(decode_s3706(&packet,1079,2279).is_err());\n'
-for old in range(256):body+=f'assert_eq!(configured_control0({old}),{lib.ctrl(old)});\n'
+for old in range(256):body+=f'assert_eq!(configured_control0({old}),{lib.ctrl(old)});assert_eq!(configured_readback({old}),{lib.readback(old)});\n'
 for flags in range(256):
  for maximum in [0,1,9,10,11,255]:
   b=bytes([flags,maximum,rng.randrange(256)]);expected=bool(lib.objects(ctypes.create_string_buffer(b)))

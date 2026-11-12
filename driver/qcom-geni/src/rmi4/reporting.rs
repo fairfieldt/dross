@@ -43,6 +43,7 @@ pub struct Trace {
     pub status: Option<u8>,
     pub control0: Option<u8>,
     pub expected0: Option<u8>,
+    pub expected_readback: Option<u8>,
     pub readback0: Option<u8>,
     pub irq: Option<u8>,
     pub mask_readback: Option<u8>,
@@ -59,6 +60,7 @@ impl Trace {
             status: None,
             control0: None,
             expected0: None,
+            expected_readback: None,
             readback0: None,
             irq: None,
             mask_readback: None,
@@ -181,12 +183,13 @@ impl Reporting {
             self.trace.control0 = Some(old);
             let expected = configured_control0(old);
             self.trace.expected0 = Some(expected);
+            self.trace.expected_readback = Some(configured_readback(old));
             self.trace.stage = Stage::ControlWrite;
             bus.write(0x0d, &[expected])?;
             self.trace.stage = Stage::ControlReadback;
             let readback = bus.byte(0x0d)?;
             self.trace.readback0 = Some(readback);
-            if readback != expected {
+            if readback != configured_readback(old) {
                 return Err(Error::Malformed);
             }
             self.trace.stage = Stage::WaitConfigured;
@@ -367,7 +370,7 @@ impl<B: I2c> I2c for FixedBus<B> {
                 if !self.attempted0 {
                     self.old0 = Some(response[0])
                 } else if self.ack0 {
-                    self.readback0 = self.old0.is_some_and(|old| response[0] == configured_control0(old))
+                    self.readback0 = self.old0.is_some_and(|old| response[0] == configured_readback(old))
                 }
             }
             if reg == 6 && self.ack0 && response[0] & 0xc0 == 0 && response[0] & 15 <= 1 {
@@ -392,4 +395,11 @@ pub fn configured_control0(old: u8) -> u8 {
 /// Exact source-defined Ctrl23 object and Ctrl28 eight-field prerequisites.
 pub fn object_policy(c23: [u8; 3], c28: u8) -> bool {
     c23[0] & 1 != 0 && c23[1] == 10 && c28 == 0xff
+}
+
+/// RMI4 Rev.E section3.2.1/page31: Configured is a write event and reads0.
+/// Check the complete expected byte; never mask an unexpected actual read.
+/// Actual configuration is separately proven by DeviceStatus.Unconfigured.
+pub fn configured_readback(old: u8) -> u8 {
+    configured_control0(old) & !0x80
 }
