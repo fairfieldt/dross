@@ -42,31 +42,9 @@ pub fn preemption_window() {
     }
 }
 /// WFI wakes for a pending interrupt even while masked, so one arriving after the idle loop's checks isn't missed.
-/// On Apple CPUs this WFI is deep (CYC_OVRD, set at boot): like m1n1's _deep_wfi_helper, keep the callee-saved
-/// registers on the stack across it, and treat the rest as clobbered.
 pub fn idle_wait() {
     unsafe {
-        asm!(
-            "stp x29, x30, [sp, #-16]!",
-            "stp x27, x28, [sp, #-16]!",
-            "stp x25, x26, [sp, #-16]!",
-            "stp x23, x24, [sp, #-16]!",
-            "stp x21, x22, [sp, #-16]!",
-            "stp x19, x20, [sp, #-16]!",
-            "str x18, [sp, #-16]!",
-            "wfi",
-            "ldr x18, [sp], #16",
-            "ldp x19, x20, [sp], #16",
-            "ldp x21, x22, [sp], #16",
-            "ldp x23, x24, [sp], #16",
-            "ldp x25, x26, [sp], #16",
-            "ldp x27, x28, [sp], #16",
-            "ldp x29, x30, [sp], #16",
-            "msr daifclr, #3",
-            "isb",
-            "msr daifset, #3",
-            clobber_abi("C"),
-        );
+        asm!("wfi", "msr daifclr, #3", "isb", "msr daifset, #3");
     }
 }
 pub fn page_root() -> u64 {

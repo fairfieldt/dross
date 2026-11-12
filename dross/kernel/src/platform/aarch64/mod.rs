@@ -213,11 +213,6 @@ a64_to_el1:
     // Route the EL1 virtual timer to FIQ. The unused EL1 physical timer stays disabled.
     mov x9, #1
     msr s3_5_c15_c1_3, x9
-    // Deep WFI (CYC_OVRD WFI mode 3, as m1n1's deep_wfi and Aurora's cpuidle-apple set it): a halted core may
-    // power down. FP/SIMD registers do not survive it; the idle loop holds none (context.rs saves them on switch).
-    mrs x9, s3_5_c15_c5_0
-    orr x9, x9, #(3 << 24)
-    msr s3_5_c15_c5_0, x9
 2:  isb
     // EL1h with everything masked.
     mov x9, #0x3c5
