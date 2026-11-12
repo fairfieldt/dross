@@ -164,12 +164,14 @@ fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
     assert_eq!(mode(None, 1, 0), Some(Mode::RetainedMap));
     assert_eq!(mode(Some("cold-deny"), 0, 1), Some(Mode::ColdDeny));
     assert_eq!(mode(Some("cold-topology"),0,1),Some(Mode::ColdTopology));
-    for value in [None, Some("cold-deny"), Some("cold-topology"), Some("force"), Some("retained-map")] {
+    assert_eq!(mode(Some("cold-passive1"),0,1),Some(Mode::ColdPassive1));
+    for value in [None, Some("cold-deny"), Some("cold-topology"), Some("cold-passive1"), Some("force"), Some("retained-map")] {
         for dma in 0..3 {
             for deny in 0..3 {
                 if (value, dma, deny) == (None, 1, 0)
                     || (value, dma, deny) == (Some("cold-deny"), 0, 1)
                     || (value, dma, deny) == (Some("cold-topology"), 0, 1)
+                    || (value, dma, deny) == (Some("cold-passive1"), 0, 1)
                 {
                     continue;
                 }
@@ -191,11 +193,12 @@ fn topology_caller_binds_epoch_original_deadline_clock_and_single_attempt() {
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum TopologyEvent{Clock(u64),Begin(u64,u64),Check,Topology(u64,u64)}
+enum TopologyEvent{Clock(u64),Begin(u64,u64),Check,Topology(u64,u64),Passive1(u64,u64)}
 struct TopologyHardware{
     clocks:alloc::collections::VecDeque<u64>,
     events:Vec<TopologyEvent>,
     topology_result:Result<u64,Error>,
+    passive_result:Result<u64,Error>,
 }
 impl Hardware for TopologyHardware{
     fn cold_now(&mut self)->u64{
@@ -209,9 +212,12 @@ impl Hardware for TopologyHardware{
     fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
         self.events.push(TopologyEvent::Topology(deadline,floor));self.topology_result
     }
+    fn passive1(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        self.events.push(TopologyEvent::Passive1(deadline,floor));self.passive_result
+    }
 }
 fn topology_engine(clocks:&[u64],result:Result<u64,Error>)->Engine<TopologyHardware>{
-    Engine::new(TopologyHardware{clocks:clocks.iter().copied().collect(),events:Vec::new(),topology_result:result})
+    Engine::new(TopologyHardware{clocks:clocks.iter().copied().collect(),events:Vec::new(),topology_result:result,passive_result:Ok(200)})
 }
 #[test]
 fn topology_engine_continues_begin_check_once_with_original_budget_before_diagnostics(){
@@ -268,4 +274,51 @@ fn topology_caller_mismatched_deadline_never_reaches_syscall_and_failure_never_r
         let _=c.topology_word(0x10003);
         assert_eq!(log.borrow().last(),Some(&[abi::TOPOLOGY_WORD,1,0,0x10003,0]));
     }
+}
+
+#[test]
+fn passive1_caller_requires_successful_topology_and_same_budget_and_never_retries(){
+    let (mut c,log)=model(false);
+    assert!(c.passive1(10,1000).is_err());c.begin(1000,10).unwrap();
+    assert!(c.passive1(100,1000).is_err());assert_eq!(log.borrow().len(),1);
+    c.topology(100,1000).unwrap();
+    assert!(c.passive1(100,1001).is_err());assert_eq!(log.borrow().len(),2);
+    assert_eq!(c.passive1(100,1000),Ok(100));
+    assert_eq!(log.borrow().last(),Some(&[abi::PASSIVE1,1,0,0,100]));
+    assert_eq!(c.passive1(100,1000),Err(Error::Busy));
+    c.passive_word(0x2000).unwrap();assert_eq!(log.borrow().last(),Some(&[abi::PASSIVE_WORD,1,0,0x2000,0]));
+    let (mut c,log)=model(false);c.begin(1000,10).unwrap();c.calls.fail=true;
+    assert!(c.topology(100,1000).is_err());assert!(c.passive1(100,1000).is_err());assert_eq!(log.borrow().len(),2);
+    let (mut c,log)=model(false);c.begin(1000,10).unwrap();c.topology(100,1000).unwrap();c.calls.fail=true;
+    assert!(c.passive1(100,1000).is_err());assert_eq!(c.passive1(100,1000),Err(Error::Busy));assert_eq!(log.borrow().len(),3);
+}
+#[test]
+fn passive1_engine_merges_watermark_before_return_clock_and_never_renews_or_retries(){
+    for (tail,result,fault) in [
+        (&[110,201][..],Ok(200),None),(&[99][..],Ok(200),Some(Fault::Clock)),
+        (&[110][..],Ok(109),Some(Fault::Clock)),(&[110][..],Ok(1000),Some(Fault::Deadline)),
+        (&[110,199][..],Ok(200),Some(Fault::Clock)),(&[110,1000][..],Ok(200),Some(Fault::Deadline)),
+        (&[110][..],Err(Error::TimedOut),Some(Fault::Transport)),
+    ]{
+        let clocks:Vec<_>=[10,21,31,40,101].into_iter().chain(tail.iter().copied()).collect();
+        let mut e=topology_engine(&clocks,Ok(100));
+        e.begin_cold_deny(1000).unwrap();e.qualify_cold_topology(1000).unwrap();e.cold_custody().passive_result=result;
+        let outcome=e.qualify_cold_passive1(1000);
+        match fault{None=>{assert_eq!(outcome,Ok(1));assert_eq!(e.phase(),Phase::ColdPassive1);},Some(fault)=>{
+            let failure=outcome.unwrap_err();assert_eq!(failure.fault,fault);assert!(failure.retained);assert_eq!(e.phase(),Phase::ColdPassive1Observing);
+        }}
+        let events=e.cold_custody().events.clone();assert!(e.qualify_cold_passive1(1000).is_err());
+        assert!(e.begin_cold_deny(2000).is_err());assert_eq!(e.cold_custody().events,events);assert_eq!(e.deadline,Some(1000));
+    }
+}
+#[test]
+fn passive1_engine_rejects_wrong_phase_failed_topology_and_budget_before_access(){
+    let mut e=topology_engine(&[10,21,31,40],Err(Error::TimedOut));
+    assert!(e.qualify_cold_passive1(1000).is_err());assert!(e.cold_custody().events.is_empty());
+    e.begin_cold_deny(1000).unwrap();assert!(e.qualify_cold_passive1(1000).is_err());
+    assert!(e.qualify_cold_topology(1000).is_err());assert!(e.qualify_cold_passive1(1000).is_err());
+    assert!(!e.cold_custody().events.iter().any(|e|matches!(e,TopologyEvent::Passive1(..))));
+    let mut e=topology_engine(&[10,21,31,40,101],Ok(100));e.begin_cold_deny(1000).unwrap();e.qualify_cold_topology(1000).unwrap();
+    let before=e.cold_custody().events.clone();assert_eq!(e.qualify_cold_passive1(1001).unwrap_err().fault,Fault::Deadline);
+    assert_eq!(e.cold_custody().events,before);assert!(e.qualify_cold_passive1(1000).is_err());
 }

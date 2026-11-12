@@ -27,7 +27,17 @@ impl owner::Boundary for Boundary{
 }
 static GROUP: Once<owner::Group<Native>> = Once::new();
 static CONTROL:Once<super::cold_control::Controller<Native>>=Once::new();
-pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}result}
+pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{
+ use dross_abi::pcie_cold_deny as abi;
+ let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);
+ if op==abi::PROGRESS_LOG {
+  let word=result?;
+  return if crate::log_ring::cold_progress(arg,word){Ok(word)}else{Err(Error::Busy)};
+ }
+ if op!=abi::PROGRESS{if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}}
+ result
+}
+pub(crate) fn cold_progress(p:&Arc<Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){if let Some(c)=CONTROL.get(){c.progress_boundary(p,h,op,epoch,index,stage,outcome)}}
 pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
 pub(super) fn register() {
     // Device mapping allocation only. No device read or DART access here.
