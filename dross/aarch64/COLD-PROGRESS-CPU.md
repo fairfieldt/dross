@@ -24,34 +24,59 @@ feature list and must not contain this marker or the private userspace module.
 The real Apple native admission and hardware operation guards are unchanged.
 
 The descriptor grants an exact subtype13 factory, a same-resource slot alias,
-a different resource, a write-only resource and an independent clock-floor
-case factory. These exist only in the CPU fixture. The real
-`cold_control::Controller` and policy run BEGIN/CHECK -> TOPOLOGY over owned
-ordinary RAM register arrays; there is no MMIO constructor in that backend.
-No DART table/PTE or map-capable owner can be created by the fixture. A private
-gate and bounded cooperative scheduling points expose the actual engine lock
-during BEGIN and the actual view/engine locks during CHECK and TOPOLOGY.
-Each pause permits at most 1,000,000 scheduling iterations and 500 ms on the
-kernel clock; the original caller deadline remains unchanged.
+a different resource, a write-only resource and four independent case factories.
+These exist only in the CPU fixture. The real `cold_control::Controller`, policy
+and `cold_boundary::Controller<RamIo>` run BEGIN/CHECK -> TOPOLOGY -> PASSIVE1
+over shared ordinary RAM PCI/DART registers and wrappers. No MMIO constructor,
+DMA table/PTE or map-capable owner exists in that backend. The native admission
+registry/carrier and real device/IRQ sources are not qualified by this model.
 
-The RAM Topology callback runs the production bounded `cold_topology::scan`
-parser twice over a private copy of the complete public EROM descriptor
-fixture. It checks the qualified selection, exact full-table reread and bounds,
-then retains cached chip/pointer/wrapper observations. The actual engine checks
-its before/after deny snapshots and merges the callback watermark under the
-original epoch and deadline, reaching phase4. TOPOLOGY adds no DART stores;
-Passive1 panics if invoked and no endpoint-local core-store path exists here.
-The native per-BAR-load/selector guards are covered by existing coupled host
-transport tests, not by this RAM callback.
+A private gate and bounded cooperative scheduling points expose the actual
+engine lock during BEGIN and the actual view/engine locks during CHECK,
+TOPOLOGY and PASSIVE1. Each pause permits at most 1,000,000 scheduling iterations
+and 500 ms on the kernel clock. The production observer sees op7 while the
+Passive1 caller is paused outside the IRQ gate, and reads/logs an unchanged
+coherent pending snapshot. These points do not promise observer scheduling
+inside a physical nonpreemptible operation.
 
-The full SVC test rejects TOPOLOGY before binding and rejects reserved/epoch
-operands while preserving deny phase2. After phase4 it deliberately attempts
-TOPOLOGY again, verifies refusal/sealing without callback replay or new stores,
-and confirms cached inventory survives. A separate RAM owner supplies a floor
-of `u64::MAX`, verifies that the actual engine seals before invoking its
-Topology callback, retains its first Clock refusal and cannot retry. The public
-Group wrapper reports AccessDenied after sealing; the fixture checks the cached
-Clock rule separately. These negative cases are CPU test actions, not hardware
+The RAM adapter executes the existing guarded controller's prepare, all49
+fixed deny stores, finish, bounded Topology parser/reread and fresh Passive1
+EROM audit. The descriptor table is a private copy of the complete public
+source fixture. The actual controller runs `cold_passive::run`, its closed
+`PassiveStore` token/value checks, posted readbacks, bounded assertion/release
+loops, waits and final wrapper rereads. The engine retains the original epoch,
+absolute deadline and bidirectional watermark floors, reaching kernel phase5.
+DART stores remain49 per owner throughout Topology and Passive1.
+
+Checked time is a private model: it is anchored to the kernel clock on its
+first sample, advances100 ns per sample, and synchronizes only forward at cold
+callback entry. Policy and controller share that same modeled history; the
+original caller deadline is never changed. This makes sequence waits and
+clock-regression controls repeatable. It does not measure physical delay,
+wall-clock latency or the production caller's wall-clock behavior.
+
+The main positive case starts with CR4 already at IOCTL/reset[0x21,0] and all
+three D11s at[7,1]. The exact retained trace still contains CR4 PreReset0x23,
+AssertReset1, InReset0x23, ReleaseReset0, FinalIoctl0x21, then one InReset7 for
+each D11: eight stores. An independent case starts all D11s out of reset and
+requires each PreReset0xf, AssertReset1, InReset7 branch: fourteen stores total.
+Both finish at CR4[0x21,0] and every D11[7,1]. The test compares the complete
+ordered typed-store traces rather than inferring success from final values.
+
+Two failure cases stop after an operation error following the third CR4 store
+and a regressed clock after the first CR4 store. Cached incomplete/error/event
+records preserve the uncertain store flags and sample clocks. A repeated
+PASSIVE1 is refused with no new callback, event or store. Final RAM wrappers
+and exact trace prefixes prove no later action or rollback occurred. The public
+Group wrapper returns AccessDenied after sealing, while retained error fields
+identify the clock/operation failure. The successful case also rejects replay,
+seals custody and preserves complete cached evidence. A separate floor case
+retains the engine's first Clock refusal before its Topology callback.
+
+The existing host-coupled transport tests separately exercise the per-operation
+guard and wait failure matrix. The full-SVC RAM tests execute that controller
+code too, but provide no Apple MMIO, physical enforcement, all-requester or
+endpoint-isolation proof. CPU failure injections are test actions, not hardware
 packet steps.
 
 The userspace fixture runs the production `cold_progress::observe` function.
@@ -62,7 +87,7 @@ resource/slot/READ/epoch rejection and a spawned foreign process is rejected.
 Private, authenticated opcodes0x100/0x101 hold the real handle table or kmsg
 ring until the observer returns Busy. Opcode0x102 reports feature-only counts
 from the actual TLS observation, native dispatch, common completion and TLS
-return paths, then reads back at least four complete numeric pair records
+return paths, then reads back at least five complete numeric pair records
 from the actual kmsg ring after the observer joins. That final fixture report
 may allocate readback buffers; it is outside the observer/query path. These
 opcodes have no production route.

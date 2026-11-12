@@ -32,6 +32,14 @@ neither successful nor failed topology-progress dispatch invokes Passive1 or
 retries TOPOLOGY. Original clock floors and the original deadline remain in
 force.
 
+The `wifi-passive1-progress` cohort differs from `wifi-passive1` only in its
+mode value. Its manifest prefix is BEGIN/CHECK/TOPOLOGY/PASSIVE1 and its actual
+successful user terminal phase is `ColdPassive1` (kernel phase5). The terminal
+line begins `apple-pcie-link: cold-passive1-progress terminal phase=`; cached
+stage15 uses opcode7 (PASSIVE1). Failed topology prevents the Passive1 attempt,
+and neither continuation can retry or renew the original deadline. The recipe
+adds no reset/watchdog, RAM, firmware, RF, mapping or enable control.
+
 Native69's complete wired captures stopped reporting Wi-Fi at sequence144,
 after the ordinary chip observation. The frozen caller printed its first cold
 result only after all selected operations returned. That trace does not

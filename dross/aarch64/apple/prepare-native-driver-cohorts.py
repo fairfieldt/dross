@@ -24,7 +24,8 @@ COMMON = ('init','unixd','fsd','serviced','unix-netd','apple-watchdog','apple-us
 PROBES = {'wifi-deny':'apple-pcie-link', 'admac-muted':'apple-admac-muted-probe',
           'admac-guard':'apple-admac-muted-probe',
           'wifi-topology':'apple-pcie-link', 'wifi-passive1':'apple-pcie-link',
-          'wifi-deny-progress':'apple-pcie-link', 'wifi-topology-progress':'apple-pcie-link'}
+          'wifi-deny-progress':'apple-pcie-link', 'wifi-topology-progress':'apple-pcie-link',
+          'wifi-passive1-progress':'apple-pcie-link'}
 DEFAULT_COHORTS = ('wifi-deny', 'admac-muted')
 WIFI = ('native apple-pcie-link %mode=cold-deny @hardware/apple-pcie-link=hardware '
         '@!hardware/apple-pcie-cold-deny=deny @pmgrwifi=pmgr @pinctrlreset=pinctrl @smcradio=radio')
@@ -32,7 +33,8 @@ WIFI_MODES = {'wifi-deny': WIFI,
               'wifi-deny-progress': WIFI.replace('%mode=cold-deny', '%mode=cold-deny-progress'),
               'wifi-topology': WIFI.replace('%mode=cold-deny', '%mode=cold-topology'),
               'wifi-topology-progress': WIFI.replace('%mode=cold-deny', '%mode=cold-topology-progress'),
-              'wifi-passive1': WIFI.replace('%mode=cold-deny', '%mode=cold-passive1')}
+              'wifi-passive1': WIFI.replace('%mode=cold-deny', '%mode=cold-passive1'),
+              'wifi-passive1-progress': WIFI.replace('%mode=cold-deny', '%mode=cold-passive1-progress')}
 MUTED = 'native apple-admac-muted-probe @admac-muted=owner %cpu=0'
 
 SMC_RADIO=' @smcradio=radio %chip=$apple-smc-chip %board=$apple-smc-board %radio-profile=$apple-smc-radio-profile'
@@ -142,6 +144,7 @@ def diagnostic_contract(mode):
     contracts = {
         'wifi-deny-progress': ('cold-deny-progress', ['BEGIN','CHECK'], 'ColdDenyRetained', 1),
         'wifi-topology-progress': ('cold-topology-progress', ['BEGIN','CHECK','TOPOLOGY'], 'ColdTopologyQualified', 5),
+        'wifi-passive1-progress': ('cold-passive1-progress', ['BEGIN','CHECK','TOPOLOGY','PASSIVE1'], 'ColdPassive1', 7),
     }
     if mode not in contracts: return {}
     name,prefix,phase,opcode = contracts[mode]
