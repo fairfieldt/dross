@@ -1,6 +1,6 @@
 --- a/components/storage/client_storage.rs
 +++ b/components/storage/client_storage.rs
-@@ -684,33 +684,43 @@
+@@ -684,33 +684,50 @@
  impl ClientStorageThreadFactory for ClientStorageThreadHandle {
      fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> ClientStorageThreadHandle {
          let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
@@ -53,10 +53,17 @@
 -                    SqliteEngine::memory().unwrap()
 -                });
 +                let engine = match storage_dir {
-+                    Some(storage_dir) => SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
-+                        log_persistence_failure!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
-+                        SqliteEngine::memory().unwrap()
-+                    }),
++                    Some(storage_dir) => {
++                        let result = SqliteEngine::new(storage_dir);
++                        #[cfg(target_os = "dross")]
++                        let engine = result.expect("Native configured ClientStorage initialization failed; refusing volatile fallback");
++                        #[cfg(not(target_os = "dross"))]
++                        let engine = result.unwrap_or_else(|error| {
++                            log_persistence_failure!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
++                            SqliteEngine::memory().unwrap()
++                        });
++                        engine
++                    },
 +                    None => SqliteEngine::memory().expect("Native ephemeral ClientStorage SQLite"),
 +                };
                  ClientStorageThread::new(sender_clone, generic_receiver, engine).start();

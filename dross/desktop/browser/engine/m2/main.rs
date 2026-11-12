@@ -3,6 +3,8 @@
 extern crate dross_sqlite;
 
 mod context;
+mod font_assets;
+mod trust;
 use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 use dpi::PhysicalSize;
 use servo::{EventLoopWaker, LoadStatus, RenderingContext, ServoBuilder,
@@ -59,15 +61,21 @@ fn main() {
         assert_eq!(sql::sqlite3_close(denied), sql::SQLITE_OK);
     }
     println!("servo-cohort: actual ephemeral SQL query passed; file-backed open denied");
+    let roots = trust::register(&mut boot).expect("explicit delegated TLS root asset");
+    assert!(roots > 0);
+    rustls::crypto::aws_lc_rs::default_provider().install_default().expect("TLS provider");
+    println!("servo-cohort: delegated TLS roots installed before resource workers");
     let context = Rc::new(match mode.as_str() {
-        "--software" => context::NativeRenderingContext::software(PhysicalSize::new(128, 96)),
+        "--software" | "--profile-denied" => context::NativeRenderingContext::software(PhysicalSize::new(128, 96)),
         "--hardware" => {
             dross_native_honeykrisp::initialize(&boot).expect("delegated GPU admission");
             context::NativeRenderingContext::hardware(PhysicalSize::new(128, 96))
         }
         _ => panic!("explicit --software or --hardware required"),
     }.expect("native GLES context"));
-    let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker)).build();
+    let mut opts = servo::Opts::default();
+    if mode == "--profile-denied" { opts.config_dir = Some("/profile/denied".into()); }
+    let servo = ServoBuilder::default().opts(opts).event_loop_waker(Box::new(Waker)).build();
     let delegate = Rc::new(Delegate::default());
     let encoded: String = include_bytes!("page.html").iter().map(|b| format!("%{b:02X}")).collect();
     let view = WebViewBuilder::new(&servo, context.clone())

@@ -30,10 +30,14 @@ def main():
     apps.add_argument('--engine', type=Path)
     apps.add_argument('--servo', type=Path)
     parser.add_argument('--supervisor', type=Path)
+    parser.add_argument('--tls-roots', type=Path)
+    parser.add_argument('--servo-profile-denied', action='store_true')
     args = parser.parse_args()
     application = args.engine or args.servo
     if bool(application) != bool(args.supervisor):
         parser.error('application and supervisor are required together')
+    if bool(args.servo) != bool(args.tls_roots) or (args.servo_profile_denied and not args.servo):
+        parser.error('Servo requires explicit TLS roots; profile denial requires Servo')
     root, out = args.root.resolve(), args.out.resolve()
     root.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
@@ -50,6 +54,18 @@ def main():
         target.write_bytes(compact(data))
         modules.append((name, target))
         inputs[str(path)] = sha(path)
+    asset_options = ''
+    if args.servo:
+        roots = args.tls_roots.resolve()
+        data = roots.read_bytes()
+        if not 0 < len(data) <= 1 << 20 or b'-----BEGIN CERTIFICATE-----' not in data:
+            raise ValueError('bounded PEM public root bundle required')
+        target = root/'tls-roots.pem'
+        target.write_bytes(data)
+        modules.append(('tls-roots', target))
+        inputs[str(roots)] = sha(roots)
+        asset_options = (' @module/tls-roots=asset/tls-roots'
+                         f' %asset-bytes/tls-roots={len(data)} %asset-sha256/tls-roots={sha(roots)}')
     configuration = root/'init.conf'
     configuration.write_text('check-timeout 60000\n'
         'native-check dross-c-native-vm 0\n'
@@ -58,9 +74,9 @@ def main():
         'native-check dross-c-fault-lifecycle 0\n'
         'native-check dross-c-network-authority 0\n' +
         ('channel engine-owner\n'
-         'native-check oscar-native-supervisor 0 @module/engine=child '
-         '@engine-owner=session-control %child-name=' + ('oscar-browser-native %arg=--software' if args.servo else 'dross-mozjs-probe') +
-         ' %run-ms=45000\n' if application else '') +
+         f'native-check oscar-native-supervisor {1 if args.servo_profile_denied else 0} @module/engine=child '
+         '@engine-owner=session-control %child-name=' + ('oscar-browser-native %arg=' + ('--profile-denied' if args.servo_profile_denied else '--software') if args.servo else 'dross-mozjs-probe') +
+         + asset_options + ' %run-ms=45000\n' if application else '') +
         'reboot\n')
     modules.append(('init.conf', configuration))
     bundle = root/'modules.bundle'
@@ -90,13 +106,19 @@ def main():
                      'native-mozjs: passed (evaluation/GC/thread/JIT/Wasm gate)',
                      'native-supervisor: child exit=0 faults=4 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
-    if args.servo:
+    if args.servo and not args.servo_profile_denied:
         required += ['servo-cohort: SQLite denied without a delegated namespace',
                      'servo-cohort: actual ephemeral SQL query passed; file-backed open denied',
                      'servo-cohort: local HTML/DOM/JavaScript/layout/native-GL pixels passed --software',
                      'servo-cohort: clean engine/context/fault shutdown PASS --software',
                      'native-supervisor: child exit=0 faults=0 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
+    if args.servo_profile_denied:
+        required += ['servo-cohort: actual ephemeral SQL query passed; file-backed open denied',
+                     'servo-cohort: delegated TLS roots installed before resource workers',
+                     'Failed to create ClientStorage storage directory', 'PermissionDenied',
+                     'native-supervisor: child exit=101 faults=0 failure=None',
+                     'oscar-native-supervisor exited with Ok(1)']
     inputs[str(kernel)] = sha(kernel)
     source_paths = ['dross/Cargo.toml', 'dross/Cargo.lock', 'dross/.cargo', '.cargo', 'dross/kernel', 'dross/abi', 'dross/user/rt', 'dross/user/init',
                     'dross/user/user.ld', 'dross/desktop/supervisor',
@@ -144,7 +166,8 @@ def main():
                 output.extend(chunk)
                 log.write(chunk)
                 log.flush()
-                if any(text in output for text in [b'panic on cpu', b'panicked at', b'checks FAILED']):
+                if any(text in output for text in ([b'panic on cpu', b'checks FAILED'] +
+                                                   ([] if args.servo_profile_denied else [b'panicked at']))):
                     early_failure = True
                     if failure_at is None:
                         failure_at = time.monotonic()
@@ -162,6 +185,9 @@ def main():
               'cpu_guest_launches':1, 'sdk_preparation':False}
     result['source_unchanged'] = all(sha(REPO/name) == digest for name,digest in source.items())
     result['passed'] &= result['source_unchanged']
+    if args.servo_profile_denied:
+        result['no_volatile_success'] = 'servo-cohort: local HTML/' not in text
+        result['passed'] &= result['no_volatile_success']
     (out/'result.json').write_text(json.dumps(result, indent=2)+'\n')
     print(json.dumps(result, indent=2))
     raise SystemExit(not result['passed'])

@@ -25,3 +25,6 @@ dross-c-runtime = { path = "../../../../../../toolchain/c-runtime" }
 dross-native-honeykrisp = { path = "../../../../../../toolchain/native-honeykrisp" }
 dross-rt = { path = "../../../../../../user/rt", default-features = false }
 dross-sqlite = { path = "../../../../../../toolchain/sqlite" }
+rustls = { workspace = true, default-features = false }
+rustls-platform-verifier = { workspace = true }
+sha2 = { workspace = true }
