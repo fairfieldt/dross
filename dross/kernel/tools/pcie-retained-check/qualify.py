@@ -43,7 +43,7 @@ def main():
   if not ok:raise RuntimeError(f'{label}: qualification failed; see {path}')
  env=os.environ.copy();env['DROSS_PCIE_TEST_DTB']=str(a.dtb.resolve());env['DROSS_A64_INIT']=str(init)
  host=['cargo','test','--offline','--locked','--manifest-path',str(ROOT/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'host-cargo')]
- run('host',host+['--','--test-threads=1'],env,marker='40 passed; 0 failed; 0 ignored')
+ run('host',host+['--','--test-threads=1'],env,marker='64 passed; 0 failed; 0 ignored')
  # Actual source negative controls, never production changes or runtime knobs.
  control=work/'control';shutil.copytree(ROOT/'dross/kernel',control/'dross/kernel',ignore=shutil.ignore_patterns('target','__pycache__'))
  shutil.copytree(ROOT/'dross/abi',control/'dross/abi')
@@ -79,6 +79,24 @@ def main():
  run('control-renewed-budget',controlcmd+['initial_presweep_cost_is_bounded_and_uses_original_deadline','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
  controls[str(core.relative_to(control))+'-renewed-budget']=sha(core);core.write_text(core_text)
  run('presweep-cost',host+['initial_presweep_cost_is_bounded_and_uses_original_deadline','--','--test-threads=1','--nocapture'],env,marker='1 passed; 0 failed')
+ # Fault/control guards are qualification mutations only. They must expose a
+ # real reopen or late ACK, never a compiler error or enabled native profile.
+ fault=control/'dross/kernel/src/platform/aarch64/pcie_dma/fault.rs';fault_text=fault.read_text();needle='if s.closed||self.scope.poisoned(){return Err(Error::AccessDenied)}';assert fault_text.count(needle)==2
+ fault.write_text(fault_text.replace(needle,'if false && (s.closed||self.scope.poisoned()){return Err(Error::AccessDenied)}',1))
+ run('control-dart-reopen',controlcmd+['coupled_reentrant_fault_between_guard_and_each_initial_commit_never_reopens','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(fault.relative_to(control))]=sha(fault);fault.write_text(fault_text)
+ bindings=control/'dross/kernel/src/platform/aarch64/aic_bindings.rs';binding_text=bindings.read_text();needle='if let Some(g)=b.guard{if !g.live(){return Err(Error::AccessDenied)}';assert binding_text.count(needle)==1
+ bindings.write_text(binding_text.replace(needle,'if let Some(g)=b.guard{if false && !g.live(){return Err(Error::AccessDenied)}'))
+ run('control-late-ack',controlcmd+['aliased_late_ack_never_rearms_poisoned_future_guarded_binding','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(bindings.relative_to(control))]=sha(bindings);bindings.write_text(binding_text)
+ # Delaying publication until normal capture return must lose a CPU-unwind
+ # prefix and fail; this does not simulate native abort recovery.
+ fault_text=fault.read_text();start=fault_text.index('  let sampled_ns=s.io.now();');end=fault_text.index('\n pub fn evidence',start);body=fault_text[start:end]
+ body=body.replace('s.event=Some(Evidence{','let mut scratch_event=Some(Evidence{').replace('s.event.as_mut()','scratch_event.as_mut()')
+ body=body.replace('Self::block(&mut s);','s.event=scratch_event;Self::block(&mut s);')
+ fault.write_text(fault_text[:start]+body+fault_text[end:])
+ run('control-first-prefix',controlcmd+['preallocated_prefix_survives_cpu_unwind_before_capture_completion','--','--test-threads=1'],env,expected=101,marker='test result: FAILED. 0 passed; 1 failed')
+ controls[str(fault.relative_to(control))+'-delayed-prefix']=sha(fault);fault.write_text(fault_text)
  cargo=['cargo','check','--offline','--locked','--manifest-path',str(ROOT/'dross/Cargo.toml'),'-p','dross','--features','audit-test','--target-dir',str(work/'kernel-cargo')]
  run('a64',cargo+['--target','aarch64-unknown-none'],env)
  run('x86',cargo+['--target','x86_64-unknown-none'],env)
@@ -91,6 +109,6 @@ def main():
  after=freeze();changes=[p for p in before.keys()|after.keys() if before.get(p)!=after.get(p)]
  assert not changes and all(sha(Path(p))==v for p,v in inputs.items())
  (a.results/'sources.json').write_text(json.dumps(before,indent=2)+'\n')
- result={'passed':True,'root':str(ROOT),'work':str(work),'tool_sha256':sha(Path(__file__)),'sources_sha256':sha(a.results/'sources.json'),'source_count':len(before),'actual_depinfo_workspace_count':len(depinfo['workspace']),'depinfo_sha256':sha(a.results/'depinfo.json'),'source_changes':changes,'inputs':inputs,'commands':records,'control_sources':controls,'rv_init_sha256':sha(rvinit),'scope':'actual-source CPU table/owner/Account/bootstrap policy and cross typechecks only; no physical MMIO, endpoint DMA, IRQ delivery or stop proof'}
+ result={'passed':True,'root':str(ROOT),'work':str(work),'tool_sha256':sha(Path(__file__)),'sources_sha256':sha(a.results/'sources.json'),'source_count':len(before),'actual_depinfo_workspace_count':len(depinfo['workspace']),'depinfo_sha256':sha(a.results/'depinfo.json'),'source_changes':changes,'inputs':inputs,'commands':records,'control_sources':controls,'rv_init_sha256':sha(rvinit),'scope':'actual-source CPU policy/owner/Account/bootstrap plus preallocated fault/poison/AIC guard and host DAIF model;3arch checks only. No native fault delivery, endpoint DMA, timing/DAIF execution, cache coherency or runtime stop proof'}
  (a.results/'acceptance.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'passed':True,'acceptance':str(a.results/'acceptance.json')}))
 if __name__=='__main__':main()

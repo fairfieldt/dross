@@ -8,6 +8,7 @@ pub mod iommu { pub(crate) use crate::dart_groups::{pcie_available,reserve_pcie}
 pub use policy as core;
 #[path="../../../src/platform/aarch64/pcie_dma/owner.rs"]pub mod owner;
 #[path="../../../src/platform/aarch64/pcie_dma/trace.rs"]pub mod trace;
+#[path="../../../src/platform/aarch64/pcie_dma/fault.rs"]pub mod fault;
 #[path="../../../src/account.rs"]pub mod account;
 pub mod process{
  use alloc::sync::Arc;
@@ -45,3 +46,15 @@ include!(concat!(env!("OUT_DIR"),"/modules.rs"));
 
 include!(concat!(env!("OUT_DIR"),"/baseline.rs"));
 #[cfg(test)]mod diagnostic_tests;
+#[cfg(test)]mod allocation_probe{
+ use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell};
+ std::thread_local!{static ACTIVE:Cell<bool>=const{Cell::new(false)};static COUNT:Cell<usize>=const{Cell::new(0)};}
+ struct Probe;
+ unsafe impl GlobalAlloc for Probe{
+  unsafe fn alloc(&self,l:Layout)->*mut u8{let _=ACTIVE.try_with(|active|{if active.get(){COUNT.with(|c|c.set(c.get()+1))}});unsafe{System.alloc(l)}}
+  unsafe fn dealloc(&self,p:*mut u8,l:Layout){unsafe{System.dealloc(p,l)}}
+ }
+ #[global_allocator]static ALLOCATOR:Probe=Probe;
+ pub fn count(f:impl FnOnce())->usize{COUNT.with(|c|c.set(0));ACTIVE.with(|a|a.set(true));f();ACTIVE.with(|a|a.set(false));COUNT.with(Cell::get)}
+}
+#[cfg(test)]pub fn allocation_count(f:impl FnOnce())->usize{allocation_probe::count(f)}

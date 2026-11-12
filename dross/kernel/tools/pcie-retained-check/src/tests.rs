@@ -151,3 +151,5 @@ pub(crate) fn diagnostic_observed(d:&Arc<Mutex<Device>>)->(Vec<Register>,Vec<(Re
 pub(crate) fn late_setup(case:usize)->(Cpu,Arc<Mutex<Device>>,Arc<account::Account>){let(cpu,d,a)=diagnostic_setup(if case<2{2}else{0});d.lock().unwrap().late_case=Some(case);(cpu,d,a)}
 pub(crate) fn set_clock_step(d:&Arc<Mutex<Device>>,step:u64){d.lock().unwrap().clock_step=step}
 pub(crate) fn secondary_status(d:&Arc<Mutex<Device>>)->u32{d.lock().unwrap().config[&0][0x1c/4]}
+pub(crate) fn cpu_for(device:Arc<Mutex<Device>>,account:Arc<account::Account>)->Cpu{Cpu{device,account,next:0x800100000}}
+pub(crate) fn set_fault(device:&Arc<Mutex<Device>>,error:u32){device.lock().unwrap().dart[0x100/4]=error}

@@ -8,7 +8,7 @@ publication method, and records all commands and source identities. Native MMIO
 is replaced by a CPU backend. The hosted bootstrap uses ordinary RAM channel
 and resource doubles; it does not register a hardware group.
 
-The40 host tests include complete256-slot inventory, malformed status/graph
+The64 host tests include complete256-slot inventory, malformed status/graph
 and capability rejection, PA/aperture/table walks, actual Account retention,
 post-PTE error, owner death/close/fault, and reentrant close at the operation's
 last success. Seven generated negative controls must fail independently when
@@ -29,3 +29,6 @@ with exact cached before/after values even if subsequent probes reassert it.
 Per-manifest priming and budget renewal are rejected by generated controls.
 The cost fixture counts7936 additional model MMIO reads and15872 clock calls;
 its host CPU durations do not estimate native bus latency.
+The fault successor couples actual owner/policy/fault/AIC modules over the same register model. It covers pre-owner event, each initial commit boundary, post-PTE failure, exact Account retention, owner loss, aliased ACK and immutable first evidence. Removed commit poison and ACK live checks must fail. IRQ flags are a host model; AArch64 assembly is typechecked, not executed by this cohort.
+
+A CPU-unwind fixture requires the in-progress first prefix to be in preallocated custody before the next read. A generated late-publication control loses that prefix and must fail; native abort recovery/export is not inferred.
