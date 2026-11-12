@@ -64,6 +64,9 @@ pub struct Observed {
     pub stray: u64,
     pub refused: u64,
     pub mismatched: u64,
+    /// Expected traffic the router has nothing to route: client-withdrawal
+    /// broadcasts. Printed beside `stray` so the two read differently.
+    pub del_client: u64,
     /// The last frame the router left alone, so that a non-zero `stray` on a
     /// boot can be read as something rather than as a worry.
     pub last_stray: Option<router::Stray>,
@@ -109,6 +112,7 @@ impl Discovery {
         observed.stray = self.router.stray();
         observed.refused = self.router.refused();
         observed.mismatched = self.router.mismatched();
+        observed.del_client = self.router.del_client();
         observed.last_stray = self.router.last_stray();
         observed
     }
