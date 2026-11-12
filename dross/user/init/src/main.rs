@@ -374,7 +374,7 @@ fn main(boot: Handle) -> i32 {
             if let Some((listener, _)) = shutdown {
                 loop {
                     terminal_retained::drive(&b);
-                    terminal_observed::drive(&b);
+                    terminal_observed::drive(&mut b);
                     let mut request = [0u8; 4];
                     let deadline=if terminal_retained::active()||terminal_observed::active(){sys::after_ms(5)}else{dross_rt::FOREVER};
                     let result = sys::channel_read(listener, &mut request, &mut [], deadline);
@@ -383,7 +383,7 @@ fn main(boot: Handle) -> i32 {
                     let _ = sys::channel_write(listener, &status.to_le_bytes(), &[]);
                 }
             } else {
-                if terminal_retained::active()||terminal_observed::active(){loop {terminal_retained::drive(&b);terminal_observed::drive(&b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
+                if terminal_retained::active()||terminal_observed::active(){loop {terminal_retained::drive(&b);terminal_observed::drive(&mut b);dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(5));}}
                 let n = sys::notify_create().unwrap();
                 let _ = sys::notify_wait(n, dross_rt::FOREVER);
             }

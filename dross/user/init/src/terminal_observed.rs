@@ -47,7 +47,8 @@ struct Owner {
     epoch: Option<u64>,
     records: ManuallyDrop<Vec<Record>>,
     grants: ManuallyDrop<Vec<Grant>>,
-    resources: ManuallyDrop<Vec<Handle>>,
+    resources: ManuallyDrop<Option<Bootstrap>>,
+    resource_info: ManuallyDrop<Vec<[u64;6]>>,
 }
 static OWNER: dross_rt::Lock<Option<Owner>> = dross_rt::Lock::new(None);
 fn role(name: &str) -> Option<usize> {
@@ -114,7 +115,8 @@ pub fn initialize(b: &Bootstrap, conf: &str) {
             epoch: None,
             records: ManuallyDrop::new(Vec::new()),
             grants: ManuallyDrop::new(Vec::new()),
-            resources: ManuallyDrop::new(Vec::new()),
+            resources: ManuallyDrop::new(None),
+            resource_info: ManuallyDrop::new(Vec::new()),
         })
     });
 }
@@ -288,7 +290,7 @@ pub fn startup_finished(ok: bool) {
         }
     })
 }
-fn perform(o: &mut Owner, b: &Bootstrap, r: Request) -> Status {
+fn perform(o: &mut Owner, b: &mut Bootstrap, r: Request) -> Status {
     if o.epoch.is_some() {
         return Status::Busy;
     }
@@ -323,30 +325,39 @@ fn perform(o: &mut Owner, b: &Bootstrap, r: Request) -> Status {
     if seen != ALL || b.handles.len() > 512 {
         return Status::Unsupported;
     }
-    let mut copies = Vec::new();
-    if copies.try_reserve_exact(b.handles.len()).is_err() {
+    // Kernel bootstrap may contain unique, nonduplicable descriptor slots.
+    // Validate and reserve ALL metadata before moving any ownership. Inspecting
+    // OBJECT_INFO neither reads queued descriptors nor changes their rights.
+    let mut info = Vec::new();
+    if info.try_reserve_exact(b.handles.len()).is_err() {
+        powerd::restart::receipt(format_args!("observed-held: root inventory reserve failed; custody retained"));
         return Status::Failed;
     }
-    for (_, h) in &b.handles {
-        match sys::dup(*h, dross_rt::abi::rights::ALL) {
-            Ok(copy) => copies.push(copy),
-            Err(_) => {
-                for h in copies {
-                    let _ = sys::close(h);
-                }
-                return Status::Failed;
-            }
+    let mut nonduplicate=0;
+    for (index, (name, handle)) in b.handles.iter().enumerate() {
+        if b.handles[..index].iter().any(|(n,h)| n==name || h==handle) {
+            powerd::restart::receipt(format_args!("observed-held: root inventory alias refused name={name}; custody retained"));
+            return Status::Invalid;
         }
+        let mut words=[0u64;6];
+        if let Err(error)=sys::raw(dross_rt::abi::sys::OBJECT_INFO,[handle.0 as u64,words.as_mut_ptr()as u64,0,0,0,0]) {
+            powerd::restart::receipt(format_args!("observed-held: root inventory validation failed name={name} error={error:?}; custody retained"));
+            return Status::Failed;
+        }
+        if words[1] & dross_rt::abi::rights::DUPLICATE as u64 == 0 {nonduplicate+=1;}
+        info.push(words);
     }
     let now = sys::clock();
-    if now < last || !retained::current(r, now) {
-        for h in copies {
-            let _ = sys::close(h);
-        }
-        return Status::TimedOut;
-    }
-    o.resources = ManuallyDrop::new(copies);
+    if now < last || !retained::current(r, now) { return Status::TimedOut; }
+    let slots=info.len();
+    // Irreversible before the first ownership move. No allocation, close,
+    // descriptor read, right change or fallible operation lies between this
+    // commitment and retaining the complete original named bootstrap inventory.
+    // Every later outcome returns only to drive's retained terminal branch.
     o.epoch = Some(r.epoch);
+    o.resource_info = ManuallyDrop::new(info);
+    o.resources = ManuallyDrop::new(Some(core::mem::replace(b,Bootstrap{handles:Vec::new(),values:Vec::new()})));
+    powerd::restart::receipt(format_args!("observed-held: original root inventory retained slots={slots} nonduplicable={nonduplicate}; descriptors unopened, rights unchanged"));
     powerd::restart::receipt(format_args!(
         "observed-held: commit epoch={} records=14 live=12; custody retained before AGX IPC",
         r.epoch
@@ -365,7 +376,7 @@ fn perform(o: &mut Owner, b: &Bootstrap, r: Request) -> Status {
         Err(_) => Status::Failed,
     }
 }
-pub fn drive(b: &Bootstrap) {
+pub fn drive(b: &mut Bootstrap) {
     OWNER.with(|owner| {
         let Some(o) = owner else { return };
         if o.epoch.is_none() {

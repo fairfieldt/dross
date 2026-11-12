@@ -40,6 +40,8 @@ def main():
  lines=[b'production-init: observed-held: commit epoch=1 records=14 live=12; custody retained before AGX IPC',b'production-init: observed-held: validated AGX acknowledgement epoch=1 status=CustodySealed; no stop proof',b'power-terminalcheck: terminal client: Ok(Reply { epoch: 1, status: ResetHeld }); all custody retained']
  capture={'passed':True,'decoded':{'integrity_passed':True}}
  assert q.receipts(b'\n'.join(lines),capture)['passed'];checks.append('matching ordered custody receipts')
+ native=b'\n'.join((b'6,'+str(i).encode()+b',7934194,-;'+line.replace(b'production-init:',b'init:'))for i,line in enumerate(lines))
+ assert q.receipts(native,capture)['passed'];checks.append('actual native init name and dev-kmsg frames')
  for name,plain,transport in [('missing seal',b'\n'.join([lines[0],lines[2]]),capture),('wrong epoch',b'\n'.join(lines).replace(b'epoch=1 status',b'epoch=2 status'),capture),('duplicate',b'\n'.join(lines+lines),capture),('reordered',b'\n'.join(lines[::-1]),capture),('partial',b'\n'.join(lines),{'passed':False}),('invalid gzip',b'\n'.join(lines),{'passed':True,'decoded':{'integrity_passed':False}})]:
   assert not q.receipts(plain,transport)['passed'],name;checks.append(name)
  assert q.DATA==original

@@ -203,6 +203,23 @@ fn main(boot: Handle) -> i32 {
         let image=if name=="powerd" && matches!(case,"malformed-supervisor"|"supervisor-peer-loss") {own}else{b.handle(&alloc::format!("module/{name}")).unwrap()};
         seed=seed.handle(&alloc::format!("module/{name}"),sys::dup(image,rights::ALL).unwrap());
     }
+    let sio_peer=if case=="native-root-custody" {
+        let (sender,receiver)=sys::channel_create().unwrap();
+        let root=sys::dup(receiver,rights::READ|rights::WAIT|rights::TRANSFER).unwrap();
+        sys::close(receiver).unwrap();
+        assert_eq!(sys::dup(root,rights::ALL),Err(Error::AccessDenied));
+        // The real SIO outer descriptor's exact rights, with an unread payload.
+        send(sender,b"CPU-only queued descriptor; must remain unopened");
+        seed=seed.handle("hardware/apple-sio-admac-deny",root);
+        // Exact cold-deny outer resource rights; ordinary Notify substitutes
+        // the object kind only. No cold-deny/SIO command or MMIO is possible.
+        let all=sys::notify_create().unwrap();
+        let cold=sys::dup(all,rights::READ|rights::WRITE|rights::TRANSFER).unwrap();
+        sys::close(all).unwrap();
+        assert_eq!(sys::dup(cold,rights::ALL),Err(Error::AccessDenied));
+        seed=seed.handle("hardware/apple-pcie-cold-deny",cold);
+        Some(sender)
+    }else{None};
     if case=="extra-module" {seed=seed.handle("module/forbidden",sys::dup(own,rights::ALL).unwrap());}
     // CPU-only substitutions use ordinary Notify handles, never MMIO authority.
     for name in ["apple-watchdog","apple-usb-1-mmio","apple-usb-1-irq","apple-usb-1-dma","apple-smc-sram","apple-mtp-asc","apple-mtp-mailbox","apple-mtp-dockirq","apple-mtp-fifo","apple-mtp-dma","apple-mtp-irq"] {
@@ -237,11 +254,21 @@ fn main(boot: Handle) -> i32 {
         let log=text(sys::unix_image(system,"/tmp/observed.log").unwrap());
         let committed=!matches!(case,"owner-death"|"readiness-bad"|"checked-exit-failure"|"malformed-supervisor"|"supervisor-peer-loss");
         assert_eq!(log.contains("observed-held: commit epoch=1 records=14 live=12"),committed);
-        let success=case=="held";
+        let success=matches!(case,"held"|"native-root-custody");
         assert_eq!(log.contains("observed-held: validated AGX acknowledgement epoch=1 status=CustodySealed"),success);
         assert_eq!(log.contains("status: ResetHeld"),success);
         assert!(!log.contains("fixed SMC request eligible"));
+        if case=="native-root-custody" {
+            assert!(log.contains("nonduplicable=2; descriptors unopened, rights unchanged"));
+            assert!(log.contains("status: ResetHeld"));
+            dross_rt::println!("observed CPU: exact nonduplicable SIO/cold-deny rights retained; original slots moved before actual AGX seal");
+        }
         dross_rt::println!("observed CPU: actual kmsg snapshot {} bytes; retained commit={committed} matching seal={success}",log.len());
+    }
+    if let Some(peer)=sio_peer {
+        let mut info=[0u64;6];
+        sys::raw(dross_rt::abi::sys::OBJECT_INFO,[peer.0 as u64,info.as_mut_ptr()as u64,0,0,0,0]).unwrap();
+        assert_eq!(sys::channel_write(peer,b"custody remains live",&[]),Ok(()));
     }
     assert_eq!(sys::process_wait(init,0),Err(Error::TimedOut));
     dross_rt::println!("observed CPU: {case} PASS; actual init/Unix/broker/powerd/requester/AGX endpoint; hardware substituted; no reset or global census proof");
