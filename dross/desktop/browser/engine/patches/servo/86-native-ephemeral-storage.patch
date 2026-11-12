@@ -1,0 +1,109 @@
+--- a/components/storage/client_storage.rs
++++ b/components/storage/client_storage.rs
+@@ -684,33 +684,43 @@
+ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+     fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> ClientStorageThreadHandle {
+         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
++        // Native embedders without a profile have no ambient /tmp authority.
++        // Use the existing real SQLite memory engine; explicit profiles keep I/O.
+         let mut temp_dir: Option<tempfile::TempDir> = None;
+-        let base_dir = config_dir
+-            .unwrap_or_else(|| {
+-                let tmp_dir = tempfile::tempdir().unwrap();
+-                let path = tmp_dir.path().to_path_buf();
+-                temp_dir = Some(tmp_dir);
+-                path
+-            })
+-            .join("clientstorage");
+-        let storage_dir = if temporary_storage {
+-            let unique_id = uuid::Uuid::new_v4().to_string();
+-            base_dir.join("temporary").join(unique_id)
++        let storage_dir = if cfg!(target_os = "dross") && config_dir.is_none() {
++            None
+         } else {
+-            base_dir.join("default_v1")
++            let base_dir = config_dir
++                .unwrap_or_else(|| {
++                    let tmp_dir = tempfile::tempdir().unwrap();
++                    let path = tmp_dir.path().to_path_buf();
++                    temp_dir = Some(tmp_dir);
++                    path
++                })
++                .join("clientstorage");
++            let storage_dir = if temporary_storage {
++                let unique_id = uuid::Uuid::new_v4().to_string();
++                base_dir.join("temporary").join(unique_id)
++            } else {
++                base_dir.join("default_v1")
++            };
++            std::fs::create_dir_all(&storage_dir)
++                .expect("Failed to create ClientStorage storage directory");
++            Some(storage_dir)
+         };
+-        std::fs::create_dir_all(&storage_dir)
+-            .expect("Failed to create ClientStorage storage directory");
+         let sender_clone = generic_sender.clone();
+         thread::Builder::new()
+             .name("ClientStorageThread".to_owned())
+             .spawn(move || {
+                 // Keep temp_dir alive while the thread runs.
+                 let _ = temp_dir;
+-                let engine = SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
+-                    log_persistence_failure!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
+-                    SqliteEngine::memory().unwrap()
+-                });
++                let engine = match storage_dir {
++                    Some(storage_dir) => SqliteEngine::new(storage_dir).unwrap_or_else(|error| {
++                        log_persistence_failure!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
++                        SqliteEngine::memory().unwrap()
++                    }),
++                    None => SqliteEngine::memory().expect("Native ephemeral ClientStorage SQLite"),
++                };
+                 ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
+             })
+             .expect("Thread spawning failed");
+--- a/components/storage/cache_storage.rs
++++ b/components/storage/cache_storage.rs
+@@ -207,22 +207,26 @@
+     fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> CacheStorageThreadHandle {
+         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+         let mut temp_dir: Option<tempfile::TempDir> = None;
+-        let base_dir = config_dir
+-            .unwrap_or_else(|| {
+-                let tmp_dir = tempfile::tempdir().unwrap();
+-                let path = tmp_dir.path().to_path_buf();
+-                temp_dir = Some(tmp_dir);
+-                path
+-            })
+-            .join("cachestorage");
+-        let storage_dir = if temporary_storage {
+-            let unique_id = uuid::Uuid::new_v4().to_string();
+-            base_dir.join("temporary").join(unique_id)
+-        } else {
+-            base_dir.join("default_v1")
+-        };
+-        std::fs::create_dir_all(&storage_dir)
+-            .expect("Failed to create CacheStorage storage directory");
++        // This upstream cache engine is memory-backed. A native no-profile
++        // embedder must not create unused directories through ambient /tmp.
++        if !(cfg!(target_os = "dross") && config_dir.is_none()) {
++            let base_dir = config_dir
++                .unwrap_or_else(|| {
++                    let tmp_dir = tempfile::tempdir().unwrap();
++                    let path = tmp_dir.path().to_path_buf();
++                    temp_dir = Some(tmp_dir);
++                    path
++                })
++                .join("cachestorage");
++            let storage_dir = if temporary_storage {
++                let unique_id = uuid::Uuid::new_v4().to_string();
++                base_dir.join("temporary").join(unique_id)
++            } else {
++                base_dir.join("default_v1")
++            };
++            std::fs::create_dir_all(&storage_dir)
++                .expect("Failed to create CacheStorage storage directory");
++        }
+         let sender_clone = generic_sender.clone();
+         thread::Builder::new()
+             .name("CacheStorageThread".to_owned())

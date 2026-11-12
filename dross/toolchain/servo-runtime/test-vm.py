@@ -91,7 +91,9 @@ def main():
                      'native-supervisor: child exit=0 faults=4 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
     if args.servo:
-        required += ['servo-cohort: local HTML/DOM/JavaScript/layout/native-GL pixels passed --software',
+        required += ['servo-cohort: SQLite denied without a delegated namespace',
+                     'servo-cohort: actual ephemeral SQL query passed; file-backed open denied',
+                     'servo-cohort: local HTML/DOM/JavaScript/layout/native-GL pixels passed --software',
                      'servo-cohort: clean engine/context/fault shutdown PASS --software',
                      'native-supervisor: child exit=0 faults=0 failure=None',
                      'oscar-native-supervisor exited with Ok(0)']
@@ -118,12 +120,16 @@ def main():
     output = bytearray()
     started = time.monotonic()
     timed_out = early_failure = False
+    failure_at = None
     with subprocess.Popen(command, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as child, (out/'serial.log').open('wb') as log:
         selector = selectors.DefaultSelector()
         selector.register(child.stdout, selectors.EVENT_READ)
         try:
             while True:
+                if failure_at is not None and time.monotonic()-failure_at >= 1:
+                    child.terminate()
+                    break
                 if time.monotonic()-started >= 60:
                     timed_out = True
                     child.kill()
@@ -140,8 +146,8 @@ def main():
                 log.flush()
                 if any(text in output for text in [b'panic on cpu', b'panicked at', b'checks FAILED']):
                     early_failure = True
-                    child.terminate()
-                    break
+                    if failure_at is None:
+                        failure_at = time.monotonic()
             code = child.wait(timeout=3)
         finally:
             if child.poll() is None:

@@ -21,7 +21,11 @@ struct Namespace {
     cwd: String,
     temporary: String,
 }
-static NAMESPACE: OnceLock<Namespace> = OnceLock::new();
+enum Backend {
+    Files(Namespace),
+    Ephemeral,
+}
+static BACKEND: OnceLock<Backend> = OnceLock::new();
 
 unsafe extern "C" {
     fn dross_host_walltime(seconds: *mut u64, nanos: *mut u32) -> bool;
@@ -32,7 +36,10 @@ fn deadline() -> Deadline {
     Deadline::from_now(NativeDuration::from_millis(RPC_TIMEOUT_MS))
 }
 fn namespace() -> Result<&'static Namespace, c_int> {
-    NAMESPACE.get().ok_or(ffi::SQLITE_CANTOPEN)
+    match BACKEND.get() {
+        Some(Backend::Files(namespace)) => Ok(namespace),
+        _ => Err(ffi::SQLITE_CANTOPEN),
+    }
 }
 fn root() -> Result<MutexGuard<'static, Directory>, c_int> {
     namespace()?.root.lock().map_err(|_| ffi::SQLITE_IOERR)
@@ -56,7 +63,7 @@ fn julian_millis() -> Option<i64> {
 }
 
 pub(crate) fn initialize(mut config: Config) -> Result<(), InitError> {
-    if NAMESPACE.get().is_some() {
+    if BACKEND.get().is_some() {
         return Err(InitError::AlreadyInitialized);
     }
     let cwd = config
@@ -80,6 +87,22 @@ pub(crate) fn initialize(mut config: Config) -> Result<(), InitError> {
             return Err(InitError::Files(FileError::NotDirectory));
         }
     }
+    check_environment()?;
+    BACKEND
+        .set(Backend::Files(Namespace {
+            root: Mutex::new(config.files),
+            cwd,
+            temporary,
+        }))
+        .map_err(|_| InitError::AlreadyInitialized)?;
+    let result = unsafe { ffi::sqlite3_initialize() };
+    if result != ffi::SQLITE_OK {
+        return Err(InitError::Sqlite(result));
+    }
+    Ok(())
+}
+
+fn check_environment() -> Result<(), InitError> {
     if !dross_host::has_wall_clock() || julian_millis().is_none() {
         return Err(InitError::NoWallClock);
     }
@@ -92,17 +115,15 @@ pub(crate) fn initialize(mut config: Config) -> Result<(), InitError> {
     {
         return Err(InitError::WrongSqliteConfiguration);
     }
-    NAMESPACE
-        .set(Namespace {
-            root: Mutex::new(config.files),
-            cwd,
-            temporary,
-        })
-        .map_err(|_| InitError::AlreadyInitialized)?;
+    Ok(())
+}
+
+pub(crate) fn initialize_ephemeral() -> Result<(), InitError> {
+    if BACKEND.get().is_some() { return Err(InitError::AlreadyInitialized); }
+    check_environment()?;
+    BACKEND.set(Backend::Ephemeral).map_err(|_| InitError::AlreadyInitialized)?;
     let result = unsafe { ffi::sqlite3_initialize() };
-    if result != ffi::SQLITE_OK {
-        return Err(InitError::Sqlite(result));
-    }
+    if result != ffi::SQLITE_OK { return Err(InitError::Sqlite(result)); }
     Ok(())
 }
 
@@ -1162,7 +1183,7 @@ static VFS: StaticVfs = StaticVfs(UnsafeCell::new(ffi::sqlite3_vfs {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_os_init() -> c_int {
-    if namespace().is_err() {
+    if BACKEND.get().is_none() {
         return ffi::SQLITE_CANTOPEN;
     }
     unsafe { ffi::sqlite3_vfs_register(VFS.0.get(), 1) }

@@ -42,6 +42,23 @@ fn main() {
     assert_eq!(unsafe { dross_sqlite::ffi::sqlite3_initialize() },
                dross_sqlite::ffi::SQLITE_CANTOPEN);
     println!("servo-cohort: SQLite denied without a delegated namespace");
+    dross_sqlite::initialize_ephemeral().expect("explicit ephemeral SQLite backend");
+    unsafe {
+        use dross_sqlite::ffi as sql;
+        let mut db = std::ptr::null_mut();
+        assert_eq!(sql::sqlite3_open(c":memory:".as_ptr(), &mut db), sql::SQLITE_OK);
+        let mut statement = std::ptr::null_mut();
+        assert_eq!(sql::sqlite3_prepare_v2(db, c"SELECT 6 * 7".as_ptr(), -1,
+                    &mut statement, std::ptr::null_mut()), sql::SQLITE_OK);
+        assert_eq!(sql::sqlite3_step(statement), sql::SQLITE_ROW);
+        assert_eq!(sql::sqlite3_column_int(statement, 0), 42);
+        assert_eq!(sql::sqlite3_finalize(statement), sql::SQLITE_OK);
+        assert_eq!(sql::sqlite3_close(db), sql::SQLITE_OK);
+        let mut denied = std::ptr::null_mut();
+        assert_eq!(sql::sqlite3_open(c"/profile/denied.sqlite3".as_ptr(), &mut denied), sql::SQLITE_CANTOPEN);
+        assert_eq!(sql::sqlite3_close(denied), sql::SQLITE_OK);
+    }
+    println!("servo-cohort: actual ephemeral SQL query passed; file-backed open denied");
     let context = Rc::new(match mode.as_str() {
         "--software" => context::NativeRenderingContext::software(PhysicalSize::new(128, 96)),
         "--hardware" => {

@@ -28,7 +28,9 @@ home; a bare archive cache is insufficient without its Cargo registry index.
 four-CPU AArch64 guest. Add `--servo SERVO_ELF --supervisor SUPERVISOR_ELF` to
 run the real page as a supervised child with the explicit `--software` argument.
 No files, network or GPU capabilities are delegated in that mode. The real
-SQLite VFS must reject initialization without an explicitly configured namespace.
+SQLite VFS first rejects unconfigured initialization, then the fixture explicitly
+enables memory-only SQL and verifies that file-backed opens still fail. Native
+no-profile storage uses Servo's existing memory engines without ambient /tmp.
 Persistent SQLite storage requires a qualified Files service and is not covered
 by this cohort. Font-free local content is the initial acceptance target.
 

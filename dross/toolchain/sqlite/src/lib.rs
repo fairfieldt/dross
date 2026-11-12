@@ -48,3 +48,11 @@ pub fn initialize(config: Config) -> Result<(), InitError> {
     dross_c_runtime::link();
     vfs::initialize(config)
 }
+
+/// Enable real SQLite in-memory databases without delegating any file namespace.
+/// Every filename operation still fails; configuration is fixed for process life.
+/// Persistent profiles must use `initialize` with an explicit Directory instead.
+pub fn initialize_ephemeral() -> Result<(), InitError> {
+    dross_c_runtime::link();
+    vfs::initialize_ephemeral()
+}
