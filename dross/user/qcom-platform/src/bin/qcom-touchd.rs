@@ -37,9 +37,9 @@ fn run(boot: Bootstrap) -> Result<(), Error> {
     let mut sequence = 1u64;
     let mut time = seed.time_ns;
     let until = sys::clock()
-        .checked_add(2_000_000_000)
+        .checked_add(4_000_000_000)
         .ok_or(Error::InvalidArgs)?;
-    for _ in 0..160 {
+    for _ in 0..320 {
         if sys::clock() >= until {
             break;
         }

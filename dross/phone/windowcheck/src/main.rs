@@ -2,6 +2,8 @@
 //! The separate windowd process receives the sole GPU/display authority.
 extern crate alloc;
 mod touch;
+#[path = "../../../user/qcom-platform/src/touch_cue.rs"]
+mod touch_cue;
 #[cfg(all(target_os = "dross", target_arch = "aarch64"))]
 fn main() {
     dross_c_runtime::link();
@@ -126,7 +128,7 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     )
     .map_err(native)?;
     let mut a =
-        core::mem::ManuallyDrop::new(Window::open(client1, 320, 240, "Notes").map_err(native)?);
+        core::mem::ManuallyDrop::new(Window::open(client1, 720, 1600, "Touch").map_err(native)?);
     let mut b =
         core::mem::ManuallyDrop::new(Window::open(client2, 160, 96, "Terminal").map_err(native)?);
     let mut pending = [false; 2];
@@ -135,6 +137,11 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     let (mut pointer_down, mut pointer_move, mut pointer_up, mut touch_cancel) =
         (0u32, 0u32, 0u32, 0u32);
     let mut primary_down = false;
+    let mut marker = None;
+    let mut cue = vec![0u32; 720 * 1600];
+    touch_cue::Layout::new(720, 1600, 720, 0, (cue.len() * 4) as u64)
+        .ok_or_else(|| anyhow!("touch window layout"))?
+        .paint(|at, pixel| cue[at] = pixel);
     let mut touch_worker = None;
     let mut bridge = touch::Bridge::default();
     let mut pending_cancel = None;
@@ -179,12 +186,12 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
     let outcome = (|| -> anyhow::Result<()> {
         while std::time::Instant::now() < until {
             for (index, window, width, height, color) in [
-                (0, &mut *a, 320usize, 240usize, 0x2468ac),
+                (0, &mut *a, 720usize, 1600usize, 0x2468ac),
                 (1, &mut *b, 160, 96, 0xb86b32),
             ] {
                 loop {
                     match window.poll(0) {
-                        Ok(Some(Event::Input(Input::Pointer { down, .. }))) => {
+                        Ok(Some(Event::Input(Input::Pointer { x, y, down }))) => {
                             if down && !primary_down {
                                 pointer_down += 1;
                             } else if !down && primary_down {
@@ -193,6 +200,7 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                                 pointer_move += 1;
                             }
                             primary_down = down;
+                            marker = Some((index, x, y, down));
                         }
                         Ok(Some(Event::Input(Input::Touch {
                             phase: oscar_desktop::protocol::TouchPhase::Cancel,
@@ -200,6 +208,7 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                         }))) => {
                             touch_cancel += 1;
                             primary_down = false;
+                            marker = None;
                         }
                         Ok(Some(Event::Resized { .. })) => {
                             return Err(anyhow!("unexpected resize"));
@@ -216,15 +225,43 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                         bytes >= (width * height * 4) as u64,
                         "short actual shared-window memory"
                     );
-                    for y in 0..height {
-                        for x in 0..width {
-                            let pixel = if (x / 16 + y / 16 + frame / 4) & 1 == 0 {
-                                color
-                            } else {
-                                0xe0d090
-                            };
-                            unsafe {
-                                at.cast::<u32>().add(y * width + x).write_volatile(pixel);
+                    if index == 0 {
+                        // The controller paints ordinary shared window memory.
+                        // The separate compositor snapshots it for the GPU.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                cue.as_ptr(),
+                                at.cast::<u32>(),
+                                cue.len(),
+                            );
+                        }
+                    } else {
+                        for y in 0..height {
+                            for x in 0..width {
+                                let pixel = if (x / 16 + y / 16 + frame / 4) & 1 == 0 {
+                                    color
+                                } else {
+                                    0xe0d090
+                                };
+                                unsafe {
+                                    at.cast::<u32>().add(y * width + x).write_volatile(pixel);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((window, x, y, down)) = marker.filter(|m| m.0 == index) {
+                        let _ = window;
+                        for yy in
+                            (y.saturating_sub(14)).max(0)..(y.saturating_add(15)).min(height as i32)
+                        {
+                            for xx in (x.saturating_sub(14)).max(0)
+                                ..(x.saturating_add(15)).min(width as i32)
+                            {
+                                unsafe {
+                                    at.cast::<u32>()
+                                        .add(yy as usize * width + xx as usize)
+                                        .write_volatile(if down { 0x1040ff } else { 0x20a0ff });
+                                }
                             }
                         }
                     }
@@ -262,7 +299,7 @@ fn run(boot: dross_rt::bootstrap::Bootstrap) -> anyhow::Result<()> {
                         )
                         .map_err(native)?;
                         touch_worker = Some(worker);
-                        until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        until = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     }
                     Err(dross_rt::Error::ShouldWait | dross_rt::Error::TimedOut) => {}
                     Err(e) => return Err(native(e)),
