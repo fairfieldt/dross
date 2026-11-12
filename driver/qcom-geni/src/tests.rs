@@ -139,6 +139,50 @@ fn absent_firmware_or_a_live_dma_owner_cannot_cause_any_register_write() {
     }
 }
 #[test]
+fn fifo_mode_selection_clears_leftover_dma_and_gsi_as_linux_then_attach_works() {
+    for (dma, gsi) in [(0x5, 0), (0, 0xf), (0x1, 0x3), (0, 0)] {
+        let mut h = Hardware::ready();
+        h.registers.insert(reg::DMA_MODE, dma);
+        h.registers.insert(reg::GSI_EVENTS, gsi);
+        let h = Rc::new(RefCell::new(h));
+        let mut io = Io(h.clone());
+        // attach alone keeps refusing a leftover setting, without writes
+        if dma | gsi != 0 {
+            assert!(Controller::attach_powered(io.clone(), 19_200_000).is_err());
+            assert!(h.borrow().writes.is_empty());
+        }
+        let after = i2c::select_fifo_mode(&mut io).unwrap();
+        assert!(!after.dma_mode && after.gsi_events == 0);
+        let writes = h.borrow().writes.clone();
+        let mut expected = Vec::new();
+        if dma & 1 != 0 {
+            expected.push((reg::DMA_MODE, dma & !1)); // other bits kept, as geni_se_io_set_mode
+        }
+        if gsi != 0 {
+            expected.push((reg::GSI_EVENTS, 0));
+        }
+        assert_eq!(writes, expected);
+        assert!(Controller::attach_powered(io, 19_200_000).is_ok());
+    }
+}
+#[test]
+fn fifo_mode_selection_refuses_wrong_protocol_gpi_only_or_busy_engine_without_writes() {
+    for (offset, value, error) in [
+        (reg::FW_REVISION, 2 << 8, Error::Unsupported),
+        (reg::FW_REVISION, 0, Error::Unsupported),
+        (reg::IF_DISABLE, 1, Error::Unsupported),
+        (reg::STATUS, 1, Error::Busy),
+        (reg::STATUS, 1 << 12, Error::Busy),
+    ] {
+        let mut h = Hardware::ready();
+        h.registers.insert(offset, value);
+        h.registers.insert(reg::DMA_MODE, 1);
+        let h = Rc::new(RefCell::new(h));
+        assert_eq!(i2c::select_fifo_mode(&mut Io(h.clone())).err(), Some(error));
+        assert!(h.borrow().writes.is_empty());
+    }
+}
+#[test]
 fn nack_and_arbitration_are_not_retried_or_masked_as_success() {
     for error in [Error::Nack, Error::Arbitration] {
         let (mut c, h) = controller();

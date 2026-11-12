@@ -70,6 +70,36 @@ pub fn inventory<R: Registers>(io: &R) -> Result<Inventory> {
     })
 }
 
+/// Linux v6.12 i2c-qcom-geni.c probe refuses only a protocol other than I2C,
+/// and a disabled FIFO interface means GPI DMA; otherwise geni_se_init ->
+/// geni_se_io_set_mode (qcom-geni-se.c) clears SE_GENI_DMA_MODE_EN bit 0 and
+/// writes SE_GSI_EVENT_EN = 0 before FIFO use. This does the same for an
+/// engine the caller owns exclusively, refusing (without writes) a wrong
+/// protocol, a disabled FIFO interface or a busy engine, and checks both
+/// fields read back clear. `attach_powered` keeps refusing leftover DMA/GSI
+/// settings, so only a caller that calls this first accepts them.
+pub fn select_fifo_mode<R: Registers>(io: &mut R) -> Result<Inventory> {
+    let state = inventory(io)?;
+    if state.protocol != 3 || state.fifo_disabled {
+        return Err(Error::Unsupported);
+    }
+    if state.primary_active || state.secondary_active {
+        return Err(Error::Busy);
+    }
+    if state.dma_mode {
+        let value = io.read32(reg::DMA_MODE)?;
+        io.write32(reg::DMA_MODE, value & !1)?;
+    }
+    if state.gsi_events != 0 {
+        io.write32(reg::GSI_EVENTS, 0)?;
+    }
+    let after = inventory(io)?;
+    if after.dma_mode || after.gsi_events != 0 {
+        return Err(Error::Busy);
+    }
+    Ok(after)
+}
+
 /// The actual initialized FIFO protocol state. Only successful attach creates
 /// it; moving it into a guarded session does not repeat any hardware setup.
 pub struct ControllerState {
