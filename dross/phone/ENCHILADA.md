@@ -115,9 +115,17 @@ The first cold probe used the wrong GPIO88 tile and stopped at its VIO latch
 readback (`touch-cold-1/`). A deferred SError followed on return from syscall120;
 no PDT or sensor identity was read. Authorized Android ADB returned after 22.45 seconds.
 The source mismatch was found before a retry. Corrected source/oracles and a
-read-only inventory of all five v2 pin pages must pass before another cold boot.
-The AVDD request is the actual DT value of 3,008,000 µV. Touch contacts and sensor
-identity remain unverified.
+read-only inventory of all five v2 pin pages passed (`touch-v2-telemetry-1/`):
+GPIO49/50/88/99 CTL1, GPIO125 CTL0, all IO0 and INTR_CFG2. The interrupt/direct
+routing enable bits are clear. Authorized ADB returned after 40.86 seconds.
+
+The corrected cold boot then passed (`touch-cold-2/`). Ten actual RPMh
+acknowledgements, the fixed GPIO/reset sequence and kernel-private PIO reads
+produced Synaptics product `S3706B`, F01 status81 and page0 F34/F01/F12 descriptors.
+The healthy profile5 lease, checker exit0 and automatic authorized ADB return
+after 40.06 seconds passed. The AVDD request is the actual DT value of 3,008,000 µV.
+This establishes sensor identity and transport; F12 contact decoding, a touch
+input service and physical touch-to-compositor delivery remain unverified.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
