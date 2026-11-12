@@ -25,6 +25,7 @@ struct Io {
     reads: BTreeMap<u32, usize>,
     pairs: usize,
     reply_attempts: BTreeMap<u64, usize>,
+    watched: Vec<u32>,
 }
 impl Io {
     fn new() -> Self {
@@ -41,6 +42,7 @@ impl Io {
             reads: BTreeMap::new(),
             pairs: 0,
             reply_attempts: BTreeMap::new(),
+            watched: Vec::new(),
         }
     }
     fn input(&mut self, server: u32, incoming: Incoming) {
@@ -71,6 +73,9 @@ impl Transport<Memory> for Io {
         self.next += 2;
         self.pairs += 1;
         Ok((Endpoint(self.next - 1), Endpoint(self.next)))
+    }
+    fn watch(&mut self, endpoint: &Endpoint) {
+        self.watched.push(endpoint.0);
     }
     fn receive(&mut self, endpoint: &Endpoint) -> Result<Option<Incoming>, Errno> {
         *self.reads.entry(endpoint.0).or_default() += 1;
@@ -154,6 +159,24 @@ fn drive(b: &mut Broker<Cpu, Io>, now: u64) {
     }
 }
 
+#[test]
+fn every_endpoint_is_watched_and_pending_work_tracks_unsent_replies() {
+    let (mut b, _) = setup();
+    assert_eq!(b.io.watched, [1]);
+    assert!(!b.has_pending_work());
+    let (_, server) = child(&mut b);
+    assert_eq!(b.io.watched, [1, server]);
+    assert!(!b.has_pending_work());
+    b.io.busy_reply.insert(7);
+    b.io.call(server, 7, Request::SyncCreate { signaled: true });
+    drive(&mut b, 0);
+    assert!(b.io.replies.iter().all(|r| r.request_id != 7));
+    assert!(b.has_pending_work());
+    b.io.busy_reply.clear();
+    drive(&mut b, 0);
+    assert!(b.io.replies.iter().any(|r| r.request_id == 7));
+    assert!(!b.has_pending_work());
+}
 #[test]
 fn exact_connect_is_separate_from_agx_and_rejects_padding_or_capabilities() {
     assert!(is_connect(&[11, 0, 0, 0, 0, 0, 0, 0], 0));
