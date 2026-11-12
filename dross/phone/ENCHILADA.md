@@ -69,7 +69,11 @@ transfer. Remaining startup prerequisites and router behavior need source review
 The fixed domain locator subsequently received and answered one real QMI query,
 but TFTP requests and WLFW remained absent (`wlfw-locator-1/`). That cohort did
 not capture the requested service, so it does not prove the WLAN loader gate
-was satisfied. Cached query diagnostics are the next test.
+was satisfied. The bounded hex-name diagnostic identified the query as
+`tms/pddump_disabled` (`wlfw-locator-prefix-1/`). The exact OEM JSNs contain no
+mapping for this name, so the source-matching empty reply stays unchanged. No
+firmware request or WLFW45 arrived; the next unmet startup dependency remains
+under investigation. Authorized ADB returned after 40.59 seconds.
 
 Complete stable read-only namespace pages identify the inherited
 UFS route and unused bank3 while preserving the display's VMID3 state
@@ -100,12 +104,20 @@ unverified on the phone. Audio has source-qualified protocol/pin/rail plans but
 no physical operation yet.
 
 Read-only follow-up verified the actual enabled Synaptics metadata and both
-bank0/current-selected DFS snapshots as 19.2 MHz (`touch-telemetry-2/`). All five
-pin CTL/IO pairs were captured. The bus pins, enable line and reset line are
-inactive, so peripheral operation needs the source-qualified cold pin/power/reset
-sequence. The deferred AVDD request was corrected to the actual DT value of
-3,008,000 µV; neither test applied analog votes. No sensor or input claim follows
-from these clock/metadata checks.
+bank0/current-selected DFS snapshots as 19.2 MHz (`touch-telemetry-2/`).
+The GPIO49/50/99 readings are valid. The GPIO88/125 addresses were taken from
+the non-v2 pinctrl driver and do not describe those pins on this phone; their
+previous readings establish nothing about sensor power or attention state.
+The actual FDT selects `qcom,sdm845-pinctrl-v2`. In the exact matching R11
+source, GPIO88 and 125 are EAST at 0x03558000 and 0x0357d000, respectively.
+
+The first cold probe used the wrong GPIO88 tile and stopped at its VIO latch
+readback (`touch-cold-1/`). A deferred SError followed on return from syscall120;
+no PDT or sensor identity was read. Authorized Android ADB returned after 22.45 seconds.
+The source mismatch was found before a retry. Corrected source/oracles and a
+read-only inventory of all five v2 pin pages must pass before another cold boot.
+The AVDD request is the actual DT value of 3,008,000 µV. Touch contacts and sensor
+identity remain unverified.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 
