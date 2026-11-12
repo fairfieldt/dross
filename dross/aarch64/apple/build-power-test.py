@@ -4,7 +4,7 @@
 The graph is init, apple-watchdog, apple-smc and powerd. After `run.py --runtime N` seconds the session watchdog
 reports done; init finishes the disks and asks powerd for the action. If the machine is still running, init's kernel
 fallback holds for 30 s and resets through the watchdog, so a power-off that worked is the only outcome where hallow
-does not come back by itself.
+does not come back by itself. With --button, powerd also ends the session when the power button is pressed.
 """
 import argparse
 import hashlib
@@ -22,7 +22,7 @@ from pack import pack
 PROGRAMS = ['init', 'apple-watchdog', 'apple-smc', 'powerd']
 
 
-def configuration(action):
+def configuration(action, button=False):
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
            '%sram-size=$apple-smc-sram-size @smc=gpio @smcpower=power @smcready=ready '
@@ -33,8 +33,11 @@ def configuration(action):
         smc += ' @smcsystem=restart'
         power += ' @smcsystem=smc-system @powersystem=system'
         end = f'{action} powersystem'
+    if button:
+        smc += ' @smcevents=events'
+        power += ' @smcevents=events @sessiondone=session'
     return '\n'.join([
-        'channel sessiondone', 'channel smc', 'channel smcpower', 'channel smcready', 'channel smcsystem',
+        'channel sessiondone 2' if button else 'channel sessiondone', 'channel smcevents', 'channel smc', 'channel smcpower', 'channel smcready', 'channel smcsystem',
         'channel powersystem', 'channel powerready',
         'native apple-watchdog @resource/apple-watchdog=resource/mmio @sessiondone=done '
         '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
@@ -48,6 +51,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'], required=True,
                         help='kernel: the existing watchdog path, as a control')
+    parser.add_argument('--button', action='store_true', help='a power-button press also ends the session')
     parser.add_argument('--out', type=Path, required=True, help='new directory under this checkout target/')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -67,7 +71,7 @@ def main():
         path.write_bytes(compact((target / 'aarch64-unknown-none/release' / name).read_bytes()))
         modules[name] = path
     conf = out / 'init.conf'
-    conf.write_text(configuration(args.action))
+    conf.write_text(configuration(args.action, args.button))
     modules['init.conf'] = conf
     pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
     run(['cargo', 'build', '--locked', '--offline', '--release', '--config', 'profile.release.debug=0',
@@ -78,7 +82,7 @@ def main():
     record = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
-        'action': args.action, 'init_conf': conf.read_text(),
+        'action': args.action, 'button': args.button, 'init_conf': conf.read_text(),
         'files': {p.name: sha(p) for p in [out / 'kernel.Image', out / 'desktop.bundle', *modules.values()]},
     }
     (out / 'image.json').write_text(json.dumps(record, indent=2) + '\n')

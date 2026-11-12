@@ -69,6 +69,10 @@ fn main(boot: Handle) -> i32 {
             None
         }
     };
+    // Power button and lid from the platform owner; a press ends the session
+    // through init's `require` on the `session` channel, once.
+    let events = b.handle("events");
+    let mut session = b.handle("session");
     if restart.is_some() && retained.is_some() {
         loop {
             dross_rt::thread::sleep(Duration::from_secs(1));
@@ -92,7 +96,8 @@ fn main(boot: Handle) -> i32 {
             .expect("power registration")
     });
     assert!(
-        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some(),
+        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
+            || events.is_some(),
         "power endpoint required"
     );
     let mut snapshot = None;
@@ -127,6 +132,19 @@ fn main(boot: Handle) -> i32 {
                 // The SMC owner takes no further commands; nothing here can be reported again.
                 loop {
                     dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(channel) = events {
+            let mut bytes = [0u8; powerd::platform::EVENT_BYTES + 1];
+            while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                let Some(event) = powerd::platform::Event::parse(&bytes[..n]) else { continue };
+                println!("powerd: {event:?}");
+                if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
+                    if let Some(end) = session.take() {
+                        println!("powerd: power button ends the session");
+                        let _ = sys::channel_write(end, b"done", &[]);
+                    }
                 }
             }
         }
