@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from m1n1_rtc import patch_sources
+from m1n1_guard import patch_sources as guard_sources, GUARD
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
 LINUX = '067c5c24cef23d913b67eaaf71ae67e7169a6620'
@@ -62,6 +64,19 @@ def align_initrd_source(original):
     return original.replace(old, new)
 
 
+def guard_symbols(source):
+    nm = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin/llvm-nm'
+    rows = subprocess.check_output([nm, '--defined-only', '--print-size', source / 'build/m1n1.elf'], text=True).splitlines()
+    symbols = {}
+    for row in rows:
+        words = row.split()
+        if len(words) == 4:
+            symbols[words[3]] = (int(words[0], 16), int(words[1], 16))
+    phase, _ = symbols['dross_ram_phase']
+    code, size = symbols['wdt_dross_guard_ready']
+    return {'dross_ram_phase_offset': phase, 'dross_guard_code_offset': code, 'dross_guard_code_size': size}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=ROOT / 'target/apple-m2')
@@ -100,13 +115,18 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
-    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', ':(exclude)src/payload.c')
+    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', ':(exclude)src/payload.c', ':(exclude)src/kboot.c', ':(exclude)src/smc.c', ':(exclude)src/smc.h', ':(exclude)src/wdt.c', ':(exclude)src/wdt.h')
+    names = ('src/payload.c', 'src/kboot.c', 'src/smc.c', 'src/smc.h', 'src/wdt.c', 'src/wdt.h')
+    originals = {name: subprocess.check_output(['git', '-C', source, 'show', 'HEAD:' + name], text=True) for name in names}
+    patched_sources = patch_sources(originals)
+    patched_sources['src/payload.c'] = align_initrd_source(originals['src/payload.c'])
+    patched_sources = guard_sources(patched_sources)
+    for name, text in patched_sources.items():
+        path = source / name
+        if path.read_text() not in (originals[name], text):
+            parser.error('Unrelated loader modification: ' + name)
+        path.write_text(text)
     payload_source = source / 'src/payload.c'
-    original = subprocess.check_output(['git', '-C', source, 'show', 'HEAD:src/payload.c'], text=True)
-    patched = align_initrd_source(original)
-    if payload_source.read_text() not in (original, patched):
-        parser.error('Native initrd loader has unrelated modifications.')
-    payload_source.write_text(patched)
     venv = out / 'venv'
     if not (venv / 'bin/python').exists():
         run(sys.executable, '-m', 'venv', venv)
@@ -128,6 +148,10 @@ def main():
         'm1n1_revision': revision,
         'source_cache': str(source),
         'dross_initrd_alignment': 16384,
+        'dross_ram_guard': GUARD,
+        **guard_symbols(source),
+        'dross_native_rtc': 'smc-clkm-pmic-offset-v1',
+        'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
         'requirements_sha256': hashlib.sha256((source / 'requirements.txt').read_bytes()).hexdigest(),

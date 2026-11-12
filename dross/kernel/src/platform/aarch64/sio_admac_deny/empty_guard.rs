@@ -34,6 +34,15 @@ impl Bound {
         b.tick(now)?;
         Ok(b)
     }
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+    pub fn deadline(&self) -> u64 {
+        self.deadline
+    }
     pub fn tick(&mut self, now: u64) -> Result<(), Fault> {
         if now < self.floor || now < self.last {
             return Err(Fault::Clock);
@@ -52,8 +61,8 @@ fn low(v: u32) -> bool {
     v & ((7 << 1) | 1 | (3 << 5) | (1 << 21)) == 2
 }
 /// Explicit post-wake predicate, never reuses/weakens the deny engine's off guard.
-/// The cached engine image is a comparison reference only. A native sampler and
-/// its per-load guards/generation ordering remain unavailable in this skeleton.
+/// The cached image is a comparison reference only; the separate fixed sampler
+/// must independently establish source-qualified reads and generation ordering.
 pub fn post_deny(cached: &[u32; 54], sample: &[u32; 54]) -> Result<(), Fault> {
     if !cached[..8].iter().copied().all(active)
         || !low(cached[9])

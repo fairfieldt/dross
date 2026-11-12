@@ -27,3 +27,9 @@ name = "servo-cohort-authority"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-servo-window-cohort"
+required-features = ["native"]
+test = false
+bench = false

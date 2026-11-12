@@ -119,7 +119,7 @@ def check(sources, layout_binary, dtb, repo):
     abi = (repo / "dross/abi/src/sio_admac_deny.rs").read_text()
     require(re.findall(r"pub const (CLAIM|ADVANCE|QUERY): u64 = (\d+);", abi) == [("CLAIM", "0"), ("ADVANCE", "1"), ("QUERY", "2")], "deny-only ABI")
     return dict(status="pass", primary_sha256=PINS, retained_dtb_sha256=DTB_SHA,
-                compiled_layouts=compiled, native_adapter=False, actual_allocation=False,
+                compiled_layouts=compiled, model_native_adapter=False, model_actual_allocation=False,
                 actual_hardware=False, roots=1, root_bytes=16384, backing_bytes=0, leaves=0)
 
 

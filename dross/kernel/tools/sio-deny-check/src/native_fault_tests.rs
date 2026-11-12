@@ -129,3 +129,37 @@ fn disabled_dart_reporting_refuses_even_when_masked_aic_level_is_quiet() {
         r.dart[0x104/4]=0;r.reported_fault(mask);assert!(source.asserted());
     }
 }
+
+#[test]
+fn actual_native_postwake_sampler_reads944_words_without_stores_and_catches_masked_irq(){
+    use crate::native_test::{fresh,empty_guard};
+    for inject in [false,true] {
+        let mut r=Rig::new();r.power[0x2a8/4]=0x2ff;r.dart[0x80/4]=0x102;r.dart[0x1008/4]=0;r.dart[0xc00/4]=4;
+        let mut cached=crate::tests::original();cached[14]=0x102;cached[24]=0;cached[21]=4;
+        let latch=Box::leak(Box::new(FaultLatch::new()));
+        let mut io=crate::native_test::coupled(r.power.as_ptr() as u64,r.gpio.as_ptr() as u64,r.dart.as_ptr() as u64,
+            SioFaultSource::new(r.aic.as_ptr() as u64,0x8000,1024,896).unwrap(),latch);
+        let writes=std::rc::Rc::new(std::cell::Cell::new(0));let count=writes.clone();let trigger=r.dart.as_ptr() as u64+0x143c;let level=r.level();
+        HOOK.with(|h|*h.borrow_mut()=Some(Box::new(move |write,at|{if write{count.set(count.get()+1);}if inject&&!write&&at==trigger{dross_abi::io::write32(level,2);}})));
+        let bound=empty_guard::Bound::new(100,100_000_100,100).unwrap();let mut s=fresh::Watermark::new(bound,100);
+        let result=s.capture(&mut io,&cached,||if latch.pending(){Err(empty_guard::Fault::Irq)}else{Ok(())});
+        HOOK.with(|h|*h.borrow_mut()=None);assert_eq!(writes.get(),0);
+        if inject {assert!(result.is_err());assert!(latch.pending());}else{assert_eq!(result.unwrap().loads,944);}
+    }
+}
+
+#[test]
+fn native_read_rechecks_deadline_and_floor_after_aic_before_selected_load(){
+    use crate::native_test::{fresh,empty_guard::Fault};
+    for late in [false,true] {
+        let r=Rig::new();let l=Box::leak(Box::new(FaultLatch::new()));
+        let mut io=crate::native_test::coupled(r.power.as_ptr() as u64,r.gpio.as_ptr() as u64,r.dart.as_ptr() as u64,
+            SioFaultSource::new(r.aic.as_ptr() as u64,0x8000,1024,896).unwrap(),l);
+        let reads=std::rc::Rc::new(std::cell::Cell::new(0));let count=reads.clone();let level=r.level();
+        HOOK.with(|h|*h.borrow_mut()=Some(Box::new(move |write,at|{assert!(!write);if at==level {crate::time::CLOCK.with(|c|c.set(if late{1000}else{99}));}else{count.set(count.get()+1);}})));
+        crate::time::CLOCK.with(|c|c.set(100));
+        let result=fresh::ReadIo::read(&mut io,fresh::Register::Dart(0x1408),100,1000);
+        HOOK.with(|h|*h.borrow_mut()=None);crate::time::CLOCK.with(|c|c.set(100));
+        assert_eq!(result,Err(if late{Fault::Deadline}else{Fault::Clock}));assert_eq!(reads.get(),0);
+    }
+}

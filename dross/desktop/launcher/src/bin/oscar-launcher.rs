@@ -73,6 +73,11 @@ enum Environment {
 }
 const ENTRIES: &[Entry] = &[
     Entry {
+        command: "browser", module: "module/oscar-browser-window", name: m::browser,
+        size: (800, 600), environment: Environment::Native, gpu: true,
+        services: &[], helper: None,
+    },
+    Entry {
         command: "terminal",
         module: "module/oscar-term",
         name: m::terminal,
@@ -508,6 +513,7 @@ impl Desktop<'_> {
         self.available = ENTRIES
             .iter()
             .filter(|e| b.handle(e.module).is_some())
+            .filter(|e| e.command != "browser" || b.handle("module/oscar-native-supervisor").is_some())
             .filter(|e| {
                 e.command != "quake-wgpu"
                     || b.value("gpu-hardware") == Some("1")
@@ -519,6 +525,13 @@ impl Desktop<'_> {
     }
 
     fn start(&mut self, entry: &App) -> Result<(), Error> {
+        // The browser is a supervised local-page application. Its fixed route
+        // deliberately bypasses generic file/grant/argument inheritance.
+        if entry.program == "oscar-browser-window" &&
+            (entry.environment != Environment::Native || !entry.gpu ||
+             !entry.services.is_empty() || entry.helper.is_some()) {
+            return Err(Error::AccessDenied);
+        }
         let graphics = Graphics::for_app(
             ARCHITECTURE,
             entry.environment == Environment::Native,
@@ -547,6 +560,9 @@ impl Desktop<'_> {
                 return Ok(());
             }
             break;
+        }
+        if entry.program == "oscar-browser-window" {
+            return self.start_browser();
         }
         if graphics.native_agx && self.b.handles.iter().filter(|(name, _)| name == "gpu").count() != 1 {
             return Err(Error::NoResources);
@@ -686,6 +702,89 @@ impl Desktop<'_> {
             );
         }
         started
+    }
+
+    fn start_browser(&mut self) -> Result<(), Error> {
+        let b = self.b;
+        let fixture = match b.value("browser-page") {
+            None => false, Some("fixture") => true, _ => return Err(Error::InvalidArgs),
+        };
+        let software = b.value("gpu-software") == Some("1");
+        // Explicit CPU fixtures are useful tests, never an automatic fallback.
+        if software && !fixture { return Err(Error::InvalidArgs); }
+        let supervisor = b.handle("module/oscar-native-supervisor").ok_or(Error::NotFound)?;
+        let image = b.handle("module/oscar-browser-window").ok_or(Error::NotFound)?;
+        let mut owners: Vec<OwnedHandle> = Vec::new();
+        let mut boot = Builder::default().value("child-name", "oscar-browser-window")
+            .value("run-ms", if fixture { "45000" } else { "0" })
+            .value("boot-epoch", b.value("boot-epoch").ok_or(Error::InvalidArgs)?);
+        for (role, length, digest) in [
+            ("asset/tls-roots", "asset-bytes/tls-roots", "asset-sha256/tls-roots"),
+            ("font/noto-sans", "font-bytes/noto-sans", "font-sha256/noto-sans"),
+            ("font/noto-sans-bold", "font-bytes/noto-sans-bold", "font-sha256/noto-sans-bold"),
+        ] {
+            if b.handles.iter().filter(|(n,_)| n==role).count()!=1 ||
+                b.values.iter().filter(|(n,_)| n==length).count()!=1 ||
+                b.values.iter().filter(|(n,_)| n==digest).count()!=1 {
+                return Err(Error::InvalidArgs);
+            }
+            let bytes = b.value(length).ok_or(Error::InvalidArgs)?;
+            let hash = b.value(digest).ok_or(Error::InvalidArgs)?;
+            if bytes.parse::<u64>().ok().is_none_or(|n| n == 0 || n > 1<<20) ||
+                hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(Error::InvalidArgs);
+            }
+            let memory = b.handle(role).ok_or(Error::NotFound)?;
+            if sys::mem_size(memory)? < bytes.parse::<u64>().unwrap().next_multiple_of(4096) {
+                return Err(Error::OutOfRange);
+            }
+            // Copy only the declared payload. The child never gets trailing
+            // pages from a larger asset container or any writable alias.
+            let span=bytes.parse::<u64>().unwrap().next_multiple_of(4096);
+            let raw=sys::dup(memory,rights::READ|rights::MAP)?;
+            let source=unsafe{OwnedHandle::from_raw(raw)}.try_into_memory().map_err(|e|e.error)?;
+            let copy=dross_rt::owned::Memory::create(span,0)?;
+            let from=source.map(0,span,dross_abi::vm::READ)?;
+            let to=copy.map(0,span,dross_abi::vm::READ|dross_abi::vm::WRITE)?;
+            for offset in 0..bytes.parse::<usize>().unwrap() {
+                unsafe { core::ptr::write((to.address() as *mut u8).add(offset),
+                    core::ptr::read_volatile((from.address() as *const u8).add(offset))); }
+            }
+            drop(from);drop(to);drop(source);
+            let grant=copy.as_handle().try_duplicate(rights::READ|rights::MAP|rights::TRANSFER)?;
+            drop(copy);boot = boot.handle(role, grant.as_handle().as_raw()).value(length, bytes).value(digest, hash);
+            owners.push(grant.into_untyped());
+        }
+        let child = sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?;
+        owners.push(unsafe { OwnedHandle::from_raw(child) });boot = boot.handle("child", child);
+        if !software {
+            if b.handles.iter().filter(|(name,_)| name == "gpu").count() != 1 {
+                return Err(Error::NoResources);
+            }
+            let raw = dross_rt::protocol::gpu::connect(b.handle("gpu").unwrap())?;
+            // The common CONNECT returns a renderer Channel, never a factory.
+            let original = unsafe { OwnedHandle::from_raw(raw) };
+            sys::channel_progress(raw)?;
+            let grant = original.try_duplicate(rights::READ | rights::WRITE | rights::WAIT |
+                rights::DUPLICATE | rights::TRANSFER)?;
+            drop(original);boot = boot.handle("gpu", grant.as_handle().as_raw());owners.push(grant);
+        } else { boot = boot.value("arg", "--software"); }
+        if fixture { boot = boot.value("arg", "--window-fixture"); }
+        let (ours, theirs) = sys::channel_create()?;
+        owners.push(unsafe { OwnedHandle::from_raw(ours) });
+        let server: OwnedHandle = unsafe { OwnedHandle::from_raw(theirs) };
+        let mut request = LAUNCHER_CONNECT_APP.to_vec();request.extend_from_slice(b"oscar-browser-window");
+        sys::channel_write(self.windowd, &request, &[theirs])?;
+        let _ = server.into_raw(); // Successful send MOVEd this slot.
+        boot = boot.handle("window", ours);
+        let (control, child_control) = sys::channel_create()?;
+        let control: OwnedHandle = unsafe { OwnedHandle::from_raw(control) };
+        owners.push(unsafe { OwnedHandle::from_raw(child_control) });
+        boot = boot.handle("session-control", child_control);
+        let process = spawn::native(supervisor, "oscar-native-supervisor", boot, owners)?;
+        self.managed.push((process, control.into_raw()));self.running.push(process);
+        println!("launcher: started oscar-browser-window supervised");
+        Ok(())
     }
 
     fn run(

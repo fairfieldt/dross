@@ -7,6 +7,7 @@ mod watchdog;
 mod restart_qualification;
 mod gpu;
 mod pmgr;
+pub(crate) mod pmgr_owner;
 mod pcie_inventory;
 mod ans_inventory;
 mod audio;
@@ -508,6 +509,8 @@ extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
     }
     // Firmware supplied a trusted FDT in RAM, already mapped. It's kept from allocation below.
     let fdt = unsafe { boot::tree(mem::virt(dtb) as *mut u8, TREE_LIMIT as usize) };
+    #[cfg(feature="cold-progress-fixture")]
+    pcie_dma::progress_fixture::assert_qemu(&fdt);
     let hz: u64;
     unsafe {
         asm!("mrs {}, cntfrq_el0", out(reg) hz);

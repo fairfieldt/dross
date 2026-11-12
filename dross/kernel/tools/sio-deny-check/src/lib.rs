@@ -134,9 +134,8 @@ pub static MASKS: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
 pub static REGISTERED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub static OVERLAP: spin::Mutex<Option<(u64, u64)>> = spin::Mutex::new(None);
 pub mod time {
-    pub fn now_ns() -> u64 {
-        100
-    }
+    std::thread_local! {pub static CLOCK:core::cell::Cell<u64>=const {core::cell::Cell::new(100)};}
+    pub fn now_ns()->u64 {CLOCK.with(|c|c.get())}
 }
 pub mod mem {
     pub fn map_mmio(pa: u64, len: u64) -> u64 {
@@ -185,6 +184,7 @@ pub mod fixture {
     }
 }
 pub mod platform {
+    pub fn pmgr_handle_closed(_: &crate::process::Process,_:u32,_:&crate::object::Entry){}
     use crate::{Error, object::Entry, process::Process};
     fn owner() -> Option<&'static crate::sio::control::Controller<crate::tests::Bus>> {
         *crate::fixture::ACTIVE.lock()

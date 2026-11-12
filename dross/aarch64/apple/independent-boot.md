@@ -1,6 +1,8 @@
 # Native payload candidate
 
-This is a source-tested path, not an installed or physically qualified boot.
+This path now has a full pinned m1n1 build, a current eleven-app software desktop
+package and production init/Files CPU checks. It remains held: no installed or
+physical cold boot is qualified.
 The pinned m1n1 revision is cf37927d6bf47c502136e7d2c9e61f946b0b8745.
 No UEFI dependency is required: `src/payload.c:payload_run` accepts a board DTB,
 opaque initramfs and gzip Linux Image, prepares the FDT and invokes `kboot_boot`.
@@ -65,15 +67,23 @@ self-contained. Builds and reference caches are disposable.
   fallback. Stored `entropy.seed` is refused, and Dross's existing random
   initializer must fail if no firmware seed arrives. Do not log seed bytes.
 - `probe.py` injects host UTC; independent boot cannot use that hook. Packaging
-  time is removed from the bundle, leaving UTC zero until a target RTC/time-sync
-  implementation exists. TLS and expiry-sensitive services are not qualified
-  by this candidate. Do not relabel a stored timestamp as boot time.
+  time is removed from the bundle. The native loader now obtains CLKM's six-byte
+  32768 Hz counter and the FDT-selected PMIC six-byte RTC offset (slave 0xe,
+  register 0xf900 on the live ADT bus matching the J413 FDT's base). It reads
+  the offset on either side of the counter, requires stable contents, applies
+  the upstream signed 48-bit sum, and passes positive UTC in `dross,boot-epoch`.
+  Failed reads, topology checks, changed offsets or failed SMC quiescence prevent
+  native handoff. The explicit tethered/proxy epoch remains supported unchanged.
+  This is compiled and tested with injected replies against the real J413 FDT;
+  real UTC, transport behavior and SMC custody on hardware remain unqualified.
+  TLS/expiry behavior is therefore held until physical clock acceptance. Source:
+  [Asahi RTC driver](https://github.com/AsahiLinux/linux/blob/6ba0637d1ed9a2e3639dd3fc9eca6cd0483a6434/drivers/rtc/rtc-macsmc.c).
 - Native boot does not run probe.py's watchdog-arm hook. Without a runtime
   property the existing apple-watchdog service uses its zero-lifetime waiting
   mode; this package supplies no bounded reset or failed-boot recovery. A
   reviewed loader watchdog policy is part of the rollback qualification.
-- The existing desktop is a development configuration, including its SSH test
-  host key. Stable per-device host/private keys belong in protected persistent
+- The accepted root data contains development tools and a test SSH key. The
+  held independent graph does not launch dropbear or use that key. Stable per-device host/private keys belong in protected persistent
   storage, separate from immutable boot packages. Provisioning, ownership,
   permissions and key continuity across reboot still require implementation
   and qualification; never regenerate identity on every package update.
@@ -106,3 +116,63 @@ packaging headroom, not a measured hardware boot. The packer/parser still reject
 overlapping or out-of-bounds extents. The root packer refuses namespace collisions
 and relocation of bootstrap programs. Future special-name init dispatch must be
 reviewed before extending the relocation allowlist.
+
+## Full reproducible held build
+
+The task's entry point is `build_independent.py`, run from a clean integrating
+checkout's repository root. Manually copy only the reviewed `rootfs.tar`,
+`tpmtfw-j413.bin` and durable control `manifest.json` (named
+`control-manifest.json`) into `dross/target/independent-inputs/`. Their exact
+accepted hashes are pinned in `prepare_independent.py`. The retired control's
+configuration is retained in that receipt; no executable from the timed control
+is reused. No build script reads another checkout's target.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 dross/aarch64/apple/build_independent.py \
+  --expected-branch "$(git branch --show-current)" \
+  --evidence /PATH/TO/NEW/results/independent-build
+```
+
+This builds the pinned loader/DTB, production init/unixd/fsd/broker and Apple
+services, the normal native desktop/apps, hosted terminal/Six helper/Doom/Quake,
+MicroPython and the pinned Netstack3 network service. Mesa headers are pinned
+public sources; Quake's link inputs come byte-for-byte from the accepted root.
+The root's embedded hosted utilities retain their accepted generation. Actual
+production unixd runs its BusyBox under CPU qualification; no utility rebuild or
+physical compatibility is implied.
+
+The held output is `dross/target/independent-held/boot.bin` with its receipt;
+`independent-desktop-packet/` contains its reviewed configuration and module
+inventory. All eleven existing software desktop app entries are present. Local
+startup does not wait for network readiness or start a development SSH daemon.
+The existing J413 USB/SMC/MTP wiring is retained, and fsd must match external
+partition 2 UUID `5427c868-97ce-40d8-8ada-0cab94b35735` before mounting writable
+`/dross-m2/home`. Absence/mismatch stops readiness; no internal fallback is added.
+
+After readiness, the one-shot `apple-boot-state` obtains a fresh Files connection
+through its own broker view. `.dross-boot/bootstrap.state` holds a non-secret
+32-byte installation ID and up to 4096 bytes of opaque settings. It uses fresh
+kernel entropy only when no record exists, preserves identity when reopened,
+and does not replace corrupt data. Writes use an exclusive pending file, mode
+0600, file sync, readback, rename and directory sync under one deadline. A stale
+pending file blocks mutation for explicit recovery. This is a sole-writer
+bootstrap, not a multi-writer transactional database. It does not provision SSH
+private keys or claim secret isolation from clients already holding the Files
+root. UI settings consumers can use the same bounded SDK record API.
+
+CPU qualification uses actual production init/fsd/serviced/bootstrap clients.
+On 1/4 CPUs it covers SDK settings save and fresh-capability reopen, permissions,
+read-only denial, stale pending/corrupt records, repeated real bootstrap programs
+through fresh broker connections, and UUID mismatch rejection. Private generated
+ext4 is copied into anonymous RAM; these tests do not prove physical disk flush
+or reboot persistence. Synthetic fresh FDT seeds and an explicit synthetic epoch
+override a deliberately stale packaging epoch; the hardware seed is never saved
+in a package. The pinned native payload scanner, gzip decoder and aligned opaque
+initramfs loader also execute on the actual held bytes in a CPU-only C harness.
+No Apple instructions, kboot device operations or physical firmware are executed.
+
+RTC correctness/accuracy and SMC handoff, native cold boot without a development
+cable, actual disk persistence, persistent private host keys, normal power policy
+and watchdog/update rollback remain physical/integration gates. Preserve the
+macOS/Recovery installation and the existing bootstrap until Root performs that
+qualification. The build prepares no installation, NVRAM or media command.

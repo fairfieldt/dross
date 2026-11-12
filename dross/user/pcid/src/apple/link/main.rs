@@ -102,13 +102,20 @@ mod target {
     fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
         apple::link::cold_progress::note(apple::link::cold_progress::Stage::FinishEntry, 0, 0);
         if engine.custody().cold_mode() {
+            let mode = engine.custody().mode();
             let result = engine.establish_cold_deny(deadline);
-            let topology = if result.is_ok() && engine.custody().cold_topology_mode(){
-                Some(engine.qualify_cold_topology(deadline))
-            }else{None};
-            let passive = if topology.as_ref().is_some_and(|r|r.is_ok()) && engine.custody().cold_passive1_mode(){
-                Some(engine.qualify_cold_passive1(deadline))
-            }else{None};
+            let (topology, passive) = if result.is_ok() {
+                engine.continue_cold_mode(mode, deadline)
+            } else { (None, None) };
+            if let Some(name) = mode.diagnostic_name() {
+                let terminal = passive.as_ref().or(topology.as_ref()).unwrap_or(&result);
+                let op = if passive.is_some() { dross_abi::pcie_cold_deny::PASSIVE1 }
+                    else if topology.is_some() { dross_abi::pcie_cold_deny::TOPOLOGY }
+                    else { dross_abi::pcie_cold_deny::CHECK };
+                apple::link::cold_progress::note(apple::link::cold_progress::Stage::DiagnosticTerminal,
+                    op, if terminal.is_ok() { 1 } else { 2 });
+                println!("apple-pcie-link: {name} terminal phase={:?} result={terminal:?} original_deadline={deadline}", engine.phase());
+            }
             println!(
                 "apple-pcie-link: cold deny result={result:?} original_deadline={deadline}; retained, no Domain/MAP conversion"
             );

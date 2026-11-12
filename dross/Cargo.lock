@@ -76,6 +76,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-boot-state"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "apple-dcp"
 version = "0.1.0"
 dependencies = [

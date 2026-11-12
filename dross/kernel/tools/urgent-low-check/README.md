@@ -143,3 +143,48 @@ urgent-copy context. Missing or failed private receipt is a nonpass; ordinary
 Low success, network recovery and SID2 denial stay separate verdicts. No High,
 MMIO completion/remote Gate/paging/SError guarantee or electrical-mute claim
 follows. Keep the retained packet immutable until Root consumes it.
+
+## Analysis-only serial/kmsg observation successor
+
+The classifier accepts a complete raw serial receipt (LF or CRLF) or the exact
+9351 log-ring format `6,seq,usec,-;body\n`. Kmsg input requires canonical u64
+decimals, flags `-`, complete LF records and consecutive sequence numbers; the
+first sequence may be arbitrary. Gaps/replays/reordering are conservative
+nonpasses. Record timestamps need not be monotonic and are not IRQ clocks.
+Mixed raw/framed input is refused. The whole receipt body must match the fixed
+kernel grammar, with exactly one complete marker-bearing record. Duplicate,
+malformed, embedded and `program: `-prefixed markers are rejected even beside a
+valid receipt. No escaping, substring extraction, field repair or dedup occurs.
+ELF identity, PC eligibility, saved masks and timing checks remain unchanged.
+
+`observations.py` can normalize an explicitly selected input format into a new,
+separately preserved analysis file. It retains every body/order and LF, and
+records raw/output hashes, each original line hash, removed header and body
+hash. It refuses overwrites, incomplete input and malformed/duplicate markers.
+An ordinary no-marker control stays no-marker; normalization cannot create a
+receipt. It validates record framing, not remote transport authentication:
+choose only a separately verified complete canonical capture and keep that
+capture and its transport/hash evidence unchanged.
+
+During a paired 9351 run, do NOT replace the pinned classifier/loader files:
+that would invalidate the packet source projection. Put only the standalone
+`observations.py` into a separate analysis directory from its committed Git
+version, then run the unchanged 9351 classifier on the separately saved bodies:
+
+```sh
+python3 -B "$ANALYSIS/observations.py" --format kmsg \
+  --input "$COMPLETE_KMSG" --output "$ANALYSIS/bodies.log" \
+  --provenance "$ANALYSIS/normalization.json"
+python3 -B dross/kernel/tools/urgent-low-check/classify.py \
+  --audit-dir "$AUDIT" --elf "$ELF" --serial "$ANALYSIS/bodies.log"
+```
+
+After review, the successor classifier can consume framed evidence directly.
+Run `python3 -B dross/kernel/tools/urgent-low-check/test-observations.py` for
+synthetic framing/classifier controls. No runtime, ELF, loader or packet rebuild
+is part of this analysis-only change. Evidence and byte-equality checks against
+Root's preserved native71 inputs are in
+`results/apple-m2/20261110-preflight/audio/urgent-low-next/observation-framing/`.
+Those framing checks do not enlarge the reported memcpy-window observation
+into electrical mute, worst-case latency, High, paging, SError or universal
+stack qualification.

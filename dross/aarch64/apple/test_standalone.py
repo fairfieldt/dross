@@ -184,6 +184,7 @@ class Packaging(unittest.TestCase):
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
             self.assertFalse(out.exists())
             manifest['dross_initrd_alignment'] = 16384
+            manifest['dross_native_rtc'] = 'smc-clkm-pmic-offset-v1'
             receipt.write_text(json.dumps(manifest))
             subprocess.run(command, check=True)
             record = json.loads((out / 'manifest.json').read_text())

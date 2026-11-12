@@ -432,3 +432,7 @@ pub fn flush_due_partials() {
         stream_line(&p, &bytes);
     }
 }
+
+/// Private CPU fixture: exercise bounded publication while the real ring is held.
+#[cfg(feature="cold-progress-fixture")]
+pub(crate) fn cold_progress_fixture_held<T>(f:impl FnOnce()->T)->T{let _ring=RING.lock();f()}

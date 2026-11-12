@@ -28,6 +28,8 @@ impl owner::Boundary for Boundary{
 static GROUP: Once<owner::Group<Native>> = Once::new();
 static CONTROL:Once<super::cold_control::Controller<Native>>=Once::new();
 pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Error>{
+ #[cfg(feature="cold-progress-fixture")]
+ return super::progress_fixture::request(p,h,op,epoch,arg,index,floor);
  use dross_abi::pcie_cold_deny as abi;
  let result=CONTROL.get().ok_or(Error::NotSupported)?.request(p,h,op,epoch,arg,index,floor);
  if op==abi::PROGRESS_LOG {
@@ -37,8 +39,8 @@ pub(crate) fn cold_request(p:&Arc<Process>,h:u32,op:u64,epoch:u64,arg:u64,index:
  if op!=abi::PROGRESS{if let Err(error)=result{if let Some(g)=GROUP.get(){g.report(|t|report("cold",error,t))}}}
  result
 }
-pub(crate) fn cold_progress(p:&Arc<Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){if let Some(c)=CONTROL.get(){c.progress_boundary(p,h,op,epoch,index,stage,outcome)}}
-pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
+pub(crate) fn cold_progress(p:&Arc<Process>,h:u32,op:u64,epoch:u64,index:u64,stage:u8,outcome:u16){#[cfg(feature="cold-progress-fixture")]{super::progress_fixture::boundary(p,h,op,epoch,index,stage,outcome);return}if let Some(c)=CONTROL.get(){c.progress_boundary(p,h,op,epoch,index,stage,outcome)}}
+pub(crate) fn cold_handle_closed(p:&Process,h:u32,e:&crate::object::Entry){#[cfg(feature="cold-progress-fixture")]{super::progress_fixture::closed(p,h,e);return}if let Some(c)=CONTROL.get(){c.handle_closed(p,h,e)}}
 pub(super) fn register() {
     // Device mapping allocation only. No device read or DART access here.
     let views=Views{power:mem::map_mmio(0x23b700000,4096),port:mem::map_mmio(0x681000000,4096),

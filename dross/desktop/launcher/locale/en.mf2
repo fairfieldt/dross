@@ -13,3 +13,5 @@ python = {{Python}}
 controls = {{Every Control}}
 
 lichess = {{Lichess}}
+
+browser = {{Browser}}

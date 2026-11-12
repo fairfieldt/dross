@@ -373,6 +373,8 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
 /// Work before every return to user mode: system calls, traps, and a new thread's first entry. A thread can be killed
 /// while it waits for the CPU, where a kill neither wakes nor interrupts it, so check again after every switch.
 pub(crate) fn complete() {
+    #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
+    crate::board::pcie_dma::progress_fixture::complete();
     crate::memory::retirement_start_runtime();
     loop {
         crate::ipc::reap_deferred();
@@ -481,6 +483,7 @@ pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
     let e={let mut table=p.handles.lock();table.remove(h)?};
     let cutoff=crate::platform::audio_cutoff_handle_closed(p,h,&e);
     crate::platform::sio_admac_deny_handle_closed(p,h,&e);
+    crate::platform::pmgr_handle_closed(p,h,&e);
     crate::platform::pcie_cold_deny_handle_closed(p,h,&e);
     #[cfg(target_arch="aarch64")]
     if let Object::Domain(d)=&e.object { d.close_for(p); }
@@ -1142,6 +1145,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }
+            #[cfg(target_arch="aarch64")]
+            if let Some(entry)=crate::board::pmgr_owner::map(&p,a[0] as u32,phys,size)? {
+                return incoming.one(entry);
+            }
             let memory = if mem::firmware_ram(phys, size)? {
                 Memory::firmware(phys, size, true)
             } else {
@@ -1410,6 +1417,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             drop(t);
+            #[cfg(target_arch="aarch64")]
+            crate::board::pmgr_owner::permit_mapping(&child,&memory,r)?;
             let _construction = child.construction()?;
             child
                 .aspace
@@ -1467,6 +1476,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             {
                 return Err(Error::AccessDenied);
             }
+            #[cfg(target_arch="aarch64")]
+            crate::board::pmgr_owner::permit_mapping(&p,&m,r)?;
             p.aspace
                 .map_restricted(m, a[1], a[2], a[3], flags, max_flags, r)
         }
@@ -1804,6 +1815,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::DEVICE_TIMESTAMP => device_timestamp(&p, a, crate::platform::device_timestamp),
         sys::AUDIO_CUTOFF => audio_cutoff(&p,a),
         sys::SIO_ADMAC_DENY => sio_admac_deny(&p,a),
+        sys::SIO_ADMAC_GUARD => {
+            use dross_abi::sio_admac_guard as g;
+            crate::platform::sio_admac_deny_home()?;
+            if a[1]!=g::Request::BYTES as u64||a[3]!=g::Reply::BYTES as u64||a[4..].iter().any(|&v|v!=0){return Err(Error::InvalidArgs);}
+            let request=g::Request::decode(&copy_in(&p,a[0],a[1])?).ok_or(Error::InvalidArgs)?;
+            let reply=crate::platform::sio_guard(&p,request)?;
+            if let Err(e)=copy_out(&p,a[2],&reply.encode()){crate::platform::sio_guard_output_failed();return Err(e);}
+            Ok(reply.epoch)
+        },
         sys::PCIE_COLD_DENY => pcie_cold_deny(&p,a),
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;

@@ -46,6 +46,7 @@ def bindgen_flags(arch, ziglib):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--bin', choices=['oscar-browser-native', 'oscar-browser-window'], default='oscar-browser-native')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -58,6 +59,32 @@ def main():
     env.pop('PKG_CONFIG_PATH', None)
     sdk = module('m2_sdk', SDK/'prepare.py')
     library = sdk.prepare()
+    # Configure link tests need the real C runtime even in a freshly recreated
+    # owned cache. Build and pin it before any SpiderMonkey configure invocation.
+    target = sdk.OUT/'aarch64-unknown-dross.json'
+    runtime_env = dict(env, RUSTC_BOOTSTRAP='1',
+        __CARGO_TESTS_ONLY_SRC_ROOT=str(library),
+        CARGO_TARGET_DIR=str(sdk.OUT/'build'),
+        RUSTFLAGS='-C link-arg=-T'+str(REPO/'dross/user/user.ld')+' '+sdk.overlay_rustflags())
+    runtime_out = out/'configure-runtime'
+    runtime_out.mkdir()
+    runtime_fetch = fetch_dependencies(SDK/'c-runtime/Cargo.toml',
+        SDK/'c-runtime/Cargo.lock', target, runtime_env, runtime_out, 600)
+    runtime_env.update(runtime_fetch.get('environment', {}))
+    runtime_command = ['cargo', 'build', '--locked', '--offline', '--release',
+        '--manifest-path', str(SDK/'c-runtime/Cargo.toml'), '--target', str(target),
+        '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
+        '-Zbuild-std-features=compiler-builtins-mem']
+    with (runtime_out/'build.log').open('w') as log:
+        subprocess.run(runtime_command, cwd=REPO, env=runtime_env,
+            stdout=log, stderr=subprocess.STDOUT, check=True)
+    validate_dependency_fetch(runtime_fetch)
+    configure_runtime = sdk.OUT/'build/aarch64-unknown-dross/release/libdross_c_runtime.a'
+    (runtime_out/'build.json').write_text(json.dumps({'command':runtime_command,
+        'cwd':str(REPO), 'environment':{key:runtime_env[key] for key in runtime_env
+            if key.startswith(('CARGO_', 'RUST', '__CARGO'))},
+        'archive':str(configure_runtime), 'sha256':sha256(configure_runtime),
+        'lock_sha256':sha256(SDK/'c-runtime/Cargo.lock')}, indent=2)+'\n')
     builder = module('m2_native_builder', HERE/'tools/build-native.py')
     archive = SDK/'target/native-mozjs/aarch64/cxx/libnativecxx.a'
     with source_locks(COMPONENTS):
@@ -98,21 +125,28 @@ def main():
         env.update(fetch.get('environment', {}))
         env['CARGO_NET_OFFLINE'] = 'true'
         configuration = {'source':{name:{key:record[key] for key in ['identity', 'state_sha256']} for name,record in sources.items()}, 'lock':lock, 'cxx':sha256(archive),
-                         'provider_record':sha256(Path(env['DROSS_HONEYKRISP_RECORD']))}
+                         'provider_record':sha256(Path(env['DROSS_HONEYKRISP_RECORD'])),
+                         'configure_runtime_archive':sha256(configure_runtime)}
         import hashlib
         env['DROSS_NATIVE_BUILD_ID'] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
         command = ['cargo', 'build', '--locked', '--offline', '--release',
                    '--message-format=json-render-diagnostics', '--manifest-path',
-                   str(source/'ports/oscar/Cargo.toml'), '--bin', 'oscar-browser-native',
+                   str(source/'ports/oscar/Cargo.toml'), '--bin', args.bin,
                    '--target', str(target), '-Zjson-target-spec', '-Zbuild-std=std,panic_abort',
                    '-Zbuild-std-features=compiler-builtins-mem']
         paths = ['.cargo', 'dross/abi', 'dross/user/rt', 'dross/user/user.ld',
                  'dross/toolchain', 'dross/protocol', 'dross/desktop/browser/tools',
-                 'dross/desktop/browser/engine', 'dross/desktop/browser/UPSTREAM.json']
+                 'dross/desktop/browser/engine', 'dross/desktop/browser/UPSTREAM.json', 'dross/desktop/browser/shell',
+                 'dross/desktop/core', 'dross/desktop/native', 'dross/desktop/text',
+                 'dross/desktop/intl', 'dross/desktop/ui', 'dross/desktop/msgc',
+                 'dross/desktop/supervisor']
         names = subprocess.check_output(['git', 'ls-files', '--cached', '--others',
                                         '--exclude-standard', '--', *paths], cwd=REPO, text=True).splitlines()
         source_files = {name:sha256(REPO/name) for name in sorted(set(names))
                         if (REPO/name).is_file() and 'target' not in Path(name).parts}
+        configuration['owned_source_sha256'] = hashlib.sha256(json.dumps(source_files, sort_keys=True).encode()).hexdigest()
+        env['DROSS_NATIVE_BUILD_ID'] = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
+        env['DROSS_BROWSER_SOURCE'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
         record = {'source_files':source_files, 'head':subprocess.check_output(
                   ['git','rev-parse','HEAD'], cwd=REPO, text=True).strip(),
                   'command':command, 'cwd':str(REPO), 'configuration':configuration,
@@ -151,9 +185,9 @@ def main():
             record['returncode'] = 1
             record['error'] = 'actual Servo artifact omitted pinned default features'
         if record['returncode'] == 0:
-            image = OUT/'m2-build/aarch64-unknown-dross/release/oscar-browser-native'
+            image = OUT/'m2-build/aarch64-unknown-dross/release'/args.bin
             elf = module('m2_elf', SDK/'elf.py')
-            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/'servo-m2.elf', 'aarch64')
+            record['native_elf'] = elf.stage_stripped(image, OUT/'native-artifacts'/out.name/('servo-m2.elf' if args.bin == 'oscar-browser-native' else 'servo-window.elf'), 'aarch64')
         (out/'build.json').write_text(json.dumps(record, indent=2)+'\n')
         return record['returncode']
 if __name__ == '__main__':

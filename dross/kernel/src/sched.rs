@@ -634,6 +634,8 @@ pub fn load_changed_tls() {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn observe_user_tls(observed: u64) {
+    #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
+    crate::board::pcie_dma::progress_fixture::tls_in();
     let thread = current();
     let pending = thread.pending_tls.lock();
     if pending.is_none() {
@@ -643,6 +645,8 @@ pub fn observe_user_tls(observed: u64) {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn return_user_tls(observed: u64) -> u64 {
+    #[cfg(all(feature="cold-progress-fixture",target_arch="aarch64"))]
+    crate::board::pcie_dma::progress_fixture::tls_out();
     let thread = current();
     let mut pending = thread.pending_tls.lock();
     let value = pending.take().unwrap_or(observed);
