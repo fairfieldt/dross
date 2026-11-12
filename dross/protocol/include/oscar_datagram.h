@@ -9,8 +9,15 @@
 #define OSCAR_DATAGRAM_TRUNCATED 1u
 /* Shared INFO/observer requests. Caller retains ownership of all attachments. */
 static inline int oscar_network_observer_request_decode(const uint8_t*p,size_t n,size_t handles,uint32_t protocol,oscar_network_request*out){
- if(!p||!out)return -1;*out=(oscar_network_request){0};int f=oscar_frame_decode(p,n,handles,protocol,1,&out->header);if(f)return f;
- if(out->header.kind!=OSCAR_KIND_REQUEST)return 1;if(out->header.body_bytes<8)return -1;out->deadline=oscar_get64(p+32);const uint8_t*b=p+40;size_t size=out->header.body_bytes-8,want=0;
+ if(!p||!out)return -1;
+ *out=(oscar_network_request){0};
+ int f=oscar_frame_decode(p,n,handles,protocol,1,&out->header);
+ if(f)return f;
+ if(out->header.kind!=OSCAR_KIND_REQUEST)return 1;
+ if(out->header.body_bytes<8)return -1;
+ out->deadline=oscar_get64(p+32);
+ const uint8_t*b=p+40;
+ size_t size=out->header.body_bytes-8,want=0;
  switch(out->header.ordinal){
  case 4:if(size)return -1;break;
  case 5:if(size!=16||oscar_get32(b+4))return -1;out->mask=oscar_get32(b);out->key=oscar_get64(b+8);if(!out->mask||(out->mask&~oscar_network_signal_mask(protocol)))return -1;want=1;break;
@@ -20,8 +27,16 @@ static inline int oscar_network_observer_request_decode(const uint8_t*p,size_t n
  }return handles==want?0:-1;
 }
 static inline int oscar_datagram_request_decode(const uint8_t*p,size_t n,size_t handles,oscar_network_request*out){
- if(!p||!out)return -1;*out=(oscar_network_request){0};int f=oscar_frame_decode(p,n,handles,0,1,&out->header);if(f)return f;oscar_header*h=&out->header;
- if(h->kind!=OSCAR_KIND_REQUEST)return 1;if(h->body_bytes<8)return -1;out->deadline=oscar_get64(p+32);const uint8_t*b=p+32;size_t size=h->body_bytes;
+ if(!p||!out)return -1;
+ *out=(oscar_network_request){0};
+ int f=oscar_frame_decode(p,n,handles,0,1,&out->header);
+ if(f)return f;
+ oscar_header*h=&out->header;
+ if(h->kind!=OSCAR_KIND_REQUEST)return 1;
+ if(h->body_bytes<8)return -1;
+ out->deadline=oscar_get64(p+32);
+ const uint8_t*b=p+32;
+ size_t size=h->body_bytes;
  if(h->protocol==OSCAR_PROTOCOL_NETWORK&&h->ordinal==OSCAR_NETWORK_OPEN_DATAGRAM){if(size!=40||handles)return -1;if(oscar_get32(b+36))return 1;if(oscar_network_endpoint_decode(b+8,24,&out->endpoint))return -1;out->rights=oscar_get32(b+32);return(out->rights&~15u)?-1:0;}
  if(h->protocol!=OSCAR_PROTOCOL_DATAGRAM_SOCKET)return 1;
  switch(h->ordinal){
@@ -33,13 +48,22 @@ static inline int oscar_datagram_request_decode(const uint8_t*p,size_t n,size_t 
 }
 typedef struct{oscar_endpoint sender,local;uint32_t interface,original_bytes,copied_bytes;int truncated;int32_t status;const uint8_t*data;}oscar_datagram_packet;
 static inline int oscar_datagram_receive_decode(const uint8_t*p,size_t n,size_t handles,size_t maximum,oscar_datagram_packet*out){
- if(!p||!out||n<4||handles||maximum>OSCAR_MAX_NETWORK_BYTES)return -1;*out=(oscar_datagram_packet){0};out->status=(int32_t)oscar_get32(p);if(out->status>0)return -1;if(out->status)return n==4?0:-1;
- if(n<72||(oscar_get32(p+4)&~1u)||oscar_get32(p+68))return -1;out->original_bytes=oscar_get32(p+8);out->copied_bytes=oscar_get32(p+12);out->truncated=(oscar_get32(p+4)&1)!=0;out->interface=oscar_get32(p+64);
+ if(!p||!out||n<4||handles||maximum>OSCAR_MAX_NETWORK_BYTES)return -1;
+ *out=(oscar_datagram_packet){0};
+ out->status=(int32_t)oscar_get32(p);
+ if(out->status>0)return -1;
+ if(out->status)return n==4?0:-1;
+ if(n<72||(oscar_get32(p+4)&~1u)||oscar_get32(p+68))return -1;
+ out->original_bytes=oscar_get32(p+8);
+ out->copied_bytes=oscar_get32(p+12);
+ out->truncated=(oscar_get32(p+4)&1)!=0;
+ out->interface=oscar_get32(p+64);
  size_t want=maximum<out->original_bytes?maximum:out->original_bytes;
  if(out->original_bytes>65535||out->copied_bytes!=want||n!=72+want||out->truncated!=(out->copied_bytes<out->original_bytes)||!out->interface||oscar_network_endpoint_decode(p+16,24,&out->sender)||oscar_network_endpoint_decode(p+40,24,&out->local)||!out->local.port||out->sender.family!=out->local.family)return -1;
  out->data=p+72;return 0;
 }
 static inline int oscar_datagram_send_decode(const uint8_t*p,size_t n,size_t handles,size_t offered,int32_t*status,uint32_t*accepted){
- if(oscar_network_write_decode(p,n,handles,offered,status,accepted))return -1;return *status||*accepted==offered?0:-1;
+ if(oscar_network_write_decode(p,n,handles,offered,status,accepted))return -1;
+ return *status||*accepted==offered?0:-1;
 }
 #endif

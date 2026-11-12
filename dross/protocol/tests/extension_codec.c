@@ -13,5 +13,7 @@ int main(int argc,char**argv){if(argc<3)return 2;size_t n=unhex(argv[2]);size_t 
  else if(!strcmp(argv[1],"query-info")){oscar_query_info r;result=oscar_query_info_decode(bytes,n,&r);}
  else if(!strcmp(argv[1],"name")){result=oscar_resolver_name_valid(bytes,n)?0:-1;}
  else if(!strcmp(argv[1],"event")){oscar_network_readiness r;result=oscar_network_event_decode(bytes,n,handles,&r);}
- else return 2;printf("%d\n",result);return 0;
+ else return 2;
+ printf("%d\n",result);
+ return 0;
 }

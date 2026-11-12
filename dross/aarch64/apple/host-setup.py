@@ -14,6 +14,7 @@ import sys
 import urllib.request
 from m1n1_rtc import patch_sources
 from m1n1_guard import patch_sources as guard_sources, GUARD
+from m1n1_installed import patch_sources as installed_sources, VERSION as INSTALLED, PRODUCT as INSTALLED_PRODUCT, GATE_MS
 
 M1N1 = 'cf37927d6bf47c502136e7d2c9e61f946b0b8745'
 LINUX = '067c5c24cef23d913b67eaaf71ae67e7169a6620'
@@ -115,12 +116,14 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != M1N1:
         parser.error(f'{source} is at {revision}; expected {M1N1}. Use a fresh output directory.')
-    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', ':(exclude)src/payload.c', ':(exclude)src/kboot.c', ':(exclude)src/smc.c', ':(exclude)src/smc.h', ':(exclude)src/wdt.c', ':(exclude)src/wdt.h')
-    names = ('src/payload.c', 'src/kboot.c', 'src/smc.c', 'src/smc.h', 'src/wdt.c', 'src/wdt.h')
+    names = ('src/payload.c', 'src/kboot.c', 'src/smc.c', 'src/smc.h', 'src/wdt.c', 'src/wdt.h',
+             'src/usb.c', 'src/usb.h', 'src/usb_dwc3.c', 'src/usb_dwc3.h')
+    run('git', '-C', source, 'diff', '--quiet', 'HEAD', '--', '.', *(':(exclude)' + name for name in names))
     originals = {name: subprocess.check_output(['git', '-C', source, 'show', 'HEAD:' + name], text=True) for name in names}
     patched_sources = patch_sources(originals)
     patched_sources['src/payload.c'] = align_initrd_source(originals['src/payload.c'])
     patched_sources = guard_sources(patched_sources)
+    patched_sources = installed_sources(patched_sources)
     for name, text in patched_sources.items():
         path = source / name
         if path.read_text() not in (originals[name], text):
@@ -151,6 +154,9 @@ def main():
         'dross_ram_guard': GUARD,
         **guard_symbols(source),
         'dross_native_rtc': 'smc-clkm-pmic-offset-v1',
+        'dross_installed_boot': INSTALLED,
+        'dross_installed_product': INSTALLED_PRODUCT,
+        'dross_installed_gate_ms': GATE_MS,
         'patched_sources': {name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in names},
         'payload_source_sha256': hashlib.sha256(payload_source.read_bytes()).hexdigest(),
         'm1n1_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),

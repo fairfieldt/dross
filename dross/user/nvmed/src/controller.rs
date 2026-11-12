@@ -18,6 +18,28 @@ const DATA_PAGE: usize = 4;
 const PRP_PAGE: usize = 5;
 const QUEUE_ENTRIES: u32 = 16;
 
+/// Apple ANS2 (M1-M3 internal storage) adds two NVMMU TCB arrays, 64 entries of 128 bytes, after the common pages.
+/// See m1n1 cf37927d src/nvme.c and Linux drivers/nvme/host/apple.c.
+pub const APPLE_CONTROL_BYTES: usize = 10 * PAGE;
+const ADMIN_TCB_PAGE: usize = 6;
+const IO_TCB_PAGE: usize = 8;
+const APPLE_QUEUE_ENTRIES: u32 = 64;
+const TCB_BYTES: usize = 128;
+const APPLE_MAX_PEND_CMDS: usize = 0x1210;
+const APPLE_BOOT_STATUS: usize = 0x1300;
+const APPLE_BOOT_STATUS_OK: u32 = 0xde71_ce55;
+const APPLE_LINEAR_SQ_CTRL: usize = 0x24908;
+const APPLE_DB_LINEAR_ASQ: usize = 0x2490c;
+const APPLE_DB_LINEAR_IOSQ: usize = 0x24910;
+const NVMMU_NUM: usize = 0x28100;
+const NVMMU_ASQ_BASE: usize = 0x28108;
+const NVMMU_IOSQ_BASE: usize = 0x28110;
+const NVMMU_TCB_INVAL: usize = 0x28118;
+const NVMMU_TCB_STAT: usize = 0x29120;
+pub const APPLE_REGISTER_BYTES: usize = 0x40000;
+const TCB_FROM_DEVICE: u8 = 1;
+const TCB_TO_DEVICE: u8 = 2;
+
 const CAP: usize = 0;
 const CC: usize = 0x14;
 const CSTS: usize = 0x1c;
@@ -155,9 +177,24 @@ pub struct Controller<H: Hw> {
     running: bool,
     faulted: bool,
     stopped: Option<Stopped>,
+    apple: bool,
+    /// NVMMU invalidations that reported failure. Linux and m1n1 only warn about these.
+    pub tcb_failures: u32,
 }
 
 impl<H: Hw> Controller<H> {
+    /// An Apple ANS2 controller whose coprocessor firmware is already running.
+    ///
+    /// # Safety
+    /// As for `new`, with `control` holding `APPLE_CONTROL_BYTES`.
+    pub unsafe fn new_apple(hw: H, control: Memory, window: Memory) -> Self {
+        assert!(control.bytes >= APPLE_CONTROL_BYTES);
+        // SAFETY: the caller's guarantees cover these pages too.
+        let mut controller = unsafe { Self::new(hw, control, window) };
+        controller.apple = true;
+        controller
+    }
+
     /// # Safety
     /// `control` holds `CONTROL_BYTES` and `window` at least a page; both stay mapped, and at those bus addresses, until
     /// `quiesce` has reported them quiescent. Nothing else writes `control`. `hw` owns the function.
@@ -178,6 +215,8 @@ impl<H: Hw> Controller<H> {
             running: false,
             faulted: false,
             stopped: None,
+            apple: false,
+            tcb_failures: 0,
         }
     }
 
@@ -191,7 +230,7 @@ impl<H: Hw> Controller<H> {
         if most < 2 {
             return Err(Error::Unsupported("queue size"));
         }
-        let entries = QUEUE_ENTRIES.min(most);
+        let entries = if self.apple { APPLE_QUEUE_ENTRIES } else { QUEUE_ENTRIES }.min(most);
         self.admin.entries = entries;
         self.io.entries = entries;
         self.ready_ms = (capabilities >> 24 & 0xff).max(1) * 500;
@@ -206,6 +245,20 @@ impl<H: Hw> Controller<H> {
             return Err(Error::Unsupported("register BAR size"));
         }
         self.identity.version = self.hw.read32(8);
+        if self.apple {
+            if self.hw.bar_bytes() < APPLE_REGISTER_BYTES || self.stride != 4 {
+                return Err(Error::Unsupported("ANS2 registers"));
+            }
+            if self.hw.read32(APPLE_BOOT_STATUS) != APPLE_BOOT_STATUS_OK {
+                return Err(Error::Unsupported("ANS2 firmware not booted"));
+            }
+            // Linear submission: a command's slot is its tag, and the NVMMU reads its TCB from the same slot.
+            self.hw.write32(APPLE_LINEAR_SQ_CTRL, self.hw.read32(APPLE_LINEAR_SQ_CTRL) | 1);
+            self.hw.write32(APPLE_MAX_PEND_CMDS, (entries - 1) << 16 | (entries - 1));
+            self.hw.write32(NVMMU_NUM, entries - 1);
+            self.write64(NVMMU_ASQ_BASE, self.control.bus + (ADMIN_TCB_PAGE * PAGE) as u64);
+            self.write64(NVMMU_IOSQ_BASE, self.control.bus + (IO_TCB_PAGE * PAGE) as u64);
+        }
         self.disable()?;
         self.hw.write32(AQA, (entries - 1) << 16 | (entries - 1));
         self.write64(ASQ, self.control.bus + (ADMIN_SQ_PAGE * PAGE) as u64);
@@ -215,8 +268,10 @@ impl<H: Hw> Controller<H> {
         self.running = true;
         self.identify()?;
         self.fill_prp_list();
-        // One submission queue and one completion queue, both counted from zero.
-        self.admin_command(ADMIN_SET_FEATURES, 0, 0, [FEATURE_QUEUES, 0])?;
+        // One submission queue and one completion queue, both counted from zero. ANS2 has exactly one I/O pair.
+        if !self.apple {
+            self.admin_command(ADMIN_SET_FEATURES, 0, 0, [FEATURE_QUEUES, 0])?;
+        }
         let interrupt = if self.hw.interrupts() { 2 } else { 0 };
         let sizes = (self.io.entries - 1) << 16 | self.io.id as u32;
         self.admin_command(ADMIN_CREATE_CQ, 0, self.control.bus + (IO_CQ_PAGE * PAGE) as u64, [sizes, interrupt | 1])?;
@@ -247,8 +302,14 @@ impl<H: Hw> Controller<H> {
             return Err(Error::Unsupported("queue entry sizes"));
         }
         id.volatile_cache = self.data8(525) & 1 != 0;
-        self.admin_command(ADMIN_IDENTIFY, 0, self.data_bus(), [2, 0])?;
-        id.namespace = self.data32(0);
+        // ANS2 rejects the active namespace list (CNS 2) with Invalid Namespace or Format, as Linux's
+        // NVME_QUIRK_IDENTIFY_CNS records; its one namespace is 1.
+        id.namespace = if self.apple {
+            1
+        } else {
+            self.admin_command(ADMIN_IDENTIFY, 0, self.data_bus(), [2, 0])?;
+            self.data32(0)
+        };
         if id.namespace == 0 {
             return Err(Error::Unsupported("no active namespace"));
         }
@@ -369,8 +430,12 @@ impl<H: Hw> Controller<H> {
     fn submit(&mut self, io: bool, mut command: [u32; 16], limit_ms: u64) -> Result<u32, Error> {
         let mut queue = if io { self.io } else { self.admin };
         self.next_id = self.next_id.wrapping_add(1);
-        let id = self.next_id;
+        // ANS2 tags are slots below the queue depth; its completions carry the tag where the command ID goes.
+        let id = if self.apple { queue.tail as u16 } else { self.next_id };
         command[0] |= (id as u32) << 16;
+        if self.apple {
+            self.write_tcb(io, id as usize, &command);
+        }
         let entry = queue.sq + queue.tail as usize * 64;
         for (index, word) in command.iter().enumerate() {
             // SAFETY: inside the queue's page, and the tail's entry belongs to the driver until the doorbell below.
@@ -379,7 +444,11 @@ impl<H: Hw> Controller<H> {
         queue.tail = (queue.tail + 1) % queue.entries;
         dma_release();
         device_fence();
-        self.hw.write32(self.doorbell_offset(queue.id, false), queue.tail);
+        if self.apple {
+            self.hw.write32(if io { APPLE_DB_LINEAR_IOSQ } else { APPLE_DB_LINEAR_ASQ }, id as u32);
+        } else {
+            self.hw.write32(self.doorbell_offset(queue.id, false), queue.tail);
+        }
         let result = self.complete(&mut queue, id, limit_ms);
         if io {
             self.io = queue;
@@ -406,8 +475,16 @@ impl<H: Hw> Controller<H> {
                 if queue.head == 0 {
                     queue.phase ^= 1;
                 }
+                if self.apple {
+                    // The slot's TCB must be invalidated before the tag is reused.
+                    self.hw.write32(NVMMU_TCB_INVAL, status & 0xffff);
+                    if self.hw.read32(NVMMU_TCB_STAT) != 0 {
+                        self.tcb_failures += 1;
+                    }
+                }
                 self.hw.write32(self.doorbell_offset(queue.id, true), queue.head);
-                if status & 0xffff != id as u32 || position >> 16 != queue.id as u32 {
+                // ANS2 leaves the SQ head and ID reserved.
+                if status & 0xffff != id as u32 || (!self.apple && position >> 16 != queue.id as u32) {
                     return Err(self.fault(Error::Protocol));
                 }
                 // Code in bits 0..8 and type in 8..11 of this field; the rest describes retrying.
@@ -522,6 +599,26 @@ impl<H: Hw> Controller<H> {
                 return Err(Error::Timeout);
             }
             self.hw.pause(now - started, until);
+        }
+    }
+
+    /// The NVMMU's copy of a command: opcode, direction, slot, length and PRPs, as Linux's apple_nvme_submit_cmd.
+    fn write_tcb(&mut self, io: bool, slot: usize, command: &[u32; 16]) {
+        let opcode = command[0] as u8;
+        let prp1 = command[6] as u64 | (command[7] as u64) << 32;
+        let mut tcb = [0u8; TCB_BYTES];
+        tcb[0] = opcode;
+        tcb[1] = if prp1 == 0 { 0 } else if opcode & 1 != 0 { TCB_TO_DEVICE } else { TCB_FROM_DEVICE };
+        tcb[2] = slot as u8;
+        tcb[4..8].copy_from_slice(&command[12].to_le_bytes());
+        tcb[24..32].copy_from_slice(&prp1.to_le_bytes());
+        tcb[32..36].copy_from_slice(&command[8].to_le_bytes());
+        tcb[36..40].copy_from_slice(&command[9].to_le_bytes());
+        let at = (if io { IO_TCB_PAGE } else { ADMIN_TCB_PAGE }) * PAGE + slot * TCB_BYTES;
+        assert!(slot < APPLE_QUEUE_ENTRIES as usize);
+        for (index, byte) in tcb.iter().enumerate() {
+            // SAFETY: inside the queue's TCB pages, which only this driver writes, for a slot with no command in flight.
+            unsafe { self.control.cpu.add(at + index).write_volatile(*byte) };
         }
     }
 

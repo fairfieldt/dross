@@ -14,7 +14,7 @@ const LEAF_END: u64 = 0xfff << 40;
 #[path = "dart_groups.rs"]
 mod groups;
 use groups::{Master, Group, GROUPS};
-pub use groups::{register, register_asc};
+pub use groups::{register, register_admac, register_asc};
 pub(crate) use groups::{sio_available, reserve_sio, pcie_available, reserve_pcie,pcie_reserved_exclusive};
 pub fn present() -> bool { pcie::present() || !GROUPS.lock().groups.is_empty() }
 pub fn bdf_kernel_owned(bdf: u16) -> bool { pcie::bdf_kernel_owned(bdf) }
@@ -83,6 +83,9 @@ impl LegacyDomain {
                 }
                 Master::Asc { control } => {
                     if io::read32(mem::map_mmio(control, 4)) & (1 << 4) != 0 { return Err(Error::Busy); }
+                }
+                Master::Admac { power } => {
+                    if io::read32(mem::map_mmio(power, 4)) >> 4 & 15 != 0 { return Err(Error::Busy); }
                 }
             }
             let mut streams = Vec::new();

@@ -60,6 +60,21 @@ fn main(boot: Handle) -> i32 {
             dross_rt::thread::sleep(Duration::from_secs(1));
         },
     };
+    // End-of-session restart/power-off: init's private request, the platform owner's private route.
+    let mut system = match (b.handle("system"), b.handle("smc-system")) {
+        (None, None) => None,
+        (Some(control), Some(smc)) => Some(powerd::system::Service::new(control, smc).expect("private system routes")),
+        _ => {
+            println!("powerd: incomplete system power route; restart and power-off unavailable");
+            None
+        }
+    };
+    // Power button and lid from the platform owner; a press ends the session
+    // through init's `require` on the `session` channel, once.
+    let events = b.handle("events");
+    let mut session = b.handle("session");
+    // The desktop's Restart and Shut Down: `rest` or `poff`, then the session ends.
+    let menu = b.handle("power-menu");
     if restart.is_some() && retained.is_some() {
         loop {
             dross_rt::thread::sleep(Duration::from_secs(1));
@@ -83,10 +98,13 @@ fn main(boot: Handle) -> i32 {
             .expect("power registration")
     });
     assert!(
-        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some(),
+        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some()
+            || events.is_some() || menu.is_some(),
         "power endpoint required"
     );
     let mut snapshot = None;
+    // Charger, charging state and percentage, logged when they change.
+    let mut reported = None;
     let mut query_at = 0;
     println!("powerd: read-only Apple state; suspend unsupported");
     if let Some(ready) = b.handle("ready") {
@@ -112,10 +130,63 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        if let Some(system) = &mut system {
+            system.step();
+            if system.taken() {
+                // The SMC owner takes no further commands; nothing here can be reported again.
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(channel) = events {
+            let mut bytes = [0u8; powerd::platform::EVENT_BYTES + 1];
+            while let Ok((n, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                let Some(event) = powerd::platform::Event::parse(&bytes[..n]) else { continue };
+                println!("powerd: {event:?}");
+                if powerd::platform::respond(event) == powerd::platform::Response::EndSession {
+                    if let Some(end) = session.take() {
+                        println!("powerd: power button ends the session");
+                        if let Some(system) = &mut system {
+                            system.choose(powerd::system::Action::PowerOff);
+                        }
+                        let _ = sys::channel_write(end, b"done", &[]);
+                    }
+                }
+            }
+        }
+        if let Some(channel) = menu {
+            let mut bytes = [0u8; 5];
+            while let Ok((4, 0)) = sys::channel_read(channel, &mut bytes, &mut [], 0) {
+                let action = match &bytes[..4] {
+                    b"rest" => powerd::system::Action::Restart,
+                    b"poff" => powerd::system::Action::PowerOff,
+                    _ => continue,
+                };
+                if let (Some(system), Some(end)) = (&mut system, session.take()) {
+                    println!("powerd: {action:?} chosen from the desktop");
+                    system.choose(action);
+                    let _ = sys::channel_write(end, b"done", &[]);
+                }
+            }
+        }
         let now = sys::clock();
         if !source.lost() {
             match source.poll(now) {
                 Ok(Some(value)) => {
+                    use powerd::battery::*;
+                    let shown = (value.flags & (ADAPTER_ONLINE | SYSTEM_CHARGING | CHARGER_PRESENT), value.capacity_percent);
+                    if value.valid & (CAPACITY | CURRENT | ADAPTER_ONLINE) == CAPACITY | CURRENT | ADAPTER_ONLINE
+                        && reported != Some(shown)
+                    {
+                        reported = Some(shown);
+                        println!(
+                            "powerd: battery {}% {} mV {} mA, adapter {}, {}",
+                            value.capacity_percent, value.voltage_mv, value.current_ma,
+                            if value.flags & ADAPTER_ONLINE != 0 { "online" } else { "offline" },
+                            if value.flags & SYSTEM_CHARGING != 0 { "charging" } else { "not charging" },
+                        );
+                    }
                     snapshot = Some(value);
                     query_at = sys::after_ms(1000);
                 }

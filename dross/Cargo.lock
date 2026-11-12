@@ -53,6 +53,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-ans"
+version = "0.1.0"
+dependencies = [
+ "apple-rtkit",
+ "dross-abi",
+ "dross-rt",
+ "nvmed",
+ "sha2",
+]
+
+[[package]]
 name = "apple-audio"
 version = "0.1.0"
 dependencies = [

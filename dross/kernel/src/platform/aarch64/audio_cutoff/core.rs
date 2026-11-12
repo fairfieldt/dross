@@ -102,6 +102,18 @@ impl QualifiedLimits {
         }
         Ok(limits)
     }
+    /// J413 muted codec bring-up window: AP88 high for at most 200 ms while
+    /// MCA, ADMAC and NCO stay unpowered, so the amplifiers have no serial clock
+    /// and cannot leave software shutdown. The measured native low-check fired
+    /// 5.3-5.8 µs late (results/apple-m2/20261110-preflight/audio/low-checker-1,
+    /// sio-refusal-native-1); 1 ms IRQ and critical budgets cover that with
+    /// margin. 2 ms SDZ follows the pinned SN012776 probe's 1-2 ms settle.
+    pub(super) fn j413_muted_init() -> Self {
+        // SAFETY: the no-output condition above holds for the only native user,
+        // which has no MCA/ADMAC/NCO authority, and RENEW is refused by its Mode.
+        unsafe { Self::from_native_evidence(200_000_000, 1_000_000, 1_000_000, 2_000_000, 1000) }
+            .unwrap_or_else(|_| panic!("J413 muted-init limits"))
+    }
     fn reserve(self) -> Result<u64, Error> {
         self.irq_ns
             .checked_add(self.critical_ns)
@@ -160,6 +172,16 @@ pub struct Core {
     command_serial: u64,
     capture_end: Option<u64>,
     fault: Option<Error>,
+    last_cut: Option<Cut>,
+}
+/// Kernel receipt of the latest low action: the deadline it served (if any),
+/// monotonic time before the store and after its checked readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub reason: Reason,
+    pub deadline_ns: Option<u64>,
+    pub started_ns: u64,
+    pub observed_ns: u64,
 }
 impl Core {
     pub const fn new(limits: QualifiedLimits) -> Self {
@@ -175,7 +197,14 @@ impl Core {
             command_serial: 0,
             capture_end: None,
             fault: None,
+            last_cut: None,
         }
+    }
+    pub fn last_cut(&self) -> Option<Cut> {
+        self.last_cut
+    }
+    pub fn init_high_ns(&self) -> u64 {
+        self.init_high_ns
     }
     pub fn phase(&self) -> Phase {
         self.phase
@@ -214,6 +243,12 @@ impl Core {
         let before = io.now_ns();
         let operation = io.set_latch(false);
         let observed = io.now_ns();
+        self.last_cut = Some(Cut {
+            reason,
+            deadline_ns: deadline,
+            started_ns: before,
+            observed_ns: observed,
+        });
         let error = if before < self.last_ns || observed < before {
             Some(Error::Clock)
         } else if operation.is_err() {

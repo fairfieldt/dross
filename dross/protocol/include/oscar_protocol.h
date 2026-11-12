@@ -27,7 +27,9 @@ static inline int oscar_name_valid(const uint8_t*p,size_t n){
  for(size_t i=0;i<n;){uint32_t c=p[i++];unsigned more=0;uint32_t minimum=0;
   if(c<0x80){if(c<32||c==127)return 0;continue;}
   if(c>=0xc2&&c<=0xdf){more=1;c&=31;minimum=0x80;}else if(c>=0xe0&&c<=0xef){more=2;c&=15;minimum=0x800;}else if(c>=0xf0&&c<=0xf4){more=3;c&=7;minimum=0x10000;}else return 0;
-  if(more>n-i)return 0;while(more--){uint8_t b=p[i++];if((b&0xc0)!=0x80)return 0;c=(c<<6)|(b&63);}if(c<minimum||c>0x10ffff||(c>=0xd800&&c<=0xdfff)||(c>=0x80&&c<=0x9f))return 0;
+  if(more>n-i)return 0;
+  while(more--){uint8_t b=p[i++];if((b&0xc0)!=0x80)return 0;c=(c<<6)|(b&63);}
+  if(c<minimum||c>0x10ffff||(c>=0xd800&&c<=0xdfff)||(c>=0x80&&c<=0x9f))return 0;
  }return 1;
 }
 typedef struct {uint8_t kind;const uint8_t*name;uint16_t name_bytes;uint32_t protocol;uint16_t attachment;const uint8_t*value;uint32_t value_bytes;} oscar_bootstrap_entry;
@@ -40,7 +42,9 @@ static inline int oscar_bootstrap_decode(const uint8_t*message,size_t n,size_t h
   for(size_t j=0;j<i;j++)if(oscar_bytes_equal(e->name,e->name_bytes,entries[j].name,entries[j].name_bytes))return -1;
   e->protocol=0;e->attachment=0;e->value=0;e->value_bytes=0;
   if(e->kind==1){if(data!=8)return -1;e->protocol=oscar_get32(b+at);e->attachment=oscar_get16(b+at+4);if(!e->protocol||oscar_get16(b+at+6)||e->attachment>=handles||(used&(UINT64_C(1)<<e->attachment)))return -1;used|=UINT64_C(1)<<e->attachment;}
-  else if(e->kind==2){if(data>OSCAR_MAX_VALUE_BYTES)return -1;e->value=b+at;e->value_bytes=data;}else return -1;at+=data;
+  else if(e->kind==2){if(data>OSCAR_MAX_VALUE_BYTES)return -1;e->value=b+at;e->value_bytes=data;}
+  else return -1;
+  at+=data;
  }if(at!=size||used!=(handles==64?UINT64_MAX:((UINT64_C(1)<<handles)-1)))return -1;*count=entries_n;return 0;
 }
 #endif

@@ -36,8 +36,11 @@ Both kinds of mount accept `metadata_csum_seed` and `orphan_file`, which `mkfs.e
 default. Stored checksum seeds are used for filesystem metadata; changing the UUID does not change
 that seed. A writable mount uses the classic orphan chain rather than the orphan file, and refuses a
 filesystem with entries pending in the orphan file. Writable mounts require an internal journal.
-Read-only mounts reject a journal
-that needs recovery; a writable mount recovers the journal before serving requests.
+A read-only mount of a filesystem whose journal needs recovery replays the journal
+into memory, as Linux does for a read-only mount, and serves the recovered filesystem
+without writing the disk; the replay may hold at most 64 MiB, and a larger one is
+refused with `EROFS`. A writable mount recovers the journal on the disk before serving
+requests. fsd logs the superblock's state and feature flags before every mount.
 There is no fallback that writes an unsupported volume.
 
 The lwext4 block cache has 8192 entries, at most 32 MiB of block data, in memory of

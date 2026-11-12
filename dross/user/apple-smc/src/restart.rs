@@ -3,7 +3,9 @@
 //! writes MBSE=SMC_KEY(rest), then MBSE=SMC_KEY(phra). `rest` is only warning.
 //! macsmc.h defines natural-order FourCC u32; macsmc.c copies its native bytes
 //! to SRAM. On A64 LE the payloads are therefore `tser` and `arhp`.
-//! No off1, PMU/NVMEM, sleep, arbitrary key or caller-selected payload exists.
+//! Power-off follows the same driver: MBSE=SMC_KEY(offw) warns, MBSE=SMC_KEY(off1)
+//! turns the machine off (`wffo`, `1ffo` in SRAM). No PMU/NVMEM, sleep, arbitrary
+//! key or caller-selected payload exists.
 use dross_rt::{Error, Handle, sys};
 use powerd::restart::{self, Reply, Request, Route, Status};
 pub fn profile_matches(chip: Option<u64>, board: Option<&str>) -> bool {
@@ -15,6 +17,28 @@ pub enum Action {
     Metadata,
     Warning,
     Restart,
+    OffWarning,
+    Off,
+}
+/// Which fixed sequence a request selects, by its route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Restart,
+    PowerOff,
+}
+impl Kind {
+    const fn actions(self) -> [Action; 2] {
+        match self {
+            Self::Restart => [Action::Warning, Action::Restart],
+            Self::PowerOff => [Action::OffWarning, Action::Off],
+        }
+    }
+    pub const fn route(self) -> Route {
+        match self {
+            Self::Restart => Route::Smc,
+            Self::PowerOff => Route::SmcOff,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command(Action);
@@ -27,6 +51,8 @@ impl Command {
             Action::Metadata => None,
             Action::Warning => Some(u32::from_be_bytes(*b"rest").to_le_bytes()),
             Action::Restart => Some(u32::from_be_bytes(*b"phra").to_le_bytes()),
+            Action::OffWarning => Some(u32::from_be_bytes(*b"offw").to_le_bytes()),
+            Action::Off => Some(u32::from_be_bytes(*b"off1").to_le_bytes()),
         }
     }
     pub const fn message(self, id: u8) -> Option<u64> {
@@ -118,6 +144,9 @@ impl Engine {
         Ok(())
     }
     pub fn run(&mut self, source: &mut impl Source, request: Request) -> Status {
+        self.run_kind(source, request, Kind::Restart)
+    }
+    pub fn run_kind(&mut self, source: &mut impl Source, request: Request, kind: Kind) -> Status {
         if self.state != State::Ready {
             return Status::Busy;
         }
@@ -144,7 +173,7 @@ impl Engine {
             if info[0] != 4 || info[5] & 0x40 == 0 {
                 return Err(Fault::Metadata);
             }
-            for action in [Action::Warning, Action::Restart] {
+            for action in kind.actions() {
                 self.state = State::Retained(action);
                 self.clock(source, request.deadline)?;
                 let completion = source.transaction(action.command(), request.deadline)?;
@@ -193,23 +222,26 @@ impl Service {
                 for handle in &handles[..h] {
                     let _ = sys::close(*handle);
                 }
-                Request::decode(&bytes[..n], h, Route::Smc, source.now())
+                let now = source.now();
+                [Kind::Restart, Kind::PowerOff].into_iter().find_map(|kind| {
+                    Request::decode(&bytes[..n], h, kind.route(), now).map(|r| (r, kind))
+                })
             }
             Err(_) => None,
         };
-        let Some(request) = request else {
+        let Some((request, kind)) = request else {
             let _ = sys::close(channel);
             self.channel = None;
             return;
         };
-        let status = self.engine.run(source, request);
+        let status = self.engine.run_kind(source, request, kind);
         let _ = sys::channel_write(
             channel,
             &Reply {
                 status,
                 epoch: request.epoch,
             }
-            .encode(Route::Smc),
+            .encode(kind.route()),
             &[],
         );
     }
