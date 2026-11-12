@@ -199,7 +199,7 @@ fn run(boot: &Bootstrap) -> (i32, String) {
 
 /// Answers requests until the client goes. A controller that fails meanwhile answers with errors, and shows in the stop.
 fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, window: Handle, writable: bool) {
-    let mut service = Service { writable, last_error: None };
+    let mut service = Service { writable, range: None, last_error: None };
     let mut shared = false;
     let mut request = [0u8; 16];
     let mut failed = false;
