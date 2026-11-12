@@ -123,7 +123,7 @@ fn invalid_caller_range_peer_transaction_no_payload_access() {
             true,
             if kind == 1 { 0x90000fff } else { 0x90001000 },
         );
-        let p = if kind == 3 { Address { node: 0, port: 11 } } else { peer() };
+        let p = if kind == 3 { Address { node: 1, port: 9 } } else { peer() };
         let received = s.receive(f::RMTFS_PORT, p, &b);
         if received.is_ok() {
             assert!(s.poll(&mut r).is_err())
@@ -213,8 +213,25 @@ fn unknown_alias_truthfully_unavailable_and_queue_bounded() {
 }
 
 #[test]fn rejected_request_and_expected_peer_are_distinct_cached_metadata(){
- let mut s=service();let mut r=Ram::new();let _=caller(&mut s,&mut r);let request=open(2,Path::Fs2);let other=Address{node:0,port:25};assert_eq!(s.receive(f::RMTFS_PORT,other,&request),Err(Error::Correlation));let d=s.diagnostic();assert!(d.failed);assert_eq!(d.stage,"receive/rmtfs-peer");assert_eq!(d.expected_rmtfs,Some(peer()));let actual=d.request.unwrap();assert_eq!(actual.peer,other);assert_eq!(actual.local,68);assert_eq!(actual.header,Some((0,2,1,(request.len()-7)as u16)));assert!(r.ops.is_empty());
+ let mut s=service();let mut r=Ram::new();let _=caller(&mut s,&mut r);let request=open(2,Path::Fs2);let other=Address{node:1,port:25};assert_eq!(s.receive(f::RMTFS_PORT,other,&request),Err(Error::Correlation));let d=s.diagnostic();assert!(d.failed);assert_eq!(d.stage,"receive/node-port");assert_eq!(d.expected_rmtfs,Some(peer()));let actual=d.request.unwrap();assert_eq!(actual.peer,other);assert_eq!(actual.local,68);assert_eq!(actual.header,Some((0,2,1,(request.len()-7)as u16)));assert!(r.ops.is_empty());
 }
 #[test]fn model_failure_keeps_its_own_request_metadata(){
  let mut s=service();let mut r=Ram::new();let id=caller(&mut s,&mut r);let bytes=io(2,id+1,true,0x90001000);s.receive(f::RMTFS_PORT,peer(),&bytes).unwrap();assert!(s.poll(&mut r).is_err());let d=s.diagnostic();assert!(d.failed);assert_eq!(d.stage,"poll/model-validation");assert_eq!(d.request.unwrap().header,Some((0,2,3,(bytes.len()-7)as u16)));assert!(r.ops.is_empty());
+}
+
+/// The modem's second OPEN came from port 10 with its own transaction 1
+/// (results/oneplus-6/port-20261111/rfsa-files-2); its reply goes back to port 10.
+#[test]
+fn second_modem_port_opens_and_is_answered_on_its_own_port() {
+    let mut s = service();
+    let mut r = Ram::new();
+    let fs1 = caller(&mut s, &mut r);
+    let other = Address { node: 0, port: 10 };
+    s.receive(f::RMTFS_PORT, other, &open(1, Path::Fs2)).unwrap();
+    let p = s.poll(&mut r).unwrap().unwrap();
+    assert_eq!(p.peer, other);
+    let fs2 = u32::from_le_bytes(Message::parse(&p.bytes).unwrap().required(16).unwrap().try_into().unwrap());
+    assert_ne!(fs2, fs1);
+    s.sent(p.ticket).unwrap();
+    assert!(s.drained());
 }

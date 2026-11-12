@@ -20,7 +20,9 @@ def deps(base):
     f=Path(token);f=f if f.is_absolute()else r/'dross'/f
     if f.is_file():rows.add(f.resolve())
  return rows
-def source(p):return not any(p.is_relative_to(r/b)for b in ['target','dross/target','driver/target'])
+# crates.io sources are pinned by the Cargo.lock checksums recorded under metadata, not repository source.
+registry=Path(os.environ.get('CARGO_HOME',Path.home()/'.cargo')).resolve()/'registry'
+def source(p):return not(any(p.is_relative_to(r/b)for b in ['target','dross/target','driver/target'])or p.is_relative_to(registry))
 possible=set()
 for base in [r/'dross',r/'driver']:
  for directory,ds,names in os.walk(base):

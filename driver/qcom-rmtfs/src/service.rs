@@ -138,12 +138,10 @@ impl Service {
             file::RMTFS_PORT => {
                 self.diagnostic.stage = "receive/rmtfs-parse";
                 let parsed = wire::parse(request)?;
-                self.diagnostic.stage = "receive/rmtfs-peer";
-                if let Some(p) = self.peer {
-                    if p != peer {
-                        return Err(Error::Correlation);
-                    }
-                } else {
+                // Any port on the admitted node may follow the first caller: the
+                // model keeps each port's transactions apart and shares open
+                // handles by node, as linux-msm/rmtfs does.
+                if self.peer.is_none() {
                     self.diagnostic.stage = "receive/rmtfs-first-operation";
                     if !matches!(parsed.operation, Operation::Open(_)) {
                         return Err(Error::Correlation);

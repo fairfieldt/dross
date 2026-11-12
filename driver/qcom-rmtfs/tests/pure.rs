@@ -210,7 +210,8 @@ fn wrong_peer_collision_stale_receipt_and_uncertainty_fail_closed() {
     let mut m = model();
     let mut shared = vec![0; BUFFER_BYTES];
     let b = open(1, Path::Fs1);
-    assert!(m.prepare(Address { node: 0, port: 10 }, &b, &shared).is_err());
+    assert!(m.prepare(Address { node: 1, port: 9 }, &b, &shared).is_err());
+    assert!(m.prepare(Address { node: 0, port: 0 }, &b, &shared).is_err());
     let p = m.prepare(peer(), &b, &shared).unwrap();
     let stale = p.ticket();
     assert!(m.sent(stale).is_err());
@@ -298,4 +299,52 @@ fn duplicate_budget_and_excess_vector_count_refuse_without_effects() {
     }
     assert!(matches!(m.prepare(peer(), &req, &shared), Err(Error::Busy)));
     assert_eq!(m.committed_writes(), 0);
+}
+
+fn execute_from(m: &mut Model, from: Address, b: &[u8], shared: &mut [u8]) -> Vec<u8> {
+    let p = m.prepare(from, b, shared).unwrap();
+    let c = m.commit(p, shared).unwrap();
+    let out = c.bytes().to_vec();
+    m.sent(c.ticket()).unwrap();
+    out
+}
+fn caller_id(out: &[u8]) -> u32 {
+    u32::from_le_bytes(Message::parse(out).unwrap().required(16).unwrap().try_into().unwrap())
+}
+/// The phone's modem sent its second OPEN, transaction 1, from port 10 after
+/// port 9's (results/oneplus-6/port-20261111/rfsa-files-2).
+#[test]
+fn second_port_shares_node_handles_with_its_own_transactions() {
+    let mut m = model();
+    let mut shared = vec![0; BUFFER_BYTES];
+    let other = Address { node: 0, port: 10 };
+    let fs1 = caller_id(&execute(&mut m, &open(1, Path::Fs1), &mut shared));
+    assert_eq!(caller_id(&execute_from(&mut m, other, &open(1, Path::Fs1), &mut shared)), fs1);
+    let fs2 = caller_id(&execute_from(&mut m, other, &open(2, Path::Fs2), &mut shared));
+    assert_ne!(fs2, fs1);
+    // Each port replays only its own last request.
+    assert_eq!(execute_from(&mut m, other, &open(2, Path::Fs2), &mut shared), {
+        let mut n = model();
+        let mut z = vec![0; BUFFER_BYTES];
+        execute(&mut n, &open(1, Path::Fs1), &mut z);
+        execute(&mut n, &open(2, Path::Fs2), &mut z)
+    });
+    assert!(m.prepare(peer(), &open(1, Path::Fs2), &shared).is_err());
+    assert!(m.prepare(other, &open(1, Path::Fs1), &shared).is_err());
+    // Handles opened on one port serve I/O from another on the same node.
+    let entry = Entry { sector: 0, address: 0x90001000, sectors: 1 };
+    let out = execute_from(&mut m, peer(), &io(2, fs2, false, &[entry], false), &mut shared);
+    assert_eq!(Message::parse(&out).unwrap().status(), Ok(()));
+    assert_eq!(&shared[..512], &baselines()[1][..512]);
+}
+#[test]
+fn client_ports_are_bounded_and_foreign_nodes_refused() {
+    let mut m = model();
+    let mut shared = vec![0; BUFFER_BYTES];
+    for port in 9..13 {
+        execute_from(&mut m, Address { node: 0, port }, &open(1, Path::Fs1), &mut shared);
+    }
+    assert!(matches!(m.prepare(Address { node: 0, port: 13 }, &open(1, Path::Fs1), &shared), Err(Error::Busy)));
+    assert!(matches!(m.prepare(Address { node: 5, port: 9 }, &open(2, Path::Fs1), &shared), Err(Error::Correlation)));
+    execute_from(&mut m, Address { node: 0, port: 12 }, &open(2, Path::Fs2), &mut shared);
 }

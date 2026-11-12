@@ -11,6 +11,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static NEXT_MODEL: AtomicU64 = AtomicU64::new(1);
 use wcn3990::qrtr::Address;
 const CALLERS: usize = 10;
+/// QRTR client ports of the admitted node with their own QMI transaction space.
+/// linux-msm/rmtfs b30a3eb3 keys open handles by node only (storage_open and
+/// storage_get) and replies to each sender's (node, port); the modem opens its
+/// partitions from more than one port (results/oneplus-6/port-20261111/rfsa-files-2).
+const CLIENTS: usize = 4;
+const SEEN_BYTES: usize = 8192;
 const REPLIES: u8 = 4;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
@@ -56,6 +62,24 @@ enum Phase {
     Publishing(Ticket),
     Uncertain,
 }
+/// One client port's transaction history. Transaction numbers are per QMI client,
+/// so replay and retirement are tracked per port, never across ports.
+struct Client {
+    port: u32,
+    seen: Vec<u8>,
+    last: Option<Last>,
+}
+impl Client {
+    fn new(port: u32) -> Result<Self> {
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(SEEN_BYTES).map_err(|_| Error::NoMemory)?;
+        seen.resize(SEEN_BYTES, 0);
+        Ok(Self { port, seen, last: None })
+    }
+    fn seen(&self, transaction: u16) -> bool {
+        self.seen[transaction as usize / 8] & (1 << (transaction % 8)) != 0
+    }
+}
 struct Last {
     transaction: u16,
     request: Vec<u8>,
@@ -73,6 +97,8 @@ pub struct Prepared {
     replies: u8,
     replay: bool,
     transaction: u16,
+    port: u32,
+    client: Option<Client>,
 }
 impl Prepared {
     pub fn ticket(&self) -> Ticket {
@@ -97,14 +123,13 @@ impl Committed {
 }
 pub struct Model {
     identity: u64,
-    peer: Address,
+    node: u32,
     geometry: Geometry,
     images: Images,
     callers: Vec<Caller>,
     phase: Phase,
     serial: u64,
-    seen: Vec<u8>,
-    last: Option<Last>,
+    clients: Vec<Client>,
     writes: u64,
 }
 fn copy(b: &[u8]) -> Result<Vec<u8>> {
@@ -122,13 +147,11 @@ fn clone_segments(segments: &[Segment]) -> Result<Vec<Segment>> {
     Ok(out)
 }
 impl Model {
+    /// Admits `peer`'s node. Later requests may come from any valid port on it.
     pub fn new(peer: Address, geometry: Geometry, images: Images) -> Result<Self> {
-        if peer.node == u32::MAX || [0, 0xffff, wcn3990::qrtr::CONTROL_PORT, u32::MAX].contains(&peer.port) {
-            return Err(Error::Correlation);
-        }
-        let mut seen = Vec::new();
-        seen.try_reserve_exact(8192).map_err(|_| Error::NoMemory)?;
-        seen.resize(8192, 0);
+        Self::port(peer.node, peer)?;
+        let mut clients = Vec::new();
+        clients.try_reserve_exact(CLIENTS).map_err(|_| Error::NoMemory)?;
         let mut callers = Vec::new();
         callers.try_reserve_exact(CALLERS).map_err(|_| Error::NoMemory)?;
         let identity = NEXT_MODEL
@@ -136,16 +159,29 @@ impl Model {
             .map_err(|_| Error::Bounds)?;
         Ok(Self {
             identity,
-            peer,
+            node: peer.node,
             geometry,
             images,
             callers,
             phase: Phase::Idle,
             serial: 0,
-            seen,
-            last: None,
+            clients,
             writes: 0,
         })
+    }
+    fn port(node: u32, peer: Address) -> Result<u32> {
+        if peer.node == u32::MAX
+            || peer.node != node
+            || [0, 0xffff, wcn3990::qrtr::CONTROL_PORT, u32::MAX].contains(&peer.port)
+        {
+            return Err(Error::Correlation);
+        }
+        Ok(peer.port)
+    }
+    /// The sender's history, or None for an admitted port not yet seen.
+    fn client(&self, peer: Address) -> Result<Option<&Client>> {
+        let port = Self::port(self.node, peer)?;
+        Ok(self.clients.iter().find(|c| c.port == port))
     }
     fn token(&self, id: u32) -> Result<Token> {
         self.callers.iter().find(|c| c.live && c.token.id == id).map(|c| c.token).ok_or(Error::Correlation)
@@ -171,23 +207,21 @@ impl Model {
     /// IOVEC's shared payload. This returns geometry, never memory authority.
     pub fn io_plan(&self, peer: Address, bytes: &[u8]) -> Result<Option<(Plan, Direction)>> {
         self.ready()?;
-        if peer != self.peer {
-            return Err(Error::Correlation);
-        }
+        let client = self.client(peer)?;
         let request = wire::parse(bytes)?;
-        if let Some(last) = &self.last {
-            if request.transaction == last.transaction {
-                if bytes != last.request || last.replies >= REPLIES {
-                    return Err(Error::Correlation);
+        if let Some(client) = client {
+            match &client.last {
+                Some(last) if request.transaction == last.transaction => {
+                    if bytes != last.request || last.replies >= REPLIES {
+                        return Err(Error::Correlation);
+                    }
+                    if let Some(t) = last.dependency {
+                        self.live(t)?;
+                    }
                 }
-                if let Some(t) = last.dependency {
-                    self.live(t)?;
-                }
-            } else if self.seen[request.transaction as usize / 8] & (1 << (request.transaction % 8)) != 0 {
-                return Err(Error::Correlation);
+                _ if client.seen(request.transaction) => return Err(Error::Correlation),
+                _ => {}
             }
-        } else if self.seen[request.transaction as usize / 8] & (1 << (request.transaction % 8)) != 0 {
-            return Err(Error::Correlation);
         }
         match request.operation {
             Operation::Io { caller, direction, entries, .. } => {
@@ -199,11 +233,10 @@ impl Model {
     }
     pub fn prepare(&mut self, peer: Address, bytes: &[u8], shared: &[u8]) -> Result<Prepared> {
         self.ready()?;
-        if peer != self.peer {
-            return Err(Error::Correlation);
-        }
+        let port = Self::port(self.node, peer)?;
         let request = wire::parse(bytes)?;
-        if let Some(last) = &self.last {
+        let known = self.clients.iter().position(|c| c.port == port);
+        if let Some(last) = known.and_then(|i| self.clients[i].last.as_ref()) {
             if request.transaction == last.transaction {
                 if bytes != last.request {
                     return Err(Error::Correlation);
@@ -228,12 +261,18 @@ impl Model {
                     replies,
                     replay: true,
                     transaction: request.transaction,
+                    port,
+                    client: None,
                 });
             }
         }
-        if self.seen[request.transaction as usize / 8] & (1 << (request.transaction % 8)) != 0 {
-            return Err(Error::Correlation);
-        }
+        // A new port's history is allocated here, so commit never allocates.
+        let client = match known {
+            Some(i) if self.clients[i].seen(request.transaction) => return Err(Error::Correlation),
+            Some(_) => None,
+            None if self.clients.len() >= CLIENTS => return Err(Error::Busy),
+            None => Some(Client::new(port)?),
+        };
         let (change, value, status) = match request.operation {
             Operation::Open(None) => (Change::Reject, None, (1, 1)),
             Operation::Open(Some(path)) => {
@@ -293,6 +332,8 @@ impl Model {
             replies: 1,
             replay: false,
             transaction: request.transaction,
+            port,
+            client,
         })
     }
     /// Applies only validated CPU-memory effects. A success reply is inaccessible
@@ -348,10 +389,18 @@ impl Model {
                 (dependency, segments)
             }
         };
+        let client = match prepared.client {
+            // Capacity was reserved in new() and checked in prepare(), so this cannot reallocate.
+            Some(c) => {
+                self.clients.push(c);
+                self.clients.last_mut().unwrap()
+            }
+            None => self.clients.iter_mut().find(|c| c.port == prepared.port).unwrap(),
+        };
         if !prepared.replay {
-            self.seen[prepared.transaction as usize / 8] |= 1 << (prepared.transaction % 8);
+            client.seen[prepared.transaction as usize / 8] |= 1 << (prepared.transaction % 8);
         }
-        self.last = Some(Last {
+        client.last = Some(Last {
             transaction: prepared.transaction,
             request: prepared.request,
             response: prepared.response,
