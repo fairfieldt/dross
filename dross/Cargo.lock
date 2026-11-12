@@ -58,6 +58,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apple-dcp"
+version = "0.1.0"
+dependencies = [
+ "fdt",
+]
+
+[[package]]
 name = "apple-mtp"
 version = "0.1.0"
 dependencies = [
