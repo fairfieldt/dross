@@ -23,6 +23,27 @@ fn indexed(h:Handle,op:u64,epoch:u64,arg:u64,index:u64,floor:u64)->Result<u64,Er
 fn call(h:Handle,op:u64,epoch:u64,arg:u64,floor:u64)->Result<u64,Error>{indexed(h,op,epoch,arg,0,floor)}
 fn info(h:Handle,index:u64)->Result<u64,Error>{indexed(h,abi::INFO,1,0,index,0)}
 fn topology_word(h:Handle,index:u64)->Result<u64,Error>{indexed(h,abi::TOPOLOGY_WORD,1,0,index,0)}
+fn passive_word(h:Handle,index:u64)->Result<u64,Error>{indexed(h,abi::PASSIVE_WORD,1,0,index,0)}
+fn passive_complete(h:Handle,deadline:u64,attempts:u64)->Result<(),Error>{
+ assert_eq!(info(h,4),Ok(abi::PHASE_PASSIVE1));assert_eq!(info(h,2),Ok(1));assert_eq!(info(h,3),Ok(deadline));assert_eq!(info(h,5),Ok(49));
+ assert_eq!(passive_word(h,0),Ok(1));assert_eq!(passive_word(h,3),Ok(attempts));assert_eq!(passive_word(h,4),Ok(deadline));assert_eq!(passive_word(h,6),Ok(0));assert_eq!(passive_word(h,16),Ok(255));
+ for(index,value)in[0x21,0,7,1,7,1,7,1].into_iter().enumerate(){assert_eq!(passive_word(h,8+index as u64),Ok(value));}
+ assert!(passive_word(h,1)?<=512);assert_eq!(passive_word(h,2),Ok(190));Ok(())
+}
+fn prepared(h:Handle)->Result<(u64,u64),Error>{
+ let deadline=sys::clock()+abi::MAX_RUN_NS;let floor=call(h,abi::BEGIN,0,deadline,0)?;let floor=call(h,abi::TOPOLOGY,1,0,floor)?;
+ assert_eq!(info(h,4),Ok(abi::PHASE_TOPOLOGY_QUALIFIED));Ok((deadline,floor))
+}
+fn failed_passive(h:Handle,attempts:u64)->Result<(),Error>{
+ let(deadline,floor)=prepared(h)?;assert_eq!(call(h,abi::PASSIVE1,1,0,floor),Err(Error::AccessDenied));
+ assert_eq!(info(h,4),Ok(abi::PHASE_CLOSED));assert_eq!(info(h,3),Ok(deadline));assert_eq!(info(h,5),Ok(49));
+ assert_eq!(passive_word(h,0),Ok(0));assert_eq!(passive_word(h,3),Ok(attempts));assert_eq!(passive_word(h,4),Ok(deadline));assert_eq!(passive_word(h,6),Ok(Error::TimedOut as i64 as u64));
+ let events=passive_word(h,1)?;assert!(events>0&&events<=512);let last=passive_word(h,32+events-1)?;
+ assert_eq!((last>>48)&0xf,2);assert_ne!(last&(1<<63),0);assert!(((last>>32)as u16 as i16)<0);
+ let clock=passive_word(h,0x2000+events-1)?;
+ assert_eq!(call(h,abi::PASSIVE1,1,0,floor),Err(Error::AccessDenied));
+ assert_eq!(passive_word(h,1),Ok(events));assert_eq!(passive_word(h,3),Ok(attempts));assert_eq!(passive_word(h,32+events-1),Ok(last));assert_eq!(passive_word(h,0x2000+events-1),Ok(clock));Ok(())
+}
 struct Observer{slot:Handle}
 impl ObserverIo for Observer{
  fn now(&mut self)->u64{if STOP.load(Ordering::Acquire){u64::MAX}else{sys::clock()}}
@@ -33,11 +54,11 @@ impl ObserverIo for Observer{
    Ok(word)=>{
     let stage=word as u8;let op=(word>>8)as u8;
     if (stage==abi::PROGRESS_CLAIM_ENTRY && op==abi::BEGIN as u8)
-      ||(stage==abi::PROGRESS_CONTROLLER_ENTRY&&matches!(op,x if x==abi::CHECK as u8||x==abi::TOPOLOGY as u8)){
+      ||(stage==abi::PROGRESS_CONTROLLER_ENTRY&&matches!(op,x if x==abi::CHECK as u8||x==abi::TOPOLOGY as u8||x==abi::PASSIVE1 as u8)){
      // The owner is paused until publication. A second real SVC must return
      // the same revision/fields; reading cannot advance the cached snapshot.
      assert_eq!(call(self.slot,abi::PROGRESS,1,0,0),Ok(word));SAME.fetch_add(1,Ordering::Relaxed);
-     SEEN.fetch_or(if op==abi::BEGIN as u8{1}else if op==abi::CHECK as u8{2}else{4},Ordering::Release);
+     SEEN.fetch_or(if op==abi::BEGIN as u8{1}else if op==abi::CHECK as u8{2}else if op==abi::TOPOLOGY as u8{4}else{8},Ordering::Release);
     }
    },
    Err(Error::Busy)=>{BUSY_QUERY.fetch_add(1,Ordering::Release);},
@@ -60,10 +81,10 @@ fn run(boot:Handle)->Result<(),Error>{
   println!("COLD FULL SVC: foreign process denied PASS");return Ok(())
  }
  let descriptor=b.handle("fixture").ok_or(Error::BadHandle)?;
- let mut text=[0;256];let mut handles=[Handle(0);5];
+ let mut text=[0;256];let mut handles=[Handle(0);8];
  let(n,count)=sys::channel_read(descriptor,&mut text,&mut handles,sys::after_ms(1000))?;
- assert_eq!(count,5);assert!(text[..n].starts_with(b"DROSS_COLD_PROGRESS_CPU_FIXTURE_V1\n"));
- let[factory,alias,foreign,writeonly,floor_case]=handles;
+ assert_eq!(count,8);assert!(text[..n].starts_with(b"DROSS_COLD_PROGRESS_CPU_FIXTURE_V1\n"));
+ let[factory,alias,foreign,writeonly,floor_case,live_case,operation_failure,clock_failure]=handles;
  assert_eq!(call(factory,abi::PROGRESS,0,0,0),Ok(0));
  assert_eq!(call(factory,abi::TOPOLOGY,1,0,0),Err(Error::AccessDenied));
  assert_eq!(call(factory,abi::PROGRESS,0,0,0),Ok(0));
@@ -109,11 +130,26 @@ fn run(boot:Handle)->Result<(),Error>{
  assert_eq!(topology_word(factory,3),Ok(words));assert_eq!(topology_word(factory,4),Ok(255));assert_eq!(topology_word(factory,5),Ok(1));
  for i in 0..words{assert_eq!(topology_word(factory,14+i),topology_word(factory,14+words+i));}
  println!("COLD FULL SVC: TOPOLOGY view/engine held, phase4, original epoch/deadline, bounded reread PASS");
- // Repeating a stateful continuation fails closed before a second callback.
- assert_eq!(call(factory,abi::TOPOLOGY,1,0,topology_watermark),Err(Error::AccessDenied));
- assert_eq!(info(factory,4),Ok(abi::PHASE_CLOSED));assert_eq!(info(factory,5),Ok(49));
- assert_eq!(topology_word(factory,5),Ok(1));
- println!("COLD FULL SVC: TOPOLOGY one attempt, bad phase sealed, cached evidence retained PASS");
+ // Existing reserved fields/epoch rules must not consume the Passive1 attempt.
+ assert_eq!(call(factory,abi::PASSIVE1,0,0,topology_watermark),Err(Error::AccessDenied));
+ assert_eq!(call(factory,abi::PASSIVE1,1,1,topology_watermark),Err(Error::InvalidArgs));
+ assert_eq!(indexed(factory,abi::PASSIVE1,1,0,1,topology_watermark),Err(Error::InvalidArgs));
+ assert_eq!(info(factory,4),Ok(abi::PHASE_TOPOLOGY_QUALIFIED));
+ USER.note(Stage::SyscallRequest,abi::PASSIVE1,0);
+ let passive_watermark=call(factory,abi::PASSIVE1,1,0,topology_watermark)?;
+ USER.note(Stage::SyscallReturn,abi::PASSIVE1,1);
+ assert!(passive_watermark>=topology_watermark&&passive_watermark<deadline);assert_eq!(SEEN.load(Ordering::Acquire)&8,8);
+ passive_complete(factory,deadline,8)?;
+ println!("COLD FULL SVC: PASSIVE1 view/engine held, phase5, original epoch/deadline, coherent observer PASS");
+ // Repeating the one-use continuation seals custody and retains complete evidence.
+ assert_eq!(call(factory,abi::PASSIVE1,1,0,passive_watermark),Err(Error::AccessDenied));
+ assert_eq!(info(factory,4),Ok(abi::PHASE_CLOSED));assert_eq!(info(factory,5),Ok(49));assert_eq!(passive_word(factory,0),Ok(1));assert_eq!(passive_word(factory,3),Ok(8));
+ println!("COLD FULL SVC: PASSIVE1 one attempt, sealed retry, cached evidence retained PASS");
+ let(live_deadline,live_floor)=prepared(live_case)?;let live_watermark=call(live_case,abi::PASSIVE1,1,0,live_floor)?;
+ assert!(live_watermark>=live_floor&&live_watermark<live_deadline);passive_complete(live_case,live_deadline,14)?;
+ println!("COLD FULL SVC: PASSIVE1 all three initially live D11s reach reset without release PASS");
+ failed_passive(operation_failure,3)?;failed_passive(clock_failure,1)?;
+ println!("COLD FULL SVC: PASSIVE1 operation/clock failures retain uncertain stores and stop, no retry PASS");
  // Independent RAM owner reaches deny, then a regressed-clock floor seals it
  // before its topology callback. It cannot borrow the primary owner's state.
  let floor_deadline=sys::clock()+abi::MAX_RUN_NS;
@@ -132,7 +168,7 @@ fn run(boot:Handle)->Result<(),Error>{
  USER.note(Stage::SyscallRequest,0x101,0);assert_eq!(call(factory,0x101,1,0,0),Ok(1));
  assert!(BUSY_LOG.load(Ordering::Acquire)>0);
  println!("COLD FULL SVC: held kernel ring returned Busy PASS");
- assert!(SAME.load(Ordering::Acquire)>=3);
+ assert!(SAME.load(Ordering::Acquire)>=4);
  STOP.store(true,Ordering::Release);observer.join()?;
  assert_eq!(call(factory,0x102,1,0,0),Ok(1));
  println!("COLD FULL SVC: actual observer finished; coherent cached snapshots, TLS preserved PASS");

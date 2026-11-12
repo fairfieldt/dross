@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build one topology diagnostic from the qualified ed9 donor in an own cache.
+"""Build a fixed diagnostic from a source-selected qualified own-cache donor.
 
 The Image and ten unaffected actors retain their exact qualified bytes. Rebuild
 PMGR, pinctrl and the caller, including the new Git source marker. No hardware.
@@ -24,6 +24,7 @@ HASHES = {'kernel.Image': '4bb61df689f2482fcc782e71d48ba949b1ff75ee9104b6264711a
           'wifi-deny-progress.bundle': 'fd20a8f7095ecf051f86b849bb5eea579e9d62d494735904c4233d6904e6b301',
           'manifest.json': '7728a885a3378a798e3226b0db5a1b28003d50219c442158fe054e894b7b1ae5'}
 REBUILD = {'apple-pmgr', 'apple-pinctrl', 'apple-pcie-link'}
+COHORT = 'wifi-topology-progress'
 
 
 def sha(path):
@@ -57,8 +58,9 @@ def main():
     assert old['source'] == DONOR
     b = old['full_provenance']
     checker = load('topology_donor_checker', HERE / 'check-cold-diagnostic-packet.py')
-    checker.check((donor / 'kernel.Image').read_bytes(), (donor / 'wifi-deny-progress.bundle').read_bytes(), old)
-    parts = checker.members((donor / 'wifi-deny-progress.bundle').read_bytes())
+    donor_cohort = next(iter(old['cohorts']))
+    checker.check((donor / 'kernel.Image').read_bytes(), (donor / (donor_cohort + '.bundle')).read_bytes(), old)
+    parts = checker.members((donor / (donor_cohort + '.bundle')).read_bytes())
     recipe = load('topology_recipe', HERE / 'prepare-native-driver-cohorts.py')
     compact = load('topology_compact', ROOT / 'dross/rv64/module.py').compact
     native = load('topology_elf', HERE / 'native_elf.py')
@@ -76,7 +78,7 @@ def main():
         assert hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest() == blob.decode()
         sources[os.fsdecode(path)] = hashlib.sha256(data).hexdigest()
     record = dict(source=head, cwd=str(ROOT), sources=sources, commands=[], hardware_actions=False,
-                  selected_prefix='BEGIN/CHECK -> TOPOLOGY; no Passive1/core stores',
+                  selected_prefix=recipe.diagnostic_contract(COHORT)['cold_syscall_prefix'],
                   qualified_donor=dict(source=DONOR, files=HASHES), SDK=copy.deepcopy(b['SDK']),
                   toolchains={'rebuilt': {n: subprocess.check_output([n, '--version'], text=True).strip()
                                          for n in ('cargo', 'rustc')}, 'reused': b['toolchains']},
@@ -103,7 +105,7 @@ def main():
         reuse[label] = dict(checked_current_Git_inputs=checked,
                             qualified_historical_inputs=inherited, identical_embedded_init=init)
 
-    names = recipe.modules_for(('wifi-topology-progress',))
+    names = recipe.modules_for((COHORT,))
     for name in set(names) - REBUILD:
         qualify(name, b['compiler_dependencies'][name])
     qualify('kernel', b['kernel_depinfo'])
@@ -191,7 +193,7 @@ def main():
     packet = work / 'packet'
     packet.mkdir()
     shutil.copyfile(donor / 'kernel.Image', packet / 'kernel.Image')
-    cohort = 'wifi-topology-progress'
+    cohort = COHORT
     config = recipe.configuration(cohort, recipe.LOW_SOURCE.read_text())
     parts['init.conf'] = config.encode()
     parts['boot-epoch'] = str(int(time.time())).encode()  # Loader chosen clock overrides fallback.
@@ -211,7 +213,7 @@ def main():
                     full_provenance=record, cohorts={cohort: dict(bundle=recipe.record(bundle), members=members,
                     config=config, config_sha256=hashlib.sha256(parts['init.conf']).hexdigest(),
                     normal_Image=HASHES['kernel.Image'], separate_boot=True, retained_park=True,
-                    **recipe.diagnostic_contract(cohort))}, evidence={}, physical_acceptance='Unqualified; Root executes the separate fresh topology prefix')
+                    **recipe.diagnostic_contract(cohort))}, evidence={}, physical_acceptance='Unqualified; Root executes the selected fresh prefix')
     # Parent adds current CPU/reuse receipts before final byte admission.
     for key in ('CPU_qualification', 'retained_artifacts', 'source_union', 'capability_recipe', 'continuation_contract', 'retained_consumer'):
         manifest.pop(key, None)

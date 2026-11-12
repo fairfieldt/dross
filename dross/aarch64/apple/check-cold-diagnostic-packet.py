@@ -48,7 +48,7 @@ def check(image, bundle, manifest, *, verify_sources=True):
     recipe = load('cold_recipe_check', HERE / 'prepare-native-driver-cohorts.py')
     elf = load('cold_native_check', HERE / 'native_elf.py')
     cohorts = set(manifest['cohorts'])
-    if len(cohorts) != 1 or not cohorts <= {'wifi-deny-progress', 'wifi-topology-progress'}:
+    if len(cohorts) != 1 or not cohorts <= {'wifi-deny-progress', 'wifi-topology-progress', 'wifi-passive1-progress'}:
         raise ValueError('one fixed diagnostic cohort')
     mode = next(iter(cohorts))
     if (manifest['kernel_mode'] != 'normal' or manifest['kernel_features'] != []

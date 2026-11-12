@@ -460,3 +460,75 @@ fn topology_progress_caller_preserves_floor_one_attempt_and_cached_only_tail() {
         assert_eq!(log.borrow().len(),6);
     }
 }
+
+#[test]
+fn passive1_progress_actual_dispatch_preserves_full_prefix_and_passive_failures_are_one_attempt() {
+    for (tail,result,fault,passive_calls) in [
+        (&[110,201][..],Ok(200),None,1),
+        (&[99][..],Ok(200),Some(Fault::Clock),0),
+        (&[110][..],Ok(109),Some(Fault::Clock),1),
+        (&[110][..],Ok(1000),Some(Fault::Deadline),1),
+        (&[110,199][..],Ok(200),Some(Fault::Clock),1),
+        (&[110,1000][..],Ok(200),Some(Fault::Deadline),1),
+        (&[110][..],Err(Error::TimedOut),Some(Fault::Transport),1),
+    ] {
+        let clocks:Vec<_>=[10,21,31,40,101].into_iter().chain(tail.iter().copied()).collect();
+        let mut engine=topology_engine(&clocks,Ok(100));
+        engine.begin_cold_deny(1000).unwrap();engine.cold_custody().passive_result=result;
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdPassive1Progress,1000);
+        assert_eq!(topology,Some(Ok(1)));
+        match fault {
+            None=>{
+                assert_eq!(passive,Some(Ok(1)));assert_eq!(engine.phase(),Phase::ColdPassive1);
+                assert_eq!(engine.clock.last,Some(201));
+                assert_eq!(engine.cold_custody().events,alloc::vec![
+                    TopologyEvent::Clock(10),TopologyEvent::Begin(1000,10),TopologyEvent::Clock(21),
+                    TopologyEvent::Check,TopologyEvent::Clock(31),TopologyEvent::Clock(40),
+                    TopologyEvent::Topology(1000,40),TopologyEvent::Clock(101),TopologyEvent::Clock(110),
+                    TopologyEvent::Passive1(1000,110),TopologyEvent::Clock(201),
+                ]);
+            },
+            Some(fault)=>{
+                let failed=passive.unwrap().unwrap_err();assert_eq!(failed.fault,fault);assert!(failed.retained);
+                assert_eq!(engine.phase(),Phase::ColdPassive1Observing);
+            },
+        }
+        let events=engine.cold_custody().events.clone();
+        assert_eq!(events.iter().filter(|e|matches!(e,TopologyEvent::Topology(..))).count(),1);
+        assert_eq!(events.iter().filter(|e|matches!(e,TopologyEvent::Passive1(..))).count(),passive_calls);
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdPassive1Progress,1000);
+        assert_eq!(topology.unwrap().unwrap_err().fault,Fault::Reused);assert_eq!(passive,None);
+        assert_eq!(engine.qualify_cold_passive1(1000).unwrap_err().fault,Fault::Reused);
+        assert!(engine.begin_cold_deny(2000).is_err());
+        assert_eq!(engine.cold_custody().events,events);assert_eq!(engine.deadline,Some(1000));
+    }
+}
+
+#[test]
+fn passive1_progress_dispatch_never_continues_failed_topology_or_stale_phase() {
+    for (tail,result,fault,topology_calls) in [
+        (&[20][..],Ok(100),Fault::Clock,0),
+        (&[40][..],Ok(39),Fault::Clock,1),
+        (&[40][..],Ok(1000),Fault::Deadline,1),
+        (&[40,99][..],Ok(100),Fault::Clock,1),
+        (&[40][..],Err(Error::TimedOut),Fault::Transport,1),
+    ] {
+        let clocks:Vec<_>=[10,21,31].into_iter().chain(tail.iter().copied()).collect();
+        let mut engine=topology_engine(&clocks,result);engine.begin_cold_deny(1000).unwrap();
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdPassive1Progress,1000);
+        let failed=topology.unwrap().unwrap_err();assert_eq!(failed.fault,fault);assert!(failed.retained);
+        assert_eq!(passive,None);
+        let events=engine.cold_custody().events.clone();
+        assert_eq!(events.iter().filter(|e|matches!(e,TopologyEvent::Topology(..))).count(),topology_calls);
+        assert!(!events.iter().any(|e|matches!(e,TopologyEvent::Passive1(..))));
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdPassive1Progress,1000);
+        assert_eq!(topology.unwrap().unwrap_err().fault,Fault::Reused);assert_eq!(passive,None);
+        assert_eq!(engine.cold_custody().events,events);assert_eq!(engine.deadline,Some(1000));
+    }
+    for phase in [Phase::Preflight,Phase::ColdTopologyQualified,Phase::ColdPassive1Observing,Phase::ColdPassive1] {
+        let mut engine=topology_engine(&[],Ok(100));engine.phase=phase;
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdPassive1Progress,1000);
+        assert_eq!(topology.unwrap().unwrap_err().fault,Fault::Reused);assert_eq!(passive,None);
+        assert!(engine.cold_custody().events.is_empty());
+    }
+}
