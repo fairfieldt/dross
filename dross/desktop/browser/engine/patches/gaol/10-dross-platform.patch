@@ -1,0 +1,52 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -17,6 +17,13 @@
+ pub mod sandbox;
+ 
+ pub mod platform {
++    #[cfg(target_os="dross")]
++    pub use platform::dross::{ChildSandbox, Operation, Sandbox};
++    #[cfg(target_os="dross")]
++    pub use platform::dross::process::{self, Process};
++
++    #[cfg(target_os="dross")]
++    pub mod dross;
+     #[cfg(any(target_os="android", target_os="linux"))]
+     pub use platform::linux::{ChildSandbox, Operation, Sandbox};
+     #[cfg(target_os="macos")]
+--- a/sandbox.rs
++++ b/sandbox.rs
+@@ -15,6 +15,7 @@
+ 
+ use std::collections::HashMap;
+ use std::convert::AsRef;
++#[cfg(not(target_os="dross"))]
+ use std::env;
+ use std::ffi::{CString, OsStr};
+ use std::io;
+@@ -44,6 +45,9 @@
+     where T: AsRef<OsStr>
+ {
+     let path = path.as_ref();
++    #[cfg(target_os="dross")]
++    let bytes = path.as_encoded_bytes();
++    #[cfg(not(target_os="dross"))]
+     let bytes = if cfg!(windows) {
+         path.to_str().unwrap().as_bytes()
+     } else {
+@@ -76,7 +80,14 @@
+ 
+     /// Constructs a new `Command` for launching the current executable.
+     pub fn me() -> io::Result<Command> {
+-        Ok(Command::new(try!(env::current_exe())))
++        #[cfg(target_os="dross")]
++        {
++            Err(::platform::dross::process::unsupported())
++        }
++        #[cfg(not(target_os="dross"))]
++        {
++            Ok(Command::new(try!(env::current_exe())))
++        }
+     }
+ 
+     /// Adds an argument to pass to the program.

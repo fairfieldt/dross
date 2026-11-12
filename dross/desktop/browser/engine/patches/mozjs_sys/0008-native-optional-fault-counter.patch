@@ -1,0 +1,13 @@
+--- a/mozjs/js/src/gc/Memory.cpp
++++ b/mozjs/js/src/gc/Memory.cpp
+@@ -1067,6 +1067,10 @@
+     return 0;
+   }
+   return pmc.PageFaultCount;
++#elif defined(XP_DROSS)
++  // This API uses zero when an optional OS counter is unavailable. Native task
++  // metadata does not expose major-fault statistics; this is not a measurement.
++  return 0;
+ #elif defined(__wasi__)
+   return 0;
+ #else

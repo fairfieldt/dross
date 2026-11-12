@@ -1,0 +1,30 @@
+[package]
+name = "oscar-browser-native"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[[bin]]
+name = "oscar-browser-native"
+path = "main.rs"
+test = false
+
+[dependencies]
+servo = { workspace = true, default-features = true, features = ["bundled", "js_jit"] }
+dpi = { workspace = true }
+euclid = { workspace = true }
+gleam = { workspace = true }
+glow = { workspace = true }
+image = { workspace = true }
+surfman = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(target_os = "dross")'.dependencies]
+dross-host = { path = "../../../../../../toolchain/host" }
+dross-c-runtime = { path = "../../../../../../toolchain/c-runtime" }
+dross-native-honeykrisp = { path = "../../../../../../toolchain/native-honeykrisp" }
+dross-rt = { path = "../../../../../../user/rt", default-features = false }
+dross-sqlite = { path = "../../../../../../toolchain/sqlite" }
+rustls = { workspace = true, default-features = false }
+rustls-platform-verifier = { workspace = true }
+sha2 = { workspace = true }

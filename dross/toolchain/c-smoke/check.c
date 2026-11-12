@@ -66,6 +66,12 @@ static void *worker(void *arg) {
   return (void *)0x1234;
 }
 int c_runtime_check(void) {
+  extern int dross_c_numbers_check(void);
+  int numbers = dross_c_numbers_check();
+  if (numbers) {
+    fprintf(stderr, "C numeric runtime check failed at line %d\n", numbers);
+    return 30;
+  }
   char *p = calloc(128, 2);
   if (!p)
     return 1;

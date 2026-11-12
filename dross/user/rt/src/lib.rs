@@ -11,6 +11,7 @@ pub use dross_abi as abi;
 pub mod bootstrap;
 pub mod deadline;
 pub mod events;
+pub mod fault;
 pub mod launch;
 pub use dross_abi::io;
 pub mod owned;

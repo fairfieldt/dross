@@ -7,7 +7,7 @@ use dross_abi::Error;
 use crate::process::Process;
 use super::trace::{Trace,Stage};
 use super::core::{Backend,Engine,Lease,SCOPE};
-pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
+pub trait Boundary:Sync{fn cold_supported(&self)->bool{false}fn available(&self)->bool{true}fn closed(&self);fn faulted(&self,source:u32);fn qualified(&self)->Result<(),Error>;fn cold_closed(&self){}fn cold_faulted(&self,_source:u32){}fn cold_topology_word(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}fn cold_evidence(&self,_index:u64)->Result<u64,Error>{Err(Error::NotFound)}}
 struct NoBoundary;static NO_BOUNDARY:NoBoundary=NoBoundary;
 impl Boundary for NoBoundary{fn cold_supported(&self)->bool{true}fn closed(&self){}fn faulted(&self,_:u32){}fn qualified(&self)->Result<(),Error>{Ok(())}}
 struct Owner{process:Weak<Process>,lease:Arc<Lease>}
@@ -19,6 +19,7 @@ impl<B:Backend> Group<B>{
     pub fn cached_fault(&self,p:&Process,index:u64)->Result<u64,Error>{self.cached_owner(p)?;self.boundary.cold_evidence(index)}
     pub fn cached_info(&self,p:&Process,index:u64)->Result<u64,Error>{self.cached_owner(p)?;self.engine.try_lock().ok_or(Error::Busy)?.cold_info(index)}
     pub fn cached_word(&self,p:&Process,which:u64,index:u64)->Result<u64,Error>{self.cached_owner(p)?;self.engine.try_lock().ok_or(Error::Busy)?.cold_word(which,index)}
+    pub fn cached_topology_word(&self,p:&Process,index:u64)->Result<u64,Error>{self.cached_owner(p)?;match self.boundary.cold_topology_word(index){Err(Error::NotFound)=>self.engine.try_lock().ok_or(Error::Busy)?.cold_topology_word(index),result=>result}}
     /// Diagnostics never wait on a current owner. Copy if unlocked, otherwise
     /// report explicit unavailable owner evidence; callbacks run without Gate.
     pub fn report<R>(&self,report:impl FnOnce(Trace)->R)->R{let trace={self.engine.try_lock().map(|engine|engine.diagnostic()).unwrap_or_else(Trace::unavailable)};report(trace)}
@@ -109,6 +110,10 @@ impl<B:Backend+'static> ColdDenyOnlyV1<B>{
     pub fn check(&self,p:&Process)->Result<u64,Error>{
         self.0.authorize(p)?;
         self.0.group.run(&self.0.lease,|e|{e.check_cold_deny_only_v1(&self.0.lease)?;e.cold_info(8)})
+    }
+    pub fn topology(&self,p:&Process,floor:u64)->Result<u64,Error>{
+        self.0.authorize(p)?;
+        self.0.group.run(&self.0.lease,|e|e.qualify_cold_topology(&self.0.lease,floor))
     }
     pub fn close_for(&self,p:&Process){self.0.close_for(p)}
 }

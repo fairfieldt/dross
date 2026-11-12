@@ -1,7 +1,11 @@
 //! C runtime prototype over the native dross ABI. No Linux entry point or syscall layer.
 #![allow(unsafe_op_in_unsafe_fn)]
 extern crate dross_host;
+mod byteorder;
+pub mod faults;
 mod memory;
+mod native_vm;
+mod prng;
 mod streams;
 mod threads;
 use dross_rt::sys;
@@ -31,6 +35,12 @@ pub extern "C" fn ___errno_location() -> *mut i32 {
 }
 pub(crate) fn error(e: std::io::Error) -> i32 {
     use std::io::ErrorKind::*;
+    if let Some(code) = e.raw_os_error().filter(|code| *code > 0) {
+        unsafe {
+            *__errno_location() = code;
+        }
+        return code;
+    }
     let n = match e.kind() {
         NotFound => 2,
         PermissionDenied => 13,
@@ -39,8 +49,12 @@ pub(crate) fn error(e: std::io::Error) -> i32 {
         InvalidInput => 22,
         NotADirectory => 20,
         IsADirectory => 21,
+        DirectoryNotEmpty => 39,
+        StorageFull => 28,
         TimedOut => 110,
         WouldBlock => 11,
+        Unsupported => 95,
+        UnexpectedEof => 5,
         _ => 5,
     };
     unsafe {
@@ -169,6 +183,7 @@ mod math;
 pub extern "C" fn strerror(code: c_int) -> *mut c_char {
     match code {
         2 => c"No such file".as_ptr(),
+        9 => c"Bad file descriptor".as_ptr(),
         12 => c"Out of memory".as_ptr(),
         13 => c"Permission denied".as_ptr(),
         22 => c"Invalid argument".as_ptr(),

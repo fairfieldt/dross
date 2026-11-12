@@ -1,0 +1,40 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -106,7 +106,7 @@
+ package = "mozjs_icu_collections"
+ 
+ [dependencies.icu_locale]
+-version = "~2.1.1"
++version = "~2.4.0"
+ optional = true
+ default-features = false
+ 
+@@ -121,7 +121,7 @@
+ package = "mozjs_icu_normalizer"
+ 
+ [dependencies.icu_properties]
+-version = "~2.1.1"
++version = "~2.4.0"
+ default-features = false
+ 
+ [dependencies.icu_provider]
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -107,7 +107,7 @@
+ default-features = false
+ 
+ [dependencies.icu_locale]
+-version = "~2.1.1"
++version = "~2.4.0"
+ optional = true
+ default-features = false
+ 
+@@ -123,7 +123,7 @@
+ default-features = false
+ 
+ [dependencies.icu_properties]
+-version = "~2.1.1"
++version = "~2.4.0"
+ default-features = false
+ 
+ [dependencies.icu_provider]

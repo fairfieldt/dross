@@ -1,0 +1,636 @@
+--- /dev/null
++++ b/components/paint/active_document.rs
+@@ -0,0 +1,91 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++/// Walk only edges in the current active frame tree. Old pipelines and their
++/// old parent pointers can outlive navigation, so every parent-child edge is
++/// checked in both directions. The node bound also rejects malformed cycles.
++pub(crate) fn active_root<I: Copy + Eq>(
++    root: Option<I>,
++    mut pipeline: I,
++    nodes: usize,
++    mut parent: impl FnMut(I) -> Option<Option<I>>,
++    mut is_child: impl FnMut(I, I) -> bool,
++) -> Option<I> {
++    let root = root?;
++    for _ in 0..nodes {
++        let next = parent(pipeline)?;
++        if pipeline == root {
++            return Some(root);
++        }
++        let next = next?;
++        if !is_child(next, pipeline) {
++            return None;
++        }
++        pipeline = next;
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn active_root_and_nested_iframes_are_admitted() {
++        assert_eq!(
++            active_root(Some(1), 1, 3, |_| Some(None), |_, _| false),
++            Some(1)
++        );
++        assert_eq!(
++            active_root(
++                Some(1),
++                3,
++                3,
++                |id| Some((id > 1).then_some(id - 1)),
++                |p, c| c == p + 1
++            ),
++            Some(1)
++        );
++    }
++
++    #[test]
++    fn retained_old_roots_or_removed_iframes_are_not_members() {
++        assert_eq!(
++            active_root(Some(2), 1, 3, |_| Some(None), |_, _| true),
++            None
++        );
++        assert_eq!(
++            active_root(Some(2), 3, 3, |_| Some(Some(2)), |_, _| false),
++            None
++        );
++        assert_eq!(
++            active_root(None, 3, 3, |_| Some(Some(2)), |_, _| true),
++            None
++        );
++    }
++
++    #[test]
++    fn missing_root_node_cannot_be_acknowledged() {
++        assert_eq!(active_root(Some(1), 1, 2, |_| None, |_, _| true), None);
++    }
++
++    #[test]
++    fn malformed_cycle_is_bounded() {
++        let mut calls = 0;
++        assert_eq!(
++            active_root(
++                Some(3),
++                1,
++                3,
++                |id| {
++                    calls += 1;
++                    Some(Some(3 - id))
++                },
++                |_, _| true
++            ),
++            None
++        );
++        assert_eq!(calls, 3);
++    }
++}
+--- a/components/paint/lib.rs
++++ b/components/paint/lib.rs
+@@ -21,6 +21,7 @@
+ #[macro_use]
+ mod tracing;
+ 
++mod active_document;
+ mod paint;
+ mod painter;
+ mod painted_document;
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -762,6 +762,19 @@
+             .painted_document(webview_id)
+     }
+ 
++    /// Active tree membership, not presence in retained pipeline storage.
++    pub fn active_document_for_pipeline(
++        &self, webview: WebViewId, pipeline: PipelineId,
++    ) -> Option<PipelineId> {
++        self.maybe_painter(webview.into())?
++            .webview_renderer(webview)?.active_document(pipeline)
++    }
++
++    pub fn frame_tree_revision(&self, webview: WebViewId) -> Option<u64> {
++        Some(self.maybe_painter(webview.into())?
++            .webview_renderer(webview)?.frame_tree_revision)
++    }
++
+     /// Get the message receiver for this [`Paint`].
+     pub fn receiver(&self) -> &RoutedReceiver<PaintMessage> {
+         &self.paint_receiver
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -93,6 +93,8 @@
+     pub webview: Box<dyn WebViewTrait>,
+     /// The root [`PipelineId`] of the currently displayed page in this WebView.
+     pub root_pipeline_id: Option<PipelineId>,
++    /// Changes only after a complete active frame tree has been installed.
++    pub frame_tree_revision: u64,
+     /// The rectangle of the [`WebView`] in device pixels, which is the viewport.
+     pub rect: DeviceRect,
+     /// Tracks details about each active pipeline that `Paint` knows about.
+@@ -154,6 +156,7 @@
+             id: webview_id,
+             webview: renderer_webview,
+             root_pipeline_id: None,
++            frame_tree_revision: 0,
+             rect,
+             pipelines: Default::default(),
+             touch_handler: TouchHandler::new(webview_id),
+@@ -263,6 +266,17 @@
+         }
+ 
+         self.set_frame_tree_on_pipeline_details(frame_tree, None);
++        self.frame_tree_revision = self.frame_tree_revision.checked_add(1)
++            .expect("active frame tree revision exhausted");
++    }
++
++    pub(crate) fn active_document(&self, pipeline: PipelineId) -> Option<PipelineId> {
++        crate::active_document::active_root(
++            self.root_pipeline_id, pipeline, self.pipelines.len(),
++            |id| Some(self.pipelines.get(&id)?.parent_pipeline_id),
++            |parent, child| self.pipelines.get(&parent)
++                .is_some_and(|details| details.children.contains(&child)),
++        )
+     }
+ 
+     pub(crate) fn send_scroll_positions_to_layout_for_pipeline(
+--- /dev/null
++++ b/components/servo/input_method.rs
+@@ -0,0 +1,264 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::collections::VecDeque;
++
++const MAX_PENDING: usize = 16;
++const MAX_BYTES: usize = 8 << 20;
++
++struct Pending<P, I, R> {
++    pipeline: P,
++    id: I,
++    request: R,
++    bytes: usize,
++}
++
++pub(crate) enum Change<I, R> {
++    Hide(I),
++    Show(I, R),
++}
++
++/// IME messages retain their genuine source pipeline while the independently
++/// delivered history and active frame tree catch up. No WebView is retained.
++pub(crate) struct InputMethods<P, I, R> {
++    pending: VecDeque<Pending<P, I, R>>,
++    shown: Option<(P, I)>,
++    attempted: Option<(Option<P>, Option<u64>)>,
++    dirty: bool,
++    bytes: usize,
++}
++
++impl<P, I, R> Default for InputMethods<P, I, R> {
++    fn default() -> Self {
++        Self {
++            pending: VecDeque::new(),
++            shown: None,
++            attempted: None,
++            dirty: false,
++            bytes: 0,
++        }
++    }
++}
++
++impl<P: Copy + Eq, I: Copy + PartialEq, R> InputMethods<P, I, R> {
++    fn remove_where(&mut self, mut matches: impl FnMut(&Pending<P, I, R>) -> bool) {
++        self.pending.retain(|entry| !matches(entry));
++        self.bytes = self.pending.iter().map(|entry| entry.bytes).sum();
++    }
++
++    pub(crate) fn enqueue(&mut self, pipeline: P, id: I, request: R, bytes: usize) -> bool {
++        self.remove_where(|entry| entry.pipeline == pipeline);
++        if bytes > MAX_BYTES {
++            return false;
++        }
++        while self.pending.len() >= MAX_PENDING || self.bytes + bytes > MAX_BYTES {
++            if let Some(old) = self.pending.pop_front() {
++                self.bytes -= old.bytes;
++            }
++        }
++        self.pending.push_back(Pending {
++            pipeline,
++            id,
++            request,
++            bytes,
++        });
++        self.bytes += bytes;
++        self.dirty = true;
++        true
++    }
++
++    pub(crate) fn hide(&mut self, id: I) {
++        self.remove_where(|entry| entry.id == id);
++        if self.shown.is_some_and(|(_, current)| current == id) {
++            self.shown = None;
++        }
++    }
++
++    pub(crate) fn pipeline_exited(&mut self, pipeline: P) -> Option<I> {
++        self.remove_where(|entry| entry.pipeline == pipeline);
++        if self.shown.is_some_and(|(source, _)| source == pipeline) {
++            return self.shown.take().map(|(_, id)| id);
++        }
++        None
++    }
++
++    pub(crate) fn document_changed(&mut self) -> Option<I> {
++        self.attempted = None;
++        self.shown.take().map(|(_, id)| id)
++    }
++
++    pub(crate) fn update(
++        &mut self,
++        committed: Option<P>,
++        tree_revision: Option<u64>,
++        mut active_root: impl FnMut(P) -> Option<P>,
++    ) -> Vec<Change<I, R>> {
++        let signature = (committed, tree_revision);
++        if !self.dirty && self.attempted == Some(signature) {
++            return Vec::new();
++        }
++        self.dirty = false;
++        self.attempted = Some(signature);
++        let mut changes = Vec::new();
++        if self
++            .shown
++            .is_some_and(|(pipeline, _)| committed.is_none() || active_root(pipeline) != committed)
++        {
++            if let Some((_, id)) = self.shown.take() {
++                changes.push(Change::Hide(id));
++            }
++        }
++        let mut retained = VecDeque::new();
++        for entry in self.pending.drain(..) {
++            if committed.is_some()
++                && tree_revision.is_some()
++                && active_root(entry.pipeline) == committed
++            {
++                if let Some((_, old)) = self.shown {
++                    if old != entry.id {
++                        changes.push(Change::Hide(old));
++                    }
++                }
++                self.shown = Some((entry.pipeline, entry.id));
++                self.bytes -= entry.bytes;
++                changes.push(Change::Show(entry.id, entry.request));
++            } else {
++                retained.push_back(entry);
++            }
++        }
++        self.pending = retained;
++        changes
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++    use std::rc::Rc;
++
++    #[test]
++    fn late_old_document_never_inherits_the_new_document() {
++        let mut state = InputMethods::default();
++        state.enqueue(10, 1, "old", 3);
++        assert!(
++            state
++                .update(Some(20), Some(2), |p| (p == 20).then_some(20))
++                .is_empty()
++        );
++        assert_eq!(state.pending.len(), 1);
++        state.pipeline_exited(10);
++        assert!(state.pending.is_empty());
++    }
++
++    #[test]
++    fn new_early_request_waits_for_both_commit_and_frame_tree() {
++        let mut state = InputMethods::default();
++        state.enqueue(20, 2, "new", 3);
++        assert!(state.update(Some(10), Some(1), |_| Some(20)).is_empty());
++        assert!(state.update(Some(20), Some(1), |_| None).is_empty());
++        assert!(matches!(
++            &state.update(Some(20), Some(2), |_| Some(20))[..],
++            [Change::Show(2, "new")]
++        ));
++    }
++
++    #[test]
++    fn valid_iframe_source_is_admitted_under_its_actual_root() {
++        let mut state = InputMethods::default();
++        state.enqueue(11, 4, "iframe", 6);
++        assert!(matches!(
++            &state.update(Some(10), Some(1), |p| (p == 11).then_some(10))[..],
++            [Change::Show(4, "iframe")]
++        ));
++        assert!(matches!(
++            &state.update(Some(10), Some(2), |_| None)[..],
++            [Change::Hide(4)]
++        ));
++    }
++
++    #[test]
++    fn exact_hide_cancels_pending_and_cannot_cancel_newer_control() {
++        let mut state = InputMethods::default();
++        state.enqueue(10, 1, "first", 5);
++        state.hide(1);
++        assert!(state.update(Some(10), Some(1), |_| Some(10)).is_empty());
++        state.enqueue(10, 2, "second", 6);
++        state.hide(1);
++        assert!(matches!(
++            &state.update(Some(10), Some(1), |_| Some(10))[..],
++            [Change::Show(2, "second")]
++        ));
++        state.hide(1);
++        assert_eq!(state.shown, Some((10, 2)));
++        state.hide(2);
++        assert_eq!(state.shown, None);
++    }
++
++    #[test]
++    fn document_change_hides_before_any_new_request_is_delivered() {
++        let mut state = InputMethods::default();
++        state.enqueue(10, 1, "a", 1);
++        state.update(Some(10), Some(1), |_| Some(10));
++        state.enqueue(20, 2, "b", 1);
++        assert_eq!(state.document_changed(), Some(1));
++        assert!(matches!(
++            &state.update(Some(20), Some(2), |p| (p == 20).then_some(20))[..],
++            [Change::Show(2, "b")]
++        ));
++    }
++
++    #[test]
++    fn unchanged_facts_do_not_retry_and_new_source_state_replaces_only_itself() {
++        let mut state = InputMethods::default();
++        state.enqueue(20, 2, "early", 5);
++        state.update(Some(10), Some(1), |_| None);
++        let calls = Cell::new(0);
++        state.update(Some(10), Some(1), |_| {
++            calls.set(calls.get() + 1);
++            None
++        });
++        assert_eq!(calls.get(), 0);
++        state.enqueue(10, 3, "late old", 8);
++        state.enqueue(20, 4, "latest new", 10);
++        let output = state.update(Some(20), Some(2), |p| (p == 20).then_some(20));
++        assert!(matches!(&output[..], [Change::Show(4, "latest new")]));
++        assert_eq!(state.pending.len(), 1);
++    }
++
++    #[test]
++    fn total_bytes_are_bounded_and_oversized_updates_retire_stale_pending_state() {
++        let mut state = InputMethods::default();
++        state.enqueue(10, 1, "old", MAX_BYTES);
++        state.enqueue(20, 2, "new", 1);
++        assert_eq!(state.pending.len(), 1);
++        assert_eq!(state.bytes, 1);
++        assert!(!state.enqueue(20, 3, "oversized", MAX_BYTES + 1));
++        assert_eq!(state.bytes, 0);
++        assert!(state.update(Some(20), Some(1), |_| Some(20)).is_empty());
++    }
++
++    #[test]
++    fn pending_count_and_bytes_are_bounded_and_close_drops_owned_requests() {
++        struct Request(Rc<Cell<usize>>);
++        impl Drop for Request {
++            fn drop(&mut self) {
++                self.0.set(self.0.get() + 1);
++            }
++        }
++        let dropped = Rc::new(Cell::new(0));
++        let mut state = InputMethods::default();
++        for source in 0..MAX_PENDING + 3 {
++            state.enqueue(source, source, Request(dropped.clone()), 1);
++        }
++        assert_eq!(state.pending.len(), MAX_PENDING);
++        assert_eq!(dropped.get(), 3);
++        assert!(!state.enqueue(99, 99, Request(dropped.clone()), MAX_BYTES + 1));
++        assert_eq!(dropped.get(), 4);
++        state.pipeline_exited(3);
++        assert_eq!(dropped.get(), 5);
++        drop(state);
++        assert_eq!(dropped.get(), MAX_PENDING + 4);
++    }
++}
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -58,6 +58,7 @@
+ mod servo_delegate;
+ mod site_data_manager;
+ mod user_content_manager;
++mod input_method;
+ mod webview;
+ mod webview_delegate;
+ 
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -392,6 +392,9 @@
+         }
+ 
+         self.paint.borrow_mut().perform_updates();
++        if self.shutdown_state.get() == ShutdownState::NotShuttingDown {
++            self.flush_input_method_controls();
++        }
+         self.resend_accessibility_root_nodes_for_viewport_changes();
+         self.send_new_frame_ready_messages();
+         self.handle_delegate_errors();
+@@ -402,6 +405,14 @@
+         }
+ 
+         true
++    }
++
++    fn flush_input_method_controls(&self) {
++        let views: Vec<WebView> = self.webviews.borrow().values()
++            .filter_map(WebView::from_weak_handle).collect();
++        for view in views {
++            view.flush_input_method_controls();
++        }
+     }
+ 
+     /// Resend the root accessibility node for any [`WebView`] whose viewport geometry changed
+@@ -803,9 +814,7 @@
+             },
+             EmbedderMsg::HideEmbedderControl(control_id) => {
+                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
+-                    webview
+-                        .delegate()
+-                        .hide_embedder_control(webview, control_id);
++                    webview.hide_embedder_control(control_id);
+                 }
+             },
+             EmbedderMsg::GetWindowRect(webview_id, response_sender) => {
+@@ -937,6 +946,11 @@
+                 }
+             },
+             ConstellationToEmbedderMsg::PipelineExited(pipeline_id) => {
++                let views: Vec<WebView> = self.webviews.borrow().values()
++                    .filter_map(WebView::from_weak_handle).collect();
++                for view in views {
++                    view.input_method_pipeline_exited(pipeline_id);
++                }
+                 let orphaned = self
+                     .geolocation_watches
+                     .borrow()
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -13,13 +13,13 @@
+ use dpi::PhysicalSize;
+ use embedder_traits::{
+     ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
+-    InputEvent, InputEventAndId, InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus,
++    InputEvent, InputEventAndId, InputEventId, InputMethodRequest, JSValue, JavaScriptEvaluationError, LoadStatus,
+     MediaSessionActionType, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll,
+     Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
+ };
+ use euclid::{Scale, Size2D};
+ use image::RgbaImage;
+-use log::debug;
++use log::{debug, warn};
+ use paint_api::WebViewTrait;
+ use paint_api::rendering_context::RenderingContext;
+ use servo_base::Epoch;
+@@ -42,6 +42,7 @@
+ #[cfg(feature = "gamepad")]
+ use crate::gamepad_delegate::{DefaultGamepadDelegate, GamepadDelegate};
+ use crate::geolocation_delegate::{DefaultGeolocationDelegate, GeolocationDelegate};
++use crate::input_method::{Change as InputMethodChange, InputMethods};
+ use crate::responders::AutomaticResponder;
+ use crate::servo::PendingHandledInputEvent;
+ use crate::webview_delegate::{CreateNewWebViewRequest, DefaultWebViewDelegate, WebViewDelegate};
+@@ -152,6 +153,7 @@
+ 
+     /// Updated atomically with history, before notifying the embedder of its URL.
+     committed_document: Option<WebViewDocumentId>,
++    input_methods: InputMethods<PipelineId, EmbedderControlId, (DeviceIntRect, InputMethodRequest)>,
+ }
+ 
+ impl Drop for WebViewInner {
+@@ -209,6 +211,7 @@
+             back_forward_list: Default::default(),
+             back_forward_list_index: 0,
+             committed_document: None,
++            input_methods: InputMethods::default(),
+             user_content_manager: builder.user_content_manager.clone(),
+         })));
+ 
+@@ -825,8 +828,14 @@
+         new_index: usize,
+         document_id: PipelineId,
+     ) {
++        let hide_input_method;
+         {
+             let mut inner_mut = self.inner_mut();
++            hide_input_method = if inner_mut.committed_document != Some(WebViewDocumentId(document_id)) {
++                inner_mut.input_methods.document_changed()
++            } else {
++                None
++            };
+             inner_mut.committed_document = Some(WebViewDocumentId(document_id));
+             inner_mut.back_forward_list_index = new_index;
+             inner_mut.back_forward_list = new_back_forward_list
+@@ -835,6 +844,9 @@
+                 .collect();
+         }
+ 
++        if let Some(id) = hide_input_method {
++            self.delegate().hide_embedder_control(self.clone(), id);
++        }
+         let back_forward_list = self.inner().back_forward_list.clone();
+         let back_forward_list_index = self.inner().back_forward_list_index;
+         self.delegate().notify_url_changed(
+@@ -874,16 +886,17 @@
+                     response_sent: false,
+                 })
+             },
+-            EmbedderControlRequest::InputMethod(input_method_request) => {
+-                EmbedderControl::InputMethod(InputMethodControl {
+-                    id: control_id,
+-                    input_method_type: input_method_request.input_method_type,
+-                    text: input_method_request.text,
+-                    insertion_point: input_method_request.insertion_point,
+-                    position,
+-                    multiline: input_method_request.multiline,
+-                    allow_virtual_keyboard: input_method_request.allow_virtual_keyboard,
+-                })
++            EmbedderControlRequest::InputMethod(request) => {
++                if control_id.webview_id != self.id() {
++                    return;
++                }
++                let bytes = request.text.len();
++                if !self.inner_mut().input_methods.enqueue(
++                    control_id.pipeline_id, control_id, (position, request), bytes,
++                ) {
++                    warn!("Deferred input method request exceeds storage limit");
++                }
++                return;
+             },
+             EmbedderControlRequest::ContextMenu(mut context_menu_request) => {
+                 for item in context_menu_request.items.iter_mut() {
+@@ -919,6 +932,50 @@
+             .show_embedder_control(self.clone(), embedder_control);
+     }
+ 
++    pub(crate) fn hide_embedder_control(self, id: EmbedderControlId) {
++        self.inner_mut().input_methods.hide(id);
++        self.delegate().hide_embedder_control(self, id);
++    }
++
++    pub(crate) fn input_method_pipeline_exited(&self, pipeline: PipelineId) {
++        let hide = self.inner_mut().input_methods.pipeline_exited(pipeline);
++        if let Some(id) = hide {
++            self.delegate().hide_embedder_control(self.clone(), id);
++        }
++    }
++
++    pub(crate) fn flush_input_method_controls(&self) {
++        let servo = self.servo().clone();
++        let view = self.id();
++        let committed = self.committed_document().map(|id| id.0);
++        let changes = {
++            let paint = servo.paint();
++            let revision = paint.frame_tree_revision(view);
++            self.inner_mut().input_methods.update(committed, revision, |pipeline| {
++                paint.active_document_for_pipeline(view, pipeline)
++            })
++        };
++        // Delegate callbacks run only after both RefCell borrows are released.
++        for change in changes {
++            match change {
++                InputMethodChange::Hide(id) => {
++                    self.delegate().hide_embedder_control(self.clone(), id);
++                },
++                InputMethodChange::Show(id, (position, request)) => {
++                    self.delegate().show_embedder_control(self.clone(),
++                        EmbedderControl::InputMethod(InputMethodControl {
++                            id, position,
++                            input_method_type: request.input_method_type,
++                            text: request.text,
++                            insertion_point: request.insertion_point,
++                            multiline: request.multiline,
++                            allow_virtual_keyboard: request.allow_virtual_keyboard,
++                        }));
++                },
++            }
++        }
++    }
++
+     /// AccessKit subtree id for this [`WebView`], if accessibility is active.
+     pub fn accesskit_tree_id(&self) -> Option<TreeId> {
+         self.inner().accesskit_tree_id

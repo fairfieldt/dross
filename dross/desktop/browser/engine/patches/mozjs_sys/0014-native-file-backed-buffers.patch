@@ -1,0 +1,224 @@
+--- a/mozjs/js/public/ArrayBuffer.h
++++ b/mozjs/js/public/ArrayBuffer.h
+@@ -11,6 +11,9 @@
+ 
+ #include <stddef.h>  // size_t
+ #include <stdint.h>  // uint32_t
++#ifdef XP_DROSS
++#  include <stdio.h>  // FILE
++#endif
+ 
+ #include "jstypes.h"  // JS_PUBLIC_API
+ #include "js/TypeDecls.h"
+@@ -210,11 +213,19 @@
+ 
+ /**
+  * Create memory mapped ArrayBuffer contents.
+- * Caller must take care of closing fd after calling this function.
+- */
++ * Caller must take care of closing the file after calling this function.
++ * Dross accepts a live capability-scoped FILE stream, preserves its cursor,
++ * and creates a writable private snapshot in native virtual memory.
++ */
++#ifdef XP_DROSS
++extern JS_PUBLIC_API void* CreateMappedArrayBufferContents(FILE* file,
++                                                           size_t offset,
++                                                           size_t length);
++#else
+ extern JS_PUBLIC_API void* CreateMappedArrayBufferContents(int fd,
+                                                            size_t offset,
+                                                            size_t length);
++#endif
+ 
+ /**
+  * Release the allocated resource of mapped ArrayBuffer contents before the
+--- a/mozjs/js/src/gc/Memory.h
++++ b/mozjs/js/src/gc/Memory.h
+@@ -8,6 +8,9 @@
+ #include "mozilla/Atomics.h"
+ 
+ #include <stddef.h>
++#ifdef XP_DROSS
++#  include <stdio.h>
++#endif
+ 
+ namespace js {
+ namespace gc {
+@@ -95,8 +98,13 @@
+ 
+ // Allocate memory mapped content.
+ // The offset must be aligned according to alignment requirement.
++#ifdef XP_DROSS
++void* AllocateMappedContent(FILE* file, size_t offset, size_t length,
++                            size_t alignment);
++#else
+ void* AllocateMappedContent(int fd, size_t offset, size_t length,
+                             size_t alignment);
++#endif
+ 
+ // Deallocate memory mapped content.
+ void DeallocateMappedContent(void* region, size_t length);
+--- a/mozjs/js/src/gc/Memory.cpp
++++ b/mozjs/js/src/gc/Memory.cpp
+@@ -21,6 +21,7 @@
+ 
+ #ifdef XP_DROSS
+ #  include <dross/native_vm.h>
++#  include <dross/native_file.h>
+ #endif
+ 
+ #ifdef XP_WIN
+@@ -1118,8 +1119,13 @@
+ #endif
+ }
+ 
++#ifdef XP_DROSS
++void* AllocateMappedContent(FILE* file, size_t offset, size_t length,
++                            size_t alignment) {
++#else
+ void* AllocateMappedContent(int fd, size_t offset, size_t length,
+                             size_t alignment) {
++#endif
+ #ifdef __wasi__
+   MOZ_CRASH("Not yet supported for WASI");
+ #else
+@@ -1140,7 +1146,24 @@
+     mappedLength += pageSize - alignedLength % pageSize;
+   }
+ 
+-#  ifdef XP_WIN
++#  if defined(XP_DROSS)
++  struct dross_file_info info;
++  if (alignedLength < length || mappedLength < alignedLength ||
++      dross_file_get_info(file, &info) != 0 ||
++      !(info.flags & DROSS_FILE_SEEKABLE) || offset >= info.size ||
++      length > info.size - offset) {
++    return nullptr;
++  }
++  uint8_t* map = static_cast<uint8_t*>(MapAlignedPages(mappedLength, alignment));
++  if (!map) {
++    return nullptr;
++  }
++  if (dross_file_read_exact_at(file, map, alignedLength, alignedOffset) != 0) {
++    UnmapInternal(map, mappedLength);
++    RecordMemoryFree(mappedLength);
++    return nullptr;
++  }
++#  elif defined(XP_WIN)
+   HANDLE hFile = reinterpret_cast<HANDLE>(intptr_t(fd));
+ 
+   // This call will fail if the file does not exist.
+@@ -1248,7 +1271,9 @@
+     mappedLength += pageSize - alignedLength % pageSize;
+   }
+ 
+-#  ifdef XP_WIN
++#  if defined(XP_DROSS)
++  UnmapInternal(reinterpret_cast<void*>(map), mappedLength);
++#  elif defined(XP_WIN)
+   MOZ_RELEASE_ASSERT(UnmapViewOfFile(reinterpret_cast<void*>(map)) != 0);
+ #  else
+   if (munmap(reinterpret_cast<void*>(map), alignedLength)) {
+--- a/mozjs/js/src/vm/ArrayBufferObject.h
++++ b/mozjs/js/src/vm/ArrayBufferObject.h
+@@ -650,8 +650,13 @@
+ 
+   static void finalize(JS::GCContext* gcx, JSObject* obj);
+ 
++#ifdef XP_DROSS
++  static BufferContents createMappedContents(FILE* file, size_t offset,
++                                             size_t length);
++#else
+   static BufferContents createMappedContents(int fd, size_t offset,
+                                              size_t length);
++#endif
+ 
+  protected:
+   void setDataPointer(BufferContents contents);
+--- a/mozjs/js/src/vm/ArrayBufferObject.cpp
++++ b/mozjs/js/src/vm/ArrayBufferObject.cpp
+@@ -1926,9 +1926,15 @@
+ }
+ 
+ ArrayBufferObject::BufferContents ArrayBufferObject::createMappedContents(
++#ifdef XP_DROSS
++    FILE* file, size_t offset, size_t length) {
++  void* data =
++      gc::AllocateMappedContent(file, offset, length, ARRAY_BUFFER_ALIGNMENT);
++#else
+     int fd, size_t offset, size_t length) {
+   void* data =
+       gc::AllocateMappedContent(fd, offset, length, ARRAY_BUFFER_ALIGNMENT);
++#endif
+   return BufferContents::createMapped(data);
+ }
+ 
+@@ -3949,10 +3955,17 @@
+   return ArrayBufferObject::createForContents(cx, nbytes, contents);
+ }
+ 
++#ifdef XP_DROSS
++JS_PUBLIC_API void* JS::CreateMappedArrayBufferContents(FILE* file, size_t offset,
++                                                        size_t length) {
++  return ArrayBufferObject::createMappedContents(file, offset, length).data();
++}
++#else
+ JS_PUBLIC_API void* JS::CreateMappedArrayBufferContents(int fd, size_t offset,
+                                                         size_t length) {
+   return ArrayBufferObject::createMappedContents(fd, offset, length).data();
+ }
++#endif
+ 
+ JS_PUBLIC_API void JS::ReleaseMappedArrayBufferContents(void* contents,
+                                                         size_t length) {
+--- a/mozjs/js/src/util/CompleteFile.cpp
++++ b/mozjs/js/src/util/CompleteFile.cpp
+@@ -7,6 +7,9 @@
+ #include <cstring>     // std::strcmp
+ #include <stdio.h>     // FILE, fileno, fopen, getc, getc_unlocked, _getc_nolock
+ #include <sys/stat.h>  // stat, fstat
++#ifdef XP_DROSS
++#  include <dross/native_file.h>
++#endif
+ 
+ #ifdef __wasi__
+ #  include "js/Vector.h"
+@@ -18,8 +21,13 @@
+ 
+ bool js::ReadCompleteFile(JSContext* cx, FILE* fp, FileContents& buffer) {
+   /* Get the complete length of the file, if possible. */
++#ifdef XP_DROSS
++  struct dross_file_info info;
++  int ok = dross_file_get_info(fp, &info);
++#else
+   struct stat st;
+   int ok = fstat(fileno(fp), &st);
++#endif
+   if (ok != 0) {
+     // Use the Latin1 variant here (and below), because the encoding of
+     // strerror() is platform-dependent.
+@@ -27,13 +35,22 @@
+     errno = 0;
+     return false;
+   }
++#ifdef XP_DROSS
++  if ((info.flags & DROSS_FILE_DIRECTORY) != 0) {
++#else
+   if ((st.st_mode & S_IFDIR) != 0) {
++#endif
+     JS_ReportErrorLatin1(cx, "error reading file: %s", strerror(EISDIR));
+     return false;
+   }
+ 
+-  if (st.st_size > 0) {
+-    if (!buffer.reserve(st.st_size)) {
++#ifdef XP_DROSS
++  uint64_t fileSize = info.size;
++#else
++  auto fileSize = st.st_size;
++#endif
++  if (fileSize > 0) {
++    if (!buffer.reserve(fileSize)) {
+       return false;
+     }
+   }

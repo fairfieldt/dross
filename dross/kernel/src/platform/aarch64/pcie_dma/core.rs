@@ -73,6 +73,7 @@ pub trait Backend {
     fn cold_prepare(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
     fn cold_store(&mut self,_context:&ColdContext,_register:Register,_value:u32,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
     fn cold_finish(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_topology(&mut self,_context:&ColdContext,_not_before:u64)->Result<(super::cold_boundary::TopologyEvidence,u64),Error>{Err(Error::NotSupported)}
     fn cold_blocked(&self)->bool{self.externally_blocked()}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;
@@ -232,7 +233,7 @@ impl Snapshot {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { Fresh, Preparing, Active, Sealed, DenyOnly }
+pub enum Phase { Fresh, Preparing, Active, Sealed, DenyOnly, TopologyQualified }
 struct Mapping<M> { _memory: M, iova: u64, length: u64 }
 struct State<B: Backend> {
     published: bool,
@@ -255,9 +256,9 @@ impl<B: Backend> Drop for State<B> {
         }
     }
 }
-pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot> }
+pub struct Engine<B: Backend> { backend: B, profile: Profile, phase: Phase, owner: u64, epoch: u64, state: Option<State<B>>, trace:Trace, cold: Option<(u64,u64)>, cold_after:Option<Snapshot>, cold_topology:Option<super::cold_boundary::TopologyEvidence> }
 impl<B: Backend> Engine<B> {
-    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new(), cold:None, cold_after:None } }
+    pub fn new(backend: B, profile: Profile) -> Self { Self { backend, profile, phase: Phase::Fresh, owner: 0, epoch: 0, state: None, trace:Trace::new(), cold:None, cold_after:None, cold_topology:None } }
     pub fn diagnostic(&self)->Trace{self.trace}
     pub fn phase(&self) -> Phase { self.phase }
     pub fn counts(&self) -> (usize, usize, u64) { self.state.as_ref().map_or((0, 0, 0), |s| (s.tables.len(), s.mappings.len(), s.bytes)) }

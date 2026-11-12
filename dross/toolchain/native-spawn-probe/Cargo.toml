@@ -1,0 +1,13 @@
+[package]
+name = "dross-native-spawn-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+dross-rt = { path = "../../user/rt" }
+
+[profile.release]
+panic = "abort"
