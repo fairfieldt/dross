@@ -115,6 +115,29 @@ pub enum State {
     Open,
     Closed,
 }
+/// An endpoint's own tables, for the one line printed when a run fails.
+#[derive(Clone, Debug)]
+pub struct EndpointView {
+    pub state: State,
+    pub local: u16,
+    pub remote: Option<u16>,
+    pub intent_requested: bool,
+    /// Messages the peer has started into us and not finished: id, bytes taken,
+    /// bytes still expected.
+    pub open: Vec<(u32, usize, Option<usize>)>,
+    /// Receive buffers we have offered: id, size, and whether the peer may put
+    /// another message into the same one.
+    pub offered: Vec<(u32, usize, bool)>,
+    /// Send buffers the peer offered us: id, and whether we are holding one.
+    pub peer_intents: Vec<(u32, bool)>,
+    /// The completions we sent last: 6 (RX_DONE) or 14 (RX_DONE_W_REUSE).
+    pub done_sent: Vec<u16>,
+}
+
+/// How many completions a view remembers. Enough to see which of two sides
+/// stopped agreeing, small enough to print on a photographed console.
+const DONE_HISTORY: usize = 6;
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Event {
     None,
@@ -158,6 +181,8 @@ pub struct Endpoint {
     next_intent: u32,
     local_intents: Vec<LocalIntent>,
     remote_intents: Vec<RemoteIntent>,
+    /// The last few completions this endpoint sent, newest last: 6 or 14.
+    done_sent: alloc::collections::VecDeque<u16>,
     intent_requested: bool,
     ignored_intents: u32,
     foreign_commands: u32,
@@ -187,6 +212,7 @@ impl Endpoint {
             next_intent: 1,
             local_intents: Vec::new(),
             remote_intents: Vec::new(),
+            done_sent: alloc::collections::VecDeque::new(),
             intent_requested: false,
             ignored_intents: 0,
             foreign_commands: 0,
@@ -225,22 +251,33 @@ impl Endpoint {
         self.state==State::Open&&!self.intent_requested&&self.remote_intents.iter().all(|i|!i.in_use)
     }
 
-    /// What this endpoint believes it is, and the messages it is holding
-    /// half-received: (state, local channel, remote channel, an intent request
-    /// outstanding), and for each incomplete message its intent id, the bytes
-    /// taken so far and the bytes still expected.
+    /// What this endpoint believes, in the two tables the peer and we each
+    /// keep, plus the completions we have sent.
     ///
-    /// This exists to be printed. A refused TX_DATA is otherwise invisible from
-    /// outside: the answer to `Correlation` is which intent is open and how far
-    /// its message got, and a phone boot is the only place that sees it.
-    pub fn view(&self) -> (State, u16, Option<u16>, bool, Vec<(u32, usize, Option<usize>)>) {
+    /// This exists to be printed from a failed run. A refused frame reports only
+    /// `Correlation`; what decides the next move is which side thinks which
+    /// intent exists, and a phone boot is the only place that sees it.
+    pub fn view(&self) -> EndpointView {
         let open = self
             .local_intents
             .iter()
             .filter(|i| i.remaining.is_some() || !i.data.is_empty())
             .map(|i| (i.id, i.data.len(), i.remaining))
             .collect();
-        (self.state, self.local, self.remote, self.intent_requested, open)
+        EndpointView {
+            state: self.state,
+            local: self.local,
+            remote: self.remote,
+            intent_requested: self.intent_requested,
+            open,
+            offered: self
+                .local_intents
+                .iter()
+                .map(|i| (i.id, i.size, i.reusable))
+                .collect(),
+            peer_intents: self.remote_intents.iter().map(|i| (i.id, i.in_use)).collect(),
+            done_sent: self.done_sent.iter().copied().collect(),
+        }
     }
 
     pub fn begin(&mut self) -> Result<Vec<u8>> {
@@ -452,7 +489,17 @@ impl Endpoint {
                     let packet = core::mem::take(&mut intent.data);
                     let reusable = intent.reusable;
                     out.event = Event::Packet(packet);
-                    out.transmit.push(control(if reusable { 14 } else { 6 }, self.local, h.value));
+                    let done = if reusable { 14 } else { 6 };
+                    // Which intents we have told the peer it may put again, in
+                    // the order we said it. A reuse disagreement shows up as the
+                    // peer sending 6 or 14 for something we no longer hold, and
+                    // without this the two sides' tables are printed but the
+                    // disagreement that produced them is not.
+                    self.done_sent.push_back(done);
+                    if self.done_sent.len() > DONE_HISTORY {
+                        self.done_sent.pop_front();
+                    }
+                    out.transmit.push(control(done, self.local, h.value));
                     if reusable {
                         intent.remaining = None;
                     } else {

@@ -446,9 +446,24 @@ impl Edge for Scoped<'_> {
 /// which receive intent the peer reused and how far that message had got, and
 /// that is visible only here, only on a phone.
 fn glink_view(protocol: &FirmwareDiscovery<asset::Module, native_files::Files>) {
-    let (state, lcid, rcid, intent_rq, open) = protocol.view();
+    let view = protocol.view();
     crate::println!(
-        "qcom-wlfw: glink state={state:?} lcid={lcid} rcid={rcid:?} intent_rq={intent_rq} partial={open:?}"
+        "qcom-wlfw: glink state={:?} lcid={} rcid={:?} intent_rq={} partial={:?}",
+        view.state,
+        view.local,
+        view.remote,
+        view.intent_requested,
+        view.open
+    );
+    // The two tables, and the completions that made them disagree. Printed on
+    // one failure line each: a reuse disagreement is exactly a pair of tables
+    // that no longer name the same intents, and the numbers are what a reader
+    // compares.
+    crate::println!(
+        "qcom-wlfw: glink offered={:?} peer={:?} done={:?}",
+        view.offered,
+        view.peer_intents,
+        view.done_sent
     );
 }
 

@@ -17,11 +17,13 @@ struct Script {
     written: Vec<Vec<u8>>,
     room: usize,
     reads: usize,
+    /// Bytes the peer has put in our FIFO, read through available/peek/consume.
+    inbound: Vec<u8>,
 }
 
 impl Script {
     fn new(room: usize) -> Self {
-        Self { written: Vec::new(), room, reads: 0 }
+        Self { written: Vec::new(), room, reads: 0, inbound: Vec::new() }
     }
 }
 
@@ -39,12 +41,13 @@ impl Edge for Script {
         Ok(())
     }
     fn available(&mut self) -> Result<usize> {
-        Ok(0)
+        Ok(self.inbound.len())
     }
-    fn peek(&mut self, _: usize, bytes: usize) -> Result<Vec<u8>> {
-        Ok(vec![0; bytes])
+    fn peek(&mut self, offset: usize, bytes: usize) -> Result<Vec<u8>> {
+        Ok(self.inbound[offset..offset + bytes].to_vec())
     }
-    fn consume(&mut self, _: usize) -> Result<()> {
+    fn consume(&mut self, bytes: usize) -> Result<()> {
+        self.inbound.drain(..bytes);
         Ok(())
     }
     fn kick(&mut self) -> Result<()> {
@@ -110,4 +113,31 @@ fn a_refused_write_keeps_the_order_and_asks_for_one_notification() {
     assert_eq!(edge.written[1..], vec![b"ctrl-b".to_vec(), b"bulk-1".to_vec()]);
     assert_eq!(completed, Vec::new());
     assert!(!pump.pending_all());
+}
+
+/// The frame that a run fails on is the frame it reports.
+///
+/// `last_glink` used to be updated only after a successful read, so a run that
+/// failed named the last frame that had worked. On gps-gate-5 that produced a
+/// combination the endpoint cannot make — `state=Open`, nothing partially
+/// received, and a fresh command 9 refused — and we both spent a boot reading it
+/// as a fact about the intent path, when the frame it named had already been
+/// completed and the one that refused was the next one, unseen.
+#[test]
+fn a_refused_frame_is_the_frame_recorded() {
+    let mut pump = pump();
+    let mut edge = Script::new(4096);
+    // A TX_DATA naming an intent on a channel that has not opened: the endpoint
+    // refuses it, and the pump must still say which frame it tried.
+    let mut frame = glink::Header { command: 9, channel: 2, value: 4 }.encode();
+    frame.extend_from_slice(&0u32.to_le_bytes()); // chunk
+    frame.extend_from_slice(&0u32.to_le_bytes()); // left
+    edge.inbound = frame;
+    // Which error it is does not matter here and is not pinned: what the run
+    // needs is that the frame it tried is the frame it reports.
+    let error = pump.read(&mut edge).err().expect("a command 9 on a closed channel is refused");
+    assert_eq!(pump.last_header, Some((9, 2, 4)));
+    // Nothing was taken off the edge: the caller may still read it again.
+    assert_eq!(edge.inbound.len(), 16);
+    assert_eq!(pump.rx, 0);
 }

@@ -700,7 +700,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
     }
     /// The transport's own view, for the one place that prints a failed run.
     /// A refusal says nothing about which intent was open without it.
-    pub fn view(&self) -> (glink::State, u16, Option<u16>, bool, Vec<(u32, usize, Option<usize>)>) {
+    pub fn view(&self) -> glink::EndpointView {
         self.protocol.pump.endpoint().view()
     }
     fn poll_inner(&mut self, edge: &mut (impl Edge + FileMemory)) -> Result<Option<Server>> {
@@ -710,7 +710,15 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         self.service(edge)?;
         self.flush(edge)?;
         self.observed.failure_stage = "GLINK/receive";
-        match self.protocol.pump.read(edge)? {
+        let read = self.protocol.pump.read(edge);
+        // Recorded before the result is examined, so a run that fails on a frame
+        // reports that frame. Updated only on success, it reported the last frame
+        // that worked, and a refusal was read as a shape two frames late: gate-5
+        // said "fresh command 9, nothing partial", a combination the endpoint
+        // cannot produce, because the command 9 it named had already been
+        // completed and the frame that refused was the one after it.
+        self.observed.last_glink = self.protocol.pump.last_header;
+        match read? {
             crate::pump::Read::Idle => {
                 if self.idle_publish() {
                     return Ok(Some(self.protocol.bound.unwrap()));
@@ -730,7 +738,6 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
             crate::pump::Read::Packet(packet) => self.packet(packet)?,
         }
-        self.observed.last_glink = self.protocol.pump.last_header;
         self.service(edge)?;
         self.flush(edge)?;
         Ok(None)
