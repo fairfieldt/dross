@@ -159,3 +159,48 @@ fn stat_end_transfer_is_not_firmware_ready_and_block_rollover_is_refused() {
     assert_eq!(t.accept(&[0, 5, 0, 9]), Ok(Ack::Complete));
     assert_eq!(t.state(), State::Complete);
 }
+
+fn wrq(path: &[u8], options: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut b = vec![0, 2];
+    for f in [path, b"octet".as_slice()] {
+        b.extend_from_slice(f);
+        b.push(0);
+    }
+    for (k, v) in options {
+        for f in [*k, *v] {
+            b.extend_from_slice(f);
+            b.push(0);
+        }
+    }
+    b
+}
+fn data(block: u16, payload: &[u8]) -> Vec<u8> {
+    let mut b = vec![0, 3];
+    b.extend_from_slice(&block.to_be_bytes());
+    b.extend_from_slice(payload);
+    b
+}
+/// The modem's server check (results/oneplus-6/port-20261111/rfsa-files-11).
+#[test]
+fn server_check_write_is_acknowledged_kept_and_bounded() {
+    use wcn3990::tftp::{SERVER_CHECK_PATH, Writer};
+    let mut w = Writer::new(&wrq(SERVER_CHECK_PATH, &[(b"blksize", b"8"), (b"tsize", b"11"), (b"wsize", b"2")])).unwrap();
+    assert_eq!(w.first_reply().unwrap(), b"\0\x06blksize\08\0timeoutms\01000\0tsize\011\0wsize\02\0");
+    assert_eq!(w.accept(&data(1, b"12345678")).unwrap(), None);
+    assert_eq!(w.accept(&data(2, b"12345678")).unwrap(), Some(vec![0, 4, 0, 2]));
+    assert_eq!(w.accept(&data(2, b"12345678")).unwrap(), Some(vec![0, 4, 0, 2]));
+    assert!(w.accept(&data(5, b"x")).is_err());
+    assert!(w.accept(&data(3, b"123456789")).is_err());
+    assert_eq!(w.accept(&data(3, b"ok")).unwrap(), Some(vec![0, 4, 0, 3]));
+    assert!(w.complete());
+    assert_eq!(w.bytes(), b"1234567812345678ok");
+    assert!(w.accept(&data(4, b"")).is_err());
+
+    let w = Writer::new(&wrq(SERVER_CHECK_PATH, &[])).unwrap();
+    assert_eq!(w.first_reply().unwrap(), vec![0, 4, 0, 0]);
+    assert!(matches!(Writer::new(&wrq(b"/readwrite/other.txt", &[])), Err(wcn3990::Error::Missing)));
+    assert!(matches!(Writer::new(&wrq(SERVER_CHECK_PATH, &[(b"seek", b"4")])), Err(wcn3990::Error::Unsupported)));
+    let mut big = Writer::new(&wrq(SERVER_CHECK_PATH, &[(b"blksize", b"4096")])).unwrap();
+    assert!(big.accept(&data(1, &[7; 4096])).is_ok());
+    assert!(matches!(big.accept(&data(2, b"x")), Err(wcn3990::Error::Range)));
+}

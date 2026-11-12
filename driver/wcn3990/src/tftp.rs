@@ -1,10 +1,15 @@
-//! Bounded read-only Qualcomm TFTP primitives, linux-msm/tqftpserv eb4b9a04.
+//! Bounded Qualcomm TFTP primitives, linux-msm/tqftpserv eb4b9a04: reads of
+//! one firmware asset and the one write the modem makes, its server check.
 //! No sockets, filesystem, packet publication or firmware-start authority.
 use crate::{Error, Result};
 use alloc::{string::ToString, vec::Vec};
 pub const SERVICE: u32 = 4096;
 pub const VERSION: u8 = 1;
 pub const FIRMWARE_PATH: &[u8] = b"/readonly/firmware/image/wlanmdsp.mbn";
+/// The modem writes this before using the server (results/oneplus-6/
+/// port-20261111/rfsa-files-11); tqftpserv stores it in its readwrite directory.
+pub const SERVER_CHECK_PATH: &[u8] = b"/readwrite/server_check.txt";
+const WRITE_LIMIT: usize = 4096;
 const WINDOW_BYTES: usize = 512 * 1024;
 const WINDOW_BLOCKS: usize = 64;
 #[derive(Clone, Copy, Debug)]
@@ -15,7 +20,7 @@ pub struct ReadRequest {
     seek: u64,
     seek_option: bool,
     read_size: Option<u64>,
-    total_size: bool,
+    total_size: Option<u64>,
     options: bool,
 }
 fn field<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a [u8]> {
@@ -38,14 +43,17 @@ fn number(bytes: &[u8]) -> Result<u64> {
 impl ReadRequest {
     /// A typed single public OEM asset; no path traversal, WRQ or arbitrary file.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_for(bytes, 1, FIRMWARE_PATH)
+    }
+    fn parse_for(bytes: &[u8], opcode: u8, path: &[u8]) -> Result<Self> {
         if bytes.len() > 1024 || bytes.len() < 4 {
             return Err(Error::Length);
         }
-        if bytes[..2] != [0, 1] {
+        if bytes[..2] != [0, opcode] {
             return Err(Error::Unsupported);
         }
         let mut at = 2;
-        if field(bytes, &mut at)? != FIRMWARE_PATH {
+        if field(bytes, &mut at)? != path {
             return Err(Error::Missing);
         }
         if !field(bytes, &mut at)?.eq_ignore_ascii_case(b"octet") {
@@ -58,7 +66,7 @@ impl ReadRequest {
             seek: 0,
             seek_option: false,
             read_size: None,
-            total_size: false,
+            total_size: None,
             options: at < bytes.len(),
         };
         while at < bytes.len() {
@@ -87,10 +95,11 @@ impl ReadRequest {
                     r.timeout_ms = n as u32
                 }
                 b"tsize" => {
-                    if number(value)? > i64::MAX as u64 {
+                    let n = number(value)?;
+                    if n > i64::MAX as u64 {
                         return Err(Error::Range);
                     }
-                    r.total_size = true
+                    r.total_size = Some(n)
                 }
                 b"rsize" => {
                     let n = number(value)?;
@@ -129,7 +138,7 @@ impl ReadRequest {
         // Matched server always acknowledges its effective defaults as well.
         option(&mut b, b"blksize", self.block as u64);
         option(&mut b, b"timeoutms", self.timeout_ms as u64);
-        if self.total_size {
+        if self.total_size.is_some() {
             option(&mut b, b"tsize", file_bytes)
         }
         option(&mut b, b"wsize", self.window as u64);
@@ -347,5 +356,73 @@ impl Reader {
             self.state = State::Fresh;
             Ok(Ack::Next)
         }
+    }
+}
+
+fn ack(block: u16) -> Vec<u8> {
+    let mut b = alloc::vec![0, 4];
+    b.extend_from_slice(&block.to_be_bytes());
+    b
+}
+/// The modem's server-check write, kept in memory up to 4 KiB and never stored.
+/// As tqftpserv eb4b9a04 handle_wrq/handle_writer: OACK of the options (tsize
+/// echoes the request), then an ACK per full window or short final block.
+pub struct Writer {
+    request: ReadRequest,
+    expected: u16,
+    kept: Vec<u8>,
+    complete: bool,
+}
+impl Writer {
+    pub fn new(bytes: &[u8]) -> Result<Self> {
+        let request = ReadRequest::parse_for(bytes, 2, SERVER_CHECK_PATH)?;
+        if request.seek_option || request.read_size.is_some() {
+            return Err(Error::Unsupported);
+        }
+        Ok(Self { request, expected: 1, kept: Vec::new(), complete: false })
+    }
+    /// OACK when the request carried options, else ACK of block 0.
+    pub fn first_reply(&self) -> Result<Vec<u8>> {
+        if self.request.options {
+            self.request.oack(self.request.total_size.unwrap_or(0))
+        } else {
+            Ok(ack(0))
+        }
+    }
+    /// One DATA packet from the correlated peer; returns the ACK to send, if any.
+    pub fn accept(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        if bytes.len() < 4 || u16::from_be_bytes([bytes[0], bytes[1]]) != 3 {
+            return Err(Error::Malformed);
+        }
+        let block = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let payload = &bytes[4..];
+        if payload.len() > self.request.block {
+            return Err(Error::Length);
+        }
+        if block != self.expected {
+            // A retransmission after a lost ACK is acknowledged again.
+            if block != 0 && block < self.expected {
+                return Ok(Some(ack(self.expected - 1)));
+            }
+            return Err(Error::Correlation);
+        }
+        if self.complete {
+            return Err(Error::Correlation);
+        }
+        if self.kept.len() + payload.len() > WRITE_LIMIT {
+            return Err(Error::Range);
+        }
+        self.kept.try_reserve(payload.len()).map_err(|_| Error::Busy)?;
+        self.kept.extend_from_slice(payload);
+        self.expected = self.expected.checked_add(1).ok_or(Error::Range)?;
+        let last = payload.len() < self.request.block;
+        self.complete = last;
+        Ok((last || block as usize % self.request.window == 0).then(|| ack(block)))
+    }
+    pub fn complete(&self) -> bool {
+        self.complete
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.kept
     }
 }

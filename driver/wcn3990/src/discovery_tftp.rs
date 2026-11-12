@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     file_service::{self as files, Memory as FileMemory, Services},
     rfs_request, servreg,
-    tftp::{self, Ack, Block, ReadRequest, Reader},
+    tftp::{self, Ack, Block, ReadRequest, Reader, Writer},
     wlan_asset::{ImmutableSource, Verified},
 };
 const LISTENER: u32 = 2;
@@ -22,6 +22,7 @@ enum Sent {
     Oack(usize),
     Data(usize, u16, usize),
     Reject(usize),
+    WriteAck(usize),
 }
 struct Message {
     bytes: Vec<u8>,
@@ -35,6 +36,7 @@ struct Transfer {
     peer: Address,
     local: u32,
     reader: Option<Reader>,
+    writer: Option<Writer>,
     plans: VecDeque<Block>,
     incoming: VecDeque<Vec<u8>>,
     done: bool,
@@ -59,6 +61,7 @@ pub struct FirmwareObserved {
     pub rejected: u32,
     pub sent_bytes: u64,
     pub finished: u32,
+    pub written: u32,
     pub raw: Option<Error>,
     pub failure_stage:&'static str,
     pub last_parsed_packet:Option<PacketMeta>,
@@ -277,6 +280,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 self.observed.sent_bytes = self.observed.sent_bytes.saturating_add(bytes as u64)
             }
             Sent::Reject(i) => self.transfers.get_mut(i).ok_or(Error::Missing)?.done = true,
+            Sent::WriteAck(_) => {}
         }
         Ok(())
     }
@@ -373,6 +377,7 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             peer: packet.source,
             local: FIRST_TRANSFER + index as u32,
             reader: None,
+            writer: None,
             plans: VecDeque::new(),
             incoming: VecDeque::new(),
             done: false,
@@ -385,7 +390,17 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             return self.reject(index, 4, b"Malformed request");
         }
         if packet.body[..2] == [0, 2] {
-            return self.reject(index, 2, b"Read only");
+            // tqftpserv answers a path it cannot open with EACCESS.
+            let writer = match Writer::new(packet.body) {
+                Ok(writer) => writer,
+                Err(Error::Missing) => return self.reject(index, 2, b"Access violation"),
+                Err(Error::Unsupported) => return self.reject(index, 4, b"Only octet mode supported"),
+                Err(Error::Length) => return Err(Error::Length),
+                Err(_) => return self.reject(index, 8, b"Option negotiation failed"),
+            };
+            let reply = writer.first_reply()?;
+            self.transfers[index].writer = Some(writer);
+            return self.data_message(index, reply, Sent::WriteAck(index));
         }
         if packet.body[..2] != [0, 1] {
             return self.reject(index, 4, b"Illegal TFTP operation");
@@ -435,6 +450,23 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             return Ok(());
         }
         for i in 0..self.transfers.len() {
+            let transfer = &mut self.transfers[i];
+            if let Some(writer) = transfer.writer.as_mut() {
+                // One ACK at a time, so each is published before the next DATA.
+                if let Some(bytes) = transfer.incoming.pop_front() {
+                    let was_complete = writer.complete();
+                    let reply = writer.accept(&bytes)?;
+                    if writer.complete() && !was_complete {
+                        transfer.done = true;
+                        self.observed.written = self.observed.written.saturating_add(1);
+                    }
+                    if let Some(reply) = reply {
+                        self.data_message(i, reply, Sent::WriteAck(i))?;
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
             while let Some(bytes) = self.transfers[i].incoming.pop_front() {
                 let reader = self.transfers[i]
                     .reader
@@ -573,11 +605,14 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
                 .checked_sub(FIRST_TRANSFER)
                 .ok_or(Error::Correlation)? as usize;
             let transfer = self.transfers.get_mut(index).ok_or(Error::Correlation)?;
+            // ACKs to a reader are 4 bytes; DATA to the writer is at most a
+            // 64 KiB block, which Writer bounds again by its negotiated size.
+            let limit = if transfer.writer.is_some() { 4 + 65464 } else { 128 };
             if transfer.local != packet.destination.port
                 || transfer.peer != packet.source
-                || transfer.done
-                || transfer.reader.is_none()
-                || packet.body.len() > 128
+                || (transfer.done && transfer.writer.is_none())
+                || (transfer.reader.is_none() && transfer.writer.is_none())
+                || packet.body.len() > limit
                 || transfer.incoming.len() >= 8
             {
                 return Err(Error::Correlation);
