@@ -141,3 +141,29 @@ fn a_refused_frame_is_the_frame_recorded() {
     assert_eq!(edge.inbound.len(), 16);
     assert_eq!(pump.rx, 0);
 }
+
+/// Bulk the peer will not take does not make the link unusable.
+///
+/// This is the term the publish condition used to rest on twice. A firmware
+/// block that cannot be written stays in the pump's bulk queue for as long as
+/// the peer's rx side is full, and a run that asked that queue whether it was
+/// allowed to go on asking waited for the one thing peer pressure decides. The
+/// link's own readiness - open, and nothing owed on the primary stream - is what
+/// the publish asks, and it does not change because bulk is waiting.
+#[test]
+fn bulk_the_peer_will_not_take_leaves_the_link_ready_for_its_protocol() {
+    let mut pump = pump();
+    // The channel is open as far as the queues are concerned: only the peer's
+    // willingness is being simulated here.
+    let mut edge = Script::new(0);
+    pump.queue_bulk(vec![b"firmware-block".to_vec()], Some(3)).unwrap();
+    // Nothing goes out: the peer has no room. One read notification is asked
+    // for, and the step returns.
+    assert_eq!(pump.flush(&mut edge).unwrap(), Vec::new());
+    assert_eq!(edge.reads, 1);
+    // The primary stream is empty, so a caller whose protocol wants to start a
+    // conversation is not blocked by the firmware still in the queue...
+    assert!(!pump.pending());
+    // ...while the run as a whole is correctly reported as not drained.
+    assert!(pump.pending_all());
+}

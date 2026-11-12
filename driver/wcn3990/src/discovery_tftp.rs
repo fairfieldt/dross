@@ -677,6 +677,15 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
         }
         Ok(())
     }
+    /// A message the peer has taken but this run has not yet finished is not a
+    /// reason to wait: its bulk frames are in the pump, and the queue being
+    /// empty says they are gone. `sending` exists to complete a TFTP transfer
+    /// when its last frame reaches the wire; making it a second gate on the
+    /// same fact asked the handshake to wait for a marker that only the writing
+    /// of a frame under peer pressure could clear, and under that pressure a run
+    /// never published (gps-gate-6: `raw: None`, the loop idle, the window
+    /// expired). The completion still runs from the pump's callback.
+    ///
     /// Everything a run may publish its endpoint only when all of this is true:
     /// every host service it must answer is advertised and drained, the
     /// handshake has been joined, the channel has nothing queued and owes the
@@ -694,7 +703,6 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             && self.protocol.pump.tx_drained()
             && !self.protocol.pump.pending_all()
             && self.messages.is_empty()
-            && self.sending.is_none()
             && self.transfers.iter().all(|t| t.done)
             && self.protocol.bound.is_some()
     }
