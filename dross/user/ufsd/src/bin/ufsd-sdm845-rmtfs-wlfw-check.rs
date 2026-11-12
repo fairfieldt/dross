@@ -1,4 +1,4 @@
-//! Fixed source attestation, private backing, authenticated MSS and real files/WLFW.
+//! Fixed source attestation, private backing, authenticated MSS, real files/WLFW and WLFW start-up.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -32,13 +32,14 @@ fn main(handle: Handle) -> i32 {
     ) else {
         return 1;
     };
-    let (Some(mss_power), Some(start_mss), Some(discover), Some(mba), Some(bundle), Some(wlan)) = (
+    let (Some(mss_power), Some(start_mss), Some(discover), Some(mba), Some(bundle), Some(wlan), Some(board)) = (
         boot.handle("resource/qcom-mss-power"),
         boot.handle("resource/qcom-mss-start"),
         boot.handle("resource/qcom-wlfw-discovery"),
         boot.handle("firmware/mba"),
         boot.handle("firmware/modem-bundle"),
         boot.handle("firmware/wlanmdsp"),
+        boot.handle("firmware/bdwlan"),
     ) else {
         return 1;
     };
@@ -105,7 +106,8 @@ fn main(handle: Handle) -> i32 {
         println!("RMTFS MSS startup {e:?}");
         retain_until_reset()
     }
-    let result = sys::wlfw_discover(discover, wlan, backing);
+    // Discovery, then WLFW start-up to FW_READY, inside the same finite window.
+    let result = sys::wlfw_discover(discover, wlan, backing, board);
     println!(
         "RMTFS genuine files/WLFW {result:?} elapsed_ns={}",
         sys::clock().saturating_sub(start)

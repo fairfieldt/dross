@@ -1817,7 +1817,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let mut inputs=wlfw::inputs(&p,a)?;
             #[cfg(target_arch="aarch64")]
             {
-                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan,inputs.backing)?;
+                let acquisition=crate::board::qcom_wlfw::acquire(&p,&inputs.authority,inputs.wlan,inputs.board,inputs.backing)?;
                 incoming.one_guarded_consuming(Entry::new(Object::WlfwSession(acquisition.session())),&mut inputs.reserved,||acquisition.complete_after_install())
             }
             #[cfg(not(target_arch="aarch64"))]

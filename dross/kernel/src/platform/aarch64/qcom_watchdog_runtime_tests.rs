@@ -225,13 +225,13 @@ fn ufs_handoff_has_exclusive_fixed_deadline_and_never_pets_the_watchdog() {
 }
 
 #[test]
-fn wlfw_discovery_is_one_shot_and_requires_the_entire_fixed_window() {
+fn wlfw_window_is_one_shot_needs_six_seconds_and_takes_what_is_left_up_to_ten() {
     let (mut c, m) = fixture();
     let writes = m.borrow().writes.clone();
     at(&m, 2_000_000_000);
     let t = c.borrow_wlfw_discovery(2_000_000_000).unwrap();
     assert_eq!(t.kind, Kind::WlfwDiscovery);
-    assert_eq!(t.expires, 8_000_000_000);
+    assert_eq!(t.expires, 12_000_000_000, "capped at the maximum budget");
     assert_eq!(c.borrow(Kind::UfsHandoff, 2_000_000_000, UFS_HANDOFF_BUDGET_NS), Err(Error::Busy));
     c.verify(t, 2_000_000_000, t.expires).unwrap();
     c.complete(t, 2_000_000_000).unwrap();
@@ -239,9 +239,17 @@ fn wlfw_discovery_is_one_shot_and_requires_the_entire_fixed_window() {
     assert_eq!(m.borrow().words[2], 1);
     assert_eq!(m.borrow().writes, writes);
 
+    // Later, the window ends one margin before the boot guard's bark.
     let (mut c, m) = fixture();
-    at(&m, 9_000_000_000);
-    assert_eq!(c.borrow_wlfw_discovery(9_000_000_000), Err(Error::TimedOut));
+    at(&m, 6_000_000_000);
+    let t = c.borrow_wlfw_discovery(6_000_000_000).unwrap();
+    let bark = u64::from(Profile::source_millis(BARK_MS, BITE_MS).unwrap().bark_ticks()) * 1_000_000_000 / MAX_HZ;
+    assert_eq!(t.expires, bark - MARGIN_NS);
+    c.verify(t, 6_000_000_000, t.expires).unwrap();
+
+    let (mut c, m) = fixture();
+    at(&m, 8_000_000_000);
+    assert_eq!(c.borrow_wlfw_discovery(8_000_000_000), Err(Error::TimedOut));
     assert!(!c.wlfw_used);
     assert!(c.active.is_none());
     assert_eq!(m.borrow().words[2], 1);

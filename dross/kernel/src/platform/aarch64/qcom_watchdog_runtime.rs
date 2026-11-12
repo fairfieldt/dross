@@ -26,7 +26,10 @@ const MSS_MIN_BUDGET_NS: u64 = 2_000_000_000;
 const ADSP_LIFECYCLE_BUDGET_NS:u64=12_000_000_000;
 const ADSP_LIFECYCLE_MIN_NS:u64=2_000_000_000;
 const UFS_HANDOFF_BUDGET_NS: u64 = 2_000_000_000;
-const WLFW_DISCOVERY_BUDGET_NS: u64 = 6_000_000_000;
+// WLFW discovery and start-up to FW_READY take whatever the boot guard has left
+// up to the maximum; admission still needs the original fixed 6 s window.
+const WLFW_DISCOVERY_BUDGET_NS: u64 = 10_000_000_000;
+const WLFW_DISCOVERY_MIN_NS: u64 = 6_000_000_000;
 const TOUCH_CONFIGURE_BUDGET_NS:u64=2_000_000_000;
 const TOUCH_POLL_BUDGET_NS:u64=1_000_000_000;
 const TOUCH_DISCOVER_BUDGET_NS: u64 = 4_000_000_000;
@@ -226,10 +229,24 @@ impl<R: Registers> Core<R> {
         self.adsp_used=true;Ok(ticket)
     }
     fn borrow_wlfw_discovery(&mut self, now: u64) -> Result<Ticket, Error> {
+        if !self.ready {
+            return Err(Error::NotSupported);
+        }
         if self.wlfw_used {
             return Err(Error::AccessDenied);
         }
-        let ticket = self.borrow(Kind::WlfwDiscovery, now, WLFW_DISCOVERY_BUDGET_NS)?;
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let remaining = self.health(now)?;
+        let budget = remaining
+            .checked_sub(MARGIN_NS)
+            .ok_or(Error::TimedOut)?
+            .min(WLFW_DISCOVERY_BUDGET_NS);
+        if budget < WLFW_DISCOVERY_MIN_NS {
+            return Err(Error::TimedOut);
+        }
+        let ticket = self.reserve(Kind::WlfwDiscovery, now, budget, remaining)?;
         self.wlfw_used = true;
         Ok(ticket)
     }

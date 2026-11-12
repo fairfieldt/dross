@@ -27,7 +27,7 @@ pub const MSA_ASSIGN_DELAY_NS: u64 = 20_000_000;
 /// start-up must fit in the finite watchdog window.
 pub const REQUEST_NS: u64 = 2_000_000_000;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Stage {
     #[default]
     Register,
@@ -41,6 +41,21 @@ pub enum Stage {
     CalReport,
     FwReadyInd,
     Ready,
+}
+impl Stage {
+    pub const ALL: [Stage; 11] = [
+        Stage::Register,
+        Stage::HostCap,
+        Stage::MsaInfo,
+        Stage::MsaAssign,
+        Stage::MsaReady,
+        Stage::Capabilities,
+        Stage::MsaReadyInd,
+        Stage::BoardData,
+        Stage::CalReport,
+        Stage::FwReadyInd,
+        Stage::Ready,
+    ];
 }
 
 #[derive(Debug, Eq, PartialEq)]
