@@ -10,6 +10,8 @@ use dross_rt::launch::SpawnOptions;
 use dross_rt::owned::{Channel, Message, OwnedHandle};
 use dross_rt::{Error, sys};
 
+pub mod servo_cohort;
+
 pub const PROGRAM: &str = "oscar-native-supervisor";
 pub const SESSION_CONTROL: &str = "session-control";
 pub const APP_CONTROL: &str = "app-control";

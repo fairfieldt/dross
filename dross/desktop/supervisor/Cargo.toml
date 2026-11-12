@@ -15,3 +15,15 @@ name = "oscar-native-supervisor"
 required-features = ["native"]
 test = false
 bench = false
+
+[[bin]]
+name = "oscar-servo-cohort"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "servo-cohort-authority"
+required-features = ["native"]
+test = false
+bench = false
