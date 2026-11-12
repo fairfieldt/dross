@@ -4,6 +4,7 @@ pub const CP_ADDR_MODE_CNTL: u32 = 0x842;
 pub const CP_AHB_CNTL: u32 = 0x98d;
 pub const CP_MEM_POOL_SIZE: u32 = 0x8c3;
 pub const CP_PERFCTR_CP_SEL_BASE: u32 = 0x8d0;
+pub const CP_ALWAYS_ON_COUNTER: u32 = 0x980;
 pub const CP_PROTECT_BASE: u32 = 0x850;
 pub const CP_PROTECT_CNTL: u32 = 0x84f;
 pub const CP_RB_BASE: u32 = 0x800;

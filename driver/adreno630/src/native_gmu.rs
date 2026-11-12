@@ -43,25 +43,49 @@ impl Window {
             println!("adreno630: mapping {name} denied {e:?}");
             gmu::Error::Platform
         })?;
-        let mapped = sys::vm_map(memory, 0, bytes as u64, 0, vm::READ | if readonly { 0 } else { vm::WRITE });
+        let mapped = sys::vm_map(
+            memory,
+            0,
+            bytes as u64,
+            0,
+            vm::READ | if readonly { 0 } else { vm::WRITE },
+        );
         let _ = sys::close(memory);
-        Ok(Self { base: mapped.map_err(|_| gmu::Error::Platform)?, offset, bytes, readonly })
+        Ok(Self {
+            base: mapped.map_err(|_| gmu::Error::Platform)?,
+            offset,
+            bytes,
+            readonly,
+        })
     }
     fn map_readonly_memory(b: &Bootstrap, name: &str) -> Result<Self, gmu::Error> {
         Self::map_readonly_extent(b, name, 0, 4096)
     }
-    fn map_readonly_extent(b: &Bootstrap, name: &str, offset: u32, bytes: u32) -> Result<Self, gmu::Error> {
+    fn map_readonly_extent(
+        b: &Bootstrap,
+        name: &str,
+        offset: u32,
+        bytes: u32,
+    ) -> Result<Self, gmu::Error> {
         let memory = b.handle(name).ok_or(gmu::Error::Platform)?;
         if sys::mem_size(memory).map_err(|_| gmu::Error::Platform)? != bytes as u64 {
             return Err(gmu::Error::Configuration);
         }
-        let base = sys::vm_map(memory, 0, bytes as u64, 0, vm::READ).map_err(|_| gmu::Error::Platform)?;
-        Ok(Self { base, offset, bytes, readonly: true })
+        let base =
+            sys::vm_map(memory, 0, bytes as u64, 0, vm::READ).map_err(|_| gmu::Error::Platform)?;
+        Ok(Self {
+            base,
+            offset,
+            bytes,
+            readonly: true,
+        })
     }
     fn at(&self, offset: u32) -> Option<u64> {
         (offset % 4 == 0
             && offset >= self.offset
-            && offset.checked_add(4).is_some_and(|end| end <= self.offset + self.bytes))
+            && offset
+                .checked_add(4)
+                .is_some_and(|end| end <= self.offset + self.bytes))
         .then(|| self.base + (offset - self.offset) as u64)
     }
     fn read(&self, offset: u32) -> u32 {
@@ -85,6 +109,22 @@ struct Buffer {
     bytes: u32,
     iova: u64,
 }
+struct ClientBuffer {
+    buffer: Buffer,
+    id: u32,
+    readonly: bool,
+    live: bool,
+}
+/// CPU alias is kernel-guaranteed Normal-NC/NX; IOVA belongs to GPU stream0.
+#[derive(Clone, Copy)]
+pub struct ClientBo {
+    pub id: u32,
+    pub bytes: u64,
+    pub cpu: u64,
+    pub iova: u64,
+}
+pub const CLIENT_IOVA_START: u64 = 0x2000000;
+pub const CLIENT_IOVA_BYTES: u64 = 1 << 20;
 impl Buffer {
     fn allocate(domain: Handle, mapping: Mapping, flags: u64) -> Result<Self, gmu::Error> {
         // The allocation syscall, not a bootstrap flag, guarantees private
@@ -93,13 +133,20 @@ impl Buffer {
             println!("adreno630: NC control allocation failed {e:?}");
             gmu::Error::Platform
         })?;
-        let at =
-            sys::vm_map(memory, 0, mapping.bytes as u64, 0, vm::READ | vm::WRITE).map_err(|_| gmu::Error::Platform)?;
-        let buffer = Self { memory, at, bytes: mapping.bytes, iova: mapping.iova };
-        sys::dma_map(domain, memory, 0, mapping.bytes as u64, mapping.iova, flags).map_err(|e| {
-            println!("adreno630: GMU DMA mapping failed {e:?}");
-            gmu::Error::Platform
-        })?;
+        let at = sys::vm_map(memory, 0, mapping.bytes as u64, 0, vm::READ | vm::WRITE)
+            .map_err(|_| gmu::Error::Platform)?;
+        let buffer = Self {
+            memory,
+            at,
+            bytes: mapping.bytes,
+            iova: mapping.iova,
+        };
+        sys::dma_map(domain, memory, 0, mapping.bytes as u64, mapping.iova, flags).map_err(
+            |e| {
+                println!("adreno630: GMU DMA mapping failed {e:?}");
+                gmu::Error::Platform
+            },
+        )?;
         Ok(buffer)
     }
     fn read(&self, word: usize) -> u32 {
@@ -127,14 +174,21 @@ pub struct Native {
     gpu_dma: Option<(Handle, u64)>,
     gpu_domain: Option<Handle>,
     gpu_buffers: Vec<Buffer>,
+    client_buffers: Vec<ClientBuffer>,
+    next_client_id: u32,
+    next_client_iova: u64,
     zap: Option<(Handle, Handle)>,
     completed_boot_polls: [Option<u32>; 4],
     loaded_gmu_version: Option<u32>,
 }
 impl Native {
     pub fn map(b: &Bootstrap) -> Result<Self, gmu::Error> {
-        let dma_grant = b.handle("resource/qcom-adreno-gmu-dma").ok_or(gmu::Error::Platform)?;
-        let dma_group = b.value_u64("qcom-adreno-gmu-dma-group").ok_or(gmu::Error::Platform)?;
+        let dma_grant = b
+            .handle("resource/qcom-adreno-gmu-dma")
+            .ok_or(gmu::Error::Platform)?;
+        let dma_group = b
+            .value_u64("qcom-adreno-gmu-dma-group")
+            .ok_or(gmu::Error::Platform)?;
         if b.value_u64("qcom-adreno-gmu-dma-granule") != Some(4096) {
             return Err(gmu::Error::Configuration);
         }
@@ -155,7 +209,14 @@ impl Native {
                 address::GPU_BYTES as u32,
                 false,
             )?,
-            pdc: Window::map(b, "resource/qcom-adreno-pdc", address::PDC_BASE, 0, address::PDC_BYTES as u32, false)?,
+            pdc: Window::map(
+                b,
+                "resource/qcom-adreno-pdc",
+                address::PDC_BASE,
+                0,
+                address::PDC_BYTES as u32,
+                false,
+            )?,
             pdc_seq: Window::map(
                 b,
                 "resource/qcom-adreno-pdc-seq",
@@ -164,7 +225,9 @@ impl Native {
                 address::PDC_BYTES as u32,
                 false,
             )?,
-            power_authority: b.handle("resource/qcom-gpu-power").ok_or(gmu::Error::Platform)?,
+            power_authority: b
+                .handle("resource/qcom-gpu-power")
+                .ok_or(gmu::Error::Platform)?,
             lease: None,
             dma_grant,
             dma_group,
@@ -173,6 +236,9 @@ impl Native {
             gpu_dma: None,
             gpu_domain: None,
             gpu_buffers: Vec::new(),
+            client_buffers: Vec::new(),
+            next_client_id: 1,
+            next_client_iova: CLIENT_IOVA_START,
             zap: None,
             completed_boot_polls: [None; 4],
             loaded_gmu_version: None,
@@ -187,17 +253,107 @@ impl Native {
         if b.value_u64("qcom-adreno-gpu-dma-granule") != Some(4096) {
             return Err(gmu::Error::Configuration);
         }
-        let grant = b.handle("resource/qcom-adreno-gpu-dma").ok_or(gmu::Error::Platform)?;
-        let group = b.value_u64("qcom-adreno-gpu-dma-group").ok_or(gmu::Error::Platform)?;
-        let authority = b.handle("resource/qcom-adreno-zap-auth").ok_or(gmu::Error::Platform)?;
+        let grant = b
+            .handle("resource/qcom-adreno-gpu-dma")
+            .ok_or(gmu::Error::Platform)?;
+        let group = b
+            .value_u64("qcom-adreno-gpu-dma-group")
+            .ok_or(gmu::Error::Platform)?;
+        let authority = b
+            .handle("resource/qcom-adreno-zap-auth")
+            .ok_or(gmu::Error::Platform)?;
         let elf = b.handle("zap").ok_or(gmu::Error::Platform)?;
         self.gpu_dma = Some((grant, group));
         self.zap = Some((authority, elf));
         Ok(())
     }
     pub fn cp_destination(&self) -> Result<adreno630::pm4::Buffer, adreno630::core::Error> {
-        let b = self.gpu_buffers.get(4).ok_or(adreno630::core::Error::MissingGpuDma)?;
+        let b = self
+            .gpu_buffers
+            .get(4)
+            .ok_or(adreno630::core::Error::MissingGpuDma)?;
         adreno630::pm4::Buffer::new(b.iova, b.bytes as u64).map_err(adreno630::core::Error::Packet)
+    }
+    /// Called only under the serialized Ready-owner GPU hold. All mappings
+    /// remain pinned through reset; retired storage can be reused only after
+    /// the caller has observed the preceding real synchronous CP fence.
+    pub fn client_allocate(
+        &mut self,
+        bytes: u64,
+        readonly: bool,
+    ) -> Result<ClientBo, adreno630::core::Error> {
+        use adreno630::core::Error;
+        let bytes = bytes.checked_add(4095).ok_or(Error::Configuration)? & !4095;
+        let bytes = u32::try_from(bytes).map_err(|_| Error::Configuration)?;
+        if bytes == 0 {
+            return Err(Error::Configuration);
+        }
+        let id = self.next_client_id;
+        self.next_client_id = id.checked_add(1).ok_or(Error::Configuration)?;
+        let index = if let Some(i) = self
+            .client_buffers
+            .iter()
+            .position(|b| !b.live && b.readonly == readonly && b.buffer.bytes >= bytes)
+        {
+            i
+        } else {
+            let domain = self.gpu_domain.ok_or(Error::MissingGpuDma)?;
+            let iova = self.next_client_iova;
+            let end = iova
+                .checked_add(u64::from(bytes))
+                .filter(|end| *end <= CLIENT_IOVA_START + CLIENT_IOVA_BYTES)
+                .ok_or(Error::Configuration)?;
+            self.client_buffers
+                .try_reserve(1)
+                .map_err(|_| Error::Platform)?;
+            let buffer = Buffer::allocate(
+                domain,
+                Mapping { iova, bytes },
+                dma::READ | dma::EXECUTE | if readonly { 0 } else { dma::WRITE },
+            )
+            .map_err(|_| Error::Platform)?;
+            self.next_client_iova = end;
+            self.client_buffers.push(ClientBuffer {
+                buffer,
+                id,
+                readonly,
+                live: false,
+            });
+            self.client_buffers.len() - 1
+        };
+        let b = &mut self.client_buffers[index];
+        b.live = true;
+        b.id = id;
+        println!(
+            "ADRENO BO id={id} bytes={} NC iova={:x}",
+            b.buffer.bytes, b.buffer.iova
+        );
+        Ok(ClientBo {
+            id,
+            bytes: u64::from(b.buffer.bytes),
+            cpu: b.buffer.at,
+            iova: b.buffer.iova,
+        })
+    }
+    pub fn client_source(&self, id: u32) -> Result<adreno630::pm4::Buffer, adreno630::core::Error> {
+        let b = self
+            .client_buffers
+            .iter()
+            .find(|b| b.id == id && b.live)
+            .ok_or(adreno630::core::Error::Destination)?;
+        adreno630::pm4::Buffer::new(b.buffer.iova, u64::from(b.buffer.bytes))
+            .map_err(adreno630::core::Error::Packet)
+    }
+    /// Logical retirement only. No SMMU unmap or physical page release while
+    /// GX is live; backing stays in this finite owner's cache until reset.
+    pub fn client_retire(&mut self, id: u32) -> Result<(), adreno630::core::Error> {
+        let b = self
+            .client_buffers
+            .iter_mut()
+            .find(|b| b.id == id && b.live)
+            .ok_or(adreno630::core::Error::Destination)?;
+        b.live = false;
+        Ok(())
     }
     fn reg_window(&self, space: Space) -> &Window {
         match space {
@@ -257,10 +413,24 @@ impl hfi::Io for Native {
             println!("GMU completed FW_INIT={:x?} BOOT_OOB={:x?}", p[0], p[1]);
             println!("GMU completed SPTPRAC={:x?} HFI_CTRL={:x?}", p[2], p[3]);
         }
-        println!("HFI opcode={} seq={} sent={:08x} result={error:?}", d.opcode, d.sent >> 20, d.sent);
-        println!("HFI cmd observed={:?} published={:?}", d.command_indices, d.published_command_write);
-        println!("HFI rsp observed={:?} elapsed_ns={} stale={}", d.response_indices, d.elapsed_ns, d.stale_replies);
-        println!("HFI reply declared={} observed={} first4={:x?}", d.reply_words, d.reply_observed, d.reply);
+        println!(
+            "HFI opcode={} seq={} sent={:08x} result={error:?}",
+            d.opcode,
+            d.sent >> 20,
+            d.sent
+        );
+        println!(
+            "HFI cmd observed={:?} published={:?}",
+            d.command_indices, d.published_command_write
+        );
+        println!(
+            "HFI rsp observed={:?} elapsed_ns={} stale={}",
+            d.response_indices, d.elapsed_ns, d.stale_replies
+        );
+        println!(
+            "HFI reply declared={} observed={} first4={:x?}",
+            d.reply_words, d.reply_observed, d.reply
+        );
     }
     fn now_ns(&mut self) -> u64 {
         sys::clock()
@@ -295,35 +465,69 @@ impl Hardware for Native {
         // Kernel independently checks real power/reset state and refuses
         // firmware SMR/ASID ownership. No bootstrap "powered" boolean is used.
         let domain = Handle(
-            sys::raw(dross_abi::sys::DMA_DOMAIN_CREATE, [self.dma_grant.0 as u64, self.dma_group, 0, 0, 0, 0]).map_err(
-                |e| {
-                    println!("adreno630: scoped GMU domain refused {e:?}");
-                    gmu::Error::Platform
-                },
-            )? as u32,
+            sys::raw(
+                dross_abi::sys::DMA_DOMAIN_CREATE,
+                [self.dma_grant.0 as u64, self.dma_group, 0, 0, 0, 0],
+            )
+            .map_err(|e| {
+                println!("adreno630: scoped GMU domain refused {e:?}");
+                gmu::Error::Platform
+            })? as u32,
         );
         self.domain = Some(domain);
-        self.buffers.try_reserve(4).map_err(|_| gmu::Error::Platform)?;
-        for mapping in [hfi, debug, log, Mapping { iova: 0x60000000, bytes: 4096 }] {
-            self.buffers.push(Buffer::allocate(domain, mapping, dma::READ | dma::WRITE)?);
+        self.buffers
+            .try_reserve(4)
+            .map_err(|_| gmu::Error::Platform)?;
+        for mapping in [
+            hfi,
+            debug,
+            log,
+            Mapping {
+                iova: 0x60000000,
+                bytes: 4096,
+            },
+        ] {
+            self.buffers
+                .push(Buffer::allocate(domain, mapping, dma::READ | dma::WRITE)?);
         }
         if let Some((grant, group)) = self.gpu_dma {
             let domain = Handle(
-                sys::raw(dross_abi::sys::DMA_DOMAIN_CREATE, [grant.0 as u64, group, 0, 0, 0, 0]).map_err(|e| {
+                sys::raw(
+                    dross_abi::sys::DMA_DOMAIN_CREATE,
+                    [grant.0 as u64, group, 0, 0, 0, 0],
+                )
+                .map_err(|e| {
                     println!("adreno630: scoped GPU domain refused {e:?}");
                     gmu::Error::Platform
                 })? as u32,
             );
             self.gpu_domain = Some(domain);
-            self.gpu_buffers.try_reserve(5).map_err(|_| gmu::Error::Platform)?;
+            self.gpu_buffers
+                .try_reserve(5)
+                .map_err(|_| gmu::Error::Platform)?;
             // Separate domain, disjoint allocations: ring/privileged shadow,
             // fence, SQE code and the sole public finite-test destination.
             for mapping in [
-                Mapping { iova: 0x1000000, bytes: 32768 },
-                Mapping { iova: 0x1010000, bytes: 4096 },
-                Mapping { iova: 0x1020000, bytes: 4096 },
-                Mapping { iova: 0x1030000, bytes: 40960 },
-                Mapping { iova: 0x1040000, bytes: 4096 },
+                Mapping {
+                    iova: 0x1000000,
+                    bytes: 32768,
+                },
+                Mapping {
+                    iova: 0x1010000,
+                    bytes: 4096,
+                },
+                Mapping {
+                    iova: 0x1020000,
+                    bytes: 4096,
+                },
+                Mapping {
+                    iova: 0x1030000,
+                    bytes: 40960,
+                },
+                Mapping {
+                    iova: 0x1040000,
+                    bytes: 4096,
+                },
             ] {
                 let index = self.gpu_buffers.len();
                 let flags = match index {
@@ -332,7 +536,8 @@ impl Hardware for Native {
                     3 => dma::READ | dma::EXECUTE,
                     _ => dma::READ | dma::WRITE,
                 };
-                self.gpu_buffers.push(Buffer::allocate(domain, mapping, flags)?);
+                self.gpu_buffers
+                    .push(Buffer::allocate(domain, mapping, flags)?);
             }
             println!("adreno630: separate GPU stream0 mapped before GMU firmware starts");
         }
@@ -349,7 +554,8 @@ impl Hardware for Native {
     }
     fn reg_write(&mut self, space: Space, word: u32, value: u32) {
         assert!(self.lease.is_some(), "acknowledged kernel GPU power lease");
-        self.reg_window_mut(space).write(scoped_offset(space, word), value);
+        self.reg_window_mut(space)
+            .write(scoped_offset(space, word), value);
     }
     fn observe_poll(&mut self, space: Space, reg: u32, value: u32, complete: bool) {
         if !complete {
@@ -430,7 +636,11 @@ impl PowerInventory {
         })
     }
     fn gcc(&self, offset: u32) -> u32 {
-        self.gcc.iter().find(|w| w.at(offset).is_some()).expect("fixed inventory register").read(offset)
+        self.gcc
+            .iter()
+            .find(|w| w.at(offset).is_some())
+            .expect("fixed inventory register")
+            .read(offset)
     }
     pub fn inventory(&self, b: &Bootstrap) -> Result<(), gmu::Error> {
         for offset in [0, 4, 0xc, 0x38, 0x52000, 0x52004, 0x44038, 0x71004, 0x7100c] {
@@ -451,9 +661,13 @@ impl PowerInventory {
             println!("ADRENO GPUCC {offset:04x}={:08x}", self.gpucc.read(offset));
         }
 
-        if [0x44038, 0x7100c].iter().all(|&o| self.gcc(o) & 0x80000001 == 1)
+        if [0x44038, 0x7100c]
+            .iter()
+            .all(|&o| self.gcc(o) & 0x80000001 == 1)
             && self.gpucc.read(0x1540) & (1 << 31) != 0
-            && [0x1098, 0x109c].iter().all(|&o| self.gpucc.read(o) & 0x80000001 == 1)
+            && [0x1098, 0x109c]
+                .iter()
+                .all(|&o| self.gpucc.read(o) & 0x80000001 == 1)
         {
             let reset = Window::map(
                 b,
@@ -463,7 +677,10 @@ impl PowerInventory {
                 4096,
                 true,
             )?;
-            println!("ADRENO qualified CM3_RESET={:08x}", reset.read(address::CM3_SYSRESET_OFFSET));
+            println!(
+                "ADRENO qualified CM3_RESET={:08x}",
+                reset.read(address::CM3_SYSRESET_OFFSET)
+            );
         } else {
             println!("ADRENO CM3 inventory skipped: power/clocks not qualified");
         }
@@ -478,17 +695,32 @@ impl adreno630::core::Io for Native {
         if self.gpu_buffers.len() != 5 {
             return None;
         }
-        let region = |n: usize| Region { iova: self.gpu_buffers[n].iova, bytes: self.gpu_buffers[n].bytes };
-        Some(Layout { ring: region(0), shadow: region(1), fence: region(2), sqe: region(3) })
+        let region = |n: usize| Region {
+            iova: self.gpu_buffers[n].iova,
+            bytes: self.gpu_buffers[n].bytes,
+        };
+        Some(Layout {
+            ring: region(0),
+            shadow: region(1),
+            fence: region(2),
+            sqe: region(3),
+        })
     }
     fn gpu_read(&mut self, word: u32) -> u32 {
-        self.gpu.read(address::user_offset(address::Space::Gpu, word).expect("scoped GPU register"))
+        self.gpu
+            .read(address::user_offset(address::Space::Gpu, word).expect("scoped GPU register"))
     }
     fn gpu_write(&mut self, word: u32, value: u32) {
-        self.gpu.write(address::user_offset(address::Space::Gpu, word).expect("scoped GPU register"), value);
+        self.gpu.write(
+            address::user_offset(address::Space::Gpu, word).expect("scoped GPU register"),
+            value,
+        );
     }
     fn upload_sqe(&mut self, code: &[u8]) -> Result<(), adreno630::core::Error> {
-        let b = self.gpu_buffers.get_mut(3).ok_or(adreno630::core::Error::MissingGpuDma)?;
+        let b = self
+            .gpu_buffers
+            .get_mut(3)
+            .ok_or(adreno630::core::Error::MissingGpuDma)?;
         if code.len() > b.bytes as usize || code.len() % 4 != 0 {
             return Err(adreno630::core::Error::Configuration);
         }
@@ -505,7 +737,14 @@ impl adreno630::core::Io for Native {
         io::device_fence();
     }
     fn writable_destination(&self, dst: adreno630::pm4::Buffer) -> bool {
-        self.gpu_buffers.get(4).is_some_and(|b| dst.extent() == (b.iova, b.bytes as u64))
+        self.gpu_buffers
+            .get(4)
+            .is_some_and(|b| dst.extent() == (b.iova, b.bytes as u64))
+    }
+    fn executable_source(&self, src: adreno630::pm4::Buffer) -> bool {
+        self.client_buffers
+            .iter()
+            .any(|b| b.live && src.extent() == (b.buffer.iova, u64::from(b.buffer.bytes)))
     }
     fn fence_read(&mut self) -> u32 {
         io::device_fence();
@@ -513,7 +752,11 @@ impl adreno630::core::Io for Native {
         io::device_fence();
         v
     }
-    fn destination_read(&mut self, dst: adreno630::pm4::Buffer, word: usize) -> Result<u32, adreno630::core::Error> {
+    fn destination_read(
+        &mut self,
+        dst: adreno630::pm4::Buffer,
+        word: usize,
+    ) -> Result<u32, adreno630::core::Error> {
         if !<Self as adreno630::core::Io>::writable_destination(self, dst)
             || word >= self.gpu_buffers[4].bytes as usize / 4
         {

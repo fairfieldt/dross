@@ -4,7 +4,7 @@
 //! No firmware physical address is inferred from an upstream device tree.
 #![cfg_attr(not(test), no_std)]
 
-#[cfg(feature="native")]
+#[cfg(feature="native-api")]
 extern crate alloc;
 pub mod adreno;
 pub mod cmd_db;
@@ -15,7 +15,7 @@ pub mod ledger;
 pub mod mss;
 pub mod publication;
 pub mod protocol;
-#[cfg(feature = "native")]
+#[cfg(feature = "native-api")]
 pub mod native;
 pub mod rpmh;
 pub mod ufs_handoff;

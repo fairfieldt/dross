@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! A6xx type-7 packets (Linux v6.12 adreno_gpu.h / adreno_pm4.xml).
-//! Only owned-buffer writes are exposed; no arbitrary register packets.
+//! Command sources and destinations must belong to the trusted driver owner.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -67,6 +67,22 @@ pub fn write(dst: Buffer, offset: u64, values: &[u32], out: &mut [u32]) -> Resul
     Ok(count + 1)
 }
 
+/// Linux a6xx_submit's CP_INDIRECT_BUFFER_PFE envelope. The count is in
+/// dwords, while the source extent and offset are bytes. This helper does not
+/// establish executable DMA ownership or validate the command program.
+pub fn indirect(src: Buffer, offset: u64, words: u32, out: &mut [u32]) -> Result<usize, Error> {
+    let address = src.address(offset, u64::from(words) * 4)?;
+    // Mesa26.1.6 adreno_pm4.xml defines CP_INDIRECT_BUFFER_2_IB_SIZE as20bits.
+    if words >= 1 << 20 {
+        return Err(Error::TooLarge);
+    }
+    if out.len() < 4 {
+        return Err(Error::Output);
+    }
+    out[..4].copy_from_slice(&[packet(0x3f, 3)?, address as u32, (address >> 32) as u32, words]);
+    Ok(4)
+}
+
 /// No GPU command must wait forever for an owner-supplied completion word.
 /// `now_ns` and `read` must be actual device-visible reads in a native backend.
 pub fn wait_fence(
@@ -124,6 +140,17 @@ mod tests {
             5
         ));
         assert!(wait_fence(|| 7, || 0, 7, 0));
+    }
+    #[test]
+    fn indirect_checks_byte_extent_and_dword_count_without_partial_output() {
+        let src = Buffer::new(0x1_12340000, 4096).unwrap();
+        let mut out = [0x55; 4];
+        assert_eq!(indirect(src, 4088, 3, &mut out), Err(Error::Destination));
+        assert_eq!(out, [0x55; 4]);
+        assert_eq!(indirect(src, 0, 0, &mut out), Err(Error::Destination));
+        indirect(src, 4088, 2, &mut out).unwrap();
+        assert_eq!(out, [packet(0x3f, 3).unwrap(), 0x12340ff8, 1, 2]);
+        assert_eq!(indirect(Buffer::new(0x1000, 1 << 24).unwrap(), 0, 1 << 20, &mut out), Err(Error::TooLarge));
     }
 }
 

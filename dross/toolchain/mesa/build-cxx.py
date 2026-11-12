@@ -23,7 +23,7 @@ cpp = zig/'libcxx'
 names = ['new', 'new_handler', 'new_helpers', 'string', 'hash', 'vector', 'memory',
          'algorithm', 'atomic', 'mutex', 'mutex_destructor', 'system_error', 'error_category',
          'stdexcept', 'exception', 'verbose_abort', 'call_once', 'condition_variable',
-         'condition_variable_destructor', 'thread', 'future', 'chrono']
+         'condition_variable_destructor', 'shared_mutex', 'thread', 'future', 'chrono']
 abi_names = ['private_typeinfo', 'stdlib_typeinfo', 'stdlib_exception', 'stdlib_stdexcept',
              'cxa_aux_runtime', 'cxa_noexception', 'cxa_default_handlers', 'cxa_handlers',
              'abort_message']

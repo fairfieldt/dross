@@ -11,4 +11,9 @@ fn main() {
         adreno630::pm4::write(buffer, 0, &values, &mut out).unwrap();
         println!("PM4 {count} {:08x}", out[0]);
     }
+    for (base,words) in [(0x1_12345ff8,2),(0x2000000,0xfffff)] {
+        let mut out = [0;4];
+        adreno630::pm4::indirect(adreno630::pm4::Buffer::new(base, u64::from(words)*4).unwrap(),0,words,&mut out).unwrap();
+        print!("IB");for word in out {print!(" {word:08x}");}println!();
+    }
 }

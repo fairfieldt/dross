@@ -5,7 +5,8 @@ edition = "2024"
 license = "GPL-2.0-only"
 
 [features]
-native = ["dep:dross-abi", "dep:dross-rt", "dross-rt/runtime"]
+native-api = ["dep:dross-abi", "dep:dross-rt"]
+native = ["native-api", "dross-rt/runtime"]
 
 [dependencies]
 dross-abi = { path = "../../abi", optional = true }

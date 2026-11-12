@@ -20,7 +20,11 @@ stopped before command execution at the added generic PAS support query (`gpu-cp
 The fixed ZAP path now follows the vendor Init/MemSetup/Auth sequence directly.
 With that correction, the GPU CP wrote four owned words and completed a fresh
 cache-flush fence with matching NC CPU readback (`gpu-cp-3/`); GMU slumber/reset
-and checker exit0 passed too. Shader and raster results remain unverified.
+and checker exit0 passed too. Native Mesa 26.1.6 Turnip/IR3 then rendered a
+16×16 procedural vertex/fragment image. All 256 RGBA pixels matched after a
+fresh device-written fence and poisoned NC readback (`gpu-raster-2/`). All
+buffer retirements, CP halt, GMU slumber/reset and checker exit0 passed.
+Full-panel rendering/presentation and compositor integration remain unverified.
 
 MSS power negotiation completed the QMP handshake and one ARC batch for
 mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
@@ -28,11 +32,13 @@ mx/cx/mss/xo (`mss-power-1/`). The first full firmware test returned
 ACPI/FDT reservation mismatch, the full firmware test completed secure
 ownership transfers, MBA/PBL startup, image authentication4, fresh-ready and
 MBA reclaim, then exited0 (`mss-start-2/`). GLINK/QRTR/Wi-Fi traffic remains
-unverified. UFS DMA attachment still refuses `Busy`; complete stable read-only
-namespace pages identify the inherited UFS route and unused bank3 while
-preserving the display's VMID3 state (`ufs-scsi-5/`).
-Accelerated rendering, storage I/O, Wi-Fi, audio, touch, desktop and suspend
-remain unverified on the phone.
+unverified. Complete stable read-only namespace pages identify the inherited
+UFS route and unused bank3 while preserving the display's VMID3 state
+(`ufs-scsi-5/`). The fixed handoff completed initial VMID0 TLBIALL/SYNC;
+context installation then refused `AccessDenied`, before any DMA or SCSI
+request (`ufs-scsi-6/`).
+Full-screen presentation, storage I/O, Wi-Fi traffic, audio, touch, desktop
+and suspend remain unverified on the phone.
 Evidence is in `results/oneplus-6/boot-20261111/` in the primary checkout.
 Port tests are recorded in `results/oneplus-6/port-20261111/`.
 

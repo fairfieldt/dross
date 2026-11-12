@@ -9,11 +9,12 @@ description = "Adreno 630 GMU HFI and bounded command submission primitives"
 
 [features]
 default = []
-native = ["dep:dross-rt", "dep:dross-abi", "qcom-platform/native"]
+native-api = ["dep:dross-rt", "dep:dross-abi", "qcom-platform/native-api"]
+native = ["native-api", "dross-rt/runtime"]
 
 [dependencies]
 qcom-platform = { path = "../../dross/user/qcom-platform" }
-dross-rt = { path = "../../dross/user/rt", optional = true }
+dross-rt = { path = "../../dross/user/rt", default-features = false, optional = true }
 dross-abi = { path = "../../dross/abi", optional = true }
 
 [[bin]]
