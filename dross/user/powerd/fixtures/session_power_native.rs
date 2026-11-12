@@ -54,6 +54,10 @@ impl Source for Model {
     fn now(&mut self) -> u64 {
         sys::clock()
     }
+    fn pmu(&mut self, power_off: bool, _: u64) -> Result<(), Fault> {
+        sys::channel_write(self.report, if power_off { b"F" } else { b"P" }, &[]).unwrap();
+        Ok(())
+    }
     fn transaction(&mut self, command: Command, _: u64) -> Result<Completion, Fault> {
         let marker = match command.action() {
             Action::Metadata => b'M',
@@ -152,7 +156,8 @@ fn main(boot: Handle) -> i32 {
         }
         sequence.push_str(core::str::from_utf8(&bytes).unwrap());
     }
-    let expected = if case == "menu-restart" { "MWR" } else { "MwO" };
+    // Metadata, warning, PMU cells (F sets the shutdown flag), final command.
+    let expected = if case == "menu-restart" { "MWPR" } else { "MwFO" };
     dross_rt::println!(
         "session-power CPU: {case} SMC sequence {sequence} {}",
         if sequence == expected { "PASS" } else { "FAIL" }

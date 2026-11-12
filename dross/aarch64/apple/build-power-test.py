@@ -26,7 +26,7 @@ def configuration(action, button=False, load=False):
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
            '%sram-size=$apple-smc-sram-size @smc=gpio @smcpower=power @smcready=ready '
-           '%chip=$apple-smc-chip %board=$apple-smc-board')
+           '%chip=$apple-smc-chip %board=$apple-smc-board @resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size')
     power = 'native powerd @smcpower=smc @powerready=ready'
     end = 'reboot'
     if action != 'kernel':

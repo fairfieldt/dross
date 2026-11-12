@@ -46,7 +46,8 @@ def configuration(base, address, gateway, dns, start, writable_root=None, filesy
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
            '%sram-size=$apple-smc-sram-size @smc=gpio @smcready=ready @smcpower=power @smcsystem=restart '
-           '@smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board')
+           '@smcevents=events %chip=$apple-smc-chip %board=$apple-smc-board '
+           '@resource/apple-smc-spmi=spmi %spmi-base=$apple-smc-spmi-base %spmi-size=$apple-smc-spmi-size')
     mtp = ['native apple-mtp']
     for name in ['asc', 'mailbox', 'dockirq', 'fifo']:
         mtp += [f'@resource/apple-mtp-{name}={name}', f'%{name}-base=$apple-mtp-{name}-base',

@@ -181,6 +181,17 @@ fn smc_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
         // Fixed source-qualified board role; absent on every other board.
         text.push_str("apple-smc-chip 33042\napple-smc-board apple,j413\napple-smc-radio-profile j413-gp0d-v1\n");
     }
+    // The SPMI controller of the PMIC that holds the boot-stage and shutdown-flag cells, for the SMC owner's
+    // restart and power-off sequence.
+    if let Some(reg) = fdt.all_nodes().find(|n| n.compatible().is_some_and(|c| c.all().any(|s| s == "apple,t8112-spmi")))
+        .and_then(|n| n.reg().and_then(|mut r| r.next()))
+    {
+        let (base, size) = (reg.starting_address as u64, 4096);
+        assert!(base % 4096 == 0 && reg.size.is_some_and(|s| s as u64 <= size) && !crate::mem::overlaps_ram(base, size));
+        WINDOWS.lock().push((base, size));
+        text.push_str(&format!("@resource/apple-smc-spmi\napple-smc-spmi-base {base}\napple-smc-spmi-size {size}\n"));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base, size }))));
+    }
 }
 
 /// MTP's dedicated ASC, SRAM and FIFO. DART registers stay in the kernel; no other coprocessor is delegated.
