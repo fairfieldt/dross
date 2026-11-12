@@ -40,10 +40,57 @@ fn canary(h: Handle) {
     sys::raw(abi::sys::MEM_READ, [h.0 as u64, 0, &mut byte as *mut u8 as u64, 1, 0, 0]).unwrap();
     assert_eq!(byte, 0x6c);
 }
+fn reuse_unrelated_slot() {
+    let old = sys::notify_create().unwrap();
+    sys::close(old).unwrap();
+    let (replacement, peer) = sys::channel_create().unwrap();
+    assert_eq!(replacement, old, "exercise real slot reuse after a refused move");
+    sys::channel_write(replacement, b"live", &[]).unwrap();
+    read(peer, b"live");
+    sys::close(replacement).unwrap();
+    sys::close(peer).unwrap();
+}
+fn pinned_aliases(system: Handle) {
+    let (ioport, peer) = sys::channel_create().unwrap();
+    let before = info(system);
+    let mut boot = Bootstrap {
+        handles: vec![("resource/system".into(), system), ("system-alias".into(), system),
+                      ("resource/ioport".into(), ioport), ("ioport-alias".into(), ioport)],
+        values: vec![],
+    };
+    for name in ["resource/system", "system-alias", "resource/ioport", "ioport-alias"] {
+        assert!(routing::take_bootstrap(&mut boot, name).is_none(), "pinned raw slot moved");
+    }
+    assert_eq!(boot.handles.len(), 4);
+    reuse_unrelated_slot();
+    assert_eq!(info(system), before);
+    sys::system_memory_info(system).unwrap();
+    sys::channel_write(peer, b"io-live", &[]).unwrap();
+    read(ioport, b"io-live");
+    sys::close(ioport).unwrap();
+    sys::close(peer).unwrap();
+    sys::log("transfer CPU: pinned System/ioport raw aliases refused before mutation; actual slot reuse preserves System authority and inert I/O-slot liveness PASS");
+}
+fn reserved_witness(b: Bootstrap) -> i32 {
+    assert!(b.handle("forbidden").is_none(), "production init moved its cached System slot");
+    let system = b.handle("system").unwrap();
+    sys::system_memory_info(system).unwrap();
+    reuse_unrelated_slot();
+    sys::system_memory_info(system).unwrap();
+    sys::log("transfer CPU: actual production init refused cached System move; real reuse and real System authority remain live PASS");
+    0
+}
 fn witness(b: Bootstrap) -> i32 {
     let role = b.value("role").unwrap();
     canary(b.handle("canary").unwrap());
     match role {
+        "pinned" => {
+            assert!(b.handle("reserved-system").is_none(), "cached System slot moved");
+            assert!(b.handle("reserved-ioport").is_none(), "cached I/O slot moved");
+            assert_eq!(info(b.handle("system").unwrap())[0], 2); // fake child System
+            assert_eq!(info(b.handle("ioport").unwrap())[0], 2); // inert pinned slot
+            reuse_unrelated_slot();
+        },
         "first" => {
             let h = b.handle("descriptor").expect("first one-shot descriptor missing");
             assert_eq!((info(h)[0], info(h)[1]), (2, RO as u64));
@@ -105,7 +152,7 @@ fn reused_slot() {
     for h in fillers.into_iter().chain([writer, send, receive, replacement, handles[0]]) { sys::close(h).unwrap(); }
     sys::log("transfer CPU: actual slot reuse leaves neither bootstrap name nor raw alias; rights unchanged PASS");
 }
-fn production_init(init: Handle, self_image: Handle, duplicate_only: bool) {
+fn production_init(init: Handle, self_image: Handle, broker_image: Handle, duplicate_only: bool) {
     let (report, child_report) = sys::channel_create().unwrap();
     let (once_peer, once) = sys::channel_create().unwrap();
     let (failed_peer, failed) = sys::channel_create().unwrap();
@@ -117,6 +164,12 @@ fn production_init(init: Handle, self_image: Handle, duplicate_only: bool) {
     let mut conf = String::from(concat!(
         "channel service\n",
         "channel ordering\nwait ordering 0\n",
+        "broker @!module/serviced=image @report=report\n",
+    ));
+    if !duplicate_only {
+        conf.push_str("native-check transfer-witness 0 %role=pinned @!resource/system=reserved-system @!resource/ioport=reserved-ioport @resource/system=system @resource/ioport=ioport @report=report @module/canary=canary\n");
+    }
+    conf.push_str(concat!(
         "native-check transfer-witness 0 %role=first @!hardware/once=descriptor @report=report @module/canary=canary\n",
         "native-check transfer-witness 0 %role=second @module/canary=canary @!hardware/once=descriptor @report=report\n",
         "native missing-module @!hardware/failure=descriptor\n",
@@ -134,10 +187,13 @@ fn production_init(init: Handle, self_image: Handle, duplicate_only: bool) {
     if duplicate_only { conf = conf.replace("@!", "@"); }
     let conf = memory(conf.as_bytes());
     let (fake_system, system_peer) = sys::channel_create().unwrap();
+    let (fake_ioport, ioport_peer) = sys::channel_create().unwrap();
     let seed = Builder::default()
         .handle("resource/system", fake_system)
+        .handle("resource/ioport", fake_ioport)
         .handle("module/init.conf", conf)
         .handle("module/transfer-witness", sys::dup(self_image, rights::ALL).unwrap())
+        .handle("module/serviced", sys::dup(broker_image, rights::ALL).unwrap())
         .handle("module/canary", memory(&[0x6c]))
         .handle("module/invalid-image", memory(b"not-an-ELF"))
         .handle("hardware/once", restrict(once, RO))
@@ -149,6 +205,8 @@ fn production_init(init: Handle, self_image: Handle, duplicate_only: bool) {
         .handle("ack", child_ack)
         .value("hypervisor", "1");
     let child = bootstrap::spawn(init, "transfer-production-init", seed, u64::MAX).unwrap();
+    read(report, b"broker-image");
+    if !duplicate_only { read(report, b"pinned"); }
     read(report, b"first");
     closed(once_peer);
     read(report, b"second");
@@ -163,14 +221,16 @@ fn production_init(init: Handle, self_image: Handle, duplicate_only: bool) {
     sys::channel_write(ack, b"continue", &[]).unwrap();
     read(report, b"ordinary");
     assert_eq!(sys::process_wait(child, sys::after_ms(3000)), Ok(1)); // deliberate missing module
-    for h in [child, report, once_peer, failed_peer, sendfailed_peer, spawnfailed_peer, linuxfailed_peer, ack, system_peer] { sys::close(h).unwrap(); }
+    for h in [child, report, once_peer, failed_peer, sendfailed_peer, spawnfailed_peer, linuxfailed_peer, ack, system_peer, ioport_peer] { sys::close(h).unwrap(); }
     sys::log("transfer CPU: exact production init moves nonduplicable RO descriptor once; second handoff refused; preparation/send/spawn failures close owned move while init lives; ordinary duplicates/services unchanged PASS");
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
+    if b.value("role") == Some("reserved") { return reserved_witness(b); }
     if b.value("role").is_some() { return witness(b); }
+    pinned_aliases(b.handle("system").unwrap());
     reused_slot();
-    production_init(b.handle("module/init-under-test").unwrap(), b.handle("module/self").unwrap(), b.value("route") == Some("duplicate"));
+    production_init(b.handle("module/init-under-test").unwrap(), b.handle("module/self").unwrap(), b.handle("module/broker-image").unwrap(), b.value("route") == Some("duplicate"));
     sys::log("transfer CPU: PASS; inert descriptors only, no audio/device/118 operations");
     0
 }

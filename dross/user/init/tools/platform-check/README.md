@@ -59,8 +59,16 @@ reused numeric slot, second-handoff refusal, preparation/send/native-spawn/Linux
 failure cleanup while init is still alive, and ordinary module and retained
 service routing. Tested child inits hold only a fake System Channel.
 
-The immutable c6c init and a mutation retaining raw aliases must fail the native
-test; the alias mutation must also fail a host assertion. No audio, syscall118,
+Reserved System and I/O-port slots are refused by raw identity, including
+alternate bootstrap names. A native witness checks actual System authority
+after numeric-slot reuse; the production init must then finish through its
+original cached System resource. I/O-slot identity checks use inert Channels.
+An actual broker child receives the same executable capability that init borrowed
+to launch it, proving that the broker's independent image duplicate precedes transfer.
+
+The immutable c6c init, immutable4800 without pinned-slot protection, and a
+mutation retaining raw aliases must fail the native test. Alias and pinned-guard
+mutations must also fail host assertions. No audio, syscall118,
 device, or physical owner operation is used.
 
 ```sh

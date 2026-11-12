@@ -11,6 +11,13 @@ pub fn take_bootstrap(boot: &mut Bootstrap, name: &str) -> Option<OwnedHandle> {
     if matches.next().is_some() {
         return None;
     }
+    // main retains raw copies of these slots across launches. Refuse by slot,
+    // including alternate bootstrap names, so those cached copies stay valid.
+    if boot.handles.iter().any(|(key, raw)|
+        matches!(key.as_str(), "resource/system" | "resource/ioport") && *raw == handle)
+    {
+        return None;
+    }
     boot.handles.retain(|(_, raw)| *raw != handle);
     // SAFETY: removing every raw alias transfers the one responsibility for
     // this init-local slot. No allocation or syscall intervenes before adoption.
@@ -48,5 +55,22 @@ mod tests {
         assert!(take_bootstrap(&mut boot, "same").is_none());
         assert!(take_bootstrap(&mut boot, "missing").is_none());
         assert_eq!(boot.handles.len(), 2);
+    }
+
+    #[test]
+    fn pinned_infrastructure_slots_and_raw_aliases_are_never_consumed() {
+        for pinned in ["resource/system", "resource/ioport"] {
+            let mut boot = Bootstrap {
+                handles: vec![(pinned.into(), Handle(8)), ("alias".into(), Handle(8)), ("other".into(), Handle(9))],
+                values: vec![],
+            };
+            assert!(take_bootstrap(&mut boot, pinned).is_none());
+            assert!(take_bootstrap(&mut boot, "alias").is_none());
+            assert_eq!(boot.handles.len(), 3);
+            assert_eq!(boot.handle(pinned), Some(Handle(8)));
+            assert_eq!(boot.handle("alias"), Some(Handle(8)));
+            assert_eq!(take_bootstrap(&mut boot, "other").unwrap().into_raw(), Handle(9));
+            assert_eq!(boot.handles.len(), 2);
+        }
     }
 }

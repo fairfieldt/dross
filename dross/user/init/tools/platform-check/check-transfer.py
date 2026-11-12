@@ -14,6 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[5]
 BASE = 'c6c00e2b42dc86cc4854e7b9baee7de5f5f115ed'
+PIN_BASE = '4800d8bbc50756636a0be3815e95040f0457d691'
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--work', type=Path, required=True)
 parser.add_argument('--evidence', type=Path, required=True)
@@ -60,7 +61,7 @@ manifest = ROOT / 'dross/user/init/tools/platform-check/Cargo.toml'
 cargo = ['cargo', 'build', '--offline', '--locked', '--release', '--config', 'profile.release.debug=0',
          '--target-dir', work / 'cargo']
 run('host', ['cargo', 'test', '--offline', '--locked', '--manifest-path', manifest,
-             '--target-dir', work / 'host', '--lib'], marker='4 passed; 0 failed')
+             '--target-dir', work / 'host', '--lib'], marker='5 passed; 0 failed')
 for label, target in [('a64', 'aarch64-unknown-none'), ('rv', 'riscv64gc-unknown-none-elf'), ('x86', 'x86_64-unknown-none')]:
     run('init-' + label, cargo + ['--manifest-path', ROOT / 'dross/Cargo.toml', '-p', 'init',
                                  '--bin', 'init', '--target', target])
@@ -68,7 +69,7 @@ run('fixtures', cargo + ['--manifest-path', manifest, '--features', 'native', '-
                         '--target', 'aarch64-unknown-none'])
 modules = work / 'modules'
 modules.mkdir()
-for name in ['init', 'platform-cpu-check', 'bootstrap-transfer-check']:
+for name in ['init', 'platform-cpu-check', 'bootstrap-transfer-check', 'broker-image-witness']:
     run('compact-' + name, ['python3', '-B', ROOT / 'dross/rv64/module.py',
                             work / 'cargo/aarch64-unknown-none/release' / name, modules / name])
 run('kernel', cargo[:-1] + [work / 'kernel-cargo', '--manifest-path', ROOT / 'dross/Cargo.toml',
@@ -86,13 +87,14 @@ for path in (work / 'kernel-cargo').rglob('bin-dross.json'):
 assert fingerprints
 
 controls = {}
-for name in ['old-init', 'alias-init']:
+for name in ['old-init', 'alias-init', 'pinned-init']:
     directory = work / 'controls' / name
     (directory / 'src').mkdir(parents=True)
     for path in (ROOT / 'dross/user/init/src').glob('*.rs'):
         relative = str(path.relative_to(ROOT))
-        if name == 'old-init':
-            result = subprocess.run(['git', 'show', BASE + ':' + relative], cwd=ROOT, capture_output=True)
+        if name in ['old-init', 'pinned-init']:
+            source = BASE if name == 'old-init' else PIN_BASE
+            result = subprocess.run(['git', 'show', source + ':' + relative], cwd=ROOT, capture_output=True)
             if result.returncode:
                 continue  # routing.rs is absent in immutable c6c.
             text = result.stdout.decode()
@@ -109,9 +111,18 @@ for name in ['old-init', 'alias-init']:
     toml += '[features]\nnative=["dross-rt/runtime"]\n[[bin]]\nname=' + json.dumps(name) + '\npath="src/main.rs"\ntest=false\nbench=false\n[dependencies]\n'
     for package, path in dependencies:
         toml += package + '={path=' + json.dumps(str(ROOT / path)) + (',default-features=false' if package in ['powerd', 'dross-rt'] else '') + '}\n'
-    if name == 'alias-init':
+    if name in ['alias-init', 'pinned-init']:
         toml += '[lib]\npath="src/lib.rs"\n'
-        (directory / 'src/lib.rs').write_text('#![no_std]\n#[path="routing.rs"]mod routing;\n')
+        host_module = 'routing.rs'
+        if name == 'pinned-init':
+            # Native control is exact immutable4800. The host control removes
+            # only the new guard, keeping the current discriminating alias test.
+            text = (ROOT / 'dross/user/init/src/routing.rs').read_text()
+            start = text.index('    // main retains raw copies')
+            end = text.index('    boot.handles.retain', start)
+            host_module = 'pin-host-routing.rs'
+            (directory / 'src' / host_module).write_text(text[:start] + text[end:])
+        (directory / 'src/lib.rs').write_text('#![no_std]\n#[path="' + host_module + '"]mod routing;\n')
     (directory / 'Cargo.toml').write_text(toml)
     (directory / 'build.rs').write_text('fn main(){println!("cargo:rustc-link-arg-bins=-T' + str(ROOT / 'dross/user/user.ld') + '");}\n')
     controls[name] = {str(p.relative_to(directory)): sha(p) for p in directory.rglob('*') if p.is_file()}
@@ -120,32 +131,34 @@ for name in ['old-init', 'alias-init']:
                                  '--target', 'aarch64-unknown-none'])
     run('compact-' + name, ['python3', '-B', ROOT / 'dross/rv64/module.py',
                             work / 'cargo/aarch64-unknown-none/release' / name, modules / name])
-    if name == 'alias-init':
-        run('alias-host-control', ['cargo', 'test', '--offline', '--locked', '--manifest-path', directory / 'Cargo.toml',
-                                  '--target-dir', work / 'control-host', '--lib'], expected=101,
-            marker='test result: FAILED. 1 passed; 1 failed')
+    if name in ['alias-init', 'pinned-init']:
+        test = 'routing::tests::' + ('one_transfer_removes_all_raw_aliases_before_slot_reuse' if name == 'alias-init' else 'pinned_infrastructure_slots_and_raw_aliases_are_never_consumed')
+        run(name + '-host-control', ['cargo', 'test', '--offline', '--locked', '--manifest-path', directory / 'Cargo.toml',
+                                  '--target-dir', work / 'control-host', '--lib', test, '--', '--exact'], expected=101,
+            marker='test result: FAILED. 0 passed; 1 failed')
 
 spec = importlib.util.spec_from_file_location('dross_transfer_pack', ROOT / 'dross/rv64/pack.py')
 packer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packer)
 guests = []
-for variant, cpus in [('init', 1), ('init', 4), ('old-init', 1), ('alias-init', 1)]:
+for variant, cpus in [('init', 1), ('init', 4), ('old-init', 1), ('alias-init', 1), ('pinned-init', 1)]:
     name = variant + '-' + str(cpus)
     conf = work / (name + '.conf')
-    text = ''
+    text = 'native-check bootstrap-transfer-check 0 %role=reserved @!resource/system=forbidden @resource/system=system\n'
     if variant == 'init':
         text += 'native-check platform-cpu-check 0 @module/init-under-test=module/init-under-test @module/platform-cpu-check=module/self\n'
     route = ' %route=duplicate' if variant == 'old-init' else ''
-    text += 'native-check bootstrap-transfer-check 0 @module/init-under-test=module/init-under-test @module/bootstrap-transfer-check=module/self' + route + '\nreboot\n'
+    text += 'native-check bootstrap-transfer-check 0 @module/init-under-test=module/init-under-test @module/bootstrap-transfer-check=module/self @module/broker-image-witness=module/broker-image @resource/system=system' + route + '\nreboot\n'
     conf.write_text(text)
     bundle = work / (name + '.bundle')
     selected = [('init', modules / 'init'), ('init-under-test', modules / variant),
                 ('platform-cpu-check', modules / 'platform-cpu-check'),
-                ('bootstrap-transfer-check', modules / 'bootstrap-transfer-check'), ('init.conf', conf)]
+                ('bootstrap-transfer-check', modules / 'bootstrap-transfer-check'),
+                ('broker-image-witness', modules / 'broker-image-witness'), ('init.conf', conf)]
     packer.pack(bundle, selected, include_entropy=False)
     raw = bundle.read_bytes()
-    assert raw[:8] == b'DROSSRV1' and struct.unpack_from('<Q', raw, 8)[0] == 6
-    for i in range(5):
+    assert raw[:8] == b'DROSSRV1' and struct.unpack_from('<Q', raw, 8)[0] == len(selected) + 1
+    for i in range(len(selected)):
         off, size = struct.unpack_from('<QQ', raw, 16 + i * 80 + 64)
         assert raw[off:off + size] == selected[i][1].read_bytes()
     command = ['qemu-system-aarch64', '-machine', 'virt,gic-version=3', '-accel', 'hvf', '-cpu', 'host',
@@ -176,12 +189,16 @@ for variant, cpus in [('init', 1), ('init', 4), ('old-init', 1), ('alias-init', 
             selector.close()
     text = output.decode(errors='replace')
     checks = {'no_kernel_panic': 'panic on cpu' not in text,
+              'actual_cached_System': 'actual production init refused cached System move; real reuse and real System authority remain live PASS' in text,
+              'pinned_raw_aliases': 'pinned System/ioport raw aliases refused before mutation; actual slot reuse preserves System authority and inert I/O-slot liveness PASS' in text,
+              'broker_image': 'actual broker duplicated its cached image before moving that image in the bootstrap PASS' in text,
               'slot_reuse': 'actual slot reuse leaves neither bootstrap name nor raw alias; rights unchanged PASS' in text}
     if variant == 'init':
         checks.update({'production_move': 'preparation/send/spawn failures close owned move while init lives; ordinary duplicates/services unchanged PASS' in text,
                        'legacy_platform': 'actual new init49outer+32inner=80local, all32 forwarded rights/types/data and last outer module verified PASS' in text,
                        'all_transfer': 'transfer CPU: PASS; inert descriptors only' in text,
                        'shutdown': 'aarch64: shutdown (success)' in text, 'exit0': status == 0,
+                       'actual_System_exit': 'system: exit requested by init with code 0' in text,
                        'no_fixture_panic': 'bootstrap-transfer-check: panic:' not in text,
                        'two_consumed_refusals': text.count('no unambiguous bootstrap handle hardware/') >= 4})
     else:
@@ -191,6 +208,8 @@ for variant, cpus in [('init', 1), ('init', 4), ('old-init', 1), ('alias-init', 
         if variant == 'old-init':
             checks['old_duplicate_only_refusal'] = 'first one-shot descriptor missing' in text
             checks['original_route_attempted'] = 'no free end of channel hardware/once and no handle of that name' in text
+        if variant == 'pinned-init':
+            checks['reserved_slot_control'] = 'cached System slot moved' in text
     item = {'variant': variant, 'cpus': cpus, 'command': command, 'status': status,
             'seconds': time.monotonic() - start, 'checks': checks, 'passed': all(checks.values()),
             'log_sha256': sha(log), 'bundle': record(bundle), 'config': conf.read_text()}
@@ -209,7 +228,9 @@ for dep in work.rglob('*.d'):
         cwd = work / 'controls/old-init'
     elif any(s in spelling for s in ['alias_init', 'alias-init-']):
         cwd = work / 'controls/alias-init'
-    elif any(s in spelling for s in ['init_platform_check', 'init-platform-check', 'platform_cpu_check', 'bootstrap_transfer_check']):
+    elif any(s in spelling for s in ['pinned_init', 'pinned-init-']):
+        cwd = work / 'controls/pinned-init'
+    elif any(s in spelling for s in ['init_platform_check', 'init-platform-check', 'platform_cpu_check', 'bootstrap_transfer_check', 'broker_image_witness']):
         cwd = ROOT / 'dross/user/init/tools/platform-check'
     for raw in shlex.split(text.split(': ', 1)[1]):
         path = Path(raw)
