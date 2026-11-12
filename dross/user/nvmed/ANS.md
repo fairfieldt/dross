@@ -1,5 +1,7 @@
 # ANS2 passive bring-up layer
 
+Follow-up: [source offset decision and dormant inherited observer](ANS-INHERITED.md).
+
 This patch is a protocol/design increment for MAIN M2 internal storage. It does
 not discover a live device, map registers, allocate DMA, issue commands, start
 firmware, publish a block channel, alter init configuration or access a disk.

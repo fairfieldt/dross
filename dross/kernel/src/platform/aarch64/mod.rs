@@ -8,6 +8,7 @@ mod restart_qualification;
 mod gpu;
 mod pmgr;
 mod pcie_inventory;
+mod ans_inventory;
 mod audio;
 mod audio_transport;
 pub(crate) mod audio_cutoff;
