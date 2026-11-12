@@ -81,4 +81,14 @@ void sta_vectors(void) {
         WMI_TLV_VDEV_INSTALL_KEY_COMPLETE_EVENTID, WMI_TLV_PEER_ASSOC_CONF_EVENTID, WMI_TLV_PEER_QOS,
     };
     hex("sta-ids2", ids2, sizeof(ids2));
+    /* ath10k_add_interface (STA): rx wake policy WAKE, tx wake threshold
+     * ALWAYS, PS-poll count NO_MAX; ath10k_mac_vif_setup_ps with power save
+     * off; ath10k_bss_assoc's dummy_var poke after vdev up. */
+    out("sta-ps-rx-wake", ath10k_wmi_tlv_op_gen_set_sta_ps(&ar, 0, WMI_STA_PS_PARAM_RX_WAKE_POLICY, WMI_STA_PS_RX_WAKE_POLICY_WAKE));
+    out("sta-ps-tx-wake", ath10k_wmi_tlv_op_gen_set_sta_ps(&ar, 0, WMI_STA_PS_PARAM_TX_WAKE_THRESHOLD, WMI_STA_PS_TX_WAKE_THRESHOLD_ALWAYS));
+    out("sta-ps-pspoll", ath10k_wmi_tlv_op_gen_set_sta_ps(&ar, 0, WMI_STA_PS_PARAM_PSPOLL_COUNT, WMI_STA_PS_PSPOLL_COUNT_NO_MAX));
+    out("sta-ps-off", ath10k_wmi_tlv_op_gen_set_psmode(&ar, 0, WMI_STA_PS_MODE_DISABLED));
+    out("sta-dummy-var", ath10k_wmi_tlv_op_gen_peer_set_param(&ar, 0, ap, WMI_TLV_PEER_DUMMY_VAR, 1));
+    unsigned ids3[] = {WMI_TLV_STA_POWERSAVE_MODE_CMDID, WMI_TLV_STA_POWERSAVE_PARAM_CMDID};
+    hex("sta-ids3", ids3, sizeof(ids3));
 }

@@ -17,6 +17,8 @@ pub mod cmd {
     pub const VDEV_INSTALL_KEY: u32 = 0x5009;
     pub const PEER_SET_PARAM: u32 = 0x6004;
     pub const PEER_ASSOC: u32 = 0x6005;
+    pub const STA_POWERSAVE_MODE: u32 = 0x9001;
+    pub const STA_POWERSAVE_PARAM: u32 = 0x9002;
 }
 pub mod event {
     pub const VDEV_START_RESP: u32 = 0x5001;
@@ -41,7 +43,23 @@ mod tag {
     pub const PEER_SET_PARAM_CMD: u16 = 0x64;
     pub const PEER_ASSOC_COMPLETE_CMD: u16 = 0x65;
     pub const VHT_RATE_SET: u16 = 0x66;
+    pub const STA_POWERSAVE_MODE_CMD: u16 = 0x6c;
+    pub const STA_POWERSAVE_PARAM_CMD: u16 = 0x6d;
 }
+/// enum wmi_sta_powersave_param and the values ath10k_add_interface uses
+/// for a station without U-APSD; enum wmi_sta_ps_mode.
+pub mod sta_ps {
+    pub const PARAM_RX_WAKE_POLICY: u32 = 0;
+    pub const PARAM_TX_WAKE_THRESHOLD: u32 = 1;
+    pub const PARAM_PSPOLL_COUNT: u32 = 2;
+    pub const RX_WAKE_POLICY_WAKE: u32 = 0;
+    pub const TX_WAKE_THRESHOLD_ALWAYS: u32 = 1;
+    pub const PSPOLL_COUNT_NO_MAX: u32 = 0;
+    pub const MODE_DISABLED: u32 = 0;
+    pub const MODE_ENABLED: u32 = 1;
+}
+/// WMI_TLV_PEER_DUMMY_VAR (ath10k_bss_assoc's powersave workaround poke).
+pub const PEER_PARAM_DUMMY_VAR: u32 = 0xff;
 /// wmi_tlv_peer_flags (ath10k's peer_flags map for TLV firmware).
 pub mod peer_flag {
     pub const AUTH: u32 = 0x1;
@@ -213,6 +231,18 @@ pub fn vdev_up(vdev: u32, aid: u32, bssid: [u8; 6]) -> Vec<u8> {
     v.extend_from_slice(&mac_addr(bssid));
     let mut out = Vec::new();
     tlv(&mut out, tag::VDEV_UP_CMD, &v);
+    out
+}
+/// ath10k_wmi_tlv_op_gen_set_sta_ps.
+pub fn sta_ps_param(vdev: u32, param: u32, value: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag::STA_POWERSAVE_PARAM_CMD, &words(&[vdev, param, value]));
+    out
+}
+/// ath10k_wmi_tlv_op_gen_set_psmode.
+pub fn sta_ps_mode(vdev: u32, mode: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag::STA_POWERSAVE_MODE_CMD, &words(&[vdev, mode]));
     out
 }
 /// ath10k_wmi_tlv_op_gen_peer_set_param.

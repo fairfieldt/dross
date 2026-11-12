@@ -264,6 +264,14 @@ fn main() {
         ];
         let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes, vectors["sta-ids2"], "sta-ids2");
+        use t::sta_ps as ps;
+        assert_eq!(t::sta_ps_param(0, ps::PARAM_RX_WAKE_POLICY, ps::RX_WAKE_POLICY_WAKE), vectors["sta-ps-rx-wake"], "sta-ps-rx-wake");
+        assert_eq!(t::sta_ps_param(0, ps::PARAM_TX_WAKE_THRESHOLD, ps::TX_WAKE_THRESHOLD_ALWAYS), vectors["sta-ps-tx-wake"], "sta-ps-tx-wake");
+        assert_eq!(t::sta_ps_param(0, ps::PARAM_PSPOLL_COUNT, ps::PSPOLL_COUNT_NO_MAX), vectors["sta-ps-pspoll"], "sta-ps-pspoll");
+        assert_eq!(t::sta_ps_mode(0, ps::MODE_DISABLED), vectors["sta-ps-off"], "sta-ps-off");
+        assert_eq!(t::peer_set_param(0, ap, t::PEER_PARAM_DUMMY_VAR, 1), vectors["sta-dummy-var"], "sta-dummy-var");
+        let ids3: Vec<u8> = [t::cmd::STA_POWERSAVE_MODE, t::cmd::STA_POWERSAVE_PARAM].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(ids3, vectors["sta-ids3"], "sta-ids3");
         use wcn3990::htt_tx as x;
         let tx: Vec<u32> = vec![
             x::H2T_TX_FRM.into(),

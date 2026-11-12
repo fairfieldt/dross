@@ -68,6 +68,11 @@ pub fn ext_desc(frame_paddr: u64, len: u16) -> [u8; EXT_DESC_BYTES] {
     d[30..32].copy_from_slice(&len.to_le_bytes());
     d
 }
+/// ath10k_tx_h_use_hwcrypto: hardware crypto only for frames mac80211 marked
+/// Protected; anything else goes out with NO_ENCRYPT (ATH10K_SKB_F_NO_HWCRYPT).
+pub fn no_encrypt(frame: &[u8]) -> bool {
+    frame.get(1).is_none_or(|b| b & 0x40 == 0)
+}
 /// HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND (htt_resp_hdr + htt_data_tx_completion).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TxCompl {
@@ -219,6 +224,32 @@ mod tests {
         let d = ext_desc(0x1300_0400, 120);
         assert_eq!(&d[24..32], &[0x00, 0x04, 0x00, 0x13, 0, 0, 120, 0]);
         assert!(d[..24].iter().chain(&d[32..]).all(|b| *b == 0));
+    }
+    /// What ath10k_htt_tx_64 sends for a data frame mac80211 handed over
+    /// for hardware CCMP (fast-xmit: Protected set, no IV space since ath10k
+    /// keys lack GENERATE_IV/PUT_IV_SPACE; non-QoS: ath10k_tx_h_nwifi has
+    /// nothing to strip) and for EAPOL before keys (not Protected).
+    #[test]
+    fn encrypted_data_matches_the_ath10k_native_wifi_layout() {
+        let (bssid, us) = ([0x7a, 0xcf, 0x84, 3, 0xee, 0xe5], [0x02, 1, 2, 3, 4, 5]);
+        let mut f = llc_frame(bssid, us, [0xff; 6], 0x0800, &[0x45; 40]);
+        f[1] |= 0x40;
+        // FC: data, To-DS, Protected; duration 0; addr1 BSSID, addr2 SA, addr3 DA; seq 0.
+        assert_eq!(&f[..4], &[0x08, 0x41, 0, 0]);
+        assert_eq!((&f[4..10], &f[10..16], &f[16..22], &f[22..24]), (&bssid[..], &us[..], &[0xff; 6][..], &[0, 0][..]));
+        // No CCMP header placeholder: LLC/SNAP straight after the 24-byte header.
+        assert_eq!(&f[24..32], &[0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00]);
+        assert!(!no_encrypt(&f));
+        let m = tx_frm(0, 9, no_encrypt(&f), 0x1200_5000, &f).unwrap();
+        // flags0: MAC_HDR_PRESENT | native wifi << 5, NO_ENCRYPT clear.
+        assert_eq!(m[1], 0x21);
+        // flags1: vdev 0, ext TID 16 (non-QoS), POSTPONED.
+        assert_eq!(u16::from_le_bytes([m[2], m[3]]), 16 << 6 | 1 << 11);
+        assert_eq!(u16::from_le_bytes([m[4], m[5]]), f.len() as u16);
+        assert_eq!(&m[16..20], &[0xff, 0xff, 0, 0]);
+        let e = eapol_frame(bssid, us, &[2, 3, 0, 0]);
+        assert!(no_encrypt(&e));
+        assert_eq!(tx_frm(0, 1, no_encrypt(&e), 0, &e).unwrap()[1], 0x25);
     }
     #[test]
     fn completion_and_eapol_extraction() {

@@ -350,6 +350,13 @@ sta_source+=struct_source(wtlv_h,'wmi_tlv_peer_assoc_cmd')+'\n'
 sta_source+='static const u8 sta_key_cipher[] = {[WMI_CIPHER_NONE] = WMI_TLV_CIPHER_NONE, [WMI_CIPHER_AES_CCM] = WMI_TLV_CIPHER_AES_CCM};\n'
 for name in ['ath10k_wmi_tlv_op_gen_peer_assoc','ath10k_wmi_tlv_op_gen_vdev_up','ath10k_wmi_tlv_op_gen_peer_set_param','ath10k_wmi_tlv_op_gen_vdev_install_key']:
     sta_source+=function_source(wtlv_c,name).replace('ar->wmi_key_cipher','sta_key_cipher')+'\n'
+# STA powersave as ath10k_add_interface / ath10k_mac_vif_setup_ps send it.
+for name in ['wmi_sta_ps_mode','wmi_sta_ps_param_rx_wake_policy','wmi_sta_ps_param_tx_wake_threshold','wmi_sta_ps_param_pspoll_count','wmi_sta_powersave_param']:
+    sta_source+=enum_source(wmi_h,name)+'\n'
+for name in ['wmi_sta_powersave_mode_cmd','wmi_sta_powersave_param_cmd']:
+    sta_source+=struct_source(wmi_h,name)+'\n'
+for name in ['ath10k_wmi_tlv_op_gen_set_psmode','ath10k_wmi_tlv_op_gen_set_sta_ps']:
+    sta_source+=function_source(wtlv_c,name)+'\n'
 write('sta-source.h',sta_source)
 # ath regulatory tables (regd_common.h), as ath_regd_init reads them.
 athdir=ref/'drivers/net/wireless/ath'

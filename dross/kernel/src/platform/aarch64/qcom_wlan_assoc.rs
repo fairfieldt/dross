@@ -44,8 +44,9 @@ pub(super) enum Action {
     Wmi(&'static str, Vec<u8>),
     /// A management frame for WMI management TX with its descriptor ID.
     Mgmt(&'static str, u32, Vec<u8>),
-    /// A native-wifi data frame for HTT TX with its MSDU ID; true: unencrypted.
-    Data(&'static str, u16, Vec<u8>, bool),
+    /// A native-wifi data frame for HTT TX with its MSDU ID; Protected
+    /// frames are encrypted by the firmware (htt_tx::no_encrypt).
+    Data(&'static str, u16, Vec<u8>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -116,6 +117,7 @@ struct RxStats {
     ipv4: u32,
     arp: u32,
     other_type: u32,
+    own_sa: u32,
     dumped: u32,
 }
 fn mac_text(m: [u8; 6]) -> String {
@@ -160,6 +162,15 @@ impl Assoc {
             ("vdev param beacon_interval", t::vdev_param::BEACON_INTERVAL, bi),
         ] {
             actions.push_back(Action::Wmi(name, wmi::command(t::cmd::VDEV_SET_PARAM, &t::vdev_set_param(VDEV, p, v))));
+        }
+        // ath10k_add_interface for a STA without U-APSD: wake on rx, tx wake
+        // threshold ALWAYS, unlimited PS-polls.
+        for (name, p, v) in [
+            ("sta ps rx_wake", t::sta_ps::PARAM_RX_WAKE_POLICY, t::sta_ps::RX_WAKE_POLICY_WAKE),
+            ("sta ps tx_wake", t::sta_ps::PARAM_TX_WAKE_THRESHOLD, t::sta_ps::TX_WAKE_THRESHOLD_ALWAYS),
+            ("sta ps pspoll", t::sta_ps::PARAM_PSPOLL_COUNT, t::sta_ps::PSPOLL_COUNT_NO_MAX),
+        ] {
+            actions.push_back(Action::Wmi(name, wmi::command(t::cmd::STA_POWERSAVE_PARAM, &t::sta_ps_param(VDEV, p, v))));
         }
         actions.push_back(Action::Wmi("vdev start", wmi::command(t::cmd::VDEV_START_REQUEST, &t::vdev_start(VDEV, bi, 0, &ch))));
         Ok(Self {
@@ -210,8 +221,8 @@ impl Assoc {
             r.msdus, r.decap[0], r.decap[1], r.decap[2], r.decap[3], r.offload, r.not_data, r.short, r.no_llc, r.fcs, r.decrypt, r.mic, r.length, r.mcast
         );
         crate::println!(
-            "wlan-rx: wrong-bssid={} not-from-ds={} wrong-da={} eapol={} ipv4={} arp={} other-type={}",
-            r.wrong_bssid, r.not_from_ds, r.wrong_da, r.eapol, r.ipv4, r.arp, r.other_type
+            "wlan-rx: wrong-bssid={} not-from-ds={} wrong-da={} eapol={} ipv4={} arp={} other-type={} own-sa={}",
+            r.wrong_bssid, r.not_from_ds, r.wrong_da, r.eapol, r.ipv4, r.arp, r.other_type, r.own_sa
         );
     }
     fn fail(&mut self, why: &'static str, e: Error) {
@@ -235,7 +246,7 @@ impl Assoc {
     fn data(&mut self, name: &'static str, eapol: &[u8]) -> u16 {
         let id = self.next_msdu;
         self.next_msdu = self.next_msdu.wrapping_add(1);
-        self.actions.push_back(Action::Data(name, id, htt_tx::eapol_frame(self.bssid, self.mac, eapol), true));
+        self.actions.push_back(Action::Data(name, id, htt_tx::eapol_frame(self.bssid, self.mac, eapol)));
         id
     }
     /// Any data frame from HTT RX: EAPOL to the handshake, the rest to the
@@ -282,6 +293,10 @@ impl Assoc {
         }
         if l.dst != self.mac && l.dst[0] & 1 == 0 {
             r.wrong_da += 1;
+        }
+        // Our own broadcasts relayed by the AP: proof it decrypted them.
+        if l.src == self.mac {
+            r.own_sa += 1;
         }
         match l.ethertype {
             eapol::ETHERTYPE => r.eapol += 1,
@@ -458,6 +473,18 @@ impl Assoc {
                 self.actions.push_back(Action::Wmi(
                     "vdev up",
                     wmi::command(t::cmd::VDEV_UP, &t::vdev_up(VDEV, u32::from(self.aid), self.bssid)),
+                ));
+                // ath10k_bss_assoc's powersave workaround poke after vdev up, and
+                // ath10k_mac_vif_setup_ps with power save off (as with
+                // `iw set power_save off`): the station stays awake, so the AP
+                // need not buffer unicast for it.
+                self.actions.push_back(Action::Wmi(
+                    "peer dummy_var",
+                    wmi::command(t::cmd::PEER_SET_PARAM, &t::peer_set_param(VDEV, self.bssid, t::PEER_PARAM_DUMMY_VAR, 1)),
+                ));
+                self.actions.push_back(Action::Wmi(
+                    "sta ps off",
+                    wmi::command(t::cmd::STA_POWERSAVE_MODE, &t::sta_ps_mode(VDEV, t::sta_ps::MODE_DISABLED)),
                 ));
                 self.state = State::Msg1;
                 self.since = now;
@@ -649,7 +676,7 @@ impl Assoc {
                         frame[1] |= 0x40;
                         let id = self.next_msdu;
                         self.next_msdu = self.next_msdu.wrapping_add(1);
-                        self.actions.push_back(Action::Data(name, id, frame, false));
+                        self.actions.push_back(Action::Data(name, id, frame));
                     }
                     match net.outcome() {
                         Some(Ok(())) => {

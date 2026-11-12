@@ -642,7 +642,8 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: 
                             let cmd = wcn3990::wmi_sta::mgmt_tx(0, desc, MGMT_IOVA + slot as u64, &frame).map_err(convert)?;
                             wmi_queue.push_back((name, wmi::command(wcn3990::wmi_sta::cmd::MGMT_TX_SEND, &cmd)));
                         }
-                        assoc::Action::Data(name, id, frame, no_encrypt) => {
+                        assoc::Action::Data(name, id, frame) => {
+                            let no_encrypt = wcn3990::htt_tx::no_encrypt(&frame);
                             // ath10k_htt_tx_64: frame in device-readable memory, its
                             // ext descriptor in the frag-desc bank, TX_FRM on HTT.
                             at = "htt-tx";
