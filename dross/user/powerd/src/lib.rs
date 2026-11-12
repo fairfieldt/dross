@@ -13,6 +13,7 @@ pub mod restart;
 pub mod service;
 pub mod smc;
 pub mod supervisor;
+pub mod system;
 pub mod wire;
 
 pub mod retained;

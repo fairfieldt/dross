@@ -60,6 +60,15 @@ fn main(boot: Handle) -> i32 {
             dross_rt::thread::sleep(Duration::from_secs(1));
         },
     };
+    // End-of-session restart/power-off: init's private request, the platform owner's private route.
+    let mut system = match (b.handle("system"), b.handle("smc-system")) {
+        (None, None) => None,
+        (Some(control), Some(smc)) => Some(powerd::system::Service::new(control, smc).expect("private system routes")),
+        _ => {
+            println!("powerd: incomplete system power route; restart and power-off unavailable");
+            None
+        }
+    };
     if restart.is_some() && retained.is_some() {
         loop {
             dross_rt::thread::sleep(Duration::from_secs(1));
@@ -83,7 +92,7 @@ fn main(boot: Handle) -> i32 {
             .expect("power registration")
     });
     assert!(
-        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some(),
+        provider.is_some() || service.count() != 0 || restart.is_some() || retained.is_some() || system.is_some(),
         "power endpoint required"
     );
     let mut snapshot = None;
@@ -107,6 +116,15 @@ fn main(boot: Handle) -> i32 {
                 println!(
                     "powerd: terminal request consumed; no completion or sleep proof; custody retained"
                 );
+                loop {
+                    dross_rt::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        if let Some(system) = &mut system {
+            system.step();
+            if system.taken() {
+                // The SMC owner takes no further commands; nothing here can be reported again.
                 loop {
                     dross_rt::thread::sleep(Duration::from_secs(1));
                 }
