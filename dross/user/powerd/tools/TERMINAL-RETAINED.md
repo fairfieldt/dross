@@ -1,10 +1,12 @@
 # Private terminal custody prototype
 
-This is a source/CPU prototype for eventual desktop restart. It cannot publish
-SMC reset, stop firmware, prove DMA quiescence, resume a desktop, or admit the
-current desktop graph. No physical packet builder or loader opt-in is supplied.
-The existing RAM-only restart inventory, qualification kernel markers, no-request
-control and exact physical loader admission remain separate and unchanged.
+The default private retained path acknowledges admission/custody only and has no
+SMC actuator capability. It cannot stop firmware, prove DMA quiescence, resume a
+desktop, or admit the current desktop graph. A separately gated five-ELF
+qualification continuation is described in [AGX-RESTART-QUALIFICATION.md](AGX-RESTART-QUALIFICATION.md).
+It uses an explicit platform-restart architectural premise and never releases
+old-epoch resources. The original four-ELF restart, inhibited-kernel identity,
+exact loader admission and ordinary stop restrictions remain separate.
 
 ## Transaction and custody
 
@@ -26,8 +28,8 @@ The fixed client makes one request with a nonzero epoch and one original finite
 reply magics; epoch, reserved bytes, attachments and deadline are checked. These
 are fresh boot-local channels; no persistent epoch/reset-cause marker is implied.
 Powerd consumes its local request before possible publication, retaining channel
-custody even on refusal or transport failure. It cannot retry or invoke a reset
-backend. Before committing globally, init checks startup and all four retained
+custody even on refusal or transport failure. The held path cannot retry or invoke a reset backend. A distinct private SMC
+capability is required for the separately gated qualification continuation. Before committing globally, init checks startup and all four retained
 Process authorities, and snapshots its current bootstrap capabilities. It also
 retains a named type/rights inventory of child grants; transferred `@!` grants
 remain in their retained owner Process, with no stale raw slot aliases recreated.

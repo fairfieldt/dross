@@ -20,6 +20,24 @@ pub const TOPOLOGY: u64 = 5;
 /// only and never feeds parsing/qualification. Error status is a signed ABI
 /// Error represented as u64; zero when no validation error was recorded.
 pub const TOPOLOGY_WORD: u64 = 6;
+/// Candidate endpoint-local Passive1 only; fixed operands, never address/value.
+/// Callable by the bound owner after TopologyQualified. Production callers
+/// do not invoke it; source/CPU qualification is not native wiring/acceptance.
+/// Same epoch1, argument/index0 and latest floor; returns final watermark.
+pub const PASSIVE1:u64=7;
+/// Cached passive observations/attempts only; argument/floor0. No live reads.
+/// Headers0complete,1events,2auditwords,3storeattempts,4originaldeadline,
+/// 5watermark,6signed error as u64,7eventlimit;8..15validated IOCTL/reset
+/// for CR4,D11[0..3],16validbits.32..543events packed tag/status/raw;
+/// tag:kind low4(1read,2store,3wait),core<<4,word/write/delay<<8,
+/// rawpresent bit14,attempt bit15. Status0pending,1valid,negative ABI error
+/// as u16.1024..2047fresh EROM audit;0x2000..0x21ffevent clock samples.
+/// 0x10000..0x10005last inventory BAR sample (TOPOLOGY_WORD layout).
+/// Complete denotes source-sequence/transport completion, not live policy
+/// validity. Guard-valid reads may precede a later sequence failure; terminal
+/// phase and the complete/error fields must be assessed separately.
+/// Invalid/pending raw and uncertain store attempts are diagnostic only.
+pub const PASSIVE_WORD:u64=8;
 pub const EPOCH: u64 = 1;
 pub const MAX_RUN_NS: u64 = 2_000_000_000;
 /// syscall122(cap,op,epoch,argument,index,floor). BEGIN requires epoch/index0;
@@ -28,7 +46,7 @@ pub const MAX_RUN_NS: u64 = 2_000_000_000;
 /// passes the Engine latest clock floor and returns
 /// the final checked watermark; epoch is the fixed one-use EPOCH1. Merge the
 /// returned watermark BEFORE any user clock read, access or publication.
-/// TOPOLOGY requires epoch1, argument/index0 and carries the latest clock floor;
+/// TOPOLOGY/PASSIVE1 require epoch1, argument/index0 and carries the latest clock floor;
 /// it returns the final watermark to merge before further clock reads/access.
 /// Other non-BEGIN calls require floor0. CHECK requires argument/index0 and returns
 /// the latest checked clock watermark.
@@ -48,6 +66,7 @@ pub const PHASE_PREPARING: u64 = 1;
 pub const PHASE_DENY_ONLY: u64 = 2;
 pub const PHASE_CLOSED: u64 = 3;
 pub const PHASE_TOPOLOGY_QUALIFIED: u64 = 4;
+pub const PHASE_PASSIVE1:u64=5;
 
 /// Shared marshalling for the actual SVC caller and source-coupled CPU transport.
 pub const fn arguments(

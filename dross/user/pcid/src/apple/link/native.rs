@@ -94,7 +94,7 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        "mode" => value == "cold-deny",
+        "mode" => matches!(value.as_str(), "cold-deny" | "cold-topology"),
         _ => false,
     })
 }
@@ -582,7 +582,7 @@ impl<P: PinCtrl> Native<P> {
                     None,
                 )
             }
-            (link::cold_deny::Mode::ColdDeny, None, Some(factory)) => (
+            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdTopology, None, Some(factory)) => (
                 None,
                 None,
                 Some(link::cold_deny::Caller::new(
@@ -630,7 +630,20 @@ impl<P: PinCtrl> Native<P> {
         })
     }
     pub fn cold_mode(&self) -> bool {
-        self.mode == link::cold_deny::Mode::ColdDeny
+        matches!(self.mode,link::cold_deny::Mode::ColdDeny|link::cold_deny::Mode::ColdTopology)
+    }
+    pub fn cold_topology_mode(&self)->bool{
+        self.mode==link::cold_deny::Mode::ColdTopology
+    }
+    /// Every request here is cached; printing never checks time or hardware.
+    pub fn print_cold_topology_evidence(&mut self){
+        let Some(owner)=&mut self.deny else{return};
+        println!("apple-pcie-link: cold topology cached phase={:?}",owner.info(4));
+        let raw=owner.topology_word(2).unwrap_or(0).min(1024);
+        let audit=owner.topology_word(3).unwrap_or(0).min(1024);
+        for index in (0..14+raw+audit).chain(0x10000..=0x10005){
+            println!("apple-pcie-link: cold topology cached index={index} word={:?}",owner.topology_word(index));
+        }
     }
     pub fn print_cold_evidence(&mut self) {
         let Some(owner) = &mut self.deny else { return };
@@ -1012,6 +1025,13 @@ mod tests {
     #[test]
     fn explicit_cold_mode_requires_factory_and_refuses_dma_or_duplicate_authority() {
         let text = "@hardware\n@deny\n@pmgr\n@pinctrl\n@radio\nmode cold-deny\nprogram apple-pcie-link\nboot-epoch 1\n";
+        let topology=text.replace("cold-deny","cold-topology");
+        let tm=metadata(topology.as_bytes(),5).unwrap();
+        assert!(seed_values(&tm));assert!(seed_roles(&tm));
+        assert_eq!(seed_mode(&tm),Some(link::cold_deny::Mode::ColdTopology));
+        assert!(!seed_roles(&metadata(topology.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{topology}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{topology}@deny\n").as_bytes(),6).is_err());
         let m = metadata(text.as_bytes(), 5).unwrap();
         assert!(seed_values(&m));
         assert!(seed_roles(&m));
@@ -1066,5 +1086,9 @@ impl<P: PinCtrl> link::cold_deny::Hardware for Native<P> {
     }
     fn check(&mut self) -> Result<u64, Error> {
         self.deny.as_mut().ok_or(Error::AccessDenied)?.check()
+    }
+    fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        if !self.cold_topology_mode(){return Err(Error::AccessDenied)}
+        self.deny.as_mut().ok_or(Error::AccessDenied)?.topology(floor,deadline)
     }
 }

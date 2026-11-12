@@ -7,8 +7,11 @@
   compatible="simple-bus"; #address-cells=<2>; #size-cells=<2>; ranges;
   aic: interrupt-controller@23b0c0000 {compatible="apple,t8112-aic", "apple,aic2"; interrupt-controller; #interrupt-cells=<3>; phandle=<1>;};
   power-management@23b700000 {reg=<2 0x3b700000 0 0x14000>; compatible="apple,t8112-pmgr", "apple,pmgr"; #address-cells=<1>; #size-cells=<1>;
-  ans: power-controller@428 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x428 4>; label="ans"; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<2>;};
-  apcie: power-controller@450 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x450 4>; label="apcie_st"; #power-domain-cells=<0>; phandle=<3>;};
+  pcie_ref: power-controller@198 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x198 4>; label="pcie_ref"; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<6>;};
+  imx: power-controller@1a8 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x1a8 4>; label="imx"; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<7>;};
+  apcie_parent: power-controller@348 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x348 4>; label="apcie"; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<8>; power-domains=<&imx>,<&pcie_ref>;};
+  ans: power-controller@428 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x428 4>; label="ans"; power-domains=<&imx>; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<2>;};
+  apcie: power-controller@450 {compatible="apple,t8112-pmgr-pwrstate", "apple,pmgr-pwrstate"; reg=<0x450 4>; label="apcie_st"; power-domains=<&apcie_parent>,<&ans>; #power-domain-cells=<0>; #reset-cells=<0>; phandle=<3>;};
   };
   mbox: mbox@277408000 {compatible="apple,t8112-asc-mailbox", "apple,asc-mailbox-v4"; reg=<2 0x77408000 0 0x4000>; #mbox-cells=<0>; phandle=<4>;
    interrupt-parent=<&aic>; interrupts=<0 717 4>,<0 718 4>,<0 719 4>,<0 720 4>;

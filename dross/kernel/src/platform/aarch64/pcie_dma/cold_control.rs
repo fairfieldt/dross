@@ -73,7 +73,7 @@ impl<B: Backend + 'static> Controller<B> {
         index: u64,
         floor: u64,
     ) -> Result<u64, Error> {
-        if op != abi::BEGIN && op != abi::TOPOLOGY && floor != 0 {
+        if op != abi::BEGIN && op != abi::TOPOLOGY && op != abi::PASSIVE1 && floor != 0 {
             return Err(Error::InvalidArgs);
         }
         // The current syscall principal, never a caller-supplied Process tag.
@@ -131,7 +131,7 @@ impl<B: Backend + 'static> Controller<B> {
         let b = self.lookup(
             p,
             h,
-            if op == abi::CHECK || op == abi::TOPOLOGY {
+            if op == abi::CHECK || op == abi::TOPOLOGY || op == abi::PASSIVE1 {
                 rights::WRITE
             } else {
                 rights::READ
@@ -156,6 +156,16 @@ impl<B: Backend + 'static> Controller<B> {
                 if self.lost.load(Ordering::Acquire) { return Err(Error::AccessDenied); }
                 let view = self.view.lock();
                 view.as_ref().ok_or(Error::AccessDenied)?.topology(p, floor)
+            }
+            abi::PASSIVE1=>{
+                if arg!=0||index!=0{return Err(Error::InvalidArgs)}
+                if self.lost.load(Ordering::Acquire){return Err(Error::AccessDenied)}
+                let view=self.view.lock();
+                view.as_ref().ok_or(Error::AccessDenied)?.passive1(p,floor)
+            }
+            abi::PASSIVE_WORD=>{
+                if arg!=0{return Err(Error::InvalidArgs)}
+                self.group.cached_passive_word(p,index)
             }
             abi::TOPOLOGY_WORD => {
                 if arg != 0 { return Err(Error::InvalidArgs); }
