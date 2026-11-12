@@ -9,7 +9,9 @@ const DMA_IOVA: u64 = 0x100000;
 const DMA_BYTES: u64 = 1 << 20;
 /// Start chip operations no earlier than this uptime, so a wired log reader can
 /// attach first and a stall still leaves a trail.
-const START_NS: u64 = 18_000_000_000;
+const START_NS: u64 = 16_000_000_000;
+/// Pause after announcing each early chip step (see `Bus::step`).
+const STEP_PAUSE_MS: u64 = 2200;
 
 pub(super) struct Window {
     view: Mapping,
@@ -156,6 +158,10 @@ impl Bus for WifiBus<'_> {
     fn log(&mut self, args: core::fmt::Arguments<'_>) {
         println!("{args}");
     }
+    fn step(&mut self, what: &str) {
+        println!("wifi: step {what}");
+        dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
+    }
 }
 
 /// Halfword COMMAND store; `value` keeps memory decoding on.
@@ -211,6 +217,8 @@ impl<P: PinCtrl> Native<P> {
             println!("apple-pcie-link: Wi-Fi waiting {} ms for the log reader", (START_NS - now) / 1_000_000);
             dross_rt::thread::sleep_until(Deadline::at_monotonic_ns(START_NS));
         }
+        println!("wifi: step enable bus mastering");
+        dross_rt::thread::sleep(Duration::from_millis(STEP_PAUSE_MS));
         let root = self.pages[2].view.address();
         let wifi = self.pages[3].view.address();
         // SAFETY: owned root and Wi-Fi ECAM pages; keep MSE, add BME.

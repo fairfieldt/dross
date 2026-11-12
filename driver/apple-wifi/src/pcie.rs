@@ -32,6 +32,11 @@ pub trait Bus {
     /// Order an index load before following DMA-buffer loads.
     fn dma_acquire(&mut self);
     fn log(&mut self, args: fmt::Arguments<'_>);
+    /// Announce the next step before touching the chip. A native owner may
+    /// pause here so an external log reader records the step first.
+    fn step(&mut self, what: &str) {
+        self.log(format_args!("wifi: step {what}"));
+    }
 }
 
 macro_rules! log {
@@ -353,6 +358,7 @@ fn tcm_copy<B: Bus>(bus: &mut B, at: u32, data: &[u8]) {
 
 /// Bring the chip from cold to running firmware with common rings ready.
 pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Device<B>> {
+    bus.step("read chip ID");
     let mut chip = Chip { bus: &mut bus };
     let id = chip.read(CC);
     log!(chip.bus, "wifi: chipid {id:#010x}");
@@ -366,15 +372,19 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
         let (ioctl, reset) = (chip.read(wrap + IOCTL), chip.read(wrap + RESET_CTL));
         log!(chip.bus, "wifi: D11 wrapper {wrap:#x} ioctl {ioctl:#x} reset {reset:#x}");
     }
+    chip.bus.step("halt CR4 and disable D11 cores");
     chip.set_passive()?;
     let ioctl = chip.read(CR4_WRAP + IOCTL);
     log!(chip.bus, "wifi: passive 1 done; CR4 ioctl {ioctl:#x}");
+    chip.bus.step("chip watchdog reset");
     chip.reset_device();
     let id = chip.read(CC);
     log!(chip.bus, "wifi: watchdog reset done; chipid {id:#010x}");
+    chip.bus.step("passive after reset");
     chip.set_passive()?;
     let (ioctl, reset) = (chip.read(CR4_WRAP + IOCTL), chip.read(CR4_WRAP + RESET_CTL));
     log!(chip.bus, "wifi: passive 2 done; CR4 ioctl {ioctl:#x} reset {reset:#x}");
+    chip.bus.step("CR4 RAM banks");
     let mut ramsize = chip.ramsize();
     if ramsize == 0 || ramsize > crate::ram::MAX_CAPACITY {
         return Err(Error::Unsupported);
@@ -435,6 +445,7 @@ pub fn start<B: Bus>(mut bus: B, mut dma: Dma, fw: &Firmware<'_>) -> Result<Devi
     log!(bus, "wifi: downloaded code {} bytes, NVRAM {} bytes in {elapsed} us; token {written:#x}; resetintr {resetintr:#x}",
         fw.code.len(), nvram.len());
     // brcmf_chip_cr4_set_active
+    bus.step("start CR4");
     bus.tcm_write32(0, resetintr);
     Chip { bus: &mut bus }.core_reset(CR4_WRAP, CPUHALT, 0, 0)?;
     log!(bus, "wifi: CR4 released");
