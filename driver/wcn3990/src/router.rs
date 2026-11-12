@@ -20,8 +20,15 @@ pub const LOC_SERVICE: u32 = crate::qrtr::LOC_SERVICE;
 pub const FIRST_CLIENT_PORT: u32 = 0x1000;
 /// One process holds at most this many ports at a time.
 pub const CLIENT_PORTS: usize = 4;
-/// Announced servers kept. The modem advertises far fewer; the list is for the census.
-pub const SERVER_LIMIT: usize = 64;
+/// Announced servers kept, for the census and for binding a port.
+///
+/// The OnePlus 6 announces 40 services at or below id 127 and 4 above it
+/// (`results/oneplus-6/gps-20261112/stageB.md`), so this is not a limit that
+/// would ever be reached here. It is set at the width the census bitmap already
+/// has rather than at half of it because dropping a server is silent: a bound
+/// that a real modem comes near would hide a missing service behind an
+/// unremarkable "not announced".
+pub const SERVER_LIMIT: usize = 128;
 /// Datagrams held for one port before the oldest indication is dropped. A
 /// response is never dropped, and at most one request can be outstanding, so a
 /// queue holds at most one frame more than this.
