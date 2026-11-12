@@ -480,7 +480,14 @@ impl Xhci {
                 let status = if count == 0 || len > WINDOW as u64 || lba.checked_add(count as u64).is_none_or(|e| e > blocks) {
                     EINVAL
                 } else {
-                    self.storage_rw(&mut s,base+lba,count,op==1)
+                    let started = sys::clock();
+                    let status = self.storage_rw(&mut s,base+lba,count,op==1);
+                    let took = sys::clock().saturating_sub(started);
+                    // The network is served only between disk requests.
+                    if took > 250_000_000 {
+                        println!("disk: {} of {count} blocks took {} ms", if op==1 {"read"} else {"write"}, took/1_000_000);
+                    }
+                    status
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }

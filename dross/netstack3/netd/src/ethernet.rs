@@ -11,7 +11,18 @@ pub struct Ethernet {
     tx: VecDeque<Vec<u8>>,
     pub dropped_rx: u64,
     arp: crate::ethernet_diag::Witness,
+    stats: Stats,
 }
+/// Five-second traffic counters, logged while there is traffic or a stall.
+#[derive(Default)]
+struct Stats {
+    since: u64,
+    rx: u64,
+    tx: u64,
+    dropped: u64,
+    blocked: u64,
+}
+const REPORT_NS: u64 = 5_000_000_000;
 impl Ethernet {
     pub fn new(channel: OwnedHandle) -> Result<Self, Error> {
         let mut bytes = [0u8; MAX_PACKET];
@@ -27,6 +38,7 @@ impl Ethernet {
             tx,
             dropped_rx: 0,
             arp: crate::ethernet_diag::Witness::default(),
+            stats: Stats::default(),
         })
     }
     /// Sends a frame that isn't the stack's. Dropped if the queue is full: its sender retransmits.
@@ -43,6 +55,8 @@ impl Ethernet {
     ) -> Result<bool, Error> {
         let mut more = false;
         let mut bytes = [0u8; MAX_PACKET];
+        let now = sys::clock();
+        self.report(now);
         for i in 0..32 {
             match receive(&self.channel, &mut bytes, 0) {
                 Ok(n) => {
@@ -59,6 +73,8 @@ impl Ethernet {
                                     continue;
                                 }
                             }
+                            self.stats.rx += 1;
+                            self.arp.request(frame, now);
                             if let Some(arp) = self.arp.rx(frame) {
                                 sys::log(&alloc::format!(
                                     "netd: NIC {:02x?} first OETH ARP RX observed {arp:?}",
@@ -72,6 +88,7 @@ impl Ethernet {
                                     | oscar_netstack3_engine::Error::NoResources,
                                 ) => {
                                     self.dropped_rx = self.dropped_rx.saturating_add(1);
+                                    self.stats.dropped += 1;
                                 }
                                 Err(_) => return Err(Error::InvalidArgs),
                             }
@@ -141,6 +158,16 @@ impl Ethernet {
                 &[],
             ) {
                 Ok(()) => {
+                    self.stats.tx += 1;
+                    if let Some(reply) = self.arp.reply(frame, sys::clock())
+                        && (reply.first || reply.latency_ns > 100_000_000)
+                    {
+                        sys::log(&alloc::format!(
+                            "netd: NIC ARP reply to {:?} {} ms after its request",
+                            reply.to,
+                            reply.latency_ns / 1_000_000
+                        ));
+                    }
                     if let Some(arp) = self.arp.tx(frame) {
                         sys::log(&alloc::format!(
                             "netd: NIC {:02x?} first OETH ARP TX delivered to driver {arp:?}",
@@ -149,11 +176,30 @@ impl Ethernet {
                     }
                     self.tx.pop_front();
                 }
-                Err(Error::ShouldWait) => break,
+                Err(Error::ShouldWait) => {
+                    self.stats.blocked += 1;
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(())
+    }
+    /// Logs the last interval's counters when anything moved.
+    fn report(&mut self, now: u64) {
+        let s = &mut self.stats;
+        if s.since == 0 {
+            s.since = now;
+        }
+        if now.saturating_sub(s.since) >= REPORT_NS {
+            if s.rx + s.tx + s.dropped + s.blocked != 0 {
+                sys::log(&alloc::format!(
+                    "netd: NIC {} ms: rx {} tx {} dropped {} blocked {}",
+                    now.saturating_sub(s.since) / 1_000_000, s.rx, s.tx, s.dropped, s.blocked
+                ));
+            }
+            *s = Stats { since: now, ..Stats::default() };
+        }
     }
     pub fn wait(
         &self,
