@@ -182,6 +182,16 @@ impl<P: PinCtrl> Native<P> {
     fn wifi_inner(&mut self) -> Result<(), Error> {
         let firmware = self.firmware.take().ok_or(Error::NotFound)?;
         let module = Module::open(firmware)?;
+        // OETH starts with Info and a down link, before netd's first read.
+        if let Some(channel) = &self.ethernet {
+            let info = oscar_ethernet::encode(oscar_ethernet::Packet::Info(oscar_ethernet::Info {
+                mac: module.part(6).and_then(|m| m.try_into().ok()).unwrap_or([0; 6]),
+                mtu: 1500,
+                link: oscar_ethernet::Link { up: false, mbps: 0 },
+            }))
+            .map_err(|_| Error::InvalidArgs)?;
+            sys::channel_write(channel.as_handle().as_raw(), &info, &[])?;
+        }
         let parts = [1, 2, 3, 4, 5, 6].map(|k| module.part(k));
         let [Some(code), Some(nvram), Some(clm), txcap, calibration, Some(mac)] = parts else {
             println!("apple-pcie-link: Wi-Fi firmware module incomplete");
@@ -257,16 +267,110 @@ impl<P: PinCtrl> Native<P> {
             }
             Ok(())
         })();
+        let joined = match (result.is_ok(), module.part(7)) {
+            (true, Some(credentials)) => join_network(&mut device, credentials),
+            _ => false,
+        };
         device.console();
         println!("apple-pcie-link: Wi-Fi result {result:?}; events {}", device.events.len());
         for e in device.events.iter().filter(|e| e.kind != 69).take(32) {
             println!("apple-pcie-link: Wi-Fi event kind={} status={} reason={} flags={:#x} len={}", e.kind, e.status, e.reason, e.flags, e.data.len());
         }
         // Keep the device, its DMA region and windows until watchdog reset.
+        if joined {
+            if let Some(channel) = self.ethernet.take() {
+                bridge(&mut device, channel);
+            }
+        }
         loop {
             let _ = device.poll();
             device.console();
             dross_rt::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Credentials part: `SSID\nPASSWORD\nwpa2|wpa3|open\n`.
+fn join_network<B: Bus>(device: &mut pcie::Device<B>, credentials: &[u8]) -> bool {
+    let mut lines = credentials.split(|&b| b == b'\n');
+    let (Some(ssid), Some(secret), Some(kind)) = (lines.next(), lines.next(), lines.next()) else {
+        println!("apple-pcie-link: Wi-Fi credentials malformed");
+        return false;
+    };
+    let security = match kind {
+        b"open" => pcie::Security::Open,
+        b"wpa3" => pcie::Security::Wpa3Sae(secret),
+        _ => pcie::Security::Wpa2Psk(secret),
+    };
+    let label = core::str::from_utf8(kind).unwrap_or("?");
+    println!("apple-pcie-link: Wi-Fi joining ({label}, SSID {} bytes)", ssid.len());
+    match pcie::join(device, ssid, security, 20_000_000_000) {
+        Ok(pcie::Joined::Authorized) => {
+            println!("apple-pcie-link: Wi-Fi join authorized");
+            true
+        }
+        other => {
+            device.console();
+            println!("apple-pcie-link: Wi-Fi join result {other:?}");
+            false
+        }
+    }
+}
+
+/// OETH bridge: received frames to netd, netd frames to the flow ring.
+fn bridge<B: Bus>(device: &mut pcie::Device<B>, channel: OwnedHandle) -> ! {
+    use oscar_ethernet::{Link, Packet, decode, encode};
+    let raw = channel.as_handle().as_raw();
+    let up = encode(Packet::Link(Link { up: true, mbps: 0 })).unwrap();
+    if let Err(e) = sys::channel_write(raw, &up, &[]) {
+        println!("apple-pcie-link: Wi-Fi OETH link-up write {e:?}");
+    }
+    println!("apple-pcie-link: Wi-Fi OETH link up");
+    let mut bytes = alloc::vec![0u8; oscar_ethernet::MAX_PACKET];
+    let mut handles = [Handle(0); 4];
+    let (mut rx, mut tx, mut dropped) = (0u64, 0u64, 0u64);
+    let mut report = sys::clock();
+    loop {
+        let _ = device.poll();
+        for frame in core::mem::take(&mut device.rx_frames) {
+            match sys::channel_write(raw, &encode(Packet::Frame(&frame)).unwrap(), &[]) {
+                Ok(()) => rx += 1,
+                Err(_) => dropped += 1,
+            }
+        }
+        let mut moved = false;
+        for _ in 0..32 {
+            match sys::channel_read(raw, &mut bytes, &mut handles, 0) {
+                Ok((n, 0)) => {
+                    if let Ok(Packet::Frame(frame)) = decode(&bytes[..n]) {
+                        match device.send(frame) {
+                            Ok(()) => tx += 1,
+                            Err(e) => {
+                                dropped += 1;
+                                println!("apple-pcie-link: Wi-Fi send {e:?}");
+                            }
+                        }
+                        moved = true;
+                    }
+                }
+                Ok((_, n)) => {
+                    for h in &handles[..n] {
+                        let _ = sys::close(*h);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if sys::clock() - report > 5_000_000_000 {
+            report = sys::clock();
+            device.console();
+            println!("apple-pcie-link: Wi-Fi OETH rx={rx} tx={tx} dropped={dropped} tx_errors={}", device.tx_status_errors);
+            for e in core::mem::take(&mut device.events).iter().filter(|e| e.kind != 69) {
+                println!("apple-pcie-link: Wi-Fi event kind={} status={} reason={}", e.kind, e.status, e.reason);
+            }
+        }
+        if !moved {
+            dross_rt::thread::sleep(Duration::from_millis(1));
         }
     }
 }

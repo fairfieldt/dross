@@ -114,7 +114,7 @@ fn seed_roles(meta: &Bootstrap) -> bool {
         && meta.handles.iter().all(|v| {
             matches!(
                 v.0.as_str(),
-                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware"
+                "hardware" | "dma" | "deny" | "pmgr" | "pinctrl" | "radio" | "ready" | "firmware" | "ethernet"
             )
         })
         && ["hardware", "pmgr", "pinctrl", "radio"]
@@ -293,6 +293,7 @@ pub struct Seed {
     pub dma: Option<OwnedHandle>,
     pub deny: Option<OwnedHandle>,
     pub firmware: Option<OwnedHandle>,
+    pub ethernet: Option<OwnedHandle>,
     pub mode: link::cold_deny::Mode,
 }
 
@@ -486,7 +487,7 @@ impl Seed {
         let boot: OwnedHandle = unsafe { OwnedHandle::from_raw(boot) };
         let mut seed =
             owned::receive(boot.as_handle(), Deadline::from_now(Duration::from_secs(2)))?;
-        if !matches!(seed.handle_count(), 5..=7) {
+        if !matches!(seed.handle_count(), 5..=8) {
             return Err(Error::InvalidArgs);
         }
         let meta = metadata(seed.bytes(), seed.handle_count())?;
@@ -515,6 +516,11 @@ impl Seed {
             },
             firmware: if meta.handle("firmware").is_some() {
                 Some(take(&mut seed, &meta, "firmware")?)
+            } else {
+                None
+            },
+            ethernet: if meta.handle("ethernet").is_some() {
+                Some(take(&mut seed, &meta, "ethernet")?)
             } else {
                 None
             },
@@ -557,6 +563,7 @@ pub struct Native<P> {
     deny: Option<link::cold_deny::Caller<link::cold_deny::Syscalls>>,
     mode: link::cold_deny::Mode,
     firmware: Option<OwnedHandle>,
+    ethernet: Option<OwnedHandle>,
     wifi_windows: Vec<OwnedHandle>,
     trace: Vec<(u16, u16, u32)>,
     seen_registers: u16,
@@ -572,6 +579,7 @@ impl<P: PinCtrl> Native<P> {
             dma,
             deny,
             firmware,
+            ethernet,
             mode,
         } = seed;
         // Require the caller to move the checked endpoint into the real fixed
@@ -646,6 +654,7 @@ impl<P: PinCtrl> Native<P> {
             deny,
             mode,
             firmware,
+            ethernet,
             wifi_windows,
             trace: {
                 let mut trace = Vec::new();

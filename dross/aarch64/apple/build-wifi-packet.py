@@ -55,13 +55,21 @@ def normalize_nvram(text):
     return ('\n'.join(lines) + '\n').encode()
 
 
-def firmware_module(source, private):
+WIFI_NET = ('native unix-netd @wifiethernet=ethernet @wifinetservice=service @wifinetready=ready %dhcp=1')
+
+
+def firmware_module(source, private, credentials=None):
     parts = {kind: (source / name).read_bytes() for kind, name in FILES.items()}
     parts[2] = normalize_nvram(parts[2])
     parts[5] = (private / 'wifi-calibration-msf.bin').read_bytes()
     parts[6] = (private / 'mac-address-wifi0.bin').read_bytes()
     if len(parts[6]) != 6 or parts[6][0] & 1:
         raise ValueError('private MAC must be one unicast address')
+    if credentials:
+        c = json.loads(Path(credentials).read_text())
+        if c.get('security', 'wpa2') not in ('wpa2', 'wpa3', 'open') or '\n' in c['ssid'] + c.get('password', ''):
+            raise ValueError('credentials need ssid, password and security wpa2|wpa3|open')
+        parts[7] = (c['ssid'] + '\n' + c.get('password', '') + '\n' + c.get('security', 'wpa2') + '\n').encode()
     header = bytearray(b'DWIFI001' + struct.pack('<I', len(parts)))
     offset = 12 + 12 * len(parts)
     data = bytearray()
@@ -71,7 +79,8 @@ def firmware_module(source, private):
         data += bytes(-len(data) % 16)
     labels = {**FILES, 5: 'calibration'}
     record = {labels[k]: {'bytes': len(v), 'sha256': hashlib.sha256(v).hexdigest()}
-              for k, v in parts.items() if k != 6}
+              for k, v in parts.items() if k not in (6, 7)}
+    record['credentials'] = 7 in parts
     return bytes(header + data), record
 
 
@@ -81,6 +90,7 @@ def main():
     ap.add_argument('--cache', type=Path, required=True)
     ap.add_argument('--private', type=Path, required=True, help='loader capture with mac-address-wifi0.bin')
     ap.add_argument('--firmware', type=Path, default=FIRMWARE)
+    ap.add_argument('--credentials', type=Path, help='JSON {ssid, password, security}; joins and runs a DHCP netd on Wi-Fi')
     a = ap.parse_args()
     out, cache = a.out.resolve(), a.cache.resolve()
     if not out.is_relative_to(ROOT / 'target') or out.exists():
@@ -136,12 +146,16 @@ def main():
     run(['python3', '-B', ROOT / 'dross/aarch64/image.py',
          kernel / 'aarch64-unknown-none-softfloat/release/dross', out / 'kernel.Image'])
 
-    module, firmware = firmware_module(a.firmware, a.private.resolve())
+    module, firmware = firmware_module(a.firmware, a.private.resolve(), a.credentials)
     (modules / 'wifi-4387.bin').write_bytes(module)
     base = recipe._configuration('wifi-deny', recipe.LOW_SOURCE.read_text())
-    lines = [WIFI if line.startswith('native apple-pcie-link ') else line for line in base.splitlines()]
-    if lines.count(WIFI) != 1:
+    owner = WIFI + (' @wifiethernet=ethernet' if a.credentials else '')
+    lines = [owner if line.startswith('native apple-pcie-link ') else line for line in base.splitlines()]
+    if lines.count(owner) != 1:
         raise SystemExit('recipe has no apple-pcie-link line')
+    if a.credentials:
+        lines = ['channel wifiethernet', 'channel wifinetservice', 'channel wifinetready', *lines]
+        lines.insert(lines.index(owner) + 1, WIFI_NET)
     conf = '\n'.join(lines) + '\n'
     (out / 'init.conf').write_text(conf)
     selected = {name: modules / name for name in names}
