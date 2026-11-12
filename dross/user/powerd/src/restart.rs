@@ -8,6 +8,26 @@ use dross_rt::{Error, Handle, sys};
 pub const REQUEST_BYTES: usize = 32;
 pub const REPLY_BYTES: usize = 32;
 pub const MAX_NS: u64 = 2_000_000_000;
+/// Fixed-size diagnostic receipt without a userspace allocation/panic path.
+/// LOG delivery is deferred and best effort; this is not a publication fence.
+pub fn receipt(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    struct Buffer {
+        bytes: [u8; 192],
+        length: usize,
+    }
+    impl Write for Buffer {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let n = text.floor_char_boundary(self.bytes.len() - self.length);
+            self.bytes[self.length..self.length + n].copy_from_slice(&text.as_bytes()[..n]);
+            self.length += n;
+            if n == text.len() { Ok(()) } else { Err(core::fmt::Error) }
+        }
+    }
+    let mut buffer = Buffer { bytes: [0; 192], length: 0 };
+    let _ = buffer.write_fmt(args);
+    sys::log(core::str::from_utf8(&buffer.bytes[..buffer.length]).unwrap_or("terminal receipt unavailable"));
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Control,
@@ -334,6 +354,7 @@ impl Service {
             Err(_) => None,
         };
         let Some(request) = request else {
+            sys::log("powerd: terminal control invalid request or peer closed");
             let _ = sys::close(channel);
             self.control = None;
             return;
@@ -346,6 +367,7 @@ impl Service {
             Err(Failure::Deadline | Failure::Clock) => Status::TimedOut,
             Err(Failure::Backend(_)) => Status::Hardware,
         };
+        receipt(format_args!("powerd: terminal status={status:?} epoch={}", request.epoch));
         let _ = sys::channel_write(
             channel,
             &Reply {

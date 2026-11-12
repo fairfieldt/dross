@@ -304,15 +304,17 @@ impl restart::Source for Smc {
         let payload = command
             .payload()
             .map(|b| (self.shared, u32::from_le_bytes(b)));
-        if command.action() == restart::Action::Restart {
-            println!("SMC restart: fixed MBSE phra publication attempt");
-        }
+        // These are queued log receipts, not a delivery fence or reset proof.
+        // Keep the same absolute deadline through logging and transport.
+        powerd::restart::receipt(format_args!("SMC restart: {:?} attempt id={} message={message:#018x}", command.action(), self.id));
+        self.radio_check(deadline);
         if let Err(error) =
             self.rt
                 .send_checked(0x20, message, payload, &mut self.radio_clock, deadline)
         {
             self.radio_transport_fault(error);
         }
+        powerd::restart::receipt(format_args!("SMC restart: {:?} mailbox posted id={}", command.action(), self.id));
         let reply = loop {
             self.radio_check(deadline);
             if let Err(error) = self.rt.work_checked(&mut self.radio_clock, deadline) {
@@ -338,18 +340,22 @@ impl restart::Source for Smc {
         if (reply >> 12) & 15 != self.id as u64 {
             self.retain_radio_fault("SMC: restart correlation failure; raw owner retained");
         }
+        powerd::restart::receipt(format_args!("SMC restart: {:?} response id={} raw={reply:#018x}", command.action(), self.id));
         let metadata = if command.action() == restart::Action::Metadata && reply & 255 == 0 {
             self.radio_check(deadline);
             io::device_fence();
             let info = core::array::from_fn(|i| io::read8(self.shared + i as u64));
             self.radio_check(deadline);
-            println!("SMC restart: MBSE metadata raw={info:02x?}");
+            powerd::restart::receipt(format_args!("SMC restart: MBSE metadata raw={info:02x?}"));
             Some(info)
         } else {
             None
         };
         self.radio_check(deadline);
-        command.decode(self.id, reply, metadata)
+        let result = command.decode(self.id, reply, metadata);
+        powerd::restart::receipt(format_args!("SMC restart: {:?} decoded={result:?}", command.action()));
+        self.radio_check(deadline);
+        result
     }
 }
 fn main(boot: Handle) -> i32 {

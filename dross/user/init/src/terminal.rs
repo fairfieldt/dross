@@ -81,6 +81,7 @@ pub fn startup_finished(ok: bool) {
     OWNER.with(|o| {
         if let Some(o) = o {
             o.service.inventory().startup_finished(ok);
+            sys::log(if ok { "init: terminal startup ready" } else { "init: terminal startup failed" });
         }
     });
 }
