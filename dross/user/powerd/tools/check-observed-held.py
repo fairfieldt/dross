@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Exact observed-held init/Unix/AGX integration; CPU hardware and Linux setup substitutions only."""
+import argparse,hashlib,importlib.util,json,os,selectors,subprocess,tarfile,time
+from pathlib import Path
+CASES=['held','owner-death','owner-timeout','late-proof','wrong-epoch','wrong-route','config-extra','actuator','extra-module','readiness-failure']
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,path);mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--source-commit',required=True);p.add_argument('--work',type=Path,required=True);p.add_argument('--evidence',type=Path,required=True);p.add_argument('--kernel-mode',choices=['normal','restart-qualification'],default='normal');p.add_argument('--rootfs',type=Path,required=True);p.add_argument('--cases',nargs='+',choices=CASES,default=CASES);p.add_argument('--cpus',nargs='+',type=int,choices=[1,4],default=[1,4]);a=p.parse_args()
+    repo=Path(__file__).resolve().parents[4];work=a.work.resolve();evidence=a.evidence.resolve()
+    assert work.is_relative_to(repo/'target') and not work.exists();work.mkdir(parents=True);evidence.mkdir(parents=True,exist_ok=False)
+    commit=subprocess.check_output(['git','rev-parse',a.source_commit+'^{commit}'],cwd=repo,text=True).strip();source=work/'projection';source.mkdir()
+    child=subprocess.Popen(['git','archive',commit,'dross','driver'],cwd=repo,stdout=subprocess.PIPE)
+    with tarfile.open(fileobj=child.stdout,mode='r|') as arc:arc.extractall(source,filter='data')
+    assert child.wait()==0
+    identities={}
+    for entry in subprocess.check_output(['git','ls-tree','-rz',commit,'dross','driver'],cwd=repo).split(b'\0'):
+        if not entry:continue
+        meta,name=entry.split(b'\t');mode,kind,blob=meta.split()
+        if kind!=b'blob':continue
+        path=source/os.fsdecode(name);data=path.read_bytes();assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==blob.decode();identities[os.fsdecode(name)]=sha(path)
+    manifest={'source_commit':commit,'sources':identities,'physical_eligible':False,'hardware_actions':0,'kernel_mode':a.kernel_mode,'MODEL_reset_ipc_only':True,'commands':[],'guests':[],'synthetic_scope':'Observed-held exact config. Real Unixd/broker/kmsg; inert Linux setup/SSH and native hardware stand-ins. Actual init/powerd/client, actual AGX Endpoint/Broker with idle Cpu backend (no renderer/child/job/VM), actual SMC Service/Engine over labelled fixed Source model, never raw MMIO. CPU configuration replaces hardware grants and uses80ms readiness waits; fixed requester profile still waits5s then uses original2s deadline. Wrong epoch/route substitute private proof after actual Broker seal. Actual production AGX and raw SMC ELFs are compiled/audited only.'}
+    def save():(evidence/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    def run(name,cmd,env=None):
+        log=evidence/(name+'.log');start=time.monotonic()
+        with log.open('w')as out:r=subprocess.run(cmd,cwd=source/'dross',env={**os.environ,**(env or {})},stdout=out,stderr=subprocess.STDOUT)
+        manifest['commands'].append({'name':name,'command':cmd,'environment':env or {},'status':r.returncode,'seconds':time.monotonic()-start,'log_sha256':sha(log)});save();print(name,r.returncode,flush=True)
+        if r.returncode:print(log.read_text()[-15000:]);raise SystemExit(r.returncode)
+    common=['--offline','--locked','--target-dir',str(work/'cargo')]
+    run('host',['cargo','test',*common,'-p','powerd','-p','apple-smc','--lib','--no-default-features'])
+    run('native',['cargo','build',*common,'--release','--target','aarch64-unknown-none','-p','init','-p','powerd','-p','apple-agxd','-p','dross-unixd','-p','serviced'])
+    crate=work/'fixture';crate.mkdir();fixture=source/'dross/user/powerd/fixtures/observed_held_native.rs'
+    (crate/'Cargo.toml').write_text(f'''[package]
+name="terminal-retained-cpu"
+version="0.1.0"
+edition="2024"
+[workspace]
+[dependencies]
+dross-rt={{path="{source/'dross/user/rt'}"}}
+dross-abi={{path="{source/'dross/abi'}"}}
+powerd={{path="{source/'dross/user/powerd'}",default-features=false}}
+apple-agx-service={{path="{source/'dross/user/apple-agx-service'}"}}
+apple-smc={{path="{source/'dross/user/apple-smc'}",default-features=false}}
+[[bin]]
+name="terminal-retained-cpu"
+path="{fixture}"
+[profile.release]
+panic="abort"
+debug=0
+''')
+    (crate/'build.rs').write_text(f'''fn main(){{println!("cargo:rustc-link-arg=-T{source/'dross/user/user.ld'}");}}''')
+    run('fixture-lock',['cargo','generate-lockfile','--offline','--manifest-path',str(crate/'Cargo.toml')])
+    run('fixture',['cargo','build',*common,'--manifest-path',str(crate/'Cargo.toml'),'--release','--target','aarch64-unknown-none'])
+    run('client',['cargo','build',*common,'--manifest-path',str(source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),'--release','--target','aarch64-unknown-none','--features','native','--bin','power-terminalcheck'])
+    compact=load('compact',source/'dross/rv64/module.py').compact;elf=load('elf',source/'dross/user/powerd/tools/check-restart.py').elf
+    inputs=work/'inputs';inputs.mkdir();binaries={};manifest['executables']={}
+    for name in ['init','unixd','serviced','powerd','apple-agxd','power-terminalcheck','terminal-retained-cpu']:
+        raw=work/'cargo/aarch64-unknown-none/release'/name;path=inputs/name;path.write_bytes(compact(raw.read_bytes()));binaries[name]=path
+        dep=raw.with_suffix('.d');assert dep.exists();deps=dep.read_text();assert str(source/'dross/user/rt/src/lib.rs') in deps
+        if name not in ['unixd','serviced']:assert str(source/'dross/user/powerd/src/retained.rs') in deps
+        manifest['executables'][name]={'raw_sha256':sha(raw),'compact_sha256':sha(path),'elf':elf(path.read_bytes()),'depinfo_sha256':sha(dep),'depinfo':deps}
+    run('kernel',['cargo' ,'build',*common,'--release','--config','profile.release.debug=0','--target','aarch64-unknown-none-softfloat','-p','dross']+(['--features','apple-restart-qualification'] if a.kernel_mode=='restart-qualification' else []),{'DROSS_A64_INIT':str(binaries['terminal-retained-cpu'])})
+    image=inputs/'kernel.Image';run('image',['python3',str(source/'dross/aarch64/image.py'),str(work/'cargo/aarch64-unknown-none-softfloat/release/dross'),str(image)])
+    # CPU-only archive: actual kmsg from the admitted archive; setup exits0 and
+    # SSH is an inert Linux process. This cannot pass physical data-hash gates.
+    import io
+    rootfs=inputs/'rootfs.tar'
+    assert sha(a.rootfs)=='90cc61ad915d75763d34d68ef6f7fcbc160c4117e833e715f19a009e74c0a318'
+    with tarfile.open(a.rootfs)as arc:
+        kmsg=arc.extractfile('usr/bin/kmsg').read()
+    for name,code in [('exit','mov x0, #0\nmov x8, #93\nsvc #0'),('park','mov x8, #124\nsvc #0\nb _start')]:
+        asm=inputs/(name+'.S');asm.write_text('.global _start\n.text\n_start:\n'+code+'\n')
+        run('linux-'+name,['/opt/homebrew/opt/llvm/bin/clang','--target=aarch64-linux-gnu','-nostdlib','-static','-fuse-ld=lld','-Wl,-z,max-page-size=4096',str(asm),'-o',str(inputs/name)])
+    with tarfile.open(rootfs,'w',format=tarfile.USTAR_FORMAT)as arc:
+        for name in ['usr','usr/bin','usr/sbin','etc','tmp','disk']:
+            info=tarfile.TarInfo(name);info.type=tarfile.DIRTYPE;info.mode=0o755;arc.addfile(info)
+        for name,data in [('usr/bin/kmsg',kmsg),('usr/sbin/dropbearconvert',(inputs/'exit').read_bytes()),('usr/sbin/dropbear',(inputs/'park').read_bytes())]:
+            info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o755;arc.addfile(info,io.BytesIO(data))
+    firmware=inputs/'firmware';firmware.write_bytes(b'CPU substituted firmware; never executed')
+    pack=load('pack',source/'dross/rv64/pack.py').pack
+    for case in a.cases:
+        casefile=inputs/'case';casefile.write_text(case);bundle=inputs/(case+'.bundle')
+        pack(bundle,[('init',binaries['terminal-retained-cpu']),('model',binaries['terminal-retained-cpu']),('production-init',binaries['init']),('powerd',binaries['powerd']),('power-terminalcheck',binaries['power-terminalcheck']),('unixd',binaries['unixd']),('serviced',binaries['serviced']),('rootfs.tar',rootfs),('tpmtfw-j413.bin',firmware),('case',casefile)],include_entropy=False)
+        for cpus in a.cpus:
+            cmd=['qemu-system-aarch64','-machine','virt,gic-version=3','-accel','hvf','-cpu','host','-smp',str(cpus),'-m','1G','-kernel',str(image),'-initrd',str(bundle),'-nographic','-monitor','none','-no-reboot','-nic','none'];log=evidence/f'{case}-{cpus}.log';start=time.monotonic();output=bytearray()
+            with subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)as child,log.open('wb')as out:
+                selector=selectors.DefaultSelector();selector.register(child.stdout,selectors.EVENT_READ)
+                try:
+                    while time.monotonic()-start<17:
+                        if selector.select(.1):
+                            data=os.read(child.stdout.fileno(),65536)
+                            if data:output.extend(data);out.write(data);out.flush()
+                            elif child.poll() is not None:break
+                        if child.poll() is not None:break
+                finally:
+                    exited=child.poll()is not None
+                    if not exited:child.terminate()
+                    try:status=child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:child.kill();status=child.wait()
+                    selector.close()
+            text=output.decode(errors='replace')
+            checks={'verdict':f'observed CPU: {case} PASS;'in text,'exit0':exited and status==0,'no_panic':'panic:'not in text and 'panic on cpu'not in text,'no_child_system_exit':'system: exit requested by production-init'not in text,'no_actuator':'fixed SMC request eligible'not in text}
+            manifest['guests'].append({'case':case,'cpus':cpus,'command':cmd,'checks':checks,'status':status,'seconds':time.monotonic()-start,'log_sha256':sha(log),'bundle_sha256':sha(bundle)});save();print(case,cpus,checks,flush=True)
+            if not all(checks.values()):print(text[-18000:]);raise SystemExit(1)
+    manifest['source_changes']=[name for name,digest in identities.items()if sha(source/name)!=digest];assert not manifest['source_changes'];manifest['passed']=True;save()
+if __name__=='__main__':main()

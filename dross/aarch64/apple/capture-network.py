@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from held_observation import admit as admit_observed
 from urgent_low_qualification import admit as admit_urgent
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,6 +28,7 @@ def main():
     parser.add_argument('--no-camera', action='store_true', help='Skip host camera captures.')
     parser.add_argument('--urgent-low-qualification', type=Path, help='exact private LOW/control manifest')
     parser.add_argument('--urgent-low-elf', type=Path, help='ELF bound to this LOW/control Image')
+    parser.add_argument('--agx-held-observation',type=Path,help='exact held-only observation manifest')
     args = parser.parse_args()
     inputs, out = args.inputs.resolve(), args.out.resolve()
     if not inputs.is_relative_to(CHECKOUT / 'target') or not all(
@@ -38,7 +40,9 @@ def main():
     if not 0 <= args.runtime <= 86400:
         parser.error('--runtime must be between 0 and 86400 seconds')
     try:
+        if args.urgent_low_qualification and args.agx_held_observation:raise ValueError('Observation and Low qualification cannot combine')
         urgent = admit_urgent(inputs / 'kernel.Image', inputs / 'desktop.bundle', args.urgent_low_qualification, args.urgent_low_elf, args.runtime)
+        observation=admit_observed(inputs/'kernel.Image',inputs/'desktop.bundle',args.agx_held_observation,args.runtime)
     except (ValueError, KeyError, OSError, UnicodeError, TypeError) as error:
         parser.error(str(error))
     observer_path = Path(__file__).with_name('network-progress.py')
@@ -68,6 +72,8 @@ def main():
         '--tools', str(tools), '--ticket', ticket, '--runtime', str(args.runtime),
         '--port', '/dev/cu.usbmodemRP40JV9R5W1', '--out', str(out / 'hardware'),
     ]
+    if args.agx_held_observation:
+        command += ['--agx-held-observation',str(args.agx_held_observation.resolve())]
     if args.no_camera:
         command.append('--no-camera')
     if args.urgent_low_qualification:
