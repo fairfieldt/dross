@@ -78,6 +78,13 @@ def main():
   p=directory/'dart_groups.rs';old='if r.sio_reserved && conflicts(&streams, irq)';group=(module.parent/'dart_groups.rs').read_text();assert group.count(old)==1;p.write_text(group.replace(old,'if false && conflicts(&streams, irq)'))
   controls.append({'name':'later-registration','sources':{str(p.relative_to(work)):sha(p)}})
   run('later-registration-rejected',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','bootstrap_tests::actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource','--','--exact','--test-threads=1'],env={'SIO_DENY_GROUP_SOURCE':str(p),'SIO_DENY_DTB':str(a.dtb.resolve())},expect=101,marker='later MTP registration must not escape reservation')
+  for name,old,new in [
+   ('pcie-existing-registry','!r.groups.iter().any(|g| conflicts_pcie(&g.streams, g.irq))','true'),
+   ('pcie-later-registry','if r.pcie_reserved && conflicts_pcie(&streams, irq)','if false && conflicts_pcie(&streams, irq)')]:
+   directory=work/'controls'/name;directory.mkdir(parents=True)
+   p=directory/'dart_groups.rs';group=(module.parent/'dart_groups.rs').read_text();assert group.count(old)==1;p.write_text(group.replace(old,new))
+   controls.append({'name':name,'sources':{str(p.relative_to(work)):sha(p)}})
+   run(name+'-rejected',['cargo','test','--offline','--locked','--manifest-path',here/'Cargo.toml','--target-dir',work/'host-cargo','bootstrap_tests::actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource','--','--exact','--test-threads=1'],env={'SIO_DENY_GROUP_SOURCE':str(p),'SIO_DENY_DTB':str(a.dtb.resolve())},expect=101,marker='test result: FAILED. 0 passed; 1 failed')
   run('a64-core',['rustc','--edition=2024','--target','aarch64-unknown-none','--crate-type','rlib','--crate-name','sio_admac_deny',here/'a64.rs','-o',work/'deny.rlib'])
   # The existing exact RO capsule remains byte-compatible; actual grant tests
   # still prove no Physical/WRITE/IRQ/DMA rights in its twenty Memory grants.

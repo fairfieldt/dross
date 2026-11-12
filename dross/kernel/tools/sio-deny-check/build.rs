@@ -56,7 +56,7 @@ fn main() {
     )
     .unwrap();
     let devices = fs::read_to_string(a64.join("devices.rs")).unwrap();
-    fs::write(out.join("mtp.rs"), [function(&devices,"fn mtp_resources("), function(&devices,"pub fn interrupt_of(")].join("\n")).unwrap();
+    fs::write(out.join("mtp.rs"), [function(&devices,"fn mtp_resources("), function(&devices,"fn usb_resources("), function(&devices,"pub fn interrupt_of(")].join("\n")).unwrap();
     for name in ["native.rs", "aic_sio.rs"] {
         let source = if name == "native.rs" { module.join(name) } else { a64.join(name) };
         println!("cargo:rerun-if-changed={}",source.display());

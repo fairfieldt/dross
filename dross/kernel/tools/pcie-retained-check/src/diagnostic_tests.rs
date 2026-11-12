@@ -27,11 +27,20 @@ fn without_zero_mask_reads(mut t:(Vec<new::Register>,Vec<(new::Register,u32)>,Ve
  }
  t
 }
+// Exact normalization for the one new initial 256-ID discovery pass. The
+// register trace is checked word-for-word before it is removed, not masked.
+fn without_discovery(mut t:(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64))->(Vec<new::Register>,Vec<(new::Register,u32)>,Vec<u32>,u64){
+ let anchors=[new::Register::Power(0x198),new::Register::Power(0x1a8),new::Register::Power(0x348),new::Register::Power(0x400),new::Register::Port(0x800),new::Register::Port(0x804),new::Register::Port(0x814),new::Register::Port(0x208),new::Register::Config(0,0),new::Register::Config(0,4),new::Register::Config(0x100,0),new::Register::Config(0x100,4),new::Register::Config(0x101,0),new::Register::Config(0x101,4),new::Register::Config(0,0x18)];
+ for (i,rid) in (0x100..=0x1ff).enumerate(){let at=i*31;assert_eq!(&t.0[at..at+15],&anchors);assert_eq!(t.0[at+15],new::Register::Config(rid,0));assert_eq!(&t.0[at+16..at+31],&anchors);}
+ t.0.drain(..256*31);t.3=t.3.checked_sub(256*62).unwrap();t
+}
 #[test]fn actual365_matrix_changes_only_self_generated_status_admission(){
  for case in 0..15{let(cpu,d,a)=diagnostic_setup(case);let mut candidate=new::Engine::new(cpu,new::J413);let result=candidate.claim(&new::Lease::new(7,1));let trace=diagnostic_observed(&d);let used=a.stats()[0];
   let(cpu,d,a)=diagnostic_setup(case);let mut baseline=old::Engine::new(cpu,old::J413);let control=baseline.claim(&old::Lease::new(7,1));
   if matches!(case,1|2){assert_eq!(control,Err(Error::Busy));assert_eq!(result,Ok(()));assert!(candidate.diagnostic().first.is_none());assert_eq!(trace.1.len(),7);assert_eq!(diagnostic_observed(&d).1.len(),0);}
-  else{assert_eq!(result,control,"admission case{case}");assert_eq!(trace.1,diagnostic_observed(&d).1,"control stores case{case}");assert_eq!(used,a.stats()[0],"account custody case{case}");}
+  else{assert_eq!(result,control,"admission case{case}");assert_eq!(trace.1,diagnostic_observed(&d).1,"control stores case{case}");assert_eq!(used,a.stats()[0],"account custody case{case}");
+   if !matches!(case,13|14){assert_eq!(without_discovery(without_zero_mask_reads(trace)),diagnostic_observed(&d),"exact prior trace after only checked additions case{case}");}
+  }
  }
 }
 #[test]fn actual49_self_set_status_old_busy_new_claim_preserves_both_full_raw_manifests(){

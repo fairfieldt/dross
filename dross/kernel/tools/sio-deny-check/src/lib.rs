@@ -35,7 +35,7 @@ pub mod memory {
     }
 }
 pub mod iommu {
-    pub(crate) use crate::dart_groups::{sio_available,reserve_sio,register_asc};
+    pub(crate) use crate::dart_groups::{sio_available,reserve_sio,pcie_available,reserve_pcie,register,register_asc};
     pub struct Domain;
     impl Domain {
         pub fn close_for(&self, _: &crate::process::Process) {}
@@ -251,6 +251,10 @@ pub mod legacy_devices {
     use crate::{object::{Entry,Object},resource::{Resource,Kind}};
     static WINDOWS: spin::Mutex<Vec<(u64,u64)>> = spin::Mutex::new(Vec::new());
     include!(concat!(env!("OUT_DIR"),"/mtp.rs"));
+    pub fn usb(t:&fdt::Fdt<'_>)->(String,Vec<Entry>) {
+        let (mut text,mut handles)=(String::new(),Vec::new());
+        usb_resources(t,&mut text,&mut handles); (text,handles)
+    }
     pub fn mtp(t:&fdt::Fdt<'_>)->(String,Vec<Entry>) {
         let (mut text,mut handles)=(String::new(),Vec::new());
         mtp_resources(t,&mut text,&mut handles); (text,handles)

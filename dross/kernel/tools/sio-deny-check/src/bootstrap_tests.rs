@@ -124,6 +124,29 @@ fn emit(bytes: &[u8]) -> (String, Vec<crate::object::Entry>) {
 fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource() {
     let original = std::fs::read(std::env::var("SIO_DENY_DTB").unwrap()).unwrap();
     let t = fdt::Fdt::new(&original).unwrap();
+    // Ordinary legacy USB and MTP grants remain usable with both reservations.
+    let (usb_text, usb_grants)=crate::legacy_devices::usb(&t);
+    assert!(!usb_text.is_empty());assert!(!usb_grants.is_empty());
+    assert_eq!(usb_grants.len()%3,0);
+    for grants in usb_grants.chunks_exact(3) {
+        let [Object::Resource(mmio),Object::Resource(irq),Object::Resource(dma)] = [&grants[0].object,&grants[1].object,&grants[2].object] else {panic!("USB grants")};
+        assert_eq!(mmio.kind,crate::resource::Kind::Physical);assert_eq!(mmio.size,0x10000);
+        assert_eq!(irq.kind,crate::resource::Kind::Irq);assert_eq!(irq.size,1);
+        assert_eq!(dma.kind,crate::resource::Kind::SocDma);assert_eq!(dma.size,1);
+        assert!(crate::dart_groups::lookup(dma.base).is_ok());
+    }
+    let pcie_conflicts=[(0x681008000,0,111),(0x681008000,15,111),(0x681007000,0,111),(0x68100b000,0,111),(0x300000000,0,781),(0x300000000,0,782),(0x300000000,0,793),(0x300000000,0,824)];
+    for (base,sid,irq) in pcie_conflicts {
+        let n=crate::dart_groups::GROUPS.lock().groups.len();
+        crate::dart_groups::register_asc(0,(base,sid),irq).unwrap();
+        assert!(!crate::dart_groups::pcie_available());assert!(!crate::dart_groups::reserve_pcie());
+        crate::dart_groups::GROUPS.lock().groups.truncate(n);
+    }
+    assert!(crate::dart_groups::reserve_pcie());
+    for (base,sid,irq) in pcie_conflicts {
+        assert!(crate::dart_groups::register_asc(0,(base,sid),irq).is_err());
+        assert!(crate::dart_groups::register(0,0,[(base,sid),(0x400000000,0)],irq).is_err());
+    }
     // Actual mtp_resources -> register_asc path, with the exact reviewed DT mutation.
     let sio=t.find_node("/soc/iommu@235004000").unwrap();
     let phandle=u32::from_be_bytes(sio.property("phandle").unwrap().value.try_into().unwrap());
@@ -132,17 +155,17 @@ fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource
     let mutated=altered(&original,&mtp_path,"iommus",Some(&cells(&[phandle,2])));
     let changed=fdt::Fdt::new(&mutated).unwrap();
     assert!(!crate::legacy_devices::mtp(&changed).1.is_empty());
-    assert_eq!(crate::dart_groups::GROUPS.lock().groups[0].streams,[(0x235004000,2)]);
+    assert_eq!(crate::dart_groups::GROUPS.lock().groups.last().unwrap().streams,[(0x235004000,2)]);
     assert!(!crate::sio::admitted(&changed),"MTP -> SIO SID2 must exclude deny admission");
     assert!(emit(&mutated).1.is_empty());
     assert!(!crate::dart_groups::reserve_sio());
-    crate::dart_groups::GROUPS.lock().groups.clear();
+    crate::dart_groups::GROUPS.lock().groups.pop();
     // A different SID or overlapping aperture is still a conflicting writer.
     for (base,sid,irq) in [(0x235004000,15,111),(0x235003000,0,111),(0x235007000,0,111),(0x200000000,0,769),(0x200000000,0,760)] {
         crate::dart_groups::register_asc(0,(base,sid),irq).unwrap();
         assert!(!crate::sio::admitted(&t));
         assert!(!crate::dart_groups::reserve_sio());
-        crate::dart_groups::GROUPS.lock().groups.clear();
+        crate::dart_groups::GROUPS.lock().groups.pop();
     }
     // Ordinary MTP registration remains admitted.
     assert!(!crate::legacy_devices::mtp(&t).1.is_empty());
@@ -304,6 +327,8 @@ fn actual_bootstrap_rejects_coupled_bindings_then_emits_one_narrow_deny_resource
     }
     assert_eq!(crate::dart_groups::GROUPS.lock().groups.len(),count);
     assert!(!crate::legacy_devices::mtp(&t).1.is_empty());
+    assert_eq!(crate::legacy_devices::usb(&t).0,usb_text);
+    assert_eq!(crate::legacy_devices::usb(&t).1.len(),usb_grants.len());
     let id=crate::dart_groups::register_asc(0,(0x300000000,0),111).unwrap();
     assert!(crate::dart_groups::lookup(id).is_ok());
 

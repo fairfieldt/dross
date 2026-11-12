@@ -25,3 +25,17 @@ fn scope()->&'static Scope{Box::leak(Box::new(Scope::new(0x81120001,1)))}
  assert_eq!(t.poison(impostor,&[782,793],|_,_|panic!("wrong mask")),Err(Error::AccessDenied));assert!(!real.poisoned());
  let mut masks=0;t.poison(real,&[782,793],|_,on|{assert!(!on);masks+=1}).unwrap();t.poison(real,&[782,793],|_,_|panic!("repeated mask")).unwrap();assert_eq!(masks,2);
 }
+
+#[test]fn existing_legacy_binding_blocks_all_or_nothing_reservation_then_later_raw_paths_deny(){
+ let mut t=Table::new();t.resize(1000);let s=scope();
+ let old=t.bind(824,1,1,None,|_,on|assert!(on)).unwrap();
+ assert_eq!(t.reserve(s,&[781,782,793,824],|_,_|panic!("partial reservation")),Err(Error::Busy));
+ t.arm_legacy(782,|_,on|assert!(on)).unwrap();
+ t.delivered(824);t.ack(old,|_,on|assert!(on)).unwrap();t.remove(old,|_,on|assert!(!on));
+ t.reserve(s,&[781,782,793,824],|_,on|assert!(!on)).unwrap();
+ for source in [781,782,793,824] {
+  assert_eq!(t.bind(source,1,1,None,|_,_|panic!("generic bind")),Err(Error::AccessDenied));
+  assert_eq!(t.arm_legacy(source,|_,_|panic!("legacy unmask")),Err(Error::AccessDenied));
+ }
+ assert_eq!(t.ack(old,|_,_|panic!("old handle")),Err(Error::BadHandle));
+}

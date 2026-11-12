@@ -8,7 +8,7 @@ publication method, and records all commands and source identities. Native MMIO
 is replaced by a CPU backend. The hosted bootstrap uses ordinary RAM channel
 and resource doubles; it does not register a hardware group.
 
-The67 host tests include complete256-slot inventory, malformed status/graph
+The68 host tests include complete256-slot inventory, malformed status/graph
 and capability rejection, PA/aperture/table walks, actual Account retention,
 post-PTE error, owner death/close/fault, and reentrant close at the operation's
 last success. Twelve generated negative controls must fail independently when

@@ -43,7 +43,7 @@ def main():
   if not ok:raise RuntimeError(f'{label}: qualification failed; see {path}')
  env=os.environ.copy();env['DROSS_PCIE_TEST_DTB']=str(a.dtb.resolve());env['DROSS_A64_INIT']=str(init)
  host=['cargo','test','--offline','--locked','--manifest-path',str(ROOT/'dross/kernel/tools/pcie-retained-check/Cargo.toml'),'--target-dir',str(work/'host-cargo')]
- run('host',host+['--','--test-threads=1'],env,marker='67 passed; 0 failed; 0 ignored')
+ run('host',host+['--','--test-threads=1'],env,marker='68 passed; 0 failed; 0 ignored')
  # Actual source negative controls, never production changes or runtime knobs.
  control=work/'control';shutil.copytree(ROOT/'dross/kernel',control/'dross/kernel',ignore=shutil.ignore_patterns('target','__pycache__'))
  shutil.copytree(ROOT/'dross/abi',control/'dross/abi')
