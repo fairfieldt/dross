@@ -45,6 +45,7 @@ def main():
     if not work.is_relative_to(REPO/'target') or work.exists():p.error('work must be a new directory under this checkout target/')
     if 'results' not in evidence.parts or 'target' in evidence.parts or evidence.exists():p.error('evidence must be new under primary results/')
     commit=subprocess.check_output(['git','rev-parse','--verify',a.source_commit+'^{commit}'],cwd=REPO,text=True).strip()
+    assert not any(os.environ.get(n)for n in ['RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','DROSS_A64_INIT','DROSS_BUILD_SHA']), 'unbound build environment'
     source=work/'source';source.mkdir(parents=True);evidence.mkdir(parents=True)
     child=subprocess.Popen(['git','archive',commit,'dross','driver'],cwd=REPO,stdout=subprocess.PIPE)
     with tarfile.open(fileobj=child.stdout,mode='r|') as archive:archive.extractall(source,filter='data')
@@ -84,7 +85,8 @@ def main():
         receipt['commands'].append({'name':name,'command':command,'env':env or {},'status':status});save()
         if status:raise RuntimeError(name+' failed; see evidence')
     run('netstack-prepare',['python3','prepare.py','--offline'],cwd=source/'dross/netstack3')
-    receipt['toolchain']={name:subprocess.check_output([name,'--version'],text=True).strip() for name in ['cargo','rustc','zig']}
+    receipt['toolchain']={name:subprocess.check_output([name,'version'if name=='zig'else'--version'],text=True).strip() for name in ['cargo','rustc','zig']}
+    receipt['toolchain']['netstack-rustc']=subprocess.check_output(['rustc','+nightly-2026-11-01','--version'],text=True).strip()
     receipt['sdk_dependencies']={}
     registry_roots=set()
     for label,manifest in [('workspace',source/'dross/Cargo.toml'),('requester',source/'dross/user/powerd/tools/restartcheck/Cargo.toml'),('netstack',source/'dross/netstack3/Cargo.toml')]:
