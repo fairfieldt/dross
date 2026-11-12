@@ -475,6 +475,17 @@ fn a_run_waits_for_its_peer_to_use_the_services_it_announced() {
 ///
 /// It is kept because it is the first time that behaviour was seen anywhere
 /// except on a phone, and it took one run on a laptop to see it.
+///
+/// Where it stands now, in case the next reader wants to pick this up rather
+/// rediscover it: the file-service request is accepted and answered once the
+/// census has been given first, and the run then refuses its TFTP read request.
+/// Offering an extra receive buffer changes that refusal from `Correlation` to
+/// `Range`, which says the buffers this side already offered are the right ones
+/// and the peer must not add more - so what is left is the read request's own
+/// admission, above the port branches, and the stage that would name it is not
+/// written yet. The `run/service` and `run/flush` stages added alongside this
+/// narrow it: the refusal is not in either half of a step, it is in the read
+/// path's own admission of the frame.
 #[test]
 #[ignore = "the scripted peer does not yet subscribe; see the note above"]
 fn probe_transfer() {

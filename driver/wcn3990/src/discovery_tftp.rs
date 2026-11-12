@@ -753,7 +753,13 @@ impl<S: ImmutableSource, F: Services> FirmwareDiscovery<S, F> {
             }
             crate::pump::Read::Packet(packet) => self.packet(packet)?,
         }
+        // The second half of a step is where a run does its own work, and until
+        // now nothing here said which half refused: a fault from either of these
+        // two carried the stage of the last frame received, `GLINK/receive`,
+        // which is a statement about the peer and not about us.
+        self.observed.failure_stage="run/service";
         self.service(edge)?;
+        self.observed.failure_stage="run/flush";
         self.flush(edge)?;
         Ok(None)
     }
