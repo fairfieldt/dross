@@ -39,6 +39,10 @@ pub struct Observed {
     pub command: Option<u16>,
     pub hello: bool,
     pub last_server: Option<Server>,
+    pub servers: u32,
+    pub services: [u64; 2],
+    pub higher_services: u32,
+    pub wlfw: Option<Server>,
 }
 pub struct Discovery {
     endpoint: Endpoint,
@@ -239,7 +243,17 @@ impl Discovery {
             self.observed.hello = true;
         }
         if header.kind == 4 {
-            self.observed.last_server = Some(Server::announcement(header)?);
+            let server = Server::announcement(header)?;
+            self.observed.last_server = Some(server);
+            self.observed.servers = self.observed.servers.saturating_add(1);
+            if server.service < 128 {
+                self.observed.services[server.service as usize / 64] |= 1 << (server.service % 64);
+            } else {
+                self.observed.higher_services = self.observed.higher_services.saturating_add(1);
+            }
+            if server.service == qrtr::WLFW_SERVICE {
+                self.observed.wlfw = Some(server);
+            }
         }
         let event = match routed.event {
             RouteEvent::Found(server) => {

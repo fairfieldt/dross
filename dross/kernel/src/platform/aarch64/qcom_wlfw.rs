@@ -189,13 +189,15 @@ fn at<T>(stage: &str, result: Result<T, Error>) -> Result<T, Error> {
     })
 }
 fn convert(e: wlan::Error) -> Error {
+    crate::println!("qcom-wlfw: transport/protocol raw={e:?}");
     match e {
         wlan::Error::Busy => Error::Busy,
         wlan::Error::Length | wlan::Error::Range => Error::InvalidArgs,
         _ => Error::Busy,
     }
 }
-fn mss_error(_: qcom_mss::Error) -> Error {
+fn mss_error(e: qcom_mss::Error) -> Error {
+    crate::println!("qcom-wlfw: MSS/poll raw={e:?}");
     Error::Busy
 }
 fn preflight(owned: &Owned, process: &Arc<Process>) -> Result<(), Error> {
@@ -244,15 +246,15 @@ impl Scoped<'_> {
     fn check(&self) -> wlan::Result<()> {
         self.guard
             .verify_deadline(crate::time::now_ns(), self.deadline)
-            .map_err(|_| wlan::Error::Uncertain)?;
+            .map_err(|e| {crate::println!("qcom-wlfw: edge guard {e:?}");wlan::Error::Uncertain})?;
         self.owned
             .power
             .verify_mss_owner(self.process)
-            .map_err(|_| wlan::Error::Uncertain)?;
+            .map_err(|e| {crate::println!("qcom-wlfw: edge power {e:?}");wlan::Error::Uncertain})?;
         self.owned
             .watchdog
             .verify_quiet()
-            .map_err(|_| wlan::Error::Uncertain)
+            .map_err(|e| {crate::println!("qcom-wlfw: edge modem watchdog {e:?}");wlan::Error::Uncertain})
     }
     fn glink(&mut self) -> wlan::Result<&mut Glink> {
         self.check()?;
@@ -326,7 +328,8 @@ pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Ac
     let result = discover(&session);
     if let Err(error) = result {
         session.publication.quarantine();
-        let observed = session.runtime.lock().protocol.observed();
+        let runtime = session.runtime.lock();
+        let observed = runtime.protocol.observed();
         crate::println!(
             "qcom-wlfw: discovery failed {error:?} rx={} tx={} cmd={:?} hello={} last={:?}; custody retained",
             observed.rx,
@@ -335,6 +338,8 @@ pub(crate) fn acquire(process: &Arc<Process>, authority: &Resource) -> Result<Ac
             observed.hello,
             observed.last_server
         );
+        crate::println!("qcom-wlfw: now={} deadline={} ads={} services={:016x}:{:016x} higher={} wlfw={:?}",
+            crate::time::now_ns(),runtime.deadline,observed.servers,observed.services[1],observed.services[0],observed.higher_services,observed.wlfw);
         return Err(error);
     }
     Ok(Acquisition { attempt })
@@ -347,7 +352,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
         return Err(Error::AccessDenied);
     }
     let backend = mss.startup.running_backend().map_err(mss_error)?;
-    live(&mut backend.owned, &session.process)?;
+    at("initial live receipt",live(&mut backend.owned, &session.process))?;
     runtime
         .guard
         .verify_deadline(crate::time::now_ns(), runtime.deadline)?;
@@ -366,7 +371,7 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
     let mut phase = runtime.protocol.state();
     for _ in 0..1_000_000 {
         session.check_process(&session.process)?;
-        live(&mut backend.owned, &session.process)?;
+        at("loop live receipt",live(&mut backend.owned, &session.process))?;
         runtime
             .guard
             .verify_deadline(crate::time::now_ns(), runtime.deadline)?;
@@ -402,12 +407,12 @@ fn discover(session: &Arc<Session>) -> Result<(), Error> {
             phase = inner.protocol.state();
             crate::println!("qcom-wlfw: {phase:?}");
         }
-        super::wait_before_poll(
+        at("poll wait",super::wait_before_poll(
             crate::time::now_ns() / 1000 + 1000,
             inner.deadline,
             crate::time::now_ns,
         )
-        .map_err(mss_error)?;
+        .map_err(mss_error))?;
     }
     Err(Error::TimedOut)
 }

@@ -140,6 +140,9 @@ fn real_negotiation_requires_peer_hello_and_actual_wlfw_announcement() {
     assert_eq!(s.service, 0x45);
     assert_eq!(s.address, qrtr::Address { node: 2, port: 42 });
     assert_eq!(d.local(), qrtr::Address { node: 1, port: 1 });
+    assert_eq!(d.observed().servers,1);
+    assert_eq!(d.observed().services,[0,32]);
+    assert_eq!(d.observed().wlfw,Some(s));
     let mut packets = 0;
     for frame in &p.tx {
         if glink::Header::parse(frame).unwrap().command == 9 {
@@ -305,4 +308,13 @@ fn vendor_optional_header_units_are_never_guessed() {
     data(&mut p, packet);
     assert_eq!(pump(&mut d, &mut p), Err(Error::Unsupported));
     assert_eq!(d.server(), None);
+}
+
+#[test]
+fn diagnostic_service_cache_is_bounded_and_never_changes_ready_selection(){
+    let (mut d,mut p)=open();intent(&mut p);pump(&mut d,&mut p).unwrap();
+    inject(&mut p,command(14,7,55));pump(&mut d,&mut p).unwrap();data(&mut p,packet(2,0,0));pump(&mut d,&mut p).unwrap();inject(&mut p,command(14,7,55));pump(&mut d,&mut p).unwrap();
+    for service in 0..=129 {data(&mut p,packet(4,service,2));assert_eq!(pump(&mut d,&mut p).unwrap(),None);}
+    let o=d.observed();assert_eq!(o.servers,130);assert_eq!(o.services,[u64::MAX,u64::MAX]);assert_eq!(o.higher_services,2);
+    assert_eq!(o.wlfw.unwrap().service,0x45);assert_eq!(o.wlfw.unwrap().instance,2);assert_eq!(d.server(),None);
 }
