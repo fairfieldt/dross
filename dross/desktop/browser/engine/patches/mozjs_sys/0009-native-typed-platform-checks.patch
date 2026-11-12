@@ -1,0 +1,51 @@
+--- a/mozjs/build/moz.configure/libraries.configure
++++ b/mozjs/build/moz.configure/libraries.configure
+@@ -86,12 +86,22 @@
+     ),
+ )
+ 
++# Native pthread declarations are force-included to preserve their ABI layouts.
++# Probe the actual signature instead of an incompatible char pthread_create().
++native_pthreads = try_link(
++    includes=["pthread.h"],
++    body="pthread_t thread; return pthread_create(&thread, 0, 0, 0);",
++    check_msg="for native dross pthread_create",
++    when=target_is_dross,
++)
++
+ moz_use_pthreads = (
+     target_is_darwin
++    | native_pthreads
+     | check_symbol_in_libs(
+         [None, "pthread"],
+         symbol="pthread_create",
+-        when=building_with_gnu_compatible_cc & ~target_is_darwin,
++        when=building_with_gnu_compatible_cc & ~target_is_darwin & ~target_is_dross,
+     ).found
+ )
+ 
+--- a/mozjs/js/moz.configure
++++ b/mozjs/js/moz.configure
+@@ -1486,8 +1486,20 @@
+ # ==============================================================
+ with only_when(compile_environment & depends(target.os)(lambda os: os != "WINNT")):
+     set_define("HAVE_GETPAGESIZE", check_symbol("getpagesize"))
+-    set_define("HAVE_GMTIME_R", check_symbol("gmtime_r"))
+-    set_define("HAVE_LOCALTIME_R", check_symbol("localtime_r"))
++    with only_when(target_is_dross):
++        set_define("HAVE_GMTIME_R", try_link(
++            includes=["time.h"],
++            body="time_t t = 0; struct tm value; return gmtime_r(&t, &value) == 0;",
++            check_msg="for native dross gmtime_r",
++        ))
++        set_define("HAVE_LOCALTIME_R", try_link(
++            includes=["time.h"],
++            body="time_t t = 0; struct tm value; return localtime_r(&t, &value) == 0;",
++            check_msg="for native dross localtime_r",
++        ))
++    with only_when(~target_is_dross):
++        set_define("HAVE_GMTIME_R", check_symbol("gmtime_r"))
++        set_define("HAVE_LOCALTIME_R", check_symbol("localtime_r"))
+     set_define("HAVE_GETTID", check_symbol("gettid"))
+     set_define("HAVE_SETPRIORITY", check_symbol("setpriority"))
+     set_define("HAVE_SYSCALL", check_symbol("syscall"))

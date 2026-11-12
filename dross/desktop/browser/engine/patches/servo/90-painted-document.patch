@@ -1,0 +1,429 @@
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -5528,6 +5528,7 @@
+                 webview_id,
+                 entries,
+                 current_index,
++                browsing_context.pipeline_id,
+             ));
+     }
+ 
+--- a/components/constellation/embedder.rs
++++ b/components/constellation/embedder.rs
+@@ -39,7 +39,7 @@
+     /// Whether or not to allow a pipeline to load a url.
+     AllowNavigationRequest(WebViewId, PipelineId, ServoUrl),
+     /// The history state has changed.
+-    HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
++    HistoryChanged(WebViewId, Vec<ServoUrl>, usize, PipelineId),
+     /// A pipeline exited, whether cleanly or because its content process died.
+     PipelineExited(PipelineId),
+ }
+--- a/components/paint/lib.rs
++++ b/components/paint/lib.rs
+@@ -23,6 +23,7 @@
+ 
+ mod paint;
+ mod painter;
++mod painted_document;
+ mod pinch_zoom;
+ mod pipeline_details;
+ mod refresh_driver;
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -756,6 +756,12 @@
+             .render(&self.time_profiler_chan);
+     }
+ 
++    /// Document in the last successfully painted scene, not pending frame-tree state.
++    pub fn painted_document(&self, webview_id: WebViewId) -> Option<PipelineId> {
++        self.maybe_painter(webview_id.into())?
++            .painted_document(webview_id)
++    }
++
+     /// Get the message receiver for this [`Paint`].
+     pub fn receiver(&self) -> &RoutedReceiver<PaintMessage> {
+         &self.paint_receiver
+--- /dev/null
++++ b/components/paint/painted_document.rs
+@@ -0,0 +1,164 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::collections::VecDeque;
++
++// Bound metadata when the embedder or renderer stops painting. An evicted
++// scene has no acknowledgment, rather than inheriting a newer scene's identity.
++const MAX_SCENES: usize = 256;
++
++/// Associate an actually rendered compositor-root epoch with exactly the
++/// visible documents captured when that root display list was constructed.
++pub(crate) struct PaintedDocuments<K, V> {
++    next_epoch: u32,
++    scenes: VecDeque<(u32, Vec<(K, V)>)>,
++    painted: Vec<(K, V)>,
++}
++
++impl<K, V> Default for PaintedDocuments<K, V> {
++    fn default() -> Self {
++        Self {
++            next_epoch: 0,
++            scenes: VecDeque::new(),
++            painted: Vec::new(),
++        }
++    }
++}
++
++impl<K: Copy + Eq, V: Copy> PaintedDocuments<K, V> {
++    pub(crate) fn record_scene(&mut self, documents: Vec<(K, V)>) -> Option<u32> {
++        let Some(epoch) = self
++            .next_epoch
++            .checked_add(1)
++            .filter(|epoch| *epoch != u32::MAX)
++        else {
++            // Never alias a prior root after epoch exhaustion. Legacy painting
++            // continues, but identified readback requires a new rendering context.
++            self.scenes.clear();
++            self.clear_paint();
++            return None;
++        };
++        self.next_epoch = epoch;
++        self.scenes.push_back((epoch, documents));
++        if self.scenes.len() > MAX_SCENES {
++            self.scenes.pop_front();
++        }
++        Some(epoch)
++    }
++
++    /// Clear before every paint attempt, including context/render failures.
++    pub(crate) fn clear_paint(&mut self) {
++        self.painted.clear();
++    }
++
++    /// Only the root identity returned by a successful active-target render may
++    /// enter here. Never use the latest recorded scene or pipeline presence.
++    pub(crate) fn did_paint(&mut self, root_epoch: Option<u32>) {
++        self.clear_paint();
++        let Some(epoch) = root_epoch else {
++            return;
++        };
++        if let Some((_, documents)) = self.scenes.iter().find(|(id, _)| *id == epoch) {
++            self.painted.clone_from(documents);
++            while self.scenes.front().is_some_and(|(id, _)| *id < epoch) {
++                self.scenes.pop_front();
++            }
++        }
++    }
++
++    pub(crate) fn get(&self, view: K) -> Option<V> {
++        self.painted
++            .iter()
++            .find_map(|(id, document)| (*id == view).then_some(*document))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn queued_new_document_cannot_relabel_an_older_frame() {
++        let mut state = PaintedDocuments::default();
++        let a = state.record_scene(vec![(1, 10)]);
++        let b = state.record_scene(vec![(1, 20)]);
++        assert_eq!(state.get(1), None);
++        state.did_paint(a);
++        assert_eq!(state.get(1), Some(10));
++        state.did_paint(b);
++        assert_eq!(state.get(1), Some(20));
++    }
++
++    #[test]
++    fn only_views_visible_in_the_actual_root_are_acknowledged() {
++        let mut state = PaintedDocuments::default();
++        let a = state.record_scene(vec![(1, 10), (2, 20)]);
++        let b = state.record_scene(vec![(2, 20)]);
++        state.did_paint(a);
++        assert_eq!(state.get(1), Some(10));
++        state.did_paint(b);
++        assert_eq!(state.get(1), None);
++        assert_eq!(state.get(2), Some(20));
++    }
++
++    #[test]
++    fn cached_history_document_gets_the_new_root_identity() {
++        let mut state = PaintedDocuments::default();
++        let a = state.record_scene(vec![(1, 10)]);
++        state.did_paint(a);
++        let b = state.record_scene(vec![(1, 20)]);
++        state.did_paint(b);
++        let restored_a = state.record_scene(vec![(1, 10)]);
++        assert_ne!(restored_a, a);
++        assert_eq!(state.get(1), Some(20));
++        state.did_paint(restored_a);
++        assert_eq!(state.get(1), Some(10));
++        state.did_paint(restored_a);
++        assert_eq!(state.get(1), Some(10));
++    }
++
++    #[test]
++    fn failed_missing_or_unknown_frame_clears_the_old_acknowledgment() {
++        let mut state = PaintedDocuments::default();
++        let a = state.record_scene(vec![(1, 10)]);
++        state.did_paint(a);
++        state.clear_paint();
++        assert_eq!(state.get(1), None);
++        state.did_paint(a);
++        state.did_paint(None);
++        assert_eq!(state.get(1), None);
++        state.did_paint(a);
++        state.did_paint(Some(0));
++        assert_eq!(state.get(1), None);
++    }
++
++    #[test]
++    fn superseded_and_evicted_frames_never_inherit_current_documents() {
++        let mut state = PaintedDocuments::default();
++        let old = state.record_scene(vec![(1, 10)]);
++        let mut latest = None;
++        for document in 20..20 + MAX_SCENES {
++            latest = state.record_scene(vec![(1, document)]);
++        }
++        state.did_paint(old);
++        assert_eq!(state.get(1), None);
++        state.did_paint(latest);
++        assert_eq!(state.get(1), Some(19 + MAX_SCENES));
++        state.did_paint(old);
++        assert_eq!(state.get(1), None);
++    }
++
++    #[test]
++    fn exhausted_epochs_do_not_wrap_or_alias_a_previous_root() {
++        let mut state = PaintedDocuments::default();
++        let old = state.record_scene(vec![(1, 10)]);
++        state.did_paint(old);
++        state.next_epoch = u32::MAX - 1;
++        assert_eq!(state.record_scene(vec![(1, 20)]), None);
++        assert_eq!(state.get(1), None);
++        state.did_paint(old);
++        assert_eq!(state.get(1), None);
++        assert_eq!(state.record_scene(vec![(1, 30)]), None);
++    }
++}
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::{Cell, LazyCell};
++use std::cell::{Cell, LazyCell, RefCell};
+ use std::collections::hash_map::Entry;
+ use std::rc::Rc;
+ use std::sync::Arc;
+@@ -59,6 +59,7 @@
+ 
+ use crate::Paint;
+ use crate::paint::{RepaintReason, WebRenderDebugOption};
++use crate::painted_document::PaintedDocuments;
+ use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
+ use crate::render_notifier::RenderNotifier;
+ use crate::screenshot::ScreenshotTaker;
+@@ -88,6 +89,9 @@
+ 
+     /// Tracks whether or not the view needs to be repainted.
+     pub(crate) needs_repaint: Cell<RepaintReason>,
++
++    /// Root-scene snapshots, identified by the exact rendered wrapper epoch.
++    painted_documents: RefCell<PaintedDocuments<WebViewId, PipelineId>>,
+ 
+     /// The number of frames pending to receive from WebRender.
+     pub(crate) pending_frames: Cell<usize>,
+@@ -298,6 +302,7 @@
+                 (*timer_refresh_driver).clone(),
+             ),
+             property_binding_key_counter: Default::default(),
++            painted_documents: RefCell::new(PaintedDocuments::default()),
+         };
+         painter.assert_gl_framebuffer_complete();
+         painter.clear_background();
+@@ -413,9 +418,14 @@
+         let refresh_driver = self.refresh_driver.clone();
+         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
+ 
+-        if let Err(error) = self.rendering_context.make_current() {
+-            error!("Failed to make the rendering context current: {error:?}");
+-        }
++        self.painted_documents.borrow_mut().clear_paint();
++        let current = match self.rendering_context.make_current() {
++            Ok(()) => true,
++            Err(error) => {
++                error!("Failed to make the rendering context current: {error:?}");
++                false
++            }
++        };
+         self.assert_no_gl_error();
+ 
+         self.rendering_context.prepare_for_rendering();
+@@ -434,7 +444,18 @@
+                 self.clear_background();
+                 if let Some(renderer) = self.webrender_renderer.as_mut() {
+                     let size = self.rendering_context.size2d().to_i32();
+-                    renderer.render(size, 0 /* buffer_age */).ok();
++                    if let Ok(result) = renderer.render(size, 0 /* buffer_age */) {
++                        if current {
++                            let epoch = result
++                                .rendered_root
++                                .filter(|root| {
++                                    root.document_id == self.webrender_document &&
++                                        root.pipeline_id == WebRenderPipelineId(0, 1)
++                                })
++                                .map(|root| root.epoch.0);
++                            self.painted_documents.borrow_mut().did_paint(epoch);
++                        }
++                    }
+                 }
+             }
+         );
+@@ -449,6 +470,10 @@
+ 
+         self.screenshot_taker.maybe_take_screenshots(self);
+         self.send_pending_paint_metrics_messages_after_composite();
++    }
++
++    pub(crate) fn painted_document(&self, webview_id: WebViewId) -> Option<PipelineId> {
++        self.painted_documents.borrow().get(webview_id)
+     }
+ 
+     fn clear_background(&self) {
+@@ -733,10 +758,15 @@
+ 
+         let built_display_list = builder.end();
+ 
+-        // NB: We are always passing 0 as the epoch here, but this doesn't seem to
+-        // be an issue. WebRender will still update the scene and generate a new
+-        // frame even though the epoch hasn't changed.
+-        transaction.set_display_list(WebRenderEpoch(0), built_display_list);
++        let documents = self
++            .webview_renderers
++            .values()
++            .filter_map(|view| (!view.hidden()).then_some((view.id, view.root_pipeline_id?)))
++            .collect();
++        // This wrapper, not mere presence of a content pipeline/epoch, determines
++        // which documents are visible in the actual selected WebRender frame.
++        let epoch = self.painted_documents.borrow_mut().record_scene(documents);
++        transaction.set_display_list(WebRenderEpoch(epoch.unwrap_or(0)), built_display_list);
+         self.update_transaction_with_all_scroll_offsets(transaction);
+         self.add_dynamic_properties_to_transaction(transaction);
+     }
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -123,7 +123,7 @@
+ pub use crate::servo_delegate::{ServoDelegate, ServoError};
+ pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType};
+ pub use crate::user_content_manager::UserContentManager;
+-pub use crate::webview::{WebView, WebViewBuilder};
++pub use crate::webview::{WebView, WebViewBuilder, WebViewDocumentId};
+ pub use crate::webview_delegate::{
+     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,
+     ColorPicker, ConfirmDialog, ContextMenu, CreateNewWebViewRequest, EmbedderControl, FilePicker,
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -923,9 +923,10 @@
+                 webview_id,
+                 new_back_forward_list,
+                 current_list_index,
++                document_id,
+             ) => {
+                 if let Some(webview) = self.get_webview_handle(webview_id) {
+-                    webview.set_history(new_back_forward_list, current_list_index);
++                    webview.set_history(new_back_forward_list, current_list_index, document_id);
+                 }
+             },
+             ConstellationToEmbedderMsg::Panic(webview_id, reason, backtrace) => {
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -24,7 +24,7 @@
+ use paint_api::rendering_context::RenderingContext;
+ use servo_base::Epoch;
+ use servo_base::generic_channel::GenericSender;
+-use servo_base::id::WebViewId;
++use servo_base::id::{PipelineId, WebViewId};
+ use servo_config::pref;
+ use servo_constellation_traits::{
+     EmbedderToConstellationMessage, HistoryTraversalSource, SessionHistoryTraversalRequest,
+@@ -86,6 +86,12 @@
+ #[derive(Clone)]
+ pub struct WebView(Rc<RefCell<WebViewInner>>);
+ 
++/// An opaque identity for a committed top-level document. Same-document URL
++/// changes keep this identity; cached history traversal restores the selected
++/// document's identity. It does not describe a URL, origin, or pending load.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct WebViewDocumentId(PipelineId);
++
+ impl PartialEq for WebView {
+     fn eq(&self, other: &Self) -> bool {
+         self.inner().id == other.inner().id
+@@ -143,6 +149,9 @@
+ 
+     /// The current index in the back / forward list.
+     back_forward_list_index: usize,
++
++    /// Updated atomically with history, before notifying the embedder of its URL.
++    committed_document: Option<WebViewDocumentId>,
+ }
+ 
+ impl Drop for WebViewInner {
+@@ -199,6 +208,7 @@
+             cursor: Cursor::Pointer,
+             back_forward_list: Default::default(),
+             back_forward_list_index: 0,
++            committed_document: None,
+             user_content_manager: builder.user_content_manager.clone(),
+         })));
+ 
+@@ -744,6 +754,25 @@
+         self.servo().paint().render(self.id());
+     }
+ 
++    /// Identity committed with the current URL/history, including before its
++    /// first frame has reached the renderer. This changes before URL callbacks.
++    pub fn committed_document(&self) -> Option<WebViewDocumentId> {
++        self.inner().committed_document
++    }
++
++    /// Document contained in this WebView's portion of the most recent successful
++    /// paint into its RenderingContext. Query immediately after `paint()`, and
++    /// compare with `committed_document()` before associating readback with a URL.
++    /// Shared contexts acknowledge only WebViews visible in the rendered scene.
++    /// None means no identified frame, an unavailable/evicted scene identity, or
++    /// the most recent paint failed. This does not wait for resource loading.
++    pub fn painted_document(&self) -> Option<WebViewDocumentId> {
++        self.servo()
++            .paint()
++            .painted_document(self.id())
++            .map(WebViewDocumentId)
++    }
++
+     /// Get the [`UserContentManager`] associated with this [`WebView`].
+     pub fn user_content_manager(&self) -> Option<Rc<UserContentManager>> {
+         self.inner().user_content_manager.clone()
+@@ -790,9 +819,15 @@
+             .request_screenshot(self.id(), rect, Box::new(callback));
+     }
+ 
+-    pub(crate) fn set_history(self, new_back_forward_list: Vec<ServoUrl>, new_index: usize) {
++    pub(crate) fn set_history(
++        self,
++        new_back_forward_list: Vec<ServoUrl>,
++        new_index: usize,
++        document_id: PipelineId,
++    ) {
+         {
+             let mut inner_mut = self.inner_mut();
++            inner_mut.committed_document = Some(WebViewDocumentId(document_id));
+             inner_mut.back_forward_list_index = new_index;
+             inner_mut.back_forward_list = new_back_forward_list
+                 .into_iter()

@@ -1,0 +1,31 @@
+--- a/src/signal/ctrl_c.rs
++++ b/src/signal/ctrl_c.rs
+@@ -14,6 +14,12 @@
+ /// Once the returned future is polled, a listener is registered. The future
+ /// will complete on the first received `ctrl-c` **after** the initial call to
+ /// either `Future::poll` or `.await`.
++///
++/// # Platform support
++///
++/// Dross has no process-wide Ctrl-C listener. This returns
++/// [`io::ErrorKind::Unsupported`]; native application shutdown uses an
++/// explicitly delegated control channel.
+ ///
+ /// # Caveats
+ ///
+@@ -57,6 +63,13 @@
+ /// });
+ /// ```
+ pub async fn ctrl_c() -> io::Result<()> {
+-    os_impl::ctrl_c()?.recv().await;
+-    Ok(())
++    #[cfg(target_os = "dross")]
++    {
++        Err(io::Error::new(io::ErrorKind::Unsupported, "Ctrl-C notifications are unavailable"))
++    }
++    #[cfg(not(target_os = "dross"))]
++    {
++        os_impl::ctrl_c()?.recv().await;
++        Ok(())
++    }
+ }

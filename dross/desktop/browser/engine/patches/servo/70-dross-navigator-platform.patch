@@ -1,0 +1,15 @@
+--- a/components/script/dom/navigator/navigatorinfo.rs
++++ b/components/script/dom/navigator/navigatorinfo.rs
+@@ -39,6 +39,12 @@
+     DOMString::from_static("Mozilla")
+ }
+ 
++#[expect(non_snake_case)]
++#[cfg(target_os = "dross")]
++pub(crate) fn Platform() -> DOMString {
++    DOMString::from_static("Dross")
++}
++
+ #[expect(non_snake_case)]
+ #[cfg(target_os = "windows")]
+ pub(crate) fn Platform() -> DOMString {

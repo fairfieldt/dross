@@ -1,0 +1,53 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -6,6 +6,7 @@
+     "components/xpath",
+     "ffi/capi",
+     "ports/servoshell",
++    "ports/oscar",
+     "tests/capi",
+     "tests/unit/*",
+ ]
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -957,9 +957,14 @@
+ 
+ impl Drop for ServoInner {
+     fn drop(&mut self) {
+-        self.constellation_proxy
+-            .send(EmbedderToConstellationMessage::Exit);
+-        self.shutdown_state.set(ShutdownState::ShuttingDown);
++        if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
++            return;
++        }
++        if self.shutdown_state.get() == ShutdownState::NotShuttingDown {
++            self.constellation_proxy
++                .send(EmbedderToConstellationMessage::Exit);
++            self.shutdown_state.set(ShutdownState::ShuttingDown);
++        }
+         while self.spin_event_loop() {
+             std::thread::sleep(Duration::from_micros(500));
+         }
+@@ -1166,6 +1171,22 @@
+         self.0.spin_event_loop();
+     }
+ 
++    /// Begin asynchronous engine shutdown. Keep spinning the event loop until
++    /// `shutdown_state()` reports `FinishedShuttingDown`, then release Servo.
++    pub fn start_shutting_down(&self) {
++        if self.0.shutdown_state.get() == ShutdownState::NotShuttingDown {
++            self.0.shutdown_state.set(ShutdownState::ShuttingDown);
++            self.0.constellation_proxy
++                .send(EmbedderToConstellationMessage::Exit);
++        }
++    }
++
++    /// Return engine shutdown progress so embedders can bound their event loop
++    /// while still processing native window events and reporting failures.
++    pub fn shutdown_state(&self) -> ShutdownState {
++        self.0.shutdown_state.get()
++    }
++
+     pub fn setup_logging(&self) {
+         let constellation_chan = self.0.constellation_proxy.sender();
+         let env = env_logger::Env::default();

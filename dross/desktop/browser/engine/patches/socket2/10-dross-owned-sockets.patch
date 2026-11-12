@@ -1,0 +1,146 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -61,11 +61,11 @@
+ #![doc(test(attr(deny(warnings))))]
+ 
+ use std::fmt;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ use std::io::IoSlice;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ use std::marker::PhantomData;
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ use std::mem;
+ use std::mem::MaybeUninit;
+ use std::net::SocketAddr;
+@@ -172,8 +172,11 @@
+     };
+ }
+ 
++#[cfg_attr(target_os = "dross", path = "sys/dross/sockaddr.rs")]
+ mod sockaddr;
++#[cfg_attr(target_os = "dross", path = "sys/dross/socket.rs")]
+ mod socket;
++#[cfg_attr(target_os = "dross", path = "sys/dross/sockref.rs")]
+ mod sockref;
+ 
+ #[cfg_attr(
+@@ -181,14 +184,17 @@
+     path = "sys/unix.rs"
+ )]
+ #[cfg_attr(windows, path = "sys/windows.rs")]
++#[cfg_attr(target_os = "dross", path = "sys/dross/mod.rs")]
+ mod sys;
+ 
+-#[cfg(not(any(windows, unix, all(target_os = "wasi", not(target_env = "p1")))))]
++#[cfg(not(any(target_os = "dross", windows, unix, all(target_os = "wasi", not(target_env = "p1")))))]
+ compile_error!("Socket2 doesn't support the compile target");
+ 
+ use sys::c_int;
+ 
+-pub use sockaddr::{sa_family_t, socklen_t, SockAddr, SockAddrStorage};
++pub use sockaddr::{sa_family_t, socklen_t, SockAddr};
++#[cfg(not(target_os = "dross"))]
++pub use sockaddr::SockAddrStorage;
+ #[cfg(not(any(
+     target_os = "haiku",
+     target_os = "illumos",
+@@ -379,11 +385,11 @@
+ /// Flags for incoming messages.
+ ///
+ /// Flags provide additional information about incoming messages.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ #[derive(Copy, Clone, Eq, PartialEq)]
+ pub struct RecvFlags(c_int);
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ impl RecvFlags {
+     /// Check if the message contains a truncated datagram.
+     ///
+@@ -526,6 +532,7 @@
+     /// Some platforms specify this value in seconds, so sub-second
+     /// specifications may be omitted.
+     #[cfg(any(
++        target_os = "dross",
+         target_os = "android",
+         target_os = "dragonfly",
+         target_os = "emscripten",
+@@ -558,6 +565,7 @@
+     #[cfg(all(
+         feature = "all",
+         any(
++            target_os = "dross",
+             target_os = "android",
+             target_os = "dragonfly",
+             target_os = "emscripten",
+@@ -589,7 +597,7 @@
+ ///
+ /// This wraps `msghdr` on Unix and `WSAMSG` on Windows. Also see [`MsgHdrMut`]
+ /// for the variant used by `recvmsg(2)`.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ #[repr(transparent)]
+ pub struct MsgHdr<'addr, 'bufs, 'control> {
+     inner: sys::msghdr,
+@@ -597,7 +605,7 @@
+     _lifetimes: PhantomData<(&'addr SockAddr, &'bufs IoSlice<'bufs>, &'control [u8])>,
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ impl<'addr, 'bufs, 'control> MsgHdr<'addr, 'bufs, 'control> {
+     /// Create a new `MsgHdr` with all empty/zero fields.
+     #[allow(clippy::new_without_default)]
+@@ -647,21 +655,21 @@
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ impl<'name, 'bufs, 'control> fmt::Debug for MsgHdr<'name, 'bufs, 'control> {
+     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+         "MsgHdr".fmt(fmt)
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ unsafe impl Send for MsgHdr<'_, '_, '_> {}
+ 
+ /// Configuration of a `recvmsg(2)` system call.
+ ///
+ /// This wraps `msghdr` on Unix and `WSAMSG` on Windows. Also see [`MsgHdr`] for
+ /// the variant used by `sendmsg(2)`.
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ #[repr(transparent)]
+ pub struct MsgHdrMut<'addr, 'bufs, 'control> {
+     inner: sys::msghdr,
+@@ -673,7 +681,7 @@
+     )>,
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ impl<'addr, 'bufs, 'control> MsgHdrMut<'addr, 'bufs, 'control> {
+     /// Create a new `MsgHdrMut` with all empty/zero fields.
+     #[allow(clippy::new_without_default)]
+@@ -728,12 +736,12 @@
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ impl<'name, 'bufs, 'control> fmt::Debug for MsgHdrMut<'name, 'bufs, 'control> {
+     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+         "MsgHdrMut".fmt(fmt)
+     }
+ }
+ 
+-#[cfg(not(any(target_os = "redox", target_os = "wasi", target_os = "horizon")))]
++#[cfg(not(any(target_os = "dross", target_os = "redox", target_os = "wasi", target_os = "horizon")))]
+ unsafe impl Send for MsgHdrMut<'_, '_, '_> {}
