@@ -24,12 +24,16 @@ def module(name, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source-commit', default=PIN,
+                        help='production Git commit to export; defaults to the immutable restart proposal')
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--cases', nargs='+', choices=CASES, default=CASES)
     parser.add_argument('--cpus', nargs='+', type=int, choices=[1, 4], default=[1, 4])
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[4]
+    production_commit = subprocess.check_output(
+        ['git', 'rev-parse', '--verify', args.source_commit + '^{commit}'], cwd=repo, text=True).strip()
     work, evidence = args.work.resolve(), args.evidence.resolve()
     if not work.is_relative_to(repo/'target'):
         parser.error('work must be under this checkout target/')
@@ -38,12 +42,12 @@ def main():
     source = work/'projection'
     if not source.exists():
         source.mkdir()
-        child = subprocess.Popen(['git', 'archive', PIN, 'dross', 'driver'], cwd=repo, stdout=subprocess.PIPE)
+        child = subprocess.Popen(['git', 'archive', production_commit, 'dross', 'driver'], cwd=repo, stdout=subprocess.PIPE)
         with tarfile.open(fileobj=child.stdout, mode='r|') as archive:
             archive.extractall(source, filter='data')
         if child.wait(): raise RuntimeError('git archive failed')
     # Verify the whole projection against immutable Git, including init sources.
-    listing = subprocess.check_output(['git', 'ls-tree', '-rz', PIN, 'dross', 'driver'], cwd=repo)
+    listing = subprocess.check_output(['git', 'ls-tree', '-rz', production_commit, 'dross', 'driver'], cwd=repo)
     identities = {}
     for entry in listing.split(b'\0'):
         if not entry: continue
@@ -71,7 +75,7 @@ panic="abort"
 debug=0
 ''')
     (crate/'build.rs').write_text(f'''fn main() {{ println!("cargo:rustc-link-arg=-T{source/'dross/user/user.ld'}"); }}\n''')
-    manifest = {'production_commit': PIN, 'production_sources': identities,
+    manifest = {'production_commit': production_commit, 'production_sources': identities,
                 'fixture_sha256':sha(fixture), 'runner_sha256':sha(Path(__file__)),
                 'production_source_changes': [], 'physical_eligible':False, 'hardware_actions':0,
                 'synthetic_inputs': {

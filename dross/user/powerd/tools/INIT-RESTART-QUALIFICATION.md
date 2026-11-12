@@ -3,7 +3,11 @@
 `check-init-restart.py` tests immutable power proposal
 `ed45229b92585cfcc6634ee1b7a44a930bdffe38`. It exports that commit's `dross/`
 and `driver/` into one task-owned directory under `target/`, checks every file
-against its Git blob, and builds without modifying production source. It never
+against its Git blob, and builds without modifying production source.
+For an integration candidate, pass `--source-commit FULL_COMMIT_SHA` to export
+and verify that candidate instead. The manifest records the resolved commit.
+`--cases` and `--cpus` select focused integration checks; they do not replace
+the full proposal qualification above. It never
 reads another checkout's build output or uses a root production/index mutation.
 
 The unmodified production init binary runs as a child of the CPU observer, using
