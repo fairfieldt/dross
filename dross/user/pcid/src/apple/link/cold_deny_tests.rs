@@ -163,11 +163,13 @@ fn static_init_seed_requires_exactly_one_factory_without_duplicate_annotations_o
 fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
     assert_eq!(mode(None, 1, 0), Some(Mode::RetainedMap));
     assert_eq!(mode(Some("cold-deny"), 0, 1), Some(Mode::ColdDeny));
-    for value in [None, Some("cold-deny"), Some("force"), Some("retained-map")] {
+    assert_eq!(mode(Some("cold-topology"),0,1),Some(Mode::ColdTopology));
+    for value in [None, Some("cold-deny"), Some("cold-topology"), Some("force"), Some("retained-map")] {
         for dma in 0..3 {
             for deny in 0..3 {
                 if (value, dma, deny) == (None, 1, 0)
                     || (value, dma, deny) == (Some("cold-deny"), 0, 1)
+                    || (value, dma, deny) == (Some("cold-topology"), 0, 1)
                 {
                     continue;
                 }
@@ -178,7 +180,7 @@ fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
 }
 
 #[test]
-fn dormant_topology_caller_binds_epoch_and_clock_without_deadline_operand() {
+fn topology_caller_binds_epoch_original_deadline_clock_and_single_attempt() {
     let (mut caller,log)=model(false);
     assert_eq!(caller.topology(10,1000),Err(Error::AccessDenied));
     caller.begin(1000,10).unwrap();
@@ -186,4 +188,84 @@ fn dormant_topology_caller_binds_epoch_and_clock_without_deadline_operand() {
     assert_eq!(log.borrow().last(),Some(&[abi::TOPOLOGY,1,0,0,100]));
     assert!(caller.topology(101,1000).is_err());
     assert!(caller.topology(99,100).is_err());
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum TopologyEvent{Clock(u64),Begin(u64,u64),Check,Topology(u64,u64)}
+struct TopologyHardware{
+    clocks:alloc::collections::VecDeque<u64>,
+    events:Vec<TopologyEvent>,
+    topology_result:Result<u64,Error>,
+}
+impl Hardware for TopologyHardware{
+    fn cold_now(&mut self)->u64{
+        let now=self.clocks.pop_front().expect("unexpected user clock read");
+        self.events.push(TopologyEvent::Clock(now));now
+    }
+    fn begin(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        self.events.push(TopologyEvent::Begin(deadline,floor));Ok(20)
+    }
+    fn check(&mut self)->Result<u64,Error>{self.events.push(TopologyEvent::Check);Ok(30)}
+    fn topology(&mut self,deadline:u64,floor:u64)->Result<u64,Error>{
+        self.events.push(TopologyEvent::Topology(deadline,floor));self.topology_result
+    }
+}
+fn topology_engine(clocks:&[u64],result:Result<u64,Error>)->Engine<TopologyHardware>{
+    Engine::new(TopologyHardware{clocks:clocks.iter().copied().collect(),events:Vec::new(),topology_result:result})
+}
+#[test]
+fn topology_engine_continues_begin_check_once_with_original_budget_before_diagnostics(){
+    let mut e=topology_engine(&[10,21,31,40,101],Ok(100));
+    e.begin_cold_deny(1000).unwrap();
+    assert_eq!(e.qualify_cold_topology(1000),Ok(1));
+    assert_eq!(e.phase(),Phase::ColdTopologyQualified);
+    assert_eq!(e.clock.last,Some(101));
+    assert_eq!(e.deadline,Some(1000));
+    let expected=alloc::vec![TopologyEvent::Clock(10),TopologyEvent::Begin(1000,10),TopologyEvent::Clock(21),
+        TopologyEvent::Check,TopologyEvent::Clock(31),TopologyEvent::Clock(40),TopologyEvent::Topology(1000,40),TopologyEvent::Clock(101)];
+    assert_eq!(e.cold_custody().events,expected);
+    assert!(e.qualify_cold_topology(1000).is_err());
+    assert!(e.begin_cold_deny(2000).is_err());
+    assert_eq!(e.cold_custody().events,expected);
+}
+#[test]
+fn topology_engine_clock_and_transport_failures_remain_retained_without_retry_or_later_clock(){
+    for (clocks,result,expected) in [
+        (&[10,21,31,20][..],Ok(100),Fault::Clock),
+        (&[10,21,31,40][..],Ok(39),Fault::Clock),
+        (&[10,21,31,40][..],Ok(1000),Fault::Deadline),
+        (&[10,21,31,40,99][..],Ok(100),Fault::Clock),
+        (&[10,21,31,40,1000][..],Ok(100),Fault::Deadline),
+        (&[10,21,31,40][..],Err(Error::TimedOut),Fault::Transport),
+    ]{
+        let mut e=topology_engine(clocks,result);e.begin_cold_deny(1000).unwrap();
+        let failed=e.qualify_cold_topology(1000).unwrap_err();
+        assert_eq!(failed.fault,expected);assert!(failed.retained);
+        assert_eq!(e.phase(),Phase::ColdTopologyObserving);
+        let events=e.cold_custody().events.clone();
+        assert!(e.qualify_cold_topology(1000).is_err());
+        assert_eq!(e.cold_custody().events,events);
+        assert_eq!(e.deadline,Some(1000));
+    }
+}
+#[test]
+fn topology_engine_rejects_fresh_phase_and_budget_renewal_without_access(){
+    let mut e=topology_engine(&[10,21,31],Ok(100));
+    assert!(e.qualify_cold_topology(1000).is_err());assert!(e.cold_custody().events.is_empty());
+    e.begin_cold_deny(1000).unwrap();
+    let before=e.cold_custody().events.clone();
+    assert_eq!(e.qualify_cold_topology(1001).unwrap_err().fault,Fault::Deadline);
+    assert!(e.qualify_cold_topology(1000).is_err());
+    assert_eq!(e.cold_custody().events,before);
+}
+#[test]
+fn topology_caller_mismatched_deadline_never_reaches_syscall_and_failure_never_retries(){
+    for fail in [false,true]{
+        let (mut c,log)=model(fail);let _=c.begin(1000,10);
+        assert!(c.topology(100,1001).is_err());assert_eq!(log.borrow().len(),1);
+        let _=c.topology(100,1000);assert_eq!(log.borrow().len(),2);
+        assert_eq!(c.topology(100,1000),Err(Error::Busy));assert_eq!(log.borrow().len(),2);
+        let _=c.topology_word(0x10003);
+        assert_eq!(log.borrow().last(),Some(&[abi::TOPOLOGY_WORD,1,0,0x10003,0]));
+    }
 }

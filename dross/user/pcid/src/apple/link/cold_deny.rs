@@ -6,11 +6,13 @@ use dross_abi::{Error, pcie_cold_deny as abi};
 pub enum Mode {
     RetainedMap,
     ColdDeny,
+    ColdTopology,
 }
 pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
     match (value, dma, deny) {
         (None, 1, 0) => Some(Mode::RetainedMap),
         (Some("cold-deny"), 0, 1) => Some(Mode::ColdDeny),
+        (Some("cold-topology"), 0, 1) => Some(Mode::ColdTopology),
         _ => None,
     }
 }
@@ -97,6 +99,8 @@ pub struct Caller<C: Calls> {
     calls: C,
     attempted: bool,
     epoch: Option<u64>,
+    deadline: Option<u64>,
+    topology_attempted: bool,
 }
 impl<C: Calls> Caller<C> {
     pub fn new(factory: C::Factory, mut calls: C) -> Result<Self, Error> {
@@ -108,6 +112,8 @@ impl<C: Calls> Caller<C> {
             calls,
             attempted: false,
             epoch: None,
+            deadline: None,
+            topology_attempted: false,
         })
     }
     fn request(
@@ -125,6 +131,7 @@ impl<C: Calls> Caller<C> {
             return Err(Error::Busy);
         }
         self.attempted = true;
+        self.deadline = Some(deadline);
         // Even failed BEGIN is one-use. Epoch1 permits cached diagnostics only.
         self.epoch = Some(abi::EPOCH);
         let watermark = self.request(abi::BEGIN, 0, deadline, 0, floor)?;
@@ -136,10 +143,14 @@ impl<C: Calls> Caller<C> {
     pub fn check(&mut self) -> Result<u64, Error> {
         self.request(abi::CHECK, self.epoch.ok_or(Error::AccessDenied)?, 0, 0, 0)
     }
-    /// Dormant typed continuation. The caller must merge the returned watermark
-    /// before any clock read, hardware access or publication.
+    /// One fixed continuation, retaining the original epoch and deadline.
+    /// Merge the returned watermark before any clock read or publication.
     pub fn topology(&mut self, floor:u64, deadline:u64)->Result<u64,Error>{
-        let watermark=self.request(abi::TOPOLOGY,self.epoch.ok_or(Error::AccessDenied)?,0,0,floor)?;
+        let epoch=self.epoch.ok_or(Error::AccessDenied)?;
+        if self.deadline!=Some(deadline) || floor>=deadline { return Err(Error::AccessDenied); }
+        if self.topology_attempted { return Err(Error::Busy); }
+        self.topology_attempted=true;
+        let watermark=self.request(abi::TOPOLOGY,epoch,0,0,floor)?;
         if watermark<floor || watermark>=deadline { return Err(Error::AccessDenied); }
         Ok(watermark)
     }
@@ -178,6 +189,7 @@ pub trait Hardware {
     fn cold_now(&mut self) -> u64;
     fn begin(&mut self, deadline: u64, floor: u64) -> Result<u64, Error>;
     fn check(&mut self) -> Result<u64, Error>;
+    fn topology(&mut self, _deadline:u64, _floor:u64)->Result<u64,Error>{Err(Error::NotSupported)}
 }
 impl<C: Calls> Hardware for Caller<C> {
     fn cold_now(&mut self) -> u64 {
@@ -188,6 +200,9 @@ impl<C: Calls> Hardware for Caller<C> {
     }
     fn check(&mut self) -> Result<u64, Error> {
         self.check()
+    }
+    fn topology(&mut self, deadline:u64, floor:u64)->Result<u64,Error>{
+        self.topology(floor,deadline)
     }
 }
 impl<H: Hardware> Engine<H> {
@@ -232,6 +247,22 @@ impl<H: Hardware> Engine<H> {
             retained: self.retained,
             last_port: self.last_port,
         })
+    }
+    /// Continue immediately after BEGIN/CHECK, before cached diagnostics.
+    /// Failed attempts remain retained and cannot retry or renew the budget.
+    pub fn qualify_cold_topology(&mut self, original_deadline:u64)->Result<u64,Failure>{
+        let result=(||{
+            if self.phase!=Phase::ColdDenyRetained { return Err(Fault::Reused); }
+            self.phase=Phase::ColdTopologyObserving;
+            if self.deadline!=Some(original_deadline){return Err(Fault::Deadline)}
+            let floor=self.clock.observe(self.hardware.cold_now(),original_deadline)?;
+            let watermark=self.hardware.topology(original_deadline,floor).map_err(|_|Fault::Transport)?;
+            self.clock.observe(watermark,original_deadline)?;
+            self.clock.observe(self.hardware.cold_now(),original_deadline)?;
+            self.phase=Phase::ColdTopologyQualified;
+            Ok(abi::EPOCH)
+        })();
+        result.map_err(|fault|Failure{phase:self.phase,fault,retained:self.retained,last_port:self.last_port})
     }
     /// Mutable diagnostic custody; no method can convert this into a Domain.
     pub fn cold_custody(&mut self) -> &mut H {
