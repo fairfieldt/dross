@@ -1,5 +1,5 @@
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const MAX_CPUS: usize = 64;
 /// Pages of each CPU's panic stack, where a fatal kernel exception is reported from.
 pub const PANIC_STACK_PAGES: usize = 16;
@@ -18,6 +18,9 @@ pub struct PerCpu {
     pub index: u32,
     /// MPIDR_EL1's affinity fields, packed Aff3.Aff2.Aff1.Aff0.
     pub hw_id: u32,
+    /// Local I/F-masked guarded-window/urgent-handler lifetime. Exception entry
+    /// reads this before any synchronous fatal formatting or stack descent.
+    pub cutoff_active: AtomicBool,
     pub sched: crate::sched::Cpu,
 }
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -51,6 +54,21 @@ pub fn index() -> u32 {
     }
     if p == 0 { 0 } else { this().index }
 }
+
+/// Local only, with I/F masked. Preserve an enclosing guarded window when an
+/// urgent handler marks its own lifetime. No lock or allocator participates.
+#[inline(always)]
+pub(crate) fn cutoff_enter() -> bool {
+    let active = &this().cutoff_active;
+    let saved = active.load(Ordering::Relaxed);
+    active.store(true, Ordering::Relaxed);
+    saved
+}
+#[inline(always)]
+pub(crate) fn cutoff_restore(saved: bool) {
+    this().cutoff_active.store(saved, Ordering::Relaxed);
+}
+
 pub fn get(i: usize) -> Option<&'static PerCpu> {
     let p = CPUS.get(i)?.load(Ordering::Acquire);
     (p != 0).then(|| unsafe { &*(p as *const PerCpu) })
@@ -85,6 +103,7 @@ pub fn prepare(index: u32, affinity: u32, stack: crate::arch::StackBounds) -> &'
             idle_stack: stack,
             index,
             hw_id: affinity,
+            cutoff_active: AtomicBool::new(false),
             // Avoid a large runtime constructor frame on the bootstrap/AP stacks.
             sched: const { crate::sched::Cpu::new() },
         });

@@ -16,6 +16,13 @@ pub mod cpu {
     pub fn set(n: u32) {
         CPU.with(|v| v.set(n))
     }
+    pub fn cutoff_enter() -> bool {
+        crate::CUTOFF_ACTIVE.swap(true, ::core::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn cutoff_restore(saved: bool) {
+        assert_ne!(crate::DAIF.load(::core::sync::atomic::Ordering::Acquire) & 0x40, 0);
+        crate::CUTOFF_ACTIVE.store(saved, ::core::sync::atomic::Ordering::Relaxed);
+    }
     #[derive(Debug)]
     pub struct TerminalStop;
     pub fn halt_forever() -> ! {
@@ -158,6 +165,7 @@ pub mod generic_timer {
     }
 }
 pub static APPLE: AtomicBool = AtomicBool::new(true);
+pub static CUTOFF_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static DAIF: AtomicU64 = AtomicU64::new(0xc0);
 pub static STACK_SP: AtomicU64 = AtomicU64::new(8192);
 pub static STACK_LIMIT: AtomicU64 = AtomicU64::new(4096);

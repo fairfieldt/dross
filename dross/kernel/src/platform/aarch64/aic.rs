@@ -154,6 +154,8 @@ pub fn dispatch_fiq_urgent() {
     dispatch_fiq_inner(true)
 }
 fn dispatch_fiq_inner(urgent: bool) {
+    // Preserve an enclosing guarded window across the complete urgent body.
+    let previous = urgent.then(crate::cpu::cutoff_enter);
     // Deep-window delivery is CPU0 only. Terminal failures cannot format a
     // panic or acquire ordinary locks held by the interrupted kernel work.
     if urgent && crate::cpu::index() != 0 {
@@ -187,6 +189,7 @@ fn dispatch_fiq_inner(urgent: bool) {
         handled,
         "unhandled Apple FIQ: IPI {ipi:#x}, virtual timer {timer:#x}"
     );
+    if let Some(previous) = previous { crate::cpu::cutoff_restore(previous); }
 }
 
 pub fn send_ipi(affinity: u32, sgi: u64) {

@@ -21,6 +21,7 @@ pub struct Frame {
 const _: () = assert!(size_of::<Frame>() == 288);
 global_asm!(
     include_str!("trap.S"),
+    CUTOFF_ACTIVE = const core::mem::offset_of!(crate::cpu::PerCpu, cutoff_active),
     PANIC_STACK = const core::mem::offset_of!(crate::cpu::PerCpu, panic_stack),
     PANIC_STACK_BYTES = const crate::cpu::PANIC_STACK_PAGES * 4096,
     STACK_LIMIT = const core::mem::offset_of!(crate::cpu::PerCpu, stack) + core::mem::offset_of!(crate::arch::StackBounds, limit),
