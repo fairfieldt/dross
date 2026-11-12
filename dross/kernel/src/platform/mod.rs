@@ -29,6 +29,18 @@ pub fn device_translation_invalidate(scope: u64) -> Result<(), dross_abi::Error>
     #[cfg(not(target_arch = "aarch64"))]
     { let _ = scope; Err(dross_abi::Error::NotSupported) }
 }
+/// Around a CPU's halt in the idle loop, for platform CPU performance states.
+pub fn cpu_idle(enter: bool) {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::idle(enter);
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = enter;
+}
+/// From the scheduler's timer interrupt, for platform CPU performance states.
+pub fn cpu_tick() {
+    #[cfg(target_arch = "aarch64")]
+    crate::board::cpufreq::tick();
+}
 /// Monotonic counter ticks. Units are converted by `time`, never assumed to be CPU cycles.
 pub fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
