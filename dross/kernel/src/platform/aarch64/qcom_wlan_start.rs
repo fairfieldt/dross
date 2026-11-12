@@ -126,6 +126,49 @@ fn report_fail(stage: Stage, e: Error, started: u64, seen: &Seen, engine: Option
     crate::println!("wlan-start: FAIL stage={stage:?} {e:?} t={}ms", crate::time::now_ns().saturating_sub(started) / 1_000_000);
     e
 }
+/// The discovery failure path's compact FirmwareObserved lines, for a modem-side
+/// refusal during WLAN start.
+fn modem_lines(f: &wcn3990::discovery::firmware::FirmwareObserved) {
+    crate::println!("qcom-wlfw: fail-stage={} glink={:?}", f.failure_stage, f.last_glink);
+    if let Some(p) = f.last_parsed_packet {
+        crate::println!(
+            "qcom-wlfw: qrtr{} {}:{} ->{}:{} n={} qmi={:?}",
+            p.kind,
+            p.source.node,
+            p.source.port,
+            p.destination.node,
+            p.destination.port,
+            p.bytes,
+            p.qmi
+        );
+    }
+    let files = f.files_diagnostic;
+    crate::println!(
+        "qcom-wlfw: files={} failed={} expectedR={:?} RF={:?} refused-alloc={:?} iovec={:x?}",
+        files.stage,
+        files.failed,
+        files.expected_rmtfs,
+        files.expected_rfsa,
+        files.refused_alloc,
+        files.iovec
+    );
+    if let Some(r) = files.request {
+        crate::println!("qcom-wlfw: attempt{} {}:{} n={} qmi={:?}", r.local, r.peer.node, r.peer.port, r.bytes, r.header);
+    }
+    crate::println!("qcom-wlfw: tftp req={} rej={} done={} last={:?}", f.requests, f.rejected, f.finished, f.last_request);
+}
+/// Receive descriptors whose address word changed, and oversize drops.
+fn ce_lines(engine: &Engine) {
+    let c = engine.counters;
+    if c.address_rewritten != 0 || c.oversize != 0 {
+        crate::println!(
+            "wlan-ce: rewritten={} first={:02x?} oversize={}",
+            c.address_rewritten,
+            c.first_rewritten.unwrap_or_default(),
+            c.oversize
+        );
+    }
+}
 fn mac(m: [u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
@@ -192,17 +235,22 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     let mut chunks: Vec<wmi::Chunk> = Vec::new();
     let mut chunk_memory = ManuallyDrop::new(Vec::new());
     let mut wmi_pending: Option<Vec<u8>> = None;
+    // The step in flight, named on failure; set before each fallible call.
+    let mut at: &'static str = "start";
     let result = (|| -> Result<wmi::Ready, Error> {
         for _ in 0..1_000_000 {
             let now = crate::time::now_ns();
             if now >= end {
                 return Err(Error::TimedOut);
             }
+            at = "guard";
             guard.verify_deadline(now, guard.deadline())?;
+            at = "modem-live";
             live(&mut backend.owned, process)?;
             // Keep the modem's RMTFS/RFSA/TFTP service going.
             {
                 let inner = &mut *backend.owned;
+                at = "glink-refresh";
                 inner.glink.as_mut().ok_or(Error::Busy)?.refresh_rx(&inner.smem).map_err(convert)?;
             }
             runtime.doorbell.rearm();
@@ -215,6 +263,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 rfsa: &inner.rfsa,
                 file_deadline: None,
             };
+            at = "modem-serve";
             inner.protocol.poll(&mut edge).map_err(convert)?;
             drop(edge);
             // CE interrupts: count, clear copy-complete status, re-enable.
@@ -227,11 +276,17 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 }
             }
             for ce in [0, 3] {
+                at = "ce-send-done";
                 engine.completed_sends(&mut mmio, &mut arena, ce).map_err(convert)?;
             }
             for ce in Engine::receive_pipes() {
+                at = "ce-receive";
                 while let Some(bytes) = engine.receive(&mut mmio, &mut arena, ce).map_err(convert)? {
                     seen.rx[ce] += 1;
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    at = "htc-receive";
                     if ce == 5 {
                         seen.htt += 1;
                         continue;
@@ -248,6 +303,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                         Err(e) => return Err(convert(e)),
                     };
                     if htc.wmi.is_some_and(|w| w.eid == frame.eid) {
+                        at = "wmi-event";
                         let (id, body) = wmi::event(&frame.payload).map_err(convert)?;
                         seen.wmi_events += 1;
                         seen.last_event = id;
@@ -293,6 +349,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                     }
                 }
             }
+            at = "htc-send";
             while let Some(out) = htc.next().map_err(convert)? {
                 engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
             }
@@ -308,6 +365,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 }
             }
             if mmio.stray || arena.fault {
+                at = if mmio.stray { "mmio-scope" } else { "arena" };
                 return Err(Error::OutOfRange);
             }
             let next = match (htc.stage(), service.is_some(), wmi_pending.is_some()) {
@@ -338,6 +396,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 }
                 stage = next;
             }
+            at = "wait";
             super::super::wait_before_poll(crate::time::now_ns() / 1000 + 1000, end, crate::time::now_ns).map_err(mss_error)?;
         }
         Err(Error::TimedOut)
@@ -362,6 +421,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 seen.htt,
                 seen.wmi_events
             );
+            ce_lines(&engine);
             guard.complete_after_healthy_operation()?;
             crate::println!(
                 "wlan-start: PASS WMI_READY t={}ms",
@@ -370,6 +430,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             Ok(u64::from(ready.status))
         }
         Err(e) => {
+            crate::println!("wlan-start: failed at {at}");
+            ce_lines(&engine);
+            if matches!(at, "modem-serve" | "glink-refresh") {
+                modem_lines(&runtime.protocol.firmware_observed());
+            }
             if seen.rx.iter().any(|n| *n != 0) {
                 let per: Vec<String> = seen.rx.iter().map(|n| format!("{n}")).collect();
                 crate::println!("wlan-start: rx per CE {}", per.join(","));

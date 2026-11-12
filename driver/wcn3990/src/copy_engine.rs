@@ -101,6 +101,12 @@ pub struct Counters {
     pub send_done: u32,
     pub received: u32,
     pub posted: u32,
+    /// Completed receive descriptors whose address word no longer names the
+    /// posted buffer (Linux never reads it back), and the first such descriptor.
+    pub address_rewritten: u32,
+    pub first_rewritten: Option<[u8; 16]>,
+    /// Completions longer than the buffer: ath10k warns and drops them.
+    pub oversize: u32,
 }
 pub struct Engine {
     pipes: Vec<Pipe>,
@@ -347,24 +353,38 @@ impl Engine {
         let Some(buffer) = ring.buffers[slot] else {
             return Ok(None);
         };
+        // _ath10k_ce_completed_recv_next_nolock_64 reads only nbytes; zero means
+        // the descriptor is not done yet (DRRI may move first).
         let mut desc = [0; DESC];
         arena.read(ring.offset + slot * DESC, &mut desc);
-        let address = arena.iova() + buffer as u64;
-        let Some(done) = ce::completed_receive(&desc, address, capacity as u16)? else {
+        let length = u16::from_le_bytes([desc[8], desc[9]]) as usize;
+        if length == 0 {
             return Ok(None);
-        };
+        }
+        let posted = arena.iova() + buffer as u64;
+        if u64::from_le_bytes(desc[..8].try_into().map_err(|_| Error::Length)?) & (ce::ADDRESS_LIMIT - 1) != posted {
+            self.counters.address_rewritten += 1;
+            self.counters.first_rewritten.get_or_insert(desc);
+        }
         arena.write(ring.offset + slot * DESC + 8, &[0, 0]);
         ring.buffers[slot] = None;
         ring.sw_index = (ring.sw_index + 1) & ring.mask();
-        let mut data = vec![0; done.length as usize];
-        arena.read(buffer, &mut data);
-        self.counters.received += 1;
+        // ath10k_snoc_process_rx_cb: a completion longer than the buffer is dropped.
+        let data = if length > capacity {
+            self.counters.oversize += 1;
+            None
+        } else {
+            let mut data = vec![0; length];
+            arena.read(buffer, &mut data);
+            self.counters.received += 1;
+            Some(data)
+        };
         if self.post_one(r, arena, id, buffer)? {
             self.counters.posted += 1;
         } else {
             self.pipes[id].spare.push(buffer);
         }
-        Ok(Some(data))
+        Ok(Some(data.unwrap_or_default()))
     }
     /// ath10k_ce_per_engine_service: clear copy-complete and watermark status.
     pub fn clear_interrupt<R: Registers>(&self, r: &mut R, id: usize) {
@@ -488,15 +508,34 @@ mod tests {
         m.write(buffer, b"hello");
         m.write(ring.offset + 8, &5u16.to_le_bytes());
         assert_eq!(e.receive(&mut r, &mut m, 2).unwrap().as_deref(), Some(&b"hello"[..]));
-        let after = e.pipes[2].dest.as_ref().unwrap();
+        let after = e.pipes[2].dest.as_ref().unwrap().clone();
         assert_eq!((after.sw_index, after.write_index), (1, 17));
         assert_eq!(after.buffers[16], Some(buffer));
         assert_eq!(r.values[&(regs::ce(2) + regs::DST_WR_INDEX)], 17);
-        // A descriptor naming another address is refused, not consumed.
+        // Like Linux, completion is nbytes only: a rewritten address word is
+        // consumed from the slot's own buffer and recorded for the console.
         let slot = after.offset + DESC;
-        m.write(slot, &0x1234u64.to_le_bytes());
+        let second = after.buffers[1].unwrap();
+        m.write(second, b"abcd");
+        let rewritten = (1u64 << 63) | 0x1234;
+        m.write(slot, &rewritten.to_le_bytes());
         m.write(slot + 8, &4u16.to_le_bytes());
-        assert_eq!(e.receive(&mut r, &mut m, 2), Err(Error::Correlation));
+        assert_eq!(e.receive(&mut r, &mut m, 2).unwrap().as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(e.counters.address_rewritten, 1);
+        assert_eq!(e.counters.first_rewritten.unwrap()[..8], rewritten.to_le_bytes());
+        // Flag bits above the 35-bit address are not a rewrite.
+        let slot = after.offset + 2 * DESC;
+        let third = IOVA + after.buffers[2].unwrap() as u64;
+        m.write(slot, &((1u64 << 40) | third).to_le_bytes());
+        m.write(slot + 8, &1u16.to_le_bytes());
+        assert!(e.receive(&mut r, &mut m, 2).unwrap().is_some());
+        assert_eq!(e.counters.address_rewritten, 1);
+        // Oversize completions are dropped (empty frame) and the buffer re-posted.
+        let slot = after.offset + 3 * DESC;
+        m.write(slot + 8, &4000u16.to_le_bytes());
+        assert_eq!(e.receive(&mut r, &mut m, 2).unwrap().as_deref(), Some(&[][..]));
+        assert_eq!((e.counters.oversize, e.counters.received), (1, 3));
+        assert_eq!(e.pipes[2].dest.as_ref().unwrap().write_index, 20);
     }
     #[test]
     fn send_uses_ddr_read_index_and_the_shadow_write_index() {
