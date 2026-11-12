@@ -19,10 +19,10 @@ sys.path.insert(0, str(ROOT / 'rv64'))
 from module import compact
 from pack import pack
 
-PROGRAMS = ['init', 'apple-watchdog', 'apple-smc', 'powerd']
+PROGRAMS = ['init', 'apple-watchdog', 'apple-smc', 'powerd', 'power-cpuload']
 
 
-def configuration(action, button=False):
+def configuration(action, button=False, load=False):
     smc = ('native apple-smc @resource/apple-smc-mailbox=mailbox %mailbox-base=$apple-smc-mailbox-base '
            '%mailbox-size=$apple-smc-mailbox-size @resource/apple-smc-sram=sram %sram-base=$apple-smc-sram-base '
            '%sram-size=$apple-smc-sram-size @smc=gpio @smcpower=power @smcready=ready '
@@ -43,7 +43,8 @@ def configuration(action, button=False):
         '%base=$apple-watchdog-base %hz=$apple-watchdog-hz %seconds=$apple-watchdog-seconds',
         smc, 'require smcready 5000 7265616479',
         power, 'require powerready 5000 7265616479',
-        'require sessiondone 90000000 646f6e65',
+        # The fixed load runs instead of a session; the loader's 60 s watchdog bounds it.
+        'native-check power-cpuload 0' if load else 'require sessiondone 90000000 646f6e65',
         end, '']) + '\n'
 
 
@@ -51,6 +52,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--action', choices=['reboot', 'poweroff', 'kernel'], required=True,
                         help='kernel: the existing watchdog path, as a control')
+    parser.add_argument('--load', action='store_true',
+                        help='run power-cpuload instead of a session (run.py --runtime 0); time to m1n1 measures it')
     parser.add_argument('--button', action='store_true', help='a power-button press also ends the session')
     parser.add_argument('--out', type=Path, required=True, help='new directory under this checkout target/')
     args = parser.parse_args()
@@ -64,14 +67,14 @@ def main():
         subprocess.run(command, cwd=ROOT, check=True, env={**os.environ, **(env or {})})
 
     run(['cargo', 'build', '--locked', '--offline', '--release', '--target', 'aarch64-unknown-none',
-         *[a for p in PROGRAMS for a in ('-p', p)]])
+         *[a for p in PROGRAMS if p != 'power-cpuload' for a in ('-p', p)]])
     modules = {}
     for name in PROGRAMS:
         path = out / 'modules' / name
         path.write_bytes(compact((target / 'aarch64-unknown-none/release' / name).read_bytes()))
         modules[name] = path
     conf = out / 'init.conf'
-    conf.write_text(configuration(args.action, args.button))
+    conf.write_text(configuration(args.action, args.button, args.load))
     modules['init.conf'] = conf
     pack(out / 'desktop.bundle', sorted(modules.items()), include_entropy=False)
     run(['cargo', 'build', '--locked', '--offline', '--release', '--config', 'profile.release.debug=0',
@@ -82,7 +85,7 @@ def main():
     record = {
         'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True)),
-        'action': args.action, 'button': args.button, 'init_conf': conf.read_text(),
+        'action': args.action, 'button': args.button, 'load': args.load, 'init_conf': conf.read_text(),
         'files': {p.name: sha(p) for p in [out / 'kernel.Image', out / 'desktop.bundle', *modules.values()]},
     }
     (out / 'image.json').write_text(json.dumps(record, indent=2) + '\n')

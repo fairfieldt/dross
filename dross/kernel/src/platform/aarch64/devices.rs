@@ -82,6 +82,7 @@ fn direct_resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Ent
     crate::iommu::pcie_resources(fdt,text,handles);
     super::pcie_link::resources(fdt, text, handles);
     super::watchdog::resources(fdt, text, handles);
+    super::cpufreq::init(fdt);
     super::gpu::resources(fdt, text, handles);
     let firmware_display = if let Some(fb) = super::board::framebuffer(fdt) {
         let page = fb.base & !4095;

@@ -100,11 +100,16 @@ pub struct Service {
     control: Option<Handle>,
     backend: Native,
     engine: Engine,
+    chosen: Option<Action>,
 }
 impl Service {
     pub fn new(control: Handle, smc: Handle) -> Result<Self, Error> {
         check_channel(control)?;
-        Ok(Self { control: Some(control), backend: Native::new(smc)?, engine: Engine::new() })
+        Ok(Self { control: Some(control), backend: Native::new(smc)?, engine: Engine::new(), chosen: None })
+    }
+    /// The user's choice from the desktop, which replaces init's configured action.
+    pub fn choose(&mut self, action: Action) {
+        self.chosen = Some(action);
     }
     /// After a request, powerd sends nothing more to the platform owner.
     pub const fn taken(&self) -> bool {
@@ -132,7 +137,7 @@ impl Service {
             self.control = None;
             return;
         };
-        let status = self.engine.run(&mut self.backend, action, request);
+        let status = self.engine.run(&mut self.backend, self.chosen.unwrap_or(action), request);
         receipt(format_args!("powerd: {action:?} status={status:?}"));
         let _ = sys::channel_write(channel, &Reply { status, epoch: request.epoch }.encode(action.route()), &[]);
     }
