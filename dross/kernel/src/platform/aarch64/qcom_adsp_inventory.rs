@@ -106,8 +106,30 @@ pub(super) fn acquire(authority: &Resource) -> Result<Pending, Error> {
     // No power registry/AOP lock is retained while acquiring shared SMEM lock3.
     let mapping = Arc::new(smem_readonly::map(&platform.admission, || verify(&guard)).map_err(fault)?);
     REGISTRY.lock().mapping = Some(mapping.clone());
-    let mut observation = super::qcom_mss_smem::adsp_inventory(&mapping, || verify(&guard)).map_err(|error| {
-        crate::println!("qcom-adsp-inventory: locked host0/2 metadata refused {error:?}"); fault(error)
+    let mut diagnostic = model::Diagnostic::default();
+    let mut observation = super::qcom_mss_smem::adsp_inventory_diagnosed(&mapping, || verify(&guard), &mut diagnostic).map_err(|error| {
+        // Helper has already dropped the actual lock and checked its release
+        // receipt. These are cached values only; no diagnostic MMIO follows.
+        crate::println!("adsp-ro: {error:?} {:?} at={:x}+{:x} words={} hdr={} read={} rel={}",
+            diagnostic.phase, diagnostic.offset, diagnostic.length, diagnostic.words,
+            diagnostic.headers, diagnostic.captured, diagnostic.released);
+        crate::println!("adsp-ro: part={:x}+{:x} line={} low={:x} high={:x}",
+            diagnostic.partition, diagnostic.size, diagnostic.cacheline, diagnostic.low, diagnostic.high);
+        crate::println!("adsp-ro: toc={} index={} entry={:x}+{:x} hosts={}/{} flags={:x}",
+            diagnostic.toc_count, diagnostic.toc_index, diagnostic.entry_offset, diagnostic.entry_size,
+            diagnostic.entry_hosts.0, diagnostic.entry_hosts.1, diagnostic.entry_flags);
+        crate::println!("adsp-ro: last-header {:08x?}", diagnostic.header);
+        // The private CMDDB copy was parsed before mapping/locking. Print only
+        // fixed metadata words after release; this is not a success report.
+        for (name, command) in model::wire::COMMAND_NAMES.into_iter().zip(commands) {
+            let name = core::str::from_utf8(name).unwrap_or("?");
+            let words: [u32; 8] = core::array::from_fn(|index|
+                u32::from_le_bytes(command.auxiliary[index * 4..index * 4 + 4].try_into().unwrap()));
+            crate::println!("adsp-ro: {name} {:08x} k{} n{} {:08x?}",
+                command.address, command.kind, command.auxiliary_len, &words[..4]);
+            if command.auxiliary_len > 16 { crate::println!("adsp-ro: {name} aux16 {:08x?}", &words[4..]); }
+        }
+        fault(error)
     })?;
     verify(&guard).map_err(fault)?;
     observation.commands = commands;

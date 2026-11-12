@@ -147,3 +147,35 @@ fn actual_singleton_headers_only_release_receipt_and_failures() {
     assert!(!READS.lock().contains(&f.headers[512])); assert!(!LOCAL_LOCK.load(Ordering::Acquire));
     reset(0, false);
 }
+
+#[test]
+fn cached_diagnostics_preserve_exact_reads_and_locate_refusal() {
+    use super::super::qcom_adsp_inventory_model::{Diagnostic, Phase};
+    reset(0, false); let mut fixture = Fixture::new(false); let map = fixture.mapping();
+    let original = adsp_inventory(&map, || Ok(())).unwrap();
+    let expected = READS.lock().clone(); let lock_writes = HARDWARE.lock().writes.clone();
+    reset(0, false); let mut diagnostic = Diagnostic::default();
+    assert_eq!(adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic).unwrap(), original);
+    assert_eq!(*READS.lock(), expected); assert_eq!(HARDWARE.lock().writes, lock_writes);
+    assert_eq!(diagnostic.phase, Phase::Complete); assert!(diagnostic.released);
+    assert_eq!(diagnostic.words * 4, original.captured_bytes);
+
+    // The strict existing unrelated-entry bound remains unchanged. Cached
+    // diagnostics identify it without reading any selected partition header.
+    reset(0, false); fixture.word(0x1ff000 + 32 + 4, u32::MAX);
+    let mut diagnostic = Diagnostic::default();
+    assert!(matches!(adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic), Err(dross_abi::Error::OutOfRange)));
+    assert_eq!(diagnostic.phase, Phase::Isolation);
+    assert_eq!((diagnostic.toc_count, diagnostic.toc_index), (2, 0));
+    assert_eq!((diagnostic.entry_offset, diagnostic.entry_size, diagnostic.entry_hosts), (0xb9000, u32::MAX as usize, (0,1)));
+    assert_eq!((diagnostic.partition, diagnostic.size), (0x40000, 0x70000));
+    assert_eq!((diagnostic.words, diagnostic.headers, diagnostic.captured), (1076,0,4304));
+    assert!(diagnostic.released);
+    assert_eq!(*READS.lock(), (0..208).step_by(4).chain((0x1ff000..0x200000).step_by(4)).collect::<Vec<_>>());
+
+    reset(0, true); let mut fixture = Fixture::new(false); let map = fixture.mapping();
+    let mut diagnostic = Diagnostic::default();
+    assert!(matches!(adsp_inventory_diagnosed(&map, || Ok(()), &mut diagnostic), Err(dross_abi::Error::Busy)));
+    assert_eq!(diagnostic.phase, Phase::LockRelease); assert!(!diagnostic.released);
+    assert!(LOCAL_LOCK.load(Ordering::Acquire)); reset(0, false);
+}

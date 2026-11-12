@@ -494,20 +494,30 @@ impl<V: Fn() -> Result<(), dross_abi::Error>> super::qcom_adsp_inventory_model::
         self.mapping.read(offset).map_err(|_| dross_abi::Error::InvalidArgs)
     }
 }
+#[cfg(test)]
 pub(super) fn adsp_inventory(
     readonly: &crate::paging::smem_readonly::Mapping,
     verify: impl Fn() -> Result<(), dross_abi::Error>,
 ) -> Result<super::qcom_adsp_inventory_model::wire::Snapshot, dross_abi::Error> {
+    adsp_inventory_diagnosed(readonly, verify, &mut super::qcom_adsp_inventory_model::Diagnostic::default())
+}
+pub(super) fn adsp_inventory_diagnosed(
+    readonly: &crate::paging::smem_readonly::Mapping,
+    verify: impl Fn() -> Result<(), dross_abi::Error>,
+    diagnostic: &mut super::qcom_adsp_inventory_model::Diagnostic,
+) -> Result<super::qcom_adsp_inventory_model::wire::Snapshot, dross_abi::Error> {
     verify()?;
+    diagnostic.phase = super::qcom_adsp_inventory_model::Phase::Lock;
     let mapping = Arc::new(Mapping { base: readonly.base() });
     // This is the actual existing singleton/hardware owner, not a second
     // lock token or a read-only parser pretending it owns allocation metadata.
     let lock = Lock::take(mapping.clone()).map_err(|_| dross_abi::Error::Busy)?;
     let released = lock.released.clone();
-    let result = super::qcom_adsp_inventory_model::capture(&mut AdspReadOnly { mapping, verify: &verify });
+    let result = super::qcom_adsp_inventory_model::capture(&mut AdspReadOnly { mapping, verify: &verify }, diagnostic);
     drop(lock);
-    if !released.load(Ordering::Acquire) { return Err(dross_abi::Error::Busy); }
-    verify()?;
+    diagnostic.released = released.load(Ordering::Acquire);
+    if !diagnostic.released { diagnostic.phase = super::qcom_adsp_inventory_model::Phase::LockRelease; return Err(dross_abi::Error::Busy); }
+    if let Err(error) = verify() { diagnostic.phase = super::qcom_adsp_inventory_model::Phase::AfterRelease; return Err(error); }
     result
 }
 
