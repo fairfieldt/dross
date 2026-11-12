@@ -83,6 +83,17 @@ def main():
         env={'RUSTFLAGS':flags,'DROSS_A64_INIT':str(modules/'init')}
         run(cohort,args+['--target-dir',target],env=env)
         elf=target/'aarch64-unknown-none-softfloat/release/dross';(prefix/'kernel.elf').write_bytes(elf.read_bytes());(prefix/'kernel.Image').write_bytes(q.flatten(elf.read_bytes()))
+        kernel_deps={}
+        dep=elf.with_suffix('.d');tokens=shlex.split(dep.read_text().split('\n\n',1)[0].replace('\\\n',' ').split(': ',1)[1])
+        for token in tokens:
+            f=Path(token);f=(REPO/'dross'/f if not f.is_absolute()else f).resolve()
+            if not f.is_file():continue
+            if '/worktrees/'in str(f):assert f.is_relative_to(REPO)or f.is_relative_to(common_git),str(f)
+            h=q.sha(f)
+            if f.is_relative_to(REPO)and str(f.relative_to(REPO))in sources:assert sources[str(f.relative_to(REPO))]==h
+            kernel_deps[str(f)]=h
+        assert kernel_deps.get(str(modules/'init'))==q.digest(parts['init'])
+        record.setdefault('kernel_depinfo',{})[cohort]=kernel_deps
         fingerprints=list((target/'aarch64-unknown-none-softfloat/release/.fingerprint').glob('dross-*/bin-dross.json'));assert len(fingerprints)==1
         fingerprint=json.loads(fingerprints[0].read_text());assert json.loads(fingerprint['features'])==features
         image=(prefix/'kernel.Image').read_bytes();assert(q.MARKER in image)==bool(features)and q.NORMAL in image and q.RESTART not in image and image.count(parts['init'])==1
