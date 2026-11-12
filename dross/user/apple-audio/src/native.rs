@@ -359,6 +359,169 @@ impl Owner {
             "audio: inventory ended; outputs unavailable, resources retained; no stop or protection proof"
         );
     }
+    /// Codec identification inside the kernel's one muted-init window. AP88 is
+    /// raised only by the kernel, which cuts it at the deadline; this owner never
+    /// revokes early, so the run also observes the kernel cutoff. NCO, MCA and
+    /// ADMAC stay unpowered: without a serial clock the amplifiers stay silent.
+    pub fn muted_inventory(&mut self, descriptor: Handle) {
+        use dross_abi::audio_cutoff as op;
+        let d = match Bootstrap::read(descriptor) {
+            Ok(d) if d.value("profile") == Some("j413-ap88-muted-init-v1") => d,
+            other => {
+                dross_rt::println!("audio-muted: wrong cutoff descriptor {:?}", other.err());
+                return;
+            }
+        };
+        let Some(cutoff) = d.handle("cutoff") else {
+            dross_rt::println!("audio-muted: descriptor has no cutoff");
+            return;
+        };
+        match info(cutoff) {
+            Ok(i) if i[5] == op::NATIVE_MUTED_INIT_SCOPE => {}
+            other => {
+                dross_rt::println!("audio-muted: cutoff scope refused {other:?}");
+                return;
+            }
+        }
+        let epoch = match sys::audio_cutoff_claim(cutoff) {
+            Ok(e) => e,
+            Err(e) => {
+                dross_rt::println!("audio-muted: CLAIM failed {e:?}");
+                return;
+            }
+        };
+        let show = |label: &str, epoch: u64| match sys::audio_cutoff_query(cutoff, epoch) {
+            Ok(s) => dross_rt::println!(
+                "audio-muted: {label} phase={} error={} flags={:#x} high_at={} deadline={} cut_deadline={} cut_start={} cut_done={} cut_reason={} writes={}/{}",
+                s.phase,
+                s.error,
+                s.flags,
+                s.armed_ns,
+                s.armed_deadline_ns,
+                s.last_deadline_ns,
+                s.low_started_ns,
+                s.low_completed_ns,
+                s.reserved[0],
+                s.low_writes,
+                s.high_writes
+            ),
+            Err(e) => dross_rt::println!("audio-muted: {label} QUERY failed {e:?}"),
+        };
+        show("claimed", epoch);
+        // Shutdown still low: power and inspect both controllers first so the
+        // high window holds only pin checks and codec reads.
+        for index in 0..2 {
+            let bus = self.controllers[index].bus();
+            let domain = if bus == Bus::I2c1 {
+                apple_pmgr::Domain::I2c1
+            } else {
+                apple_pmgr::Domain::I2c3
+            };
+            match self.power.ensure_on(domain, sys::after_ms(500)) {
+                Ok(state) if pins::stable_gpio_state(state.raw, state.uncertain) => {}
+                other => {
+                    dross_rt::println!("audio-muted: {bus:?} power unavailable {other:?}");
+                    return;
+                }
+            }
+            match self.controllers[index].inspect() {
+                Ok(s) => dross_rt::println!("audio-muted: {bus:?} preflight {s:?}"),
+                Err(e) => {
+                    dross_rt::println!("audio-muted: {bus:?} inspect failed {e:?}");
+                    return;
+                }
+            }
+        }
+        match self.pin_snapshot() {
+            Ok(p) if p.raw[4] & 1 == 0 => {
+                dross_rt::println!("audio-muted: before window pins={:x?}", p.raw)
+            }
+            other => {
+                dross_rt::println!("audio-muted: shutdown not observed low {other:?}");
+                return;
+            }
+        }
+        let requested = sys::clock();
+        let deadline = match sys::audio_cutoff_begin(cutoff, epoch) {
+            Ok(d) => d,
+            Err(e) => {
+                dross_rt::println!("audio-muted: BEGIN_MUTED_INIT failed {e:?}");
+                show("begin-failed", epoch);
+                return;
+            }
+        };
+        let high = sys::clock();
+        dross_rt::println!(
+            "audio-muted: window requested={requested} returned={high} deadline={deadline} budget_ns={}",
+            deadline.saturating_sub(high)
+        );
+        sleep(2);
+        let pins = match self.pin_snapshot() {
+            Ok(p) => p,
+            Err(()) => {
+                dross_rt::println!("audio-muted: pin snapshot unavailable in window");
+                return self.await_cutoff(cutoff, epoch, deadline, &show);
+            }
+        };
+        dross_rt::println!(
+            "audio-muted: in window +{}ns pins={:x?}",
+            sys::clock() - high,
+            pins.raw
+        );
+        for index in 0..2 {
+            let bus = self.controllers[index].bus();
+            let ready = match pins.validate(bus) {
+                Ok(r) => r,
+                Err(e) => {
+                    dross_rt::println!("audio-muted: {bus:?} pin prerequisite {e:?}");
+                    continue;
+                }
+            };
+            if let Err(e) = self.controllers[index].initialize(ready) {
+                dross_rt::println!("audio-muted: {bus:?} initialization failed {e:?}");
+                continue;
+            }
+            for address in bus.addresses() {
+                let result = probe::codec(&mut self.controllers[index], address);
+                dross_rt::println!(
+                    "audio-muted: +{}ns {bus:?} codec {address:#04x} {result:x?}",
+                    sys::clock() - high
+                );
+                if self.controllers[index].poisoned() {
+                    break;
+                }
+            }
+        }
+        dross_rt::println!("audio-muted: reads done +{}ns", sys::clock() - high);
+        self.await_cutoff(cutoff, epoch, deadline, &show)
+    }
+    /// Watch AP88 through the read-only pin view until the kernel's deadline
+    /// cut drives it low. REVOKE only if it is still high 50 ms past due.
+    fn await_cutoff(&mut self, cutoff: Handle, epoch: u64, deadline: u64, show: &dyn Fn(&str, u64)) {
+        let shutdown = self.pinctrl_view + 4 * pins::SHUTDOWN_PIN as u64;
+        let limit = deadline.saturating_add(50_000_000);
+        loop {
+            io::device_fence();
+            let raw = io::read32(shutdown);
+            io::device_fence();
+            let now = sys::clock();
+            if raw & 1 == 0 {
+                dross_rt::println!(
+                    "audio-muted: AP88 observed low at {now} ({}ns after deadline) raw={raw:#x}",
+                    now as i64 - deadline as i64
+                );
+                break;
+            }
+            if now > limit {
+                dross_rt::println!("audio-muted: CUTOFF FAIL AP88 still high raw={raw:#x}; REVOKE");
+                let r = sys::audio_cutoff_revoke(cutoff, epoch);
+                dross_rt::println!("audio-muted: REVOKE {r:?}");
+                break;
+            }
+            sleep(1);
+        }
+        show("after", epoch);
+    }
     pub fn retain(self) -> ! {
         let _retained = self;
         loop {

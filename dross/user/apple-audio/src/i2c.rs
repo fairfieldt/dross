@@ -32,7 +32,12 @@ const RX_NOT_EMPTY: u32 = 1 << 19;
 const CONTROLLER_TIMEOUT: u32 = 1 << 6;
 const BAD_FIFO: u32 =
     RX_NOT_EMPTY | JAM_DETECTED | PERIPHERAL_TIMEOUT | CONTROLLER_TIMEOUT | NACK | ARBITRATION_LOST;
-const KNOWN_STATUS: u32 = BAD_FIFO | BUSY | ENDED | JAMMED | TX_EMPTY;
+/// m1n1 cf37927d proxyclient/m1n1/hw/i2c.py SMSTA: STE (bit8, slave TX FIFO
+/// empty), DCO/DDO (bits2/1, direct clock/data line state). Both hallow
+/// controllers read idle 0x10106 before and after reset; Linux's
+/// pasemi_smb_clear writes the observed word back unchanged, as `read_inner` does.
+const LINE_STATE: u32 = (1 << 8) | (1 << 2) | (1 << 1);
+const KNOWN_STATUS: u32 = BAD_FIFO | BUSY | ENDED | JAMMED | TX_EMPTY | LINE_STATE;
 const ENABLE: u32 = 1 << 11;
 const FIFO_CLEAR_UNJAM: u32 = (1 << 10) | (1 << 9) | (1 << 8);
 const DIVIDER: u32 = crate::REF_CLOCK_HZ.div_ceil(16 * crate::BUS_CLOCK_HZ);
