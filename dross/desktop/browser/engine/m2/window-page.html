@@ -20,11 +20,11 @@ const text = document.getElementById('text');
 const marker = document.getElementById('marker');
 text.addEventListener('input', () => {
   document.title = 'Text: ' + text.value;
-  marker.style.backgroundColor = '#00ff00';
+  marker.style.backgroundColor = text.value === 'a' ? '#00ff00' : '#ff00ff';
 });
 document.getElementById('button').addEventListener('click', () => {
   document.title = 'Applied';
-  marker.style.backgroundColor = '#0000ff';
+  marker.style.backgroundColor = text.value === 'a' ? '#0000ff' : '#ff00ff';
 });
 window.addEventListener('resize', () => {
   if (innerWidth < 650) { document.title = 'Resized'; marker.style.backgroundColor = '#ffff00'; }

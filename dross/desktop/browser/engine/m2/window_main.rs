@@ -17,7 +17,7 @@ use std::time::Duration;
 use dross_rt::sys;
 use oscar_browser_shell::wake::WakeSignal;
 use oscar_browser_shell::window::BrowserWindow;
-use servo::EventLoopWaker;
+use servo::{EventLoopWaker, PrefValue, Preferences};
 use url::Url;
 
 #[derive(Clone, Default)]
