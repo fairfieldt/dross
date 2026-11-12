@@ -1004,6 +1004,70 @@ pub(super) fn start_image(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), 
     engine.kit.send(kick.endpoint(), kick.word());
     Ok(())
 }
+/// Whether a job's images may be exposed together: several, all compute.
+pub(super) fn batchable(images: &[CommandImage]) -> bool {
+    images.len() > 1
+        && images
+            .iter()
+            .all(|image| matches!(image.targets.as_slice(), [target] if target.pipe == 2))
+}
+/// Expose every image of a compute-only job with one write pointer, one
+/// notifier threshold covering all of them and one doorbell.
+pub(super) fn start_batch(engine: &mut Engine<'_>, job: &mut Job) -> Result<(), Error> {
+    let mut q = job.queue.borrow_mut();
+    let priority = q.priority;
+    let data = q.memory.as_mut().ok_or(Error::Busy)?;
+    let run = job.running.as_mut().ok_or(Error::Busy)?;
+    let layout = protocol(queue::RingLayout::new(RING_ENTRIES))?;
+    let mut memory = engine.space.borrow_mut();
+    let mut threshold = data.threshold_value;
+    for image in &run.images {
+        if !matches!(image.targets.as_slice(), [target] if target.pipe == 2) {
+            return Err(Error::InvalidArgs);
+        }
+        for entries in &image.rings {
+            let p = &data.pipes[entries.pipe];
+            let mut cursor = entries.start;
+            for pointer in &entries.pointers {
+                let offset = protocol(layout.entry_offset(cursor))?;
+                memory.write_owner(p.ring, offset, &pointer.to_le_bytes())?;
+                memory.publish_owner(p.ring, offset, 8)?;
+                cursor = protocol(layout.next(cursor))?;
+            }
+        }
+        threshold = notifier_target(threshold, image)?;
+    }
+    memory.write_owner64(data.threshold, 0, threshold)?;
+    memory.publish_owner(data.threshold, 0, 8)?;
+    data.threshold_value = threshold;
+    run.next = run.images.len() - 1;
+    run.batched = true;
+    let last = &mut run.images[run.next].targets[0];
+    last.seen = false;
+    let p = &mut data.pipes[2];
+    memory.write_owner32(p.state, 0x40, last.wptr)?;
+    memory.publish_owner(p.state, 0x40, 4)?;
+    engine.graph.queue_pipeline(
+        &mut memory,
+        crate::bootstrap::QueueKick {
+            kind: p.kind,
+            info: p.info.region()?,
+            layout,
+            priority,
+            write_pointer: last.wptr,
+            event: p.slot,
+            is_new: p.new,
+        },
+    )?;
+    p.new = false;
+    drop(memory);
+    drop(q);
+    let bell = protocol(mailbox::queue_doorbell(priority.index(), PIPE_KINDS[2]))?;
+    engine.kit.send(bell.endpoint(), bell.word());
+    let kick = mailbox::kick_firmware();
+    engine.kit.send(kick.endpoint(), kick.word());
+    Ok(())
+}
 pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish, Failure> {
     if let Some(error) = engine.failed {
         return Err(Failure::Unknown(error));
@@ -1028,6 +1092,7 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
     let mut run = Running {
         images: Vec::new(),
         next: 0,
+        batched: false,
         metadata: Metadata::default(),
         vm_use: None,
         owner_use: None,
@@ -1099,7 +1164,16 @@ pub(super) fn publish(engine: &mut Engine<'_>, job: &mut Job) -> Result<Publish,
         return Err(engine.unknown(error));
     }
     if !job.running.as_ref().unwrap().images.is_empty() {
-        if let Err(error) = start_image(engine, job) {
+        let images = &job.running.as_ref().unwrap().images;
+        // Compute commands on the one compute pipe run in ring order, so a
+        // compute-only job is exposed whole. Render commands share the queue's
+        // TVB and keep one image at a time.
+        let start = if batchable(images) {
+            start_batch
+        } else {
+            start_image
+        };
+        if let Err(error) = start(engine, job) {
             job.phase = JobPhase::Unknown;
             return Err(engine.unknown(error));
         }

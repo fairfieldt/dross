@@ -159,3 +159,27 @@ fn completed_metadata_is_pooled_within_bounds_and_the_rest_is_unmapped() {
     assert_eq!(spare.len(), 2);
     assert_eq!(large.buffers, [OwnerBuffer::detached(2, SPARE_BYTES / 2)]);
 }
+
+fn image(pipes: &[usize]) -> CommandImage {
+    CommandImage {
+        rings: Vec::new(),
+        targets: pipes
+            .iter()
+            .map(|&pipe| StageTarget {
+                pipe,
+                target: event::StampValue::from_raw(0),
+                wptr: 0,
+                seen: false,
+                last_index: 0,
+            })
+            .collect(),
+    }
+}
+#[test]
+fn only_jobs_of_several_compute_commands_are_exposed_together() {
+    assert!(encode::batchable(&[image(&[2]), image(&[2])]));
+    assert!(!encode::batchable(&[image(&[2])]));
+    assert!(!encode::batchable(&[image(&[2]), image(&[0, 1])]));
+    assert!(!encode::batchable(&[image(&[0, 1]), image(&[0, 1])]));
+    assert!(!encode::batchable(&[]));
+}

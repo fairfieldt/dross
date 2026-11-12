@@ -336,7 +336,18 @@ pub(super) fn poll(engine: &mut Engine<'_>, job: &mut Job) -> Result<JobProgress
             if !image_completed(engine, job)? {
                 return Ok(None);
             }
-            if job.running.as_ref().unwrap().next < job.running.as_ref().unwrap().images.len() {
+            if job.running.as_ref().unwrap().batched {
+                // The last image's exact stamp and read pointer cover every
+                // earlier one on the same pipe: detach them all, in order.
+                let last = job.running.as_ref().unwrap().next;
+                for index in 0..=last {
+                    job.running.as_mut().unwrap().next = index;
+                    detach_image(engine, job)?;
+                }
+                job.running.as_mut().unwrap().next = last + 1;
+            } else if job.running.as_ref().unwrap().next
+                < job.running.as_ref().unwrap().images.len()
+            {
                 detach_image(engine, job)?;
                 job.running.as_mut().unwrap().next += 1;
             }

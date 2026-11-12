@@ -308,6 +308,8 @@ struct RingEntries {
 struct Running {
     images: Vec<CommandImage>,
     next: usize,
+    /// Every image was exposed at once; `next` names the last one.
+    batched: bool,
     metadata: Metadata,
     vm_use: Option<UseLease>,
     owner_use: Option<OwnerUseLease>,
