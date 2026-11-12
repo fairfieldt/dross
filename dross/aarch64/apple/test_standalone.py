@@ -116,6 +116,22 @@ class Packaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             relocate(modules, conf, ['init'])
 
+    def test_relocated_native_inventory_and_global_pax_rejection(self):
+        modules = {'init':native_elf(), 'unixd':native_elf(), 'rootfs.tar':archive()}
+        modules.update({name:native_elf() for name in APPLE_SERVICES})
+        moved, config = relocate(modules, 'native apple-smc\n')
+        moved['init.conf'] = config.encode()
+        records = standalone.module_inventory(moved)
+        self.assertEqual(records['root:/'+PREFIX+'apple-smc']['class'], 'native-static')
+        bad = io.BytesIO()
+        with tarfile.open(fileobj=bad,mode='w',format=tarfile.PAX_FORMAT,pax_headers={'path':'alias'}) as tar:
+            info=tarfile.TarInfo('asset');info.size=1;tar.addfile(info,io.BytesIO(b'x'))
+        with self.assertRaisesRegex(ValueError,'global PAX'):
+            relocate(dict(modules, **{'rootfs.tar':bad.getvalue()}), 'native apple-smc\n')
+        moved['rootfs.tar'] = archive()
+        with self.assertRaisesRegex(ValueError,'missing relocated'):
+            standalone.module_inventory(moved)
+
     def test_native_layout(self):
         image = bytearray(64)
         image[56:60] = b'ARM\x64'

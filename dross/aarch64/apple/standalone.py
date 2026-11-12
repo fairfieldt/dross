@@ -3,6 +3,8 @@
 import argparse
 import gzip
 import hashlib
+import io
+import tarfile
 import json
 from pathlib import Path
 import struct
@@ -65,7 +67,23 @@ def module_inventory(modules):
         if len(words) >= 2 and words[0] in ('native', 'native-check') and not words[1].startswith('/'):
             if words[1] not in modules:raise ValueError('missing native module: ' + words[1])
             native.add(words[1])
-    return {name: inspect(data, native=name in native) for name, data in modules.items() if data.startswith(b'\x7fELF')}
+    records = {name: inspect(data, native=name in native) for name, data in modules.items() if data.startswith(b'\x7fELF')}
+    required = {line.split()[1].lstrip('/') for line in modules['init.conf'].decode('utf-8').splitlines()
+                if len(line.split()) >= 2 and line.split()[0] in ('native', 'native-check')
+                and line.split()[1].startswith('/usr/lib/dross/modules/')}
+    if required:
+        if 'rootfs.tar' not in modules:raise ValueError('missing relocated service archive')
+        with tarfile.open(fileobj=io.BytesIO(modules['rootfs.tar']), mode='r:') as root:
+            found = set()
+            for member in root:
+                name = member.name.removeprefix('./')
+                if name not in required:continue
+                if name in found or not member.isfile() or member.size > 64 * 1024 * 1024:
+                    raise ValueError('invalid relocated native service')
+                found.add(name)
+                records['root:/' + name] = inspect(root.extractfile(member).read())
+            if found != required:raise ValueError('missing relocated native service')
+    return records
 
 
 def payload(image, dtb, bundle):
