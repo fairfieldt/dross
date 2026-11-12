@@ -128,6 +128,9 @@ extern "C" fn boot_cpu<H: Hooks>(state: u64) -> ! {
         #[cfg(target_arch="aarch64")]
         if let Some(test) = fdt.chosen().bootargs().and_then(|args| args.split(' ')
             .find_map(|arg| arg.strip_prefix("dross.cutoff-fatal-test="))) {
+            assert!(fdt.find_node("/").is_some_and(|node| node.compatible()
+                .is_some_and(|compatible| compatible.all().any(|name| name == "linux,dummy-virt"))),
+                "cutoff fatal fixture is QEMU virt only");
             crate::irq::audit_cutoff_fault(test);
         }
     }
