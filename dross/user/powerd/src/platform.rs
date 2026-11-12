@@ -26,8 +26,9 @@ impl Event {
         }
     }
 }
-/// What powerd does about an event. A press of the power button ends the session
-/// and powers off; the lid is reported only, until there is sleep.
+/// What powerd does about an event. Releasing the power button ends the session
+/// and powers off: acting on the press turned hallow off with the button still
+/// down, which starts the Mac again. The lid is reported only, until there is sleep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Response {
     EndSession,
@@ -35,7 +36,7 @@ pub enum Response {
 }
 pub const fn respond(event: Event) -> Response {
     match event {
-        Event::PowerButton { pressed: true } => Response::EndSession,
+        Event::PowerButton { pressed: false } => Response::EndSession,
         _ => Response::Report,
     }
 }
@@ -54,9 +55,9 @@ mod tests {
         }
     }
     #[test]
-    fn only_a_press_ends_the_session() {
-        assert_eq!(respond(Event::PowerButton { pressed: true }), Response::EndSession);
-        for e in [Event::PowerButton { pressed: false }, Event::PowerHeld, Event::Lid { closed: true }, Event::Lid { closed: false }] {
+    fn only_a_release_ends_the_session() {
+        assert_eq!(respond(Event::PowerButton { pressed: false }), Response::EndSession);
+        for e in [Event::PowerButton { pressed: true }, Event::PowerHeld, Event::Lid { closed: true }, Event::Lid { closed: false }] {
             assert_eq!(respond(e), Response::Report);
         }
     }

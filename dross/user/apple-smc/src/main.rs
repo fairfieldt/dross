@@ -323,6 +323,11 @@ impl lid::Source for Smc {
 }
 impl restart::Source for Smc {
     fn pmu(&mut self, power_off: bool, deadline: u64) -> Result<(), restart::Fault> {
+        // Linux's apple_smc_enter_atomic turns notifications off before the final command.
+        io::write8(self.shared, 0);
+        io::device_fence();
+        let quiet = self.command(u32::from_be_bytes(*b"NTAP"), 0x11, 1).is_ok();
+        powerd::restart::receipt(format_args!("SMC restart: notifications off {quiet}"));
         if self.spmi == 0 {
             powerd::restart::receipt(format_args!("SMC restart: no PMU route; boot stage and shutdown flag unchanged"));
             return Ok(());

@@ -87,6 +87,7 @@ fn smc(b: Bootstrap) -> i32 {
         let events = b.handle("events").unwrap();
         sys::channel_write(events, &Event::Lid { closed: true }.encode(), &[]).unwrap();
         sys::channel_write(events, &Event::PowerButton { pressed: true }.encode(), &[]).unwrap();
+        sys::channel_write(events, &Event::PowerButton { pressed: false }.encode(), &[]).unwrap();
     }
     let mut model = Model { report };
     loop {
