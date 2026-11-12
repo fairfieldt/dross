@@ -4,10 +4,13 @@ The current owner identifies controller prerequisites only. The actual native
 inventory left AP88 low and performed no codec transfer or initialization.
 Both controllers reported revision6 and SMSTA `0x10106`; bits`0x106` are not
 admitted by the current transport. AP88 shutdown is the first blocker;
-the unknown status remains a separate blocker after it. Neither is bypassed by
-the work here. No speaker output, AP88 release, codec write or DMA is enabled.
+the unknown status remains a separate blocker after it. The
+[muted-init window](#muted-init-window) now releases AP88 for one bounded,
+kernel-cut window and admits the measured idle status; codec identification
+passes on hallow. No speaker output, codec write or DMA is enabled.
 Exact observations are in primary
-`results/apple-m2/20261110-preflight/audio-hw/native-3/acceptance.json`.
+`results/apple-m2/20261110-preflight/audio-hw/native-3/acceptance.json` and
+`audio/muted-init-native-1/acceptance.json`.
 
 The separate [controller-only gate](CONTROLLER.md) investigates host I2C reset
 while AP88 remains observed low. It sends no codec request or status
@@ -191,6 +194,39 @@ or slave mode. The T8030 QEMU model clears the whole word with W1C semantics;
 that emulator is not a hardware specification for hallow's revision6 controller.
 No low-bit clear, broader known mask, slave/direct-mode change or initialization
 is justified by this investigation alone.
+
+## Muted-init window
+
+The kernel issues a second fixed AP88 capsule, `apple-audio-muted-init`
+(scope `0x81120089`, flag `FLAG_MUTED_INIT_ONLY`). Its mode allows CLAIM,
+one `BEGIN_MUTED_INIT`, REVOKE and QUERY; RENEW is refused, and the native
+epoch is one-use, so AP88 can be high at most once per boot. The window is
+200 ms; the deadline is 195.999 ms after the request (IRQ, critical-section
+and tick budgets plus a 2 ms SDZ allowance). The kernel timer, REVOKE or
+owner loss drives AP88 low under the same Gate as the low-check. QUERY reports
+the high time, the deadline the cut served, the cut's start and checked
+readback times and its reason (`reserved[0]`: 1 expired, 2 owner lost,
+3 revoke).
+
+`apple-audio` uses the window only for codec identification. It powers and
+inspects both I2C controllers while AP88 is still low, requests the window,
+waits 2 ms, re-reads the pins, initializes each controller and reads PAGE,
+BOOK, REV_ID and PWR_CTRL from all four amplifiers. NCO, MCA and ADMAC stay
+unpowered, so the amplifiers have no serial clock and stay in software
+shutdown. It never revokes early: it watches AP88 through its read-only pin
+view until the kernel cuts it, which exercises the deadline path on hardware,
+and revokes only if AP88 is still high 50 ms after the deadline.
+
+The I2C admission now accepts the measured idle line-state bits `0x106`
+(m1n1 STE/DCO/DDO). Linux writes the observed SMSTA word back unchanged
+before each transfer, as this transport does; other unnamed bits still refuse.
+Build the boot with `dross/aarch64/apple/build-audio-muted-init.py`.
+
+Native89 on hallow: all four amplifiers return REV_ID `0x30` and PWR_CTRL
+`0x1a` (mode `0b010`, software shutdown) within 19.2 ms of AP88 going high.
+The kernel cut, unrevoked, starts 0.5µs after the deadline and reads AP88 back
+low 4.7µs after it. That bounds the latch action, not the amplifiers' physical
+shutdown; SDZ timing under playback still needs its own measurement.
 
 ## Passive NCO prerequisite
 
