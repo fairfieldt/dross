@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One private attempt. Initialization failure preserves the shared event loop.
+use crate::diagnostic::Diagnostic;
+#[cfg(feature = "native")]
+use crate::diagnostic::Site;
 use crate::{
     client::check_channel,
     engine::{Engine, Registers},
@@ -9,6 +12,9 @@ use admac_muted_plan::Fault;
 use dross_rt::{Error, Handle, sys};
 pub trait Backend<R: Registers> {
     type Owner;
+    fn diagnostic(&self, _owner: Option<&Self::Owner>) -> Diagnostic {
+        Diagnostic::default()
+    }
     fn open(&mut self, r: Request) -> Result<Self::Owner, Fault>;
     fn run(
         &mut self,
@@ -88,7 +94,16 @@ impl<B, T> Session<B, T> {
                 if let Some(r) = Request::decode(&bytes[..n], h, self.boot, sys::clock()) {
                     let (result, store, capture) =
                         self.attempt.execute(&mut self.backend, engine, r);
-                    let frame = muted::snapshot_reply(r, 1, result, store, sys::clock(), capture);
+                    let diagnostic = self.backend.diagnostic(self.attempt.owner.as_ref());
+                    let frame = muted::diagnostic_reply(
+                        r,
+                        1,
+                        result,
+                        store,
+                        sys::clock(),
+                        capture,
+                        diagnostic,
+                    );
                     if sys::channel_write(self.channel, &frame, &[]).is_err() {
                         engine.retain_muted_failure();
                     }
@@ -106,17 +121,25 @@ pub struct NativeBackend {
     pub deny: Option<Handle>,
     pub transport: Option<Handle>,
     pub boot: u64,
+    pub diagnostic: Diagnostic,
 }
 #[cfg(feature = "native")]
 impl<R: Registers> Backend<R> for NativeBackend {
     type Owner = crate::muted_native::Native;
+    fn diagnostic(&self, owner: Option<&Self::Owner>) -> Diagnostic {
+        let mut d = owner.map_or(self.diagnostic, |o| o.diagnostic());
+        d.policy = self.diagnostic.policy;
+        d
+    }
     fn open(&mut self, r: Request) -> Result<Self::Owner, Fault> {
-        crate::muted_native::Native::open(
+        self.diagnostic.site = Site::Capsules;
+        crate::muted_native::Native::open_diagnosed(
             self.deny.ok_or(Fault::Binding)?,
             self.transport.ok_or(Fault::Binding)?,
             self.boot,
             muted::SOURCE,
             r.deadline,
+            &mut self.diagnostic,
         )
     }
     fn run(
@@ -127,7 +150,14 @@ impl<R: Registers> Backend<R> for NativeBackend {
     ) -> (Result<[u32; 2], Fault>, bool, Capture) {
         let armed = owner.arm_channel(self.channel, r.session, r.deadline);
         let mut plan = admac_muted_plan::Plan::new(owner.binding, owner.before);
-        let result = armed.and_then(|_| engine.muted_probe(&mut plan, owner, r.deadline));
+        let result = armed.and_then(|_| {
+            owner.diagnostic.enter(Site::Policy);
+            engine.muted_probe(&mut plan, owner, r.deadline)
+        });
+        self.diagnostic.policy = plan.diagnostic_step;
+        if result.is_err() && owner.diagnostic.site == Site::GuardComplete {
+            owner.diagnostic.enter(Site::Policy);
+        }
         (result, plan.attempted_store, owner.capture())
     }
 }

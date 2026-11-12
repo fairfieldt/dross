@@ -2327,3 +2327,65 @@ fn committed_vm_gate_holds_an_already_prepared_other_queue_job_after_its_depende
     ids.sort_unstable();
     assert_eq!(ids, [11, 12]);
 }
+
+#[test]
+fn terminal_admission_seal_retains_published_uncertain_jobs_and_accepted_replies() {
+    for unknown in [false, true] {
+        let (mut c, mut b, admission, _, _, queue) = setup();
+        let out = sync(&mut c, &mut b, 5);
+        if unknown {
+            b.submit_decision = Some(Decision::Unknown(-5));
+        }
+        let token = enqueue(&mut c, 6, submit(queue, out), 0);
+        c.poll(&mut b, 0);
+        assert_eq!(c.active_jobs(), 1);
+        assert!(!c.ready.is_empty());
+        let jobs = c.jobs.len();
+        let replies = c.ready.len();
+        let active = c.active.len();
+        let pending = c.pending_calls();
+        let bytes = c.retained_rpc_bytes();
+        let log = b.log.clone();
+        admission.seal_terminal();
+        b.complete = true;
+        b.quiescent = true;
+        for now in [1, DRAIN_NS + 1, u64::MAX] {
+            c.poll(&mut b, now);
+        }
+        assert!(c.take_answer().is_none());
+        assert_eq!(c.finish_reply(token, true), Err(-16));
+        c.disconnect(-19);
+        assert_eq!(c.owner_release_after_quiescence(&mut b), Err(-16));
+        assert!(matches!(
+            Connection::new(&mut b, admission.clone()),
+            Err(-16)
+        ));
+        assert_eq!(
+            c.enqueue(
+                Call::direct(RequestPacket {
+                    request_id: 7,
+                    request: Request::Hello
+                }),
+                1
+            )
+            .err()
+            .unwrap()
+            .errno,
+            -16
+        );
+        assert_eq!(
+            (
+                c.jobs.len(),
+                c.ready.len(),
+                c.active.len(),
+                c.pending_calls(),
+                c.retained_rpc_bytes()
+            ),
+            (jobs, replies, active, pending, bytes)
+        );
+        assert_eq!(b.log, log);
+        assert!(b.submissions.iter().all(|p| p.load(Ordering::Acquire)));
+        assert!(!b.all_unpinned());
+        core::mem::forget((c, b)); // same retained lifetime as the sealed Broker.
+    }
+}

@@ -14,3 +14,5 @@ pub mod service;
 pub mod smc;
 pub mod supervisor;
 pub mod wire;
+
+pub mod retained;
