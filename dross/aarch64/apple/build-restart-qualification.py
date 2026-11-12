@@ -37,7 +37,7 @@ def native_elf(data):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source-commit',required=True)
-    p.add_argument('--cohort-family', choices=['ram','agx'], default='ram')
+    p.add_argument('--cohort-family', choices=['ram','agx'], default='ram', help='Build the exact RAM pair or four five-ELF AGX cohorts')
     p.add_argument('--work',type=Path,required=True)
     p.add_argument('--evidence',type=Path,required=True)
     a=p.parse_args();work=a.work.resolve();evidence=a.evidence.resolve()

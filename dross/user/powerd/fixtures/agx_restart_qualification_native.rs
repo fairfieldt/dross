@@ -317,7 +317,7 @@ fn main(boot: Handle) -> i32 {
     assert_eq!(sys::process_wait(init, 0), Err(Error::TimedOut));
     let agx_expected: &[u8] = match case {
         "held-control" | "reset-control" | "readiness-timeout" | "extra-resource"
-        | "extra-owner" | "owner-timeout" => b"A",
+        | "extra-owner" | "missing-profile" | "owner-timeout" => b"A",
         "owner-death" => b"D",
         _ => b"ACR",
     };
