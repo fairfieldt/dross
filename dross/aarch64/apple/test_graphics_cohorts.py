@@ -44,6 +44,7 @@ class Cohorts(unittest.TestCase):
             text=m.configuration(BASE,mode)
             session=next(line for line in text.splitlines() if line.startswith('native-check oscar-compositionsession '))
             self.assertIn('%mode='+mode,session)
+            self.assertNotIn('%boot-epoch=', session)
             for word in ('@seat=input','@display=display','@module/oscar-compositionload=module/client','%format=$display-format','%width=$display-width','%height=$display-height'):
                 self.assertIn(word,session)
             self.assertEqual('@+agx=factory' in session,mode!='cpu')

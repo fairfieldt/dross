@@ -51,10 +51,11 @@ def configuration(original, mode):
         else:
             image={'verify':'oscar-windowd-compute-verify','cpu':'oscar-windowd-compose-cpu','gpu':'oscar-windowd-compute'}[mode]
             factory='' if mode=='cpu' else ' @+agx=factory'
-            lines.append(f'native-check oscar-compositionsession 0 %mode={mode}{factory} @display=display @seat=input @module/{image}=module/windowd @module/oscar-compositionload=module/client %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset %boot-epoch=$boot-epoch')
+            lines.append(f'native-check oscar-compositionsession 0 %mode={mode}{factory} @display=display @seat=input @module/{image}=module/windowd @module/oscar-compositionload=module/client %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=$display-offset')
     # Never ask init to tear down an unsupported whole-owner graph after a test.
     lines.append('sleep 604800000')
     text='\n'.join(lines)+'\n'
+    assert all(not word.startswith('%boot-epoch=') for line in text.splitlines() if line.startswith(('native ', 'native-check ')) for word in line.split()), 'init supplies the epoch exactly once'
     assert '%writable=1' not in text and '\nreboot\n' not in text and 'require sessiondone' not in text
     assert text.count('native apple-agxd ') == (0 if mode=='cpu' else 1)
     assert 'native oscar-session ' not in text and 'native oscar-launcher ' not in text
