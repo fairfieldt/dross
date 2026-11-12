@@ -5,6 +5,7 @@ use crate::{
     resource::{Kind, Resource},
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+#[cfg(not(feature = "apple-restart-qualification"))]
 use dross_abi::io;
 use spin::Once;
 static REGISTERS: Once<u64> = Once::new();
@@ -49,6 +50,7 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
 }
 
 /// Return to the installed boot volume without relying on a PSCI interface Apple does not implement.
+#[cfg(not(feature = "apple-restart-qualification"))]
 pub fn reboot_if_present() {
     if let Some(base) = REGISTERS.get() {
         // A positive captured receipt distinguishes this fallback from SMC.
