@@ -2,11 +2,12 @@
 //! T8112 AICv2, timer FIQs and fast IPIs.
 // Register layout and initialization follow Linux irq-apple-aic.c, copyright The Asahi Linux Contributors:
 // https://github.com/torvalds/linux/blob/067c5c24cef23d913b67eaaf71ae67e7169a6620/drivers/irqchip/irq-apple-aic.c
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::arch::asm;
 use crate::ipc::Notification;
 use dross_abi::{Error, io};
-use spin::{Mutex, Once};
+use spin::Once;
+use crate::board::{aic_bindings::{Table,Token,Scope,Guard},irqsave::IrqMutex};
 
 const IRQ_CFG: u64 = 0x2000;
 struct Controller {
@@ -18,12 +19,7 @@ struct Controller {
     mask_clear: u64,
 }
 static CONTROLLER: Once<Controller> = Once::new();
-struct Binding {
-    notification: Arc<Notification>,
-    bits: u64,
-    masked: bool,
-}
-static BINDINGS: Mutex<Vec<Option<Binding>>> = Mutex::new(Vec::new());
+static BINDINGS:IrqMutex<Table<Arc<Notification>>>=IrqMutex::new(Table::new());
 
 fn controller() -> &'static Controller {
     CONTROLLER.get().expect("AIC initialized")
@@ -47,7 +43,7 @@ pub fn init(node: fdt::node::FdtNode<'_, '_>) {
     let ic = Controller { base, event, sources, sw_clear: sw_set + bitmap_bytes,
         mask_set: sw_set + bitmap_bytes * 2, mask_clear: sw_set + bitmap_bytes * 3 };
     assert!(ic.mask_clear + bitmap_bytes <= core_bytes, "AIC register range");
-    BINDINGS.lock().resize_with(sources as usize, || None);
+    BINDINGS.lock().resize(sources as usize);
     for word in 0..sources.div_ceil(32) as u64 {
         io::write32(base + ic.mask_set + word * 4, u32::MAX);
         io::write32(base + ic.sw_clear + word * 4, u32::MAX);
@@ -93,35 +89,32 @@ pub fn mask_kernel_irq(source:u32){
 }
 pub fn enable_kernel_irq(source: u32) {
     assert!(source < controller().sources && crate::iommu::owns_irq(source));
-    enable(source, true);
+    BINDINGS.lock().arm_legacy(source,enable).expect("reserved source requires scoped arming");
 }
 
-pub struct Interrupt { source: u32 }
+pub struct Interrupt { token:Token }
 impl Interrupt {
     pub fn bind(source: u32, cpu: u32, notification: Arc<Notification>, bits: u64) -> Result<Self, Error> {
         if source >= controller().sources || bits == 0 { return Err(Error::InvalidArgs); }
         if crate::iommu::owns_irq(source) { return Err(Error::AccessDenied); }
         // AICv2 chooses the receiving AP CPU; it cannot honor an explicit affinity like GICv3.
         if cpu != 0 { return Err(Error::NotSupported); }
-        let mut bindings = BINDINGS.lock();
-        if bindings[source as usize].is_some() { return Err(Error::Busy); }
-        bindings[source as usize] = Some(Binding { notification, bits, masked: false });
-        enable(source, true);
-        Ok(Self { source })
+        let token=BINDINGS.lock().bind(source,notification,bits,None,enable)?;
+        Ok(Self {token})
     }
-    pub fn ack(&self) {
-        let mut bindings = BINDINGS.lock();
-        let binding = bindings[self.source as usize].as_mut().expect("live AIC binding");
-        if binding.masked { binding.masked = false; enable(self.source, true); }
-    }
+    pub fn ack(&self){let _=BINDINGS.lock().ack(self.token,enable);}
 }
-impl Drop for Interrupt {
-    fn drop(&mut self) {
-        let mut bindings = BINDINGS.lock();
-        enable(self.source, false);
-        bindings[self.source as usize] = None;
-    }
+impl Drop for Interrupt{fn drop(&mut self){BINDINGS.lock().remove(self.token,enable)}}
+/// Internal preparation only. No public grant/caller, and ACK cannot unmask.
+#[allow(dead_code)]
+pub(crate) fn bind_pcie_masked(scope:&'static Scope,notification:Arc<Notification>,bits:u64)->Result<Interrupt,Error>{
+    let token=BINDINGS.lock().bind(793,notification,bits,Some(Guard::masked_only(scope)),enable)?;
+    Ok(Interrupt{token})
 }
+const PCIE_SOURCES:[u32;34]={let mut out=[0;34];out[0]=781;out[1]=782;let mut i=2;while i<34{out[i]=791+i as u32;i+=1;}out};
+pub(crate) fn reserve_pcie(scope:&'static Scope)->Result<(),Error>{BINDINGS.lock().reserve(scope,&PCIE_SOURCES,enable)}
+pub(crate) fn poison_pcie(scope:&Scope){let _=BINDINGS.lock().poison(scope,&PCIE_SOURCES,enable);}
+pub(crate) fn arm_pcie_fault(scope:&Scope)->Result<(),Error>{BINDINGS.lock().arm_kernel(scope,782,enable)}
 
 pub fn dispatch() {
     for _ in 0..32 {
@@ -132,13 +125,7 @@ pub fn dispatch() {
         let source = event & 0xffff;
         assert!(event >> 16 == 1 && source < controller().sources, "unexpected AIC event {event:#x}");
         if crate::iommu::handle_fault(source) { continue; }
-        let delivery = {
-            let mut bindings = BINDINGS.lock();
-            bindings[source as usize].as_mut().map(|binding| {
-                binding.masked = true;
-                (binding.notification.clone(), binding.bits)
-            })
-        };
+        let delivery=BINDINGS.lock().delivered(source);
         if let Some((notification, bits)) = delivery { notification.signal(bits); }
     }
 }

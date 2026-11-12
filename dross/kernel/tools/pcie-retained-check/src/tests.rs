@@ -127,3 +127,5 @@ pub(crate) fn diagnostic_setup(case:usize)->(Cpu,Arc<Mutex<Device>>,Arc<account:
  }}(Cpu{device:d.clone(),account:a.clone(),next:0x800100000},d,a)
 }
 pub(crate) fn diagnostic_observed(d:&Arc<Mutex<Device>>)->(Vec<Register>,Vec<(Register,u32)>,Vec<u32>,u64){let d=d.lock().unwrap();(d.read_trace.clone(),d.writes.clone(),d.dart.clone(),d.now)}
+pub(crate) fn cpu_for(device:Arc<Mutex<Device>>,account:Arc<account::Account>)->Cpu{Cpu{device,account,next:0x800100000}}
+pub(crate) fn set_fault(device:&Arc<Mutex<Device>>,error:u32){device.lock().unwrap().dart[0x100/4]=error}

@@ -8,10 +8,10 @@ publication method, and records all commands and source identities. Native MMIO
 is replaced by a CPU backend. The hosted bootstrap uses ordinary RAM channel
 and resource doubles; it does not register a hardware group.
 
-The36 host tests include complete256-slot inventory, malformed status/graph
+The60 host tests include complete256-slot inventory, malformed status/graph
 and capability rejection, PA/aperture/table walks, actual Account retention,
 post-PTE error, owner death/close/fault, and reentrant close at the operation's
-last success. Four generated negative controls must fail independently when
+last success. Seven generated negative controls must fail independently when
 post-unlock repair or pre-publication backing custody is removed, or when a generated candidate masks raw root PCI status. The diagnostic matrix executes actual immutable365 source and compares admission, every MMIO read/store, clock calls and Account custody across15 cases. AArch64,
 x86 and RISC-V kernel checks use task-owned caches; RISC-V builds its own real
 init. No guest, hardware, new opcode, runtime selector or timing claim is used.
@@ -20,3 +20,7 @@ After review consumers finish, delete the task Cargo directories, generated
 control source and init ELF. Retain primary logs/receipts and source in Git.
 
 Rejected owner calls and reporters also run while their same-context Engine Gate is held. try_lock returns explicit unavailable evidence; a generated blocking-report control fails within500ms without hanging qualification.
+
+The fault successor couples actual owner/policy/fault/AIC modules over the same register model. It covers pre-owner event, each initial commit boundary, post-PTE failure, exact Account retention, owner loss, aliased ACK and immutable first evidence. Removed commit poison and ACK live checks must fail. IRQ flags are a host model; AArch64 assembly is typechecked, not executed by this cohort.
+
+A CPU-unwind fixture requires the in-progress first prefix to be in preallocated custody before the next read. A generated late-publication control loses that prefix and must fail; native abort recovery/export is not inferred.

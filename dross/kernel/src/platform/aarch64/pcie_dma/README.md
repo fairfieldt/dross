@@ -80,3 +80,54 @@ Diagnostic copying uses try_lock. A rejected owner never waits for another or
 its own Engine Gate just to print. Contended evidence is Owner/Unavailable
 with values=0; a normally returned CREATE failure still copies the exact
 first-refusal record when its released Gate is available.
+
+
+The next isolated fault proposal reserves PCIe sources in the preallocated AIC
+binding table and arms782 only after full CREATE qualification and a final
+safe-MMIO check. DT-only registration has no DART read. An early event seals
+without MMIO. AIC poison and ACK identity/epoch checks share BINDINGS ordering;
+generic/raw acquisition/unmask of reserved sources is denied. Internal793
+binding remains masked-only with no grant or activation method in this profile.
+
+All BINDINGS critical sections save/mask IRQ+FIQ and restore exact caller DAIF
+after unlock, preventing same-CPU preemption into the shared Gate. Legacy
+notification/ACK/drop ordering is preserved; per-binding tickets reject stale
+handles. This is source/typecheck and host-model qualification, not native
+DAIF/timer-overlap or worst-case latency evidence.
+
+A distinct IRQ-save short commit Gate serializes each normal DART control
+store against first fault capture and containment. Its ordinary body has six
+fixed guard loads and one store; no allocation, Process lookup, table scan,
+logging, flush or Engine lock. The successful fault body has at most142 fixed
+MMIO loads and two containment stores, plus AIC masking and counter timestamps.
+Those are source operation bounds, not bounds on native MMIO/lock latency.
+IRQ poison linearizes under BINDINGS, then DART poison under the short Gate.
+A store already inside the short Gate may finish before containment; no normal
+root/enable store can follow the DART poison point. Partial PTE writes may still
+finish with their table/backing already retained. No DMA-stop receipt is issued.
+
+The permanent first record has event/sample/completion timestamps and a valid
+prefix mask for10 raw error/stream/FAR/SID0/protection/TLB words. It is not an
+atomic hardware image and does not claim the first physical fault in time.
+Off-clock or early events retain explicit unavailable evidence. ERROR is never
+acknowledged/cleared; repeated closed-epoch callbacks do no extra I/O. A returned
+model read/store error is distinct from a synchronous native abort/stalled load.
+
+Owner close/death first tombstones its exact lease, masks/poisons the scope and
+attempts guarded SID0 disable without waiting for the Engine Gate. Reentrant
+callbacks and the post-unlock repair preserve custody. Once any control store
+may have been attempted, loss attempts containment even before782 arm. Every
+possibly visible table, backing Arc and Charge remains retained until reset.
+Existing Engine refusal counters describe Engine attempts; the dedicated fault
+controller's containment attempts are separate and are not included there.
+
+Mandatory future gates remain actual782 delivery/poison and native critical
+latency, owner notification/public guarded data binding, payload cache/DMA and
+MSI793 endpoint exercises, and a separately proven stop/restart/reclaim protocol.
+No firmware/BME/MSI/RID, data-IRQ unmask, RF or power/reset write is added.
+
+First-event timestamps and each successfully read word/prefix bit are written
+into the preallocated state before the next MMIO operation. Partial/in-progress
+evidence is explicit. A native abort or stalled load may still prevent normal
+completion/export, and no persistence across reset is promised. The separate
+pending-error clear bitmap is not read; stream identity comes from legacy ERR.

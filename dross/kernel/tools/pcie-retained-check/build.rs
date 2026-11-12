@@ -18,6 +18,8 @@ fn main(){
  let a64=root.join("src/platform/aarch64");
  let modules=format!(r#"
  pub mod board {{
+  #[path={irqsave:?}]pub mod irqsave;
+  #[path={aic_bindings:?}]pub mod aic_bindings;
   #[path={layout:?}]pub mod layout;
   pub mod pcie_inventory{{pub use super::layout;}}
   #[path={link:?}]pub mod pcie_link_inventory;
@@ -28,6 +30,6 @@ fn main(){
    #[path={bootstrap:?}]pub mod bootstrap;
   }}
  }}
- "#,layout=a64.join("pcie_inventory/layout.rs"),link=a64.join("pcie_link_inventory.rs"),capsule=a64.join("pcie_dma/capsule.rs"),bootstrap=a64.join("pcie_dma/bootstrap.rs"));
+ "#,irqsave=a64.join("irqsave.rs"),aic_bindings=a64.join("aic_bindings.rs"),layout=a64.join("pcie_inventory/layout.rs"),link=a64.join("pcie_link_inventory.rs"),capsule=a64.join("pcie_dma/capsule.rs"),bootstrap=a64.join("pcie_dma/bootstrap.rs"));
  fs::write(out.join("modules.rs"),modules).unwrap();
 }

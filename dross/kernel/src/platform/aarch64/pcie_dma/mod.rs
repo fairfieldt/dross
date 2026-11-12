@@ -4,6 +4,7 @@ mod core;
 mod native;
 mod owner;
 mod trace;
+mod fault;
 mod bootstrap;
 mod capsule;
 pub(crate) use core::SCOPE;
