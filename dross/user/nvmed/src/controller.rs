@@ -253,22 +253,19 @@ impl<H: Hw> Controller<H> {
             return Err(Error::Unsupported("no active namespace"));
         }
         self.admin_command(ADMIN_IDENTIFY, id.namespace, self.data_bus(), [0, 0])?;
-        id.blocks = self.data32(0) as u64 | (self.data32(4) as u64) << 32;
-        let format = self.data8(26) as usize & 0xf;
-        let layout = self.data32(128 + format * 4);
-        let shift = layout >> 16 & 0xff;
-        if layout & 0xffff != 0 {
-            return Err(Error::Unsupported("metadata in the LBA format"));
+        let mut data = [0u8; PAGE];
+        for (at, byte) in data.iter_mut().enumerate() {
+            *byte = self.data8(at);
         }
-        if !(9..=12).contains(&shift) || id.blocks == 0 {
-            return Err(Error::Unsupported("block size"));
-        }
-        id.block_bytes = 1 << shift;
+        let namespace = crate::namespace::Namespace::decode(&data)?;
+        id.blocks = namespace.blocks;
+        id.block_bytes = namespace.block_bytes;
+        let shift = id.block_bytes.trailing_zeros();
         id.most_blocks = (transfer >> shift) as u32;
         if id.most_blocks == 0 {
             return Err(Error::Unsupported("transfer size"));
         }
-        id.write_protected = self.data8(99) & 1 != 0;
+        id.write_protected = namespace.write_protected;
         self.identity = id;
         Ok(())
     }

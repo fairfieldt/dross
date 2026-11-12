@@ -140,6 +140,7 @@ impl State {
             0 => {
                 assert_eq!(namespace, 1);
                 out[0..8].copy_from_slice(&BLOCKS.to_le_bytes());
+                out[8..16].copy_from_slice(&BLOCKS.to_le_bytes());
                 out[99] = self.write_protected as u8;
                 let format = (9u32 << 16) | self.metadata;
                 out[128..132].copy_from_slice(&format.to_le_bytes());
