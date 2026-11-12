@@ -56,6 +56,10 @@ pub mod sys {
     /// Same original lifecycle; fixed PAS1 Auth/fresh host2 Ready -> opaque Running.
     /// No caller address, PAS selector, timing, IRQ or APR operands.
     pub const ADSP_START:u64=129;
+    /// (AdspRunning READ,0,0,0,0,0) -> raw AVCS state. Once per Running: attach the
+    /// LPASS GLINK edge, open apr_audio_svc and send one read-only GET_STATE.
+    /// No packet, service, address or timing operand; any failure quarantines.
+    pub const ADSP_CORE_STATE:u64=130;
     /// (exact DeviceTimestamp resource READ), other operands zero.
     /// Return the platform-selected device's physical-counter nanoseconds;
     /// grants no counter controls, arbitrary sysreg or physical-address query.

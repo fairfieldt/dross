@@ -413,6 +413,11 @@ pub fn adsp_start(authority:Handle,initialized:Handle,bundle:Handle)->Result<Han
     syscall(n::ADSP_START,[authority.0 as u64,initialized.0 as u64,bundle.0 as u64,0,0,0]).map(|h|Handle(h as u32))
 }
 
+/// One read-only AVCS GET_STATE over the running ADSP's APR channel: the raw state.
+pub fn adsp_core_state(running:Handle)->Result<u32>{
+    syscall(n::ADSP_CORE_STATE,[running.0 as u64,0,0,0,0,0]).map(|v|v as u32)
+}
+
 /// Bind a transferable one-shot publisher grant to this process's actual owners.
 pub fn rmtfs_publisher_bind(grant:Handle,lease:Handle,domain:Handle)->Result<Handle>{
     syscall(n::RMTFS_PUBLISHER_BIND,[grant.0 as u64,lease.0 as u64,domain.0 as u64,0,0,0]).map(|h|Handle(h as u32))

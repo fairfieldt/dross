@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! One read-only Q6CORE GET_STATE query. Pure wire/deadline state, no transport
 //! or boot authority. Native use still requires the actual ADSP/LPASS/APR owner.
-//! Matching R11 q6core.c uses a 100 ms response bound and returns one raw u32.
+//! Matching R11 q6core.c uses a 100 ms response bound and returns the first raw
+//! payload u32.
 use crate::{
     Error, Result,
     apr::{self, Header},
@@ -120,7 +121,9 @@ impl Query {
             }
             return Ok(None);
         }
-        if h.opcode != STATE_RESPONSE || packet.len() != apr::HEADER + 4 {
+        // R11 q6core.c refuses only payload_size < 4 and reads payload[0];
+        // Linux q6core.c reads the first payload word too.
+        if h.opcode != STATE_RESPONSE || packet.len() < apr::HEADER + 4 {
             return self.fail(Error::Malformed);
         }
         let raw = apr::u32_at(packet, apr::HEADER);
@@ -163,6 +166,16 @@ mod tests {
             assert_eq!(q.phase(), Phase::Observed(state));
             assert_eq!(q.take_request(5), Err(Error::Busy));
         }
+    }
+    #[test]
+    fn longer_state_payload_reads_the_first_word_and_short_one_fails() {
+        let mut long = 2u32.to_le_bytes().to_vec();
+        long.extend_from_slice(&[0xee; 8]);
+        let mut q = query();
+        assert_eq!(q.response(1, &packet(STATE_RESPONSE, &long)), Ok(Some(2)));
+        let mut q = query();
+        assert_eq!(q.response(1, &packet(STATE_RESPONSE, &[1, 0])), Err(Error::Malformed));
+        assert_eq!(q.phase(), Phase::Uncertain);
     }
     #[test]
     fn unsupported_is_not_readiness() {

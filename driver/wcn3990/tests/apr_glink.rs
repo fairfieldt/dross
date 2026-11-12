@@ -29,3 +29,11 @@ fn modem_default_constructor_wire_profile_is_unchanged(){
     e.receive(&remote_open(b"IPCRTR\0")).unwrap();let out=e.receive(&control(4,1,0)).unwrap();assert_eq!(out.transmit.len(),5);
     for b in out.transmit {assert_eq!(&b[8..12],&1024u32.to_le_bytes());}
 }
+#[test]
+fn diagnostic_getters_follow_negotiation_open_and_intent_use(){
+    let mut e=Endpoint::apr_audio(1).unwrap();assert_eq!(e.features(),1);assert!(!e.open_acked());e.begin().unwrap();
+    e.receive(&control(0,1,0)).unwrap();assert_eq!(e.features(),0);
+    let mut e=opened();assert!(e.open_acked());assert_eq!(e.free_remote_intents(),0);
+    let mut intent=control(5,7,2);for id in [98u32,99]{intent.extend_from_slice(&512u32.to_le_bytes());intent.extend_from_slice(&id.to_le_bytes());}
+    e.receive(&intent).unwrap();assert_eq!(e.free_remote_intents(),2);e.send(&[0;20]).unwrap();assert_eq!(e.free_remote_intents(),1);
+}

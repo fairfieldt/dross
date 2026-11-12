@@ -32,6 +32,30 @@
       "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/ipc/apr_tal_glink.c",
       "bytes": 11902,
       "sha256": "d200627a00ed4db21035adb969bd8e8d433afbfed2bb70169909d5d816ba0e46"
+    },
+    {
+      "path": "linux/drivers/rpmsg/qcom_glink_smem.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/rpmsg/qcom_glink_smem.c",
+      "bytes": 8778,
+      "sha256": "ed1f6b0c4ce66a9161fe699fd446f60d8e9863dd4596ddf084cb9422a66b2acb"
+    },
+    {
+      "path": "linux/drivers/rpmsg/qcom_glink_native.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/rpmsg/qcom_glink_native.c",
+      "bytes": 50971,
+      "sha256": "0238242a1620174c083aceefa45f165913214ae3be84476e45e5caed47239466"
+    },
+    {
+      "path": "linux/drivers/soc/qcom/apr.c",
+      "url": "https://raw.githubusercontent.com/torvalds/linux/adc218676eef25575469234709c2d87185ca223a/drivers/soc/qcom/apr.c",
+      "bytes": 17352,
+      "sha256": "991ead5114afa0f1b69c0a493cd84187c1483972683633fe0b69581ba0cad45b"
+    },
+    {
+      "path": "r11-wire/include/ipc/apr_tal.h",
+      "url": "https://raw.githubusercontent.com/OnePlusOSS/android_kernel_oneplus_sdm845_techpack_audio/2c2c0f109ba2a45d60f95155bea1c3ab9524188c/include/ipc/apr_tal.h",
+      "bytes": 2830,
+      "sha256": "2e91468e190ae79af30ccb3ade3e44209e4155ecfeeba35697b628acbd6d793e"
     }
   ]
 }

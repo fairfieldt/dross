@@ -149,4 +149,6 @@ impl Link {
     /// retry, retransmission, owner release or watchdog renewal follows it.
     pub fn transport_failed(&mut self){self.poisoned=true;}
     pub fn poisoned(&self)->bool{self.poisoned}
+    /// Read-only protocol state for diagnostics.
+    pub fn endpoint(&self)->&Endpoint{&self.endpoint}
 }

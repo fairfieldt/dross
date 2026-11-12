@@ -4,6 +4,8 @@
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
 pub mod adsp;
+pub mod adsp_apr;
+pub mod adsp_glink;
 pub mod adsp_load;
 pub mod adsp_smp2p;
 pub mod afe;

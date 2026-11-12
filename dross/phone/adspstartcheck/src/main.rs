@@ -1,4 +1,5 @@
-//! Power, PAS1 init, load, auth and wait for the ADSP ready bit. No GLINK/APR/playback.
+//! Power, PAS1 init, load, auth and wait for the ADSP ready bit, then one
+//! read-only APR GET_STATE over GLINK. No AFE/ASM/ADM command or playback.
 #![no_std]
 #![no_main]
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
@@ -54,6 +55,7 @@ fn run(handle: Handle) -> i32 {
         sys::adsp_prepare(authority, lease, metadata).unwrap_or_else(|e| park("init image", e));
     let running =
         sys::adsp_start(start, initialized, loads).unwrap_or_else(|e| park("load/auth/ready", e));
+    let state = sys::adsp_core_state(running).unwrap_or_else(|e| park("APR core state", e));
     // Closing the handles neither stops the DSP nor releases the kernel's
     // custody; the ADSP keeps running until the reboot resets the SoC.
     for (stage, handle) in [("close", running), ("close", initialized), ("close", lease)] {
@@ -62,7 +64,7 @@ fn run(handle: Handle) -> i32 {
         }
     }
     log(format_args!(
-        "phone-adsp-startcheck: PASS ADSP loaded, authenticated and ready; left running for the reboot"
+        "phone-adsp-startcheck: PASS ADSP ready, APR GET_STATE state={state:#x}; left running for the reboot"
     ));
     0
 }

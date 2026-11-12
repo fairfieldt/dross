@@ -2,8 +2,9 @@
 """Build the ADSP start boot image and record every linked source; no phone commands.
 
 The image powers the ADSP, runs PAS1 InitImage/MemSetup, loads the 13 OEM
-segments, issues AuthAndReset, waits for the SMP2P ready bit, then reboots with
-the ADSP still running. It never calls the PAS1 shutdown (adsp-stop-2 did not
+segments, issues AuthAndReset, waits for the SMP2P ready bit, then attaches the
+LPASS GLINK edge, opens apr_audio_svc and sends one read-only AVCS GET_STATE,
+and reboots with the ADSP still running. It never calls the PAS1 shutdown (adsp-stop-2 did not
 return). Inputs are the hash-pinned OEM files and the board DTBs, read from
 results/ (see --firmware/inputs.json); outputs go to --out under target/.
 """
@@ -101,7 +102,8 @@ shutil.copyfile(firmware['adsp.mdt'], out / 'adsp.mdt')
 args = ['@resource/qcom-adsp-power=resource/qcom-adsp-power', '@resource/qcom-adsp-prepare=resource/qcom-adsp-prepare',
         '@resource/qcom-adsp-start=resource/qcom-adsp-start', '@module/adsp-mdt=mdt', '@module/adsp-loads=loads']
 # The checker parks on failure and the watchdog resets the phone; on success the
-# kernel has already watched the DSP for 0.5 s after ready, so reboot soon.
+# kernel has already watched the DSP for 0.5 s after ready and asked APR for
+# the core state, so reboot soon.
 (out / 'input.conf').write_text('check-timeout 25000\nnative-check phone-adsp-startcheck 0 ' + ' '.join(args) + '\nsleep 2000\nreboot\n')
 env = dict(os.environ, CARGO_NET_OFFLINE='true')
 commands = []
@@ -159,7 +161,8 @@ x = {
     'artifacts': artifacts, 'unknown_source_inputs': unknown, 'changed_source_inputs': changed,
     'config': (out / 'input.conf').read_text(),
     'scope': 'ADSP power, PAS1 InitImage/MemSetup, LOAD of 13 segments, AuthAndReset, bounded SMP2P ready wait, '
-             'reboot with the ADSP running. No PAS1 shutdown, GLINK, APR or audio.',
+             'LPASS GLINK items 478/479, version negotiation, apr_audio_svc open, one AVCS GET_STATE, '
+             'reboot with the ADSP running. No PAS1 shutdown, AFE, ASM, ADM or audio output.',
 }
 record.parent.mkdir(parents=True, exist_ok=True)
 record.write_text(json.dumps(x, indent=1) + '\n')
