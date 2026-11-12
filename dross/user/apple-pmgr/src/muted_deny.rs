@@ -27,7 +27,7 @@ pub fn run(
     if result.is_err() && d.flags & 1 == 0 && d.site != Site::DenyQuery && io.clock() < deadline {
         if let Some(epoch) = claimed {
             match io.query(deny, epoch) {
-                Ok(s) => d.cache(&s),
+                Ok(s) => d.cache_failed_advance(&s),
                 Err(e) => d.query_error = e as u64,
             }
         }

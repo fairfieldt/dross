@@ -132,6 +132,57 @@ impl Diagnostic {
         self.irq_source = s.irq_source;
         self.attempted_store = s.attempted_store;
     }
+    /// Only a failed ADVANCE with a full-frame Admission refusal is decoded.
+    /// This is the retained kernel observed[] array, never fresh hardware.
+    pub fn cache_failed_advance(&mut self, s: &Snapshot) {
+        self.flags &= !2;
+        self.word = 0;
+        self.reference = 0;
+        self.raw = 0;
+        self.cache(s);
+        if self.site != Site::DenyAdvance
+            || self.call_error != dross_abi::Error::Busy as u64
+            || self.query_error != 0
+            || s.version != 1
+            || s.scope != dross_abi::sio_admac_deny::SCOPE
+            || s.epoch != 1
+            || s.phase != 12
+            || s.error != 5
+            || !matches!(self.advance_phase, 1 | 2 | 10)
+        {
+            return;
+        }
+        let Some(after) = self.admission_scan() else {
+            return;
+        };
+        if let Some(m) = crate::deny_admission::first(&s.observed, after) {
+            self.mismatch(m.word, m.expected, m.raw);
+        }
+    }
+    pub fn cached_admission(&self) -> Option<crate::deny_admission::Mismatch> {
+        if self.site != Site::DenyAdvance
+            || self.call_error != dross_abi::Error::Busy as u64
+            || self.flags & 3 != 3
+            || self.phase != 12
+            || self.error != 5
+            || self.epoch != 1
+            || self.query_error != 0
+            || !matches!(self.advance_phase, 1 | 2 | 10)
+        {
+            return None;
+        }
+        let word = usize::try_from(self.word.checked_sub(1)?).ok()?;
+        let m =
+            crate::deny_admission::at(word, self.admission_scan()?, u32::try_from(self.raw).ok()?)?;
+        (self.reference == m.expected as u64).then_some(m)
+    }
+    fn admission_scan(&self) -> Option<bool> {
+        match (self.advance_phase, self.advances, self.attempted_store) {
+            (1, 54, 0) | (2, 108, 0) => Some(false),
+            (10, 169..=4096, 1) => Some(true),
+            _ => None,
+        }
+    }
     pub fn location(&mut self, i: usize) {
         self.word = i as u64 + 1;
         self.reference = 0;

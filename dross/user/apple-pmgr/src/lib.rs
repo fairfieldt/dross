@@ -20,3 +20,5 @@ pub mod diagnostic;
 pub mod muted_deny;
 
 pub mod guard_reply;
+
+pub mod deny_admission;

@@ -507,3 +507,8 @@ fn io_fault(latch: &FaultLatch) -> Fault {
         Fault::Io
     }
 }
+
+// Test-only comparison against the actual unchanged validator, not a second
+// admission implementation. No native runtime symbol or operation is added.
+#[cfg(test)]
+pub(crate) fn fixture_validate(v:&[u32;WORDS],after:bool)->Result<(),Fault>{validate(v,after)}

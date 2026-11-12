@@ -43,3 +43,41 @@ fn fixed_private_diagnostic_roundtrip_and_shape_rejections() {
     bad.word = 0;
     assert_eq!(Diagnostic::decode(&bad.encode()), None);
 }
+
+#[test]
+fn unsupported_cache_metadata_never_reuses_or_invents_a_refusal_word() {
+    for case in 0..10 {
+        let mut d = Diagnostic {
+            site: Site::DenyAdvance,
+            call_error: dross_abi::Error::Busy as u64,
+            advance_phase: 1,
+            advances: 54,
+            ..Default::default()
+        };
+        d.mismatch(24, 0x106, 0); // stale data must be removed even on bad metadata.
+        let mut s = Snapshot {
+            version: 1,
+            scope: dross_abi::sio_admac_deny::SCOPE,
+            epoch: 1,
+            phase: 12,
+            error: 5,
+            ..Default::default()
+        };
+        match case {
+            0 => s.version = 0,
+            1 => s.scope = 0,
+            2 => s.epoch = 2,
+            3 => s.phase = 1,
+            4 => s.error = 10,
+            5 => d.advance_phase = 0,
+            6 => d.call_error = 0,
+            7 => d.query_error = 1,
+            8 => d.advances = 53,
+            _ => s.attempted_store = 1,
+        };
+        d.cache_failed_advance(&s);
+        assert_eq!(d.flags & 2, 0);
+        assert_eq!(d.word, 0);
+        assert!(d.cached_admission().is_none());
+    }
+}
