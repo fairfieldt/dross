@@ -710,3 +710,49 @@ fn operation_error_precedes_postcheck_but_cannot_replace_an_observed_fault() {
         f.stays_failed(Fault::Closed);
     }
 }
+
+#[test]
+fn post_deny_predicate_binds_every_word_without_off_guard_reinterpretation() {
+    use crate::post_deny_guard::{Fault, post_deny};
+    assert_eq!(post_deny(&denied(), &image()), Ok(()));
+    assert_eq!(post_deny(&denied(), &denied()), Err(Fault::Guard));
+    for i in 0..54 {
+        for bit in 0..32 {
+            let mut sample = image();
+            sample[i] ^= 1 << bit;
+            if i == 8 && [8, 9].contains(&bit) {
+                assert_eq!(post_deny(&denied(), &sample), Ok(()));
+            } else {
+                assert_eq!(
+                    post_deny(&denied(), &sample),
+                    Err(Fault::Guard),
+                    "word{i}/bit{bit}"
+                );
+            }
+        }
+    }
+    for i in 0..54 {
+        if i == 8 {
+            continue;
+        }
+        let mut cached = denied();
+        cached[i] ^= 1;
+        assert_eq!(post_deny(&cached, &image()), Err(Fault::Guard));
+    }
+}
+#[test]
+fn empty_bound_keeps_original_floor_and_deadline() {
+    use crate::post_deny_guard::{Bound, Fault, LIMIT_NS};
+    for (floor, deadline, now) in [(0, 100, 1), (10, 10, 10), (10, 10 + LIMIT_NS + 1, 10)] {
+        assert!(matches!(
+            Bound::new(floor, deadline, now),
+            Err(Fault::Deadline)
+        ));
+    }
+    assert!(matches!(Bound::new(10, 100, 9), Err(Fault::Clock)));
+    assert!(matches!(Bound::new(10, 100, 100), Err(Fault::Deadline)));
+    let mut b = Bound::new(10, 100, 10).unwrap();
+    assert_eq!(b.tick(99), Ok(()));
+    assert_eq!(b.tick(98), Err(Fault::Clock));
+    assert_eq!(b.tick(100), Err(Fault::Deadline));
+}

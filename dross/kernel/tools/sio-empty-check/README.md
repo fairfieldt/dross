@@ -1,20 +1,21 @@
 # Retain-only SIO empty-domain proposal
 
-This is the source/CPU milestone requested after native63. The policy is inert:
+The original policy milestone requested after native63 remains inert:
 `kernel/src/platform/aarch64/sio_empty_policy.rs` is included only by this
-standalone check crate. Native kernel modules, ABI118, bootstrap grants, PMGR,
-pinctrl and native clients are unchanged. No allocation, physical-memory access,
-MMIO, capability publication, page-table leaf or DMA command is executed here.
-`Audit`, `PinRecord` and `Intent` are modeled data, not witnesses or authority.
-The model retains scalar records; it does not pin real memory.
+standalone check crate. ABI118, bootstrap grants, PMGR, pinctrl and native clients
+are unchanged. The kernel-private RAM-only RootPin skeleton described below is
+separate from that model; it has no native caller or MMIO/publication adapter.
+`Audit`, `PinRecord` and `Intent` remain modeled data, not witnesses or authority.
+The standalone model retains scalar records; only the separate kernel fixture
+allocates and pins real kernel RAM.
 
 Native63 accepted muted power/RO observations only. Native59's Guard refusal
 has an unknown cause; it was not demonstrated fixed. Neither receipt proves
 DMA inactivity, drain, fault delivery, transport, playback or permission for
 High. Evidence and failures remain under
 `results/apple-m2/20261110-preflight/audio/`; current source/CPU qualification is
-`sio-empty-next-260069705d/`. The previous diagnostic packet remains held for
-Root until its consumed-input cleanup is confirmed.
+`sio-empty-next-260069705d/`. The previous diagnostic packet was retired after Root confirmed consumed-input
+cleanup; its manifest and all logs remain in primary evidence.
 
 ## Actual register families
 
@@ -85,9 +86,47 @@ owner and multi-root policy review.
    This proposal assigns no syscall number, resource kind, grant or native
    activation route. Those concrete additions require review of this bridge.
 
-The current architecture has no bridge satisfying these four conditions. This
-commit therefore supplies a source-tested inert policy instead of using a
-reclaim-capable allocator or presenting a model as a native custodian.
+The concrete RAM-only skeleton now lives in `sio_admac_deny/empty.rs` and
+`empty_bridge.rs`. It is compiled in the kernel, with no native caller. A single
+static registry owns a permanent `RootPin`: held actual Process/resource/slot/
+epoch, private PMGR session/route, original deadline/floor, account reference,
+charge and raw four-frame pmm allocation. Reservation publishes that durable
+custody before account/frame/zero attempts. Failed account admission consumes
+the registry without allocating; failed or uncertain frame admission retains
+the full16KiB charge. There is no Drop/free, Memory object, address export,
+root handle, lower table, DMA backing, leaf or reclaim operation. The raw frame
+address is recorded in the permanent slot before validation/zero or cancellation
+checks, and the slot is never cleared. Native session enrollment remains absent.
+
+The same actual deny Controller authenticates its held Arc identities and slot
+before using this registry. Allocation and zero run outside its existing Gate;
+exact admission/closure/death/IRQ/session/clock checks run under that Gate before
+and after them. Final `RootRetainedAwaitingFreshGuard` publication occurs under
+the Gate too. Existing close/death/fault latches remain authoritative even after
+the RAM-only call returns; retained status confers no operation permission.
+Zero is a fixed16KiB ordinary RAM operation. A fatal allocator/RAM abort cannot
+be turned into a recoverable Rust error; already recorded registry/account/frame
+custody is not unwound or reclaimed. No finite wall-clock completion is claimed
+for an allocator, lock, memory fault or stalled hardware access.
+
+`empty_guard.rs` implements the separate post-deny predicate and original bounded
+session clock/floor rules. A sample slice can satisfy this predicate without
+proving a new hardware read occurred. There is deliberately **no fresh hardware
+witness constructor or translated-domain publisher**. The only `PmgrSession`
+constructor is compiled for CPU audit fixtures. The missing native contract is
+exact boot/service enrollment of the trusted PMGR route and its compiled source/
+nonce/power-session/deadline correlation, followed by an owner-held bounded fresh
+sampler under the same Gate. No caller Boolean or scalar can substitute for
+those unavailable producers. ABI118 and its off-only guard remain unchanged.
+
+With `audit-test` only, the opt-in boot argument `dross.sio-empty-fixture` invokes
+actual kernel CPU fixtures before user threads/APs start, and refuses every tree
+except QEMU `linux,dummy-virt`. These use real Process/handles/Account/Charge,
+pmm allocation and direct-map zeroing, with the existing deny Controller over
+ordinary RAM. Isolated test registries are leaked permanently. They exercise
+wrong identities, all four close/death/IRQ/timeout checkpoints, Gate release,
+account exhaustion, allocator None, channel closure and dropping transient owners.
+No physical resource, grant, MMIO adapter or native audio client is involved.
 
 ## Fixed post-deny sequence
 
@@ -158,4 +197,20 @@ all2048 root words, budgets, pin retention, readback and frozen-clock stuck flus
 `test-sources.py` takes the same arguments as the source checker and runs six
 positive/negative controls for source hashes, IP constants, DTB and native imports. Cross
 compilation is a type/code generation check, not actual A64 guest execution.
-No physical execution or actual allocation/mapping is qualified by this crate.
+The standalone crate itself performs no physical execution or allocation. The
+separate opt-in kernel CPU fixture qualifies ordinary kernel RAM custody only;
+it does not qualify any native hardware mapping or audio operation.
+
+The actual kernel fixture build uses production `init` compacted by
+`dross/rv64/module.py` into an owned target. Set `DROSS_A64_INIT` to that compact
+module and build `dross` for `aarch64-unknown-none-softfloat` with `audit-test`.
+Convert its ELF using `dross/aarch64/image.py`. Pack only `init` and a source
+`init.conf` containing `reboot` using `dross/rv64/pack.py`. Run local QEMU virt/HVF
+with `-smp 1` and `-smp 4`, `-m 512M`, `-append dross.sio-empty-fixture`,
+`-nographic -monitor none -no-reboot -nic none`, and the owned Image/initrd paths.
+Require all five `sio-empty:` fixture markers, no panic, exit0 and
+`aarch64: shutdown (success)`. This `reboot` directive terminates the QEMU test;
+these inputs are never a native Apple packet. A run without the opt-in must
+complete without any custody-fixture marker. Preserve failures and delete the
+owned images/build output after testing. Full source/CPU commands and results
+are recorded in `results/apple-m2/20261110-preflight/audio/sio-rootpin-next-260069705d/`.
