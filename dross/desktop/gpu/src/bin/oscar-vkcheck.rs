@@ -20,6 +20,12 @@ fn compare(actual: &[u32], expected: &[u32], tolerance: i32) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    // Natively the GPU connection comes in the bootstrap, as for windowd.
+    #[cfg(target_os = "dross")]
+    {
+        let b = oscar_desktop_gpu::provider::take_bootstrap().ok_or_else(|| anyhow::anyhow!("bootstrap"))?;
+        oscar_desktop_gpu::provider::initialize(&b).map_err(anyhow::Error::msg)?;
+    }
     let args: Vec<_> = std::env::args().collect();
     let value = |name: &str| {
         args.iter()
