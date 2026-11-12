@@ -18,6 +18,7 @@ use dross_rt::{
     println, sys,
 };
 dross_rt::main!(main);
+mod iomfb;
 
 const EP: u8 = iboot::ENDPOINT;
 
@@ -64,6 +65,8 @@ impl afk::Shared for Shared<'_> {
 
 struct Dcp {
     rt: Rtkit,
+    /// Words for the IOMFB endpoint, in arrival order.
+    iomfb: alloc::collections::VecDeque<u64>,
     ep: afk::Endpoint,
     ring: Option<DmaBuffer>,
     channel: u32,
@@ -77,6 +80,10 @@ impl Dcp {
     fn pump(&mut self) -> Result<()> {
         self.rt.work();
         while let Some((ep, message)) = self.rt.receive() {
+            if ep == apple_dcp::iomfb::ENDPOINT {
+                self.iomfb.push_back(message);
+                continue;
+            }
             if ep != EP {
                 println!("dcp: endpoint {ep:#x} message {message:#x} ignored");
                 continue;
@@ -194,6 +201,7 @@ fn run(b: &Bootstrap) -> Result<()> {
     let rt = Rtkit::new(mailbox, Some(space), (0, u64::MAX));
     let mut dcp = Dcp {
         rt,
+        iomfb: alloc::collections::VecDeque::new(),
         ep: afk::Endpoint::new(),
         ring: None,
         channel: 0,
@@ -211,6 +219,9 @@ fn run(b: &Bootstrap) -> Result<()> {
         pause();
     }
     println!("dcp: RTKit awake");
+    if b.value_u64("iomfb") == Some(1) {
+        return run_iomfb(&mut dcp, b);
+    }
     dcp.rt.send(0, (5 << 52) | ((EP as u64) << 32) | 2);
     dcp.rt.send(EP, afk::init());
     let until = sys::after_ms(2000);
@@ -297,6 +308,10 @@ fn run(b: &Bootstrap) -> Result<()> {
         height,
         period,
         shown_at: 0,
+        iomfb: None,
+        brightness: None,
+        panel_height: height,
+        cleared: false,
     };
     if out.boot.is_none() {
         println!("dcp: no firmware surface to restore; scanout stays with the firmware");
@@ -307,14 +322,62 @@ fn run(b: &Bootstrap) -> Result<()> {
     {
         test_pattern(&mut dcp, b, &mut out, ms)?;
     }
+    serve_forever(&mut dcp, b, &mut out)
+}
+
+/// Drive the panel through the IOMFB endpoint: modes, swaps with completion,
+/// and the backlight.
+fn run_iomfb(dcp: &mut Dcp, b: &Bootstrap) -> Result<()> {
+    let display = iomfb::Iomfb::start(dcp, b)?;
+    let mode = *apple_dcp::dict::best(&display.modes).ok_or("no panel mode")?;
+    let boot = Boot::from(b);
+    let (width, height) = boot.as_ref().map_or((mode.width, mode.height), |boot| {
+        (boot.layer.width, boot.layer.height)
+    });
+    let period = if mode.refresh >> 16 >= 24 {
+        (1_000_000_000u64 << 16) / mode.refresh as u64
+    } else {
+        16_666_667
+    };
+    let brightness = b
+        .value_u64("brightness")
+        .filter(|&level| level <= apple_dcp::iomfb::backlight::MAX as u64)
+        .map(|level| apple_dcp::iomfb::backlight::dac(level as u32));
+    let mut out = Output {
+        surface: None,
+        boot,
+        session: scanout::Session::default(),
+        width,
+        height,
+        period,
+        shown_at: 0,
+        iomfb: Some(display),
+        brightness,
+        panel_height: mode.height,
+        cleared: false,
+    };
+    if out.boot.is_none() {
+        println!("dcp: no firmware surface to restore; scanout stays with the firmware");
+    }
+    if let Some(ms) = b
+        .value_u64("scanout-ms")
+        .filter(|&ms| ms > 0 && ms <= 10_000)
+    {
+        test_pattern(dcp, b, &mut out, ms)?;
+    }
+    serve_forever(dcp, b, &mut out)
+}
+
+/// Serve the window server's scanout channel, if there is one, for as long as
+/// the service lives, keeping the DCP session and its buffers.
+fn serve_forever(dcp: &mut Dcp, b: &Bootstrap, out: &mut Output) -> Result<()> {
     println!("dcp: ready");
-    // Keep the session and its buffers; later requests arrive here.
     let mut channel = b.handle("scanout");
     loop {
-        dcp.pump()?;
+        out.pump(dcp)?;
         match channel {
             Some(ch) => {
-                if !serve(&mut dcp, b, &mut out, ch)? {
+                if !serve(dcp, b, out, ch)? {
                     let _ = sys::close(ch);
                     channel = None;
                 }
@@ -362,6 +425,14 @@ struct Output {
     /// One refresh, in nanoseconds.
     period: u64,
     shown_at: u64,
+    /// Swaps through IOMFB instead of iBoot's SetSurface.
+    iomfb: Option<iomfb::Iomfb>,
+    /// A backlight DAC value for the next swap.
+    brightness: Option<u32>,
+    /// The panel mode's height; surfaces sit at its bottom, below the notch.
+    panel_height: u32,
+    /// Whether the first IOMFB swap has cleared the other surfaces.
+    cleared: bool,
 }
 impl Output {
     fn layer(&self) -> Option<iboot::Layer> {
@@ -412,7 +483,48 @@ impl Output {
         Ok(self.surface.as_ref().unwrap())
     }
     /// Show the shared surface if asked, then return at the next refresh.
+    fn pump(&mut self, dcp: &mut Dcp) -> Result<()> {
+        match &mut self.iomfb {
+            Some(display) => display.pump(dcp),
+            None => dcp.pump(),
+        }
+    }
+    fn swap(&mut self, dcp: &mut Dcp, surface: apple_dcp::iomfb::Surface) -> Result<()> {
+        let display = self.iomfb.as_mut().ok_or("no IOMFB")?;
+        let start = sys::clock();
+        let backlight = self.brightness.take();
+        let id = display.swap(dcp, Some(&surface), !self.cleared, backlight)?;
+        if !self.cleared || backlight.is_some() || id % 600 == 0 {
+            println!(
+                "dcp: swap {id} at {:#x} completed in {} us{}",
+                surface.iova,
+                (sys::clock() - start) / 1000,
+                if backlight.is_some() {
+                    ", backlight changed"
+                } else {
+                    ""
+                }
+            );
+        }
+        self.cleared = true;
+        Ok(())
+    }
     fn present(&mut self, dcp: &mut Dcp, show: bool) -> Result<()> {
+        if self.iomfb.is_some() {
+            // Every present is a swap; its completion paces the client.
+            let iova = self.surface.as_ref().ok_or("no surface")?.buffer.iova;
+            let surface = apple_dcp::iomfb::Surface {
+                format: apple_dcp::iomfb::Format::Bgra,
+                iova,
+                width: self.width,
+                height: self.height,
+                stride: self.width * 4,
+                x: 0,
+                y: self.panel_height.saturating_sub(self.height),
+            };
+            let _ = show;
+            return self.swap(dcp, surface);
+        }
         if show {
             let layer = self.layer().ok_or("no surface")?;
             let start = sys::clock();
@@ -432,6 +544,24 @@ impl Output {
     /// Put the firmware's surface back; ours stays mapped for the next owner.
     fn restore(&mut self, dcp: &mut Dcp) -> Result<()> {
         let layer = self.boot.as_ref().ok_or("no firmware surface")?.layer;
+        if self.iomfb.is_some() {
+            let surface = apple_dcp::iomfb::Surface {
+                format: if layer.surface_format == iboot::format::W30R {
+                    apple_dcp::iomfb::Format::W30r
+                } else {
+                    apple_dcp::iomfb::Format::Bgra
+                },
+                iova: layer.planes[0].addr,
+                width: layer.width,
+                height: layer.height,
+                stride: layer.planes[0].stride,
+                x: 0,
+                y: self.panel_height.saturating_sub(layer.height),
+            };
+            self.swap(dcp, surface)?;
+            println!("dcp: firmware surface restored");
+            return Ok(());
+        }
         dcp.command(iboot::Op::SetSurface, &iboot::surface(&layer))?;
         // As m1n1 does, let the swap complete before anyone reuses the old surface.
         dross_rt::thread::sleep(Duration::from_nanos(self.period + 1_000_000));

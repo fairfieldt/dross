@@ -529,10 +529,17 @@ pub mod request {
     }
 }
 
-/// A linear 8-bit BGRA surface (DRM XRGB8888) at a device address both
-/// DARTs translate.
+/// Linear pixel formats: 8-bit BGRA bytes (DRM XRGB8888) or the firmware
+/// framebuffer's packed 10-bit RGB (DRM XRGB2101010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Bgra,
+    W30r,
+}
+/// A linear surface at a device address both DARTs translate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Surface {
+    pub format: Format,
     pub iova: u64,
     pub width: u32,
     pub height: u32,
@@ -547,8 +554,9 @@ const SURFACE: usize = 556;
 pub const SWAP_SUBMIT: usize = 6276;
 /// The background colour bit in swap_enabled.
 const BACKGROUND: u32 = 1 << 31;
-/// fourcc('A','R','G','B'), the DCP's name for XRGB8888.
+/// The DCP's fourccs for XRGB8888 and XRGB2101010.
 const FORMAT_BGRA: u32 = u32::from_le_bytes(*b"ARGB");
+const FORMAT_W30R: u32 = u32::from_le_bytes(*b"r03w");
 const XFER_SDR: u8 = 13;
 const COLORSPACE_NATIVE: u8 = 12;
 
@@ -592,10 +600,15 @@ pub fn swap_submit(
         }
         let size = s.stride * s.height;
         let b = SWAP;
-        out[b + 2] = 1; // premultiplied: XRGB blends as opaque over black
+        // XRGB8888 is blended as premultiplied, so it is opaque over black (Asahi plane.c).
+        let (format, premultiplied) = match s.format {
+            Format::Bgra => (FORMAT_BGRA, 1),
+            Format::W30r => (FORMAT_W30R, 0),
+        };
+        out[b + 2] = premultiplied;
         put(out, b + 3, &1u32.to_le_bytes());
         put(out, b + 7, &1u32.to_le_bytes());
-        put(out, b + 11, &FORMAT_BGRA.to_le_bytes());
+        put(out, b + 11, &format.to_le_bytes());
         out[b + 19] = XFER_SDR;
         out[b + 20] = COLORSPACE_NATIVE;
         put(out, b + 21, &s.stride.to_le_bytes());
@@ -795,6 +808,7 @@ mod tests {
     #[test]
     fn swap_layout_matches_the_13_3_headers() {
         let surface = Surface {
+            format: Format::Bgra,
             iova: 0x8_1234_0000,
             width: 2560,
             height: 1600,
@@ -828,6 +842,15 @@ mod tests {
         assert_eq!(&out[6267..6272], &[1; 5]);
         assert_eq!((out[6273], out[6274]), (1, 1));
         assert_eq!(SWAP + 4 * SURFACE, 3352);
+        let boot = Surface {
+            format: Format::W30r,
+            ..surface
+        };
+        swap_submit(8, Some(&boot), false, None, &mut out);
+        assert_eq!(&out[SWAP + 11..SWAP + 15], b"r03w");
+        assert_eq!(out[SWAP + 2], 0);
+        assert_eq!(&out[260..264], &1u32.to_le_bytes(), "no background clear, surface 0 only");
+        assert_eq!(&out[743..756], &[0; 13], "backlight untouched");
     }
 
     #[test]
