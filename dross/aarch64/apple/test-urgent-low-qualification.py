@@ -61,8 +61,10 @@ def main():
         image.write_bytes(image.read_bytes()+b'changed');v=copy.deepcopy(value);v['image_sha256']=q.sha(image);bad('independent flatten mismatch',lambda:check(v));reset()
         # Real CLI processes must reject before serial discovery, tools reads,
         # out creation, proxy imports or M1N1DEVICE handling.
-        for script in ['run.py','probe.py']:
+        (out/'init.conf').write_bytes(parts['init.conf'])
+        for script in ['run.py','probe.py','capture-network.py']:
             command=[sys.executable,'-B',str(HERE/script),str(image),'--initrd',str(bundle),'--tools',str(out/'absent-tools')]
+            if script=='capture-network.py':command=[sys.executable,'-B',str(HERE/script),'--inputs',str(out),'--ticket','0','--out',str(out/'results/refused'),'--no-camera']
             if script=='run.py':command+=['--ticket','0','--port','NOT-A-DEVICE','--out',str(out/'results/refused')]
             env=dict(os.environ);env.pop('M1N1DEVICE',None)
             result=subprocess.run(command,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)

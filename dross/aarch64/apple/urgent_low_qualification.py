@@ -22,7 +22,7 @@ ACTORS = {'init','unixd','fsd','serviced','unix-netd','apple-watchdog','apple-us
           'apple-audio-cutoff-low-check','apple-sio-admac-deny-probe'}
 MODULES = ACTORS | {'rootfs.tar','tpmtfw-j413.bin','init.conf','boot-epoch'}
 FEATURES = {'urgent-window':['apple-urgent-low-qualification'], 'normal-control':[]}
-SOURCE_PATHS = tuple('dross/aarch64/apple/'+n for n in ['probe.py','run.py','urgent_low_qualification.py','native_elf.py']) + (
+SOURCE_PATHS = tuple('dross/aarch64/apple/'+n for n in ['probe.py','run.py','capture-network.py','urgent_low_qualification.py','native_elf.py']) + (
     CONFIG, 'dross/user/apple-audio/tools/cutoff-low-check/native/src/main.rs',
     'dross/kernel/src/platform/aarch64/audio_cutoff/urgent.rs',
     'dross/kernel/src/platform/aarch64/audio_cutoff/mod.rs',

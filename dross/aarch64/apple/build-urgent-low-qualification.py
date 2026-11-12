@@ -98,6 +98,7 @@ def main():
         fingerprint=json.loads(fingerprints[0].read_text());assert json.loads(fingerprint['features'])==features
         image=(prefix/'kernel.Image').read_bytes();assert(q.MARKER in image)==bool(features)and q.NORMAL in image and q.RESTART not in image and image.count(parts['init'])==1
         receipt=dict(purpose=q.PURPOSE,cohort=cohort,features=features,cpu_fixture=False,runtime_seconds=0,external_watchdog_seconds=60,native_high=False,source_commit=head,source_projection_verified=True,source_hashes=record['source_hashes'],kernel_fingerprint=fingerprint,elf_sha256=q.sha(elf),image_sha256=q.sha(prefix/'kernel.Image'),bundle_sha256=q.sha(packet/'desktop.bundle'),configuration_sha256=q.CONFIG_SHA,embedded_init_sha256=q.digest(parts['init']),modules={n:q.digest(b)for n,b in parts.items()})
+        os.link(packet/'desktop.bundle',prefix/'desktop.bundle');os.link(packet/'init.conf',prefix/'init.conf')
         (prefix/'qualification.json').write_text(json.dumps(receipt,indent=2)+'\n');record['kernels'][cohort]=receipt;save()
         run(cohort+'-metadata',args+['--target-dir',meta],env={**env,'RUSTC_BOOTSTRAP':'1','RUSTFLAGS':flags+' -Z emit-stack-sizes'})
         record['kernels'][cohort]['metadata_elf_sha256']=q.sha(meta/'aarch64-unknown-none-softfloat/release/dross');save()
