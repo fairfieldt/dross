@@ -2,7 +2,8 @@
 """Make check or repair variants of the independent desktop for the external data disk; no hardware access.
 
 check:  fsd mounts the disk read-only, as the tethered desktops do; nothing is written.
-repair: fsd mounts it writable, which replays an outstanding ext4 journal, and unmounts at the session's end.
+repair: fsd mounts it writable, which replays an outstanding ext4 journal; init then exits, so the kernel unmounts it
+        cleanly before resetting through the watchdog.
 
 Both wait for the filesystem without stopping the boot, start dropbear with the RAM test key before that wait,
 and leave out apple-boot-state and apple-ans. fsd logs the superblock's state and feature flags first.
@@ -36,6 +37,10 @@ def variant(conf, mode):
             line = 'wait fsready 60000'
         if words[0] == 'broker':
             line = line.replace(' @bootstate=view/bootstate %rules/bootstate=files:files', '')
+        if words[0] == 'sleep':
+            # init unmounts only when it exits (the kernel's SYSTEM_EXIT); the 7-day sleep left every writable session
+            # to end in a watchdog reset with the journal active. Exit, and so unmount, 20 s after startup.
+            line = 'sleep 20000'
         if words[:2] == ['native', 'fsd']:
             line = line.replace(' %writable=1', '') + (' %writable=1' if mode == 'repair' else '')
         lines.append(line)
