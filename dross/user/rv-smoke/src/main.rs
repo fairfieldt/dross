@@ -210,9 +210,19 @@ fn main(boot: Handle) -> i32 {
         },
         Err(error)=>panic!("native RANDOM: {error:?}"),
     }
+    // The kernel bounds each RANDOM syscall; the SDK deliberately chunks
+    // larger buffers. Check both contracts rather than treating the wrapper
+    // as a single syscall (results/apple-m2/20261110-preflight/joint-servo-topology-0f9/).
     let mut oversized=[0xa5;dross_abi::MSG_BYTES+1];
-    assert_eq!(sys::random(&mut oversized),Err(Error::InvalidArgs));
+    assert_eq!(sys::raw(dross_abi::sys::RANDOM,
+        [oversized.as_mut_ptr() as u64, oversized.len() as u64, 0, 0, 0, 0]),
+        Err(Error::InvalidArgs));
     assert!(oversized.iter().all(|&b|b==0xa5));
+    let mut chunked=[0xa5;dross_abi::MSG_BYTES+32];
+    sys::random(&mut chunked).unwrap();
+    assert!(chunked[..dross_abi::MSG_BYTES].iter().any(|&b|b!=0xa5));
+    assert!(chunked[dross_abi::MSG_BYTES..].iter().any(|&b|b!=0xa5));
+    sys::log("rv-smoke: chunked RANDOM spans multiple bounded syscalls passed");
     sys::log("rv-smoke: native RANDOM boundary and oversized output passed");
     sys::log("rv-smoke: native process and bootstrap passed");
     // A timeout exercises hardware timer interrupts and blocking wakeup.
