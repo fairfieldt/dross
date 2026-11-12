@@ -9,6 +9,14 @@ use crate::{
 };
 use ::core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 const DEADLINE: u64 = 1_000_000_000;
+#[derive(Clone, Copy, Debug)]
+struct Returned {
+    floor: u64,
+    watermark: u64,
+    rewind: u64,
+    reads: usize,
+    stores: usize,
+}
 struct Signals {
     pending: AtomicU32,
     reads: AtomicUsize,
@@ -18,6 +26,8 @@ struct Signals {
     expire_store: AtomicUsize,
     regress: AtomicUsize,
     context: Mutex<Option<ColdContext>>,
+    return_regress: AtomicUsize,
+    returned: Mutex<Option<Returned>>,
 }
 impl Signals {
     fn new() -> Self {
@@ -30,6 +40,8 @@ impl Signals {
             expire_store: AtomicUsize::new(usize::MAX),
             regress: AtomicUsize::new(0),
             context: Mutex::new(None),
+            return_regress: AtomicUsize::new(0),
+            returned: Mutex::new(None),
         }
     }
 }
@@ -110,6 +122,35 @@ struct Controlled {
     cpu: Cpu,
     bridge: &'static Bridge,
 }
+impl Controlled {
+    fn returning(
+        &mut self,
+        hook: usize,
+        floor: u64,
+        result: Result<u64, Error>,
+    ) -> Result<u64, Error> {
+        let watermark = result?;
+        if self.bridge.signals.return_regress.load(Ordering::Acquire) == hook {
+            assert!(
+                watermark > floor + 4,
+                "hook must actually advance checked time"
+            );
+            let rewind = floor + (watermark - floor) / 2;
+            let mut device = self.cpu.device.lock().unwrap();
+            *self.bridge.signals.returned.lock().unwrap() = Some(Returned {
+                floor,
+                watermark,
+                rewind,
+                reads: device.reads,
+                stores: device.writes.len(),
+            });
+            // A return-side regression that stays ABOVE the pre-hook policy
+            // sample. Checking only the incoming floor cannot detect this.
+            device.now = rewind;
+        }
+        Ok(watermark)
+    }
+}
 impl Backend for Controlled {
     type Memory = Arc<Memory>;
     type Table = Table;
@@ -144,12 +185,13 @@ impl Backend for Controlled {
     fn contiguous(m: &Arc<Memory>, o: u64, l: u64) -> Option<u64> {
         <Cpu as Backend>::contiguous(m, o, l)
     }
-    fn cold_prepare(&mut self, c: &ColdContext, not_before: u64) -> Result<(), Error> {
+    fn cold_prepare(&mut self, c: &ColdContext, not_before: u64) -> Result<u64, Error> {
         *self.bridge.signals.context.lock().unwrap() = Some(c.clone());
         if self.bridge.signals.regress.load(Ordering::Acquire) == 1 {
             self.cpu.device.lock().unwrap().now = not_before - 2;
         }
-        cold_native::prepare(&self.bridge.controller, c, not_before)
+        let result = cold_native::prepare(&self.bridge.controller, c, not_before);
+        self.returning(1, not_before, result)
     }
     fn cold_store(
         &mut self,
@@ -157,20 +199,22 @@ impl Backend for Controlled {
         r: Register,
         v: u32,
         not_before: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if self.bridge.signals.regress.load(Ordering::Acquire) == 2 {
             self.cpu.device.lock().unwrap().now = not_before - 2;
         }
-        cold_native::commit(&self.bridge.controller, c, r, v, not_before)
+        let result = cold_native::commit(&self.bridge.controller, c, r, v, not_before);
+        self.returning(2, not_before, result)
     }
-    fn cold_finish(&mut self, c: &ColdContext, not_before: u64) -> Result<(), Error> {
-        cold_native::finish(&self.bridge.controller, c, not_before)
+    fn cold_finish(&mut self, c: &ColdContext, not_before: u64) -> Result<u64, Error> {
+        let result = cold_native::finish(&self.bridge.controller, c, not_before);
+        self.returning(3, not_before, result)
     }
     fn cold_blocked(&self) -> bool {
         self.bridge.controller.blocked()
     }
     fn externally_blocked(&self) -> bool {
-        self.bridge.controller.closed()
+        false // This models Native's still-open legacy SID0 controller.
     }
 }
 fn setup() -> (
@@ -431,4 +475,54 @@ fn permanent_registry_witness_does_not_wait_for_the_legacy_isr_lock() {
     drop(held);
     worker.join().unwrap();
     assert_eq!(result, Ok(true));
+}
+
+fn hook_return_regression(hook: usize, expected_stores: usize) {
+    let (group, bridge, process, device) = setup();
+    bridge.signals.return_regress.store(hook, Ordering::Release);
+    assert!(
+        current(&process, || ColdDenyOnlyV1::consume(
+            group, &process, SCOPE, DEADLINE
+        ))
+        .is_err()
+    );
+    let returned = bridge.signals.returned.lock().unwrap().unwrap();
+    assert!(returned.floor < returned.rewind && returned.rewind + 1 < returned.watermark);
+    assert_eq!(returned.stores, expected_stores);
+    // No outer config/DART read or store may happen after the hook returned.
+    assert_eq!(io_counts(&device), (returned.reads, returned.stores));
+    assert!(bridge.controller.closed());
+    let before = io_counts(&device);
+    group.process_dying(&process);
+    assert_eq!(io_counts(&device), before);
+    assert!(matches!(
+        crate::owner::View::create(group, &process, SCOPE),
+        Err(Error::Busy)
+    ));
+}
+#[test]
+fn prepare_hook_return_regression_above_policy_floor_stops_before_outer_reads() {
+    hook_return_regression(1, 0);
+}
+#[test]
+fn store_hook_return_regression_above_policy_floor_stops_before_outer_reads() {
+    hook_return_regression(2, 1);
+}
+#[test]
+fn finish_hook_return_regression_above_policy_floor_never_publishes_deny_only() {
+    hook_return_regression(3, 49);
+}
+#[test]
+fn cold_validity_uses_controller_closure_when_legacy_controller_is_open() {
+    let (group, bridge, process, device) = setup();
+    let view = current(&process, || {
+        ColdDenyOnlyV1::consume(group, &process, SCOPE, DEADLINE)
+    })
+    .unwrap();
+    let before = io_counts(&device);
+    // Close only the cold controller; the lease and modeled legacy fault
+    // controller remain open until the validity check observes this closure.
+    bridge.controller.close();
+    assert!(view.check(&process).is_err());
+    assert_eq!(io_counts(&device), before);
 }

@@ -21,12 +21,26 @@ impl<B: Backend> Access<'_, B> {
         self.cold_live()?;
         self.io.barrier();
         self.trace.attempted();
-        if let Err(error) = self.io.cold_store(context,Register::Dart(offset),value,self.last) {
-            self.trace.fail(Rule::Write,Some(Register::Dart(offset)),value as u64,u32::MAX as u64,0,false);
-            return Err(error);
-        }
+        let watermark = match self.io.cold_store(context,Register::Dart(offset),value,self.last) {
+            Ok(watermark) => watermark,
+            Err(error) => {
+                self.trace.fail(Rule::Write,Some(Register::Dart(offset)),value as u64,u32::MAX as u64,0,false);
+                return Err(error);
+            }
+        };
+        self.cold_merge_watermark(watermark)?;
         self.cold_live()?;
         if before != self.fixed()? { return Err(Error::Busy); }
+        Ok(())
+    }
+    /// Merge the native hook's latest checked sample before another access.
+    /// This is clock history, not an extension of the original deadline.
+    fn cold_merge_watermark(&mut self, watermark: u64) -> Result<(), Error> {
+        if watermark < self.last || watermark >= self.until {
+            self.trace.fail(Rule::Clock,None,self.until,u64::MAX,watermark,true);
+            return Err(Error::TimedOut);
+        }
+        self.last = watermark;
         Ok(())
     }
     fn cold_live(&mut self) -> Result<(), Error> {
@@ -81,7 +95,8 @@ impl<B: Backend> Engine<B> {
             state.baseline = Some(baseline);
             let context=ColdContext{owner:lease.owner,epoch:lease.epoch,deadline,routes:state.baseline.as_ref().unwrap().routes};
             a.cold_live()?;
-            a.io.cold_prepare(&context,a.last)?;
+            let watermark = a.io.cold_prepare(&context,a.last)?;
+            a.cold_merge_watermark(watermark)?;
             a.cold_live()?;
             // T8110 blocked domain is TCR0, independent of TTBR contents.
             // Retain the metadata/baseline before any uncertain store. No root
@@ -106,7 +121,8 @@ impl<B: Backend> Engine<B> {
             let after = Snapshot::read(&mut a,self.profile,geometry)?;
             a.trace.stage(Stage::Owned);
             if !after.denied(old) { return Err(Error::Busy); }
-            a.io.cold_finish(&context,a.last)?;
+            let watermark = a.io.cold_finish(&context,a.last)?;
+            a.cold_merge_watermark(watermark)?;
             a.cold_live()?;
             self.cold = Some((a.last,deadline));
             Ok(())
@@ -127,7 +143,7 @@ impl<B: Backend> Engine<B> {
         if self.phase != Phase::DenyOnly { return Err(Error::AccessDenied); }
         let (last,deadline) = self.cold.ok_or(Error::AccessDenied)?;
         let now = self.backend.now();
-        if now < last || now >= deadline || self.backend.externally_blocked() {
+        if now < last || now >= deadline || self.backend.cold_blocked() {
             self.seal(lease);
             return Err(Error::TimedOut);
         }

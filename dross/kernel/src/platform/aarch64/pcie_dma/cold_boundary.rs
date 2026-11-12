@@ -274,7 +274,12 @@ impl<I: Io> Controller<I> {
     }
     /// Invoked only by the native cold hook after the complete policy snapshot.
     /// Registry exclusivity is checked by that wrapper before entering this gate.
-    pub fn prepare(&self, p: &Arc<Process>, c: &ColdContext, not_before: u64) -> Result<(), Error> {
+    pub fn prepare(
+        &self,
+        p: &Arc<Process>,
+        c: &ColdContext,
+        not_before: u64,
+    ) -> Result<u64, Error> {
         if Arc::as_ptr(p) as u64 != c.owner() || c.epoch() != 1 || p.is_dying() {
             return Err(Error::AccessDenied);
         }
@@ -299,7 +304,8 @@ impl<I: Io> Controller<I> {
         if result.is_err() {
             s.closed = true;
         }
-        result
+        result?;
+        Ok(s.last.unwrap())
     }
     pub fn commit(
         &self,
@@ -307,7 +313,7 @@ impl<I: Io> Controller<I> {
         register: Register,
         value: u32,
         not_before: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let mut s = self.state.lock();
         if !Self::matches(&s, c) {
             return Err(Error::AccessDenied);
@@ -331,19 +337,20 @@ impl<I: Io> Controller<I> {
         s.last = Some(s.last.unwrap_or(0).max(not_before));
         Self::guard(&mut s, self.scope, false)?;
         Self::tick(&mut s, self.scope)?;
-        // The gate excludes software-observed closure. A stronger deny store
-        // already issued when a new physical fault arises may still finish.
+        // An admitted commit may issue or complete its stronger deny store
+        // before another CPU obtains this gate and linearizes closure. AIC
+        // scope poison is not that controller-close linearization point.
         s.attempted += 1;
         let result = s.io.store(expected.0, value);
-        if result.is_err() {
+        if let Err(error) = result {
             s.closed = true;
-            return result;
+            return Err(error);
         }
         Self::tick(&mut s, self.scope)?;
         s.step += 1;
-        Ok(())
+        Ok(s.last.unwrap())
     }
-    pub fn finish(&self, c: &ColdContext, not_before: u64) -> Result<(), Error> {
+    pub fn finish(&self, c: &ColdContext, not_before: u64) -> Result<u64, Error> {
         let mut s = self.state.lock();
         if !Self::matches(&s, c) || s.step != 49 {
             return Err(Error::AccessDenied);
@@ -353,6 +360,7 @@ impl<I: Io> Controller<I> {
         if result.is_err() {
             s.closed = true;
         }
-        result
+        result?;
+        Ok(s.last.unwrap())
     }
 }

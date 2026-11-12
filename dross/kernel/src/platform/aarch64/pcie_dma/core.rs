@@ -68,9 +68,11 @@ pub trait Backend {
     fn read(&mut self, register: Register) -> Result<u32, Error>;
     /// Only the five fixed DART control addresses can be stored by policy.
     fn store(&mut self, register: Register, value: u32) -> Result<(), Error>;
-    fn cold_prepare(&mut self,_context:&ColdContext,_not_before:u64)->Result<(),Error>{Err(Error::NotSupported)}
-    fn cold_store(&mut self,_context:&ColdContext,_register:Register,_value:u32,_not_before:u64)->Result<(),Error>{Err(Error::NotSupported)}
-    fn cold_finish(&mut self,_context:&ColdContext,_not_before:u64)->Result<(),Error>{Err(Error::NotSupported)}
+    /// Successful cold hooks return their latest checked clock watermark; the
+    /// policy must merge it before any subsequent access or success.
+    fn cold_prepare(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_store(&mut self,_context:&ColdContext,_register:Register,_value:u32,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
+    fn cold_finish(&mut self,_context:&ColdContext,_not_before:u64)->Result<u64,Error>{Err(Error::NotSupported)}
     fn cold_blocked(&self)->bool{self.externally_blocked()}
     fn metadata(&mut self, bytes: u64) -> Result<Self::Charge, Error>;
     fn table(&mut self, index: usize, ceiling: u64) -> Result<Self::Table, Error>;

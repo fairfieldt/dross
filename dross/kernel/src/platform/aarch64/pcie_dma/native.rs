@@ -98,9 +98,9 @@ impl Backend for Native {
         self.fault.commit(o,value)
     }
     fn metadata(&mut self,bytes:u64)->Result<account::Charge,Error>{account::current().reserve(bytes)}
-    fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(),Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
-    fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<(),Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
-    fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<(),Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_prepare(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::prepare(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
+    fn cold_store(&mut self,c:&policy::ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{super::cold_native::commit(COLD.get().ok_or(Error::NotSupported)?,c,r,v,not_before)}
+    fn cold_finish(&mut self,c:&policy::ColdContext,not_before:u64)->Result<u64,Error>{super::cold_native::finish(COLD.get().ok_or(Error::NotSupported)?,c,not_before)}
     fn cold_blocked(&self)->bool{self.fault.closed()||COLD.get().is_none_or(|c|c.blocked())}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{
         let charge=account::current().reserve(policy::GRANULE)?;

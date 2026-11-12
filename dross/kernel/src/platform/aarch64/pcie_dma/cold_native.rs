@@ -16,7 +16,7 @@ pub fn prepare<I: Io>(
     controller: &Controller<I>,
     c: &ColdContext,
     not_before: u64,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let p = caller(c)?;
     if !crate::iommu::pcie_reserved_exclusive() {
         return Err(Error::AccessDenied);
@@ -29,7 +29,7 @@ pub fn commit<I: Io>(
     r: Register,
     v: u32,
     not_before: u64,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let _p = caller(c)?;
     controller.commit(c, r, v, not_before)
 }
@@ -37,7 +37,7 @@ pub fn finish<I: Io>(
     controller: &Controller<I>,
     c: &ColdContext,
     not_before: u64,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let _p = caller(c)?;
     controller.finish(c, not_before)
 }

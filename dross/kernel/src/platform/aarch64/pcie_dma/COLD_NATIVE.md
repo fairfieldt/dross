@@ -52,6 +52,11 @@ monotonic lower bound. The native controller retains the maximum of its own
 history and that bound, so it cannot miss a regression merely because its
 previous short-gate operation finished before the policy's later reads.
 Deadline and owner/epoch mismatches cannot renew or replace the bound attempt.
+Every successful prepare, commit and finish hook returns its latest checked
+clock watermark. The policy merges that value before any following access or
+success publication, so a return-side regression above the older input floor
+cannot escape detection. Cold validity checks also consult the cold controller,
+independently of the legacy SID0 controller's closure state.
 
 ## Serialized deny-only writes
 
@@ -101,10 +106,13 @@ These are the last normal guard's cached samples, not fresh fault-time reads.
 No capture completion, persistence across reset or physical DMA-stop claim is
 made. A closed controller retains all state and refuses further cold actions.
 
-Closure serializes software-observed state, not the physical instant a fault
-arises. A stronger deny store already issued when a new fault appears may
-finish. The post-store check then closes, and no subsequent action is issued.
-There are no later enabling/relaxing actions after observed closure. CPU models
+Controller closure linearizes when its gate is acquired and the closed state
+is set; AIC scope-poison time is not that linearization point. A commit already
+admitted inside the gate may issue or complete its stronger deny store while
+another CPU has poisoned the scope and waits for that gate. A post-store check
+can also observe the poison and close before releasing the gate. No later cold
+action is issued after controller closure. This does not serialize the physical
+instant a fault arises with a store instruction. CPU models
 exercise this boundary; they do not prove physical interrupt/requester coverage.
 Synchronous native aborts or stalled MMIO may prevent a normal return.
 

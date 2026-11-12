@@ -64,9 +64,9 @@ impl Backend for Cpu {
 
     fn store(&mut self,r:Register,value:u32)->Result<(),Error>{let mut d=self.device.lock().unwrap();let n=d.writes.len();d.writes.push((r,value));let Register::Dart(o)=r else{panic!("no PCIe/PMGR/IRQ writes")};match o{0xc20=>d.dart[0xc00/4]&=!value,0xc00=>d.dart[0xc00/4]|=value,_=>d.dart[o as usize/4]=value};if o==0x80 && d.cold_busy { d.dart[0x80/4]|=1<<31; } if d.cold_expire_store==Some(n){d.expired=true;}if let Some((at,lease))=&d.death_store{if *at==n{lease.close()}}if d.mutate_store==Some(n){d.dart[0x1000/4+15]=2;}if let Some((at,callback))=&d.cold_callback{if *at==n{callback()}}if d.fail_store==Some(n){Err(Error::TimedOut)}else{Ok(())}}
     fn metadata(&mut self,bytes:u64)->Result<Self::Charge,Error>{self.account.reserve(bytes)}
-    fn cold_prepare(&mut self,_:&ColdContext,_:u64)->Result<(),Error>{Ok(())}
-    fn cold_store(&mut self,_:&ColdContext,r:Register,v:u32,_:u64)->Result<(),Error>{self.store(r,v)}
-    fn cold_finish(&mut self,_:&ColdContext,_:u64)->Result<(),Error>{Ok(())}
+    fn cold_prepare(&mut self,_:&ColdContext,not_before:u64)->Result<u64,Error>{Ok(not_before)}
+    fn cold_store(&mut self,_:&ColdContext,r:Register,v:u32,not_before:u64)->Result<u64,Error>{self.store(r,v)?;Ok(not_before)}
+    fn cold_finish(&mut self,_:&ColdContext,not_before:u64)->Result<u64,Error>{Ok(not_before)}
     fn table(&mut self,index:usize,ceiling:u64)->Result<Table,Error>{let mut d=self.device.lock().unwrap();let n=d.table_calls;d.table_calls+=1;if d.fail_table==Some(n){return Err(Error::NoMemory)}let pa=self.next;self.next+=GRANULE;assert!(pa+GRANULE<=ceiling);Ok(Table{pa,index,_charge:self.account.reserve(GRANULE)?})}
     fn table_index(t:&Table)->usize{t.index}fn table_physical(t:&Table)->u64{t.pa}
     fn pte(&mut self,t:&Table,index:usize,value:u64){assert!(index<2048);self.device.lock().unwrap().ptes.push((t.pa,index,value));}
