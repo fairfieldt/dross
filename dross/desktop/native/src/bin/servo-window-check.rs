@@ -14,6 +14,9 @@ fn main(h:Handle)->i32 {
     let size=(offset+stride*height*4).next_multiple_of(4096);
     let framebuffer=sys::mem_create(size,0).unwrap();
     let(input,seat)=sys::channel_create().unwrap();
+    // Hardware has two physical seat producers. Keep an idle producer alive
+    // through the production session join so script exit cannot signal EOF.
+    let seat_keeper=sys::dup(input,dross_rt::abi::rights::WRITE).unwrap();
     let(control,lifetime)=sys::channel_create().unwrap();
     let(relay_windowd,session_window)=sys::channel_create().unwrap();
     let(browser_window,relay_browser)=sys::channel_create().unwrap();
@@ -46,6 +49,6 @@ fn main(h:Handle)->i32 {
     assert_eq!(sys::channel_read(control,&mut bytes,&mut[],sys::after_ms(3000)).unwrap(),(8,0));
     assert_eq!(i64::from_le_bytes(bytes[..8].try_into().unwrap()),0);
     assert_eq!(sys::process_wait(session,sys::after_ms(3000)).unwrap(),0);
-    for handle in [done,control,app_control,script,supervisor,session]{sys::close(handle).unwrap();}
+    for handle in [done,control,app_control,script,supervisor,session,seat_keeper]{sys::close(handle).unwrap();}
     println!("servo-window: scripted real Servo, production session/windowd, final FrameDone and cleanup PASS format={format}");0
 }
