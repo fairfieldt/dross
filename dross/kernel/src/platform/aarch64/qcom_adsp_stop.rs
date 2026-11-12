@@ -14,7 +14,9 @@ use crate::{
 };
 use alloc::sync::Arc;
 use core::{
+    cell::UnsafeCell,
     mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
 };
 use dross_abi::Error;
@@ -50,8 +52,36 @@ struct Inner {
 pub(crate) struct StoppedSession {
     process: Arc<Process>,
     power: LeaseArc,
-    inner: Mutex<Inner>,
+    inner: UnsafeCell<Inner>,
+    executing: AtomicBool,
+    quarantined: AtomicBool,
     _charge: Charge,
+}
+// The static session pins every owner. Inner is accessed only through the
+// non-spinning exclusive transaction below. Contenders return Busy, including
+// an observer scheduled on the same CPU while secure work is preemptible.
+unsafe impl Send for StoppedSession {}
+unsafe impl Sync for StoppedSession {}
+struct Transaction<'a> {
+    session: &'a StoppedSession,
+}
+impl Deref for Transaction<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        // SAFETY: transaction owns the sole successful executing CAS.
+        unsafe { &*self.session.inner.get() }
+    }
+}
+impl DerefMut for Transaction<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        // SAFETY: no other transaction can access Inner until this one drops.
+        unsafe { &mut *self.session.inner.get() }
+    }
+}
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        self.session.executing.store(false, Ordering::Release);
+    }
 }
 fn property(node: &fdt::node::FdtNode<'_, '_>, name: &str, expected: &[u8]) -> bool {
     node.property(name).is_some_and(|p| p.value == expected)
@@ -153,31 +183,50 @@ fn map_error(e: qcom_audio::pas_stop::Error) -> Error {
     }
 }
 impl StoppedSession {
+    fn transaction(&self) -> Result<Transaction<'_>, Error> {
+        self.executing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::Busy)?;
+        Ok(Transaction { session: self })
+    }
+    fn check(&self, guard: &FiniteGuard, deadline: u64) -> Result<(), Error> {
+        if self.quarantined.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        verify(&self.process, &self.power, guard, deadline)?;
+        if self.quarantined.load(Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
     fn quarantine(&self) {
-        let mut i = self.inner.lock();
-        i.publication = Publication::Quarantined;
-        i.sequence.quarantine();
+        self.quarantined.store(true, Ordering::Release);
+        if let Ok(mut i) = self.transaction() {
+            i.publication = Publication::Quarantined;
+            i.sequence.quarantine();
+        }
     }
     pub(crate) fn verify_owner(&self, process: &Arc<Process>) -> Result<(), Error> {
         if !Arc::ptr_eq(process, &self.process) {
             return Err(Error::AccessDenied);
         }
-        let mut i = self.inner.lock();
+        let mut i = self.transaction()?;
         if i.publication != Publication::Published
             || i.receipt.is_none()
             || i.sequence.phase() != Phase::Stopped
         {
             return Err(Error::Busy);
         }
-        let result = verify(process, &self.power, &i.guard, i.guard.deadline());
+        let result = self.check(&i.guard, i.guard.deadline());
         if result.is_err() {
+            self.quarantined.store(true, Ordering::Release);
             i.publication = Publication::Quarantined;
             i.sequence.quarantine();
         }
         result
     }
     fn execute(&self) -> Result<(), Error> {
-        let mut i = self.inner.lock();
+        let mut i = self.transaction()?;
         let result = (|| {
             if i.publication != Publication::Preparing {
                 return Err(Error::Busy);
@@ -187,7 +236,7 @@ impl StoppedSession {
                     "qcom-adsp-prepare: phase={:?} checking held power/recovery",
                     i.sequence.phase()
                 );
-                verify(&self.process, &self.power, &i.guard, i.guard.deadline())?;
+                self.check(&i.guard, i.guard.deadline())?;
                 crate::println!(
                     "qcom-adsp-prepare: phase={:?} held power/recovery verified",
                     i.sequence.phase()
@@ -195,7 +244,7 @@ impl StoppedSession {
                 let call = i.sequence.begin(crate::time::now_ns()).map_err(map_error)?;
                 let Inner { guard, backend, .. } = &mut *i;
                 backend.execute(call, |deadline| {
-                    verify(&self.process, &self.power, guard, deadline)
+                    self.check(guard, deadline)
                 })?;
                 let Inner {
                     backend, sequence, ..
@@ -207,7 +256,7 @@ impl StoppedSession {
             if i.sequence.phase() != Phase::Stopped {
                 return Err(Error::AccessDenied);
             }
-            verify(&self.process, &self.power, &i.guard, i.guard.deadline())?;
+            self.check(&i.guard, i.guard.deadline())?;
             i.receipt = Some(i.backend.shutdown_return()?);
             i.backend.release_definitive()?;
             i.publication = Publication::Stopped;
@@ -218,6 +267,7 @@ impl StoppedSession {
             // A definitive refusal releases transport only, never lifecycle
             // custody. An unknown/unfinished continuation keeps the lane held.
             let _ = i.backend.release_definitive();
+            self.quarantined.store(true, Ordering::Release);
             i.sequence.quarantine();
             i.publication = Publication::Quarantined;
             crate::println!(
@@ -248,19 +298,15 @@ impl PendingStopped {
     /// The SAME lifecycle ticket remains active. Publication neither completes
     /// the finite session nor pets/disarms/renews the whole-boot watchdog.
     pub(crate) fn complete_after_install(&mut self) -> Result<(), Error> {
-        let mut i = self.session.inner.lock();
+        let mut i = self.session.transaction()?;
         if i.publication != Publication::Stopped
             || i.receipt.is_none()
             || i.sequence.phase() != Phase::Stopped
         {
             return Err(Error::Busy);
         }
-        if let Err(e) = verify(
-            &self.session.process,
-            &self.session.power,
-            &i.guard,
-            i.guard.deadline(),
-        ) {
+        if let Err(e) = self.session.check(&i.guard, i.guard.deadline()) {
+            self.session.quarantined.store(true, Ordering::Release);
             i.publication = Publication::Quarantined;
             i.sequence.quarantine();
             return Err(e);
@@ -322,13 +368,15 @@ pub(crate) fn prepare(
     let session = Arc::new(StoppedSession {
         process: process.clone(),
         power,
-        inner: Mutex::new(Inner {
+        inner: UnsafeCell::new(Inner {
             guard,
             backend,
             sequence,
             receipt: None,
             publication: Publication::Preparing,
         }),
+        executing: AtomicBool::new(false),
+        quarantined: AtomicBool::new(false),
         _charge: charge,
     });
     // Pin before even the first convention-probe instruction. A stopped CPU or

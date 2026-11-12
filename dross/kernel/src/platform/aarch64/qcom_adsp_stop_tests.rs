@@ -19,6 +19,21 @@ fn wire() -> &'static StdMutex<Wire> {
 pub(super) fn invoke(frame: [u64; 8]) -> Response {
     let mut w = wire().lock().unwrap();
     w.frames.push(frame);
+    if matches!(w.case.as_str(), "preempted-observer" | "preempted-quarantine")
+        && frame == Request::Shutdown.registers()
+    {
+        let session = RETAINED.lock().as_ref().unwrap().clone();
+        let quarantine = w.case == "preempted-quarantine";
+        std::thread::spawn(move || {
+            assert!(matches!(session.transaction(), Err(Error::Busy)));
+            assert_eq!(session.verify_owner(&session.process), Err(Error::Busy));
+            if quarantine {
+                session.quarantine();
+            }
+        })
+        .join()
+        .unwrap();
+    }
     if w.case == "busy-exhausted" {
         // The production executor no longer opens an IRQ/preemption window
         // while its session spinlock is held. Model a progressing hardware
@@ -260,6 +275,7 @@ fn actual_stopped_session_backend_custody_and_publication() {
             | "unknown-positive"
             | "interrupted-deadline"
             | "busy-exhausted"
+            | "preempted-quarantine"
     );
     if failed {
         assert!(result.is_err());
@@ -276,7 +292,7 @@ fn actual_stopped_session_backend_custody_and_publication() {
             }
         }
         if let Some(session) = RETAINED.lock().as_ref() {
-            let i = session.inner.lock();
+            let i = session.transaction().unwrap();
             assert_eq!(i.publication, Publication::Quarantined);
             assert!(i.receipt.is_none());
         }
@@ -306,7 +322,7 @@ fn actual_stopped_session_backend_custody_and_publication() {
         assert_eq!(observed, case == "observer");
         drop(pending);
         assert_eq!(
-            session.inner.lock().publication,
+            session.transaction().unwrap().publication,
             if case == "observer" {
                 Publication::Published
             } else {
@@ -315,16 +331,16 @@ fn actual_stopped_session_backend_custody_and_publication() {
         );
     } else if case == "publication-drop" {
         drop(pending);
-        assert_eq!(session.inner.lock().publication, Publication::Quarantined);
+        assert_eq!(session.transaction().unwrap().publication, Publication::Quarantined);
     } else if case == "publication-deadline" {
         crate::fixture::set_now(12_000_000_000);
         assert_eq!(pending.complete_after_install(), Err(Error::TimedOut));
-        assert_eq!(session.inner.lock().publication, Publication::Quarantined);
+        assert_eq!(session.transaction().unwrap().publication, Publication::Quarantined);
     } else {
         pending.complete_after_install().unwrap();
         session.verify_owner(&process).unwrap();
         assert!(pending.complete_after_install().is_err());
-        assert_eq!(session.inner.lock().publication, Publication::Published);
+        assert_eq!(session.transaction().unwrap().publication, Publication::Published);
         drop(pending);
     }
     let frames = &wire().lock().unwrap().frames;

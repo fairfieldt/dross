@@ -91,11 +91,14 @@ source+=r'''pub(crate) fn fixture_publication(p:&Arc<Process>,entry:Entry,comple
 (out/'src/lib.rs').write_text(source)
 (out/'Cargo.toml').write_text('[package]\nname="adsp-stop-native-source-model"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[dependencies]\nspin="0.10"\nfdt="0.1.5"\nqcom-mdt={path='+json.dumps(str(root/'driver/qcom-mdt'))+'}\ndross-abi={path='+json.dumps(str(root/'dross/abi'))+'}\n')
 command=['cargo','test','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo'),'--','--test-threads=1','--nocapture']
-cases=['healthy','lane-busy','no-guard','guard-before','guard-after','probe-unavailable','secure-error','transport-error','unknown-positive','interrupted-deadline','busy-exhausted','continuation','publication-drop','publication-deadline','syscall','observer','observer-failure','publication-cancel']
+cases=['healthy','lane-busy','no-guard','guard-before','guard-after','probe-unavailable','secure-error','transport-error','unknown-positive','interrupted-deadline','busy-exhausted','continuation','publication-drop','publication-deadline','syscall','observer','observer-failure','publication-cancel','preempted-observer','preempted-quarantine']
 for case in cases:
     print('CPU scenario:',case,flush=True)
-    result=subprocess.run(command,env=dict(os.environ,ADSP_STOP_FIXTURES=str(out),ADSP_STOP_CASE=case),check=True,timeout=120,capture_output=True,text=True)
+    result=subprocess.run(command,env=dict(os.environ,ADSP_STOP_FIXTURES=str(out),ADSP_STOP_CASE=case),timeout=120,capture_output=True,text=True)
     print(result.stdout,flush=True)
+    if result.returncode:
+        print(result.stderr,flush=True)
+        result.check_returncode()
     for request in ['Probe64','Shutdown']:
         issue=re.findall(r'qcom-adsp-prepare: issue '+request+r' ordinal=(\d+)',result.stdout)
         returned=re.findall(r'qcom-adsp-prepare: return '+request+r' ordinal=(\d+)',result.stdout)

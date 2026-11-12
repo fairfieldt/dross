@@ -109,11 +109,10 @@ impl Backend {
             if call.definitive() {
                 return Ok(());
             }
-            // The enclosing session owns its inner spin mutex throughout this
-            // finite executor. sched::preemption_window explicitly forbids a
-            // held spin lock: a newly scheduled thread could wait for it on the
-            // same CPU. Keep the original call deadline/poll limit and actual
-            // independent watchdog; no IRQ/pet or fresh timeout is introduced.
+            // There is no held spin lock: the statically pinned session uses a
+            // non-spinning exclusive transaction. Keep the original bounded
+            // poll/deadline; preemption is explicitly enabled at the actual
+            // secure instruction below, never inferred from a retry window.
             core::hint::spin_loop();
         }
     }
@@ -150,9 +149,18 @@ impl Backend {
 }
 #[cfg(not(test))]
 fn invoke(mut r: [u64; 8]) -> Response {
+    let saved_daif: u64;
     unsafe {
+        // Matching R11 scm_call2 requires preemptible context. The exclusive
+        // pinned transaction owns no spin lock, handle table, power registry,
+        // AOP or BootGuard lock here. Permit nested IRQ/FIQ scheduling across
+        // the standard secure call, then restore the caller's exact DAIF.
+        core::arch::asm!("mrs {saved}, daif", "msr daifclr, #3", "isb",
+            saved=out(reg)saved_daif, options(nostack));
         core::arch::asm!("smc #0",inlateout("x0")r[0],inlateout("x1")r[1],inlateout("x2")r[2],inlateout("x3")r[3],
             inlateout("x4")r[4],inlateout("x5")r[5],inlateout("x6")r[6],inlateout("x7")r[7],clobber_abi("C"),options(nostack));
+        core::arch::asm!("msr daif, {saved}", "isb",
+            saved=in(reg)saved_daif, options(nostack));
     }
     Response {
         a0: r[0],
