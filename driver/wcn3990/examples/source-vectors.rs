@@ -236,6 +236,67 @@ fn main() {
         let mut ev = vec![20, 0, 0xa7, 0x01];
         ev.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(t::parse_mgmt_tx_compl(&ev).unwrap(), t::MgmtTxCompl { desc_id: 7, status: 0 });
+        let pa = t::PeerAssoc {
+            vdev: 0,
+            mac: ap,
+            aid: 22,
+            flags: t::peer_flag::AUTH | t::peer_flag::NEED_PTK_4_WAY,
+            caps: 0x1011,
+            listen_interval: 1,
+            nss: 1,
+            phymode: s::MODE_11A.into(),
+            legacy_rates: t::legacy_rates(false, &[0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c]),
+        };
+        assert_eq!(t::peer_assoc(&pa).unwrap(), vectors["sta-peer-assoc"], "sta-peer-assoc");
+        assert_eq!(t::vdev_up(0, 22, ap), vectors["sta-vdev-up"], "sta-vdev-up");
+        assert_eq!(t::peer_set_param(0, ap, t::PEER_PARAM_AUTHORIZE, 1), vectors["sta-authorize"], "sta-authorize");
+        let key: Vec<u8> = (0x10..0x20).collect();
+        assert_eq!(t::install_key(0, ap, 0, t::KEY_PAIRWISE, &key).unwrap(), vectors["sta-key-pairwise"], "sta-key-pairwise");
+        assert_eq!(t::install_key(0, ap, 1, t::KEY_GROUP, &key).unwrap(), vectors["sta-key-group"], "sta-key-group");
+        let ids: Vec<u32> = vec![
+            t::cmd::PEER_ASSOC,
+            t::cmd::VDEV_UP,
+            t::cmd::VDEV_INSTALL_KEY,
+            t::cmd::PEER_SET_PARAM,
+            t::event::VDEV_INSTALL_KEY_COMPLETE,
+            t::event::PEER_ASSOC_CONF,
+            t::peer_flag::QOS,
+        ];
+        let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["sta-ids2"], "sta-ids2");
+        use t::sta_ps as ps;
+        assert_eq!(t::sta_ps_param(0, ps::PARAM_RX_WAKE_POLICY, ps::RX_WAKE_POLICY_WAKE), vectors["sta-ps-rx-wake"], "sta-ps-rx-wake");
+        assert_eq!(t::sta_ps_param(0, ps::PARAM_TX_WAKE_THRESHOLD, ps::TX_WAKE_THRESHOLD_ALWAYS), vectors["sta-ps-tx-wake"], "sta-ps-tx-wake");
+        assert_eq!(t::sta_ps_param(0, ps::PARAM_PSPOLL_COUNT, ps::PSPOLL_COUNT_NO_MAX), vectors["sta-ps-pspoll"], "sta-ps-pspoll");
+        assert_eq!(t::sta_ps_mode(0, ps::MODE_DISABLED), vectors["sta-ps-off"], "sta-ps-off");
+        assert_eq!(t::peer_set_param(0, ap, t::PEER_PARAM_DUMMY_VAR, 1), vectors["sta-dummy-var"], "sta-dummy-var");
+        let ids3: Vec<u8> = [t::cmd::STA_POWERSAVE_MODE, t::cmd::STA_POWERSAVE_PARAM].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(ids3, vectors["sta-ids3"], "sta-ids3");
+        use wcn3990::htt_tx as x;
+        let tx: Vec<u32> = vec![
+            x::H2T_TX_FRM.into(),
+            x::TX_FRM_HEADER as u32,
+            1,
+            3,
+            5,
+            7,
+            15,
+            x::EXT_DESC_BYTES as u32,
+            24,
+            8,
+            1,
+            4,
+            5,
+            6,
+            1 << 11,
+            x::TID_NON_QOS.into(),
+            x::INVALID_PEERID.into(),
+        ];
+        let bytes: Vec<u8> = tx.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(bytes, vectors["htt-tx-layout"], "htt-tx-layout");
+        // The message fields sit at those offsets (+1 for htt_cmd_hdr).
+        let m = x::tx_frm(0, 3, true, 0x1200_50d8, &[0x08; 60]).unwrap();
+        assert_eq!((m[0], u16::from_le_bytes([m[6], m[7]]), &m[16..18]), (1, 3, &[0xff, 0xff][..]));
     }
     let grant = MsaRange::new(0x8df00000, 0x100000).unwrap();
     let regions = wlfw::msa_regions(Message::parse(&vectors["msa-response"]).unwrap(), grant).unwrap();

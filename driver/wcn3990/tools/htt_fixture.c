@@ -41,4 +41,16 @@ void htt_vectors(void) {
         sizeof(struct htt_rx_in_ord_msdu_desc_ext), HTT_RX_IN_ORD_IND_INFO_OFFLOAD_MASK,
     };
     hex("htt-layout", layout, sizeof(layout));
+    /* ath10k_htt_tx_64's TX_FRM layout and flags for a native-wifi frame. */
+    unsigned tx[] = {
+        HTT_H2T_MSG_TYPE_TX_FRM, sizeof(struct htt_cmd_hdr) + sizeof(struct htt_data_tx_desc_64),
+        offsetof(struct htt_data_tx_desc_64, flags1), offsetof(struct htt_data_tx_desc_64, len),
+        offsetof(struct htt_data_tx_desc_64, id), offsetof(struct htt_data_tx_desc_64, frags_paddr),
+        offsetof(struct htt_data_tx_desc_64, peerid), sizeof(struct htt_msdu_ext_desc_64),
+        offsetof(struct htt_msdu_ext_desc_64, frags), sizeof(struct htt_data_tx_desc_frag),
+        HTT_DATA_TX_DESC_FLAGS0_MAC_HDR_PRESENT, HTT_DATA_TX_DESC_FLAGS0_NO_ENCRYPT, HTT_DATA_TX_DESC_FLAGS0_PKT_TYPE_LSB,
+        HTT_DATA_TX_DESC_FLAGS1_EXT_TID_LSB, HTT_DATA_TX_DESC_FLAGS1_POSTPONED, HTT_DATA_TX_EXT_TID_NON_QOS_MCAST_BCAST,
+        HTT_INVALID_PEERID,
+    };
+    hex("htt-tx-layout", tx, sizeof(tx));
 }

@@ -38,6 +38,19 @@ pub const ATTENTION_MGMT_TYPE: u32 = 1 << 8;
 /// ath10k_rx_desc_wcn3990_get_offsets, in 4-byte units: mac80211 header,
 /// msdu payload, ppdu start/end, mpdu start/end, msdu start/end, attention, frag info.
 pub const DESC_OFFSETS: [u16; 10] = [0x4a, 0x5a, 0x1b, 0x25, 0x04, 0x1a, 0x07, 0x0c, 0x01, 0x02];
+/// rx_msdu_start_common.info1 (msdu_start word 0x07, third word) and its
+/// RX_MSDU_START_INFO1_DECAP_FORMAT field (enum rx_msdu_decap_format).
+const MSDU_START_INFO1: usize = DESC_OFFSETS[6] as usize * 4 + 8;
+pub const DECAP_RAW: u8 = 0;
+pub const DECAP_NATIVE_WIFI: u8 = 1;
+pub const DECAP_ETHERNET2_DIX: u8 = 2;
+pub const DECAP_8023_SNAP_LLC: u8 = 3;
+/// enum rx_attention_flags bits ath10k drops or reports on.
+pub const ATTENTION_MCAST_BCAST: u32 = 1 << 2;
+pub const ATTENTION_MPDU_LENGTH_ERR: u32 = 1 << 27;
+pub const ATTENTION_TKIP_MIC_ERR: u32 = 1 << 28;
+pub const ATTENTION_DECRYPT_ERR: u32 = 1 << 29;
+pub const ATTENTION_FCS_ERR: u32 = 1 << 30;
 /// rx_ppdu_start.rssi_comb (after rssi_chains[4][4]).
 const RSSI_COMB: usize = DESC_OFFSETS[2] as usize * 4 + 16;
 /// All HTT_RX_RING_FLAGS_*, as ath10k_htt_send_rx_ring_cfg_64 sets them (MGMT_RX is 1 << 13).
@@ -221,6 +234,63 @@ impl RxRing {
         }
         Ok((frame, attention, rssi[0]))
     }
+    /// As `pop`, also returning the rx descriptor's decap format.
+    pub fn pop_desc(&mut self, arena: &mut impl Arena, msdu: InOrdMsdu) -> Result<(Vec<u8>, RxInfo)> {
+        let base = arena.iova();
+        let offset = self
+            .pool
+            .iter()
+            .find(|(o, owned)| *owned && base + *o as u64 == msdu.paddr)
+            .map(|(o, _)| *o)
+            .ok_or(Error::Correlation)?;
+        let mut info1 = [0; 4];
+        arena.read(offset + MSDU_START_INFO1, &mut info1);
+        let decap = ((le32(&info1)? >> 8) & 3) as u8;
+        let (frame, attention, rssi_comb) = self.pop(arena, msdu)?;
+        Ok((frame, RxInfo { attention, rssi_comb, decap }))
+    }
+    /// ath10k_htt_rx_h_rx_offload for one MSDU of an offloaded in-order
+    /// indication: no rx descriptor, a 7-byte htt_rx_offload_msdu header
+    /// (msdu_len, peer_id, vdev_id, tid, fw_desc) at the buffer start, then
+    /// the frame. The buffer is re-posted.
+    pub fn pop_offload(&mut self, arena: &mut impl Arena, msdu: InOrdMsdu) -> Result<OffloadFrame> {
+        self.same_arena(arena)?;
+        let base = arena.iova();
+        let slot = self
+            .pool
+            .iter()
+            .position(|(o, owned)| *owned && base + *o as u64 == msdu.paddr)
+            .ok_or(Error::Correlation)?;
+        let offset = self.pool[slot].0;
+        let mut h = [0; OFFLOAD_HEADER];
+        arena.read(offset, &mut h);
+        let len = le16(&h[0..2])? as usize;
+        let ok = OFFLOAD_HEADER + len <= BUF_SIZE;
+        let mut frame = vec![0; if ok { len } else { 0 }];
+        arena.read(offset + OFFLOAD_HEADER, &mut frame);
+        self.pool[slot].1 = false;
+        self.post(arena, slot)?;
+        if !ok {
+            return Err(Error::Length);
+        }
+        Ok(OffloadFrame { peer: le16(&h[2..4])?, vdev: h[4], tid: h[5], frame })
+    }
+}
+/// What the rx descriptor says about one MSDU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RxInfo {
+    pub attention: u32,
+    pub rssi_comb: u8,
+    pub decap: u8,
+}
+/// sizeof(struct htt_rx_offload_msdu) without its payload.
+pub const OFFLOAD_HEADER: usize = 7;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OffloadFrame {
+    pub peer: u16,
+    pub vdev: u8,
+    pub tid: u8,
+    pub frame: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -255,7 +325,10 @@ mod tests {
         m.0[b1 + 4..b1 + 8].copy_from_slice(&(ATTENTION_MSDU_DONE | ATTENTION_MGMT_TYPE).to_le_bytes());
         m.0[b1 + RSSI_COMB] = 40;
         m.0[b1 + RX_DESC_BYTES..b1 + RX_DESC_BYTES + 3].copy_from_slice(b"abc");
-        let (frame, attention, rssi) = r.pop(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b1 as u64, len: 3, fw_desc: 0 }).unwrap();
+        m.0[b1 + 36..b1 + 40].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+        let (frame, info) = r.pop_desc(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b1 as u64, len: 3, fw_desc: 0 }).unwrap();
+        let (attention, rssi) = (info.attention, info.rssi_comb);
+        assert_eq!(info.decap, DECAP_NATIVE_WIFI);
         assert_eq!((frame.as_slice(), attention & ATTENTION_MGMT_TYPE != 0, rssi), (&b"abc"[..], true, 40));
         // Re-posted at the next ring index.
         assert_eq!(u32::from_le_bytes(m.0[..4].try_into().unwrap()), 5);
@@ -344,6 +417,19 @@ mod tests {
         let m = InOrdMsdu { paddr: HTT + 0x18000, len: 3, fw_desc: 0 };
         assert_eq!(r.pop(&mut ce, m), Err(Error::Correlation));
         assert!(r.fill(&mut htt).is_err(), "filled once");
+    }
+    #[test]
+    fn offloaded_msdu_has_a_short_header_instead_of_the_descriptor() {
+        let mut m = Mem(vec![0; 256 << 10]);
+        let mut r = RxRing::new(0, 0x1000, 0x18000, 4, m.len()).unwrap();
+        r.fill(&mut m).unwrap();
+        let b = 0x18000 + BUF_SIZE;
+        m.0[b..b + 7].copy_from_slice(&[5, 0, 22, 0, 0, 0, 0]);
+        m.0[b + 7..b + 12].copy_from_slice(b"hello");
+        let f = r.pop_offload(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b as u64, len: 0, fw_desc: 0 }).unwrap();
+        assert_eq!((f.peer, f.vdev, f.frame.as_slice()), (22, 0, &b"hello"[..]));
+        m.0[b..b + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+        assert_eq!(r.pop_offload(&mut m, InOrdMsdu { paddr: 0x1200_0000 + b as u64, len: 0, fw_desc: 0 }), Err(Error::Length));
     }
     #[test]
     fn in_order_indication_parses_64_bit_descriptors() {

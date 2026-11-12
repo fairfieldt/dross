@@ -12,6 +12,8 @@
 mod scan;
 #[path = "qcom_wlan_assoc.rs"]
 mod assoc;
+#[path = "qcom_wlan_net.rs"]
+mod net;
 use super::{RETAINED, Scoped, Session, convert, live, mss_error};
 use crate::{iommu, ipc::Notification, irq::Interrupt, memory::Memory, process::Process};
 use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
@@ -39,6 +41,8 @@ const HTT_IOVA: u64 = 0x1200_0000;
 const MGMT_IOVA: u64 = 0x1300_0000;
 const MGMT_BYTES: u64 = 64 << 10;
 const MGMT_SLOT: usize = 1024;
+/// Management frames use the first half of the slots, HTT data frames the second.
+const MGMT_SLOTS_EACH: usize = MGMT_BYTES as usize / MGMT_SLOT / 2;
 const HTT_RING: usize = 0x1000;
 const HTT_FRAG_BANK: u64 = 0x5000;
 const HTT_BUFFERS: usize = 0x18000;
@@ -61,6 +65,8 @@ enum Stage {
     HostMemory,
     WmiReady,
     Scan,
+    Associate,
+    Network,
 }
 
 struct Mmio {
@@ -257,8 +263,25 @@ fn mac(m: [u8; 6]) -> String {
 }
 
 /// WLAN_START on a ready WLFW session: one bounded attempt per boot.
-pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u64, Error> {
+pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>, key_module: Option<Arc<Memory>>) -> Result<u64, Error> {
     session.verify(process)?;
+    // The network key module (tools/wifi-key-image.py): SSID and PMK only.
+    let mut network_key = key_module.and_then(|m| {
+        let mut bytes = alloc::vec![0u8; (m.size() as usize).min(4096)];
+        let parsed = m.read(0, &mut bytes).map_err(|_| wcn3990::Error::Length).and_then(|_| wcn3990::wifi_key::parse(&bytes));
+        bytes.iter_mut().for_each(|b| unsafe { core::ptr::write_volatile(b, 0) });
+        match parsed {
+            Ok(k) => {
+                crate::println!("wlan-key: module present, SSID {} bytes", k.ssid.len());
+                Some(k)
+            }
+            Err(e) => {
+                crate::println!("wlan-key: module unreadable {e:?}; no handshake");
+                None
+            }
+        }
+    });
+    let target_ssid = network_key.as_ref().map(|k| k.ssid.clone()).or_else(|| assoc::TARGET_SSID.map(|s| s.as_bytes().to_vec()));
     let mut guard = super::qcom_watchdog_runtime::borrow_wlan_start().inspect_err(|e| {
         crate::println!("wlan-start: no watchdog window {e:?}");
     })?;
@@ -346,6 +369,9 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
     let mut mgmt_arena = NcArena { memory: mgmt_memory, iova: MGMT_IOVA, fault: false };
     let mut assoc_state: Option<assoc::Assoc> = None;
     let mut assoc_aid: Option<u16> = None;
+    let mut assoc_authorized = false;
+    let mut assoc_pinged = false;
+    let mut target_ssid = target_ssid;
     let mut params_sent = 0u32;
     // The step in flight, named on failure; set before each fallible call.
     let mut at: &'static str = "start";
@@ -467,7 +493,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                     crate::time::now_ns().saturating_sub(started) / 1_000_000
                                 );
                                 at = "scan-setup";
-                                let mut sc = scan::Scan::new(&ready, service.as_ref().ok_or(Error::Busy)?)?;
+                                let mut sc = scan::Scan::new(&ready, service.as_ref().ok_or(Error::Busy)?, target_ssid.take())?;
                                 // ath10k_htt_setup's first step: HTT version request and conf,
                                 // before ath10k_start's commands (bounded to 500 ms here).
                                 at = "htt-version";
@@ -492,7 +518,7 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                             at = "scan-empty";
                                             return Err(Error::NotFound);
                                         }
-                                        if assoc::TARGET_SSID.is_none() {
+                                        if !sc.has_target_ssid() {
                                             return ready_event.ok_or(Error::Busy);
                                         }
                                         at = "assoc-target";
@@ -500,7 +526,12 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                             crate::println!("wlan-assoc: target network not seen ({} BSS)", sc.found());
                                             return Err(Error::NotFound);
                                         };
-                                        assoc_state = Some(assoc::Assoc::new(sc.mac, target, crate::time::now_ns().saturating_sub(started))?);
+                                        assoc_state = Some(assoc::Assoc::new(
+                                            sc.mac,
+                                            target,
+                                            network_key.take(),
+                                            crate::time::now_ns().saturating_sub(started),
+                                        )?);
                                     }
                                 }
                             }
@@ -518,22 +549,36 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                         {
                             a.peer_map(pm, crate::time::now_ns().saturating_sub(started));
                         }
+                        if let Ok(Some(c)) = wcn3990::htt_tx::parse_tx_compl(&frame.payload)
+                            && let Some(a) = assoc_state.as_mut()
+                        {
+                            a.tx_done(&c, crate::time::now_ns().saturating_sub(started));
+                        }
                         if kind == wcn3990::htt_rx::T2H_RX_IN_ORD_PADDR_IND {
                             at = "htt-rx";
                             match wcn3990::htt_rx::parse_in_ord(&frame.payload) {
                                 Ok(ind) if ind.info & wcn3990::htt_rx::IN_ORD_OFFLOAD != 0 => {
                                     seen.htt_offload += ind.msdus.len() as u32;
                                     for m in ind.msdus {
-                                        // Offloaded frames are not 802.11; recycle the buffer.
-                                        let _ = rx_ring.pop(&mut htt_arena, m);
+                                        // ath10k_htt_rx_h_rx_offload: a short header, then the frame.
+                                        match rx_ring.pop_offload(&mut htt_arena, m) {
+                                            Ok(o) => {
+                                                if let Some(a) = assoc_state.as_mut() {
+                                                    a.data_rx(&o.frame, None, crate::time::now_ns().saturating_sub(started));
+                                                }
+                                            }
+                                            Err(_) => seen.htt_errors += 1,
+                                        }
                                     }
                                 }
                                 Ok(ind) => {
                                     for m in ind.msdus {
-                                        match rx_ring.pop(&mut htt_arena, m) {
-                                            Ok((bytes, _, rssi)) => {
-                                                if let Some(sc) = scan_state.as_mut() {
-                                                    sc.htt_frame(&bytes, rssi);
+                                        match rx_ring.pop_desc(&mut htt_arena, m) {
+                                            Ok((bytes, info)) => {
+                                                if let Some(a) = assoc_state.as_mut() {
+                                                    a.data_rx(&bytes, Some(info), crate::time::now_ns().saturating_sub(started));
+                                                } else if let Some(sc) = scan_state.as_mut() {
+                                                    sc.htt_frame(&bytes, info.rssi_comb);
                                                 }
                                             }
                                             Err(_) => seen.htt_errors += 1,
@@ -592,20 +637,45 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                             if frame.len() > MGMT_SLOT {
                                 return Err(Error::InvalidArgs);
                             }
-                            let slot = desc as usize % (MGMT_BYTES as usize / MGMT_SLOT) * MGMT_SLOT;
+                            let slot = desc as usize % MGMT_SLOTS_EACH * MGMT_SLOT;
                             mgmt_arena.write(slot, &frame);
                             let cmd = wcn3990::wmi_sta::mgmt_tx(0, desc, MGMT_IOVA + slot as u64, &frame).map_err(convert)?;
                             wmi_queue.push_back((name, wmi::command(wcn3990::wmi_sta::cmd::MGMT_TX_SEND, &cmd)));
+                        }
+                        assoc::Action::Data(name, id, frame) => {
+                            let no_encrypt = wcn3990::htt_tx::no_encrypt(&frame);
+                            // ath10k_htt_tx_64: frame in device-readable memory, its
+                            // ext descriptor in the frag-desc bank, TX_FRM on HTT.
+                            at = "htt-tx";
+                            if frame.len() > MGMT_SLOT || usize::from(id) >= wcn3990::htt_rx::MAX_PENDING_TX as usize {
+                                return Err(Error::InvalidArgs);
+                            }
+                            let slot = (MGMT_SLOTS_EACH + usize::from(id) % MGMT_SLOTS_EACH) * MGMT_SLOT;
+                            mgmt_arena.write(slot, &frame);
+                            let frame_paddr = MGMT_IOVA + slot as u64;
+                            let ext = HTT_FRAG_BANK as usize + usize::from(id) * wcn3990::htt_tx::EXT_DESC_BYTES;
+                            htt_arena.write(ext, &wcn3990::htt_tx::ext_desc(frame_paddr, frame.len() as u16));
+                            let msg = wcn3990::htt_tx::tx_frm(0, id, no_encrypt, HTT_IOVA + ext as u64, &frame).map_err(convert)?;
+                            let h = htc.htt.ok_or(Error::Busy)?;
+                            let out = htc.send(h.eid, &msg).map_err(convert)?;
+                            engine.send(&mut mmio, &mut arena, out.pipe as usize, out.eid, &out.bytes).map_err(convert)?;
+                            crate::println!(
+                                "wlan-htt: tx {name} msdu={id} bytes={} t={}ms",
+                                frame.len(),
+                                crate::time::now_ns().saturating_sub(started) / 1_000_000
+                            );
                         }
                     }
                 }
                 match a.outcome() {
                     Some(Ok(aid)) => {
                         assoc_aid = Some(aid);
+                        assoc_authorized = a.authorized();
+                        assoc_pinged = a.pinged();
                         return ready_event.ok_or(Error::Busy);
                     }
                     Some(Err(e)) => {
-                        at = "assoc";
+                        at = a.failed_step();
                         return Err(e);
                     }
                     None => {}
@@ -634,7 +704,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                                 crate::time::now_ns().saturating_sub(started) / 1_000_000
                             );
                         }
+                        let sent = *name;
                         wmi_queue.pop_front();
+                        if let Some(a) = assoc_state.as_mut() {
+                            a.wmi_sent(sent, crate::time::now_ns().saturating_sub(started));
+                        }
                     }
                     Err(wcn3990::Error::Busy) => {}
                     Err(e) => return Err(convert(e)),
@@ -651,6 +725,11 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
                 (htc::Stage::Started, true, false, false) => Stage::HostMemory,
                 (htc::Stage::Started, true, false, true) => Stage::WmiReady,
                 _ => Stage::HtcConnect,
+            };
+            let next = match assoc_state.as_ref() {
+                Some(a) if a.authorized() => Stage::Network,
+                Some(_) => Stage::Associate,
+                None => next,
             };
             if next != stage {
                 if stage == Stage::HtcReady {
@@ -697,6 +776,9 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
         }
         crate::println!("{line} errors={} offload={}", seen.htt_errors, seen.htt_offload);
     }
+    if let Some(a) = assoc_state.as_ref() {
+        a.rx_report();
+    }
     match result {
         Ok(ready) => {
             crate::println!(
@@ -716,6 +798,8 @@ pub(crate) fn start(session: &Arc<Session>, process: &Arc<Process>) -> Result<u6
             guard.complete_after_healthy_operation()?;
             let t = crate::time::now_ns().saturating_sub(started) / 1_000_000;
             match assoc_aid {
+                Some(aid) if assoc_pinged => crate::println!("wlan-start: PASS PING aid={aid} t={t}ms"),
+                Some(aid) if assoc_authorized => crate::println!("wlan-start: PASS 4WAY aid={aid} t={t}ms"),
                 Some(aid) => crate::println!("wlan-start: PASS ASSOC aid={aid} t={t}ms"),
                 None => crate::println!("wlan-start: PASS SCAN t={t}ms"),
             }

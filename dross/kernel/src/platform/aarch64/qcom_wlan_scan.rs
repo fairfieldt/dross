@@ -24,7 +24,7 @@ pub(super) struct Scan {
     pub(super) commands: VecDeque<(&'static str, Vec<u8>)>,
     /// Our address (vdev create) and the network to join, if the build names one.
     pub(super) mac: [u8; 6],
-    target_ssid: Option<&'static [u8]>,
+    target_ssid: Option<Vec<u8>>,
     pub(super) target: Option<super::assoc::Target>,
     bss: Vec<Seen>,
     frames: u32,
@@ -59,7 +59,7 @@ fn ssid_text(ssid: &[u8]) -> String {
 }
 impl Scan {
     /// MAC, regulatory pair, channel plan and the command queue.
-    pub(super) fn new(ready: &wmi::Ready, service: &wmi::ServiceReady) -> Result<Self, Error> {
+    pub(super) fn new(ready: &wmi::Ready, service: &wmi::ServiceReady, target_ssid: Option<Vec<u8>>) -> Result<Self, Error> {
         // ath10k uses the DT/nvmem address (device_get_mac_address) and else the
         // firmware's. The stock qcom,icnss node has none and this firmware
         // reports zero, so a locally administered unicast address per boot.
@@ -116,7 +116,7 @@ impl Scan {
         Ok(Self {
             commands,
             mac,
-            target_ssid: super::assoc::TARGET_SSID.map(str::as_bytes),
+            target_ssid,
             target: None,
             bss: Vec::new(),
             frames: 0,
@@ -129,6 +129,9 @@ impl Scan {
             current_freq: 0,
             chan: [Band::default(); 2],
         })
+    }
+    pub(super) fn has_target_ssid(&self) -> bool {
+        self.target_ssid.is_some()
     }
     pub(super) fn found(&self) -> usize {
         self.bss.len()
@@ -196,7 +199,7 @@ impl Scan {
         match s::parse_bss(frame) {
             Ok(Some(b)) => {
                 let channel = b.ds_channel.map_or(channel, u32::from);
-                if self.target_ssid.is_some_and(|t| t == b.ssid.as_slice())
+                if self.target_ssid.as_deref().is_some_and(|t| t == b.ssid.as_slice())
                     && self.target.as_ref().is_none_or(|x| rssi > x.rssi)
                     && let Ok(Some(beacon)) = wcn3990::ieee80211::parse_beacon(frame)
                 {

@@ -13,12 +13,20 @@ pub mod cmd {
     pub const VDEV_SET_PARAM: u32 = 0x5008;
     pub const PEER_CREATE: u32 = 0x6001;
     pub const MGMT_TX_SEND: u32 = 0x7008;
+    pub const VDEV_UP: u32 = 0x5005;
+    pub const VDEV_INSTALL_KEY: u32 = 0x5009;
+    pub const PEER_SET_PARAM: u32 = 0x6004;
+    pub const PEER_ASSOC: u32 = 0x6005;
+    pub const STA_POWERSAVE_MODE: u32 = 0x9001;
+    pub const STA_POWERSAVE_PARAM: u32 = 0x9002;
 }
 pub mod event {
     pub const VDEV_START_RESP: u32 = 0x5001;
     pub const VDEV_STOPPED: u32 = 0x5002;
     pub const PEER_STA_KICKOUT: u32 = 0x6001;
     pub const MGMT_TX_COMPLETION: u32 = 0x7006;
+    pub const VDEV_INSTALL_KEY_COMPLETE: u32 = 0x5003;
+    pub const PEER_ASSOC_CONF: u32 = 0x6006;
 }
 mod tag {
     pub const ARRAY_BYTE: u16 = 0x11;
@@ -30,7 +38,40 @@ mod tag {
     pub const PEER_CREATE_CMD: u16 = 0x61;
     pub const MGMT_TX_CMD: u16 = 0x1a6;
     pub const MGMT_TX_COMPL_EVENT: u16 = 0x1a7;
+    pub const VDEV_UP_CMD: u16 = 0x5c;
+    pub const VDEV_INSTALL_KEY_CMD: u16 = 0x60;
+    pub const PEER_SET_PARAM_CMD: u16 = 0x64;
+    pub const PEER_ASSOC_COMPLETE_CMD: u16 = 0x65;
+    pub const VHT_RATE_SET: u16 = 0x66;
+    pub const STA_POWERSAVE_MODE_CMD: u16 = 0x6c;
+    pub const STA_POWERSAVE_PARAM_CMD: u16 = 0x6d;
 }
+/// enum wmi_sta_powersave_param and the values ath10k_add_interface uses
+/// for a station without U-APSD; enum wmi_sta_ps_mode.
+pub mod sta_ps {
+    pub const PARAM_RX_WAKE_POLICY: u32 = 0;
+    pub const PARAM_TX_WAKE_THRESHOLD: u32 = 1;
+    pub const PARAM_PSPOLL_COUNT: u32 = 2;
+    pub const RX_WAKE_POLICY_WAKE: u32 = 0;
+    pub const TX_WAKE_THRESHOLD_ALWAYS: u32 = 1;
+    pub const PSPOLL_COUNT_NO_MAX: u32 = 0;
+    pub const MODE_DISABLED: u32 = 0;
+    pub const MODE_ENABLED: u32 = 1;
+}
+/// WMI_TLV_PEER_DUMMY_VAR (ath10k_bss_assoc's powersave workaround poke).
+pub const PEER_PARAM_DUMMY_VAR: u32 = 0xff;
+/// wmi_tlv_peer_flags (ath10k's peer_flags map for TLV firmware).
+pub mod peer_flag {
+    pub const AUTH: u32 = 0x1;
+    pub const QOS: u32 = 0x2;
+    pub const NEED_PTK_4_WAY: u32 = 0x4;
+}
+/// WMI_TLV_PEER_AUTHORIZE (ath10k_station_authorize).
+pub const PEER_PARAM_AUTHORIZE: u32 = 0x3;
+/// wmi_tlv_key_cipher_suites[WMI_CIPHER_AES_CCM] and WMI_KEY_* flags.
+pub const CIPHER_AES_CCM: u32 = 4;
+pub const KEY_PAIRWISE: u32 = 0x0;
+pub const KEY_GROUP: u32 = 0x1;
 /// enum wmi_tlv_vdev_param.
 pub mod vdev_param {
     pub const BEACON_INTERVAL: u32 = 0x3;
@@ -124,6 +165,111 @@ pub fn mgmt_tx(vdev: u32, desc_id: u32, paddr: u64, frame: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
+/// What ath10k_peer_assoc_prepare fills for an AP peer of a non-HT, non-VHT
+/// station (h_basic, h_crypto, h_rates, h_qos, h_phymode).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerAssoc {
+    pub vdev: u32,
+    pub mac: [u8; 6],
+    pub aid: u32,
+    pub flags: u32,
+    pub caps: u32,
+    pub listen_interval: u32,
+    pub nss: u32,
+    pub phymode: u32,
+    /// ath10k_mac_bitrate_to_rate values: 500 kb/s units, bit 7 for CCK.
+    pub legacy_rates: Vec<u8>,
+}
+/// ath10k_wmi_tlv_op_gen_peer_assoc (a new association, no HT/VHT rates).
+pub fn peer_assoc(a: &PeerAssoc) -> Result<Vec<u8>> {
+    if a.legacy_rates.len() > 128 {
+        return Err(Error::Length);
+    }
+    let mut cmd = mac_addr(a.mac).to_vec();
+    cmd.extend_from_slice(&words(&[
+        a.vdev,
+        1,
+        a.aid,
+        a.flags,
+        a.caps,
+        a.listen_interval,
+        0,
+        0,
+        0,
+        0,
+        a.nss,
+        0,
+        a.phymode,
+        0,
+        0,
+        a.legacy_rates.len() as u32,
+        0,
+    ]));
+    let mut rates = a.legacy_rates.clone();
+    rates.resize(rates.len().div_ceil(4) * 4, 0);
+    let mut out = Vec::new();
+    tlv(&mut out, tag::PEER_ASSOC_COMPLETE_CMD, &cmd);
+    tlv(&mut out, tag::ARRAY_BYTE, &rates);
+    tlv(&mut out, tag::ARRAY_BYTE, &[]);
+    tlv(&mut out, tag::VHT_RATE_SET, &[0; 16]);
+    Ok(out)
+}
+/// The legacy rates ath10k_peer_assoc_h_rates reports: the band's bitrates
+/// (ath10k_g_rates / ath10k_a_rates order) that the AP's Supported Rates or
+/// Extended Supported Rates list, as ath10k_mac_bitrate_to_rate values.
+pub fn legacy_rates(band_2ghz: bool, ap_rates: &[u8]) -> Vec<u8> {
+    const G: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+    let band: &[u8] = if band_2ghz { &G } else { &G[4..] };
+    band.iter()
+        .filter(|r| ap_rates.iter().any(|a| a & 0x7f == **r))
+        .map(|&r| if matches!(r, 2 | 4 | 11 | 22) { r | 0x80 } else { r })
+        .collect()
+}
+/// ath10k_wmi_tlv_op_gen_vdev_up.
+pub fn vdev_up(vdev: u32, aid: u32, bssid: [u8; 6]) -> Vec<u8> {
+    let mut v = words(&[vdev, aid]);
+    v.extend_from_slice(&mac_addr(bssid));
+    let mut out = Vec::new();
+    tlv(&mut out, tag::VDEV_UP_CMD, &v);
+    out
+}
+/// ath10k_wmi_tlv_op_gen_set_sta_ps.
+pub fn sta_ps_param(vdev: u32, param: u32, value: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag::STA_POWERSAVE_PARAM_CMD, &words(&[vdev, param, value]));
+    out
+}
+/// ath10k_wmi_tlv_op_gen_set_psmode.
+pub fn sta_ps_mode(vdev: u32, mode: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    tlv(&mut out, tag::STA_POWERSAVE_MODE_CMD, &words(&[vdev, mode]));
+    out
+}
+/// ath10k_wmi_tlv_op_gen_peer_set_param.
+pub fn peer_set_param(vdev: u32, peer: [u8; 6], param: u32, value: u32) -> Vec<u8> {
+    let mut v = words(&[vdev]);
+    v.extend_from_slice(&mac_addr(peer));
+    v.extend_from_slice(&words(&[param, value]));
+    let mut out = Vec::new();
+    tlv(&mut out, tag::PEER_SET_PARAM_CMD, &v);
+    out
+}
+/// ath10k_wmi_tlv_op_gen_vdev_install_key as ath10k_send_key fills it for a
+/// CCMP key (no MIC keys, no sequence counters).
+pub fn install_key(vdev: u32, peer: [u8; 6], index: u32, flags: u32, key: &[u8]) -> Result<Vec<u8>> {
+    if key.len() != 16 {
+        return Err(Error::Length);
+    }
+    let mut cmd = words(&[vdev]);
+    cmd.extend_from_slice(&mac_addr(peer));
+    cmd.extend_from_slice(&words(&[index, flags, CIPHER_AES_CCM]));
+    cmd.extend_from_slice(&[0; 24 + 32]);
+    cmd.extend_from_slice(&words(&[key.len() as u32, 0, 0]));
+    let mut out = Vec::new();
+    tlv(&mut out, tag::VDEV_INSTALL_KEY_CMD, &cmd);
+    tlv(&mut out, tag::ARRAY_BYTE, key);
+    Ok(out)
+}
 /// wmi_vdev_start_response_event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VdevStartResp {
