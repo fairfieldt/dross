@@ -26,6 +26,9 @@ struct TopologyInjection { at:usize, moment:InjectionMoment, drift:TopologyDrift
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassiveEvent { Select(crate::cold_boundary::Page), Read(crate::cold_boundary::Page,u16,u32), Store(crate::cold_boundary::Page,u16,u32) }
 struct Signals {
+    progress_pause_read: AtomicBool,
+    progress_read_seen: AtomicBool,
+    progress_read_release: AtomicBool,
     pending: AtomicU32,
     reads: AtomicUsize,
     fail_read: AtomicUsize,
@@ -62,6 +65,9 @@ struct Signals {
 impl Signals {
     fn new() -> Self {
         Self {
+            progress_pause_read: AtomicBool::new(false),
+            progress_read_seen: AtomicBool::new(false),
+            progress_read_release: AtomicBool::new(false),
             pending: AtomicU32::new(0),
             reads: AtomicUsize::new(0),
             fail_read: AtomicUsize::new(usize::MAX),
@@ -215,6 +221,14 @@ impl Io for CpuIo {
     fn read(&mut self, r: Register) -> Result<u32, Error> {
         assert_eq!(test_flags() & 0xc0, 0xc0);
         self.signals.passive_now_without_read.store(0,Ordering::Release);
+        if self.signals.progress_pause_read.swap(false,Ordering::AcqRel) {
+            self.signals.progress_read_seen.store(true,Ordering::Release);
+            let start=std::time::Instant::now();
+            while !self.signals.progress_read_release.load(Ordering::Acquire)
+                && start.elapsed()<std::time::Duration::from_secs(3) {
+                std::thread::yield_now();
+            }
+        }
         if r==Register::Power(0x198){
             assert_ne!(self.signals.topology_ops.load(Ordering::Acquire),self.signals.topology_panic_guard.load(Ordering::Acquire),"injected post-load guard unwind");
             self.topology_inject(self.signals.topology_ops.load(Ordering::Acquire),InjectionMoment::Guard);

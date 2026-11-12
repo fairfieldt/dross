@@ -100,6 +100,7 @@ mod target {
         }
     }
     fn finish(engine: &mut Engine<Native<Pins>>, deadline: u64) {
+        apple::link::cold_progress::note(apple::link::cold_progress::Stage::FinishEntry, 0, 0);
         if engine.custody().cold_mode() {
             let result = engine.establish_cold_deny(deadline);
             let topology = if result.is_ok() && engine.custody().cold_topology_mode(){
@@ -184,6 +185,14 @@ mod target {
         let _ = owned.into_raw(); // Client now owns this actual checked endpoint.
         let hardware = Native::new(seed, Pins(pins))?;
         let mut engine = Engine::new(hardware);
+        if !engine.custody().start_progress_observer()? {
+            println!("apple-pcie-link: progress observer startup timed out; retained without admission");
+            // The observer borrows the exact factory slot. Never drop/reuse it
+            // even when startup has not completed on another CPU.
+            loop {
+                dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(100));
+            }
+        }
         let deadline = sys::clock()
             .checked_add(MAX_RUN_NS)
             .ok_or(dross_rt::Error::InvalidArgs)?;

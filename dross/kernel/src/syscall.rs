@@ -491,7 +491,12 @@ pub(crate) fn close_handle(p:&Arc<Process>,h:u32)->R{
 }
 fn pcie_cold_deny(p:&Arc<Process>,a:[u64;6])->R{
     let h=u32::try_from(a[0]).map_err(|_|Error::BadHandle)?;
-    crate::platform::pcie_cold_deny_request(p,h,a[1],a[2],a[3],a[4],a[5])
+    use dross_abi::pcie_cold_deny as cold;
+    crate::platform::pcie_cold_deny_progress(p,h,a[1],a[2],a[4],cold::PROGRESS_SYSCALL_ENTRY,cold::PROGRESS_PENDING);
+    let result=crate::platform::pcie_cold_deny_request(p,h,a[1],a[2],a[3],a[4],a[5]);
+    crate::platform::pcie_cold_deny_progress(p,h,a[1],a[2],a[4],cold::PROGRESS_SYSCALL_RETURN,
+        result.map_or_else(|error|error as i64 as u16,|_|cold::PROGRESS_SUCCESS));
+    result
 }
 fn sio_admac_deny(p:&Arc<Process>,a:[u64;6])->R{
     use dross_abi::sio_admac_deny as op;
@@ -530,7 +535,14 @@ fn audio_cutoff(p:&Arc<Process>,a:[u64;6])->R{
 // Two calls given one number would otherwise only be a warning, and one of them would quietly stop working.
 #[deny(unreachable_patterns)]
 pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
-    let p = sched::current_process();
+    // Cached cold diagnostics cannot queue behind a scheduler lock before
+    // reaching their own nonwaiting principal/slot authentication.
+    let p = if n == sys::PCIE_COLD_DENY && matches!(a[1],
+        dross_abi::pcie_cold_deny::PROGRESS | dross_abi::pcie_cold_deny::PROGRESS_LOG) {
+        sched::try_current_process_nonblocking()?.ok_or(Error::AccessDenied)?
+    } else {
+        sched::current_process()
+    };
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
         sys::CHANNEL_READ => (a[4] as usize).min(MSG_HANDLES),

@@ -2,12 +2,14 @@
 //! Private trusted Engine caller. Cached evidence is never live fault proof.
 use super::{Engine, Failure, Fault, MAX_RUN_NS, Phase};
 use dross_abi::{Error, pcie_cold_deny as abi};
+use super::cold_progress::{self as progress, Stage};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     RetainedMap,
     ColdDeny,
     ColdTopology,
     ColdPassive1,
+    ColdPassive1Progress,
 }
 pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
     match (value, dma, deny) {
@@ -15,6 +17,7 @@ pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
         (Some("cold-deny"), 0, 1) => Some(Mode::ColdDeny),
         (Some("cold-topology"), 0, 1) => Some(Mode::ColdTopology),
         (Some("cold-passive1"), 0, 1) => Some(Mode::ColdPassive1),
+        (Some("cold-passive1-progress"), 0, 1) => Some(Mode::ColdPassive1Progress),
         _ => None,
     }
 }
@@ -130,7 +133,11 @@ impl<C: Calls> Caller<C> {
         index: u64,
         floor: u64,
     ) -> Result<u64, Error> {
-        self.calls.call(&self.factory, op, epoch, arg, index, floor)
+        let bounded = matches!(op, abi::BEGIN | abi::CHECK | abi::TOPOLOGY | abi::PASSIVE1);
+        if bounded { progress::note(Stage::SyscallRequest, op, 0); }
+        let result = self.calls.call(&self.factory, op, epoch, arg, index, floor);
+        if bounded { progress::note(Stage::SyscallReturn, op, progress::outcome(&result)); }
+        result
     }
     pub fn begin(&mut self, deadline: u64, floor: u64) -> Result<u64, Error> {
         if self.attempted {
@@ -234,6 +241,7 @@ impl<H: Hardware> Engine<H> {
             .begin(deadline, floor)
             .map_err(|_| Fault::Transport)?;
         self.clock.observe(watermark, deadline)?;
+        progress::note(Stage::WatermarkMerged, abi::BEGIN, 1);
         Ok(())
     }
     /// Explicit alternative to bring_up; no link/core/reset/MMIO operation.
@@ -258,11 +266,13 @@ impl<H: Hardware> Engine<H> {
             let checked = self.hardware.check();
             self.clock
                 .observe(checked.map_err(|_| Fault::Transport)?, original_deadline)?;
+            progress::note(Stage::WatermarkMerged, abi::CHECK, 1);
             self.clock
                 .observe(self.hardware.cold_now(), original_deadline)?;
             self.phase = Phase::ColdDenyRetained;
             Ok(abi::EPOCH)
         })();
+        progress::note(Stage::UserPhaseReturn, abi::CHECK, if result.is_ok() { 1 } else { 2 });
         result.map_err(|fault| Failure {
             phase: self.phase,
             fault,
@@ -280,10 +290,12 @@ impl<H: Hardware> Engine<H> {
             let floor=self.clock.observe(self.hardware.cold_now(),original_deadline)?;
             let watermark=self.hardware.topology(original_deadline,floor).map_err(|_|Fault::Transport)?;
             self.clock.observe(watermark,original_deadline)?;
+            progress::note(Stage::WatermarkMerged, abi::TOPOLOGY, 1);
             self.clock.observe(self.hardware.cold_now(),original_deadline)?;
             self.phase=Phase::ColdTopologyQualified;
             Ok(abi::EPOCH)
         })();
+        progress::note(Stage::UserPhaseReturn, abi::TOPOLOGY, if result.is_ok() { 1 } else { 2 });
         result.map_err(|fault|Failure{phase:self.phase,fault,retained:self.retained,last_port:self.last_port})
     }
     /// Immediate fixed prefix. Endpoint-local wrapper operations are assumed
@@ -296,10 +308,12 @@ impl<H: Hardware> Engine<H> {
             let floor=self.clock.observe(self.hardware.cold_now(),original_deadline)?;
             let watermark=self.hardware.passive1(original_deadline,floor).map_err(|_|Fault::Transport)?;
             self.clock.observe(watermark,original_deadline)?;
+            progress::note(Stage::WatermarkMerged, abi::PASSIVE1, 1);
             self.clock.observe(self.hardware.cold_now(),original_deadline)?;
             self.phase=Phase::ColdPassive1;
             Ok(abi::EPOCH)
         })();
+        progress::note(Stage::UserPhaseReturn, abi::PASSIVE1, if result.is_ok() { 1 } else { 2 });
         result.map_err(|fault|Failure{phase:self.phase,fault,retained:self.retained,last_port:self.last_port})
     }
     /// Mutable diagnostic custody; no method can convert this into a Domain.
@@ -342,15 +356,25 @@ impl<H: Hardware + super::retained_map::MappingHardware> Engine<H> {
             self.time(deadline)?;
             let watermark = self.hardware.check().map_err(|_| Fault::Transport)?;
             self.clock.observe(watermark, deadline)?;
+            progress::note(Stage::WatermarkMerged, abi::CHECK, 1);
             self.time(deadline)?;
             self.phase = Phase::ColdDenyRetained;
             Ok(abi::EPOCH)
         })();
+        progress::note(Stage::UserPhaseReturn, abi::CHECK, if result.is_ok() { 1 } else { 2 });
         result.map_err(|fault| Failure {
             phase: self.phase,
             fault,
             retained: self.retained,
             last_port: self.last_port,
         })
+    }
+}
+
+impl Caller<Syscalls> {
+    /// Borrow the exact retained factory slot; the diagnostic thread never owns,
+    /// duplicates, closes, replaces or reuses it. Native outlives that thread.
+    pub fn diagnostic_factory_slot(&self) -> dross_rt::Handle {
+        self.factory.as_handle().as_raw()
     }
 }

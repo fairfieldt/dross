@@ -22,6 +22,8 @@ pub(crate) mod dma_call;
 mod retained_map;
 #[path = "native_topology.rs"]
 mod retained_topology;
+#[path = "native_progress.rs"]
+mod progress;
 
 /// Implemented only by the real fixed AP166 client in the native binary.
 pub trait PinCtrl {
@@ -94,7 +96,7 @@ fn seed_values(meta: &Bootstrap) -> bool {
     meta.values.iter().all(|(name, value)| match name.as_str() {
         "program" => value == "apple-pcie-link",
         "boot-epoch" => meta.value_u64("boot-epoch").is_some(),
-        "mode" => matches!(value.as_str(), "cold-deny" | "cold-topology" | "cold-passive1"),
+        "mode" => matches!(value.as_str(), "cold-deny" | "cold-topology" | "cold-passive1" | "cold-passive1-progress"),
         _ => false,
     })
 }
@@ -582,7 +584,7 @@ impl<P: PinCtrl> Native<P> {
                     None,
                 )
             }
-            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdPassive1, None, Some(factory)) => (
+            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
                 None,
                 None,
                 Some(link::cold_deny::Caller::new(
@@ -630,12 +632,12 @@ impl<P: PinCtrl> Native<P> {
         })
     }
     pub fn cold_mode(&self) -> bool {
-        matches!(self.mode,link::cold_deny::Mode::ColdDeny|link::cold_deny::Mode::ColdTopology|link::cold_deny::Mode::ColdPassive1)
+        matches!(self.mode,link::cold_deny::Mode::ColdDeny|link::cold_deny::Mode::ColdTopology|link::cold_deny::Mode::ColdPassive1|link::cold_deny::Mode::ColdPassive1Progress)
     }
     pub fn cold_topology_mode(&self)->bool{
-        matches!(self.mode,link::cold_deny::Mode::ColdTopology|link::cold_deny::Mode::ColdPassive1)
+        matches!(self.mode,link::cold_deny::Mode::ColdTopology|link::cold_deny::Mode::ColdPassive1|link::cold_deny::Mode::ColdPassive1Progress)
     }
-    pub fn cold_passive1_mode(&self)->bool{self.mode==link::cold_deny::Mode::ColdPassive1}
+    pub fn cold_passive1_mode(&self)->bool{matches!(self.mode, link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress)}
     /// Header, sequence trace, fresh audit and failed sample are cached only.
     pub fn print_cold_passive_evidence(&mut self){
         let Some(owner)=&mut self.deny else{return};
@@ -757,10 +759,11 @@ impl<P: PinCtrl> Hardware for Native<P> {
         })
     }
     fn ensure_pcie_on(&mut self, deadline: u64) -> Result<(), Fault> {
-        let value = self
-            .pmgr
-            .ensure_on(apple_pmgr::Domain::PcieGp, deadline)
-            .map_err(|e| {
+        link::cold_progress::note(link::cold_progress::Stage::PmgrEnsureRequest, 0, 0);
+        let result = self.pmgr.ensure_on(apple_pmgr::Domain::PcieGp, deadline);
+        link::cold_progress::note(link::cold_progress::Stage::PmgrEnsureReturn, 0,
+            if result.is_ok() { 1 } else { 2 });
+        let value = result.map_err(|e| {
                 println!("apple-pcie-link: PMGR EnsureOn {e:?}");
                 Fault::Transport
             })?;
@@ -1051,6 +1054,13 @@ mod tests {
         assert!(!seed_roles(&metadata(passive.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
         assert!(!seed_roles(&metadata(format!("{passive}@dma\n").as_bytes(),6).unwrap()));
         assert!(metadata(format!("{passive}@deny\n").as_bytes(),6).is_err());
+        let diagnostic=text.replace("cold-deny","cold-passive1-progress");
+        let dm=metadata(diagnostic.as_bytes(),5).unwrap();
+        assert!(seed_values(&dm));assert!(seed_roles(&dm));
+        assert_eq!(seed_mode(&dm),Some(link::cold_deny::Mode::ColdPassive1Progress));
+        assert!(!seed_roles(&metadata(diagnostic.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{diagnostic}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{diagnostic}@deny\n").as_bytes(),6).is_err());
         let m = metadata(text.as_bytes(), 5).unwrap();
         assert!(seed_values(&m));
         assert!(seed_roles(&m));

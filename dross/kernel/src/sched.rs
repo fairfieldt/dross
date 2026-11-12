@@ -257,6 +257,12 @@ pub fn current_process() -> Arc<Process> {
     current().process.clone().expect("not in a process")
 }
 
+/// Bounded principal lookup for diagnostics that must never wait on a lock.
+pub fn try_current_process_nonblocking() -> Result<Option<Arc<Process>>, Error> {
+    let rq = cpu::this().sched.rq.try_lock().ok_or(Error::Busy)?;
+    Ok(rq.current.as_ref().and_then(|t| t.process.clone()))
+}
+
 pub fn try_current_process() -> Option<Arc<Process>> {
     cpu::this()
         .sched
