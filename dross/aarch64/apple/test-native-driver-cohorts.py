@@ -36,7 +36,7 @@ class Scope(unittest.TestCase):
    with self.assertRaises(ValueError):m.validate('wifi-deny',bad)
  def test_wifi_modes_have_only_the_existing_deny_capabilities(self):
   deny=m.configuration('wifi-deny',LOW)
-  modes={'wifi-deny':'cold-deny','wifi-deny-progress':'cold-deny-progress','wifi-topology':'cold-topology','wifi-passive1':'cold-passive1'}
+  modes={'wifi-deny':'cold-deny','wifi-deny-progress':'cold-deny-progress','wifi-topology':'cold-topology','wifi-topology-progress':'cold-topology-progress','wifi-passive1':'cold-passive1'}
   for mode,own in modes.items():
    good=m.configuration(mode,LOW)
    self.assertEqual(good,deny.replace('%mode=cold-deny','%mode='+own))
@@ -72,7 +72,22 @@ class Scope(unittest.TestCase):
               good.replace('channel pmgrwifi\n',''),good.replace('@!hardware/apple-pcie-cold-deny=deny','@hardware/apple-pcie-cold-deny=deny')]:
    with self.assertRaises(ValueError):m.validate(mode,bad)
   for other in m.PROBES:
-   if other!=mode:self.assertEqual(m.diagnostic_contract(other),{})
+   if other not in ('wifi-deny-progress','wifi-topology-progress'):self.assertEqual(m.diagnostic_contract(other),{})
+ def test_topology_progress_is_exact_one_topology_prefix_without_passive1(self):
+  mode='wifi-topology-progress';good=m.configuration(mode,LOW);probe=m.WIFI_MODES[mode]
+  self.assertEqual(good,m.configuration('wifi-topology',LOW).replace('%mode=cold-topology','%mode=cold-topology-progress'))
+  self.assertEqual(m.diagnostic_contract(mode),{
+   'diagnostic_mode':'cold-topology-progress','cold_syscall_prefix':['BEGIN','CHECK','TOPOLOGY'],
+   'expected_terminal_phase':'ColdTopologyQualified','user_terminal_stage':15,'user_terminal_opcode':5,
+   'terminal_log_prefix':'apple-pcie-link: cold-topology-progress terminal phase='})
+  for other in ['cold-deny','cold-deny-progress','cold-topology','cold-passive1','cold-passive1-progress','']:
+   with self.assertRaises(ValueError):m.validate(mode,good.replace('%mode=cold-topology-progress','%mode='+other))
+  for extra in [' %mode=cold-passive1-progress',' %address=0x18130000 %value=0',
+                ' @hardware/apple-pcie-dma=dma',' @resource/physical=raw']:
+   with self.assertRaises(ValueError):m.validate(mode,good.replace(probe,probe+extra))
+  for bad in [good.replace(probe,probe+'\n'+probe),good.replace(m.LOW+'\n'+probe,probe+'\n'+m.LOW),
+              good.replace('channel pmgrwifi\n',''),good.replace('@!hardware/apple-pcie-cold-deny=deny','@hardware/apple-pcie-cold-deny=deny')]:
+   with self.assertRaises(ValueError):m.validate(mode,bad)
  def test_selected_wifi_cohorts_need_only_common_and_the_pcie_actor(self):
   for mode in m.WIFI_MODES:
    self.assertEqual(m.modules_for((mode,)),(*m.COMMON,'apple-pcie-link'))

@@ -1,7 +1,8 @@
 # Private cold progress observation
 
-The trusted initial-boot owner has two explicit private diagnostic modes.
+The trusted initial-boot owner has three explicit private diagnostic modes.
 `%mode=cold-deny-progress` executes only the existing BEGIN/CHECK cold prefix;
+`%mode=cold-topology-progress` adds one TOPOLOGY attempt and stops before Passive1;
 `%mode=cold-passive1-progress` retains the topology and Passive1 continuations.
 The ordinary cold-deny, cold-topology and cold-passive1 modes remain separate
 and keep the observer disabled. Diagnostic preparation is not hardware acceptance.
@@ -20,6 +21,16 @@ phase and result. Cached user stage15 (`DiagnosticTerminal`) records opcode1
 (CHECK), with outcome1 for success or2 for failure. A failure may leave an
 earlier phase. No terminal marker is promised if execution never reaches this
 point.
+
+The `wifi-topology-progress` cohort differs from `wifi-topology` only in its
+mode value, preserving the same grants, Low check and recovery recipe. Its
+manifest prefix is BEGIN/CHECK/TOPOLOGY and its successful terminal phase is
+`ColdTopologyQualified`. The terminal line begins
+`apple-pcie-link: cold-topology-progress terminal phase=`; cached stage15 uses
+opcode5 (TOPOLOGY). Failed attempts retain their actual earlier phase, and
+neither successful nor failed topology-progress dispatch invokes Passive1 or
+retries TOPOLOGY. Original clock floors and the original deadline remain in
+force.
 
 Native69's complete wired captures stopped reporting Wi-Fi at sequence144,
 after the ordinary chip observation. The frozen caller printed its first cold
@@ -118,3 +129,14 @@ receipts. Run `check-cold-diagnostic-packet.py PACKET` and
 rejects changes to prefix, kernel feature, watchdog, root, ELF/SDK identities,
 member table, init embedding and Image identity, including selected mutations
 whose outer hash was deliberately recomputed. Root owns physical execution.
+
+For the smallest qualified topology successor, use
+`build-topology-progress-packet.py --donor OWN_CACHE --work OWN_TARGET
+--evidence PRIMARY_RESULTS --source-commit FROZEN_COMMIT` from the owned root.
+The named donor is first copied and hash-checked manually. The builder reuses
+its exact Image and ten unaffected actors only after comparing their tracked
+compiler inputs and unchanged generators. Missing generated/public source
+caches remain explicitly historical donor provenance. It rebuilds PMGR,
+pinctrl and the caller because all three include PMGR's generated source pin.
+The actual Image receives fresh init/caller CPU entry checks; its exact prior
+ELF/Low audit is carried with Image/PT_LOAD and source-equivalence receipts.

@@ -9,23 +9,25 @@ pub enum Mode {
     ColdDeny,
     ColdDenyProgress,
     ColdTopology,
+    ColdTopologyProgress,
     ColdPassive1,
     ColdPassive1Progress,
 }
 impl Mode {
     pub fn cold(self) -> bool { self != Self::RetainedMap }
     pub fn topology(self) -> bool {
-        matches!(self, Self::ColdTopology | Self::ColdPassive1 | Self::ColdPassive1Progress)
+        matches!(self, Self::ColdTopology | Self::ColdTopologyProgress | Self::ColdPassive1 | Self::ColdPassive1Progress)
     }
     pub fn passive1(self) -> bool {
         matches!(self, Self::ColdPassive1 | Self::ColdPassive1Progress)
     }
     pub fn progress(self) -> bool {
-        matches!(self, Self::ColdDenyProgress | Self::ColdPassive1Progress)
+        matches!(self, Self::ColdDenyProgress | Self::ColdTopologyProgress | Self::ColdPassive1Progress)
     }
     pub fn diagnostic_name(self) -> Option<&'static str> {
         match self {
             Self::ColdDenyProgress => Some("cold-deny-progress"),
+            Self::ColdTopologyProgress => Some("cold-topology-progress"),
             Self::ColdPassive1Progress => Some("cold-passive1-progress"),
             _ => None,
         }
@@ -37,6 +39,7 @@ pub fn mode(value: Option<&str>, dma: usize, deny: usize) -> Option<Mode> {
         (Some("cold-deny"), 0, 1) => Some(Mode::ColdDeny),
         (Some("cold-deny-progress"), 0, 1) => Some(Mode::ColdDenyProgress),
         (Some("cold-topology"), 0, 1) => Some(Mode::ColdTopology),
+        (Some("cold-topology-progress"), 0, 1) => Some(Mode::ColdTopologyProgress),
         (Some("cold-passive1"), 0, 1) => Some(Mode::ColdPassive1),
         (Some("cold-passive1-progress"), 0, 1) => Some(Mode::ColdPassive1Progress),
         _ => None,

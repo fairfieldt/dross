@@ -166,8 +166,9 @@ fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
     assert_eq!(mode(Some("cold-deny-progress"), 0, 1), Some(Mode::ColdDenyProgress));
     assert_eq!(mode(Some("cold-passive1-progress"), 0, 1), Some(Mode::ColdPassive1Progress));
     assert_eq!(mode(Some("cold-topology"),0,1),Some(Mode::ColdTopology));
+    assert_eq!(mode(Some("cold-topology-progress"),0,1),Some(Mode::ColdTopologyProgress));
     assert_eq!(mode(Some("cold-passive1"),0,1),Some(Mode::ColdPassive1));
-    for value in [None, Some("cold-deny"), Some("cold-deny-progress"), Some("cold-topology"), Some("cold-passive1"), Some("cold-passive1-progress"), Some("force"), Some("retained-map")] {
+    for value in [None, Some("cold-deny"), Some("cold-deny-progress"), Some("cold-topology"), Some("cold-topology-progress"), Some("cold-passive1"), Some("cold-passive1-progress"), Some("force"), Some("retained-map")] {
         for dma in 0..3 {
             for deny in 0..3 {
                 if (value, dma, deny) == (None, 1, 0)
@@ -175,6 +176,7 @@ fn exact_prepared_mode_never_accepts_both_authorities_or_silently_falls_back() {
                     || (value, dma, deny) == (Some("cold-deny-progress"), 0, 1)
                     || (value, dma, deny) == (Some("cold-passive1-progress"), 0, 1)
                     || (value, dma, deny) == (Some("cold-topology"), 0, 1)
+                    || (value, dma, deny) == (Some("cold-topology-progress"), 0, 1)
                     || (value, dma, deny) == (Some("cold-passive1"), 0, 1)
                 {
                     continue;
@@ -334,6 +336,7 @@ fn selected_mode_keeps_deny_progress_and_passive_progress_prefixes_distinct() {
         (Mode::ColdDeny,true,false,false,false),
         (Mode::ColdDenyProgress,true,false,false,true),
         (Mode::ColdTopology,true,true,false,false),
+        (Mode::ColdTopologyProgress,true,true,false,true),
         (Mode::ColdPassive1,true,true,true,false),
         (Mode::ColdPassive1Progress,true,true,true,true),
     ] {
@@ -397,4 +400,63 @@ fn bootstrap_and_finish_use_the_tested_mode_policy_and_terminal_before_cached_di
     assert!(marker<terminal && terminal<diagnostics);
     assert_eq!(super::super::cold_progress::Stage::DiagnosticTerminal as u8,15);
     assert_eq!(abi::CHECK,1);
+    assert_eq!(abi::TOPOLOGY,5);
+}
+
+#[test]
+fn topology_progress_dispatch_stops_before_passive1_on_success_or_any_failure() {
+    for (tail,result,fault,topology_calls) in [
+        (&[40,101][..],Ok(100),None,1),
+        (&[20][..],Ok(100),Some(Fault::Clock),0),
+        (&[40][..],Ok(39),Some(Fault::Clock),1),
+        (&[40][..],Ok(1000),Some(Fault::Deadline),1),
+        (&[40,99][..],Ok(100),Some(Fault::Clock),1),
+        (&[40,1000][..],Ok(100),Some(Fault::Deadline),1),
+        (&[40][..],Err(Error::TimedOut),Some(Fault::Transport),1),
+    ] {
+        let clocks:Vec<_>=[10,21,31].into_iter().chain(tail.iter().copied()).collect();
+        let mut engine=topology_engine(&clocks,result);
+        engine.begin_cold_deny(1000).unwrap();
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdTopologyProgress,1000);
+        assert_eq!(passive,None);
+        match fault {
+            None=>{assert_eq!(topology,Some(Ok(1)));assert_eq!(engine.phase(),Phase::ColdTopologyQualified);},
+            Some(fault)=>{let failed=topology.unwrap().unwrap_err();assert_eq!(failed.fault,fault);assert!(failed.retained);},
+        }
+        let events=engine.cold_custody().events.clone();
+        assert_eq!(events.iter().filter(|e|matches!(e,TopologyEvent::Topology(..))).count(),topology_calls);
+        assert!(!events.iter().any(|e|matches!(e,TopologyEvent::Passive1(..))));
+        let (again,passive)=engine.continue_cold_mode(Mode::ColdTopologyProgress,1000);
+        assert_eq!(again.unwrap().unwrap_err().fault,Fault::Reused);assert_eq!(passive,None);
+        assert_eq!(engine.cold_custody().events,events);
+        assert_eq!(engine.deadline,Some(1000));
+    }
+    for phase in [Phase::ColdTopologyQualified,Phase::ColdPassive1,Phase::ColdBeginning] {
+        let mut engine=topology_engine(&[],Ok(100));engine.phase=phase;
+        let (topology,passive)=engine.continue_cold_mode(Mode::ColdTopologyProgress,1000);
+        assert_eq!(topology.unwrap().unwrap_err().fault,Fault::Reused);assert_eq!(passive,None);
+        assert!(engine.cold_custody().events.is_empty());
+    }
+}
+
+#[test]
+fn topology_progress_caller_preserves_floor_one_attempt_and_cached_only_tail() {
+    for (floor,fail) in [(100,false),(101,false),(100,true)] {
+        let (mut caller,log)=model(false);
+        caller.begin(1000,10).unwrap();caller.check().unwrap();
+        caller.calls.fail=fail;
+        assert_eq!(caller.topology(floor,1000).is_ok(),floor==100 && !fail);
+        assert_eq!(log.borrow().as_slice(),[
+            [abi::BEGIN,0,1000,0,10],[abi::CHECK,1,0,0,0],[abi::TOPOLOGY,1,0,0,floor],
+        ]);
+        assert_eq!(caller.topology(floor,1000),Err(Error::Busy));
+        if floor>100 || fail {
+            // Failed or regressing topology never authorizes the next prefix.
+            assert_eq!(caller.passive1(floor,1000),Err(Error::AccessDenied));
+        }
+        caller.calls.fail=false;
+        caller.topology_word(0).unwrap();caller.info(4).unwrap();caller.fault(0).unwrap();
+        assert!(log.borrow().iter().all(|call|call[0]!=abi::PASSIVE1));
+        assert_eq!(log.borrow().len(),6);
+    }
 }

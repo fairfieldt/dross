@@ -584,7 +584,7 @@ impl<P: PinCtrl> Native<P> {
                     None,
                 )
             }
-            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdDenyProgress | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
+            (link::cold_deny::Mode::ColdDeny | link::cold_deny::Mode::ColdDenyProgress | link::cold_deny::Mode::ColdTopology | link::cold_deny::Mode::ColdTopologyProgress | link::cold_deny::Mode::ColdPassive1 | link::cold_deny::Mode::ColdPassive1Progress, None, Some(factory)) => (
                 None,
                 None,
                 Some(link::cold_deny::Caller::new(
@@ -1044,6 +1044,13 @@ mod tests {
         assert!(!seed_roles(&metadata(topology.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
         assert!(!seed_roles(&metadata(format!("{topology}@dma\n").as_bytes(),6).unwrap()));
         assert!(metadata(format!("{topology}@deny\n").as_bytes(),6).is_err());
+        let topology_progress=text.replace("cold-deny","cold-topology-progress");
+        let tm=metadata(topology_progress.as_bytes(),5).unwrap();
+        assert!(seed_values(&tm));assert!(seed_roles(&tm));
+        assert_eq!(seed_mode(&tm),Some(link::cold_deny::Mode::ColdTopologyProgress));
+        assert!(!seed_roles(&metadata(topology_progress.replace("@deny\n","@dma\n").as_bytes(),5).unwrap()));
+        assert!(!seed_roles(&metadata(format!("{topology_progress}@dma\n").as_bytes(),6).unwrap()));
+        assert!(metadata(format!("{topology_progress}@deny\n").as_bytes(),6).is_err());
         let passive=text.replace("cold-deny","cold-passive1");
         let pm=metadata(passive.as_bytes(),5).unwrap();
         assert!(seed_values(&pm));assert!(seed_roles(&pm));

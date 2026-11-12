@@ -47,7 +47,10 @@ def members(data):
 def check(image, bundle, manifest, *, verify_sources=True):
     recipe = load('cold_recipe_check', HERE / 'prepare-native-driver-cohorts.py')
     elf = load('cold_native_check', HERE / 'native_elf.py')
-    mode = 'wifi-deny-progress'
+    cohorts = set(manifest['cohorts'])
+    if len(cohorts) != 1 or not cohorts <= {'wifi-deny-progress', 'wifi-topology-progress'}:
+        raise ValueError('one fixed diagnostic cohort')
+    mode = next(iter(cohorts))
     if (manifest['kernel_mode'] != 'normal' or manifest['kernel_features'] != []
             or manifest['runtime_seconds'] != 0 or manifest['external_watchdog_seconds'] != 60
             or manifest['camera'] or not manifest['rootfs_read_only']
@@ -134,7 +137,7 @@ def check(image, bundle, manifest, *, verify_sources=True):
             if path.stat().st_size != evidence['bytes'] or digest(path.read_bytes()) != evidence['sha256']:
                 raise ValueError('evidence binding ' + str(path))
     return dict(source=manifest['source'], members=len(parts), native_ELFs=len(recipe.modules_for((mode,))),
-                source_hashes=len(build['sources']), prefix=['BEGIN', 'CHECK'], passed=True,
+                source_hashes=len(build['sources']), prefix=recipe.diagnostic_contract(mode)['cold_syscall_prefix'], passed=True,
                 physical_acceptance=False)
 
 
@@ -143,8 +146,9 @@ def main():
     p.add_argument('packet', type=Path)
     a = p.parse_args()
     manifest = json.loads((a.packet / 'manifest.json').read_text())
+    cohort = next(iter(manifest['cohorts']))
     print(json.dumps(check((a.packet / 'kernel.Image').read_bytes(),
-                           (a.packet / 'wifi-deny-progress.bundle').read_bytes(), manifest), indent=2))
+                           (a.packet / (cohort + '.bundle')).read_bytes(), manifest), indent=2))
 
 
 if __name__ == '__main__':
