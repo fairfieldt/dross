@@ -25,7 +25,7 @@ def main():
     (crate/'src/main.rs').write_bytes((source/'dross/user/powerd/fixtures/kernel_reset_native.rs').read_bytes())
     (crate/'Cargo.toml').write_text(f'''[package]\nname="kernel-reset-cpu-only"\nversion="0.1.0"\nedition="2024"\n[workspace]\n[dependencies]\ndross-rt={{path="{source/'dross/user/rt'}"}}\n[profile.release]\npanic="abort"\ndebug=0\n''')
     (crate/'build.rs').write_text(f'''fn main() {{ println!("cargo:rustc-link-arg=-T{source/'dross/user/user.ld'}"); }}''')
-    report={'source_commit':receipt['source_commit'],'cpu_only':True,'physical_eligible':False,'hardware_actions':0,'commands':[],'guests':[]}
+    report={'runner_sha256':sha(Path(__file__)), 'source_commit':receipt['source_commit'],'cpu_only':True,'physical_eligible':False,'hardware_actions':0,'commands':[],'guests':[]}
     def save():(e/'manifest.json').write_text(json.dumps(report,indent=2)+'\n')
     def run(name,cmd,env=None):
         with (e/(name+'.log')).open('w') as out:status=subprocess.run(cmd,cwd=source/'dross',env={**os.environ,**(env or {})},stdout=out,stderr=subprocess.STDOUT).returncode
@@ -65,15 +65,16 @@ def main():
                                 if seen is None:seen=time.monotonic()
                                 if time.monotonic()-seen>=.5:held=True;break
                     finally:
+                        exited_without_host=child.poll() is not None
                         if child.poll() is None:child.terminate()
                         try:status=child.wait(timeout=3)
                         except subprocess.TimeoutExpired:child.kill();status=child.wait()
                         selector.close()
-                text=output.decode(errors='replace');checks={'expected_lifetime':status==0 if mode=='normal' else held and status in [0,-15],'panic_path':('panic on cpu' in text)==(case in ['panic','early-identity-failure'])}
+                text=output.decode(errors='replace');checks={'expected_lifetime':exited_without_host and status==0 if mode=='normal' else held and not exited_without_host and status in [0,-15],'panic_path':('panic on cpu' in text)==(case in ['panic','early-identity-failure'])}
                 if mode=='qualification':checks.update(identity='DROSS_APPLE_RESTART_QUALIFICATION_V1_KERNEL_RESET_INHIBITED' in text,no_watchdog_fallback='platform watchdog reset fallback' not in text)
                 if case=='early-identity-failure':checks['early_before_init']='kernel reset CPU fixture: caller ready' not in text and 'loader/platform identity' in text
                 if case in ['reset','exit0','exit1']:checks['real_native_caller']='kernel reset CPU fixture: caller ready' in text and f'aarch64: {cpus} CPUs' in text
-                report['guests'].append({'mode':mode,'case':case,'cpus':cpus,'host_terminated_retained_guest':held,'command':cmd,'status':status,'checks':checks,'log_sha256':sha(log)});save();print(mode,case,cpus,checks,flush=True)
+                report['guests'].append({'mode':mode,'case':case,'cpus':cpus,'host_terminated_retained_guest':held,'exited_without_host_termination':exited_without_host,'command':cmd,'status':status,'checks':checks,'log_sha256':sha(log)});save();print(mode,case,cpus,checks,flush=True)
                 if not all(checks.values()):raise RuntimeError(text[-10000:])
     report['passed']=True;save()
 if __name__=='__main__':main()
