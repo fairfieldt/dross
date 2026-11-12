@@ -124,7 +124,7 @@ def main():
                           ('dross-serviced', 'serviced'), ('apple-watchdog', 'apple-watchdog'),
                           ('apple-usbd', 'apple-usbd'), ('apple-mtp', 'apple-mtp'),
                           ('apple-pmgr', 'apple-pmgr'), ('apple-smc', 'apple-smc'),
-                          ('pcid', 'apple-pcie-link')]:
+                          ('pcid', 'apple-pcie-link'), ('powerd', 'powerd')]:
         command += ['-p', package, '--bin', name]
     run(command, extra={'RUSTFLAGS': FLAGS})
     for name, manifest, features in [
@@ -140,7 +140,7 @@ def main():
     compact = load('wifi_compact', ROOT / 'dross/rv64/module.py').compact
     modules = out / 'modules'
     modules.mkdir()
-    names = (*recipe.COMMON, 'apple-pcie-link', *(('wifi-http-check',) if a.credentials else ()))
+    names = (*recipe.COMMON, 'apple-pcie-link', 'powerd', *(('wifi-http-check',) if a.credentials else ()))
     for name in names:
         raw = (net if name in ('unix-netd', 'wifi-http-check') else actors) / 'aarch64-unknown-none/release' / name
         (modules / name).write_bytes(compact(raw.read_bytes()))
@@ -168,9 +168,16 @@ def main():
         lines.insert(next(i for i, l in enumerate(lines) if l.startswith('broker ')) + 1, WIFI_BROKER)
         at = lines.index(owner)
         lines[at + 1:at + 1] = [WIFI_NET, WIFI_CHECK]
-    # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime).
+    # A fed watchdog lets the run outlast the loader's 60 s timer (wifi-capture.py --runtime). When the session
+    # ends, init restarts through powerd and the SMC: back at m1n1 in about 27 s instead of a watchdog reset.
     lines = [l.replace('%seconds=0', '%seconds=$apple-watchdog-seconds') if l.startswith('native apple-watchdog ') else l
              for l in lines]
+    lines = [l + ' @smcpower=power @smcsystem=restart' if l.startswith('native apple-smc ') else l for l in lines]
+    lines = ['channel smcpower', 'channel smcsystem', 'channel powersystem', 'channel powerready', *lines]
+    if lines[-1] != 'sleep 604800000':
+        raise SystemExit('recipe no longer ends with the retained park')
+    lines[-1:] = ['native powerd @smcpower=smc @powerready=ready @smcsystem=smc-system @powersystem=system',
+                  'require powerready 5000 7265616479', 'require sessiondone 90000000 646f6e65', 'reboot powersystem']
     conf = '\n'.join(lines) + '\n'
     (out / 'init.conf').write_text(conf)
     selected = {name: modules / name for name in names}
