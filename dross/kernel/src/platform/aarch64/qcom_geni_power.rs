@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Fixed SDM845 I2C12 controller-only qualification. No peripheral authority,
 //! analog vote, GPIO/RCG/DFS/reset/IRQ/I2C write or userspace MMIO grant exists.
+//! Qualified handed child metadata adds only fixed RO pin/DFS telemetry.
 use dross_abi::{Error, io};
 use qcom_platform::{
     self as common, Registers,
@@ -10,6 +11,9 @@ use qcom_platform::{
 };
 use spin::Mutex;
 const SCOPES: [(u64, u64); 3] = [(0x100000, 0x1f0000), (0xa90000, 0x4000), (0xac0000, 0x6000)];
+// R11 pinctrl-sdm845 PINGROUP: tile + 0x1000*gpio, CTL+0 and IO+4.
+// See driver/qcom-geni/RO-TELEMETRY.md and the pinned C/source oracle.
+const GPIO_PAGES: [u64; 5] = [0x3931000, 0x3932000, 0x3d58000, 0x3963000, 0x397d000];
 const INVENTORY: [u32; 7] = [0x40, 0x64, 0x68, 0x258, 0xe18, 0xe24, 0xe28];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NodeStatus {
@@ -20,6 +24,7 @@ pub(super) enum NodeStatus {
 pub(super) struct Resources {
     status: NodeStatus,
     children: usize,
+    telemetry: bool,
 }
 static RESOURCES: Mutex<Option<Resources>> = Mutex::new(None);
 fn property(n: &fdt::node::FdtNode<'_, '_>, name: &str, b: &[u8]) -> bool {
@@ -27,22 +32,138 @@ fn property(n: &fdt::node::FdtNode<'_, '_>, name: &str, b: &[u8]) -> bool {
 }
 fn cells(n: &fdt::node::FdtNode<'_, '_>, name: &str, values: &[u32]) -> bool {
     n.property(name).is_some_and(|p| {
-        p.value.len() == values.len() * 4 && p.value.chunks_exact(4).zip(values).all(|(a, b)| a == b.to_be_bytes())
+        p.value.len() == values.len() * 4
+            && p.value
+                .chunks_exact(4)
+                .zip(values)
+                .all(|(a, b)| a == b.to_be_bytes())
     })
 }
 fn compatible(n: &fdt::node::FdtNode<'_, '_>, name: &str) -> bool {
     n.compatible().is_some_and(|c| c.all().any(|s| s == name))
 }
+fn reference<'b, 'a>(
+    tree: &'b fdt::Fdt<'a>,
+    n: &fdt::node::FdtNode<'_, '_>,
+    name: &str,
+) -> Result<fdt::node::FdtNode<'b, 'a>, Error> {
+    let id = n
+        .property(name)
+        .and_then(|p| p.as_usize())
+        .filter(|v| *v <= u32::MAX as usize)
+        .ok_or(Error::NotSupported)?;
+    if tree
+        .all_nodes()
+        .filter(|n| cells(n, "phandle", &[id as u32]))
+        .count()
+        != 1
+    {
+        return Err(Error::NotSupported);
+    }
+    tree.find_phandle(id as u32).ok_or(Error::NotSupported)
+}
+fn pin_state(
+    n: fdt::node::FdtNode<'_, '_>,
+    pins: &[u8],
+    function: &[u8],
+    drive: u32,
+    bias: &str,
+) -> bool {
+    let Some(mux) = n.children().find(|n| n.name == "mux") else {
+        return false;
+    };
+    let Some(cfg) = n.children().find(|n| n.name == "config") else {
+        return false;
+    };
+    property(&mux, "pins", pins)
+        && property(&mux, "function", function)
+        && property(&cfg, "pins", pins)
+        && cells(&cfg, "drive-strength", &[drive])
+        && cfg.property(bias).is_some()
+}
+/// This is metadata/read-scope admission, not a peripheral supply or I2C proof.
+/// Resolve references from the actual ABL-handed tree; never use static phandles.
+fn touch_metadata(tree: &fdt::Fdt<'_>, se: &fdt::node::FdtNode<'_, '_>) -> Result<(), Error> {
+    if se.children().count() != 1 {
+        return Err(Error::NotSupported);
+    }
+    let child = se.children().next().ok_or(Error::NotSupported)?;
+    let tlmm = tree
+        .find_node("/soc/pinctrl@03400000")
+        .ok_or(Error::NotSupported)?;
+    let id = tlmm
+        .property("phandle")
+        .and_then(|p| p.as_usize())
+        .filter(|v| *v <= u32::MAX as usize)
+        .ok_or(Error::NotSupported)? as u32;
+    if child.name != "synaptics-rmi-ts@20"
+        || !compatible(&child, "HWK,synaptics,s3320")
+        || !cells(&child, "interrupt-parent", &[id])
+        || !cells(&child, "interrupts", &[125, 0x2008])
+        || !cells(&child, "reg", &[0x20])
+        || !cells(&child, "synaptics,1v8-gpio", &[id, 88, 0])
+        || !cells(&child, "synaptics,reset-gpio", &[id, 99, 0])
+        || !cells(&child, "synaptics,irq-gpio", &[id, 125, 0x2008])
+        || !cells(&child, "synaptics,panel-coords", &[1080, 2160])
+        || !cells(&child, "synaptics,display-coords", &[1080, 2160])
+        || !cells(&child, "synaptics,avdd-voltage", &[3008000, 3008000])
+        || !cells(&child, "synaptics,avdd-current", &[20000])
+        || !compatible(&tlmm, "qcom,sdm845-pinctrl-v2")
+        || !cells(&tlmm, "reg", &[0x3400000, 0xc00000, 0x179900f0, 0x60])
+        || !property(&tlmm, "reg-names", b"pinctrl_regs\0spi_cfg_regs\0")
+        || !cells(&tlmm, "#gpio-cells", &[2])
+        || tlmm.property("gpio-controller").is_none()
+    {
+        return Err(Error::NotSupported);
+    }
+    let se_pins = reference(tree, se, "pinctrl-0")?;
+    let ts_pins = reference(tree, &child, "pinctrl-0")?;
+    let exact_se = tree
+        .find_node("/soc/pinctrl@03400000/qupv3_se12_i2c_pins/qupv3_se12_i2c_active")
+        .ok_or(Error::NotSupported)?;
+    let exact_ts = tree
+        .find_node("/soc/pinctrl@03400000/ts_mux/ts_active")
+        .ok_or(Error::NotSupported)?;
+    if se_pins.property("phandle").map(|p| p.value) != exact_se.property("phandle").map(|p| p.value)
+        || ts_pins.property("phandle").map(|p| p.value)
+            != exact_ts.property("phandle").map(|p| p.value)
+    {
+        return Err(Error::NotSupported);
+    }
+    let rail = reference(tree, &child, "vdd_2v8-supply")?;
+    let owner = tree
+        .find_node("/soc/rpmh-regulator-ldoa28")
+        .ok_or(Error::NotSupported)?;
+    if !owner.children().any(|n| {
+        n.name == rail.name
+            && n.property("phandle").map(|p| p.value) == rail.property("phandle").map(|p| p.value)
+    }) || !property(&owner, "qcom,resource-name", b"ldoa28\0")
+        || !property(&owner, "qcom,regulator-type", b"pmic4-ldo\0")
+        || !property(&rail, "regulator-name", b"pm8998_l28\0")
+        || !cells(&rail, "regulator-min-microvolt", &[2856000])
+        || !cells(&rail, "regulator-max-microvolt", &[3008000])
+        || !pin_state(se_pins, b"gpio49\0gpio50\0", b"qup12\0", 2, "bias-disable")
+        || !pin_state(ts_pins, b"gpio99\0gpio125\0", b"gpio\0", 16, "bias-pull-up")
+    {
+        return Err(Error::NotSupported);
+    }
+    Ok(())
+}
 /// Actual handed FDT, not a static DTB hash/overlay assumption. Disabled base
 /// controller is explicitly admitted only for this new controller-RO profile.
-/// Child count/status are recorded, never interpreted as peripheral/rail proof.
+/// Enabled child metadata additionally admits fixed RO telemetry; neither grade
+/// proves rail voltage, physical wiring or peripheral readiness.
 pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
     let root = tree.find_node("/").ok_or(Error::NotSupported)?;
-    let se = tree.find_node("/soc/i2c@a90000").ok_or(Error::NotSupported)?;
+    let se = tree
+        .find_node("/soc/i2c@a90000")
+        .ok_or(Error::NotSupported)?;
     let wrap = tree
         .find_node("/soc/qcom,qupv3_1_geni_se@ac0000")
         .ok_or(Error::NotSupported)?;
-    let gcc = tree.find_node("/soc/qcom,gcc@100000").ok_or(Error::NotSupported)?;
+    let gcc = tree
+        .find_node("/soc/qcom,gcc@100000")
+        .ok_or(Error::NotSupported)?;
     let gcc_id = gcc
         .property("phandle")
         .and_then(|p| p.as_usize())
@@ -75,15 +196,24 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
         Some("ok" | "okay") => NodeStatus::Enabled,
         _ => return Err(Error::NotSupported),
     };
+    let telemetry = status == NodeStatus::Enabled;
+    if telemetry {
+        touch_metadata(tree, &se)?;
+    }
     let mut ram_seen = false;
-    for node in tree.all_nodes().filter(|n| property(n, "device_type", b"memory\0")) {
+    for node in tree
+        .all_nodes()
+        .filter(|n| property(n, "device_type", b"memory\0"))
+    {
         ram_seen = true;
         let regions = node.reg().ok_or(Error::NotSupported)?;
         for region in regions {
             let base = region.starting_address as u64;
             let bytes = region.size.ok_or(Error::NotSupported)? as u64;
             let end = base.checked_add(bytes).ok_or(Error::OutOfRange)?;
-            if SCOPES.iter().any(|&(s, n)| s < end && base < s + n) {
+            if SCOPES.iter().any(|&(s, n)| s < end && base < s + n)
+                || (telemetry && GPIO_PAGES.iter().any(|&s| s < end && base < s + 4096))
+            {
                 return Err(Error::AccessDenied);
             }
         }
@@ -94,13 +224,25 @@ pub(super) fn admit(tree: &fdt::Fdt<'_>) -> Result<Resources, Error> {
     for (base, bytes) in SCOPES {
         // Independent actual original allocator geometry, including allocated
         // pages/reclaimable regions. Never query a transient free-page bitmap.
-        if crate::mem::overlaps_ram(base, bytes) || crate::mem::allocator_overlaps_releasable(base, bytes)? {
+        if crate::mem::overlaps_ram(base, bytes)
+            || crate::mem::allocator_overlaps_releasable(base, bytes)?
+        {
             return Err(Error::AccessDenied);
+        }
+    }
+    if telemetry {
+        for base in GPIO_PAGES {
+            if crate::mem::overlaps_ram(base, 4096)
+                || crate::mem::allocator_overlaps_releasable(base, 4096)?
+            {
+                return Err(Error::AccessDenied);
+            }
         }
     }
     Ok(Resources {
         status,
         children: se.children().count(),
+        telemetry,
     })
 }
 pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
@@ -113,13 +255,14 @@ pub(super) fn register(tree: &fdt::Fdt<'_>) -> Result<(), Error> {
     Ok(())
 }
 pub(super) fn kernel_mmio_owned(base: u64, bytes: u64) -> bool {
-    if RESOURCES.lock().is_none() {
+    let Some(resources) = *RESOURCES.lock() else {
         return false;
-    }
+    };
     let end = base.checked_add(bytes).unwrap_or(u64::MAX);
     [(0x118000, 4096), (0xa90000, 0x4000), (0xac0000, 0x6000)]
         .iter()
         .any(|&(s, n)| base < s + n && end > s)
+        || (resources.telemetry && GPIO_PAGES.iter().any(|&s| base < s + 4096 && end > s))
 }
 /// Fixed seven-word read scope; formatting consumes only the returned cache.
 pub(super) fn read_inventory(mut read: impl FnMut(u32) -> u32) -> [u32; 7] {
@@ -128,6 +271,54 @@ pub(super) fn read_inventory(mut read: impl FnMut(u32) -> u32) -> [u32; 7] {
         *to = read(offset);
     }
     values
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Telemetry {
+    selector: u32,
+    serial_clock: u32,
+    banks: [common::geni::PerformanceBank; 2],
+}
+/// Exact bounded source scope. Only the selected bank and target bank0, with
+/// duplicate bank0 reads elided. No writes and no inference from static CFG.
+pub(super) fn read_telemetry(
+    mut se: impl FnMut(u32) -> u32,
+    mut gcc: impl FnMut(u32) -> Result<u32, Error>,
+) -> Result<Telemetry, Error> {
+    let selector = se(0x7c);
+    let serial_clock = se(0x48);
+    common::geni::performance_offsets(selector).map_err(common_error)?;
+    let mut banks = [common::geni::PerformanceBank {
+        configuration: 0,
+        m: 0,
+        n: 0,
+    }; 2];
+    for (i, bank) in [0, selector].into_iter().enumerate() {
+        if i == 1 && selector == 0 {
+            banks[1] = banks[0];
+            break;
+        }
+        let offsets = common::geni::performance_offsets(bank).map_err(common_error)?;
+        banks[i] = common::geni::PerformanceBank {
+            configuration: gcc(0x184d8 + offsets[0])?,
+            m: gcc(0x184d8 + offsets[1])?,
+            n: gcc(0x184d8 + offsets[2])?,
+        };
+    }
+    Ok(Telemetry {
+        selector,
+        serial_clock,
+        banks,
+    })
+}
+pub(super) fn stable_telemetry(before: Telemetry, after: Telemetry) -> Result<(), Error> {
+    if before == after {
+        Ok(())
+    } else {
+        Err(Error::Busy)
+    }
+}
+pub(super) fn read_gpio(mut read: impl FnMut(u64, u32) -> u32) -> [[u32; 2]; 5] {
+    GPIO_PAGES.map(|base| [read(base, 0), read(base, 4)])
 }
 /// Already-copied CMDDB bytes only: never diagnostic hardware access.
 pub(super) fn report_command_db(db: &Database<'_>) {
@@ -142,7 +333,12 @@ pub(super) fn report_command_db(db: &Database<'_>) {
                 );
                 if name == "QUP0" {
                     match r.bcm_aux() {
-                        Ok(a) => crate::println!("qcom-geni-db: QUP0 unit={} width={} VCD={}", a.unit, a.width, a.vcd),
+                        Ok(a) => crate::println!(
+                            "qcom-geni-db: QUP0 unit={} width={} VCD={}",
+                            a.unit,
+                            a.width,
+                            a.vcd
+                        ),
                         Err(e) => crate::println!("qcom-geni-db: QUP0 auxiliary refused {e:?}"),
                     }
                 }
@@ -165,17 +361,25 @@ pub(super) struct ControllerHeld {
     _resources: Resources,
     clock: ClockObservation,
     inventory: [u32; 7],
+    _telemetry: Option<(Telemetry, [[u32; 2]; 5])>,
 }
 impl ControllerHeld {
     pub(super) fn verify_held(&self) -> Result<(), Error> {
-        if self.power.state() == State::ControllerHeld && self.clock.controller_running() {
+        if self.power.state() == State::ControllerHeld
+            && self.clock.controller_running()
+            && self._resources.telemetry == self._telemetry.is_some()
+        {
             Ok(())
         } else {
             Err(Error::Busy)
         }
     }
 }
-pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>) -> Result<ControllerHeld, Error> {
+pub(super) fn acquire(
+    io: &mut impl Registers,
+    rsc: &mut Rsc,
+    db: &Database<'_>,
+) -> Result<ControllerHeld, Error> {
     let resources = (*RESOURCES.lock()).ok_or(Error::NotSupported)?;
     let mut power = TouchPower::prepare(db).map_err(common_error)?;
     let clock = power.hold_controller(io, rsc).map_err(common_error)?;
@@ -183,7 +387,47 @@ pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>)
     // All fixed MMIO extents passed FDT+allocator checks before any mapping.
     let mapping = crate::mem::map_mmio(0xa90000, 0x4000);
     let inventory = read_inventory(|offset| io::read32(mapping + u64::from(offset)));
-    let after = common::geni::observe_clock(io, common::geni::Engine::Touch12).map_err(common_error)?;
+    let mut telemetry = None;
+    if resources.telemetry {
+        let mut read = || {
+            read_telemetry(
+                |o| io::read32(mapping + u64::from(o)),
+                |o| io.read(common::Block::Gcc, o).map_err(common_error),
+            )
+        };
+        let before = read()?;
+        // Mux/OE/output latch observations only; no IRQ status, reset or pin write.
+        let pages = GPIO_PAGES.map(|base| crate::mem::map_mmio(base, 4096));
+        let gpio = read_gpio(|base, o| {
+            let index = GPIO_PAGES
+                .iter()
+                .position(|&p| p == base)
+                .expect("fixed GPIO page");
+            io::read32(pages[index] + u64::from(o))
+        });
+        let after = read()?;
+        stable_telemetry(before, after)?;
+        telemetry = Some((before, gpio));
+        crate::println!(
+            "geni-ro: child/rail/pins OK CLKSEL={} MCLK={:08x}",
+            before.selector,
+            before.serial_clock
+        );
+        for (label, bank) in [("bank0", before.banks[0]), ("selected", before.banks[1])] {
+            crate::println!(
+                "geni-ro: {label} CFG={:08x} M={:08x} N={:08x} CXO19m2={}",
+                bank.configuration,
+                bank.m,
+                bank.n,
+                bank.cxo_19m2()
+            );
+        }
+        for (pin, raw) in [49, 50, 88, 99, 125].into_iter().zip(gpio) {
+            crate::println!("geni-ro: GPIO{} CTL={:08x} IO={:08x}", pin, raw[0], raw[1]);
+        }
+    }
+    let after =
+        common::geni::observe_clock(io, common::geni::Engine::Touch12).map_err(common_error)?;
     common::geni::stable_controller(&clock, &after).map_err(common_error)?;
     crate::println!(
         "qcom-geni: controller-only status={:?} children={}",
@@ -215,5 +459,6 @@ pub(super) fn acquire(io: &mut impl Registers, rsc: &mut Rsc, db: &Database<'_>)
         _resources: resources,
         clock,
         inventory,
+        _telemetry: telemetry,
     })
 }

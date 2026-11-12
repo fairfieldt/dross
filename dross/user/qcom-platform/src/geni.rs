@@ -140,18 +140,25 @@ impl TouchPower {
         let cx = db.find("cx.lvl")?.require(ARC)?;
         let xo = db.find("xo.lvl")?.require(ARC)?;
         let mut power = [Command::default(); 9];
-        for (i, (r, data)) in [(mx, mx.arc_max_corner()?), (cx, cx.arc_max_corner()?), (xo, 3)]
-            .into_iter()
-            .enumerate()
+        for (i, (r, data)) in [
+            (mx, mx.arc_max_corner()?),
+            (cx, cx.arc_max_corner()?),
+            (xo, 3),
+        ]
+        .into_iter()
+        .enumerate()
         {
             power[i] = Command {
                 address: r.address,
                 data,
             };
         }
-        // Exact stock touch AVDD is3.0V. PM8998 LDO28's vdd-l16-l28
+        // Exact stock touch AVDD is 3.008 V (0x002de600 microvolts). PM8998 LDO28's vdd-l16-l28
         // VIN is BOB, held at the shared board3.6V boot floor, not lowered.
-        for (i, (name, mv, mode)) in [("bobb1", 3600, 2), ("ldoa28", 3000, 7)].into_iter().enumerate() {
+        for (i, (name, mv, mode)) in [("bobb1", 3600, 2), ("ldoa28", 3008, 7)]
+            .into_iter()
+            .enumerate()
+        {
             let r = db.find(name)?.require(VRM)?;
             if r.address & 15 != 0 {
                 return Err(Error::MalformedDb);
@@ -232,7 +239,11 @@ impl TouchPower {
     /// ANY error, including an interrupted transition. No Drop rollback exists.
     /// ControllerHeld is NOT touch readiness: GPIO88/reset99/pinmux and stable
     /// source must separately qualify; this function never toggles those lines.
-    pub fn hold_controller(&mut self, io: &mut impl Registers, rsc: &mut Rsc) -> Result<ClockObservation> {
+    pub fn hold_controller(
+        &mut self,
+        io: &mut impl Registers,
+        rsc: &mut Rsc,
+    ) -> Result<ClockObservation> {
         if self.state != State::Prepared {
             return Err(Error::Poisoned);
         }
@@ -277,7 +288,8 @@ mod tests {
     use super::*;
     fn bus() -> crate::tests::Bus {
         let mut b = crate::tests::Bus::new();
-        b.registers.insert((0, 0x5200c), 0xa5000100 | Engine::Touch12.votes());
+        b.registers
+            .insert((0, 0x5200c), 0xa5000100 | Engine::Touch12.votes());
         b.registers.insert((0, Engine::Touch12.root() + 4), 1);
         b
     }
@@ -369,7 +381,7 @@ mod tests {
         assert_eq!(p.state(), State::AnalogHeld);
         assert_eq!(r.completed() - before, 10);
         assert_eq!(p.power()[3].data, 3600);
-        assert_eq!(p.power()[6].data, 3000);
+        assert_eq!(p.power()[6].data, 3008);
         let writes = b.writes.len();
         assert_eq!(p.hold_controller(&mut b, &mut r), Err(Error::Poisoned));
         assert_eq!(p.hold_analog_supply(&mut b, &mut r), Err(Error::Poisoned));
@@ -386,5 +398,82 @@ mod tests {
         let writes = b.writes.len();
         assert_eq!(p.hold_controller(&mut b, &mut r), Err(Error::Poisoned));
         assert_eq!(b.writes.len(), writes);
+    }
+}
+
+/// R11 SE_PERF_DFSR/M/N_DFSR register bank, relative to the engine's RCG.
+/// GENI_CLK_SEL bits2:0 select one of the first eight banks; other bits have
+/// no sourced meaning here. Static RCG CFG is never used to guess a DFS rate.
+pub fn performance_offsets(selector: u32) -> Result<[u32; 3]> {
+    if selector & !7 != 0 {
+        return Err(Error::Unsupported);
+    }
+    Ok([
+        0x1c + selector * 4,
+        0x5c + selector * 4,
+        0x9c + selector * 4,
+    ])
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerformanceBank {
+    pub configuration: u32,
+    pub m: u32,
+    pub n: u32,
+}
+impl PerformanceBank {
+    /// Deliberately only the known CXO/nonfractional divide-by-one cases.
+    /// The actual R11 helper substitutes HID0 with1; both encode1x. Other
+    /// parents/fractional modes require separate proof, never a nominal PLL rate.
+    pub fn cxo_19m2(&self) -> bool {
+        self.configuration & ((7 << 8) | (3 << 12)) == 0 && self.configuration & 31 <= 1
+    }
+}
+#[cfg(test)]
+mod dfs_tests {
+    use super::*;
+    #[test]
+    fn bank_addresses_follow_real_selector_mask_and_never_escape_the_gcc_page() {
+        for selector in 0..8 {
+            assert_eq!(
+                performance_offsets(selector),
+                Ok([
+                    0x1c + selector * 4,
+                    0x5c + selector * 4,
+                    0x9c + selector * 4
+                ])
+            );
+        }
+        for selector in [8, 0x21, 0x100, u32::MAX] {
+            assert_eq!(performance_offsets(selector), Err(Error::Unsupported));
+        }
+    }
+    #[test]
+    fn dfs_target_requires_known_actual_bank_not_static_root_cfg_or_nominal_pll() {
+        for hid in 0..32 {
+            let b = PerformanceBank {
+                configuration: hid,
+                m: 0xdead,
+                n: 0xbeef,
+            };
+            assert_eq!(b.cxo_19m2(), hid <= 1);
+        }
+        for cfg in [1 << 8, 6 << 8, 7 << 8, 1 << 12, 2 << 12, 3 << 12] {
+            assert!(
+                !PerformanceBank {
+                    configuration: cfg,
+                    m: 1,
+                    n: 1
+                }
+                .cxo_19m2()
+            );
+        }
+        assert!(
+            PerformanceBank {
+                configuration: (1 << 20) | 1,
+                m: 0xffff,
+                n: 0xffff
+            }
+            .cxo_19m2()
+        );
     }
 }

@@ -1,11 +1,31 @@
 #!/usr/bin/env python3
 """Actual kernel GENI admission/receipt and original allocator/policy functions, host boundary models."""
 import argparse,pathlib,sys,json,hashlib,subprocess
-p=argparse.ArgumentParser();p.add_argument('--tree',type=pathlib.Path,required=True);p.add_argument('--out',type=pathlib.Path,required=True);a=p.parse_args();root=pathlib.Path(__file__).resolve().parents[3];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);sys.path.insert(0,str(root/'dross/phone'));import fdt
+p=argparse.ArgumentParser();p.add_argument('--tree',type=pathlib.Path,required=True);p.add_argument('--handed-tree',type=pathlib.Path,required=True);p.add_argument('--out',type=pathlib.Path,required=True);a=p.parse_args();root=pathlib.Path(__file__).resolve().parents[3];out=a.out.resolve();out.mkdir(parents=True,exist_ok=True);sys.path.insert(0,str(root/'dross/phone'));import fdt
 original=a.tree.resolve().read_bytes()
 def fixture(name,change):
  t=fdt.parse(original);change(t);p=out/(name+'.dtb');p.write_bytes(t.pack());return str(p)
 paths={}
+handed=a.handed_tree.resolve().read_bytes()
+def handed_fixture(name,change):
+ t=fdt.parse(handed);change(t);p=out/(name+'.dtb');p.write_bytes(t.pack());return str(p)
+paths['handed']=handed_fixture('handed',lambda t:None)
+for key,node,prop,value in [
+ ('badgpio','/soc/i2c@a90000/synaptics-rmi-ts@20','synaptics,reset-gpio',bytes.fromhex('000000340000006200000000')),
+ ('badrail','/soc/rpmh-regulator-ldoa28/regulator-l28','regulator-max-microvolt',(2992000).to_bytes(4,'big')),
+ ('badpin','/soc/pinctrl@03400000/qupv3_se12_i2c_pins/qupv3_se12_i2c_active/mux','function',b'gpio\0'),
+ ('badref','/soc/i2c@a90000/synaptics-rmi-ts@20','pinctrl-0',(0xffff).to_bytes(4,'big'))]:
+ paths[key]=handed_fixture(key,lambda t,n=node,p=prop,v=value:t.find(n).set(p,v))
+def extra(t):
+ import copy
+ n=copy.deepcopy(t.find('/soc/i2c@a90000/synaptics-rmi-ts@20'));n.name='other@21';t.find('/soc/i2c@a90000').children.append(n)
+paths['extra']=handed_fixture('extra-child',extra)
+def duplicate(t):
+ n=fdt.Node('duplicate-reference');n.set('phandle',(0x422).to_bytes(4,'big'));t.root.children.append(n)
+paths['duplicate']=handed_fixture('duplicate-phandle',duplicate)
+def gpio_ram(t):
+ n=fdt.Node('memory@3931000');n.set('device_type',b'memory\0');n.set('reg',bytes.fromhex('00000000039310000000000000001000'));t.root.children.append(n)
+paths['gpioram']=handed_fixture('gpio-ram',gpio_ram)
 paths['actual']=fixture('actual',lambda t:None)
 paths['clock']=fixture('bad-clock',lambda t:t.find('/soc/i2c@a90000').set('clocks',bytes.fromhex('0000002200000065000000220000006e000000220000006f')))
 paths['status']=fixture('bad-status',lambda t:t.find('/soc/i2c@a90000').set('status',b'reserved\0'))
@@ -40,7 +60,7 @@ static CONSOLE:std::sync::Mutex<Vec<String>>=std::sync::Mutex::new(Vec::new());
 mod mem {use dross_abi::Error;use super::ALLOCATOR_LAYOUT;
 ALLOCATOR
 pub fn overlaps_ram(_:u64,_:u64)->bool {super::RAM_OVERLAP.load(super::Ordering::Relaxed)}
-pub fn map_mmio(base:u64,bytes:u64)->u64 {assert_eq!((base,bytes),(0xa90000,0x4000));super::MAPS.lock().unwrap().push((base,bytes));super::MMIO.lock().unwrap().as_mut().unwrap().as_mut_ptr() as u64}
+pub fn map_mmio(base:u64,bytes:u64)->u64 {assert!((base,bytes)==(0xa90000,0x4000) || ([0x3931000,0x3932000,0x3d58000,0x3963000,0x397d000].contains(&base)&&bytes==4096));super::MAPS.lock().unwrap().push((base,bytes));super::MMIO.lock().unwrap().as_mut().unwrap().as_mut_ptr() as u64}
 }
 mod boundary {use super::common::{Block,Registers,Error,Result,gcc};use super::common::rpmh::{Layout,Rsc};use std::{cell::Cell,collections::BTreeMap};BUS}
 '''.replace('\nALLOCATOR\n','\n'+allocator+'\n').replace('BUS}',bus+'}')
@@ -54,7 +74,18 @@ test='''#[test] fn actual_admission_allocator_policy_and_seven_read_scope(){
  for bytes in [0] {assert!(mem::allocator_overlaps_releasable(0,bytes).is_err());}
  assert!(mem::allocator_overlaps_releasable(u64::MAX,2).is_err());
  for data in [BAD_CLOCK,BAD_STATUS,BAD_REG,LOWRAM,NORAM]{let t=fdt::Fdt::new(data).unwrap();assert!(kernel::admit(&t).is_err());}
- let tree=fdt::Fdt::new(ACTUAL).unwrap();assert!(kernel::admit(&tree).is_ok());
+ let base_tree=fdt::Fdt::new(ACTUAL).unwrap();assert!(kernel::admit(&base_tree).is_ok());
+ for data in [BADGPIO,BADRAIL,BADPIN,BADREF,EXTRA,GPIORAM,DUPLICATE] {assert!(kernel::admit(&fdt::Fdt::new(data).unwrap()).is_err());}
+ let tree=fdt::Fdt::new(HANDED).unwrap();assert!(kernel::admit(&tree).is_ok());
+ *ALLOCATOR_LAYOUT.lock()=vec![(0x3931000,0x3932000,false,true)];assert!(matches!(kernel::admit(&tree),Err(Error::AccessDenied)));*ALLOCATOR_LAYOUT.lock()=original.clone();
+ let mut seq=Vec::new();let mut banks=Vec::new();let t=kernel::read_telemetry(|o|{seq.push(o);if o==0x7c {7} else {0x21}}, |o|{banks.push(o);Ok(0)}).unwrap();
+ assert_eq!(seq,[0x7c,0x48]);assert_eq!(banks,[0x184f4,0x18534,0x18574,0x18510,0x18550,0x18590]);
+ assert_eq!(t,kernel::read_telemetry(|o|if o==0x7c {7} else {0x21}, |_|Ok(0)).unwrap());
+ assert!(kernel::stable_telemetry(t,kernel::read_telemetry(|o|if o==0x7c {7} else {0x11}, |_|Ok(0)).unwrap()).is_err());
+ assert!(kernel::stable_telemetry(t,t).is_ok());
+ banks.clear();kernel::read_telemetry(|_|0, |o|{banks.push(o);Ok(0)}).unwrap();assert_eq!(banks.len(),3);
+ assert!(kernel::read_telemetry(|_|8, |_|panic!("no bank read on invalid selector")).is_err());
+ let mut gpio=Vec::new();kernel::read_gpio(|p,o|{gpio.push((p,o));0});assert_eq!(gpio,[0x3931000,0x3932000,0x3d58000,0x3963000,0x397d000].into_iter().flat_map(|p|[(p,0),(p,4)]).collect::<Vec<_>>());
  RAM_OVERLAP.store(true,Ordering::Relaxed);assert!(matches!(kernel::admit(&tree),Err(Error::AccessDenied)));RAM_OVERLAP.store(false,Ordering::Relaxed);
  *ALLOCATOR_LAYOUT.lock()=vec![(0xa90000,0xa94000,false,true)];assert!(matches!(kernel::admit(&tree),Err(Error::AccessDenied)));
  ALLOCATOR_LAYOUT.lock().clear();assert!(kernel::admit(&tree).is_err());*ALLOCATOR_LAYOUT.lock()=original;
@@ -74,12 +105,25 @@ test='''#[test] fn actual_admission_allocator_policy_and_seven_read_scope(){
  assert!(kernel::acquire(&mut failed,&mut failed_rsc,&db).is_err());assert!(MAPS.lock().unwrap().is_empty());
  let mut bus=boundary::Bus::new();bus.registers.insert((0,0x184dc),1);
  let mut rsc=common::rpmh::Rsc::claim(&bus,boundary::layout()).unwrap();let plan=common::geni::TouchPower::prepare(&db).unwrap();let mut ledger=Ledger::new();plan.register_boot_policy(&db,&mut ledger).unwrap();rsc.install_ledger(ledger).unwrap();
- let held=kernel::acquire(&mut bus,&mut rsc,&db).unwrap();held.verify_held().unwrap();assert_eq!(MAPS.lock().unwrap().as_slice(),[(0xa90000,0x4000)]);
+ let held=kernel::acquire(&mut bus,&mut rsc,&db).unwrap();held.verify_held().unwrap();assert_eq!(MAPS.lock().unwrap().as_slice(),[(0xa90000,0x4000),(0x3931000,4096),(0x3932000,4096),(0x3d58000,4096),(0x3963000,4096),(0x397d000,4096)]);
  assert_eq!(rsc.completed(),4);assert!(bus.writes.iter().filter(|(b,_,_)|*b==common::Block::Gcc).all(|(_,o,_)|[0x52000,0x5200c].contains(o)));
- assert!(CONSOLE.lock().unwrap().iter().any(|s|s.contains("status=Disabled children=0")));
+ assert!(CONSOLE.lock().unwrap().iter().any(|s|s.contains("status=Enabled children=1")));
+ struct Changing {inner:boundary::Bus, reads:std::cell::Cell<u32>}
+ impl common::Registers for Changing {
+  fn read(&self,b:common::Block,o:u32)->common::Result<u32> {if b==common::Block::Gcc&&o==0x184f4 {let n=self.reads.get();self.reads.set(n+1);return Ok(n)}common::Registers::read(&self.inner,b,o)}
+  fn write(&mut self,b:common::Block,o:u32,v:u32)->common::Result<()> {common::Registers::write(&mut self.inner,b,o,v)}
+  fn now_us(&self)->u64 {common::Registers::now_us(&self.inner)}
+  fn pause(&mut self) {common::Registers::pause(&mut self.inner)}
+ }
+ let mut changing=Changing {inner:boundary::Bus::new(),reads:std::cell::Cell::new(0)};
+ changing.inner.registers.insert((0,0x184dc),1);
+ let mut rsc=common::rpmh::Rsc::claim(&changing,boundary::layout()).unwrap();
+ assert!(matches!(kernel::acquire(&mut changing,&mut rsc,&db),Err(Error::Busy)));
+ assert_eq!(changing.reads.get(),2);
+
 }
 '''
-for key,symbol in [('actual','ACTUAL'),('clock','BAD_CLOCK'),('status','BAD_STATUS'),('reg','BAD_REG'),('lowram','LOWRAM'),('noram','NORAM')]:pre+=f'const {symbol}:&[u8]=include_bytes!({json.dumps(paths[key])});\n'
+for key,symbol in [('actual','ACTUAL'),('clock','BAD_CLOCK'),('status','BAD_STATUS'),('reg','BAD_REG'),('lowram','LOWRAM'),('noram','NORAM'),('handed','HANDED'),('badgpio','BADGPIO'),('badrail','BADRAIL'),('badpin','BADPIN'),('badref','BADREF'),('extra','EXTRA'),('gpioram','GPIORAM'),('duplicate','DUPLICATE')]:pre+=f'const {symbol}:&[u8]=include_bytes!({json.dumps(paths[key])});\n'
 (out/'src/lib.rs').write_text(pre+test)
 (out/'Cargo.lock').write_bytes((root/'dross/Cargo.lock').read_bytes())
 r=subprocess.run(['cargo','test','--offline','--manifest-path',str(out/'Cargo.toml'),'--target-dir',str(out/'cargo')]);
