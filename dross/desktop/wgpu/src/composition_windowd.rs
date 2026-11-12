@@ -1,4 +1,6 @@
 //! Private finite desktop cohort. All publication uses the existing Display adapter.
+#[path = "composition_session.rs"]
+mod admission;
 #[path = "composition.rs"]
 mod composition;
 use anyhow::{Result, anyhow, ensure};
@@ -17,6 +19,15 @@ pub fn run(gpu: bool, verify: bool) -> Result<()> {
         let _ = dross_rt::sys::close(dross_rt::Handle(1));
         b
     };
+    let expected_mode = if verify {
+        admission::Mode::Verify
+    } else if gpu {
+        admission::Mode::Gpu
+    } else {
+        admission::Mode::Cpu
+    };
+    admission::check_child(&b, expected_mode)
+        .map_err(|e| anyhow!("compositor image/mode/authority mismatch: {e:?}"))?;
     #[cfg(target_os = "dross")]
     if gpu {
         oscar_wgpu::native::initialize(&b)?;

@@ -1,250 +1,144 @@
-# Composition comparison candidate
+# Private native composition cohort
 
-This branch is an unevaluated experiment, not an adopted backend. The launcher,
-bootstrap ABI, Painter API, native Memory rules and display ownership are unchanged.
-Do not merge it into production as an unused/default-off performance option.
-Root must either qualify an end-to-end improvement and integrate it, or remove the
-candidate executables, private module/shader and their extra dependencies.
+This is an experiment branch, not an adopted backend. No launcher selection,
+public GPU ABI, app carrier or physical ownership policy changes. Retain the
+candidate only if Root measures a repeatable relevant end-to-end benefit. Delete
+inconclusive/losing candidate programs, adapters, shader and dependencies instead
+of keeping a disabled production option. Direct DCP ownership is separate work.
 
-## Source findings
+## Rendering and correctness
 
-- `core/src/server.rs::paint` provides the complete ordered Painter scene and
-  snapshots shared client surfaces through existing server policy. It invalidates
-  the CPU screen cache, so subsequent CPU composition must rebuild it.
-- `gpu/src/lib.rs::Frame` already supplies bounded owned upload recording and
-  generation-aware partial uploads for D700. Its Vulkan shader uses UNORM
-  floating-point fixed-function alpha blending. That is not evidence of Canvas's
-  exact integer `/255` truncation on another backend.
-- `wgpu/src/gpu.rs` selects the existing native Honeykrisp or RADV provider.
-  AGX currently lacks the optional external-host-memory import. The allowed
-  path is completed GPU-owned readback, then a CPU copy to the present adapter.
-- `native/src/windowd.rs::Display::present_pixels` retains the inherited display
-  mapping, pitch, fences, pixel-format conversion (including 10-bit) and existing
-  presentation channel. Completion of a readback is not a display fence.
+The existing `Server::paint` supplies the ordered Painter scene and owned client
+snapshots. The private recorder captures clipped words, glyphs and masks; integer
+compute implements Canvas's exact per-channel `/255` truncation, including alpha
+zero preserving the whole destination word. Separate compute passes establish
+storage dependencies between overlapping draws. Neither shared client pointers
+nor imported native mappings enter GPU submissions. Window replacement/resize
+changes the next snapshot. Physical output size is fixed for the process.
 
-## Candidate
+D700's existing Vulkan recorder caches partial uploads and uses floating-point
+UNORM blending. Its measurements do not prove exact integer alpha behavior or an
+AGX benefit. The candidate uses the existing shared wgpu native provider;
+Honeykrisp 13.5 and existing admission/quiescence rules remain unchanged. AGX
+currently lacks optional host-memory import. Completed GPU-owned readback reaches
+`Display::present_pixels`, which retains inherited format/stride, volatile writes,
+fences and existing 10-bit conversion. No display DMA or new scanout is assumed.
 
-`oscar-windowd-compute` is a separate experimental replacement executable using
-private `composition.rs` and `composition.wgsl`. It accepts the existing windowd
-bootstrap plus the existing per-renderer `gpu` capability. Root owns delivery of
-that capability through the existing broker; this branch adds no broker wiring.
-Missing admission fails before device creation. No DCP/DMA or raw GPU ABI is added.
-It requires unrotated, scale-one output and dimensions no larger than 4096².
+Every dispatch covers at most 4096×64 pixels, and a submission at most 1,048,576
+pixels/64 dispatches. These bound work, not physical duration. Actual completion
+uses the existing 500 ms wait policy, which parks native AArch64 with the complete
+resource graph alive on uncertainty. Only successful completion permits readback
+and publication. Each frame reports the largest observed submit-through-wait
+interval, including host submission overhead. Root must establish actual queue
+jobs stay well below the supported 2 s boundary. No hardware timings/clocks were
+measured by this task.
 
-The recorder snapshots clipped sources and masks into owned words. Integer
-compute dispatches implement fills, opaque blits (preserving the unused high
-byte), stipple and coverage masks in painter order. Zero coverage preserves the
-entire destination word; nonzero coverage truncates each RGB channel as Canvas
-does. Separate compute passes establish dependencies for overlapping draws.
-Text uses the same font and missing-glyph path. Window resize/replacement changes
-the next owned snapshot; the renderer does not retain client pointers or IDs.
-Output dimensions are fixed per process; changed output geometry is rejected.
+Current costs include full visible snapshot uploads, per-frame source/parameter
+allocation and full-screen publication. Small-damage CPU composition may beat
+this substantially. An isolated compute result is not an adoption criterion.
 
-Every dispatch covers at most 4096×64 pixels; each submission covers at most
-1,048,576 pixels and 64 dispatches. This bounds work, not elapsed hardware time.
-Root must measure that jobs stay well below 2 seconds on supported GPUs.
-Every submission uses the existing 500 ms completion policy. On native AArch64,
-an uncertain completion parks with the complete resource graph alive. Only
-proved-completed readback can reach Display; ordinary teardown has no pending
-submissions. There are no imported mappings to retire. No lifecycle service files
-or provider ABI/version checks were changed (Honeykrisp 13.5 remains the cohort).
+## Trusted factory boundary and native child graph
 
-Recording currently uploads all visible sources and allocates source/parameter
-buffers per dirty frame. Presentation copies the full screen. Both may make it
-lose badly to the CPU damage path, especially for typing. Neither an isolated
-compute result nor faster full-scene rasterization justifies adoption.
+The current Root `dross/user/apple-agxd/src/run.rs` uses exactly one
+`dross_rt::protocol::gpu::connect(factory)` to obtain a restricted renderer. Its
+acceptance carrier forwards only window/file handles; it must not gain display
+or module-child authority. This branch does not modify that file or the owner.
+The private `oscar-compositionsession` instead receives the trusted factory
+itself, calls the same CONNECT helper exactly once, and moves only the returned
+renderer into its compositor. The factory remains in the trusted supervisor and
+is never passed to either child. There is no direct `gpu` supervisor input.
 
-## CPU checks
+The supervisor requires exactly one `mode` value: `cpu`, `gpu` or `verify`.
+CPU rejects all factory/GPU handles and never connects. GPU/verify require exactly
+one nonzero `factory` and reject any `gpu` input. Duplicate mode, factory,
+required module/display/input handles, or geometry values fail before CONNECT.
+It requires 320≤width≤4096, 240≤height≤4096, stride≥width, and format `rgb`, `bgr`
+or `x2r10g10b10`. Optional `offset` is 4-byte aligned; optional `boot-epoch` is an
+unsigned integer. Rotation/scale keys are rejected; output is unrotated scale one.
 
-From the supplied source tree, with a private target directory:
+Required supervisor handles:
 
-```sh
-cargo test --manifest-path dross/desktop/Cargo.toml -p oscar-wgpu \
-  --lib --bin oscar-windowd-compute --features wgpu/vulkan-portability \
-  --target-dir target/composition
-cargo check --manifest-path dross/desktop/Cargo.toml -p oscar-wgpu \
-  --bin oscar-windowd-compute --bin oscar-compositioncheck \
-  --features wgpu/vulkan-portability --target-dir target/composition
-```
-
-The portability feature is needed by the existing Vulkan host imports on macOS.
-These commands never request a GPU. The recorder model and WGSL validator do not
-prove actual GPU execution or storage ordering. `oscar-compositioncheck` is the
-separate Root-only physical probe: 16 changing frames at 513×337, full word-for-word
-comparison to Canvas, masks, all alpha values, text, clipped windows, source drop
-and repeated reset. It intentionally reports no throughput claim.
-
-## Root physical comparison cohort
-
-1. Pin baseline `feaf0aa1c8ca9d7b54451b90908b08628ec54c75` and this branch's
-   commit. Build both from source in separate task-owned build directories with
-   identical qualified SDK/Mesa/Honeykrisp 13.5 inputs and record their hashes.
-   Follow `toolchain/native-honeykrisp/README.md`; build only the two candidate
-   bins via `--bin oscar-windowd-compute --bin oscar-compositioncheck` rather than
-   changing the launcher. No other checkout's target is an implicit dependency.
-2. Root first runs the pixel probe with an existing admitted renderer capability.
-   Require exact equality. Exercise two overlapping windows, masks/glyphs,
-   move/occlusion, window resize/destroy/recreate and pointer clipping in a
-   diagnostic cohort comparing every completed frame to `paint_reference` before
-   touching Display. Hash both preconversion RGB and captured inherited 10-bit
-   output; compare CPU and candidate on identical scenes. No diagnostic reference
-   painting belongs in the timed cohort.
-3. Use the same existing owner, inherited scanout, output resolution/stride/format,
-   client binaries and input trace. Only replace the windowd executable and route
-   its existing GPU capability. Keep DCP ownership, USB/displays and audio out of
-   this cohort. Do not reuse another renderer's owner connection.
-4. Run CPU A, candidate B, B, A, then A, B, B, A. Warm each for 10 seconds; collect
-   60 seconds per case: idle desktop; one 8×16 typing cell at 10 Hz in a 640×480
-   terminal; overlapping 640×480 scrolling windows at 60 Hz; a 1280×720 animated
-   app at 60 Hz; repeated resize/close/reopen. Use the same deterministic input
-   trace and content for both. Idle must submit nothing. Count client FrameDone,
-   completed presentations, late frames, errors and CPU time, plus wall latency.
-5. Instrument the common windowd render callback for both variants: callback entry
-   through `Display` return. Separately record snapshot/record, GPU completion plus
-   readback, conversion/presentation, and packet-to-FrameDone latency. Report median,
-   p95 and total frames for each run, not shader timestamps alone. Keep identical
-   instrumentation and account for it. On D700 use `scripts/with-clocks.sh`; record
-   sustained clocks and source/commands for all hardware. M2 clock evidence must
-   come from an actual supported observer, never assumed clocks.
-6. Repeat lifecycle quiescence/owner retirement checks with the same source cohort.
-   Abort qualification on wrong pixels, uncertain completion, or unbounded jobs.
-   Adopt only a repeatable relevant end-to-end gain without material small-damage
-   or lifecycle regression. If inconclusive or slower, delete the candidate; do
-   not leave a disabled backend. Direct DCP ownership is separate work.
-
-Evidence: primary `results/apple-m2/20261110-preflight/composition-next/`.
-No physical action, GPU lease, native admission or hardware measurement was
-performed by this task. Native linking and the physical cohort remain Root's work.
-
-## Native linked cohort (continuation)
-
-The original two programs and the four additions below link as static native
-AArch64 executables against the current dev-id-build coherent receipt. Linking
-and host tests do not establish GPU execution. No hardware action was taken here.
-
-The copied original receipt hashes to
-`eac006960dd5281105bb8d9213808c327f70887f03bd9e6190cbde2f7c3552f7`.
-`native-link/cache-provenance.json` records the manual APFS clone sources. The
-build script changes only `build_root` and `qualified_root` in a derived receipt;
-all qualified archive, thin-member, libdrm, C++ and compiler/header hashes remain
-checked by the existing provider. The old native-zink/build-2 receipt is not used.
-Copied host-tool symlinks were retargeted to the copied mesa-integration prefix.
-No build script reads Root's target. The cache-local SDK has its own file manifest.
-
-From an owned source checkout, after manually copying these two prefixes and the
-current receipt into that checkout's `target/composition-cache/`:
-
-```sh
-python3 dross/desktop/wgpu/tools/build-composition.py \
-  --cache target/composition-cache --out target/composition-native \
-  --evidence /absolute/primary/results/apple-m2/20261110-preflight/composition-next/native-link \
-  --branch "$(git -C "$PWD" branch --show-current)"
-```
-
-The cache must contain `mesa-integration/`, `native-zink/`, and
-`coherent-original.json`. Run from the owned repository root. The script only
-links; it does not spawn, load, probe or run a device. It produces six binaries in
-`target/composition-native/bin/`, each audited as AArch64 ELF64 ET_EXEC without
-PT_INTERP or PT_DYNAMIC. Its manifest records the exact source, flags, inputs,
-SDK digest, binary hashes and sizes. It does not assert graphics conformance.
-Do not point it to another checkout's target. Manually copy and hash-check needed
-inputs instead; preserve the original receipt beside its relocated copy.
-
-### Root-only runtime wiring
-
-`oscar-compositionsession` is a private native test supervisor, avoiding the
-existing AArch64 session's Linux-compat GPU selection. Root supplies:
-
-| Bootstrap handle | Meaning |
+| Handle | Meaning |
 | --- | --- |
-| `module/windowd` | One of the three windowd variants below |
-| `module/client` | `oscar-compositionload` |
-| `display` | Existing inherited display Memory, with its existing rights |
-| `input` | Existing trusted seat channel |
-| `gpu` | GPU/verify only: one freshly delegated native AGX renderer connection |
+| `module/windowd` | Matching CPU/GPU/verify image below |
+| `module/client` | `oscar-compositionload` image |
+| `display` | Existing inherited display Memory, existing mapping/transfer rights |
+| `input` | Existing trusted seat channel, existing read/bind/transfer rights |
+| `factory` | GPU/verify only: trusted native AGX CONNECT factory |
 
-Supply existing `width`, `height`, `stride`, `format`, and optional `offset` and
-`boot-epoch` values unchanged. Do not supply a Linux gpud connection, reuse a
-connection already initialized by another renderer, or use `gpu::connect` to
-synthesize an AGX connection. Root must obtain this capability through its
-already qualified native owner wiring. This is a fixture bootstrap, not a new
-public GPU ABI. No raw display DMA address, DCP access, PCI authority, disk,
-external display or audio capability is requested.
+Required values are `mode`, `width`, `height`, `stride`, `format`. Preserve any
+actual existing offset. The supervisor creates client/lifetime channels and
+builds the compositor bootstrap from an explicit allowlist: display, input,
+client/workload, control, and GPU/verify's one fresh renderer as `gpu`. It passes
+`composition-mode` to the child. Each compositor checks its exact image/mode and
+renderer count, and rejects any factory, before native GPU initialization.
+The app child receives only `window`. The trusted display grant is specific to
+the compositor; no raw display or factory authority is added to applications.
 
-The supervisor moves display/input and a single optional GPU endpoint into the
-compositor, creates only ordinary lifetime/client channels, and starts the
-workload with a window channel alone. It never initializes a GPU itself. It
-waits for the client (125 s deadline), closes the compositor lifetime channel,
-then joins the compositor (30 s deadline, including buffered log flushing).
-A failed wait retains custody and parks for Root's external recovery; it does
-not terminate an unknown renderer or pretend resources have retired. The
-compositor also has a 150 s event-loop deadline and an 8192-sample cap, both
-failures. An uncertain GPU completion retains the existing native park policy;
-Root's already qualified external watchdog remains necessary for recovery.
+Fresh renderer/server/lifetime owners use the existing native spawn adapter.
+A failed bootstrap send closes retained owners; a successful send commits MOVE
+owners before another syscall can reuse their slots. Failed spawn closes the
+restored bootstrap. No stale numeric handle owner closes a replacement object.
+The focused fixtures exercise these failures and immediate slot reuse.
 
-Choose the windowd image by module identity, not a production performance switch:
-
-| Phase | `module/windowd` |
-| --- | --- |
-| Pixel verification | `oscar-windowd-compute-verify` |
-| CPU baseline | `oscar-windowd-compose-cpu` |
-| GPU timing | `oscar-windowd-compute` |
-
-For the CPU baseline omit `gpu`; it creates no GPU device. For GPU/verify the
-same bootstrap path delegates one fresh connection for that run. All variants
-use the same native window loop, inherited format/pitch and lifecycle channel.
-Root maps these images in its existing native module configuration; this task
-has not prepared an image or guessed a machine-specific owner endpoint name.
-
-First run `oscar-compositioncheck` independently with one fresh native `gpu`
-capability. Require `composition exact pixels: PASS (16 frames)` and clean
-owner retirement. Then run the supervisor with the verification image and the
-same workload. Require full word equality to `Server::paint_reference` on every
-completed scene, client PASS, compositor PASS and supervisor PASS. Never use
-verification timings as performance evidence. Wrong pixels exit with failure
-before publication of that frame.
-
-### Repeatable workload and comparison
-
-Each supervised run starts the same `oscar-compositionload`, which opens a
-640×480 shared window and an overlapping window via `Window::connection(true)`.
-The title mask contains all 256 coverage values. In each of three cycles it sends
-120 cell updates at a 100 ms offered period, 240 full-window updates at a
-16,666,667 ns offered period (also updating the overlapping window), then 120
-full updates with the second window destroyed/recreated every 30 frames,
-alternating 420×280 and 320×240. Each cycle ends with two seconds without
-client presents. The client waits for FrameDone before writing a shared surface
-again and acknowledges all 1440 primary presents before dropping its windows.
-It fails after 120 seconds or a two-second frame acknowledgment timeout. Offered
-periods include measured work; late frames reduce achieved rate, rather than
-starting a new unbounded backlog. The same title/font/content/positions, input
-silence, display mode and wall-clock setting must be used for every run.
-
-This exercises real native channels, native Memory, server snapshots, overlap,
-coverage masks, window replacement, composition, readback and inherited scanout
-publication. It is a controlled desktop workload, not a Quake/application FPS
-benchmark or a replacement for Root's interactive resize/move checks. Clipped
-negative-origin blits/text and all-alpha behavior additionally belong to the
-standalone pixel probe and host fixtures. Do not infer untested application wins.
-
-Run the complete supervisor cohort as A B B A A B B A, with A=CPU and B=GPU.
-Use a fresh native renderer connection and the same admitted owner/source cohort
-for each GPU run. Save complete native console logs as `cpu1.log` … `cpu4.log`
-and `gpu1.log` … `gpu4.log`; save probe and verification logs separately. Keep
-Root's normal external watchdog/recovery and owner retirement checks. A native
-configuration fragment has this shape (Root substitutes its *actual* capability
-names rather than copying placeholder endpoint names):
+Root's proposed native-check graph can use these exact lines (with its accepted
+owner service supplying the existing `agx` factory):
 
 ```text
-native oscar-compositionsession @module/windowd=module/CHOSEN-WINDOWD @module/client=module/oscar-compositionload @display=EXISTING-DISPLAY @input=EXISTING-SEAT %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
+native-check oscar-compositionsession 0 @display=display @input=input @module/oscar-windowd-compose-cpu=module/windowd @module/oscar-compositionload=module/client %mode=cpu %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
+native-check oscar-compositionsession 0 @+agx=factory @display=display @input=input @module/oscar-windowd-compute=module/windowd @module/oscar-compositionload=module/client %mode=gpu %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
+native-check oscar-compositionsession 0 @+agx=factory @display=display @input=input @module/oscar-windowd-compute-verify=module/windowd @module/oscar-compositionload=module/client %mode=verify %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
 ```
 
-GPU/verify also receive `@gpu=ROOT-FRESH-NATIVE-RENDERER-CONNECTION`; CPU does
-not. Existing offsets must be carried as `%offset=...` when applicable. There
-are no new init parser directives. Preparing/running that machine-specific
-cohort remains Root's action; the placeholders are not executable authority.
+Run one variant per compositor epoch. Do not place all three lines in one live
+cohort or concurrently share the factory with another launcher. Owner factory
+CONNECT calls are serialized by their sole trusted caller. Root retains its
+separate stable-VM owner epoch, owner retirement observations and external
+watchdog/recovery. This task supplies fixture executables, not a complete kernel,
+init/owner/seat/firmware bundle. Root supplies those from its accepted J413 base.
+No filesystem/game/font/shader asset or dynamic loader is needed by these static
+fixtures: font and WGSL data are embedded. Owner firmware/assets remain required.
 
-After Root has collected the logs, the exact host comparison command is:
+The client has a 120 s workload bound and 2 s FrameDone waits; supervisor waits
+125 s for it, closes control, then waits 30 s for compositor exit/log flushing.
+The compositor fails at 150 s or 8192 samples. An uncertain child wait or GPU
+completion parks with custody retained; it does not terminate an unknown owner.
+A normal client exit plus clean compositor exit is required for supervisor PASS.
+
+## Root pixel and end-to-end comparison
+
+First run `oscar-compositioncheck` through the unchanged accepted `apple-agx-run`
+carrier with a fresh native renderer. It needs only `gpu`, no display/input or
+child-module grants. Require `composition exact pixels: PASS (16 frames)` and
+source stamp. Its 513×337 changing frames compare actual GPU words with Canvas:
+negative-origin/clipped blits and text, all 256 alphas, overlap, source destruction
+and repeated reset. Then run the supervisor's verify variant and require exact
+`Server::paint_reference` equality before publication for every scene. Require
+all client/compositor/supervisor PASS markers and owner retirement. Do not use
+verification timings as performance evidence.
+
+Each supervised workload uses a real 640×480 shared window and an overlapping
+window through existing `Window::connection(true)`. Its title mask contains all
+coverage values. Each of three cycles has 120 cell updates at a 100 ms offered
+period, 240 full-window updates at a 16,666,667 ns period (both windows), then 120
+full updates with the second window destroyed/recreated every 30 frames,
+alternating 420×280/320×240. Each cycle ends with two seconds without client
+presents. All 1440 primary presents require FrameDone before reuse. External
+resize is rejected to preserve the deterministic trace. Root separately tests
+interactive resizing/move and current real applications; do not infer their FPS.
+
+For timing run A B B A A B B A, A=CPU and B=GPU, one native compositor epoch each.
+Use identical resolution/format/stride, input silence, owner/assets, wall-clock
+setting and source. Idle may still incur existing clock/input damage; record it.
+Buffer samples until normal exit to avoid per-frame serial output perturbation.
+Callback samples include actual inherited publication return; client samples
+include Memory copy, request and FrameDone. FrameDone acknowledges snapshots,
+not scanout completion. Neither interval proves panel visibility. Root must
+capture/review the inherited 10-bit output using its existing accepted observer.
+The native host fixture independently checks all channels/stride padding through
+both actual Display publication methods; it does not inspect physical scanout.
+
+Save full logs as pixels.log, verify.log and cpu1…4.log/gpu1…4.log, then run:
 
 ```sh
 python3 dross/desktop/wgpu/tools/compare-composition.py \
@@ -254,31 +148,56 @@ python3 dross/desktop/wgpu/tools/compare-composition.py \
   > /cohort/comparison.json
 ```
 
-The summarizer refuses incomplete runs, missing/duplicate sample sequences,
-source mismatches, dirty/unrecorded sources and absent or ≥2 s submission timing.
-Its CPU and GPU callback distributions include composition/readback and actual
-`Display` return; client distributions separate cell, whole and recreate phases.
-The callback begins after source packet handling. Client timing begins before
-copying to shared Memory and ends at FrameDone. These complement one another;
-neither claims a physical display-completion fence. GPU timing includes CPU
-queue submission plus the actual existing completion wait, giving a conservative
-submission-duration observation rather than isolated shader timing.
+The summarizer rejects incomplete/duplicate sequences, dirty/mixed/unrecorded
+sources and absent/≥2 s submission observations. It reports per-run callback
+costs and phase-specific client latency, without an adoption verdict. Retain
+D700 clocks via `scripts/with-clocks.sh`; record an actual M2 observer or explicitly
+state clocks unavailable. Judge repeatability and small-damage regressions over
+the full workload, not shader/microbenchmark results.
 
-Samples are buffered until normal compositor/client shutdown so per-frame serial
-printing does not perturb timed work. Source commits are stamped into both
-programs by the builder. The host scanout test independently checks all channels
-and padding through the same `Display::present_pixels` used by the candidate,
-and compares it with CPU `present_damage`; it does not inspect a real panel.
-Root must still verify the inherited 10-bit publication visually/capture-wise
-using its existing accepted observer. Clocks were not measured here. On D700
-retain `scripts/with-clocks.sh` evidence; on M2 report actual available clock
-observations or explicitly say unavailable. No throughput or adoption verdict
-is produced by linking, correctness fixtures or the summarizer.
+## Reproducible native linking and evidence
 
-After Root copies the hash-checked binaries into its own build cache, this task's
-remaining handoff binaries can be deleted. The SDK/Mesa clone and Cargo build
-outputs have no runtime consumer after linking and should be removed. Keep only
-the six handoff binaries while Root's physical qualification consumes them; log
-and source evidence stays in primary results/Git. If the physical comparison is
-inconclusive or loses, remove the entire private candidate and its dependencies,
-rather than keeping any variant as a disabled production option.
+Manually hash-copy the qualified mesa-integration and native-zink prefixes and
+current `agx-discovery/dev-id-build/coherent-build.json` into this owned tree's
+`target/composition-cache/` as `mesa-integration/`, `native-zink/`, and
+`coherent-original.json`. Retarget copied host-tool symlinks to the local copy.
+The current receipt SHA256 is
+`eac006960dd5281105bb8d9213808c327f70887f03bd9e6190cbde2f7c3552f7`.
+The old native-zink/build-2 libdrm receipt is stale. No script reads Root's target.
+
+Commit clean source first, then:
+
+```sh
+python3 dross/desktop/wgpu/tools/build-composition.py \
+  --cache target/composition-cache --out target/composition-native \
+  --evidence /absolute/primary/results/apple-m2/20261110-preflight/composition-next/factory-fix \
+  --branch "$(git -C "$PWD" branch --show-current)"
+```
+
+The builder rejects dirty or changed source, relocates only receipt root fields,
+and uses the existing provider's archive/thin-member/compiler/header validation.
+It links all six binaries at the same source ID and verifies each source stamp,
+AArch64 ET_EXEC identity, and absence of PT_INTERP/PT_DYNAMIC. The SDK file
+manifest, actual qualified Honeykrisp link plan, Cargo JSON artifact messages,
+Cargo `.d` files/fingerprints/binary dep-info, dependency input hashes/Git blobs,
+tool versions, exact commands/environment and ELF hashes are preserved in primary
+evidence before cache deletion. Historical build paths in those records are
+provenance, never runtime dependencies. The receipt/SDK/depinfo manifests bind the
+observed build; linking alone does not prove GPU execution or conformance.
+
+Host CPU checks (macOS requires the existing Vulkan portability feature):
+
+```sh
+cargo test --manifest-path dross/desktop/Cargo.toml -p oscar-wgpu \
+  --lib --bin oscar-windowd-compute --bin oscar-compositionsession \
+  --features wgpu/vulkan-portability --target-dir target/composition-host
+cargo test --manifest-path dross/desktop/Cargo.toml -p oscar-desktop-native \
+  --lib --target-dir target/composition-host
+PYTHONDONTWRITEBYTECODE=1 python3 dross/desktop/wgpu/tools/test_compare_composition.py
+```
+
+Keep only the six hash-checked handoff executables while Root consumes them;
+remove copied SDK/Mesa/Cargo outputs after linking and the source worktree after
+committing. The worker retains responsibility for deleting handoff executables
+once Root confirms consumption/cancellation. No Root merge, push, native image,
+physical action, measured performance win or production adoption is implied.
